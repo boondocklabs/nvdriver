@@ -60,15 +60,25 @@ fn valid<T>(p: *const T) -> bool {
 fn code(result: Result<(), NvStatus>) -> u32 {
     result.err().unwrap_or(NvStatus::OK).0
 }
-unsafe extern "C" {
-    fn nv_rs_copy_owned(destination: *mut c_void, source: *const c_void, bytes: usize);
+/// Copy an owner including padding that may be uninitialized. Volatile byte
+/// accesses keep LLVM from lowering this to an unavailable kernel memcpy import.
+unsafe fn copy_owned_bytes(destination: *mut c_void, source: *const c_void, bytes: usize) {
+    let destination = destination.cast::<mem::MaybeUninit<u8>>();
+    let source = source.cast::<mem::MaybeUninit<u8>>();
+    for offset in 0..bytes {
+        unsafe {
+            ptr::write_volatile(
+                destination.add(offset),
+                ptr::read_volatile(source.add(offset)),
+            );
+        }
+    }
 }
-/// Use the same-module C untyped-copy bridge to preserve pointer bytes and
-/// potentially uninitialized padding. Caller forgets the source afterwards.
-/// An explicit foreign symbol avoids unsupported compiler memcpy GOT lowering.
+/// Preserve pointer bytes and potentially uninitialized padding while moving
+/// the owner into C-managed kernel storage. Caller forgets the source afterwards.
 unsafe fn transfer_owner(destination: *mut Owner, source: &Owner) {
     unsafe {
-        nv_rs_copy_owned(
+        copy_owned_bytes(
             destination.cast(),
             (source as *const Owner).cast(),
             mem::size_of::<Owner>(),
