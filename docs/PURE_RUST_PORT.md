@@ -22,6 +22,8 @@ cannot be removed by changing Kbuild alone.
 
 The peermem companion now builds as a native Rust kernel module on the Rust 1.100 kernel. Its two exported BAR1 symbols and load-time peer_mem_enable parameter are retained. Linux 7.3 Rust module parameters have permission 0, so the previous read-only sysfs parameter (0444) is not exposed. The other three modules still link C objects.
 
+The main module now links a native Rust clock adapter in place of the C clock object. The C source remains only as an offline comparison fixture; the QEMU guest module now links the native Rust clock object. The three exported clock functions keep the same ABI, including jiffy tick resolution and wall-clock truncation.
+
 The first migrated boundary is `nv_rs_copy_owned`: the Rust owner transfer
 copies `MaybeUninit<u8>` bytewise, and `nvidia/memory_copy.o` is no longer
 linked into `nvidia_rs.ko`. The C fixture remains for its separate host test.
