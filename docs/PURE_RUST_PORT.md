@@ -1,0 +1,51 @@
+# Native Rust driver port
+
+## Target
+
+Build the Debian 7.3.4 kernel and every nvdriver kernel module with Rust 1.100.0.
+The target kernel release on Acer is `7.3.4+deb13-amd64-rust100`. The current
+driver branch is `pure-rust`; it must remain local until publication is requested.
+
+The existing `src/nvidia/` core already uses Rust 1.100.0. The new kernel must
+provide a matching `kernel` crate so that the Linux-facing layer can use native
+Rust PCI, misc device, DMA, DRM, workqueue, and synchronization APIs. Keep the
+core and Linux-facing layer on this one compiler version.
+
+## Current boundary
+
+The build still links C objects from `kernel-open/` into `nvidia_rs.ko`,
+`nvidia_rs_modeset.ko`, `nvidia_rs_drm.ko`, and `nvidia_rs_peermem.ko`.
+The main C owners are `rmapi_node.c`, `gpu_owner.c`, `pci_adapter.c`,
+`uvm_node.c`, and the standalone modeset and DRM modules. These include
+registration, file lifetime, locking, mmap, and hot-unplug behavior; they
+cannot be removed by changing Kbuild alone.
+
+The first migrated boundary is `nv_rs_copy_owned`: the Rust owner transfer
+copies `MaybeUninit<u8>` bytewise, and `nvidia/memory_copy.o` is no longer
+linked into `nvidia_rs.ko`. The C fixture remains for its separate host test.
+
+## Migration order
+
+1. Build and boot the matching Rust 1.100 kernel. Retain the old kernel as a
+   boot option. Do not load an experimental native driver on the live GPU until
+   the offline gate passes.
+2. Establish a native Rust module entry point and connect it to the existing
+   Rust core using C ABI functions, all compiled with Rust 1.100.0. The ABI is
+   between Rust crates, not a C implementation layer.
+3. Move PCI and device-node registration, file lifecycle, RMAPI and UVM user
+   copies, DMA and IRQ helpers, telemetry, and work scheduling into Rust.
+   Preserve callback ordering and ownership rules from the current adapters.
+4. Port the modeset, DRM, and peermem companion modules. Preserve exported
+   symbols required by the optional stock-module bridges and RDMA callers.
+5. Remove every C object from the four driver-module Kbuild targets and stop
+   compiling driver C sources. C files used only as test fixtures are separate.
+
+## Acceptance gates
+
+- Kernel `CONFIG_RUST=y` and `CONFIG_RUSTC_VERSION_TEXT` report Rust 1.100.0.
+- All four modules build against that kernel with no C driver objects.
+- `tools/validate_all.sh --offline` and the kernel-module hygiene gate pass.
+- On Acer, repeat bounded first-open, NVML, CUDA Driver API, compiled kernel,
+  sustained load, and thermal/fan checks through the namespace launcher.
+- Verify the loaded module and userspace remain functional after each native
+  Rust boundary replacement. Do not infer display support from compute success.
