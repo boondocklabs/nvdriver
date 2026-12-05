@@ -2,7 +2,7 @@
 
 //! Kernel views and physical addresses of RMAPI system-memory allocations.
 
-use core::{ffi::c_void, mem, ptr};
+use core::{ffi::c_void, ptr};
 use kernel::bindings as b;
 
 use super::rmapi_file::nv_rs_rmapi_alloc_put;
@@ -64,16 +64,14 @@ fn status(result: Result<(), u32>) -> u32 {
 }
 
 pub(super) fn physical(page: *mut b::page) -> u64 {
-    // The x86-64 sparse VMEMMAP uses a system-wide array indexed by PFN.
-    let base = unsafe { ptr::read_volatile(&raw const b::vmemmap_base) };
-    let pfn = page.addr().wrapping_sub(base) / mem::size_of::<b::page>();
-    (pfn as u64) << b::PAGE_SHIFT
+    super::page_layout::physical(page) as u64
 }
 
 pub(super) unsafe fn page_at(allocation: *mut Allocation, index: u64) -> *mut b::page {
     unsafe { (&raw const (*allocation).pages).cast::<*mut b::page>().add(index as usize).read() }
 }
 
+#[cfg(target_arch = "x86_64")]
 unsafe fn protection(allocation: *mut Allocation) -> b::pgprot_t {
     const KERNEL: usize = (1 << b::_PAGE_BIT_PRESENT)
         | (1 << b::_PAGE_BIT_RW)
@@ -100,9 +98,48 @@ unsafe fn protection(allocation: *mut Allocation) -> b::pgprot_t {
     }
 }
 
-pub(super) fn direct_address(page: *mut b::page) -> *mut c_void {
-    let base = unsafe { ptr::read_volatile(&raw const b::page_offset_base) };
-    ptr::with_exposed_provenance_mut(base.wrapping_add(physical(page) as usize))
+pub(super) use super::page_layout::direct_address;
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn protection(_: *mut Allocation) -> b::pgprot_t {
+    const TYPE_PAGE: u64 = 3;
+    const AF: u64 = 1 << 10;
+    const NG: u64 = 1 << 11;
+    const SHARED: u64 = 3 << 8;
+    const DBM: u64 = 1 << 51;
+    const PXN: u64 = 1 << 53;
+    const UXN: u64 = 1 << 54;
+    const DIRTY: u64 = 1 << 55;
+    // PAGE_KERNEL follows the live non-global and LPA2 settings.
+    let global = if unsafe { ptr::read_volatile(&raw const b::arm64_use_ng_mappings) } {
+        NG
+    } else {
+        0
+    };
+    #[cfg(CONFIG_ARM64_LPA2)]
+    let sharing = {
+        const TCR_DS: u64 = 1 << 59;
+        let tcr: u64;
+        unsafe {
+            core::arch::asm!(
+                "mrs {}, tcr_el1", out(reg) tcr, options(nomem, nostack, preserves_flags)
+            )
+        };
+        if tcr & TCR_DS == 0 { SHARED } else { 0 }
+    };
+    #[cfg(not(CONFIG_ARM64_LPA2))]
+    let sharing = SHARED;
+    b::pgprot_t {
+        pgprot: TYPE_PAGE
+            | AF
+            | global
+            | sharing
+            | DBM
+            | PXN
+            | UXN
+            | DIRTY
+            | (u64::from(b::MT_NORMAL) << 2),
+    }
 }
 
 unsafe fn uses_vmap(allocation: *mut Allocation) -> bool {

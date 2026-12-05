@@ -30,7 +30,9 @@ unsafe extern "C" {
     fn nv_rs_alloc_reg_mark_freed_and_put(token: u64, allocation: *mut *mut Allocation) -> bool;
     fn nv_rs_sysmem_make_uncached(pages: *mut *mut b::page, count: u64) -> i32;
     fn nv_rs_sysmem_may_release(pages: *mut *mut b::page, count: u64, uncached: bool) -> bool;
+    #[cfg(target_arch = "x86_64")]
     fn set_pages_array_uc(pages: *mut *mut b::page, count: i32) -> i32;
+    #[cfg(target_arch = "x86_64")]
     fn set_pages_array_wb(pages: *mut *mut b::page, count: i32) -> i32;
 }
 
@@ -128,14 +130,28 @@ extern "C" fn nv_rs_rmapi_kvalloc_count() -> i64 {
     KV_ALLOCS.load(Ordering::Relaxed)
 }
 
+#[cfg(target_arch = "x86_64")]
 #[no_mangle]
 unsafe extern "C" fn nv_rs_rmapi_os_pages_uc(pages: *mut *mut b::page, count: u64) -> bool {
     i32::try_from(count).is_ok_and(|count| unsafe { set_pages_array_uc(pages, count) == 0 })
 }
 
+#[cfg(target_arch = "x86_64")]
 #[no_mangle]
 unsafe extern "C" fn nv_rs_rmapi_os_pages_wb(pages: *mut *mut b::page, count: u64) -> bool {
     i32::try_from(count).map_or(true, |count| unsafe { set_pages_array_wb(pages, count) == 0 })
+}
+
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+extern "C" fn nv_rs_rmapi_os_pages_uc(_: *mut *mut b::page, _: u64) -> bool {
+    false
+}
+
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+extern "C" fn nv_rs_rmapi_os_pages_wb(_: *mut *mut b::page, _: u64) -> bool {
+    true
 }
 
 pub(super) fn allocation_bytes(count: usize) -> Result<usize, u32> {

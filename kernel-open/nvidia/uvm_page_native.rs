@@ -2,10 +2,14 @@
 
 //! Page primitives shared by UVM and ROM firmware on SPARSEMEM_VMEMMAP kernels.
 
+mod page_layout;
 mod page_ref;
 
 use core::{arch::asm, ffi::c_void, mem::size_of, ptr, sync::atomic::Ordering};
 use kernel::bindings;
+use page_layout::{direct_map_phys_base, vmemmap_base};
+#[cfg(not(CONFIG_DEBUG_VIRTUAL))]
+use page_layout::direct_map_base;
 use page_ref::{compound_head, folio_refcount};
 
 const PAGE_SIZE: usize = bindings::PAGE_SIZE;
@@ -21,46 +25,6 @@ unsafe extern "C" {
     fn __page_ref_mod(page: *mut c_void, amount: i32);
     #[cfg(CONFIG_DEBUG_PAGE_REF)]
     fn __page_ref_mod_and_test(page: *mut c_void, amount: i32, zero: i32);
-}
-
-#[cfg(target_arch = "x86_64")]
-fn direct_map_base() -> usize {
-    unsafe { ptr::read_volatile(&raw const bindings::page_offset_base) }
-}
-
-#[cfg(target_arch = "x86_64")]
-fn vmemmap_base() -> usize {
-    unsafe { ptr::read_volatile(&raw const bindings::vmemmap_base) }
-}
-
-#[cfg(target_arch = "aarch64")]
-const ARM64_VA_BITS: u32 = bindings::CONFIG_ARM64_VA_BITS;
-
-#[cfg(target_arch = "aarch64")]
-fn direct_map_base() -> usize {
-    0usize.wrapping_sub(1usize << ARM64_VA_BITS)
-}
-
-#[cfg(target_arch = "x86_64")]
-fn direct_map_phys_base() -> usize {
-    0
-}
-
-#[cfg(target_arch = "aarch64")]
-fn direct_map_phys_base() -> usize {
-    unsafe { ptr::read_volatile(&raw const bindings::memstart_addr) as usize }
-}
-
-#[cfg(target_arch = "aarch64")]
-fn vmemmap_base() -> usize {
-    // See arch/arm64/include/asm/memory.h. A 52-bit kernel reserves the
-    // vmemmap needed by the whole linear range, including the 48-bit fallback
-    // window (47 bits for 16 KiB pages).
-    let va_bits_min = ARM64_VA_BITS.min(if PAGE_SHIFT == 14 { 47 } else { 48 });
-    let page_end = 0usize.wrapping_sub(1usize << va_bits_min.wrapping_sub(1));
-    let span = page_end.wrapping_sub(direct_map_base()) >> PAGE_SHIFT;
-    const VMEMMAP_END: usize = 0usize.wrapping_sub(1 << 30);
-    VMEMMAP_END.wrapping_sub(span.wrapping_mul(size_of::<bindings::page>()))
 }
 
 fn direct_page_phys(cpu: *mut c_void) -> usize {
@@ -210,14 +174,10 @@ unsafe extern "C" fn nv_rs_uvm_alloc_phys_pages(
     if page.is_null() {
         return -(bindings::ENOMEM as i32);
     }
-    let index = page.addr().wrapping_sub(vmemmap_base()) / size_of::<bindings::page>();
-    let offset = index << PAGE_SHIFT;
-    let phys = direct_map_phys_base().wrapping_add(offset);
     // GFP_KERNEL pages use the permanent linear mapping on these targets.
-    let cpu = ptr::with_exposed_provenance_mut(direct_map_base().wrapping_add(offset));
     unsafe {
-        phys_out.write(phys as u64);
-        cpu_out.write(cpu);
+        phys_out.write(page_layout::physical(page) as u64);
+        cpu_out.write(page_layout::direct_address(page));
     }
     0
 }

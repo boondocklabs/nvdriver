@@ -101,9 +101,9 @@ disabled. An ARM64 QEMU guest loaded the main module and both bridges,
 verified page allocation, address translation, refcounts, stores and
 interrupt-context detection, and unloaded the modules cleanly.
 
-The ARM64 main build still uses `kernel-open/nvidia/rmapi_node.c` for
-RMAPI state, system-memory and mmap support. The bridge targets retain
-the C build for stock `CONFIG_MODVERSIONS` CRCs. Other architectures,
+ARM64 with the same memory configuration uses the Rust RMAPI control node,
+system-memory and mmap adapters. The original C implementation lives in `kernel-open/nvidia/rmapi_node.c` and remains the fallback.
+The bridge targets retain the C build for stock `CONFIG_MODVERSIONS` CRCs. Other architectures,
 memory models and tagged KASAN still have conditional C paths.
 
 The peermem companion now builds as a native Rust kernel module on the Rust 1.100 kernel. Its two exported BAR1 symbols and load-time peer_mem_enable parameter are retained. Linux 7.3 Rust module parameters have permission 0, so the previous read-only sysfs parameter (0444) is not exposed.

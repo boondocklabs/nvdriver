@@ -49,20 +49,41 @@ unsafe fn update_flags(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+fn with_cache_mode(prot: b::pgprot_t, cache: u32) -> b::pgprot_t {
+    match cache {
+        2 => unsafe { b::pgprot_writecombine(prot) },
+        1 => b::pgprot_t {
+            pgprot: prot.pgprot
+                | unsafe { b::cachemode2protval(b::page_cache_mode__PAGE_CACHE_MODE_UC_MINUS) },
+        },
+        _ => prot,
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn with_cache_mode(prot: b::pgprot_t, cache: u32) -> b::pgprot_t {
+    // Match arm64 pgprot_noncached() and pgprot_writecombine().
+    const ATTR_SHIFT: u32 = 2;
+    const ATTR_MASK: u64 = 7 << ATTR_SHIFT;
+    const NO_EXEC: u64 = (1 << 53) | (1 << 54);
+    let attribute = match cache {
+        1 => b::MT_DEVICE_nGnRnE,
+        2 => b::MT_NORMAL_NC,
+        _ => return prot,
+    };
+    b::pgprot_t {
+        pgprot: (prot.pgprot & !ATTR_MASK) | (u64::from(attribute) << ATTR_SHIFT) | NO_EXEC,
+    }
+}
+
 unsafe fn apply_protection(vma: *mut b::vm_area_struct, protection: u32, cache: u32) {
     unsafe {
         if protection & 2 == 0 {
             let flags = update_flags(vma, b::VM_WRITE | b::VM_MAYWRITE, 0);
             (*vma).vm_page_prot = b::vm_get_page_prot(flags);
         }
-        let prot = (*vma).vm_page_prot;
-        (*vma).vm_page_prot = match cache {
-            2 => b::pgprot_writecombine(prot),
-            1 => b::pgprot_t {
-                pgprot: prot.pgprot | b::cachemode2protval(b::page_cache_mode__PAGE_CACHE_MODE_UC_MINUS),
-            },
-            _ => prot,
-        };
+        (*vma).vm_page_prot = with_cache_mode((*vma).vm_page_prot, cache);
     }
 }
 
@@ -179,7 +200,7 @@ unsafe extern "C" fn nv_rs_rmapi_mmap(file: *mut b::file, vma: *mut b::vm_area_s
             // An mmap racing revocation keeps its old immutable cookie.
             (*vma).vm_pgoff = (*context).userd_pgoff;
             drop(guard);
-            (*vma).vm_page_prot = b::pgprot_writecombine((*vma).vm_page_prot);
+            (*vma).vm_page_prot = with_cache_mode((*vma).vm_page_prot, 2);
             update_flags(vma, 0, IO_FLAGS);
             (*vma).vm_ops = &raw const USERD_OPS;
             return 0;

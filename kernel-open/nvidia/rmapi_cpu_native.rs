@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! Host CPU facts used by the RM system information ioctl on x86-64.
+//! Host CPU facts used by the RM system information ioctl on x86-64 and ARM64.
 
 use core::{ffi::c_void, ptr};
 use kernel::bindings as b;
@@ -32,7 +32,7 @@ const _: () = {
     assert!(core::mem::offset_of!(CpuInfo, cores_on_die) == 96);
 };
 
-#[cfg(CONFIG_SMP)]
+#[cfg(all(target_arch = "x86_64", CONFIG_SMP))]
 fn boot_siblings() -> u32 {
     unsafe {
         // topology_sibling_cpumask(0) is the CPU-zero per-CPU mask.
@@ -56,6 +56,7 @@ fn boot_siblings() -> u32 {
     1
 }
 
+#[cfg(target_arch = "x86_64")]
 fn read_capabilities(cpu: &b::cpuinfo_x86) -> u32 {
     let features = unsafe { &cpu.__bindgen_anon_3.x86_capability };
     let has = |bit: u32| features[(bit / 32) as usize] & (1 << (bit % 32)) != 0;
@@ -85,8 +86,26 @@ fn read_capabilities(cpu: &b::cpuinfo_x86) -> u32 {
     result
 }
 
+#[cfg(all(target_arch = "aarch64", CONFIG_SMP))]
+fn boot_siblings() -> u32 {
+    let mask = unsafe { &raw mut b::cpu_topology[0].thread_sibling };
+    unsafe { b::cpumask_weight(mask) }.max(1)
+}
+
+// The original C node calls this on x86-64.
+#[cfg(target_arch = "x86_64")]
 #[no_mangle]
 unsafe extern "C" fn nv_rs_rmapi_probe_cpu_info_x86(state: *mut c_void) {
+    unsafe { nv_rs_rmapi_probe_cpu_info(state) };
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_rmapi_probe_cpu_info(state: *mut c_void) {
+    unsafe { nv_rs_rmapi_set_cpu_info(state, &cpu_info()) };
+}
+
+#[cfg(target_arch = "x86_64")]
+fn cpu_info() -> CpuInfo {
     let logical =
         unsafe { ptr::read_volatile(&raw const b::__num_online_cpus.counter) }.max(1) as u32;
     let physical = (logical / boot_siblings()).max(1);
@@ -117,7 +136,7 @@ unsafe extern "C" fn nv_rs_rmapi_probe_cpu_info_x86(state: *mut c_void) {
         }
         *output = byte as u8;
     }
-    let info = CpuInfo {
+    CpuInfo {
         cpu_type,
         capabilities: read_capabilities(cpu),
         clock_mhz: clock / 1000,
@@ -131,6 +150,29 @@ unsafe extern "C" fn nv_rs_rmapi_probe_cpu_info_x86(state: *mut c_void) {
         model: u32::from(identity.x86_model),
         stepping: cpu.x86_stepping,
         cores_on_die: physical,
-    };
-    unsafe { nv_rs_rmapi_set_cpu_info(state, &info) };
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn cpu_info() -> CpuInfo {
+    let logical =
+        unsafe { ptr::read_volatile(&raw const b::__num_online_cpus.counter) }.max(1) as u32;
+    let physical = (logical / boot_siblings()).max(1);
+    let mut name = [0; 52];
+    name[..7].copy_from_slice(b"aarch64");
+    CpuInfo {
+        cpu_type: 0xA00F_F000, // ARMV8A_GENERIC
+        capabilities: 0,
+        clock_mhz: 0,
+        l1_data_cache_kb: 0,
+        l2_data_cache_kb: 0,
+        data_cache_line_bytes: unsafe { b::cache_line_size() } as u32,
+        num_logical_cpus: logical,
+        num_physical_cpus: physical,
+        name,
+        family: 0,
+        model: 0,
+        stepping: 0,
+        cores_on_die: physical,
+    }
 }

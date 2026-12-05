@@ -32,7 +32,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_init(state: *mut c_void) -> i32;
     fn nv_rs_rmapi_close(state: *mut c_void, owner: u64) -> i32;
     fn nv_rs_rmapi_set_host_bridge(state: *mut c_void, vendor: u16, device: u16) -> i32;
-    fn nv_rs_rmapi_probe_cpu_info_x86(state: *mut c_void);
+    fn nv_rs_rmapi_probe_cpu_info(state: *mut c_void);
     fn nv_rs_rmapi_set_force_p2p(state: *mut c_void, mask: u32) -> i32;
     fn nv_rs_rmapi_set_gsp_abi(version: u32) -> bool;
     fn nv_rs_rmapi_set_strict_version_check(strict: bool);
@@ -158,7 +158,7 @@ unsafe fn configure(state: *mut c_void) {
             nv_rs_rmapi_set_host_bridge(state, (*bridge).vendor, (*bridge).device);
             b::pci_dev_put(bridge);
         }
-        nv_rs_rmapi_probe_cpu_info_x86(state);
+        nv_rs_rmapi_probe_cpu_info(state);
         nv_rs_rmapi_set_force_p2p(state, ptr::read(&raw const nv_rs_rmapi_force_p2p));
         let abi = ptr::read(&raw const nv_rs_rmapi_gsp_abi);
         if !nv_rs_rmapi_set_gsp_abi(abi) {

@@ -21,7 +21,7 @@ cp "$ROOT/kernel-open/nvidia/event_work_adapter.h" "$ROOT/kernel-open/nvidia/eve
 cp "$ROOT/kernel-open/nvidia/software_manager_adapter.h" "$ROOT/kernel-open/nvidia/software_manager_native.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/rom_fw_adapter.h" "$ROOT/kernel-open/nvidia/rom_fw_native.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/rom_buffer.h" "$ROOT/kernel-open/nvidia/rom_native.rs" "$OUT/"
-cp "$ROOT/kernel-open/nvidia/rom_acpi_adapter.h" "$ROOT/kernel-open/nvidia/rom_acpi_native.rs" "$ROOT/kernel-open/nvidia/uvm_memory_native.rs" "$ROOT/kernel-open/nvidia/uvm_node.c" "$ROOT/kernel-open/nvidia/uvm_page_native.rs" "$ROOT/kernel-open/nvidia/page_ref.rs" "$ROOT/kernel-open/nvidia/uvm_dma_native.rs" "$OUT/"
+cp "$ROOT/kernel-open/nvidia/rom_acpi_adapter.h" "$ROOT/kernel-open/nvidia/rom_acpi_native.rs" "$ROOT/kernel-open/nvidia/uvm_memory_native.rs" "$ROOT/kernel-open/nvidia/uvm_node.c" "$ROOT/kernel-open/nvidia/uvm_page_native.rs" "$ROOT/kernel-open/nvidia/page_ref.rs" "$ROOT/kernel-open/nvidia/page_layout.rs" "$ROOT/kernel-open/nvidia/uvm_dma_native.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/modeset_dma.rs" "$ROOT/kernel-open/nvidia-modeset/nv_rs_kms_abi.h" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/p2p_native.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/gpu_bridge.h" "$ROOT/kernel-open/nvidia/system_memory_bridge.h" "$ROOT/tests/vm/gpu_close_fault.c" "$OUT/"
@@ -78,7 +78,9 @@ cat > "$OUT/Makefile" <<'MAKEFILE'
 include $(src)/../../kernel-open/compat_probes.mk
 obj-m += nv_rs_edu_test.o
 nv_rs_edu_test-y := edu_adapter_test.o hwmon_native.o pci_adapter_native.o gsp_native.o dma_native.o irq_native.o clock_native.o modeset_dma.o p2p_native.o nano_timer_native.o event_work_native.o rom_native.o rom_acpi_native.o uvm_memory_native.o uvm_dma_native.o rom_cpu_test.o scheduling_native.o thread_native.o thread_state_native.o rom_fw_native.o rom_fw_test.o fault_word_test.o gpu_owner_native.o gpu_close_fault.o memory_copy.o clock_store_native.o registry_native.o software_manager_native.o dmabuf_native.o rmapi_task_native.o rmapi_params_native.o rmapi_ioctl_native.o rust_backing.o page_table_oracle.o
-ifneq ($(CONFIG_X86_64)$(CONFIG_SPARSEMEM_VMEMMAP),yy)
+ifneq ($(NV_RS_NATIVE_UVM_PAGES),)
+RUSTFLAGS_rmapi_ioctl_native.o += --cfg nv_rs_native_rmapi
+else
 nv_rs_edu_test-y += rmapi_node.o
 endif
 ifeq ($(CONFIG_X86_64),y)
@@ -97,7 +99,7 @@ RUSTFLAGS_rmapi_proc_native.o += --cfg nv_rs_rmapi_edu --check-cfg='cfg(nv_rs_rm
 RUSTFLAGS_rmapi_params_native.o += --cfg nv_rs_rmapi_edu --check-cfg='cfg(nv_rs_rmapi_edu)'
 NV_RS_COMPILER_HEADER := $(shell sed -n 's/^#define LINUX_COMPILER[[:space:]]*"\(.*\)"$$/\1/p' "$(objtree)/include/generated/compile.h" 2>/dev/null)
 export NV_RS_KERNEL_COMPILER := $(if $(NV_RS_COMPILER_HEADER),$(NV_RS_COMPILER_HEADER),$(CC_VERSION_TEXT))
-RUSTFLAGS_rmapi_ioctl_native.o += --cfg nv_rs_rmapi_edu --check-cfg='cfg(nv_rs_rmapi_edu, CONFIG_COMPAT, CONFIG_PROC_FS, CONFIG_PREEMPT_RT, CONFIG_SPARSEMEM_VMEMMAP, CONFIG_DMA_API_DEBUG, CONFIG_NEED_SG_DMA_LENGTH, CONFIG_PCI_DOMAINS, CONFIG_PCI_DOMAINS_GENERIC, CONFIG_DEBUG_SPINLOCK)'
+RUSTFLAGS_rmapi_ioctl_native.o += --cfg nv_rs_rmapi_edu --check-cfg='cfg(nv_rs_rmapi_edu, nv_rs_native_rmapi, CONFIG_ARM64_LPA2, CONFIG_COMPAT, CONFIG_PROC_FS, CONFIG_PREEMPT_RT, CONFIG_SPARSEMEM_VMEMMAP, CONFIG_DMA_API_DEBUG, CONFIG_NEED_SG_DMA_LENGTH, CONFIG_PCI_DOMAINS, CONFIG_PCI_DOMAINS_GENERIC, CONFIG_DEBUG_SPINLOCK)'
 RUSTFLAGS_gpu_owner_native.o += --cfg nv_rs_owner_edu --check-cfg='cfg(nv_rs_owner_edu, CONFIG_PCI_IOV)'
 RUSTFLAGS_uvm_page_native.o += --check-cfg='cfg(CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP, CONFIG_DEBUG_PAGE_REF, CONFIG_DEBUG_VM, CONFIG_DEBUG_VIRTUAL, CONFIG_DEBUG_BUGVERBOSE, CONFIG_GENERIC_BUG, CONFIG_JUMP_LABEL)'
 ccflags-y += -DNV_RS_PCI_TEST_EDU -DNV_RS_ROM_FW_VM_FIXTURE -Dnv_rs_dma_context_close=nv_rs_dma_context_close_inner

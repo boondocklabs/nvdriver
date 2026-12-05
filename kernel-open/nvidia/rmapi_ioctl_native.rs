@@ -32,21 +32,23 @@ mod rmapi_userd;
 mod rmapi_mmio;
 #[cfg(not(nv_rs_rmapi_edu))]
 mod rmapi_dmabuf;
-#[cfg(all(target_arch = "x86_64", CONFIG_SPARSEMEM_VMEMMAP))]
+#[cfg(nv_rs_native_rmapi)]
+mod page_layout;
+#[cfg(nv_rs_native_rmapi)]
 mod rmapi_system_view;
-#[cfg(all(target_arch = "x86_64", CONFIG_SPARSEMEM_VMEMMAP))]
+#[cfg(nv_rs_native_rmapi)]
 mod rmapi_pages;
-#[cfg(all(target_arch = "x86_64", CONFIG_SPARSEMEM_VMEMMAP))]
+#[cfg(nv_rs_native_rmapi)]
 mod rmapi_host_dma;
-#[cfg(all(target_arch = "x86_64", CONFIG_SPARSEMEM_VMEMMAP))]
+#[cfg(nv_rs_native_rmapi)]
 mod rmapi_pins;
-#[cfg(all(target_arch = "x86_64", CONFIG_SPARSEMEM_VMEMMAP))]
+#[cfg(nv_rs_native_rmapi)]
 mod rmapi_kernel_init;
-#[cfg(all(target_arch = "x86_64", CONFIG_SPARSEMEM_VMEMMAP))]
+#[cfg(nv_rs_native_rmapi)]
 mod rmapi_globals;
-#[cfg(all(target_arch = "x86_64", CONFIG_SPARSEMEM_VMEMMAP))]
+#[cfg(nv_rs_native_rmapi)]
 mod rmapi_trace;
-#[cfg(all(target_arch = "x86_64", CONFIG_SPARSEMEM_VMEMMAP))]
+#[cfg(nv_rs_native_rmapi)]
 mod rmapi_mmap;
 
 const ENOTTY: i32 = -(b::ENOTTY as i32);
