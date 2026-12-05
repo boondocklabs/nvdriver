@@ -6,29 +6,67 @@
 //! which halts NVIDIA's firmware under our plan (report 37 addendum B). The counters that task
 //! reads are plain PMU registers: stock's host programs them (`gp100_replay::PMU_IDLE`, the same
 //! 15 values on both cards at every start) and never reads them (work3 bar0: no host read of
-//! `IDLE_COUNT`). Here the host programs them the same way and reads two of them once a
+//! `IDLE_COUNT`). Here the host programs them the same way and reads two counters once a
 //! second instead of the task:
 //! - counter 3, mask 0x380001 + `idle_mask_1` 0x700000, control busy: GR (bit 0) and the copy
-//!   engines; nvgpu uses counter 3 for "GR and CE busy cycles" **[P, from memory]**;
-//! - counter 0, mask 0x20, control busy: stock's perfmon INIT names counter 0 its base counter
-//!   (`PERFMON_BASE_COUNTER` = 0, [R]); taken as the reference count **[I, to be confirmed by
-//!   the first run's raw deltas: its rate must not change with load]**.
+//!   engines; nvgpu uses counter 3 for "GR and CE busy cycles" **[P, from memory]**. Run `cap1`:
+//!   0 when idle, about 570 million counts a second under a compute load;
+//! - counter 2, control always (`pwr_pmu_idle_ctrl_value_always_f`, 3): the reference, every
+//!   cycle counted. nvgpu sets its counter 2 the same way "for exposing raw counter readings"
+//!   **[P, from memory]**. Stock's set has no such counter (all seven are "busy"; its PMU task
+//!   has its own time base), and counter 0, first taken as the reference, never counted in run
+//!   `cap1` (mask 0x20 is never busy here). Stock leaves counter 2 unused: mask 0 and control 0
+//!   read on our card under NVIDIA's driver while it computed (read-only look, 2026-12-05). So
+//!   this is the one write here that stock does not make: `IDLE_CTRL(2)` = 3, made only when
+//!   the register reads 0 (unused) or 3 (ours already) (`reference_control`).
 //!
-//! utilization.gpu = 100 x delta(counter 3) / delta(counter 0). The raw deltas of all seven
-//! counters are noted for the first seconds so that the run checks the reference.
+//! utilization.gpu = 100 x delta(counter 3) / delta(counter 2). The raw deltas of all seven
+//! counters read are noted for the first seconds so that a run checks the reference.
 
 /// `NV_PPWR_PMU_IDLE_COUNT(i)` (nvgpu `pwr_pmu_idle_count_r`): 0x10a508 + 16 i, 31-bit count.
 pub const IDLE_COUNT: u32 = 0x10_a508;
 pub const IDLE_STRIDE: u32 = 16;
 pub const COUNT_MASK: u32 = 0x7fff_ffff;
-/// The counters stock programs, in order.
-pub const COUNTERS: [u32; 7] = [0, 1, 3, 4, 5, 6, 7];
-/// Index into `COUNTERS` of the reference (counter 0) and of GR (counter 3).
+/// `NV_PPWR_PMU_IDLE_CTRL(i)` (nvgpu `pwr_pmu_idle_ctrl_r`): 0x10a50c + 16 i; 0 never, 2 busy,
+/// 3 always.
+pub const IDLE_CTRL: u32 = 0x10_a50c;
+pub const CTRL_NEVER: u32 = 0;
+pub const CTRL_ALWAYS: u32 = 3;
+/// The reference counter: the one stock leaves unused.
+pub const REFERENCE: u32 = 2;
+/// The counters read, in order: the reference, then stock's 1, 3..7 (stock's counter 0 never
+/// counts on this board and is not read).
+pub const COUNTERS: [u32; 7] = [REFERENCE, 1, 3, 4, 5, 6, 7];
+/// Index into `COUNTERS` of the reference (counter 2) and of GR (counter 3).
 pub const BASE: usize = 0;
 pub const GR: usize = 2;
 
 pub const fn count_register(counter: u32) -> u32 {
     IDLE_COUNT + IDLE_STRIDE * counter
+}
+
+pub const fn ctrl_register(counter: u32) -> u32 {
+    IDLE_CTRL + IDLE_STRIDE * counter
+}
+
+/// What to write to the reference counter's control, from what it reads now: "always" when the
+/// counter is unused or already ours, nothing when anything else has set it.
+pub const fn reference_control(read: u32) -> Option<u32> {
+    match read {
+        CTRL_NEVER | CTRL_ALWAYS => Some(CTRL_ALWAYS),
+        _ => None,
+    }
+}
+
+/// The value noted once after the counters are set: stock's writes that went through (low
+/// byte), bit 8 when the reference control was written, and what that control read before
+/// (bits 16..24; 0xff not readable).
+pub const fn setup_note(written: u32, reference_set: bool, reference_before: Option<u32>) -> u32 {
+    let before = match reference_before {
+        Some(value) if value < 0xff => value,
+        _ => 0xff,
+    };
+    (written & 0xff) | ((reference_set as u32) << 8) | (before << 16)
 }
 
 /// Counts since the last read, masked to 31 bits (the counters wrap).

@@ -224,9 +224,10 @@ pub(crate) mod note {
     pub const POWER_CAP: u32 = 0x4c47_0455;
     /// `gp100_util`: 9 values, the first 10 seconds and then once a minute: utilization.gpu
     /// (percent; 0xffffffff when the reference did not count), then the second's deltas of
-    /// the PMU idle counters 0, 1, 3, 4, 5, 6, 7 (`gp100_util::COUNTERS`), then the seconds read.
-    /// Once with the value 0xfffffffe: the 15 counter writes (`PMU_IDLE`), then how many went
-    /// through.
+    /// the PMU idle counters 2, 1, 3, 4, 5, 6, 7 (`gp100_util::COUNTERS`), then the seconds read.
+    /// Once with the value 0xfffffffe, then `gp100_util::setup_note`: how many of the 15
+    /// counter writes (`PMU_IDLE`) went through, whether the reference control was written,
+    /// and what it read before.
     pub const UTIL: u32 = 0x4c47_0456;
     /// In the halt dump: the same port words, read by the guard before its trip.
     pub const HALT_PORT: u32 = 0x4c47_0453;
@@ -3974,9 +3975,10 @@ impl Rtos {
 
     /// `gp100_util`: utilization.gpu from the PMU idle counters, once a second while the plan
     /// holds, under the register lock (`Gp100Hold::utilization`). The first call programs the
-    /// counters with stock's 15 writes (`gp100_replay::PMU_IDLE`, PMU registers only); every call
-    /// reads counters 0, 1, 3..7 (reads only). None while off, before the second read, after a
-    /// failed read, or when the reference counter did not count.
+    /// counters with stock's 15 writes (`gp100_replay::PMU_IDLE`, PMU registers only) and sets
+    /// the unused counter 2 to count every cycle (the reference); every call reads counters 2,
+    /// 1, 3..7 (reads only). None while off, before the second read, after a failed read, or
+    /// when the reference counter did not count.
     pub(crate) fn util_tick(&mut self, guard: &mut LockedGpuRegisters) -> Option<u32> {
         if !self.util_on || !self.holding || self.tripped() {
             return None;
@@ -3987,8 +3989,22 @@ impl Rtos {
                 .iter()
                 .filter(|&&(register, value)| guard.write(register, value).is_ok())
                 .count();
+            // The reference: counter 2 counts every cycle. Stock leaves it unused; it is set
+            // only when it reads unused or ours (`gp100_util::reference_control`).
+            let reference = gp100_util::ctrl_register(gp100_util::REFERENCE);
+            let before = guard
+                .read(reference)
+                .ok()
+                .filter(|&value| !gp100_idle::not_a_value(value));
+            let set = before
+                .and_then(gp100_util::reference_control)
+                .is_some_and(|value| guard.write(reference, value).is_ok());
             note(self.pci, note::UTIL, 0xffff_fffe);
-            note(self.pci, note::UTIL, written as u32);
+            note(
+                self.pci,
+                note::UTIL,
+                gp100_util::setup_note(written as u32, set, before),
+            );
         }
         let mut counts = [0u32; 7];
         let mut ok = true;

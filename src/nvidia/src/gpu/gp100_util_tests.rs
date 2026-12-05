@@ -7,14 +7,32 @@ fn registers_are_nvgpus_idle_counts() {
     assert_eq!(count_register(0), 0x10_a508);
     assert_eq!(count_register(3), 0x10_a538);
     assert_eq!(count_register(7), 0x10_a578);
-    assert_eq!((COUNTERS[BASE], COUNTERS[GR]), (0, 3));
-    // The counters read are the ones stock programs (`gp100_replay::PMU_IDLE`).
+    assert_eq!((COUNTERS[BASE], COUNTERS[GR]), (REFERENCE, 3));
+    assert_eq!(ctrl_register(REFERENCE), 0x10_a52c);
+    // The counters read are the ones stock programs (`gp100_replay::PMU_IDLE`), and the
+    // reference, which stock does not touch at all.
+    let stock = |register: u32| {
+        super::super::gp100_replay::PMU_IDLE
+            .iter()
+            .any(|&(written, _)| written == register)
+    };
     for counter in COUNTERS {
         let mask = 0x10_a504 + 16 * counter;
-        assert!(super::super::gp100_replay::PMU_IDLE
-            .iter()
-            .any(|&(register, _)| register == mask));
+        assert_eq!(stock(mask), counter != REFERENCE);
     }
+    assert!(!stock(ctrl_register(REFERENCE)));
+}
+
+#[test]
+fn the_reference_is_set_only_on_an_unused_counter() {
+    assert_eq!(reference_control(0), Some(3));
+    assert_eq!(reference_control(3), Some(3));
+    assert_eq!(reference_control(2), None);
+    assert_eq!(reference_control(7), None);
+    assert_eq!(reference_control(0xbadf_1100), None);
+    assert_eq!(setup_note(15, true, Some(0)), 0x10f);
+    assert_eq!(setup_note(15, false, Some(2)), 0x2_000f);
+    assert_eq!(setup_note(14, false, None), 0xff_000e);
 }
 
 #[test]
