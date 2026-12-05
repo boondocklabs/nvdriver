@@ -116,6 +116,14 @@ native/compat ioctl ABI, and file-before-device locking. Failed file closes
 continue to retain the file state and one module reference across retries.
 Module exit joins the ordered cleanup queue before freeing shared state.
 
+The hwmon adapter now registers the standard sensor channels and the five
+clock, utilization, and P-state attributes from Rust. The writable
+`hwmon_poll_ms` setting keeps its passive mode and bounded cooldown.
+The per-GPU cache retains newer mirrored telemetry when an active poll races
+with it. Unregistration waits for active sysfs readers before reusing its slot.
+The EDU guest checks the sysfs names, units, missing-data errors, cooldown, and
+stale and fresh poll results through the same Rust implementation.
+
 ## RTX 2060 passthrough baseline
 
 Acer passed an RTX 2060 (TU106, 10de:1f08) through to a QEMU/KVM guest running
@@ -173,7 +181,13 @@ with `run_selftest=0` and 116 with strict version checking in Acer's
 RTX 2060 guest also passed the UVM file, CUDA and 64-page managed-memory checks
 and unloaded module SHA-256
 `cd91dd3bccc0a261e0b75d8ed4db80993f447e604d39776a30266fbbcf77905b`.
-Display, fan operation and sustained load still require separate tests.
+The hwmon port repeated the UVM file, CUDA and 64-page managed-memory checks
+in `vfio-hwmon` with module SHA-256
+`47566d8b67887918ce3716d1c0b8322e2bc52a53d82cc81fc9f4593728926c56`.
+The RTX 2060 reported 55.781 °C before a six-iteration CUDA smoke
+loop and 55.625–55.875 °C across four
+hwmon samples around that loop. NVML subsequently returned 55 °C and 42%
+fan speed. Display, fan RPM and sustained load still require separate tests.
 
 ## Migration order
 

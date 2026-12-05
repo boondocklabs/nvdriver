@@ -1,0 +1,687 @@
+// SPDX-License-Identifier: MIT
+
+//! Linux hwmon registration and the GPU telemetry cache.
+
+use core::{
+    cell::UnsafeCell,
+    ffi::c_void,
+    mem::{size_of, MaybeUninit},
+    ptr,
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+};
+use kernel::{
+    bindings,
+    ffi::{c_char, c_long, c_ulong},
+    module_param::KernelParam,
+    static_lock_class,
+    types::Opaque,
+};
+
+const MAX_GPUS: usize = 32;
+const MAX_POLL_MS: u32 = 60_000;
+const EINVAL: i32 = -(bindings::EINVAL as i32);
+const ENODATA: i32 = -(bindings::ENODATA as i32);
+const EOPNOTSUPP: i32 = -(bindings::EOPNOTSUPP as i32);
+
+unsafe extern "C" {
+    fn nv_rs_rmapi_node_lock();
+    fn nv_rs_rmapi_node_unlock();
+    fn nv_rs_ga10x_hwmon_poll(gpu_id: u32, out: *mut Sample) -> i32;
+    fn nv_rs_thread_lock(lock: *mut c_void) -> c_ulong;
+    fn nv_rs_thread_unlock(lock: *mut c_void, flags: c_ulong);
+    fn hwmon_device_register_with_info(
+        dev: *mut c_void,
+        name: *const c_char,
+        drvdata: *mut c_void,
+        info: *const ChipInfo,
+        extra_groups: *const *const bindings::attribute_group,
+    ) -> *mut c_void;
+    fn hwmon_device_unregister(dev: *mut c_void);
+}
+
+// Same writable uint parameter as the old module. Linux's uint parameter
+// setter stores one aligned word; readers access that word atomically.
+static mut POLL_MS: u32 = 500;
+#[used(compiler)]
+#[link_section = "__param"]
+static POLL_PARAM: KernelParam = KernelParam::new(bindings::kernel_param {
+    name: c"hwmon_poll_ms".as_ptr().cast(),
+    mod_: &raw mut bindings::__this_module,
+    ops: &raw const bindings::param_ops_uint,
+    perm: 0o644,
+    level: -1,
+    flags: 0,
+    __bindgen_anon_1: bindings::kernel_param__bindgen_ty_1 {
+        arg: (&raw mut POLL_MS).cast(),
+    },
+});
+
+macro_rules! modinfo {
+    ($id:ident, $entry:literal) => {
+        #[used(compiler)]
+        #[link_section = ".modinfo"]
+        static $id: [u8; concat!($entry, "\0").len()] =
+            unsafe { *concat!($entry, "\0").as_bytes().as_ptr().cast() };
+    };
+}
+modinfo!(POLL_TYPE, "parmtype=hwmon_poll_ms:uint");
+modinfo!(POLL_DESC, "parm=hwmon_poll_ms:Minimum interval (ms) between active GSP-RM hwmon polls on sysfs read (default 500, 0 = passive mirror only)");
+
+#[repr(C)]
+#[derive(Default)]
+struct Sample {
+    valid_mask: u32,
+    temp_mc: i32,
+    temp_max_mc: i32,
+    temp_crit_mc: i32,
+    power_uw: u64,
+    power_cap_uw: u64,
+    volt_mv: u32,
+    gpc_mhz: u32,
+    mem_mhz: u32,
+    gpu_util_pct: u32,
+    mem_util_pct: u32,
+    pstate: u32,
+}
+const _: () = assert!(size_of::<Sample>() == 56);
+
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum Metric {
+    Temperature,
+    TemperatureMax,
+    TemperatureCrit,
+    Power,
+    PowerCap,
+    Voltage,
+    GpcClock,
+    MemClock,
+    GpuUtilization,
+    MemUtilization,
+    Pstate,
+}
+
+impl Metric {
+    const fn bit(self) -> u32 {
+        1 << self as usize
+    }
+}
+
+const METRICS: usize = Metric::Pstate as usize + 1;
+
+struct Snapshot {
+    last_poll: Option<c_ulong>,
+    mirror_seq: u64,
+    valid: u32,
+    values: [i64; METRICS],
+}
+
+impl Snapshot {
+    const EMPTY: Self = Self {
+        last_poll: None,
+        mirror_seq: 0,
+        valid: 0,
+        values: [0; METRICS],
+    };
+
+    fn apply(&mut self, sample: &Sample) {
+        // Preserve the signed representation used by Linux hwmon and the
+        // previous atomic_t fields, including signed temperature readings.
+        let values = [
+            i64::from(sample.temp_mc),
+            i64::from(sample.temp_max_mc),
+            i64::from(sample.temp_crit_mc),
+            sample.power_uw as i64,
+            sample.power_cap_uw as i64,
+            i64::from(sample.volt_mv as i32),
+            i64::from(sample.gpc_mhz as i32),
+            i64::from(sample.mem_mhz as i32),
+            i64::from(sample.gpu_util_pct as i32),
+            i64::from(sample.mem_util_pct as i32),
+            i64::from(sample.pstate as i32),
+        ];
+        for (index, (current, incoming)) in self.values.iter_mut().zip(values).enumerate() {
+            if sample.valid_mask & 1u32.wrapping_shl(index as u32) != 0 {
+                *current = incoming;
+            }
+        }
+        self.valid |= sample.valid_mask;
+    }
+
+    fn value(&self, metric: Metric) -> Result<i64, i32> {
+        let value = self.values[metric as usize];
+        if self.valid & metric.bit() == 0
+            || (matches!(metric, Metric::Power | Metric::PowerCap) && value <= 0)
+        {
+            return Err(ENODATA);
+        }
+        Ok(value)
+    }
+
+    fn recent(&self, ttl: c_ulong) -> bool {
+        self.last_poll.is_some_and(|last| {
+            // The signed difference is Linux time_before(), including wrap.
+            (jiffies().wrapping_sub(last.wrapping_add(ttl)) as isize) < 0
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Registration {
+    Free,
+    Live {
+        parent: *mut bindings::device,
+        hwmon: *mut bindings::device,
+    },
+    Retiring {
+        parent: *mut bindings::device,
+    },
+}
+
+struct Slot {
+    poll_lock: Opaque<bindings::mutex>,
+    sample_lock: Opaque<bindings::spinlock_t>,
+    // An atomic filter avoids taking the IRQ-safe locks for unrelated GPUs.
+    // Changing this key and updating the sample are serialized by sample_lock.
+    key: AtomicU64,
+    sample: UnsafeCell<Snapshot>,
+    // Accessed only under REGISTRY_LOCK.
+    registration: UnsafeCell<Registration>,
+}
+
+impl Slot {
+    const fn new() -> Self {
+        Self {
+            poll_lock: Opaque::uninit(),
+            sample_lock: Opaque::uninit(),
+            key: AtomicU64::new(0),
+            sample: UnsafeCell::new(Snapshot::EMPTY),
+            registration: UnsafeCell::new(Registration::Free),
+        }
+    }
+
+    fn sample(&self) -> SampleGuard<'_> {
+        let flags = unsafe { nv_rs_thread_lock(self.sample_lock.get().cast()) };
+        SampleGuard { slot: self, flags }
+    }
+
+    fn matches(&self, key: u64) -> bool {
+        self.key.load(Ordering::Relaxed) == key
+    }
+
+    fn refresh(&self) {
+        let poll_ms = unsafe { AtomicU32::from_ptr(&raw mut POLL_MS) }.load(Ordering::Relaxed);
+        if poll_ms == 0 {
+            return;
+        }
+        let ttl = unsafe { bindings::__msecs_to_jiffies(poll_ms.min(MAX_POLL_MS)) };
+        if self.sample().get().recent(ttl) {
+            return;
+        }
+        let _poll = MutexGuard::lock(self.poll_lock.get());
+        if self.sample().get().recent(ttl) {
+            return;
+        }
+
+        // Lock order is poll_lock -> RMAPI -> sample_lock. The poll itself
+        // may publish or mark a sample through the mirror callbacks.
+        unsafe { nv_rs_rmapi_node_lock() };
+        let (key, seq) = {
+            let mut sample = self.sample();
+            (self.key.load(Ordering::Relaxed), sample.get().mirror_seq)
+        };
+        if let Some(gpu_id) = key.checked_sub(1) {
+            let mut fresh = Sample::default();
+            let rc = unsafe { nv_rs_ga10x_hwmon_poll(gpu_id as u32, &mut fresh) };
+            let mut locked = self.sample();
+            if self.matches(key) {
+                let sample = locked.get();
+                if rc == 0 && sample.mirror_seq == seq {
+                    sample.apply(&fresh);
+                }
+                sample.last_poll = Some(jiffies());
+            }
+        }
+        unsafe { nv_rs_rmapi_node_unlock() };
+    }
+}
+
+struct SampleGuard<'a> {
+    slot: &'a Slot,
+    flags: c_ulong,
+}
+
+impl SampleGuard<'_> {
+    fn get(&mut self) -> &mut Snapshot {
+        // The IRQ-safe spinlock covers every mutation and read of Snapshot.
+        unsafe { &mut *self.slot.sample.get() }
+    }
+}
+
+impl Drop for SampleGuard<'_> {
+    fn drop(&mut self) {
+        unsafe { nv_rs_thread_unlock(self.slot.sample_lock.get().cast(), self.flags) };
+    }
+}
+
+struct MutexGuard(*mut bindings::mutex);
+
+impl MutexGuard {
+    fn lock(lock: *mut bindings::mutex) -> Self {
+        unsafe { bindings::mutex_lock(lock) };
+        Self(lock)
+    }
+}
+
+impl Drop for MutexGuard {
+    fn drop(&mut self) {
+        unsafe { bindings::mutex_unlock(self.0) };
+    }
+}
+
+static mut REGISTRY_LOCK: Opaque<bindings::mutex> = Opaque::uninit();
+static mut SLOTS: [Slot; MAX_GPUS] = [const { Slot::new() }; MAX_GPUS];
+
+fn slots() -> &'static [Slot; MAX_GPUS] {
+    // The array remains allocated for the lifetime of the module. Accesses
+    // through shared references use the slot atomics and interior locks.
+    unsafe { &*(&raw const SLOTS) }
+}
+
+fn jiffies() -> c_ulong {
+    unsafe { ptr::read_volatile(&raw const bindings::jiffies) }
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_hwmon_init() {
+    // Called once before the PCI driver or any guest fixture publishes slots.
+    unsafe {
+        bindings::__mutex_init(
+            Opaque::cast_into(&raw const REGISTRY_LOCK),
+            c"nv_rs_hwmon_registry".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
+        for slot in slots() {
+            bindings::__mutex_init(
+                slot.poll_lock.get(),
+                c"nv_rs_hwmon_poll".as_ptr().cast(),
+                static_lock_class!().as_ptr(),
+            );
+            bindings::__spin_lock_init(
+                slot.sample_lock.get(),
+                c"nv_rs_hwmon_sample".as_ptr().cast(),
+                static_lock_class!().as_ptr(),
+            );
+        }
+    }
+}
+
+fn registry() -> MutexGuard {
+    MutexGuard::lock(Opaque::cast_into(&raw const REGISTRY_LOCK))
+}
+
+fn key(gpu_id: u32) -> u64 {
+    u64::from(gpu_id) + 1
+}
+
+// The Linux hwmon API is not in Rust's kernel bindings yet. The C table
+// layouts and selectors below match include/linux/hwmon.h. The header probe
+// accounts for the hwmon_ops.visible field added ahead of the callbacks.
+const TEMPERATURE: u32 = 1;
+const VOLTAGE: u32 = 2;
+const POWER: u32 = 4;
+const TEMP_INPUT: u32 = 1;
+const TEMP_MAX: u32 = 7;
+const TEMP_CRIT: u32 = 9;
+const POWER_AVERAGE: u32 = 1;
+const POWER_CAP: u32 = 14;
+const VOLTAGE_INPUT: u32 = 1;
+
+fn metric(kind: u32, attr: u32) -> Option<Metric> {
+    match (kind, attr) {
+        (TEMPERATURE, TEMP_INPUT) => Some(Metric::Temperature),
+        (TEMPERATURE, TEMP_MAX) => Some(Metric::TemperatureMax),
+        (TEMPERATURE, TEMP_CRIT) => Some(Metric::TemperatureCrit),
+        (POWER, POWER_AVERAGE) => Some(Metric::Power),
+        (POWER, POWER_CAP) => Some(Metric::PowerCap),
+        (VOLTAGE, VOLTAGE_INPUT) => Some(Metric::Voltage),
+        _ => None,
+    }
+}
+
+#[repr(C)]
+struct Ops {
+    #[cfg(nv_rs_hwmon_ops_visible)]
+    visible: bindings::umode_t,
+    is_visible: unsafe extern "C" fn(*const c_void, u32, u32, i32) -> bindings::umode_t,
+    read: unsafe extern "C" fn(*mut bindings::device, u32, u32, i32, *mut c_long) -> i32,
+    read_string: Option<
+        unsafe extern "C" fn(*mut bindings::device, u32, u32, i32, *mut *const c_char) -> i32,
+    >,
+    write: Option<unsafe extern "C" fn(*mut bindings::device, u32, u32, i32, c_long) -> i32>,
+}
+
+#[repr(C)]
+struct Channel {
+    kind: u32,
+    config: *const u32,
+}
+
+#[repr(C)]
+struct ChipInfo {
+    ops: *const Ops,
+    info: *const *const Channel,
+}
+
+static mut OPS: Ops = Ops {
+    #[cfg(nv_rs_hwmon_ops_visible)]
+    visible: 0,
+    is_visible,
+    read,
+    read_string: None,
+    write: None,
+};
+static mut TEMP_CHANNEL: Channel = Channel {
+    kind: TEMPERATURE,
+    config: [1 << TEMP_INPUT | 1 << TEMP_MAX | 1 << TEMP_CRIT, 0].as_ptr(),
+};
+static mut VOLT_CHANNEL: Channel = Channel {
+    kind: VOLTAGE,
+    config: [1 << VOLTAGE_INPUT, 0].as_ptr(),
+};
+static mut POWER_CHANNEL: Channel = Channel {
+    kind: POWER,
+    config: [1 << POWER_AVERAGE | 1 << POWER_CAP, 0].as_ptr(),
+};
+static mut CHANNELS: [*const Channel; 4] = [
+    &raw const TEMP_CHANNEL,
+    &raw const POWER_CHANNEL,
+    &raw const VOLT_CHANNEL,
+    ptr::null(),
+];
+static mut CHIP_INFO: ChipInfo = ChipInfo {
+    ops: &raw const OPS,
+    info: (&raw const CHANNELS).cast(),
+};
+
+unsafe extern "C" fn is_visible(
+    _: *const c_void,
+    kind: u32,
+    attr: u32,
+    channel: i32,
+) -> bindings::umode_t {
+    if channel == 0 && metric(kind, attr).is_some() {
+        0o444
+    } else {
+        0
+    }
+}
+
+unsafe extern "C" fn read(
+    dev: *mut bindings::device,
+    kind: u32,
+    attr: u32,
+    channel: i32,
+    out: *mut c_long,
+) -> i32 {
+    let slot = unsafe { bindings::dev_get_drvdata(dev).cast::<Slot>().as_ref() };
+    let Some(slot) = slot else { return EINVAL };
+    if channel != 0 {
+        return EINVAL;
+    }
+    slot.refresh();
+    let Some(metric) = metric(kind, attr) else {
+        return EOPNOTSUPP;
+    };
+    let reading = slot.sample().get().value(metric);
+    match reading {
+        Ok(value) => {
+            unsafe { out.write(value as c_long) };
+            0
+        }
+        Err(error) => error,
+    }
+}
+
+unsafe fn show(dev: *mut bindings::device, buf: *mut c_char, metric: Metric) -> isize {
+    let slot = unsafe { bindings::dev_get_drvdata(dev).cast::<Slot>().as_ref() };
+    let Some(slot) = slot else {
+        return EINVAL as isize;
+    };
+    slot.refresh();
+    let reading = slot.sample().get().value(metric);
+    match reading {
+        Ok(value) => {
+            let fmt = if matches!(metric, Metric::Pstate) {
+                c"P%d\n"
+            } else {
+                c"%d\n"
+            };
+            unsafe { bindings::sysfs_emit(buf, fmt.as_ptr().cast(), value as i32) as isize }
+        }
+        Err(error) => error as isize,
+    }
+}
+
+macro_rules! extra {
+    ($attr:ident, $callback:ident, $name:literal, $metric:ident) => {
+        unsafe extern "C" fn $callback(
+            dev: *mut bindings::device,
+            _: *mut bindings::device_attribute,
+            buf: *mut c_char,
+        ) -> isize {
+            unsafe { show(dev, buf, Metric::$metric) }
+        }
+        static mut $attr: bindings::device_attribute = bindings::device_attribute {
+            attr: bindings::attribute {
+                name: concat!($name, "\0").as_ptr().cast(),
+                mode: 0o444,
+                ..unsafe { MaybeUninit::zeroed().assume_init() }
+            },
+            __bindgen_anon_1: bindings::device_attribute__bindgen_ty_1 {
+                show: Some($callback),
+            },
+            ..unsafe { MaybeUninit::zeroed().assume_init() }
+        };
+    };
+}
+
+extra!(GPC_CLOCK, show_gpc, "gpc_clock_mhz", GpcClock);
+extra!(MEM_CLOCK, show_mem, "mem_clock_mhz", MemClock);
+extra!(GPU_UTIL, show_gpu_util, "gpu_util_pct", GpuUtilization);
+extra!(MEM_UTIL, show_mem_util, "mem_util_pct", MemUtilization);
+extra!(PSTATE, show_pstate, "pstate", Pstate);
+
+static mut ATTRS: [*mut bindings::attribute; 6] = [
+    unsafe { &raw mut GPC_CLOCK.attr },
+    unsafe { &raw mut MEM_CLOCK.attr },
+    unsafe { &raw mut GPU_UTIL.attr },
+    unsafe { &raw mut MEM_UTIL.attr },
+    unsafe { &raw mut PSTATE.attr },
+    ptr::null_mut(),
+];
+static mut EXTRA_GROUP: bindings::attribute_group = bindings::attribute_group {
+    __bindgen_anon_2: bindings::attribute_group__bindgen_ty_2 {
+        attrs: (&raw mut ATTRS).cast(),
+    },
+    ..unsafe { MaybeUninit::zeroed().assume_init() }
+};
+static mut GROUPS: [*const bindings::attribute_group; 2] = [&raw const EXTRA_GROUP, ptr::null()];
+
+#[no_mangle]
+extern "C" fn nv_rs_hwmon_register_dev(parent: *mut c_void, gpu_id: u32) -> i32 {
+    if parent.is_null() {
+        return EINVAL;
+    }
+    let parent = parent.cast::<bindings::device>();
+    let _registry = registry();
+    let mut free = None;
+    for slot in slots() {
+        match unsafe { slot.registration.get().read() } {
+            Registration::Free if free.is_none() => free = Some(slot),
+            Registration::Live {
+                parent: existing, ..
+            }
+            | Registration::Retiring { parent: existing }
+                if parent == existing =>
+            {
+                return -(bindings::EEXIST as i32)
+            }
+            _ => {}
+        }
+    }
+    let Some(slot) = free else {
+        return -(bindings::ENOSPC as i32);
+    };
+    {
+        let mut locked = slot.sample();
+        *locked.get() = Snapshot::EMPTY;
+        slot.key.store(key(gpu_id), Ordering::Release);
+    }
+    let hwmon = unsafe {
+        hwmon_device_register_with_info(
+            parent.cast(),
+            c"nvdriver".as_ptr().cast(),
+            ptr::from_ref(slot).cast_mut().cast(),
+            &raw const CHIP_INFO,
+            (&raw const GROUPS).cast(),
+        )
+    };
+    let encoded = hwmon.addr() as isize;
+    if (-(bindings::MAX_ERRNO as isize)..0).contains(&encoded) {
+        let _sample = slot.sample();
+        slot.key.store(0, Ordering::Release);
+        return encoded as i32;
+    }
+    unsafe {
+        slot.registration.get().write(Registration::Live {
+            parent,
+            hwmon: hwmon.cast(),
+        })
+    };
+    0
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_hwmon_unregister_dev(parent: *mut c_void) {
+    if parent.is_null() {
+        return;
+    }
+    let parent = parent.cast::<bindings::device>();
+    let retiring = {
+        let _registry = registry();
+        slots().iter().find_map(|slot| {
+            if let Registration::Live {
+                parent: existing,
+                hwmon,
+            } = unsafe { slot.registration.get().read() }
+            {
+                if existing == parent {
+                    let _sample = slot.sample();
+                    slot.key.store(0, Ordering::Release);
+                    unsafe {
+                        slot.registration
+                            .get()
+                            .write(Registration::Retiring { parent })
+                    };
+                    return Some((slot, hwmon));
+                }
+            }
+            None
+        })
+    };
+    if let Some((slot, hwmon)) = retiring {
+        // Sysfs drains readers before the slot can be assigned to a new GPU.
+        // Holding REGISTRY_LOCK across unregister would block other operations.
+        unsafe { hwmon_device_unregister(hwmon.cast()) };
+        let _registry = registry();
+        unsafe { slot.registration.get().write(Registration::Free) };
+    }
+}
+
+fn with_gpu(gpu_id: u32, mut update: impl FnMut(&mut Snapshot)) {
+    let key = key(gpu_id);
+    for slot in slots() {
+        if slot.matches(key) {
+            let mut sample = slot.sample();
+            // Recheck under the lock in case unregister recycled the slot.
+            if slot.matches(key) {
+                update(sample.get());
+                return;
+            }
+        }
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_hwmon_update_sample(gpu_id: u32, sample: *const Sample) {
+    if let Some(sample) = unsafe { sample.as_ref() }.filter(|sample| sample.valid_mask != 0) {
+        with_gpu(gpu_id, |current| {
+            current.mirror_seq = current.mirror_seq.wrapping_add(1);
+            current.apply(sample);
+        });
+    }
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_hwmon_mark_polled(gpu_id: u32) {
+    with_gpu(gpu_id, |current| current.last_poll = Some(jiffies()));
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_hwmon_update(
+    gpu_id: u32,
+    temp_c: u32,
+    power_mw: u32,
+    volt_uv: u32,
+    gpc_mhz: u32,
+    mem_mhz: u32,
+    gpu_util_pct: u32,
+    mem_util_pct: u32,
+) {
+    let mut sample = Sample {
+        valid_mask: Metric::GpuUtilization.bit() | Metric::MemUtilization.bit(),
+        gpu_util_pct: gpu_util_pct.min(100),
+        mem_util_pct: mem_util_pct.min(100),
+        ..Sample::default()
+    };
+    if (1..=150).contains(&temp_c) {
+        sample.temp_mc = (temp_c as i32).wrapping_mul(1000);
+        sample.valid_mask |= Metric::Temperature.bit();
+    }
+    if power_mw > 0 {
+        sample.power_uw = u64::from(power_mw) * 1000;
+        sample.valid_mask |= Metric::Power.bit();
+    }
+    if volt_uv >= 1000 {
+        sample.volt_mv = volt_uv / 1000;
+        sample.valid_mask |= Metric::Voltage.bit();
+    }
+    if gpc_mhz > 0 {
+        sample.gpc_mhz = gpc_mhz.min(i32::MAX as u32);
+        sample.valid_mask |= Metric::GpcClock.bit();
+    }
+    if mem_mhz > 0 {
+        sample.mem_mhz = mem_mhz.min(i32::MAX as u32);
+        sample.valid_mask |= Metric::MemClock.bit();
+    }
+    unsafe { nv_rs_hwmon_update_sample(gpu_id, &sample) };
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_hwmon_set_limits(gpu_id: u32, power_cap_mw: u32, max_c: u32, crit_c: u32) {
+    let mut sample = Sample::default();
+    if power_cap_mw != 0 {
+        sample.power_cap_uw = u64::from(power_cap_mw) * 1000;
+        sample.valid_mask |= Metric::PowerCap.bit();
+    }
+    if max_c != 0 {
+        sample.temp_max_mc = (max_c.min((i32::MAX / 1000) as u32) as i32).wrapping_mul(1000);
+        sample.valid_mask |= Metric::TemperatureMax.bit();
+    }
+    if crit_c != 0 {
+        sample.temp_crit_mc = (crit_c.min((i32::MAX / 1000) as u32) as i32).wrapping_mul(1000);
+        sample.valid_mask |= Metric::TemperatureCrit.bit();
+    }
+    unsafe { nv_rs_hwmon_update_sample(gpu_id, &sample) };
+}

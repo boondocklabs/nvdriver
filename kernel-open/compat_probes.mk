@@ -104,3 +104,9 @@ NV_RS_DMA_FENCE_H := $(srctree)/include/linux/dma-fence.h
 ifeq ($(shell grep -q 'dma_fence_init64' $(NV_RS_DMA_FENCE_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DMA_FENCE_INIT64
 endif
+
+# Linux hwmon's optional default visibility field precedes the callbacks.
+NV_RS_HWMON_RUST_FLAGS := --check-cfg='cfg(nv_rs_hwmon_ops_visible)'
+ifeq ($(shell grep -A2 '^struct hwmon_ops {' $(srctree)/include/linux/hwmon.h 2>/dev/null | grep -q 'umode_t visible;' && echo y),y)
+NV_RS_HWMON_RUST_FLAGS += --cfg nv_rs_hwmon_ops_visible
+endif

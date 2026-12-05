@@ -1,7 +1,7 @@
 //! Pure `no_std` 580.178.04 GSP-RM telemetry codec for Linux `/sys/class/hwmon`.
 //!
 //! Encodes request payloads and decodes live replies for both:
-//! 1. Active TTL-cached GSP-RM polling from `hwmon_adapter.c` (making `/sys/class/hwmon`
+//! 1. Active TTL-cached GSP-RM polling from `hwmon_native.rs` (making `/sys/class/hwmon`
 //!    standalone for `lm-sensors` / `btop` / `nvtop` without any NVML daemon running).
 //! 2. Zero-extra-RPC reply mirroring when an NVML client already queries these controls
 //!    through `gsp_route.rs`.
@@ -65,7 +65,7 @@ pub const VALID_GPU_UTIL: u32 = 1 << 8;
 pub const VALID_MEM_UTIL: u32 = 1 << 9;
 pub const VALID_PSTATE: u32 = 1 << 10;
 
-/// C-ABI telemetry snapshot shared between Rust GSP-RM polling and `hwmon_adapter.c`.
+/// C-ABI telemetry snapshot shared between Rust GSP-RM polling and `hwmon_native.rs`.
 /// Must stay layout-identical to `struct nv_rs_hwmon_sample` in `hwmon_adapter.h`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

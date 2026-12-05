@@ -39,8 +39,7 @@ struct nv_rs_hwmon_sample {
 /* Register/unregister a standard Linux /sys/class/hwmon sensor node per GPU. */
 int nv_rs_hwmon_register_dev(struct device *dev, u32 gpu_id);
 void nv_rs_hwmon_unregister_dev(struct device *dev);
-int nv_rs_hwmon_register(struct pci_dev *pdev);
-void nv_rs_hwmon_unregister(struct pci_dev *pdev);
+void nv_rs_hwmon_init(void);
 
 /* Called from Rust 1 Hz live telemetry tick (GV100) to publish fresh readings to hwmon. */
 void nv_rs_hwmon_update(u32 gpu_id,

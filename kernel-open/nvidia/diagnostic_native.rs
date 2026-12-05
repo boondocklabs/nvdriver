@@ -74,6 +74,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_node_exit();
     fn nv_rs_uvm_node_init() -> i32;
     fn nv_rs_uvm_node_exit();
+    fn nv_rs_hwmon_init();
     fn nv_rs_pci_driver_register() -> i32;
     fn nv_rs_pci_driver_unregister();
 }
@@ -643,6 +644,7 @@ unsafe fn start() -> Status {
             return Err(rc);
         }
         startup = Startup::Software;
+        unsafe { nv_rs_hwmon_init() };
         status(unsafe { nv_rs_rmapi_node_init() })?;
         startup = Startup::Rmapi;
         status(unsafe { nv_rs_uvm_node_init() })?;

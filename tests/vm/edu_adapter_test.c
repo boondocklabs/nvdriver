@@ -27,6 +27,7 @@
 #include "irq_adapter.h"
 #include "thread_adapter.h"
 #include "scheduling_adapter.h"
+#include "hwmon_adapter.h"
 #include "gpu_owner.h"
 #include "event_work_adapter.h"
 #include "system_memory_bridge.h"
@@ -975,6 +976,48 @@ static int uvm_dma_ledger_check(struct pci_dev *pdev)
  return rc;
 }
 
+/* Guest-only telemetry source. The production adapter must keep the newer
+ * mirror sample and discard the stale polling result. */
+static atomic_t hwmon_polls = ATOMIC_INIT(0);
+int nv_rs_ga10x_hwmon_poll(u32 gpu_id, struct nv_rs_hwmon_sample *out);
+int nv_rs_ga10x_hwmon_poll(u32 gpu_id, struct nv_rs_hwmon_sample *out)
+{
+    struct nv_rs_hwmon_sample mirror = {
+        .valid_mask = NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_PSTATE,
+        .temp_mc = 47000,
+        .pstate = 2,
+    };
+
+    bool first = atomic_inc_return(&hwmon_polls) == 1;
+
+    if (first)
+        nv_rs_hwmon_update_sample(gpu_id, &mirror);
+    out->valid_mask = NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_POWER;
+    out->temp_mc = first ? 46000 : 48000;
+    out->power_uw = 52000000;
+    return 0;
+}
+
+static int hwmon_start(struct pci_dev *pdev)
+{
+    u32 gpu_id = ((u32)pci_domain_nr(pdev->bus) << 16) |
+                 ((u32)pdev->bus->number << 8) | PCI_SLOT(pdev->devfn);
+    int err;
+
+    nv_rs_hwmon_init();
+    err = nv_rs_hwmon_register_dev(&pdev->dev, gpu_id);
+    if (err)
+        return err;
+    err = nv_rs_hwmon_register_dev(&pdev->dev, gpu_id);
+    if (err != -EEXIST) {
+        nv_rs_hwmon_unregister_dev(&pdev->dev);
+        return -EINVAL;
+    }
+    nv_rs_hwmon_update(gpu_id, 0, 0, 1020000, 1500, 2000, 150, 2);
+    nv_rs_hwmon_set_limits(gpu_id, 125000, 83, 96);
+    return 0;
+}
+
 static int rmapi_start(void)
 {
  int e=nv_rs_rmapi_node_init();
@@ -991,10 +1034,11 @@ static int rmapi_start(void)
  if(!e)e=rmapi_user_pages_memtype_check(1);
  if(!e)e=rmapi_user_pages_memtype_check(2);
  if(!e)e=rmapi_user_pages_split_check();
+ if(!e)e=hwmon_start(rmapi_gpu);
  if(e){nv_rs_rmapi_node_gpu_remove(rmapi_gpu);pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();return e;}
  return 0;
 }
-static void rmapi_stop(void){if(!rmapi_gpu)return;nv_rs_rmapi_node_gpu_remove(rmapi_gpu);pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();}
+static void rmapi_stop(void){if(!rmapi_gpu)return;nv_rs_hwmon_unregister_dev(&rmapi_gpu->dev);nv_rs_rmapi_node_gpu_remove(rmapi_gpu);pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();}
 static int __init start(void){int e=nv_rs_event_workqueue_init();if(e)return e;nv_rs_software_manager_lock_init();nv_rs_uvm_dma_lock_init();e=vm_software_manager_init();if(e){WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}clock_store_native_check();thread_native_check();e=pci_register_driver(&driver);if(e){WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}if(!passed){pci_unregister_driver(&driver);WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return -ENODEV;}e=rmapi_start();if(e){nv_rs_uvm_drain_cpu_dma_ht();pci_unregister_driver(&driver);WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}return 0;}
 static void __exit stop(void){rmapi_stop();nv_rs_uvm_drain_cpu_dma_ht();pci_unregister_driver(&driver);nv_rs_event_workqueue_destroy();WARN_ON(vm_software_manager_shutdown());}
 module_init(start);module_exit(stop);MODULE_LICENSE("Dual MIT/GPL");MODULE_DESCRIPTION("Guest-only PCI/DMA/IRQ adapter validation on QEMU EDU");

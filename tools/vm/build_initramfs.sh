@@ -91,7 +91,7 @@ for irq_mode in 2 4; do
     else
         set -- NVreg_EnableMSI=1 'registry_dwords=Probe=0x100000013tail;Dup=1;dup=2;Bad=1=2' 'NVreg_RegistryDwordsPerDevice=pci=0000:00:01.0;EnableMSI=0'
     fi
-    if insmod /test.ko irq_allowed=$irq_mode gsp_route_trace=Y "$@"; then
+    if insmod /test.ko irq_allowed=$irq_mode gsp_route_trace=Y hwmon_poll_ms=0 "$@"; then
         echo NV_RS_VM_MODULE_LOADED_$irq_mode
         trace=/sys/module/nv_rs_edu_test/parameters/gsp_route_trace
         if [ "$(cat "$trace")" != Y ] || ! printf 'N\n' > "$trace" ||
@@ -99,6 +99,39 @@ for irq_mode in 2 4; do
             echo NV_RS_VM_FAIL GSP route parameter read/write
         fi
         # RM API control and device nodes from userspace (tests/vm/rmapi_user_test.c).
+        # Exercise the native hwmon callbacks through their sysfs ABI.
+        if (
+            for sensor in /sys/class/hwmon/hwmon*; do
+                if [ "$(cat "$sensor/name" 2>/dev/null)" = nvdriver ]; then
+                    break
+                fi
+            done
+            test "$(cat "$sensor/name")" = nvdriver || exit 1
+            test "$(cat "$sensor/in0_input")" = 1020 || exit 1
+            test "$(cat "$sensor/temp1_max")" = 83000 || exit 1
+            test "$(cat "$sensor/temp1_crit")" = 96000 || exit 1
+            test "$(cat "$sensor/power1_cap")" = 125000000 || exit 1
+            test "$(cat "$sensor/gpc_clock_mhz")" = 1500 || exit 1
+            test "$(cat "$sensor/mem_clock_mhz")" = 2000 || exit 1
+            test "$(cat "$sensor/gpu_util_pct")" = 100 || exit 1
+            test "$(cat "$sensor/mem_util_pct")" = 2 || exit 1
+            test -f "$sensor/temp1_input" || exit 1
+            if cat "$sensor/temp1_input" 2>/dev/null; then exit 1; fi
+            echo 60000 > /sys/module/nv_rs_edu_test/parameters/hwmon_poll_ms || exit 1
+            test "$(cat "$sensor/temp1_input")" = 47000 || exit 1
+            test "$(cat "$sensor/pstate")" = P2 || exit 1
+            test -f "$sensor/power1_average" || exit 1
+            if cat "$sensor/power1_average" 2>/dev/null; then exit 1; fi
+            sleep 1 || exit 1
+            echo 1 > /sys/module/nv_rs_edu_test/parameters/hwmon_poll_ms || exit 1
+            test "$(cat "$sensor/temp1_input")" = 48000 || exit 1
+            echo 60000 > /sys/module/nv_rs_edu_test/parameters/hwmon_poll_ms || exit 1
+            test "$(cat "$sensor/power1_average")" = 52000000
+        ); then
+            echo NV_RS_VM_HWMON_OK_$irq_mode
+        else
+            echo NV_RS_VM_FAIL hwmon sysfs
+        fi
         /rmapi_test || echo NV_RS_VM_RMAPI_FAIL exit $?
         if rmmod nv_rs_edu_test; then echo NV_RS_VM_CLEAN_UNLOAD_$irq_mode; else echo NV_RS_VM_UNLOAD_FAIL_$irq_mode; fi
     else
