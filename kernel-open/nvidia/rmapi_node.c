@@ -279,92 +279,12 @@ module_param_cb(gpu_desktop_boost, &nv_rs_gpu_nice_param_ops, &gpu_desktop_boost
 MODULE_PARM_DESC(gpu_desktop_boost,
                  "Protect interactive desktop/compositor GPU workloads with HIGH interleave (1=on, 0=off)");
 
-/* Caller holds rcu_read_lock(). Returns a live thread in `leader`'s thread group,
- * or NULL when the entire thread group has exited (including unreaped zombies). */
-static struct task_struct *nv_rs_live_tg_thread(struct task_struct *leader)
-{
-    struct signal_struct *sig;
-    struct task_struct *t;
-
-    if (!leader || !pid_alive(leader))
-        return NULL;
-    if (!READ_ONCE(leader->exit_state))
-        return leader;
-    sig = READ_ONCE(leader->signal);
-    if (!sig)
-        return NULL;
-    __for_each_thread(sig, t) {
-        if (!READ_ONCE(t->exit_state))
-            return t;
-    }
-    return NULL;
-}
-
-/* Caller holds rcu_read_lock(). Resolves TGID-instance start time from `leader` and
- * derives live task metadata (nice, uid, euid, desktop capability, comm) from the same
- * `nv_rs_live_tg_thread(leader)` selector used by polling and ioctl paths. */
-static bool nv_rs_sample_tg_meta_rcu(struct task_struct *leader,
-                                     u64 *start_time_out,
-                                     s32 *nice_out,
-                                     u32 *uid_out,
-                                     u32 *euid_out,
-                                     u8 *comm_out,
-                                     size_t comm_len,
-                                     bool *trusted_cap_out)
-{
-    struct task_struct *live = nv_rs_live_tg_thread(leader);
-    const struct cred *cred;
-
-    if (!live)
-        return false;
-    cred = __task_cred(live);
-    if (start_time_out)
-        *start_time_out = leader->start_boottime;
-    if (nice_out)
-        *nice_out = task_nice(live);
-    if (uid_out)
-        *uid_out = cred ? from_kuid_munged(&init_user_ns, cred->uid) : (u32)-1;
-    if (euid_out)
-        *euid_out = cred ? from_kuid_munged(&init_user_ns, cred->euid) : (u32)-1;
-    if (trusted_cap_out) {
-        *trusted_cap_out = cred && cred->user_ns == &init_user_ns &&
-            (cap_raised(cred->cap_effective, CAP_SYS_NICE) ||
-             cap_raised(cred->cap_effective, CAP_SYS_ADMIN));
-    }
-    if (comm_out && comm_len) {
-        size_t n = min_t(size_t, comm_len - 1, TASK_COMM_LEN - 1);
-        task_lock(live);
-        memcpy(comm_out, live->comm, n);
-        task_unlock(live);
-        comm_out[n] = '\0';
-    }
-    return true;
-}
-
-static struct task_struct *nv_rs_current_tg_leader_rcu(void)
-{
-    struct task_struct *leader = READ_ONCE(current->group_leader);
-    return leader ? leader : current;
-}
-
-static int nv_rs_pid_info(u32 init_pid, u64 *start_time_out, s32 *nice_out, u32 *uid_out,
-                          u32 *euid_out, u8 *comm_out, size_t comm_len, bool *trusted_cap_out)
-{
-    struct pid *p;
-    struct task_struct *leader;
-    int rc = -ESRCH;
-
-    if (!init_pid)
-        return -EINVAL;
-    rcu_read_lock();
-    p = find_pid_ns((pid_t)init_pid, &init_pid_ns);
-    leader = p ? pid_task(p, PIDTYPE_TGID) : NULL;
-    if (nv_rs_sample_tg_meta_rcu(leader, start_time_out, nice_out, uid_out, euid_out,
-                                 comm_out, comm_len, trusted_cap_out))
-        rc = 0;
-    rcu_read_unlock();
-    return rc;
-}
+extern struct task_struct *nv_rs_live_tg_thread(struct task_struct *leader);
+extern bool nv_rs_sample_tg_meta_rcu(struct task_struct *leader, u64 *start_time_out,
+                                     s32 *nice_out, u32 *uid_out, u32 *euid_out,
+                                     u8 *comm_out, size_t comm_len, bool *trusted_cap_out);
+extern int nv_rs_pid_info(u32 init_pid, u64 *start_time_out, s32 *nice_out, u32 *uid_out,
+                          u32 *euid_out, u8 *comm_out, size_t comm_len, bool *trusted_cap_out);
 
 static void nv_rs_gpu_nice_reap_dead_locked(void)
 {
@@ -3143,96 +3063,6 @@ void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume)
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
     mutex_unlock(&nv_rs_rmapi_userd_lock);
     mutex_unlock(&nv_rs_rmapi_userd_revoke_lock);
-}
-
-/* Returns the init-namespace TGID (stable across PID namespaces) for TSG nice tracking. */
-u32 nv_rs_current_tgid(void);
-u32 nv_rs_current_tgid(void)
-{
-    return (u32)task_tgid_nr(current);
-}
-
-/* Returns the group leader's monotonic boot start time for PID-reuse detection. */
-u64 nv_rs_current_start_time(void);
-u64 nv_rs_current_start_time(void)
-{
-    u64 start_time = 0;
-
-    rcu_read_lock();
-    if (!nv_rs_sample_tg_meta_rcu(nv_rs_current_tg_leader_rcu(), &start_time, NULL, NULL,
-                                  NULL, NULL, 0, NULL))
-        start_time = nv_rs_current_tg_leader_rcu()->start_boottime;
-    rcu_read_unlock();
-    return start_time;
-}
-
-bool nv_rs_os_capable_nice(void);
-bool nv_rs_os_capable_nice(void)
-{
-    return capable(CAP_SYS_NICE);
-}
-
-bool nv_rs_current_has_desktop_cap(void);
-bool nv_rs_current_has_desktop_cap(void)
-{
-    bool has_cap = false;
-
-    rcu_read_lock();
-    if (!nv_rs_sample_tg_meta_rcu(nv_rs_current_tg_leader_rcu(), NULL, NULL, NULL, NULL,
-                                  NULL, 0, &has_cap)) {
-        const struct cred *cred = __task_cred(current);
-        has_cap = cred && cred->user_ns == &init_user_ns &&
-                  (cap_raised(cred->cap_effective, CAP_SYS_NICE) ||
-                   cap_raised(cred->cap_effective, CAP_SYS_ADMIN));
-    }
-    rcu_read_unlock();
-    return has_cap;
-}
-
-int nv_rs_current_nice(void);
-int nv_rs_current_nice(void)
-{
-    s32 nice = 0;
-
-    rcu_read_lock();
-    if (!nv_rs_sample_tg_meta_rcu(nv_rs_current_tg_leader_rcu(), NULL, &nice, NULL, NULL,
-                                  NULL, 0, NULL))
-        nice = task_nice(current);
-    rcu_read_unlock();
-    return (int)nice;
-}
-
-u32 nv_rs_current_uid(void);
-u32 nv_rs_current_uid(void)
-{
-    u32 uid = (u32)-1;
-
-    rcu_read_lock();
-    if (!nv_rs_sample_tg_meta_rcu(nv_rs_current_tg_leader_rcu(), NULL, NULL, &uid, NULL,
-                                  NULL, 0, NULL)) {
-        const struct cred *cred = __task_cred(current);
-        uid = cred ? from_kuid_munged(&init_user_ns, cred->uid) : (u32)-1;
-    }
-    rcu_read_unlock();
-    return uid;
-}
-
-void nv_rs_current_comm(u8 *out, size_t len);
-void nv_rs_current_comm(u8 *out, size_t len)
-{
-    if (!out || !len)
-        return;
-    memset(out, 0, len);
-    rcu_read_lock();
-    if (!nv_rs_sample_tg_meta_rcu(nv_rs_current_tg_leader_rcu(), NULL, NULL, NULL, NULL,
-                                  out, len, NULL)) {
-        size_t n = min_t(size_t, len - 1, TASK_COMM_LEN - 1);
-        task_lock(current);
-        memcpy(out, current->comm, n);
-        task_unlock(current);
-        out[n] = '\0';
-    }
-    rcu_read_unlock();
 }
 
 /* The release of GPU-cacheable system memory. The original writes 1 to the BAR0

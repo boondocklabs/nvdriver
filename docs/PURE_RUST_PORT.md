@@ -399,3 +399,12 @@ memory GEM mappings, CUDA, 64-page managed memory, and clean unload.
 The full offline gate passed with 1,425 tests. The tested DRM module
 SHA-256 was
 `9275fc057ecaa30af3d8639b491aaf84751f1d78dd808a574fa5758c9fa8ae3a`.
+
+The main module now samples Linux thread-group identity, credentials,
+priority, and command names in Rust. The existing RCU lifetime and
+initial PID and user namespace semantics are retained. Both the
+virtual and RTX 2060 VFIO guests set, read, and cleared a GPU priority
+override for a live process through procfs. The offline suite passed
+1,425 tests, and the physical guest passed CUDA, managed memory, and
+clean unload. The tested main module SHA-256 was
+`9fa9879d2fe56118342deb97dd2f48b151b79b1e4176242abab688a77eb8ae03`.

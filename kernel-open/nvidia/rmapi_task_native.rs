@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: MIT
+
+//! RMAPI thread-group identity, priority and credential snapshots.
+
+use core::{
+    mem::offset_of,
+    ptr,
+    sync::atomic::{AtomicPtr, Ordering},
+};
+use kernel::{bindings as b, task::Task};
+
+const EINVAL: i32 = -(b::EINVAL as i32);
+const ESRCH: i32 = -(b::ESRCH as i32);
+
+struct Rcu;
+
+impl Rcu {
+    fn new() -> Self {
+        unsafe { b::rcu_read_lock() };
+        Self
+    }
+}
+
+impl Drop for Rcu {
+    fn drop(&mut self) {
+        unsafe { b::rcu_read_unlock() };
+    }
+}
+
+unsafe fn rcu_pointer<T>(pointer: *const *mut T) -> *mut T {
+    // These fields are Linux RCU-published pointers. The read-side section
+    // prevents reclamation while we sample the referenced task or list node.
+    unsafe { AtomicPtr::from_ptr(pointer.cast_mut()) }.load(Ordering::Acquire)
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_live_tg_thread(leader: *mut b::task_struct) -> *mut b::task_struct {
+    // The caller holds rcu_read_lock().
+    unsafe {
+        if leader.is_null() || ptr::read_volatile(&raw const (*leader).thread_pid).is_null() {
+            return ptr::null_mut();
+        }
+        if ptr::read_volatile(&raw const (*leader).exit_state) == 0 {
+            return leader;
+        }
+        let signal = rcu_pointer(&raw const (*leader).signal);
+        if signal.is_null() {
+            return ptr::null_mut();
+        }
+        let head = &raw mut (*signal).thread_head;
+        let mut node = rcu_pointer(&raw const (*head).next);
+        while node != head {
+            let thread = node
+                .byte_sub(offset_of!(b::task_struct, thread_node))
+                .cast::<b::task_struct>();
+            if ptr::read_volatile(&raw const (*thread).exit_state) == 0 {
+                return thread;
+            }
+            node = rcu_pointer(&raw const (*node).next);
+        }
+        ptr::null_mut()
+    }
+}
+
+unsafe fn credentials(task: *mut b::task_struct) -> *const b::cred {
+    unsafe { rcu_pointer::<b::cred>((&raw const (*task).real_cred).cast()).cast_const() }
+}
+
+unsafe fn is_desktop_capable(cred: *const b::cred) -> bool {
+    const DESKTOP: u64 = (1 << b::CAP_SYS_NICE) | (1 << b::CAP_SYS_ADMIN);
+    unsafe {
+        !cred.is_null()
+            && (*cred).user_ns == &raw mut b::init_user_ns
+            && (*cred).cap_effective.val & DESKTOP != 0
+    }
+}
+
+unsafe fn nice(task: *mut b::task_struct) -> i32 {
+    unsafe {
+        ptr::read_volatile(&raw const (*task).static_prio).wrapping_sub(b::DEFAULT_PRIO as i32)
+    }
+}
+
+unsafe fn uid(cred: *const b::cred, effective: bool) -> u32 {
+    if cred.is_null() {
+        return u32::MAX;
+    }
+    unsafe {
+        let raw = if effective { (*cred).euid } else { (*cred).uid };
+        b::from_kuid_munged(&raw mut b::init_user_ns, raw)
+    }
+}
+
+unsafe fn command(task: *mut b::task_struct, output: *mut u8, len: usize) {
+    if output.is_null() || len == 0 {
+        return;
+    }
+    unsafe {
+        let count = (len - 1).min(b::TASK_COMM_LEN as usize - 1);
+        let lock = &raw mut (*task).alloc_lock;
+        b::spin_lock(lock);
+        ptr::copy_nonoverlapping((&raw const (*task).comm).cast::<u8>(), output, count);
+        b::spin_unlock(lock);
+        output.add(count).write(0);
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_sample_tg_meta_rcu(
+    leader: *mut b::task_struct,
+    start: *mut u64,
+    nice_out: *mut i32,
+    uid_out: *mut u32,
+    euid_out: *mut u32,
+    comm: *mut u8,
+    len: usize,
+    desktop: *mut bool,
+) -> bool {
+    unsafe {
+        let live = nv_rs_live_tg_thread(leader);
+        if live.is_null() {
+            return false;
+        }
+        let cred = credentials(live);
+        if !start.is_null() {
+            start.write((*leader).start_boottime);
+        }
+        if !nice_out.is_null() {
+            nice_out.write(nice(live));
+        }
+        if !uid_out.is_null() {
+            uid_out.write(uid(cred, false));
+        }
+        if !euid_out.is_null() {
+            euid_out.write(uid(cred, true));
+        }
+        if !desktop.is_null() {
+            desktop.write(is_desktop_capable(cred));
+        }
+        command(live, comm, len);
+        true
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_pid_info(
+    pid: u32,
+    start: *mut u64,
+    nice: *mut i32,
+    uid: *mut u32,
+    euid: *mut u32,
+    comm: *mut u8,
+    len: usize,
+    desktop: *mut bool,
+) -> i32 {
+    if pid == 0 {
+        return EINVAL;
+    }
+    let _rcu = Rcu::new();
+    unsafe {
+        let pid = b::find_pid_ns(pid as i32, &raw mut b::init_pid_ns);
+        if pid.is_null() {
+            return ESRCH;
+        }
+        let leader = b::pid_task(pid, b::pid_type_PIDTYPE_TGID);
+        if nv_rs_sample_tg_meta_rcu(leader, start, nice, uid, euid, comm, len, desktop) {
+            0
+        } else {
+            ESRCH
+        }
+    }
+}
+
+unsafe fn current_leader(current: *mut b::task_struct) -> *mut b::task_struct {
+    let leader = unsafe { rcu_pointer(&raw const (*current).group_leader) };
+    if leader.is_null() {
+        current
+    } else {
+        leader
+    }
+}
+
+fn sample_current<T>(sample: impl FnOnce(*mut b::task_struct) -> T) -> T {
+    let _rcu = Rcu::new();
+    let current = Task::current_raw();
+    let leader = unsafe { current_leader(current) };
+    let live = unsafe { nv_rs_live_tg_thread(leader) };
+    sample(if live.is_null() { current } else { live })
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_current_tgid() -> u32 {
+    unsafe { (*Task::current_raw()).tgid as u32 }
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_current_start_time() -> u64 {
+    let _rcu = Rcu::new();
+    unsafe { (*current_leader(Task::current_raw())).start_boottime }
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_os_capable_nice() -> bool {
+    unsafe { b::capable(b::CAP_SYS_NICE as i32) }
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_current_has_desktop_cap() -> bool {
+    sample_current(|live| unsafe { is_desktop_capable(credentials(live)) })
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_current_nice() -> i32 {
+    sample_current(|live| unsafe { nice(live) })
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_current_uid() -> u32 {
+    sample_current(|live| unsafe { uid(credentials(live), false) })
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_current_comm(output: *mut u8, len: usize) {
+    if output.is_null() || len == 0 {
+        return;
+    }
+    unsafe { output.write_bytes(0, len) };
+    sample_current(|live| unsafe { command(live, output, len) });
+}
