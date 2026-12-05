@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Kernel allocation and locking interfaces used by freestanding UVM builds.
 
+use super::uvm_memory::BufferKind;
 use core::{
     cell::UnsafeCell,
     ffi::{CStr, c_void},
@@ -32,7 +33,8 @@ mod uvm_alloc_profile;
 pub(super) const PAGE_SHIFT: usize = bindings::NV_RS_PAGE_SHIFT as usize;
 
 #[cfg_attr(nv_rs_uvm_partition_random, track_caller)]
-pub(super) fn allocate(size: usize, zeroed: bool) -> Option<NonNull<u8>> {
+pub(super) fn allocate(size: usize, kind: BufferKind) -> Option<NonNull<u8>> {
+    let zeroed = kind.zeroed();
     let flags = (bindings::NV_RS_GFP_KERNEL | if zeroed { bindings::NV_RS_GFP_ZERO } else { 0 })
         as bindings::gfp_t;
     let node = bindings::NV_RS_NUMA_NO_NODE as i32;
@@ -42,6 +44,15 @@ pub(super) fn allocate(size: usize, zeroed: bool) -> Option<NonNull<u8>> {
         // provides a static location record for each caller of allocate.
         v: core::panic::Location::caller() as *const _ as usize as _,
     };
+    #[cfg(nv_rs_uvm_partition_typed)]
+    let token = bindings::kmalloc_token_t {
+        // An untyped byte count uses Clang's default token. The DMA address
+        // array uses the same token as kvmalloc_array(..., sizeof(u64), ...).
+        v: match kind {
+            BufferKind::ZeroedBytes => 0,
+            BufferKind::PhysicalAddresses => bindings::NV_RS_UVM_PAGE_ARRAY_TOKEN as _,
+        },
+    };
     let allocate = || unsafe {
         #[cfg(nv_rs_kvmalloc_internal)]
         {
@@ -49,7 +60,7 @@ pub(super) fn allocate(size: usize, zeroed: bool) -> Option<NonNull<u8>> {
                 size,
                 #[cfg(CONFIG_SLAB_BUCKETS)]
                 ptr::null_mut(),
-                #[cfg(nv_rs_uvm_partition_random)]
+                #[cfg(any(nv_rs_uvm_partition_random, nv_rs_uvm_partition_typed))]
                 token,
                 #[cfg(nv_rs_kvmalloc_aligned)]
                 1,

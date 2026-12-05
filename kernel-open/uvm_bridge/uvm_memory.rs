@@ -90,6 +90,18 @@ pub(super) fn direct_phys(cpu: *const c_void) -> u64 {
     address.wrapping_sub(PAGE_OFFSET).wrapping_add(start)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum BufferKind {
+    ZeroedBytes,
+    PhysicalAddresses,
+}
+
+impl BufferKind {
+    pub(super) fn zeroed(self) -> bool {
+        matches!(self, Self::ZeroedBytes)
+    }
+}
+
 struct Buffer {
     ptr: NonNull<u8>,
 }
@@ -98,13 +110,13 @@ struct Buffer {
 unsafe impl Send for Buffer {}
 
 impl Buffer {
-    fn allocate(size: usize, zeroed: bool) -> Option<Self> {
+    fn allocate(size: usize, kind: BufferKind) -> Option<Self> {
         let layout = Layout::from_size_align(size, 1).ok()?;
         #[cfg(nv_rs_uvm_resources_standalone)]
-        let ptr = uvm_platform::allocate(layout.size(), zeroed)?;
+        let ptr = uvm_platform::allocate(layout.size(), kind)?;
         #[cfg(not(nv_rs_uvm_resources_standalone))]
         let ptr = {
-            let flags = if zeroed {
+            let flags = if kind.zeroed() {
                 GFP_KERNEL | __GFP_ZERO
             } else {
                 GFP_KERNEL
@@ -218,7 +230,7 @@ uvm_abi! {
         let status = unsafe { nv_rs_uvm_iface_memory_alloc_fb(space, length, gpu, info.cast()) };
         if status == NV_OK && !gpu.is_null() && length != 0 {
             let address = unsafe { gpu.read() };
-            if !Buffer::allocate(length as usize, true).is_some_and(|buffer| store(space, address, buffer)) {
+            if !Buffer::allocate(length as usize, BufferKind::ZeroedBytes).is_some_and(|buffer| store(space, address, buffer)) {
                 unsafe { nv_rs_uvm_iface_memory_free(space, address) };
                 return NO_MEMORY;
             }
@@ -239,10 +251,10 @@ uvm_abi! {
             return NV_ERR_INVALID_ARGUMENT;
         };
         let count = rounded >> PAGE_SHIFT;
-        let Some(buffer) = Buffer::allocate(rounded, true) else {
+        let Some(buffer) = Buffer::allocate(rounded, BufferKind::ZeroedBytes) else {
             return NO_MEMORY;
         };
-        let Some(pages) = Buffer::allocate(count * size_of::<u64>(), false) else {
+        let Some(pages) = Buffer::allocate(count * size_of::<u64>(), BufferKind::PhysicalAddresses) else {
             return NO_MEMORY;
         };
         let physical = pages.cpu().cast::<u64>();

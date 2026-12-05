@@ -345,6 +345,13 @@ and completed the same allocation and unload checks. An ARM64 profiling
 debug guest passed the deferred polling and MMIO trace checks with both
 bridges.
 
+With typed slab caches enabled, the Rust bridge uses the kernel
+compiler's allocation token for its physical-address array and the
+untyped token for zeroed byte buffers. Acer guests with kernel Rust
+support enabled and disabled verified that both bridges allocated the
+address array from the same typed cache and passed the allocation
+resource and unload checks.
+
 The freestanding UVM bridge also builds with normalized KCFI, FineIBT,
 and static ARM64 shadow call stacks. The instrumented guests matched
 all 82 exports and passed the deferred polling callback and module

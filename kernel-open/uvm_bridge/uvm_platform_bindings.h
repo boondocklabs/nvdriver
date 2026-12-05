@@ -16,6 +16,13 @@
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 
+#ifdef CONFIG_KMALLOC_PARTITION_TYPED
+enum {
+    NV_RS_UVM_PAGE_ARRAY_TOKEN =
+        __builtin_infer_alloc_token((size_t)1, sizeof(u64), GFP_KERNEL, NUMA_NO_NODE),
+};
+#endif
+
 #ifdef CONFIG_MEM_ALLOC_PROFILING
 #include <linux/alloc_tag.h>
 #include <linux/sched.h>
