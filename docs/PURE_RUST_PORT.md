@@ -321,6 +321,12 @@ ARM64 build. Kbuild derives the stock `nvidia_get_rm_ops` CRC from the ABI
 declarations with genksyms or gendwarfksyms. Configurations outside the
 native and freestanding Rust build paths still select the C bridge.
 
+The freestanding UVM bridge initializes Linux RT mutexes using the split
+API on 7.3 and the base mutex plus lock-class initializer on 6.12. Acer
+KVM guests exercised the C and Rust bridges on both RT kernels and on
+7.3 RT with lockdep. The builds matched all 82 exports, and both bridges
+passed the VMA, deferred polling, and module unload checks.
+
 ## RTX 2060 passthrough baseline
 
 Acer passed an RTX 2060 (TU106, 10de:1f08) through to a QEMU/KVM guest running

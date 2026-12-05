@@ -6,12 +6,17 @@ NV_RS_BRIDGE_FLAGS += $(if $(shell grep -lsF 'void *kvmalloc_node_noprof' $(nv_r
 NV_RS_BRIDGE_FLAGS += $(if $(shell grep -lsF 'void *__kvmalloc_node_noprof' $(nv_rs_uvm_slab_headers)),--cfg nv_rs_kvmalloc_internal)
 NV_RS_BRIDGE_FLAGS += $(if $(shell grep -lsF 'define kvmalloc_node_align_noprof' $(nv_rs_uvm_slab_headers)),--cfg nv_rs_kvmalloc_aligned)
 NV_RS_BRIDGE_FLAGS += $(if $(shell grep -lsF 'void *alloc_pages_exact_noprof' $(srctree)/include/linux/gfp.h),--cfg nv_rs_alloc_pages_noprof)
-NV_RS_BRIDGE_FLAGS += $(if $(shell grep -lsF 'void mutex_init_generic' $(srctree)/include/linux/mutex.h),--cfg nv_rs_mutex_split)
+ifeq ($(CONFIG_PREEMPT_RT),y)
+NV_RS_BRIDGE_FLAGS += --cfg CONFIG_PREEMPT_RT
+NV_RS_BRIDGE_FLAGS += $(if $(nv_rs_uvm_mutex_rt_split),--cfg nv_rs_mutex_split)
+else
+NV_RS_BRIDGE_FLAGS += $(if $(shell grep -lsF 'void mutex_init_generic' $(nv_rs_uvm_mutex_header)),--cfg nv_rs_mutex_split)
+endif
 NV_RS_BRIDGE_FLAGS += $(foreach config,SLAB_BUCKETS DEBUG_LOCK_ALLOC DEBUG_VIRTUAL,$(if $(filter y,$(CONFIG_$(config))),--cfg CONFIG_$(config)))
 NV_RS_BRIDGE_FLAGS += $(if $(shell grep -ls '^extern struct workqueue_struct \*system_percpu_wq;' $(srctree)/include/linux/workqueue.h),--cfg nv_rs_system_percpu_wq)
 NV_RS_BRIDGE_FLAGS += $(if $(shell grep -ls '^void timer_init_key' $(srctree)/include/linux/timer.h),--cfg nv_rs_timer_init_key)
 NV_RS_BRIDGE_FLAGS += $(foreach config,LOCKDEP DEBUG_OBJECTS_WORK GENERIC_IOMAP,$(if $(filter y,$(CONFIG_$(config))),--cfg CONFIG_$(config)))
-NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|(__kvmalloc_node_noprof|kvmalloc_node(_noprof)?|kvfree|__mutex_init|mutex_init_(generic|lockdep)|mutex_(lock(_nested)?|unlock)|__virt_to_phys|__phys_addr|memstart_addr|page_offset_base|is_vmalloc_addr|vmalloc_to_pfn|alloc_pages_exact(_noprof)?|free_pages_exact|nv_rs_uvm_bridge_set_tsg_bar0|ioread32|iowrite32|dma_set_(coherent_)?mask|system_(percpu_)?wq|(init_timer|timer_init)_key|__init_work|lockdep_init_map_type|delayed_work_timer_fn|queue_delayed_work_on|(cancel_delayed_work_sync|flush_delayed_work)|__x86_indirect_thunk_[a-z0-9]+)
+NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|(__kvmalloc_node_noprof|kvmalloc_node(_noprof)?|kvfree|__mutex_init|__mutex_rt_init|rt_mutex_base_init|mutex_(rt_)?init_(generic|lockdep)|mutex_(lock(_nested)?|unlock)|__virt_to_phys|__phys_addr|memstart_addr|page_offset_base|is_vmalloc_addr|vmalloc_to_pfn|alloc_pages_exact(_noprof)?|free_pages_exact|nv_rs_uvm_bridge_set_tsg_bar0|ioread32|iowrite32|dma_set_(coherent_)?mask|system_(percpu_)?wq|(init_timer|timer_init)_key|__init_work|lockdep_init_map_type|delayed_work_timer_fn|queue_delayed_work_on|(cancel_delayed_work_sync|flush_delayed_work)|__x86_indirect_thunk_[a-z0-9]+)
 
 targets += uvm_platform_bindings.rs
 export NV_RS_UVM_PLATFORM_BINDINGS := $(abspath $(obj)/uvm_platform_bindings.rs)
@@ -20,7 +25,7 @@ quiet_cmd_uvm_platform_bindgen = UVMBIND $@
             --no-layout-tests --no-doc-comments --no-rustfmt-bindings --use-core \
             --ctypes-prefix core::ffi --rust-target 1.85 --rust-edition 2024 --wrap-unsafe-ops \
             --allowlist-type '^(mutex|lock_class_key|delayed_work|workqueue_struct|kernel_param)$$' --allowlist-var '^(NV_RS_.*|system_(percpu_)?wq|param_ops_bool)$$' \
-            --allowlist-function '^(mutex_(lock(_nested)?|unlock|init_generic|init_lockdep)|__mutex_init|_*kvmalloc_node(_noprof)?|kvfree|vmalloc_to_pfn|is_vmalloc_addr|alloc_pages_exact(_noprof)?|free_pages_exact|(init_timer|timer_init)_key|__init_work|lockdep_init_map_type|delayed_work_timer_fn|queue_delayed_work_on|cancel_delayed_work_sync|flush_delayed_work|ioread32|iowrite32|dma_set_(coherent_)?mask)$$' \
+            --allowlist-function '^(mutex_(lock(_nested)?|unlock|(rt_)?init_(generic|lockdep))|__mutex_init|__mutex_rt_init|rt_mutex_base_init|_*kvmalloc_node(_noprof)?|kvfree|vmalloc_to_pfn|is_vmalloc_addr|alloc_pages_exact(_noprof)?|free_pages_exact|(init_timer|timer_init)_key|__init_work|lockdep_init_map_type|delayed_work_timer_fn|queue_delayed_work_on|cancel_delayed_work_sync|flush_delayed_work|ioread32|iowrite32|dma_set_(coherent_)?mask)$$' \
             --blocklist-type '^(device|module)$$' --raw-line 'type device = core::ffi::c_void; type module = core::ffi::c_void;' \
             --depfile "$(depfile)" -- --target=$(NV_RS_UVM_BINDGEN_TARGET) \
             $(LINUXINCLUDE) $(KBUILD_CPPFLAGS) $(NV_RS_UVM_PLATFORM_CPPFLAGS) -fms-extensions -fno-builtin -D__BINDGEN__ -DMODULE -w -x c

@@ -3,7 +3,7 @@
 
 use core::{
     cell::UnsafeCell,
-    ffi::{c_void, CStr},
+    ffi::{CStr, c_void},
     marker::PhantomData,
     mem::MaybeUninit,
     ops::{Deref, DerefMut},
@@ -145,18 +145,31 @@ impl<T> GlobalMutex<T> {
 
     /// Initialize one static mutex before it can be acquired.
     pub(super) unsafe fn init(&'static self, name: &'static CStr) {
-        #[cfg(not(nv_rs_mutex_split))]
+        #[cfg(all(not(nv_rs_mutex_split), not(CONFIG_PREEMPT_RT)))]
         unsafe {
             bindings::__mutex_init(self.raw(), name.as_ptr(), self.key.get().cast());
         }
+        #[cfg(all(not(nv_rs_mutex_split), CONFIG_PREEMPT_RT))]
+        unsafe {
+            bindings::rt_mutex_base_init(&raw mut (*self.raw()).rtmutex);
+            bindings::__mutex_rt_init(self.raw(), name.as_ptr(), self.key.get().cast());
+        }
         #[cfg(all(nv_rs_mutex_split, CONFIG_DEBUG_LOCK_ALLOC))]
         unsafe {
-            bindings::mutex_init_lockdep(self.raw(), name.as_ptr(), self.key.get().cast());
+            #[cfg(not(CONFIG_PREEMPT_RT))]
+            use bindings::mutex_init_lockdep as init;
+            #[cfg(CONFIG_PREEMPT_RT)]
+            use bindings::mutex_rt_init_lockdep as init;
+            init(self.raw(), name.as_ptr(), self.key.get().cast());
         }
         #[cfg(all(nv_rs_mutex_split, not(CONFIG_DEBUG_LOCK_ALLOC)))]
         unsafe {
+            #[cfg(not(CONFIG_PREEMPT_RT))]
+            use bindings::mutex_init_generic as init;
+            #[cfg(CONFIG_PREEMPT_RT)]
+            use bindings::mutex_rt_init_generic as init;
             let _ = name;
-            bindings::mutex_init_generic(self.raw());
+            init(self.raw());
         }
     }
 
