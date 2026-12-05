@@ -192,14 +192,14 @@ unsafe extern "C" {
         address: u64,
         size: u32,
         device_handle: u32,
-        perm_type: u32,
+        type_mask: u32,
     ) -> i32;
     fn nv_rs_nvkms_validate_query_dpy_crc32(
         address: u64,
         size: u32,
         device_handle: u32,
         disp_handle: u32,
-        dpy_id: u32,
+        head: u32,
     ) -> i32;
     fn nv_rs_nvkms_validate_register_deferred_request_fifo(
         address: u64,
@@ -547,14 +547,14 @@ pub(super) fn ioctl(file: &File, request: &Request) -> Status {
         ),
         42 => validate!(
             144,
-            [device_handle, perm_type],
-            nv_rs_nvkms_validate_revoke_permissions(device_handle, perm_type),
+            [device_handle, type_mask],
+            nv_rs_nvkms_validate_revoke_permissions(device_handle, type_mask),
             require_device(file, device_handle)
         ),
         43 => validate!(
             36,
-            [device_handle, disp_handle, dpy_id],
-            nv_rs_nvkms_validate_query_dpy_crc32(device_handle, disp_handle, dpy_id),
+            [device_handle, disp_handle, head],
+            nv_rs_nvkms_validate_query_dpy_crc32(device_handle, disp_handle, head),
             Err(EINVAL)
         ),
         44 => validate!(

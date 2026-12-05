@@ -458,6 +458,12 @@ def audit_drm(stock_dir: pathlib.Path) -> list[dict]:
         if f'c"{macro}"' in our_drm:
             status = "PORTED"
             note = f"Wired in kernel-open/nvidia-drm/drm_ioctls_native.rs as {macro}"
+            if macro in ("NVIDIA_GET_CRTC_CRC32", "NVIDIA_GET_CRTC_CRC32_V2"):
+                status = "PARTIAL"
+                note = f"{note}; hardware CRC readout is unavailable"
+            elif macro in ("NVIDIA_GRANT_PERMISSIONS", "NVIDIA_REVOKE_PERMISSIONS"):
+                status = "PARTIAL"
+                note = f"{note}; the Rust modeset backend lacks permission tracking"
         else:
             status = "MISSING"
             note = f"In stock nvidia-drm.ko ({sym}); not wired in drm_ioctls_native.rs"
@@ -584,17 +590,37 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
     verified_ffi_tests: dict[int, tuple[str, str]] = {
         0: ("nv_rs_nvkms_validate_alloc_device(", "test_alloc_device"),
         1: ("nv_rs_nvkms_validate_free_device(", "test_free_device"),
+        2: ("nv_rs_nvkms_validate_query_disp(", "test_query_disp"),
+        3: ("nv_rs_nvkms_validate_query_connector_static_data(", "test_query_connector_static_data"),
+        4: ("nv_rs_nvkms_validate_query_connector_dynamic_data(", "test_query_connector_dynamic_data"),
+        5: ("nv_rs_nvkms_validate_query_dpy_static_data(", "test_query_dpy_static_data"),
+        6: ("nv_rs_nvkms_edid_name(", "test_query_dpy_dynamic_data"),
+        7: ("nv_rs_nvkms_mode_from_edid(", "test_validate_mode_index"),
+        8: ("nv_rs_nvkms_validate_mode(", "test_validate_mode"),
+        16: ("nv_rs_nvkms_validate_declare_dynamic_dpy_interest(", "test_declare_dynamic_dpy_interest"),
         17: ("nv_rs_nvkms_surface_register(", "test_register_surface"),
         18: ("nv_rs_nvkms_surface_unregister(", "test_unregister_surface"),
         19: ("nv_rs_nvkms_surface_grant(", "test_grant_surface"),
         20: ("nv_rs_nvkms_surface_acquire(", "test_acquire_surface"),
         21: ("nv_rs_nvkms_surface_release(", "test_release_surface"),
+        23: ("nv_rs_nvkms_dpy_attr_get(", "test_get_dpy_attribute"),
+        24: ("nv_rs_nvkms_dpy_attr_valid(", "test_get_dpy_attribute_valid_values"),
+        26: ("nv_rs_nvkms_disp_attr_get(", "test_get_disp_attribute"),
+        27: ("nv_rs_nvkms_disp_attr_valid(", "test_get_disp_attribute_valid_values"),
         32: ("nv_rs_nvkms_validate_get_next_event(", "test_get_next_event"),
-        33: ("nv_rs_nvkms_validate_event_interest(", "test_declare_event_interest"),
+        34: ("nv_rs_nvkms_validate_clear_unicast_event(", "test_clear_unicast_event"),
         38: ("nv_rs_nvkms_ownership_grab(", "test_grab_ownership"),
         39: ("nv_rs_nvkms_ownership_release(", "test_release_ownership"),
-        46: ("nv_rs_nvkms_validate_alloc_swap_group(", "test_alloc_swap_group"),
-        47: ("nv_rs_nvkms_validate_free_swap_group(", "test_free_swap_group"),
+        40: ("nv_rs_nvkms_perm_grant(", "test_grant_permissions"),
+        41: ("nv_rs_nvkms_perm_acquire(", "test_acquire_permissions"),
+        42: ("nv_rs_nvkms_perm_revoke(", "test_revoke_permissions"),
+        46: ("nv_rs_nvkms_sg_alloc(", "test_alloc_swap_group"),
+        47: ("nv_rs_nvkms_sg_free(", "test_free_swap_group"),
+        51: ("nv_rs_nvkms_sg_grant(", "test_grant_swap_group"),
+        52: ("nv_rs_nvkms_sg_acquire(", "test_acquire_swap_group"),
+        53: ("nv_rs_nvkms_sg_release(", "test_release_swap_group"),
+        58: ("nv_rs_nvkms_validate_notify_vblank(", "test_notify_vblank"),
+        64: ("nv_rs_nvkms_cmd64_mark(", "test_580_cmd_64"),
         65: ("nv_rs_nvkms_validate_fbcon_disabled_userspace(", "test_fbcon_disabled_userspace"),
     }
 

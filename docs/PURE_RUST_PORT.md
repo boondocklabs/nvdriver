@@ -13,6 +13,18 @@ core and Linux-facing layer on this one compiler version.
 
 ## Upstream integration
 
+The merge from upstream `c777e5cc` adds the Blackwell core updates, EDID
+parsing and validation, NVKMS state tables, and 44 Stage 2 Rust FFI exports.
+The Linux-facing Rust code keeps its current KMS operation-table ABI until
+the permission issuer callbacks can be wired on both sides.
+
+The remaining Stage 2 port includes the live NVKMS device, display and
+event handlers in `kernel-open/nvidia-modeset/`, the DRM modifier, dma-buf,
+permission, CRC and atomic changes in `kernel-open/nvidia-drm/`, and extended
+coverage in `tools/desktop_drm_smoke.rs`. The corresponding C changes are
+available at `c777e5cc` in `kernel-open/nvidia-modeset/nvidia_rs_modeset.c`,
+`kernel-open/nvidia-drm/nvidia_rs_drm.c`, and `tools/desktop_drm_smoke.c`.
+
 The merge from upstream `f3838d69` brings in its Rust core and updates the
 native ABI callers. The native target also adopts the upstream RMAPI prepare
 fast path, GPU-specific DMA width, retained Devinit DMA cleanup, BAR1 zeroing,
