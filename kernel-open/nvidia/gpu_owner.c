@@ -796,6 +796,17 @@ bool nv_rs_pci_bdf(struct nv_rs_pci *pci, u16 *domain, u8 *bus, u8 *dev, u8 *fun
     return true;
 }
 
+/* PCI vendor << 16 | device of the GPU (config space as the PCI core read it); 0 unknown. */
+u32 nv_rs_pci_ids(struct nv_rs_pci *pci)
+{
+    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+    struct pci_dev *pdev;
+    if (!device)
+        return 0;
+    pdev = to_pci_dev(device);
+    return ((u32)pdev->vendor << 16) | (u32)pdev->device;
+}
+
 u64 nv_rs_pci_dsn(struct nv_rs_pci *pci)
 {
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
@@ -1724,6 +1735,10 @@ void nv_rs_gp100_plan_default_log(struct nv_rs_pci *pci, u32 reason, u32 a, u32 
         dev_info(device, "GP100 clocks stay at their boot values: the private per-card image nvidia-rs/gp100-replay-%02x.bin fails its %s check, so the clock plan does not run\n",
                  a & 0xff, b < ARRAY_SIZE(checks) ? checks[b] : "?");
         break;
+    case 7:
+        dev_warn(device, "GP100 clock plan: this card is not one the plan was made for (PCI %04x:%04x; the plan's ladders were made on Tesla P100 PCIe 16 GB boards, 10de:15f8), so the plan is off and the card keeps its boot clocks and boot voltage\n",
+                 a >> 16, a & 0xffff);
+        break;
     default:
         dev_info(device, "GP100 clocks stay at their boot values: the clock plan choice could not be recorded for this device (reason %u)\n", reason);
         break;
@@ -1773,7 +1788,10 @@ void nv_rs_gp100_runtime_fallback_log(struct nv_rs_pci *pci, u32 reason, u32 a, 
  * event, never per tick; clocks in MHz as nvidia-smi shows them. event 1: a asked, b held.
  * event 2: a failed, b held, c the new highest clock. event 3: a failed, b held, c failures
  * in a row. Moves down that did not settle (the card went back up): event 4 a asked, b held;
- * event 5 the same for the idle drop. */
+ * event 5 the same for the idle drop. The card is not one the plan was made for (gp100_pmu.rs
+ * Rtos::ladder_refused, before the first voltage request): event 6 a vendor << 16 | device;
+ * event 7 a rail << 24 | its evaluated limit (uV), b..c the ladder card's range; event 8 a the
+ * refusal code, b the word. */
 void nv_rs_gp100_limit_log(struct nv_rs_pci *pci, u32 event, u32 a, u32 b, u32 c)
 {
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
@@ -1799,6 +1817,18 @@ void nv_rs_gp100_limit_log(struct nv_rs_pci *pci, u32 event, u32 a, u32 b, u32 c
         break;
     case 5:
         dev_warn(device, "GP100 clock plan: the idle drop to %u MHz did not settle; the card went back to %u MHz (its voltage had not been lowered yet) and holds it; idle clocks (gp100_pmu_idle_s) are off until the module is reloaded\n",
+                 a, b);
+        break;
+    case 6:
+        dev_warn(device, "GP100 clock plan: this card is not one the plan was made for (PCI %04x:%04x; the ladders were made on Tesla P100 PCIe 16 GB boards, 10de:15f8); no voltage or clock request was sent, the card keeps its boot clocks and boot voltage\n",
+                 a >> 16, a & 0xffff);
+        break;
+    case 7:
+        dev_warn(device, "GP100 clock plan: this card is not one the plan was made for: NVIDIA's firmware evaluates its rail %u limit to %u uV, the ladder at this address was made on a card at %u..%u uV; no voltage or clock request was sent, the card keeps its boot clocks and boot voltage\n",
+                 a >> 24, a & 0xffffff, b, c);
+        break;
+    case 8:
+        dev_warn(device, "GP100 clock plan: this card is not one the plan was made for: its rail limit evaluation is missing or unlike the ladder card's (code %#x, %u uV); no voltage or clock request was sent, the card keeps its boot clocks and boot voltage\n",
                  a, b);
         break;
     default:
