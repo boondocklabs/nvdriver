@@ -21,7 +21,16 @@ def main():
     complete -= opaque
     names = (
         "drm_framebuffer|drm_framebuffer_funcs|drm_framebuffer_cleanup|"
-        "drm_framebuffer_init|drm_format_info_min_pitch|drm_helper_mode_fill_fb_struct"
+        "drm_framebuffer_init|drm_format_info_min_pitch|drm_helper_mode_fill_fb_struct|"
+        "drm_atomic_commit|drm_atomic_helper_(check_plane_state|update_plane|disable_plane|"
+        "plane_reset|plane_duplicate_state|plane_destroy_state|set_config|page_flip|"
+        "crtc_reset|crtc_duplicate_state|crtc_destroy_state)|"
+        "drm_(plane|plane_state|plane_type|plane_funcs|plane_helper_funcs|plane_cleanup|"
+        "crtc|crtc_state|crtc_funcs|crtc_helper_funcs|crtc_cleanup|crtc_vblank_on|"
+        "crtc_vblank_off|crtc_vblank_get|crtc_arm_vblank_event|crtc_send_vblank_event|"
+        "connector|connector_state|encoder|gem_plane_helper_prepare_fb)|"
+        "DRM_PLANE_NO_SCALING|DRM_FORMAT_MOD_(LINEAR|INVALID)|"
+        "nv_rs_kms_(gpu_caps|head_commit|connector_info)"
     )
     cmd = [
         options.bindgen, str(options.header), "--use-core", "--ctypes-prefix", "kernel::ffi",

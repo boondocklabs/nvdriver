@@ -456,11 +456,6 @@ struct nv_rs_semsurf_wait_cb {
 	u64 post_wait_value;
 };
 
-struct nv_rs_drm_fb {
-	struct drm_framebuffer base;
-	struct nv_rs_gem_object *nv_gem;
-};
-
 static inline struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *dev)
 {
 	return (struct nv_rs_drm_device *)dev->dev_private;
@@ -479,11 +474,6 @@ static inline struct nv_rs_drm_crtc *to_nv_crtc(struct drm_crtc *crtc)
 static inline struct nv_rs_drm_connector *to_nv_conn(struct drm_connector *conn)
 {
 	return container_of(conn, struct nv_rs_drm_connector, base);
-}
-
-static inline struct nv_rs_drm_fb *to_nv_fb(struct drm_framebuffer *fb)
-{
-	return container_of(fb, struct nv_rs_drm_fb, base);
 }
 
 /* =========================================================================
@@ -1572,221 +1562,10 @@ static const struct drm_mode_config_funcs nv_rs_mode_config_funcs = {
 	.atomic_commit = drm_atomic_helper_commit,
 };
 
-/* ---- Planes ---- */
-
-/*
- * The helper callbacks below receive the atomic state container, which newer
- * kernels name struct drm_atomic_commit (NV_RS_HAVE_DRM_ATOMIC_COMMIT, probed
- * from <drm/drm_atomic.h> in compat_probes.mk) and older ones
- * struct drm_atomic_state.
- */
-#ifdef NV_RS_HAVE_DRM_ATOMIC_COMMIT
-typedef struct drm_atomic_commit nv_rs_drm_atomic_state_t;
-#else
-typedef struct drm_atomic_state nv_rs_drm_atomic_state_t;
-#endif
-
-static int nv_rs_plane_atomic_check(struct drm_plane *plane,
-				    nv_rs_drm_atomic_state_t *state)
-{
-	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
-	struct drm_crtc_state *crtc_state;
-
-	if (!new_state->crtc || !new_state->fb)
-		return 0;
-	crtc_state = drm_atomic_get_new_crtc_state(state, new_state->crtc);
-	if (!crtc_state)
-		return 0;
-	return drm_atomic_helper_check_plane_state(new_state, crtc_state,
-						   DRM_PLANE_NO_SCALING,
-						   DRM_PLANE_NO_SCALING,
-						   plane->type != DRM_PLANE_TYPE_PRIMARY,
-						   true);
-}
-
-static void nv_rs_plane_atomic_update(struct drm_plane *plane,
-				      nv_rs_drm_atomic_state_t *state)
-{
-	(void)plane;
-	(void)state;
-}
-
-static bool nv_rs_plane_format_mod_supported(struct drm_plane *plane,
-					     u32 format, u64 modifier)
-{
-	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(plane->dev);
-	size_t i;
-
-	(void)format;
-	if (modifier == DRM_FORMAT_MOD_LINEAR)
-		return true;
-	for (i = 0; i < ARRAY_SIZE(nv_dev->modifiers); i++) {
-		if (nv_dev->modifiers[i] == DRM_FORMAT_MOD_INVALID)
-			break;
-		if (nv_dev->modifiers[i] == modifier)
-			return true;
-	}
-	return false;
-}
-
-static const struct drm_plane_helper_funcs nv_rs_plane_helper_funcs = {
-	.prepare_fb    = drm_gem_plane_helper_prepare_fb,
-	.atomic_check  = nv_rs_plane_atomic_check,
-	.atomic_update = nv_rs_plane_atomic_update,
-};
-
-static const struct drm_plane_funcs nv_rs_plane_funcs = {
-	.update_plane           = drm_atomic_helper_update_plane,
-	.disable_plane          = drm_atomic_helper_disable_plane,
-	.destroy                = drm_plane_cleanup,
-	.reset                  = drm_atomic_helper_plane_reset,
-	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
-	.atomic_destroy_state   = drm_atomic_helper_plane_destroy_state,
-	.format_mod_supported   = nv_rs_plane_format_mod_supported,
-};
-
-/* ---- CRTCs ---- */
-
-static int nv_rs_crtc_enable_vblank(struct drm_crtc *crtc)
-{
-	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
-
-	if (!nv_dev->kms_dev)
-		return 0;
-	return nv_kms.enable_vblank(nv_dev->kms_dev, to_nv_crtc(crtc)->head);
-}
-
-static void nv_rs_crtc_disable_vblank(struct drm_crtc *crtc)
-{
-	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
-
-	if (nv_dev->kms_dev)
-		nv_kms.disable_vblank(nv_dev->kms_dev, to_nv_crtc(crtc)->head);
-}
-
-static void nv_rs_crtc_atomic_enable(struct drm_crtc *crtc,
-				     nv_rs_drm_atomic_state_t *state)
-{
-	(void)state;
-	drm_crtc_vblank_on(crtc);
-}
-
-static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
-				      nv_rs_drm_atomic_state_t *state)
-{
-	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
-	struct nv_rs_kms_head_commit commit;
-
-	(void)state;
-	drm_crtc_vblank_off(crtc);
-	if (nv_dev->kms_dev) {
-		memset(&commit, 0, sizeof(commit));
-		commit.head = to_nv_crtc(crtc)->head;
-		commit.enable = 0;
-		nv_kms.commit_head(nv_dev->kms_dev, &commit);
-	}
-}
-
-static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
-				    nv_rs_drm_atomic_state_t *state)
-{
-	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
-	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
-	struct nv_rs_kms_head_commit commit;
-	unsigned long flags;
-
-	if (nv_dev->kms_dev && crtc_state && crtc_state->active) {
-		struct drm_plane_state *ps = crtc->primary ? crtc->primary->state : NULL;
-		struct drm_plane_state *cs = crtc->cursor ? crtc->cursor->state : NULL;
-		u32 ci;
-
-		memset(&commit, 0, sizeof(commit));
-		commit.head = to_nv_crtc(crtc)->head;
-		commit.enable = 1;
-		commit.tearing = crtc_state->async_flip ? 1 : 0;
-
-		/* Resolve active connector's dpy_id, signal type, and SOR index. */
-		for (ci = 0; ci < nv_dev->num_connectors; ci++) {
-			struct nv_rs_drm_connector *nv_conn = &nv_dev->connectors[ci];
-
-			if (nv_conn->base.state && nv_conn->base.state->crtc == crtc) {
-				commit.dpy_id = nv_conn->info.dpy_id;
-				commit.connector_type = nv_conn->info.type;
-				commit.sor_index = nv_conn->info.sor_index;
-				break;
-			}
-		}
-
-		commit.mode.pixel_clock_khz = crtc_state->adjusted_mode.clock;
-		commit.mode.hdisplay = crtc_state->adjusted_mode.hdisplay;
-		commit.mode.hsync_start = crtc_state->adjusted_mode.hsync_start;
-		commit.mode.hsync_end = crtc_state->adjusted_mode.hsync_end;
-		commit.mode.htotal = crtc_state->adjusted_mode.htotal;
-		commit.mode.vdisplay = crtc_state->adjusted_mode.vdisplay;
-		commit.mode.vsync_start = crtc_state->adjusted_mode.vsync_start;
-		commit.mode.vsync_end = crtc_state->adjusted_mode.vsync_end;
-		commit.mode.vtotal = crtc_state->adjusted_mode.vtotal;
-		commit.mode.flags = crtc_state->adjusted_mode.flags;
-		if (ps && ps->fb) {
-			struct nv_rs_drm_fb *nv_fb = to_nv_fb(ps->fb);
-
-			commit.fb_width = ps->fb->width;
-			commit.fb_height = ps->fb->height;
-			commit.fb_pitch = ps->fb->pitches[0];
-			commit.fb_format = ps->fb->format ? ps->fb->format->format : 0;
-			commit.fb_modifier = ps->fb->modifier;
-			commit.fb_offset = ps->fb->offsets[0];
-			if (nv_fb->nv_gem) {
-				if (nv_fb->nv_gem->kms_mem)
-					commit.primary_mem = nv_fb->nv_gem->kms_mem;
-				else if (nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF &&
-					 nv_fb->nv_gem->import_sgt &&
-					 nv_fb->nv_gem->import_sgt->nents == 1 &&
-					 nv_fb->nv_gem->import_sgt->sgl)
-					commit.primary_dma_addr =
-						sg_dma_address(nv_fb->nv_gem->import_sgt->sgl);
-			}
-		}
-		if (cs && cs->fb && cs->visible) {
-			struct nv_rs_drm_fb *cur_fb = to_nv_fb(cs->fb);
-
-			commit.cursor_x = cs->crtc_x;
-			commit.cursor_y = cs->crtc_y;
-			commit.cursor_w = cs->crtc_w;
-			commit.cursor_h = cs->crtc_h;
-			if (cur_fb->nv_gem && cur_fb->nv_gem->kms_mem)
-				commit.cursor_mem = cur_fb->nv_gem->kms_mem;
-		}
-		nv_kms.commit_head(nv_dev->kms_dev, &commit);
-	}
-
-	if (crtc->state && crtc->state->event) {
-		spin_lock_irqsave(&crtc->dev->event_lock, flags);
-		if (drm_crtc_vblank_get(crtc) == 0)
-			drm_crtc_arm_vblank_event(crtc, crtc->state->event);
-		else
-			drm_crtc_send_vblank_event(crtc, crtc->state->event);
-		crtc->state->event = NULL;
-		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
-	}
-}
-
-static const struct drm_crtc_helper_funcs nv_rs_crtc_helper_funcs = {
-	.atomic_enable  = nv_rs_crtc_atomic_enable,
-	.atomic_disable = nv_rs_crtc_atomic_disable,
-	.atomic_flush   = nv_rs_crtc_atomic_flush,
-};
-
-static const struct drm_crtc_funcs nv_rs_crtc_funcs = {
-	.set_config             = drm_atomic_helper_set_config,
-	.page_flip              = drm_atomic_helper_page_flip,
-	.destroy                = drm_crtc_cleanup,
-	.reset                  = drm_atomic_helper_crtc_reset,
-	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
-	.atomic_destroy_state   = drm_atomic_helper_crtc_destroy_state,
-	.enable_vblank          = nv_rs_crtc_enable_vblank,
-	.disable_vblank         = nv_rs_crtc_disable_vblank,
-};
+extern const struct drm_plane_funcs nv_rs_plane_funcs;
+extern const struct drm_plane_helper_funcs nv_rs_plane_helper_funcs;
+extern const struct drm_crtc_funcs nv_rs_crtc_funcs;
+extern const struct drm_crtc_helper_funcs nv_rs_crtc_helper_funcs;
 
 /* ---- Encoders & Connectors ---- */
 

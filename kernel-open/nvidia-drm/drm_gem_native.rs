@@ -16,16 +16,9 @@ use core::{
 };
 use kernel::bindings as b;
 
-// These structures share their layout with the remaining DRM backend and KMS ABI.
-#[repr(C)]
-pub(super) struct Device {
-    link: b::list_head,
-    dev: *mut b::drm_device,
-    pdev: *mut b::pci_dev,
-    platform_dev: *mut b::platform_device,
-    kms_dev: *mut c_void,
-}
+use super::atomic::Device;
 
+// This prefix shares its layout with the memory object owned by NVKMS.
 #[repr(C)]
 pub(super) struct Memory {
     handle_id: u64,
@@ -80,7 +73,7 @@ unsafe extern "C" fn nv_rs_gem_free_object(obj: *mut b::drm_gem_object) {
     unsafe {
         let gem = obj.cast::<Gem>();
         let dev = (*obj).dev;
-        let kms_dev = (*(*gem).device).kms_dev;
+        let kms_dev = (*(*gem).device).kms;
         let memory = (*gem).memory;
 
         match (*gem).kind {
@@ -177,7 +170,7 @@ unsafe extern "C" fn nv_rs_gem_create_nvkms(
     flags: u32,
 ) -> *mut Gem {
     unsafe {
-        let kms_dev = (*device).kms_dev;
+        let kms_dev = (*device).kms;
         if kms_dev.is_null() {
             return err_ptr(ENODEV);
         }
@@ -631,7 +624,7 @@ unsafe extern "C" fn nv_rs_ioctl_gem_alloc_nvkms_memory(
         let p = &mut *data.cast::<Allocate>();
         let device = (*dev).dev_private.cast::<Device>();
         let modeset = super::nv_rs_drm_modeset_enabled();
-        if !modeset || (*device).kms_dev.is_null() {
+        if !modeset || (*device).kms.is_null() {
             return Err(EOPNOTSUPP);
         }
 
@@ -668,7 +661,7 @@ unsafe extern "C" fn nv_rs_ioctl_gem_import_nvkms_memory(
         let _access = DeviceAccess::enter(dev)?;
         let p = &mut *data.cast::<Import>();
         let device = (*dev).dev_private.cast::<Device>();
-        let kms_dev = (*device).kms_dev;
+        let kms_dev = (*device).kms;
         if !super::nv_rs_drm_modeset_enabled() || kms_dev.is_null() || p.size == 0 {
             return Err(EINVAL);
         }
@@ -849,7 +842,7 @@ unsafe extern "C" fn nv_rs_ioctl_gem_export_nvkms_memory(
             return Err(EINVAL);
         }
         let device = (*dev).dev_private.cast::<Device>();
-        let kms_dev = (*device).kms_dev;
+        let kms_dev = (*device).kms;
         let ops = super::ops();
         if p.params != 0 && p.params_size == 4 {
             let fd = u32::from_ne_bytes(copy_user::<4>(p.params)?);
@@ -891,7 +884,7 @@ unsafe extern "C" fn nv_rs_ioctl_gem_export_dmabuf_memory(
         let export_fd = super::ops().export_memory_fd.ok_or(EINVAL)?;
         let fd = u32::from_ne_bytes(copy_user::<4>(p.params)?);
         let device = (*dev).dev_private.cast::<Device>();
-        Ok(export_fd((*device).kms_dev, memory, fd))
+        Ok(export_fd((*device).kms, memory, fd))
     })())
 }
 
@@ -957,4 +950,25 @@ unsafe extern "C" fn nv_rs_dumb_create(
         }
         Ok(ret)
     })())
+}
+
+pub(super) unsafe fn scanout_backing(
+    obj: *mut b::drm_gem_object,
+) -> (*mut super::drm_ext::nv_rs_kms_memory, u64) {
+    unsafe {
+        let gem = obj.cast::<Gem>();
+        if gem.is_null() {
+            return (ptr::null_mut(), 0);
+        }
+        let memory = (*gem).memory;
+        if !memory.is_null() {
+            return (memory.cast(), 0);
+        }
+        let table = (*gem).import_sgt;
+        if (*gem).kind != DMABUF || table.is_null() || (*table).nents != 1 || (*table).sgl.is_null()
+        {
+            return (ptr::null_mut(), 0);
+        }
+        (ptr::null_mut(), (*(*table).sgl).dma_address)
+    }
 }

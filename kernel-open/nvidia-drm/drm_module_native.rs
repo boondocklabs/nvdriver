@@ -18,6 +18,9 @@ mod drm_ext {
     include!(env!("NV_RS_DRM_BINDINGS"));
 }
 
+#[path = "drm_atomic_native.rs"]
+mod atomic;
+
 #[path = "drm_gem_native.rs"]
 mod gem;
 
@@ -51,7 +54,10 @@ struct KmsOps {
     export_memory: unsafe extern "C" fn(*mut c_void, *mut gem::Memory, *mut u64) -> i32,
     export_memory_fd: Option<unsafe extern "C" fn(*mut c_void, *mut gem::Memory, u32) -> i32>,
     free_memory: unsafe extern "C" fn(*mut c_void, *mut gem::Memory),
-    display_and_semsurf_ops: [Option<unsafe extern "C" fn()>; 6],
+    commit_head: unsafe extern "C" fn(*mut c_void, *const drm_ext::nv_rs_kms_head_commit) -> i32,
+    enable_vblank: unsafe extern "C" fn(*mut c_void, u32) -> i32,
+    disable_vblank: unsafe extern "C" fn(*mut c_void, u32),
+    display_and_semsurf_ops: [Option<unsafe extern "C" fn()>; 3],
     semsurf_destroy: unsafe extern "C" fn(*mut c_void, *mut c_void),
 }
 

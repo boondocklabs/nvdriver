@@ -351,3 +351,13 @@ leaking locked-memory accounting. The RTX 2060 VFIO guest rechecked BAR1
 and system-memory GEM mappings, CUDA, managed memory, and clean unload.
 The offline gate passed with 1,425 tests. The tested DRM module SHA-256 was
 `321e9db0c5cf04b578a3c5c0b6dfb30a7502bab9ca3b507986c2414ee41b0c82`.
+
+DRM plane checks and CRTC callbacks now use Rust, including head commits,
+primary and cursor backing, and event delivery under DRM's vblank lock.
+The generated layouts matched the active kernel C sizes and field offsets.
+The virtual guest performed a modeset, observed advancing vblank and
+unloaded cleanly. The RTX 2060 VFIO guest validated a 1920x1080 atomic
+state with DRM TEST_ONLY, verified CUDA, managed memory and both BAR1
+and system-memory GEM mappings, and unloaded cleanly. The offline gate
+passed with 1,425 tests. The tested DRM module SHA-256 was
+`6d8a557d1ec5317578ad4728eefcc797973dfc277255415ecd0e9914eab5351d`.
