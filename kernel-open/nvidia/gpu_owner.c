@@ -152,7 +152,7 @@ MODULE_PARM_DESC(gp100_pwr_sensor, "Tesla P100 PCIe 16 GB (10de:15f8) only: read
 unsigned int nv_rs_gp100_pwr_sensor(void) { return gp100_pwr_sensor; }
 static unsigned int gp100_pmgr;
 module_param(gp100_pmgr, uint, 0400);
-MODULE_PARM_DESC(gp100_pmgr, "Tesla P100 with the card's built-in clock plan only (gp100_pmu_rtos=4 gp100_pmu_step=15 gp100_pmu_perf, the default plan included): board power from NVIDIA's own PMU firmware. 1 = send NVIDIA's five PMGR SETs (power sensors, channels and policies, from the card's private replay image) at their stock place in the plan, PMGR_LOAD once the card check passed and the plan's first point is set, then while the plan holds one power status request a second for nvidia-smi power.draw (N/A outside 0..300 W), and the PMGR unload after the last point. Any answer that is not status 0, or none, stops PMGR for the module's life (logged); the plan goes on. No power limit is ever written. Turns gp100_pwr_sensor off (default: 0)");
+MODULE_PARM_DESC(gp100_pmgr, "Tesla P100 with the card's built-in clock plan only (gp100_pmu_rtos=4 gp100_pmu_step=15 gp100_pmu_perf, the default plan included): board power from NVIDIA's own PMU firmware. Bit 0 (1) = send NVIDIA's five PMGR SETs (power sensors, channels and policies, from the card's private replay image) at their stock place in the plan, PMGR_LOAD once the card check passed and the plan's first point is set, 250 ms at that point with nothing sent, then while the plan holds one power status request a second for nvidia-smi power.draw (N/A outside 0..300 W), and the PMGR unload after the last point. Any answer that is not status 0, or none, and any PMU halt or guard trip once a PMGR request went out, stops PMGR for the module's life (logged); the plan goes on, a failed bring-up's retry runs without PMGR. Bit 1 (2, only with bit 0, so 3) = also send NVIDIA's THERM function 2 with body 1 right after PMGR_LOAD and with body 0 before the PMGR unload, as NVIDIA's driver does. No power limit is ever written. Turns gp100_pwr_sensor off (default: 0)");
 unsigned int nv_rs_gp100_pmgr(void) { return gp100_pmgr; }
 
 static unsigned int gp100_pmu_margin;
@@ -1895,11 +1895,13 @@ void nv_rs_gp100_runtime_fallback_log(struct nv_rs_pci *pci, u32 reason, u32 a, 
 /* GP100 board power through NVIDIA's PMU firmware (gp100_pmgr.rs). kind: 1 not started (a = why,
  * b = gp100_pmgr, c = gp100_pmu_step), 2 the SETs answered, 3 PMGR_LOAD answered, 4 the first
  * reading (a = mW, b = mask, c = channel 0's first word), 5 stopped (a = stock index, b =
- * function, c = status), 6 the unload answered, 7 the first reading outside the window. */
+ * function, c = status), 6 the unload answered, 7 the first reading outside the window, 8 dropped
+ * after a PMU halt or guard trip (a = 1 after PMGR_LOAD, b = latch bits, c = phase), 9 THERM
+ * function 2 answered (a = body). */
 void nv_rs_gp100_pmgr_log(struct nv_rs_pci *pci, u32 kind, u32 a, u32 b, u32 c)
 {
     static const char *const off[] = {
-        "?", "gp100_pmgr is not 0 or 1", "PMGR stopped earlier in this module's life",
+        "?", "gp100_pmgr has a bit other than 1 and 2, or 2 without 1", "PMGR stopped earlier in this module's life",
         "the clock plan's settings are not in force (gp100_pmu_rtos=4, gp100_pmu_step=15 without 16 added)",
         "this card has no built-in clock plan (gp100_pmu_perf, board and address)",
     };
@@ -1932,6 +1934,14 @@ void nv_rs_gp100_pmgr_log(struct nv_rs_pci *pci, u32 kind, u32 a, u32 b, u32 c)
     case 7:
         dev_warn(device, "GP100 PMGR: a board power reading of %u mW (mask 0x%x, channel 0 word 0x%x) is outside 0..300 W or not filled; power.draw is N/A for it\n",
                  a, b, c);
+        break;
+    case 8:
+        dev_warn(device, "GP100 PMGR dropped for this module's life: the PMU %s after %s (latch 0x%x, phase %u); the bring-up's retry runs the clock plan without PMGR\n",
+                 b & 2 ? "halted" : "tripped the voltage guard", a ? "PMGR_LOAD" : "the PMGR SETs", b, c);
+        break;
+    case 9:
+        dev_info(device, "GP100 PMGR: THERM function 2 with body %u answered (gp100_pmgr bit 2, stock's request %s)\n",
+                 a, a ? "after PMGR_LOAD" : "before the PMGR unload");
         break;
     default:
         dev_warn(device, "GP100 PMGR: event %u (0x%x, 0x%x, 0x%x)\n", kind, a, b, c);

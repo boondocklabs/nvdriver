@@ -203,9 +203,17 @@ pub(crate) mod note {
     pub const EVENT: u32 = 0x4c47_0385;
     /// `gp100_pmgr`: each PMGR request's answer, stock index << 24 | status (0 OK; 0x1_0000 |
     /// status the transport refused or failed, 0x2_0000 the transport stopped, 0x3_0000 | code
-    /// not built from the image); then the first board power reading (mW, channel 0 as read).
-    pub const PMGR: u32 = 0x4c47_0440;
-    pub const PMGR_READING: u32 = 0x4c47_0441;
+    /// not built from the image; #138/#167 are THERM fn 2, `gp100_pmgr` bit 1); then the first
+    /// board power reading (mW, channel 0 as read).
+    pub const PMGR: u32 = 0x4c47_0450;
+    pub const PMGR_READING: u32 = 0x4c47_0451;
+    /// `gp100_pmgr`, 7 values, read only: the moment (1 before the first SET, 2 before
+    /// PMGR_LOAD, 3 when a check first sees the guard latched after PMGR requests went out),
+    /// then the power monitors' I2C port words as `gp100_halt::PORT` (CNTL 0xd040, override
+    /// 0xd054, 0xd7a8, 0xd7d0, 0xd794, 0xd798).
+    pub const PMGR_PORT: u32 = 0x4c47_0452;
+    /// In the halt dump: the same port words, read by the guard before its trip.
+    pub const HALT_PORT: u32 = 0x4c47_0453;
     /// Mode 3 (stage 2), `Rtos::query_board`. Per VOLT_RAIL_GET_VOLTAGE (rail 0, then rail 1):
     /// the rail, the status (firmware status; 0x1_0000 | status when the transport refused),
     /// then reply words +0x10 (microvolts) and +0x14.
@@ -563,6 +571,7 @@ pub(crate) fn note_halt_dump(
         (note::HALT_DEBUG, range::DEBUG),
         (note::HALT_ICD, range::ICD),
         (note::HALT_TRACE, range::TRACE),
+        (note::HALT_PORT, range::PORT),
     ] {
         for &word in &dump[words] {
             note(pci, code, word);
@@ -1142,6 +1151,8 @@ pub(crate) struct Rtos {
     /// `gp100_pmgr` (`pmgr`): where the PMGR sequence is, the status GET's region header (from
     /// SET #8's record), the readings logged (`pmgr::NOTED_*`) and the last reading.
     pmgr: Pmgr,
+    /// `gp100_pmgr` bit 1 (`PARAM_THERM`): THERM function 2 around PMGR.
+    pmgr_therm_on: bool,
     pmgr_head: [u8; nv_rs_core::gpu::gp100_pmgr::STATUS_HEAD_BYTES],
     pmgr_noted: u8,
     pmgr_last_mw: Option<u32>,
@@ -1306,8 +1317,9 @@ impl RtosStorage {
                 idle: false,
             });
             (&raw mut (*rtos).watch_started_ns).write(0);
-            let pmgr = pmgr::start(pci, mode, settings.step, plan.is_some());
+            let (pmgr, therm) = pmgr::start(pci, mode, settings.step, plan.is_some());
             (&raw mut (*rtos).pmgr).write(pmgr);
+            (&raw mut (*rtos).pmgr_therm_on).write(therm);
             // `pmgr_head` stays all zero until the first SET (`pmgr_status_head`).
             (&raw mut (*rtos).pmgr_noted).write(0);
             (&raw mut (*rtos).pmgr_last_mw).write(None);
@@ -1461,6 +1473,7 @@ impl Rtos {
                 self.latched = latched;
                 note(self.pci, note::GUARD_LATCH, latched);
                 note(self.pci, note::GUARD_LATCH, phase);
+                self.pmgr_halted(guard, latched, phase);
                 if latched & gp100_guard::state::TRIPPED != 0 {
                     // The guard stopped the PMU and restored both regulators in its callback.
                     // Retire it (it no longer runs) and restore once more from here: this
@@ -1492,6 +1505,7 @@ impl Rtos {
     ) -> i32 {
         let pci = self.pci;
         note(pci, note::TRIP, (phase << 8) | breach.code);
+        self.pmgr_halted(guard, gp100_guard::state::TRIPPED, phase);
         for &word in &now[..self.window.watched().len()] {
             note(pci, note::TRIP, word);
         }

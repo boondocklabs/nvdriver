@@ -9,8 +9,39 @@
 
 use super::gp100_replay::{Request, Source, HEADER_BYTES, MAX_REQUEST};
 
-/// The parameter: 0 off, 1 the SETs, PMGR_LOAD and the reading.
+/// The parameter: 0 off; bit 0 the SETs, PMGR_LOAD and the reading; the other bits are
+/// one experiment each (report 37 addendum), only with bit 0.
 pub const PARAM_ON: u32 = 1;
+/// Bit 1: THERM function 2 with body 1 right after PMGR_LOAD (stock #138, 1.4..2.0 ms after
+/// #137 in every recorded start), and with body 0 before the PMGR unload (stock #167).
+pub const PARAM_THERM: u32 = 2;
+/// Every bit the parameter knows.
+pub const PARAM_KNOWN: u32 = PARAM_ON | PARAM_THERM;
+
+/// What the parameter asks for: None when off, or for a value with an unknown bit or without
+/// bit 0 (refused).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Options {
+    /// THERM function 2 around PMGR (`PARAM_THERM`).
+    pub therm: bool,
+}
+
+pub fn options(parameter: u32) -> Result<Option<Options>, u32> {
+    if parameter == 0 {
+        return Ok(None);
+    }
+    if parameter & PARAM_ON == 0 || parameter & !PARAM_KNOWN != 0 {
+        return Err(parameter);
+    }
+    Ok(Some(Options {
+        therm: parameter & PARAM_THERM != 0,
+    }))
+}
+
+/// After PMGR_LOAD answered, before the climb goes on: milliseconds at rung 0 with nothing sent
+/// and the guard checked (the halt of the first run came 20..21 ms after PMGR_LOAD; a halt here
+/// finds the card at its lowest point, not under the next move).
+pub const LOAD_SETTLE_MS: u32 = 250;
 
 /// Stock indices of the PMGR SETs, in stock order (the plan's #5..#9).
 pub const FIRST_SET: u8 = 5;
@@ -33,6 +64,18 @@ pub const STATUS: Request = built(
 );
 /// The PMGR unload: unit 0x18 function 3, no body.
 pub const UNLOAD: Request = built(168, 0x03, 0x10, 0, Source::Built, &[]);
+/// THERM function 2, body 1 (stock #138) and body 0 (stock #167): 20 bytes, the body word at
+/// +0x10.
+pub const THERM_ON: Request = Request {
+    unit: 0x14,
+    pmgr: false,
+    ..built(138, 0x02, 0x14, 0, Source::Built, &[(0x10, 1)])
+};
+pub const THERM_OFF: Request = Request {
+    unit: 0x14,
+    pmgr: false,
+    ..built(167, 0x02, 0x14, 0, Source::Built, &[])
+};
 
 /// The GET region: the object mask at +8, channel k's status at +0x10 + 0x60 k: type byte at
 /// +0, power (mW) at +0x0c.
@@ -144,6 +187,16 @@ impl Pmgr {
     pub fn loaded(self) -> bool {
         self == Self::Loaded
     }
+
+    /// Whether any PMGR request went out (a SET at least), so a PMU halt or guard trip from
+    /// here on drops PMGR for the module's life.
+    pub fn sent(self) -> bool {
+        match self {
+            Self::Setting(next) => next > FIRST_SET,
+            Self::Set | Self::Loaded => true,
+            Self::Off | Self::Stopped => false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -223,6 +276,40 @@ mod tests {
         assert_eq!(Pmgr::Setting(6).answered(7, 0), Pmgr::Stopped);
         let early = Pmgr::Setting(LAST_SET).answered(STATUS.stock, 0);
         assert_eq!(early, Pmgr::Stopped);
+    }
+
+    #[test]
+    fn parameter_bits() {
+        assert_eq!(options(0), Ok(None));
+        assert_eq!(options(1), Ok(Some(Options { therm: false })));
+        assert_eq!(options(3), Ok(Some(Options { therm: true })));
+        // An experiment bit without bit 0, or a bit nobody knows: refused.
+        for refused in [2, 4, 5, 0x8000_0001] {
+            assert_eq!(options(refused), Err(refused));
+        }
+    }
+
+    #[test]
+    fn a_halt_drops_pmgr_once_a_request_went_out() {
+        assert!(!Pmgr::start(true).sent());
+        assert!(!Pmgr::Off.sent() && !Pmgr::Stopped.sent());
+        assert!(Pmgr::Setting(FIRST_SET + 1).sent());
+        assert!(Pmgr::Set.sent() && Pmgr::Loaded.sent());
+    }
+
+    #[test]
+    fn therm_requests_are_built_as_recorded() {
+        let mut out = [0u8; MAX_REQUEST];
+        let on = build(&THERM_ON, &mut out);
+        assert_eq!(on.len(), 0x14);
+        assert_eq!(&on[..4], &[0x00, 0x14, 0x02, 0x00]);
+        assert_eq!(&on[0x10..], &[1, 0, 0, 0]);
+        let off = build(&THERM_OFF, &mut out);
+        assert_eq!(&off[..4], &[0x00, 0x14, 0x02, 0x00]);
+        assert!(off[4..].iter().all(|&byte| byte == 0));
+        // Never part of the PMGR state machine.
+        let loaded = Pmgr::Loaded;
+        assert!(!loaded.wants(THERM_ON.stock) && !loaded.wants(THERM_OFF.stock));
     }
 
     #[test]
