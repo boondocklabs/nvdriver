@@ -24,6 +24,8 @@ The peermem companion now builds as a native Rust kernel module on the Rust 1.10
 
 The main module now links a native Rust clock adapter in place of the C clock object. The C source remains only as an offline comparison fixture; the QEMU guest module now links the native Rust clock object. The three exported clock functions keep the same ABI, including jiffy tick resolution and wall-clock truncation.
 
+ROM source and cache storage now use the kernel Rust KVmalloc allocator with zero initialization and the prior u32 size limit. The QEMU guest links this Rust allocator and exercises ROM paths; its former C source remains only for host comparison fixtures.
+
 The first migrated boundary is `nv_rs_copy_owned`: the Rust owner transfer
 copies `MaybeUninit<u8>` bytewise, and `nvidia/memory_copy.o` is no longer
 linked into `nvidia_rs.ko`. The C fixture remains for its separate host test.
