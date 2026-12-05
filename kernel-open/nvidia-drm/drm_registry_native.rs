@@ -243,6 +243,7 @@ pub(super) fn register_gpu(gpu: u32, fallback: *mut b::pci_dev) -> i32 {
         if ret != 0 {
             return Err(ret);
         }
+        #[cfg(CONFIG_DRM_CLIENT_SETUP)]
         if nv_rs_drm_modeset_enabled() && nv_rs_drm_fbdev_enabled() {
             d::drm_client_setup(dev, ptr::null());
         }

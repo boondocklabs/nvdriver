@@ -2,6 +2,10 @@
 
 //! GEM backing ownership, virtual mappings, and PRIME operations.
 
+#[cfg(target_arch = "aarch64")]
+#[path = "../nvidia/arm64_page_protection.rs"]
+mod arm64_page_protection;
+
 #[path = "../nvidia/page_ref.rs"]
 mod page_ref;
 
@@ -209,6 +213,7 @@ pub(super) unsafe extern "C" fn nv_rs_gem_prime_import_sg_table(
 }
 
 // PAGE_KERNEL on x86-64, including the boot-time encryption and PTE masks.
+#[cfg(target_arch = "x86_64")]
 fn kernel_page_protection() -> b::pgprot_t {
     const FLAGS: usize = (1 << b::_PAGE_BIT_PRESENT)
         | (1 << b::_PAGE_BIT_RW)
@@ -222,6 +227,32 @@ fn kernel_page_protection() -> b::pgprot_t {
                 & ptr::read_volatile(&raw const b::__default_kernel_pte_mask)
         },
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+use arm64_page_protection::kernel_page as kernel_page_protection;
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn io_map_wc(physical: u64, size: usize) -> *mut c_void {
+    unsafe { b::ioremap_wc(physical, size) }
+}
+
+#[cfg(target_arch = "aarch64")]
+use arm64_page_protection::ioremap_wc as io_map_wc;
+
+#[cfg(target_arch = "x86_64")]
+fn wc_io_protection(flags: b::vm_flags_t) -> (b::pgprot_t, b::pgprot_t) {
+    let prot = unsafe { b::pgprot_writecombine(b::vm_get_page_prot(flags)) };
+    // Linux io_remap_pfn_range clears the encryption bit for I/O.
+    let encryption = unsafe { ptr::read_volatile(&raw const b::sme_me_mask) as usize };
+    (prot, b::pgprot_t { pgprot: prot.pgprot & !encryption })
+}
+
+#[cfg(target_arch = "aarch64")]
+fn wc_io_protection(flags: b::vm_flags_t) -> (b::pgprot_t, b::pgprot_t) {
+    let prot = unsafe { b::vm_get_page_prot(flags) };
+    let prot = arm64_page_protection::with_memory_type(prot, b::MT_NORMAL_NC);
+    (prot, arm64_page_protection::for_io_remap(prot))
 }
 
 // Bindgen leaves vmap undeclared and treats some page internals as opaque.
@@ -246,7 +277,7 @@ pub(super) unsafe fn map_memory(memory: *mut Memory) -> Result<(*mut c_void, boo
         }
         const VM_MAP: usize = 0x4;
         let mapped = if is_io {
-            b::ioremap_wc((*memory).bar1_phys, (*memory).size as usize)
+            io_map_wc((*memory).bar1_phys, (*memory).size as usize)
         } else {
             vmap(
                 (*memory).pages,
@@ -408,17 +439,14 @@ unsafe extern "C" fn gem_mmap(obj: *mut b::drm_gem_object, vma: *mut b::vm_area_
                         0,
                         b::VM_IO | b::VM_PFNMAP | b::VM_DONTEXPAND | b::VM_DONTDUMP,
                     );
-                    let mut prot = b::pgprot_writecombine(b::vm_get_page_prot(flags));
-                    (*vma).vm_page_prot = prot;
-                    // x86-64 io_remap_pfn_range clears the encryption bit for
-                    // an I/O mapping while preserving the VMA's stored protection.
-                    prot.pgprot &= !(ptr::read_volatile(&raw const b::sme_me_mask) as usize);
+                    let (vma_prot, io_prot) = wc_io_protection(flags);
+                    (*vma).vm_page_prot = vma_prot;
                     return b::remap_pfn_range(
                         vma,
                         bounds.vm_start,
                         ((*memory).bar1_phys >> b::PAGE_SHIFT) as usize,
                         size,
-                        prot,
+                        io_prot,
                     );
                 }
                 if (*memory).pages.is_null() {

@@ -99,7 +99,9 @@ bridges also build from Rust. The UVM page primitives use Rust on ARM64
 with SPARSEMEM_VMEMMAP when software and hardware KASAN memory tagging are
 disabled. An ARM64 QEMU guest loaded the main module and both bridges,
 verified page allocation, address translation, refcounts, stores and
-interrupt-context detection, and unloaded the modules cleanly.
+interrupt-context detection, and unloaded the modules cleanly. A DRM-enabled
+ARM64 guest also loaded all six driver modules, registered the virtual DRM
+device and completed the RMAPI version ioctl.
 
 ARM64 with the same memory configuration uses the Rust RMAPI control node,
 system-memory and mmap adapters. The original C implementation lives in `kernel-open/nvidia/rmapi_node.c` and remains the fallback.

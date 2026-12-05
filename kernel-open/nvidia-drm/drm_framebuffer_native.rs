@@ -76,7 +76,7 @@ unsafe fn framebuffer(
     mode: *const b::drm_mode_fb_cmd2,
 ) -> Result<*mut drm::drm_framebuffer, i32> {
     unsafe {
-        let info = info.as_ref().ok_or(EINVAL)?;
+        let info = info.cast::<drm::drm_format_info>().as_ref().ok_or(EINVAL)?;
         let mode = &*mode;
         let mut gems: [Option<GemRef>; 4] = core::array::from_fn(|_| None);
         let planes = usize::from(info.num_planes);

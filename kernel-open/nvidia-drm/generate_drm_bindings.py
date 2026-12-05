@@ -20,6 +20,8 @@ def main():
     opaque = set(re.findall(r"^pub struct (drm_\w+) \{\s+(?:pub _address: u8|_unused: \[u8; 0\]),", existing, re.MULTILINE))
     opaque -= {"drm_fb_helper", "drm_fb_helper_surface_size"}
     complete -= opaque
+    # Use a complete format layout on kernels where the Rust type is opaque.
+    complete.discard("drm_format_info")
     names = (
         "drm_framebuffer|drm_framebuffer_funcs|drm_framebuffer_cleanup|"
         "drm_framebuffer_init|drm_format_info_min_pitch|drm_helper_mode_fill_fb_struct|"
@@ -30,7 +32,7 @@ def main():
         "crtc|crtc_state|crtc_funcs|crtc_helper_funcs|crtc_cleanup|crtc_vblank_on|"
         "crtc_vblank_off|crtc_vblank_get|crtc_arm_vblank_event|crtc_send_vblank_event|"
         "connector|connector_state|encoder|gem_plane_helper_prepare_fb)|"
-        "DRM_PLANE_NO_SCALING|DRM_FORMAT_MOD_(LINEAR|INVALID)|"
+        "DRM_PLANE_NO_SCALING|DRM_FORMAT_MOD_(LINEAR|INVALID|VENDOR_NVIDIA)|"
         "nv_rs_kms_(gpu_caps|head_commit|connector_info|connector_type)|"
         "drm_connector_(funcs|helper_funcs|status|init|cleanup|attach_encoder)|"
         "drm_atomic_helper_connector_(reset|duplicate_state|destroy_state)|"

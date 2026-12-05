@@ -102,44 +102,7 @@ pub(super) use super::page_layout::direct_address;
 
 #[cfg(target_arch = "aarch64")]
 unsafe fn protection(_: *mut Allocation) -> b::pgprot_t {
-    const TYPE_PAGE: u64 = 3;
-    const AF: u64 = 1 << 10;
-    const NG: u64 = 1 << 11;
-    const SHARED: u64 = 3 << 8;
-    const DBM: u64 = 1 << 51;
-    const PXN: u64 = 1 << 53;
-    const UXN: u64 = 1 << 54;
-    const DIRTY: u64 = 1 << 55;
-    // PAGE_KERNEL follows the live non-global and LPA2 settings.
-    let global = if unsafe { ptr::read_volatile(&raw const b::arm64_use_ng_mappings) } {
-        NG
-    } else {
-        0
-    };
-    #[cfg(CONFIG_ARM64_LPA2)]
-    let sharing = {
-        const TCR_DS: u64 = 1 << 59;
-        let tcr: u64;
-        unsafe {
-            core::arch::asm!(
-                "mrs {}, tcr_el1", out(reg) tcr, options(nomem, nostack, preserves_flags)
-            )
-        };
-        if tcr & TCR_DS == 0 { SHARED } else { 0 }
-    };
-    #[cfg(not(CONFIG_ARM64_LPA2))]
-    let sharing = SHARED;
-    b::pgprot_t {
-        pgprot: TYPE_PAGE
-            | AF
-            | global
-            | sharing
-            | DBM
-            | PXN
-            | UXN
-            | DIRTY
-            | (u64::from(b::MT_NORMAL) << 2),
-    }
+    super::arm64_page_protection::kernel_page()
 }
 
 unsafe fn uses_vmap(allocation: *mut Allocation) -> bool {

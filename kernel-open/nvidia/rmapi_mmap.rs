@@ -64,17 +64,12 @@ fn with_cache_mode(prot: b::pgprot_t, cache: u32) -> b::pgprot_t {
 #[cfg(target_arch = "aarch64")]
 fn with_cache_mode(prot: b::pgprot_t, cache: u32) -> b::pgprot_t {
     // Match arm64 pgprot_noncached() and pgprot_writecombine().
-    const ATTR_SHIFT: u32 = 2;
-    const ATTR_MASK: u64 = 7 << ATTR_SHIFT;
-    const NO_EXEC: u64 = (1 << 53) | (1 << 54);
     let attribute = match cache {
         1 => b::MT_DEVICE_nGnRnE,
         2 => b::MT_NORMAL_NC,
         _ => return prot,
     };
-    b::pgprot_t {
-        pgprot: (prot.pgprot & !ATTR_MASK) | (u64::from(attribute) << ATTR_SHIFT) | NO_EXEC,
-    }
+    super::arm64_page_protection::with_memory_type(prot, attribute)
 }
 
 unsafe fn apply_protection(vma: *mut b::vm_area_struct, protection: u32, cache: u32) {

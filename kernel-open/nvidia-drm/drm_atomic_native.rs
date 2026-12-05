@@ -436,7 +436,7 @@ fn fill_modifiers(device: &mut Device) {
     let generation = u64::from(device.caps.page_kind_generation);
     let kind = u64::from(device.caps.generic_page_kind);
     let sector = u64::from(device.caps.sector_layout);
-    let nvidia = u64::from(b::DRM_FORMAT_MOD_VENDOR_NVIDIA) << 56;
+    let nvidia = u64::from(d::DRM_FORMAT_MOD_VENDOR_NVIDIA) << 56;
     for (height, modifier) in device.modifiers[..6].iter_mut().enumerate() {
         // DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D, without compression.
         *modifier = nvidia

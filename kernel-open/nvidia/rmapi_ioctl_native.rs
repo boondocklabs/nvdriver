@@ -32,6 +32,8 @@ mod rmapi_userd;
 mod rmapi_mmio;
 #[cfg(not(nv_rs_rmapi_edu))]
 mod rmapi_dmabuf;
+#[cfg(all(nv_rs_native_rmapi, target_arch = "aarch64"))]
+mod arm64_page_protection;
 #[cfg(nv_rs_native_rmapi)]
 mod page_layout;
 #[cfg(nv_rs_native_rmapi)]
