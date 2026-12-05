@@ -146,6 +146,10 @@ static unsigned int gp100_pmu_idle_s;
 module_param(gp100_pmu_idle_s, uint, 0400);
 MODULE_PARM_DESC(gp100_pmu_idle_s, "With the card's built-in plan held (gp100_pmu_perf) only, seconds without work on any engine (GR busy, or any FIFO engine busy or switching context; read only) before the driver moves the card to NVIDIA's own idle point (rung 0, 405 MHz) through the application clock limit's checked move, and back to the plan's point (or the application clock limit's, the lower) as soon as work is seen, looking every 100 ms; 0 = off; at most 3600 (default: 0)");
 unsigned int nv_rs_gp100_pmu_idle_s(void) { return gp100_pmu_idle_s; }
+static unsigned int gp100_pwr_sensor;
+module_param(gp100_pwr_sensor, uint, 0400);
+MODULE_PARM_DESC(gp100_pwr_sensor, "Tesla P100 PCIe 16 GB (10de:15f8) only: read the board power from the board's two INA3221 power monitors on the PMGR I2C port the VBIOS names (bit-banged by the host; the only bytes ever sent are a device address and the pointer of a read-only register, never a configuration or data byte). 0 = off; 1 = check the port is quiet, read the sensors' IDs, configuration and every input once and log them, then leave the bus alone; 2 = the same, then read the two board inputs once a second so nvidia-smi shows power.draw. Refused (logged) on any other board, when the VBIOS tables are not the recorded P100 layout, when the PMU plan sends PMGR requests (gp100_pmu_rtos=3, or gp100_pmu_step with 16 added), when the port is not quiet, or when a sensor's IDs or configuration do not fit; polling stops at the first sign of another bus user or after 3 failed reads in a row (default: 0)");
+unsigned int nv_rs_gp100_pwr_sensor(void) { return gp100_pwr_sensor; }
 
 static unsigned int gp100_pmu_margin;
 module_param(gp100_pmu_margin, uint, 0400);
@@ -355,6 +359,95 @@ void nv_rs_gp100_power_limit_log(u32 gpu_id, u32 limit_mw)
     pr_info_ratelimited("nvidia_rs: GP100 gpu 0x%x power limit %u.%03u W stored, not enforced "
                         "(no power control on GP100)\n",
                         gpu_id, limit_mw / 1000, limit_mw % 1000);
+}
+/* GP100 board power sensor (gp100_power.rs, nv_rs_core::gpu::gp100_power_sensor). kind: 0 the
+ * layout found, 1 a refusal (a = stage, b = code, c, d detail), 2 the port watch, 3 one sensor's
+ * IDs, 4 one input's reading, 5 the board power at the probe, 6 polling started, 7 polling stopped. */
+void nv_rs_gp100_pwr_log(struct nv_rs_pci *pci, u32 kind, u32 a, u32 b, u32 c, u32 d, u32 e, u32 f)
+{
+    static const char *const vbios[] = {
+        "?", "a VBIOS byte could not be read", "no BIT P v2 token", "the DCB is not 4.1",
+        "the CCB is not v4.1 or names no I2C port below 10", "the external device table is not v4.0",
+        "the power sensor table is not v2.0", "not exactly two I2C power sensors",
+        "a power sensor is not an INA3221", "the sensor addresses are not two of 0x40..0x43 on one bus",
+        "the power topology table is not the recorded P100 shape",
+        "a board input has no shunt or one outside 0.25..16 mOhm",
+    };
+    struct device *dev;
+    if (!pci)
+        return;
+    dev = nv_rs_pci_device(pci);
+    switch (kind) {
+    case 0:
+        dev_info(dev, "GP100 power sensor: the VBIOS places INA3221 power monitors at 0x%02x and 0x%02x on PMGR I2C port %u; board power = sensor 0x%02x input %u + sensor 0x%02x input %u + %u mA (NVIDIA's channel 0)\n",
+                 b >> 8, b & 0xff, a, (c >> 24) & 0xff, ((c >> 16) & 0xff) + 1, (c >> 8) & 0xff,
+                 (c & 0xff) + 1, d);
+        break;
+    case 1:
+        switch (a) {
+        case 1:
+            dev_warn(dev, "GP100 power sensor off: gp100_pwr_sensor=%u is not 0, 1 or 2\n", b);
+            break;
+        case 2:
+            dev_info(dev, "GP100 power sensor off: this board is %04x:%04x, not a Tesla P100 PCIe 16 GB (10de:15f8)\n",
+                     b >> 16, b & 0xffff);
+            break;
+        case 3:
+            dev_warn(dev, "GP100 power sensor off: the PMU plan sends PMGR requests (gp100_pmu_rtos=%u gp100_pmu_step=%u), so NVIDIA's firmware may use the sensor's I2C port\n",
+                     b, c);
+            break;
+        case 4:
+            dev_warn(dev, "GP100 power sensor off: %s (VBIOS reason %u)\n",
+                     b < ARRAY_SIZE(vbios) ? vbios[b] : "?", b);
+            break;
+        case 5:
+            dev_warn(dev, "GP100 power sensor off: I2C port %u was not quiet before anything was written (override 0x%08x, CNTL 0x%08x; %u of %u samples showed activity, a low line or a busy controller; 0 samples = a register read failed)\n",
+                     b, c, d, f, e);
+            break;
+        case 6:
+            dev_warn(dev, "GP100 power sensor: no polling: %s (sensor 0x%02x, value 0x%04x); no configuration was written\n",
+                     b >> 4 == 1 ? "the sensor did not answer with TI INA3221 IDs" :
+                     b >> 4 == 2 ? "its configuration does not convert the board input continuously" :
+                     "the board power read was not believable (not 12 V, or above 350 W)",
+                     c, d);
+            break;
+        default:
+            dev_warn(dev, "GP100 power sensor off: stage %u reason %u\n", a, b);
+            break;
+        }
+        break;
+    case 2:
+        dev_info(dev, "GP100 power sensor: port %u quiet before the first write: override 0x%08x, CNTL 0x%08x, %u samples\n",
+                 a, b, c, d);
+        break;
+    case 3:
+        dev_info(dev, "GP100 power sensor: 0x%02x: manufacturer 0x%04x, die 0x%04x%s, configuration 0x%04x%s (bus error %u)\n",
+                 a & 0xff, b >> 16, b & 0xffff,
+                 b == 0x54493220 ? " (TI INA3221)" : " (not an INA3221: nothing more is read from it)", c,
+                 (c & 7) == 7 ? " (continuous shunt and bus)" : " (NOT continuous shunt and bus)", d);
+        break;
+    case 4:
+        dev_info(dev, "GP100 power sensor: 0x%02x input %u: bus %u.%03u V, shunt %d uV over %u.%03u mOhm = %u mA, %u.%03u W%s\n",
+                 (a >> 8) & 0xff, (a & 0xff) + 1, c / 1000, c % 1000, (int)d, b / 256, (b % 256) * 1000 / 256,
+                 e, f / 1000, f % 1000, (a & 0x10000) ? " (board input)" : "");
+        break;
+    case 5:
+        if (a)
+            dev_info(dev, "GP100 power sensor: board power %u.%03u W%s\n", a / 1000, a % 1000,
+                     b == 1 ? "; gp100_pwr_sensor=1, so the bus is left alone from now on" : "");
+        else
+            dev_info(dev, "GP100 power sensor: board power not available from this probe\n");
+        break;
+    case 6:
+        dev_info(dev, "GP100 power sensor: polling the two board inputs once a second (4 reads); nvidia-smi power.draw follows\n");
+        break;
+    case 7:
+        dev_warn(dev, "GP100 power sensor: polling stopped (reason 0x%x after %u good and %u failed reads); power.draw is N/A from now on\n",
+                 a, b, c);
+        break;
+    default:
+        break;
+    }
 }
 void nv_rs_hbm_clock_backoff_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv,
                                  u32 lock_us, u32 reason_mask)

@@ -2269,6 +2269,7 @@ fn park_legacy_runtime(
     pci: *mut core::ffi::c_void,
     mut clock: Option<&mut crate::gp107_firmware::RuntimeClockControl<'_, '_>>,
     mut hold: Option<&mut crate::gp107_firmware::Gp100Hold<'_, '_>>,
+    mut power: Option<&mut crate::gp100_power::Gp100Power>,
 ) -> bool {
     unsafe extern "C" {
         fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
@@ -2317,8 +2318,11 @@ fn park_legacy_runtime(
             match event {
                 1 => nv_rs_runtime_gr_reset_complete(pci, -95),
                 2 => {
+                    // GP100 board power (`gp100_pwr_sensor`): the I2C reads run here, before the
+                    // node mutex is tried and with no lock held.
+                    let power_mw = power.as_deref_mut().and_then(|power| power.tick());
                     if nv_rs_rmapi_node_trylock() != 0 {
-                        crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
+                        crate::rmapi_node::update_live_telemetry(pci, 0, None, power_mw, None);
                         nv_rs_rmapi_node_unlock();
                     } else {
                         // An ioctl holds the node mutex (a CUDA program start holds it for
@@ -2416,8 +2420,19 @@ fn serve_gp107_runtime(
         if let Some(clocks) = held {
             crate::rmapi_node::gp100_plan_state(pci, true, clocks);
         }
+        // GP100 board power (`gp100_pwr_sensor`): parameter, board, PMU plan and VBIOS layout
+        // checks here (PROM reads only); the I2C port is first touched in the park loop.
+        let mut power = if gp100 {
+            let settings = crate::gp107_firmware::gp100_plan_settings(pci);
+            crate::gp100_power::prepare(pci, settings.rtos, settings.step)
+        } else {
+            None
+        };
         // `deactivate_runtime_checked` clears both under the node lock.
-        let stopped = park_legacy_runtime(pci, clock, hold);
+        let stopped = park_legacy_runtime(pci, clock, hold, power.as_mut());
+        if let Some(power) = &power {
+            power.finish();
+        }
         if gp100 {
             crate::gp100_events::stop(pci);
         }
@@ -3087,7 +3102,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             )?;
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
-            park_legacy_runtime(pci, None, None);
+            park_legacy_runtime(pci, None, None, None);
             let mut restore_err: Option<i32> = None;
             if profile.id.is_pascal() {
                 match lease.lock_register_io() {
