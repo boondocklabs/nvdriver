@@ -124,6 +124,13 @@ with it. Unregistration waits for active sysfs readers before reusing its slot.
 The EDU guest checks the sysfs names, units, missing-data errors, cooldown, and
 stale and fresh poll results through the same Rust implementation.
 
+The PCI driver now registers from Rust, preserving the load-time BDF
+selection and display class/device admission policy. A Rust probe lease covers
+early BAR and owner-creation failures. Successful probe transfers the lease
+to the GPU owner and gives RMAPI its separate reference. The native callback
+tables cover system and runtime power management, shutdown and PCIe AER.
+The driver still registers without PCI module aliases.
+
 ## RTX 2060 passthrough baseline
 
 Acer passed an RTX 2060 (TU106, 10de:1f08) through to a QEMU/KVM guest running
@@ -188,6 +195,13 @@ The RTX 2060 reported 55.781 °C before a six-iteration CUDA smoke
 loop and 55.625–55.875 °C across four
 hwmon samples around that loop. NVML subsequently returned 55 °C and 42%
 fan speed. Display, fan RPM and sustained load still require separate tests.
+The native PCI driver passed load and unload in a GPU-free guest with
+`pci_target=`, the default wildcard, and a comma-separated BDF list. In
+`vfio-pci-driver`, the second entry in `0000:fe:00.0,0000:01:00.0` matched the
+RTX 2060. UVM, the compiled CUDA kernel, and 64-page managed-memory checks
+passed before clean unload of module SHA-256
+`7f97e70b075b5f03a17141fa11f842e4cb982a24ef3475bf90e3ff53d67e2efe`.
+Physical PM and PCIe AER callback execution remain unverified.
 
 ## Migration order
 
