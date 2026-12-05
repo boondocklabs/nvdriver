@@ -2,7 +2,11 @@
 
 //! Standalone DRM module parameters, device discovery, and callback retirement.
 
+#[path = "drm_gem_native.rs"]
+mod gem;
+
 use core::{
+    ffi::c_void,
     ptr,
     sync::atomic::{AtomicPtr, Ordering},
 };
@@ -18,12 +22,18 @@ struct Callbacks {
     vblank: Option<unsafe extern "C" fn(u32, u32)>,
 }
 
-// The C backend owns the full KAPI table defined by nv_rs_kms_abi.h.
-// Only these leading entries are used during Rust module setup and exit.
+// The C backend owns the KAPI table defined by nv_rs_kms_abi.h.
+// Slots retained as function pointers are used only by the C backend.
 #[repr(C)]
-struct KmsDiscovery {
+struct KmsOps {
     enumerate_gpus: Option<unsafe extern "C" fn(*mut u32, u32) -> u32>,
     set_drm_callbacks: Option<unsafe extern "C" fn(*const Callbacks) -> i32>,
+    device_ops: [Option<unsafe extern "C" fn()>; 5],
+    alloc_memory: unsafe extern "C" fn(*mut c_void, u64, u8, u8, u32) -> *mut gem::Memory,
+    import_export_memory: [Option<unsafe extern "C" fn()>; 4],
+    free_memory: unsafe extern "C" fn(*mut c_void, *mut gem::Memory),
+    display_and_semsurf_ops: [Option<unsafe extern "C" fn()>; 6],
+    semsurf_destroy: unsafe extern "C" fn(*mut c_void, *mut c_void),
 }
 
 module! {
@@ -122,7 +132,7 @@ extern "C" fn nv_rs_drm_fence_workqueue() -> *mut bindings::workqueue_struct {
 // The generated kernel structs contain opaque Linux types reached through pointers.
 #[allow(improper_ctypes)]
 unsafe extern "C" {
-    static mut nv_kms: KmsDiscovery;
+    static mut nv_kms: KmsOps;
     fn nv_rs_kms_get_ops(output: *mut core::ffi::c_void) -> i32;
     static mut nv_rs_drm_driver: bindings::drm_driver;
     static nv_rs_drm_kms_callbacks: Callbacks;
@@ -164,7 +174,7 @@ fn fallback_pci() -> *mut bindings::pci_dev {
     }
 }
 
-fn ops() -> &'static KmsDiscovery {
+fn ops() -> &'static KmsOps {
     // Initialization fills the table before publishing any callbacks.
     unsafe { &*(&raw const nv_kms) }
 }

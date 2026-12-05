@@ -2,14 +2,11 @@
 
 //! Page primitives shared by UVM and ROM firmware on x86-64 SPARSEMEM_VMEMMAP.
 
-use core::{
-    arch::asm,
-    ffi::c_void,
-    mem::size_of,
-    ptr,
-    sync::atomic::{AtomicI32, Ordering},
-};
+mod page_ref;
+
+use core::{arch::asm, ffi::c_void, mem::size_of, ptr, sync::atomic::Ordering};
 use kernel::bindings;
+use page_ref::{compound_head, folio_refcount};
 
 const PAGE_SIZE: usize = bindings::PAGE_SIZE;
 const PAGE_SHIFT: u32 = bindings::PAGE_SHIFT;
@@ -38,33 +35,6 @@ fn direct_page(cpu: *mut c_void) -> *mut bindings::page {
     ptr::with_exposed_provenance_mut(
         vmemmap_base().wrapping_add(pfn.wrapping_mul(size_of::<bindings::page>())),
     )
-}
-
-unsafe fn compound_head(page: *mut bindings::page) -> *mut bindings::page {
-    // Low bit distinguishes tails. Linux uses a mask for HugeTLB vmemmap
-    // optimization on power-of-two page layouts, otherwise a tagged pointer.
-    let info = unsafe {
-        ptr::read_volatile(&raw const (*page).__bindgen_anon_1.__bindgen_anon_3.compound_info)
-    };
-    if info & 1 == 0 {
-        return page;
-    }
-    if cfg!(CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP) && size_of::<bindings::page>().is_power_of_two() {
-        return ptr::with_exposed_provenance_mut(page.addr() & info);
-    }
-    ptr::with_exposed_provenance_mut(info & !1)
-}
-
-unsafe fn folio_refcount<'a>(head: *mut bindings::page) -> Option<&'a AtomicI32> {
-    let kind = unsafe { ptr::read_volatile(&raw const (*head).__bindgen_anon_2.page_type) } >> 24;
-    // As with get_page/put_page, slab and large kmalloc pages do not use
-    // ordinary folio references. Driver allocations use the buddy allocator.
-    if kind == bindings::pagetype_PGTY_slab || kind == bindings::pagetype_PGTY_large_kmalloc {
-        return None;
-    }
-    // SAFETY: The caller holds a live reference. Linux updates this field
-    // with the architecture's atomic_t operations.
-    Some(unsafe { AtomicI32::from_ptr(&raw mut (*head)._refcount.counter) })
 }
 
 #[no_mangle]

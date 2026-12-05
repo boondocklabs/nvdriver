@@ -530,280 +530,15 @@ static void nv_rs_fill_modifiers(struct nv_rs_drm_device *nv_dev)
  * GEM / PRIME / DMA-BUF / mmap Operations
  * ========================================================================= */
 
-static void nv_rs_gem_free_object(struct drm_gem_object *obj)
-{
-	struct drm_device *dev = obj->dev;
-	struct nv_rs_gem_object *nv_gem = to_nv_gem(obj);
-	struct nv_rs_drm_device *nv_dev = nv_gem->nv_dev;
+extern const struct drm_gem_object_funcs nv_rs_gem_object_funcs;
+extern int nv_rs_drm_gem_map_memory(struct nv_rs_kms_memory *mem);
+extern void *nv_rs_drm_gem_mapped_address(const struct nv_rs_kms_memory *mem);
 
-	if (nv_gem->kind == NV_RS_GEM_NVKMS && nv_gem->kms_mem && nv_dev->kms_dev) {
-		nv_kms.free_memory(nv_dev->kms_dev, nv_gem->kms_mem);
-		nv_gem->kms_mem = NULL;
-	} else if (nv_gem->kind == NV_RS_GEM_USERMEMORY && nv_gem->user_pages) {
-		unpin_user_pages(nv_gem->user_pages, nv_gem->user_pages_count);
-		kvfree(nv_gem->user_pages);
-		nv_gem->user_pages = NULL;
-		if (nv_gem->pinned_mm) {
-			atomic64_sub(nv_gem->user_pages_count, &nv_gem->pinned_mm->pinned_vm);
-			mmdrop(nv_gem->pinned_mm);
-			nv_gem->pinned_mm = NULL;
-		}
-	} else if (nv_gem->kind == NV_RS_GEM_DMABUF) {
-		if (nv_gem->kms_mem && nv_dev->kms_dev) {
-			nv_kms.free_memory(nv_dev->kms_dev, nv_gem->kms_mem);
-			nv_gem->kms_mem = NULL;
-		}
-		drm_prime_gem_destroy(obj, nv_gem->import_sgt);
-		nv_gem->import_sgt = NULL;
-	} else if (nv_gem->kind == NV_RS_GEM_FENCE_CTX && nv_gem->semsurf && nv_dev->kms_dev) {
-		nv_kms.semsurf_destroy(nv_dev->kms_dev, nv_gem->semsurf);
-		nv_gem->semsurf = NULL;
-	} else if (nv_gem->kind == NV_RS_GEM_PRIME_FENCE_CTX && nv_gem->kms_mem &&
-		   nv_dev->kms_dev) {
-		nv_kms.free_memory(nv_dev->kms_dev, nv_gem->kms_mem);
-		nv_gem->kms_mem = NULL;
-	}
-
-	drm_gem_object_release(obj);
-	kfree(nv_gem);
-	drm_dev_put(dev);
-}
-
-static struct sg_table *nv_rs_gem_get_sg_table(struct drm_gem_object *obj)
-{
-	struct nv_rs_gem_object *nv_gem = to_nv_gem(obj);
-
-	if (nv_gem->kind == NV_RS_GEM_NVKMS && nv_gem->kms_mem) {
-		if (nv_gem->kms_mem->pages) {
-			return drm_prime_pages_to_sg(obj->dev,
-						     nv_gem->kms_mem->pages,
-						     nv_gem->kms_mem->page_count);
-		}
-		if (nv_gem->kms_mem->is_vidmem)
-			return ERR_PTR(-EOPNOTSUPP);
-	}
-	if (nv_gem->kind == NV_RS_GEM_USERMEMORY && nv_gem->user_pages) {
-		return drm_prime_pages_to_sg(obj->dev,
-					     nv_gem->user_pages,
-					     (unsigned int)nv_gem->user_pages_count);
-	}
-	return ERR_PTR(-EINVAL);
-}
-
-#ifdef NV_RS_HAVE_DRM_IOSYS_MAP
-static int nv_rs_gem_vmap(struct drm_gem_object *obj, struct iosys_map *map)
-{
-	struct nv_rs_gem_object *nv_gem = to_nv_gem(obj);
-	void *vaddr;
-
-	if (nv_gem->kind == NV_RS_GEM_NVKMS && nv_gem->kms_mem) {
-		if (nv_gem->kms_mem->is_vidmem && nv_gem->kms_mem->bar1_phys) {
-			if (!nv_gem->kms_mem->kmap_addr) {
-				void __iomem *io = ioremap_wc(nv_gem->kms_mem->bar1_phys,
-							      nv_gem->kms_mem->size);
-				if (!io)
-					return -ENOMEM;
-				nv_gem->kms_mem->kmap_addr = (void __force *)io;
-			}
-			iosys_map_set_vaddr_iomem(
-				map, (void __iomem __force *)nv_gem->kms_mem->kmap_addr);
-			return 0;
-		}
-		if (nv_gem->kms_mem->pages) {
-			if (!nv_gem->kms_mem->kmap_addr) {
-				vaddr = vmap(nv_gem->kms_mem->pages,
-					     nv_gem->kms_mem->page_count,
-					     VM_MAP, PAGE_KERNEL);
-				if (!vaddr)
-					return -ENOMEM;
-				nv_gem->kms_mem->kmap_addr = vaddr;
-			}
-			iosys_map_set_vaddr(map, nv_gem->kms_mem->kmap_addr);
-			return 0;
-		}
-	}
-	return -EINVAL;
-}
-
-static void nv_rs_gem_vunmap(struct drm_gem_object *obj, struct iosys_map *map)
-{
-	(void)obj;
-	iosys_map_clear(map);
-}
-#endif
-
-static vm_fault_t nv_rs_gem_vm_fault(struct vm_fault *vmf)
-{
-	struct vm_area_struct *vma = vmf->vma;
-	struct drm_gem_object *obj = vma->vm_private_data;
-	struct nv_rs_gem_object *nv_gem = to_nv_gem(obj);
-	unsigned long page_offset = vmf->pgoff - drm_vma_node_start(&obj->vma_node);
-	struct page *page = NULL;
-
-	if (nv_gem->kind == NV_RS_GEM_NVKMS && nv_gem->kms_mem &&
-	    nv_gem->kms_mem->pages &&
-	    page_offset < nv_gem->kms_mem->page_count) {
-		page = nv_gem->kms_mem->pages[page_offset];
-	} else if (nv_gem->kind == NV_RS_GEM_USERMEMORY &&
-		   nv_gem->user_pages &&
-		   page_offset < nv_gem->user_pages_count) {
-		page = nv_gem->user_pages[page_offset];
-	}
-	if (!page)
-		return VM_FAULT_SIGBUS;
-
-	get_page(page);
-	vmf->page = page;
-	return 0;
-}
-
-static const struct vm_operations_struct nv_rs_gem_vm_ops = {
-	.fault = nv_rs_gem_vm_fault,
-	.open  = drm_gem_vm_open,
-	.close = drm_gem_vm_close,
-};
-
-static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
-{
-	struct nv_rs_gem_object *nv_gem = to_nv_gem(obj);
-
-	if (nv_gem->kind == NV_RS_GEM_DMABUF && obj->import_attach &&
-	    obj->import_attach->dmabuf && obj->import_attach->dmabuf->file &&
-	    obj->import_attach->dmabuf->file->f_op->mmap) {
-		int ret;
-
-		vma->vm_pgoff -= drm_vma_node_start(&obj->vma_node);
-		vma->vm_private_data = NULL;
-		vma->vm_ops = NULL;
-		ret = dma_buf_mmap(obj->import_attach->dmabuf, vma, vma->vm_pgoff);
-		if (!ret) {
-#ifdef NV_RS_HAVE_VM_FLAGS_SET
-			vm_flags_set(vma, VM_DONTEXPAND);
-#else
-			vma->vm_flags |= VM_DONTEXPAND;
-#endif
-			/* Drop the reference drm_gem_mmap_obj() acquired. */
-			drm_gem_object_put(obj);
-		}
-		return ret;
-	}
-
-	if (nv_gem->kind != NV_RS_GEM_NVKMS && nv_gem->kind != NV_RS_GEM_USERMEMORY)
-		return -EINVAL;
-
-	if (!(vma->vm_flags & VM_SHARED))
-		return -EINVAL;
-
-	if (nv_gem->kind == NV_RS_GEM_NVKMS) {
-		if (!nv_gem->kms_mem)
-			return -EINVAL;
-		if (nv_gem->kms_mem->is_vidmem && nv_gem->kms_mem->bar1_phys) {
-			unsigned long size = vma->vm_end - vma->vm_start;
-
-			if (size > nv_gem->kms_mem->size)
-				return -EINVAL;
-#if defined(NV_RS_HAVE_VM_FLAGS_SET)
-			vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
-#else
-			vma->vm_flags |= VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP;
-#endif
-			vma->vm_page_prot = pgprot_writecombine(vm_get_page_prot(vma->vm_flags));
-			return io_remap_pfn_range(vma, vma->vm_start,
-						  nv_gem->kms_mem->bar1_phys >> PAGE_SHIFT,
-						  size, vma->vm_page_prot);
-		}
-		if (!nv_gem->kms_mem->pages)
-			return -EINVAL;
-	} else if (!nv_gem->user_pages) {
-		return -EINVAL;
-	}
-
-	vma->vm_ops = &nv_rs_gem_vm_ops;
-#if defined(NV_RS_HAVE_VM_FLAGS_SET)
-	vm_flags_clear(vma, VM_PFNMAP);
-	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
-#else
-	vma->vm_flags &= ~VM_PFNMAP;
-	vma->vm_flags |= VM_DONTEXPAND | VM_DONTDUMP;
-#endif
-	vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
-	return 0;
-}
-
-static const struct drm_gem_object_funcs nv_rs_gem_object_funcs = {
-	.free         = nv_rs_gem_free_object,
-	.export       = drm_gem_prime_export,
-	.get_sg_table = nv_rs_gem_get_sg_table,
-#ifdef NV_RS_HAVE_DRM_IOSYS_MAP
-	.vmap         = nv_rs_gem_vmap,
-	.vunmap       = nv_rs_gem_vunmap,
-#endif
-	.mmap         = nv_rs_gem_mmap,
-	.vm_ops       = &nv_rs_gem_vm_ops,
-};
-
-static struct nv_rs_gem_object *nv_rs_gem_create_nvkms(struct nv_rs_drm_device *nv_dev,
-						       u64 size, u8 block_linear,
-						       u8 compressible, u32 flags)
-{
-	struct nv_rs_kms_memory *mem;
-	struct nv_rs_gem_object *nv_gem;
-	int ret;
-
-	if (!nv_dev->kms_dev)
-		return ERR_PTR(-ENODEV);
-
-	mem = nv_kms.alloc_memory(nv_dev->kms_dev, size, block_linear,
-				  compressible, flags);
-	if (!mem)
-		return ERR_PTR(-ENOMEM);
-
-	nv_gem = kzalloc(sizeof(*nv_gem), GFP_KERNEL);
-	if (!nv_gem) {
-		nv_kms.free_memory(nv_dev->kms_dev, mem);
-		return ERR_PTR(-ENOMEM);
-	}
-
-	nv_gem->nv_dev = nv_dev;
-	nv_gem->kind = NV_RS_GEM_NVKMS;
-	nv_gem->kms_mem = mem;
-	nv_gem->base.funcs = &nv_rs_gem_object_funcs;
-
-	ret = drm_gem_object_init(nv_dev->dev, &nv_gem->base, mem->size);
-	if (ret) {
-		nv_kms.free_memory(nv_dev->kms_dev, mem);
-		kfree(nv_gem);
-		return ERR_PTR(ret);
-	}
-	drm_dev_get(nv_dev->dev);
-	return nv_gem;
-}
-
-static struct drm_gem_object *nv_rs_gem_prime_import_sg_table(
-	struct drm_device *dev, struct dma_buf_attachment *attach,
-	struct sg_table *sgt)
-{
-	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
-	struct nv_rs_gem_object *nv_gem;
-	int ret;
-
-	nv_gem = kzalloc(sizeof(*nv_gem), GFP_KERNEL);
-	if (!nv_gem)
-		return ERR_PTR(-ENOMEM);
-
-	nv_gem->nv_dev = nv_dev;
-	nv_gem->kind = NV_RS_GEM_DMABUF;
-	nv_gem->import_sgt = sgt;
-	nv_gem->base.funcs = &nv_rs_gem_object_funcs;
-
-	ret = drm_gem_object_init(dev, &nv_gem->base, attach->dmabuf->size);
-	if (ret) {
-		kfree(nv_gem);
-		return ERR_PTR(ret);
-	}
-	drm_dev_get(dev);
-	return &nv_gem->base;
-}
+extern struct nv_rs_gem_object *nv_rs_gem_create_nvkms(struct nv_rs_drm_device *nv_dev,
+                                                      u64 size, u8 block_linear,
+                                                      u8 compressible, u32 flags);
+extern struct drm_gem_object *nv_rs_gem_prime_import_sg_table(
+    struct drm_device *dev, struct dma_buf_attachment *attach, struct sg_table *sgt);
 
 /* =========================================================================
  * SEMSURF / Explicit Sync dma_fence & sync_file Implementation
@@ -905,14 +640,16 @@ static void nv_rs_semsurf_timeout_work(struct work_struct *work)
 static u32 nv_rs_prime_fence_read_sem(const struct nv_rs_gem_object *ctx_gem)
 {
 	size_t byte_off = (size_t)ctx_gem->fence_sem_index * 16U;
+	void *address;
 
-	if (!ctx_gem->kms_mem || !ctx_gem->kms_mem->kmap_addr ||
-	    byte_off + sizeof(u32) > ctx_gem->kms_mem->size)
+	if (!ctx_gem->kms_mem || byte_off + sizeof(u32) > ctx_gem->kms_mem->size)
+		return 0;
+	address = nv_rs_drm_gem_mapped_address(ctx_gem->kms_mem);
+	if (!address)
 		return 0;
 	if (ctx_gem->kms_mem->is_vidmem)
-		return readl((void __iomem __force *)((u8 *)ctx_gem->kms_mem->kmap_addr +
-						      byte_off));
-	return READ_ONCE(*(const u32 *)((const u8 *)ctx_gem->kms_mem->kmap_addr + byte_off));
+		return readl((void __iomem __force *)((u8 *)address + byte_off));
+	return READ_ONCE(*(const u32 *)((const u8 *)address + byte_off));
 }
 
 static void nv_rs_prime_poll_work(struct work_struct *work)
@@ -963,7 +700,7 @@ static struct dma_fence *nv_rs_create_prime_fence(struct nv_rs_gem_object *ctx_g
 	unsigned long flags;
 
 	if (!ctx_gem || ctx_gem->kind != NV_RS_GEM_PRIME_FENCE_CTX ||
-	    !ctx_gem->kms_mem || !ctx_gem->kms_mem->kmap_addr)
+	    !ctx_gem->kms_mem || !nv_rs_drm_gem_mapped_address(ctx_gem->kms_mem))
 		return ERR_PTR(-EINVAL);
 
 	if (!try_module_get(THIS_MODULE))
@@ -1646,31 +1383,9 @@ static int nv_rs_ioctl_prime_fence_ctx_create(struct drm_device *dev, void *data
 		ret = -EINVAL;
 		goto err_free_mem;
 	}
-	if (mem->is_vidmem && mem->bar1_phys) {
-		if (!mem->kmap_addr) {
-			void __iomem *io = ioremap_wc(mem->bar1_phys, mem->size);
-
-			if (!io) {
-				ret = -ENOMEM;
-				goto err_free_mem;
-			}
-			mem->kmap_addr = (void __force *)io;
-		}
-	} else if (mem->pages) {
-		if (!mem->kmap_addr) {
-			void *vaddr = vmap(mem->pages, mem->page_count,
-					   VM_MAP, PAGE_KERNEL);
-
-			if (!vaddr) {
-				ret = -ENOMEM;
-				goto err_free_mem;
-			}
-			mem->kmap_addr = vaddr;
-		}
-	} else {
-		ret = -EINVAL;
+	ret = nv_rs_drm_gem_map_memory(mem);
+	if (ret)
 		goto err_free_mem;
-	}
 
 	nv_gem = kzalloc(sizeof(*nv_gem), GFP_KERNEL);
 	if (!nv_gem) {

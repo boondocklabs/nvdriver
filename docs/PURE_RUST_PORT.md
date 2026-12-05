@@ -330,3 +330,14 @@ real DRM device, allocated and freed an NVKMS GEM object, ran the CUDA and
 64-page managed-memory workloads, and unloaded cleanly. The offline gate
 passed with 1,425 tests. The tested DRM module SHA-256 was
 `bcf5d82ca10fddd8640c173c7572657a1ef73dd7b30bc6cc1aaa5c434d9270f5`.
+
+The DRM GEM object and VMA callbacks now implement allocation, release,
+PRIME scatter/gather import and export, page faults, and CPU mappings in
+Rust. Shared NVKMS mappings are published atomically and released with
+the last backing reference. The virtual guest passed the desktop smoke
+test, mapped an imported udmabuf, and reused one NVKMS mapping across two
+PRIME fence contexts. The RTX 2060 VFIO guest wrote and read back BAR1
+and system-memory GEM allocations, ran CUDA and managed memory, and
+unloaded cleanly. The offline gate passed with 1,425 tests. The tested
+DRM module SHA-256 was
+`c1271954b8a7b72cbc59dc574198d63c567a8c4330b2776d39ff2670cef44fce`.

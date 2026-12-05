@@ -4,11 +4,10 @@
 
 use super::session::{kms_display_bind_ctxdma, Display};
 use core::{
-    cell::UnsafeCell,
     ffi::c_void,
     mem::size_of,
     ptr,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicPtr, AtomicU32, Ordering},
 };
 use kernel::{
     alloc::{flags::GFP_KERNEL, KBox, KVVec},
@@ -95,7 +94,7 @@ pub(super) struct Memory {
     pub(super) rm_ctxdma_handle: u32,
     pages: *mut *mut bindings::page,
     // DRM caches its vmap here; the final release owns the mapping.
-    kmap_addr: UnsafeCell<*mut c_void>,
+    kmap_addr: AtomicPtr<c_void>,
     refcount: AtomicU32,
 }
 
@@ -116,7 +115,7 @@ impl Memory {
             rm_mem_handle: 0,
             rm_ctxdma_handle: 0,
             pages: ptr::null_mut(),
-            kmap_addr: UnsafeCell::new(ptr::null_mut()),
+            kmap_addr: AtomicPtr::new(ptr::null_mut()),
             refcount: AtomicU32::new(1),
         })
     }
@@ -216,7 +215,7 @@ impl Entry {
 
     pub(super) fn destroy(self: KBox<Self>, display: &Display) {
         let memory = &self.memory;
-        let address = unsafe { *memory.kmap_addr.get() };
+        let address = memory.kmap_addr.load(Ordering::Acquire);
         unsafe {
             if !address.is_null() {
                 if memory.is_vidmem != 0 {

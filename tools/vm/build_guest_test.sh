@@ -21,7 +21,7 @@ cp "$ROOT/kernel-open/nvidia/event_work_adapter.h" "$ROOT/kernel-open/nvidia/eve
 cp "$ROOT/kernel-open/nvidia/software_manager_adapter.h" "$ROOT/kernel-open/nvidia/software_manager_native.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/rom_fw_adapter.h" "$ROOT/kernel-open/nvidia/rom_fw_native.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/rom_buffer.h" "$ROOT/kernel-open/nvidia/rom_native.rs" "$OUT/"
-cp "$ROOT/kernel-open/nvidia/rom_acpi_adapter.h" "$ROOT/kernel-open/nvidia/rom_acpi_native.rs" "$ROOT/kernel-open/nvidia/uvm_memory_native.rs" "$ROOT/kernel-open/nvidia/uvm_node.c" "$ROOT/kernel-open/nvidia/uvm_page_native.rs" "$ROOT/kernel-open/nvidia/uvm_dma_native.rs" "$OUT/"
+cp "$ROOT/kernel-open/nvidia/rom_acpi_adapter.h" "$ROOT/kernel-open/nvidia/rom_acpi_native.rs" "$ROOT/kernel-open/nvidia/uvm_memory_native.rs" "$ROOT/kernel-open/nvidia/uvm_node.c" "$ROOT/kernel-open/nvidia/uvm_page_native.rs" "$ROOT/kernel-open/nvidia/page_ref.rs" "$ROOT/kernel-open/nvidia/uvm_dma_native.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/modeset_dma.rs" "$ROOT/kernel-open/nvidia-modeset/nv_rs_kms_abi.h" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/p2p_native.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/gpu_bridge.h" "$ROOT/kernel-open/nvidia/system_memory_bridge.h" "$ROOT/tests/vm/gpu_close_fault.c" "$OUT/"
