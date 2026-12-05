@@ -37,6 +37,7 @@ RUSTFLAGS_dma_native.o += --check-cfg='cfg(nv_rs_dma_guest)'
 RUSTFLAGS_irq_native.o += --check-cfg='cfg(nv_rs_irq_guest)'
 RUSTFLAGS_nvidia/irq_native.o += --check-cfg='cfg(nv_rs_irq_guest)'
 RUSTFLAGS_rom_fw_native.o += --check-cfg='cfg(nv_rs_rom_fw_vm_fixture)'
+RUSTFLAGS_nvidia/dmabuf_native.o += --check-cfg='cfg(nv_rs_dmabuf_guest)'
 # Record Kbuild command metadata for modpost, as with shipped binary objects.
 # Kernels with CONFIG_DEBUG_INFO_BTF encode the linked module with pahole, which
 # cannot recode rustc's DWARF: it fails with "tag__recode_dwarf_type: couldn't

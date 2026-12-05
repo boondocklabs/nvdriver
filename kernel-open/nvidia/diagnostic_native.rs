@@ -71,6 +71,8 @@ unsafe extern "C" {
     fn nv_rs_software_manager_lock_init();
     fn nv_rs_software_manager_init() -> i32;
     fn nv_rs_software_manager_shutdown() -> i32;
+    fn nv_rs_vram_export_init();
+    fn nv_rs_vram_export_flush();
     fn nv_rs_rmapi_node_init() -> i32;
     fn nv_rs_rmapi_node_exit();
     fn nv_rs_uvm_node_init() -> i32;
@@ -652,6 +654,7 @@ unsafe fn start() -> Status {
         unsafe { nv_rs_hwmon_init() };
         status(unsafe { nv_rs_rmapi_node_init() })?;
         startup = Startup::Rmapi;
+        unsafe { nv_rs_vram_export_init() };
         status(unsafe { nv_rs_uvm_node_init() })?;
         startup = Startup::Uvm;
         status(unsafe { nv_rs_pci_driver_register() })?;
@@ -706,6 +709,7 @@ unsafe extern "C" fn cleanup_module() {
     unsafe {
         bindings::misc_deregister(&raw mut CONTROL);
         nv_rs_pci_driver_unregister();
+        nv_rs_vram_export_flush();
         nv_rs_uvm_node_exit();
         nv_rs_rmapi_node_exit();
         nv_rs_event_workqueue_destroy();

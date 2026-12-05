@@ -26,7 +26,15 @@ const _: () = assert!(size_of::<ProbeInfo>() == 20);
 type RegisterRead = unsafe extern "C" fn(*mut c_void, u64, *mut u32) -> i32;
 type Release = unsafe extern "C" fn(*mut c_void);
 
+#[repr(C)]
+struct VramRemoval {
+    device: *mut bindings::pci_dev,
+    next: *mut VramRemoval,
+}
+
 unsafe extern "C" {
+    fn nv_rs_vram_export_remove(device: *mut bindings::pci_dev, removal: *mut VramRemoval);
+    fn nv_rs_vram_export_remove_done(removal: *mut VramRemoval);
     fn nv_rs_pci_admitted(
         class: u8,
         subclass: u32,
@@ -287,10 +295,13 @@ unsafe extern "C" fn remove(pdev: *mut bindings::pci_dev) {
         return;
     }
     unsafe {
+        let mut removal = MaybeUninit::<VramRemoval>::uninit();
+        nv_rs_vram_export_remove(pdev, removal.as_mut_ptr());
         nv_rs_hwmon_unregister_dev(dev.dev().cast());
         nv_rs_rmapi_node_gpu_remove(pdev.cast());
         bindings::dev_set_drvdata(dev.dev(), ptr::null_mut());
         nv_rs_gpu_owner_remove(owner);
+        nv_rs_vram_export_remove_done(removal.as_mut_ptr());
     }
 }
 

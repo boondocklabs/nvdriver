@@ -29,6 +29,8 @@ mod rmapi_proc_gpu;
 mod rmapi_proc_prio;
 mod rmapi_userd;
 mod rmapi_mmio;
+#[cfg(not(nv_rs_rmapi_edu))]
+mod rmapi_dmabuf;
 #[cfg(all(target_arch = "x86_64", CONFIG_SPARSEMEM_VMEMMAP))]
 mod rmapi_system_view;
 #[cfg(all(target_arch = "x86_64", CONFIG_SPARSEMEM_VMEMMAP))]
@@ -554,6 +556,7 @@ fn bar1_device(gpu: i32) -> Option<PciRef> {
     }
 }
 
+#[cfg(nv_rs_rmapi_edu)]
 fn export_dmabuf(gpu: i32, top: &Buffer<'_>) -> i32 {
     // Raw BAR1 export operates outside per-client RM allocation ownership.
     if !unsafe { b::capable(b::CAP_SYS_ADMIN as i32) } {
@@ -613,6 +616,7 @@ unsafe fn direct(file: *mut b::file, req: &Request, top: &Buffer<'_>) -> Option<
             REGISTER_FD => register(file, context, top),
             QUERY_INTR => query_interrupt((*context).gpu, top),
             SET_NUMA => set_numa((*context).gpu, top),
+            #[cfg(nv_rs_rmapi_edu)]
             EXPORT_DMABUF => export_dmabuf((*context).gpu, top),
             GET_EVENT if top.len == 16 => {
                 let pending = (*context).events.fetch_and(!1, Ordering::SeqCst) & 1 != 0;
@@ -795,6 +799,16 @@ unsafe extern "C" fn nv_rs_rmapi_ioctl(file: *mut b::file, command: u32, argumen
         let req = request(command, argument)?;
         let mut inline = MaybeUninit::uninit();
         let top = Buffer::read_top(req.pointer, req.size as usize, &mut inline)?;
+        #[cfg(not(nv_rs_rmapi_edu))]
+        if req.command == rmapi_dmabuf::RM_EXPORT {
+            let mut pending = rmapi_dmabuf::Pending::new();
+            let status = rmapi_dmabuf::export(file, &top, &mut pending)?;
+            if !top.write(req.pointer) {
+                return Err(EFAULT);
+            }
+            pending.publish();
+            return Ok(status);
+        }
         let status = transport(file, &req, &top)?;
         // Stock copies the top-level block back following dispatch even when
         // the operation returns an error. Transport failures skip this copy.

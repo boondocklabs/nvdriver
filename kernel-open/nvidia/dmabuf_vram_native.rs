@@ -1,0 +1,668 @@
+// SPDX-License-Identifier: MIT
+
+//! Revocable BAR1 exports that retain the backing RM memory objects.
+
+#[path = "dmabuf_vram_abi.rs"]
+mod abi;
+
+use self::abi::{Batch, Extent, Pin as MemoryPin, Removal, Table, MAX_EXTENTS, MAX_OBJECTS};
+use super::{err_ptr, is_err, SharedOps};
+use core::{ffi::c_void, pin::Pin, ptr, slice};
+use kernel::{
+    alloc::{flags::GFP_KERNEL, KBox},
+    bindings as b, static_lock_class,
+    types::Opaque,
+};
+
+const EINVAL: i32 = -(b::EINVAL as i32);
+const ENODEV: i32 = -(b::ENODEV as i32);
+const ENOMEM: i32 = -(b::ENOMEM as i32);
+const EPERM: i32 = -(b::EPERM as i32);
+const EIO: i32 = -(b::EIO as i32);
+const EOPNOTSUPP: i32 = -(b::EOPNOTSUPP as i32);
+const PAGE_MASK: u64 = b::PAGE_SIZE as u64 - 1;
+const SEGMENT_LIMIT: u64 = 1 << 30;
+const CPU_UNBOUND: i32 = b::wq_misc_consts_WORK_CPU_UNBOUND as i32;
+const DMA_ATTR: u64 = b::DMA_ATTR_SKIP_CPU_SYNC as u64;
+
+unsafe extern "C" {
+    fn nv_rs_rmapi_node_lock();
+    fn nv_rs_rmapi_node_unlock();
+    fn nv_rs_rmapi_dmabuf_unpin(node: *mut c_void, pin: *const MemoryPin);
+    static mut nv_rs_rmapi_state: *mut c_void;
+}
+
+struct Export {
+    next: *mut Export,
+    dmabuf: *mut b::dma_buf,
+    device: *mut b::pci_dev,
+    owner: u64,
+    client: u32,
+    gpu: u32,
+    total_objects: usize,
+    total_size: u64,
+    filled_size: u64,
+    allow_mmap: bool,
+    revoked: bool,
+    maps: usize,
+    extents: Table<Extent>,
+    pins: Table<MemoryPin>,
+}
+
+impl Export {
+    fn complete(&self) -> bool {
+        self.filled_size == self.total_size && self.pins.len() == self.total_objects
+    }
+}
+
+impl Drop for Export {
+    fn drop(&mut self) {
+        unsafe { b::pci_dev_put(self.device) };
+    }
+}
+
+struct Registry {
+    live: *mut Export,
+    deferred: *mut Export,
+    removing: *mut Removal,
+}
+
+// The registry mutex serializes its intrusive lists and export state.
+unsafe impl Send for Registry {}
+
+kernel::sync::global_lock! {
+    unsafe(uninit) static REGISTRY: Mutex<Registry> = Registry {
+        live: ptr::null_mut(),
+        deferred: ptr::null_mut(),
+        removing: ptr::null_mut(),
+    };
+}
+
+static mut UNPIN_WORK: Opaque<b::work_struct> = Opaque::uninit();
+
+fn work() -> *mut b::work_struct {
+    Opaque::cast_into(&raw const UNPIN_WORK)
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_vram_export_init() {
+    unsafe {
+        REGISTRY.init();
+        b::init_work_with_key(
+            work(),
+            Some(unpin_work),
+            false,
+            c"nv_rs_vram_export_unpin".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
+    }
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_vram_export_flush() {
+    unsafe { b::flush_work(work()) };
+}
+
+unsafe fn unlink(head: &mut *mut Export, export: *mut Export) {
+    let mut link = ptr::from_mut(head);
+    unsafe {
+        while !link.read().is_null() {
+            let entry = link.read();
+            if entry == export {
+                link.write((*entry).next);
+                (*entry).next = ptr::null_mut();
+                break;
+            }
+            link = &raw mut (*entry).next;
+        }
+    }
+}
+
+unsafe fn drop_pins(pins: Table<MemoryPin>) {
+    if pins.is_empty() {
+        return;
+    }
+    unsafe {
+        nv_rs_rmapi_node_lock();
+        let state = nv_rs_rmapi_state;
+        if !state.is_null() {
+            for pin in pins.iter() {
+                nv_rs_rmapi_dmabuf_unpin(state, pin);
+            }
+        }
+        nv_rs_rmapi_node_unlock();
+    }
+}
+
+unsafe extern "C" fn unpin_work(_: *mut b::work_struct) {
+    loop {
+        let entry = {
+            let mut registry = REGISTRY.lock();
+            let entry = registry.deferred;
+            if entry.is_null() {
+                return;
+            }
+            registry.deferred = unsafe { (*entry).next };
+            entry
+        };
+        let mut export = unsafe { KBox::from_raw(entry) };
+        unsafe { drop_pins(core::mem::take(&mut export.pins)) };
+    }
+}
+
+fn address(data: *mut b::dma_buf) -> *mut Export {
+    unsafe { (*data).priv_.cast() }
+}
+
+unsafe extern "C" fn release(dmabuf: *mut b::dma_buf) {
+    let entry = address(dmabuf);
+    let mut registry = REGISTRY.lock();
+    unsafe {
+        unlink(&mut registry.live, entry);
+        if (*entry).pins.is_empty() {
+            drop(registry);
+            drop(KBox::from_raw(entry));
+        } else {
+            (*entry).next = registry.deferred;
+            registry.deferred = entry;
+            b::queue_work_on(CPU_UNBOUND, b::system_percpu_wq, work());
+        }
+    }
+}
+
+unsafe extern "C" fn attach(
+    dmabuf: *mut b::dma_buf,
+    attachment: *mut b::dma_buf_attachment,
+) -> i32 {
+    if attachment.is_null() || unsafe { (*attachment).dev.is_null() } {
+        return EINVAL;
+    }
+    if !unsafe { (*attachment).peer2peer && b::dma_buf_attach_revocable(attachment) } {
+        return EOPNOTSUPP;
+    }
+    let _registry = REGISTRY.lock();
+    if unsafe { (*address(dmabuf)).revoked } {
+        ENODEV
+    } else {
+        0
+    }
+}
+
+unsafe extern "C" fn pin(_: *mut b::dma_buf_attachment) -> i32 {
+    0
+}
+unsafe extern "C" fn unpin(_: *mut b::dma_buf_attachment) {}
+
+fn segments(extents: &[Extent]) -> impl Iterator<Item = Extent> + '_ {
+    let mut index = 0;
+    let mut run = Extent {
+        physical: 0,
+        size: 0,
+    };
+    core::iter::from_fn(move || {
+        if run.size == 0 {
+            run = *extents.get(index)?;
+            index = index.wrapping_add(1);
+            while let Some(next) = extents.get(index) {
+                if run.physical.wrapping_add(run.size) != next.physical {
+                    break;
+                }
+                run.size = run.size.wrapping_add(next.size);
+                index = index.wrapping_add(1);
+            }
+        }
+        let segment = Extent {
+            physical: run.physical,
+            size: run.size.min(SEGMENT_LIMIT),
+        };
+        run.physical = run.physical.wrapping_add(segment.size);
+        run.size = run.size.wrapping_sub(segment.size);
+        Some(segment)
+    })
+}
+
+unsafe fn unmap_entries(
+    device: *mut b::device,
+    table: *mut b::sg_table,
+    count: u32,
+    direction: b::dma_data_direction,
+) {
+    unsafe {
+        let mut sg = (*table).sgl;
+        for _ in 0..count {
+            b::dma_unmap_resource(
+                device,
+                (*sg).dma_address,
+                (*sg).dma_length as usize,
+                direction,
+                DMA_ATTR as _,
+            );
+            sg = b::sg_next(sg);
+        }
+    }
+}
+
+unsafe extern "C" fn map(
+    attachment: *mut b::dma_buf_attachment,
+    direction: b::dma_data_direction,
+) -> *mut b::sg_table {
+    let _registry = REGISTRY.lock();
+    let entry = unsafe { &mut *address((*attachment).dmabuf) };
+    if entry.revoked || !unsafe { b::pci_device_is_present(entry.device) } {
+        return err_ptr(ENODEV);
+    }
+    if !entry.complete() {
+        return err_ptr(EINVAL);
+    }
+    let Some(maps) = entry.maps.checked_add(1) else {
+        return err_ptr(EINVAL);
+    };
+    let Some(total) = segments(entry.extents.as_slice()).try_fold(0u32, |n, _| n.checked_add(1))
+    else {
+        return err_ptr(EINVAL);
+    };
+    if total == 0 {
+        return err_ptr(EINVAL);
+    }
+    let Ok(mut table) = KBox::new(b::sg_table::default(), GFP_KERNEL) else {
+        return err_ptr(ENOMEM);
+    };
+    let rc = unsafe { b::sg_alloc_table(&raw mut *table, total, b::GFP_KERNEL) };
+    if rc != 0 {
+        return err_ptr(rc);
+    }
+    let device = unsafe { (*attachment).dev };
+    let mut sg = table.sgl;
+    let mut mapped = 0u32;
+    for segment in segments(entry.extents.as_slice()) {
+        let dma = unsafe {
+            b::dma_map_resource(
+                device,
+                segment.physical,
+                segment.size as usize,
+                direction,
+                DMA_ATTR as _,
+            )
+        };
+        if dma == u64::MAX {
+            unsafe {
+                unmap_entries(device, &raw mut *table, mapped, direction);
+                b::sg_free_table(&raw mut *table);
+            }
+            return err_ptr(EIO);
+        }
+        unsafe {
+            (*sg).dma_address = dma;
+            (*sg).dma_length = segment.size as u32;
+            sg = b::sg_next(sg);
+        }
+        mapped = mapped.wrapping_add(1);
+    }
+    table.nents = mapped;
+    entry.maps = maps;
+    KBox::into_raw(table)
+}
+
+unsafe extern "C" fn unmap(
+    attachment: *mut b::dma_buf_attachment,
+    table: *mut b::sg_table,
+    direction: b::dma_data_direction,
+) {
+    unsafe {
+        unmap_entries((*attachment).dev, table, (*table).nents, direction);
+        b::sg_free_table(table);
+        drop(KBox::from_raw(table));
+        let _registry = REGISTRY.lock();
+        let entry = &mut *address((*attachment).dmabuf);
+        entry.maps = entry.maps.saturating_sub(1);
+    }
+}
+
+unsafe extern "C" fn fault(vmf: *mut b::vm_fault) -> b::vm_fault_t {
+    let fault = unsafe { &(*vmf).__bindgen_anon_1 };
+    let vma = fault.vma;
+    let _registry = REGISTRY.lock();
+    let entry = unsafe { &*(*vma).vm_private_data.cast::<Export>() };
+    if !entry.revoked {
+        let mut offset = (fault.pgoff as u64).wrapping_shl(b::PAGE_SHIFT);
+        for piece in entry.extents.iter() {
+            if offset < piece.size {
+                return unsafe {
+                    b::vmf_insert_pfn(
+                        vma,
+                        fault.address,
+                        (piece.physical.wrapping_add(offset) >> b::PAGE_SHIFT) as usize,
+                    )
+                };
+            }
+            offset = offset.wrapping_sub(piece.size);
+        }
+    }
+    b::vm_fault_reason_VM_FAULT_SIGBUS
+}
+
+struct VmaOps(b::vm_operations_struct);
+// The callback table is immutable.
+unsafe impl Sync for VmaOps {}
+static VMA_OPS: VmaOps = VmaOps(b::vm_operations_struct {
+    fault: Some(fault),
+    ..unsafe { core::mem::MaybeUninit::zeroed().assume_init() }
+});
+
+unsafe extern "C" fn mmap(dmabuf: *mut b::dma_buf, vma: *mut b::vm_area_struct) -> i32 {
+    let raw = address(dmabuf);
+    let _registry = REGISTRY.lock();
+    let entry = unsafe { &*raw };
+    if !entry.allow_mmap {
+        return EPERM;
+    }
+    if entry.revoked {
+        return ENODEV;
+    }
+    unsafe {
+        let range = &(*vma).__bindgen_anon_1.__bindgen_anon_1;
+        let length = range.vm_end.wrapping_sub(range.vm_start);
+        let offset = ((*vma).vm_pgoff as u64).wrapping_shl(b::PAGE_SHIFT);
+        let flags = &raw mut (*vma).__bindgen_anon_2.flags.__vma_flags[0];
+        let current = flags.read();
+        if !entry.complete()
+            || current & b::VM_SHARED == 0
+            || length == 0
+            || entry
+                .total_size
+                .checked_sub(offset)
+                .is_none_or(|left| (length as u64) > left)
+        {
+            return EINVAL;
+        }
+        (*vma).vm_page_prot = b::pgprot_writecombine((*vma).vm_page_prot);
+        flags.write(current | b::VM_IO | b::VM_PFNMAP | b::VM_DONTEXPAND | b::VM_DONTDUMP);
+        (*vma).vm_ops = &raw const VMA_OPS.0;
+        (*vma).vm_private_data = raw.cast();
+    }
+    0
+}
+
+static OPS: SharedOps = SharedOps(b::dma_buf_ops {
+    attach: Some(attach),
+    detach: None,
+    pin: Some(pin),
+    unpin: Some(unpin),
+    map_dma_buf: Some(map),
+    unmap_dma_buf: Some(unmap),
+    release: Some(release),
+    begin_cpu_access: None,
+    end_cpu_access: None,
+    mmap: Some(mmap),
+    vmap: None,
+    vunmap: None,
+});
+
+fn remove_in_progress(registry: &Registry, device: *mut b::pci_dev) -> bool {
+    let mut cursor = registry.removing;
+    unsafe {
+        while let Some(entry) = cursor.as_ref() {
+            if entry.device == device {
+                return true;
+            }
+            cursor = entry.next;
+        }
+    }
+    false
+}
+
+fn batch_size(extents: &[Extent], available: u64) -> Option<u64> {
+    let mut size = 0u64;
+    for extent in extents {
+        if extent.size == 0
+            || (extent.size | extent.physical) & PAGE_MASK != 0
+            || extent.physical.checked_add(extent.size).is_none()
+        {
+            return None;
+        }
+        size = size.checked_add(extent.size)?;
+    }
+    (size != 0 && size <= available).then_some(size)
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_vram_export_create(batch: *const Batch) -> *mut b::dma_buf {
+    let batch = unsafe { &*batch };
+    let total_objects = batch.total_objects as usize;
+    if batch.device.is_null()
+        || total_objects == 0
+        || total_objects > MAX_OBJECTS
+        || batch.pin_count == 0
+        || batch.pin_count > total_objects
+        || batch.extent_count == 0
+        || batch.extent_count > MAX_EXTENTS
+        || batch.total_size & PAGE_MASK != 0
+    {
+        return err_ptr(EINVAL);
+    }
+    let extents = unsafe { slice::from_raw_parts(batch.extents, batch.extent_count) };
+    let pins = unsafe { slice::from_raw_parts(batch.pins, batch.pin_count) };
+    let Some(size) = batch_size(extents, batch.total_size) else {
+        return err_ptr(EINVAL);
+    };
+    if batch.pin_count == total_objects && size != batch.total_size {
+        return err_ptr(EINVAL);
+    }
+
+    let mut entry = Export {
+        next: ptr::null_mut(),
+        dmabuf: ptr::null_mut(),
+        device: unsafe { b::pci_dev_get(batch.device) },
+        owner: batch.owner,
+        client: batch.client,
+        gpu: batch.gpu,
+        total_objects,
+        total_size: batch.total_size,
+        filled_size: size,
+        allow_mmap: batch.allow_mmap,
+        revoked: false,
+        maps: 0,
+        extents: Table::new(),
+        pins: Table::new(),
+    };
+    if entry.extents.extend_from_slice(extents).is_err()
+        || entry.pins.extend_from_slice(pins).is_err()
+    {
+        return err_ptr(ENOMEM);
+    }
+    let Ok(private) = KBox::new(entry, GFP_KERNEL) else {
+        return err_ptr(ENOMEM);
+    };
+    let mut registry = REGISTRY.lock();
+    if remove_in_progress(&registry, batch.device) {
+        return err_ptr(ENODEV);
+    }
+    let raw = KBox::into_raw(private);
+    let info = b::dma_buf_export_info {
+        exp_name: c"nvidia_rs".as_ptr().cast(),
+        owner: &raw mut b::__this_module,
+        ops: &raw const OPS.0,
+        size: batch.total_size as usize,
+        flags: (b::O_RDWR | b::O_CLOEXEC) as i32,
+        resv: ptr::null_mut(),
+        priv_: raw.cast(),
+    };
+    let dmabuf = unsafe { b::dma_buf_export(&info) };
+    if is_err(dmabuf) {
+        unsafe { drop(KBox::from_raw(raw)) };
+    } else {
+        unsafe {
+            (*raw).dmabuf = dmabuf;
+            (*raw).next = registry.live;
+        }
+        registry.live = raw;
+    }
+    dmabuf
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_vram_export_append(fd: i32, index: u32, batch: *const Batch) -> i32 {
+    let batch = unsafe { &*batch };
+    let dmabuf = unsafe { b::dma_buf_get(fd) };
+    if is_err(dmabuf) {
+        return dmabuf as isize as i32;
+    }
+    let result = (|| {
+        if unsafe { (*dmabuf).ops } != &raw const OPS.0 {
+            return Err(EINVAL);
+        }
+        let _registry = REGISTRY.lock();
+        let entry = unsafe { &mut *address(dmabuf) };
+        if entry.revoked {
+            return Err(ENODEV);
+        }
+        if entry.device != batch.device
+            || entry.owner != batch.owner
+            || entry.client != batch.client
+            || entry.gpu != batch.gpu
+            || entry.pins.len() != index as usize
+            || entry.total_objects != batch.total_objects as usize
+            || batch.pin_count == 0
+            || batch.pin_count > entry.total_objects.saturating_sub(entry.pins.len())
+            || batch.extent_count > MAX_EXTENTS.saturating_sub(entry.extents.len())
+        {
+            return Err(EINVAL);
+        }
+        let extents = unsafe { slice::from_raw_parts(batch.extents, batch.extent_count) };
+        let pins = unsafe { slice::from_raw_parts(batch.pins, batch.pin_count) };
+        let size =
+            batch_size(extents, entry.total_size.wrapping_sub(entry.filled_size)).ok_or(EINVAL)?;
+        let filled = entry.filled_size.wrapping_add(size);
+        if entry.pins.len().wrapping_add(pins.len()) == entry.total_objects
+            && filled != entry.total_size
+        {
+            return Err(EINVAL);
+        }
+        entry.extents.reserve(extents.len()).map_err(|_| ENOMEM)?;
+        entry.pins.reserve(pins.len()).map_err(|_| ENOMEM)?;
+        entry
+            .extents
+            .extend_from_slice(extents)
+            .map_err(|_| ENOMEM)?;
+        entry.pins.extend_from_slice(pins).map_err(|_| ENOMEM)?;
+        entry.filled_size = filled;
+        Ok(())
+    })();
+    unsafe { b::dma_buf_put(dmabuf) };
+    result.err().unwrap_or(0)
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_vram_export_remove(device: *mut b::pci_dev, removal: *mut Removal) {
+    let mut revoking = ptr::null_mut();
+    {
+        let mut registry = REGISTRY.lock();
+        unsafe {
+            removal.write(Removal {
+                device,
+                next: registry.removing,
+            })
+        };
+        registry.removing = removal;
+        let mut cursor = registry.live;
+        while !cursor.is_null() {
+            unsafe {
+                let next = (*cursor).next;
+                if (*cursor).device == device {
+                    (*cursor).revoked = true;
+                    let dmabuf = (*cursor).dmabuf;
+                    if !b::get_file_active(&raw mut (*dmabuf).file).is_null() {
+                        unlink(&mut registry.live, cursor);
+                        (*cursor).next = revoking;
+                        revoking = cursor;
+                    }
+                }
+                cursor = next;
+            }
+        }
+    }
+
+    // Faults refuse revoked exports. Invalidate every CPU VMA before waiting for importers.
+    let mut cursor = revoking;
+    while !cursor.is_null() {
+        unsafe {
+            let file = (*(*cursor).dmabuf).file;
+            b::unmap_mapping_range((*file).f_mapping, 0, 0, 1);
+            cursor = (*cursor).next;
+        }
+    }
+
+    cursor = revoking;
+    while !cursor.is_null() {
+        unsafe {
+            let dmabuf = (*cursor).dmabuf;
+            let resv = (*dmabuf).resv;
+            b::ww_mutex_lock(&raw mut (*resv).lock, ptr::null_mut());
+            b::dma_buf_invalidate_mappings(dmabuf);
+            b::ww_mutex_unlock(&raw mut (*resv).lock);
+            cursor = (*cursor).next;
+        }
+    }
+
+    while !revoking.is_null() {
+        unsafe {
+            let dmabuf = (*revoking).dmabuf;
+            let next = (*revoking).next;
+            b::dma_resv_wait_timeout(
+                (*dmabuf).resv,
+                b::dma_resv_usage_DMA_RESV_USAGE_BOOKKEEP,
+                false,
+                isize::MAX as usize,
+            );
+            loop {
+                let registry = REGISTRY.lock();
+                let idle = (*revoking).maps == 0;
+                drop(registry);
+                if idle {
+                    break;
+                }
+                b::msleep(1);
+            }
+            let pins = {
+                let _registry = REGISTRY.lock();
+                core::mem::take(&mut (*revoking).pins)
+            };
+            drop_pins(pins);
+            b::dma_buf_put(dmabuf);
+            revoking = next;
+        }
+    }
+
+    // For files whose last reference was already dropping, wait for release to queue their pins.
+    loop {
+        let registry = REGISTRY.lock();
+        let mut cursor = registry.live;
+        unsafe {
+            while !cursor.is_null() && (*cursor).device != device {
+                cursor = (*cursor).next;
+            }
+        }
+        drop(registry);
+        if cursor.is_null() {
+            break;
+        }
+        unsafe { b::msleep(1) };
+    }
+    nv_rs_vram_export_flush();
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_vram_export_remove_done(removal: *mut Removal) {
+    let mut registry = REGISTRY.lock();
+    let mut link = &raw mut registry.removing;
+    unsafe {
+        while !link.read().is_null() {
+            let entry = link.read();
+            if entry == removal {
+                link.write((*entry).next);
+                break;
+            }
+            link = &raw mut (*entry).next;
+        }
+    }
+}

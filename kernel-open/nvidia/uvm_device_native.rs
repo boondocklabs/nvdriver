@@ -30,7 +30,30 @@ const MM_INITIALIZE: u32 = 0x4b;
 const INLINE_IOCTL_WORDS: usize = 8;
 const SHARED_RW: bindings::vm_flags_t = flags::SHARED | flags::READ | flags::WRITE;
 
+const EXPORT_VRAM: u32 = 0x4e52_0001;
+
+#[repr(C)]
+struct VramReply {
+    buffer: *mut bindings::dma_buf,
+    fd: i32,
+}
+
+#[repr(C)]
+struct VramRequest {
+    va: u64,
+    size: u64,
+    flags: u32,
+    fd: i32,
+    status: u32,
+    rm_fd: i32,
+}
+
 unsafe extern "C" {
+    fn nv_rs_uvm_file_external_object(file: *mut c_void, va: u64, size: u64,
+        client: *mut u32, object: *mut u32, offset: *mut u64) -> i32;
+    fn nv_rs_rmapi_export_vram_object(fd: i32, client: u32, object: u32, offset: u64, size: u64,
+        allow_mmap: bool, status: *mut u32, reply: *mut VramReply) -> i32;
+    fn nv_rs_vram_export_reply(reply: *mut VramReply, delivered: bool);
     fn nv_rs_uvm_dma_lock_init();
     fn nv_rs_uvm_file_size() -> usize;
     fn nv_rs_uvm_file_align() -> usize;
@@ -205,12 +228,49 @@ unsafe extern "C" fn release(_: *mut bindings::inode, file: *mut bindings::file)
     0
 }
 
+fn export_vram(handle: *mut Handle, arg: c_ulong) -> c_long {
+    let user = ptr::without_provenance_mut::<c_void>(arg as usize);
+    let mut request = MaybeUninit::<VramRequest>::uninit();
+    if unsafe { bindings::copy_from_user(request.as_mut_ptr().cast(), user, size_of::<VramRequest>()) } != 0 {
+        return -(bindings::EFAULT as c_long);
+    }
+    let mut request = unsafe { request.assume_init() };
+    let mut reply = VramReply { buffer: ptr::null_mut(), fd: -1 };
+    request.fd = -1;
+    request.status = 0x1f;
+    if request.flags & !1 == 0 {
+        let (mut client, mut object, mut offset) = (0, 0, 0);
+        let rc = {
+            let _lock = match UvmGuard::interruptible() {
+                Ok(lock) => lock,
+                Err(error) => return error as c_long,
+            };
+            unsafe {
+                nv_rs_uvm_file_external_object((*handle).0, request.va, request.size,
+                    &mut client, &mut object, &mut offset)
+            }
+        };
+        if rc == 0 {
+            let fd = unsafe { nv_rs_rmapi_export_vram_object(request.rm_fd, client, object,
+                offset, request.size, request.flags & 1 != 0, &mut request.status, &mut reply) };
+            if fd == -(bindings::ERESTARTSYS as i32) { return fd as c_long; }
+            if fd >= 0 { request.fd = fd; }
+        } else {
+            request.status = 0x1e;
+        }
+    }
+    let copied = unsafe { bindings::copy_to_user(user, (&raw const request).cast(), size_of::<VramRequest>()) } == 0;
+    unsafe { nv_rs_vram_export_reply(&mut reply, copied) };
+    if copied { 0 } else { -(bindings::EFAULT as c_long) }
+}
+
 unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ulong) -> c_long {
     // SAFETY: The VFS holds a reference to file through this call.
     let handle = unsafe { (*file).private_data.cast::<Handle>() };
     if handle.is_null() {
         return -(bindings::EBADFD as c_long);
     }
+    if command == EXPORT_VRAM { return export_vram(handle, arg); }
     let mut size = 0;
     let route = unsafe { nv_rs_uvm_route_size(command, &mut size) };
     if route < 0 {
