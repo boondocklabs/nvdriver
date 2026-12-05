@@ -26,6 +26,7 @@ int nv_rs_firmware_probe(struct nv_rs_pci *pci, const char *name);
 int nv_rs_firmware_request_nowarn(struct nv_rs_pci *pci, const char *name, const u8 **data,
                                   size_t *size, void **handle);
 void nv_rs_gp100_plan_default_log(struct nv_rs_pci *pci, u32 reason, u32 a, u32 b);
+void nv_rs_vram_arena_full_log(struct nv_rs_pci *pci, u32 used_kib, u32 left_kib, u32 request);
 void nv_rs_gp100_runtime_fallback_log(struct nv_rs_pci *pci, u32 reason, u32 a, u32 b, u32 c,
                                       const char *name);
 void nv_rs_gp100_limit_log(struct nv_rs_pci *pci, u32 event, u32 a, u32 b, u32 c);
