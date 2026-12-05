@@ -14,6 +14,11 @@ bool nv_rs_pci_get(struct nv_rs_pci *pci);
 void nv_rs_pci_put(struct nv_rs_pci *pci);
 struct device *nv_rs_pci_device(struct nv_rs_pci *pci);
 void *nv_rs_pci_pdev(struct nv_rs_pci *pci);
+#ifndef NV_RS_PCI_HOST_FIXTURE
+u64 nv_rs_pci_gsp_task_size(void);
+u32 nv_rs_pci_gsp_domain(struct nv_rs_pci *pci);
+bool nv_rs_pci_gsp_is_primary(struct nv_rs_pci *pci);
+#endif
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci);
 /* Internal mapping metadata only. Caller retains the PCI lease throughout use;
  * mapped is this driver's kernel mapping, never a userspace-visible address. */

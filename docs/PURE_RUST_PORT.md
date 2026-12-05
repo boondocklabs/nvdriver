@@ -54,6 +54,12 @@ read-only sysfs permissions. QEMU exercises both global names, numeric
 truncation, duplicate and malformed keys, and raw string reads. The prior C
 implementation remains an offline host fixture.
 
+The GSP Linux services now use Rust for module options, logging, clocks, PCI
+configuration and system information, and ACPI result decoding. The PCI owner
+still provides three Linux queries for task size, PCI domain, and primary
+display selection. QEMU exercises the PCI wire fields, clock selectors, ACPI
+buffer bounds, and writable route-trace parameter.
+
 The coherent PCI DMA adapter now uses Rust for leases, token and slot
 ownership, mapping validation, and the Linux DMA barriers. QEMU checks live-slot
 close, duplicate mapping, mapped release, and zero-filled coherent memory. The
@@ -118,6 +124,11 @@ The IRQ port repeated those checks in `vfio-irq` with module SHA-256
 `0ea28c402755ba681f1150ec23ace8007f632cd8918578afa38f2eb515a3de44`.
 The coherent DMA port repeated those checks in `vfio-dma` with module SHA-256
 `a97b1c8b157fa1704f854c291693767738c4973e65081a61dece30b896cfaf9c`.
+The GSP services port booted GSP-RM and repeated those checks in `vfio-gsp`
+with module SHA-256
+`138bf04be81d58edd9f07eedd427a34dabd93e5d7ec17b2060e82874aa5ae594`.
+The guest reported a primary display, but the firmware returned no valid
+`_DOD`, JT, or Optimus method data on this hardware configuration.
 Display, fan operation and sustained load still require separate tests.
 
 ## Migration order

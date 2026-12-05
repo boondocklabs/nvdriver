@@ -347,6 +347,49 @@ static void registry_native_check(void)
  CHECK(!nv_rs_registry_close(registry));
 }
 
+struct gsp_test_pci_info {
+ u64 bar[6], bar_len[6];
+ u32 io_bars;
+ u16 vendor, device, subsystem_vendor, subsystem_device;
+ u8 revision, flr_supported, bar0_64b, behind_bridge;
+ u32 dev_id;
+ u64 max_user_va, page_size;
+ u32 domain, link_cap;
+ u8 is_passthru, padding[7];
+};
+extern int nv_rs_ga10x_pci_info(struct nv_rs_pci *, struct gsp_test_pci_info *);
+extern int nv_rs_ga10x_cfg_read32(struct nv_rs_pci *, u32, u32 *);
+extern void nv_rs_ga10x_fill_acpi_sysinfo(struct nv_rs_pci *, u8 *, u32);
+extern u64 nv_rs_os_cpu_clock(u32);
+extern bool nv_rs_ga10x_route_trace(void);
+
+static noinline void gsp_services_check(struct nv_rs_pci *pci, struct pci_dev *pdev)
+{
+ struct gsp_test_pci_info info;
+ u32 id;
+ u8 image[0x3a8];
+
+ CHECK(nv_rs_ga10x_route_trace());
+ CHECK(!nv_rs_ga10x_pci_info(pci, &info));
+ CHECK(info.vendor == pdev->vendor && info.device == pdev->device &&
+       info.dev_id == pci_dev_id(pdev));
+ CHECK(info.bar[0] == pci_resource_start(pdev, 0) &&
+       info.bar_len[0] == pci_resource_len(pdev, 0));
+ CHECK(info.domain == pci_domain_nr(pdev->bus) &&
+       info.max_user_va == TASK_SIZE && info.page_size == PAGE_SIZE);
+ CHECK(!nv_rs_ga10x_cfg_read32(pci, PCI_VENDOR_ID, &id) &&
+       id == (pdev->vendor | (u32)pdev->device << 16));
+ CHECK(nv_rs_os_cpu_clock(1) > 0 && nv_rs_os_cpu_clock(3) > 0 &&
+       nv_rs_os_cpu_clock(4) == 0);
+ CHECK(IS_ENABLED(CONFIG_X86) ? nv_rs_os_cpu_clock(2) > 0 : nv_rs_os_cpu_clock(2) == 0);
+ memset(image, 0xa5, sizeof(image));
+ nv_rs_ga10x_fill_acpi_sysinfo(pci, image, sizeof(image) - 1);
+ CHECK(!memchr_inv(image, 0xa5, sizeof(image)));
+ memset(image, 0, sizeof(image));
+ nv_rs_ga10x_fill_acpi_sysinfo(pci, image, sizeof(image));
+ CHECK(image[0x380] == nv_rs_pci_gsp_is_primary(pci));
+}
+
 static int probe(struct pci_dev*pdev,const struct pci_device_id*id)
 {
  struct test_device t;struct nv_rs_dma_context*dma;struct nv_rs_dma_backing b;struct nv_rs_dma_mapping m;struct nv_rs_irq*irq;
@@ -362,6 +405,7 @@ static int probe(struct pci_dev*pdev,const struct pci_device_id*id)
  struct nv_rs_irq_ops ops={mask,unmask,top,thread};u8 data[64],result[64];u32 value;unsigned int i,mode;bool translated;struct iommu_domain *domain;(void)id;
  memset(&t,0,sizeof(t));init_completion(&t.interrupt);CHECK(!nv_rs_pci_open(pdev,&t.pci));
  registry_native_check();
+ gsp_services_check(t.pci, pdev);
  {
   u32 status=0xcafe;
   u8 byte=0x5a;

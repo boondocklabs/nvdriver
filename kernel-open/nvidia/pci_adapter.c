@@ -908,3 +908,25 @@ void nv_rs_pci_pmu_dmem_unlock(struct nv_rs_pci *p, unsigned long flags)
 {
     raw_spin_unlock_irqrestore(&p->pmu_dmem_irq, flags);
 }
+
+#ifndef NV_RS_PCI_HOST_FIXTURE
+/* Architecture-specific Linux queries for the GSP system-info image. */
+u64 nv_rs_pci_gsp_task_size(void)
+{
+    return TASK_SIZE;
+}
+
+u32 nv_rs_pci_gsp_domain(struct nv_rs_pci *pci)
+{
+    return (u32)pci_domain_nr(pci->pdev->bus);
+}
+
+bool nv_rs_pci_gsp_is_primary(struct nv_rs_pci *pci)
+{
+#ifdef NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
+    return video_is_primary_device(&pci->pdev->dev);
+#else
+    return vga_default_device() == pci->pdev;
+#endif
+}
+#endif

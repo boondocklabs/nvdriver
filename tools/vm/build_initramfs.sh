@@ -91,8 +91,13 @@ for irq_mode in 2 4; do
     else
         set -- NVreg_EnableMSI=1 'registry_dwords=Probe=0x100000013tail;Dup=1;dup=2;Bad=1=2' 'NVreg_RegistryDwordsPerDevice=pci=0000:00:01.0;EnableMSI=0'
     fi
-    if insmod /test.ko irq_allowed=$irq_mode "$@"; then
+    if insmod /test.ko irq_allowed=$irq_mode gsp_route_trace=Y "$@"; then
         echo NV_RS_VM_MODULE_LOADED_$irq_mode
+        trace=/sys/module/nv_rs_edu_test/parameters/gsp_route_trace
+        if [ "$(cat "$trace")" != Y ] || ! printf 'N\n' > "$trace" ||
+           [ "$(cat "$trace")" != N ]; then
+            echo NV_RS_VM_FAIL GSP route parameter read/write
+        fi
         # RM API control and device nodes from userspace (tests/vm/rmapi_user_test.c).
         /rmapi_test || echo NV_RS_VM_RMAPI_FAIL exit $?
         if rmmod nv_rs_edu_test; then echo NV_RS_VM_CLEAN_UNLOAD_$irq_mode; else echo NV_RS_VM_UNLOAD_FAIL_$irq_mode; fi
