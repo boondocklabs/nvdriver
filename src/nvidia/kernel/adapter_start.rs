@@ -2324,7 +2324,8 @@ fn park_legacy_runtime(
                     if nv_rs_rmapi_node_trylock() != 0 {
                         // Or from NVIDIA's firmware (`gp100_pmgr`): one status GET while the plan
                         // holds, under the node mutex (it also guards the PRAMIN window).
-                        let pmgr_mw = hold.as_deref_mut().and_then(|hold| hold.power());
+                        let cap_mw = crate::rmapi_node::gp100_power_cap(pci);
+                        let pmgr_mw = hold.as_deref_mut().and_then(|hold| hold.power(cap_mw));
                         let power_mw = pmgr_mw.or(power_mw);
                         crate::rmapi_node::update_live_telemetry(pci, 0, None, power_mw, None);
                         nv_rs_rmapi_node_unlock();

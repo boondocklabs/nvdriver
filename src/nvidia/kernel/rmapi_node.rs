@@ -2031,6 +2031,21 @@ pub(crate) unsafe fn gp100_clock_limit(pci: *mut core::ffi::c_void) -> Option<u3
     }
 }
 
+/// GP100 power cap (`gp100_pwr_cap`): the power limit `nvidia-smi -pl` set for the GPU at
+/// `pci` when it is below the board's default (`gp100_power_cap::active_cap`); None otherwise,
+/// or when the plan is not marked held. The caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gp100_power_cap(pci: *mut core::ffi::c_void) -> Option<u32> {
+    unsafe {
+        let facts = facts_of(pci)?;
+        if !facts.gp100_plan {
+            return None;
+        }
+        let limits = nv_rs_core::rmapi::nvml_ctrl::GP100_PWR_LIMITS;
+        nv_rs_core::gpu::gp100_power_cap::active_cap(facts.power_limit_mw, limits.default_mw)
+    }
+}
+
 /// GP100 clock plan: `plan` true while the runtime's hold runs (the vpstate controls are then
 /// answered and their limit followed), `held` the held rung's clocks (kHz of the doubled
 /// clocks, GPC2, XBAR2, LTC2, SYS2), which nvidia-smi shows halved (graphics and SM from GPC2,

@@ -2272,7 +2272,17 @@ impl Gp100Hold<'_, '_> {
     /// Board power (mW) from NVIDIA's firmware (`gp100_pmgr`: one status GET under the register
     /// lock and the PRAMIN window, `Rtos::pmgr_power`); None when not holding, PMGR is not
     /// loaded, or the reading is outside 0..=300 W.
-    pub(crate) fn power(&mut self) -> Option<u32> {
+    /// With `gp100_pwr_cap`, the reading then goes to the power cap governor with `cap_mw`
+    /// (`Rtos::cap_tick`; the limit `nvidia-smi -pl` set, None at the default).
+    pub(crate) fn power(&mut self, cap_mw: Option<u32>) -> Option<u32> {
+        let power = self.pmgr_power();
+        if self.holding() {
+            self.rtos.cap_tick(cap_mw, power);
+        }
+        power
+    }
+
+    fn pmgr_power(&mut self) -> Option<u32> {
         if !self.holding() {
             return None;
         }
