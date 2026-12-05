@@ -2203,11 +2203,23 @@ impl Gp100Hold<'_, '_> {
         !self.aperture_lost && self.rtos.holding()
     }
 
-    /// One tick (`Rtos::hold_tick`) under the register lock and the PRAMIN window.
-    pub(crate) fn tick(&mut self) {
+    /// The GPC clock of the rung held (kHz of the doubled clock; None: not holding, or the
+    /// PRAMIN window was lost and the state is not known).
+    pub(crate) fn held_khz(&self) -> Option<u32> {
+        if self.aperture_lost {
+            return None;
+        }
+        self.rtos.held_khz()
+    }
+
+    /// One tick (`Rtos::hold_tick`) under the register lock and the PRAMIN window, with the
+    /// application clock limit in force (kHz of the doubled GPC clock; None: none), which the
+    /// tick follows (`Rtos::follow_limit`).
+    pub(crate) fn tick(&mut self, clock_limit: Option<u32>) {
         if !self.holding() {
             return;
         }
+        self.rtos.set_clock_limit(clock_limit);
         let pci = self.lease.pci_token();
         let Ok(mut guard) = (unsafe { self.lease.lock_register_io() }) else {
             return;

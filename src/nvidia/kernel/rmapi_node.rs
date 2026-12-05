@@ -1997,6 +1997,59 @@ pub(crate) unsafe fn publish_temperature_only(pci: *mut core::ffi::c_void) {
     }
 }
 
+/// The facts of the GPU at `pci` (None: no node, no GPU id, no facts). The caller holds the
+/// RM API node's lock (or the API lock before the first client, as `update_live_telemetry`).
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn facts_of(pci: *mut core::ffi::c_void) -> Option<&'static mut GpuFacts> {
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+        }
+        let node_ptr = RMAPI_NODE_PTR;
+        if pci.is_null() || node_ptr.is_null() {
+            return None;
+        }
+        let gpu_id = nv_rs_pci_gpu_id(pci);
+        if gpu_id == u32::MAX {
+            return None;
+        }
+        (*node_ptr).gpus.facts_mut(gpu_id)
+    }
+}
+
+/// GP100 clock plan: the application clock limit the vpstate controls set for the GPU at
+/// `pci` (kHz of the doubled GPC clock; None: none, or the plan is not marked held). The
+/// caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gp100_clock_limit(pci: *mut core::ffi::c_void) -> Option<u32> {
+    unsafe {
+        let facts = facts_of(pci)?;
+        if !facts.gp100_plan {
+            return None;
+        }
+        facts.gp100_app_clock.limit_khz()
+    }
+}
+
+/// GP100 clock plan: `plan` true while the runtime's hold runs (the vpstate controls are then
+/// answered and their limit followed), `held_khz` the held rung's GPC clock (kHz of the doubled
+/// clock), which nvidia-smi shows halved as the graphics and SM clock; None: not known (N/A).
+/// The caller holds the RM API node's lock (or the API lock before the first client).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gp100_plan_state(
+    pci: *mut core::ffi::c_void,
+    plan: bool,
+    held_khz: Option<u32>,
+) {
+    unsafe {
+        let Some(facts) = facts_of(pci) else {
+            return;
+        };
+        facts.gp100_plan = plan;
+        facts.live_gpc_khz = held_khz.map_or(0, nv_rs_core::gpu::gp100_app_clock::shown_khz);
+    }
+}
+
 pub(crate) unsafe fn update_live_telemetry(
     pci: *mut core::ffi::c_void,
     mclk_khz: u32,
@@ -2393,6 +2446,13 @@ pub(crate) unsafe fn deactivate_runtime_checked(
                 let node = &mut *node_ptr;
                 if let Some(facts) = node.gpus.facts_mut(gpu_id) {
                     facts.video = None;
+                    // GP100: the clock plan's hold ends with the runtime; the vpstate controls
+                    // go back to the answers without the plan and the graphics clock to N/A
+                    // (`gp100_plan_state`). The application clock asked for is kept.
+                    if facts.is_gp100() {
+                        facts.gp100_plan = false;
+                        facts.live_gpc_khz = 0;
+                    }
                     if gp107 {
                         facts.gr_fs = None;
                     }

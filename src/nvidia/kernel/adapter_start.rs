@@ -2332,11 +2332,14 @@ fn park_legacy_runtime(
                     nv_rs_rmapi_node_unlock();
                 }
             }
-            // GP100 step 15: the held rung's time limit and guard latch, at every wake (at
-            // least once a second), under the node mutex that also guards the PRAMIN window.
+            // GP100 step 15: the held rung's time limit and guard latch, and the application
+            // clock limit the vpstate controls set (`nvidia-smi -ac`), at every wake (at least
+            // once a second), under the node mutex that also guards the PRAMIN window. The
+            // facts then show the rung held (graphics clock; N/A once the hold ended).
             if let Some(hold) = hold.as_deref_mut() {
                 if hold.holding() && nv_rs_rmapi_node_trylock() != 0 {
-                    hold.tick();
+                    hold.tick(crate::rmapi_node::gp100_clock_limit(pci));
+                    crate::rmapi_node::gp100_plan_state(pci, true, hold.held_khz());
                     nv_rs_rmapi_node_unlock();
                 }
             }
@@ -2378,6 +2381,13 @@ fn serve_gp107_runtime(
         if gp100 {
             crate::gp100_events::start(pci);
         }
+        // GP100 with the clock plan held: answer the vpstate controls and show the held rung
+        // from the first client on (the park loop's ticks keep both current).
+        let held = hold.as_deref().filter(|hold| hold.holding()).map(|hold| hold.held_khz());
+        if let Some(khz) = held {
+            crate::rmapi_node::gp100_plan_state(pci, true, khz);
+        }
+        // `deactivate_runtime_checked` clears both under the node lock.
         let stopped = park_legacy_runtime(pci, clock, hold);
         if gp100 {
             crate::gp100_events::stop(pci);
