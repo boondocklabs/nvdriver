@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: MIT
+//! CPU backing for stock UVM allocations.
+
+use super::{
+    abi::{self, *},
+    handle, pointer,
+};
+use core::{
+    alloc::Layout,
+    ffi::c_void,
+    pin::Pin,
+    ptr::{self, NonNull},
+};
+use kernel::{
+    alloc::{
+        Allocator, NumaNode,
+        allocator::KVmalloc,
+        flags::{__GFP_ZERO, GFP_KERNEL},
+    },
+    bindings as b,
+};
+
+const MAX_ALLOCATIONS: usize = 1024;
+const NO_MEMORY: NV_STATUS = 0x51;
+pub(super) const PAGE_SIZE: usize = b::PAGE_SIZE;
+
+unsafe extern "C" {
+    fn nv_rs_uvm_iface_memory_alloc_fb(
+        space: u64,
+        length: u64,
+        gpu_va: *mut u64,
+        info: *mut c_void,
+    ) -> u32;
+    fn nv_rs_uvm_iface_memory_alloc_sys(
+        space: u64,
+        length: u64,
+        pages: *const u64,
+        count: u64,
+        gpu_va: *mut u64,
+        info: *mut c_void,
+    ) -> u32;
+    fn nv_rs_uvm_iface_memory_free(space: u64, gpu_va: u64);
+    fn nv_rs_uvm_iface_memory_cpu_map(space: u64, gpu_va: u64, length: u64, cpu: *mut u64) -> u32;
+}
+
+pub(super) fn page_align(size: usize) -> Option<usize> {
+    size.checked_add(PAGE_SIZE - 1)
+        .map(|rounded| rounded & !(PAGE_SIZE - 1))
+}
+
+pub(super) fn direct_phys(cpu: *const c_void) -> u64 {
+    let base = unsafe { ptr::read_volatile(&raw const b::page_offset_base) };
+    cpu.addr().wrapping_sub(base) as u64
+}
+
+struct Buffer {
+    ptr: NonNull<u8>,
+}
+
+// The buffer is exclusively owned by one allocation or by the locked table.
+unsafe impl Send for Buffer {}
+
+impl Buffer {
+    fn allocate(size: usize, flags: kernel::alloc::Flags) -> Option<Self> {
+        let layout = Layout::from_size_align(size, 1).ok()?;
+        let ptr = KVmalloc::alloc(layout, flags, NumaNode::NO_NODE)
+            .ok()?
+            .cast();
+        Some(Self { ptr })
+    }
+
+    fn cpu(&self) -> *mut c_void {
+        self.ptr.as_ptr().cast()
+    }
+
+    fn page_phys(&self, index: usize) -> u64 {
+        let page = unsafe { self.ptr.as_ptr().add(index << b::PAGE_SHIFT) }.cast();
+        if unsafe { b::is_vmalloc_addr(page) } {
+            (unsafe { b::vmalloc_to_pfn(page) } as u64) << b::PAGE_SHIFT
+        } else {
+            direct_phys(page)
+        }
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        unsafe { b::kvfree(self.cpu().cast_const()) };
+    }
+}
+
+struct Allocation {
+    space: u64,
+    address: u64,
+    buffer: Buffer,
+}
+
+kernel::sync::global_lock! {
+    unsafe(uninit) static ALLOCATIONS: Mutex<[Option<Allocation>; MAX_ALLOCATIONS]> =
+        [const { None }; MAX_ALLOCATIONS];
+}
+
+pub(super) fn init() {
+    unsafe { ALLOCATIONS.init() };
+}
+
+pub(super) fn drain() {
+    for slot in ALLOCATIONS.lock().iter_mut() {
+        *slot = None;
+    }
+}
+
+fn store(space: u64, address: u64, buffer: Buffer) -> bool {
+    let mut allocations = ALLOCATIONS.lock();
+    let Some(slot) = allocations.iter_mut().find(|slot| slot.is_none()) else {
+        return false;
+    };
+    *slot = Some(Allocation {
+        space,
+        address,
+        buffer,
+    });
+    true
+}
+
+fn find(space: u64, address: u64) -> Option<*mut c_void> {
+    ALLOCATIONS
+        .lock()
+        .iter()
+        .flatten()
+        .find(|entry| entry.space == space && entry.address == address)
+        .map(|entry| entry.buffer.cpu())
+}
+
+fn remove(space: u64, address: u64) -> Option<Allocation> {
+    ALLOCATIONS
+        .lock()
+        .iter_mut()
+        .find(|slot| {
+            slot.as_ref()
+                .is_some_and(|entry| entry.space == space && entry.address == address)
+        })
+        .and_then(Option::take)
+}
+
+uvm_abi! {
+    fn nvUvmInterfaceMemoryAllocFB(space: uvmGpuAddressSpaceHandle, length: NvLength, gpu: *mut UvmGpuPointer, info: *mut UvmGpuAllocInfo) -> NV_STATUS {
+        let space = handle(space);
+        let status = unsafe { nv_rs_uvm_iface_memory_alloc_fb(space, length, gpu, info.cast()) };
+        if status == NV_OK && !gpu.is_null() && length != 0 {
+            let address = unsafe { gpu.read() };
+            if !Buffer::allocate(length as usize, GFP_KERNEL | __GFP_ZERO).is_some_and(|buffer| store(space, address, buffer)) {
+                unsafe { nv_rs_uvm_iface_memory_free(space, address) };
+                return NO_MEMORY;
+            }
+        }
+        trace!("MemoryAllocFB(vas={:#x}, len={:#x}) -> st={:#x} va={:#x}", space, length, status,
+            if status != NV_OK || gpu.is_null() { 0 } else { unsafe { gpu.read() } });
+        status
+    }
+}
+
+uvm_abi! {
+    fn nvUvmInterfaceMemoryAllocSys(space: uvmGpuAddressSpaceHandle, length: NvLength, gpu: *mut UvmGpuPointer, info: *mut UvmGpuAllocInfo) -> NV_STATUS {
+        let space = handle(space);
+        if length == 0 {
+            return unsafe { nv_rs_uvm_iface_memory_alloc_sys(space, 0, ptr::null(), 0, gpu, info.cast()) };
+        }
+        let Some(rounded) = page_align(length as usize) else {
+            return NV_ERR_INVALID_ARGUMENT;
+        };
+        let count = rounded >> b::PAGE_SHIFT;
+        let Some(buffer) = Buffer::allocate(rounded, GFP_KERNEL | __GFP_ZERO) else {
+            return NO_MEMORY;
+        };
+        let Some(pages) = Buffer::allocate(count * size_of::<u64>(), GFP_KERNEL) else {
+            return NO_MEMORY;
+        };
+        let physical = pages.cpu().cast::<u64>();
+        for index in 0..count {
+            unsafe { physical.add(index).write(buffer.page_phys(index)) };
+        }
+        let status = unsafe { nv_rs_uvm_iface_memory_alloc_sys(space, length, physical, count as u64, gpu, info.cast()) };
+        drop(pages);
+        if status != NV_OK || gpu.is_null() {
+            return status;
+        }
+        let address = unsafe { gpu.read() };
+        if !store(space, address, buffer) {
+            unsafe { nv_rs_uvm_iface_memory_free(space, address) };
+            return NO_MEMORY;
+        }
+        trace!("MemoryAllocSys(vas={:#x}, len={:#x}) -> st={:#x} va={:#x}", space, length, status, address);
+        status
+    }
+}
+
+uvm_abi! {
+    fn nvUvmInterfaceMemoryCpuMap(space: uvmGpuAddressSpaceHandle, gpu: UvmGpuPointer, length: NvLength, cpu: *mut *mut c_void, _page_size: NvU64) -> NV_STATUS {
+        if cpu.is_null() {
+            return NV_ERR_INVALID_ARGUMENT;
+        }
+        let space = handle(space);
+        let mut value = 0;
+        let status = unsafe { nv_rs_uvm_iface_memory_cpu_map(space, gpu, length, &mut value) };
+        if status == NV_OK {
+            unsafe { cpu.write(find(space, gpu).unwrap_or_else(|| pointer(value))) };
+        }
+        status
+    }
+}
+
+uvm_abi! {
+    fn nvUvmInterfaceMemoryFree(space: uvmGpuAddressSpaceHandle, gpu: UvmGpuPointer) {
+        let space = handle(space);
+        drop(remove(space, gpu));
+        unsafe { nv_rs_uvm_iface_memory_free(space, gpu) };
+    }
+}

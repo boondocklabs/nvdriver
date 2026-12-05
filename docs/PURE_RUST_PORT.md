@@ -24,7 +24,20 @@ and are outside the standalone input count. On Acer, the modeset bridge
 uses a Rust RM operation table and exports `nvidia_get_rm_ops` from a
 single Rust object. A QEMU guest exercised the stock ABI with a test
 caller, including version checks, stack handling, GPU enumeration, and
-clean unload. The stock UVM compatibility bridge still uses C.
+clean unload. The UVM bridge uses a single Rust object for its 81 stock
+UVM exports and `nv_vma_start_write`. Bindgen reads the existing ABI header
+to type-check the Rust entry points. A QEMU fixture exercised both the C
+and Rust builds for session creation and destruction, callback registration,
+VMA write locking, and error handling for allocation, channel, and fault
+requests. An emulated RM provider exercised positive three-page OS backing
+and USERD/GPFIFO allocation and cleanup through both builds. On Acer's
+RTX 2060, the stock-compatibility GPU registry returns `0x12` with either
+build. Both bridges load and unload, and the standalone CUDA and managed
+memory tests pass in the same VFIO guest.
+
+On Acer's kernel, all six modules link without driver-owned C objects.
+The optional bridge targets retain the C builds for kernels that require
+stock `CONFIG_MODVERSIONS` CRCs.
 
 The peermem companion now builds as a native Rust kernel module on the Rust 1.100 kernel. Its two exported BAR1 symbols and load-time peer_mem_enable parameter are retained. Linux 7.3 Rust module parameters have permission 0, so the previous read-only sysfs parameter (0444) is not exposed.
 
@@ -241,7 +254,8 @@ Live ReBAR resizing requires separate verification.
 ## Acceptance gates
 
 - Kernel `CONFIG_RUST=y` and `CONFIG_RUSTC_VERSION_TEXT` report Rust 1.100.0.
-- All four modules build against that kernel with no C driver objects.
+- The four standalone modules and both stock-module bridges build against
+  that kernel with no C driver objects.
 - `tools/validate_all.sh --offline` and the kernel-module hygiene gate pass.
 - On Acer, repeat bounded first-open, NVML, CUDA Driver API, compiled kernel,
   sustained load, and thermal/fan checks through the namespace launcher.

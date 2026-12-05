@@ -3,4 +3,24 @@
 # stock nvidia.ko during Dual-GPU Parity runs without colliding on the global
 # EXPORT_SYMBOL(nvUvmInterface*) namespace.
 obj-m += nvidia_rs_uvm_bridge.o
+# Retain genksyms CRCs for stock modules built with CONFIG_MODVERSIONS.
+ifeq ($(CONFIG_X86_64)$(CONFIG_SPARSEMEM_VMEMMAP)$(CONFIG_RUST)$(CONFIG_MODVERSIONS),yyy)
+nvidia_rs_uvm_bridge-y := uvm_bridge_native.o
+
+targets += uvm_bindings.rs
+NV_RS_UVM_BINDGEN_TARGET := $(shell $(CC) -dumpmachine)
+export NV_RS_UVM_BINDINGS := $(abspath $(obj)/uvm_bindings.rs)
+quiet_cmd_nv_uvm_bindgen = UVMBIND $@
+      cmd_nv_uvm_bindgen = "$(BINDGEN)" "$(src)/uvm_bridge_exports.h" \
+            --use-core --ctypes-prefix kernel::ffi --no-doc-comments --no-layout-tests \
+            --no-rustfmt-bindings --rust-target 1.85 --rust-edition 2024 --wrap-unsafe-ops \
+            --allowlist-function '^nvUvmInterface.*' --allowlist-var '^(NV_(OK|ERR_.*)|UVM_CSL_.*_SIZE_BYTES)' \
+            --blocklist-type '^(pci_dev|device|vm_area_struct|page)$$' \
+            --depfile "$(depfile)" -o "$@" -- \
+            -x c --target=$(NV_RS_UVM_BINDGEN_TARGET) -DNV_RS_UVM_BINDGEN
+$(obj)/uvm_bindings.rs: $(src)/uvm_bridge_exports.h $(src)/nv_uvm_abi.h FORCE
+	$(call if_changed_dep,nv_uvm_bindgen)
+$(obj)/uvm_bridge_native.o: $(obj)/uvm_bindings.rs
+else
 nvidia_rs_uvm_bridge-y := uvm_bridge.o
+endif

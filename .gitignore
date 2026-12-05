@@ -38,3 +38,4 @@ __pycache__/
 /captures/*.stderr
 
 /kernel-open/nvidia-drm/drm_bindings.rs
+/kernel-open/uvm_bridge/uvm_bindings.rs

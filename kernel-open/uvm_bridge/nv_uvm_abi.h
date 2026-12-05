@@ -6,6 +6,7 @@
 #ifndef _NV_RS_UVM_ABI_H_
 #define _NV_RS_UVM_ABI_H_
 
+#ifndef NV_RS_UVM_BINDGEN
 #include <linux/utsname.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -77,6 +78,12 @@
 #include <linux/interconnect.h>
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
+
+#else
+struct pci_dev;
+struct vm_area_struct;
+typedef __SIZE_TYPE__ size_t;
+#endif
 
 typedef unsigned char      NvV8;
 typedef unsigned char      NvU8;
