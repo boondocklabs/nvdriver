@@ -193,13 +193,22 @@ impl Gp100Power {
             refuse(pci, STAGE_WATCH, v);
             return None;
         }
-        log(pci, 2, [u32::from(port), watch.override_reg, watch.cntl, watch.samples, 0, 0]);
+        // Diagnostic read only: 0xd7a0 + 4 * port reads 0xcf for port 2 and 0xff for the other
+        // ports in every stock trace; in the usual priv level mask layout bit 4 clear means the
+        // host (level 0) may not write. Logged, not acted on.
+        let plm = bar0.read32(0xd7a0 + 4 * u32::from(port)).unwrap_or(u32::MAX);
+        log(pci, 2, [u32::from(port), watch.override_reg, watch.cntl, watch.samples, plm, 0]);
         let p = ps::probe(&mut bar0, &self.layout, &mut |us| unsafe { nv_rs_os_busy_us(us) });
         for (k, s) in p.sensors.iter().enumerate() {
             let addr = u32::from(self.layout.sensors[k].addr);
             let ids = u32::from(s.mfg) << 16 | u32::from(s.die);
             let error = s.error.map_or(0, ps::BusError::code);
-            log(pci, 3, [addr, ids, u32::from(s.config), error, 0, 0]);
+            // The override register read back after our first write and after START.
+            let (enable, start) = match s.error {
+                Some(ps::BusError::NoControl { enable, start }) => (enable, start),
+                _ => (0, 0),
+            };
+            log(pci, 3, [addr, ids, u32::from(s.config), error, enable, start]);
             note(pci, if k == 0 { note::ID0 } else { note::ID1 }, ids);
             if !s.identified() {
                 continue;

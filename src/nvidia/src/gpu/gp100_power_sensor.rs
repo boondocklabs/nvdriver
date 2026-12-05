@@ -449,8 +449,9 @@ pub enum BusError {
     Busy(u32),
     /// A line was low before we started (override value).
     NotIdle(u32),
-    /// Our START did not pull SDA low: the port does not follow the register.
-    NoControl,
+    /// Our START did not pull SDA low: the port does not follow the register. `enable`: the
+    /// override register read back after the first write (7), `start`: after the START write.
+    NoControl { enable: u32, start: u32 },
     /// SCL was held low longer than 1 ms.
     Stretch,
     /// SDA was low where we released it: another master is on the bus.
@@ -467,7 +468,7 @@ impl BusError {
             Self::Unknown(_) => 3,
             Self::Busy(_) => 4,
             Self::NotIdle(_) => 5,
-            Self::NoControl => 6,
+            Self::NoControl { .. } => 6,
             Self::Stretch => 7,
             Self::Arbitration => 8,
             Self::NoAck(n) => 0x10 + n as u32,
@@ -481,7 +482,7 @@ impl BusError {
                 | Self::Busy(_)
                 | Self::NotIdle(_)
                 | Self::Arbitration
-                | Self::NoControl
+                | Self::NoControl { .. }
         )
     }
 }
@@ -580,7 +581,8 @@ impl<R: RegisterIo, D: FnMut(u32)> Lines<'_, R, D> {
         // SDA falls while SCL is high. It must read low, or the port does not follow us.
         let v = self.set(true, false)?;
         if v & SDA_IN != 0 {
-            return Err(BusError::NoControl);
+            let start = v;
+            return Err(BusError::NoControl { enable: 0, start });
         }
         self.set(false, false)?;
         Ok(())
@@ -681,13 +683,17 @@ pub fn read_reg<R: RegisterIo, D: FnMut(u32)>(
     };
     // Take the pads with both lines released (NVIDIA's host writes 7 first, too).
     let result = match lines.set(true, true) {
-        Ok(v) if v & (SCL_IN | SDA_IN) == SCL_IN | SDA_IN => transfer(&mut lines, addr, reg),
+        Ok(v) if v & (SCL_IN | SDA_IN) == SCL_IN | SDA_IN => transfer(&mut lines, addr, reg)
+            .map_err(|e| match e {
+                BusError::NoControl { start, .. } => BusError::NoControl { enable: v, start },
+                e => e,
+            }),
         Ok(v) => Err(BusError::NotIdle(v)),
         Err(e) => Err(e),
     };
     match result {
         Ok(_) => {}
-        Err(BusError::Arbitration | BusError::NoControl) => lines.release(),
+        Err(BusError::Arbitration | BusError::NoControl { .. }) => lines.release(),
         Err(_) => lines.stop(),
     }
     let restore = found & (ENABLE | SCL_OUT | SDA_OUT);

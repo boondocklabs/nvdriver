@@ -417,14 +417,17 @@ void nv_rs_gp100_pwr_log(struct nv_rs_pci *pci, u32 kind, u32 a, u32 b, u32 c, u
         }
         break;
     case 2:
-        dev_info(dev, "GP100 power sensor: port %u quiet before the first write: override 0x%08x, CNTL 0x%08x, %u samples\n",
-                 a, b, c, d);
+        dev_info(dev, "GP100 power sensor: port %u quiet before the first write: override 0x%08x, CNTL 0x%08x, %u samples; 0x%x = 0x%08x (bit 4 clear: host writes likely blocked)\n",
+                 a, b, c, d, 0xd7a0 + 4 * a, e);
         break;
     case 3:
         dev_info(dev, "GP100 power sensor: 0x%02x: manufacturer 0x%04x, die 0x%04x%s, configuration 0x%04x%s (bus error %u)\n",
                  a & 0xff, b >> 16, b & 0xffff,
                  b == 0x54493220 ? " (TI INA3221)" : " (not an INA3221: nothing more is read from it)", c,
                  (c & 7) == 7 ? " (continuous shunt and bus)" : " (NOT continuous shunt and bus)", d);
+        if (d == 6)
+            dev_warn(dev, "GP100 power sensor: 0x%02x: the port did not follow the override register: read back 0x%08x after writing 7 (enable, both lines released), 0x%08x after writing 5 (START: SDA low); bit 2 = enable taken, bit 5 = SDA in\n",
+                     a & 0xff, e, f);
         break;
     case 4:
         dev_info(dev, "GP100 power sensor: 0x%02x input %u: bus %u.%03u V, shunt %d uV over %u.%03u mOhm = %u mA, %u.%03u W%s\n",
