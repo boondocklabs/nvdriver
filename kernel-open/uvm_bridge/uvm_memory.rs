@@ -5,12 +5,14 @@ use super::{
     abi::{self, *},
     handle, pointer,
 };
+#[cfg(not(nv_rs_uvm_resources_standalone))]
+use core::pin::Pin;
 use core::{
     alloc::Layout,
     ffi::c_void,
-    pin::Pin,
     ptr::{self, NonNull},
 };
+#[cfg(not(nv_rs_uvm_resources_standalone))]
 use kernel::{
     alloc::{
         allocator::KVmalloc,
@@ -22,7 +24,14 @@ use kernel::{
 
 const MAX_ALLOCATIONS: usize = 1024;
 const NO_MEMORY: NV_STATUS = 0x51;
-pub(super) const PAGE_SIZE: usize = b::PAGE_SIZE;
+#[cfg(nv_rs_uvm_resources_standalone)]
+use super::uvm_platform;
+
+#[cfg(nv_rs_uvm_resources_standalone)]
+const PAGE_SHIFT: usize = uvm_platform::PAGE_SHIFT;
+#[cfg(not(nv_rs_uvm_resources_standalone))]
+const PAGE_SHIFT: usize = b::PAGE_SHIFT as usize;
+pub(super) const PAGE_SIZE: usize = 1 << PAGE_SHIFT;
 
 unsafe extern "C" {
     fn nv_rs_uvm_iface_memory_alloc_fb(
@@ -48,13 +57,17 @@ pub(super) fn page_align(size: usize) -> Option<usize> {
         .map(|rounded| rounded & !(PAGE_SIZE - 1))
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(not(nv_rs_uvm_resources_standalone), target_arch = "x86_64"))]
 pub(super) fn direct_phys(cpu: *const c_void) -> u64 {
     let base = unsafe { ptr::read_volatile(&raw const b::page_offset_base) };
     cpu.addr().wrapping_sub(base) as u64
 }
 
-#[cfg(all(target_arch = "aarch64", CONFIG_DEBUG_VIRTUAL))]
+#[cfg(all(
+    not(nv_rs_uvm_resources_standalone),
+    target_arch = "aarch64",
+    CONFIG_DEBUG_VIRTUAL
+))]
 pub(super) fn direct_phys(cpu: *const c_void) -> u64 {
     unsafe extern "C" {
         fn __virt_to_phys(address: usize) -> u64;
@@ -63,7 +76,11 @@ pub(super) fn direct_phys(cpu: *const c_void) -> u64 {
     unsafe { __virt_to_phys(cpu.addr()) }
 }
 
-#[cfg(all(target_arch = "aarch64", not(CONFIG_DEBUG_VIRTUAL)))]
+#[cfg(all(
+    not(nv_rs_uvm_resources_standalone),
+    target_arch = "aarch64",
+    not(CONFIG_DEBUG_VIRTUAL)
+))]
 pub(super) fn direct_phys(cpu: *const c_void) -> u64 {
     // This path receives only linear-map addresses from the page or kmalloc
     // allocator. Linux's arm64 __lm_to_phys uses PAGE_OFFSET and PHYS_OFFSET.
@@ -81,11 +98,21 @@ struct Buffer {
 unsafe impl Send for Buffer {}
 
 impl Buffer {
-    fn allocate(size: usize, flags: kernel::alloc::Flags) -> Option<Self> {
+    fn allocate(size: usize, zeroed: bool) -> Option<Self> {
         let layout = Layout::from_size_align(size, 1).ok()?;
-        let ptr = KVmalloc::alloc(layout, flags, NumaNode::NO_NODE)
-            .ok()?
-            .cast();
+        #[cfg(nv_rs_uvm_resources_standalone)]
+        let ptr = uvm_platform::allocate(layout.size(), zeroed)?;
+        #[cfg(not(nv_rs_uvm_resources_standalone))]
+        let ptr = {
+            let flags = if zeroed {
+                GFP_KERNEL | __GFP_ZERO
+            } else {
+                GFP_KERNEL
+            };
+            KVmalloc::alloc(layout, flags, NumaNode::NO_NODE)
+                .ok()?
+                .cast()
+        };
         Some(Self { ptr })
     }
 
@@ -94,18 +121,28 @@ impl Buffer {
     }
 
     fn page_phys(&self, index: usize) -> u64 {
-        let page = unsafe { self.ptr.as_ptr().add(index << b::PAGE_SHIFT) }.cast();
-        if unsafe { b::is_vmalloc_addr(page) } {
-            (unsafe { b::vmalloc_to_pfn(page) } as u64) << b::PAGE_SHIFT
+        let page = unsafe { self.ptr.as_ptr().add(index << PAGE_SHIFT) };
+        #[cfg(nv_rs_uvm_resources_standalone)]
+        return unsafe { uvm_platform::page_phys(page) };
+        #[cfg(not(nv_rs_uvm_resources_standalone))]
+        if unsafe { b::is_vmalloc_addr(page.cast()) } {
+            (unsafe { b::vmalloc_to_pfn(page.cast()) } as u64) << PAGE_SHIFT
         } else {
-            direct_phys(page)
+            direct_phys(page.cast())
         }
     }
 }
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        unsafe { b::kvfree(self.cpu().cast_const()) };
+        #[cfg(nv_rs_uvm_resources_standalone)]
+        unsafe {
+            uvm_platform::free(self.ptr)
+        };
+        #[cfg(not(nv_rs_uvm_resources_standalone))]
+        unsafe {
+            b::kvfree(self.cpu().cast_const())
+        };
     }
 }
 
@@ -115,13 +152,25 @@ struct Allocation {
     buffer: Buffer,
 }
 
+#[cfg(not(nv_rs_uvm_resources_standalone))]
 kernel::sync::global_lock! {
     unsafe(uninit) static ALLOCATIONS: Mutex<[Option<Allocation>; MAX_ALLOCATIONS]> =
         [const { None }; MAX_ALLOCATIONS];
 }
 
+#[cfg(nv_rs_uvm_resources_standalone)]
+static ALLOCATIONS: uvm_platform::GlobalMutex<[Option<Allocation>; MAX_ALLOCATIONS]> =
+    uvm_platform::GlobalMutex::new([const { None }; MAX_ALLOCATIONS]);
+
 pub(super) fn init() {
-    unsafe { ALLOCATIONS.init() };
+    #[cfg(nv_rs_uvm_resources_standalone)]
+    unsafe {
+        ALLOCATIONS.init(c"nv_rs_uvm_allocations")
+    };
+    #[cfg(not(nv_rs_uvm_resources_standalone))]
+    unsafe {
+        ALLOCATIONS.init()
+    };
 }
 
 pub(super) fn drain() {
@@ -169,13 +218,13 @@ uvm_abi! {
         let status = unsafe { nv_rs_uvm_iface_memory_alloc_fb(space, length, gpu, info.cast()) };
         if status == NV_OK && !gpu.is_null() && length != 0 {
             let address = unsafe { gpu.read() };
-            if !Buffer::allocate(length as usize, GFP_KERNEL | __GFP_ZERO).is_some_and(|buffer| store(space, address, buffer)) {
+            if !Buffer::allocate(length as usize, true).is_some_and(|buffer| store(space, address, buffer)) {
                 unsafe { nv_rs_uvm_iface_memory_free(space, address) };
                 return NO_MEMORY;
             }
         }
-        trace!("MemoryAllocFB(vas={:#x}, len={:#x}) -> st={:#x} va={:#x}", space, length, status,
-            if status != NV_OK || gpu.is_null() { 0 } else { unsafe { gpu.read() } });
+        let address = if status != NV_OK || gpu.is_null() { 0 } else { unsafe { gpu.read() } };
+        trace_abi!("MemoryAllocFB(vas=0x%llx, len=0x%llx) -> st=0x%x va=0x%llx", space, length, status, address);
         status
     }
 }
@@ -189,11 +238,11 @@ uvm_abi! {
         let Some(rounded) = page_align(length as usize) else {
             return NV_ERR_INVALID_ARGUMENT;
         };
-        let count = rounded >> b::PAGE_SHIFT;
-        let Some(buffer) = Buffer::allocate(rounded, GFP_KERNEL | __GFP_ZERO) else {
+        let count = rounded >> PAGE_SHIFT;
+        let Some(buffer) = Buffer::allocate(rounded, true) else {
             return NO_MEMORY;
         };
-        let Some(pages) = Buffer::allocate(count * size_of::<u64>(), GFP_KERNEL) else {
+        let Some(pages) = Buffer::allocate(count * size_of::<u64>(), false) else {
             return NO_MEMORY;
         };
         let physical = pages.cpu().cast::<u64>();
@@ -210,7 +259,7 @@ uvm_abi! {
             unsafe { nv_rs_uvm_iface_memory_free(space, address) };
             return NO_MEMORY;
         }
-        trace!("MemoryAllocSys(vas={:#x}, len={:#x}) -> st={:#x} va={:#x}", space, length, status, address);
+        trace_abi!("MemoryAllocSys(vas=0x%llx, len=0x%llx) -> st=0x%x va=0x%llx", space, length, status, address);
         status
     }
 }

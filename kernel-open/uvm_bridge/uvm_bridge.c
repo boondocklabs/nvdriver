@@ -131,6 +131,7 @@ struct nv_rs_bridge_handle_gpu {
 	int gpu_idx;
 };
 
+#ifndef NV_RS_UVM_RUST_RESOURCES
 struct nv_rs_bridge_mem {
 	bool used;
 	bool pages_exact;
@@ -139,7 +140,9 @@ struct nv_rs_bridge_mem {
 	void *cpu_ptr;
 	size_t alloc_size;
 };
+#endif
 
+#ifndef NV_RS_UVM_RUST_RESOURCES
 struct nv_rs_bridge_chan {
 	bool used;
 	u64 handle;
@@ -150,14 +153,20 @@ struct nv_rs_bridge_chan {
 	void *gpfifo_cpu;
 	size_t gpfifo_size;
 };
+#endif
 
 static DEFINE_MUTEX(g_bridge_lock);
 static struct nv_rs_bridge_gpu g_bridge_gpus[MAX_BRIDGE_GPUS];
 static struct nv_rs_bridge_handle_gpu g_bridge_devs[NV_RS_BRIDGE_MAX_DEVS];
 static struct nv_rs_bridge_handle_gpu g_bridge_vas[NV_RS_BRIDGE_MAX_VAS];
 static struct nv_rs_bridge_handle_gpu g_bridge_tsgs[NV_RS_BRIDGE_MAX_TSGS];
+#ifndef NV_RS_UVM_RUST_RESOURCES
 static struct nv_rs_bridge_mem g_bridge_mems[NV_RS_BRIDGE_MAX_MEM_ALLOCS];
+#endif
+
+#ifndef NV_RS_UVM_RUST_RESOURCES
 static struct nv_rs_bridge_chan g_bridge_chans[NV_RS_BRIDGE_MAX_CHANNELS];
+#endif
 
 static atomic_t g_pbdma_poll_active = ATOMIC_INIT(0);
 static struct UvmOpsUvmEvents g_uvm_ops;
@@ -250,6 +259,17 @@ static void bridge_gpu_set_bar0(int gpu_idx, u64 bar0_vaddr)
 		schedule_delayed_work(&g_pbdma_work, 1);
 }
 
+#ifdef NV_RS_UVM_RUST_RESOURCES
+/* The Rust channel wrapper hands BAR0 to the bridge's existing GPU poller. */
+void nv_rs_uvm_bridge_set_tsg_bar0(u64 tsg, u64 bar0);
+void nv_rs_uvm_bridge_set_tsg_bar0(u64 tsg, u64 bar0)
+{
+	int gpu_idx = bridge_handle_map_get(g_bridge_tsgs, NV_RS_BRIDGE_MAX_TSGS, tsg);
+
+	bridge_gpu_set_bar0(gpu_idx, bar0);
+}
+#endif
+
 /* Dedicated scratch list for the single non-reentrant delayed_work poller so
  * bridge_pbdma_poll_fn stays well within the 1024-byte kernel stack budget. */
 static struct {
@@ -332,6 +352,7 @@ static void bridge_pbdma_poll_fn(struct work_struct *w)
 		schedule_delayed_work(&g_pbdma_work, 1);
 }
 
+#ifndef NV_RS_UVM_RUST_RESOURCES
 static int bridge_mem_insert(u64 va_space, u64 gpu_va, void *cpu_ptr, size_t alloc_size, bool pages_exact)
 {
 	int i;
@@ -399,7 +420,9 @@ static void bridge_mem_remove(u64 va_space, u64 gpu_va)
 			kvfree(ptr);
 	}
 }
+#endif
 
+#ifndef NV_RS_UVM_RUST_RESOURCES
 static struct nv_rs_bridge_chan *bridge_chan_alloc(u64 handle, void *userd_cpu, size_t userd_size,
 						   void *gpfifo_cpu, size_t gpfifo_size)
 {
@@ -448,6 +471,7 @@ static void bridge_chan_free(u64 handle)
 	if (gpfifo)
 		free_pages_exact(gpfifo, gpfifo_sz);
 }
+#endif
 
 static inline u64 h2u(const void *p) { return (u64)(uintptr_t)p; }
 static inline void *u2h(u64 v) { return (void *)(uintptr_t)v; }
@@ -642,6 +666,7 @@ void nvUvmInterfaceAddressSpaceDestroy(uvmGpuAddressSpaceHandle vaSpace)
 }
 EXPORT_SYMBOL(nvUvmInterfaceAddressSpaceDestroy);
 
+#ifndef NV_RS_UVM_RUST_RESOURCES
 NV_STATUS nvUvmInterfaceMemoryAllocFB(uvmGpuAddressSpaceHandle vaSpace,
 				      NvLength length,
 				      UvmGpuPointer *gpuPointer,
@@ -745,6 +770,10 @@ NV_STATUS nvUvmInterfaceMemoryCpuMap(uvmGpuAddressSpaceHandle vaSpace,
 	return st;
 }
 EXPORT_SYMBOL(nvUvmInterfaceMemoryCpuMap);
+#else
+extern void nv_rs_uvm_bridge_resources_init(void);
+extern void nv_rs_uvm_bridge_resources_drain(void);
+#endif
 
 NV_STATUS nvUvmInterfaceTsgAllocate(uvmGpuAddressSpaceHandle vaSpace,
 				    const UvmGpuTsgAllocParams *allocParams,
@@ -773,6 +802,7 @@ void nvUvmInterfaceTsgDestroy(uvmGpuTsgHandle tsg)
 }
 EXPORT_SYMBOL(nvUvmInterfaceTsgDestroy);
 
+#ifndef NV_RS_UVM_RUST_RESOURCES
 NV_STATUS nvUvmInterfaceChannelAllocate(const uvmGpuTsgHandle tsg,
 					const UvmGpuChannelAllocParams *allocParams,
 					uvmGpuChannelHandle *channel,
@@ -854,6 +884,7 @@ void nvUvmInterfaceChannelDestroy(uvmGpuChannelHandle channel)
 	bridge_chan_free(h2u(channel));
 }
 EXPORT_SYMBOL(nvUvmInterfaceChannelDestroy);
+#endif
 
 NV_STATUS nvUvmInterfaceInitFaultInfo(uvmGpuDeviceHandle device, UvmGpuFaultInfo *pFaultInfo)
 {
@@ -1721,11 +1752,17 @@ EXPORT_SYMBOL(nv_vma_start_write);
 
 static void __exit nv_rs_uvm_bridge_exit(void)
 {
+#ifndef NV_RS_UVM_RUST_RESOURCES
 	int i;
+#endif
 
 	atomic_set(&g_pbdma_poll_active, 0);
 	cancel_delayed_work_sync(&g_pbdma_work);
+#ifdef NV_RS_UVM_RUST_RESOURCES
+	nv_rs_uvm_bridge_resources_drain();
+#endif
 	mutex_lock(&g_bridge_lock);
+#ifndef NV_RS_UVM_RUST_RESOURCES
 	for (i = 0; i < NV_RS_BRIDGE_MAX_MEM_ALLOCS; i++) {
 		if (g_bridge_mems[i].used && g_bridge_mems[i].cpu_ptr) {
 			if (g_bridge_mems[i].pages_exact)
@@ -1747,6 +1784,7 @@ static void __exit nv_rs_uvm_bridge_exit(void)
 			g_bridge_chans[i].used = false;
 		}
 	}
+#endif
 	memset(g_bridge_gpus, 0, sizeof(g_bridge_gpus));
 	memset(g_bridge_devs, 0, sizeof(g_bridge_devs));
 	memset(g_bridge_vas, 0, sizeof(g_bridge_vas));
@@ -1756,6 +1794,9 @@ static void __exit nv_rs_uvm_bridge_exit(void)
 
 static int __init nv_rs_uvm_bridge_init(void)
 {
+#ifdef NV_RS_UVM_RUST_RESOURCES
+	nv_rs_uvm_bridge_resources_init();
+#endif
 	return 0;
 }
 

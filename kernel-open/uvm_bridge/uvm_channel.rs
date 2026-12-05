@@ -3,12 +3,20 @@
 
 use super::{
     abi::{self, *},
-    handle, pointer, uvm_gpu,
-    uvm_memory::{PAGE_SIZE, direct_phys, page_align},
+    handle, pointer,
+    uvm_memory::{page_align, PAGE_SIZE},
 };
-use core::{cell::UnsafeCell, ffi::c_void, pin::Pin, ptr::NonNull};
+use core::{cell::UnsafeCell, ffi::c_void, ptr::NonNull};
+
+#[cfg(nv_rs_uvm_resources_standalone)]
+use super::uvm_platform;
+#[cfg(not(nv_rs_uvm_resources_standalone))]
+use super::{uvm_gpu, uvm_memory::direct_phys};
+#[cfg(not(nv_rs_uvm_resources_standalone))]
+use core::pin::Pin;
+#[cfg(not(nv_rs_uvm_resources_standalone))]
 use kernel::{
-    alloc::{KBox, flags::GFP_KERNEL},
+    alloc::{flags::GFP_KERNEL, KBox},
     bindings as b,
 };
 
@@ -41,16 +49,33 @@ unsafe impl Send for Pages {}
 
 impl Pages {
     fn allocate(bytes: usize) -> Option<Self> {
+        #[cfg(nv_rs_uvm_resources_standalone)]
+        let cpu = uvm_platform::allocate_exact(bytes)?;
+        #[cfg(not(nv_rs_uvm_resources_standalone))]
         let cpu = NonNull::new(unsafe {
             b::alloc_pages_exact_noprof(bytes, b::GFP_KERNEL | b::__GFP_ZERO)
         })?;
         Some(Self { cpu, bytes })
     }
+
+    fn physical(&self) -> u64 {
+        #[cfg(nv_rs_uvm_resources_standalone)]
+        return uvm_platform::direct_phys(self.cpu.as_ptr().addr());
+        #[cfg(not(nv_rs_uvm_resources_standalone))]
+        direct_phys(self.cpu.as_ptr())
+    }
 }
 
 impl Drop for Pages {
     fn drop(&mut self) {
-        unsafe { b::free_pages_exact(self.cpu.as_ptr(), self.bytes) };
+        #[cfg(nv_rs_uvm_resources_standalone)]
+        unsafe {
+            uvm_platform::free_exact(self.cpu, self.bytes)
+        };
+        #[cfg(not(nv_rs_uvm_resources_standalone))]
+        unsafe {
+            b::free_pages_exact(self.cpu.as_ptr(), self.bytes)
+        };
     }
 }
 
@@ -62,39 +87,50 @@ struct Backing {
 }
 
 impl Backing {
-    fn allocate(fifo_bytes: usize) -> Option<KBox<Self>> {
-        KBox::new(
-            Self {
-                userd: Pages::allocate(PAGE_SIZE)?,
-                gpfifo: Pages::allocate(fifo_bytes)?,
-                notifier: UnsafeCell::new(NvNotification {
-                    timeStamp: NvNotificationRec__bindgen_ty_1 {
-                        nanoseconds: [0; 2],
-                    },
-                    info32: 0,
-                    info16: 0,
-                    status: 0,
-                }),
-                work_submit: UnsafeCell::new(0),
-            },
-            GFP_KERNEL,
-        )
-        .ok()
+    fn allocate(fifo_bytes: usize) -> Option<Self> {
+        Some(Self {
+            userd: Pages::allocate(PAGE_SIZE)?,
+            gpfifo: Pages::allocate(fifo_bytes)?,
+            notifier: UnsafeCell::new(NvNotification {
+                timeStamp: NvNotificationRec__bindgen_ty_1 {
+                    nanoseconds: [0; 2],
+                },
+                info32: 0,
+                info16: 0,
+                status: 0,
+            }),
+            work_submit: UnsafeCell::new(0),
+        })
     }
 }
 
 struct Channel {
     id: u64,
+    #[cfg(nv_rs_uvm_resources_standalone)]
+    backing: Backing,
+    #[cfg(not(nv_rs_uvm_resources_standalone))]
     backing: KBox<Backing>,
 }
 
+#[cfg(nv_rs_uvm_resources_standalone)]
+static CHANNELS: uvm_platform::GlobalMutex<[Option<Channel>; MAX_CHANNELS]> =
+    uvm_platform::GlobalMutex::new([const { None }; MAX_CHANNELS]);
+
+#[cfg(not(nv_rs_uvm_resources_standalone))]
 kernel::sync::global_lock! {
     unsafe(uninit) static CHANNELS: Mutex<[Option<Channel>; MAX_CHANNELS]> =
         [const { None }; MAX_CHANNELS];
 }
 
 pub(super) fn init() {
-    unsafe { CHANNELS.init() };
+    #[cfg(nv_rs_uvm_resources_standalone)]
+    unsafe {
+        CHANNELS.init(c"nv_rs_uvm_channels")
+    };
+    #[cfg(not(nv_rs_uvm_resources_standalone))]
+    unsafe {
+        CHANNELS.init()
+    };
 }
 
 pub(super) fn drain() {
@@ -111,6 +147,8 @@ uvm_abi! {
             return NV_ERR_INVALID_ARGUMENT;
         };
         let Some(backing) = Backing::allocate(fifo_bytes) else { return NO_MEMORY; };
+        #[cfg(not(nv_rs_uvm_resources_standalone))]
+        let Ok(backing) = KBox::new(backing, GFP_KERNEL) else { return NO_MEMORY; };
         let userd = backing.userd.cpu.as_ptr();
         let gpfifo = backing.gpfifo.cpu.as_ptr();
         let mut id = 0;
@@ -119,7 +157,7 @@ uvm_abi! {
         let mut hardware_channel = 0;
         let tsg = handle(tsg);
         let status = unsafe {
-            nv_rs_uvm_iface_channel_allocate(tsg, params.cast(), direct_phys(userd), direct_phys(gpfifo),
+            nv_rs_uvm_iface_channel_allocate(tsg, params.cast(), backing.userd.physical(), backing.gpfifo.physical(),
                 fifo_bytes as u64, &mut id, &mut runlist, &mut hardware_channel, &mut bar0)
         };
         if status != NV_OK { return status; }
@@ -149,8 +187,16 @@ uvm_abi! {
             (*info).workSubmissionToken = hardware_channel;
         }
         drop(channels);
+        #[cfg(nv_rs_uvm_resources_standalone)]
+        if bar0 != 0 {
+            unsafe extern "C" {
+                fn nv_rs_uvm_bridge_set_tsg_bar0(tsg: u64, bar0: u64);
+            }
+            unsafe { nv_rs_uvm_bridge_set_tsg_bar0(tsg, bar0) };
+        }
+        #[cfg(not(nv_rs_uvm_resources_standalone))]
         uvm_gpu::set_tsg_bar0(tsg, bar0);
-        trace!("ChannelAllocate(tsg={:#x}, ch={:#x}, rl={}, chid={}) -> st={:#x}", tsg, id, runlist, hardware_channel, status);
+        trace_abi!("ChannelAllocate(tsg=0x%llx, ch=0x%llx, rl=%u, chid=%u) -> st=0x%x", tsg, id, runlist, hardware_channel, status);
         status
     }
 }
@@ -158,7 +204,7 @@ uvm_abi! {
 uvm_abi! {
     fn nvUvmInterfaceChannelDestroy(channel: uvmGpuChannelHandle) {
         let id = handle(channel);
-        trace!("ChannelDestroy(ch={:#x})", id);
+        trace_abi!("ChannelDestroy(ch=0x%llx)", id);
         unsafe { nv_rs_uvm_iface_channel_destroy(id) };
         let backing = CHANNELS.lock().iter_mut()
             .find(|slot| slot.as_ref().is_some_and(|entry| entry.id == id))

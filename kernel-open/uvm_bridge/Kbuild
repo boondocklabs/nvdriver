@@ -12,7 +12,7 @@ ifeq ($(filter-out $(CONFIG_GENDWARFKSYMS),$(CONFIG_MODVERSIONS)),)
 nvidia_rs_uvm_bridge-y := uvm_bridge_native.o
 
 RUSTFLAGS_uvm_bridge_native.o += $(if $(CONFIG_PRINTK),,--cfg nv_rs_uvm_no_printk)
-RUSTFLAGS_uvm_bridge_native.o += --check-cfg='cfg(CONFIG_DEBUG_VIRTUAL, CONFIG_PER_VMA_LOCK, MODULE, nv_rs_bridge_classic_exports, nv_rs_uvm_leaf_standalone, nv_rs_uvm_no_printk)'
+RUSTFLAGS_uvm_bridge_native.o += --check-cfg='cfg(CONFIG_DEBUG_VIRTUAL, CONFIG_PER_VMA_LOCK, MODULE, nv_rs_bridge_classic_exports, nv_rs_uvm_leaf_standalone, nv_rs_uvm_no_printk, nv_rs_uvm_resources_standalone)'
 ifeq ($(CONFIG_GENDWARFKSYMS),y)
 NV_RS_BRIDGE_HEADER := uvm_bridge_exports.h
 NV_RS_BRIDGE_OBJECT := uvm_bridge_native
@@ -34,6 +34,12 @@ NV_RS_BRIDGE_FLAGS := --cfg nv_rs_uvm_leaf_standalone $(if $(CONFIG_PRINTK),,--c
 # Keep compiler-generated memory helpers as direct x86 module calls.
 NV_RS_BRIDGE_FLAGS += $(if $(CONFIG_X86_64),-Zplt=yes)
 NV_RS_BRIDGE_IMPORTS := _printk|__x86_return_thunk|memset|memcpy|nv_rs_uvm_iface_[a-z0-9_]+
+# Keep allocator profiling and partition-token instrumentation on the C path.
+ifeq ($(filter y,$(CONFIG_MEM_ALLOC_PROFILING) $(CONFIG_KMALLOC_PARTITION_CACHES) $(CONFIG_PREEMPT_RT)),)
+CFLAGS_uvm_bridge.o += -DNV_RS_UVM_RUST_RESOURCES
+NV_RS_BRIDGE_FLAGS += --cfg nv_rs_uvm_resources_standalone
+include $(src)/uvm_platform.mk
+endif
 include $(src)/../bridge_freestanding.mk
 endif
 endif
@@ -55,4 +61,7 @@ quiet_cmd_nv_uvm_bindgen = UVMBIND $@
 $(obj)/uvm_bindings.rs: $(src)/uvm_bridge_exports.h $(src)/nv_uvm_abi.h FORCE
 	$(call if_changed_dep,nv_uvm_bindgen)
 $(obj)/uvm_bridge_native.o $(obj)/uvm_bridge_leaf.o: $(obj)/uvm_bindings.rs
+ifneq ($(filter uvm_platform_bindings.rs,$(targets)),)
+$(obj)/uvm_bridge_leaf.o: $(obj)/uvm_platform_bindings.rs
+endif
 endif

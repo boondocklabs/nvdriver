@@ -94,7 +94,7 @@ unsafe extern "C" {
     pub(super) fn _printk(format: *const core::ffi::c_char, ...) -> i32;
 }
 
-macro_rules! trace_mapping {
+macro_rules! trace_abi {
     ($format:literal $(, $arg:expr)* $(,)?) => {
         if !cfg!(nv_rs_uvm_no_printk) && crate::tracing() {
             unsafe {
