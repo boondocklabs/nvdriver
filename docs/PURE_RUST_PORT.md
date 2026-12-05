@@ -504,3 +504,14 @@ was released, with and without IOMMU. The RTX 2060 VFIO guest passed
 CUDA, 64-page managed memory, and clean unload. The offline gate passed
 1,425 tests. The tested main module SHA-256 was
 `62aace47e43eb785498ea3c6104ae7a08197887a7f02c65c0a8b0a52b5a6e060`.
+
+RMAPI PCI-node registration, removal, runtime attachment, fault
+reporting and read-only per-GPU procfs callbacks now use Rust.
+A minor stays reserved until the previous miscdevice and callbacks
+have been retired. The emulated guests passed remove and re-add,
+the major-195 aliases, and procfs information, power and registry
+checks with and without IOMMU. The RTX 2060 VFIO guest passed
+the procfs checks, CUDA, 64-page managed memory and clean unload.
+The offline gate passed 1,425 tests. The tested main module SHA-256
+was
+`b15631a689226849452029dbc1031ac3e8e5959fb8fbeda3992101346fae0d4d`.

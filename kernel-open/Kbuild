@@ -70,4 +70,4 @@ $(obj)/nvidia-drm/drm_module_native.o: $(obj)/nvidia-drm/drm_bindings.rs
 endif
 RUSTFLAGS_nvidia/rmapi_params_native.o += --check-cfg='cfg(nv_rs_rmapi_edu)'
 RUSTFLAGS_nvidia/rmapi_cpu_native.o += --check-cfg='cfg(CONFIG_SMP, CONFIG_CPUMASK_OFFSTACK)'
-RUSTFLAGS_nvidia/rmapi_ioctl_native.o += --check-cfg='cfg(nv_rs_rmapi_edu, CONFIG_COMPAT, CONFIG_PROC_FS, CONFIG_PREEMPT_RT, CONFIG_SPARSEMEM_VMEMMAP, CONFIG_DMA_API_DEBUG, CONFIG_NEED_SG_DMA_LENGTH)'
+RUSTFLAGS_nvidia/rmapi_ioctl_native.o += --check-cfg='cfg(nv_rs_rmapi_edu, CONFIG_COMPAT, CONFIG_PROC_FS, CONFIG_PREEMPT_RT, CONFIG_SPARSEMEM_VMEMMAP, CONFIG_DMA_API_DEBUG, CONFIG_NEED_SG_DMA_LENGTH, CONFIG_PCI_DOMAINS, CONFIG_PCI_DOMAINS_GENERIC)'

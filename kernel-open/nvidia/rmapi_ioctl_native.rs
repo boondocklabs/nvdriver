@@ -21,6 +21,9 @@ mod rmapi_events;
 mod rmapi_nice;
 mod rmapi_file;
 mod rmapi_device_state;
+mod rmapi_pci_node;
+#[cfg(CONFIG_PROC_FS)]
+mod rmapi_proc_gpu;
 mod rmapi_userd;
 mod rmapi_mmio;
 #[cfg(all(target_arch = "x86_64", CONFIG_SPARSEMEM_VMEMMAP))]
