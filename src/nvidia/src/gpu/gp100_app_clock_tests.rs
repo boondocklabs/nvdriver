@@ -87,6 +87,18 @@ fn set_refusals() {
     zero[APP_CLOCK_OFFSET] = 0;
     zero[APP_CLOCK_OFFSET + 1] = 0;
     assert_eq!(read_set(&zero), Err(SetRefused::Zero));
+    // Only values of the frequency list: every listed one is taken, a value between two
+    // listed ones is refused.
+    for &listed in FREQUENCIES.iter() {
+        let mut asked = control.clone();
+        asked[APP_CLOCK_OFFSET..APP_CLOCK_OFFSET + 2].copy_from_slice(&listed.to_le_bytes());
+        assert_eq!(read_set(&asked), Ok(listed));
+    }
+    for unlisted in [2226u16, 2228, 1112, 49, 3823, u16::MAX] {
+        let mut asked = control.clone();
+        asked[APP_CLOCK_OFFSET..APP_CLOCK_OFFSET + 2].copy_from_slice(&unlisted.to_le_bytes());
+        assert_eq!(read_set(&asked), Err(SetRefused::NotListed));
+    }
     // The enable: byte 0 of three.
     assert_eq!(read_enable(&[1, 1, 0]), Some(true));
     assert_eq!(read_enable(&[0, 1, 0]), Some(false));

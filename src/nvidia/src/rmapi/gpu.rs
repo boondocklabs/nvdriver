@@ -7776,6 +7776,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // `P` thermal table nouveau reads is a null pointer on both P100 ROMs), so N/A.
             CMD_THERMAL_EVENT_TEMP if gpu.is_gp100() => status::NOT_SUPPORTED,
             CMD_THERMAL_EVENT_TEMP => crate::rmapi::nvml_ctrl::thermal_event_temp(params),
+            CMD_CLK_DOMAINS_GET_INFO if gpu.is_gp100() => {
+                if crate::gpu::gp100_clock_domains::domains_info(params) {
+                    status::OK
+                } else {
+                    status::INVALID_PARAM_STRUCT
+                }
+            }
             CMD_CLK_DOMAINS_GET_INFO => crate::rmapi::nvml_ctrl::clk_domains_info(params),
             CMD_PERF_GET_PERF_DECREASE_INFO_A014 => {
                 crate::rmapi::nvml_ctrl::perf_get_perf_decrease_info_a014(params)
@@ -8161,6 +8168,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 let dom_type = get(params, 4);
                 let mask = match dom_type {
+                    // GP100: NVIDIA's doubled domains (`gp100_clock_domains`).
+                    _ if gpu.is_gp100() => {
+                        crate::gpu::gp100_clock_domains::domains(dom_type).unwrap_or(0)
+                    }
                     0 => 0x003c_0037, // ALL
                     1 => 0x0038_0037, // PROGRAMMABLE_ONLY
                     _ => 0,
@@ -8181,13 +8192,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if count == 1 && get(params, 12) == 0x0000_0010 && gpu.live_mclk_khz == 0 {
                     return status::NOT_SUPPORTED;
                 }
-                // GP100: a single GPC/XBAR/SYS/NVD query with no measured value is N/A.
+                // GP100: a single GPC/XBAR/SYS/NVD query with no measured value is N/A; the
+                // doubled domains NVIDIA's driver names (`gp100_clock_domains`) likewise, and
+                // LTC2CLK and HUB2CLK, which nothing here measures, always.
                 if count == 1 && gpu.is_gp100() {
+                    use crate::gpu::gp100_clock_domains as dom2;
                     let unknown = match get(params, 12) {
-                        0x0000_0001 => gpu.live_gpc_khz == 0,
-                        0x0000_0002 => gpu.live_xbar_khz == 0,
-                        0x0000_0004 => gpu.live_sys_khz == 0,
+                        0x0000_0001 | dom2::GPC2CLK => gpu.live_gpc_khz == 0,
+                        0x0000_0002 | dom2::XBAR2CLK => gpu.live_xbar_khz == 0,
+                        0x0000_0004 | dom2::SYS2CLK => gpu.live_sys_khz == 0,
                         0x0010_0000 => gpu.live_nvd_khz == 0,
+                        dom2::LTC2CLK | dom2::HUB2CLK => true,
                         _ => false,
                     };
                     if unknown {
@@ -8197,7 +8212,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 for i in 0..count {
                     let base = 8 + i * 48;
                     let dom = get(params, base + 4);
+                    // GP100's doubled domains: twice the live 1x clock (GPC2CLK: the rung the
+                    // plan holds), as NVIDIA's driver answers (flags, source, resolution 0).
+                    let doubled = match dom {
+                        crate::gpu::gp100_clock_domains::GPC2CLK => Some(gpu.live_gpc_khz),
+                        crate::gpu::gp100_clock_domains::XBAR2CLK => Some(gpu.live_xbar_khz),
+                        crate::gpu::gp100_clock_domains::SYS2CLK => Some(gpu.live_sys_khz),
+                        _ => None,
+                    }
+                    .filter(|_| gpu.is_gp100())
+                    .map(crate::gpu::gp100_clock_domains::doubled);
                     let (flags, freq, src, res) = match dom {
+                        _ if doubled.is_some() => (0x0, doubled.unwrap_or(0), 0x00, 0x0000_0000),
                         0x0000_0001 => (0x0, gpu.live_gpc_khz, 0x00, 0x0000_0000), // GPCCLK
                         0x0000_0002 => (0x0, gpu.live_xbar_khz, 0x00, 0x0000_0000), // XBARCLK
                         0x0000_0004 => (0x0, gpu.live_sys_khz, 0x00, 0x0000_0000), // SYSCLK
@@ -8238,7 +8264,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 for i in 0..count {
                     let base = 8 + i * 16;
                     let pub_dom = get(params, base);
+                    // GP100: NVIDIA's doubled domains at 50 % (`gp100_clock_domains`).
+                    let gp100 = crate::gpu::gp100_clock_domains::public_domain(pub_dom)
+                        .filter(|_| gpu.is_gp100());
                     let (clk_dom, flags, pct) = match pub_dom {
+                        _ if gp100.is_some() => gp100.unwrap_or((0, 0, 0)),
                         0x1 => (0x0000_0001, 1, 100), // GRAPHICS -> GPCCLK
                         0x4 => (0x0000_0010, 1, 100), // MEMORY -> MCLK
                         0x8 => (0x0010_0000, 1, 100), // VIDEO -> NVDCLK
@@ -8288,8 +8318,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if idx >= 4 {
                     return status::NOT_SUPPORTED;
                 }
+                // GP100 reports NVIDIA's own vpstate index (boost: 2), the clock it answers
+                // stays the one `idx` names.
+                let shown = crate::gpu::gp100_clock_domains::virtual_pstate_index(vp)
+                    .filter(|_| gpu.is_gp100())
+                    .unwrap_or(idx);
                 if vp != 0 {
-                    params[4] = idx;
+                    params[4] = shown;
                 }
                 let orig_flag = get(params, 8) & 0x1000_0000;
                 put(params, 8, 0x4 | orig_flag);
@@ -8305,17 +8340,27 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 // PCIe rated clocks, base 1189.5 MHz and boost 1328 MHz from
                 // `arch_clock_defaults`; those are what NVIDIA's driver shows on the card as
                 // Default Applications and Max Clocks. They are rated values, not measured ones.
-                // The memory clock is the live HBM2 PLL reading only (0 before the first read),
-                // never the 715.5 MHz default.
-                let mclk_khz = if gpu.is_gp100() || gpu.live_mclk_khz >= 400_000 {
+                // Other chips: the memory clock is the live PLL reading once it is plausible.
+                //
+                // GP100 answers as NVIDIA's driver does on these cards (parity3 recording, the
+                // boost vpstate): GPC2CLK 2657000 (boost) or 2379000 (base) and the memory
+                // clock 715000 kHz, the vpstate's rated value, not the PLL reading.
+                let mclk_khz = if gpu.is_gp100() {
+                    crate::gpu::gp100_clock_domains::VPSTATE_MCLK_KHZ
+                } else if gpu.live_mclk_khz >= 400_000 {
                     gpu.live_mclk_khz
                 } else {
                     default_mclk_khz
+                };
+                let gpc2_khz = match idx {
+                    1 | 3 => crate::gpu::gp100_clock_domains::BOOST_GPC2_KHZ,
+                    _ => crate::gpu::gp100_clock_domains::BASE_GPC2_KHZ,
                 };
                 for i in 0..count {
                     let base = 20 + i * 16;
                     let dom = get(params, base);
                     let freq = match dom {
+                        crate::gpu::gp100_clock_domains::GPC2CLK if gpu.is_gp100() => gpc2_khz,
                         0x0000_0001 => gpc_khz,  // GPCCLK
                         0x0000_0010 => mclk_khz, // MCLK
                         _ => 0,

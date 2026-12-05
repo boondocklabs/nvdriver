@@ -8839,7 +8839,7 @@ fn gp100_gpc_clock_and_vpstates_are_na_other_chips_unchanged() {
     let mut vpc = std::vec![0u8; 34720];
     assert_eq!(p100.control(0x2080_a0a6, &mut vpc), status::NOT_SUPPORTED.0);
     // PERF_GET_VIRTUAL_PSTATE_INFO must succeed (libcuda init); it answers the P100 rated
-    // GPC clocks and the live memory clock.
+    // GPC clocks and, as NVIDIA's driver does (parity3), the vpstate's 715000 kHz memory clock.
     let virt_query = |vp: u32| {
         let mut virt = std::vec![0u8; 532];
         virt[0..4].copy_from_slice(&vp.to_le_bytes());
@@ -8859,15 +8859,15 @@ fn gp100_gpc_clock_and_vpstates_are_na_other_chips_unchanged() {
         assert_eq!(word(&virt, 12), 1, "P0");
         assert_eq!(
             (word(&virt, 28), word(&virt, 44)),
-            (gpc, 715_500),
+            (gpc, 715_000),
             "vp {vp:#x}"
         );
     }
-    // Before the first PLL read the memory clock is 0, not the 715.5 MHz default.
+    // The vpstate's memory clock does not depend on the PLL reading.
     p100.facts().live_mclk_khz = 0;
     let mut virt = virt_query(0x1_0000);
     assert_eq!(p100.control(CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut virt), 0);
-    assert_eq!((word(&virt, 28), word(&virt, 44)), (1_328_000, 0));
+    assert_eq!((word(&virt, 28), word(&virt, 44)), (1_328_000, 715_000));
     p100.facts().live_mclk_khz = 715_500;
     // A measured GP100 GPC clock would be reported.
     p100.facts().live_gpc_khz = 1_189_500;
@@ -9440,5 +9440,90 @@ fn nvlink_no_kernel_nvlink_reply_is_limited_to_physical_gpu_and_580_layout() {
             subdevice_control_on(boot0, device_id, CMD_NVLINK_STATUS, std::vec![0; 27_704]);
         assert_eq!(st, 0);
         assert_eq!(word(&status, 0x00), 0x3f, "R620 status, boot0 {boot0:#x}");
+    }
+}
+
+/// GP100 answers the clock domain controls as NVIDIA's driver does on both P100s (parity3
+/// recordings: the inputs nvidia-smi sent and NVIDIA's whole answers, the first bytes here).
+#[test]
+fn gp100_clock_domains_are_the_doubled_ones_nvidia_answers() {
+    let hex = |text: &str| -> std::vec::Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+            .collect()
+    };
+    let ask = |p100: &mut Gp100Subdevice, cmd: u32, bytes: usize, input: &str| {
+        let mut params = std::vec![0u8; bytes];
+        let input = hex(input);
+        params[..input.len()].copy_from_slice(&input);
+        let rc = p100.control(cmd, &mut params);
+        (rc, params)
+    };
+    let mut p100 = Gp100Subdevice::new();
+    // Domains, type 0.
+    let (rc, out) = ask(&mut p100, CMD_CLK_GET_DOMAINS, 8, "0000000000000000");
+    assert_eq!((rc, out), (0, hex("30f02d0000000000")));
+    // Public domains: graphics alone, then graphics and memory, then video.
+    let input = "000000000200000001000000000000000000000000000000040000";
+    let (rc, out) = ask(&mut p100, 0x2080_9064, 520, input);
+    assert_eq!(rc, 0);
+    let recorded = "00000000020000000100000000100000010000003200000004000000100000000100000064";
+    assert_eq!(out[..recorded.len() / 2], hex(recorded)[..]);
+    let (_, out) = ask(&mut p100, 0x2080_9064, 520, "000000000100000008");
+    let recorded = hex("000000000100000008000000008000000000000032000000");
+    assert_eq!(out[..24], recorded[..]);
+    // The boost virtual pstate for GPC2CLK and MCLK.
+    let input = "0004000000000000000000000000000002000000001000000000000000000000000000001000";
+    let (rc, out) = ask(&mut p100, CMD_PERF_GET_VIRTUAL_PSTATE_INFO, 532, input);
+    assert_eq!(rc, 0);
+    let recorded = hex(concat!(
+        "00040000020000000400000001000000020000000010000000000000e88a2800",
+        "000000001000000000000000f8e80a0000000000"
+    ));
+    assert_eq!(out[..recorded.len()], recorded[..]);
+    // The domains info carries the same masks.
+    let (rc, out) = ask(&mut p100, CMD_CLK_DOMAINS_GET_INFO, 10800, "");
+    let masks = (word(&out, 0x10), word(&out, 0x14));
+    assert_eq!((rc, masks), (0, (0x002d_f030, 0x0029_f000)));
+    // GPC2CLK: twice the graphics clock of the rung held; N/A without the plan.
+    let mut gpc2 = std::vec![0u8; 1544];
+    gpc2[4..8].copy_from_slice(&1u32.to_le_bytes());
+    gpc2[12..16].copy_from_slice(&0x1000u32.to_le_bytes());
+    let rc = p100.control(CMD_CLK_GET_INFO_V2, &mut gpc2.clone());
+    assert_eq!(rc, status::NOT_SUPPORTED.0);
+    p100.facts().live_gpc_khz = 405_000;
+    let mut out = gpc2.clone();
+    assert_eq!(p100.control(CMD_CLK_GET_INFO_V2, &mut out), 0);
+    let answer = (word(&out, 8), word(&out, 16), word(&out, 20));
+    assert_eq!(answer, (0, 810_000, 810_000));
+}
+
+/// Other chips keep their 1x domains.
+#[test]
+fn clock_domains_of_other_chips_are_unchanged() {
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    let mut out = std::vec![0u8; 8];
+    assert_eq!(v100.control(CMD_CLK_GET_DOMAINS, &mut out), 0);
+    assert_eq!(word(&out, 0), 0x003c_0037);
+    let mut public = std::vec![0u8; 520];
+    public[4] = 1;
+    public[8] = 1;
+    assert_eq!(v100.control(0x2080_9064, &mut public), 0);
+    assert_eq!((word(&public, 12), word(&public, 20)), (1, 100));
+}
+
+/// A set whose clock is not in the frequency list is refused and stores nothing.
+#[test]
+fn gp100_application_clock_outside_the_list_is_refused() {
+    use crate::gpu::gp100_app_clock as aclk;
+    let mut p100 = Gp100Subdevice::new();
+    p100.facts().gp100_plan = true;
+    for unlisted in [2226u16, 2228, 1112] {
+        let mut set = std::vec![0u8; aclk::CONTROL_BYTES];
+        assert!(aclk::vpstates_control(&mut set, unlisted));
+        let rc = p100.control(0x2080_e0a6, &mut set);
+        assert_eq!(rc, status::INVALID_ARGUMENT.0);
+        assert_eq!(p100.facts().gp100_app_clock, aclk::AppClock::DEFAULT);
     }
 }

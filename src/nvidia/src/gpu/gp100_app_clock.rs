@@ -142,6 +142,10 @@ pub enum SetRefused {
     NoVpstate0,
     /// Vpstate 0's GPC value is 0.
     Zero,
+    /// Vpstate 0's GPC value is not in the frequency list (`FREQUENCIES`, `0x2080901a`), the
+    /// only values nvidia-smi offers: refused, so that a value in the wrong unit never picks
+    /// a rung.
+    NotListed,
 }
 
 /// The GPC value (MHz of the doubled clock) a `0x2080e0a6` input asks for.
@@ -155,6 +159,9 @@ pub fn read_set(params: &[u8]) -> Result<u16, SetRefused> {
     let value = u16::from_le_bytes([params[APP_CLOCK_OFFSET], params[APP_CLOCK_OFFSET + 1]]);
     if value == 0 {
         return Err(SetRefused::Zero);
+    }
+    if !FREQUENCIES.contains(&value) {
+        return Err(SetRefused::NotListed);
     }
     Ok(value)
 }

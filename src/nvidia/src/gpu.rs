@@ -72,6 +72,7 @@ pub mod gm200_wpr;
 pub mod gmcapi;
 pub mod gmmu_fault_buffer_size;
 pub mod gp100_app_clock;
+pub mod gp100_clock_domains;
 pub mod gp100_clock_tables;
 pub mod gp100_cold_devinit;
 pub mod gp100_cold_devinit_pio;
