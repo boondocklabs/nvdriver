@@ -2,10 +2,13 @@
 
 //! Linux clock primitives used by the nvdriver Rust core.
 
+#[cfg(nv_rs_clock_host)]
+use crate::bindings;
+#[cfg(not(nv_rs_clock_host))]
 use kernel::bindings;
 
 /// Return the monotonic kernel time in nanoseconds.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_clock_monotonic_ns() -> u64 {
     // SAFETY: ktime_get is safe outside NMI context; callers use process or
     // ordinary interrupt context. Linux ktime_t is nanoseconds.
@@ -13,7 +16,7 @@ pub extern "C" fn nv_rs_clock_monotonic_ns() -> u64 {
 }
 
 /// Return the resolution of one kernel tick in nanoseconds.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_clock_tick_resolution_ns() -> u64 {
     // The C adapter calculated jiffies_to_usecs(1) * NSEC_PER_USEC.
     // TICK_USEC is generated from this kernel's HZ value.
@@ -24,7 +27,7 @@ pub extern "C" fn nv_rs_clock_tick_resolution_ns() -> u64 {
 ///
 /// # Safety
 /// Non-null outputs must each point to a writable `u32`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_clock_system_time(seconds: *mut u32, microseconds: *mut u32) {
     let mut now = core::mem::MaybeUninit::<bindings::timespec64>::uninit();
     // SAFETY: `now` is a writable timespec64 and the kernel initializes it.

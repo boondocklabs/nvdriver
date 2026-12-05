@@ -1,6 +1,6 @@
 # Kernel-version compat guards
 
-Conditional compile guards for the C sources in `kernel-open`. The standalone Rust DRM module on `pure-rust` uses bindings generated from the target Linux 7.3 headers.
+Historical Linux guards for the original C adapters and notes on their Rust replacements. The standalone DRM module on `pure-rust` uses bindings generated from the target Linux 7.3 headers.
 
 ## Stock-parity version-independent patterns
 

@@ -50,8 +50,8 @@ On x86-64 with SPARSEMEM_VMEMMAP, `kernel-open/nvidia/uvm_page_native.rs`
 also replaces the `uvm_node.c` page primitives in kernels built with
 DEBUG_PAGE_REF, DEBUG_VM, or DEBUG_VIRTUAL. It uses Linux's page-ref
 tracepoints, reference sanity checks, and checked address translation.
-Kbuild retains the C fallback for other architectures or memory models. A
-disposable Acer guest with all three options enabled verified page-reference
+The current main-module Kbuild uses the native module sources. A disposable
+Acer guest with all three options enabled verified page-reference
 increments and decrements in tracefs and passed the CUDA VRAM dma-buf suite
 with the RTX 2060 passed through.
 
@@ -76,6 +76,12 @@ on a live BAR mapping after removal. Physical Tegra clocks, resets, interrupts
 and GPU execution still need silicon validation.
 
 ## Current boundary
+
+The main driver, standalone NVKMS module, and standalone DRM module build
+from their native Rust sources. The superseded C entry points and adapters
+are available in the branch history. The clock parity fixture now compares
+the native Rust clock adapter against the original NVIDIA time conversion.
+The parity ledger reads the active Rust RMAPI escape and procfs handlers.
 
 The EDU guest module also builds entirely from Rust. Its PCI probe is in
 `tests/vm/edu_probe.rs`, GPU ownership and teardown tests are in

@@ -3,11 +3,13 @@
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
 R = Path(__file__).resolve().parents[1]
-REPLACEMENT = R / "kernel-open/nvidia/clock_adapter.c"
+REPLACEMENT = R / "kernel-open/nvidia/clock_native.rs"
+FIXTURE = R / "tests/system-time/fixture.rs"
 
 
 def resolve_original_os_interface():
@@ -43,8 +45,6 @@ def body(text, signature):
 
 
 PROLOGUE = '''#include <stdint.h>
-#include <stdio.h>
-#include <assert.h>
 typedef uint32_t u32;
 typedef uint32_t NvU32;
 typedef uint32_t NV_STATUS;
@@ -56,22 +56,8 @@ static struct timespec64 clock_value;
 static void ktime_get_real_ts64(struct timespec64 *out) { *out=clock_value; }
 '''
 
-EPILOGUE = '''
-int main(void) {
- int64_t seconds[]={0,1,-1,INT32_MAX,UINT32_MAX,INT64_C(4294967296),INT64_MAX};
- long nanoseconds[]={0,1,999,1000,999999999};
- unsigned count=0;
- for(unsigned s=0;s<sizeof(seconds)/sizeof(seconds[0]);s++) {
-  for(unsigned n=0;n<sizeof(nanoseconds)/sizeof(nanoseconds[0]);n++) {
-   uint32_t old_s=0,old_u=0,new_s=0,new_u=0;
-   clock_value=(struct timespec64){seconds[s],nanoseconds[n]};
-   assert(os_get_system_time(&old_s,&old_u)==0);
-   nv_rs_clock_system_time(&new_s,&new_u);
-   assert(old_s==new_s && old_u==new_u);
-   count++;
-  }
- }
- printf("%u\\n",count);
+SETUP = '''void fixture_set_time(int64_t seconds, long nanoseconds) {
+    clock_value = (struct timespec64){seconds, nanoseconds};
 }
 '''
 
@@ -80,16 +66,29 @@ def main():
     original = resolve_original_os_interface()
     out = R / "target/system-time-source"
     out.mkdir(parents=True, exist_ok=True)
-    c = out / "original-and-replacement.c"
+    c = out / "original.c"
+    obj = out / "original.o"
     exe = out / "comparison"
     c.write_text(
         PROLOGUE
         + body(original.read_text(), "NV_STATUS NV_API_CALL os_get_system_time(")
         + "\n"
-        + body(REPLACEMENT.read_text(), "void nv_rs_clock_system_time(")
-        + EPILOGUE
+        + SETUP
     )
-    subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", str(c), "-o", str(exe)], check=True)
+    subprocess.run(
+        ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-c", str(c), "-o", str(obj)],
+        check=True,
+    )
+    rustc = os.environ.get("RUSTC") or shutil.which("rustc") or Path.home() / ".cargo/bin/rustc"
+    subprocess.run(
+        [
+            str(rustc), "--edition=2024", "-D", "warnings",
+            "--check-cfg=cfg(nv_rs_clock_host)", "--cfg", "nv_rs_clock_host",
+            str(FIXTURE), "-C", f"link-arg={obj}", "-o", str(exe),
+        ],
+        check=True,
+        cwd=R,
+    )
     cases = int(subprocess.check_output([str(exe)], text=True))
     if cases != 35:
         raise SystemExit(f"expected 35 system-time comparison cases, got {cases}")
@@ -100,7 +99,7 @@ def main():
             str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in [original, REPLACEMENT]
         },
         "scope": (
-            "Unchanged original and adapter conversion bodies compiled with the same scripted "
+            "Unchanged original and native Rust adapter use the same scripted "
             "ktime_get_real_ts64. Includes negative/wrapping seconds and microsecond truncation. "
             "Does not compare simultaneous live wall-clock samples."
         ),

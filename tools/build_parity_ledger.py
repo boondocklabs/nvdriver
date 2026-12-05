@@ -207,7 +207,24 @@ def audit_escapes() -> list[dict]:
     node_rs = strip_rust_comments(
         (ROOT / "src" / "nvidia" / "src" / "rmapi" / "node.rs").read_text()
     )
-    rmapi_c = (ROOT / "kernel-open" / "nvidia" / "rmapi_node.c").read_text()
+    native_path = "kernel-open/nvidia/rmapi_ioctl_native.rs"
+    native = strip_rust_comments((ROOT / native_path).read_text())
+    # These operations are dispatched before the generic RM escape handler.
+    native_names = {
+        0x52: "GET_EVENT",
+        0xc9: "REGISTER_FD",
+        0xce: "ALLOC_OS_EVENT",
+        0xcf: "FREE_OS_EVENT",
+        0xd3: "XFER",
+        0xd5: "QUERY_INTR",
+        0xd8: "SET_NUMA",
+        0xd9: "EXPORT_DMABUF",
+    }
+    native_constants = {
+        name: int(value, 0)
+        for name, value in re.findall(r"\bconst (\w+): u32 = (0x[0-9a-f]+|[0-9]+);", native)
+    }
+    native_dispatch = re.sub(r"\bconst [^;]+;", "", native)
     entries = []
     for code, name, rs_ident, excl in NV_ESCAPES:
         hx = f"0x{code:02x}"
@@ -221,24 +238,25 @@ def audit_escapes() -> list[dict]:
                 }
             )
             continue
-        in_c = bool(
-            re.search(rf"\bNV_RS_ESC_[A-Z0-9_]+\s+{hx}\b", rmapi_c, re.I)
-            or re.search(rf"==\s*{hx}\b", rmapi_c, re.I)
-            or (code == 0xD3 and "struct nv_rs_xfer xfer;" in rmapi_c)
+        native_name = native_names.get(code)
+        in_native = bool(
+            native_name
+            and native_constants.get(native_name) == code
+            and re.search(rf"\b{native_name}\b", native_dispatch)
         )
         in_rs = bool(re.search(rf"\b{hx}\s*=>", node_rs, re.I)) or (
             rs_ident is not None
             and (f"escape::{rs_ident}" in node_rs or f"ESC_{rs_ident}" in node_rs)
         )
-        if in_rs or in_c:
+        if in_rs or in_native:
             status = "PORTED"
             where = " + ".join(
-                w for w, b in [("rmapi/node.rs", in_rs), ("rmapi_node.c", in_c)] if b
+                w for w, b in [("rmapi/node.rs", in_rs), (native_path, in_native)] if b
             )
             note = f"Dispatched in {where}"
         else:
             status = "MISSING"
-            note = "Not dispatched in rmapi/node.rs or kernel-open/nvidia/rmapi_node.c"
+            note = f"No dispatch found in rmapi/node.rs or {native_path}"
         entries.append(
             {
                 "id": f"{hx}:{name}",
@@ -623,15 +641,15 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
 
 
 def audit_procfs_and_caps() -> list[dict]:
-    c_path = "kernel-open/nvidia/rmapi_node.c"
+    gpu_path = "kernel-open/nvidia/rmapi_proc_gpu.rs"
     rust_path = "kernel-open/nvidia/rmapi_proc_native.rs"
-    source = {path: (ROOT / path).read_text() for path in (c_path, rust_path)}
+    source = {path: (ROOT / path).read_text() for path in (gpu_path, rust_path)}
     required = [
         ("proc:/proc/driver/nvidia/params", rust_path, 'c"params", show_params'),
-        ("proc:/proc/driver/nvidia/version", c_path, "nv_rs_proc_version_show"),
-        ("proc:/proc/driver/nvidia/gpus/<bdf>/information", c_path, "nv_rs_proc_gpu_info_show"),
-        ("proc:/proc/driver/nvidia/gpus/<bdf>/power", c_path, "nv_rs_proc_gpu_power_show"),
-        ("proc:/proc/driver/nvidia/gpus/<bdf>/registry", c_path, "nv_rs_proc_gpu_registry_show"),
+        ("proc:/proc/driver/nvidia/version", gpu_path, 'text(c"version"), 0o444, root, version_show'),
+        ("proc:/proc/driver/nvidia/gpus/<bdf>/information", gpu_path, 'text(c"information"), 0o444, entry, nv_rs_proc_gpu_info_show'),
+        ("proc:/proc/driver/nvidia/gpus/<bdf>/power", gpu_path, 'text(c"power"), 0o444, entry, nv_rs_proc_gpu_power_show'),
+        ("proc:/proc/driver/nvidia/gpus/<bdf>/registry", gpu_path, 'text(c"registry"), 0o444, entry, nv_rs_proc_gpu_registry_show'),
         ("proc:/proc/driver/nvidia/capabilities/mig/config", rust_path, 'c"config", show_capability'),
         ("proc:/proc/driver/nvidia/capabilities/mig/monitor", rust_path, 'c"monitor", show_capability'),
         ("proc:/proc/driver/nvidia/capabilities/fabric-imex-mgmt", rust_path, 'c"fabric-imex-mgmt", show_capability'),
