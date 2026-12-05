@@ -10,6 +10,9 @@ use super::{
     GpuNode, NodeLock, MAX_GPUS,
 };
 
+#[cfg(CONFIG_PROC_FS)]
+use super::rmapi_proc_gpu::nv_rs_rmapi_proc_gpu_register;
+
 const ENODEV: i32 = -(b::ENODEV as i32);
 const ENOENT: i32 = -(b::ENOENT as i32);
 const ENOSPC: i32 = -(b::ENOSPC as i32);
@@ -56,8 +59,6 @@ unsafe extern "C" {
     fn nv_rs_rmapi_allocs_unmap_dev(device: *mut b::device);
     fn nv_rs_uvm_unmap_gpu_dev(device: *mut b::device);
     fn nv_rs_rmapi_rc_recover_fault(gpu: u32, instance: u64, xid: u32, channel: *mut u32, tsg: *mut u32, diag: *mut u32) -> u32;
-    #[cfg(CONFIG_PROC_FS)]
-    fn nv_rs_rmapi_proc_gpu_register(node: *mut GpuNode, domain: u32, bus: u8, slot: u8, function: u8);
     #[cfg(CONFIG_PROC_FS)]
     fn proc_remove(entry: *mut b::proc_dir_entry);
 }
@@ -356,7 +357,7 @@ impl Retiring {
                 release(self.cookie);
             }
             let _lock = NodeLock::uninterruptible();
-            RESERVED.fetch_and(!(1 << self.minor), Ordering::Relaxed);
+            RESERVED.fetch_and(!1u32.wrapping_shl(self.minor), Ordering::Relaxed);
         }
     }
 }
@@ -409,4 +410,20 @@ unsafe extern "C" fn nv_rs_rmapi_handle_rc_fault(gpu: u32, instance: u64, addres
         );
     }
     notified
+}
+
+// Module removal normally retires every entry through PCI unregister first.
+#[cfg(all(target_arch = "x86_64", CONFIG_SPARSEMEM_VMEMMAP))]
+pub(super) unsafe fn retire_remaining() {
+    for minor in 0..MAX_GPUS as u32 {
+        let lock = NodeLock::uninterruptible();
+        let Some(retiring) = (unsafe { Retiring::take(minor, &lock) }) else {
+            continue;
+        };
+        drop(lock);
+        unsafe {
+            retiring.join_runtime();
+            retiring.deregister();
+        }
+    }
 }

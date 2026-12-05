@@ -515,3 +515,12 @@ the procfs checks, CUDA, 64-page managed memory and clean unload.
 The offline gate passed 1,425 tests. The tested main module SHA-256
 was
 `b15631a689226849452029dbc1031ac3e8e5959fb8fbeda3992101346fae0d4d`.
+
+RMAPI initialization, state ownership, major-195 alias registration,
+shutdown, and procfs directory and version registration now use Rust
+on the Acer kernel. The emulated guests checked the compatibility
+devices, compiler and driver version reporting, and clean shutdown.
+The RTX 2060 VFIO guest verified the native version entry, ran CUDA and
+managed memory, and unloaded successfully. The offline gate passed
+1,425 tests. The tested main module SHA-256 was
+`7b72178ded36dbb3590f0363250b31c0bfe8e9e0a1f77407c5f7708b8cb5a903`.

@@ -2,7 +2,7 @@
 
 //! Read-only per-GPU procfs information.
 
-use core::{ffi::{c_void, CStr}, sync::atomic::Ordering};
+use core::{ffi::{c_void, CStr}, mem, ptr, sync::atomic::Ordering};
 use kernel::{bindings as b, ffi::c_char};
 
 use super::{rmapi_device_state::DeviceLock, GpuNode, NodeLock};
@@ -190,4 +190,130 @@ unsafe extern "C" fn nv_rs_proc_gpu_registry_show(file: *mut b::seq_file, _: *mu
         );
     }
     0
+}
+
+// Linux owns the proc entry storage. The root is published before PCI
+// registration and removed after all GPU entries are deregistered.
+static mut ROOT: *mut b::proc_dir_entry = ptr::null_mut();
+static mut GPUS: *mut b::proc_dir_entry = ptr::null_mut();
+static mut CAPS: *mut b::proc_dir_entry = ptr::null_mut();
+
+#[allow(improper_ctypes)]
+unsafe extern "C" {
+    static nv_rs_rmapi_gsp_abi: u32;
+    static nv_rs_proc_gpu_prio_ops: c_void;
+    fn kern_path(path: *const c_char, flags: u32, result: *mut b::path) -> i32;
+    fn proc_mkdir(name: *const c_char, parent: *mut b::proc_dir_entry) -> *mut b::proc_dir_entry;
+    fn proc_remove(entry: *mut b::proc_dir_entry);
+    fn proc_create(
+        name: *const c_char, mode: b::umode_t, parent: *mut b::proc_dir_entry, ops: *const c_void,
+    ) -> *mut b::proc_dir_entry;
+    fn proc_create_single_data(
+        name: *const c_char, mode: b::umode_t, parent: *mut b::proc_dir_entry,
+        show: unsafe extern "C" fn(*mut b::seq_file, *mut c_void) -> i32,
+        data: *mut c_void,
+    ) -> *mut b::proc_dir_entry;
+    fn nv_rs_rmapi_proc_info_init(parent: *mut b::proc_dir_entry);
+    fn nv_rs_rmapi_caps_init(parent: *mut b::proc_dir_entry) -> *mut b::proc_dir_entry;
+    fn nv_rs_rmapi_caps_exit();
+    fn nv_rs_rmapi_get_driver_version(out: *mut u8, size: usize) -> usize;
+}
+
+unsafe extern "C" fn version_show(file: *mut b::seq_file, _: *mut c_void) -> i32 {
+    let mut version = [0u8; 64];
+    let len = {
+        let lock = NodeLock::uninterruptible();
+        if lock.state().is_null() { 0 } else {
+            unsafe { nv_rs_rmapi_get_driver_version(version.as_mut_ptr(), version.len()) }
+        }
+    };
+    unsafe {
+        let shown = if len == 0 || version[0] == 0 {
+            if ptr::read_volatile(&raw const nv_rs_rmapi_gsp_abi) == 580 {
+                text(c"580.178.04")
+            } else {
+                text(c"620.73.04")
+            }
+        } else {
+            version.as_ptr().cast()
+        };
+        b::seq_printf(
+            file,
+            text(c"NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  %s  Release Build  (nvdriver clean-room Rust)\n"),
+            shown,
+        );
+        let compiler = env!("NV_RS_KERNEL_COMPILER").as_bytes();
+        b::seq_printf(file, text(c"GCC version:  %.*s\n"), compiler.len() as i32, compiler.as_ptr());
+    }
+    0
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_proc_init() {
+    unsafe {
+        if !nv_rs_runtime_engines() {
+            return;
+        }
+        const LOOKUP_FOLLOW: u32 = 1;
+        let mut existing = mem::MaybeUninit::<b::path>::uninit();
+        if kern_path(text(c"/proc/driver/nvidia"), LOOKUP_FOLLOW, existing.as_mut_ptr()) == 0 {
+            b::path_put(existing.as_ptr());
+            b::_printk(text(c"\x016nvidia_rs: /proc/driver/nvidia already exists; skipping procfs tree\n"));
+            return;
+        }
+        let root = proc_mkdir(text(c"driver/nvidia"), ptr::null_mut());
+        if root.is_null() {
+            return;
+        }
+        ptr::write(&raw mut ROOT, root);
+        nv_rs_rmapi_proc_info_init(root);
+        proc_create_single_data(text(c"version"), 0o444, root, version_show, ptr::null_mut());
+        proc_create(text(c"gpu-prio"), 0o666, root, &raw const nv_rs_proc_gpu_prio_ops);
+        ptr::write(&raw mut GPUS, proc_mkdir(text(c"gpus"), root));
+        ptr::write(&raw mut CAPS, nv_rs_rmapi_caps_init(root));
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_proc_exit() {
+    unsafe {
+        let root = ptr::replace(&raw mut ROOT, ptr::null_mut());
+        if !root.is_null() {
+            proc_remove(root);
+            ptr::write(&raw mut GPUS, ptr::null_mut());
+            ptr::write(&raw mut CAPS, ptr::null_mut());
+        }
+        nv_rs_rmapi_caps_exit();
+    }
+}
+
+pub(super) unsafe fn nv_rs_rmapi_proc_gpu_register(
+    node: *mut GpuNode, domain: u32, bus: u8, slot: u8, function: u8,
+) {
+    unsafe {
+        let gpus = ptr::read(&raw const GPUS);
+        if !gpus.is_null() {
+            let bdf = (&raw mut (*node).bdf).cast();
+            b::snprintf(bdf, 32, text(c"%04x:%02x:%02x.%u"), domain, u32::from(bus), u32::from(slot), u32::from(function));
+            let entry = proc_mkdir(bdf, gpus);
+            (*node).proc_dir = entry;
+            if !entry.is_null() {
+                let data = node.cast();
+                proc_create_single_data(text(c"information"), 0o444, entry, nv_rs_proc_gpu_info_show, data);
+                proc_create_single_data(text(c"power"), 0o444, entry, nv_rs_proc_gpu_power_show, data);
+                proc_create_single_data(text(c"registry"), 0o444, entry, nv_rs_proc_gpu_registry_show, data);
+            }
+        }
+        // The GPU capabilities tree is independent of the information tree.
+        let caps = ptr::read(&raw const CAPS);
+        if !caps.is_null() {
+            let mut name = [0u8; 16];
+            b::snprintf(name.as_mut_ptr().cast(), name.len(), text(c"gpu%d"), (*node).minor_index);
+            let entry = proc_mkdir(name.as_ptr().cast(), caps);
+            (*node).caps_dir = entry;
+            if !entry.is_null() {
+                proc_mkdir(text(c"mig"), entry);
+            }
+        }
+    }
 }

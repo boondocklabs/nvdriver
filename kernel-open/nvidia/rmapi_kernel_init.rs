@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: MIT
+
+//! RMAPI module state, control device, and optional NVIDIA major-195 aliases.
+
+use core::{ffi::{c_void, CStr}, mem, ptr};
+use kernel::{bindings as b, ffi::c_char};
+
+use super::{
+    nv_rs_rmapi_gpu_operations, nv_rs_rmapi_operations, nv_rs_rmapi_state,
+    rmapi_pages::allocate_zeroed, rmapi_pins::nv_rs_rmapi_alloc_destroy,
+    rmapi_system_view::Allocation, MAX_GPUS,
+};
+
+const EINVAL: i32 = -(b::EINVAL as i32);
+const ENOMEM: i32 = -(b::ENOMEM as i32);
+const COMPAT_GPU: b::dev_t = 195 << b::MINORBITS;
+const COMPAT_CTL: b::dev_t = COMPAT_GPU | 255;
+
+#[allow(improper_ctypes)]
+unsafe extern "C" {
+    static mut nv_rs_compat_class: *mut b::class;
+    static mut nv_rs_compat_gpu_registered: bool;
+    static nv_rs_rmapi_compat_chardev: bool;
+    static nv_rs_rmapi_nice_auto: i32;
+    static nv_rs_rmapi_desktop_boost: i32;
+    static nv_rs_rmapi_force_p2p: u32;
+    static nv_rs_rmapi_gsp_abi: u32;
+    static nv_rs_rmapi_strict_version: bool;
+    static nv_rs_rmapi_driver_version: *const c_char;
+    fn nv_rs_rmapi_state_size() -> usize;
+    fn nv_rs_rmapi_state_align() -> usize;
+    fn nv_rs_rmapi_init(state: *mut c_void) -> i32;
+    fn nv_rs_rmapi_close(state: *mut c_void, owner: u64) -> i32;
+    fn nv_rs_rmapi_set_host_bridge(state: *mut c_void, vendor: u16, device: u16) -> i32;
+    fn nv_rs_rmapi_probe_cpu_info_x86(state: *mut c_void);
+    fn nv_rs_rmapi_set_force_p2p(state: *mut c_void, mask: u32) -> i32;
+    fn nv_rs_rmapi_set_gsp_abi(version: u32) -> bool;
+    fn nv_rs_rmapi_set_strict_version_check(strict: bool);
+    fn nv_rs_rmapi_set_driver_version(version: *const c_char, len: usize);
+    fn nv_rs_gpu_nice_init();
+    fn nv_rs_gpu_nice_set_policy(state: *mut c_void, auto: i32, desktop: i32, preempt: i32, drain: bool) -> i32;
+    fn nv_rs_gpu_nice_stop_scheduling();
+    fn nv_rs_gpu_nice_join();
+    #[cfg(not(nv_rs_rmapi_edu))]
+    fn nv_rs_rmapi_events_init();
+    #[cfg(not(nv_rs_rmapi_edu))]
+    fn nv_rs_rmapi_events_stop();
+    #[cfg(CONFIG_PROC_FS)]
+    fn nv_rs_proc_init();
+    #[cfg(CONFIG_PROC_FS)]
+    fn nv_rs_proc_exit();
+    fn nv_rs_alloc_reg_total_pages() -> u64;
+    fn nv_rs_alloc_reg_pop_any() -> *mut Allocation;
+    fn nv_rs_alloc_reg_release_storage();
+    fn nv_rs_rmapi_pool_exit();
+    fn nv_rs_rmapi_kvalloc_count() -> i64;
+}
+
+static mut CONTROL: b::miscdevice = b::miscdevice {
+    minor: b::MISC_DYNAMIC_MINOR as i32,
+    name: c"nvidia-rs-rmapi-ctl".as_ptr().cast(),
+    fops: &raw const nv_rs_rmapi_operations,
+    mode: 0o666,
+    ..unsafe { mem::MaybeUninit::zeroed().assume_init() }
+};
+static mut COMPAT_CONTROL_CDEV: b::cdev = unsafe { mem::MaybeUninit::zeroed().assume_init() };
+static mut COMPAT_GPU_CDEV: b::cdev = unsafe { mem::MaybeUninit::zeroed().assume_init() };
+static mut COMPAT_CONTROL_REGISTERED: bool = false;
+
+fn error_pointer<T>(address: *mut T) -> bool {
+    address.addr() >= usize::MAX.wrapping_sub(4094)
+}
+
+unsafe extern "C" fn compat_devnode(_: *const b::device, mode: *mut b::umode_t) -> *mut c_char {
+    if !mode.is_null() {
+        unsafe { mode.write(0o666) };
+    }
+    ptr::null_mut()
+}
+
+unsafe fn create_cdev(cdev: *mut b::cdev, ops: *const b::file_operations, dev: b::dev_t, count: u32) -> bool {
+    unsafe {
+        b::cdev_init(cdev, ops);
+        (*cdev).owner = &raw mut b::__this_module;
+        if b::cdev_add(cdev, dev, count) == 0 {
+            return true;
+        }
+        b::unregister_chrdev_region(dev, count);
+        false
+    }
+}
+
+unsafe fn compat_init() {
+    unsafe {
+        let class = b::class_create(c"nvidia-rs-compat".as_ptr().cast());
+        if error_pointer(class) {
+            b::_printk(c"\x014nvidia_rs: compat class_create failed (%ld)\n".as_ptr().cast(), class.addr() as isize);
+            return;
+        }
+        (*class).devnode = Some(compat_devnode);
+        ptr::write(&raw mut nv_rs_compat_class, class);
+
+        if b::register_chrdev_region(COMPAT_CTL, 1, c"nvidia-ctl".as_ptr().cast()) != 0 {
+            b::_printk(c"\x014nvidia_rs: major 195:255 already in use, skipping compat /dev/nvidiactl\n".as_ptr().cast());
+        } else if create_cdev(&raw mut COMPAT_CONTROL_CDEV, &raw const nv_rs_rmapi_operations, COMPAT_CTL, 1) {
+            let control = b::device_create(
+                class, ptr::null_mut(), COMPAT_CTL, ptr::null_mut(), c"nvidiactl".as_ptr().cast(),
+            );
+            if error_pointer(control) {
+                b::cdev_del(&raw mut COMPAT_CONTROL_CDEV);
+                b::unregister_chrdev_region(COMPAT_CTL, 1);
+            } else {
+                ptr::write(&raw mut COMPAT_CONTROL_REGISTERED, true);
+            }
+        }
+
+        if b::register_chrdev_region(COMPAT_GPU, MAX_GPUS as u32, c"nvidia-gpu".as_ptr().cast()) != 0 {
+            b::_printk(
+                c"\x014nvidia_rs: major 195:0..%u already in use, skipping compat /dev/nvidia*\n".as_ptr().cast(),
+                (MAX_GPUS - 1) as u32,
+            );
+        } else if create_cdev(&raw mut COMPAT_GPU_CDEV, &raw const nv_rs_rmapi_gpu_operations, COMPAT_GPU, MAX_GPUS as u32) {
+            ptr::write(&raw mut nv_rs_compat_gpu_registered, true);
+        }
+    }
+}
+
+unsafe fn compat_exit() {
+    unsafe {
+        let class = ptr::replace(&raw mut nv_rs_compat_class, ptr::null_mut());
+        if ptr::replace(&raw mut nv_rs_compat_gpu_registered, false) {
+            b::cdev_del(&raw mut COMPAT_GPU_CDEV);
+            b::unregister_chrdev_region(COMPAT_GPU, MAX_GPUS as u32);
+        }
+        if ptr::replace(&raw mut COMPAT_CONTROL_REGISTERED, false) {
+            b::device_destroy(class, COMPAT_CTL);
+            b::cdev_del(&raw mut COMPAT_CONTROL_CDEV);
+            b::unregister_chrdev_region(COMPAT_CTL, 1);
+        }
+        if !class.is_null() {
+            b::class_destroy(class);
+        }
+    }
+}
+
+unsafe fn configure(state: *mut c_void) {
+    unsafe {
+        nv_rs_gpu_nice_init();
+        nv_rs_gpu_nice_set_policy(
+            state,
+            i32::from(ptr::read_volatile(&raw const nv_rs_rmapi_nice_auto) != 0),
+            i32::from(ptr::read_volatile(&raw const nv_rs_rmapi_desktop_boost) != 0),
+            1,
+            false,
+        );
+        let bridge = b::pci_get_class(b::PCI_CLASS_BRIDGE_HOST << 8, ptr::null_mut());
+        if !bridge.is_null() {
+            nv_rs_rmapi_set_host_bridge(state, (*bridge).vendor, (*bridge).device);
+            b::pci_dev_put(bridge);
+        }
+        nv_rs_rmapi_probe_cpu_info_x86(state);
+        nv_rs_rmapi_set_force_p2p(state, ptr::read(&raw const nv_rs_rmapi_force_p2p));
+        let abi = ptr::read(&raw const nv_rs_rmapi_gsp_abi);
+        if !nv_rs_rmapi_set_gsp_abi(abi) {
+            b::_printk(
+                c"\x014nvidia_rs: gsp_abi=%u is not 580 or 620, keeping the default GSP-RM ABI\n".as_ptr().cast(),
+                abi,
+            );
+        }
+        nv_rs_rmapi_set_strict_version_check(ptr::read(&raw const nv_rs_rmapi_strict_version));
+        let version = ptr::read(&raw const nv_rs_rmapi_driver_version);
+        let version = if version.is_null() { c"" } else { CStr::from_ptr(version.cast()) };
+        nv_rs_rmapi_set_driver_version(version.as_ptr().cast(), version.to_bytes().len());
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_rmapi_node_init() -> i32 {
+    unsafe {
+        let size = nv_rs_rmapi_state_size();
+        let align = nv_rs_rmapi_state_align();
+        if align > b::ARCH_KMALLOC_MINALIGN || size > 8 * 1024 * 1024 {
+            return EINVAL;
+        }
+        let state = allocate_zeroed(size, align);
+        if state.is_null() {
+            return ENOMEM;
+        }
+        let status = nv_rs_rmapi_init(state);
+        if status != 0 {
+            b::kvfree(state);
+            return status;
+        }
+        configure(state);
+        #[cfg(not(nv_rs_rmapi_edu))]
+        nv_rs_rmapi_events_init();
+        ptr::write(&raw mut nv_rs_rmapi_state, state);
+        let status = b::misc_register(&raw mut CONTROL);
+        if status != 0 {
+            ptr::write(&raw mut nv_rs_rmapi_state, ptr::null_mut());
+            b::kvfree(state);
+            return status;
+        }
+        if ptr::read(&raw const nv_rs_rmapi_compat_chardev) {
+            compat_init();
+        }
+        #[cfg(CONFIG_PROC_FS)]
+        nv_rs_proc_init();
+        0
+    }
+}
+
+unsafe fn drain_allocations() {
+    unsafe {
+        let leaked = nv_rs_alloc_reg_total_pages();
+        if leaked != 0 {
+            b::_printk(c"\x013nvidia_rs: rmapi memory: %llu pages still allocated at node exit\n".as_ptr().cast(), leaked);
+        }
+        loop {
+            let allocation = nv_rs_alloc_reg_pop_any();
+            if allocation.is_null() {
+                break;
+            }
+            nv_rs_rmapi_alloc_destroy(allocation);
+        }
+        nv_rs_alloc_reg_release_storage();
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_rmapi_node_exit() {
+    unsafe {
+        let state = ptr::read(&raw const nv_rs_rmapi_state);
+        if state.is_null() {
+            return;
+        }
+        #[cfg(not(nv_rs_rmapi_edu))]
+        nv_rs_rmapi_events_stop();
+        nv_rs_gpu_nice_stop_scheduling();
+        super::rmapi_pci_node::retire_remaining();
+        #[cfg(CONFIG_PROC_FS)]
+        nv_rs_proc_exit();
+        compat_exit();
+        b::misc_deregister(&raw mut CONTROL);
+        nv_rs_gpu_nice_join();
+        drain_allocations();
+        nv_rs_rmapi_close(state, u64::MAX);
+        nv_rs_rmapi_pool_exit();
+        b::kvfree(state);
+        ptr::write(&raw mut nv_rs_rmapi_state, ptr::null_mut());
+        let leaked = nv_rs_rmapi_kvalloc_count();
+        if leaked != 0 {
+            b::_printk(c"\x013nvidia_rs: rmapi slab: %lld dynamic allocations still live at node exit\n".as_ptr().cast(), leaked);
+        }
+    }
+}

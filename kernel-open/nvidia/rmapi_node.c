@@ -54,13 +54,6 @@
 #include "registry_adapter.h"
 #include "rmapi_node.h"
 #include "uvm_node.h"
-#ifdef CONFIG_PROC_FS
-#ifdef __has_include
-#if __has_include(<generated/compile.h>)
-#include <generated/compile.h>
-#endif
-#endif
-#endif
 
 struct nv_rs_rmapi_gpu {
     u32 domain;
@@ -492,11 +485,12 @@ extern bool nv_rs_rmapi_compat_chardev;
 #define NV_RS_COMPAT_MAJOR 195U
 #define NV_RS_COMPAT_CTL_MINOR 255U
 struct class *nv_rs_compat_class;
+bool nv_rs_compat_gpu_registered;
+
+#if !(defined(CONFIG_X86_64) && defined(CONFIG_SPARSEMEM_VMEMMAP))
 static struct cdev nv_rs_compat_ctl_cdev;
 static struct cdev nv_rs_compat_gpu_cdev;
 static bool nv_rs_compat_ctl_registered;
-bool nv_rs_compat_gpu_registered;
-
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
 static char *nv_rs_compat_devnode(const struct device *dev, umode_t *mode)
 #else
@@ -509,46 +503,11 @@ static char *nv_rs_compat_devnode(struct device *dev, umode_t *mode)
     return NULL;
 }
 
+#endif
+
 DEFINE_MUTEX(nv_rs_sysmem_pool_lock);
 
 #ifdef CONFIG_PROC_FS
-#ifdef LINUX_COMPILER
-#define NV_RS_COMPILER_STRING LINUX_COMPILER
-#else
-#define NV_RS_COMPILER_STRING "gcc version " __VERSION__
-#endif
-
-static struct proc_dir_entry *nv_rs_proc_nvidia;
-static struct proc_dir_entry *nv_rs_proc_gpus;
-static struct proc_dir_entry *nv_rs_proc_caps;
-extern struct proc_dir_entry *nv_rs_rmapi_caps_init(struct proc_dir_entry *parent);
-extern void nv_rs_rmapi_caps_exit(void);
-
-extern void nv_rs_rmapi_proc_info_init(struct proc_dir_entry *parent);
-
-static int nv_rs_proc_version_show(struct seq_file *m, void *v)
-{
-    char ver[64];
-    size_t len = 0;
-
-    (void)v;
-    memset(ver, 0, sizeof(ver));
-    if (nv_rs_rmapi_state) {
-        mutex_lock(&nv_rs_rmapi_lock);
-        len = nv_rs_rmapi_get_driver_version(ver, sizeof(ver));
-        mutex_unlock(&nv_rs_rmapi_lock);
-    }
-    if (len == 0 || ver[0] == '\0')
-        strscpy(ver, (nv_rs_rmapi_gsp_abi == 580) ? "580.178.04" : "620.73.04", sizeof(ver));
-    seq_printf(m, "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  %s  Release Build  (nvdriver clean-room Rust)\n", ver);
-    seq_printf(m, "GCC version:  %s\n", NV_RS_COMPILER_STRING);
-    return 0;
-}
-
-extern int nv_rs_proc_gpu_info_show(struct seq_file *m, void *v);
-extern int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v);
-extern int nv_rs_proc_gpu_registry_show(struct seq_file *m, void *v);
-
 static const char *nv_rs_gpu_prio_class_name(u8 cls)
 {
     switch (cls) {
@@ -990,7 +949,7 @@ static ssize_t nv_rs_proc_gpu_prio_write(struct file *file, const char __user *u
     return -EINVAL;
 }
 
-static const struct proc_ops nv_rs_proc_gpu_prio_ops = {
+const struct proc_ops nv_rs_proc_gpu_prio_ops = {
     .proc_open    = nv_rs_proc_gpu_prio_open,
     .proc_read    = seq_read,
     .proc_write   = nv_rs_proc_gpu_prio_write,
@@ -998,36 +957,8 @@ static const struct proc_ops nv_rs_proc_gpu_prio_ops = {
     .proc_release = single_release,
 };
 
-static void nv_rs_proc_init(void)
-{
-    struct path existing;
-    if (!nv_rs_runtime_engines())
-        return;
-    if (kern_path("/proc/driver/nvidia", LOOKUP_FOLLOW, &existing) == 0) {
-        path_put(&existing);
-        pr_info("nvidia_rs: /proc/driver/nvidia already exists; skipping procfs tree\n");
-        return;
-    }
-    nv_rs_proc_nvidia = proc_mkdir("driver/nvidia", NULL);
-    if (!nv_rs_proc_nvidia)
-        return;
-    nv_rs_rmapi_proc_info_init(nv_rs_proc_nvidia);
-    proc_create_single("version", 0444, nv_rs_proc_nvidia, nv_rs_proc_version_show);
-    proc_create("gpu-prio", 0666, nv_rs_proc_nvidia, &nv_rs_proc_gpu_prio_ops);
-    nv_rs_proc_gpus = proc_mkdir("gpus", nv_rs_proc_nvidia);
-    nv_rs_proc_caps = nv_rs_rmapi_caps_init(nv_rs_proc_nvidia);
-}
-
-static void nv_rs_proc_exit(void)
-{
-    if (nv_rs_proc_nvidia) {
-        proc_remove(nv_rs_proc_nvidia);
-        nv_rs_proc_nvidia = NULL;
-        nv_rs_proc_gpus = NULL;
-        nv_rs_proc_caps = NULL;
-    }
-    nv_rs_rmapi_caps_exit();
-}
+extern void nv_rs_proc_init(void);
+extern void nv_rs_proc_exit(void);
 #else
 static inline void nv_rs_proc_init(void) {}
 static inline void nv_rs_proc_exit(void) {}
@@ -2440,43 +2371,11 @@ extern void nv_rs_rmapi_events_init(void);
 extern void nv_rs_rmapi_events_stop(void);
 #endif
 
+#if !(defined(CONFIG_X86_64) && defined(CONFIG_SPARSEMEM_VMEMMAP))
 static struct miscdevice nv_rs_rmapi_device = {
     .minor = MISC_DYNAMIC_MINOR, .name = "nvidia-rs-rmapi-ctl",
     .fops = &nv_rs_rmapi_operations, .mode = 0666,
 };
-
-#ifdef CONFIG_PROC_FS
-void nv_rs_rmapi_proc_gpu_register(struct nv_rs_rmapi_gpu_node *node, u32 domain, u8 bus,
-                                   u8 slot, u8 function);
-void nv_rs_rmapi_proc_gpu_register(struct nv_rs_rmapi_gpu_node *node, u32 domain, u8 bus,
-                                   u8 slot, u8 function)
-{
-    if (nv_rs_proc_gpus) {
-        snprintf(node->bdf, sizeof(node->bdf), "%04x:%02x:%02x.%u",
-                 domain, bus, slot, function);
-        node->proc_dir = proc_mkdir(node->bdf, nv_rs_proc_gpus);
-        if (node->proc_dir) {
-            proc_create_single_data("information", 0444, node->proc_dir,
-                                    nv_rs_proc_gpu_info_show, node);
-            proc_create_single_data("power", 0444, node->proc_dir,
-                                    nv_rs_proc_gpu_power_show, node);
-            proc_create_single_data("registry", 0444, node->proc_dir,
-                                    nv_rs_proc_gpu_registry_show, node);
-        }
-    }
-    /* Stock creates capabilities/gpu<minor>/mig for every GPU; the gi/ci files appear only
-     * once MIG is enabled, which no Volta can do. Its own tree, so a failed gpus/ directory
-     * must not skip it. */
-    if (nv_rs_proc_caps) {
-        char caps_name[16];
-
-        snprintf(caps_name, sizeof(caps_name), "gpu%d", node->minor_index);
-        node->caps_dir = proc_mkdir(caps_name, nv_rs_proc_caps);
-        if (node->caps_dir)
-            proc_mkdir("mig", node->caps_dir);
-    }
-}
-#endif
 
 extern void nv_rs_rmapi_probe_cpu_info_x86(void *state);
 
@@ -2742,3 +2641,4 @@ void nv_rs_rmapi_node_exit(void)
                (long long)atomic64_read(&nv_rs_rmapi_kvalloc_live));
 #endif
 }
+#endif
