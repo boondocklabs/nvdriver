@@ -7,10 +7,11 @@
     CONFIG_ARCH_MODULE_NEEDS_WEAK_PER_CPU
 ))]
 use super::bindings::alloc_tag_counters;
-use super::bindings::{NV_RS_TASK_ALLOC_TAG_OFFSET, alloc_tag, codetag, static_key};
+use super::bindings::{alloc_tag, codetag, static_key, NV_RS_TASK_ALLOC_TAG_OFFSET};
 use core::{arch::asm, ffi::c_void};
 
 unsafe extern "C" {
+    #[cfg(nv_rs_uvm_profile_key)]
     static mem_alloc_profiling_key: static_key;
     #[cfg(CONFIG_ARCH_MODULE_NEEDS_WEAK_PER_CPU)]
     static mut _shared_alloc_tag: alloc_tag_counters;
@@ -89,6 +90,7 @@ fn current() -> *mut c_void {
 }
 
 pub(super) fn profile<T>(tag: *mut alloc_tag, allocate: impl FnOnce() -> T) -> T {
+    #[cfg(nv_rs_uvm_profile_key)]
     if unsafe { (&raw const mem_alloc_profiling_key.enabled.counter).read_volatile() } <= 0 {
         return allocate();
     }
@@ -103,6 +105,65 @@ pub(super) fn profile<T>(tag: *mut alloc_tag, allocate: impl FnOnce() -> T) -> T
     let old = unsafe { slot.read_volatile() };
     unsafe { slot.write_volatile(tag) };
     let result = allocate();
+    #[cfg(nv_rs_uvm_alloc_profile_warn)]
+    if unsafe { slot.read_volatile() } != tag {
+        warn_changed_tag();
+    }
     unsafe { slot.write_volatile(old) };
     result
+}
+
+#[cfg(nv_rs_uvm_alloc_profile_warn)]
+#[cold]
+#[inline(never)]
+#[allow(binary_asm_labels)] // The kernel supplies the warning label and its matching references.
+fn warn_changed_tag() {
+    use super::bindings::{NV_RS_ALLOC_WARN_ENTRY_SIZE, NV_RS_ALLOC_WARN_FLAGS};
+    use core::ffi::c_char;
+
+    unsafe extern "C" {
+        fn __warn_printk(format: *const c_char, ...);
+    }
+
+    #[cfg(CONFIG_DEBUG_BUGVERBOSE)]
+    static FILE: [u8; file!().len() + 1] =
+        *concat!(file!(), "\0").as_bytes().first_chunk().unwrap();
+
+    // Kernel-generated x86 assembly uses AT&T syntax, where 1b refers
+    // to a local label instead of a binary literal.
+    #[cfg(target_arch = "x86_64")]
+    macro_rules! warn_asm {
+        ($template:expr, $($args:tt)*) => {
+            asm!($template, options(att_syntax), $($args)*)
+        };
+    }
+    #[cfg(target_arch = "aarch64")]
+    use core::arch::asm as warn_asm;
+
+    // The preprocessor expands the architecture template as adjacent C
+    // string literals. Join those tokens the same way the kernel Rust does.
+    macro_rules! concat_warn_asm {
+        ($($part:literal)*) => { concat!($($part),*) };
+    }
+
+    macro_rules! warn_trap {
+        ($($location:tt)*) => {
+            warn_asm!(
+                include!(env!("NV_RS_UVM_WARN_ASM")),
+                flags = const NV_RS_ALLOC_WARN_FLAGS,
+                size = const NV_RS_ALLOC_WARN_ENTRY_SIZE,
+                $($location)*
+            )
+        };
+    }
+
+    // The trap resumes execution after the kernel reports the warning. Its
+    // metadata comes from the kernel's architecture headers when available.
+    unsafe {
+        __warn_printk(c"current->alloc_tag was changed:\n".as_ptr());
+        #[cfg(CONFIG_DEBUG_BUGVERBOSE)]
+        warn_trap!(file = sym FILE, line = const line!());
+        #[cfg(not(CONFIG_DEBUG_BUGVERBOSE))]
+        warn_trap!();
+    }
 }

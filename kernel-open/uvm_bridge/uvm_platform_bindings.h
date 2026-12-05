@@ -20,6 +20,12 @@
 #include <linux/alloc_tag.h>
 #include <linux/sched.h>
 enum { NV_RS_TASK_ALLOC_TAG_OFFSET = offsetof(struct task_struct, alloc_tag) };
+#if defined(CONFIG_MEM_ALLOC_PROFILING_DEBUG) && defined(CONFIG_BUG)
+enum {
+    NV_RS_ALLOC_WARN_ENTRY_SIZE = sizeof(struct bug_entry),
+    NV_RS_ALLOC_WARN_FLAGS = BUGFLAG_WARNING | BUGFLAG_NO_CUT_HERE | BUGFLAG_TAINT(TAINT_WARN),
+};
+#endif
 #endif
 
 enum {
