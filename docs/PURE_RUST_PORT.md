@@ -283,3 +283,14 @@ on timeout with `ETIMEDOUT`. The offline gate passed. The RTX 2060 VFIO
 guest verified both NVKMS nodes, CUDA, managed memory, and clean unload.
 The tested modeset module SHA-256 was
 `a1743302f579bb0302b6928bb9745e30fc51140f173f458f98099d7bd2b4aa7a`.
+
+The standalone modeset module initializes, registers its parameters and
+lifecycle callbacks, and tears down its workqueue in Rust. Connector discovery
+and EDID retrieval keep the NV0073 control payloads and the same virtual EDID.
+The firmware EDID size must fit both the caller's output buffer and the NV0073
+payload. The virtual desktop guest verified the EDID property and block
+checksums. The RTX 2060 VFIO guest checked the modeset parameter values and
+permissions, updated the allocation limit, and passed the NVKMS node, CUDA,
+managed-memory, and clean-unload checks. The full offline gate passed.
+The tested modeset module SHA-256 was
+`8901cc67629189a2b9bfde94162ca31e57a609f4036d7d45d0166a559fab2050`.

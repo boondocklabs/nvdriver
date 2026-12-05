@@ -6,7 +6,8 @@ obj-m += nvidia_rs_drm.o
 endif
 nvidia_rs_modeset-y := nvidia-modeset/nvidia_rs_modeset.o \
     nvidia-modeset/nvkms_device_native.o nvidia-modeset/modeset_rm_native.o \
-    nvidia-modeset/modeset_semsurf_native.o
+    nvidia-modeset/modeset_semsurf_native.o nvidia-modeset/modeset_module_native.o \
+    nvidia-modeset/modeset_connectors_native.o
 RUSTFLAGS_nvidia-modeset/modeset_semsurf_native.o += --check-cfg='cfg(CONFIG_PREEMPT_RT)'
 RUSTFLAGS_nvidia-modeset/nvkms_device_native.o += --check-cfg='cfg(CONFIG_COMPAT)'
 nvidia_rs_drm-y := nvidia-drm/nvidia_rs_drm.o

@@ -387,6 +387,39 @@ static int check_client_caps(int fd)
 	return 1;
 }
 
+static int check_connector_edid(int fd, const uint32_t *props, const uint64_t *values,
+			       uint32_t count)
+{
+	static const uint8_t header[] = { 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00 };
+	uint8_t bytes[2048];
+
+	for (uint32_t i = 0; i < count; i++) {
+		struct drm_mode_get_property prop = { .prop_id = props[i] };
+		struct drm_mode_get_blob blob = { .blob_id = (uint32_t)values[i] };
+
+		if (ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &prop) != 0 ||
+		    strcmp(prop.name, "EDID") != 0)
+			continue;
+		if (!blob.blob_id || ioctl(fd, DRM_IOCTL_MODE_GETPROPBLOB, &blob) != 0 ||
+		    blob.length < 128 || blob.length > sizeof(bytes) || blob.length % 128)
+			return 0;
+		uint32_t length = blob.length;
+		blob.data = (uintptr_t)bytes;
+		if (ioctl(fd, DRM_IOCTL_MODE_GETPROPBLOB, &blob) != 0 ||
+		    blob.length != length || memcmp(bytes, header, sizeof(header)) != 0)
+			return 0;
+		for (uint32_t base = 0; base < length; base += 128) {
+			uint8_t sum = 0;
+			for (uint32_t offset = 0; offset < 128; offset++)
+				sum += bytes[base + offset];
+			if (sum != 0)
+				return 0;
+		}
+		return 1;
+	}
+	return 0;
+}
+
 static int check_resources_and_connector(int fd, struct smoke_result *r)
 {
 	struct drm_mode_card_res res;
@@ -467,6 +500,9 @@ static int check_resources_and_connector(int fd, struct smoke_result *r)
 	if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) != 0)
 		return 0;
 	if (conn.count_modes < 1 || modes[0].hdisplay == 0 || modes[0].vdisplay == 0)
+		return 0;
+	if (conn.count_props > 32 ||
+	    !check_connector_edid(fd, conn_props, conn_prop_vals, conn.count_props))
 		return 0;
 
 	r->connector = 1;

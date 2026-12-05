@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: MIT
+
+//! Display connector discovery and EDID retrieval through NV0073.
+
+use core::{ffi::c_void, mem::size_of, ptr};
+use kernel::{
+    alloc::{flags::GFP_KERNEL, KBox},
+    bindings,
+};
+
+const EINVAL: i32 = -(bindings::EINVAL as i32);
+const ENODATA: i32 = -(bindings::ENODATA as i32);
+const ENOMEM: i32 = -(bindings::ENOMEM as i32);
+const DISP_COMMON: u32 = 0x0008_0003;
+const GET_SUPPORTED: u32 = 0x0073_0107;
+const GET_CONNECT_STATE: u32 = 0x0073_0108;
+const GET_TYPE: u32 = 0x0073_0240;
+const GET_EDID: u32 = 0x0073_0245;
+const GET_CONNECTOR: u32 = 0x0073_0250;
+const NOT_READY: u32 = 0x55;
+const EDID_BLOCK: usize = 128;
+const EDID_CAPACITY: usize = 2048;
+
+const DP: u32 = 1;
+const HDMI: u32 = 2;
+const EDP: u32 = 3;
+const DVI: u32 = 4;
+const VGA: u32 = 5;
+
+static VIRTUAL_EDID: [u8; EDID_BLOCK] = [
+    0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x3a, 0xd6, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x24, 0x01, 0x04, 0xa5, 0x35, 0x1e, 0x78, 0x02, 0xee, 0x95, 0xa3, 0x54, 0x4c, 0x99, 0x26,
+    0x0f, 0x50, 0x54, 0x21, 0x08, 0x00, 0xd1, 0xc0, 0x81, 0xc0, 0x81, 0x80, 0x95, 0x00, 0xb3, 0x00,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02, 0x3a, 0x80, 0x18, 0x71, 0x38, 0x2d, 0x40, 0x58, 0x2c,
+    0x45, 0x00, 0x0f, 0x28, 0x21, 0x00, 0x00, 0x1e, 0x00, 0x00, 0x00, 0xfd, 0x00, 0x30, 0x90, 0x1e,
+    0xa0, 0x20, 0x00, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0xfc, 0x00, 0x4e,
+    0x56, 0x44, 0x52, 0x49, 0x56, 0x45, 0x52, 0x20, 0x44, 0x50, 0x0a, 0x20, 0x00, 0x00, 0x00, 0x10,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xee,
+];
+
+#[repr(C)]
+struct Connector {
+    dpy_id: u32,
+    physical_index: u32,
+    sor_index: u32,
+    possible_heads: u32,
+    connector_type: u32,
+    connected: u8,
+    is_dp_mst: u8,
+    internal: u8,
+    pad: u8,
+}
+
+impl Connector {
+    fn dp(id: u32, heads: u32) -> Self {
+        Self {
+            dpy_id: id,
+            physical_index: 0,
+            sor_index: 0,
+            possible_heads: heads,
+            connector_type: DP,
+            connected: 1,
+            is_dp_mst: 0,
+            internal: 0,
+            pad: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ConnectorMapping {
+    index: u32,
+    kind: u32,
+    location: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct ConnectorData {
+    subdevice: u32,
+    display_id: u32,
+    flags: u32,
+    ddc_partners: u32,
+    count: u32,
+    connectors: [ConnectorMapping; 4],
+    platform: u32,
+}
+
+#[repr(C)]
+struct Edid {
+    subdevice: u32,
+    display_id: u32,
+    size: u32,
+    flags: u32,
+    bytes: [u8; EDID_CAPACITY],
+}
+
+const _: () = {
+    assert!(size_of::<Connector>() == 24);
+    assert!(size_of::<ConnectorData>() == 72);
+    assert!(size_of::<Edid>() == 2064);
+};
+
+unsafe extern "C" {
+    fn kms_rm_control(
+        client: u32,
+        object: u32,
+        command: u32,
+        params: *mut c_void,
+        size: u32,
+    ) -> u32;
+    fn nv_rs_modeset_virtual_display() -> bool;
+}
+
+fn control<T>(client: u32, command: u32, params: &mut T) -> u32 {
+    unsafe {
+        kms_rm_control(
+            client,
+            DISP_COMMON,
+            command,
+            ptr::from_mut(params).cast(),
+            size_of::<T>() as u32,
+        )
+    }
+}
+
+fn connector_type(mapping: u32, display: u32) -> (u32, u8) {
+    match mapping {
+        0x47 => (EDP, 1),
+        0x46 => (DP, 0),
+        0x61 | 0x63 => (HDMI, 0),
+        0x30 | 0x31 => (DVI, 0),
+        0x00 => (VGA, 0),
+        _ if display == 1 => (VGA, 0),
+        _ => (DP, 0),
+    }
+}
+
+fn detect_connected(client: u32, supported: u32) -> u32 {
+    for _ in 0..5 {
+        let mut response = [0, 0, supported, 0];
+        match control(client, GET_CONNECT_STATE, &mut response) {
+            0 => return response[2],
+            NOT_READY => {
+                let ms = if response[3] == 0 {
+                    20
+                } else {
+                    response[3].min(100)
+                };
+                unsafe { bindings::msleep(ms) };
+            }
+            _ => break,
+        }
+    }
+    0
+}
+
+#[no_mangle]
+unsafe extern "C" fn kms_query_connectors_native(
+    client: u32,
+    heads: u32,
+    max_sors: u32,
+    ready: bool,
+    physical: *mut bool,
+    output: *mut Connector,
+    capacity: u32,
+    output_count: *mut u32,
+) -> i32 {
+    if output.is_null() || output_count.is_null() || physical.is_null() || capacity == 0 {
+        return EINVAL;
+    }
+    let mut supported = [0u32; 3];
+    let mut mask = if ready && control(client, GET_SUPPORTED, &mut supported) == 0 {
+        supported[1]
+    } else {
+        0
+    };
+    let connected = if mask != 0 {
+        detect_connected(client, mask)
+    } else {
+        0
+    };
+    let possible_heads = u32::MAX
+        .checked_shr(32u32.saturating_sub(heads))
+        .unwrap_or(0);
+    let sors = if max_sors == 0 { 4 } else { max_sors };
+
+    let mut count = 0u32;
+    while mask != 0 && count < capacity {
+        let id = 1u32 << mask.trailing_zeros();
+        mask &= !id;
+        let mut panel = [0, id, 0];
+        control(client, GET_TYPE, &mut panel);
+        let mut data = ConnectorData {
+            display_id: id,
+            ..ConnectorData::default()
+        };
+        let has_mapping = control(client, GET_CONNECTOR, &mut data) == 0 && data.count != 0;
+        let mapping = data.connectors[0];
+        let (kind, internal) = connector_type(if has_mapping { mapping.kind } else { 0 }, panel[2]);
+        let connector = Connector {
+            physical_index: if has_mapping { mapping.index } else { count },
+            sor_index: count % sors,
+            connected: u8::from(connected & id != 0),
+            connector_type: kind,
+            internal,
+            ..Connector::dp(id, possible_heads)
+        };
+        unsafe { output.add(count as usize).write(connector) };
+        count = count.wrapping_add(1);
+    }
+
+    unsafe { physical.write(count != 0) };
+    if count == 0 && unsafe { nv_rs_modeset_virtual_display() } {
+        unsafe { output.write(Connector::dp(1, possible_heads)) };
+        count = 1;
+    }
+    unsafe { output_count.write(count) };
+    0
+}
+
+#[no_mangle]
+unsafe extern "C" fn kms_get_edid_native(
+    client: u32,
+    physical: bool,
+    display_id: u32,
+    output: *mut u8,
+    capacity: u32,
+    output_size: *mut u32,
+) -> i32 {
+    if output.is_null() || output_size.is_null() || (capacity as usize) < EDID_BLOCK {
+        return EINVAL;
+    }
+    unsafe { output_size.write(0) };
+    if physical {
+        let Ok(mut reply) = KBox::<Edid>::new_uninit(GFP_KERNEL) else {
+            return ENOMEM;
+        };
+        unsafe { reply.as_mut_ptr().write_bytes(0, 1) };
+        let mut reply = unsafe { reply.assume_init() };
+        reply.display_id = display_id;
+        reply.size = capacity.min(EDID_CAPACITY as u32);
+        if control(client, GET_EDID, &mut *reply) != 0 {
+            return ENODATA;
+        }
+        let count = reply.size as usize;
+        if count < EDID_BLOCK || count > capacity as usize || count > reply.bytes.len() {
+            return ENODATA;
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(reply.bytes.as_ptr(), output, count);
+            output_size.write(reply.size);
+        }
+        return 0;
+    }
+
+    if display_id != 1 || !unsafe { nv_rs_modeset_virtual_display() } {
+        return ENODATA;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(VIRTUAL_EDID.as_ptr(), output, EDID_BLOCK);
+        output_size.write(EDID_BLOCK as u32);
+    }
+    0
+}
