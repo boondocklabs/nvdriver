@@ -289,12 +289,13 @@ The ROM firmware and ACPI fixtures now use `rom_fw_native.rs` and
 rules, cache restoration and retry, and ACPI output cleanup through a Rust host
 model.
 
-The standalone modeset bridge builds the same Rust operation table with or
-without the Linux Rust kernel crate on x86-64 kernels that use
-`.export_symbol` records and compatible instrumentation. The freestanding build
-uses the pinned toolchain's `x86_64-unknown-none` target. On versioned kernels, Kbuild calculates the stock
-`nvidia_get_rm_ops` CRC from the ABI declarations with genksyms or
-gendwarfksyms. Other configurations outside the native Rust build still select the C bridge.
+The freestanding modeset bridge uses the same Rust operation table on x86-64
+and little-endian arm64 kernels with `.export_symbol` records and compatible
+instrumentation. It uses the pinned Rust toolchain's `x86_64-unknown-none`
+or `aarch64-unknown-none-softfloat` target and follows arm64 PAC and BTI
+settings. Kbuild derives the stock `nvidia_get_rm_ops` CRC from the ABI
+declarations with genksyms or gendwarfksyms. Other configurations outside
+the native Rust build still select the C bridge.
 
 ## RTX 2060 passthrough baseline
 

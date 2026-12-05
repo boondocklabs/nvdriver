@@ -18,9 +18,16 @@ unsafe extern "C" {
 }
 
 macro_rules! info {
-    ($format:literal $(, $arg:expr)* $(,)?) => {
-        unsafe { $crate::_printk(concat!("\x016nvidia_rs_modeset_bridge: ", $format, "\0").as_ptr().cast() $(, $arg)* ) }
-    };
+    ($format:literal $(, $arg:expr)* $(,)?) => {{
+        if !cfg!(nv_rs_modeset_no_printk) {
+            unsafe {
+                $crate::_printk(
+                    concat!("\x016nvidia_rs_modeset_bridge: ", $format, "\0").as_ptr().cast()
+                    $(, $arg)*
+                );
+            }
+        }
+    }};
 }
 
 #[cfg(not(nv_rs_modeset_freestanding))]
@@ -107,7 +114,7 @@ unsafe extern "C" {
 }
 
 fn tracing() -> bool {
-    unsafe { ptr::read_volatile(&raw const TRACE) }
+    !cfg!(nv_rs_modeset_no_printk) && unsafe { ptr::read_volatile(&raw const TRACE) }
 }
 
 unsafe extern "C" fn enumerate(info: *mut c_void) -> u32 {
