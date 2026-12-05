@@ -8,6 +8,7 @@ use rmapi_userd::UserdLock;
 
 use core::{
     ffi::c_void,
+    marker::PhantomData,
     mem::{self, MaybeUninit},
     ptr,
     sync::atomic::{AtomicI32, AtomicI64, AtomicUsize, Ordering},
@@ -61,6 +62,7 @@ const QUERY_INTR: u32 = 0xd5;
 const SET_NUMA: u32 = 0xd8;
 const EXPORT_DMABUF: u32 = 0xd9;
 const XFER: u32 = 211;
+const INLINE_IOCTL_WORDS: usize = 8;
 const MAX_GPUS: usize = 32;
 
 #[repr(C)]
@@ -265,16 +267,20 @@ fn request(command: u32, argument: usize) -> Result<Request, i32> {
     Ok(req)
 }
 
-struct Buffer {
+struct Buffer<'scratch> {
     data: *mut u8,
     len: usize,
+    owned: bool,
+    scratch: PhantomData<&'scratch mut [u64; INLINE_IOCTL_WORDS]>,
 }
 
-impl Buffer {
+impl<'scratch> Buffer<'scratch> {
     const fn empty() -> Self {
         Self {
             data: ptr::null_mut(),
             len: 0,
+            owned: false,
+            scratch: PhantomData,
         }
     }
 
@@ -289,14 +295,37 @@ impl Buffer {
         if data.is_null() {
             return Err(ENOMEM);
         }
-        let owned = Self {
+        Self {
             data: data.cast(),
             len,
-        };
-        if unsafe { b::copy_from_user(data, user(address), len) } != 0 {
+            owned: true,
+            scratch: PhantomData,
+        }
+        .copy_from_user(address)
+    }
+
+    fn read_top(
+        address: u64,
+        len: usize,
+        inline: &'scratch mut MaybeUninit<[u64; INLINE_IOCTL_WORDS]>,
+    ) -> Result<Self, i32> {
+        if len > size_of::<[u64; INLINE_IOCTL_WORDS]>() {
+            return Self::read(address, len, false);
+        }
+        Self {
+            data: inline.as_mut_ptr().cast(),
+            len,
+            owned: false,
+            scratch: PhantomData,
+        }
+        .copy_from_user(address)
+    }
+
+    fn copy_from_user(self, address: u64) -> Result<Self, i32> {
+        if unsafe { b::copy_from_user(self.data.cast(), user(address), self.len) } != 0 {
             return Err(EFAULT);
         }
-        Ok(owned)
+        Ok(self)
     }
 
     fn write(&self, address: u64) -> bool {
@@ -317,9 +346,11 @@ impl Buffer {
     }
 }
 
-impl Drop for Buffer {
+impl Drop for Buffer<'_> {
     fn drop(&mut self) {
-        unsafe { b::kvfree(self.data.cast()) };
+        if self.owned {
+            unsafe { b::kvfree(self.data.cast()) };
+        }
     }
 }
 
@@ -355,7 +386,7 @@ unsafe extern "C" fn match_gpu(data: *const c_void, file: *mut b::file, _fd: u32
 }
 
 impl Access {
-    fn collect(command: u32, top: &Buffer) -> Self {
+    fn collect(command: u32, top: &Buffer<'_>) -> Self {
         let mut access = Self::default();
         // Only NV01_DEVICE_0 allocation consults the process's GPU fds.
         if command == ALLOC && top.len >= 16 && top.word(12) == 0x80 {
@@ -385,7 +416,7 @@ impl Access {
     }
 }
 
-fn profiling_request(command: u32, top: &Buffer) -> bool {
+fn profiling_request(command: u32, top: &Buffer<'_>) -> bool {
     fn profiling_class(class: u32) -> bool {
         matches!(class, 0xb0cc | 0xb1cc | 0xb2cc)
     }
@@ -421,7 +452,7 @@ impl Drop for PciRef {
     }
 }
 
-unsafe fn register(file: *mut b::file, context: *mut FileContext, top: &Buffer) -> i32 {
+unsafe fn register(file: *mut b::file, context: *mut FileContext, top: &Buffer<'_>) -> i32 {
     if top.len != 4 {
         return EINVAL;
     }
@@ -453,7 +484,7 @@ unsafe fn register(file: *mut b::file, context: *mut FileContext, top: &Buffer) 
     }
 }
 
-fn query_interrupt(gpu: i32, top: &Buffer) -> i32 {
+fn query_interrupt(gpu: i32, top: &Buffer<'_>) -> i32 {
     if gpu < 0 || top.len != 8 {
         return EINVAL;
     }
@@ -474,7 +505,7 @@ fn query_interrupt(gpu: i32, top: &Buffer) -> i32 {
     0
 }
 
-fn set_numa(gpu: i32, top: &Buffer) -> i32 {
+fn set_numa(gpu: i32, top: &Buffer<'_>) -> i32 {
     if !unsafe { b::capable(b::CAP_SYS_ADMIN as i32) } {
         return EPERM;
     }
@@ -515,7 +546,7 @@ fn bar1_device(gpu: i32) -> Option<PciRef> {
     }
 }
 
-fn export_dmabuf(gpu: i32, top: &Buffer) -> i32 {
+fn export_dmabuf(gpu: i32, top: &Buffer<'_>) -> i32 {
     // Raw BAR1 export operates outside per-client RM allocation ownership.
     if !unsafe { b::capable(b::CAP_SYS_ADMIN as i32) } {
         return EPERM;
@@ -567,7 +598,7 @@ unsafe extern "C" fn nv_rs_rmapi_poll(file: *mut b::file, wait: *mut b::poll_tab
     }
 }
 
-unsafe fn direct(file: *mut b::file, req: &Request, top: &Buffer) -> Option<Result<i32, i32>> {
+unsafe fn direct(file: *mut b::file, req: &Request, top: &Buffer<'_>) -> Option<Result<i32, i32>> {
     unsafe {
         let context = (*file).private_data.cast::<FileContext>();
         let result = match req.command {
@@ -588,7 +619,7 @@ unsafe fn direct(file: *mut b::file, req: &Request, top: &Buffer) -> Option<Resu
     }
 }
 
-fn transport(file: *mut b::file, req: &Request, top: &Buffer) -> Result<i32, i32> {
+fn transport(file: *mut b::file, req: &Request, top: &Buffer<'_>) -> Result<i32, i32> {
     unsafe {
         if let Some(result) = direct(file, req, top) {
             return result;
@@ -734,7 +765,8 @@ fn transport(file: *mut b::file, req: &Request, top: &Buffer) -> Result<i32, i32
 unsafe extern "C" fn nv_rs_rmapi_ioctl(file: *mut b::file, command: u32, argument: usize) -> isize {
     let result = (|| {
         let req = request(command, argument)?;
-        let top = Buffer::read(req.pointer, req.size as usize, false)?;
+        let mut inline = MaybeUninit::uninit();
+        let top = Buffer::read_top(req.pointer, req.size as usize, &mut inline)?;
         let status = transport(file, &req, &top)?;
         // Stock copies the top-level block back following dispatch even when
         // the operation returns an error. Transport failures skip this copy.

@@ -20,6 +20,7 @@ use kernel::{
 mod workers;
 
 const MM_INITIALIZE: u32 = 0x4b;
+const INLINE_IOCTL_WORDS: usize = 8;
 const SHARED_RW: bindings::vm_flags_t = flags::SHARED | flags::READ | flags::WRITE;
 
 unsafe extern "C" {
@@ -123,6 +124,24 @@ impl Buffer {
             Some(Self(ptr))
         }
     }
+
+    fn ioctl_storage(size: usize) -> Option<Self> {
+        // The entire block is copied from userspace before dispatch.
+        let data = unsafe {
+            bindings::__kvmalloc_node_noprof(
+                size,
+                ptr::null_mut(),
+                1,
+                bindings::GFP_KERNEL,
+                bindings::NUMA_NO_NODE,
+            )
+        };
+        if data.is_null() {
+            None
+        } else {
+            Some(Self(data))
+        }
+    }
 }
 
 impl Drop for Buffer {
@@ -192,13 +211,21 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
     if route == 1 {
         return 0;
     }
-    let Some(buffer) = Buffer::new(size.max(1)) else {
-        return -(bindings::ENOMEM as c_long);
+    let mut inline = MaybeUninit::<[u64; INLINE_IOCTL_WORDS]>::uninit();
+    let heap;
+    let data = if size <= size_of::<[u64; INLINE_IOCTL_WORDS]>() {
+        inline.as_mut_ptr().cast::<c_void>()
+    } else {
+        let Some(buffer) = Buffer::ioctl_storage(size) else {
+            return -(bindings::ENOMEM as c_long);
+        };
+        heap = buffer;
+        heap.0
     };
     let user = ptr::without_provenance_mut::<c_void>(arg as usize);
     // SAFETY: The fresh buffer covers size bytes. The kernel's usercopy
     // helper validates the untrusted user address and reports short copies.
-    if size != 0 && unsafe { bindings::copy_from_user(buffer.0, user.cast_const(), size) } != 0 {
+    if size != 0 && unsafe { bindings::copy_from_user(data, user.cast_const(), size) } != 0 {
         return -(bindings::EFAULT as c_long);
     }
 
@@ -207,7 +234,7 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
     let target = if command == MM_INITIALIZE && size >= size_of::<c_uint>() {
         // SAFETY: The copied ioctl block contains at least one fully initialized
         // fd-sized field. fget accepts the unsigned conversion of negative fds.
-        let fd = unsafe { buffer.0.cast::<c_uint>().read_unaligned() };
+        let fd = unsafe { data.cast::<c_uint>().read_unaligned() };
         let target = FileRef(unsafe { bindings::fget(fd) });
         if !target.0.is_null() && unsafe { (*target.0).f_op == &raw const FOPS } {
             // SAFETY: Checking f_op identifies files opened by this driver.
@@ -234,13 +261,13 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
             nv_rs_uvm_file_ioctl(
                 (*handle).0,
                 command,
-                buffer.0.cast(),
+                data.cast(),
                 size,
                 mm_same,
                 mm_other,
             )
         };
-        unsafe { log_ioctl(command, result, &buffer, size) };
+        unsafe { log_ioctl(command, result, data, size) };
         result
     };
     drop(target);
@@ -248,14 +275,14 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
     // usercopy helper handles invalid or partially accessible user addresses.
     if result == 0
         && size != 0
-        && unsafe { bindings::copy_to_user(user, buffer.0.cast_const(), size) } != 0
+        && unsafe { bindings::copy_to_user(user, data.cast_const(), size) } != 0
     {
         return -(bindings::EFAULT as c_long);
     }
     result as c_long
 }
 
-unsafe fn log_ioctl(command: u32, result: i32, buffer: &Buffer, size: usize) {
+unsafe fn log_ioctl(command: u32, result: i32, data: *const c_void, size: usize) {
     if !unsafe { nv_rs_runtime_engines() } {
         return;
     }
@@ -266,9 +293,7 @@ unsafe fn log_ioctl(command: u32, result: i32, buffer: &Buffer, size: usize) {
         && size >= 4
     {
         status = unsafe {
-            buffer
-                .0
-                .cast::<u8>()
+            data.cast::<u8>()
                 .add(offset)
                 .cast::<u32>()
                 .read_unaligned()
@@ -276,12 +301,12 @@ unsafe fn log_ioctl(command: u32, result: i32, buffer: &Buffer, size: usize) {
     }
     if result != 0 || status != 0 {
         let a0 = if size >= 8 {
-            unsafe { buffer.0.cast::<u64>().read_unaligned() }
+            unsafe { data.cast::<u64>().read_unaligned() }
         } else {
             0
         };
         let a1 = if size >= 16 {
-            unsafe { buffer.0.cast::<u64>().add(1).read_unaligned() }
+            unsafe { data.cast::<u64>().add(1).read_unaligned() }
         } else {
             0
         };
