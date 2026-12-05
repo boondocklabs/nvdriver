@@ -26,7 +26,9 @@ enum {
 #ifdef CONFIG_MEM_ALLOC_PROFILING
 #include <linux/alloc_tag.h>
 #include <linux/sched.h>
+#ifndef NV_RS_UVM_GCC_LAYOUT_BINDGEN
 enum { NV_RS_TASK_ALLOC_TAG_OFFSET = offsetof(struct task_struct, alloc_tag) };
+#endif
 #if defined(CONFIG_MEM_ALLOC_PROFILING_DEBUG) && defined(CONFIG_BUG)
 enum {
     NV_RS_ALLOC_WARN_ENTRY_SIZE = sizeof(struct bug_entry),
@@ -57,7 +59,9 @@ enum { NV_RS_WORK_NO_POOL = WORK_STRUCT_NO_POOL };
 enum {
     NV_RS_WORK_CPU_UNBOUND = WORK_CPU_UNBOUND,
     NV_RS_TIMER_IRQSAFE = TIMER_IRQSAFE,
+#ifndef NV_RS_UVM_GCC_LAYOUT_BINDGEN
     NV_RS_PCI_DEVICE_OFFSET = offsetof(struct pci_dev, dev),
+#endif
 #ifdef CONFIG_LOCKDEP
     NV_RS_LOCK_WAIT_INV = LD_WAIT_INV,
     NV_RS_LOCK_NORMAL = LD_LOCK_NORMAL,
@@ -81,6 +85,8 @@ enum {
 #include <linux/sched.h>
 
 enum {
+    NV_RS_TASK_UNINTERRUPTIBLE = TASK_UNINTERRUPTIBLE,
+#ifndef NV_RS_UVM_GCC_LAYOUT_BINDGEN
     NV_RS_VMA_MM_OFFSET = offsetof(struct vm_area_struct, vm_mm),
     NV_RS_VMA_LOCK_SEQ_OFFSET = offsetof(struct vm_area_struct, vm_lock_seq),
 #ifdef NV_RS_UVM_VMA_SEQCOUNT
@@ -88,10 +94,10 @@ enum {
 #else
     NV_RS_MM_LOCK_SEQ_OFFSET = offsetof(struct mm_struct, mm_lock_seq),
 #endif
-    NV_RS_TASK_UNINTERRUPTIBLE = TASK_UNINTERRUPTIBLE,
 #ifdef NV_RS_UVM_VMA_RWSEM
     NV_RS_VMA_LOCK_OFFSET = offsetof(struct vm_area_struct, vm_lock),
     NV_RS_VMA_RWSEM_OFFSET = offsetof(struct vma_lock, lock),
+#endif
 #endif
 };
 #endif

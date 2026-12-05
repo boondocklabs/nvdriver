@@ -122,7 +122,8 @@ struct Registry {
     devices: HandleMap<64>,
     spaces: HandleMap<64>,
     tsgs: HandleMap<128>,
-    callbacks: Option<UvmOpsUvmEvents>,
+    // The polling worker consumes only this entry from either stock callback table.
+    isr_top_half: uvmEventIsrTopHalf_t,
     polling: bool,
 }
 
@@ -133,7 +134,7 @@ impl Registry {
             devices: HandleMap::new(),
             spaces: HandleMap::new(),
             tsgs: HandleMap::new(),
-            callbacks: None,
+            isr_top_half: None,
             polling: false,
         }
     }
@@ -308,7 +309,7 @@ unsafe extern "C" fn poll(_: *mut b::work_struct) {
             (
                 gpu.uuid,
                 gpu.bar0,
-                state.callbacks.and_then(|ops| ops.isrTopHalf),
+                state.isr_top_half,
             )
         };
         // The last unregister clears bar0 and joins the worker before the core may unmap it.
@@ -363,16 +364,16 @@ unsafe extern "C" fn poll(_: *mut b::work_struct) {
     }
 }
 
-fn register_callbacks(ops: UvmOpsUvmEvents, cookie: usize) -> NV_STATUS {
+fn register_callbacks(isr_top_half: uvmEventIsrTopHalf_t, cookie: usize) -> NV_STATUS {
     let status = unsafe { nv_rs_uvm_iface_register_uvm_callbacks(cookie) };
     if status == NV_OK {
-        REGISTRY.lock().callbacks = Some(ops);
+        REGISTRY.lock().isr_top_half = isr_top_half;
     }
     status
 }
 
 fn deregister_callbacks() {
-    REGISTRY.lock().callbacks = None;
+    REGISTRY.lock().isr_top_half = None;
     stop_poll();
     unsafe { nv_rs_uvm_iface_deregister_uvm_ops() };
 }
@@ -381,7 +382,15 @@ uvm_abi! {
     fn nvUvmInterfaceRegisterUvmCallbacks(ops: *mut UvmOpsUvmEvents) -> NV_STATUS {
         if ops.is_null() { return NV_ERR_INVALID_ARGUMENT; }
         let _registration = EVENTS.lock();
-        register_callbacks(unsafe { ops.read() }, ops.expose_provenance())
+        #[cfg(nv_rs_uvm_gcc_randstruct)]
+        let callback = unsafe {
+            ops.byte_add(b::NV_RS_UVM_OPS_ISR_OFFSET)
+                .cast::<uvmEventIsrTopHalf_t>()
+                .read()
+        };
+        #[cfg(not(nv_rs_uvm_gcc_randstruct))]
+        let callback = unsafe { (&raw const (*ops).isrTopHalf).read() };
+        register_callbacks(callback, ops.expose_provenance())
     }
 }
 
@@ -397,13 +406,15 @@ uvm_abi! {
         if events.is_null() { return NV_ERR_INVALID_ARGUMENT; }
         let mut registered = EVENTS.lock();
         if *registered { return NV_ERR_IN_USE; }
-        let cookie = events.expose_provenance();
-        let events = unsafe { events.read() };
-        let ops = UvmOpsUvmEvents {
-            suspend: events.suspend, resume: events.resume, startDevice: None, stopDevice: None,
-            isrTopHalf: events.isrTopHalf, drainP2P: events.drainP2P, resumeP2P: events.resumeP2P,
+        #[cfg(nv_rs_uvm_gcc_randstruct)]
+        let callback = unsafe {
+            events.byte_add(b::NV_RS_UVM_EVENTS_ISR_OFFSET)
+                .cast::<uvmEventIsrTopHalf_t>()
+                .read()
         };
-        let status = register_callbacks(ops, cookie);
+        #[cfg(not(nv_rs_uvm_gcc_randstruct))]
+        let callback = unsafe { (&raw const (*events).isrTopHalf).read() };
+        let status = register_callbacks(callback, events.expose_provenance());
         if status == NV_OK { *registered = true; }
         status
     }

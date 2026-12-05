@@ -396,6 +396,12 @@ A separate PREEMPT_RT guest with allocation profiling verified
 8,192 live tagged bytes for virtual memory and 8,192 for exact pages,
 matching the C bridge.
 
+With GCC RANDSTRUCT, Kbuild asks the active compiler and plugin for
+the offsets needed by the Rust UVM bridge. The build extracts Rust
+constants from compiler output and links the Rust bridge object. Acer
+guests exercised both UVM callback table variants, live DMA masks,
+VMA write sequencing, allocation profiling, and modeset callbacks.
+
 ## RTX 2060 passthrough baseline
 
 Acer passed an RTX 2060 (TU106, 10de:1f08) through to a QEMU/KVM guest running

@@ -12,13 +12,17 @@ endif
 nv_rs_bridge_kcfi_arity := $(if $(filter -fsanitize-kcfi-arity,$(CC_FLAGS_CFI)),-Zsanitizer-kcfi-arity)
 
 # Bindgen must use the same Clang layout selection as the kernel.
-nv_rs_bridge_randstruct_cflags := $(if $(filter -frandomize-layout-seed-file=%,$(RANDSTRUCT_CFLAGS)),$(RANDSTRUCT_CFLAGS))
+nv_rs_bridge_randstruct_seed := $(patsubst -frandomize-layout-seed-file=%,%,$(filter -frandomize-layout-seed-file=%,$(RANDSTRUCT_CFLAGS)))
+nv_rs_bridge_randstruct_cflags := $(if $(nv_rs_bridge_randstruct_seed),$(RANDSTRUCT_CFLAGS))
+
+# The UVM bridge measures GCC plugin offsets using the active compiler.
+nv_rs_bridge_randstruct := $(if $(nv_rs_bridge_randstruct_cflags)$(filter y,$(CONFIG_GCC_PLUGIN_RANDSTRUCT)),y)
 
 # The freestanding targets cover little-endian x86-64 and ARM64.
 ifneq ($(filter y,$(CONFIG_X86_64) $(CONFIG_ARM64)),)
 ifeq ($(filter-out $(filter y,$(CONFIG_LTO_CLANG_THIN) $(CONFIG_LTO_CLANG_FULL) $(CONFIG_LTO_CLANG_THIN_DIST)),$(CONFIG_LTO)),)
-ifeq ($(filter-out $(if $(nv_rs_bridge_randstruct_cflags),y),$(CONFIG_RANDSTRUCT)),)
-ifeq ($(filter y,$(CONFIG_GCC_PLUGIN_RANDSTRUCT) $(CONFIG_CPU_BIG_ENDIAN)),)
+ifeq ($(filter-out $(nv_rs_bridge_randstruct),$(CONFIG_RANDSTRUCT)),)
+ifeq ($(filter y,$(CONFIG_CPU_BIG_ENDIAN)),)
 nv_rs_bridge_exports := $(strip $(nv_rs_bridge_modern_exports) $(nv_rs_bridge_classic_exports))
 
 ifeq ($(filter y,$(CONFIG_CFI) $(CONFIG_CFI_CLANG) $(CONFIG_SHADOW_CALL_STACK)),)

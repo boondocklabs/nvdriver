@@ -56,6 +56,23 @@ endif
 endif
 NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|(__kvmalloc_node_noprof|kvmalloc_node(_noprof)?|kvfree|__mutex_init|__mutex_rt_init|rt_mutex_base_init|mutex_(rt_)?init_(generic|lockdep)|mutex_(lock(_nested)?|unlock)|__virt_to_phys|__phys_addr|memstart_addr|page_offset_base|is_vmalloc_addr|vmalloc_to_pfn|alloc_pages_exact(_noprof)?|free_pages_exact|nv_rs_uvm_bridge_set_tsg_bar0|ioread32|iowrite32|dma_set_(coherent_)?mask|system_(percpu_)?wq|(init_timer|timer_init)_key|__init_work|lockdep_init_map_type|delayed_work_timer_fn|queue_delayed_work_on|(cancel_delayed_work_sync|flush_delayed_work)|__x86_indirect_thunk_[a-z0-9]+)
 
+# The compiler emits only the layout markers used to generate Rust constants.
+ifeq ($(CONFIG_GCC_PLUGIN_RANDSTRUCT),y)
+NV_RS_BRIDGE_FLAGS += --cfg nv_rs_uvm_gcc_randstruct
+nv_rs_uvm_layout_bindgen := -DNV_RS_UVM_GCC_LAYOUT_BINDGEN
+targets += uvm_gcc_layout.rs
+clean-files += uvm_gcc_layout.rs.s uvm_gcc_layout.rs.tmp
+export NV_RS_UVM_GCC_LAYOUT := $(abspath $(obj)/uvm_gcc_layout.rs)
+quiet_cmd_uvm_gcc_layout = UVMLAYOUT $@
+      cmd_uvm_gcc_layout = $(CC) $(c_flags) $(NV_RS_UVM_PLATFORM_CPPFLAGS) -x c -S $< -o $@.s && \
+            sed -nE 's/^[[:space:]]*\.ascii "->([A-Z0-9_]+) [$$\#]?([0-9]+) .*"/pub const \1: usize = \2;/p' $@.s >$@.tmp && \
+            test -s $@.tmp && mv -f $@.tmp $@ && rm -f $@.s
+nv_rs_uvm_gcc_plugin := $(wildcard $(objtree)/scripts/gcc-plugins/randomize_layout_plugin.so)
+$(obj)/uvm_gcc_layout.rs: $(src)/uvm_gcc_layout.h $(nv_rs_uvm_gcc_plugin) FORCE
+	$(call if_changed_dep,uvm_gcc_layout)
+$(obj)/uvm_bridge_leaf.o: $(obj)/uvm_gcc_layout.rs
+endif
+
 targets += uvm_platform_bindings.rs
 export NV_RS_UVM_PLATFORM_BINDINGS := $(abspath $(obj)/uvm_platform_bindings.rs)
 quiet_cmd_uvm_platform_bindgen = UVMBIND $@
@@ -66,6 +83,6 @@ quiet_cmd_uvm_platform_bindgen = UVMBIND $@
             --allowlist-function '^(mutex_(lock(_nested)?|unlock|(rt_)?init_(generic|lockdep))|__mutex_init|__mutex_rt_init|rt_mutex_base_init|_*kvmalloc_node(_noprof)?|kvfree|vmalloc_to_pfn|is_vmalloc_addr|alloc_pages_exact(_noprof)?|free_pages_exact|(init_timer|timer_init)_key|__init_work|lockdep_init_map_type|delayed_work_timer_fn|queue_delayed_work_on|cancel_delayed_work_sync|flush_delayed_work|ioread32|iowrite32|dma_set_(coherent_)?mask)$$' \
             --blocklist-type '^(device|module)$$' --raw-line 'type device = core::ffi::c_void; type module = core::ffi::c_void;' \
             --depfile "$(depfile)" -- --target=$(NV_RS_UVM_BINDGEN_TARGET) \
-            $(LINUXINCLUDE) $(KBUILD_CPPFLAGS) $(NV_RS_UVM_PLATFORM_CPPFLAGS) $(nv_rs_bridge_randstruct_cflags) -fms-extensions -fno-builtin -D__BINDGEN__ -DMODULE -w -x c
-$(obj)/uvm_platform_bindings.rs: $(src)/uvm_platform_bindings.h FORCE
+            $(LINUXINCLUDE) $(KBUILD_CPPFLAGS) $(NV_RS_UVM_PLATFORM_CPPFLAGS) $(nv_rs_bridge_randstruct_cflags) $(nv_rs_uvm_layout_bindgen) -fms-extensions -fno-builtin -D__BINDGEN__ -DMODULE -w -x c
+$(obj)/uvm_platform_bindings.rs: $(src)/uvm_platform_bindings.h $(nv_rs_bridge_randstruct_seed) FORCE
 	$(call if_changed_dep,uvm_platform_bindgen)

@@ -14,7 +14,7 @@ nvidia_rs_uvm_bridge-y := uvm_bridge_native.o
 RUSTFLAGS_uvm_bridge_native.o += $(nv_rs_bridge_kcfi_arity)
 
 RUSTFLAGS_uvm_bridge_native.o += $(if $(CONFIG_PRINTK),,--cfg nv_rs_uvm_no_printk)
-RUSTFLAGS_uvm_bridge_native.o += --check-cfg='cfg(CONFIG_CFI, CONFIG_DEBUG_VIRTUAL, CONFIG_PER_VMA_LOCK, MODULE, nv_rs_uvm_kcfi, nv_rs_uvm_kcfi_plain, nv_rs_bridge_classic_exports, nv_rs_uvm_leaf_standalone, nv_rs_uvm_no_printk, nv_rs_uvm_resources_standalone, nv_rs_uvm_gpu_standalone)'
+RUSTFLAGS_uvm_bridge_native.o += --check-cfg='cfg(CONFIG_CFI, CONFIG_DEBUG_VIRTUAL, CONFIG_PER_VMA_LOCK, MODULE, nv_rs_uvm_kcfi, nv_rs_uvm_kcfi_plain, nv_rs_bridge_classic_exports, nv_rs_uvm_leaf_standalone, nv_rs_uvm_no_printk, nv_rs_uvm_resources_standalone, nv_rs_uvm_gpu_standalone, nv_rs_uvm_gcc_randstruct)'
 ifeq ($(CONFIG_GENDWARFKSYMS),y)
 NV_RS_BRIDGE_HEADER := uvm_bridge_exports.h
 NV_RS_BRIDGE_OBJECT := uvm_bridge_native
@@ -103,7 +103,7 @@ quiet_cmd_nv_uvm_bindgen = UVMBIND $@
             --blocklist-type '^($(if $(nv_rs_uvm_freestanding),,pci_dev|)device|vm_area_struct|page)$$' \
             --depfile "$(depfile)" -o "$@" -- \
             -x c --target=$(NV_RS_UVM_BINDGEN_TARGET) -DNV_RS_UVM_BINDGEN $(nv_rs_bridge_randstruct_cflags)
-$(obj)/uvm_bindings.rs: $(src)/uvm_bridge_exports.h $(src)/nv_uvm_abi.h FORCE
+$(obj)/uvm_bindings.rs: $(src)/uvm_bridge_exports.h $(src)/nv_uvm_abi.h $(nv_rs_bridge_randstruct_seed) FORCE
 	$(call if_changed_dep,nv_uvm_bindgen)
 $(obj)/uvm_bridge_native.o $(obj)/uvm_bridge_leaf.o: $(obj)/uvm_bindings.rs
 ifneq ($(filter uvm_platform_bindings.rs,$(targets)),)

@@ -22,6 +22,8 @@ use core::{
 )]
 pub(super) mod bindings {
     include!(env!("NV_RS_UVM_PLATFORM_BINDINGS"));
+    #[cfg(nv_rs_uvm_gcc_randstruct)]
+    include!(env!("NV_RS_UVM_GCC_LAYOUT"));
 }
 
 #[cfg(all(nv_rs_uvm_gpu_standalone, nv_rs_uvm_trace_mmio))]
