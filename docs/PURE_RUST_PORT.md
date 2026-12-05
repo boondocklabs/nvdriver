@@ -110,6 +110,12 @@ reference is held on its head folio. The EDU guest compares physical addresses
 and references against Linux and verifies zeroing and single-width writes.
 Other memory models and page-debug configurations retain the Linux C adapter.
 
+The main module's initialization and exit now run in native Rust. The control
+node keeps the `0600` device permissions, the existing module parameters and
+native/compat ioctl ABI, and file-before-device locking. Failed file closes
+continue to retain the file state and one module reference across retries.
+Module exit joins the ordered cleanup queue before freeing shared state.
+
 ## RTX 2060 passthrough baseline
 
 Acer passed an RTX 2060 (TU106, 10de:1f08) through to a QEMU/KVM guest running
@@ -161,6 +167,12 @@ checks in `vfio-scheduling` with module SHA-256
 The UVM page port repeated the UVM file, CUDA and 64-page managed-memory checks
 in `vfio-uvm-page` with module SHA-256
 `32463b6d4b58339287fdabedc2d050a5c860d3ca5baa540cddd2f9d8f9e35ad4`.
+The diagnostic port passed 120 native control checks in an empty-target guest
+with `run_selftest=0` and 116 with strict version checking in Acer's
+`vfio-diagnostic` window. Both guests passed five i386 control checks. The
+RTX 2060 guest also passed the UVM file, CUDA and 64-page managed-memory checks
+and unloaded module SHA-256
+`cd91dd3bccc0a261e0b75d8ed4db80993f447e604d39776a30266fbbcf77905b`.
 Display, fan operation and sustained load still require separate tests.
 
 ## Migration order
