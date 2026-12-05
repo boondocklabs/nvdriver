@@ -478,6 +478,27 @@ Linux 5.15 and 6.1 guests matched all 81 selected export CRCs against C,
 checked a trimmed UVM symbol, and loaded and unloaded both bridges
 with every export trimmed. Restoring the selection restored the CRCs.
 
+Some downstream kernels combine modern `.export_symbol` records with a
+dependency parser that predates Rust. The bridge recipe removes rustc's
+environment comments and retains the generated-file dependencies. Both
+Rust bridges loaded and unloaded on Acer's CentOS Stream 9
+`5.14.0-769.el9.x86_64` guest. They exercised all seven modeset callbacks
+and deferred UVM polling. Their one modeset and 81 UVM export CRCs
+matched the C bridges built against the same kernel package.
+
+## Retained C sources
+
+The remaining driver C sources are `kernel-open/modeset_bridge/modeset_bridge.c`
+and `kernel-open/uvm_bridge/uvm_bridge.c`. Kbuild selects them for
+compatibility configurations outside the Rust paths described above.
+The generated `nv_bridge_abi_types.c` supplies C ABI types to the
+kernel's symbol-versioning tools.
+
+The pinned C under `abi/mmu/` supplies the independent encoder oracle
+used by `tools/check_mmu_oracle.py`. The files under `analysis/` preserve
+Linux source excerpts. The C snapshots under `reports/checkpoints/`
+record pre-migration implementations and test fixtures.
+
 ## RTX 2060 passthrough baseline
 
 Acer passed an RTX 2060 (TU106, 10de:1f08) through to a QEMU/KVM guest running

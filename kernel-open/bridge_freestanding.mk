@@ -76,8 +76,9 @@ nv_rs_check_imports = \
 		exit 1; \
 	fi
 
-# Classic fixdep parses the Rust dependency list as a sequence of file names.
-nv_rs_rust_depfile = $(if $(nv_rs_bridge_modern_exports),,sed -i '/^\# env-dep:/d' $(depfile);)
+# Some kernels backport modern exports without a comment-aware fixdep.
+# Kbuild already tracks each generated input named by these rustc comments.
+nv_rs_rust_depfile = sed -i '/^\# env-dep:/d' $(depfile);
 
 nv_rs_objtool = $(if $(nv_rs_bridge_elf_crcs),$(if $(strip $(cmd_objtool)),; $(cmd_objtool)),$(cmd_objtool))
 ifneq ($(nv_rs_bridge_legacy_cfi),)
