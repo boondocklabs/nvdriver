@@ -30,7 +30,7 @@ The UVM interface export shim has been removed. A Rust object now emits the Linu
 
 The main module modeset export adapter is now Rust. It preserves all 55 exported names, and its coherent DMA ownership uses a Rust KBox handle, held PCI reference, and kernel DMA bindings. The QEMU guest exercises size rejection, zeroed allocation, page alignment, and release with and without IOMMU.
 
-GPUDirect BAR1 P2P page-table metadata is now owned by a native Rust kernel object. The three exported page-table symbols are preserved; the mainline dma-buf mapping path remains in C. QEMU verifies BAR1 range checks, page metadata, and release against a controlled PCI resource with and without IOMMU.
+GPUDirect BAR1 P2P page-table metadata is now owned by a native Rust kernel object. The three exported page-table symbols are preserved. The mainline dma-buf exporter and callbacks now use a native Rust object, and the former GPUDirect C source is removed. QEMU verifies BAR1 range checks, page metadata, dma-buf export and release against a controlled PCI resource with and without IOMMU. Importer attach/map behavior still needs live device validation.
 
 The first migrated boundary is `nv_rs_copy_owned`: the Rust owner transfer
 copies `MaybeUninit<u8>` bytewise, and `nvidia/memory_copy.o` is no longer

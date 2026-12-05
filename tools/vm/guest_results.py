@@ -24,8 +24,8 @@ def validate_guest_results(results, serial, iommu):
     for index, result in enumerate(results):
         # Fixed probe, transfer, cold-policy and GPU/event lifetime assertions.
         # Variable DMA polling reads are counted separately.
-        if not _exact_int(result, "checks", 160):
-            errors.append(f"result {index}: expected 160 distinct assertions")
+        if not _exact_int(result, "checks", 164):
+            errors.append(f"result {index}: expected 164 distinct assertions")
         for field, minimum in (("rust_backing_checks", 35),
                                ("gpu_cleanup_retries", 1), ("gpu_register_checks", 11),
                                ("gpu_operation_checks", 22),

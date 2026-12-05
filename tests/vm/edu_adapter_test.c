@@ -17,6 +17,8 @@
 #include <linux/fdtable.h>
 #include <linux/interrupt.h>
 #include <linux/string.h>
+#include <linux/dma-buf.h>
+#include <linux/err.h>
 #include "rmapi_node.h"
 #include "pci_adapter.h"
 #include "dma_adapter.h"
@@ -309,6 +311,7 @@ static int probe(struct pci_dev*pdev,const struct pci_device_id*id)
  struct test_device t;struct nv_rs_dma_context*dma;struct nv_rs_dma_backing b;struct nv_rs_dma_mapping m;struct nv_rs_irq*irq;
  struct nv_rs_modeset_dma_buf kms_dma;
  struct nv_rs_p2p_page_table *p2p_table;
+ struct dma_buf *bar1_buf;
  struct resource bar1_saved;
  void *rust_storage; size_t rust_size; int rust_checks;
  struct nv_rs_vm_fw_result fw;struct nv_rs_vm_fw_pending fw_pending;
@@ -335,6 +338,14 @@ static int probe(struct pci_dev*pdev,const struct pci_device_id*id)
        p2p_table->pages[1]->physical_address==0x100020000ULL);
  CHECK(!nv_rs_p2p_put_pages(p2p_table));
  CHECK(nv_rs_p2p_free_page_table(NULL)==-EINVAL);
+ bar1_buf=nv_rs_dmabuf_export_bar1(pdev,1,0x1000);
+ CHECK(IS_ERR(bar1_buf)&&PTR_ERR(bar1_buf)==-EINVAL);
+ bar1_buf=nv_rs_dmabuf_export_bar1(pdev,0x100000,0x1000);
+ CHECK(IS_ERR(bar1_buf)&&PTR_ERR(bar1_buf)==-ERANGE);
+ bar1_buf=nv_rs_dmabuf_export_bar1(pdev,0x10000,0x20000);
+ CHECK(!IS_ERR_OR_NULL(bar1_buf));
+ CHECK(bar1_buf->size==0x20000);
+ dma_buf_put(bar1_buf);
  pdev->resource[1]=bar1_saved;
  CHECK(!kms_dma.cpu_va&&!kms_dma.os_handle&&!kms_dma.dma_addr&&!kms_dma.size);
  nv_rs_modeset_dma_free(&kms_dma);
