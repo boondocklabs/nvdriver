@@ -214,16 +214,16 @@ static atomic_t nv_rs_gpu_nice_stopping = ATOMIC_INIT(0);
 static void nv_rs_gpu_nice_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_gpu_nice_work, nv_rs_gpu_nice_work_fn);
 
-static int gpu_nice_auto = 1;
-static int gpu_desktop_boost = 1;
+extern int nv_rs_rmapi_nice_auto;
+extern int nv_rs_rmapi_desktop_boost;
 
 static void nv_rs_gpu_nice_apply_params_locked(bool drain)
 {
     if (!nv_rs_rmapi_state)
         return;
     (void)nv_rs_gpu_nice_set_policy(nv_rs_rmapi_state,
-                                    READ_ONCE(gpu_nice_auto) ? 1 : 0,
-                                    READ_ONCE(gpu_desktop_boost) ? 1 : 0,
+                                    READ_ONCE(nv_rs_rmapi_nice_auto) ? 1 : 0,
+                                    READ_ONCE(nv_rs_rmapi_desktop_boost) ? 1 : 0,
                                     -1,
                                     drain);
 }
@@ -240,20 +240,14 @@ static void nv_rs_gpu_nice_schedule_if_active(bool has_tracked)
     spin_unlock_irqrestore(&nv_rs_gpu_nice_sched_lock, flags);
 }
 
-static int nv_rs_gpu_nice_param_set(const char *val, const struct kernel_param *kp)
+int nv_rs_rmapi_apply_gpu_nice_parameter(int *slot, int v);
+int nv_rs_rmapi_apply_gpu_nice_parameter(int *slot, int v)
 {
-    int v = 0;
-    int rc = kstrtoint(val, 0, &v);
-
-    if (rc)
-        return rc;
-    if (v != 0 && v != 1)
-        return -EINVAL;
     if (nv_rs_rmapi_state && !atomic_read(&nv_rs_gpu_nice_stopping)) {
         bool has_tracked = false;
         if (mutex_lock_interruptible(&nv_rs_rmapi_lock))
             return -ERESTARTSYS;
-        WRITE_ONCE(*(int *)kp->arg, v);
+        WRITE_ONCE(*slot, v);
         if (nv_rs_rmapi_state && !atomic_read(&nv_rs_gpu_nice_stopping)) {
             nv_rs_gpu_nice_apply_params_locked(true);
             has_tracked = nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
@@ -261,23 +255,10 @@ static int nv_rs_gpu_nice_param_set(const char *val, const struct kernel_param *
         mutex_unlock(&nv_rs_rmapi_lock);
         nv_rs_gpu_nice_schedule_if_active(has_tracked);
     } else {
-        WRITE_ONCE(*(int *)kp->arg, v);
+        WRITE_ONCE(*slot, v);
     }
     return 0;
 }
-
-static const struct kernel_param_ops nv_rs_gpu_nice_param_ops = {
-    .set = nv_rs_gpu_nice_param_set,
-    .get = param_get_int,
-};
-
-module_param_cb(gpu_nice_auto, &nv_rs_gpu_nice_param_ops, &gpu_nice_auto, 0644);
-MODULE_PARM_DESC(gpu_nice_auto,
-                 "Automatically map Linux process nice (-20..+19) to GPU TSG priority (1=on, 0=off)");
-
-module_param_cb(gpu_desktop_boost, &nv_rs_gpu_nice_param_ops, &gpu_desktop_boost, 0644);
-MODULE_PARM_DESC(gpu_desktop_boost,
-                 "Protect interactive desktop/compositor GPU workloads with HIGH interleave (1=on, 0=off)");
 
 extern struct task_struct *nv_rs_live_tg_thread(struct task_struct *leader);
 extern bool nv_rs_sample_tg_meta_rcu(struct task_struct *leader, u64 *start_time_out,
@@ -610,51 +591,11 @@ static atomic64_t nv_rs_rmapi_kvalloc_live = ATOMIC64_INIT(0);
  *  -1: disable trimming on client close (pool grows for reuse until unload).
  *  >0: retain up to this many MiB across client closes.
  */
-static int system_memory_pool_retain_mb;
-module_param(system_memory_pool_retain_mb, int, 0644);
-MODULE_PARM_DESC(system_memory_pool_retain_mb,
-                 "MiB of freed system memory pages to retain in pool on client close (0=trim all, -1=disable trim)");
-module_param_named(NVreg_SystemMemoryPoolRetainMB, system_memory_pool_retain_mb, int, 0644);
-
-/*
- * Configurable PCIe P2P override bitmask (default 0x11 = PCIe BAR1 P2P Read+Write
- * unlocked; pass 0x211 to also opt into PCIe P2P Atomics).
- */
-static unsigned int force_p2p = 0x11;
-module_param(force_p2p, uint, 0444);
-MODULE_PARM_DESC(force_p2p,
-                 "PCIe P2P override bitmask (default 0x11 = Read+Write; 0x211 = Read+Write+Atomics)");
-module_param_named(NVreg_ForceP2P, force_p2p, uint, 0444);
-
-/*
- * GSP-RM wire protocol ABI version for Turing-Blackwell-Rubin GPUs:
- *   620 (default) = 620.70.06 MCTP+NVDM+GMCAPI framing & firmware paths
- *   580           = 580.178.04 legacy 0x30 XOR-checksum framing & firmware paths
- */
-static unsigned int gsp_abi = 620;
-module_param(gsp_abi, uint, 0444);
-MODULE_PARM_DESC(gsp_abi,
-                 "GSP-RM wire protocol ABI for Turing-Blackwell-Rubin (620=620.70.06/620.73.04 MCTP+NVDM default, 580=580.178.04); independent of driver_version");
-
-#ifdef NV_RS_PCI_TEST_EDU
-static char *driver_version = "580.178.04";
-static bool strict_version_check = true;
-module_param(driver_version, charp, 0444);
-MODULE_PARM_DESC(driver_version,
-                 "Reported NVIDIA userspace driver version string (NV_RS_PCI_TEST_EDU default \"580.178.04\"; set \"auto\" to derive from gsp_abi and adopt valid client versions when strict_version_check=0)");
-module_param(strict_version_check, bool, 0444);
-MODULE_PARM_DESC(strict_version_check,
-                 "Enforce strict stock NV_ESC_CHECK_VERSION_STR matching against driver_version (NV_RS_PCI_TEST_EDU default 1=strict stock, 0=permissive auto-negotiation)");
-#else
-static char *driver_version = "auto";
-static bool strict_version_check;
-module_param(driver_version, charp, 0444);
-MODULE_PARM_DESC(driver_version,
-                 "Reported NVIDIA userspace driver version string (default \"auto\": derives 620.73.04/580.178.04 from gsp_abi, and adopts valid client versions when strict_version_check=0; or set an explicit string)");
-module_param(strict_version_check, bool, 0444);
-MODULE_PARM_DESC(strict_version_check,
-                 "Enforce strict stock NV_ESC_CHECK_VERSION_STR matching against driver_version (0=permissive auto-negotiation default, 1=strict stock)");
-#endif
+extern int nv_rs_rmapi_pool_retain;
+extern unsigned int nv_rs_rmapi_force_p2p;
+extern unsigned int nv_rs_rmapi_gsp_abi;
+extern char *nv_rs_rmapi_driver_version;
+extern bool nv_rs_rmapi_strict_version;
 
 extern bool nv_rs_sysmem_pool_push(void *page);
 extern void *nv_rs_sysmem_pool_pop(void);
@@ -668,10 +609,7 @@ extern void nv_rs_sysmem_pool_release_storage(void);
  * Enable for standalone desktop boots and Stage 1 (stock nvidia-modeset.ko's
  * nvkms_fd_is_nvidia_chardev requires MAJOR(rdev) == 195); minor 254 stays free for modeset.
  */
-static bool compat_chardev_major;
-module_param(compat_chardev_major, bool, 0444);
-MODULE_PARM_DESC(compat_chardev_major,
-                 "Register stock major-195 /dev/nvidiactl (195:255) and /dev/nvidia<N> (195:N) nodes (default 0)");
+extern bool nv_rs_rmapi_compat_chardev;
 
 #define NV_RS_COMPAT_MAJOR 195U
 #define NV_RS_COMPAT_CTL_MINOR 255U
@@ -723,7 +661,7 @@ static int nv_rs_proc_version_show(struct seq_file *m, void *v)
         mutex_unlock(&nv_rs_rmapi_lock);
     }
     if (len == 0 || ver[0] == '\0')
-        strscpy(ver, (gsp_abi == 580) ? "580.178.04" : "620.73.04", sizeof(ver));
+        strscpy(ver, (nv_rs_rmapi_gsp_abi == 580) ? "580.178.04" : "620.73.04", sizeof(ver));
     seq_printf(m, "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  %s  Release Build  (nvdriver clean-room Rust)\n", ver);
     seq_printf(m, "GCC version:  %s\n", NV_RS_COMPILER_STRING);
     return 0;
@@ -1268,10 +1206,10 @@ static ssize_t nv_rs_proc_gpu_prio_write(struct file *file, const char __user *u
         if (mutex_lock_interruptible(&nv_rs_rmapi_lock))
             return -ERESTARTSYS;
         if (strcmp(cmd, "auto") == 0) {
-            WRITE_ONCE(gpu_nice_auto, (int)v);
+            WRITE_ONCE(nv_rs_rmapi_nice_auto, (int)v);
             rc = nv_rs_gpu_nice_set_policy(nv_rs_rmapi_state, (int)v, -1, -1, true);
         } else if (strcmp(cmd, "desktop_boost") == 0) {
-            WRITE_ONCE(gpu_desktop_boost, (int)v);
+            WRITE_ONCE(nv_rs_rmapi_desktop_boost, (int)v);
             rc = nv_rs_gpu_nice_set_policy(nv_rs_rmapi_state, -1, (int)v, -1, true);
         } else {
             rc = nv_rs_gpu_nice_set_policy(nv_rs_rmapi_state, -1, -1, (int)v, true);
@@ -1407,11 +1345,11 @@ static void nv_rs_rmapi_trim_page_pools(unsigned long retain_pages)
 /*
  * Called on both control-fd and per-GPU device-fd close after nv_rs_rmapi_lock
  * is dropped, returning pooled system pages to the OS per
- * system_memory_pool_retain_mb.
+ * nv_rs_rmapi_pool_retain.
  */
 static void nv_rs_rmapi_trim_page_pools_on_client_close(void)
 {
-    int retain_mb = READ_ONCE(system_memory_pool_retain_mb);
+    int retain_mb = READ_ONCE(nv_rs_rmapi_pool_retain);
     u64 retain_pages;
 
     if (retain_mb < 0)
@@ -1702,7 +1640,7 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc)
         pr_warn_ratelimited("nvidia_rs: leaking %llu pages whose cached attribute could not be restored\n",
                             alloc->count);
     } else {
-        int retain_mb = READ_ONCE(system_memory_pool_retain_mb);
+        int retain_mb = READ_ONCE(nv_rs_rmapi_pool_retain);
         for (index = 0; index < alloc->count; index++) {
             if (retain_mb != 0)
                 nv_rs_sysmem_pool_push_page(alloc->pages[index]);
@@ -4391,8 +4329,8 @@ int nv_rs_rmapi_node_init(void)
         spin_unlock_irqrestore(&nv_rs_gpu_nice_sched_lock, flags);
     }
     (void)nv_rs_gpu_nice_set_policy(state,
-                                    gpu_nice_auto ? 1 : 0,
-                                    gpu_desktop_boost ? 1 : 0,
+                                    nv_rs_rmapi_nice_auto ? 1 : 0,
+                                    nv_rs_rmapi_desktop_boost ? 1 : 0,
                                     1,
                                     false);
     {
@@ -4404,13 +4342,13 @@ int nv_rs_rmapi_node_init(void)
             pci_dev_put(bridge);
         }
         nv_rs_rmapi_probe_cpu_info(state);
-        nv_rs_rmapi_set_force_p2p(state, force_p2p);
-        if (!nv_rs_rmapi_set_gsp_abi(gsp_abi))
+        nv_rs_rmapi_set_force_p2p(state, nv_rs_rmapi_force_p2p);
+        if (!nv_rs_rmapi_set_gsp_abi(nv_rs_rmapi_gsp_abi))
             pr_warn("nvidia_rs: gsp_abi=%u is not 580 or 620, keeping the default GSP-RM ABI\n",
-                    gsp_abi);
-        nv_rs_rmapi_set_strict_version_check(strict_version_check);
-        nv_rs_rmapi_set_driver_version(driver_version ? driver_version : "",
-                                       driver_version ? strlen(driver_version) : 0);
+                    nv_rs_rmapi_gsp_abi);
+        nv_rs_rmapi_set_strict_version_check(nv_rs_rmapi_strict_version);
+        nv_rs_rmapi_set_driver_version(nv_rs_rmapi_driver_version ? nv_rs_rmapi_driver_version : "",
+                                       nv_rs_rmapi_driver_version ? strlen(nv_rs_rmapi_driver_version) : 0);
     }
     nv_rs_rmapi_state = state;
     result = misc_register(&nv_rs_rmapi_device);
@@ -4418,7 +4356,7 @@ int nv_rs_rmapi_node_init(void)
         nv_rs_rmapi_state = NULL;
         kvfree(state);
     } else {
-        if (compat_chardev_major) {
+        if (nv_rs_rmapi_compat_chardev) {
             dev_t ctl_dev = MKDEV(NV_RS_COMPAT_MAJOR, NV_RS_COMPAT_CTL_MINOR);
             dev_t gpu_dev = MKDEV(NV_RS_COMPAT_MAJOR, 0);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)

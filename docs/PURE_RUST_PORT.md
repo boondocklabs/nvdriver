@@ -408,3 +408,13 @@ override for a live process through procfs. The offline suite passed
 1,425 tests, and the physical guest passed CUDA, managed memory, and
 clean unload. The tested main module SHA-256 was
 `9fa9879d2fe56118342deb97dd2f48b151b79b1e4176242abab688a77eb8ae03`.
+
+RMAPI module parameter storage and registration now use Rust. The
+parameter names and descriptions matched the previous `modinfo -p`
+output exactly. The virtual guest checked sysfs permissions, confirmed
+that the NVreg system-memory-pool alias shares its storage, and rejected
+an out-of-range priority toggle. The RTX 2060 VFIO guest confirmed the
+requested firmware ABI and driver version, ran CUDA and managed memory,
+and unloaded cleanly. The offline gate passed with 1,425 tests. The
+tested main module SHA-256 was
+`bcb31e6c03b9dfbcddb01190ee240ef51348aec263db94bb9e55bd1ba2e360bf`.
