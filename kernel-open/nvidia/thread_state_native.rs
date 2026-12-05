@@ -78,8 +78,8 @@ pub unsafe extern "C" fn nv_rs_thread_lock_destroy(lock: *mut c_void) {
 
 /// Acquire the lock and return the interrupt state to restore.
 /// # Safety
-/// The pointer must be a live registry lock. The caller must release it exactly
-/// once on the acquiring context with the returned flags.
+/// The pointer must be a live, initialized kernel spinlock. The caller must
+/// release it exactly once on the acquiring context with the returned flags.
 #[no_mangle]
 pub unsafe extern "C" fn nv_rs_thread_lock(lock: *mut c_void) -> c_ulong {
     #[cfg(CONFIG_PREEMPT_RT)]

@@ -48,6 +48,11 @@ ACPI ROM reads now use native Rust for PCI reference ownership, firmware evaluat
 
 The ordered event workqueue now has a native Rust owner and one message per enqueue. Shutdown waits for live owners and flushes the queue before releasing callback payloads. The guest uses the production Rust event object.
 
+The nano timer now uses Rust for both high resolution and jiffy timers. Its
+IRQ-safe state lock prevents rearming during synchronous cancellation, and
+destruction joins the callback before releasing its owner. QEMU runs the native
+high resolution timer and the jiffy-based deferred event tests.
+
 UVM's coherent page and fault ring allocation, device references, and zeroed
 CPU storage now use kernel Rust. The physical page fallback still calls the
 existing Linux page allocation and PFN translation in the C UVM adapter.
@@ -88,6 +93,8 @@ run does not establish that the fault polling path serviced a hardware fault.
 The UVM DMA port repeated the UVM file, CUDA, and 64-page managed-memory
 checks in `vfio-uvm-dma` with module SHA-256
 `d114ea07837d7392fcedbfc2779ccafa00d0bb057c0c11c1e73d975438207847`.
+The nano timer port repeated those checks in `vfio-nano` with module SHA-256
+`b35f49ae4efe6ed83c06e34c79fc4ab0555e248abe5e137f9043569e86594c85`.
 Display, fan operation and sustained load still require separate tests.
 
 ## Migration order
