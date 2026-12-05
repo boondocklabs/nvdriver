@@ -36,6 +36,8 @@ The software manager mutex and owner tracking now live in a native kernel Rust o
 
 Clock-store CPU buffers now use a native Rust KVmalloc owner with zero initialization and the same process-context requirement. The QEMU guest links that Rust object; the C source remains as an offline comparison fixture. Context classification still comes from the scheduling adapter, which has not yet been ported.
 
+The current-thread snapshot and CPU count adapter now use kernel Rust task and CPU APIs. Process snapshots pin CPU migration across the PID and CPU read; interrupt snapshots use thread ID zero. The QEMU guest uses this Rust object in its interrupt test, while context classification still comes from the C scheduling adapter.
+
 The first migrated boundary is `nv_rs_copy_owned`: the Rust owner transfer
 copies `MaybeUninit<u8>` bytewise, and `nvidia/memory_copy.o` is no longer
 linked into `nvidia_rs.ko`. The C fixture remains for its separate host test.
