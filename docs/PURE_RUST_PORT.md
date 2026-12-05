@@ -14,7 +14,7 @@ core and Linux-facing layer on this one compiler version.
 ## Current boundary
 
 The build still links C objects from `kernel-open/` into `nvidia_rs.ko`,
-`nvidia_rs_modeset.ko`, `nvidia_rs_drm.ko`, and `nvidia_rs_peermem.ko`.
+`nvidia_rs_modeset.ko`, and `nvidia_rs_drm.ko`.
 The main C owners are `rmapi_node.c`, `gpu_owner.c`, `pci_adapter.c`,
 `uvm_node.c`, and the standalone modeset and DRM modules. These include
 registration, file lifetime, locking, mmap, and hot-unplug behavior; they
@@ -90,6 +90,14 @@ Linux page translation, page references, and page insertion. QEMU exercises a
 cached mapping, GPU detach, remapping, and CPU teardown in both IRQ modes with
 and without IOMMU translation.
 
+ROM firmware backing now uses native Rust for its PCI DMA lease, contiguous
+page allocation, cache-mode verification, DMA and CPU mapping ownership, and
+cleanup. The existing UVM page translation and reference helpers are shared
+with this path. The EDU guest links the Rust implementation and observes real
+PFNs and page-table entries, reads back the firmware over DMA, and injects a
+write-back restore failure to verify that the pages stay owned until retry.
+The former ROM firmware C adapter remains for the host comparison fixture.
+
 ## RTX 2060 passthrough baseline
 
 Acer passed an RTX 2060 (TU106, 10de:1f08) through to a QEMU/KVM guest running
@@ -129,6 +137,12 @@ with module SHA-256
 `138bf04be81d58edd9f07eedd427a34dabd93e5d7ec17b2060e82874aa5ae594`.
 The guest reported a primary display, but the firmware returned no valid
 `_DOD`, JT, or Optimus method data on this hardware configuration.
+The ROM firmware port repeated the UVM file, CUDA and 64-page managed-memory
+checks in `vfio-rom` with module SHA-256
+`bfdfd873c07aa537441df8ef7a9f10cc148a487b08f76d497949ea7613d7d996`.
+Both EDU guests passed 947 ROM assertions, including 12,305 DMA readback bytes
+and one injected write-back restoration retry. The RTX 2060 run used
+`--rombar-off` and covered compute and teardown.
 Display, fan operation and sustained load still require separate tests.
 
 ## Migration order
