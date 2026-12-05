@@ -1048,17 +1048,17 @@ def main() -> int:
 
     t0 = time.monotonic()
     timed_out = False
-    try:
-        proc = subprocess.run(qemu_cmd, capture_output=True, text=True, timeout=args.timeout)
-        out = proc.stdout + proc.stderr
-        rc = proc.returncode
-    except subprocess.TimeoutExpired as e:
-        timed_out = True
-        out = (e.stdout or b"").decode(errors="replace") + (e.stderr or b"").decode(errors="replace")
-        rc = None
+    # Keep the serial log readable while the guest runs, including from tmux.
+    with log_out.open("wb") as serial:
+        try:
+            proc = subprocess.run(qemu_cmd, stdout=serial, stderr=subprocess.STDOUT, timeout=args.timeout)
+            rc = proc.returncode
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            rc = None
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
 
-    log_out.write_text(out)
+    out = log_out.read_text(errors="replace")
     run_rc = None
     suite_json = None
     for line in out.splitlines():
