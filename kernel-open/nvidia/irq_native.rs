@@ -58,6 +58,8 @@ impl Bound {
 }
 
 unsafe extern "C" {
+    #[cfg(not(nv_rs_irq_guest))]
+    fn nv_rs_is_runtime_kthread() -> bool;
     fn nv_rs_pci_get(pci: *mut c_void) -> bool;
     fn nv_rs_pci_put(pci: *mut c_void);
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
@@ -89,6 +91,7 @@ struct Vector {
 
 struct Owner {
     pci: PciLease,
+    pinned: bool,
     pdev: *mut bindings::pci_dev,
     transition: Opaque<bindings::mutex>,
     bound: UnsafeCell<Option<Bound>>,
@@ -277,17 +280,23 @@ unsafe fn prepare(
         return -(bindings::ENODEV as i32);
     }
     let lease = PciLease(pci);
+    #[cfg(not(nv_rs_irq_guest))]
+    let pinned = !unsafe { nv_rs_is_runtime_kthread() };
+    #[cfg(nv_rs_irq_guest)]
+    let pinned = true;
     if unsafe {
-        nv_rs_pci_is_removed(pci) || !bindings::try_module_get(&raw mut bindings::__this_module)
+        nv_rs_pci_is_removed(pci) ||
+            (pinned && !bindings::try_module_get(&raw mut bindings::__this_module))
     } {
         return -(bindings::ENODEV as i32);
     }
-    // On failures the owner and remaining PCI references drop before this pin.
-    let pin = ModulePin;
+    // The runtime worker is joined during module exit and must not pin itself.
+    let pin = if pinned { Some(ModulePin) } else { None };
     let pdev = unsafe { pci_device(pci) };
     let Ok(mut owner) = KBox::new(
         Owner {
             pci: lease,
+            pinned,
             pdev,
             transition: Opaque::uninit(),
             bound: UnsafeCell::new(bound),
@@ -621,8 +630,9 @@ pub unsafe extern "C" fn nv_rs_irq_close(owner: *mut c_void) -> i32 {
     let owner = owner.cast::<Owner>();
     let result = unsafe { nv_rs_irq_quiesce(owner.cast()) };
     if result == 0 {
+        let pinned = unsafe { (*owner).pinned };
         unsafe { release_owner(owner) };
-        drop(ModulePin);
+        if pinned { drop(ModulePin); }
     }
     result
 }

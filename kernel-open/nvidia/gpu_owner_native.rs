@@ -835,3 +835,40 @@ unsafe extern "C" fn nv_rs_firmware_request(
 unsafe extern "C" fn nv_rs_firmware_release(handle: *mut c_void) {
     unsafe { bindings::release_firmware(handle.cast()) };
 }
+
+#[no_mangle]
+extern "C" fn nv_rs_p0_gpc_clamp_log(gpu_id: u32, req_ndiv: u32, req_khz: u32, applied_ndiv: u32, applied_khz: u32) {
+    unsafe { bindings::_printk(c"\x016nvidia_rs: GV100 P0 GPC NDIV request capped gpu=0x%08x: requested %u (%u.%u MHz), applied %u (%u.%u MHz); boot-voltage cap active (LOGIC rail raise not confirmed)\n".as_ptr().cast(), gpu_id,
+            req_ndiv, req_khz / 1000, (req_khz % 1000) / 100,
+            applied_ndiv, applied_khz / 1000, (applied_khz % 1000) / 100); }
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_hbm_clock_outcome_log(outcome: u32, requested_ndiv: u32, current_khz: u32, fault_kind: u32, fault_fbpa: u32, fault_value: u32) {
+    let mut fault = [0 as kernel::ffi::c_char; 80];
+    let mhz = current_khz / 1000;
+    let mhz_tenth = (current_khz % 1000) / 100;
+    let (format, first, second) = match fault_kind {
+        1 => (c"PMC_BOOT_0 read 0x%08x, not GV100", fault_value, 0),
+        2 => (c"FBPA %u PLL config unreadable (0x%08x)", fault_fbpa, fault_value),
+        3 => (c"FBPA %u PLL coefficient unreadable (0x%08x)", fault_fbpa, fault_value),
+        4 => (c"FBPA %u PLL not locked (config 0x%08x)", fault_fbpa, fault_value),
+        5 => (c"FBPA %u PLL coefficient 0x%08x differs from the first enabled FBPA", fault_fbpa, fault_value),
+        6 => (c"FBPA count 0x2243c unusable (0x%08x)", fault_value, 0),
+        7 => (c"FBIO floorsweep fuse 0x21c14 unusable (0x%08x)", fault_value, 0),
+        _ => (c"unknown fault %u", fault_kind, 0),
+    };
+    unsafe { bindings::scnprintf(fault.as_mut_ptr(), fault.len(), format.as_ptr().cast(), first, second); }
+    match outcome {
+        0 => unsafe { bindings::_printk(c"\x016nvidia_rs: GV100 HBM2 clock: left at %u.%u MHz (v100_hbm_ndiv=0)\n".as_ptr().cast(), mhz, mhz_tenth); },
+        1 => unsafe { bindings::_printk(c"\x014nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=%u not applied, PLL is not at a stock coefficient; left at %u.%u MHz\n".as_ptr().cast(), requested_ndiv, mhz, mhz_tenth); },
+        2 => unsafe { bindings::_printk(c"\x016nvidia_rs: GV100 HBM2 clock: already at %u.%u MHz, v100_hbm_ndiv=%u needs no change\n".as_ptr().cast(), mhz, mhz_tenth, requested_ndiv); },
+        4 => unsafe { if requested_ndiv != 0 { bindings::_printk(c"\x014nvidia_rs: GV100 HBM2 clock: survey failed (%s); target coefficient not written, v100_hbm_ndiv=%u ignored until the next bring-up\n".as_ptr().cast(), fault.as_ptr(), requested_ndiv); } else { bindings::_printk(c"\x016nvidia_rs: GV100 HBM2 clock: survey failed (%s); target coefficient not written, v100_hbm_ndiv writes are ignored until the next bring-up\n".as_ptr().cast(), fault.as_ptr()); } },
+        5 => unsafe { bindings::_printk(c"\x014nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=%u did not lock or read back; rolled back to %u.%u MHz, further changes ignored until the next bring-up\n".as_ptr().cast(), requested_ndiv, mhz, mhz_tenth); },
+        6 => unsafe { bindings::_printk(c"\x013nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=%u failed and the rollback could not be verified; live HBM2 clock unknown, further changes ignored until the next bring-up\n".as_ptr().cast(), requested_ndiv); },
+        7 => unsafe { bindings::_printk(c"\x014nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=%u ignored, an earlier survey or lock failure disabled HBM2 clock changes until the next bring-up\n".as_ptr().cast(), requested_ndiv); },
+        8 => unsafe { bindings::_printk(c"\x013nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=%u did not lock or read back and was rolled back, but the survey after the rollback failed (%s); live HBM2 clock unknown, further changes ignored until the next bring-up\n".as_ptr().cast(), requested_ndiv, fault.as_ptr()); },
+        9 => unsafe { bindings::_printk(c"\x014nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=%u not applied (%s); left at %u.%u MHz\n".as_ptr().cast(), requested_ndiv, fault.as_ptr(), mhz, mhz_tenth); },
+        _ => unsafe { bindings::_printk(c"\x014nvidia_rs: GV100 HBM2 clock: unexpected outcome %u (v100_hbm_ndiv=%u)\n".as_ptr().cast(), outcome, requested_ndiv); },
+    }
+}

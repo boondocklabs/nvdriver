@@ -19,6 +19,7 @@ const RING_ENTRY_BYTES: usize = 32;
 
 unsafe extern "C" {
     fn nv_rs_rmapi_gpu_device_get(gpu_id: u32) -> *mut c_void;
+    fn nv_rs_rmapi_gpu_dma_bits(gpu_id: u32) -> u32;
     fn nv_rs_rmapi_gpu_negotiate_dma(gpu_id: u32, bits: u32);
     fn nv_rs_uvm_alloc_phys_pages(order: u32, phys_out: *mut u64, cpu_out: *mut *mut c_void)
         -> i32;
@@ -30,7 +31,7 @@ pub extern "C" fn nv_rs_uvm_dev_get(gpu_id: u32) -> *mut c_void {
     // SAFETY: The RM API lookup accepts any ID and returns an owned reference.
     let dev = unsafe { nv_rs_rmapi_gpu_device_get(gpu_id) };
     if !dev.is_null() {
-        unsafe { nv_rs_rmapi_gpu_negotiate_dma(gpu_id, 47) };
+        unsafe { nv_rs_rmapi_gpu_negotiate_dma(gpu_id, nv_rs_rmapi_gpu_dma_bits(gpu_id)) };
     }
     dev
 }

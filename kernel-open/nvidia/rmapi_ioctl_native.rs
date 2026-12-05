@@ -152,9 +152,17 @@ unsafe extern "C" {
     fn nv_rs_gpu_nice_has_tracked(node: *mut c_void) -> bool;
     #[cfg(not(nv_rs_rmapi_edu))]
     fn nv_rs_gpu_dispatch_pending_kcbs();
+    fn nv_rs_rmapi_prepare_alloc(
+        control: bool,
+        top: *const u8,
+        top_size: usize,
+        address: *mut u64,
+        length: *mut usize,
+    ) -> i32;
     fn nv_rs_rmapi_prepare(
         node: *mut c_void,
         owner: u64,
+        file_owner: u64,
         admin: bool,
         control: bool,
         gpu_access: u32,
@@ -631,15 +639,27 @@ fn transport(file: *mut b::file, req: &Request, top: &Buffer<'_>) -> Result<i32,
         let control = (*context).gpu < 0;
         let access = Access::collect(req.command, top);
         let (mut address, mut length, mut result) = (0, 0, 0);
-        let step = {
+        let alloc_step = if req.command == ALLOC {
+            nv_rs_rmapi_prepare_alloc(control, top.data, top.len, &mut address, &mut length)
+        } else {
+            0
+        };
+        if alloc_step < 0 {
+            return Err(alloc_step);
+        }
+        // R620 channel allocations can grow beyond the stateless R580 size.
+        // Like control requests, they must use the ABI negotiated on this file.
+        let owner_resolved = req.command == CONTROL || (req.command == ALLOC && length == 368);
+        let step = if owner_resolved {
             let lock = NodeLock::lock()?;
             let registered = (*context).control;
-            if !registered.is_null() && !matches!(req.command, ALLOC_OS_EVENT | FREE_OS_EVENT) {
+            if !registered.is_null() {
                 owner = (*(*registered).private_data.cast::<FileContext>()).owner;
             }
             nv_rs_rmapi_prepare(
                 lock.state(),
                 owner,
+                file_owner,
                 admin,
                 control,
                 access.live_mask(&lock),
@@ -650,6 +670,8 @@ fn transport(file: *mut b::file, req: &Request, top: &Buffer<'_>) -> Result<i32,
                 &mut length,
                 &mut result,
             )
+        } else {
+            0
         };
         if step < 0 {
             return Err(step);
@@ -706,6 +728,12 @@ fn transport(file: *mut b::file, req: &Request, top: &Buffer<'_>) -> Result<i32,
         let scheduling = matches!(req.command, CONTROL | ALLOC);
         let has_nice_tsgs = {
             let lock = NodeLock::lock()?;
+            if !owner_resolved && !matches!(req.command, ALLOC_OS_EVENT | FREE_OS_EVENT) {
+                let registered = (*context).control;
+                if !registered.is_null() {
+                    owner = (*(*registered).private_data.cast::<FileContext>()).owner;
+                }
+            }
             if !admin && nv_rs_unpriv_profiling() && profiling_request(req.command, top) {
                 admin = true;
             }

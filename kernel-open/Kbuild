@@ -34,6 +34,8 @@ endif
 RUSTFLAGS_nvidia/pci_adapter_native.o += $(NV_RS_PCI_RUST_FLAGS)
 RUSTFLAGS_nvidia/hwmon_native.o += $(NV_RS_HWMON_RUST_FLAGS)
 RUSTFLAGS_dma_native.o += --check-cfg='cfg(nv_rs_dma_guest)'
+RUSTFLAGS_irq_native.o += --check-cfg='cfg(nv_rs_irq_guest)'
+RUSTFLAGS_nvidia/irq_native.o += --check-cfg='cfg(nv_rs_irq_guest)'
 RUSTFLAGS_rom_fw_native.o += --check-cfg='cfg(nv_rs_rom_fw_vm_fixture)'
 # Record Kbuild command metadata for modpost, as with shipped binary objects.
 # Kernels with CONFIG_DEBUG_INFO_BTF encode the linked module with pahole, which

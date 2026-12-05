@@ -53,7 +53,7 @@ unsafe fn check_plane(gem: *mut Gem, required: u64) -> Result<(), i32> {
         if required > (*gem).base.size as u64 {
             return Err(EINVAL);
         }
-        if (*gem).kind == DMABUF && (*gem).memory.is_null() {
+        if (*gem).kind == DMABUF {
             // The display engine sees one DMA base. Never permit scanout
             // beyond the first, contiguous scatterlist segment.
             let table = (*gem).import_sgt;

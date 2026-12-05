@@ -107,6 +107,15 @@ fn unregister_owner(owner: *mut Owner) {
     }
 }
 
+#[no_mangle]
+extern "C" fn nv_rs_is_runtime_kthread() -> bool {
+    let current = kernel::task::Task::current_raw();
+    let _lock = MutexGuard::lock(OWNERS.lock.get());
+    unsafe { &*OWNERS.slots.get() }.iter().any(|raw| unsafe {
+        raw.as_ref().is_some_and(|owner| owner.runtime.task.load(Ordering::Acquire) == current)
+    })
+}
+
 fn find_owner(pci: *mut c_void) -> *mut Owner {
     let _lock = MutexGuard::lock(OWNERS.lock.get());
     let slots = unsafe { &*OWNERS.slots.get() };
@@ -426,6 +435,26 @@ unsafe extern "C" fn nv_rs_gpu_owner_runtime_stop(raw: *mut Owner) {
         let _lock = MutexGuard::lock(owner.runtime.lock.get());
         stop_locked(&owner.runtime);
     }
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_gpu_owner_runtime_stop_bounded(raw: *mut Owner, timeout_ms: u32) -> bool {
+    let Some(owner) = (unsafe { raw.as_ref() }) else { return true; };
+    let runtime = &owner.runtime;
+    let _lock = MutexGuard::lock(runtime.lock.get());
+    if runtime.started() {
+        runtime.stopping.store(true, Ordering::Release);
+        runtime.started.store(false, Ordering::Release);
+        runtime.stop_requested.store(true, Ordering::Release);
+        runtime.wait.wake(1);
+    }
+    if !runtime.stopping.load(Ordering::Acquire) { return true; }
+    if unsafe { bindings::wait_for_completion_timeout(runtime.stopped.get(), timeout(timeout_ms)) } == 0 {
+        return false;
+    }
+    runtime.parked.store(false, Ordering::Release);
+    runtime.stopping.store(false, Ordering::Release);
+    true
 }
 
 #[no_mangle]

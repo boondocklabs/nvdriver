@@ -7,7 +7,7 @@ use kernel::bindings as b;
 
 use super::{
     rmapi_device_state::{
-        nv_rs_rmapi_gpu_device_get, nv_rs_rmapi_gpu_device_live, nv_rs_rmapi_gpu_negotiate_dma,
+        nv_rs_rmapi_gpu_device_get, nv_rs_rmapi_gpu_device_live, nv_rs_rmapi_gpu_dma_bits, nv_rs_rmapi_gpu_negotiate_dma,
     },
     rmapi_system_view::{page_at, physical, AllocLock, Allocation},
 };
@@ -200,7 +200,7 @@ unsafe fn map_pages(
         let mut reference = DeviceRef(nv_rs_rmapi_gpu_device_get(gpu_id));
         let device = reference.0;
         if !device.is_null() {
-            nv_rs_rmapi_gpu_negotiate_dma(gpu_id, 47);
+            nv_rs_rmapi_gpu_negotiate_dma(gpu_id, nv_rs_rmapi_gpu_dma_bits(gpu_id));
         }
 
         let lock = AllocLock::lock();

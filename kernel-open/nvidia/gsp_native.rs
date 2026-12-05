@@ -36,6 +36,8 @@ unsafe extern "C" {
 
 static mut GSP: bool = true;
 static mut EVENTS: bool = true;
+static mut PASSTHRU: i32 = -1;
+static mut PRIMARY: i32 = -1;
 static TRACE: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "C" fn set_trace(value: *const c_char, param: *const bindings::kernel_param) -> i32 {
@@ -110,6 +112,12 @@ param!(
     ptr::null_mut(),
     0o644
 );
+param!(PARAM_PASSTHRU, "gsp_passthru", &raw const bindings::param_ops_int, (&raw mut PASSTHRU).cast(), 0o444);
+param!(PARAM_PRIMARY, "gsp_primary", &raw const bindings::param_ops_int, (&raw mut PRIMARY).cast(), 0o444);
+metadata!(TYPE_PASSTHRU, "parmtype=gsp_passthru:int");
+metadata!(TYPE_PRIMARY, "parmtype=gsp_primary:int");
+metadata!(DESC_PASSTHRU, "parm=gsp_passthru:GspSystemInfo.bIsPassthru, -1 auto or 0/1 override");
+metadata!(DESC_PRIMARY, "parm=gsp_primary:GspSystemInfo.bIsPrimary, -1 auto or 0/1 override");
 metadata!(TYPE_GSP, "parmtype=ga10x_gsp:bool");
 metadata!(TYPE_EVENTS, "parmtype=ga10x_events:bool");
 metadata!(TYPE_TRACE, "parmtype=gsp_route_trace:bool");
@@ -369,6 +377,8 @@ pub unsafe extern "C" fn nv_rs_ga10x_pci_info(pci: *mut c_void, out: *mut PciInf
         {
             out.is_passthru = u8::from(boot_has(bindings::X86_FEATURE_HYPERVISOR));
         }
+        let override_ = ptr::read_volatile(&raw const PASSTHRU);
+        if override_ >= 0 { out.is_passthru = u8::from(override_ != 0); }
     }
     0
 }
@@ -390,7 +400,8 @@ pub unsafe extern "C" fn nv_rs_ga10x_fill_acpi_sysinfo(
     if dev.is_null() || sysinfo.is_null() || len < 0x3a8 {
         return;
     }
-    let primary = u8::from(unsafe { nv_rs_pci_gsp_is_primary(pci) });
+    let override_ = unsafe { ptr::read_volatile(&raw const PRIMARY) };
+    let primary = u8::from(if override_ >= 0 { override_ != 0 } else { unsafe { nv_rs_pci_gsp_is_primary(pci) } });
     unsafe { sysinfo.add(0x380).write(primary) };
     #[cfg(all(CONFIG_ACPI, CONFIG_X86))]
     unsafe {

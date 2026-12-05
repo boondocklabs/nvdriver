@@ -37,6 +37,18 @@ NV_RS_PCI_RUST_FLAGS += --cfg nv_rs_pci_has_video_is_primary
 endif
 endif
 
+# class_create() lost its owner argument in 6.4 and class.devnode took a const device in 6.2;
+# RHEL 9 backports both to 5.14, so probe the header instead of LINUX_VERSION_CODE.
+NV_RS_CLASS_H := $(srctree)/include/linux/device/class.h
+NV_RS_CLASS_CREATE_DECL := class_create(const char *name)
+NV_RS_CLASS_DEVNODE_DECL := (*devnode)(const struct device
+ifeq ($(shell grep -Fq '$(NV_RS_CLASS_CREATE_DECL)' $(NV_RS_CLASS_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_CLASS_CREATE_NO_OWNER
+endif
+ifeq ($(shell grep -Fq '$(NV_RS_CLASS_DEVNODE_DECL)' $(NV_RS_CLASS_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_CLASS_DEVNODE_CONST_DEV
+endif
+
 NV_RS_MODULE_H := $(srctree)/include/linux/module.h
 ifeq ($(shell grep -Eq 'MODULE_INFO\(import_ns,[[:space:]]*ns\)' $(NV_RS_MODULE_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_MODULE_IMPORT_NS_STR
@@ -114,4 +126,23 @@ endif
 NV_RS_HWMON_RUST_FLAGS := --check-cfg='cfg(nv_rs_hwmon_ops_visible)'
 ifeq ($(shell grep -A2 '^struct hwmon_ops {' $(srctree)/include/linux/hwmon.h 2>/dev/null | grep -q 'umode_t visible;' && echo y),y)
 NV_RS_HWMON_RUST_FLAGS += --cfg nv_rs_hwmon_ops_visible
+endif
+
+NV_RS_LINUX_FS_H := $(srctree)/include/linux/fs.h
+ifeq ($(shell grep -Eq 'file_ref_t[[:space:]]+f_ref;' $(NV_RS_LINUX_FS_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_FILE_REF
+endif
+
+NV_RS_DMABUF_H := $(srctree)/include/linux/dma-buf.h
+ifeq ($(shell grep -q 'dma_buf_invalidate_mappings' $(NV_RS_DMABUF_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DMABUF_INVALIDATE_MAPPINGS
+endif
+ifeq ($(shell grep -q 'dma_buf_attach_revocable' $(NV_RS_DMABUF_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DMABUF_ATTACH_REVOCABLE
+endif
+ifeq ($(shell grep -q 'enum dma_resv_usage' $(srctree)/include/linux/dma-resv.h 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DMA_RESV_USAGE
+endif
+ifeq ($(shell grep -q 'get_file_active' $(NV_RS_LINUX_FS_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_GET_FILE_ACTIVE
 endif

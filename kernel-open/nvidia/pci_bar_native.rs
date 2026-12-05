@@ -304,6 +304,34 @@ unsafe extern "C" fn nv_rs_pci_bar2_map(raw: *mut c_void, bytes: u64) -> i32 {
 }
 
 #[no_mangle]
+unsafe extern "C" fn nv_rs_pci_bar1_zero(raw: *mut c_void, offset: u64, bytes: u64) -> i32 {
+    errno((|| {
+        let pci = unsafe { lease(raw) }?;
+        if bytes == 0 || (offset | bytes) & 0xfff != 0 { return Err(EINVAL); }
+        if cfg!(nv_rs_pci_edu) { return Err(ENODEV); }
+        let locked = pci.lock();
+        locked.alive()?;
+        let start = resource_start(pci.pdev, 1);
+        if !memory_bar(pci.pdev, 1) || start == 0 ||
+            resource_len(pci.pdev, 1).checked_sub(bytes).is_none_or(|max| offset > max) {
+            return Err(ENXIO);
+        }
+        let physical = start.checked_add(offset).ok_or(ERANGE)?;
+        let mapped = unsafe { bindings::ioremap_wc(physical, bytes as _) }.cast::<u8>();
+        if mapped.is_null() { return Err(ENOMEM); }
+        unsafe {
+            for at in (0..bytes as usize).step_by(8) {
+                bindings::writeq(0, mapped.add(at).cast());
+            }
+            nv_rs_pci_context_wc_flush();
+            bindings::readl(mapped.add((bytes as usize).wrapping_sub(4)).cast());
+            bindings::iounmap(mapped.cast());
+        }
+        Ok(())
+    })())
+}
+
+#[no_mangle]
 unsafe extern "C" fn nv_rs_pci_bar1_wc_map(raw: *mut c_void, offset: u64, bytes: u64) -> i32 {
     errno(Window::Wc.map(raw, offset, bytes))
 }

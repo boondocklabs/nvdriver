@@ -34,8 +34,79 @@ struct Lease {
     pmu_dmem_irq: Opaque<bindings::raw_spinlock_t>,
     refs: Opaque<bindings::refcount_t>,
     removed: AtomicBool,
+    retained: AtomicBool,
+    drained: AtomicBool,
+    retained_next: UnsafeCell<*mut Lease>,
     pm_resuming: AtomicI32,
     state: UnsafeCell<State>,
+}
+
+static mut RETAINED_LOCK: Opaque<bindings::mutex> = Opaque::uninit();
+static mut RETAINED: *mut Lease = ptr::null_mut();
+
+#[no_mangle]
+extern "C" fn nv_rs_pci_init_retained() {
+    unsafe {
+        bindings::__mutex_init(
+            Opaque::cast_into(&raw const RETAINED_LOCK),
+            c"nv_rs_pci_retained".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
+    }
+}
+
+struct RetainedGuard;
+
+impl RetainedGuard {
+    fn lock() -> Self {
+        unsafe { bindings::mutex_lock(Opaque::cast_into(&raw const RETAINED_LOCK)) };
+        Self
+    }
+}
+
+impl Drop for RetainedGuard {
+    fn drop(&mut self) {
+        unsafe { bindings::mutex_unlock(Opaque::cast_into(&raw const RETAINED_LOCK)) };
+    }
+}
+
+fn remove_retained(pci: &Lease) {
+    let _guard = RetainedGuard::lock();
+    let mut link = &raw mut RETAINED;
+    unsafe {
+        while !(*link).is_null() {
+            let entry = *link;
+            if ptr::eq(entry, pci) {
+                *link = *pci.retained_next.get();
+                break;
+            }
+            link = (*entry).retained_next.get();
+        }
+    }
+}
+
+// Called under the device lock before changing BARs or enabling the function.
+fn recover_retained(pdev: *mut bindings::pci_dev) -> Status {
+    const EAGAIN: i32 = -(bindings::EAGAIN as i32);
+    let old = {
+        let _guard = RetainedGuard::lock();
+        unsafe {
+            let mut old = RETAINED;
+            while !old.is_null() && (*old).pdev != pdev {
+                old = *(*old).retained_next.get();
+            }
+            if old.is_null() { return Ok(()); }
+            if !nv_rs_pci_get(old.cast()) { return Err(EAGAIN); }
+            old
+        }
+    };
+    let result = {
+        let pci = unsafe { &*old };
+        let _locked = pci.lock();
+        if pci.removed.load(Ordering::Relaxed) { drain_retained_locked(pci) } else { Err(EBUSY) }
+    };
+    unsafe { nv_rs_pci_put(old.cast()) };
+    result.and(Err(EAGAIN))
 }
 
 struct State {
@@ -217,6 +288,9 @@ unsafe extern "C" fn nv_rs_pci_open(pdev: *mut c_void, out: *mut *mut c_void) ->
         if !memory_bar(pdev, 0) || resource_len(pdev, 0) < 0xa04 {
             return Err(ENXIO);
         }
+        if !cfg!(nv_rs_pci_edu) {
+            recover_retained(pdev)?;
+        }
         #[cfg(not(nv_rs_pci_edu))]
         bars::resize_bar1(pdev);
 
@@ -327,15 +401,24 @@ unsafe extern "C" fn nv_rs_pci_put(raw: *mut c_void) {
         return;
     };
     if unsafe { bindings::refcount_dec_and_test(pci.refs.get()) } {
+        let retained = pci.retained.load(Ordering::Relaxed);
         unsafe {
-            bindings::pci_clear_master(pci.pdev);
+            if !retained {
+                bindings::pci_clear_master(pci.pdev);
+            }
             bars::release_all(pci);
             bindings::pci_iounmap(pci.pdev, pci.bar0.base);
             bindings::pci_release_region(pci.pdev, 0);
             bindings::pci_disable_device(pci.pdev);
+            if retained {
+                remove_retained(pci);
+            }
             bindings::pci_dev_put(pci.pdev);
             bindings::mutex_destroy(pci.access.get());
             bindings::kfree(raw);
+            if retained {
+                bindings::module_put(&raw mut bindings::__this_module);
+            }
         }
     }
 }
@@ -359,7 +442,10 @@ unsafe extern "C" fn nv_rs_pci_is_removed(raw: *mut c_void) -> bool {
 unsafe extern "C" fn nv_rs_pci_mark_removed(raw: *mut c_void) {
     if let Ok(pci) = unsafe { lease(raw) } {
         let _locked = pci.lock();
-        pci.removed.store(true, Ordering::Relaxed);
+        pci.removed.store(true, Ordering::Release);
+        if pci.retained.load(Ordering::Acquire) {
+            let _ = drain_retained_locked(pci);
+        }
     }
 }
 
@@ -582,35 +668,70 @@ unsafe extern "C" fn nv_rs_pci_quiesce_dma(raw: *mut c_void) -> i32 {
         let pci = unsafe { lease(raw) }?;
         let locked = pci.lock();
         locked.alive()?;
-        if unsafe { (*pci.pdev).pcie_cap } == 0 {
-            return Err(ENODEV);
+        quiesce_dma_locked(pci)
+    })())
+}
+
+fn quiesce_dma_locked(pci: &Lease) -> Status {
+    if unsafe { (*pci.pdev).pcie_cap } == 0 { return Err(ENODEV); }
+    let mut command = 0;
+    let mut status_word = 0;
+    unsafe {
+        bindings::pci_clear_master(pci.pdev);
+        if bindings::pci_read_config_word(pci.pdev, bindings::PCI_COMMAND as i32, &mut command) != 0
+            || command == u16::MAX || command & bindings::PCI_COMMAND_MASTER as u16 != 0 {
+            return Err(EIO);
         }
-        let mut command = 0;
-        let mut status_word = 0;
-        unsafe {
-            bindings::pci_clear_master(pci.pdev);
-            if bindings::pci_read_config_word(pci.pdev, bindings::PCI_COMMAND as i32, &mut command)
-                != 0
-                || command == u16::MAX
-                || command & bindings::PCI_COMMAND_MASTER as u16 != 0
-            {
-                return Err(EIO);
-            }
-            if bindings::pci_wait_for_pending_transaction(pci.pdev) == 0 {
-                return Err(-(bindings::ETIMEDOUT as i32));
-            }
-            if bindings::pcie_capability_read_word(
-                pci.pdev,
-                bindings::PCI_EXP_DEVSTA as i32,
-                &mut status_word,
-            ) != 0
-                || status_word == u16::MAX
-                || status_word & bindings::PCI_EXP_DEVSTA_TRPND as u16 != 0
-            {
-                return Err(EIO);
-            }
+        if bindings::pci_wait_for_pending_transaction(pci.pdev) == 0 {
+            return Err(-(bindings::ETIMEDOUT as i32));
         }
-        Ok(())
+        if bindings::pcie_capability_read_word(pci.pdev, bindings::PCI_EXP_DEVSTA as i32, &mut status_word) != 0
+            || status_word == u16::MAX || status_word & bindings::PCI_EXP_DEVSTA_TRPND as u16 != 0 {
+            return Err(EIO);
+        }
+    }
+    Ok(())
+}
+
+fn drain_retained_locked(pci: &Lease) -> Status {
+    if pci.drained.load(Ordering::Acquire) || disconnected(pci.pdev) { return Ok(()); }
+    quiesce_dma_locked(pci)?;
+    pci.drained.store(true, Ordering::Release);
+    Ok(())
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_pci_retain_devinit_dma(raw: *mut c_void) {
+    let Ok(pci) = (unsafe { lease(raw) }) else { return };
+    let _guard = RetainedGuard::lock();
+    if pci.retained.load(Ordering::Relaxed) { return; }
+    unsafe {
+        bindings::__module_get(&raw mut bindings::__this_module);
+        *pci.retained_next.get() = RETAINED;
+        RETAINED = raw.cast();
+    }
+    pci.retained.store(true, Ordering::Release);
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_pci_drain_removed_dma(raw: *mut c_void) -> i32 {
+    errno((|| {
+        let pci = unsafe { lease(raw) }?;
+        if !pci.removed.load(Ordering::Acquire) { return Err(EBUSY); }
+        if pci.drained.load(Ordering::Acquire) || disconnected(pci.pdev) { return Ok(()); }
+        let dev = pci.dev();
+        // PCI removal may hold this mutex while waiting on the worker.
+        if unsafe { bindings::mutex_trylock(&raw mut (*dev).mutex) } == 0 {
+            return Err(EBUSY);
+        }
+        let result = if unsafe { (*pci.pdev).driver.is_null() } {
+            let _locked = pci.lock();
+            drain_retained_locked(pci)
+        } else {
+            Err(EBUSY)
+        };
+        unsafe { bindings::mutex_unlock(&raw mut (*dev).mutex) };
+        result
     })())
 }
 

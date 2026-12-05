@@ -19,6 +19,13 @@ use kernel::{
 #[path = "uvm_workers.rs"]
 mod workers;
 
+#[repr(C)]
+struct ExternalMapDiagnostic {
+    stage: *const kernel::ffi::c_char,
+    gpu_minor: i32,
+    mapped_bytes: u64,
+}
+
 const MM_INITIALIZE: u32 = 0x4b;
 const INLINE_IOCTL_WORDS: usize = 8;
 const SHARED_RW: bindings::vm_flags_t = flags::SHARED | flags::READ | flags::WRITE;
@@ -38,6 +45,7 @@ unsafe extern "C" {
         size: usize,
         mm_same: bool,
         mm_other: *mut c_void,
+        diagnostic: *mut ExternalMapDiagnostic,
     ) -> i32;
     fn nv_rs_uvm_file_mmap(
         state: *mut c_void,
@@ -257,6 +265,11 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
             Err(error) => return error as c_long,
         };
         // SAFETY: Both file references and the copied argument remain live.
+        let mut diagnostic = ExternalMapDiagnostic {
+            stage: ptr::null(),
+            gpu_minor: -1,
+            mapped_bytes: 0,
+        };
         let result = unsafe {
             nv_rs_uvm_file_ioctl(
                 (*handle).0,
@@ -265,9 +278,10 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
                 size,
                 mm_same,
                 mm_other,
+                &mut diagnostic,
             )
         };
-        unsafe { log_ioctl(command, result, data, size) };
+        unsafe { log_ioctl(command, result, data, size, &diagnostic) };
         result
     };
     drop(target);
@@ -282,7 +296,7 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
     result as c_long
 }
 
-unsafe fn log_ioctl(command: u32, result: i32, data: *const c_void, size: usize) {
+unsafe fn log_ioctl(command: u32, result: i32, data: *const c_void, size: usize, diagnostic: &ExternalMapDiagnostic) {
     if !unsafe { nv_rs_runtime_engines() } {
         return;
     }
@@ -310,6 +324,13 @@ unsafe fn log_ioctl(command: u32, result: i32, data: *const c_void, size: usize)
         } else {
             0
         };
+        if command == 0x21 && !diagnostic.stage.is_null() {
+            unsafe {
+                bindings::_printk(c"\x016nvidia_rs: rt UVM cmd=0x%x rc=%d rmStatus=0x%x stage=%s gpu_minor=%d mapped_bytes=%llu requested_bytes=%llu\n".as_ptr().cast(),
+                    command, result, status, diagnostic.stage, diagnostic.gpu_minor, diagnostic.mapped_bytes, a1);
+            }
+            return;
+        }
         unsafe {
             bindings::_printk(
                 c"\x016nvidia_rs: rt UVM cmd=0x%x rc=%d rmStatus=0x%x a0=0x%llx a1=0x%llx\n"

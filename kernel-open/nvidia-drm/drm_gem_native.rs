@@ -832,7 +832,7 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_gem_export_nvkms_memory(
             let fd = u32::from_ne_bytes(copy_user::<4>(p.params)?);
             return Ok(ops
                 .export_memory_fd
-                .map_or(0, |export_fd| export_fd(kms_dev, memory, fd)));
+                .map_or(EOPNOTSUPP, |export_fd| export_fd(kms_dev, memory, fd)));
         }
         let mut id = 0;
         let ret = (ops.export_memory)(kms_dev, memory, &mut id);
@@ -860,14 +860,16 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_gem_export_dmabuf_memory(
         let _access = DeviceAccess::enter(dev)?;
         let p = &*data.cast::<Export>();
         let gem = GemRef::lookup(file, p.handle)?;
-        let memory = (*gem.0).memory;
-        if (*gem.0).kind != DMABUF || p.params == 0 || p.params_size != 4 || memory.is_null() {
+        let table = (*gem.0).import_sgt;
+        let device = (*dev).dev_private.cast::<Device>();
+        if (*gem.0).kind != DMABUF || p.params == 0 || p.params_size != 4 ||
+            (*device).kms.is_null() || table.is_null() || (*table).sgl.is_null()
+        {
             return Err(EINVAL);
         }
-        let export_fd = super::ops().export_memory_fd.ok_or(EINVAL)?;
-        let fd = u32::from_ne_bytes(copy_user::<4>(p.params)?);
-        let device = (*dev).dev_private.cast::<Device>();
-        Ok(export_fd((*device).kms, memory, fd))
+        let _ = copy_user::<4>(p.params)?;
+        // The RM export needs its own reference to the imported DMA-BUF attachment.
+        Err(EOPNOTSUPP)
     })())
 }
 
@@ -940,13 +942,11 @@ pub(super) unsafe fn scanout_backing(
         if gem.is_null() {
             return (ptr::null_mut(), 0);
         }
-        let memory = (*gem).memory;
-        if !memory.is_null() {
-            return (memory.cast(), 0);
+        if (*gem).kind != DMABUF {
+            return ((*gem).memory.cast(), 0);
         }
         let table = (*gem).import_sgt;
-        if (*gem).kind != DMABUF || table.is_null() || (*table).nents != 1 || (*table).sgl.is_null()
-        {
+        if table.is_null() || (*table).nents != 1 || (*table).sgl.is_null() {
             return (ptr::null_mut(), 0);
         }
         (ptr::null_mut(), (*(*table).sgl).dma_address)

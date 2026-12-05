@@ -25,6 +25,7 @@ const XFER: u32 = 211;
 type Status<T = ()> = Result<T, i32>;
 
 unsafe extern "C" {
+    fn nv_rs_runtime_engines() -> bool;
     fn nv_rs_protocol_version() -> u32;
     fn nv_rs_gpu_capabilities() -> u64;
     fn nv_rs_event_selftest() -> i32;
@@ -681,10 +682,11 @@ unsafe fn start() -> Status {
     core::mem::forget(state);
     unsafe {
         bindings::_printk(
-            c"\x016nvidia_rs: /dev/nvidia-rsctl protocol %u; GPU/CUDA unsupported\n"
+            c"\x016nvidia_rs: /dev/nvidia-rsctl protocol %u (runtime_engines=%u)\n"
                 .as_ptr()
                 .cast(),
             version,
+            u32::from(nv_rs_runtime_engines()),
         );
     }
     Ok(())

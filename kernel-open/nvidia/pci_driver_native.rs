@@ -35,6 +35,8 @@ unsafe extern "C" {
         subvendor: u16,
         subdevice: u16,
     ) -> bool;
+    #[cfg(CONFIG_X86_64)]
+    fn nv_rs_pci_init_retained();
     fn nv_rs_pci_open(pdev: *mut c_void, out: *mut *mut c_void) -> i32;
     fn nv_rs_pci_read32(lease: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_get(lease: *mut c_void) -> bool;
@@ -49,6 +51,7 @@ unsafe extern "C" {
     fn nv_rs_gpu_owner_register_open(owner: *mut c_void) -> i32;
     fn nv_rs_gpu_owner_remove(owner: *mut c_void);
     fn nv_rs_gpu_owner_runtime_stop(owner: *mut c_void);
+    fn nv_rs_gpu_owner_runtime_stop_bounded(owner: *mut c_void, timeout_ms: u32) -> bool;
     fn nv_rs_gpu_owner_set_aer_recovering(owner: *mut c_void, recovering: bool);
     fn nv_rs_gpu_owner_queue_init() -> i32;
     fn nv_rs_gpu_owner_queue_destroy();
@@ -566,7 +569,7 @@ unsafe extern "C" fn shutdown(pdev: *mut bindings::pci_dev) {
     let owner = Device(pdev).owner();
     unsafe {
         if !owner.is_null() {
-            nv_rs_gpu_owner_runtime_stop(owner);
+            nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
         }
         // Quiesce DMA before kexec or reboot can hand off the PCI device.
         bindings::pci_clear_master(pdev);
@@ -580,6 +583,7 @@ unsafe extern "C" fn aer_error_detected(
 ) -> bindings::pci_ers_result_t {
     let dev = Device(pdev);
     let owner = dev.owner();
+    let mut worker_stopped = true;
     unsafe {
         bindings::_dev_err(
             dev.dev(),
@@ -588,13 +592,14 @@ unsafe extern "C" fn aer_error_detected(
                 .cast(),
             state as i32,
         );
+        bindings::pci_clear_master(pdev);
         if !owner.is_null() {
             nv_rs_gpu_owner_set_aer_recovering(owner, true);
-            nv_rs_gpu_owner_runtime_stop(owner);
+            worker_stopped = nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
         }
         bindings::pci_clear_master(pdev);
     }
-    if state == bindings::pci_channel_io_perm_failure {
+    if state == bindings::pci_channel_io_perm_failure || !worker_stopped {
         bindings::pci_ers_result_PCI_ERS_RESULT_DISCONNECT
     } else {
         bindings::pci_ers_result_PCI_ERS_RESULT_NEED_RESET
@@ -614,6 +619,7 @@ unsafe extern "C" fn aer_resume(pdev: *mut bindings::pci_dev) {
     let owner = dev.owner();
     unsafe {
         if !owner.is_null() {
+            nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
             nv_rs_gpu_owner_set_aer_recovering(owner, false);
         }
         bindings::_dev_info(
@@ -661,6 +667,8 @@ static mut DRIVER: bindings::pci_driver = bindings::pci_driver {
 
 #[no_mangle]
 extern "C" fn nv_rs_pci_driver_register() -> i32 {
+    #[cfg(CONFIG_X86_64)]
+    unsafe { nv_rs_pci_init_retained() };
     let rc = unsafe { nv_rs_gpu_owner_queue_init() };
     if rc != 0 {
         return rc;

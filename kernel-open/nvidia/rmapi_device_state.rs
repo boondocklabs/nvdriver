@@ -13,6 +13,7 @@ unsafe extern "C" {
     fn nv_rs_gpu_owner_pci_get(owner: *mut c_void) -> *mut c_void;
     fn nv_rs_pci_widen_dma(lease: *mut c_void, bits: u32) -> i32;
     fn nv_rs_pci_put(lease: *mut c_void);
+    fn nv_rs_uvm_dma_bits_for_boot0(boot0: u32) -> u8;
 }
 
 pub(super) struct DeviceLock {
@@ -125,6 +126,14 @@ pub(super) extern "C" fn nv_rs_rmapi_gpu_device_live(gpu_id: u32, device: *mut b
     guard.node(gpu_id).is_some_and(|node| unsafe {
         let pdev = (*node).pdev;
         !pdev.is_null() && (&raw mut (*pdev).dev) == device
+    })
+}
+
+#[no_mangle]
+pub(super) extern "C" fn nv_rs_rmapi_gpu_dma_bits(gpu_id: u32) -> u32 {
+    let guard = DeviceLock::lock();
+    guard.node(gpu_id).map_or(47, |node| unsafe {
+        u32::from(nv_rs_uvm_dma_bits_for_boot0((*node).boot0))
     })
 }
 

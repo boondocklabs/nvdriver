@@ -11,6 +11,18 @@ provide a matching `kernel` crate so that the Linux-facing layer can use native
 Rust PCI, misc device, DMA, DRM, workqueue, and synchronization APIs. Keep the
 core and Linux-facing layer on this one compiler version.
 
+## Upstream integration
+
+The merge from upstream `f3838d69` brings in its Rust core and updates the
+native ABI callers. The native target also adopts the upstream RMAPI prepare
+fast path, GPU-specific DMA width, retained Devinit DMA cleanup, BAR1 zeroing,
+and DRM PRIME scanout checks.
+
+The incoming Tegra platform driver, RM/UVM VRAM dma-buf FD exports, and
+additional C NVKMS handlers still need native Linux-facing implementations.
+Their upstream source is available in the merge ancestry and is outside
+the Acer Rust Kbuild targets.
+
 ## Current boundary
 
 On Acer, all 29 original C build inputs for the four standalone modules
