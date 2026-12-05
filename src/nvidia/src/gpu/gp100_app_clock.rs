@@ -300,12 +300,16 @@ pub enum AfterLimitMove {
     /// Nothing was set: the rung held stays held, and the rung asked for is not tried again
     /// until the limit changes (`Blocked`).
     Stay,
-    /// A move up was sent and did not arrive (or its rails did not read back): one checked
-    /// move back to the rung held before, clocks first, as the plan's own stage 2 does
-    /// (`gp100_ladder::AfterStage2::BackToStage1`); hold that rung when it arrives
-    /// (`gp100_ladder::hold_after_fallback`), and block the failed rung (`Blocked`).
+    /// A move up was sent and did not arrive (or its rails did not read back), or a move down
+    /// was sent and its clock did not arrive: one checked move back to the rung held before,
+    /// as the plan's own stage 2 does (`gp100_ladder::AfterStage2::BackToStage1`); hold that
+    /// rung when it arrives (`gp100_ladder::hold_after_fallback`). A move down goes clocks
+    /// first and stops at the arrival watch, before its voltage request
+    /// (`gp100_operating_point::triplet`), so the regulators are still at the rung held: the
+    /// way back raises the clock at that voltage.
     Back,
-    /// A move down was sent and failed: the failure path (`release`, down to rung 0).
+    /// A move down whose clock arrived but whose rails did not read back: its voltage request
+    /// was sent, the regulators may be anywhere between: the failure path (`release`).
     Release,
 }
 
@@ -315,7 +319,8 @@ pub const fn after_limit_move(from: usize, to: usize, outcome: Outcome) -> After
         Outcome::Arrived => AfterLimitMove::Hold,
         Outcome::NotSent => AfterLimitMove::Stay,
         Outcome::NotArrived | Outcome::Rails if to > from => AfterLimitMove::Back,
-        Outcome::NotArrived | Outcome::Rails => AfterLimitMove::Release,
+        Outcome::NotArrived => AfterLimitMove::Back,
+        Outcome::Rails => AfterLimitMove::Release,
     }
 }
 

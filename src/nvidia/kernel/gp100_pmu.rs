@@ -492,7 +492,8 @@ pub(crate) mod note {
     /// After that move, 4 values: the rung moved to, the outcome (`gp100_ladder::Outcome` as
     /// 0 arrived, 1 not arrived, 2 rails, 3 not sent; 4 an error or a guard trip during the
     /// move), the ms the move took (under the node lock), the rung the card is at. Not arrived
-    /// or rails on a move up: `LIMIT_BACK` follows. Not arrived or rails on a move down:
+    /// or rails on a move up, not arrived on a move down: `LIMIT_BACK` follows. Rails on a
+    /// move down:
     /// `HOLD_END` (reason 4) follows, the plan walked down to rung 0 and stopped holding. Not
     /// sent: the card stays at the rung it held, and the same rung is not tried again until
     /// the limit changes.
@@ -501,11 +502,12 @@ pub(crate) mod note {
     /// rung: the reason (1 controllers on, 2 the transport not ready or failed, 3 no request
     /// buffer), the rung held, the rung the limit allows.
     pub const LIMIT_SKIPPED: u32 = 0x4c47_03d8;
-    /// After a limit move up that was sent and did not arrive (`LIMIT_DONE` outcome 1 or 2),
-    /// the checked move back to the rung held before (clocks first), 4 values: the rung that
-    /// failed, the outcome of the move back (as `LIMIT_DONE`), the ms since the move up
-    /// started, the rung the card is at. Outcome 0: that rung is held, and the failed rung is
-    /// not tried again until the limit changes. Any other: `HOLD_END` (reason 4) follows.
+    /// After a limit move that was sent and did not arrive (`LIMIT_DONE` outcome 1, or 2 on a
+    /// move up), the checked move back to the rung held before (clocks first after a move up,
+    /// voltage first after a move down), 4 values: the rung that failed, the outcome of the
+    /// move back (as `LIMIT_DONE`), the ms since the failed move started, the rung the card is
+    /// at. Outcome 0: that rung is held, and the failed rung is not tried again until the
+    /// limit changes. Any other: `HOLD_END` (reason 4) follows.
     pub const LIMIT_BACK: u32 = 0x4c47_03d9;
     /// Idle clocks (`gp100_pmu_idle_s`): no engine worked for the idle time, the target is
     /// rung 0 now (`LIMIT_MOVE` and `LIMIT_DONE` follow at once, in the same tick), 4 values:
@@ -518,7 +520,8 @@ pub(crate) mod note {
     /// `ENGINE_STATUS` index), its word, the rung held.
     pub const WOKE: u32 = 0x4c47_03db;
     /// Idle clocks stay off for this hold (once), 2 values: why (1 no engine in the device
-    /// info, 2 a device info read failed), the word or error.
+    /// info, 2 a device info read failed, 3 the idle drop to rung 0 did not arrive and the card
+    /// went back up), the word or error (the rung for 3).
     pub const IDLE_OFF: u32 = 0x4c47_03dc;
     /// After `LIMIT_BACK` outcome 0 (a move up failed, the way back arrived), 4 values: the
     /// rung that failed, the rung held, the highest rung limit moves now go to
@@ -3581,6 +3584,25 @@ impl Rtos {
         }
     }
 
+    /// A limit move down from `held` to `failed` did not arrive and the way back to `held` did
+    /// (the failed rung is blocked by the caller): one kernel warning (`nv_rs_gp100_limit_log`
+    /// 4); when it was the idle drop, idle clocks end for this hold (`IDLE_OFF` reason 3,
+    /// warning 5).
+    #[inline(never)]
+    fn failed_down(&mut self, plan: &Plan, held: usize, failed: usize, idle: bool) {
+        let mhz = |rung: usize| {
+            plan.rungs.get(rung).map_or(0, |rung| gp100_app_clock::shown_khz(rung.clocks[0]) / 1000)
+        };
+        let (asked, now) = (mhz(failed), mhz(held));
+        if idle && failed == 0 {
+            self.idle_off(3, failed as u32);
+            self.idle_watch = IdleWatch::NEW;
+            unsafe { nv_rs_gp100_limit_log(self.pci, 5, asked, now, 0) };
+        } else {
+            unsafe { nv_rs_gp100_limit_log(self.pci, 4, asked, now, 0) };
+        }
+    }
+
     /// Idle clocks off for this hold (`IDLE_OFF`, once).
     fn idle_off(&mut self, reason: u32, value: u32) {
         self.idle_after_ms = 0;
@@ -3605,8 +3627,13 @@ impl Rtos {
     ///   arrived, that rung is held and the failed rung blocked until the limit changes;
     ///   otherwise the failure path, `release`, from where the card is
     ///   (`rung_after_failed_back`);
-    /// - a move down sent but not arrived, or rails not at the targets: the failure path,
-    ///   `release` (walk down to rung 0 in one move, clocks first; the hold ends);
+    /// - a move down whose clock did not arrive (clocks first: its voltage was not sent yet):
+    ///   one checked move back to the rung held before (voltage first, the voltage still
+    ///   there), held when it arrives, the failed rung blocked until the limit changes, nothing
+    ///   lowered (`failed_down`; a failed idle drop also ends idle clocks for this hold);
+    ///   a failed way back takes the failure path, `release`;
+    /// - a move down whose rails did not read back (its voltage request was sent): the
+    ///   failure path, `release` (walk down to rung 0 in one move, clocks first; the hold ends);
     /// - an error (a register read failed, the guard latched): a latch is left to the caller
     ///   (`end_tripped`), anything else walks down (`release`).
     ///
@@ -3748,7 +3775,11 @@ impl Rtos {
                         if ladder::hold_after_fallback(outcome) {
                             self.rung = from as u32;
                             self.limit_blocked = Some(blocked);
-                            self.lower_ceiling(&plan, from, to);
+                            if to > from {
+                                self.lower_ceiling(&plan, from, to);
+                            } else {
+                                self.failed_down(&plan, from, to, idle);
+                            }
                             (0, false)
                         } else {
                             let at = gp100_app_clock::rung_after_failed_back(from, to, outcome);

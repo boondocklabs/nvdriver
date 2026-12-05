@@ -1757,11 +1757,12 @@ void nv_rs_gp100_runtime_fallback_log(struct nv_rs_pci *pci, u32 reason, u32 a, 
         break;
     }
 }
-/* GP100 clock plan, a limit move up that did not arrive (gp100_pmu.rs Rtos::lower_ceiling;
- * the card went back to the rung it held, checked, clocks first). Rust calls this once per
+/* GP100 clock plan, a limit move that did not arrive (gp100_pmu.rs Rtos::lower_ceiling and
+ * Rtos::failed_down; the card went back to the rung it held, checked). Rust calls this once per
  * event, never per tick; clocks in MHz as nvidia-smi shows them. event 1: a asked, b held.
  * event 2: a failed, b held, c the new highest clock. event 3: a failed, b held, c failures
- * in a row. */
+ * in a row. Moves down that did not settle (the card went back up): event 4 a asked, b held;
+ * event 5 the same for the idle drop. */
 void nv_rs_gp100_limit_log(struct nv_rs_pci *pci, u32 event, u32 a, u32 b, u32 c)
 {
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
@@ -1780,6 +1781,14 @@ void nv_rs_gp100_limit_log(struct nv_rs_pci *pci, u32 event, u32 a, u32 b, u32 c
     case 3:
         dev_warn(device, "GP100 clock plan: moves up stopped after %u failed in a row (the last to %u MHz; also when the next try would be below the lowest limit point); the card stays at %u MHz, with no move up and no idle drop, until the application clock limit changes (nvidia-smi -ac/-rac) or the module is reloaded\n",
                  c, a, b);
+        break;
+    case 4:
+        dev_warn(device, "GP100 clock plan: the move down to %u MHz did not settle; the card went back to %u MHz (its voltage had not been lowered yet) and holds it; that point is not tried again until the application clock limit changes (nvidia-smi -ac/-rac)\n",
+                 a, b);
+        break;
+    case 5:
+        dev_warn(device, "GP100 clock plan: the idle drop to %u MHz did not settle; the card went back to %u MHz (its voltage had not been lowered yet) and holds it; idle clocks (gp100_pmu_idle_s) are off until the module is reloaded\n",
+                 a, b);
         break;
     default:
         dev_warn(device, "GP100 clock plan: limit move event %u (%u, %u, %u MHz)\n", event, a, b, c);

@@ -339,7 +339,7 @@ fn limit_move_refusals() {
 
 /// A failed move up goes back to the rung held before; a failed move down walks down.
 #[test]
-fn a_failed_limit_move_up_goes_back_down_walks_down() {
+fn a_failed_limit_move_goes_back_unless_its_voltage_was_sent() {
     use crate::gpu::gp100_ladder::{hold_after_fallback as hold, Outcome};
     use AfterLimitMove::{Back, Hold, Release, Stay};
     let after = |from, to, outcome| after_limit_move(from, to, outcome);
@@ -352,7 +352,8 @@ fn a_failed_limit_move_up_goes_back_down_walks_down() {
     for (from, to) in [(49, 37), (46, 0), (25, 21)] {
         assert_eq!(after(from, to, Outcome::Arrived), Hold);
         assert_eq!(after(from, to, Outcome::NotSent), Stay);
-        assert_eq!(after(from, to, Outcome::NotArrived), Release);
+        // Clocks first: a clock that did not arrive left the voltage where it was.
+        assert_eq!(after(from, to, Outcome::NotArrived), Back);
         assert_eq!(after(from, to, Outcome::Rails), Release);
     }
     // The way back held only when it arrived (the plan's own rule).
@@ -544,5 +545,30 @@ fn limits_never_aim_below_the_floor_rung() {
         let mut failures = UpFailures::NONE;
         let after = failures.failed_up(&plan, floor, floor + 1);
         assert_eq!(after, AfterUpFailure::Lowered(floor));
+    }
+}
+
+/// The way back from every limit move down whose clock did not arrive (the regulators still at
+/// the rung held) passes the plan's checks on both cards, voltage first, to the rung held.
+#[test]
+fn the_way_back_from_every_limit_move_down_passes_the_checks() {
+    for (bus, boot_uv) in [(0x0a, BOOT_0A), (0x09, BOOT_09)] {
+        let plan = card_plan(bus);
+        let cap = caps(&plan, boot_uv);
+        let ceiling = plan.aim();
+        let at = |rung: usize| plan.point(rung).unwrap();
+        for from in 1..=ceiling {
+            for to in 0..from {
+                let (down, order) = plan
+                    .check_limit_jump(from, to, ceiling, &at(from), cap)
+                    .unwrap();
+                assert_eq!(order, Order::ClockFirst);
+                let (back, order) = plan
+                    .check_limit_jump(to, from, ceiling, &down, cap)
+                    .unwrap();
+                assert_eq!(back, at(from));
+                assert_eq!(order, Order::VoltageFirst);
+            }
+        }
     }
 }
