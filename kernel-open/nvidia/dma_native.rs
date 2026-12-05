@@ -21,6 +21,9 @@ use kernel::{
 };
 
 #[cfg(nv_rs_dma_guest)]
+mod edu_irq_fixture;
+
+#[cfg(nv_rs_dma_guest)]
 mod fault_word_test;
 
 const SLOTS: usize = 64;

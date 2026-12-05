@@ -117,7 +117,6 @@ int vm_nano_call_irqoff(void *timer,int (*call)(void *))
 }
 extern int vm_host_irq_services(void);
 extern void vm_gpu_fail_closes(unsigned int);
-struct test_device {struct nv_rs_pci *pci;struct completion interrupt;bool producer_enabled;bool fail_mask;bool fail_unmask;bool irq_thread_context_valid;};
 extern int vm_native_memory(void *,struct nv_rs_pci *);
 static unsigned int native_memory_checks,os_event_checks,device_software_checks;
 static unsigned int checks;
@@ -294,7 +293,8 @@ static void gpu_lifetime(struct nv_rs_pci *pci)
  gpu_cleanup_retries=nv_rs_gpu_owner_retries()-retry_before;
 }
 /* Compare the production bits to Linux predicates before restoring each state. */
-static bool scheduling_context_matches(void)
+bool vm_edu_scheduling_context_matches(void);
+bool vm_edu_scheduling_context_matches(void)
 {
     u32 expected = (in_hardirq() ? 1 : 0) | (in_interrupt() ? 2 : 0) |
                    (irqs_disabled() ? 4 : 0) | (in_atomic() ? 8 : 0);
@@ -307,15 +307,15 @@ static bool scheduling_context_transitions(void)
     unsigned long irq_flags;
     bool process, irq_disabled, bh_disabled, preempt_disabled;
 
-    process = scheduling_context_matches();
+    process = vm_edu_scheduling_context_matches();
     local_irq_save(irq_flags);
-    irq_disabled = scheduling_context_matches();
+    irq_disabled = vm_edu_scheduling_context_matches();
     local_irq_restore(irq_flags);
     local_bh_disable();
-    bh_disabled = scheduling_context_matches();
+    bh_disabled = vm_edu_scheduling_context_matches();
     local_bh_enable();
     preempt_disable();
-    preempt_disabled = scheduling_context_matches();
+    preempt_disabled = vm_edu_scheduling_context_matches();
     preempt_enable();
 
     return process && irq_disabled && bh_disabled && preempt_disabled;
@@ -364,48 +364,11 @@ static bool pci_metadata_matches(struct pci_dev *pdev, struct nv_rs_pci *lease)
     return vm_pci_power_usage(lease) == usage;
 }
 
-static int mask(void *opaque)
-{
- struct test_device *t=opaque;u32 busy,pending;int e;
- if (t->fail_mask) return -EIO;
- e=nv_rs_pci_read32(t->pci,0x98,&busy);if(e)return e;
- if(busy&1)return -EBUSY; /* All EDU producers belong to this test thread. */
- WRITE_ONCE(t->producer_enabled,false);
- e=nv_rs_pci_read32(t->pci,0x24,&pending);if(e)return e;
- return nv_rs_pci_write32(t->pci,0x64,pending);
-}
-static int unmask(void *opaque)
-{
- struct test_device *t=opaque;
- WRITE_ONCE(t->producer_enabled,true);
- return t->fail_unmask ? -EAGAIN : 0;
-}
-static unsigned int top(void *opaque,unsigned int vector)
-{
- struct test_device*t=opaque;u32 pending;struct nv_rs_thread_context context;
- if(vector||nv_rs_pci_read32_irq(t->pci,0x24,&pending)||!pending)return NV_RS_IRQ_NONE;
- if(nv_rs_pci_write32_irq(t->pci,0x64,pending))return NV_RS_IRQ_NONE;
- WRITE_ONCE(t->irq_thread_context_valid,
-     !nv_rs_thread_current(&context) && context.thread_id==0 && context.in_interrupt==1);
- if(!scheduling_context_matches() || vm_host_irq_services()!=4)panic("NV_RS_VM_FAIL host OS IRQ services");
- host_irq_checks+=4;
- complete(&t->interrupt);return NV_RS_IRQ_HANDLED;
-}
-static void thread(void *opaque,unsigned int vector){(void)opaque;(void)vector;}
-static void transfer(struct test_device*t,u64 source,u64 destination,u32 bytes,u32 command)
-{
- unsigned long deadline=jiffies+3*HZ;u32 busy;int error;
- CHECK(READ_ONCE(t->producer_enabled));reinit_completion(&t->interrupt);
- CHECK(!nv_rs_pci_write32(t->pci,0x80,(u32)source));CHECK(!nv_rs_pci_write32(t->pci,0x84,(u32)(source>>32)));
- CHECK(!nv_rs_pci_write32(t->pci,0x88,(u32)destination));CHECK(!nv_rs_pci_write32(t->pci,0x8c,(u32)(destination>>32)));
- CHECK(!nv_rs_pci_write32(t->pci,0x90,bytes));CHECK(!nv_rs_pci_write32(t->pci,0x94,0));
- CHECK(!nv_rs_pci_write32(t->pci,0x98,command|4));
- /* Check every read, count the assertion once per transfer. Poll iterations
-  * depend on scheduling and are separate evidence rather than test coverage. */
- do {error=nv_rs_pci_read32(t->pci,0x98,&busy);if(error)panic("NV_RS_VM_FAIL DMA status read");dma_poll_reads++;if(!(busy&1))break;msleep(5);}while(time_before(jiffies,deadline));
- CHECK(!error);
- CHECK(!(busy&1));CHECK(wait_for_completion_timeout(&t->interrupt,HZ)!=0);
-}
+struct vm_irq_report {
+    u32 checks, mode, host_irq_checks, dma_poll_reads;
+};
+extern void vm_edu_dma_irq_checks(struct nv_rs_pci *pci, struct vm_irq_report *report);
+
 extern u32 vm_registry_native_check(void);
 
 struct gsp_test_pci_info {
@@ -453,7 +416,7 @@ static noinline void gsp_services_check(struct nv_rs_pci *pci, struct pci_dev *p
 
 int vm_edu_probe(struct pci_dev*pdev,const struct pci_device_id*id)
 {
- struct test_device t;struct nv_rs_dma_context*dma;struct nv_rs_dma_backing b;struct nv_rs_dma_mapping m;struct nv_rs_irq*irq;
+ struct nv_rs_pci *pci;struct vm_irq_report irq_report;
  struct nv_rs_modeset_dma_buf kms_dma;
  struct nv_rs_p2p_page_table *p2p_table;
  struct dma_buf *bar1_buf;
@@ -463,20 +426,20 @@ int vm_edu_probe(struct pci_dev*pdev,const struct pci_device_id*id)
  void *rust_storage; size_t rust_size; int rust_checks;
  struct nv_rs_vm_fw_result fw;struct nv_rs_vm_fw_pending fw_pending;
  struct nv_rs_vm_fault_words fault_words;
- struct nv_rs_irq_ops ops={mask,unmask,top,thread};u8 data[64],result[64];u32 value;unsigned int i,mode;bool translated;struct iommu_domain *domain;(void)id;
- memset(&t,0,sizeof(t));init_completion(&t.interrupt);CHECK(!nv_rs_pci_open(pdev,&t.pci));
- CHECK(pci_metadata_matches(pdev,t.pci));
+ u32 value;bool translated;struct iommu_domain *domain;(void)id;
+ CHECK(!nv_rs_pci_open(pdev,&pci));
+ CHECK(pci_metadata_matches(pdev,pci));
  checks += vm_registry_native_check();
- gsp_services_check(t.pci, pdev);
+ gsp_services_check(pci, pdev);
  {
   u32 status=0xcafe;
   u8 byte=0x5a;
-  CHECK(nv_rs_rom_acpi_read(t.pci,0,1,&byte,NULL)==-EINVAL);
+  CHECK(nv_rs_rom_acpi_read(pci,0,1,&byte,NULL)==-EINVAL);
   CHECK(!nv_rs_rom_acpi_read(NULL,0,1,NULL,&status) && status==0x3d);
   CHECK(!nv_rs_rom_acpi_read(NULL,0,4097,&byte,&status) && status==0x1f);
   CHECK(nv_rs_rom_acpi_read(NULL,0,1,&byte,&status)==-ENODEV && status==0x1f);
   /* EDU has no firmware ROM method. Confirm the status and preserve output. */
-  CHECK(!nv_rs_rom_acpi_read(t.pci,0,1,&byte,&status) && byte==0x5a &&
+  CHECK(!nv_rs_rom_acpi_read(pci,0,1,&byte,&status) && byte==0x5a &&
         status==(IS_ENABLED(CONFIG_ACPI)?(ACPI_HANDLE(&pdev->dev)?0xffff:0x1f):0x56));
  }
  {
@@ -540,59 +503,30 @@ int vm_edu_probe(struct pci_dev*pdev,const struct pci_device_id*id)
  pdev->resource[1]=bar1_saved;
  CHECK(!kms_dma.cpu_va&&!kms_dma.os_handle&&!kms_dma.dma_addr&&!kms_dma.size);
  nv_rs_modeset_dma_free(&kms_dma);
- CHECK(!nv_rs_pci_read32(t.pci,0,&value));CHECK((value&0xff)==0xed);
- CHECK(!nv_rs_pci_bar0_fill32(t.pci,4,0x12345678,1));CHECK(!nv_rs_pci_read32(t.pci,4,&value));CHECK(value==~0x12345678U);
+ CHECK(!nv_rs_pci_read32(pci,0,&value));CHECK((value&0xff)==0xed);
+ CHECK(!nv_rs_pci_bar0_fill32(pci,4,0x12345678,1));CHECK(!nv_rs_pci_read32(pci,4,&value));CHECK(value==~0x12345678U);
  CHECK(scheduling_context_transitions());
  host_os_checks=vm_host_services();CHECK(host_os_checks==9);
  thread_state_checks=vm_thread_state();CHECK(thread_state_checks==12);
  rom_cpu_checks=vm_rom_cpu_test();CHECK(rom_cpu_checks==5);
- CHECK(!vm_rom_fw_test(t.pci,&fw));
- CHECK(!vm_fault_words_test(t.pci,&fault_words));
+ CHECK(!vm_rom_fw_test(pci,&fw));
+ CHECK(!vm_fault_words_test(pci,&fault_words));
  rust_size=vm_rust_backing_size();CHECK(rust_size>0&&rust_size<65536);
  rust_storage=kzalloc(rust_size,GFP_KERNEL);CHECK(rust_storage!=NULL);
  CHECK(IS_ALIGNED((unsigned long)rust_storage,vm_rust_backing_align()));
- rust_checks=vm_rust_backing(t.pci,rust_storage,rust_size);CHECK(rust_checks>=35);kfree(rust_storage);
- CHECK(!nv_rs_dma_context_create(t.pci,32,&dma));CHECK(!nv_rs_dma_allocate(dma,4096,4096,&b));CHECK(!nv_rs_dma_map(dma,&b,&m));
- {
-  struct nv_rs_dma_mapping duplicate;
-  u64 bytes;
-  void *cpu;
-
-  CHECK(nv_rs_dma_map(dma, &b, &duplicate) == -EBUSY);
-  CHECK(nv_rs_dma_release(dma, &b) == -EBUSY);
-  CHECK(nv_rs_dma_context_close(dma) == -EBUSY && nv_rs_dma_context_live(dma) == 1);
-  CHECK(!nv_rs_dma_cpu_ptr(dma, &b, &m, &cpu, &bytes) &&
-        cpu && bytes == 4096 && !memchr_inv(cpu, 0, bytes));
- }
-
+ rust_checks=vm_rust_backing(pci,rust_storage,rust_size);CHECK(rust_checks>=35);kfree(rust_storage);
  domain=iommu_get_domain_for_dev(&pdev->dev);translated=domain&&(domain->type==IOMMU_DOMAIN_DMA||domain->type==IOMMU_DOMAIN_DMA_FQ);
- CHECK(!nv_rs_pci_bus_master(t.pci,true));
- CHECK(!nv_rs_irq_prepare_cold_pci(t.pci, vm_edu_irq_allowed() == NV_RS_IRQ_MSI, 0,
-                                  vm_edu_irq_allowed() == NV_RS_IRQ_MSI, vm_edu_irq_allowed() == NV_RS_IRQ_INTX,
-                                  &ops, &t, &irq));CHECK(nv_rs_irq_vectors(irq)==1);mode=nv_rs_irq_mode(irq);CHECK(mode==vm_edu_irq_allowed());
- t.fail_unmask = true;
- t.fail_mask = true;
- /* An unmask that changed hardware and could not be rolled back leaves
-  * handlers installed. Verify the error order and transfer after failed close. */
- CHECK(nv_rs_irq_arm(irq) == -EIO);
- CHECK(nv_rs_irq_close(irq) == -EIO);
- CHECK(nv_rs_irq_arm(irq) == -EBUSY);
- t.fail_unmask = false;
- t.fail_mask = false;
- for(i=0;i<sizeof data;i++)data[i]=(u8)(i^0x5a);
- CHECK(!nv_rs_dma_write(dma,&b,0,data,sizeof data));CHECK(!nv_rs_dma_sync_device(dma,&b,&m,0,sizeof data));
- transfer(&t,m.address,0x40000,sizeof data,1);
- transfer(&t,0x40000,m.address+128,sizeof data,3);
- CHECK(!nv_rs_dma_sync_cpu(dma,&b,&m,128,sizeof result));CHECK(!nv_rs_dma_read(dma,&b,128,result,sizeof result));CHECK(!memcmp(data,result,sizeof data));
- CHECK(!nv_rs_irq_quiesce(irq));CHECK(!nv_rs_irq_arm(irq));
- CHECK(!nv_rs_irq_close(irq));CHECK(READ_ONCE(t.irq_thread_context_valid));CHECK(!nv_rs_pci_bus_master(t.pci,false));CHECK(!nv_rs_dma_unmap(dma,&b,&m));CHECK(!nv_rs_dma_release(dma,&b));CHECK(!nv_rs_dma_context_close(dma));
- CHECK(!vm_rom_fw_hold(t.pci,&fw_pending,&fw));
- gpu_lifetime(t.pci);
+ vm_edu_dma_irq_checks(pci, &irq_report);
+ checks += irq_report.checks;
+ dma_poll_reads = irq_report.dma_poll_reads;
+ host_irq_checks = irq_report.host_irq_checks;
+ CHECK(!vm_rom_fw_hold(pci,&fw_pending,&fw));
+ gpu_lifetime(pci);
  CHECK(!vm_rom_fw_removed(&fw_pending,&fw));
  CHECK(!vm_fault_words_removed(&fault_words));
  CHECK(host_irq_checks>=8);
- nv_rs_pci_mark_removed(t.pci);nv_rs_pci_put(t.pci);vm_edu_probe_passed();
- pr_info("NV_RS_VM_PASS {\"checks\":%u,\"rust_backing_checks\":%d,\"gpu_cleanup_retries\":%u,\"gpu_register_checks\":%u,\"gpu_operation_checks\":%u,\"dma_poll_reads\":%u,\"host_os_checks\":%u,\"host_irq_checks\":%u,\"thread_state_checks\":%u,\"nano_timer_checks\":%u,\"os_event_checks\":%u,\"device_software_checks\":%u,\"gpu_registry_checks\":%u,\"native_memory_checks\":%u,\"gpu_registry_cleanup_retries\":%u,\"rom_cpu_checks\":%u,\"fault_word_checks\":%u,\"rom_fw_checks\":%u,\"rom_fw_uc_pages\":%u,\"rom_fw_cached_pages\":%u,\"rom_fw_wb_pages\":%u,\"rom_fw_wb_retries\":%u,\"rom_fw_dma_bytes\":%llu,\"rom_fw_removed\":%u,\"dma_roundtrip_bytes\":64,\"irq_mode\":%u,\"iommu_dma_domain\":%s,\"gpu_parity\":false}\n",checks,rust_checks,gpu_cleanup_retries,gpu_register_checks,gpu_operation_checks,dma_poll_reads,host_os_checks,host_irq_checks,thread_state_checks,nano_timer_checks,os_event_checks,device_software_checks,gpu_registry_checks,native_memory_checks,gpu_registry_cleanup_retries,rom_cpu_checks,fault_words.checks,fw.checks,fw.uc_pages,fw.cached_pages,fw.wb_pages,fw.wb_retries,(unsigned long long)fw.dma_bytes,fw.removed,mode,translated?"true":"false");return 0;
+ nv_rs_pci_mark_removed(pci);nv_rs_pci_put(pci);vm_edu_probe_passed();
+ pr_info("NV_RS_VM_PASS {\"checks\":%u,\"rust_backing_checks\":%d,\"gpu_cleanup_retries\":%u,\"gpu_register_checks\":%u,\"gpu_operation_checks\":%u,\"dma_poll_reads\":%u,\"host_os_checks\":%u,\"host_irq_checks\":%u,\"thread_state_checks\":%u,\"nano_timer_checks\":%u,\"os_event_checks\":%u,\"device_software_checks\":%u,\"gpu_registry_checks\":%u,\"native_memory_checks\":%u,\"gpu_registry_cleanup_retries\":%u,\"rom_cpu_checks\":%u,\"fault_word_checks\":%u,\"rom_fw_checks\":%u,\"rom_fw_uc_pages\":%u,\"rom_fw_cached_pages\":%u,\"rom_fw_wb_pages\":%u,\"rom_fw_wb_retries\":%u,\"rom_fw_dma_bytes\":%llu,\"rom_fw_removed\":%u,\"dma_roundtrip_bytes\":64,\"irq_mode\":%u,\"iommu_dma_domain\":%s,\"gpu_parity\":false}\n",checks,rust_checks,gpu_cleanup_retries,gpu_register_checks,gpu_operation_checks,dma_poll_reads,host_os_checks,host_irq_checks,thread_state_checks,nano_timer_checks,os_event_checks,device_software_checks,gpu_registry_checks,native_memory_checks,gpu_registry_cleanup_retries,rom_cpu_checks,fault_words.checks,fw.checks,fw.uc_pages,fw.cached_pages,fw.wb_pages,fw.wb_retries,(unsigned long long)fw.dma_bytes,fw.removed,irq_report.mode,translated?"true":"false");return 0;
 }
 static void thread_native_check(void)
 {
