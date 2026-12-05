@@ -1,6 +1,9 @@
 {
   "source_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
   "fixture_sha256": "3551d086b63cc124e2298cdaf0b85ed9f6e238268c0d89408f2caf6c746ac2e3",
+  "fixture_rust_sha256": "43be986b0813f0a5cbc80848d3da2182520f2775d2ee98e96c68719e7eaf971e",
+  "c_fixture_sweep_sha256": "509493fb8046fe236678b4d0cac60e8dd6009ac2d5e8cff1009d2c2ad55f7511",
+  "c_fixture_sweep_cases": 196608,
   "owner_metadata": {
     "symbol": "_nv003037rm",
     "bytes": 4656,
@@ -38,7 +41,7 @@
   "selected_function": "_nv019295rm",
   "original_text_bytes": "f30f1efac3",
   "limits": [
-    "Compiled literal inferred original HAL setter with address-only callbacks. No original constructor execution.",
+    "Rust transcription of the inferred slot-selection branches checked against the C fixture across every 16-bit chip identifier and RM variants 0, 1 and 2.",
     "Original selected callback bytes are verified ENDBR64; RET, so no memory/state/IO effects.",
     "Full Lpwr/child initialization and actual constructed input objects remain required elsewhere.",
     "No hardware or original machine-code execution."

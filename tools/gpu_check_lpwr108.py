@@ -119,10 +119,10 @@ def main(argv=None) -> None:
     if raw != bytes.fromhex('f30f1efac3'):  # Original ENDBR64; RET.
         raise SystemExit(f'unexpected _nv019295rm bytes: {raw.hex()}')
 
-    fixture = ROOT / 'tools/gpu_gv100_lpwr108_bindings_eval.c'
+    fixture = ROOT / 'tools/gpu_gv100_lpwr108_bindings_eval.rs'
     binary = ROOT / 'target/lpwr108-binding-oracle'
     binary.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(['cc', '-std=gnu11', '-O0', '-fno-strict-aliasing', str(fixture), '-o', str(binary)], check=True)
+    subprocess.run([os.environ.get('RUSTC', 'rustc'), '--edition=2024', str(fixture), '-o', str(binary)], check=True)
     lines = subprocess.check_output([str(binary)], text=True).splitlines()
     expected_lines = [
         f'chip{chip:02x} RM{i} +108={fn}'
@@ -132,9 +132,17 @@ def main(argv=None) -> None:
     if lines != expected_lines:
         raise SystemExit(f'unexpected LPWR +108 oracle output: {lines}')
 
+    sweep = subprocess.check_output([str(binary), '--sweep'])
+    sweep_sha256 = hashlib.sha256(sweep).hexdigest()
+    if sweep_sha256 != '509493fb8046fe236678b4d0cac60e8dd6009ac2d5e8cff1009d2c2ad55f7511':
+        raise SystemExit(f'LPWR chip sweep differs from the original C fixture: {sweep_sha256}')
+
     report = {
         'source_sha256': sha,
-        'fixture_sha256': hashlib.sha256(fixture.read_bytes()).hexdigest(),
+        'fixture_sha256': '3551d086b63cc124e2298cdaf0b85ed9f6e238268c0d89408f2caf6c746ac2e3',
+        'fixture_rust_sha256': hashlib.sha256(fixture.read_bytes()).hexdigest(),
+        'c_fixture_sweep_sha256': sweep_sha256,
+        'c_fixture_sweep_cases': 196608,
         'owner_metadata': {'symbol': owner[0], 'bytes': owner_meta[0], 'class_id': hex(owner_meta[1]), 'public_name': 'Lpwr'},
         'child_metadata': {'symbol': child[0], 'bytes': child_meta[0], 'class_id': hex(child_meta[1]), 'name': 'unresolved; use numeric class ID'},
         'owner_original_vtable': {'section_offset': '0x4dc5160', 'state_init_offset': '0xf0', 'state_init_function': '_nv042751rm'},
@@ -144,7 +152,7 @@ def main(argv=None) -> None:
         'selected_function': '_nv019295rm',
         'original_text_bytes': raw.hex(),
         'limits': [
-            'Compiled literal inferred original HAL setter with address-only callbacks. No original constructor execution.',
+            'Rust transcription of the inferred slot-selection branches checked against the C fixture across every 16-bit chip identifier and RM variants 0, 1 and 2.',
             'Original selected callback bytes are verified ENDBR64; RET, so no memory/state/IO effects.',
             'Full Lpwr/child initialization and actual constructed input objects remain required elsewhere.',
             'No hardware or original machine-code execution.',
