@@ -6567,6 +6567,20 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         st
     }
 
+    /// The parent of `object` belongs to a Tesla P100 PCIe 16 GB (`is_gp100_recorded_board`).
+    fn parent_is_gp100_recorded_board(&mut self, object: &ObjectRef) -> bool {
+        let Some(gpu_id) = self
+            .classes
+            .find(object.client, object.parent)
+            .map(|parent| parent.gpu_id)
+        else {
+            return false;
+        };
+        self.gpus
+            .facts_mut(gpu_id)
+            .is_some_and(|gpu| is_gp100_recorded_board(gpu))
+    }
+
     fn child(&mut self, object: &ObjectRef, kind: Kind) -> NvStatus {
         let gpu_id = self
             .classes
@@ -6931,6 +6945,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | 0xc3e0
             | 0xc3e1
             | channel::CLASS_FAULT_BUFFER_MAXWELL => self.child(object, Kind::BinaryApi),
+            // 0xc0e0 / 0xc0e1: the Pascal objects whose controls NVML uses for the ECC counts
+            // (`nvidia-smi -q -d ECC` and `--query-gpu=ecc.errors.*` allocate both under the
+            // subdevice on NVIDIA's driver). Only on the recorded board; elsewhere refused.
+            0xc0e0 | 0xc0e1 if self.parent_is_gp100_recorded_board(object) => {
+                self.child(object, Kind::BinaryApi)
+            }
             // `NV_SEMAPHORE_SURFACE` (`0x00da`, `semsurfConstruct_IMPL`, 16 B):
             // `+0 hSemaphoreMem`, `+4 hMaxSubmittedMem`, `+8 flags (must be 0)`.
             CLASS_SEMAPHORE_SURFACE => self.construct_semsurf(object, params),
@@ -8013,6 +8033,19 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 )
             }
             CMD_INFOROM_BBX_GET_FLUSH_INFO => NvStatus(0x55),
+            // Tesla P100 PCIe: the controls of the 0xc0e0 / 0xc0e1 ECC objects. Only the
+            // two configuration words are answered; the count blocks are refused (N/A), see
+            // `nvml_ctrl::gp100_ecc_object_control`.
+            ctrl_ext10::CMD_CLS_C0E0_0101
+            | ctrl_ext10::CMD_CLS_C0E0_0102
+            | ctrl_ext10::CMD_CLS_C0E0_0103
+            | ctrl_ext10::CMD_CLS_C0E1_0101
+            | ctrl_ext10::CMD_CLS_C0E1_0105
+            | ctrl_ext10::CMD_CLS_C0E1_0108
+                if is_gp100_recorded_board(gpu) =>
+            {
+                crate::rmapi::nvml_ctrl::gp100_ecc_object_control(object.class, method.id, params)
+            }
             CMD_GR_ECC_GET_ERRORS => {
                 clear(params);
                 status::OK
@@ -8205,12 +8238,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 {
                     return status::NOT_SUPPORTED;
                 }
-                if gpu.ecc_enabled && is_gp100_recorded_board(gpu) && params.len() >= 0x11c {
-                    // Tesla P100 PCIe 16 GB: NVIDIA's 580.178.04 flags the unit records 0, 1, 3
-                    // and 7 (offsets 0x00, 0x28, 0x78, 0x118) and leaves 4, 5, 6 clear, on
-                    // both of our cards (control recording of a CUDA program start, call
-                    // by call against ours). Measured on these boards only.
-                    for &off in &[0x00usize, 0x28, 0x78, 0x118] {
+                if gpu.ecc_enabled && is_gp100_recorded_board(gpu) && params.len() >= 0x144 {
+                    // Tesla P100 PCIe 16 GB: NVIDIA's 580.178.04 flags the unit records 0, 1,
+                    // 3, 7 and 8 (offsets 0x00, 0x28, 0x78, 0x118, 0x140) and leaves 4, 5, 6
+                    // clear, on both of our cards. Unit 8 is in the whole 1464-byte replies
+                    // of the nvidia-smi ECC recordings; the CUDA-start recordings behind
+                    // the first version of this list keep only the first 48 bytes. All
+                    // counts are 0. Measured on these boards only.
+                    for &off in &[0x00usize, 0x28, 0x78, 0x118, 0x140] {
                         put(params, off, 0x0001_0101);
                     }
                 } else if gpu.ecc_enabled && params.len() >= 0xf4 {

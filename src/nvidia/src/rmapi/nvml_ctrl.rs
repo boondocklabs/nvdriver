@@ -753,6 +753,46 @@ pub fn fb_ecc_get_errors_with_dram(
     status::OK
 }
 
+/// Controls of the Pascal ECC objects 0xc0e0 (GR) and 0xc0e1 (FB) on the Tesla P100 PCIe
+/// 16 GB. NVIDIA's 580.178.04 answers, the same on both of our cards (control recordings of
+/// `nvidia-smi -q -d ECC,PAGE_RETIREMENT,ROW_REMAPPER` and of the `ecc.errors.*` query):
+/// - 0xc0e00103 (4 bytes): 0x1e. 0xc0e10108 (4 bytes): 3. Configuration words, not counts.
+/// - 0xc0e00101 (1936 bytes, volatile) and 0xc0e00102 (1936 bytes, aggregate): a header of
+///   5, 6, 2 and zero counts on both cards.
+/// - 0xc0e10101 (1040 bytes, volatile): a header of 2, 2, 16 and zero counts.
+/// - 0xc0e10105 (2112 bytes, aggregate): zero on one card, two words on the other, whose
+///   sum is nvidia-smi's aggregate Device Memory count.
+///
+/// No public source gives GP100's ECC counter registers, the layout of these blocks or the
+/// layout of the InfoROM ECC object that holds the aggregate counts. So the four count
+/// controls answer `NOT_SUPPORTED`, which NVML shows as N/A, rather than zeros that would
+/// claim "no errors" without reading the card. The class and command checks keep a control
+/// on the wrong object at `INVALID_OBJECT`.
+#[inline(never)]
+pub fn gp100_ecc_object_control(class: u32, cmd: u32, params: &mut [u8]) -> NvStatus {
+    let (want_class, size, word) = match cmd {
+        0xc0e0_0103 => (0xc0e0, 4, Some(0x1e)),
+        0xc0e1_0108 => (0xc0e1, 4, Some(3)),
+        0xc0e0_0101 | 0xc0e0_0102 => (0xc0e0, 1936, None),
+        0xc0e1_0101 => (0xc0e1, 1040, None),
+        0xc0e1_0105 => (0xc0e1, 2112, None),
+        _ => return status::NOT_SUPPORTED,
+    };
+    if class != want_class {
+        return status::INVALID_OBJECT;
+    }
+    if params.len() != size {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    match word {
+        Some(value) => {
+            put(params, 0, value);
+            status::OK
+        }
+        None => status::NOT_SUPPORTED,
+    }
+}
+
 /// 0x20800513 `_nv058657rm` (`NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2`, 1432 bytes).
 #[inline(never)]
 pub fn thermal_system_execute_v2(temp_celsius: i32, params: &mut [u8]) -> NvStatus {
