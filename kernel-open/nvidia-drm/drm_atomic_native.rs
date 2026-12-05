@@ -650,3 +650,227 @@ pub(super) unsafe fn setup_kms_objects(device: *mut Device) -> i32 {
         0
     }
 }
+
+const ENOENT: i32 = -(b::ENOENT as i32);
+const EIO: i32 = -(b::EIO as i32);
+const EINVAL: i32 = -(b::EINVAL as i32);
+const EOPNOTSUPP: i32 = -(b::EOPNOTSUPP as i32);
+
+#[repr(C)]
+struct LegacyCrc {
+    crtc_id: u32,
+    crc: u32,
+}
+
+#[repr(C)]
+struct CrcEntry {
+    value: u32,
+    supported: u8,
+    pad0: u8,
+    pad1: u16,
+}
+
+#[repr(C)]
+struct Crc {
+    crtc_id: u32,
+    crc: [CrcEntry; 3],
+}
+
+#[repr(C)]
+struct DisplayForConnector {
+    connector: u32,
+    display: u32,
+}
+
+#[repr(C)]
+struct ConnectorForDisplay {
+    display: u32,
+    connector: u32,
+}
+
+#[repr(C)]
+struct Grant {
+    fd: i32,
+    display: u32,
+    kind: u32,
+}
+
+#[repr(C)]
+struct Revoke {
+    display: u32,
+    kind: u32,
+}
+
+unsafe fn kms_for_ioctls(dev: *mut b::drm_device) -> Result<*mut c_void, i32> {
+    unsafe {
+        let kms = (*device(dev)).kms;
+        if !crate::nv_rs_drm_modeset_enabled() || kms.is_null() {
+            Err(EOPNOTSUPP)
+        } else {
+            Ok(kms)
+        }
+    }
+}
+
+unsafe fn crtc_crc(
+    dev: *mut b::drm_device,
+    file: *mut b::drm_file,
+    crtc_id: u32,
+) -> Result<[u32; 3], i32> {
+    use gem::DeviceAccess;
+    unsafe {
+        let _access = DeviceAccess::enter(dev)?;
+        let kms = kms_for_ioctls(dev)?;
+        let object = d::drm_mode_object_find(dev, file, crtc_id, b::DRM_MODE_OBJECT_CRTC);
+        if object.is_null() {
+            return Err(ENOENT);
+        }
+        let crtc = object
+            .byte_sub(core::mem::offset_of!(d::drm_crtc, base))
+            .cast::<Crtc>();
+        let (mut comp, mut raster, mut output) = (0, 0, 0);
+        let ret = (ops().get_crc32)(kms, (*crtc).head, &mut comp, &mut raster, &mut output);
+        d::drm_mode_object_put(object);
+        if ret == 0 {
+            Ok([comp, raster, output])
+        } else {
+            Err(EIO)
+        }
+    }
+}
+
+pub(super) unsafe extern "C" fn nv_rs_ioctl_get_crtc_crc32(
+    dev: *mut b::drm_device,
+    data: *mut c_void,
+    file: *mut b::drm_file,
+) -> i32 {
+    unsafe {
+        let out = &mut *data.cast::<LegacyCrc>();
+        match crtc_crc(dev, file, out.crtc_id) {
+            Ok(crc) => {
+                out.crc = crc[0];
+                0
+            }
+            Err(ret) => ret,
+        }
+    }
+}
+
+pub(super) unsafe extern "C" fn nv_rs_ioctl_get_crtc_crc32_v2(
+    dev: *mut b::drm_device,
+    data: *mut c_void,
+    file: *mut b::drm_file,
+) -> i32 {
+    unsafe {
+        let out = &mut *data.cast::<Crc>();
+        match crtc_crc(dev, file, out.crtc_id) {
+            Ok(crc) => {
+                out.crc = crc.map(|value| CrcEntry {
+                    value,
+                    supported: 1,
+                    pad0: 0,
+                    pad1: 0,
+                });
+                0
+            }
+            Err(ret) => ret,
+        }
+    }
+}
+
+pub(super) unsafe extern "C" fn nv_rs_ioctl_get_dpy_for_conn(
+    dev: *mut b::drm_device,
+    data: *mut c_void,
+    file: *mut b::drm_file,
+) -> i32 {
+    unsafe {
+        let _access = match gem::DeviceAccess::enter(dev) {
+            Ok(access) => access,
+            Err(ret) => return ret,
+        };
+        if !crate::nv_rs_drm_modeset_enabled() {
+            return EOPNOTSUPP;
+        }
+        let request = &mut *data.cast::<DisplayForConnector>();
+        let object =
+            d::drm_mode_object_find(dev, file, request.connector, b::DRM_MODE_OBJECT_CONNECTOR);
+        if object.is_null() {
+            return EINVAL;
+        }
+        let connector = object
+            .byte_sub(core::mem::offset_of!(d::drm_connector, base))
+            .cast::<Connector>();
+        request.display = (*connector).info.dpy_id;
+        d::drm_mode_object_put(object);
+        0
+    }
+}
+
+pub(super) unsafe extern "C" fn nv_rs_ioctl_get_conn_for_dpy(
+    dev: *mut b::drm_device,
+    data: *mut c_void,
+    _file: *mut b::drm_file,
+) -> i32 {
+    unsafe {
+        let _access = match gem::DeviceAccess::enter(dev) {
+            Ok(access) => access,
+            Err(ret) => return ret,
+        };
+        if !crate::nv_rs_drm_modeset_enabled() {
+            return EOPNOTSUPP;
+        }
+        let request = &mut *data.cast::<ConnectorForDisplay>();
+        let mut iter = core::mem::MaybeUninit::uninit();
+        d::drm_connector_list_iter_begin(dev, iter.as_mut_ptr());
+        let ret = loop {
+            let connector = d::drm_connector_list_iter_next(iter.as_mut_ptr());
+            if connector.is_null() {
+                break EINVAL;
+            }
+            if (*connector.cast::<Connector>()).info.dpy_id == request.display {
+                request.connector = (*connector).base.id;
+                break 0;
+            }
+        };
+        d::drm_connector_list_iter_end(iter.as_mut_ptr());
+        ret
+    }
+}
+
+pub(super) unsafe extern "C" fn nv_rs_ioctl_grant_permissions(
+    dev: *mut b::drm_device,
+    data: *mut c_void,
+    _file: *mut b::drm_file,
+) -> i32 {
+    unsafe {
+        let _access = match gem::DeviceAccess::enter(dev) {
+            Ok(access) => access,
+            Err(ret) => return ret,
+        };
+        let kms = match kms_for_ioctls(dev) {
+            Ok(kms) => kms,
+            Err(ret) => return ret,
+        };
+        let request = &*data.cast::<Grant>();
+        (ops().grant_permissions)(kms, request.fd, request.display, request.kind)
+    }
+}
+
+pub(super) unsafe extern "C" fn nv_rs_ioctl_revoke_permissions(
+    dev: *mut b::drm_device,
+    data: *mut c_void,
+    _file: *mut b::drm_file,
+) -> i32 {
+    unsafe {
+        let _access = match gem::DeviceAccess::enter(dev) {
+            Ok(access) => access,
+            Err(ret) => return ret,
+        };
+        let kms = match kms_for_ioctls(dev) {
+            Ok(kms) => kms,
+            Err(ret) => return ret,
+        };
+        let request = &*data.cast::<Revoke>();
+        (ops().revoke_permissions)(kms, request.display, request.kind)
+    }
+}

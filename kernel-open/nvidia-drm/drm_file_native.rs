@@ -62,8 +62,7 @@ struct DeviceInfo {
     supports_semsurf: u32,
 }
 
-#[no_mangle]
-unsafe extern "C" fn nv_rs_ioctl_get_dev_info(
+pub(super) unsafe extern "C" fn nv_rs_ioctl_get_dev_info(
     dev: *mut b::drm_device,
     data: *mut c_void,
     _file: *mut b::drm_file,
@@ -99,8 +98,7 @@ struct ClientCapability {
     value: u64,
 }
 
-#[no_mangle]
-unsafe extern "C" fn nv_rs_ioctl_get_client_capability(
+pub(super) unsafe extern "C" fn nv_rs_ioctl_get_client_capability(
     _dev: *mut b::drm_device,
     data: *mut c_void,
     file: *mut b::drm_file,
@@ -118,8 +116,7 @@ unsafe extern "C" fn nv_rs_ioctl_get_client_capability(
     }
 }
 
-#[no_mangle]
-unsafe extern "C" fn nv_rs_ioctl_get_drm_file_unique_id(
+pub(super) unsafe extern "C" fn nv_rs_ioctl_get_drm_file_unique_id(
     _dev: *mut b::drm_device,
     data: *mut c_void,
     file: *mut b::drm_file,
@@ -151,8 +148,7 @@ unsafe fn modeset_supported(dev: *mut b::drm_device) -> i32 {
     }
 }
 
-#[no_mangle]
-unsafe extern "C" fn nv_rs_ioctl_dmabuf_supported(
+pub(super) unsafe extern "C" fn nv_rs_ioctl_dmabuf_supported(
     dev: *mut b::drm_device,
     _data: *mut c_void,
     _file: *mut b::drm_file,
@@ -160,8 +156,7 @@ unsafe extern "C" fn nv_rs_ioctl_dmabuf_supported(
     unsafe { modeset_supported(dev) }
 }
 
-#[no_mangle]
-unsafe extern "C" fn nv_rs_ioctl_fence_supported(
+pub(super) unsafe extern "C" fn nv_rs_ioctl_fence_supported(
     dev: *mut b::drm_device,
     _data: *mut c_void,
     _file: *mut b::drm_file,

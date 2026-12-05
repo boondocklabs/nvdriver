@@ -612,8 +612,7 @@ fn copy_user<const N: usize>(address: u64) -> Result<[u8; N], i32> {
     }
 }
 
-#[no_mangle]
-unsafe extern "C" fn nv_rs_ioctl_gem_alloc_nvkms_memory(
+pub(super) unsafe extern "C" fn nv_rs_ioctl_gem_alloc_nvkms_memory(
     dev: *mut b::drm_device,
     data: *mut c_void,
     file: *mut b::drm_file,
@@ -650,8 +649,7 @@ unsafe extern "C" fn nv_rs_ioctl_gem_alloc_nvkms_memory(
     })())
 }
 
-#[no_mangle]
-unsafe extern "C" fn nv_rs_ioctl_gem_import_nvkms_memory(
+pub(super) unsafe extern "C" fn nv_rs_ioctl_gem_import_nvkms_memory(
     dev: *mut b::drm_device,
     data: *mut c_void,
     file: *mut b::drm_file,
@@ -789,8 +787,7 @@ impl Drop for PinnedPages {
     }
 }
 
-#[no_mangle]
-unsafe extern "C" fn nv_rs_ioctl_gem_import_userspace_memory(
+pub(super) unsafe extern "C" fn nv_rs_ioctl_gem_import_userspace_memory(
     dev: *mut b::drm_device,
     data: *mut c_void,
     file: *mut b::drm_file,
@@ -826,8 +823,7 @@ unsafe extern "C" fn nv_rs_ioctl_gem_import_userspace_memory(
     })())
 }
 
-#[no_mangle]
-unsafe extern "C" fn nv_rs_ioctl_gem_export_nvkms_memory(
+pub(super) unsafe extern "C" fn nv_rs_ioctl_gem_export_nvkms_memory(
     dev: *mut b::drm_device,
     data: *mut c_void,
     file: *mut b::drm_file,
@@ -866,8 +862,7 @@ unsafe extern "C" fn nv_rs_ioctl_gem_export_nvkms_memory(
     })())
 }
 
-#[no_mangle]
-unsafe extern "C" fn nv_rs_ioctl_gem_export_dmabuf_memory(
+pub(super) unsafe extern "C" fn nv_rs_ioctl_gem_export_dmabuf_memory(
     dev: *mut b::drm_device,
     data: *mut c_void,
     file: *mut b::drm_file,
@@ -887,8 +882,7 @@ unsafe extern "C" fn nv_rs_ioctl_gem_export_dmabuf_memory(
     })())
 }
 
-#[no_mangle]
-unsafe extern "C" fn nv_rs_ioctl_gem_map_offset(
+pub(super) unsafe extern "C" fn nv_rs_ioctl_gem_map_offset(
     _dev: *mut b::drm_device,
     data: *mut c_void,
     file: *mut b::drm_file,
@@ -905,8 +899,7 @@ unsafe extern "C" fn nv_rs_ioctl_gem_map_offset(
     })())
 }
 
-#[no_mangle]
-unsafe extern "C" fn nv_rs_ioctl_gem_identify_object(
+pub(super) unsafe extern "C" fn nv_rs_ioctl_gem_identify_object(
     _dev: *mut b::drm_device,
     data: *mut c_void,
     file: *mut b::drm_file,

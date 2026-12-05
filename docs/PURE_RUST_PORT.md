@@ -380,3 +380,10 @@ alternate driver name, the DRM module parameters, both GEM backing types
 and a 1920x1080 atomic TEST_ONLY state. The full offline gate passed with
 1,425 tests. The tested DRM module SHA-256 was
 `ab7dde98dc26f42bd26a17f19477fc9ab95315abd9a5a5eb49c193c06a380ec1`.
+
+The NVIDIA DRM ioctl descriptor table and the CRC, connector mapping,
+and permissions handlers are now Rust. The Rust and C descriptor objects
+matched across all 25 slots, including the reserved slot, command values
+and permission flags. The virtual desktop verified the connector and CRC
+ioctls, and both virtual and RTX 2060 VFIO guests passed clean unload.
+The offline gate passed with 1,425 tests.

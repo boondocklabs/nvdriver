@@ -27,6 +27,9 @@ mod registry;
 #[path = "drm_file_native.rs"]
 mod file;
 
+#[path = "drm_ioctls_native.rs"]
+mod ioctls;
+
 #[path = "drm_gem_native.rs"]
 mod gem;
 
@@ -47,8 +50,7 @@ struct Callbacks {
     vblank: Option<unsafe extern "C" fn(u32, u32)>,
 }
 
-// The C backend owns the KAPI table defined by nv_rs_kms_abi.h.
-// Slots retained as function pointers are used only by the C backend.
+// NVKMS fills this table once during module initialization.
 #[repr(C)]
 struct KmsOps {
     enumerate_gpus: Option<unsafe extern "C" fn(*mut u32, u32) -> u32>,
@@ -72,9 +74,29 @@ struct KmsOps {
     commit_head: unsafe extern "C" fn(*mut c_void, *const drm_ext::nv_rs_kms_head_commit) -> i32,
     enable_vblank: unsafe extern "C" fn(*mut c_void, u32) -> i32,
     disable_vblank: unsafe extern "C" fn(*mut c_void, u32),
-    display_and_semsurf_ops: [Option<unsafe extern "C" fn()>; 3],
+    get_crc32: unsafe extern "C" fn(*mut c_void, u32, *mut u32, *mut u32, *mut u32) -> i32,
+    semsurf_create: unsafe extern "C" fn(*mut c_void, u64) -> *mut c_void,
+    semsurf_import: unsafe extern "C" fn(*mut c_void, u32, u32, u64) -> *mut c_void,
     semsurf_destroy: unsafe extern "C" fn(*mut c_void, *mut c_void),
+    semsurf_read: unsafe extern "C" fn(*mut c_void, u64) -> u64,
+    semsurf_signal: unsafe extern "C" fn(*mut c_void, u64, u64) -> i32,
+    semsurf_register_waiter: unsafe extern "C" fn(
+        *mut c_void,
+        u64,
+        u64,
+        Option<unsafe extern "C" fn(*mut c_void)>,
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> i32,
+    semsurf_cancel_waiter: unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool,
+    grant_permissions: unsafe extern "C" fn(*mut c_void, i32, u32, u32) -> i32,
+    revoke_permissions: unsafe extern "C" fn(*mut c_void, u32, u32) -> i32,
 }
+
+const _: () = assert!(core::mem::size_of::<KmsOps>() == 26 * core::mem::size_of::<usize>());
+
+#[no_mangle]
+static mut nv_kms: core::mem::MaybeUninit<KmsOps> = core::mem::MaybeUninit::zeroed();
 
 module! {
     type: NvDrm,
@@ -172,7 +194,6 @@ extern "C" fn nv_rs_drm_fence_workqueue() -> *mut bindings::workqueue_struct {
 // The generated kernel structs contain opaque Linux types reached through pointers.
 #[allow(improper_ctypes)]
 unsafe extern "C" {
-    static mut nv_kms: KmsOps;
     fn nv_rs_kms_get_ops(output: *mut core::ffi::c_void) -> i32;
     fn nv_rs_drm_drain_fences();
 }
@@ -210,7 +231,7 @@ fn fallback_pci() -> *mut bindings::pci_dev {
 
 fn ops() -> &'static KmsOps {
     // Initialization fills the table before publishing any callbacks.
-    unsafe { &*(&raw const nv_kms) }
+    unsafe { &*(&raw const nv_kms).cast::<KmsOps>() }
 }
 
 fn destroy_queue() {
@@ -297,11 +318,6 @@ impl Drop for NvDrm {
     }
 }
 
-#[allow(improper_ctypes)]
-unsafe extern "C" {
-    static nv_rs_drm_ioctls: [bindings::drm_ioctl_desc; 25];
-}
-
 struct FileOps(bindings::file_operations);
 
 // Linux only reads the callback table and owns the module reference.
@@ -332,8 +348,8 @@ static mut DRM_DRIVER: bindings::drm_driver = bindings::drm_driver {
     open: Some(file::nv_rs_drm_open),
     postclose: Some(file::nv_rs_drm_postclose),
     fops: &raw const DRM_FOPS.0,
-    ioctls: (&raw const nv_rs_drm_ioctls).cast(),
-    num_ioctls: 25,
+    ioctls: (&raw const ioctls::nv_rs_drm_ioctls.0).cast(),
+    num_ioctls: ioctls::nv_rs_drm_ioctls.0.len() as i32,
     prime_handle_to_fd: Some(bindings::drm_gem_prime_handle_to_fd),
     prime_fd_to_handle: Some(bindings::drm_gem_prime_fd_to_handle),
     gem_prime_import_sg_table: Some(gem::nv_rs_gem_prime_import_sg_table),
