@@ -194,3 +194,401 @@ unsafe extern "C" fn vm_rmapi_anonymous_pin_check() -> i32 {
     }
     status_with_log(status, "pinned user pages", 0)
 }
+
+const UC: b::page_cache_mode = b::page_cache_mode__PAGE_CACHE_MODE_UC;
+const UC_MINUS: b::page_cache_mode = b::page_cache_mode__PAGE_CACHE_MODE_UC_MINUS;
+const WC: b::page_cache_mode = b::page_cache_mode__PAGE_CACHE_MODE_WC;
+const EINVAL: i32 = -(b::EINVAL as i32);
+const EFAULT: i32 = -(b::EFAULT as i32);
+const EBADE: i32 = -(b::EBADE as i32);
+const ESTALE: i32 = -(b::ESTALE as i32);
+const EUCLEAN: i32 = -(b::EUCLEAN as i32);
+
+unsafe extern "C" {
+    fn nv_rs_rmapi_os_add_context(
+        fd: i32,
+        protection: u32,
+        token: u64,
+        page: u64,
+        cache: u32,
+    ) -> u32;
+    fn nv_rs_rmapi_os_kernel_map(token: u64, size: u64) -> u32;
+    fn nv_rs_rmapi_os_kernel_address(token: u64) -> *mut c_void;
+    fn nv_rs_rmapi_os_pinned_sources(token: u64, source: u64, hits: *mut u64) -> u64;
+}
+
+type Check<T = ()> = core::result::Result<T, i32>;
+
+fn expect(condition: bool, error: i32) -> Check {
+    if condition {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+struct Files<const N: usize> {
+    nodes: [*mut b::file; N],
+    fds: [i32; N],
+}
+
+impl<const N: usize> Files<N> {
+    fn open() -> Check<Self> {
+        const O_RDWR: i32 = 2;
+        const O_CLOEXEC: u32 = 0x80000;
+        let mut files = Self {
+            nodes: [ptr::null_mut(); N],
+            fds: [-1; N],
+        };
+        for (node, fd) in files.nodes.iter_mut().zip(files.fds.iter_mut()) {
+            let raw = kernel::error::from_err_ptr(unsafe {
+                b::filp_open(c"/dev/nvidia-rs-rmapi-ctl".as_ptr().cast(), O_RDWR, 0)
+            })
+            .map_err(kernel::error::Error::to_errno)?;
+            *node = raw;
+            *fd = unsafe { b::get_unused_fd_flags(O_CLOEXEC) };
+            if *fd < 0 {
+                return Err(*fd);
+            }
+            unsafe { b::fd_install(*fd as u32, b::get_file(raw)) };
+        }
+        Ok(files)
+    }
+
+    fn context(&self, index: usize, token: u64, page: u64, cache: u32) -> Check {
+        expect(
+            unsafe { nv_rs_rmapi_os_add_context(self.fds[index], 3, token, page, cache) } == 0,
+            EINVAL,
+        )
+    }
+}
+
+impl<const N: usize> Drop for Files<N> {
+    fn drop(&mut self) {
+        for fd in self.fds.into_iter().filter(|&fd| fd >= 0) {
+            unsafe { b::close_fd(fd as u32) };
+        }
+        for node in self.nodes.into_iter().filter(|node| !node.is_null()) {
+            // The cache lifetime checks depend on synchronous final release
+            // from the insmod task, supported since Linux 6.6.
+            #[cfg(nv_rs_vm_sync_fput)]
+            unsafe {
+                b::__fput_sync(node)
+            };
+            #[cfg(not(nv_rs_vm_sync_fput))]
+            unsafe {
+                b::fput(node)
+            };
+        }
+    }
+}
+
+struct UserMapping {
+    address: usize,
+    length: usize,
+}
+
+impl UserMapping {
+    const READ_WRITE: usize = 3;
+    const SHARED: usize = 1;
+
+    fn new(file: *mut b::file, length: usize, flags: usize) -> Check<Self> {
+        let address = unsafe { b::vm_mmap(file, 0, length, Self::READ_WRITE, flags, 0) };
+        if (address as isize) < 0 {
+            return Err(address as i32);
+        }
+        Ok(Self { address, length })
+    }
+
+    fn anonymous(pages: usize) -> Check<Self> {
+        const PRIVATE_ANONYMOUS: usize = 0x02 | 0x20;
+        Self::new(ptr::null_mut(), pages * PAGE_SIZE, PRIVATE_ANONYMOUS)
+    }
+
+    fn map_fixed(&self, file: *mut b::file, first: usize, pages: usize) -> Check {
+        const FIXED: usize = 0x10;
+        let address = self.address + first * PAGE_SIZE;
+        let mapped = unsafe {
+            b::vm_mmap(
+                file,
+                address,
+                pages * PAGE_SIZE,
+                Self::READ_WRITE,
+                Self::SHARED | FIXED,
+                0,
+            )
+        };
+        if (mapped as isize) < 0 {
+            return Err(mapped as i32);
+        }
+        expect(mapped == address, EFAULT)
+    }
+
+    fn at(&self, page: usize) -> usize {
+        self.address + page * PAGE_SIZE
+    }
+}
+
+impl Drop for UserMapping {
+    fn drop(&mut self) {
+        unsafe { b::vm_munmap(self.address, self.length) };
+    }
+}
+
+struct SystemAllocation(u64);
+
+impl SystemAllocation {
+    fn new(cache: u32) -> Check<Self> {
+        let mut allocation = Self(0);
+        expect(
+            unsafe {
+                nv_rs_rmapi_os_alloc_pages(
+                    PAGES as u64,
+                    PAGE_SIZE as u64,
+                    false,
+                    cache,
+                    &mut allocation.0,
+                )
+            } == 0,
+            ENOMEM,
+        )?;
+        Ok(allocation)
+    }
+
+    fn physical_pages(&self) -> Check<[u64; PAGES]> {
+        let mut pages = [0; PAGES];
+        for (index, page) in pages.iter_mut().enumerate() {
+            expect(
+                unsafe { nv_rs_rmapi_os_page_phys(self.0, index as u64, page) } == 0,
+                EPROTO,
+            )?;
+        }
+        Ok(pages)
+    }
+}
+
+impl Drop for SystemAllocation {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe { nv_rs_rmapi_os_free_pages(self.0) };
+        }
+    }
+}
+
+struct Pinned(u64);
+
+impl Pinned {
+    fn new(address: usize, count: usize) -> Check<Self> {
+        let mut pin = Self(0);
+        expect(pin.pin(address, count) == 0, ENOMEM)?;
+        Ok(pin)
+    }
+
+    fn pin(&mut self, address: usize, pages: usize) -> u32 {
+        unsafe { nv_rs_rmapi_os_lock_user_pages(address as u64, pages as u64, true, &mut self.0) }
+    }
+
+    fn expect_rejected(address: usize, pages: usize) -> Check {
+        let mut pin = Self(0);
+        expect(pin.pin(address, pages) == 0x1e, EBADE)
+    }
+
+    fn holds_once(&self, source: u64, record: u32) -> Check {
+        let mut hits = 0;
+        let held = unsafe { nv_rs_rmapi_os_pinned_sources(self.0, source, &mut hits) };
+        if held == 1 && hits == 1 {
+            return Ok(());
+        }
+        pr_err!("NV_RS_VM_FAIL rmapi pinned split mapping: record {} holds {} entries, {} of them the source\n", record, held, hits);
+        Err(EBADE)
+    }
+}
+
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe { nv_rs_rmapi_os_unlock_user_pages(self.0) };
+        }
+    }
+}
+
+fn with_vmas<T>(check: impl FnOnce(*mut b::mm_struct) -> T) -> T {
+    // insmod supplies the userspace address space for the duration of this check.
+    let task = kernel::current!();
+    unsafe {
+        let mm = (*task.as_ptr()).mm;
+        b::mmap_read_lock(mm);
+        let value = check(mm);
+        b::mmap_read_unlock(mm);
+        value
+    }
+}
+
+fn user_cache_is(address: usize, mode: b::page_cache_mode) -> bool {
+    with_vmas(|mm| unsafe {
+        let area = b::find_vma(mm, address);
+        !area.is_null()
+            && (*area).__bindgen_anon_1.__bindgen_anon_1.vm_start <= address
+            && (*area).vm_page_prot.pgprot & CACHE_MASK == b::cachemode2protval(mode) & CACHE_MASK
+    })
+}
+
+fn split_at(address: usize) -> bool {
+    with_vmas(|mm| unsafe {
+        let low = b::find_vma(mm, address - 1);
+        let high = b::find_vma(mm, address);
+        !low.is_null()
+            && !high.is_null()
+            && low != high
+            && (*low).__bindgen_anon_1.__bindgen_anon_1.vm_end == address
+            && (*high).__bindgen_anon_1.__bindgen_anon_1.vm_start == address
+            && (*low).vm_ops == (*high).vm_ops
+            && !(*low).vm_private_data.is_null()
+            && (*low).vm_private_data == (*high).vm_private_data
+    })
+}
+
+fn kernel_cache_is(token: u64, mode: b::page_cache_mode) -> bool {
+    let address = unsafe { nv_rs_rmapi_os_kernel_address(token) }.addr();
+    address != 0
+        && (0..PAGES).all(|page| unsafe { vm_rmapi_pte_cache_is(address + page * PAGE_SIZE, mode) })
+}
+
+fn direct_cache_is(pages: &[u64; PAGES], uncached: bool) -> bool {
+    pages
+        .iter()
+        .all(|&phys| unsafe { vm_rmapi_page_cache_is(phys, uncached) })
+}
+
+fn write_byte(token: u64, offset: usize, byte: u8) -> Check {
+    expect(
+        unsafe { nv_rs_rmapi_os_kernel_write(token, offset as u64, &byte, 1) } == 0,
+        EIO,
+    )
+}
+
+fn user_byte_is(address: usize, value: u8) -> Check {
+    let mut reader = UserSlice::new(UserPtr::from_addr(address), 1).reader();
+    expect(reader.read::<u8>() == Ok(value), EPROTO)
+}
+
+fn check_memtype(cache: u32) -> Check {
+    let (mode, other_mode, kernel_mode, other_cache) = if cache == 2 {
+        (WC, UC_MINUS, WC, 1)
+    } else {
+        (UC_MINUS, WC, UC, 2)
+    };
+    let files = Files::<3>::open()?;
+    let source = SystemAllocation::new(cache)?;
+    let other = SystemAllocation::new(other_cache)?;
+    let phys = source.physical_pages()?;
+    let other_phys = other.physical_pages()?;
+    expect(
+        direct_cache_is(&phys, true) && direct_cache_is(&other_phys, true),
+        EPROTO,
+    )?;
+    expect(
+        unsafe { nv_rs_rmapi_os_kernel_map(source.0, BYTES as u64) } == 0,
+        ENOMEM,
+    )?;
+    expect(kernel_cache_is(source.0, UC), -(b::EBADMSG as i32))?;
+
+    files.context(0, source.0, 0, cache)?;
+    files.context(1, other.0, 0, other_cache)?;
+    let base = UserMapping::anonymous(48)?;
+    base.map_fixed(files.nodes[0], 16, PAGES)?;
+    base.map_fixed(files.nodes[1], 32, PAGES)?;
+    expect(
+        user_cache_is(base.at(16), mode) && user_cache_is(base.at(32), other_mode),
+        -(b::EMEDIUMTYPE as i32),
+    )?;
+
+    for (first, pages) in [(15, 2), (31, 2), (16, 32), (0, 48)] {
+        Pinned::expect_rejected(base.at(first), pages)?;
+    }
+    let pin = Pinned::new(base.at(16), PAGES)?;
+    write_byte(pin.0, 3 * PAGE_SIZE + 5, 0xa5)?;
+    expect(kernel_cache_is(pin.0, kernel_mode), -(b::EBADSLT as i32))?;
+    files.context(2, pin.0, 0, cache)?;
+    let record = UserMapping::new(files.nodes[2], BYTES, UserMapping::SHARED)?;
+    expect(user_cache_is(record.address, mode), -(b::EBADRQC as i32))?;
+    user_byte_is(base.at(19) + 5, 0xa5)?;
+    user_byte_is(record.at(3) + 5, 0xa5)?;
+    let again = Pinned::new(record.address, PAGES)?;
+    expect(
+        unsafe { nv_rs_rmapi_os_kernel_map(again.0, BYTES as u64) } == 0,
+        ENOMEM,
+    )?;
+    expect(kernel_cache_is(again.0, kernel_mode), -(b::EBADSLT as i32))?;
+
+    // Leave just the first pin alive after both source objects and VMAs go.
+    drop(again);
+    drop(record);
+    drop(source);
+    drop(other);
+    drop(base);
+    drop(files);
+    if cfg!(nv_rs_vm_sync_fput) {
+        expect(direct_cache_is(&other_phys, false), EUCLEAN)?;
+        expect(direct_cache_is(&phys, true), ESTALE)?;
+        write_byte(pin.0, 15 * PAGE_SIZE, 0xa5)?;
+        drop(pin);
+        expect(direct_cache_is(&phys, false), EPROTO)?;
+    } else {
+        pr_info!("NV_RS_VM_NOTE rmapi pinned mapping (cache type {}): lifetime half skipped before 6.6\n", cache);
+    }
+    Ok(())
+}
+
+fn check_split_pin() -> Check {
+    let files = Files::<4>::open()?;
+    let source = SystemAllocation::new(1)?;
+    let phys = source.physical_pages()?;
+    files.context(0, source.0, 0, 1)?;
+    files.context(1, source.0, 8, 1)?;
+    let base = UserMapping::anonymous(32)?;
+    base.map_fixed(files.nodes[0], 0, PAGES)?;
+    base.map_fixed(files.nodes[1], 8, 8)?;
+    expect(split_at(base.at(8)), -(b::ENOTUNIQ as i32))?;
+    let first = Pinned::new(base.address, PAGES)?;
+    first.holds_once(source.0, 1)?;
+
+    // Map the pin above the source, split it the same way, then pin its VMAs.
+    files.context(2, first.0, 0, 1)?;
+    files.context(3, first.0, 8, 1)?;
+    base.map_fixed(files.nodes[2], 16, PAGES)?;
+    base.map_fixed(files.nodes[3], 24, 8)?;
+    expect(split_at(base.at(24)), -(b::ENOTUNIQ as i32))?;
+    let second = Pinned::new(base.at(16), PAGES)?;
+    second.holds_once(source.0, 2)?;
+    let third = Pinned::new(base.address, 32)?;
+    third.holds_once(source.0, 3)?;
+
+    // Page 20 of the combined range aliases page 4 of the source.
+    write_byte(third.0, 20 * PAGE_SIZE + 3, 0x6b)?;
+    user_byte_is(base.at(4) + 3, 0x6b)?;
+    user_byte_is(base.at(20) + 3, 0x6b)?;
+    drop(third);
+    drop(second);
+    drop(source);
+    drop(base);
+    drop(files);
+    if cfg!(nv_rs_vm_sync_fput) {
+        expect(direct_cache_is(&phys, true), ESTALE)?;
+        drop(first);
+        expect(direct_cache_is(&phys, false), EUCLEAN)?;
+    } else {
+        pr_info!("NV_RS_VM_NOTE rmapi pinned split mapping: lifetime half skipped before 6.6\n");
+    }
+    Ok(())
+}
+
+#[no_mangle]
+extern "C" fn vm_rmapi_user_pages_memtype_check(cache: u32) -> i32 {
+    status_with_log(check_memtype(cache), "pinned mapping", cache)
+}
+
+#[no_mangle]
+extern "C" fn vm_rmapi_user_pages_split_check() -> i32 {
+    status_with_log(check_split_pin(), "pinned split mapping", 0)
+}
