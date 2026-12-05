@@ -2510,6 +2510,8 @@ impl Rtos {
                 low_uv,
                 high_uv,
             } => (5, 7, u32::from(rail) << 24 | uv & 0xff_ffff, low_uv, high_uv),
+            // The message's "code 0x600" with the difference found (µV).
+            ladder::NotThisCard::Difference { uv, .. } => (6, 8, 6 << 8, uv, 0),
         };
         note(pci, note::REPLAY_REFUSED, 5);
         note(pci, note::REPLAY_REFUSED, code);

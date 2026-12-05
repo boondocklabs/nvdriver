@@ -339,20 +339,41 @@ pub const fn ladder_board(vendor: u16, device: u16) -> bool {
 }
 
 /// The rail limit evaluation (stock #41, `gp100_replay`): six words, µV, that NVIDIA's PMU
-/// firmware computes for the card it runs on from that card's own VBIOS and fuses, before any
-/// voltage or clock request. Per rail (rail 0, then rail 1) three words: the first and the last
-/// are the same on both cards (`EVALUATED_SAME_UV`); the middle one is the card's own, about
-/// 32 mV apart between the two cards (`evaluated_range`). It is a voltage, shared by every chip
-/// of the same speed class, not an identity.
+/// firmware computes for the card it runs on from that card's own VBIOS and fuses and its
+/// temperature at that moment, before any voltage or clock request. Per rail (rail 0, then
+/// rail 1) three words:
+/// - the first is `EVALUATED_CAP_UV` on a cool card and lower on a warm one, the same for both
+///   rails (card 09: at the cap up to about 45 C, 1064238 at about 50 C, 1052851 at 62 C);
+/// - the middle one is the card's own: about 32 mV apart between the two cards, and it falls as
+///   the card warms (`evaluated_range`, `EVALUATED_COLD_UV`, `EVALUATED_WARM_UV`);
+/// - the last is `EVALUATED_TOP_UV` on both cards at every temperature.
+///
+/// What does not move with the temperature is the difference between the two rails' middle
+/// words: 4732 µV on card 09 and 5533 µV on card 0a in every start (`evaluated_difference`).
+/// These are voltages, shared by every chip of the same speed class, not an identity.
 pub const EVALUATED_WORDS: usize = 6;
-pub const EVALUATED_SAME_UV: [u32; 2] = [1_068_750, 1_125_000];
-/// How far the card's own word may lie outside the range recorded on the ladder's card, each
-/// way (it moved 3.7 mV between the recorded starts, likely with temperature).
-pub const EVALUATED_TOLERANCE_UV: u32 = 2 * STEP_UV;
+pub const EVALUATED_CAP_UV: u32 = 1_068_750;
+pub const EVALUATED_TOP_UV: u32 = 1_125_000;
+/// How far the card's own word may lie above the range recorded on the ladder's card: a card
+/// colder than in the recorded starts. The word falls about 0.7 mV per degree (card 09
+/// 708329 at 38 C and 696766 at 54 C; card 0a 674454 at 39 C and 666262 at 51 C; run `evalT`,
+/// 2026-12-05), so six steps reach down to about -15 C.
+pub const EVALUATED_COLD_UV: u32 = 6 * STEP_UV;
+/// How far it may lie below that range: a warm card (a reload or a reboot after work). Eight
+/// steps reach up to about 105 C; the box's watchdog cuts the power at 85 C.
+pub const EVALUATED_WARM_UV: u32 = 8 * STEP_UV;
+/// How far the first word may lie below `EVALUATED_CAP_UV` (a warm card: it leaves the cap at
+/// about 45 C and falls about 1.7 mV per degree, the same on both cards). Sixteen steps reach
+/// past 100 C, and leave it more than 100 mV above the highest voltage of either ladder.
+pub const EVALUATED_CAP_WARM_UV: u32 = 16 * STEP_UV;
+/// How far the difference between the two rails' own words may be from the ladder card's
+/// (it was within 1 µV in every start).
+pub const EVALUATED_DIFFERENCE_TOLERANCE_UV: u32 = 8;
 
-/// The card's own evaluated word (the middle one) per rail, lowest and highest, over every start
-/// of our driver on the card the ladder at this address was made on (dmesg note 0x4c4703ab
-/// after #41: 0a 32 starts, 09 27 starts). None for any other address.
+/// The card's own evaluated word (the middle one) per rail, lowest and highest, over the
+/// starts of our driver on a cool card (about 30 to 45 C) of the card the ladder at this
+/// address was made on (dmesg note 0x4c4703ab after #41: 0a 32 starts, 09 27 starts). None for
+/// any other address.
 pub fn evaluated_range(
     domain: u16,
     bus: u8,
@@ -366,6 +387,12 @@ pub fn evaluated_range(
     }
 }
 
+/// The difference between the two rails' own words on the ladder's card (rail 1 less rail 0):
+/// the same at both ends of `evaluated_range` and at every temperature seen.
+pub fn evaluated_difference(range: &[[u32; 2]; RAILS]) -> u32 {
+    range[1][0] - range[0][0]
+}
+
 /// Why the ladder at a card's address is not the one for that card (nothing is sent).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotThisCard {
@@ -375,20 +402,27 @@ pub enum NotThisCard {
     Address,
     /// The firmware's evaluation did not answer (no #41 values).
     Unevaluated,
-    /// A word that is the same on both ladder cards differs (index, µV).
+    /// A word that both ladder cards share is not what they have (index, µV): the last word
+    /// not `EVALUATED_TOP_UV`, the first above `EVALUATED_CAP_UV`, more than
+    /// `EVALUATED_CAP_WARM_UV` below it, or not the same on both rails.
     Same { index: u8, uv: u32 },
-    /// The card's own word of `rail` lies outside the ladder card's range with the tolerance.
+    /// The card's own word of `rail` lies outside the ladder card's range with the tolerances.
     Limit {
         rail: u8,
         uv: u32,
         low_uv: u32,
         high_uv: u32,
     },
+    /// The difference between the two rails' own words is not the ladder card's.
+    Difference { uv: u32, ladder_uv: u32 },
 }
 
 /// Whether the ladder at `address` was made for this card: the board, a ladder at the
 /// address, and the rail limits NVIDIA's firmware evaluated for this card (`evaluated`, #41)
-/// those of the card the ladder was made on (`evaluated_range`, `EVALUATED_TOLERANCE_UV`).
+/// those of the card the ladder was made on at any temperature: the shared words, the card's
+/// own word per rail (`evaluated_range` with `EVALUATED_COLD_UV` above and
+/// `EVALUATED_WARM_UV` below), and the difference between the rails (`evaluated_difference`),
+/// which is what tells our two cards apart when one is warm.
 pub fn ladder_fits(
     vendor: u16,
     device: u16,
@@ -401,20 +435,22 @@ pub fn ladder_fits(
     let (domain, bus, dev, func) = address;
     let range = evaluated_range(domain, bus, dev, func).ok_or(NotThisCard::Address)?;
     let words = evaluated.ok_or(NotThisCard::Unevaluated)?;
+    let cap_low = EVALUATED_CAP_UV - EVALUATED_CAP_WARM_UV;
     for (rail, [low, high]) in range.iter().copied().enumerate() {
         let triple = &words[3 * rail..3 * rail + 3];
-        for (k, same) in [(0usize, EVALUATED_SAME_UV[0]), (2, EVALUATED_SAME_UV[1])] {
-            if triple[k] != same {
-                let index = (3 * rail + k) as u8;
-                return Err(NotThisCard::Same {
-                    index,
-                    uv: triple[k],
-                });
-            }
+        let same = |k: usize| NotThisCard::Same {
+            index: (3 * rail + k) as u8,
+            uv: triple[k],
+        };
+        if !(cap_low..=EVALUATED_CAP_UV).contains(&triple[0]) || triple[0] != words[0] {
+            return Err(same(0));
+        }
+        if triple[2] != EVALUATED_TOP_UV {
+            return Err(same(2));
         }
         let (low_uv, high_uv) = (
-            low.saturating_sub(EVALUATED_TOLERANCE_UV),
-            high.saturating_add(EVALUATED_TOLERANCE_UV),
+            low.saturating_sub(EVALUATED_WARM_UV),
+            high.saturating_add(EVALUATED_COLD_UV),
         );
         let uv = triple[1];
         if !(low_uv..=high_uv).contains(&uv) {
@@ -425,6 +461,13 @@ pub fn ladder_fits(
                 high_uv,
             });
         }
+    }
+    let ladder_uv = evaluated_difference(&range);
+    // Both own words passed their ranges, so the subtraction cannot wrap far; a card whose
+    // rail 1 word is the lower one gives a large value and is refused.
+    let uv = words[4].wrapping_sub(words[1]);
+    if uv.abs_diff(ladder_uv) > EVALUATED_DIFFERENCE_TOLERANCE_UV {
+        return Err(NotThisCard::Difference { uv, ladder_uv });
     }
     Ok(())
 }
@@ -1249,10 +1292,14 @@ mod tests {
     const CARD_0A: (u16, u8, u8, u8) = (0, 0x0a, 0, 0);
     const CARD_09: (u16, u8, u8, u8) = (0, 0x09, 0, 0);
 
-    /// #41's six words with the card's own words `own` (rail 0, rail 1).
+    /// #41's six words with the card's own words `own` (rail 0, rail 1), a cool card.
     fn evaluated(own: [u32; RAILS]) -> Option<[u32; EVALUATED_WORDS]> {
-        let [low, high] = EVALUATED_SAME_UV;
-        Some([low, own[0], high, low, own[1], high])
+        evaluated_warm(EVALUATED_CAP_UV, own)
+    }
+
+    /// The same with the first word `cap` (below `EVALUATED_CAP_UV` on a warm card).
+    fn evaluated_warm(cap: u32, own: [u32; RAILS]) -> Option<[u32; EVALUATED_WORDS]> {
+        Some([cap, own[0], EVALUATED_TOP_UV, cap, own[1], EVALUATED_TOP_UV])
     }
 
     /// Our two cards pass with every evaluation recorded on them (the range ends, and values
@@ -1273,37 +1320,136 @@ mod tests {
         ] {
             assert_eq!(ladder_fits(0x10de, 0x15f8, CARD_09, evaluated(own)), Ok(()));
         }
-        // The tolerance: two steps beyond the recorded range, not more.
-        let edge = [675_972 - 12_500, 684_161 + 12_500];
-        assert_eq!(
-            ladder_fits(0x10de, 0x15f8, CARD_0A, evaluated(edge)),
-            Ok(())
-        );
+        // The tolerances: a cold card up to six steps above the recorded range, a warm one
+        // down to eight steps below it, not more (both rails move together).
+        for (address, low, high) in [
+            (CARD_0A, [675_972, 681_505], [678_628, 684_161]),
+            (CARD_09, [706_922, 711_654], [710_605, 715_337]),
+        ] {
+            let warm = low.map(|uv| uv - EVALUATED_WARM_UV);
+            let cold = high.map(|uv| uv + EVALUATED_COLD_UV);
+            assert_eq!(
+                ladder_fits(0x10de, 0x15f8, address, evaluated(warm)),
+                Ok(())
+            );
+            assert_eq!(
+                ladder_fits(0x10de, 0x15f8, address, evaluated(cold)),
+                Ok(())
+            );
+            for (own, uv) in [
+                (warm.map(|uv| uv - 1), warm[0] - 1),
+                (cold.map(|uv| uv + 1), cold[0] + 1),
+            ] {
+                assert_eq!(
+                    ladder_fits(0x10de, 0x15f8, address, evaluated(own)),
+                    Err(NotThisCard::Limit {
+                        rail: 0,
+                        uv,
+                        low_uv: warm[0],
+                        high_uv: cold[0],
+                    })
+                );
+            }
+        }
+    }
+
+    /// Every start of 2026-12-05 on the two cards, cool and warm (run `evalT` and the three
+    /// loads before it; the temperature is the sensor's at that second where it was logged).
+    /// The warm starts were refused by the first form of this check, which wanted the first
+    /// word exact and the own word within two steps of the cool range.
+    #[test]
+    fn our_two_cards_fit_their_ladders_cool_and_warm() {
+        const CAP: u32 = EVALUATED_CAP_UV;
+        // (first word, own word rail 0, own word rail 1)
+        for (cap, rail0, rail1) in [
+            (CAP, 710_494, 715_226),       // cold boot
+            (CAP, 704_980, 709_712),       // reload after the service test
+            (1_064_238, 701_498, 706_230), // reload after eight model runs
+            (CAP, 708_329, 713_061),       // 38 C
+            (1_052_851, 696_766, 701_498), // 54 C, after a 100 s burn
+            (CAP, 705_449, 710_181),       // 42 C
+            (CAP, 706_007, 710_739),       // 41 C
+        ] {
+            let words = evaluated_warm(cap, [rail0, rail1]);
+            assert_eq!(ladder_fits(0x10de, 0x15f8, CARD_09, words), Ok(()));
+            assert_eq!(rail1 - rail0, 4_732);
+        }
+        for (cap, rail0, rail1) in [
+            (CAP, 678_472, 684_005),       // cold boot
+            (CAP, 674_343, 679_875),       // reload after the service test
+            (CAP, 671_106, 676_639),       // reload after eight model runs
+            (CAP, 672_825, 678_357),       // 41 C
+            (1_058_813, 666_262, 671_795), // 51 C, after a 100 s burn
+            (CAP, 674_454, 679_987),       // 39 C
+            (CAP, 675_057, 680_590),       // 39 C
+        ] {
+            let words = evaluated_warm(cap, [rail0, rail1]);
+            assert_eq!(ladder_fits(0x10de, 0x15f8, CARD_0A, words), Ok(()));
+            assert!((rail1 - rail0).abs_diff(5_533) <= 1);
+        }
+        let ranges = [
+            evaluated_range(0, 0x09, 0, 0),
+            evaluated_range(0, 0x0a, 0, 0),
+        ];
+        assert_eq!(evaluated_difference(&ranges[0].unwrap()), 4_732);
+        assert_eq!(evaluated_difference(&ranges[1].unwrap()), 5_533);
+        // The same difference at both ends of each recorded range.
+        for range in ranges.map(Option::unwrap) {
+            assert_eq!(range[1][1] - range[0][1], evaluated_difference(&range));
+        }
     }
 
     /// A 15f8 card with other evaluated limits is refused at either address: the other card's
-    /// values (the two ranges do not meet), and values just past the tolerance.
+    /// values (the difference between the rails tells them apart at any temperature), own
+    /// words outside the tolerances, and shared words that are not the ladder cards'.
     #[test]
     fn a_15f8_card_with_other_limits_is_refused_at_either_address() {
         let card_09 = evaluated([0x0a_d704, 0x0a_e980]);
         let card_0a = evaluated([0x0a_59ac, 0x0a_6f49]);
-        let refused = |address, own| ladder_fits(0x10de, 0x15f8, address, own).is_err();
-        assert!(refused(CARD_0A, card_09));
-        assert!(refused(CARD_09, card_0a));
-        assert!(refused(CARD_0A, evaluated([675_972 - 12_501, 681_505])));
-        assert!(refused(CARD_0A, evaluated([678_628, 684_161 + 12_501])));
-        assert!(refused(CARD_09, evaluated([706_922 - 12_501, 711_654])));
-        assert!(refused(CARD_09, evaluated([710_605, 715_337 + 12_501])));
+        // Card 09 at 0a's address: its own words are inside 0a's widened range (a cold 0a
+        // would read as much), the difference between the rails is not 0a's.
         assert_eq!(
             ladder_fits(0x10de, 0x15f8, CARD_0A, card_09),
-            Err(NotThisCard::Limit {
-                rail: 0,
-                uv: 0x0a_d704,
-                low_uv: 663_472,
-                high_uv: 691_128,
+            Err(NotThisCard::Difference {
+                uv: 4_732,
+                ladder_uv: 5_533,
             })
         );
-        // A word that is the same on both ladder cards, changed.
+        // Card 0a at 09's address: a warm 09 would read as low, the difference is not 09's.
+        assert_eq!(
+            ladder_fits(0x10de, 0x15f8, CARD_09, card_0a),
+            Err(NotThisCard::Difference {
+                uv: 5_533,
+                ladder_uv: 4_732,
+            })
+        );
+        // Warm or cold, the other card stays refused.
+        for shift in [0u32, 6_250, 25_000] {
+            let warm_09 = evaluated([0x0a_d704 - shift, 0x0a_e980 - shift]);
+            let cold_0a = evaluated([0x0a_59ac + shift, 0x0a_6f49 + shift]);
+            assert!(ladder_fits(0x10de, 0x15f8, CARD_0A, warm_09).is_err());
+            assert!(ladder_fits(0x10de, 0x15f8, CARD_09, cold_0a).is_err());
+        }
+        // The difference: within the tolerance, and just past it either way.
+        let tolerance = EVALUATED_DIFFERENCE_TOLERANCE_UV;
+        for (rail1, fits) in [
+            (683_849 + tolerance, true),
+            (683_849 - tolerance, true),
+            (683_849 + tolerance + 1, false),
+            (683_849 - tolerance - 1, false),
+        ] {
+            let words = evaluated([678_316, rail1]);
+            assert_eq!(ladder_fits(0x10de, 0x15f8, CARD_0A, words).is_ok(), fits);
+        }
+        // Rail 1's word the lower one (the difference would wrap): refused.
+        assert_eq!(
+            ladder_fits(0x10de, 0x15f8, CARD_0A, evaluated([678_316, 678_000])),
+            Err(NotThisCard::Difference {
+                uv: 678_000u32.wrapping_sub(678_316),
+                ladder_uv: 5_533,
+            })
+        );
+        // The last word of a rail, changed.
         let mut words = card_0a.unwrap();
         words[5] = 1_100_000;
         assert_eq!(
@@ -1313,17 +1459,39 @@ mod tests {
                 uv: 1_100_000
             })
         );
+        // The first word: above the cap, too far below it, or not the same on both rails.
+        let own = [678_316, 683_849];
+        let floor = EVALUATED_CAP_UV - EVALUATED_CAP_WARM_UV;
+        assert_eq!(
+            ladder_fits(0x10de, 0x15f8, CARD_0A, evaluated_warm(floor, own)),
+            Ok(())
+        );
+        for cap in [EVALUATED_CAP_UV + 1, floor - 1] {
+            assert_eq!(
+                ladder_fits(0x10de, 0x15f8, CARD_0A, evaluated_warm(cap, own)),
+                Err(NotThisCard::Same { index: 0, uv: cap })
+            );
+        }
+        let mut words = evaluated_warm(1_058_813, own).unwrap();
+        words[3] = 1_058_812;
+        assert_eq!(
+            ladder_fits(0x10de, 0x15f8, CARD_0A, Some(words)),
+            Err(NotThisCard::Same {
+                index: 3,
+                uv: 1_058_812
+            })
+        );
         // No evaluation, or no ladder at the address.
         let none = ladder_fits(0x10de, 0x15f8, CARD_0A, None);
         assert_eq!(none, Err(NotThisCard::Unevaluated));
         let elsewhere = ladder_fits(0x10de, 0x15f8, (0, 0x0b, 0, 0), card_0a);
         assert_eq!(elsewhere, Err(NotThisCard::Address));
-        // The ranges of the two ladders are apart even with the tolerance.
-        let a = evaluated_range(0, 0x0a, 0, 0).unwrap();
-        let b = evaluated_range(0, 0x09, 0, 0).unwrap();
-        for rail in 0..RAILS {
-            assert!(a[rail][1] + EVALUATED_TOLERANCE_UV < b[rail][0] - EVALUATED_TOLERANCE_UV);
-        }
+        // The two ladder cards' differences are far apart against the tolerance, and the
+        // first word's floor is above the highest voltage either ladder holds.
+        let a = evaluated_difference(&evaluated_range(0, 0x0a, 0, 0).unwrap());
+        let b = evaluated_difference(&evaluated_range(0, 0x09, 0, 0).unwrap());
+        assert!(a.abs_diff(b) > 50 * tolerance);
+        assert!(floor > 850_000 + 100_000);
     }
 
     /// Other boards (the 12 GB PCIe board, the SXM2 module, any other id) are refused at
