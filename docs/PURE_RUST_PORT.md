@@ -469,6 +469,12 @@ separate rwsem check. Acer guests compared C and Rust with a write
 lock, a read lock, and no lock in configurations with and without
 lockdep. An unlocked rwsem produced the kernel's `dump_mm` output and
 a fatal BUG in both implementations.
+With `CONFIG_BUG=n`, lockdep still evaluates write ownership and the
+architecture still traps on an unlocked rwsem after `dump_mm`. Rust
+preserves those checks and emits the raw trap used by the kernel. Linux
+6.6 x86-64 and ARM64 guests matched the C bridge's read-lock and unlocked
+behavior and all 82 export CRCs with `CONFIG_BUG=n`. The x86-64
+`CONFIG_BUG=y` regression also matched C.
 
 Classic PREL32 kernels can trim the Rust bridges' unused exports.
 Both bridges follow Kbuild's autoksyms selection and emit the dependency

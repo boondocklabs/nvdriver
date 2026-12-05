@@ -111,6 +111,10 @@ enum { NV_RS_MMAP_LOCK_CHECK_OFFSET = offsetof(struct mm_struct, NV_RS_MMAP_LOCK
 #endif
 
 #ifdef NV_RS_UVM_VMA_LEGACY_DEBUG
+#if defined(CONFIG_ARM64) && !defined(CONFIG_GENERIC_BUG)
+#include <asm/brk-imm.h>
+enum { NV_RS_BUG_BRK_IMM = BUG_BRK_IMM };
+#endif
 #ifndef NV_RS_UVM_GCC_LAYOUT_BINDGEN
 enum { NV_RS_MMAP_LOCK_STATE_OFFSET = offsetof(struct mm_struct, NV_RS_MMAP_LOCK_STATE) };
 #endif

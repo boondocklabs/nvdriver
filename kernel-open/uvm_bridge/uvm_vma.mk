@@ -15,7 +15,7 @@ nv_rs_vma_rwsem_assert := $(and $(nv_rs_vma_mm_assert),$(shell $(nv_rs_vma_asser
 nv_rs_vma_legacy_assert := $(and $(nv_rs_vma_mm_assert), \
     $(shell $(nv_rs_vma_assert_body) | grep -F 'lockdep_assert_held_write(&mm->mmap_lock);'), \
     $(shell $(nv_rs_vma_assert_body) | grep -F 'VM_BUG_ON_MM(!rwsem_is_locked(&mm->mmap_lock), mm);'))
-nv_rs_vma_debug_assert := $(or $(nv_rs_vma_rwsem_assert),$(and $(nv_rs_vma_legacy_assert),$(filter y,$(CONFIG_BUG))))
+nv_rs_vma_debug_assert := $(or $(nv_rs_vma_rwsem_assert),$(nv_rs_vma_legacy_assert))
 ifneq ($(shell grep -ls '^int __vma_start_write[^,]*, int state' $(nv_rs_vma_mmap_headers)),)
 nv_rs_uvm_vma_kind := state
 else ifeq ($(filter-out $(if $(nv_rs_vma_debug_assert),y),$(filter y,$(CONFIG_DEBUG_VM) $(CONFIG_LOCKDEP))),)
@@ -35,19 +35,22 @@ NV_RS_UVM_PLATFORM_CPPFLAGS += $(if $(shell grep -ls 'seqcount_t[[:space:]]*mm_l
 NV_RS_UVM_PLATFORM_CPPFLAGS += $(if $(filter rwsem,$(nv_rs_uvm_vma_kind)),-DNV_RS_UVM_VMA_RWSEM)
 NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|__vma_start_write|down_write|up_write
 nv_rs_vma_warn := $(or $(nv_rs_vma_rwsem_assert),$(and $(nv_rs_vma_legacy_assert),$(filter y,$(CONFIG_LOCKDEP))))
-ifneq ($(and $(nv_rs_vma_warn),$(filter y,$(CONFIG_BUG))),)
-nv_rs_uvm_warn := y
+ifneq ($(nv_rs_vma_warn),)
+nv_rs_uvm_warn := $(if $(filter y,$(CONFIG_BUG)),y)
 NV_RS_BRIDGE_FLAGS += --cfg nv_rs_vma_write_assert
 NV_RS_UVM_PLATFORM_CPPFLAGS += -DNV_RS_UVM_VMA_WRITE_ASSERT
 ifeq ($(CONFIG_LOCKDEP),y)
 NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|debug_locks|lock_is_held_type
 endif
 endif
-ifneq ($(and $(nv_rs_vma_legacy_assert),$(filter yy,$(CONFIG_DEBUG_VM)$(CONFIG_BUG))),)
-nv_rs_uvm_bug := y
+ifneq ($(and $(nv_rs_vma_legacy_assert),$(filter y,$(CONFIG_DEBUG_VM))),)
 NV_RS_BRIDGE_FLAGS += --cfg nv_rs_vma_legacy_debug
 NV_RS_UVM_PLATFORM_CPPFLAGS += -DNV_RS_UVM_VMA_LEGACY_DEBUG
 NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|dump_mm
+ifeq ($(CONFIG_GENERIC_BUG),y)
+nv_rs_uvm_bug := y
+NV_RS_BRIDGE_FLAGS += --cfg nv_rs_vma_legacy_bug_table
+endif
 endif
 endif
 endif

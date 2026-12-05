@@ -32,12 +32,16 @@ unsafe fn assert_mmap_write_locked(mm: *const u8) {
     #[cfg(all(not(CONFIG_LOCKDEP), not(CONFIG_PREEMPT_RT)))]
     let unlocked =
         unsafe { field.cast::<usize>().read_volatile() & b::NV_RS_MMAP_WRITER_BIT as usize == 0 };
+    #[cfg(nv_rs_uvm_warn)]
     if unlocked {
         warn_mmap_write_lock();
     }
+    // WARN_ON still evaluates its condition when CONFIG_BUG is disabled.
+    #[cfg(not(nv_rs_uvm_warn))]
+    let _ = unlocked;
 }
 
-#[cfg(nv_rs_vma_write_assert)]
+#[cfg(all(nv_rs_vma_write_assert, nv_rs_uvm_warn))]
 #[cold]
 #[inline(never)]
 #[allow(binary_asm_labels)] // The kernel supplies the warning label and its references.
@@ -69,7 +73,13 @@ unsafe fn bug_mmap_unlocked(mm: *const u8) -> ! {
 
     unsafe {
         dump_mm(mm.cast());
-        super::uvm_platform::bug_trap!()
+        #[cfg(nv_rs_vma_legacy_bug_table)]
+        super::uvm_platform::bug_trap!();
+        // Both architectures still execute BUG() when CONFIG_BUG is disabled.
+        #[cfg(all(not(nv_rs_vma_legacy_bug_table), target_arch = "x86_64"))]
+        core::arch::asm!("ud2", options(noreturn));
+        #[cfg(all(not(nv_rs_vma_legacy_bug_table), target_arch = "aarch64"))]
+        core::arch::asm!("brk {imm}", imm = const b::NV_RS_BUG_BRK_IMM, options(noreturn));
     }
 }
 

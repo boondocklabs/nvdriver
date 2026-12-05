@@ -32,11 +32,11 @@ mod uvm_mmio_trace;
 #[cfg(nv_rs_uvm_alloc_profile)]
 mod uvm_alloc_profile;
 
-#[cfg(any(nv_rs_uvm_warn, nv_rs_vma_legacy_debug))]
+#[cfg(any(nv_rs_uvm_warn, nv_rs_vma_legacy_bug_table))]
 mod uvm_warn;
-#[cfg(nv_rs_vma_legacy_debug)]
+#[cfg(nv_rs_vma_legacy_bug_table)]
 pub(super) use uvm_warn::bug_trap;
-#[cfg(any(nv_rs_uvm_warn, nv_rs_vma_legacy_debug))]
+#[cfg(any(nv_rs_uvm_warn, nv_rs_vma_legacy_bug_table))]
 pub(super) use uvm_warn::{concat_warn_asm, emit_trap, trap_at_caller, warn_asm};
 #[cfg(nv_rs_uvm_warn)]
 pub(super) use uvm_warn::warn_trap;

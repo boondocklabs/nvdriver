@@ -55,14 +55,14 @@ macro_rules! warn_trap {
     };
 }
 
-#[cfg(nv_rs_vma_legacy_debug)]
+#[cfg(nv_rs_vma_legacy_bug_table)]
 macro_rules! bug_trap {
     () => {
         $crate::uvm_platform::trap_at_caller!("NV_RS_UVM_BUG_ASM", 0, options(noreturn))
     };
 }
 
-#[cfg(nv_rs_vma_legacy_debug)]
+#[cfg(nv_rs_vma_legacy_bug_table)]
 pub(crate) use bug_trap;
 #[cfg(nv_rs_uvm_warn)]
 pub(crate) use warn_trap;
