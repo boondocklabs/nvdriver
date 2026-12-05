@@ -41,11 +41,17 @@ fn page_array() -> usize {
 
 // The EDU fixture builds for x86-64. Read Linux's linear map and sparse
 // page array directly to obtain expectations without calling the UVM helpers.
-fn page_for_address(cpu: *mut c_void) -> *mut b::page {
+#[no_mangle]
+extern "C" fn vm_edu_linear_physical(cpu: *mut c_void) -> usize {
     #[cfg(CONFIG_DEBUG_VIRTUAL)]
     let phys = unsafe { __phys_addr(cpu.addr()) };
     #[cfg(not(CONFIG_DEBUG_VIRTUAL))]
     let phys = cpu.addr() - linear_map();
+    phys
+}
+
+fn page_for_address(cpu: *mut c_void) -> *mut b::page {
+    let phys = vm_edu_linear_physical(cpu);
     ptr::with_exposed_provenance_mut(page_array() + (phys >> PAGE_SHIFT) * size_of::<b::page>())
 }
 

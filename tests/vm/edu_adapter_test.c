@@ -8,8 +8,6 @@
 #include <linux/jiffies.h>
 #include <linux/iommu.h>
 #include <linux/mm.h>
-#include <linux/mman.h>
-#include <linux/uaccess.h>
 #include <linux/slab.h>
 #include <linux/mm.h>
 #include <linux/kthread.h>
@@ -18,7 +16,6 @@
 #include <linux/fdtable.h>
 #include <linux/interrupt.h>
 #include <linux/string.h>
-#include <linux/dma-buf.h>
 #include <linux/err.h>
 #include "rmapi_node.h"
 #include "registry_adapter.h"
@@ -32,38 +29,16 @@
 #include "event_work_adapter.h"
 #include "system_memory_bridge.h"
 #include "rom_fw_test.h"
-#include "rom_acpi_adapter.h"
 #include <linux/acpi.h>
 #include "fault_word_test.h"
 #include "uvm_node.h"
-#include "nv_rs_kms_abi.h"
-#include "dmabuf_p2p.h"
 #include <linux/version.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
 #include <linux/unaligned.h>
 #else
 #include <asm/unaligned.h>
 #endif
-extern int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
-                                  struct nv_rs_modeset_dma_buf *out);
-extern void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf);
-void *nv_rs_uvm_kvzalloc(size_t size);
-void nv_rs_uvm_kvfree(void *ptr);
-extern void nv_rs_uvm_dma_lock_init(void);
-extern void nv_rs_uvm_drain_cpu_dma_ht(void);
-extern u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu);
-extern u64 nv_rs_uvm_cpu_to_phys(void *cpu);
-extern int nv_rs_uvm_alloc_pt_page(u64 *phys, void **cpu);
-extern void nv_rs_uvm_free_pt_page(void *cpu);
-extern void nv_rs_uvm_write32(void *cpu, u32 offset, u32 value);
-extern void nv_rs_uvm_write64(void *cpu, u32 offset, u64 value);
-extern struct page *nv_rs_uvm_dma_page_get(void *cpu);
-extern void nv_rs_uvm_dma_page_put(struct page *page);
-extern void nv_rs_uvm_unmap_cpu_dma(void *cpu);
-extern int nv_rs_uvm_alloc_pt_page_for_dev(void *, u64 *, void **);
-extern void nv_rs_uvm_free_pt_page_for_dev(void *, void *, u64);
-extern int nv_rs_uvm_alloc_fault_ring(u32, u64 *, void **, void **, u32 *);
-extern void nv_rs_uvm_free_fault_ring(void *, void *, u64);
+extern u32 vm_edu_pci_memory_checks(struct pci_dev *, struct nv_rs_pci *, u32);
 extern size_t vm_rust_backing_size(void);
 extern size_t vm_rust_backing_align(void);
 extern int vm_rust_backing(struct nv_rs_pci *, void *, size_t);
@@ -417,12 +392,6 @@ static noinline void gsp_services_check(struct nv_rs_pci *pci, struct pci_dev *p
 int vm_edu_probe(struct pci_dev*pdev,const struct pci_device_id*id)
 {
  struct nv_rs_pci *pci;struct vm_irq_report irq_report;
- struct nv_rs_modeset_dma_buf kms_dma;
- struct nv_rs_p2p_page_table *p2p_table;
- struct dma_buf *bar1_buf;
- struct dma_buf_attachment *bar1_attachment;
- struct sg_table *bar1_sgt;
- struct resource bar1_saved;
  void *rust_storage; size_t rust_size; int rust_checks;
  struct nv_rs_vm_fw_result fw;struct nv_rs_vm_fw_pending fw_pending;
  struct nv_rs_vm_fault_words fault_words;
@@ -431,78 +400,8 @@ int vm_edu_probe(struct pci_dev*pdev,const struct pci_device_id*id)
  CHECK(pci_metadata_matches(pdev,pci));
  checks += vm_registry_native_check();
  gsp_services_check(pci, pdev);
- {
-  u32 status=0xcafe;
-  u8 byte=0x5a;
-  CHECK(nv_rs_rom_acpi_read(pci,0,1,&byte,NULL)==-EINVAL);
-  CHECK(!nv_rs_rom_acpi_read(NULL,0,1,NULL,&status) && status==0x3d);
-  CHECK(!nv_rs_rom_acpi_read(NULL,0,4097,&byte,&status) && status==0x1f);
-  CHECK(nv_rs_rom_acpi_read(NULL,0,1,&byte,&status)==-ENODEV && status==0x1f);
-  /* EDU has no firmware ROM method. Confirm the status and preserve output. */
-  CHECK(!nv_rs_rom_acpi_read(pci,0,1,&byte,&status) && byte==0x5a &&
-        status==(IS_ENABLED(CONFIG_ACPI)?(ACPI_HANDLE(&pdev->dev)?0xffff:0x1f):0x56));
- }
- {
-  u64 dma_addr;
-  void *cpu, *dev;
-  u32 entries;
-
-  CHECK(nv_rs_uvm_alloc_pt_page_for_dev(&pdev->dev, NULL, &cpu) == -EINVAL);
-  CHECK(!nv_rs_uvm_alloc_pt_page_for_dev(&pdev->dev, &dma_addr, &cpu));
-  CHECK(cpu && !memchr_inv(cpu, 0, PAGE_SIZE));
-  nv_rs_uvm_free_pt_page_for_dev(&pdev->dev, cpu, dma_addr);
-  CHECK(nv_rs_uvm_alloc_fault_ring(U32_MAX, NULL, &cpu, &dev, &entries) == -EINVAL);
-  CHECK(!nv_rs_uvm_alloc_fault_ring(U32_MAX, &dma_addr, &cpu, &dev, &entries));
-  CHECK(cpu && !dev && entries == (4 * PAGE_SIZE) / 32);
-  CHECK(dma_addr == virt_to_phys(cpu) && !memchr_inv(cpu, 0, 4 * PAGE_SIZE));
-  nv_rs_uvm_free_fault_ring(dev, cpu, dma_addr);
-  cpu = nv_rs_uvm_kvzalloc(0);
-  CHECK(cpu == ZERO_SIZE_PTR);
-  nv_rs_uvm_kvfree(cpu);
- }
- CHECK(nv_rs_modeset_dma_alloc(1,0,&kms_dma)==-EINVAL);
- CHECK(nv_rs_modeset_dma_alloc(1,(64ULL<<20)+1,&kms_dma)==-EINVAL);
- CHECK(!nv_rs_modeset_dma_alloc(1,4097,&kms_dma));
- CHECK(kms_dma.cpu_va&&kms_dma.os_handle);
- CHECK(kms_dma.size==8192);
- CHECK(!memchr_inv(kms_dma.cpu_va,0,kms_dma.size));
- nv_rs_modeset_dma_free(&kms_dma);
- bar1_saved=pdev->resource[1];
- pdev->resource[1].start=0x100000000ULL;
- pdev->resource[1].end=0x1000fffffULL;
- CHECK(nv_rs_p2p_get_pages(NULL,0,0x10000,&p2p_table)==-EINVAL);
- CHECK(nv_rs_p2p_get_pages(pdev,0,1,&p2p_table)==-EINVAL);
- CHECK(nv_rs_p2p_get_pages(pdev,0x100000,0x10000,&p2p_table)==-ERANGE);
- CHECK(!nv_rs_p2p_get_pages(pdev,0x10000,0x20000,&p2p_table));
- CHECK(p2p_table->version==0x10000&&p2p_table->page_size==0x10000&&p2p_table->entries==2);
- CHECK(p2p_table->pages&&p2p_table->pages[0]&&p2p_table->pages[1]);
- CHECK(p2p_table->pages[0]->physical_address==0x100010000ULL&&
-       p2p_table->pages[1]->physical_address==0x100020000ULL);
- CHECK(!nv_rs_p2p_put_pages(p2p_table));
- CHECK(nv_rs_p2p_free_page_table(NULL)==-EINVAL);
- bar1_buf=nv_rs_dmabuf_export_bar1(pdev,1,0x1000);
- CHECK(IS_ERR(bar1_buf)&&PTR_ERR(bar1_buf)==-EINVAL);
- bar1_buf=nv_rs_dmabuf_export_bar1(pdev,0x100000,0x1000);
- CHECK(IS_ERR(bar1_buf)&&PTR_ERR(bar1_buf)==-ERANGE);
- bar1_buf=nv_rs_dmabuf_export_bar1(pdev,0x10000,0x20000);
- CHECK(!IS_ERR_OR_NULL(bar1_buf));
- CHECK(bar1_buf->size==0x20000);
- dma_buf_put(bar1_buf);
- pdev->resource[1].start=pdev->resource[0].start;
- pdev->resource[1].end=pdev->resource[1].start+0xfffff;
- bar1_buf=nv_rs_dmabuf_export_bar1(pdev,0,0x1000);
- CHECK(!IS_ERR_OR_NULL(bar1_buf));
- bar1_attachment=dma_buf_attach(bar1_buf,&pdev->dev);
- CHECK(!IS_ERR_OR_NULL(bar1_attachment));
- bar1_sgt=dma_buf_map_attachment(bar1_attachment,DMA_BIDIRECTIONAL);
- CHECK(!IS_ERR_OR_NULL(bar1_sgt));
- CHECK(bar1_sgt->nents==1&&bar1_sgt->sgl&&sg_dma_len(bar1_sgt->sgl)==0x1000);
- dma_buf_unmap_attachment(bar1_attachment,bar1_sgt,DMA_BIDIRECTIONAL);
- dma_buf_detach(bar1_buf,bar1_attachment);
- dma_buf_put(bar1_buf);
- pdev->resource[1]=bar1_saved;
- CHECK(!kms_dma.cpu_va&&!kms_dma.os_handle&&!kms_dma.dma_addr&&!kms_dma.size);
- nv_rs_modeset_dma_free(&kms_dma);
+ checks += vm_edu_pci_memory_checks(pdev, pci,
+    IS_ENABLED(CONFIG_ACPI) ? (ACPI_HANDLE(&pdev->dev) ? 0xffff : 0x1f) : 0x56);
  CHECK(!nv_rs_pci_read32(pci,0,&value));CHECK((value&0xff)==0xed);
  CHECK(!nv_rs_pci_bar0_fill32(pci,4,0x12345678,1));CHECK(!nv_rs_pci_read32(pci,4,&value));CHECK(value==~0x12345678U);
  CHECK(scheduling_context_transitions());
