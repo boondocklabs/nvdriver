@@ -15,6 +15,9 @@ use kernel::{bindings, ffi::c_ulong, static_lock_class, types::Opaque};
 mod bars;
 use bars::{Mapping, Windows};
 
+#[cfg(nv_rs_pci_edu)]
+mod edu_pci_config;
+
 const EINVAL: i32 = -(bindings::EINVAL as i32);
 const ENODEV: i32 = -(bindings::ENODEV as i32);
 const EBUSY: i32 = -(bindings::EBUSY as i32);

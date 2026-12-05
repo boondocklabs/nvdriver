@@ -25,6 +25,7 @@ nvidia_rs-y += nvidia/rmapi_cpu_native.o nvidia/pci_adapter_native.o \
     nvidia/scheduling_native.o nvidia/uvm_page_native.o
 RUSTFLAGS_nvidia/scheduling_native.o += --check-cfg='cfg(CONFIG_HAS_SEPARATE_PREEMPT_RESCHED_BITS, CONFIG_SMP, CONFIG_XEN_PV, CONFIG_MITIGATION_RETPOLINE, CONFIG_PREEMPT_RT)'
 RUSTFLAGS_nvidia/pci_adapter_native.o += $(NV_RS_PCI_RUST_FLAGS)
+RUSTFLAGS_nvidia/gsp_native.o += --check-cfg='cfg(nv_rs_gsp_edu)'
 RUSTFLAGS_nvidia/hwmon_native.o += $(NV_RS_HWMON_RUST_FLAGS) --check-cfg='cfg(nv_rs_hwmon_guest)'
 RUSTFLAGS_nvidia/uvm_page_native.o += $(NV_RS_PAGE_LAYOUT_RUST_FLAGS) --check-cfg='cfg(CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP, CONFIG_DEBUG_PAGE_REF, CONFIG_DEBUG_VM, CONFIG_DEBUG_VIRTUAL, CONFIG_DEBUG_BUGVERBOSE, CONFIG_GENERIC_BUG, CONFIG_JUMP_LABEL)'
 RUSTFLAGS_dma_native.o += --check-cfg='cfg(nv_rs_dma_guest)'

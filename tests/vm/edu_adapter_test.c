@@ -26,7 +26,6 @@
 #include "gpu_owner.h"
 #include "event_work_adapter.h"
 #include "system_memory_bridge.h"
-#include <linux/acpi.h>
 #include "uvm_node.h"
 #include <linux/version.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
@@ -54,14 +53,7 @@ extern int vm_nano_timer(void *);
 extern int vm_os_event(void *);
 extern int vm_device_software(void *, struct nv_rs_pci *);
 extern int vm_first_open_cpu_state(void *);
-int vm_pci_power_usage(struct nv_rs_pci *pci)
-{
-#ifdef CONFIG_PM
-    return atomic_read(&nv_rs_pci_device(pci)->power.usage_count);
-#else
-    return 0;
-#endif
-}
+extern int vm_pci_power_usage(struct nv_rs_pci *pci);
 extern int vm_software_manager_init(void);
 extern void nv_rs_software_manager_lock_init(void);
 extern bool nv_rs_clock_store_process_context(void);
@@ -113,13 +105,6 @@ static int open_fixture_node(const char *name)
  struct file *file=filp_open(name,O_RDONLY,0);
  if (IS_ERR(file)) return PTR_ERR(file);
  filp_close(file,NULL);
- return 0;
-}
-int vm_verify_open_irq(struct nv_rs_pci *pci, u32 mode)
-{
- struct pci_dev *pdev=to_pci_dev(nv_rs_pci_device(pci));
- if (mode!=vm_edu_irq_allowed() || !irq_has_action(pdev->irq)) return -EIO;
- if (pdev->msi_enabled!=(mode==NV_RS_IRQ_MSI)) return -EIO;
  return 0;
 }
 static void gpu_lifetime(struct nv_rs_pci *pci)
@@ -280,101 +265,6 @@ bool vm_edu_scheduling_context_transitions(void)
     preempt_enable();
 
     return process && irq_disabled && bh_disabled && preempt_disabled;
-}
-
-bool vm_edu_pci_metadata_matches(struct pci_dev *pdev, struct nv_rs_pci *lease);
-bool vm_edu_pci_metadata_matches(struct pci_dev *pdev, struct nv_rs_pci *lease)
-{
-    u32 domain = pci_domain_nr(pdev->bus), bus = pdev->bus->number;
-    u32 slot = PCI_SLOT(pdev->devfn), fn = PCI_FUNC(pdev->devfn);
-    u32 value;
-    u64 mapped, physical, bytes;
-    bool present;
-    int usage, elevated;
-
-    if (nv_rs_pci_bar0_info(lease, &mapped, &physical, &bytes) || !mapped ||
-        physical != pci_resource_start(pdev, 0) || bytes != pci_resource_len(pdev, 0))
-        return false;
-    if (nv_rs_pci_read_config32(lease, domain, bus, slot, fn, 0, &value) ||
-        value != ((u32)pdev->device << 16 | pdev->vendor))
-        return false;
-    if (nv_rs_pci_function_present(lease, domain, bus, slot, fn, &present) || !present)
-        return false;
-    if (nv_rs_pci_function_present(lease, domain, bus, 32, fn, &present) != -EINVAL ||
-        present)
-        return false;
-    if (nv_rs_pci_read_config32(lease, domain, bus, slot, fn, 0x1000, &value) != -ERANGE ||
-        value)
-        return false;
-
-    usage = vm_pci_power_usage(lease);
-    nv_rs_pci_pm_resume_enter(lease);
-    if (nv_rs_pci_power_get(lease)) {
-        nv_rs_pci_pm_resume_leave(lease);
-        return false;
-    }
-    elevated = vm_pci_power_usage(lease);
-    nv_rs_pci_power_put(lease);
-    nv_rs_pci_pm_resume_leave(lease);
-#ifdef CONFIG_PM
-    if (elevated != usage + 1)
-        return false;
-#else
-    if (elevated != usage)
-        return false;
-#endif
-    return vm_pci_power_usage(lease) == usage;
-}
-
-struct gsp_test_pci_info {
- u64 bar[6], bar_len[6];
- u32 io_bars;
- u16 vendor, device, subsystem_vendor, subsystem_device;
- u8 revision, flr_supported, bar0_64b, behind_bridge;
- u32 dev_id;
- u64 max_user_va, page_size;
- u32 domain, link_cap;
- u8 is_passthru, padding[7];
-};
-extern int nv_rs_ga10x_pci_info(struct nv_rs_pci *, struct gsp_test_pci_info *);
-extern int nv_rs_ga10x_cfg_read32(struct nv_rs_pci *, u32, u32 *);
-extern void nv_rs_ga10x_fill_acpi_sysinfo(struct nv_rs_pci *, u8 *, u32);
-extern u64 nv_rs_os_cpu_clock(u32);
-extern bool nv_rs_ga10x_route_trace(void);
-
-void vm_edu_gsp_services_check(struct nv_rs_pci *pci, struct pci_dev *pdev);
-void vm_edu_gsp_services_check(struct nv_rs_pci *pci, struct pci_dev *pdev)
-{
- struct gsp_test_pci_info info;
- u32 id;
- u8 image[0x3a8];
-
- CHECK(nv_rs_ga10x_route_trace());
- CHECK(!nv_rs_ga10x_pci_info(pci, &info));
- CHECK(info.vendor == pdev->vendor && info.device == pdev->device &&
-       info.dev_id == pci_dev_id(pdev));
- CHECK(info.bar[0] == pci_resource_start(pdev, 0) &&
-       info.bar_len[0] == pci_resource_len(pdev, 0));
- CHECK(info.domain == pci_domain_nr(pdev->bus) &&
-       info.max_user_va == TASK_SIZE && info.page_size == PAGE_SIZE);
- CHECK(!nv_rs_ga10x_cfg_read32(pci, PCI_VENDOR_ID, &id) &&
-       id == (pdev->vendor | (u32)pdev->device << 16));
- CHECK(nv_rs_os_cpu_clock(1) > 0 && nv_rs_os_cpu_clock(3) > 0 &&
-       nv_rs_os_cpu_clock(4) == 0);
- CHECK(IS_ENABLED(CONFIG_X86) ? nv_rs_os_cpu_clock(2) > 0 : nv_rs_os_cpu_clock(2) == 0);
- memset(image, 0xa5, sizeof(image));
- nv_rs_ga10x_fill_acpi_sysinfo(pci, image, sizeof(image) - 1);
- CHECK(!memchr_inv(image, 0xa5, sizeof(image)));
- memset(image, 0, sizeof(image));
- nv_rs_ga10x_fill_acpi_sysinfo(pci, image, sizeof(image));
- CHECK(image[0x380] == nv_rs_pci_gsp_is_primary(pci));
-}
-
-u32 vm_edu_expected_rom_status(struct pci_dev *pdev);
-u32 vm_edu_expected_rom_status(struct pci_dev *pdev)
-{
-    return IS_ENABLED(CONFIG_ACPI) ?
-           (ACPI_HANDLE(&pdev->dev) ? 0xffff : 0x1f) : 0x56;
 }
 
 struct vm_lifetime_report {

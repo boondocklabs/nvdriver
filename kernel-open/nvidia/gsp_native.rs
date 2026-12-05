@@ -9,6 +9,9 @@ use core::{
 };
 use kernel::{bindings, ffi::c_char, module_param::KernelParam, task::Task};
 
+#[cfg(nv_rs_gsp_edu)]
+mod edu_gsp_services;
+
 unsafe extern "C" {
     fn nv_rs_pci_device(pci: *mut c_void) -> *mut c_void;
     fn nv_rs_pci_pdev(pci: *mut c_void) -> *mut c_void;

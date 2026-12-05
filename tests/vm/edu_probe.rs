@@ -36,7 +36,7 @@ unsafe extern "C" {
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_bar0_fill32(pci: *mut c_void, offset: u64, value: u32, count: u32) -> i32;
     fn vm_edu_pci_metadata_matches(dev: *mut b::pci_dev, pci: *mut c_void) -> bool;
-    fn vm_edu_gsp_services_check(pci: *mut c_void, dev: *mut b::pci_dev);
+    fn vm_edu_gsp_services_check(pci: *mut c_void, dev: *mut b::pci_dev) -> u32;
     fn vm_edu_expected_rom_status(dev: *mut b::pci_dev) -> u32;
     fn vm_edu_pci_memory_checks(dev: *mut b::pci_dev, pci: *mut c_void, rom_status: u32) -> u32;
     fn vm_edu_scheduling_context_transitions() -> bool;
@@ -93,7 +93,7 @@ unsafe extern "C" fn vm_edu_probe(pdev: *mut b::pci_dev, _: *const b::pci_device
         check!(checks, nv_rs_pci_open(pdev, &mut pci) == 0);
         check!(checks, vm_edu_pci_metadata_matches(pdev, pci));
         checks += vm_registry_native_check();
-        vm_edu_gsp_services_check(pci, pdev);
+        checks += vm_edu_gsp_services_check(pci, pdev);
         checks += vm_edu_pci_memory_checks(pdev, pci, vm_edu_expected_rom_status(pdev));
 
         let mut value = 0;
