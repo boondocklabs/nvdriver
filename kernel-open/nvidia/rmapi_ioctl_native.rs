@@ -36,6 +36,7 @@ mod rmapi_dmabuf;
 mod arm64_page_protection;
 mod page_layout;
 mod rmapi_system_view;
+mod rmapi_external;
 mod rmapi_pages;
 mod rmapi_host_dma;
 mod rmapi_pins;

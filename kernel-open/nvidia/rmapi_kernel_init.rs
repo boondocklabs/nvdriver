@@ -192,6 +192,11 @@ unsafe extern "C" fn nv_rs_rmapi_node_init() -> i32 {
             b::kvfree(state);
             return status;
         }
+        let status = super::rmapi_external::init();
+        if status != 0 {
+            b::kvfree(state);
+            return status;
+        }
         super::rmapi_globals::init();
         configure(state);
         #[cfg(not(nv_rs_rmapi_edu))]
@@ -200,6 +205,7 @@ unsafe extern "C" fn nv_rs_rmapi_node_init() -> i32 {
         let status = b::misc_register(&raw mut CONTROL);
         if status != 0 {
             ptr::write(&raw mut nv_rs_rmapi_state, ptr::null_mut());
+            super::rmapi_external::drain();
             b::kvfree(state);
             return status;
         }
@@ -247,6 +253,7 @@ unsafe extern "C" fn nv_rs_rmapi_node_exit() {
         nv_rs_gpu_nice_join();
         drain_allocations();
         nv_rs_rmapi_close(state, u64::MAX);
+        super::rmapi_external::drain();
         nv_rs_rmapi_pool_exit();
         b::kvfree(state);
         ptr::write(&raw mut nv_rs_rmapi_state, ptr::null_mut());

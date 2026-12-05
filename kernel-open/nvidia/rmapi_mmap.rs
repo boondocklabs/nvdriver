@@ -147,7 +147,7 @@ unsafe fn map_ram(vma: *mut b::vm_area_struct, mapping: FileMapping, start: usiz
     };
     unsafe {
         let allocation = mapping.allocation.cast::<Allocation>();
-        if allocation.is_null() || end > (*allocation).count {
+        if allocation.is_null() || !(*allocation).external.is_null() || end > (*allocation).count {
             return ERANGE;
         }
         let cache = if !(*allocation).kernel_uc {

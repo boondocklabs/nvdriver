@@ -46,6 +46,54 @@ unsafe fn allocate_page(ctx: *mut c_void) -> Backing {
     }
 }
 
+unsafe fn platform_device(pci: *mut c_void) {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    let mut mask = (1u64 << 40) - 1;
+    let mut dev = bindings::device {
+        dma_mask: &mut mask,
+        coherent_dma_mask: mask,
+        refs: AtomicU32::new(0),
+    };
+    let mut ctx = ptr::dangling_mut::<c_void>();
+    let refs = |dev: &bindings::device| dev.refs.load(Ordering::Relaxed);
+    unsafe {
+        assert_eq!(nv_rs_dma_context_create_dev(&mut dev, 40, ptr::null_mut()), EINVAL);
+        assert_eq!(nv_rs_dma_context_create_dev(ptr::null_mut(), 40, &mut ctx), ENODEV);
+        assert!(ctx.is_null());
+        for (bits, status) in [(0, EINVAL), (65, EINVAL), (41, ERANGE)] {
+            assert_eq!(nv_rs_dma_context_create_dev(&mut dev, bits, &mut ctx), status);
+            assert!(ctx.is_null());
+            assert_eq!(refs(&dev), 0);
+        }
+        dev.coherent_dma_mask = (1u64 << 32) - 1;
+        assert_eq!(nv_rs_dma_context_create_dev(&mut dev, 40, &mut ctx), ERANGE);
+        dev.coherent_dma_mask = mask;
+        dev.dma_mask = ptr::null_mut();
+        assert_eq!(nv_rs_dma_context_create_dev(&mut dev, 40, &mut ctx), EINVAL);
+        assert_eq!(refs(&dev), 0);
+        dev.dma_mask = &mut mask;
+
+        assert_eq!(nv_rs_dma_context_create_dev(&mut dev, 40, &mut ctx), 0);
+        assert_eq!(refs(&dev), 1);
+        fixture_dma_set_removed(pci, true);
+        let backing = allocate_page(ctx);
+        fixture_dma_set_removed(pci, false);
+        assert_eq!(nv_rs_dma_context_close(ctx), EBUSY);
+        assert_eq!(refs(&dev), 1);
+        assert_eq!(nv_rs_dma_release(ctx, &backing), 0);
+        assert_eq!(nv_rs_dma_context_close(ctx), 0);
+        assert_eq!(refs(&dev), 0);
+
+        assert_eq!(nv_rs_dma_context_create_dev(&mut dev, 32, &mut ctx), 0);
+        let _ = allocate_page(ctx);
+        let mut freed = 0;
+        assert_eq!(nv_rs_dma_context_force_close(ctx, &mut freed), 0);
+        assert_eq!(freed, 1);
+        assert_eq!(refs(&dev), 0);
+        assert_eq!((fixture_dma_ref_count(pci), fixture_dma_user_count(pci)), (1, 0));
+    }
+}
+
 unsafe fn lease_negotiation(pci: *mut c_void) {
     unsafe {
         let first = open_context(pci);
@@ -402,6 +450,7 @@ fn native_adapter_exercises_allocation_tokens_copies_barriers_and_teardown() {
         let pci = fixture_pci_create();
         assert!(!pci.is_null());
         lease_negotiation(pci);
+        platform_device(pci);
         lifecycle(pci);
         failures(pci);
         copy_and_cross_context(pci);

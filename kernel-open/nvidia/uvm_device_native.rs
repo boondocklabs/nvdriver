@@ -8,7 +8,7 @@ use core::{
     ptr,
 };
 use kernel::{
-    alloc::{flags::GFP_KERNEL, KBox},
+    alloc::{flags::GFP_KERNEL_ACCOUNT, KBox},
     bindings,
     ffi::{c_int, c_long, c_uint, c_ulong},
     mm::virt::{flags, VmaNew},
@@ -203,7 +203,7 @@ unsafe extern "C" fn open(_: *mut bindings::inode, file: *mut bindings::file) ->
     let Some(state) = Buffer::new(size) else {
         return -(bindings::ENOMEM as i32);
     };
-    let Ok(handle) = KBox::new(state, GFP_KERNEL) else {
+    let Ok(handle) = KBox::new(state, GFP_KERNEL_ACCOUNT) else {
         return -(bindings::ENOMEM as i32);
     };
     // SAFETY: The buffer matches the required size and alignment.

@@ -209,6 +209,17 @@ unsafe fn map_pages(
         if end > (*allocation).count {
             return Err(INVALID_ARGUMENT);
         }
+        let external = (*allocation).external;
+        if !external.is_null() {
+            if (*external).gpu != gpu_id {
+                return Err(INVALID_ARGUMENT);
+            }
+            for offset in 0..count {
+                out.add(offset as usize)
+                    .write(super::rmapi_external::address(external, start.wrapping_add(offset)));
+            }
+            return Ok(());
+        }
         if device.is_null() {
             for offset in 0..count {
                 let index = start.wrapping_add(offset);

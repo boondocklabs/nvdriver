@@ -75,6 +75,18 @@ pub(super) mod bindings {
     pub(in super::super) struct device {
         pub(in super::super) dma_mask: *mut u64,
         pub(in super::super) coherent_dma_mask: u64,
+        pub(in super::super) refs: core::sync::atomic::AtomicU32,
+    }
+
+    pub(in super::super) unsafe fn get_device(dev: *mut device) -> *mut device {
+        unsafe { (*dev).refs.fetch_add(1, core::sync::atomic::Ordering::Relaxed) };
+        dev
+    }
+
+    pub(in super::super) unsafe fn put_device(dev: *mut device) {
+        if !dev.is_null() {
+            assert!(unsafe { (*dev).refs.fetch_sub(1, core::sync::atomic::Ordering::Relaxed) } > 0);
+        }
     }
 
     unsafe extern "C" {

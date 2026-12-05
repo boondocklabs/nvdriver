@@ -27,6 +27,12 @@ const PAGE: u64 = bindings::PAGE_SIZE as u64;
 const NO_SCANOUT: u32 = 1;
 
 unsafe extern "C" {
+    fn nv_rs_rmapi_register_external_sgt(
+        client: u32, device: u32, handle: u32, gpu: u32,
+        table: *const bindings::sg_table, size: u64,
+        release: Option<unsafe extern "C" fn(*mut c_void)>, private: *mut c_void,
+        owner: *mut bindings::module,
+    ) -> i32;
     fn kms_next_handle() -> u64;
     fn nv_rs_modeset_max_alloc_mb() -> u32;
     fn kms_rm_alloc_sized(
@@ -546,4 +552,46 @@ pub(super) fn export_fd(display: &Display, memory: &Memory, fd: u32) -> i32 {
     } else {
         EINVAL
     }
+}
+
+pub(super) struct ExternalRelease {
+    pub(super) callback: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub(super) private: *mut c_void,
+    pub(super) owner: *mut bindings::module,
+}
+
+impl Drop for ExternalRelease {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(release) = self.callback {
+                release(self.private);
+            }
+            if !self.owner.is_null() {
+                bindings::module_put(self.owner);
+            }
+        }
+    }
+}
+
+pub(super) fn export_external_sgt(
+    display: &Display, table: *const bindings::sg_table, size: u64, fd: u32, release: ExternalRelease,
+) -> i32 {
+    if display.h_client == 0 || table.is_null() || size == 0 || size & (PAGE - 1) != 0 {
+        return EINVAL;
+    }
+    let handle = MEMORY_BASE + (unsafe { kms_next_handle() } as u32 & 0xffff);
+    let status = unsafe {
+        nv_rs_rmapi_register_external_sgt(
+            display.h_client, DEVICE, handle, display.gpu_id,
+            table, size, release.callback, release.private, release.owner,
+        )
+    };
+    if status != 0 {
+        return status;
+    }
+    core::mem::forget(release);
+    let mut packet = [1, DEVICE, DEVICE, handle, fd, 0];
+    let status = control(display, RM_EXPORT, &mut packet);
+    unsafe { kms_rm_free(display.h_client, DEVICE, handle) };
+    if status == 0 { 0 } else { EINVAL }
 }

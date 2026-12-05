@@ -879,6 +879,10 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_gem_export_nvkms_memory(
     })())
 }
 
+unsafe extern "C" fn release_exported_gem(private: *mut c_void) {
+    unsafe { put_object(private.cast()) };
+}
+
 pub(super) unsafe extern "C" fn nv_rs_ioctl_gem_export_dmabuf_memory(
     dev: *mut b::drm_device,
     data: *mut c_void,
@@ -887,17 +891,28 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_gem_export_dmabuf_memory(
     ioctl_result((|| unsafe {
         let _access = DeviceAccess::enter(dev)?;
         let p = &*data.cast::<Export>();
+        if p.pad != 0 {
+            return Err(EINVAL);
+        }
         let gem = GemRef::lookup(file, p.handle)?;
         let table = (*gem.0).import_sgt;
         let device = (*dev).dev_private.cast::<Device>();
-        if (*gem.0).kind != DMABUF || p.params == 0 || p.params_size != 4 ||
+        let object = gem.0.cast::<b::drm_gem_object>();
+        let size = (*object).size as u64;
+        if size == 0 || size & (b::PAGE_SIZE as u64 - 1) != 0 || (*gem.0).kind != DMABUF || p.params == 0 || p.params_size != 4 ||
             (*device).kms.is_null() || table.is_null() || (*table).sgl.is_null()
         {
             return Err(EINVAL);
         }
-        let _ = copy_user::<4>(p.params)?;
-        // The RM export needs its own reference to the imported DMA-BUF attachment.
-        Err(EOPNOTSUPP)
+        let fd = u32::from_ne_bytes(copy_user::<4>(p.params)?);
+        let export = super::ops().export_dmabuf_sgt_fd.ok_or(EOPNOTSUPP)?;
+        let owner = &raw mut b::__this_module;
+        if !b::try_module_get(owner) {
+            return Err(-(b::ENODEV as i32));
+        }
+        // The backend consumes the GEM reference and module pin on every path.
+        core::mem::forget(gem);
+        Ok(export((*device).kms, table, size, fd, Some(release_exported_gem), object.cast(), owner))
     })())
 }
 

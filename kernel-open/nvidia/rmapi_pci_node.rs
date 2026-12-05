@@ -41,6 +41,7 @@ struct Gpu {
     subsystem: u16,
     revision: u8,
     boot0: u32,
+    pci_class: u32,
 }
 
 #[allow(improper_ctypes)]
@@ -138,7 +139,7 @@ impl Gpu {
                 vendor: (*pdev).vendor, device: (*pdev).device, irq: (*pdev).irq,
                 bar0, bar0_size, bar1, bar1_size, bar2, bar2_size,
                 subsystem_vendor: (*pdev).subsystem_vendor, subsystem: (*pdev).subsystem_device,
-                revision: (*pdev).revision, boot0,
+                revision: (*pdev).revision, boot0, pci_class: (*pdev).class,
             }
         }
     }
@@ -271,7 +272,7 @@ unsafe extern "C" fn nv_rs_rmapi_platform_add(
         domain: PLATFORM_ADDRESS.domain, bus: PLATFORM_ADDRESS.bus, slot: PLATFORM_ADDRESS.slot,
         function: PLATFORM_ADDRESS.function, reserved: 0, vendor: 0x10de, device: chip, irq,
         bar0, bar0_size, bar1, bar1_size, bar2: 0, bar2_size: 0, subsystem_vendor: 0x10de,
-        subsystem: chip, revision: boot0 as u8, boot0,
+        subsystem: chip, revision: boot0 as u8, boot0, pci_class: 0,
     };
     unsafe { add_gpu(&PLATFORM_ADDRESS, &gpu, &Registration {
         device, pdev: ptr::null_mut(), dma_bits, reader: Some(reader), cookie,

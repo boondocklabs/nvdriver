@@ -307,6 +307,16 @@ unsafe extern "C" fn export_memory_fd(raw: *mut KmsDevice, memory: *mut Memory, 
     memory::export_fd(&device.display, memory, fd)
 }
 
+unsafe extern "C" fn export_dmabuf_sgt_fd(
+    raw: *mut KmsDevice, table: *const bindings::sg_table, size: u64, fd: u32,
+    callback: Option<unsafe extern "C" fn(*mut c_void)>, private: *mut c_void,
+    owner: *mut bindings::module,
+) -> i32 {
+    let release = memory::ExternalRelease { callback, private, owner };
+    let Some(device) = (unsafe { raw.as_ref() }) else { return EINVAL };
+    memory::export_external_sgt(&device.display, table, size, fd, release)
+}
+
 unsafe extern "C" fn free_memory(raw: *mut KmsDevice, memory: *mut Memory) {
     let Some(device) = (unsafe { raw.as_ref() }) else {
         return;
@@ -418,6 +428,10 @@ struct Ops {
     import_memory_fd: unsafe extern "C" fn(*mut KmsDevice, u32, u64, u8) -> *mut Memory,
     export_memory: unsafe extern "C" fn(*mut KmsDevice, *mut Memory, *mut u64) -> i32,
     export_memory_fd: unsafe extern "C" fn(*mut KmsDevice, *mut Memory, u32) -> i32,
+    export_dmabuf_sgt_fd: unsafe extern "C" fn(
+        *mut KmsDevice, *const bindings::sg_table, u64, u32,
+        Option<unsafe extern "C" fn(*mut c_void)>, *mut c_void, *mut bindings::module,
+    ) -> i32,
     free_memory: unsafe extern "C" fn(*mut KmsDevice, *mut Memory),
     commit_head: unsafe extern "C" fn(*mut KmsDevice, *const Commit) -> i32,
     enable_vblank: unsafe extern "C" fn(*mut KmsDevice, u32) -> i32,
@@ -441,7 +455,7 @@ struct Ops {
     revoke_permissions: unsafe extern "C" fn(*mut KmsDevice, u32, u32) -> i32,
 }
 
-const _: () = assert!(core::mem::size_of::<Ops>() == 26 * core::mem::size_of::<usize>());
+const _: () = assert!(core::mem::size_of::<Ops>() == 27 * core::mem::size_of::<usize>());
 
 #[no_mangle]
 unsafe extern "C" fn nv_rs_kms_get_ops(output: *mut Ops) -> i32 {
@@ -462,6 +476,7 @@ unsafe extern "C" fn nv_rs_kms_get_ops(output: *mut Ops) -> i32 {
             import_memory_fd,
             export_memory,
             export_memory_fd,
+            export_dmabuf_sgt_fd,
             free_memory,
             commit_head,
             enable_vblank,

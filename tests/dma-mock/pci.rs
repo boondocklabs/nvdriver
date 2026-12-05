@@ -47,6 +47,7 @@ extern "C" fn fixture_pci_create() -> *mut c_void {
             device: UnsafeCell::new(device {
                 dma_mask: ptr::null_mut(),
                 coherent_dma_mask: initial_mask,
+                refs: core::sync::atomic::AtomicU32::new(0),
             }),
         });
         (*(*pci).device.get()).dma_mask = (*pci).mask.get();

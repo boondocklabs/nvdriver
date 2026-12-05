@@ -24,6 +24,7 @@ pub(super) struct Allocation {
     pub(super) sources: *mut *mut Allocation,
     pub(super) source_count: u64,
     pub(super) kernel: *mut c_void,
+    pub(super) external: *mut super::rmapi_external::External,
     pub(super) pages: [*mut b::page; 0],
 }
 
@@ -111,6 +112,9 @@ unsafe fn uses_vmap(allocation: *mut Allocation) -> bool {
 
 unsafe fn ensure_mapped(allocation: *mut Allocation) -> Result<*mut u8, u32> {
     unsafe {
+        if !(*allocation).external.is_null() {
+            return Err(INVALID_ARGUMENT);
+        }
         if (*allocation).kernel.is_null() {
             const VM_MAP: usize = 0x4;
             (*allocation).kernel = if uses_vmap(allocation) {
@@ -206,7 +210,20 @@ unsafe extern "C" fn nv_rs_rmapi_os_kernel_write(token: u64, offset: u64, bytes:
 
 #[no_mangle]
 unsafe extern "C" fn nv_rs_rmapi_os_page_phys(token: u64, page: u64, out: *mut u64) -> u32 {
-    unsafe { nv_rs_rmapi_os_user_map(token, page, 0, out) }
+    status((|| unsafe {
+        let lock = AllocLock::lock();
+        let allocation = lock.find(token)?;
+        if out.is_null() || page >= (*allocation).count {
+            return Err(INVALID_ARGUMENT);
+        }
+        let external = (*allocation).external;
+        out.write(if external.is_null() {
+            physical(page_at(allocation, page))
+        } else {
+            super::rmapi_external::address(external, page)
+        });
+        Ok(())
+    })())
 }
 
 #[no_mangle]
@@ -214,7 +231,7 @@ unsafe extern "C" fn nv_rs_rmapi_os_user_map(token: u64, page: u64, offset: u32,
     status((|| unsafe {
         let lock = AllocLock::lock();
         let allocation = lock.find(token)?;
-        if out.is_null() || page >= (*allocation).count || u64::from(offset) >= PAGE_SIZE {
+        if out.is_null() || !(*allocation).external.is_null() || page >= (*allocation).count || u64::from(offset) >= PAGE_SIZE {
             return Err(INVALID_ARGUMENT);
         }
         out.write(physical(page_at(allocation, page)) + u64::from(offset));
@@ -230,6 +247,9 @@ unsafe extern "C" fn nv_rs_rmapi_os_match_offset(token: u64, address: u64, out: 
         }
         let lock = AllocLock::lock();
         let allocation = lock.find(token).map_err(|_| OBJECT_NOT_FOUND)?;
+        if !(*allocation).external.is_null() {
+            return Err(OBJECT_NOT_FOUND);
+        }
         let page = (0..(*allocation).count)
             .find(|index| physical(page_at(allocation, *index)) == address)
             .ok_or(OBJECT_NOT_FOUND)?;
@@ -251,7 +271,7 @@ unsafe extern "C" fn nv_rs_rmapi_os_add_context(
         let Ok(allocation) = lock.find(token) else {
             return INVALID_ARGUMENT;
         };
-        if page >= (*allocation).count {
+        if !(*allocation).external.is_null() || page >= (*allocation).count {
             return INVALID_ARGUMENT;
         }
         let retained = nv_rs_alloc_reg_retain(token);

@@ -121,7 +121,7 @@ for irq_mode in 2 4; do
             test "$(cat "$sensor/temp1_input")" = 47000 || exit 1
             test "$(cat "$sensor/pstate")" = P2 || exit 1
             test -f "$sensor/power1_average" || exit 1
-            if cat "$sensor/power1_average" 2>/dev/null; then exit 1; fi
+            test "$(cat "$sensor/power1_average")" = 52000000 || exit 1
             sleep 1 || exit 1
             echo 1 > /sys/module/nv_rs_edu_test/parameters/hwmon_poll_ms || exit 1
             test "$(cat "$sensor/temp1_input")" = 48000 || exit 1

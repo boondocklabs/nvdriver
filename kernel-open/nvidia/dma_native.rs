@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! Coherent PCI DMA allocations, backing identity, and mapping lifetime.
+//! Coherent device DMA allocations, backing identity, and mapping lifetime.
 
 use core::{
     alloc::Layout,
@@ -121,6 +121,7 @@ impl Slot {
 }
 
 struct Lease {
+    device: *mut bindings::device,
     pci: *mut c_void,
     acquired: bool,
 }
@@ -128,10 +129,14 @@ struct Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         unsafe {
-            if self.acquired {
-                nv_rs_pci_dma_release(self.pci);
+            if self.pci.is_null() {
+                bindings::put_device(self.device);
+            } else {
+                if self.acquired {
+                    nv_rs_pci_dma_release(self.pci);
+                }
+                nv_rs_pci_put(self.pci);
             }
-            nv_rs_pci_put(self.pci);
         }
     }
 }
@@ -184,7 +189,7 @@ impl Context {
     }
 
     fn removed(&self) -> bool {
-        unsafe { nv_rs_pci_is_removed(self.pci) }
+        !self.pci.is_null() && unsafe { nv_rs_pci_is_removed(self.pci) }
     }
 }
 
@@ -196,6 +201,7 @@ fn err(code: u32) -> i32 {
 unsafe fn destroy(ctx: *mut Context) {
     // Close is serialized against every operation and has emptied the ledger.
     let lease = Lease {
+        device: unsafe { (*ctx).device },
         pci: unsafe { (*ctx).pci },
         acquired: true,
     };
@@ -229,6 +235,7 @@ pub unsafe extern "C" fn nv_rs_dma_context_create(
         return err(bindings::ENODEV);
     }
     let mut lease = Lease {
+        device: ptr::null_mut(),
         pci,
         acquired: false,
     };
@@ -237,11 +244,40 @@ pub unsafe extern "C" fn nv_rs_dma_context_create(
         return result;
     }
     lease.acquired = true;
-    let dev = unsafe { nv_rs_pci_device(pci) }.cast::<bindings::device>();
+    lease.device = unsafe { nv_rs_pci_device(pci) }.cast::<bindings::device>();
+    unsafe { create_context(lease, bits, out) }
+}
+
+/// Create a context owned by a platform device with an already-negotiated mask.
+/// The caller must supply a live device reference and a writable output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_dma_context_create_dev(
+    dev: *mut bindings::device,
+    bits: u32,
+    out: *mut *mut c_void,
+) -> i32 {
+    if out.is_null() {
+        return err(bindings::EINVAL);
+    }
+    unsafe { out.write(ptr::null_mut()) };
+    if dev.is_null() {
+        return err(bindings::ENODEV);
+    }
+    let lease = Lease {
+        device: unsafe { bindings::get_device(dev) },
+        pci: ptr::null_mut(),
+        acquired: false,
+    };
+    unsafe { create_context(lease, bits, out) }
+}
+
+unsafe fn create_context(lease: Lease, bits: u32, out: *mut *mut c_void) -> i32 {
+    let dev = lease.device;
+    let pci = lease.pci;
     if dev.is_null() || bits == 0 || bits > 64 || unsafe { (*dev).dma_mask.is_null() } {
         return err(bindings::EINVAL);
     }
-    if unsafe { nv_rs_pci_is_removed(pci) } {
+    if !pci.is_null() && unsafe { nv_rs_pci_is_removed(pci) } {
         return err(bindings::ENODEV);
     }
     let mask = u64::MAX >> (64u32.wrapping_sub(bits));
@@ -348,7 +384,7 @@ pub unsafe extern "C" fn nv_rs_dma_context_leaked(ctx: *mut c_void) {
         #[cfg(not(nv_rs_dma_host))]
         unsafe {
             bindings::_dev_warn(context.device,
-                c"nvidia_rs: a DMA context was dropped open with %u allocations; its memory and its PCI reference are kept\n".as_ptr().cast(),
+                c"nvidia_rs: a DMA context was dropped open with %u allocations; its memory and its device reference are kept\n".as_ptr().cast(),
                 nv_rs_dma_context_live(ctx))
         };
         #[cfg(nv_rs_dma_host)]

@@ -175,7 +175,7 @@ unsafe extern "C" fn nv_rs_runtime_park_wait(pci: *mut c_void) -> i32 {
         super::nv_rs_rm_api_unlock();
         unsafe { bindings::complete(runtime.ready.get()) };
     }
-    runtime.wait.wait(timeout(1000) as kernel::ffi::c_long, || {
+    runtime.wait.wait(timeout(1000) as kernel::ffi::c_long, bindings::TASK_IDLE, || {
         runtime.stop_requested.load(Ordering::Acquire)
             || runtime.gr_requested.load(Ordering::Acquire)
             || runtime.hshub_requested.load(Ordering::Acquire)

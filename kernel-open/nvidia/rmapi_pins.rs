@@ -232,6 +232,12 @@ unsafe fn put_sources(allocation: *mut Allocation) {
 #[no_mangle]
 pub(super) unsafe extern "C" fn nv_rs_rmapi_alloc_destroy(allocation: *mut Allocation) {
     unsafe {
+        let external = (*allocation).external;
+        if !external.is_null() {
+            b::kvfree(allocation.cast());
+            super::rmapi_external::destroy(external);
+            return;
+        }
         nv_rs_rmapi_alloc_unmap_dma(allocation.cast());
         nv_rs_rmapi_alloc_unmap(allocation);
         let pages = pages(allocation);

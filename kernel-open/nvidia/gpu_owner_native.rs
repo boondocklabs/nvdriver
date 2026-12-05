@@ -132,7 +132,7 @@ impl WaitQueue {
         unsafe { bindings::__init_waitqueue_head(self.0.get(), name, key) };
     }
 
-    fn wait(&self, mut remaining: kernel::ffi::c_long, ready: impl Fn() -> bool) {
+    fn wait(&self, mut remaining: kernel::ffi::c_long, state: u32, ready: impl Fn() -> bool) {
         if ready() {
             return;
         }
@@ -145,7 +145,7 @@ impl WaitQueue {
                 bindings::prepare_to_wait_event(
                     queue,
                     entry,
-                    bindings::TASK_UNINTERRUPTIBLE as i32,
+                    state as i32,
                 );
                 if ready() || remaining == 0 {
                     break;
@@ -339,7 +339,7 @@ extern "C" fn nv_rs_gpu_owner_queue_destroy() {
     if !queue.is_null() {
         // PCI unregister has stopped creates. A delayed timer may still
         // need to enqueue a retry even when the workqueue is currently idle.
-        OWNER_WAIT.wait(kernel::ffi::c_long::MAX, || {
+        OWNER_WAIT.wait(kernel::ffi::c_long::MAX, bindings::TASK_UNINTERRUPTIBLE, || {
             PENDING.load(Ordering::Acquire) == 0
         });
         unsafe { bindings::destroy_workqueue(queue) };

@@ -22,7 +22,9 @@ mod edu_hwmon_fixture;
 
 const MAX_GPUS: usize = 32;
 const MAX_POLL_MS: u32 = 60_000;
+const MAX_SAMPLE_AGE_MS: u32 = 2_000;
 const EINVAL: i32 = -(bindings::EINVAL as i32);
+const ENODEV: i32 = -(bindings::ENODEV as i32);
 const ENODATA: i32 = -(bindings::ENODATA as i32);
 const EOPNOTSUPP: i32 = -(bindings::EOPNOTSUPP as i32);
 
@@ -111,10 +113,30 @@ impl Metric {
 }
 
 const METRICS: usize = Metric::Pstate as usize + 1;
+const STATIC_METRICS: u32 =
+    Metric::TemperatureMax.bit() | Metric::TemperatureCrit.bit() | Metric::PowerCap.bit();
+const LIVE_METRICS: u32 = ((1 << METRICS) - 1) & !STATIC_METRICS;
+
+fn poll_ms() -> u32 {
+    unsafe { AtomicU32::from_ptr(&raw mut POLL_MS) }
+        .load(Ordering::Relaxed)
+        .min(MAX_POLL_MS)
+}
+
+fn live_ttl() -> c_ulong {
+    let interval = poll_ms();
+    let age = if interval == 0 {
+        MAX_SAMPLE_AGE_MS
+    } else {
+        (2 * interval + 1_000).min(MAX_SAMPLE_AGE_MS)
+    };
+    unsafe { bindings::__msecs_to_jiffies(age) }
+}
 
 struct Snapshot {
     last_poll: Option<c_ulong>,
-    mirror_seq: u64,
+    stamp: [c_ulong; METRICS],
+    publications: [u64; METRICS],
     valid: u32,
     values: [i64; METRICS],
 }
@@ -122,12 +144,14 @@ struct Snapshot {
 impl Snapshot {
     const EMPTY: Self = Self {
         last_poll: None,
-        mirror_seq: 0,
+        stamp: [0; METRICS],
+        publications: [0; METRICS],
         valid: 0,
         values: [0; METRICS],
     };
 
-    fn apply(&mut self, sample: &Sample) {
+    fn apply(&mut self, sample: &Sample, mask: u32, now: c_ulong) {
+        let mask = sample.valid_mask & mask;
         // Preserve the signed representation used by Linux hwmon and the
         // previous atomic_t fields, including signed temperature readings.
         let values = [
@@ -144,21 +168,58 @@ impl Snapshot {
             i64::from(sample.pstate as i32),
         ];
         for (index, (current, incoming)) in self.values.iter_mut().zip(values).enumerate() {
-            if sample.valid_mask & 1u32.wrapping_shl(index as u32) != 0 {
+            let bit = 1u32 << index;
+            if mask & bit != 0 {
                 *current = incoming;
+                if LIVE_METRICS & bit != 0 {
+                    self.stamp[index] = now;
+                }
             }
         }
-        self.valid |= sample.valid_mask;
+        self.valid |= mask;
     }
 
-    fn value(&self, metric: Metric) -> Result<i64, i32> {
-        let value = self.values[metric as usize];
+    fn value(&mut self, metric: Metric, now: c_ulong, ttl: c_ulong) -> Result<i64, i32> {
+        let index = metric as usize;
+        if LIVE_METRICS & metric.bit() != 0 && now.wrapping_sub(self.stamp[index]) >= ttl {
+            self.valid &= !metric.bit();
+        }
+        let value = self.values[index];
         if self.valid & metric.bit() == 0
             || (matches!(metric, Metric::Power | Metric::PowerCap) && value <= 0)
         {
             return Err(ENODATA);
         }
         Ok(value)
+    }
+
+    fn finish_poll(&mut self, rc: i32, fresh: &Sample, before: [u64; METRICS], now: c_ulong) {
+        if rc != ENODEV {
+            // Mirror publications that raced the poll take precedence
+            // independently for each live metric.
+            let covered = before
+                .iter()
+                .zip(self.publications)
+                .enumerate()
+                .filter(|(_, (previous, current))| **previous == *current)
+                .fold(0, |mask, (index, _)| mask | (1u32 << index))
+                & LIVE_METRICS;
+            self.valid &= !covered;
+            if rc == 0 {
+                self.apply(fresh, covered | STATIC_METRICS, now);
+            }
+        }
+        self.last_poll = Some(now);
+    }
+
+    fn publish(&mut self, sample: &Sample, now: c_ulong) {
+        let published = sample.valid_mask & LIVE_METRICS;
+        for (index, sequence) in self.publications.iter_mut().enumerate() {
+            if published & (1u32 << index) != 0 {
+                *sequence = sequence.wrapping_add(1);
+            }
+        }
+        self.apply(sample, u32::MAX, now);
     }
 
     fn recent(&self, ttl: c_ulong) -> bool {
@@ -213,11 +274,11 @@ impl Slot {
     }
 
     fn refresh(&self) {
-        let poll_ms = unsafe { AtomicU32::from_ptr(&raw mut POLL_MS) }.load(Ordering::Relaxed);
-        if poll_ms == 0 {
+        let poll_ms = poll_ms();
+        if poll_ms == 0 || self.key.load(Ordering::Acquire) == 0 {
             return;
         }
-        let ttl = unsafe { bindings::__msecs_to_jiffies(poll_ms.min(MAX_POLL_MS)) };
+        let ttl = unsafe { bindings::__msecs_to_jiffies(poll_ms) };
         if self.sample().get().recent(ttl) {
             return;
         }
@@ -229,9 +290,9 @@ impl Slot {
         // Lock order is poll_lock -> RMAPI -> sample_lock. The poll itself
         // may publish or mark a sample through the mirror callbacks.
         unsafe { nv_rs_rmapi_node_lock() };
-        let (key, seq) = {
+        let (key, before) = {
             let mut sample = self.sample();
-            (self.key.load(Ordering::Relaxed), sample.get().mirror_seq)
+            (self.key.load(Ordering::Relaxed), sample.get().publications)
         };
         if let Some(gpu_id) = key.checked_sub(1) {
             let mut fresh = Sample::default();
@@ -239,13 +300,19 @@ impl Slot {
             let mut locked = self.sample();
             if self.matches(key) {
                 let sample = locked.get();
-                if rc == 0 && sample.mirror_seq == seq {
-                    sample.apply(&fresh);
-                }
-                sample.last_poll = Some(jiffies());
+                sample.finish_poll(rc, &fresh, before, jiffies());
             }
         }
         unsafe { nv_rs_rmapi_node_unlock() };
+    }
+
+    fn read_metric(&self, metric: Metric) -> Result<i64, i32> {
+        self.refresh();
+        let mut sample = self.sample();
+        if self.key.load(Ordering::Relaxed) == 0 {
+            return Err(ENODATA);
+        }
+        sample.get().value(metric, jiffies(), live_ttl())
     }
 }
 
@@ -432,11 +499,10 @@ unsafe extern "C" fn read(
     if channel != 0 {
         return EINVAL;
     }
-    slot.refresh();
     let Some(metric) = metric(kind, attr) else {
         return EOPNOTSUPP;
     };
-    let reading = slot.sample().get().value(metric);
+    let reading = slot.read_metric(metric);
     match reading {
         Ok(value) => {
             unsafe { out.write(value as c_long) };
@@ -451,8 +517,7 @@ unsafe fn show(dev: *mut bindings::device, buf: *mut c_char, metric: Metric) -> 
     let Some(slot) = slot else {
         return EINVAL as isize;
     };
-    slot.refresh();
-    let reading = slot.sample().get().value(metric);
+    let reading = slot.read_metric(metric);
     match reading {
         Ok(value) => {
             let fmt = if matches!(metric, Metric::Pstate) {
@@ -619,10 +684,7 @@ fn with_gpu(gpu_id: u32, mut update: impl FnMut(&mut Snapshot)) {
 #[no_mangle]
 unsafe extern "C" fn nv_rs_hwmon_update_sample(gpu_id: u32, sample: *const Sample) {
     if let Some(sample) = unsafe { sample.as_ref() }.filter(|sample| sample.valid_mask != 0) {
-        with_gpu(gpu_id, |current| {
-            current.mirror_seq = current.mirror_seq.wrapping_add(1);
-            current.apply(sample);
-        });
+        with_gpu(gpu_id, |current| current.publish(sample, jiffies()));
     }
 }
 

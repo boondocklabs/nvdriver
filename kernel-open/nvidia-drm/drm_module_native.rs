@@ -76,6 +76,10 @@ struct KmsOps {
     import_memory_fd: Option<unsafe extern "C" fn(*mut c_void, u32, u64, u8) -> *mut gem::Memory>,
     export_memory: unsafe extern "C" fn(*mut c_void, *mut gem::Memory, *mut u64) -> i32,
     export_memory_fd: Option<unsafe extern "C" fn(*mut c_void, *mut gem::Memory, u32) -> i32>,
+    export_dmabuf_sgt_fd: Option<unsafe extern "C" fn(
+        *mut c_void, *const bindings::sg_table, u64, u32,
+        Option<unsafe extern "C" fn(*mut c_void)>, *mut c_void, *mut bindings::module,
+    ) -> i32>,
     free_memory: unsafe extern "C" fn(*mut c_void, *mut gem::Memory),
     commit_head: unsafe extern "C" fn(*mut c_void, *const drm_ext::nv_rs_kms_head_commit) -> i32,
     enable_vblank: unsafe extern "C" fn(*mut c_void, u32) -> i32,
@@ -99,7 +103,7 @@ struct KmsOps {
     revoke_permissions: unsafe extern "C" fn(*mut c_void, u32, u32) -> i32,
 }
 
-const _: () = assert!(core::mem::size_of::<KmsOps>() == 26 * core::mem::size_of::<usize>());
+const _: () = assert!(core::mem::size_of::<KmsOps>() == 27 * core::mem::size_of::<usize>());
 
 static mut KMS_OPS: core::mem::MaybeUninit<KmsOps> = core::mem::MaybeUninit::zeroed();
 

@@ -6,7 +6,7 @@ use core::{alloc::Layout, ffi::c_void, ptr};
 use kernel::{
     alloc::{
         allocator::KVmalloc,
-        flags::{__GFP_ZERO, GFP_KERNEL},
+        flags::{__GFP_ZERO, GFP_KERNEL, GFP_KERNEL_ACCOUNT},
         Allocator, NumaNode,
     },
     bindings,
@@ -171,7 +171,7 @@ pub extern "C" fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void {
     let Ok(layout) = Layout::from_size_align(size, 1) else {
         return ptr::null_mut();
     };
-    KVmalloc::alloc(layout, GFP_KERNEL | __GFP_ZERO, NumaNode::NO_NODE)
+    KVmalloc::alloc(layout, GFP_KERNEL_ACCOUNT | __GFP_ZERO, NumaNode::NO_NODE)
         .map_or(ptr::null_mut(), |buffer| {
             buffer.as_ptr().cast::<u8>().cast()
         })
