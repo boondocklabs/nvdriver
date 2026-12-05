@@ -94,22 +94,34 @@ def pci_slot_prefix(bdf: str) -> str:
     return bdf.rsplit(".", 1)[0]
 
 
-def validate_iommu_group(bdf: str, members: Sequence[str]) -> List[str]:
+def validate_iommu_group(
+    bdf: str, members: Sequence[str], upstream_bridge: str | None = None
+) -> List[str]:
     """Validates an IOMMU group for VFIO passthrough.
 
     Accepts either a single-device group (`[bdf]`) or a consumer multifunction GPU
     group where every member shares the exact same `domain:bus:slot` prefix (e.g.,
     `.0` GPU + `.1` HDA audio + `.2` USB-C + `.3` UCSI). Rejects any group containing
-    unrelated PCI devices.
+    unrelated PCI devices. The immediate upstream PCI bridge can remain under
+    the host port driver since it is not a VFIO endpoint.
     """
     ordered = sorted(set(members))
     if bdf not in ordered:
         raise RuntimeError(f"{bdf} not present in IOMMU group members: {ordered}")
     slot = pci_slot_prefix(bdf)
-    foreign = [m for m in ordered if pci_slot_prefix(m) != slot]
+    endpoints = [m for m in ordered if m != upstream_bridge]
+    foreign = [m for m in endpoints if pci_slot_prefix(m) != slot]
     if foreign:
         raise RuntimeError(f"{bdf} IOMMU group is not isolated (unrelated devices: {foreign}, all: {ordered})")
-    return ordered
+    return endpoints
+
+
+def upstream_pcie_bridge(device: Path) -> str | None:
+    parent = device.resolve(strict=True).parent
+    class_file = parent / "class"
+    if not class_file.is_file() or class_file.read_text().strip() != "0x060400":
+        return None
+    return parent.name
 
 
 def find_nvidia_dev_holders(proc_root: Path = Path("/proc")) -> List[Tuple[int, str, str]]:
@@ -319,7 +331,14 @@ def ensure_vfio_bound(bdf: str, *, force_unbind: bool = False) -> None:
     iommu_dir = Path(f"/sys/bus/pci/devices/{bdf}/iommu_group/devices")
     if not iommu_dir.exists():
         raise RuntimeError(f"{bdf} has no IOMMU group (is intel_iommu=on / amd_iommu=on active?)")
-    members = validate_iommu_group(bdf, [p.name for p in iommu_dir.iterdir()])
+    device = iommu_dir.parent.parent
+    members = validate_iommu_group(
+        bdf, [p.name for p in iommu_dir.iterdir()], upstream_pcie_bridge(device)
+    )
+    if bound_driver(bdf) not in (None, "vfio-pci"):
+        boot_vga = device / "boot_vga"
+        if boot_vga.is_file() and boot_vga.read_text().strip() == "1":
+            raise RuntimeError(f"{bdf} is the host boot GPU and must be detached at boot")
 
     # Check whether any member is still bound to stock `nvidia` while processes hold target GPU nodes.
     if not force_unbind:
@@ -473,7 +492,7 @@ def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
     return True
 
 
-def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path, mount_block: str = "", stage_virtio: bool = False) -> None:
+def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path, mount_block: str = "", stage_virtio: bool = False, *, kernel_release: str | None = None) -> None:
     fs = out_dir / "root"
     if fs.exists():
         shutil.rmtree(fs)
@@ -485,7 +504,7 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
     stage_busybox(fs)
     shutil.copy2("/etc/ld.so.cache", fs / "etc/ld.so.cache")
 
-    kver = os.uname().release
+    kver = kernel_release or os.uname().release
     kbase = Path(f"/lib/modules/{kver}")
     builtin_file = kbase / "modules.builtin"
     builtin_lines = set(builtin_file.read_text().splitlines()) if builtin_file.exists() else set()
@@ -511,7 +530,7 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
             if kind not in ("builtin", "missing") and src is not None:
                 stage_host_kmod(kind, src, fs / "kmods" / f"{mod_name}.ko")
 
-    if not VMLINUZ.exists():
+    if kernel_release is None and not VMLINUZ.exists():
         VMLINUZ.parent.mkdir(parents=True, exist_ok=True)
         sh(f"sudo -n cat /boot/vmlinuz-{kver} > {VMLINUZ}")
 
@@ -772,6 +791,14 @@ def run_self_check() -> int:
         ) == ["0000:01:00.0", "0000:01:00.1", "0000:01:00.2", "0000:01:00.3"],
         "multifunction consumer GPU group",
     )
+    _check(
+        validate_iommu_group(
+            "0000:01:00.0",
+            ["0000:00:01.0", "0000:01:00.0", "0000:01:00.1"],
+            upstream_bridge="0000:00:01.0",
+        ) == ["0000:01:00.0", "0000:01:00.1"],
+        "keep the upstream bridge on the host",
+    )
     try:
         validate_iommu_group("0000:01:00.0", ["0000:01:00.0", "0000:02:00.0"])
         raise AssertionError("expected unrelated PCI device in IOMMU group to fail")
@@ -911,6 +938,8 @@ def main() -> int:
         help="Host PCI BDF to pass through (may be repeated; default: 0000:b3:00.0)",
     )
     ap.add_argument("--driver", choices=("rust", "stock"), default="rust", help="Driver to load inside the VM")
+    ap.add_argument("--prepare-only", action="store_true", help="Build the guest initramfs without binding any GPU")
+    ap.add_argument("--kernel-release", help="Use this installed kernel and its matching guest modules")
     ap.add_argument("--timeout", type=int, default=90, help="QEMU wall-clock timeout in seconds")
     ap.add_argument(
         "--home-mount",
@@ -939,11 +968,6 @@ def main() -> int:
     if args.self_check:
         return run_self_check()
     bdfs = args.bdf if args.bdf else ["0000:b3:00.0"]
-
-    taint = int(Path("/proc/sys/kernel/tainted").read_text().strip())
-    if taint & 128:
-        print(f"ABORT: host kernel has oops taint bit set ({taint})")
-        return 1
 
     tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs) + f"-{args.driver}"
     out_dir = OUT / tag
@@ -975,9 +999,38 @@ def main() -> int:
         block_index += 1
     mount_block = "\n".join(mount_lines)
 
+    vmlinuz = VMLINUZ
+    if args.kernel_release is not None:
+        if not re.fullmatch(r"[a-zA-Z0-9._+-]+", args.kernel_release):
+            ap.error("invalid kernel release")
+        vmlinuz = Path("/boot") / f"vmlinuz-{args.kernel_release}"
+        if not vmlinuz.is_file():
+            ap.error(f"missing guest kernel image {vmlinuz}")
+        if args.driver == "rust":
+            module = ROOT / "kernel-open/nvidia_rs.ko"
+            modinfo = shutil.which("modinfo") or "/sbin/modinfo"
+            vermagic = subprocess.check_output([modinfo, "-F", "vermagic", module], text=True).split()
+            if not vermagic or vermagic[0] != args.kernel_release:
+                ap.error(f"{module} does not match {args.kernel_release}")
+    build_initramfs(
+        args.cmd, args.modparams, args.driver, out_dir, initramfs_path,
+        mount_block, bool(args.extra_blk), kernel_release=args.kernel_release,
+    )
+    if args.prepare_only:
+        print(json.dumps({"kernel": str(vmlinuz), "initramfs": str(initramfs_path)}))
+        return 0
+
+    taint = int(Path("/proc/sys/kernel/tainted").read_text().strip())
+    if taint & 128:
+        print(f"ABORT: host kernel has oops taint bit set ({taint})")
+        return 1
+
+    processes = subprocess.check_output(["ps", "-eo", "stat=,comm="], text=True)
+    if re.search(r"^D\S*\s+(?:nv_open_q|nvidia\S*)(?:\s|$)", processes, re.MULTILINE):
+        print("ABORT: an NVIDIA driver task is in uninterruptible sleep")
+        return 1
     for bdf in bdfs:
         ensure_vfio_bound(bdf, force_unbind=args.force_unbind)
-    build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk))
 
     hole64_gb = max(64, 64 * len(bdfs))
     ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
@@ -987,7 +1040,7 @@ def main() -> int:
         hole64_gb=hole64_gb,
         root=ROOT,
         extra_args=extra_args,
-        vmlinuz=VMLINUZ,
+        vmlinuz=vmlinuz,
         initramfs=initramfs_path,
         rombar_off=args.rombar_off,
         romfile=args.romfile,
