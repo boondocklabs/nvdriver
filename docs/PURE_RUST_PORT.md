@@ -453,3 +453,12 @@ second, then cleared it and unloaded. The physical guest also passed
 CUDA and 64-page managed memory. The offline gate passed 1,425 tests.
 The tested main module SHA-256 was
 `f83736677cbcaf25de4816e0c8fe34b2f3f9dd8730ad2749b34fbcb42c7c3db5`.
+
+RMAPI character-device operations, file lifetime, GPU device lookups,
+DMA lease acquisition, and telemetry updates now use Rust. GPU attach
+rechecks the slot generation after runtime startup. Virtual and RTX 2060
+VFIO guests verified 128 control-device open and close cycles and
+nonseekable file descriptors. The physical guest also verified the GPU
+device ioctl, CUDA, 64-page managed memory, and clean unload. The
+offline gate passed 1,425 tests. The tested main module SHA-256 was
+`39d00ed2820d937e4e26584bf208178fef442c7bf5d0b4ccd8cf540602ee5e77`.

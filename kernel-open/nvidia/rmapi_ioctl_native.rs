@@ -2,11 +2,13 @@
 
 //! RMAPI ioctl transport, typed dispatch and userspace copies.
 
+use rmapi_file::{nv_rs_rmapi_gpu_operations, nv_rs_rmapi_operations};
+
 use core::{
     ffi::c_void,
     mem::{self, MaybeUninit},
     ptr,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicI32, AtomicI64, AtomicUsize, Ordering},
 };
 use kernel::{bindings as b, task::Task};
 
@@ -15,6 +17,8 @@ use rmapi_nice::{nv_rs_gpu_nice_apply_params_locked, nv_rs_gpu_nice_schedule_if_
 #[cfg(not(nv_rs_rmapi_edu))]
 mod rmapi_events;
 mod rmapi_nice;
+mod rmapi_file;
+mod rmapi_device_state;
 
 const ENOTTY: i32 = -(b::ENOTTY as i32);
 const EINVAL: i32 = -(b::EINVAL as i32);
@@ -87,12 +91,12 @@ struct GpuNode {
     pdev: *mut b::pci_dev,
     gpu_id: u32,
     boot0: u32,
-    runtime_start_users: b::atomic_t,
-    idle_pstate_mode: b::atomic_t,
-    idle_pstate_transitions: b::atomic64_t,
-    idle_pstate_total_secs: b::atomic64_t,
-    power_cap_mw: b::atomic64_t,
-    tensor_fp32_rate: b::atomic_t,
+    runtime_start_users: AtomicI32,
+    idle_pstate_mode: AtomicI32,
+    idle_pstate_transitions: AtomicI64,
+    idle_pstate_total_secs: AtomicI64,
+    power_cap_mw: AtomicI64,
+    tensor_fp32_rate: AtomicI32,
     minor_index: i32,
     #[cfg(CONFIG_PROC_FS)]
     proc_dir: *mut b::proc_dir_entry,
@@ -104,9 +108,7 @@ struct GpuNode {
 unsafe extern "C" {
     static mut nv_rs_rmapi_lock: b::mutex;
     static mut nv_rs_rmapi_state: *mut c_void;
-    static nv_rs_rmapi_gpu_operations: b::file_operations;
     fn nv_rs_gpu_slot_is_live_gen(minor: u32, generation: u32) -> bool;
-    static nv_rs_rmapi_operations: b::file_operations;
     static mut nv_rs_rmapi_userd_lock: b::mutex;
     static mut nv_rs_rmapi_gpu_nodes: [GpuNode; MAX_GPUS];
     fn nv_rs_rmapi_register_fd(

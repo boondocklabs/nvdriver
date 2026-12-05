@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: MIT
+
+//! RMAPI control and GPU character-device file lifetime.
+
+use core::{ffi::c_void, mem, ptr, sync::atomic::Ordering};
+use kernel::{bindings as b, static_lock_class};
+
+use super::{
+    gpu_node, nv_rs_gpu_slot_is_live_gen, nv_rs_rmapi_ioctl, nv_rs_rmapi_poll,
+    nv_rs_rmapi_userd_lock, nv_rs_runtime_engines, FileContext, GpuNode, NodeLock, ENOMEM, MAX_GPUS,
+};
+#[cfg(CONFIG_COMPAT)]
+use super::nv_rs_rmapi_compat_ioctl;
+
+const ENODEV: i32 = -(b::ENODEV as i32);
+const COMPAT_MAJOR: u32 = 195;
+
+#[repr(C)]
+struct FileMapping {
+    owner: u64,
+    allocation: *mut c_void,
+    page_index: u64,
+    io_phys: u64,
+    io_bytes: u64,
+    protection: u32,
+    caching: u32,
+    is_io: bool,
+}
+
+#[allow(improper_ctypes)]
+unsafe extern "C" {
+    static mut nv_rs_rmapi_owner_wq: b::wait_queue_head;
+    static mut nv_rs_rmapi_alloc_lock: b::mutex;
+    static mut nv_rs_rmapi_userd_revoke_lock: b::mutex;
+    fn nv_rs_rmapi_close(state: *mut c_void, owner: u64) -> i32;
+    fn nv_rs_rmapi_gpu_release(state: *mut c_void, minor: u32) -> i32;
+    fn nv_rs_rmapi_gpu_open(state: *mut c_void, minor: u32) -> i32;
+    fn nv_rs_rmapi_gpu_minor(state: *mut c_void, domain: u32, bus: u8, slot: u8) -> i32;
+    fn nv_rs_gpu_owner_runtime_start(owner: *mut c_void) -> i32;
+    fn nv_rs_rmapi_attach_register_count() -> u32;
+    fn nv_rs_rmapi_attach_register(index: u32) -> u32;
+    fn nv_rs_rmapi_gpu_needs_registers(state: *mut c_void, minor: u32) -> bool;
+    fn nv_rs_rmapi_gpu_attach_registers(
+        state: *mut c_void,
+        minor: u32,
+        values: *const u32,
+        count: u32,
+    ) -> i32;
+    fn nv_rs_file_map_take(owner: u64, mapping: *mut FileMapping) -> bool;
+    fn nv_rs_rmapi_alloc_put(allocation: *mut c_void);
+    fn nv_rs_rmapi_trim_page_pools_on_client_close();
+    fn nv_rs_rmapi_mmap(file: *mut b::file, vma: *mut b::vm_area_struct) -> i32;
+}
+
+unsafe fn context_new(file: *mut b::file, gpu: i32) -> Result<*mut FileContext, i32> {
+    unsafe {
+        let context = b::__kmalloc_noprof(mem::size_of::<FileContext>(), b::GFP_KERNEL | b::__GFP_ZERO)
+            .cast::<FileContext>();
+        if context.is_null() {
+            return Err(ENOMEM);
+        }
+        (*context).owner = context.expose_provenance() as u64;
+        (*context).gpu = gpu;
+        (*context).file = file;
+        b::INIT_LIST_HEAD(&raw mut (*context).userd_link);
+        b::__init_waitqueue_head(
+            &raw mut (*context).wait,
+            c"nv_rs_rmapi_file_wait".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
+        Ok(context)
+    }
+}
+
+unsafe extern "C" fn open_control(inode: *mut b::inode, file: *mut b::file) -> i32 {
+    let context = match unsafe { context_new(file, -1) } {
+        Ok(context) => context,
+        Err(error) => return error,
+    };
+    unsafe {
+        (*file).private_data = context.cast();
+        b::nonseekable_open(inode, file)
+    }
+}
+
+unsafe fn read_attach_registers(state: *mut c_void, node: *mut GpuNode, minor: u32) {
+    const REGISTERS: usize = 32;
+    unsafe {
+        let Some(read32) = (*node).read32 else { return };
+        let count = nv_rs_rmapi_attach_register_count() as usize;
+        if count > REGISTERS || !nv_rs_rmapi_gpu_needs_registers(state, minor) {
+            return;
+        }
+        let mut values = [0; REGISTERS];
+        for (index, value) in values.iter_mut().take(count).enumerate() {
+            if read32((*node).cookie, u64::from(nv_rs_rmapi_attach_register(index as u32)), value)
+                != 0
+            {
+                return;
+            }
+        }
+        nv_rs_rmapi_gpu_attach_registers(state, minor, values.as_ptr(), count as u32);
+    }
+}
+
+/// The caller holds the RMAPI lock and has obtained a valid minor.
+unsafe fn finish_attach(
+    lock: &NodeLock,
+    minor: u32,
+    node: *mut GpuNode,
+    generation: u32,
+) -> Result<(), i32> {
+    unsafe {
+        if !(*node).live || (*node).generation != generation {
+            return Err(ENODEV);
+        }
+        let status = nv_rs_rmapi_gpu_open(lock.state(), minor);
+        if status != 0 {
+            return Err(status);
+        }
+        read_attach_registers(lock.state(), node, minor);
+        Ok(())
+    }
+}
+
+unsafe fn attach_gpu(minor: u32, lock: NodeLock) -> Result<u32, i32> {
+    unsafe {
+        let node = gpu_node(minor as usize);
+        if !(*node).live {
+            return Err(ENODEV);
+        }
+        let generation = (*node).generation;
+        let owner = (*node).owner;
+        if owner.is_null() {
+            finish_attach(&lock, minor, node, generation)?;
+            return Ok(generation);
+        }
+        // The removal path waits for this counter before joining the runtime.
+        (*node).runtime_start_users.fetch_add(1, Ordering::Relaxed);
+        drop(lock);
+        let status = if nv_rs_runtime_engines() {
+            nv_rs_gpu_owner_runtime_start(owner)
+        } else {
+            0
+        };
+        if (*node).runtime_start_users.fetch_sub(1, Ordering::SeqCst) == 1 {
+            b::__wake_up(&raw mut nv_rs_rmapi_owner_wq, b::TASK_NORMAL, 0, ptr::null_mut());
+        }
+        if status != 0 {
+            return Err(status);
+        }
+        let lock = NodeLock::uninterruptible();
+        finish_attach(&lock, minor, node, generation)?;
+        Ok(generation)
+    }
+}
+
+unsafe extern "C" fn open_gpu(inode: *mut b::inode, file: *mut b::file) -> i32 {
+    unsafe {
+        let device = (*inode).i_rdev;
+        let minor = if device >> b::MINORBITS == COMPAT_MAJOR {
+            device & b::MINORMASK
+        } else {
+            // The misc core passes the embedded miscdevice to open.
+            let node = (*file).private_data.cast::<GpuNode>();
+            node.offset_from(gpu_node(0)) as u32
+        };
+        if minor as usize >= MAX_GPUS {
+            return ENODEV;
+        }
+        let context = match context_new(file, minor as i32) {
+            Ok(context) => context,
+            Err(error) => return error,
+        };
+        match attach_gpu(minor, NodeLock::uninterruptible()) {
+            Ok(generation) => (*context).generation = generation,
+            Err(error) => {
+                b::kfree(context.cast());
+                return error;
+            }
+        }
+        (*file).private_data = context.cast();
+        b::nonseekable_open(inode, file)
+    }
+}
+
+fn lookup_gpu(lock: &NodeLock, gpu_id: u32) -> Result<u32, i32> {
+    let state = lock.state();
+    if state.is_null() {
+        return Err(ENODEV);
+    }
+    let minor = unsafe {
+        nv_rs_rmapi_gpu_minor(state, gpu_id >> 16, (gpu_id >> 8) as u8, gpu_id as u8)
+    } as u32;
+    if (minor as usize) >= MAX_GPUS {
+        return Err(ENODEV);
+    }
+    Ok(minor)
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_rmapi_kernel_open_gpu(gpu_id: u32) -> i32 {
+    let result = (|| {
+        let lock = NodeLock::uninterruptible();
+        let minor = lookup_gpu(&lock, gpu_id)?;
+        unsafe { attach_gpu(minor, lock) }
+    })();
+    result.map_or_else(|error| error, |_| 0)
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_rmapi_kernel_close_gpu(gpu_id: u32) {
+    let lock = NodeLock::uninterruptible();
+    if let Ok(minor) = lookup_gpu(&lock, gpu_id) {
+        unsafe { nv_rs_rmapi_gpu_release(lock.state(), minor) };
+    }
+}
+
+unsafe fn unlink_userd(context: *mut FileContext) {
+    unsafe {
+        // A final file reference excludes VMAs, but revocation may be zapping.
+        b::mutex_lock(&raw mut nv_rs_rmapi_userd_revoke_lock);
+        b::mutex_lock(&raw mut nv_rs_rmapi_userd_lock);
+        let link = &raw mut (*context).userd_link;
+        (*(*link).next).prev = (*link).prev;
+        (*(*link).prev).next = (*link).next;
+        b::INIT_LIST_HEAD(link);
+        b::mutex_unlock(&raw mut nv_rs_rmapi_userd_lock);
+        b::mutex_unlock(&raw mut nv_rs_rmapi_userd_revoke_lock);
+    }
+}
+
+unsafe fn take_mapping(owner: u64) -> Option<FileMapping> {
+    unsafe {
+        let mut mapping = mem::MaybeUninit::<FileMapping>::uninit();
+        b::mutex_lock(&raw mut nv_rs_rmapi_alloc_lock);
+        let present = nv_rs_file_map_take(owner, mapping.as_mut_ptr());
+        b::mutex_unlock(&raw mut nv_rs_rmapi_alloc_lock);
+        present.then(|| mapping.assume_init())
+    }
+}
+
+unsafe extern "C" fn release(_: *mut b::inode, file: *mut b::file) -> i32 {
+    unsafe {
+        let context = (*file).private_data.cast::<FileContext>();
+        let lock = NodeLock::uninterruptible();
+        let owner = (*context).owner;
+        nv_rs_rmapi_close(lock.state(), owner);
+        let gpu = (*context).gpu as u32;
+        if (gpu as usize) < MAX_GPUS && nv_rs_gpu_slot_is_live_gen(gpu, (*context).generation) {
+            nv_rs_rmapi_gpu_release(lock.state(), gpu);
+        }
+        unlink_userd(context);
+        if let Some(mapping) = take_mapping(owner) {
+            if !mapping.allocation.is_null() {
+                if mapping.is_io {
+                    b::kvfree(mapping.allocation);
+                } else {
+                    nv_rs_rmapi_alloc_put(mapping.allocation);
+                }
+            }
+        }
+        drop(lock);
+        for file in [(*context).control, (*context).userd_control] {
+            if !file.is_null() {
+                b::fput(file);
+            }
+        }
+        b::kfree(context.cast());
+        nv_rs_rmapi_trim_page_pools_on_client_close();
+    }
+    0
+}
+
+const fn operations(open: unsafe extern "C" fn(*mut b::inode, *mut b::file) -> i32)
+    -> b::file_operations
+{
+    b::file_operations {
+        owner: &raw mut b::__this_module,
+        open: Some(open),
+        release: Some(release),
+        unlocked_ioctl: Some(nv_rs_rmapi_ioctl),
+        #[cfg(CONFIG_COMPAT)]
+        compat_ioctl: Some(nv_rs_rmapi_compat_ioctl),
+        mmap: Some(nv_rs_rmapi_mmap),
+        poll: Some(nv_rs_rmapi_poll),
+        // Leave llseek null to return ESPIPE.
+        ..unsafe { mem::MaybeUninit::zeroed().assume_init() }
+    }
+}
+
+#[no_mangle]
+pub(super) static mut nv_rs_rmapi_operations: b::file_operations = operations(open_control);
+
+#[no_mangle]
+pub(super) static mut nv_rs_rmapi_gpu_operations: b::file_operations = operations(open_gpu);

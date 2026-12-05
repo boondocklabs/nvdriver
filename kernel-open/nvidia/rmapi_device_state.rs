@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: MIT
+
+//! RMAPI GPU device lookups, DMA leases and telemetry.
+
+use core::{ffi::c_void, ptr, sync::atomic::Ordering};
+use kernel::bindings as b;
+
+use super::{gpu_node, GpuNode, MAX_GPUS};
+
+#[allow(improper_ctypes)]
+unsafe extern "C" {
+    static mut nv_rs_rmapi_gpu_dev_lock: b::spinlock_t;
+    fn nv_rs_gpu_owner_pci_get(owner: *mut c_void) -> *mut c_void;
+    fn nv_rs_pci_widen_dma(lease: *mut c_void, bits: u32) -> i32;
+    fn nv_rs_pci_put(lease: *mut c_void);
+}
+
+struct DeviceLock {
+    #[cfg(not(CONFIG_PREEMPT_RT))]
+    flags: usize,
+}
+
+impl DeviceLock {
+    fn lock() -> Self {
+        let lock = &raw mut nv_rs_rmapi_gpu_dev_lock;
+        #[cfg(CONFIG_PREEMPT_RT)]
+        unsafe {
+            b::spin_lock(lock);
+            Self {}
+        }
+        #[cfg(not(CONFIG_PREEMPT_RT))]
+        Self {
+            flags: unsafe { b::_raw_spin_lock_irqsave(lock.cast()) },
+        }
+    }
+
+    fn node(&self, gpu_id: u32) -> Option<*mut GpuNode> {
+        (0..MAX_GPUS).find_map(|index| unsafe {
+            let node = gpu_node(index);
+            ((*node).live && (*node).gpu_id == gpu_id).then_some(node)
+        })
+    }
+}
+
+impl Drop for DeviceLock {
+    fn drop(&mut self) {
+        let lock = &raw mut nv_rs_rmapi_gpu_dev_lock;
+        #[cfg(CONFIG_PREEMPT_RT)]
+        unsafe { b::spin_unlock(lock) };
+        #[cfg(not(CONFIG_PREEMPT_RT))]
+        unsafe { b::_raw_spin_unlock_irqrestore(lock.cast(), self.flags) };
+    }
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_rmapi_gpu_device_get(gpu_id: u32) -> *mut b::device {
+    let guard = DeviceLock::lock();
+    let Some(node) = guard.node(gpu_id) else {
+        return ptr::null_mut();
+    };
+    unsafe {
+        let pdev = (*node).pdev;
+        if pdev.is_null() {
+            ptr::null_mut()
+        } else {
+            b::get_device(&raw mut (*pdev).dev)
+        }
+    }
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_rmapi_gpu_device_live(gpu_id: u32, device: *mut b::device) -> bool {
+    let guard = DeviceLock::lock();
+    guard.node(gpu_id).is_some_and(|node| unsafe {
+        let pdev = (*node).pdev;
+        !pdev.is_null() && (&raw mut (*pdev).dev) == device
+    })
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_rmapi_gpu_negotiate_dma(gpu_id: u32, bits: u32) {
+    let lease = {
+        let guard = DeviceLock::lock();
+        let Some(node) = guard.node(gpu_id) else {
+            return;
+        };
+        unsafe {
+            let owner = (*node).owner;
+            if owner.is_null() {
+                return;
+            }
+            nv_rs_gpu_owner_pci_get(owner)
+        }
+    };
+    if !lease.is_null() {
+        // The PCI lease remains valid after dropping the GPU device lock.
+        unsafe {
+            nv_rs_pci_widen_dma(lease, bits);
+            nv_rs_pci_put(lease);
+        }
+    }
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_rmapi_update_power_telemetry(
+    gpu_id: u32,
+    idle_mode: u8,
+    transitions: u64,
+    idle_secs: u64,
+    power_cap_mw: u32,
+) {
+    let guard = DeviceLock::lock();
+    if let Some(node) = guard.node(gpu_id) {
+        unsafe {
+            (*node).idle_pstate_mode.store(i32::from(idle_mode != 0), Ordering::Relaxed);
+            (*node).idle_pstate_transitions.store(transitions as i64, Ordering::Relaxed);
+            (*node).idle_pstate_total_secs.store(idle_secs as i64, Ordering::Relaxed);
+            (*node).power_cap_mw.store(i64::from(power_cap_mw), Ordering::Relaxed);
+        }
+    }
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32) {
+    let guard = DeviceLock::lock();
+    if let Some(node) = guard.node(gpu_id) {
+        unsafe { (*node).power_cap_mw.store(i64::from(power_cap_mw), Ordering::Relaxed) };
+    }
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_rmapi_set_tensor_fp32_rate(gpu_id: u32, rate: u8) {
+    let guard = DeviceLock::lock();
+    if let Some(node) = guard.node(gpu_id) {
+        let value = if rate <= 2 { i32::from(rate) } else { 0 };
+        unsafe { (*node).tensor_fp32_rate.store(value, Ordering::Relaxed) };
+    }
+}
