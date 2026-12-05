@@ -42,6 +42,8 @@ The first migrated boundary is `nv_rs_copy_owned`: the Rust owner transfer
 copies `MaybeUninit<u8>` bytewise, and `nvidia/memory_copy.o` is no longer
 linked into `nvidia_rs.ko`. The C fixture remains for its separate host test.
 
+Thread registry storage, IRQ state preservation, and task references now use a native Rust object. The QEMU guest exercises the same registry adapter as the production module.
+
 ## Migration order
 
 1. Build and boot the matching Rust 1.100 kernel. Retain the old kernel as a
