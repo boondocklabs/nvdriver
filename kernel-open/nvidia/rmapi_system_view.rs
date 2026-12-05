@@ -272,3 +272,34 @@ unsafe extern "C" fn nv_rs_rmapi_os_add_context(
         _ => 0,
     }
 }
+
+#[cfg(nv_rs_rmapi_edu)]
+#[no_mangle]
+extern "C" fn nv_rs_rmapi_os_kernel_address(token: u64) -> *mut c_void {
+    let lock = AllocLock::lock();
+    lock.find(token).map_or(ptr::null_mut(), |allocation| unsafe { (*allocation).kernel })
+}
+
+#[cfg(nv_rs_rmapi_edu)]
+#[no_mangle]
+unsafe extern "C" fn nv_rs_rmapi_os_pinned_sources(token: u64, source: u64, out: *mut u64) -> u64 {
+    let lock = AllocLock::lock();
+    unsafe { out.write(0) };
+    let Ok(allocation) = lock.find(token) else { return u64::MAX };
+    if !unsafe { (*allocation).user_pinned } {
+        return u64::MAX;
+    }
+    unsafe {
+        let count = (*allocation).source_count;
+        if let Ok(source) = lock.find(source) {
+            let mut instances: u64 = 0;
+            for index in 0..count as usize {
+                if (*allocation).sources.add(index).read() == source {
+                    instances = instances.wrapping_add(1);
+                }
+            }
+            out.write(instances);
+        }
+        count
+    }
+}

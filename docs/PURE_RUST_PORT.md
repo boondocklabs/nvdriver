@@ -13,10 +13,14 @@ core and Linux-facing layer on this one compiler version.
 
 ## Current boundary
 
-On Acer, 28 of the 29 original driver C build inputs have been ported.
-The only remaining input is `rmapi_node.c` in `nvidia_rs.ko`. The
-standalone DRM, modeset, and peermem modules build exclusively from
-project Rust objects.
+On Acer, all 29 original C build inputs for the four standalone modules
+have been ported. The main, DRM, modeset, and peermem modules link 44
+driver-owned Rust objects in total. The last conversion moves GPU
+priority procfs handling, shared RMAPI state, and rate-limited tracing
+to Rust.
+
+The optional stock-module compatibility bridges are built separately
+and are outside the standalone input count.
 
 The peermem companion now builds as a native Rust kernel module on the Rust 1.100 kernel. Its two exported BAR1 symbols and load-time peer_mem_enable parameter are retained. Linux 7.3 Rust module parameters have permission 0, so the previous read-only sysfs parameter (0444) is not exposed.
 

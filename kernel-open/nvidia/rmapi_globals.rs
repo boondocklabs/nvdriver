@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: MIT
+
+//! Linux state shared by the native RMAPI components.
+
+use core::{
+    ffi::c_void,
+    mem, ptr,
+    sync::atomic::{AtomicIsize, Ordering},
+};
+use kernel::{bindings as b, static_lock_class};
+
+use super::{gpu_node, nv_rs_runtime_engines, GpuNode, MAX_GPUS};
+
+#[no_mangle]
+static mut nv_rs_rmapi_state: *mut c_void = ptr::null_mut();
+#[no_mangle]
+static mut nv_rs_compat_class: *mut b::class = ptr::null_mut();
+#[no_mangle]
+static mut nv_rs_compat_gpu_registered: bool = false;
+#[no_mangle]
+static mut nv_rs_rmapi_gpu_nodes: [GpuNode; MAX_GPUS] =
+    [const { unsafe { mem::MaybeUninit::zeroed().assume_init() } }; MAX_GPUS];
+
+#[no_mangle]
+static mut nv_rs_rmapi_lock: b::mutex = unsafe { mem::MaybeUninit::zeroed().assume_init() };
+#[no_mangle]
+static mut nv_rs_rmapi_alloc_lock: b::mutex = unsafe { mem::MaybeUninit::zeroed().assume_init() };
+#[no_mangle]
+static mut nv_rs_rmapi_userd_revoke_lock: b::mutex =
+    unsafe { mem::MaybeUninit::zeroed().assume_init() };
+#[no_mangle]
+static mut nv_rs_rmapi_userd_lock: b::mutex = unsafe { mem::MaybeUninit::zeroed().assume_init() };
+#[no_mangle]
+static mut nv_rs_sysmem_pool_lock: b::mutex = unsafe { mem::MaybeUninit::zeroed().assume_init() };
+static mut VERSION_LOCK: b::mutex = unsafe { mem::MaybeUninit::zeroed().assume_init() };
+
+#[no_mangle]
+static mut nv_rs_rmapi_gpu_dev_lock: b::spinlock_t =
+    unsafe { mem::MaybeUninit::zeroed().assume_init() };
+#[no_mangle]
+static mut nv_rs_rmapi_owner_wq: b::wait_queue_head =
+    unsafe { mem::MaybeUninit::zeroed().assume_init() };
+
+/// Initialize the locks before publishing any RMAPI device or registering PCI.
+pub(super) unsafe fn init() {
+    unsafe {
+        b::__mutex_init(
+            &raw mut nv_rs_rmapi_lock,
+            c"nv_rs_rmapi_lock".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
+        b::__mutex_init(
+            &raw mut nv_rs_rmapi_alloc_lock,
+            c"nv_rs_rmapi_alloc_lock".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
+        b::__mutex_init(
+            &raw mut nv_rs_rmapi_userd_revoke_lock,
+            c"nv_rs_rmapi_userd_revoke_lock".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
+        b::__mutex_init(
+            &raw mut nv_rs_rmapi_userd_lock,
+            c"nv_rs_rmapi_userd_lock".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
+        b::__mutex_init(
+            &raw mut nv_rs_sysmem_pool_lock,
+            c"nv_rs_sysmem_pool_lock".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
+        b::__mutex_init(
+            &raw mut VERSION_LOCK,
+            c"nv_rs_version_lock".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
+        b::__spin_lock_init(
+            &raw mut nv_rs_rmapi_gpu_dev_lock,
+            c"nv_rs_rmapi_gpu_dev_lock".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
+        b::__init_waitqueue_head(
+            &raw mut nv_rs_rmapi_owner_wq,
+            c"nv_rs_rmapi_owner_wq".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
+        super::rmapi_trace::init();
+    }
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_rmapi_node_lock() {
+    unsafe { b::mutex_lock(&raw mut nv_rs_rmapi_lock) };
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_rmapi_node_trylock() -> i32 {
+    unsafe { b::mutex_trylock(&raw mut nv_rs_rmapi_lock) }
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_rmapi_node_unlock() {
+    unsafe { b::mutex_unlock(&raw mut nv_rs_rmapi_lock) };
+}
+
+// Leaf mutex serializing the shared driver version, including PREEMPT_RT.
+#[no_mangle]
+extern "C" fn nv_rs_version_lock() {
+    unsafe { b::mutex_lock(&raw mut VERSION_LOCK) };
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_version_unlock() {
+    unsafe { b::mutex_unlock(&raw mut VERSION_LOCK) };
+}
+
+fn ram_pages() -> u64 {
+    let count = (&raw mut b::_totalram_pages).cast::<isize>();
+    unsafe { AtomicIsize::from_ptr(count) }.load(Ordering::Relaxed) as u64
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_rmapi_memory_max_pages() -> u64 {
+    // The caller holds RMAPI while looking through the published slots.
+    let mut live = 0u64;
+    for minor in 0..MAX_GPUS {
+        live = live.wrapping_add(u64::from(unsafe { (*gpu_node(minor)).live }));
+    }
+    const BASE_PAGES: u64 = (256 << 20) >> b::PAGE_SHIFT;
+    let base = live.max(1).wrapping_mul(BASE_PAGES);
+    if unsafe { nv_rs_runtime_engines() } {
+        base.max(ram_pages() / 2)
+    } else {
+        base
+    }
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_rmapi_total_max_pages() -> u64 {
+    let total = ram_pages();
+    total.wrapping_sub(total / 8)
+}

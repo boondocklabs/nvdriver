@@ -172,7 +172,7 @@ unsafe extern "C" fn nv_rs_rmapi_apply_gpu_nice_parameter(slot: *mut i32, value:
 const PID_CAP: usize = 64;
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_gpu_nice_reap_dead_locked() {
+pub(super) unsafe extern "C" fn nv_rs_gpu_nice_reap_dead_locked() {
     let state = unsafe { state_locked() };
     if state.is_null() {
         return;
@@ -245,7 +245,7 @@ unsafe fn sync_all(state: *mut c_void, backoff: bool) {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_gpu_nice_sync_all_locked(backoff: bool) {
+pub(super) unsafe extern "C" fn nv_rs_gpu_nice_sync_all_locked(backoff: bool) {
     let state = unsafe { state_locked() };
     if !state.is_null() {
         unsafe { sync_all(state, backoff) };

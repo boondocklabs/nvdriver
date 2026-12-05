@@ -24,6 +24,8 @@ mod rmapi_device_state;
 mod rmapi_pci_node;
 #[cfg(CONFIG_PROC_FS)]
 mod rmapi_proc_gpu;
+#[cfg(CONFIG_PROC_FS)]
+mod rmapi_proc_prio;
 mod rmapi_userd;
 mod rmapi_mmio;
 #[cfg(all(target_arch = "x86_64", CONFIG_SPARSEMEM_VMEMMAP))]
@@ -36,6 +38,10 @@ mod rmapi_host_dma;
 mod rmapi_pins;
 #[cfg(all(target_arch = "x86_64", CONFIG_SPARSEMEM_VMEMMAP))]
 mod rmapi_kernel_init;
+#[cfg(all(target_arch = "x86_64", CONFIG_SPARSEMEM_VMEMMAP))]
+mod rmapi_globals;
+#[cfg(all(target_arch = "x86_64", CONFIG_SPARSEMEM_VMEMMAP))]
+mod rmapi_trace;
 #[cfg(all(target_arch = "x86_64", CONFIG_SPARSEMEM_VMEMMAP))]
 mod rmapi_mmap;
 

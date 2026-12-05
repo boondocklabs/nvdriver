@@ -227,3 +227,36 @@ unsafe extern "C" fn nv_rs_current_comm(output: *mut u8, len: usize) {
     unsafe { output.write_bytes(0, len) };
     sample_current(|live| unsafe { command(live, output, len) });
 }
+
+// The caller holds RCU and has resolved a TID without a TGID entry.
+#[no_mangle]
+unsafe extern "C" fn nv_rs_sample_tid_meta_rcu(
+    task: *mut b::task_struct,
+    pid: *mut u32,
+    start: *mut u64,
+    nice_out: *mut i32,
+    uid_out: *mut u32,
+    euid_out: *mut u32,
+    comm: *mut u8,
+    len: usize,
+    desktop: *mut bool,
+) -> bool {
+    unsafe {
+        if task.is_null() || ptr::read_volatile(&raw const (*task).exit_state) != 0 {
+            return false;
+        }
+        let mut leader = rcu_pointer(&raw const (*task).group_leader);
+        if leader.is_null() || ptr::read_volatile(&raw const (*leader).thread_pid).is_null() {
+            leader = task;
+        }
+        let cred = credentials(task);
+        pid.write((*leader).tgid as u32);
+        start.write((*leader).start_boottime);
+        nice_out.write(nice(task));
+        uid_out.write(uid(cred, false));
+        euid_out.write(uid(cred, true));
+        desktop.write(is_desktop_capable(cred));
+        command(task, comm, len);
+        true
+    }
+}

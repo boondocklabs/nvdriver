@@ -201,7 +201,6 @@ static mut CAPS: *mut b::proc_dir_entry = ptr::null_mut();
 #[allow(improper_ctypes)]
 unsafe extern "C" {
     static nv_rs_rmapi_gsp_abi: u32;
-    static nv_rs_proc_gpu_prio_ops: c_void;
     fn kern_path(path: *const c_char, flags: u32, result: *mut b::path) -> i32;
     fn proc_mkdir(name: *const c_char, parent: *mut b::proc_dir_entry) -> *mut b::proc_dir_entry;
     fn proc_remove(entry: *mut b::proc_dir_entry);
@@ -268,7 +267,7 @@ unsafe extern "C" fn nv_rs_proc_init() {
         ptr::write(&raw mut ROOT, root);
         nv_rs_rmapi_proc_info_init(root);
         proc_create_single_data(text(c"version"), 0o444, root, version_show, ptr::null_mut());
-        proc_create(text(c"gpu-prio"), 0o666, root, &raw const nv_rs_proc_gpu_prio_ops);
+        proc_create(text(c"gpu-prio"), 0o666, root, (&raw const super::rmapi_proc_prio::OPS).cast());
         ptr::write(&raw mut GPUS, proc_mkdir(text(c"gpus"), root));
         ptr::write(&raw mut CAPS, nv_rs_rmapi_caps_init(root));
     }

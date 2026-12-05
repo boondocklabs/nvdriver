@@ -191,6 +191,7 @@ unsafe extern "C" fn nv_rs_rmapi_node_init() -> i32 {
             b::kvfree(state);
             return status;
         }
+        super::rmapi_globals::init();
         configure(state);
         #[cfg(not(nv_rs_rmapi_edu))]
         nv_rs_rmapi_events_init();
