@@ -43,7 +43,7 @@ fn actual_coherent_small_vm_retains_all_backing_until_quiescence() {
         let mut bytes = [0; 256];
         owner.read_buffer(Role::Code, 0, &mut bytes).unwrap();
         assert_eq!(bytes, [0x77; 256]);
-        // Exercise production payload composition through the actual C DMA
+        // Exercise production payload composition through the native DMA
         // adapter, rather than testing disconnected descriptor arrays only.
         let payload = core::num::NonZeroU32::new(0x123456).unwrap();
         assert!(matches!(

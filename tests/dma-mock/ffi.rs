@@ -15,7 +15,7 @@ unsafe extern "C" {
     fn fixture_volta_video_pte(address: u64) -> u64;
 }
 #[test]
-fn actual_rust_backend_links_actual_c_adapter() {
+fn linux_dma_abi_links_native_adapter() {
     let _guard = OS_MOCK_LOCK.lock().unwrap();
     let pci = unsafe { fixture_pci_create() };
     assert!(!pci.is_null());

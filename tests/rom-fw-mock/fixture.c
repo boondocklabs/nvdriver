@@ -28,7 +28,7 @@ int fixture_fifo_read(void *raw,u64 offset,u32 *value)
 {
     struct nv_rs_pci *pci=raw;
     if(!fifo_init_mode)return -ENOSYS;
-    if(pci->removed)return -ENODEV;
+    if(nv_rs_pci_is_removed(pci))return -ENODEV;
     fifo_init_calls++;if(fifo_init_calls==fifo_init_fail)return -EIO;
     if(offset==0x2008)*value=fifo_init_capacity;
     else if(offset==0x88014)*value=0xabcdef01;
@@ -39,7 +39,7 @@ int fixture_fifo_read(void *raw,u64 offset,u32 *value)
 int nv_rs_pci_write32(struct nv_rs_pci *pci,u64 offset,u32 value)
 {
     if(!fifo_init_mode)return fifo_base_write32(pci,offset,value);
-    if(pci->removed)return -ENODEV;
+    if(nv_rs_pci_is_removed(pci))return -ENODEV;
     fifo_init_calls++;if(fifo_init_calls==fifo_init_fail)return -EIO;
     return 0;
 }
@@ -112,7 +112,7 @@ unsigned fixture_fw_c_checks(void)
     assert(nv_rs_rom_fw_map(c,token,0,64,1,3,&cookie)==0);checks++;
     assert(nv_rs_rom_fw_copy(c,token,cookie,data,64)==0);checks++;
     assert(nv_rs_rom_fw_unmap(c,token,cookie)==0);checks++;
-    pci->removed=true;assert(nv_rs_rom_fw_info(c,token,&info)==-ENODEV);checks++;
+    fixture_pci_remove(pci);assert(nv_rs_rom_fw_info(c,token,&info)==-ENODEV);checks++;
     assert(nv_rs_rom_fw_free(c,token)==0);checks++;
     assert(nv_rs_rom_fw_destroy(c,token)==0);checks++;
     assert(nv_rs_rom_fw_close(c)==0);checks++;
@@ -120,7 +120,7 @@ unsigned fixture_fw_c_checks(void)
 }
 unsigned fixture_acpi_checks(void)
 {
-    struct nv_rs_pci *pci=fixture_pci_create();unsigned char out[16];u32 status;unsigned mode,checks=0,refs=pci->refs;
+    struct nv_rs_pci *pci=fixture_pci_create();unsigned char out[16];u32 status;unsigned mode,checks=0,refs=fixture_dma_ref_count(pci);
     memset(out,0x6d,sizeof(out));fixture_rom_valid_image();
     assert(nv_rs_rom_acpi_read(pci,0,16,out,NULL)==-EINVAL);checks++;
     assert(!nv_rs_rom_acpi_read(pci,0,16,NULL,&status)&&status==0x3d);checks++;
@@ -131,12 +131,11 @@ unsigned fixture_acpi_checks(void)
     fixture_acpi_mode(7);assert(!nv_rs_rom_acpi_read(pci,0,16,out,&status)&&status==0xffff&&!acpi_live);checks++;
     fixture_acpi_mode(1);assert(!nv_rs_rom_acpi_read(pci,0,16,out,&status)&&!status&&!memcmp(out,image,16)&&!acpi_live);checks++;
     memset(out,0x6d,sizeof(out));fixture_acpi_mode(5);assert(nv_rs_rom_acpi_read(pci,0,16,out,&status)==-ENODEV&&!acpi_live&&out[0]==0x6d);checks++;
-    assert(pci->refs==refs);checks++;assert(!fixture_pci_close(pci));checks++;
+    assert(fixture_dma_ref_count(pci)==refs);checks++;assert(!fixture_pci_close(pci));checks++;
     fixture_acpi_mode(0);return checks;
 }
 /* Multi-owner identity fixture restores the primary device used by optional
  * allocation/removal injection; it does not alter any real PCI device. */
-void fixture_fifo_restore_pci(void *pci){mock_pci=(struct nv_rs_pci*)pci;}
 static bool fifo_irq_locked;
 unsigned long nv_rs_pci_fifo_irq_lock(struct nv_rs_pci *pci)
 {

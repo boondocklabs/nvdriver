@@ -53,7 +53,7 @@ unsafe extern "C" {
     fn fixture_sysmem_exports(pci: *mut c_void, gpu: *mut c_void, ready: u32) -> u32;
 }
 #[test]
-fn actual_c_header_calls_rust_owner_and_actual_c_dma_adapter() {
+fn c_header_calls_rust_owner_and_native_dma_adapter() {
     let pci = unsafe { fixture_pci_create() };
     let mut gpu = gpu::KernelGpu {
         pci,

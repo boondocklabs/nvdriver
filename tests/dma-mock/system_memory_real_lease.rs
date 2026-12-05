@@ -1,4 +1,4 @@
-// Actual production GpuLease + SystemMemory FFI + actual C DMA adapter.
+// Actual production GpuLease + SystemMemory FFI + native DMA adapter.
 // KernelGpu currently reports unready; no positive GPU allocation is invented.
 #[path = "../../src/nvidia/kernel/dma.rs"]
 #[allow(dead_code)]

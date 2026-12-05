@@ -14,7 +14,9 @@ if [ -z "${RUSTC:-}" ]; then
     fi
 fi
 cc -fPIC -std=c11 -Wall -Wextra -Werror -pthread -Itests/dma-mock -Dnv_rs_pci_read32=host_base_nv_rs_pci_read32 -Dnv_rs_pci_write32=host_base_nv_rs_pci_write32 -c tests/dma-mock/ffi.c -o "$TASK_OUT/adapter.o"
+"$RUSTC" --edition=2024 --cfg nv_rs_dma_host --crate-type=lib --emit=obj -C opt-level=2 \
+    kernel-open/nvidia/dma_native.rs -o "$TASK_OUT/native-dma.o"
 "$RUSTC" --edition=2024 --crate-name nv_rs_abi --crate-type=rlib src/common/abi/src/lib.rs -o "$TASK_OUT/libnv_rs_abi.rlib"
 "$RUSTC" --edition=2024 --crate-name nv_rs_core --crate-type=rlib src/nvidia/src/lib.rs --extern nv_rs_abi="$TASK_OUT/libnv_rs_abi.rlib" -o "$TASK_OUT/libnv_rs_core.rlib"
-"$RUSTC" --edition=2024 --test --crate-name nv_timer_init -C opt-level=2 tests/dma-mock/timer_init.rs --extern nv_rs_abi="$TASK_OUT/libnv_rs_abi.rlib" --extern nv_rs_core="$TASK_OUT/libnv_rs_core.rlib" -L dependency="$TASK_OUT" -C link-arg="$TASK_OUT/adapter.o" -C link-arg=-lpthread -o "$TASK_OUT/fixture"
+"$RUSTC" --edition=2024 --test --crate-name nv_timer_init -C opt-level=2 tests/dma-mock/timer_init.rs --extern nv_rs_abi="$TASK_OUT/libnv_rs_abi.rlib" --extern nv_rs_core="$TASK_OUT/libnv_rs_core.rlib" -L dependency="$TASK_OUT" -C link-arg="$TASK_OUT/native-dma.o" -C link-arg="$TASK_OUT/adapter.o" -C link-arg=-lpthread -o "$TASK_OUT/fixture"
 "$TASK_OUT/fixture"

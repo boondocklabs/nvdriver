@@ -104,7 +104,7 @@ int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value)
 #ifdef NV_RS_ROM_SOURCE_HOST_FIXTURE
     if(offset==0x1580) {
         source_reads++;
-        if(pci->removed)return -ENODEV;
+        if(nv_rs_pci_is_removed(pci))return -ENODEV;
         if(source_error)return -EIO;
         *value=source_value;return 0;
     }
@@ -112,13 +112,13 @@ int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value)
     reads++;
 #ifdef NV_RS_ROM_SOURCE_HOST_FIXTURE
     if(prom_mode) {
-        if(pci->removed)return -ENODEV;
+        if(nv_rs_pci_is_removed(pci))return -ENODEV;
         if(reads==fail_read)return -EIO;
         assert(offset>=0x300000 && offset<=0x37fffc && !(offset&3));
         memcpy(value,image+offset-0x300000,4);return 0;
     }
 #endif
-    if (pci->removed) return -ENODEV;
+    if (nv_rs_pci_is_removed(pci)) return -ENODEV;
     if (reads==fail_read) return -EIO;
     assert(offset==0x300000+4*(reads-1));
     if(valid_image) { assert(offset>=0x300000 && offset<(valid_image==1?0x300200:0x301000));memcpy(value,image+offset-0x300000,4); }

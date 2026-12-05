@@ -93,7 +93,12 @@ injection fixture in `tests/registry/host.rs`. The former C registry adapter
 and its host wrappers were removed. Rust fixtures in `tests/software-manager/`,
 `tests/thread-state/`, and `tests/dma-mock/` now provide the software-manager
 lock, thread identity, clock strap and timer MMIO, and GPU registry lock.
-The clock and timer ownership suites still link the shared C DMA simulator.
+The DMA, clock, timer, ROM and system-memory host suites link the driver’s
+Rust DMA implementation in `kernel-open/nvidia/dma_native.rs`. Their simulator
+implements PCI references and mask negotiation in `tests/dma-mock/pci.rs` and
+coherent memory, barriers, injected failures and device writes in
+`tests/dma-mock/coherent.rs`. The former C DMA adapter and direct test were
+removed. Some host suites still use C register and firmware fixtures.
 
 On Acer, the main, DRM, modeset, and peermem modules have Rust
 implementations for all 29 of their original C build inputs.

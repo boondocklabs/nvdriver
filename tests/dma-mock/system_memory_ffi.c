@@ -1,9 +1,9 @@
 #include "ffi.c"
-unsigned fixture_alloc_calls(void) { return mock_alloc_calls; }
-unsigned fixture_device_syncs(void) { return mock_device_barriers; }
-unsigned fixture_cpu_syncs(void) { return mock_cpu_barriers; }
-void fixture_fail_allocate(unsigned fail) { mock_alloc_failure = fail != 0; }
-void fixture_remove_pci(void *value) { ((struct nv_rs_pci *)value)->removed = true; }
+unsigned fixture_alloc_calls(void) { return fixture_dma_alloc_calls(); }
+unsigned fixture_device_syncs(void) { return fixture_dma_releases(); }
+unsigned fixture_cpu_syncs(void) { return fixture_dma_acquires(); }
+void fixture_fail_allocate(unsigned fail) { fixture_dma_fail_allocate(fail != 0); }
+void fixture_remove_pci(void *value) { fixture_pci_remove(value); }
 #ifdef NV_RS_SYSMEM_EXPORT_FIXTURE
 #include "../../kernel-open/nvidia/system_memory_bridge.h"
 _Static_assert(sizeof(struct nv_rs_sysmem_config)==64,"config layout");
@@ -13,7 +13,7 @@ static void put64(unsigned char *p, unsigned offset, u64 value) { memcpy(p + off
 static u32 get32(const unsigned char *p, unsigned offset) { u32 value; memcpy(&value,p+offset,4); return value; }
 unsigned fixture_sysmem_exports(void *pci, void *gpu, unsigned ready)
 {
-    unsigned checks = 0, before = mock_alloc_calls;
+    unsigned checks = 0, before = fixture_dma_alloc_calls();
     u32 initialized = 99;
     unsigned char request[48] = {0}, params[128] = {0};
     struct nv_rs_sysmem_info info;
@@ -44,7 +44,7 @@ unsigned fixture_sysmem_exports(void *pci, void *gpu, unsigned ready)
     assert(nv_rs_sysmem_allocate(owner,request,48,params,128)==(ready?0:0x40)); checks++;
     assert(get32(request,40)==(ready?0:0x40) && get32(request,44)==0xa5a5a5a5); checks++;
     if (!ready) {
-        assert(mock_alloc_calls==before); checks++;
+        assert(fixture_dma_alloc_calls()==before); checks++;
         assert(nv_rs_sysmem_info(owner,&info)==0x40); checks++;
     } else {
         assert(nv_rs_sysmem_info(owner,&info)==0); checks++;

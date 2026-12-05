@@ -29,31 +29,22 @@ static inline void mutex_unlock(struct mutex *m){assert(!pthread_mutex_unlock(&m
 static inline void *kzalloc(size_t n,int flags){(void)flags;return calloc(1,n);}
 static inline void kfree(void *p){free(p);}
 struct device {u64 *dma_mask,coherent_dma_mask;};
-struct nv_rs_pci {struct device dev;u64 mask;unsigned refs,dma_users,bits;bool removed;};
-static inline bool nv_rs_pci_get(struct nv_rs_pci *p){if(!p||!p->refs)return false;p->refs++;return true;}
-static inline void nv_rs_pci_put(struct nv_rs_pci *p){assert(p->refs);p->refs--;}
-static inline struct device *nv_rs_pci_device(struct nv_rs_pci *p){return &p->dev;}
-static inline bool nv_rs_pci_is_removed(struct nv_rs_pci *p){return p->removed;}
-static inline int nv_rs_pci_dma_acquire(struct nv_rs_pci *p,unsigned bits){if(bits<32||bits>64)return -EINVAL;if(p->removed)return -ENODEV;if(p->dma_users&&p->bits!=bits)return -EBUSY;p->bits=bits;p->mask=DMA_BIT_MASK(bits);p->dev.coherent_dma_mask=p->mask;p->dma_users++;return 0;}
-static inline void nv_rs_pci_dma_release(struct nv_rs_pci *p){assert(p->dma_users);p->dma_users--;}
-static unsigned mock_live_allocations,mock_alloc_calls,mock_free_calls,mock_device_barriers,mock_cpu_barriers;
-static bool mock_alloc_failure,mock_remove_during_allocate;
-static unsigned mock_alloc_fail_at;
-static bool mock_require_op_allocation,mock_op_allocation_held;
-static u64 mock_address;
-static void *mock_last_cpu;
-static size_t mock_last_bytes;
-static struct nv_rs_pci *mock_pci;
-struct mock_dma_record { void *cpu; size_t bytes; dma_addr_t address; };
-static struct mock_dma_record mock_dma_records[256];
-static inline void *dma_alloc_coherent(struct device *d,size_t n,dma_addr_t *a,int flags){void*p;(void)d;(void)flags;assert(!mock_require_op_allocation || mock_op_allocation_held);mock_alloc_calls++;if(mock_alloc_failure || mock_alloc_calls==mock_alloc_fail_at)return NULL;p=malloc(n);if(!p)return NULL;mock_last_cpu=p;mock_last_bytes=n;memset(p,0xab,n);*a=mock_address?mock_address:(0x100000+((u64)mock_alloc_calls<<16));mock_live_allocations++;for(unsigned i=0;i<256;i++){if(!mock_dma_records[i].cpu){mock_dma_records[i]=(struct mock_dma_record){p,n,*a};break;}assert(i!=255);}if(mock_remove_during_allocate)mock_pci->removed=true;return p;}
-static inline void dma_free_coherent(struct device*d,size_t n,void*p,dma_addr_t a){(void)d;(void)n;(void)a;assert(mock_live_allocations);mock_live_allocations--;mock_free_calls++;for(unsigned i=0;i<256;i++){if(mock_dma_records[i].cpu==p){mock_dma_records[i].cpu=NULL;break;}assert(i!=255);}free(p);}
-#define dma_wmb() do{atomic_thread_fence(memory_order_release);mock_device_barriers++;}while(0)
-static unsigned mock_full_barriers;
-static unsigned mock_leak_reports,mock_leak_reported_allocations;
-#define dev_warn(device,format,count) do{(void)(device);mock_leak_reports++;mock_leak_reported_allocations=(count);}while(0)
-#define mb() do {atomic_thread_fence(memory_order_seq_cst);mock_full_barriers++;} while(0)
-#define dma_rmb() do{atomic_thread_fence(memory_order_acquire);mock_cpu_barriers++;}while(0)
+struct nv_rs_pci;
+bool nv_rs_pci_get(struct nv_rs_pci *p);
+void nv_rs_pci_put(struct nv_rs_pci *p);
+struct device *nv_rs_pci_device(struct nv_rs_pci *p);
+bool nv_rs_pci_is_removed(struct nv_rs_pci *p);
+int nv_rs_pci_dma_acquire(struct nv_rs_pci *p, unsigned bits);
+void nv_rs_pci_dma_release(struct nv_rs_pci *p);
+
+void *fixture_pci_create(void);
+int fixture_pci_close(void *p);
+void fixture_pci_remove(void *p);
+bool fixture_pci_is_removed(const struct nv_rs_pci *p);
+unsigned fixture_dma_ref_count(const struct nv_rs_pci *p);
+void fixture_dma_remove_current_pci(void);
+extern void fixture_dma_wmb(void);
+#define dma_wmb() fixture_dma_wmb()
 #endif
 
 /* Model single aligned accesses; protocol ordering is asserted separately. */

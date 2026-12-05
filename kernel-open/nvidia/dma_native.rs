@@ -10,6 +10,7 @@ use core::{
     ptr,
     sync::atomic::{AtomicU64, Ordering},
 };
+#[cfg(not(nv_rs_dma_host))]
 use kernel::{
     alloc::{
         allocator::Kmalloc,
@@ -19,6 +20,18 @@ use kernel::{
     bindings, static_lock_class,
     types::Opaque,
 };
+
+#[cfg(nv_rs_dma_host)]
+#[path = "../../tests/dma-mock/native_backend.rs"]
+mod host;
+#[cfg(nv_rs_dma_host)]
+use host::{bindings, Lock};
+#[cfg(not(nv_rs_dma_host))]
+type Lock = Opaque<bindings::mutex>;
+
+#[cfg(all(nv_rs_dma_host, test))]
+#[path = "../../tests/dma-mock/native_adapter.rs"]
+mod native_adapter;
 
 #[cfg(nv_rs_dma_guest)]
 mod edu_irq_fixture;
@@ -126,7 +139,7 @@ impl Drop for Lease {
 struct Context {
     device: *mut bindings::device,
     pci: *mut c_void,
-    lock: Opaque<bindings::mutex>,
+    lock: Lock,
     mask: u64,
     slots: UnsafeCell<[Slot; SLOTS]>,
 }
@@ -135,7 +148,12 @@ struct Locked<'a>(&'a Context);
 
 impl Drop for Locked<'_> {
     fn drop(&mut self) {
-        unsafe { bindings::mutex_unlock(self.0.lock.get()) };
+        #[cfg(not(nv_rs_dma_host))]
+        unsafe {
+            bindings::mutex_unlock(self.0.lock.get())
+        };
+        #[cfg(nv_rs_dma_host)]
+        self.0.lock.unlock();
     }
 }
 
@@ -156,7 +174,12 @@ impl Locked<'_> {
 
 impl Context {
     fn lock(&self) -> Locked<'_> {
-        unsafe { bindings::mutex_lock(self.lock.get()) };
+        #[cfg(not(nv_rs_dma_host))]
+        unsafe {
+            bindings::mutex_lock(self.lock.get())
+        };
+        #[cfg(nv_rs_dma_host)]
+        self.lock.lock();
         Locked(self)
     }
 
@@ -177,16 +200,22 @@ unsafe fn destroy(ctx: *mut Context) {
         acquired: true,
     };
     unsafe {
+        #[cfg(not(nv_rs_dma_host))]
         bindings::mutex_destroy((*ctx).lock.get());
+        #[cfg(nv_rs_dma_host)]
+        ptr::drop_in_place(&raw mut (*ctx).lock);
         drop(lease);
+        #[cfg(not(nv_rs_dma_host))]
         bindings::kfree(ctx.cast());
+        #[cfg(nv_rs_dma_host)]
+        std::alloc::dealloc(ctx.cast(), Layout::new::<Context>());
     }
 }
 
 /// Acquire a PCI DMA lease and create an empty coherent slot table.
 /// # Safety
 /// A non-null PCI lease must be live and a non-null output must be writable.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_context_create(
     pci: *mut c_void,
     bits: u32,
@@ -222,23 +251,33 @@ pub unsafe extern "C" fn nv_rs_dma_context_create(
     // The slot table is larger than the kernel stack budget. Allocate zeroed
     // storage directly: null pointers, zero integers, false bools, and the
     // uninitialized Opaque mutex are valid before explicit lock setup.
-    let Ok(allocation) = Kmalloc::alloc(
+    #[cfg(not(nv_rs_dma_host))]
+    let ctx = Kmalloc::alloc(
         Layout::new::<Context>(),
         GFP_KERNEL | __GFP_ZERO,
         NumaNode::NO_NODE,
-    ) else {
+    )
+    .ok()
+    .map_or(ptr::null_mut(), |allocation| {
+        allocation.as_ptr().cast::<Context>()
+    });
+    #[cfg(nv_rs_dma_host)]
+    let ctx = unsafe { std::alloc::alloc_zeroed(Layout::new::<Context>()) }.cast::<Context>();
+    if ctx.is_null() {
         return err(bindings::ENOMEM);
-    };
-    let ctx = allocation.as_ptr().cast::<u8>().cast::<Context>();
+    }
     unsafe {
         (*ctx).device = dev;
         (*ctx).pci = pci;
         (*ctx).mask = mask;
+        #[cfg(not(nv_rs_dma_host))]
         bindings::__mutex_init(
             (*ctx).lock.get(),
             c"nv_rs_dma_context_lock".as_ptr().cast(),
             static_lock_class!().as_ptr(),
         );
+        #[cfg(nv_rs_dma_host)]
+        (&raw mut (*ctx).lock).write(Lock::new());
         out.write(ctx.cast());
     }
     core::mem::forget(lease);
@@ -248,8 +287,8 @@ pub unsafe extern "C" fn nv_rs_dma_context_create(
 /// Close an empty context, retaining a busy context for later cleanup.
 /// # Safety
 /// Caller must serialize close against all other context operations.
-#[cfg_attr(not(nv_rs_dma_guest), no_mangle)]
-#[cfg_attr(nv_rs_dma_guest, export_name = "nv_rs_dma_context_close_inner")]
+#[cfg_attr(not(any(nv_rs_dma_guest, nv_rs_dma_host)), unsafe(no_mangle))]
+#[cfg_attr(nv_rs_dma_guest, unsafe(export_name = "nv_rs_dma_context_close_inner"))]
 pub unsafe extern "C" fn nv_rs_dma_context_close(ctx: *mut c_void) -> i32 {
     let raw = ctx.cast::<Context>();
     let Some(ctx) = (unsafe { raw.as_ref() }) else {
@@ -265,7 +304,7 @@ pub unsafe extern "C" fn nv_rs_dma_context_close(ctx: *mut c_void) -> i32 {
 /// Free all allocations and close. The device must already be DMA-quiesced.
 /// # Safety
 /// The caller owns and serializes final teardown; non-null freed is writable.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_context_force_close(ctx: *mut c_void, freed: *mut u32) -> i32 {
     let raw = ctx.cast::<Context>();
     let Some(ctx) = (unsafe { raw.as_ref() }) else {
@@ -289,7 +328,7 @@ pub unsafe extern "C" fn nv_rs_dma_context_force_close(ctx: *mut c_void, freed: 
 /// Count live allocations.
 /// # Safety
 /// A non-null context must be live.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_context_live(ctx: *mut c_void) -> u32 {
     unsafe { ctx.cast::<Context>().as_ref() }.map_or(0, |ctx| {
         let mut locked = ctx.lock();
@@ -303,13 +342,18 @@ pub unsafe extern "C" fn nv_rs_dma_context_live(ctx: *mut c_void) -> u32 {
 /// Warn about an open context without releasing its leases or memory.
 /// # Safety
 /// A non-null context must be live.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_context_leaked(ctx: *mut c_void) {
     if let Some(context) = unsafe { ctx.cast::<Context>().as_ref() } {
+        #[cfg(not(nv_rs_dma_host))]
         unsafe {
             bindings::_dev_warn(context.device,
                 c"nvidia_rs: a DMA context was dropped open with %u allocations; its memory and its PCI reference are kept\n".as_ptr().cast(),
                 nv_rs_dma_context_live(ctx))
+        };
+        #[cfg(nv_rs_dma_host)]
+        unsafe {
+            host::note_leak(context.device, nv_rs_dma_context_live(ctx))
         };
     }
 }
@@ -317,7 +361,7 @@ pub unsafe extern "C" fn nv_rs_dma_context_leaked(ctx: *mut c_void) {
 /// Allocate and clear coherent backing within the negotiated address mask.
 /// # Safety
 /// A non-null context must be live and a non-null output writable.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_allocate(
     ctx: *mut c_void,
     bytes: u64,
@@ -395,7 +439,7 @@ pub unsafe extern "C" fn nv_rs_dma_allocate(
 /// Publish the logical mapping for coherent backing.
 /// # Safety
 /// Any non-null pointers must be live, and the output writable.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_map(
     ctx: *mut c_void,
     backing: *const Backing,
@@ -464,7 +508,7 @@ unsafe fn sync(
 /// Publish writes to the device for a valid mapped range.
 /// # Safety
 /// Any non-null pointers must be live and the caller must retain backing pins.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_sync_device(
     ctx: *mut c_void,
     b: *const Backing,
@@ -478,7 +522,7 @@ pub unsafe extern "C" fn nv_rs_dma_sync_device(
 /// Order CPU reads of a valid mapped range.
 /// # Safety
 /// Any non-null pointers must be live and the caller must retain backing pins.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_sync_cpu(
     ctx: *mut c_void,
     b: *const Backing,
@@ -492,7 +536,7 @@ pub unsafe extern "C" fn nv_rs_dma_sync_cpu(
 /// Retire the logical mapping. The coherent allocation survives until release.
 /// # Safety
 /// Any non-null pointers must be live and the caller must have drained GPU work.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_unmap(
     ctx: *mut c_void,
     b: *const Backing,
@@ -515,7 +559,7 @@ pub unsafe extern "C" fn nv_rs_dma_unmap(
 /// Release a coherent allocation after its logical mapping has retired.
 /// # Safety
 /// Any non-null pointers must be live and the caller must have removed GPU access.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_release(ctx: *mut c_void, b: *const Backing) -> i32 {
     let Some(ctx) = (unsafe { ctx.cast::<Context>().as_ref() }) else {
         return err(bindings::EINVAL);
@@ -573,7 +617,7 @@ unsafe fn transfer(
 /// Read coherent backing into a nonoverlapping kernel destination.
 /// # Safety
 /// Any non-null pointers must be live, and destination writable for size bytes.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_read(
     ctx: *mut c_void,
     b: *const Backing,
@@ -587,7 +631,7 @@ pub unsafe extern "C" fn nv_rs_dma_read(
 /// Write coherent backing from nonoverlapping kernel memory.
 /// # Safety
 /// Any non-null pointers must be live, and source readable for size bytes.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_write(
     ctx: *mut c_void,
     b: *const Backing,
@@ -641,7 +685,7 @@ unsafe fn shared_word(
 /// # Safety
 /// Pointers must be live when non-null. Output is writable and CPU/GPU access
 /// must obey the device protocol.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_read_word(
     ctx: *mut c_void,
     b: *const Backing,
@@ -655,7 +699,7 @@ pub unsafe extern "C" fn nv_rs_dma_read_word(
 /// Write an aligned device-shared word without an implicit DMA barrier.
 /// # Safety
 /// Pointers must be live when non-null and CPU/GPU access must obey the protocol.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_write_word(
     ctx: *mut c_void,
     b: *const Backing,
@@ -670,7 +714,7 @@ pub unsafe extern "C" fn nv_rs_dma_write_word(
 /// # Safety
 /// Non-null pointers must be live and outputs writable. Caller serializes use
 /// of the returned pointer against unmap and release.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_cpu_ptr(
     ctx: *mut c_void,
     b: *const Backing,
@@ -708,7 +752,7 @@ pub unsafe extern "C" fn nv_rs_dma_cpu_ptr(
 /// Publish coherent system memory with a full CPU barrier.
 /// # Safety
 /// Non-null pointers must be live and backing retained.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_flush_sysmem(ctx: *mut c_void, b: *const Backing) -> i32 {
     let Some(ctx) = (unsafe { ctx.cast::<Context>().as_ref() }) else {
         return err(bindings::EINVAL);

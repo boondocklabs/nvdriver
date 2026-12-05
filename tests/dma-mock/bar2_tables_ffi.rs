@@ -6,7 +6,7 @@ unsafe extern "C" {
     fn fixture_fail_nth_dma(n: u32);
 }
 #[test]
-fn full_board_shared_root_uses_actual_c_dma_pages_and_exact_header_words() {
+fn full_board_shared_root_uses_native_dma_pages_and_exact_header_words() {
     let _lock = OS_MOCK_LOCK.lock().unwrap();
     unsafe {
         let pci = fixture_pci_create();

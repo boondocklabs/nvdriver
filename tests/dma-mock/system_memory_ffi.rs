@@ -102,7 +102,7 @@ unsafe fn owner(pci: *mut c_void, state: Rc<RefCell<State>>) -> KernelSystemMemo
     }
 }
 #[test]
-fn real_linux_c_adapter_allocate_sync_pin_close_and_namespace() {
+fn linux_dma_adapter_allocate_sync_pin_close_and_namespace() {
     let _lock = LOCK.lock().unwrap();
     let pci = unsafe { fixture_pci_create() };
     let state = Rc::new(RefCell::new(State {

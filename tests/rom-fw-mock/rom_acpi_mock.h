@@ -29,7 +29,7 @@ static acpi_status acpi_evaluate_object(acpi_handle handle,const char *name,stru
     object->buffer.pointer=(unsigned char*)(object+1);memcpy(object->buffer.pointer,image+offset,length);
     output->pointer=object;
     if(acpi_mode==4){free(object);acpi_live--;output->pointer=NULL;}
-    if(acpi_mode==5)mock_pci->removed=true;
+    if(acpi_mode==5)fixture_dma_remove_current_pci();
     return acpi_mode==7?1:0;
 }
 static void acpi_free(void *pointer){if(pointer){assert(acpi_live);acpi_live--;free(pointer);}}
