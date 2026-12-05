@@ -6,7 +6,7 @@ all: modules
 modules:
 	@test "$(NV_KERNEL_MODULES)" = "" -o "$(NV_KERNEL_MODULES)" = "nvidia_rs" || { echo "modules builds nvidia_rs only; use uvm-bridge or modeset-bridge for those bridges"; exit 2; }
 	$(MAKE) -C $(ROOT)/src/nvidia all
-	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open modules
+	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open $(if $(BINDGEN),BINDGEN=$(call nv_rs_shell_quote,$(BINDGEN))) modules
 	cd $(ROOT) && \
 		KERNEL_OUTPUT=$(call nv_rs_shell_quote,$(realpath $(KERNEL_OUTPUT))) \
 		python3 tools/check_kernel_module.py

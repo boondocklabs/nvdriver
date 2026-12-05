@@ -36,3 +36,5 @@ __pycache__/
 /captures/*.jsonl
 /captures/*.stdout
 /captures/*.stderr
+
+/kernel-open/nvidia-drm/drm_bindings.rs

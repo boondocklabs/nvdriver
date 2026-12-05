@@ -51,3 +51,21 @@ $(obj)/nvidia/rust-core.o: $(src)/nvidia/nv-rust.o_binary FORCE
 	$(call if_changed,rustcopy)
 RUSTFLAGS_nvidia/rmapi_proc_native.o += --check-cfg='cfg(nv_rs_rmapi_edu)'
 RUSTFLAGS_nvidia/gpu_owner_native.o += --check-cfg='cfg(nv_rs_owner_edu, CONFIG_PCI_IOV)'
+
+# Linux Rust leaves some DRM structs opaque. Generate bindings for the active Kbuild ABI.
+ifneq ($(CONFIG_DRM),)
+targets += nvidia-drm/drm_bindings.rs
+NV_RS_DRM_BINDGEN_TARGET := $(shell $(CC) -dumpmachine)
+export NV_RS_DRM_BINDINGS := $(abspath $(obj)/nvidia-drm/drm_bindings.rs)
+quiet_cmd_nv_drm_bindgen = DRMBIND $@
+      cmd_nv_drm_bindgen = python3 $(src)/nvidia-drm/generate_drm_bindings.py \
+            --bindgen "$(BINDGEN)" --header $(src)/nvidia-drm/drm_bindings.h \
+            --kernel-bindings $(objtree)/rust/bindings/bindings_generated.rs \
+            --out $@ --depfile $(depfile) -- \
+            $(LINUXINCLUDE) $(KBUILD_CPPFLAGS) -nostdinc -fshort-wchar -funsigned-char \
+            -include $(srctree)/include/linux/compiler_types.h -std=gnu11 -fms-extensions \
+            $(filter -DCC_USING_FENTRY,$(KBUILD_CFLAGS)) -fno-builtin -w --target=$(NV_RS_DRM_BINDGEN_TARGET) -D__BINDGEN__ -DMODULE
+$(obj)/nvidia-drm/drm_bindings.rs: $(src)/nvidia-drm/generate_drm_bindings.py $(src)/nvidia-drm/drm_bindings.h $(objtree)/rust/bindings/bindings_generated.rs FORCE
+	$(call if_changed_dep,nv_drm_bindgen)
+$(obj)/nvidia-drm/drm_module_native.o: $(obj)/nvidia-drm/drm_bindings.rs
+endif

@@ -5,6 +5,9 @@
 #[path = "../nvidia/page_ref.rs"]
 mod page_ref;
 
+#[path = "drm_framebuffer_native.rs"]
+mod framebuffer;
+
 use core::{
     ffi::c_void,
     mem::size_of,
@@ -95,8 +98,7 @@ unsafe extern "C" fn nv_rs_gem_free_object(obj: *mut b::drm_gem_object) {
                 b::kvfree((*gem).user_pages.cast());
                 let mm = (*gem).pinned_mm;
                 if !mm.is_null() {
-                    AtomicI64::from_ptr(&raw mut (*mm).__bindgen_anon_1.pinned_vm.counter)
-                        .fetch_sub(count as i64, Ordering::Relaxed);
+                    AtomicI64::from_ptr(pinned_vm(mm)).fetch_sub(count as i64, Ordering::Relaxed);
                     b::mmdrop(mm);
                 }
             }
@@ -397,10 +399,7 @@ unsafe extern "C" fn gem_mmap(obj: *mut b::drm_gem_object, vma: *mut b::vm_area_
                     if result == 0 {
                         update_vma_flags(vma, 0, b::VM_DONTEXPAND);
                         // Release the reference acquired by drm_gem_mmap_obj.
-                        let refs = &raw mut (*obj).refcount;
-                        if b::refcount_dec_and_test(&raw mut (*refs).refcount) {
-                            b::drm_gem_object_free(refs);
-                        }
+                        put_object(obj);
                     }
                     return result;
                 }
@@ -472,3 +471,490 @@ static nv_rs_gem_object_funcs: ObjectFuncs = ObjectFuncs(b::drm_gem_object_funcs
     // The other optional callbacks are absent.
     ..unsafe { core::mem::zeroed() }
 });
+
+const EFAULT: i32 = -(b::EFAULT as i32);
+const ENOENT: i32 = -(b::ENOENT as i32);
+
+struct DeviceAccess(i32);
+
+impl DeviceAccess {
+    unsafe fn enter(dev: *mut b::drm_device) -> Result<Self, i32> {
+        let mut index = 0;
+        if unsafe { b::drm_dev_enter(dev, &mut index) } {
+            Ok(Self(index))
+        } else {
+            Err(ENODEV)
+        }
+    }
+}
+
+impl Drop for DeviceAccess {
+    fn drop(&mut self) {
+        unsafe { b::drm_dev_exit(self.0) };
+    }
+}
+
+struct GemRef(*mut Gem);
+
+impl GemRef {
+    unsafe fn lookup(file: *mut b::drm_file, handle: u32) -> Result<Self, i32> {
+        let object = unsafe { b::drm_gem_object_lookup(file, handle) };
+        if object.is_null() {
+            Err(ENOENT)
+        } else {
+            Ok(Self(object.cast()))
+        }
+    }
+
+    unsafe fn from_allocation(result: *mut Gem) -> Result<Self, i32> {
+        let status = result.addr() as isize;
+        if (-4095..0).contains(&status) {
+            Err(status as i32)
+        } else {
+            Ok(Self(result))
+        }
+    }
+
+    unsafe fn create_handle(&self, file: *mut b::drm_file, handle: *mut u32) -> i32 {
+        unsafe { b::drm_gem_handle_create(file, self.0.cast(), handle) }
+    }
+}
+
+impl Drop for GemRef {
+    fn drop(&mut self) {
+        unsafe { put_object(self.0.cast()) };
+    }
+}
+
+unsafe fn put_object(object: *mut b::drm_gem_object) {
+    unsafe {
+        let refs = &raw mut (*object).refcount;
+        if b::refcount_dec_and_test(&raw mut (*refs).refcount) {
+            b::drm_gem_object_free(refs);
+        }
+    }
+}
+
+fn ioctl_result(result: Result<i32, i32>) -> i32 {
+    result.unwrap_or_else(|errno| errno)
+}
+
+#[repr(C)]
+struct Allocate {
+    handle: u32,
+    block_linear: u8,
+    compressible: u8,
+    pad0: u16,
+    size: u64,
+    flags: u32,
+    pad1: u32,
+}
+
+#[repr(C)]
+struct Import {
+    size: u64,
+    params: u64,
+    params_size: u64,
+    handle: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+struct ImportPages {
+    size: u64,
+    address: u64,
+    handle: u32,
+}
+
+#[repr(C)]
+struct Export {
+    handle: u32,
+    pad: u32,
+    params: u64,
+    params_size: u64,
+}
+
+#[repr(C)]
+struct MapOffset {
+    handle: u32,
+    pad: u32,
+    offset: u64,
+}
+
+#[repr(C)]
+struct Identify {
+    handle: u32,
+    kind: u32,
+}
+
+unsafe extern "C" {
+    fn nv_rs_drm_validate_gem_alloc_nvkms(
+        modeset: u8,
+        pad0: u16,
+        pad1: u32,
+        size: u64,
+        page_size: u64,
+        aligned_size: *mut u64,
+    ) -> i32;
+    fn nv_rs_drm_validate_gem_import_userspace(
+        address: u64,
+        size: u64,
+        page_size: u64,
+        count: *mut u64,
+    ) -> i32;
+}
+
+fn copy_user<const N: usize>(address: u64) -> Result<[u8; N], i32> {
+    let mut data = [0; N];
+    let missing = unsafe {
+        b::copy_from_user(
+            data.as_mut_ptr().cast(),
+            ptr::without_provenance(address as usize),
+            N,
+        )
+    };
+    if missing == 0 {
+        Ok(data)
+    } else {
+        Err(EFAULT)
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_ioctl_gem_alloc_nvkms_memory(
+    dev: *mut b::drm_device,
+    data: *mut c_void,
+    file: *mut b::drm_file,
+) -> i32 {
+    ioctl_result((|| unsafe {
+        let _access = DeviceAccess::enter(dev)?;
+        let p = &mut *data.cast::<Allocate>();
+        let device = (*dev).dev_private.cast::<Device>();
+        let modeset = super::nv_rs_drm_modeset_enabled();
+        if !modeset || (*device).kms_dev.is_null() {
+            return Err(EOPNOTSUPP);
+        }
+
+        let mut size = 0;
+        let ret = nv_rs_drm_validate_gem_alloc_nvkms(
+            u8::from(modeset),
+            p.pad0,
+            p.pad1,
+            p.size,
+            b::PAGE_SIZE as u64,
+            &mut size,
+        );
+        if ret != 0 {
+            return Err(ret);
+        }
+        let gem = GemRef::from_allocation(nv_rs_gem_create_nvkms(
+            device,
+            size,
+            p.block_linear,
+            p.compressible,
+            p.flags,
+        ))?;
+        Ok(gem.create_handle(file, &mut p.handle))
+    })())
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_ioctl_gem_import_nvkms_memory(
+    dev: *mut b::drm_device,
+    data: *mut c_void,
+    file: *mut b::drm_file,
+) -> i32 {
+    ioctl_result((|| unsafe {
+        let _access = DeviceAccess::enter(dev)?;
+        let p = &mut *data.cast::<Import>();
+        let device = (*dev).dev_private.cast::<Device>();
+        let kms_dev = (*device).kms_dev;
+        if !super::nv_rs_drm_modeset_enabled() || kms_dev.is_null() || p.size == 0 {
+            return Err(EINVAL);
+        }
+
+        let ops = super::ops();
+        let mut memory = ptr::null_mut();
+        let mut by_fd = false;
+        if let Some(import_fd) = ops.import_memory_fd {
+            if p.params != 0 && p.params_size == 28 {
+                let raw = copy_user::<28>(p.params)?;
+                let fd = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                memory = import_fd(kms_dev, fd, p.size, raw[0x18]);
+                by_fd = true;
+            }
+        }
+        if !by_fd {
+            let id = if p.params != 0 && p.params_size >= 8 {
+                u64::from_ne_bytes(copy_user::<8>(p.params)?)
+            } else {
+                0
+            };
+            memory = (ops.import_memory)(kms_dev, id, p.size);
+        }
+        if memory.is_null() {
+            return Err(if by_fd { ENOMEM } else { ENOENT });
+        }
+        let object = match init_object(
+            device,
+            (*memory).size as usize,
+            NVKMS,
+            memory,
+            ptr::null_mut(),
+        ) {
+            Ok(object) => object,
+            Err(ret) => {
+                (ops.free_memory)(kms_dev, memory);
+                return Err(ret);
+            }
+        };
+        Ok(GemRef(object).create_handle(file, &mut p.handle))
+    })())
+}
+
+struct PinnedPages {
+    mm: *mut b::mm_struct,
+    pages: *mut *mut b::page,
+    count: usize,
+    pinned: usize,
+}
+
+unsafe fn pinned_vm(mm: *mut b::mm_struct) -> *mut i64 {
+    unsafe { &raw mut (*mm).__bindgen_anon_1.pinned_vm.counter }
+}
+
+impl PinnedPages {
+    unsafe fn new(task: *mut b::task_struct, address: u64, count: usize) -> Result<Self, i32> {
+        unsafe {
+            let mm = (*task).mm;
+            let signal = (*task).signal;
+            let count_i32 = i32::try_from(count).map_err(|_| EINVAL)?;
+            let size = count.checked_mul(size_of::<*mut b::page>()).ok_or(ENOMEM)?;
+            let maximum =
+                ptr::read_volatile(&raw const (*signal).rlim[b::RLIMIT_MEMLOCK as usize].rlim_cur)
+                    >> b::PAGE_SHIFT;
+            let accounting = AtomicI64::from_ptr(pinned_vm(mm));
+            let new_total = accounting
+                .fetch_add(count as i64, Ordering::SeqCst)
+                .wrapping_add(count as i64);
+            let mut owned = Self {
+                mm,
+                pages: ptr::null_mut(),
+                count,
+                pinned: 0,
+            };
+            if new_total > maximum as i64 && !b::capable(b::CAP_IPC_LOCK as i32) {
+                return Err(ENOMEM);
+            }
+            owned.pages = b::__kvmalloc_node_noprof(
+                size,
+                ptr::null_mut(),
+                1,
+                b::GFP_KERNEL | b::__GFP_ZERO,
+                b::NUMA_NO_NODE,
+            )
+            .cast();
+            if owned.pages.is_null() {
+                return Err(ENOMEM);
+            }
+            let result = b::pin_user_pages_fast(
+                address as usize,
+                count_i32,
+                b::FOLL_WRITE | b::FOLL_LONGTERM,
+                owned.pages,
+            );
+            if result < 0 {
+                return Err(result);
+            }
+            owned.pinned = result as usize;
+            if owned.pinned != count {
+                return Err(EFAULT);
+            }
+            Ok(owned)
+        }
+    }
+
+    unsafe fn install(self, gem: *mut Gem) {
+        unsafe {
+            b::mmgrab(self.mm);
+            (*gem).pinned_mm = self.mm;
+            (*gem).user_pages = self.pages;
+            (*gem).user_pages_count = self.count;
+        }
+        core::mem::forget(self);
+    }
+}
+
+impl Drop for PinnedPages {
+    fn drop(&mut self) {
+        unsafe {
+            if self.pinned > 0 {
+                b::unpin_user_pages(self.pages, self.pinned);
+            }
+            b::kvfree(self.pages.cast());
+            AtomicI64::from_ptr(pinned_vm(self.mm)).fetch_sub(self.count as i64, Ordering::Relaxed);
+        }
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_ioctl_gem_import_userspace_memory(
+    dev: *mut b::drm_device,
+    data: *mut c_void,
+    file: *mut b::drm_file,
+) -> i32 {
+    ioctl_result((|| unsafe {
+        let _access = DeviceAccess::enter(dev)?;
+        let task = kernel::current!().as_ptr();
+        if (*task).mm.is_null() {
+            return Err(EINVAL);
+        }
+        let p = &mut *data.cast::<ImportPages>();
+        let mut count = 0;
+        let ret = nv_rs_drm_validate_gem_import_userspace(
+            p.address,
+            p.size,
+            b::PAGE_SIZE as u64,
+            &mut count,
+        );
+        if ret != 0 {
+            return Err(ret);
+        }
+        let pages = PinnedPages::new(task, p.address, count as usize)?;
+        let device = (*dev).dev_private.cast::<Device>();
+        let gem = GemRef(init_object(
+            device,
+            p.size as usize,
+            USERMEMORY,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )?);
+        pages.install(gem.0);
+        Ok(gem.create_handle(file, &mut p.handle))
+    })())
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_ioctl_gem_export_nvkms_memory(
+    dev: *mut b::drm_device,
+    data: *mut c_void,
+    file: *mut b::drm_file,
+) -> i32 {
+    ioctl_result((|| unsafe {
+        let _access = DeviceAccess::enter(dev)?;
+        let p = &*data.cast::<Export>();
+        let gem = GemRef::lookup(file, p.handle)?;
+        let memory = (*gem.0).memory;
+        if (*gem.0).kind != NVKMS || memory.is_null() {
+            return Err(EINVAL);
+        }
+        let device = (*dev).dev_private.cast::<Device>();
+        let kms_dev = (*device).kms_dev;
+        let ops = super::ops();
+        if p.params != 0 && p.params_size == 4 {
+            let fd = u32::from_ne_bytes(copy_user::<4>(p.params)?);
+            return Ok(ops
+                .export_memory_fd
+                .map_or(0, |export_fd| export_fd(kms_dev, memory, fd)));
+        }
+        let mut id = 0;
+        let ret = (ops.export_memory)(kms_dev, memory, &mut id);
+        if ret == 0 && p.params != 0 && p.params_size >= 8 {
+            let bytes = id.to_ne_bytes();
+            let missing = b::copy_to_user(
+                ptr::without_provenance_mut(p.params as usize),
+                bytes.as_ptr().cast(),
+                bytes.len(),
+            );
+            if missing != 0 {
+                return Err(EFAULT);
+            }
+        }
+        Ok(ret)
+    })())
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_ioctl_gem_export_dmabuf_memory(
+    dev: *mut b::drm_device,
+    data: *mut c_void,
+    file: *mut b::drm_file,
+) -> i32 {
+    ioctl_result((|| unsafe {
+        let _access = DeviceAccess::enter(dev)?;
+        let p = &*data.cast::<Export>();
+        let gem = GemRef::lookup(file, p.handle)?;
+        let memory = (*gem.0).memory;
+        if (*gem.0).kind != DMABUF || p.params == 0 || p.params_size != 4 || memory.is_null() {
+            return Err(EINVAL);
+        }
+        let export_fd = super::ops().export_memory_fd.ok_or(EINVAL)?;
+        let fd = u32::from_ne_bytes(copy_user::<4>(p.params)?);
+        let device = (*dev).dev_private.cast::<Device>();
+        Ok(export_fd((*device).kms_dev, memory, fd))
+    })())
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_ioctl_gem_map_offset(
+    _dev: *mut b::drm_device,
+    data: *mut c_void,
+    file: *mut b::drm_file,
+) -> i32 {
+    ioctl_result((|| unsafe {
+        let p = &mut *data.cast::<MapOffset>();
+        let gem = GemRef::lookup(file, p.handle)?;
+        let object = gem.0.cast::<b::drm_gem_object>();
+        let ret = b::drm_gem_create_mmap_offset(object);
+        if ret == 0 {
+            p.offset = (*object).vma_node.vm_node.start << b::PAGE_SHIFT;
+        }
+        Ok(ret)
+    })())
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_ioctl_gem_identify_object(
+    _dev: *mut b::drm_device,
+    data: *mut c_void,
+    file: *mut b::drm_file,
+) -> i32 {
+    ioctl_result((|| unsafe {
+        let p = &mut *data.cast::<Identify>();
+        let gem = GemRef::lookup(file, p.handle)?;
+        p.kind = match (*gem.0).kind {
+            NVKMS => 0,
+            DMABUF => 1,
+            USERMEMORY => 2,
+            _ => 0x7fff_ffff,
+        };
+        Ok(0)
+    })())
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_dumb_create(
+    file: *mut b::drm_file,
+    dev: *mut b::drm_device,
+    args: *mut b::drm_mode_create_dumb,
+) -> i32 {
+    ioctl_result((|| unsafe {
+        let args = &mut *args;
+        if args.width == 0 || args.height == 0 || args.bpp == 0 {
+            return Err(EINVAL);
+        }
+        let pitch = (u64::from(args.width) * u64::from(args.bpp.div_ceil(8))).next_multiple_of(256);
+        let frame_bytes = pitch.checked_mul(u64::from(args.height)).ok_or(EINVAL)?;
+        let page_size = b::PAGE_SIZE as u64;
+        let size = frame_bytes.checked_add(page_size - 1).ok_or(EINVAL)? & !(page_size - 1);
+        let returned_pitch = u32::try_from(pitch).map_err(|_| EINVAL)?;
+        let device = (*dev).dev_private.cast::<Device>();
+        let gem = GemRef::from_allocation(nv_rs_gem_create_nvkms(device, size, 0, 0, 0))?;
+        let ret = gem.create_handle(file, &mut args.handle);
+        if ret == 0 {
+            args.pitch = returned_pitch;
+            args.size = size;
+        }
+        Ok(ret)
+    })())
+}

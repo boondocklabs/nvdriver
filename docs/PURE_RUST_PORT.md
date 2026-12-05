@@ -341,3 +341,13 @@ and system-memory GEM allocations, ran CUDA and managed memory, and
 unloaded cleanly. The offline gate passed with 1,425 tests. The tested
 DRM module SHA-256 was
 `c1271954b8a7b72cbc59dc574198d63c567a8c4330b2776d39ff2670cef44fce`.
+
+The GEM ioctls, dumb buffers, and framebuffer callbacks now use Rust.
+Framebuffer initialization retains the per-plane size and contiguous
+DMA-BUF checks. The build generates the framebuffer layouts from the active
+kernel headers with bindgen. The virtual guest verified framebuffer setup,
+PRIME, userspace memory, and rollback of a partial userspace pin without
+leaking locked-memory accounting. The RTX 2060 VFIO guest rechecked BAR1
+and system-memory GEM mappings, CUDA, managed memory, and clean unload.
+The offline gate passed with 1,425 tests. The tested DRM module SHA-256 was
+`321e9db0c5cf04b578a3c5c0b6dfb30a7502bab9ca3b507986c2414ee41b0c82`.

@@ -2,6 +2,22 @@
 
 //! Standalone DRM module parameters, device discovery, and callback retirement.
 
+mod drm_ext {
+    #![allow(
+        dead_code,
+        improper_ctypes,
+        missing_docs,
+        non_camel_case_types,
+        non_snake_case,
+        non_upper_case_globals,
+        unreachable_pub,
+        unnecessary_transmutes,
+        unused_imports
+    )]
+    use kernel::bindings::*;
+    include!(env!("NV_RS_DRM_BINDINGS"));
+}
+
 #[path = "drm_gem_native.rs"]
 mod gem;
 
@@ -30,7 +46,10 @@ struct KmsOps {
     set_drm_callbacks: Option<unsafe extern "C" fn(*const Callbacks) -> i32>,
     device_ops: [Option<unsafe extern "C" fn()>; 5],
     alloc_memory: unsafe extern "C" fn(*mut c_void, u64, u8, u8, u32) -> *mut gem::Memory,
-    import_export_memory: [Option<unsafe extern "C" fn()>; 4],
+    import_memory: unsafe extern "C" fn(*mut c_void, u64, u64) -> *mut gem::Memory,
+    import_memory_fd: Option<unsafe extern "C" fn(*mut c_void, u32, u64, u8) -> *mut gem::Memory>,
+    export_memory: unsafe extern "C" fn(*mut c_void, *mut gem::Memory, *mut u64) -> i32,
+    export_memory_fd: Option<unsafe extern "C" fn(*mut c_void, *mut gem::Memory, u32) -> i32>,
     free_memory: unsafe extern "C" fn(*mut c_void, *mut gem::Memory),
     display_and_semsurf_ops: [Option<unsafe extern "C" fn()>; 6],
     semsurf_destroy: unsafe extern "C" fn(*mut c_void, *mut c_void),
