@@ -24,6 +24,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_node_unlock();
     fn nv_rs_rmapi_kernel_open_gpu(gpu_id: u32) -> i32;
     fn nv_rs_rmapi_kernel_close_gpu(gpu_id: u32);
+    fn nv_rs_os_sleep_us(us: u32);
 }
 
 /// Registered `NVOS61` (`0x3d` `Nv04AddVblankCallbackKernel`) callback entry for stock `nvidia-modeset.ko`.
@@ -62,6 +63,28 @@ struct IrqDispatchItem {
 /// Incremented under `nv_rs_rm_api_lock` when `nv_rs_modeset_dispatch_irq` collects a slot
 /// and decremented (`Release`) after its callback returns, so `nv_rs_modeset_unregister_irq_callback`
 /// can wait (`Acquire`) outside `nv_rs_rm_api_lock` for any in-flight invocation to finish.
+static LIFECYCLE_INFLIGHT: AtomicU32 = AtomicU32::new(0);
+
+struct LifecycleCall(usize);
+
+impl LifecycleCall {
+    // Capture the function under LockGuard so callback retirement either
+    // sees this invocation or prevents it from being collected.
+    fn capture(address: usize) -> Option<Self> {
+        if address == 0 {
+            return None;
+        }
+        LIFECYCLE_INFLIGHT.fetch_add(1, Ordering::AcqRel);
+        Some(Self(address))
+    }
+}
+
+impl Drop for LifecycleCall {
+    fn drop(&mut self) {
+        LIFECYCLE_INFLIGHT.fetch_sub(1, Ordering::Release);
+    }
+}
+
 static IRQ_SLOT_INFLIGHT: [AtomicU32; MAX_DISP_IRQ_CALLBACKS] =
     [const { AtomicU32::new(0) }; MAX_DISP_IRQ_CALLBACKS];
 
@@ -354,10 +377,10 @@ pub unsafe extern "C" fn nv_rs_modeset_register_gpu(
             } else {
                 0
             };
-            (ok, probe_fn)
+            (ok, LifecycleCall::capture(probe_fn))
         };
-        if probe_fn != 0 {
-            let cb: extern "C" fn(*const NvGpuInfo) = core::mem::transmute(probe_fn);
+        if let Some(call) = probe_fn {
+            let cb: extern "C" fn(*const NvGpuInfo) = core::mem::transmute(call.0);
             cb(&info);
         }
         ok
@@ -375,10 +398,10 @@ pub unsafe extern "C" fn nv_rs_modeset_unregister_gpu(gpu_id: u32) -> bool {
             } else {
                 0
             };
-            (removed, remove_fn)
+            (removed, LifecycleCall::capture(remove_fn))
         };
-        if remove_fn != 0 {
-            let cb: extern "C" fn(u32) = core::mem::transmute(remove_fn);
+        if let Some(call) = remove_fn {
+            let cb: extern "C" fn(u32) = core::mem::transmute(call.0);
             cb(gpu_id);
         }
         removed
@@ -393,10 +416,10 @@ pub unsafe extern "C" fn nv_rs_modeset_notify_suspend(gpu_id: u32) {
         let suspend_fn = {
             let _guard = LockGuard::acquire();
             irqs_mut().set_gpu_suspended(gpu_id & 0x1f, true);
-            reg_mut().callbacks().map_or(0, |cb| cb.suspend)
+            LifecycleCall::capture(reg_mut().callbacks().map_or(0, |cb| cb.suspend))
         };
-        if suspend_fn != 0 {
-            let cb: extern "C" fn(u32) = core::mem::transmute(suspend_fn);
+        if let Some(call) = suspend_fn {
+            let cb: extern "C" fn(u32) = core::mem::transmute(call.0);
             cb(gpu_id);
         }
     }
@@ -410,10 +433,10 @@ pub unsafe extern "C" fn nv_rs_modeset_notify_resume(gpu_id: u32) {
         let resume_fn = {
             let _guard = LockGuard::acquire();
             irqs_mut().set_gpu_suspended(gpu_id & 0x1f, false);
-            reg_mut().callbacks().map_or(0, |cb| cb.resume)
+            LifecycleCall::capture(reg_mut().callbacks().map_or(0, |cb| cb.resume))
         };
-        if resume_fn != 0 {
-            let cb: extern "C" fn(u32) = core::mem::transmute(resume_fn);
+        if let Some(call) = resume_fn {
+            let cb: extern "C" fn(u32) = core::mem::transmute(call.0);
             cb(gpu_id);
         }
     }
@@ -1116,11 +1139,19 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_bind_ctxdma(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_set_callbacks(cb: *const NvModesetCallbacks) -> i32 {
-    unsafe {
+    let status = unsafe {
         let _guard = LockGuard::acquire();
         let val = if cb.is_null() { None } else { Some(*cb) };
         reg_mut().set_callbacks(val)
+    };
+    // A lifecycle callback may use the RM API itself. Join it outside
+    // LockGuard before the registering module releases its code and state.
+    if status == 0 && cb.is_null() {
+        while LIFECYCLE_INFLIGHT.load(Ordering::Acquire) != 0 {
+            unsafe { nv_rs_os_sleep_us(1000) };
+        }
     }
+    status
 }
 
 unsafe fn publish_modeset_version_cstr(ver: &[u8]) -> usize {

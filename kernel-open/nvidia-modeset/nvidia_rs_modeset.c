@@ -30,7 +30,6 @@
 #include <linux/spinlock.h>
 #include <linux/vmalloc.h>
 #include <linux/wait.h>
-#include <linux/workqueue.h>
 
 #include "nv_rs_kms_abi.h"
 
@@ -40,12 +39,6 @@ extern void nv_rs_modeset_free_stack(void *sp);
 extern int nv_rs_modeset_open_gpu(u32 gpu_id, void *sp);
 extern void nv_rs_modeset_close_gpu(u32 gpu_id, void *sp);
 extern int nv_rs_modeset_query_gpu_caps(u32 gpu_id, void *out_caps);
-extern int nv_rs_modeset_register_irq_callback(u32 kind, u32 gpu_id,
-					       u32 head_or_dpy_mask,
-					       u32 rg_line_num,
-					       unsigned long callback_fn,
-					       unsigned long user_data);
-extern bool nv_rs_modeset_unregister_irq_callback(u32 slot);
 extern int nv_rs_modeset_vram_alloc(u32 gpu_id, u64 size, u64 align, u32 flags,
 				    struct nv_rs_modeset_vram_alloc *out);
 extern void nv_rs_modeset_vram_free(u32 gpu_id, u64 token);
@@ -64,9 +57,6 @@ extern u32 nv_rs_modeset_gsp_bind_ctxdma(u32 gpu_id, u32 h_client, u32 h_channel
 					 u32 h_ctxdma);
 extern bool nv_rs_modeset_virtual_display(void);
 extern u32 nv_rs_modeset_max_alloc_mb(void);
-extern struct workqueue_struct *nv_rs_modeset_workqueue(void);
-extern void nv_rs_modeset_notify_vblank(u32 gpu, u32 head);
-extern void nv_rs_modeset_notify_hotplug(u32 gpu, u32 mask);
 extern u32 kms_enumerate_gpus(u32 *gpu_ids, u32 max_gpus);
 extern u32 kms_find_device_instance(u32 gpu_id);
 extern int kms_set_drm_callbacks(const struct nv_rs_kms_drm_callbacks *cb);
@@ -199,18 +189,16 @@ struct nv_rs_kms_mem_entry {
 	bool exported;
 };
 
-struct nv_rs_kms_head_state {
-	struct nv_rs_kms_device *dev;
-	u32 head;
-	u8  active;
-	atomic_t vblank_enabled;
-	u32 dpy_id;
-	u32 vblank_seq;
-	u32 flip_seq;
-	int vblank_irq_slot;
-	struct delayed_work vblank_work;
-	struct nv_rs_kms_mode_timings mode;
-};
+struct nv_rs_kms_vblank;
+extern struct nv_rs_kms_vblank *kms_vblank_alloc(u32 gpu);
+extern void kms_vblank_register_irqs(struct nv_rs_kms_vblank *, u32 gpu, u32 heads);
+extern void kms_vblank_destroy(struct nv_rs_kms_vblank *);
+extern int kms_vblank_enable_native(struct nv_rs_kms_vblank *, u32 head);
+extern void kms_vblank_disable_native(struct nv_rs_kms_vblank *, u32 head);
+extern void kms_vblank_record_flip(struct nv_rs_kms_vblank *, u32 head, u32 display,
+                                   bool enable, u32 clock_khz, u32 htotal, u32 vtotal);
+extern int kms_vblank_get_crc_native(struct nv_rs_kms_vblank *, u32 head,
+                                     u32 *compositor, u32 *raster, u32 *output);
 
 struct nv_rs_kms_device {
 	struct list_head link;
@@ -229,8 +217,7 @@ struct nv_rs_kms_device {
 	bool win_ready[NV_RS_KMS_MAX_HEADS];
 	bool cursor_ready[NV_RS_KMS_MAX_HEADS];
 	u32 num_heads;
-	int hotplug_irq_slot;
-	struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
+	struct nv_rs_kms_vblank *vblank;
 	struct list_head mem_list;
 };
 
@@ -245,60 +232,6 @@ extern u32 kms_rm_alloc(u32 root, u32 parent, u32 handle, u32 class, void *param
 extern u32 kms_rm_control(u32 client, u32 object, u32 command, void *params, u32 size);
 extern void kms_rm_free(u32 root, u32 parent, u32 handle);
 extern u32 kms_rm_dup(u32 client, u32 parent, u32 handle, u32 source_client, u32 source_handle, u32 flags);
-
-static unsigned long kms_vblank_delay_jiffies(const struct nv_rs_kms_head_state *hs)
-{
-	unsigned int ms = 16;
-
-	if (hs && hs->mode.pixel_clock_khz > 0 &&
-	    hs->mode.htotal > 0 && hs->mode.vtotal > 0) {
-		u64 total_px = (u64)hs->mode.htotal * (u64)hs->mode.vtotal;
-		u64 frame_ms = div_u64(total_px, hs->mode.pixel_clock_khz);
-
-		if (frame_ms >= 4 && frame_ms <= 33)
-			ms = (unsigned int)frame_ms;
-	}
-	return max_t(unsigned long, msecs_to_jiffies(ms), 1UL);
-}
-
-static void kms_vblank_work_fn(struct work_struct *work)
-{
-	struct nv_rs_kms_head_state *hs =
-		container_of(to_delayed_work(work), struct nv_rs_kms_head_state, vblank_work);
-	struct nv_rs_kms_device *dev = hs->dev;
-	struct workqueue_struct *queue = nv_rs_modeset_workqueue();
-
-	if (!dev || !atomic_read(&hs->vblank_enabled))
-		return;
-
-	hs->vblank_seq++;
-	nv_rs_modeset_notify_vblank(dev->gpu_id, hs->head);
-
-	if (atomic_read(&hs->vblank_enabled) && queue)
-		queue_delayed_work(queue, &hs->vblank_work,
-				   kms_vblank_delay_jiffies(hs));
-}
-
-static void kms_vblank_irq_trampoline(unsigned long user_data, u32 head)
-{
-	struct nv_rs_kms_device *dev = (struct nv_rs_kms_device *)user_data;
-
-	struct workqueue_struct *queue = nv_rs_modeset_workqueue();
-
-	if (!dev || head >= NV_RS_KMS_MAX_HEADS)
-		return;
-	if (atomic_read(&dev->heads[head].vblank_enabled) && queue)
-		mod_delayed_work(queue, &dev->heads[head].vblank_work, 0);
-}
-
-static void kms_hotplug_irq_trampoline(unsigned long user_data, u32 dpy_mask)
-{
-	struct nv_rs_kms_device *dev = (struct nv_rs_kms_device *)user_data;
-
-	if (!dev)
-		return;
-	nv_rs_modeset_notify_hotplug(dev->gpu_id, dpy_mask);
-}
 
 /* ---- KAPI Implementation ---- */
 
@@ -430,7 +363,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 {
 	struct nv_rs_kms_device *dev;
-	int i, rc;
+	int rc;
 
 	if (!out_dev)
 		return -EINVAL;
@@ -440,15 +373,12 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		return -ENOMEM;
 
 	dev->gpu_id = gpu_id;
-	dev->hotplug_irq_slot = -1;
-	INIT_LIST_HEAD(&dev->mem_list);
-	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
-		dev->heads[i].dev = dev;
-		dev->heads[i].head = (u32)i;
-		atomic_set(&dev->heads[i].vblank_enabled, 0);
-		dev->heads[i].vblank_irq_slot = -1;
-		INIT_DELAYED_WORK(&dev->heads[i].vblank_work, kms_vblank_work_fn);
+	dev->vblank = kms_vblank_alloc(gpu_id);
+	if (!dev->vblank) {
+		kfree(dev);
+		return -ENOMEM;
 	}
+	INIT_LIST_HEAD(&dev->mem_list);
 
 	if (gpu_id != 0) {
 		rc = nv_rs_modeset_query_gpu_caps(gpu_id, &dev->caps);
@@ -493,18 +423,8 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 					 0x60000UL);
 	}
 
-	if (dev->rm_open) {
-		dev->hotplug_irq_slot = nv_rs_modeset_register_irq_callback(
-			1, gpu_id, 0xffffffffU, 0,
-			(unsigned long)kms_hotplug_irq_trampoline,
-			(unsigned long)dev);
-		for (i = 0; i < (int)dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
-			dev->heads[i].vblank_irq_slot = nv_rs_modeset_register_irq_callback(
-				2, gpu_id, (u32)i, 0,
-				(unsigned long)kms_vblank_irq_trampoline,
-				(unsigned long)dev);
-		}
-	}
+	if (dev->rm_open)
+		kms_vblank_register_irqs(dev->vblank, gpu_id, dev->num_heads);
 
 	mutex_lock(&nv_rs_kms_lock);
 	list_add_tail(&dev->link, &nv_rs_kms_devices);
@@ -576,20 +496,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 	if (!dev)
 		return;
 
-	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
-		atomic_set(&dev->heads[i].vblank_enabled, 0);
-		if (dev->heads[i].vblank_irq_slot >= 0) {
-			nv_rs_modeset_unregister_irq_callback(
-				(u32)dev->heads[i].vblank_irq_slot);
-			dev->heads[i].vblank_irq_slot = -1;
-		}
-	}
-	if (dev->hotplug_irq_slot >= 0) {
-		nv_rs_modeset_unregister_irq_callback((u32)dev->hotplug_irq_slot);
-		dev->hotplug_irq_slot = -1;
-	}
-	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++)
-		cancel_delayed_work_sync(&dev->heads[i].vblank_work);
+	kms_vblank_destroy(dev->vblank);
 
 	mutex_lock(&nv_rs_kms_lock);
 	list_del(&dev->link);
@@ -1425,19 +1332,12 @@ static void kms_hw_commit_head(struct nv_rs_kms_device *dev,
 static int kms_commit_head(struct nv_rs_kms_device *dev,
 			   const struct nv_rs_kms_head_commit *commit)
 {
-	struct nv_rs_kms_head_state *hs;
-
 	if (!dev || !commit || commit->head >= dev->num_heads)
 		return -EINVAL;
 
-	hs = &dev->heads[commit->head];
 	mutex_lock(&nv_rs_kms_lock);
-	hs->active = commit->enable;
-	hs->dpy_id = commit->dpy_id;
-	if (commit->enable) {
-		hs->mode = commit->mode;
-		hs->flip_seq++;
-	}
+	kms_vblank_record_flip(dev->vblank, commit->head, commit->dpy_id, commit->enable,
+			       commit->mode.pixel_clock_khz, commit->mode.htotal, commit->mode.vtotal);
 	kms_hw_commit_head(dev, commit);
 	mutex_unlock(&nv_rs_kms_lock);
 	return 0;
@@ -1445,46 +1345,23 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 
 static int kms_enable_vblank(struct nv_rs_kms_device *dev, u32 head)
 {
-	struct nv_rs_kms_head_state *hs;
-	struct workqueue_struct *queue = nv_rs_modeset_workqueue();
-
 	if (!dev || head >= dev->num_heads)
 		return -EINVAL;
-
-	hs = &dev->heads[head];
-	if (atomic_xchg(&hs->vblank_enabled, 1) == 0 && queue)
-		queue_delayed_work(queue, &hs->vblank_work,
-				   kms_vblank_delay_jiffies(hs));
-	return 0;
+	return kms_vblank_enable_native(dev->vblank, head);
 }
 
 static void kms_disable_vblank(struct nv_rs_kms_device *dev, u32 head)
 {
-	struct nv_rs_kms_head_state *hs;
-
-	if (!dev || head >= dev->num_heads)
-		return;
-
-	hs = &dev->heads[head];
-	atomic_set(&hs->vblank_enabled, 0);
-	cancel_delayed_work(&hs->vblank_work);
+	if (dev && head < dev->num_heads)
+		kms_vblank_disable_native(dev->vblank, head);
 }
 
 static int kms_get_crc32(struct nv_rs_kms_device *dev, u32 head,
 			 u32 *comp_crc, u32 *rg_crc, u32 *out_crc)
 {
-	struct nv_rs_kms_head_state *hs;
-
 	if (!dev || head >= dev->num_heads)
 		return -EINVAL;
-	hs = &dev->heads[head];
-	if (comp_crc)
-		*comp_crc = hs->flip_seq ^ 0x5a5a0000U;
-	if (rg_crc)
-		*rg_crc = hs->vblank_seq;
-	if (out_crc)
-		*out_crc = hs->dpy_id;
-	return 0;
+	return kms_vblank_get_crc_native(dev->vblank, head, comp_crc, rg_crc, out_crc);
 }
 
 /* Semaphore values, RM references and waiters are owned by Rust. */

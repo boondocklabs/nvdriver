@@ -159,14 +159,14 @@ def main() -> int:
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
-echo NV_RS_DESKTOP_VM_START
+echo NV_RS_DESKTOP_VM_START > /dev/kmsg
 {dep_lines}
 insmod /mods/nvidia_rs.ko pci_target="" || {{ echo NV_RS_MOD_FAIL nvidia_rs; poweroff -f; }}
 insmod /mods/nvidia_rs_modeset.ko virtual_display=1 || {{ echo NV_RS_MOD_FAIL nvidia_rs_modeset; poweroff -f; }}
 insmod /mods/nvidia_rs_drm.ko modeset=1 compat_drm_name=1 || {{ echo NV_RS_MOD_FAIL nvidia_rs_drm; poweroff -f; }}
 echo NV_RS_DESKTOP_MODULES_LOADED
 ls -la /dev/dri /dev/nvidia-rs-modeset 2>&1 || true
-if /desktop-drm-smoke /dev/dri/card0 /dev/nvidia-rs-modeset > /tmp/smoke.json; then
+if NV_RS_TEST_VBLANK=1 /desktop-drm-smoke /dev/dri/card0 /dev/nvidia-rs-modeset > /tmp/smoke.json; then
     echo "NV_RS_DESKTOP_JSON $(cat /tmp/smoke.json)"
     echo NV_RS_DESKTOP_SMOKE_OK
 else
@@ -254,6 +254,7 @@ poweroff -f
         "NV_RS_DESKTOP_VM_START",
         "NV_RS_DESKTOP_MODULES_LOADED",
         "NV_RS_DESKTOP_SMOKE_OK",
+        "NV_RS_VIRTUAL_VBLANK_OK",
         "NV_RS_DESKTOP_CLEAN_UNLOAD",
     ):
         if marker not in out:

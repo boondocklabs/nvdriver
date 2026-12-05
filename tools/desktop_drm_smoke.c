@@ -21,6 +21,7 @@
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -507,6 +508,65 @@ static int check_resources_and_connector(int fd, struct smoke_result *r)
 
 	r->connector = 1;
 	return 1;
+}
+
+static int check_vblank(int fd, const struct smoke_result *r)
+{
+	struct drm_mode_get_connector connector = { .connector_id = r->first_connector_id };
+	struct drm_mode_modeinfo modes[64];
+	struct drm_mode_create_dumb create = { .bpp = 32 };
+	struct drm_mode_fb_cmd2 fb = { .pixel_format = 0x34325258 };
+	struct drm_mode_crtc crtc = {
+		.crtc_id = r->first_crtc_id, .mode_valid = 1, .count_connectors = 1,
+	};
+	struct drm_mode_destroy_dumb destroy;
+	uint32_t connector_id = r->first_connector_id;
+	union drm_wait_vblank first = { .request = { .type = _DRM_VBLANK_RELATIVE } };
+	union drm_wait_vblank next = { .request = { .type = _DRM_VBLANK_RELATIVE, .sequence = 2 } };
+	int ok = 0;
+
+	if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &connector) != 0 ||
+	    connector.count_modes == 0 || connector.count_modes > 64)
+		return 0;
+	connector.modes_ptr = (uintptr_t)modes;
+	connector.count_props = 0;
+	connector.count_encoders = 0;
+	if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &connector) != 0 ||
+	    connector.count_modes == 0 || connector.count_modes > 64)
+		return 0;
+
+	create.width = modes[0].hdisplay;
+	create.height = modes[0].vdisplay;
+	if (ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &create) != 0)
+		return 0;
+	fb.width = create.width;
+	fb.height = create.height;
+	fb.handles[0] = create.handle;
+	fb.pitches[0] = create.pitch;
+	if (ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &fb) != 0)
+		goto out;
+
+	crtc.fb_id = fb.fb_id;
+	crtc.set_connectors_ptr = (uintptr_t)&connector_id;
+	crtc.mode = modes[0];
+	if (ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &crtc) != 0)
+		goto out;
+	if (ioctl(fd, DRM_IOCTL_WAIT_VBLANK, &first) == 0 &&
+	    ioctl(fd, DRM_IOCTL_WAIT_VBLANK, &next) == 0)
+		ok = (next.reply.sequence - first.reply.sequence) >= 2;
+	crtc.fb_id = 0;
+	crtc.mode_valid = 0;
+	crtc.count_connectors = 0;
+	crtc.set_connectors_ptr = 0;
+	if (ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &crtc) != 0)
+		ok = 0;
+
+out:
+	if (fb.fb_id)
+		ioctl(fd, DRM_IOCTL_MODE_RMFB, &fb.fb_id);
+	destroy.handle = create.handle;
+	ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
+	return ok;
 }
 
 static int check_dumb_fb(int fd)
@@ -1078,6 +1138,10 @@ int main(int argc, char **argv)
 		r.version = check_version(fd, &r);
 		r.client_caps = check_client_caps(fd);
 		(void)check_resources_and_connector(fd, &r);
+		if (getenv("NV_RS_TEST_VBLANK")) {
+			r.connector = r.connector && check_vblank(fd, &r);
+			fprintf(stderr, "NV_RS_VIRTUAL_VBLANK_%s\n", r.connector ? "OK" : "FAIL");
+		}
 		r.dumb_fb = check_dumb_fb(fd);
 		r.dev_info = check_dev_info(fd, &r);
 		r.dmabuf_fence_supported = check_dmabuf_and_fence_supported(fd);

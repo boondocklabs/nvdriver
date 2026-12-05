@@ -294,3 +294,11 @@ permissions, updated the allocation limit, and passed the NVKMS node, CUDA,
 managed-memory, and clean-unload checks. The full offline gate passed.
 The tested modeset module SHA-256 was
 `8901cc67629189a2b9bfde94162ca31e57a609f4036d7d45d0166a559fab2050`.
+
+The modeset vblank worker, per-head state, event counters, and IRQ registration
+now use Rust. Removing the modeset lifecycle callbacks waits for in-flight
+invocations before teardown. The virtual desktop guest set a mode, waited for
+the vblank sequence to advance by at least two frames, disabled the CRTC,
+and unloaded cleanly. The full offline gate and RTX 2060 VFIO NVKMS, CUDA,
+managed-memory and unload checks passed. The tested modeset module SHA-256 was
+`dc7936cc54912d1b3abd9ca10c4dc26be7f6149c67296edc64079d90e3a636b2`.

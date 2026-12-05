@@ -295,7 +295,9 @@ static RM_CALLBACKS: RmCallbacks = RmCallbacks {
     probe: Some(probe),
 };
 
-struct Modeset;
+struct Modeset {
+    owns_rm_callbacks: bool,
+}
 
 impl kernel::Module for Modeset {
     fn init(_module: &'static ThisModule) -> Result<Self> {
@@ -322,11 +324,14 @@ impl kernel::Module for Modeset {
             return Err(ENOMEM);
         }
         WORKQUEUE.store(queue, Ordering::Release);
-        unsafe { nv_rs_modeset_set_callbacks(&raw const RM_CALLBACKS) };
+        let owns_rm_callbacks =
+            unsafe { nv_rs_modeset_set_callbacks(&raw const RM_CALLBACKS) } == 0;
         let rc = unsafe { nv_rs_modeset_nodes_init() };
         if rc < 0 {
             unsafe {
-                nv_rs_modeset_set_callbacks(ptr::null());
+                if owns_rm_callbacks {
+                    nv_rs_modeset_set_callbacks(ptr::null());
+                }
                 bindings::destroy_workqueue(queue);
             }
             WORKQUEUE.store(ptr::null_mut(), Ordering::Release);
@@ -345,14 +350,16 @@ impl kernel::Module for Modeset {
                 u32::from(nv_rs_modeset_virtual_display()),
             );
         }
-        Ok(Self)
+        Ok(Self { owns_rm_callbacks })
     }
 }
 
 impl Drop for Modeset {
     fn drop(&mut self) {
         unsafe {
-            nv_rs_modeset_set_callbacks(ptr::null());
+            if self.owns_rm_callbacks {
+                nv_rs_modeset_set_callbacks(ptr::null());
+            }
             nv_rs_modeset_nodes_exit();
             bindings::destroy_workqueue(nv_rs_modeset_workqueue());
         }
