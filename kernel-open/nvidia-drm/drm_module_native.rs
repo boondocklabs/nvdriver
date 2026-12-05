@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: MIT
+
+//! Standalone DRM module parameters, device discovery, and callback retirement.
+
+use core::{
+    ptr,
+    sync::atomic::{AtomicPtr, Ordering},
+};
+use kernel::{bindings, module_param::KernelParam, prelude::*};
+
+#[repr(C)]
+struct Callbacks {
+    gpu_probe: Option<unsafe extern "C" fn(u32)>,
+    gpu_remove: Option<unsafe extern "C" fn(u32)>,
+    gpu_suspend: Option<unsafe extern "C" fn(u32)>,
+    gpu_resume: Option<unsafe extern "C" fn(u32)>,
+    hotplug: Option<unsafe extern "C" fn(u32, u32)>,
+    vblank: Option<unsafe extern "C" fn(u32, u32)>,
+}
+
+// The C backend owns the full KAPI table defined by nv_rs_kms_abi.h.
+// Only these leading entries are used during Rust module setup and exit.
+#[repr(C)]
+struct KmsDiscovery {
+    enumerate_gpus: Option<unsafe extern "C" fn(*mut u32, u32) -> u32>,
+    set_drm_callbacks: Option<unsafe extern "C" fn(*const Callbacks) -> i32>,
+}
+
+module! {
+    type: NvDrm,
+    name: "nvidia_rs_drm",
+    authors: ["nvdriver contributors"],
+    description: "nvdriver standalone DRM Atomic KMS/GEM/PRIME/Syncobj/Explicit-Sync module",
+    license: "Dual MIT/GPL",
+}
+
+#[used(compiler)]
+#[link_section = ".modinfo"]
+static IMPORT_DMA_BUF: [u8; 18] = *b"import_ns=DMA_BUF\0";
+
+static mut MODESET: bool = true;
+static mut FBDEV: bool = false;
+static mut COMPAT_DRM_NAME: bool = true;
+
+macro_rules! param {
+    ($slot:ident, $name:literal, $storage:ident, $ops:ident, $permissions:expr,
+     $type:literal, $desc:literal) => {
+        #[used(compiler)]
+        #[link_section = "__param"]
+        static $slot: KernelParam = KernelParam::new(bindings::kernel_param {
+            name: concat!($name, "\0").as_ptr().cast(),
+            mod_: &raw mut bindings::__this_module,
+            ops: &raw const bindings::$ops,
+            perm: $permissions,
+            level: -1,
+            flags: 0,
+            __bindgen_anon_1: bindings::kernel_param__bindgen_ty_1 {
+                arg: (&raw mut $storage).cast(),
+            },
+        });
+        const _: () = {
+            #[used(compiler)]
+            #[link_section = ".modinfo"]
+            static TYPE: [u8; concat!("parmtype=", $name, ":", $type, "\0").len()] = unsafe {
+                *concat!("parmtype=", $name, ":", $type, "\0")
+                    .as_ptr()
+                    .cast()
+            };
+            #[used(compiler)]
+            #[link_section = ".modinfo"]
+            static DESC: [u8; concat!("parm=", $name, ":", $desc, "\0").len()] =
+                unsafe { *concat!("parm=", $name, ":", $desc, "\0").as_ptr().cast() };
+        };
+    };
+}
+
+param!(
+    MODESET_PARAM,
+    "modeset",
+    MODESET,
+    param_ops_bool,
+    0o444,
+    "bool",
+    "Enable atomic kernel modesetting (default 1)"
+);
+param!(
+    FBDEV_PARAM,
+    "fbdev",
+    FBDEV,
+    param_ops_bool,
+    0o444,
+    "bool",
+    "Enable DRM fbdev console emulation & boot simpledrm/efifb handoff (default 0)"
+);
+param!(
+    COMPAT_NAME_PARAM,
+    "compat_drm_name",
+    COMPAT_DRM_NAME,
+    param_ops_bool,
+    0o444,
+    "bool",
+    "Report DRM driver name \"nvidia-drm\" for Mesa GBM/EGL auto-discovery (default 1; 0=\"nvidia-rs-drm\")"
+);
+
+#[no_mangle]
+extern "C" fn nv_rs_drm_modeset_enabled() -> bool {
+    unsafe { ptr::read(&raw const MODESET) }
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_drm_fbdev_enabled() -> bool {
+    unsafe { ptr::read(&raw const FBDEV) }
+}
+
+static FENCE_WORKQUEUE: AtomicPtr<bindings::workqueue_struct> = AtomicPtr::new(ptr::null_mut());
+
+#[no_mangle]
+extern "C" fn nv_rs_drm_fence_workqueue() -> *mut bindings::workqueue_struct {
+    FENCE_WORKQUEUE.load(Ordering::Acquire)
+}
+
+// The generated kernel structs contain opaque Linux types reached through pointers.
+#[allow(improper_ctypes)]
+unsafe extern "C" {
+    static mut nv_kms: KmsDiscovery;
+    fn nv_rs_kms_get_ops(output: *mut core::ffi::c_void) -> i32;
+    static mut nv_rs_drm_driver: bindings::drm_driver;
+    static nv_rs_drm_kms_callbacks: Callbacks;
+    fn nv_rs_drm_register_gpu(gpu: u32, fallback: *mut bindings::pci_dev) -> i32;
+    fn nv_rs_drm_pci_fallback_id(fallback: *mut bindings::pci_dev) -> u32;
+    fn nv_rs_drm_begin_shutdown();
+    fn nv_rs_drm_destroy_devices();
+    fn nv_rs_drm_drain_fences();
+}
+
+fn setup_driver() {
+    let driver = &raw mut nv_rs_drm_driver;
+    if !unsafe { ptr::read(&raw const COMPAT_DRM_NAME) } {
+        unsafe { (*driver).name = c"nvidia-rs-drm".as_ptr().cast_mut().cast() };
+    }
+    if nv_rs_drm_modeset_enabled() {
+        unsafe {
+            (*driver).driver_features |= bindings::drm_driver_feature_DRIVER_MODESET
+                | bindings::drm_driver_feature_DRIVER_ATOMIC;
+        }
+    }
+}
+
+fn fallback_pci() -> *mut bindings::pci_dev {
+    let mut cursor = ptr::null_mut();
+    loop {
+        cursor = unsafe {
+            bindings::pci_get_device(
+                bindings::PCI_VENDOR_ID_NVIDIA,
+                bindings::PCI_ANY_ID as u32,
+                cursor,
+            )
+        };
+        if cursor.is_null()
+            || (unsafe { (*cursor).class } >> 16) == bindings::PCI_BASE_CLASS_DISPLAY
+        {
+            return cursor;
+        }
+    }
+}
+
+fn ops() -> &'static KmsDiscovery {
+    // Initialization fills the table before publishing any callbacks.
+    unsafe { &*(&raw const nv_kms) }
+}
+
+fn destroy_queue() {
+    let queue = nv_rs_drm_fence_workqueue();
+    if !queue.is_null() {
+        unsafe { bindings::destroy_workqueue(queue) };
+        FENCE_WORKQUEUE.store(ptr::null_mut(), Ordering::Release);
+    }
+}
+
+struct NvDrm;
+
+impl kernel::Module for NvDrm {
+    fn init(_module: &'static ThisModule) -> Result<Self> {
+        let rc = unsafe { nv_rs_kms_get_ops((&raw mut nv_kms).cast()) };
+        if rc != 0 {
+            return Err(kernel::error::Error::from_errno(rc));
+        }
+        let Some(set_callbacks) = ops().set_drm_callbacks else {
+            return Err(EINVAL);
+        };
+        let Some(enumerate) = ops().enumerate_gpus else {
+            return Err(EINVAL);
+        };
+        let queue = unsafe {
+            bindings::alloc_workqueue_noprof(
+                c"nv_rs_drm_fence".as_ptr().cast(),
+                bindings::wq_flags_WQ_UNBOUND,
+                0,
+            )
+        };
+        if queue.is_null() {
+            return Err(ENOMEM);
+        }
+        FENCE_WORKQUEUE.store(queue, Ordering::Release);
+        setup_driver();
+        let rc = unsafe { set_callbacks(&raw const nv_rs_drm_kms_callbacks) };
+        if rc != 0 {
+            destroy_queue();
+            return Err(kernel::error::Error::from_errno(rc));
+        }
+
+        let mut handles = [0u32; 32];
+        let count = unsafe { enumerate(handles.as_mut_ptr(), handles.len() as u32) };
+        for &gpu in handles.iter().take(count as usize) {
+            let rc = unsafe { nv_rs_drm_register_gpu(gpu, ptr::null_mut()) };
+            if rc != 0 {
+                pr_warn!(
+                    "nvidia_rs_drm: failed to register gpu_id=0x{:x}: {}\n",
+                    gpu,
+                    rc
+                );
+            }
+        }
+        if count == 0 {
+            let fallback = fallback_pci();
+            let rc =
+                unsafe { nv_rs_drm_register_gpu(nv_rs_drm_pci_fallback_id(fallback), fallback) };
+            if !fallback.is_null() {
+                unsafe { bindings::pci_dev_put(fallback) };
+            }
+            if rc != 0 {
+                unsafe { set_callbacks(ptr::null()) };
+                destroy_queue();
+                return Err(kernel::error::Error::from_errno(rc));
+            }
+        }
+
+        Ok(Self)
+    }
+}
+
+impl Drop for NvDrm {
+    fn drop(&mut self) {
+        unsafe {
+            nv_rs_drm_begin_shutdown();
+            if let Some(set_callbacks) = ops().set_drm_callbacks {
+                set_callbacks(ptr::null());
+            }
+            nv_rs_drm_destroy_devices();
+            nv_rs_drm_drain_fences();
+        }
+        destroy_queue();
+        unsafe { bindings::rcu_barrier() };
+        pr_info!("nvidia_rs_drm: unloaded\n");
+    }
+}

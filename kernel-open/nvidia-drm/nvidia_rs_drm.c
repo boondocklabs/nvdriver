@@ -79,24 +79,14 @@
 
 #include "nv_rs_kms_abi.h"
 
-#ifdef NV_RS_HAVE_MODULE_IMPORT_NS_STR
-MODULE_IMPORT_NS("DMA_BUF");
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 16, 0) || defined(RHEL_RELEASE_CODE)
-MODULE_IMPORT_NS(DMA_BUF);
-#endif
-
-static bool modeset = true;
-module_param(modeset, bool, 0444);
-MODULE_PARM_DESC(modeset, "Enable atomic kernel modesetting (default 1)");
-
-static bool fbdev;
-module_param(fbdev, bool, 0444);
-MODULE_PARM_DESC(fbdev, "Enable DRM fbdev console emulation & boot simpledrm/efifb handoff (default 0)");
-
-static bool compat_drm_name = true;
-module_param(compat_drm_name, bool, 0444);
-MODULE_PARM_DESC(compat_drm_name,
-		 "Report DRM driver name \"nvidia-drm\" for Mesa GBM/EGL auto-discovery (default 1; 0=\"nvidia-rs-drm\")");
+extern bool nv_rs_drm_modeset_enabled(void);
+extern bool nv_rs_drm_fbdev_enabled(void);
+extern struct workqueue_struct *nv_rs_drm_fence_workqueue(void);
+int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev);
+u32 nv_rs_drm_pci_fallback_id(const struct pci_dev *pdev);
+void nv_rs_drm_begin_shutdown(void);
+void nv_rs_drm_destroy_devices(void);
+void nv_rs_drm_drain_fences(void);
 
 /* =========================================================================
  * Exact 580.178.04 nvidia-drm-ioctl.h UAPI definitions (ALL 24 ioctls)
@@ -373,7 +363,7 @@ struct drm_nvidia_get_drm_file_unique_id_params {
  * Internal Driver Data Structures
  * ========================================================================= */
 
-static struct nv_rs_kms_ops nv_kms;
+struct nv_rs_kms_ops nv_kms;
 static DEFINE_MUTEX(nv_rs_drm_list_lock);
 static DEFINE_MUTEX(nv_rs_drm_reg_lock);
 static bool nv_rs_drm_exiting;
@@ -454,7 +444,6 @@ struct nv_rs_semsurf_fence {
 	bool done;
 };
 
-static struct workqueue_struct *nv_rs_fence_wq;
 static DEFINE_SPINLOCK(nv_rs_active_fences_lock);
 static LIST_HEAD(nv_rs_active_fences);
 
@@ -856,8 +845,8 @@ static void nv_rs_fence_release(struct dma_fence *fence)
 		list_del_init(&nf->active_link);
 	spin_unlock_irqrestore(&nv_rs_active_fences_lock, flags);
 
-	if (nv_rs_fence_wq)
-		queue_work(nv_rs_fence_wq, &nf->release_work);
+	if (nv_rs_drm_fence_workqueue())
+		queue_work(nv_rs_drm_fence_workqueue(), &nf->release_work);
 	else
 		nv_rs_fence_release_work(&nf->release_work);
 }
@@ -959,8 +948,8 @@ static void nv_rs_prime_poll_work(struct work_struct *work)
 		return;
 	}
 
-	if (nv_rs_fence_wq && !nv_rs_drm_exiting) {
-		queue_delayed_work(nv_rs_fence_wq, &nf->timeout_work,
+	if (nv_rs_drm_fence_workqueue() && !READ_ONCE(nv_rs_drm_exiting)) {
+		queue_delayed_work(nv_rs_drm_fence_workqueue(), &nf->timeout_work,
 				   msecs_to_jiffies(1));
 	} else {
 		nv_rs_semsurf_timeout_work(&nf->timeout_work.work);
@@ -1008,8 +997,8 @@ static struct dma_fence *nv_rs_create_prime_fence(struct nv_rs_gem_object *ctx_g
 	spin_lock_irqsave(&nv_rs_active_fences_lock, flags);
 	list_add_tail(&nf->active_link, &nv_rs_active_fences);
 	spin_unlock_irqrestore(&nv_rs_active_fences_lock, flags);
-	if (nv_rs_fence_wq)
-		queue_delayed_work(nv_rs_fence_wq, &nf->timeout_work,
+	if (nv_rs_drm_fence_workqueue())
+		queue_delayed_work(nv_rs_drm_fence_workqueue(), &nf->timeout_work,
 				   msecs_to_jiffies(1));
 	else
 		nv_rs_semsurf_timeout_work(&nf->timeout_work.work);
@@ -1077,8 +1066,8 @@ static struct dma_fence *nv_rs_create_semsurf_fence(struct nv_rs_gem_object *ctx
 	list_add_tail(&nf->active_link, &nv_rs_active_fences);
 	spin_unlock_irqrestore(&nv_rs_active_fences_lock, flags);
 
-	if (nv_rs_fence_wq)
-		queue_delayed_work(nv_rs_fence_wq, &nf->timeout_work,
+	if (nv_rs_drm_fence_workqueue())
+		queue_delayed_work(nv_rs_drm_fence_workqueue(), &nf->timeout_work,
 				   msecs_to_jiffies(timeout_ms));
 	else
 		schedule_delayed_work(&nf->timeout_work,
@@ -1104,8 +1093,8 @@ static void nv_rs_semsurf_wait_cb_fn(struct dma_fence *fence,
 
 	(void)fence;
 	nv_kms.semsurf_signal(wcb->semsurf, wcb->index, wcb->post_wait_value);
-	if (nv_rs_fence_wq)
-		queue_work(nv_rs_fence_wq, &wcb->cleanup_work);
+	if (nv_rs_drm_fence_workqueue())
+		queue_work(nv_rs_drm_fence_workqueue(), &wcb->cleanup_work);
 	else
 		nv_rs_semsurf_wait_cb_cleanup_work(&wcb->cleanup_work);
 }
@@ -1133,7 +1122,7 @@ static int nv_rs_ioctl_get_dev_info(struct drm_device *dev, void *data,
 	p->gpu_id = nv_dev->gpu_id;
 	p->mig_device = 0;
 	p->primary_index = (u32)dev->primary->index;
-	if (modeset && nv_dev->kms_dev) {
+	if (nv_rs_drm_modeset_enabled() && nv_dev->kms_dev) {
 		p->supports_alloc = 1;
 		p->generic_page_kind = nv_dev->caps.generic_page_kind;
 		p->page_kind_generation = nv_dev->caps.page_kind_generation;
@@ -1193,7 +1182,7 @@ static int nv_rs_ioctl_dmabuf_supported(struct drm_device *dev, void *data,
 	(void)file_priv;
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
-	ret = (modeset && nv_dev->kms_dev) ? 0 : -EINVAL;
+	ret = (nv_rs_drm_modeset_enabled() && nv_dev->kms_dev) ? 0 : -EINVAL;
 	drm_dev_exit(idx);
 	return ret;
 }
@@ -1208,7 +1197,7 @@ static int nv_rs_ioctl_fence_supported(struct drm_device *dev, void *data,
 	(void)file_priv;
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
-	ret = (modeset && nv_dev->kms_dev) ? 0 : -EINVAL;
+	ret = (nv_rs_drm_modeset_enabled() && nv_dev->kms_dev) ? 0 : -EINVAL;
 	drm_dev_exit(idx);
 	return ret;
 }
@@ -1230,11 +1219,11 @@ static int nv_rs_ioctl_gem_alloc_nvkms_memory(struct drm_device *dev, void *data
 
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
-	if (!modeset || !nv_dev->kms_dev) {
+	if (!nv_rs_drm_modeset_enabled() || !nv_dev->kms_dev) {
 		ret = -EOPNOTSUPP;
 		goto out_exit;
 	}
-	ret = nv_rs_drm_validate_gem_alloc_nvkms(modeset ? 1 : 0, p->__pad0, p->__pad1,
+	ret = nv_rs_drm_validate_gem_alloc_nvkms(nv_rs_drm_modeset_enabled() ? 1 : 0, p->__pad0, p->__pad1,
 						 p->memory_size, PAGE_SIZE, &aligned_size);
 	if (ret)
 		goto out_exit;
@@ -1267,7 +1256,7 @@ static int nv_rs_ioctl_gem_import_nvkms_memory(struct drm_device *dev, void *dat
 
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
-	if (!modeset || !nv_dev->kms_dev || p->mem_size == 0) {
+	if (!nv_rs_drm_modeset_enabled() || !nv_dev->kms_dev || p->mem_size == 0) {
 		ret = -EINVAL;
 		goto out_exit;
 	}
@@ -1600,7 +1589,7 @@ static int nv_rs_ioctl_prime_fence_ctx_create(struct drm_device *dev, void *data
 
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
-	if (!modeset || !nv_dev->kms_dev) {
+	if (!nv_rs_drm_modeset_enabled() || !nv_dev->kms_dev) {
 		ret = -EOPNOTSUPP;
 		goto out_exit;
 	}
@@ -1760,7 +1749,7 @@ static int nv_rs_ioctl_semsurf_fence_ctx_create(struct drm_device *dev,
 
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
-	if (!modeset || !nv_dev->kms_dev) {
+	if (!nv_rs_drm_modeset_enabled() || !nv_dev->kms_dev) {
 		ret = -EOPNOTSUPP;
 		goto out_exit;
 	}
@@ -1979,7 +1968,7 @@ static int nv_rs_ioctl_get_crtc_crc32(struct drm_device *dev, void *data,
 
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
-	if (!modeset || !nv_dev->kms_dev) {
+	if (!nv_rs_drm_modeset_enabled() || !nv_dev->kms_dev) {
 		ret = -EOPNOTSUPP;
 		goto out_exit;
 	}
@@ -2010,7 +1999,7 @@ static int nv_rs_ioctl_get_crtc_crc32_v2(struct drm_device *dev, void *data,
 
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
-	if (!modeset || !nv_dev->kms_dev) {
+	if (!nv_rs_drm_modeset_enabled() || !nv_dev->kms_dev) {
 		ret = -EOPNOTSUPP;
 		goto out_exit;
 	}
@@ -2045,7 +2034,7 @@ static int nv_rs_ioctl_get_dpy_for_conn(struct drm_device *dev, void *data,
 
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
-	if (!modeset) {
+	if (!nv_rs_drm_modeset_enabled()) {
 		ret = -EOPNOTSUPP;
 		goto out_exit;
 	}
@@ -2072,7 +2061,7 @@ static int nv_rs_ioctl_get_conn_for_dpy(struct drm_device *dev, void *data,
 	(void)file_priv;
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
-	if (!modeset) {
+	if (!nv_rs_drm_modeset_enabled()) {
 		ret = -EOPNOTSUPP;
 		goto out_exit;
 	}
@@ -2100,7 +2089,7 @@ static int nv_rs_ioctl_grant_permissions(struct drm_device *dev, void *data,
 	(void)file_priv;
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
-	if (!modeset || !nv_dev->kms_dev) {
+	if (!nv_rs_drm_modeset_enabled() || !nv_dev->kms_dev) {
 		ret = -EOPNOTSUPP;
 		goto out_exit;
 	}
@@ -2120,7 +2109,7 @@ static int nv_rs_ioctl_revoke_permissions(struct drm_device *dev, void *data,
 	(void)file_priv;
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
-	if (!modeset || !nv_dev->kms_dev) {
+	if (!nv_rs_drm_modeset_enabled() || !nv_dev->kms_dev) {
 		ret = -EOPNOTSUPP;
 		goto out_exit;
 	}
@@ -2855,7 +2844,7 @@ static void nv_rs_drm_release(struct drm_device *dev)
 
 DEFINE_DRM_GEM_FOPS(nv_rs_drm_fops);
 
-static struct drm_driver nv_rs_drm_driver = {
+struct drm_driver nv_rs_drm_driver = {
 	.driver_features           = DRIVER_GEM | DRIVER_RENDER |
 				     DRIVER_SYNCOBJ | DRIVER_SYNCOBJ_TIMELINE,
 	.open                      = nv_rs_drm_open,
@@ -2898,7 +2887,7 @@ static void nv_rs_drm_remove_conflicting_fb(struct pci_dev *pdev)
 
 static void nv_rs_drm_setup_fbdev(struct drm_device *dev)
 {
-	if (!modeset || !fbdev)
+	if (!nv_rs_drm_modeset_enabled() || !nv_rs_drm_fbdev_enabled())
 		return;
 #if defined(NV_RS_HAVE_DRM_CLIENTS_CLIENT_SETUP_H) || defined(NV_RS_HAVE_DRM_CLIENT_SETUP_H)
 	drm_client_setup(dev, NULL);
@@ -2909,7 +2898,7 @@ static void nv_rs_drm_setup_fbdev(struct drm_device *dev)
 #endif
 }
 
-static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
+int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 {
 	struct nv_rs_drm_device *nv_dev;
 	struct device *parent_dev = NULL;
@@ -2970,7 +2959,7 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	}
 	nv_dev->dev->dev_private = nv_dev;
 
-	if (modeset) {
+	if (nv_rs_drm_modeset_enabled()) {
 		ret = nv_rs_setup_kms_objects(nv_dev);
 		if (ret)
 			goto err_drm_put;
@@ -2992,7 +2981,7 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 
 	pr_info("nvidia_rs_drm: registered DRM device (name=%s gpu_id=0x%x heads=%u conns=%u modeset=%u fbdev=%u)\n",
 		nv_rs_drm_driver.name, nv_dev->gpu_id, nv_dev->num_heads,
-		nv_dev->num_connectors, modeset ? 1u : 0u, fbdev ? 1u : 0u);
+		nv_dev->num_connectors, nv_rs_drm_modeset_enabled() ? 1u : 0u, nv_rs_drm_fbdev_enabled() ? 1u : 0u);
 	mutex_unlock(&nv_rs_drm_reg_lock);
 	return 0;
 
@@ -3020,7 +3009,7 @@ static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 		return;
 	if (nv_dev->dev) {
 		drm_dev_unplug(nv_dev->dev);
-		if (modeset)
+		if (nv_rs_drm_modeset_enabled())
 			drm_atomic_helper_shutdown(nv_dev->dev);
 		/* Final cleanup of mode_config, kms_dev, pdev, plat_dev, and nv_dev
 		 * runs in nv_rs_drm_release() once the last DRM reference is dropped. */
@@ -3068,7 +3057,7 @@ static void nv_rs_drm_cb_gpu_suspend(u32 gpu_id)
 
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
-		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev)
+		if (nv_dev->gpu_id == gpu_id && nv_rs_drm_modeset_enabled() && nv_dev->dev)
 			drm_kms_helper_poll_disable(nv_dev->dev);
 	}
 	mutex_unlock(&nv_rs_drm_list_lock);
@@ -3080,7 +3069,7 @@ static void nv_rs_drm_cb_gpu_resume(u32 gpu_id)
 
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
-		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev) {
+		if (nv_dev->gpu_id == gpu_id && nv_rs_drm_modeset_enabled() && nv_dev->dev) {
 			drm_kms_helper_poll_enable(nv_dev->dev);
 			drm_kms_helper_hotplug_event(nv_dev->dev);
 		}
@@ -3095,7 +3084,7 @@ static void nv_rs_drm_cb_hotplug(u32 gpu_id, u32 dpy_mask)
 	(void)dpy_mask;
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
-		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev)
+		if (nv_dev->gpu_id == gpu_id && nv_rs_drm_modeset_enabled() && nv_dev->dev)
 			drm_kms_helper_hotplug_event(nv_dev->dev);
 	}
 	mutex_unlock(&nv_rs_drm_list_lock);
@@ -3113,7 +3102,7 @@ static void nv_rs_drm_cb_vblank(u32 gpu_id, u32 head)
 	mutex_unlock(&nv_rs_drm_list_lock);
 }
 
-static const struct nv_rs_kms_drm_callbacks nv_rs_drm_kms_callbacks = {
+const struct nv_rs_kms_drm_callbacks nv_rs_drm_kms_callbacks = {
 	.gpu_probe   = nv_rs_drm_cb_gpu_probe,
 	.gpu_remove  = nv_rs_drm_cb_gpu_remove,
 	.gpu_suspend = nv_rs_drm_cb_gpu_suspend,
@@ -3122,81 +3111,25 @@ static const struct nv_rs_kms_drm_callbacks nv_rs_drm_kms_callbacks = {
 	.vblank      = nv_rs_drm_cb_vblank,
 };
 
-static struct pci_dev *nv_rs_drm_find_gpu_pci(void)
+u32 nv_rs_drm_pci_fallback_id(const struct pci_dev *pdev)
 {
-    struct pci_dev *pdev = NULL;
-
-    while ((pdev = pci_get_device(PCI_VENDOR_ID_NVIDIA, PCI_ANY_ID, pdev)) != NULL) {
-        if ((pdev->class >> 16) == PCI_BASE_CLASS_DISPLAY)
-            return pdev;
-    }
-    return NULL;
+	if (!pdev)
+		return 0;
+	return (((u32)pci_domain_nr(pdev->bus) & 0xffffU) << 16) |
+		((u32)pdev->bus->number << 8) | (u32)PCI_SLOT(pdev->devfn);
 }
 
-static int __init nv_rs_drm_init(void)
+void nv_rs_drm_begin_shutdown(void)
 {
-	u32 gpu_ids[NV_RS_KMS_MAX_GPUS];
-	u32 count, i;
-	int ret;
-
-	nv_rs_drm_exiting = false;
-	ret = nv_rs_kms_get_ops(&nv_kms);
-	if (ret)
-		return ret;
-
-	nv_rs_fence_wq = alloc_workqueue("nv_rs_drm_fence", WQ_UNBOUND, 0);
-	if (!nv_rs_fence_wq)
-		return -ENOMEM;
-
-	if (!compat_drm_name)
-		nv_rs_drm_driver.name = "nvidia-rs-drm";
-	if (modeset)
-		nv_rs_drm_driver.driver_features |= DRIVER_MODESET | DRIVER_ATOMIC;
-
-	nv_kms.set_drm_callbacks(&nv_rs_drm_kms_callbacks);
-
-	count = nv_kms.enumerate_gpus(gpu_ids, NV_RS_KMS_MAX_GPUS);
-	for (i = 0; i < count; i++) {
-		ret = nv_rs_drm_register_gpu(gpu_ids[i], NULL);
-		if (ret)
-			pr_warn("nvidia_rs_drm: failed to register gpu_id=0x%x: %d\n",
-				gpu_ids[i], ret);
-	}
-
-	/* If nvidia_rs has not bound any GPU yet (e.g. headless/EDU VM), bind a PCI or platform node. */
-	if (count == 0) {
-		struct pci_dev *pdev = nv_rs_drm_find_gpu_pci();
-		u32 fallback_id = 0;
-
-		if (pdev) {
-			fallback_id = (((u32)pci_domain_nr(pdev->bus) & 0xffffU) << 16) |
-				      ((u32)pdev->bus->number << 8) |
-				      (u32)PCI_SLOT(pdev->devfn);
-		}
-		ret = nv_rs_drm_register_gpu(fallback_id, pdev);
-		if (pdev)
-			pci_dev_put(pdev);
-		if (ret) {
-			nv_kms.set_drm_callbacks(NULL);
-			destroy_workqueue(nv_rs_fence_wq);
-			nv_rs_fence_wq = NULL;
-			return ret;
-		}
-	}
-
-	return 0;
+	mutex_lock(&nv_rs_drm_reg_lock);
+	WRITE_ONCE(nv_rs_drm_exiting, true);
+	mutex_unlock(&nv_rs_drm_reg_lock);
 }
 
-static void __exit nv_rs_drm_exit(void)
+void nv_rs_drm_destroy_devices(void)
 {
 	struct nv_rs_drm_device *nv_dev, *tmp;
 	LIST_HEAD(to_free);
-
-	mutex_lock(&nv_rs_drm_reg_lock);
-	nv_rs_drm_exiting = true;
-	mutex_unlock(&nv_rs_drm_reg_lock);
-
-	nv_kms.set_drm_callbacks(NULL);
 
 	mutex_lock(&nv_rs_drm_reg_lock);
 	mutex_lock(&nv_rs_drm_list_lock);
@@ -3209,6 +3142,10 @@ static void __exit nv_rs_drm_exit(void)
 		nv_rs_drm_destroy_device(nv_dev);
 	}
 
+}
+
+void nv_rs_drm_drain_fences(void)
+{
 	/* Cancel any armed semsurf timeout works and drain deferred fence releases. */
 	for (;;) {
 		struct nv_rs_semsurf_fence *nf = NULL;
@@ -3238,16 +3175,4 @@ static void __exit nv_rs_drm_exit(void)
 			nv_rs_semsurf_timeout_work(&nf->timeout_work.work);
 		dma_fence_put(&nf->base);
 	}
-	if (nv_rs_fence_wq) {
-		destroy_workqueue(nv_rs_fence_wq);
-		nv_rs_fence_wq = NULL;
-	}
-	rcu_barrier();
-
-	pr_info("nvidia_rs_drm: unloaded\n");
 }
-
-module_init(nv_rs_drm_init);
-module_exit(nv_rs_drm_exit);
-MODULE_LICENSE("Dual MIT/GPL");
-MODULE_DESCRIPTION("nvdriver standalone DRM Atomic KMS/GEM/PRIME/Syncobj/Explicit-Sync module");

@@ -321,3 +321,12 @@ DRM device, enumerated 24 modes on a connected display, allocated and freed
 an NVKMS GEM object, ran CUDA and managed memory, and unloaded cleanly.
 The tested modeset module SHA-256 was
 `d845ba917449696fc80d1c3d26db6861c24440f6bcb50e794188d9488355fe16`.
+
+The DRM module now registers its parameters, discovers the GPU, and retires
+KMS callbacks and fence work in Rust. The virtual desktop guest passed GEM,
+PRIME, vblank, and clean unload. With virtual display disabled, the RTX 2060
+VFIO guest checked all three read-only DRM module parameters, registered the
+real DRM device, allocated and freed an NVKMS GEM object, ran the CUDA and
+64-page managed-memory workloads, and unloaded cleanly. The offline gate
+passed with 1,425 tests. The tested DRM module SHA-256 was
+`bcf5d82ca10fddd8640c173c7572657a1ef73dd7b30bc6cc1aaa5c434d9270f5`.
