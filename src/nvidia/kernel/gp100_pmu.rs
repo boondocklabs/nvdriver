@@ -3438,6 +3438,10 @@ impl Rtos {
         }
         let (from, ceiling) = (self.rung as usize, self.plan_rung as usize);
         let to = gp100_app_clock::limit_rung(plan.rungs, ceiling, self.clock_limit);
+        // The point the card is at; a rung that is not in the plan's table moves nowhere.
+        let Some(at) = plan.point(from) else {
+            return;
+        };
         if to == from {
             self.limit_refused = NO_RUNG;
             self.limit_skipped = 0;
@@ -3476,7 +3480,6 @@ impl Rtos {
             note(self.pci, note::LIMIT_MOVE, value);
         }
         let started = LinuxClock.monotonic_ns();
-        let at = plan.point(from).unwrap_or_default();
         let transport = unsafe { &mut *self.transport };
         let buffer = unsafe { &mut *raw.cast::<[u8; gp100_replay::MAX_REQUEST]>() };
         let mut summary = Summary::default();
