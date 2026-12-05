@@ -29,6 +29,7 @@
 #include "fault_word_test.h"
 #include "uvm_node.h"
 #include "nv_rs_kms_abi.h"
+#include "dmabuf_p2p.h"
 #include <linux/version.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
 #include <linux/unaligned.h>
@@ -307,6 +308,8 @@ static int probe(struct pci_dev*pdev,const struct pci_device_id*id)
 {
  struct test_device t;struct nv_rs_dma_context*dma;struct nv_rs_dma_backing b;struct nv_rs_dma_mapping m;struct nv_rs_irq*irq;
  struct nv_rs_modeset_dma_buf kms_dma;
+ struct nv_rs_p2p_page_table *p2p_table;
+ struct resource bar1_saved;
  void *rust_storage; size_t rust_size; int rust_checks;
  struct nv_rs_vm_fw_result fw;struct nv_rs_vm_fw_pending fw_pending;
  struct nv_rs_vm_fault_words fault_words;
@@ -319,6 +322,20 @@ static int probe(struct pci_dev*pdev,const struct pci_device_id*id)
  CHECK(kms_dma.size==8192);
  CHECK(!memchr_inv(kms_dma.cpu_va,0,kms_dma.size));
  nv_rs_modeset_dma_free(&kms_dma);
+ bar1_saved=pdev->resource[1];
+ pdev->resource[1].start=0x100000000ULL;
+ pdev->resource[1].end=0x1000fffffULL;
+ CHECK(nv_rs_p2p_get_pages(NULL,0,0x10000,&p2p_table)==-EINVAL);
+ CHECK(nv_rs_p2p_get_pages(pdev,0,1,&p2p_table)==-EINVAL);
+ CHECK(nv_rs_p2p_get_pages(pdev,0x100000,0x10000,&p2p_table)==-ERANGE);
+ CHECK(!nv_rs_p2p_get_pages(pdev,0x10000,0x20000,&p2p_table));
+ CHECK(p2p_table->version==0x10000&&p2p_table->page_size==0x10000&&p2p_table->entries==2);
+ CHECK(p2p_table->pages&&p2p_table->pages[0]&&p2p_table->pages[1]);
+ CHECK(p2p_table->pages[0]->physical_address==0x100010000ULL&&
+       p2p_table->pages[1]->physical_address==0x100020000ULL);
+ CHECK(!nv_rs_p2p_put_pages(p2p_table));
+ CHECK(nv_rs_p2p_free_page_table(NULL)==-EINVAL);
+ pdev->resource[1]=bar1_saved;
  CHECK(!kms_dma.cpu_va&&!kms_dma.os_handle&&!kms_dma.dma_addr&&!kms_dma.size);
  nv_rs_modeset_dma_free(&kms_dma);
  CHECK(!nv_rs_pci_read32(t.pci,0,&value));CHECK((value&0xff)==0xed);
