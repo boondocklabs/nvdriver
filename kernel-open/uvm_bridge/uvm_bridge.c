@@ -117,6 +117,7 @@ module_param_named(debug_trace, nv_rs_uvm_debug_trace, bool, 0644);
 #define NV_RS_BRIDGE_MAX_MEM_ALLOCS 1024
 #define NV_RS_BRIDGE_MAX_CHANNELS   256
 
+#ifndef NV_RS_UVM_RUST_GPU
 struct nv_rs_bridge_gpu {
 	bool registered;
 	u32 refcount;
@@ -131,6 +132,7 @@ struct nv_rs_bridge_handle_gpu {
 	int gpu_idx;
 };
 
+#endif
 #ifndef NV_RS_UVM_RUST_RESOURCES
 struct nv_rs_bridge_mem {
 	bool used;
@@ -155,11 +157,13 @@ struct nv_rs_bridge_chan {
 };
 #endif
 
+#ifndef NV_RS_UVM_RUST_GPU
 static DEFINE_MUTEX(g_bridge_lock);
 static struct nv_rs_bridge_gpu g_bridge_gpus[MAX_BRIDGE_GPUS];
 static struct nv_rs_bridge_handle_gpu g_bridge_devs[NV_RS_BRIDGE_MAX_DEVS];
 static struct nv_rs_bridge_handle_gpu g_bridge_vas[NV_RS_BRIDGE_MAX_VAS];
 static struct nv_rs_bridge_handle_gpu g_bridge_tsgs[NV_RS_BRIDGE_MAX_TSGS];
+#endif
 #ifndef NV_RS_UVM_RUST_RESOURCES
 static struct nv_rs_bridge_mem g_bridge_mems[NV_RS_BRIDGE_MAX_MEM_ALLOCS];
 #endif
@@ -168,6 +172,7 @@ static struct nv_rs_bridge_mem g_bridge_mems[NV_RS_BRIDGE_MAX_MEM_ALLOCS];
 static struct nv_rs_bridge_chan g_bridge_chans[NV_RS_BRIDGE_MAX_CHANNELS];
 #endif
 
+#ifndef NV_RS_UVM_RUST_GPU
 static atomic_t g_pbdma_poll_active = ATOMIC_INIT(0);
 static struct UvmOpsUvmEvents g_uvm_ops;
 static atomic_t g_uvm_ops_valid = ATOMIC_INIT(0);
@@ -352,6 +357,7 @@ static void bridge_pbdma_poll_fn(struct work_struct *w)
 		schedule_delayed_work(&g_pbdma_work, 1);
 }
 
+#endif
 #ifndef NV_RS_UVM_RUST_RESOURCES
 static int bridge_mem_insert(u64 va_space, u64 gpu_va, void *cpu_ptr, size_t alloc_size, bool pages_exact)
 {
@@ -478,6 +484,7 @@ static inline void *u2h(u64 v) { return (void *)(uintptr_t)v; }
 
 #include "uvm_bridge_exports.h"
 
+#ifndef NV_RS_UVM_RUST_GPU
 NV_STATUS nvUvmInterfaceRegisterUvmCallbacks(struct UvmOpsUvmEvents *importedUvmOps)
 {
 	NV_STATUS st;
@@ -665,6 +672,7 @@ void nvUvmInterfaceAddressSpaceDestroy(uvmGpuAddressSpaceHandle vaSpace)
 	(void)nv_rs_uvm_iface_address_space_destroy(h2u(vaSpace));
 }
 EXPORT_SYMBOL(nvUvmInterfaceAddressSpaceDestroy);
+#endif
 
 #ifndef NV_RS_UVM_RUST_RESOURCES
 NV_STATUS nvUvmInterfaceMemoryAllocFB(uvmGpuAddressSpaceHandle vaSpace,
@@ -775,6 +783,7 @@ extern void nv_rs_uvm_bridge_resources_init(void);
 extern void nv_rs_uvm_bridge_resources_drain(void);
 #endif
 
+#ifndef NV_RS_UVM_RUST_GPU
 NV_STATUS nvUvmInterfaceTsgAllocate(uvmGpuAddressSpaceHandle vaSpace,
 				    const UvmGpuTsgAllocParams *allocParams,
 				    uvmGpuTsgHandle *tsg)
@@ -801,6 +810,7 @@ void nvUvmInterfaceTsgDestroy(uvmGpuTsgHandle tsg)
 	(void)nv_rs_uvm_iface_tsg_destroy(h2u(tsg));
 }
 EXPORT_SYMBOL(nvUvmInterfaceTsgDestroy);
+#endif
 
 #ifndef NV_RS_UVM_RUST_RESOURCES
 NV_STATUS nvUvmInterfaceChannelAllocate(const uvmGpuTsgHandle tsg,
@@ -886,6 +896,7 @@ void nvUvmInterfaceChannelDestroy(uvmGpuChannelHandle channel)
 EXPORT_SYMBOL(nvUvmInterfaceChannelDestroy);
 #endif
 
+#ifndef NV_RS_UVM_RUST_GPU
 NV_STATUS nvUvmInterfaceInitFaultInfo(uvmGpuDeviceHandle device, UvmGpuFaultInfo *pFaultInfo)
 {
 	u32 rep_sz = 0, non_rep_sz = 0, handle = 0;
@@ -924,6 +935,7 @@ NV_STATUS nvUvmInterfaceInitFaultInfo(uvmGpuDeviceHandle device, UvmGpuFaultInfo
 	return st;
 }
 EXPORT_SYMBOL(nvUvmInterfaceInitFaultInfo);
+#endif
 
 /*
  * Access-bits buffer interface (new in 620.73.04). Stock forwards to
@@ -938,6 +950,7 @@ EXPORT_SYMBOL(nvUvmInterfaceInitFaultInfo);
  * events are mapped onto the existing 580-style callback path (startDevice and
  * stopDevice are absent from UvmEventsLinux, left NULL; inferred equivalent).
  */
+#ifndef NV_RS_UVM_RUST_GPU
 static DEFINE_MUTEX(g_uvm_events_lock);
 static bool g_uvm_events_registered;
 
@@ -975,6 +988,7 @@ void nvUvmInterfaceDeRegisterUvmEvents(void)
 	mutex_unlock(&g_uvm_events_lock);
 }
 EXPORT_SYMBOL(nvUvmInterfaceDeRegisterUvmEvents);
+#endif
 
 #ifndef NV_RS_UVM_RUST_LEAF
 /* Forwarders for kernels that require C compiler instrumentation. */
@@ -1756,12 +1770,16 @@ static void __exit nv_rs_uvm_bridge_exit(void)
 	int i;
 #endif
 
+#ifndef NV_RS_UVM_RUST_GPU
 	atomic_set(&g_pbdma_poll_active, 0);
 	cancel_delayed_work_sync(&g_pbdma_work);
+#endif
 #ifdef NV_RS_UVM_RUST_RESOURCES
 	nv_rs_uvm_bridge_resources_drain();
 #endif
+#ifndef NV_RS_UVM_RUST_GPU
 	mutex_lock(&g_bridge_lock);
+#endif
 #ifndef NV_RS_UVM_RUST_RESOURCES
 	for (i = 0; i < NV_RS_BRIDGE_MAX_MEM_ALLOCS; i++) {
 		if (g_bridge_mems[i].used && g_bridge_mems[i].cpu_ptr) {
@@ -1785,11 +1803,13 @@ static void __exit nv_rs_uvm_bridge_exit(void)
 		}
 	}
 #endif
+#ifndef NV_RS_UVM_RUST_GPU
 	memset(g_bridge_gpus, 0, sizeof(g_bridge_gpus));
 	memset(g_bridge_devs, 0, sizeof(g_bridge_devs));
 	memset(g_bridge_vas, 0, sizeof(g_bridge_vas));
 	memset(g_bridge_tsgs, 0, sizeof(g_bridge_tsgs));
 	mutex_unlock(&g_bridge_lock);
+#endif
 }
 
 static int __init nv_rs_uvm_bridge_init(void)

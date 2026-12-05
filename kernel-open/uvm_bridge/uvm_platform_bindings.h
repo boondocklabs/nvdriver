@@ -1,9 +1,14 @@
 /* SPDX-License-Identifier: MIT */
 /* Bindgen input for the freestanding bridge's kernel imports. */
+#include <linux/dma-mapping.h>
+#include <linux/io.h>
 #include <linux/mm.h>
+#include <linux/moduleparam.h>
 #include <linux/mutex.h>
+#include <linux/pci.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
+#include <linux/workqueue.h>
 
 enum {
     NV_RS_PAGE_SHIFT = PAGE_SHIFT,
@@ -20,4 +25,29 @@ enum {
 
 #ifdef CONFIG_X86_64
 enum { NV_RS_X86_PAGE_OFFSET = __PAGE_OFFSET_BASE_L4 };
+#endif
+
+/* WORK_STRUCT_NO_POOL can exceed the default enum width. */
+enum { NV_RS_WORK_NO_POOL = WORK_STRUCT_NO_POOL };
+enum {
+    NV_RS_WORK_CPU_UNBOUND = WORK_CPU_UNBOUND,
+    NV_RS_TIMER_IRQSAFE = TIMER_IRQSAFE,
+    NV_RS_PCI_DEVICE_OFFSET = offsetof(struct pci_dev, dev),
+#ifdef CONFIG_LOCKDEP
+    NV_RS_LOCK_WAIT_INV = LD_WAIT_INV,
+    NV_RS_LOCK_NORMAL = LD_LOCK_NORMAL,
+#endif
+};
+
+#ifdef CONFIG_ARM64
+enum {
+    NV_RS_ARM64_DEVICE_LOAD_ACQUIRE = ARM64_WORKAROUND_DEVICE_LOAD_ACQUIRE,
+#ifdef ARM64_WORKAROUND_NVIDIA_OLYMPUS_1027
+    NV_RS_ARM64_HAS_OLYMPUS_1027 = 1,
+    NV_RS_ARM64_OLYMPUS_1027 = ARM64_WORKAROUND_NVIDIA_OLYMPUS_1027,
+#else
+    NV_RS_ARM64_HAS_OLYMPUS_1027 = 0,
+    NV_RS_ARM64_OLYMPUS_1027 = 0,
+#endif
+};
 #endif

@@ -15,9 +15,11 @@ use core::{
     improper_ctypes,
     non_camel_case_types,
     non_snake_case,
-    non_upper_case_globals
+    non_upper_case_globals,
+    unnecessary_transmutes,
+    unsafe_op_in_unsafe_fn
 )]
-mod bindings {
+pub(super) mod bindings {
     include!(env!("NV_RS_UVM_PLATFORM_BINDINGS"));
 }
 
@@ -159,7 +161,14 @@ impl<T> GlobalMutex<T> {
     }
 
     pub(super) fn lock(&'static self) -> Guard<'static, T> {
-        unsafe { bindings::mutex_lock(self.raw()) };
+        #[cfg(CONFIG_DEBUG_LOCK_ALLOC)]
+        unsafe {
+            bindings::mutex_lock_nested(self.raw(), 0)
+        };
+        #[cfg(not(CONFIG_DEBUG_LOCK_ALLOC))]
+        unsafe {
+            bindings::mutex_lock(self.raw())
+        };
         Guard {
             mutex: self,
             not_send: PhantomData,
@@ -189,5 +198,155 @@ impl<T> DerefMut for Guard<'_, T> {
 impl<T> Drop for Guard<'_, T> {
     fn drop(&mut self) {
         unsafe { bindings::mutex_unlock(self.mutex.raw()) };
+    }
+}
+
+#[cfg(nv_rs_uvm_gpu_standalone)]
+static mut POLL_WORK: MaybeUninit<bindings::delayed_work> = MaybeUninit::zeroed();
+#[cfg(nv_rs_uvm_gpu_standalone)]
+static mut TIMER_KEY: MaybeUninit<bindings::lock_class_key> = MaybeUninit::zeroed();
+#[cfg(all(nv_rs_uvm_gpu_standalone, CONFIG_LOCKDEP))]
+static mut WORK_KEY: MaybeUninit<bindings::lock_class_key> = MaybeUninit::zeroed();
+
+#[cfg(nv_rs_uvm_gpu_standalone)]
+pub(super) fn poll_work() -> *mut bindings::delayed_work {
+    (&raw mut POLL_WORK).cast()
+}
+
+#[cfg(nv_rs_uvm_gpu_standalone)]
+pub(super) unsafe fn init_poll_work(callback: unsafe extern "C" fn(*mut bindings::work_struct)) {
+    let delayed = poll_work();
+    // Match INIT_DELAYED_WORK for a static item initialized before publication.
+    unsafe {
+        let work = &raw mut (*delayed).work;
+        #[cfg(CONFIG_DEBUG_OBJECTS_WORK)]
+        bindings::__init_work(work, 0);
+        (*work).data.counter = bindings::NV_RS_WORK_NO_POOL as _;
+        let entry = &raw mut (*work).entry;
+        (*entry).next = entry;
+        (*entry).prev = entry;
+        (*work).func = Some(callback);
+        #[cfg(CONFIG_LOCKDEP)]
+        bindings::lockdep_init_map_type(
+            &raw mut (*work).lockdep_map,
+            c"(work_completion)uvm_poll".as_ptr(),
+            (&raw mut WORK_KEY).cast(),
+            0,
+            bindings::NV_RS_LOCK_WAIT_INV as _,
+            bindings::NV_RS_LOCK_WAIT_INV as _,
+            bindings::NV_RS_LOCK_NORMAL as _,
+        );
+
+        #[cfg(nv_rs_timer_init_key)]
+        let init_timer = bindings::timer_init_key;
+        #[cfg(not(nv_rs_timer_init_key))]
+        let init_timer = bindings::init_timer_key;
+        init_timer(
+            &raw mut (*delayed).timer,
+            Some(bindings::delayed_work_timer_fn),
+            bindings::NV_RS_TIMER_IRQSAFE,
+            c"uvm_poll_timer".as_ptr(),
+            (&raw mut TIMER_KEY).cast(),
+        );
+    }
+}
+
+#[cfg(nv_rs_uvm_gpu_standalone)]
+pub(super) fn schedule_poll_work() {
+    unsafe {
+        #[cfg(nv_rs_system_percpu_wq)]
+        let queue = bindings::system_percpu_wq;
+        #[cfg(not(nv_rs_system_percpu_wq))]
+        let queue = bindings::system_wq;
+        bindings::queue_delayed_work_on(
+            bindings::NV_RS_WORK_CPU_UNBOUND as i32,
+            queue,
+            poll_work(),
+            1,
+        );
+    }
+}
+
+#[cfg(nv_rs_uvm_gpu_standalone)]
+pub(super) unsafe fn set_pci_dma_mask(pci: *mut c_void, limit: u64) {
+    unsafe {
+        let device = pci.byte_add(bindings::NV_RS_PCI_DEVICE_OFFSET as usize);
+        if bindings::dma_set_mask(device, limit) == 0 {
+            bindings::dma_set_coherent_mask(device, limit);
+        }
+    }
+}
+
+#[cfg(all(nv_rs_uvm_gpu_standalone, CONFIG_GENERIC_IOMAP))]
+pub(super) unsafe fn read_mmio(address: *const c_void) -> u32 {
+    unsafe { bindings::ioread32(address) }
+}
+
+#[cfg(all(nv_rs_uvm_gpu_standalone, CONFIG_GENERIC_IOMAP))]
+pub(super) unsafe fn write_mmio(address: *mut c_void, value: u32) {
+    unsafe { bindings::iowrite32(value, address) };
+}
+
+#[cfg(all(
+    nv_rs_uvm_gpu_standalone,
+    target_arch = "aarch64",
+    not(CONFIG_GENERIC_IOMAP)
+))]
+pub(super) unsafe fn read_mmio(address: *const c_void) -> u32 {
+    let value: u32;
+    // Match readl(): the alternative records let Linux patch the device-load
+    // errata, followed by dma_rmb() and a control dependency on the read.
+    unsafe {
+        core::arch::asm!(
+            ".if {has_olympus}",
+            "3: nop",
+            ".pushsection .altinstructions, \"a\"",
+            ".word 3b - ., 4f - .",
+            ".hword {olympus}",
+            ".byte 4, 4",
+            ".popsection",
+            ".subsection 1",
+            "4: dmb osh",
+            ".previous",
+            ".endif",
+            "5: ldr {value:w}, [{address}]",
+            ".pushsection .altinstructions, \"a\"",
+            ".word 5b - ., 6f - .",
+            ".hword {acquire}",
+            ".byte 4, 4",
+            ".popsection",
+            ".subsection 1",
+            "6: ldar {value:w}, [{address}]",
+            ".previous",
+            "dmb oshld",
+            "eor {dependency:w}, {value:w}, {value:w}",
+            "cbnz {dependency:w}, .",
+            has_olympus = const bindings::NV_RS_ARM64_HAS_OLYMPUS_1027,
+            olympus = const bindings::NV_RS_ARM64_OLYMPUS_1027,
+            acquire = const bindings::NV_RS_ARM64_DEVICE_LOAD_ACQUIRE,
+            address = in(reg) address,
+            value = lateout(reg) value,
+            dependency = out(reg) _,
+            options(nostack, preserves_flags),
+        );
+    }
+    value
+}
+
+#[cfg(all(
+    nv_rs_uvm_gpu_standalone,
+    target_arch = "aarch64",
+    not(CONFIG_GENERIC_IOMAP)
+))]
+pub(super) unsafe fn write_mmio(address: *mut c_void, value: u32) {
+    // Match writel()'s dma_wmb() before the device write.
+    unsafe {
+        core::arch::asm!(
+            "dmb oshst",
+            "str {value:w}, [{address}]",
+            address = in(reg) address,
+            value = in(reg) value,
+            options(nostack, preserves_flags),
+        );
     }
 }

@@ -32,14 +32,6 @@ fn tracing() -> bool {
     unsafe { core::ptr::read_volatile(&raw const DEBUG_TRACE) }
 }
 
-macro_rules! trace {
-    ($format:literal $(, $value:expr)* $(,)?) => {
-        if crate::tracing() {
-            ::kernel::pr_info!("uvm_bridge: {}\n", core::format_args!($format $(, $value)*));
-        }
-    };
-}
-
 mod uvm_channel;
 mod uvm_gpu;
 mod uvm_leaf;

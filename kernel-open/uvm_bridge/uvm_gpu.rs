@@ -5,10 +5,17 @@ use super::{
     abi::{self, *},
     handle, pointer,
 };
-use core::{ffi::c_void, pin::Pin};
+use core::ffi::c_void;
+#[cfg(not(nv_rs_uvm_gpu_standalone))]
+use core::pin::Pin;
+#[cfg(not(nv_rs_uvm_gpu_standalone))]
 use kernel::{bindings as b, static_lock_class, types::Opaque};
 
+#[cfg(nv_rs_uvm_gpu_standalone)]
+use super::uvm_platform::{self, bindings as b};
+
 const MAX_GPUS: usize = 32;
+#[cfg(not(nv_rs_uvm_gpu_standalone))]
 const CPU_UNBOUND: i32 = b::wq_misc_consts_WORK_CPU_UNBOUND as i32;
 const PBDMA_DEVICE_INTR: u32 = 0x0080_0000;
 const REPLAYABLE_FAULT_INTR: u32 = 0x0800_0000;
@@ -94,8 +101,8 @@ impl<const N: usize> HandleMap<N> {
             .iter()
             .position(|slot| slot.is_some_and(|entry| entry.handle == handle))
             .or_else(|| self.0.iter().position(Option::is_none));
-        if let Some(slot) = slot {
-            self.0[slot] = Some(Mapping { handle, gpu });
+        if let Some(slot) = slot.and_then(|index| self.0.get_mut(index)) {
+            *slot = Some(Mapping { handle, gpu });
         }
     }
 
@@ -138,20 +145,46 @@ impl Registry {
     }
 }
 
+#[cfg(not(nv_rs_uvm_gpu_standalone))]
 kernel::sync::global_lock! {
     unsafe(uninit) static REGISTRY: Mutex<Registry> = Registry::new();
 }
 
+#[cfg(not(nv_rs_uvm_gpu_standalone))]
 kernel::sync::global_lock! {
     unsafe(uninit) static EVENTS: Mutex<bool> = false;
 }
 
+#[cfg(not(nv_rs_uvm_gpu_standalone))]
 static mut WORK: Opaque<b::delayed_work> = Opaque::uninit();
 
+#[cfg(not(nv_rs_uvm_gpu_standalone))]
 fn work() -> *mut b::delayed_work {
     Opaque::cast_into(&raw const WORK)
 }
 
+#[cfg(nv_rs_uvm_gpu_standalone)]
+static REGISTRY: uvm_platform::GlobalMutex<Registry> =
+    uvm_platform::GlobalMutex::new(Registry::new());
+
+#[cfg(nv_rs_uvm_gpu_standalone)]
+static EVENTS: uvm_platform::GlobalMutex<bool> = uvm_platform::GlobalMutex::new(false);
+
+#[cfg(nv_rs_uvm_gpu_standalone)]
+fn work() -> *mut b::delayed_work {
+    uvm_platform::poll_work()
+}
+
+#[cfg(nv_rs_uvm_gpu_standalone)]
+pub(super) fn init() {
+    unsafe {
+        REGISTRY.init(c"uvm_gpu_registry");
+        EVENTS.init(c"uvm_event_registration");
+        uvm_platform::init_poll_work(poll);
+    }
+}
+
+#[cfg(not(nv_rs_uvm_gpu_standalone))]
 pub(super) fn init() {
     let work = work();
     unsafe {
@@ -175,7 +208,12 @@ pub(super) fn init() {
 }
 
 fn schedule() {
-    unsafe { b::queue_delayed_work_on(CPU_UNBOUND, b::system_percpu_wq, work(), 1) };
+    #[cfg(nv_rs_uvm_gpu_standalone)]
+    uvm_platform::schedule_poll_work();
+    #[cfg(not(nv_rs_uvm_gpu_standalone))]
+    unsafe {
+        b::queue_delayed_work_on(CPU_UNBOUND, b::system_percpu_wq, work(), 1)
+    };
 }
 
 fn stop_poll() {
@@ -190,10 +228,13 @@ pub(super) fn stop() {
 fn set_bar0(gpu: Option<usize>, bar0: u64) {
     let Some(index) = gpu else { return };
     let mut state = REGISTRY.lock();
-    if bar0 == 0 || state.gpus[index].references == 0 {
+    let Some(gpu) = state.gpus.get_mut(index) else {
+        return;
+    };
+    if bar0 == 0 || gpu.references == 0 {
         return;
     }
-    state.gpus[index].bar0 = bar0;
+    gpu.bar0 = bar0;
     if !state.polling {
         state.polling = true;
         schedule();
@@ -206,11 +247,23 @@ pub(super) fn set_tsg_bar0(tsg: u64, bar0: u64) {
 }
 
 unsafe fn read(bar0: u64, offset: u64) -> u32 {
-    unsafe { b::readl(pointer::<c_void>(bar0 + offset)) }
+    #[cfg(nv_rs_uvm_gpu_standalone)]
+    return unsafe { uvm_platform::read_mmio(pointer(bar0 + offset)) };
+    #[cfg(not(nv_rs_uvm_gpu_standalone))]
+    unsafe {
+        b::readl(pointer::<c_void>(bar0 + offset))
+    }
 }
 
 unsafe fn write(bar0: u64, offset: u64, value: u32) {
-    unsafe { b::writel(value, pointer::<c_void>(bar0 + offset)) };
+    #[cfg(nv_rs_uvm_gpu_standalone)]
+    unsafe {
+        uvm_platform::write_mmio(pointer(bar0 + offset), value)
+    };
+    #[cfg(not(nv_rs_uvm_gpu_standalone))]
+    unsafe {
+        b::writel(value, pointer::<c_void>(bar0 + offset))
+    };
 }
 
 fn log_pbdma(index: usize, fifo: usize, interrupt: u32, bar0: u64) {
@@ -218,24 +271,27 @@ fn log_pbdma(index: usize, fifo: usize, interrupt: u32, bar0: u64) {
         return;
     }
     let mut state = REGISTRY.lock();
-    let gpu = &mut state.gpus[index];
-    if gpu.bar0 != bar0 || gpu.last_interrupt[fifo] == interrupt {
+    let Some(gpu) = state.gpus.get_mut(index) else {
+        return;
+    };
+    let Some(last) = gpu.last_interrupt.get_mut(fifo) else {
+        return;
+    };
+    if gpu.bar0 != bar0 || *last == interrupt {
         return;
     }
-    gpu.last_interrupt[fifo] = interrupt;
+    *last = interrupt;
     drop(state);
     let base = fifo as u64 * 0x2000;
-    unsafe {
-        trace!(
-            "GPU[{}] PBDMA[{}] intr0={:#x} fifo_intr={:#x} m0={:#x} d0={:#x}",
-            index,
-            fifo,
-            interrupt,
-            read(bar0, 0x2100),
-            read(bar0, base + 0x400c0),
-            read(bar0, base + 0x400c4)
-        );
-    }
+    trace_abi!(
+        "GPU[%zu] PBDMA[%zu] intr0=%#x fifo_intr=%#x m0=%#x d0=%#x",
+        index,
+        fifo,
+        interrupt,
+        read(bar0, 0x2100),
+        read(bar0, base + 0x400c0),
+        read(bar0, base + 0x400c4)
+    );
 }
 
 unsafe extern "C" fn poll(_: *mut b::work_struct) {
@@ -363,19 +419,25 @@ uvm_abi! {
                 let pci = (*info).pci_dev;
                 let limit = (*info).dma_addressable_limit;
                 if !pci.is_null() && limit > u32::MAX as u64 {
-                    let device = &raw mut (*pci).dev;
-                    if b::dma_set_mask(device, limit) == 0 { b::dma_set_coherent_mask(device, limit); }
+                    #[cfg(nv_rs_uvm_gpu_standalone)]
+                    uvm_platform::set_pci_dma_mask(pci.cast(), limit);
+                    #[cfg(not(nv_rs_uvm_gpu_standalone))]
+                    {
+                        let device = &raw mut (*pci).dev;
+                        if b::dma_set_mask(device, limit) == 0 { b::dma_set_coherent_mask(device, limit); }
+                    }
                 }
                 let uuid = uuid.read();
                 let mut state = REGISTRY.lock();
-                if let Some(index) = state.gpu(uuid) {
-                    state.gpus[index].references = state.gpus[index].references.saturating_add(1);
+                let index = state.gpu(uuid);
+                if let Some(gpu) = index.and_then(|index| state.gpus.get_mut(index)) {
+                    gpu.references = gpu.references.saturating_add(1);
                 } else if let Some(slot) = state.gpus.iter_mut().find(|gpu| gpu.references == 0) {
                     *slot = Gpu::new(uuid, 1);
                 }
             }
         }
-        trace!("RegisterGpu -> st={:#x}", status);
+                trace_abi!("RegisterGpu -> st=%#x", status);
         status
     }
 }
@@ -383,13 +445,13 @@ uvm_abi! {
 uvm_abi! {
     fn nvUvmInterfaceUnregisterGpu(uuid: *const NvProcessorUuid) {
         if uuid.is_null() { return; }
-        trace!("UnregisterGpu");
+        trace_abi!("UnregisterGpu");
         let value = unsafe { uuid.read() };
         let (removed, active) = {
             let mut state = REGISTRY.lock();
             let mut removed = false;
-            if let Some(index) = state.gpu(value) {
-                let gpu = &mut state.gpus[index];
+            let index = state.gpu(value);
+            if let Some(gpu) = index.and_then(|index| state.gpus.get_mut(index)) {
                 gpu.references -= 1;
                 if gpu.references == 0 {
                     gpu.bar0 = 0;
@@ -450,7 +512,7 @@ uvm_abi! {
         let mut id = 0;
         let status = unsafe { nv_rs_uvm_iface_dup_address_space(device, client, user_space, &mut id, info.cast()) };
         if status == NV_OK { unsafe { publish_space(device, id, space) }; }
-        trace!("DupAddressSpace(dev={:#x}, cli={:#x}, vas={:#x}) -> st={:#x} h={:#x}", device, client, user_space, status, id);
+                trace_abi!("DupAddressSpace(dev=%#llx, cli=%#x, vas=%#x) -> st=%#x h=%#llx", device, client, user_space, status, id);
         status
     }
 }

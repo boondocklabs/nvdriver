@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
-//! Resource-free stock UVM exports for freestanding bridge builds.
+//! Stock UVM exports for freestanding bridge builds.
 
 #![no_std]
+#![cfg_attr(nv_rs_uvm_module_standalone, feature(used_with_arg))]
 
 #[macro_use]
 mod uvm_exports;
@@ -11,12 +12,21 @@ mod uvm_leaf;
 
 mod uvm_mapping;
 
-// Keep the module parameter shared with the resource-owning half of the bridge.
-#[unsafe(no_mangle)]
-static mut nv_rs_uvm_debug_trace: bool = false;
+#[cfg(nv_rs_uvm_gpu_standalone)]
+mod uvm_gpu;
+
+#[cfg(nv_rs_uvm_module_standalone)]
+mod uvm_module;
+
+// The compatibility C object may supply the parameter and module lifetime.
+#[cfg_attr(
+    not(nv_rs_uvm_module_standalone),
+    unsafe(export_name = "nv_rs_uvm_debug_trace")
+)]
+static mut DEBUG_TRACE: bool = false;
 
 fn tracing() -> bool {
-    unsafe { core::ptr::read_volatile(&raw const nv_rs_uvm_debug_trace) }
+    unsafe { core::ptr::read_volatile(&raw const DEBUG_TRACE) }
 }
 
 #[cfg(nv_rs_uvm_resources_standalone)]
@@ -27,15 +37,19 @@ mod uvm_memory;
 mod uvm_platform;
 
 #[cfg(nv_rs_uvm_resources_standalone)]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(nv_rs_uvm_module_standalone), unsafe(no_mangle))]
 extern "C" fn nv_rs_uvm_bridge_resources_init() {
     uvm_memory::init();
+    #[cfg(nv_rs_uvm_gpu_standalone)]
+    uvm_gpu::init();
     uvm_channel::init();
 }
 
 #[cfg(nv_rs_uvm_resources_standalone)]
-#[unsafe(no_mangle)]
+#[cfg_attr(not(nv_rs_uvm_module_standalone), unsafe(no_mangle))]
 extern "C" fn nv_rs_uvm_bridge_resources_drain() {
+    #[cfg(nv_rs_uvm_gpu_standalone)]
+    uvm_gpu::stop();
     uvm_channel::drain();
     uvm_memory::drain();
 }
