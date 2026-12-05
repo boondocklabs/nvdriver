@@ -195,6 +195,7 @@ static struct miscdevice nv_rs_control = {
     .minor = MISC_DYNAMIC_MINOR, .name = "nvidia-rsctl",
     .fops = &nv_rs_operations, .mode = 0600,
 };
+extern void nv_rs_software_manager_lock_init(void);
 extern int nv_rs_software_manager_init(void);
 extern int nv_rs_software_manager_shutdown(void);
 static void drain_software_manager(void)
@@ -223,6 +224,7 @@ static int __init nvidia_rs_init(void)
     if (status) { kfree(nv_rs_device_state); return status; }
     status=nv_rs_event_workqueue_init();
     if(status)goto fail_queue;
+    nv_rs_software_manager_lock_init();
     status = nv_rs_software_manager_init();
     if (status) {
         int unwind_err = nv_rs_software_manager_shutdown();

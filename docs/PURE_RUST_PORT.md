@@ -32,6 +32,8 @@ The main module modeset export adapter is now Rust. It preserves all 55 exported
 
 GPUDirect BAR1 P2P page-table metadata is now owned by a native Rust kernel object. The three exported page-table symbols are preserved. The mainline dma-buf exporter and callbacks now use a native Rust object, and the former GPUDirect C source is removed. QEMU verifies BAR1 range checks, page metadata, dma-buf export and release against a controlled PCI resource with and without IOMMU. QEMU also exercises importer attach, map, unmap, and detach on the emulated PCI resource; a live GPU and peer device remain unverified.
 
+The software manager mutex and owner tracking now live in a native kernel Rust object. Module initialization pins the global mutex before manager access, and the QEMU guest links the same object for its software manager tests. The C adapter remains solely as a host test fixture.
+
 The first migrated boundary is `nv_rs_copy_owned`: the Rust owner transfer
 copies `MaybeUninit<u8>` bytewise, and `nvidia/memory_copy.o` is no longer
 linked into `nvidia_rs.ko`. The C fixture remains for its separate host test.
