@@ -164,12 +164,12 @@ pub(super) fn register(file: &File, request: &Request) -> Status {
         return Err(EINVAL);
     }
     let backing = KBox::new(Backing::get(args.fd, args.size)?, GFP_KERNEL).map_err(|_| ENOMEM)?;
+    let token = ptr::from_ref(&*backing) as u64;
     let mut surface = 0;
     {
         let _owner = owner_lock();
         file.with_state(|state| {
             let dev = state.device(args.device).ok_or(EINVAL)?;
-            let token = ptr::from_ref(&*backing) as u64;
             check(unsafe {
                 nv_rs_nvkms_surface_register(
                     file.id(),
@@ -187,10 +187,9 @@ pub(super) fn register(file: &File, request: &Request) -> Status {
                     token,
                     &mut surface,
                 )
-            })?;
-            let _ = KBox::into_raw(backing);
-            Ok::<(), i32>(())
+            })
         })?;
+        let _ = KBox::into_raw(backing);
     }
     if let Err(error) = request.write(144, &surface) {
         let _owner = owner_lock();

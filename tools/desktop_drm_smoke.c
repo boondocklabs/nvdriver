@@ -17,6 +17,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/ioctl.h>
+#include <linux/sync_file.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -563,6 +565,16 @@ static int check_dmabuf_and_fence_supported(int fd)
 	return 1;
 }
 
+static int check_fence_status(int fd, int timeout_ms, int expected_status)
+{
+	struct pollfd poll_fd = { .fd = fd, .events = POLLIN };
+	struct sync_file_info info = { 0 };
+
+	if (poll(&poll_fd, 1, timeout_ms) != (expected_status != 0))
+		return 0;
+	return ioctl(fd, SYNC_IOC_FILE_INFO, &info) == 0 && info.status == expected_status;
+}
+
 static int check_gem_nvkms_prime_and_semsurf(int fd, struct smoke_result *r)
 {
 	const uint64_t mem_size = 65536ULL;
@@ -584,6 +596,7 @@ static int check_gem_nvkms_prime_and_semsurf(int fd, struct smoke_result *r)
 	uint32_t fence_ctx_handle = 0;
 	int dmabuf_fd = -1;
 	int sync_fd = -1;
+	int pending_fd = -1;
 	void *mapped = MAP_FAILED;
 	uint32_t *words;
 
@@ -689,12 +702,34 @@ static int check_gem_nvkms_prime_and_semsurf(int fd, struct smoke_result *r)
 	if (ioctl(fd, DRM_IOCTL_NVIDIA_SEMSURF_FENCE_ATTACH, &fa_p) != 0)
 		goto cleanup;
 
+	fc_p.wait_value = 1;
+	fc_p.timeout_value_ms = 2000;
+	fc_p.fd = -1;
+	if (ioctl(fd, DRM_IOCTL_NVIDIA_SEMSURF_FENCE_CREATE, &fc_p) != 0 || fc_p.fd < 0)
+		goto cleanup;
+	pending_fd = fc_p.fd;
+	if (!check_fence_status(pending_fd, 0, 0))
+		goto cleanup;
+
 	memset(&fw_p, 0, sizeof(fw_p));
 	fw_p.fence_context_handle = fence_ctx_handle;
 	fw_p.fd = sync_fd;
 	fw_p.pre_wait_value = 0;
 	fw_p.post_wait_value = 1;
-	if (ioctl(fd, DRM_IOCTL_NVIDIA_SEMSURF_FENCE_WAIT, &fw_p) != 0)
+	if (ioctl(fd, DRM_IOCTL_NVIDIA_SEMSURF_FENCE_WAIT, &fw_p) != 0 ||
+	    !check_fence_status(pending_fd, 1000, 1))
+		goto cleanup;
+	close(pending_fd);
+	pending_fd = -1;
+
+	/* No update to value 2: timeout must cancel the pending waiter. */
+	fc_p.wait_value = 2;
+	fc_p.timeout_value_ms = 40;
+	fc_p.fd = -1;
+	if (ioctl(fd, DRM_IOCTL_NVIDIA_SEMSURF_FENCE_CREATE, &fc_p) != 0 || fc_p.fd < 0)
+		goto cleanup;
+	pending_fd = fc_p.fd;
+	if (!check_fence_status(pending_fd, 1000, -ETIMEDOUT))
 		goto cleanup;
 
 	close(sync_fd);
@@ -706,6 +741,8 @@ cleanup:
 		munmap(mapped, (size_t)mem_size);
 	if (sync_fd >= 0)
 		close(sync_fd);
+	if (pending_fd >= 0)
+		close(pending_fd);
 	if (dmabuf_fd >= 0)
 		close(dmabuf_fd);
 	gem_close(fd, fence_ctx_handle);

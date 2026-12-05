@@ -287,29 +287,6 @@ struct nv_rs_kms_mem_entry {
 	bool exported;
 };
 
-struct nv_rs_kms_semsurf_waiter {
-	struct list_head link;
-	unsigned long id;
-	u64 index;
-	u64 wait_value;
-	nv_rs_kms_semsurf_cb_t cb;
-	void *ctx;
-	bool armed;
-};
-
-static atomic_long_t nv_rs_kms_waiter_id_gen = ATOMIC_LONG_INIT(0);
-
-struct nv_rs_kms_semsurf {
-	spinlock_t lock;
-	u64 *values;
-	u64 count;
-	u32 rm_client;
-	u32 rm_semsurf_handle;
-	u32 rm_sem_mem_handle;
-	u32 rm_max_mem_handle;
-	struct list_head waiters;
-};
-
 struct nv_rs_kms_head_state {
 	struct nv_rs_kms_device *dev;
 	u32 head;
@@ -354,7 +331,7 @@ static DEFINE_MUTEX(nv_rs_kms_lock);
 static DECLARE_RWSEM(nv_rs_drm_lifecycle_rwsem);
 static DECLARE_RWSEM(nv_rs_drm_cbs_rwsem);
 static LIST_HEAD(nv_rs_kms_devices);
-static atomic64_t nv_rs_kms_handle_gen = ATOMIC64_INIT(1);
+extern u64 kms_next_handle(void);
 static struct nv_rs_kms_drm_callbacks nv_rs_drm_cbs;
 static bool nv_rs_drm_cbs_set;
 static struct workqueue_struct *nv_rs_kms_wq;
@@ -1054,7 +1031,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 	 */
 	if (dev->rm_disp_ready && dev->h_client != 0 && dev->caps.bar1_phys != 0 &&
 	    !(flags & 1U)) {
-		u64 hid = (u64)atomic64_inc_return(&nv_rs_kms_handle_gen);
+		u64 hid = kms_next_handle();
 		u32 slot = (u32)(hid & 0xffffU);
 		u32 h_mem = NV_KMS_H_FB_MEM_BASE + slot;
 		u32 h_ctx = NV_KMS_H_FB_CTX_BASE + slot;
@@ -1136,7 +1113,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 		if (nv_rs_modeset_vram_alloc(dev->gpu_id, aligned_size, 65536ULL,
 					     1U | (block_linear ? 2U : 0U),
 					     &va) == 0 && va.size >= aligned_size) {
-			u64 hid = (u64)atomic64_inc_return(&nv_rs_kms_handle_gen);
+			u64 hid = kms_next_handle();
 
 			entry->mem.handle_id = hid;
 			entry->mem.size = va.size;
@@ -1207,7 +1184,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 		}
 	}
 
-	entry->mem.handle_id = (u64)atomic64_inc_return(&nv_rs_kms_handle_gen);
+	entry->mem.handle_id = kms_next_handle();
 	entry->mem.size = aligned_size;
 	entry->mem.page_count = page_count;
 	entry->mem.block_linear = block_linear;
@@ -1262,7 +1239,7 @@ static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *de
 	if (aligned_size == 0)
 		return NULL;
 
-	hid = (u64)atomic64_inc_return(&nv_rs_kms_handle_gen);
+	hid = kms_next_handle();
 	slot = (u32)(hid & 0xffffU);
 	h_mem = NV_KMS_H_FB_MEM_BASE + slot;
 	h_dev = NV_KMS_H_DEVICE;
@@ -1854,204 +1831,24 @@ static int kms_get_crc32(struct nv_rs_kms_device *dev, u32 head,
 	return 0;
 }
 
-/* ---- Semaphore Surface Explicit Sync Engine ---- */
-
-static struct nv_rs_kms_semsurf *kms_semsurf_create(struct nv_rs_kms_device *dev,
-						    u64 size)
-{
-	struct nv_rs_kms_semsurf *ss;
-	u64 count;
-
-	(void)dev;
-	if (size < sizeof(u64))
-		size = PAGE_SIZE;
-	count = min_t(u64, size / sizeof(u64), 4096ULL);
-
-	ss = kzalloc(sizeof(*ss), GFP_KERNEL);
-	if (!ss)
-		return NULL;
-	ss->values = kvcalloc(count, sizeof(u64), GFP_KERNEL);
-	if (!ss->values) {
-		kfree(ss);
-		return NULL;
-	}
-	ss->count = count;
-	spin_lock_init(&ss->lock);
-	INIT_LIST_HEAD(&ss->waiters);
-	return ss;
-}
+/* Semaphore values, RM references and waiters are owned by Rust. */
+extern struct nv_rs_kms_semsurf *kms_semsurf_create(struct nv_rs_kms_device *, u64 size);
+extern struct nv_rs_kms_semsurf *kms_semsurf_import_client(u32 client, u32 source_client,
+                                                          u32 source, u64 size);
+extern void kms_semsurf_destroy(struct nv_rs_kms_device *, struct nv_rs_kms_semsurf *);
+extern u64 kms_semsurf_read(struct nv_rs_kms_semsurf *, u64 index);
+extern int kms_semsurf_signal(struct nv_rs_kms_semsurf *, u64 index, u64 value);
+extern int kms_semsurf_register_waiter(struct nv_rs_kms_semsurf *, u64 index, u64 threshold,
+                                       nv_rs_kms_semsurf_cb_t callback, void *ctx,
+                                       struct nv_rs_kms_semsurf_waiter **out);
+extern bool kms_semsurf_cancel_waiter(struct nv_rs_kms_semsurf *,
+                                      struct nv_rs_kms_semsurf_waiter *);
 
 static struct nv_rs_kms_semsurf *kms_semsurf_import(struct nv_rs_kms_device *dev,
 						    u32 rm_client, u32 rm_object,
 						    u64 size)
 {
-	struct nv_rs_kms_semsurf *ss;
-
-	ss = kms_semsurf_create(dev, size);
-	if (!ss)
-		return NULL;
-	if (dev && dev->h_client && rm_client != 0 && rm_object != 0) {
-		u32 h_dup = 0x000b0000U +
-			    ((u32)atomic64_inc_return(&nv_rs_kms_handle_gen) & 0xffffU);
-		/* Exact `nvKmsKapiImportSemaphoreSurface` sequence:
-		 * 1. DupObject (0x37) the user's 0x00da NV_SEMAPHORE_SURFACE under h_subdevice.
-		 * 2. NV_SEMSURF_CTRL_CMD_REF_MEMORY (0x00da0001, 8 bytes) to get backing mem handles. */
-		if (kms_rm_dup(dev->h_client, NV_KMS_H_SUBDEVICE, h_dup,
-			       rm_client, rm_object, 0) == 0) {
-			u32 ref_mem[2] = { 0, 0 };
-
-			ss->rm_client = dev->h_client;
-			ss->rm_semsurf_handle = h_dup;
-			if (kms_rm_control(dev->h_client, h_dup, 0x00da0001U,
-					   ref_mem, sizeof(ref_mem)) == 0) {
-				ss->rm_sem_mem_handle = ref_mem[0];
-				ss->rm_max_mem_handle = ref_mem[1];
-			}
-		}
-	}
-	return ss;
-}
-
-static void kms_semsurf_destroy(struct nv_rs_kms_device *dev,
-				struct nv_rs_kms_semsurf *ss)
-{
-	struct nv_rs_kms_semsurf_waiter *w, *tmp;
-	LIST_HEAD(pending);
-	unsigned long flags;
-
-	if (!ss)
-		return;
-
-	spin_lock_irqsave(&ss->lock, flags);
-	list_splice_init(&ss->waiters, &pending);
-	spin_unlock_irqrestore(&ss->lock, flags);
-
-	list_for_each_entry_safe(w, tmp, &pending, link) {
-		list_del(&w->link);
-		kfree(w);
-	}
-	if (dev && ss->rm_client != 0) {
-		if (ss->rm_max_mem_handle &&
-		    ss->rm_max_mem_handle != ss->rm_sem_mem_handle)
-			kms_rm_free(ss->rm_client, NV_KMS_H_DEVICE, ss->rm_max_mem_handle);
-		if (ss->rm_sem_mem_handle)
-			kms_rm_free(ss->rm_client, NV_KMS_H_DEVICE, ss->rm_sem_mem_handle);
-		if (ss->rm_semsurf_handle)
-			kms_rm_free(ss->rm_client, NV_KMS_H_SUBDEVICE, ss->rm_semsurf_handle);
-	}
-	kvfree(ss->values);
-	kfree(ss);
-}
-
-static u64 kms_semsurf_read(struct nv_rs_kms_semsurf *ss, u64 index)
-{
-	unsigned long flags;
-	u64 val = 0;
-
-	if (!ss || index >= ss->count)
-		return 0;
-	spin_lock_irqsave(&ss->lock, flags);
-	val = ss->values[index];
-	spin_unlock_irqrestore(&ss->lock, flags);
-	return val;
-}
-
-static int kms_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 index, u64 value)
-{
-	struct nv_rs_kms_semsurf_waiter *w, *tmp;
-	LIST_HEAD(ready);
-	unsigned long flags;
-
-	if (!ss || index >= ss->count)
-		return -EINVAL;
-
-	spin_lock_irqsave(&ss->lock, flags);
-	ss->values[index] = value;
-	list_for_each_entry_safe(w, tmp, &ss->waiters, link) {
-		if (w->index == index && value >= w->wait_value) {
-			w->armed = false;
-			list_move_tail(&w->link, &ready);
-		}
-	}
-	spin_unlock_irqrestore(&ss->lock, flags);
-
-	list_for_each_entry_safe(w, tmp, &ready, link) {
-		nv_rs_kms_semsurf_cb_t cb = w->cb;
-		void *ctx = w->ctx;
-
-		list_del(&w->link);
-		kfree(w);
-		if (cb)
-			cb(ctx);
-	}
-	return 0;
-}
-
-static int kms_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss,
-				       u64 index, u64 wait_value,
-				       nv_rs_kms_semsurf_cb_t cb, void *ctx,
-				       struct nv_rs_kms_semsurf_waiter **out_waiter)
-{
-	struct nv_rs_kms_semsurf_waiter *w;
-	unsigned long flags;
-	unsigned long id;
-
-	if (!ss || index >= ss->count || !out_waiter)
-		return -EINVAL;
-	*out_waiter = NULL;
-
-	w = kzalloc(sizeof(*w), GFP_KERNEL);
-	if (!w)
-		return -ENOMEM;
-
-	do {
-		id = (unsigned long)atomic_long_inc_return(&nv_rs_kms_waiter_id_gen);
-	} while (id == 0);
-
-	spin_lock_irqsave(&ss->lock, flags);
-	if (ss->values[index] >= wait_value) {
-		spin_unlock_irqrestore(&ss->lock, flags);
-		kfree(w);
-		return 1; /* Already signaled. */
-	}
-	w->id = id;
-	w->index = index;
-	w->wait_value = wait_value;
-	w->cb = cb;
-	w->ctx = ctx;
-	w->armed = true;
-	*out_waiter = (struct nv_rs_kms_semsurf_waiter *)(uintptr_t)id;
-	list_add_tail(&w->link, &ss->waiters);
-	spin_unlock_irqrestore(&ss->lock, flags);
-
-	return 0;
-}
-
-static bool kms_semsurf_cancel_waiter(struct nv_rs_kms_semsurf *ss,
-				      struct nv_rs_kms_semsurf_waiter *waiter)
-{
-	struct nv_rs_kms_semsurf_waiter *w, *tmp, *matched = NULL;
-	unsigned long target_id = (unsigned long)(uintptr_t)waiter;
-	unsigned long flags;
-
-	if (!ss || target_id == 0)
-		return false;
-
-	spin_lock_irqsave(&ss->lock, flags);
-	list_for_each_entry_safe(w, tmp, &ss->waiters, link) {
-		if (w->id == target_id) {
-			list_del(&w->link);
-			matched = w;
-			break;
-		}
-	}
-	spin_unlock_irqrestore(&ss->lock, flags);
-
-	if (matched) {
-		kfree(matched);
-		return true;
-	}
-	return false;
+	return kms_semsurf_import_client(dev ? dev->h_client : 0, rm_client, rm_object, size);
 }
 
 static int kms_grant_permissions(struct nv_rs_kms_device *dev,

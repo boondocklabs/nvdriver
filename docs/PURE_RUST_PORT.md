@@ -275,3 +275,11 @@ VFIO guest opened both NVKMS device names, allocated and freed an NVKMS
 device, rejected a short request, and completed CUDA and managed memory.
 The tested modeset module SHA-256 was
 `d509bd441732adb1712ec3069c19a8631f7663ee788d83d3204478588984cf5d`.
+
+Modeset semaphore values, RM references, and explicit-sync waiters now
+use Rust. The virtual desktop guest verified the already-signaled path,
+a pending fence that wakes after a semaphore update, and waiter cancellation
+on timeout with `ETIMEDOUT`. The offline gate passed. The RTX 2060 VFIO
+guest verified both NVKMS nodes, CUDA, managed memory, and clean unload.
+The tested modeset module SHA-256 was
+`a1743302f579bb0302b6928bb9745e30fc51140f173f458f98099d7bd2b4aa7a`.
