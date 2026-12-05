@@ -82,6 +82,17 @@ from their native Rust sources. The superseded C entry points and adapters
 are available in the branch history. The clock parity fixture now compares
 the native Rust clock adapter against the original NVIDIA time conversion.
 The parity ledger reads the active Rust RMAPI escape and procfs handlers.
+
+The nine standalone GV100 binding evaluators are now
+`tools/gpu_gv100_*eval.rs`, with the original selectors shared under
+`tools/gv100_eval/`. Compile each with the pinned toolchain using
+`rustc --edition 2024 -O <source> -o <binary>`. Numeric RM function IDs
+represent the original vtable entries. The C evaluators and the source
+digests quoted by the historical validation reports are available at
+`49e06910`. All nine reports matched in Acer's KVM guest. Host comparisons
+also covered every 16-bit chip selector for each of the twelve selector
+functions, with representative RM variants and chip flags.
+
 The 66 host RMAPI fixtures use the Rust request decoder shared by the diagnostic
 and RMAPI ioctl entry points. They exercise one-level transfer envelopes,
 nested copies, file ownership, and the version handshake.
