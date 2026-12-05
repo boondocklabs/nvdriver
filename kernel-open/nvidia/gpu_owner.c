@@ -1757,6 +1757,34 @@ void nv_rs_gp100_runtime_fallback_log(struct nv_rs_pci *pci, u32 reason, u32 a, 
         break;
     }
 }
+/* GP100 clock plan, a limit move up that did not arrive (gp100_pmu.rs Rtos::lower_ceiling;
+ * the card went back to the rung it held, checked, clocks first). Rust calls this once per
+ * event, never per tick; clocks in MHz as nvidia-smi shows them. event 1: a asked, b held.
+ * event 2: a failed, b held, c the new highest clock. event 3: a failed, b held, c failures. */
+void nv_rs_gp100_limit_log(struct nv_rs_pci *pci, u32 event, u32 a, u32 b, u32 c)
+{
+    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+
+    if (!device)
+        return;
+    switch (event) {
+    case 1:
+        dev_warn(device, "GP100 clock plan: the move up to %u MHz did not arrive; the card went back to %u MHz and holds it\n",
+                 a, b);
+        break;
+    case 2:
+        dev_warn(device, "GP100 clock plan: after %u MHz failed, clock moves now go to at most %u MHz until the application clock limit changes (nvidia-smi -ac/-rac) or the module is reloaded; holding %u MHz, the next tick moves to the highest point at or below that the limit and idle allow\n",
+                 a, c, b);
+        break;
+    case 3:
+        dev_warn(device, "GP100 clock plan: %u moves up failed in a row (the last to %u MHz); the card stays at %u MHz, with no move up and no idle drop, until the application clock limit changes (nvidia-smi -ac/-rac) or the module is reloaded\n",
+                 c, a, b);
+        break;
+    default:
+        dev_warn(device, "GP100 clock plan: limit move event %u (%u, %u, %u MHz)\n", event, a, b, c);
+        break;
+    }
+}
 void nv_rs_rm_api_lock(void) { mutex_lock(&rm_api); }
 void nv_rs_rm_api_unlock(void) { mutex_unlock(&rm_api); }
 unsigned long nv_rs_gpu_registry_lock(void)

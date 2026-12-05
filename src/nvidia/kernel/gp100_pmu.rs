@@ -29,7 +29,7 @@
 //! `gp100_app_clock`) from the hold tick: one checked plan move to the rung the limit allows and
 //! back when it is lifted (`Rtos::follow_limit`).
 //!
-//! Child module of `gm200` (gm200_acr.rs). Notes 0x4c47_0360..0x4c47_03dc (`note`).
+//! Child module of `gm200` (gm200_acr.rs). Notes 0x4c47_0360..0x4c47_03dd (`note`).
 use core::ffi::c_void;
 
 use nv_rs_abi::NvStatus;
@@ -74,6 +74,7 @@ use crate::{
 
 unsafe extern "C" {
     fn nv_rs_gp100_pmu_rtos() -> u32;
+    fn nv_rs_gp100_limit_log(pci: *mut c_void, event: u32, a: u32, b: u32, c: u32);
     fn nv_rs_gp100_pmu_query() -> u32;
     fn nv_rs_gp100_pmu_step() -> u32;
     fn nv_rs_gp100_pmu_point() -> u32;
@@ -519,6 +520,12 @@ pub(crate) mod note {
     /// Idle clocks stay off for this hold (once), 2 values: why (1 no engine in the device
     /// info, 2 a device info read failed), the word or error.
     pub const IDLE_OFF: u32 = 0x4c47_03dc;
+    /// After `LIMIT_BACK` outcome 0 (a move up failed, the way back arrived), 4 values: the
+    /// rung that failed, the rung held, the highest rung limit moves now go to
+    /// (`gp100_app_clock::lowered_ceiling`), the failed moves up in a row (at
+    /// `gp100_app_clock::MAX_UP_FAILURES`: no move up and no idle drop until the application
+    /// clock limit changes). A kernel warning says the same (`nv_rs_gp100_limit_log`).
+    pub const LIMIT_CEILING: u32 = 0x4c47_03dd;
 }
 
 /// The halt dump as notes (`note::HALT_*`). Process context.
@@ -1097,6 +1104,9 @@ pub(crate) struct Rtos {
     idle_watch: IdleWatch,
     /// `IDLE_OFF` noted.
     idle_off_noted: bool,
+    /// Failed limit moves up in this hold: the lowered ceiling and the count
+    /// (`gp100_app_clock::UpFailures`), until the application clock limit changes.
+    up_failures: gp100_app_clock::UpFailures,
 }
 
 /// `Rtos::idle_engines` before the device info was read.
@@ -1238,6 +1248,7 @@ impl RtosStorage {
             (&raw mut (*rtos).idle_engines).write(NO_ENGINES);
             (&raw mut (*rtos).idle_watch).write(IdleWatch::NEW);
             (&raw mut (*rtos).idle_off_noted).write(false);
+            (&raw mut (*rtos).up_failures).write(gp100_app_clock::UpFailures::NONE);
         }
         Ok(Self(storage))
     }
@@ -3537,6 +3548,38 @@ impl Rtos {
         }
     }
 
+    /// A limit move up from `held` to `failed` did not arrive and the way back to `held` did:
+    /// `UpFailures::failed_up` lowers the ceiling (or stops the moves up), `LIMIT_CEILING`,
+    /// and one kernel warning per event (`nv_rs_gp100_limit_log`: 1 the failed move up,
+    /// 2 the lowered ceiling, 3 the moves up stopped), in MHz as nvidia-smi shows them.
+    #[inline(never)]
+    fn lower_ceiling(&mut self, plan: &Plan, held: usize, failed: usize) {
+        let after = self.up_failures.failed_up(plan, held, failed);
+        let lowered = self.up_failures.ceiling(self.plan_rung as usize);
+        let count = match after {
+            gp100_app_clock::AfterUpFailure::Stopped => gp100_app_clock::MAX_UP_FAILURES,
+            gp100_app_clock::AfterUpFailure::Lowered(_) => 0,
+        };
+        for value in [failed as u32, held as u32, lowered as u32, count] {
+            note(self.pci, note::LIMIT_CEILING, value);
+        }
+        let mhz = |rung: usize| {
+            plan.rungs.get(rung).map_or(0, |rung| gp100_app_clock::shown_khz(rung.clocks[0]) / 1000)
+        };
+        let (asked, now) = (mhz(failed), mhz(held));
+        unsafe {
+            nv_rs_gp100_limit_log(self.pci, 1, asked, now, 0);
+            match after {
+                gp100_app_clock::AfterUpFailure::Lowered(_) => {
+                    nv_rs_gp100_limit_log(self.pci, 2, asked, now, mhz(lowered));
+                }
+                gp100_app_clock::AfterUpFailure::Stopped => {
+                    nv_rs_gp100_limit_log(self.pci, 3, asked, now, count);
+                }
+            }
+        }
+    }
+
     /// Idle clocks off for this hold (`IDLE_OFF`, once).
     fn idle_off(&mut self, reason: u32, value: u32) {
         self.idle_after_ms = 0;
@@ -3577,10 +3620,19 @@ impl Rtos {
             return;
         }
         let (from, ceiling) = (self.rung as usize, self.plan_rung as usize);
+        // Failed moves up lower the ceiling until the application clock limit changes; after
+        // `MAX_UP_FAILURES` nothing moves up, and idle does not drop the card either (it could
+        // not come back).
+        self.up_failures.follow(self.clock_limit);
+        let stopped = self.up_failures.stopped();
         // The lower of the application clock limit and, while idle, rung 0's clock.
-        let idle = self.idle_watch.idle();
+        let idle = self.idle_watch.idle() && !stopped;
         let target = gp100_idle::target_limit(self.clock_limit, idle, plan.rungs[0].clocks[0]);
-        let to = gp100_app_clock::limit_rung(plan.rungs, ceiling, target);
+        let lowered = self.up_failures.ceiling(ceiling);
+        let to = gp100_app_clock::limit_rung(plan.rungs, lowered, target);
+        if stopped && to > from {
+            return;
+        }
         // The point the card is at; a rung that is not in the plan's table moves nowhere.
         let Some(at) = plan.point(from) else {
             return;
@@ -3645,6 +3697,9 @@ impl Rtos {
         let (code, failed, back) = match moved {
             Ok(Moved::Arrived(_)) => {
                 self.rung = to as u32;
+                if to > from {
+                    self.up_failures.arrived_up();
+                }
                 (0, false, None)
             }
             Ok(Moved::Sent(point, outcome)) => {
@@ -3691,6 +3746,7 @@ impl Rtos {
                         if ladder::hold_after_fallback(outcome) {
                             self.rung = from as u32;
                             self.limit_blocked = Some(blocked);
+                            self.lower_ceiling(&plan, from, to);
                             (0, false)
                         } else {
                             let at = gp100_app_clock::rung_after_failed_back(from, to, outcome);

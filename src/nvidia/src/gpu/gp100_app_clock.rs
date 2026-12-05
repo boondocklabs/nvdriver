@@ -19,7 +19,7 @@
 //! whose GPC clock (kHz, doubled) is at or below the limit; rung 0 below the lowest. Nothing
 //! here sends anything; the kernel's hold tick does the move with the plan's own checked moves.
 
-use super::gp100_ladder::{Outcome, Rung};
+use super::gp100_ladder::{Outcome, Plan, Rung};
 
 /// The default applications clock in MHz of the doubled GPC clock (1189.5 MHz shown as 1189).
 pub const DEFAULT_MHZ2: u16 = 2379;
@@ -317,6 +317,84 @@ impl Blocked {
     /// A move to `to` under `limit` is not made.
     pub fn blocks(self, to: usize, limit: Option<u32>) -> bool {
         self.holds(limit) && self.rung == to
+    }
+}
+
+/// Failed moves up in one hold (each with a way back that arrived) after which the limit
+/// moves stop going up until the application clock limit changes.
+pub const MAX_UP_FAILURES: u32 = 3;
+
+/// The rung limit moves may go to at most after a move up to `failed` did not arrive and the
+/// card went back to `held`: the rung below `failed`; when `failed` is the plan's stage 2
+/// rung, the plan's stage 1 rung (where the plan itself falls back to) if that is above
+/// `held`.
+pub fn lowered_ceiling(plan: &Plan, held: usize, failed: usize) -> usize {
+    if plan.high == Some(failed) && plan.top > held && plan.top < failed {
+        return plan.top;
+    }
+    failed.saturating_sub(1)
+}
+
+/// What a failed move up changed (`UpFailures::failed_up`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterUpFailure {
+    /// Limit moves go to this rung at most from now on.
+    Lowered(usize),
+    /// `MAX_UP_FAILURES` reached: no move up (and no idle drop) until the limit changes.
+    Stopped,
+}
+
+/// The failed moves up of one hold: a lowered ceiling for the limit moves, and a count. Both
+/// last until the application clock limit changes (idle and wake keep them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UpFailures {
+    /// The application clock limit when they started.
+    limit: Option<u32>,
+    /// The highest rung a limit move may go to (`usize::MAX`: not lowered).
+    ceiling: usize,
+    /// Failed moves up since the last move up that arrived.
+    failed: u32,
+}
+
+impl UpFailures {
+    pub const NONE: Self = Self {
+        limit: None,
+        ceiling: usize::MAX,
+        failed: 0,
+    };
+
+    /// Lifts everything when the application clock limit is not the one they started under.
+    pub fn follow(&mut self, limit: Option<u32>) {
+        if self.limit != limit {
+            *self = Self::NONE;
+            self.limit = limit;
+        }
+    }
+
+    /// The plan's ceiling (`plan_rung`), lowered.
+    pub fn ceiling(&self, plan_ceiling: usize) -> usize {
+        plan_ceiling.min(self.ceiling)
+    }
+
+    /// No move up until the limit changes.
+    pub fn stopped(&self) -> bool {
+        self.failed >= MAX_UP_FAILURES
+    }
+
+    /// A move up arrived: the count starts again (the ceiling stays).
+    pub fn arrived_up(&mut self) {
+        self.failed = 0;
+    }
+
+    /// A move up from `held` to `failed` did not arrive and the way back to `held` did.
+    pub fn failed_up(&mut self, plan: &Plan, held: usize, failed: usize) -> AfterUpFailure {
+        self.failed = self.failed.saturating_add(1);
+        self.ceiling = self.ceiling.min(lowered_ceiling(plan, held, failed));
+        if self.stopped() {
+            AfterUpFailure::Stopped
+        } else {
+            AfterUpFailure::Lowered(self.ceiling)
+        }
     }
 }
 

@@ -393,3 +393,112 @@ fn a_blocked_rung_is_tried_again_once_the_limit_changes() {
     assert!(limited.blocks(37, Some(2_227_000)));
     assert!(!limited.blocks(37, None));
 }
+
+/// The rung the next tick moves to under the lowered ceiling (no limit: the plan's own rung).
+fn next_rung(plan: &Plan, failures: &UpFailures, limit: Option<u32>) -> usize {
+    limit_rung(plan.rungs, failures.ceiling(plan.aim()), limit)
+}
+
+/// Stage 2 fails from rung 0 (a wake from idle, `-rac` after idle): the plan's stage 1 next,
+/// then the rung below each failed one; the third failure stops the moves up.
+#[test]
+fn stage_2_failing_from_rung_0_falls_back_to_stage_1() {
+    for (bus, top, high) in [(0x0a, 46, 49), (0x09, 43, 46)] {
+        let plan = card_plan(bus);
+        assert_eq!((plan.top, plan.high, plan.aim()), (top, Some(high), high));
+        let mut failures = UpFailures::NONE;
+        failures.follow(None);
+        assert_eq!(next_rung(&plan, &failures, None), high);
+        let after = failures.failed_up(&plan, 0, high);
+        assert_eq!(after, AfterUpFailure::Lowered(top));
+        assert_eq!(next_rung(&plan, &failures, None), top);
+        // An application limit below the ceiling still holds its own rung.
+        assert_eq!(next_rung(&plan, &failures, Some(1_797_000)), {
+            limit_rung(plan.rungs, high, Some(1_797_000))
+        });
+        let after = failures.failed_up(&plan, 0, top);
+        assert_eq!(after, AfterUpFailure::Lowered(top - 1));
+        assert_eq!(next_rung(&plan, &failures, None), top - 1);
+        assert!(!failures.stopped());
+        let after = failures.failed_up(&plan, 0, top - 1);
+        assert_eq!(after, AfterUpFailure::Stopped);
+        assert!(failures.stopped());
+        // Idle and wake do not lift it; only another application limit does.
+        failures.follow(None);
+        assert!(failures.stopped());
+        failures.follow(Some(2_227_000));
+        assert_eq!(failures, {
+            let mut fresh = UpFailures::NONE;
+            fresh.follow(Some(2_227_000));
+            fresh
+        });
+        assert_eq!(failures.ceiling(high), high);
+    }
+}
+
+/// Stage 2 fails from a mid rung: stage 1 when it is above the rung held, otherwise the rung
+/// below stage 2.
+#[test]
+fn stage_2_failing_from_a_mid_rung() {
+    for bus in [0x0a, 0x09] {
+        let plan = card_plan(bus);
+        let (top, high) = (plan.top, plan.high.unwrap());
+        // From a quiet-mode rung (`-rac` after `-ac 715,1063`).
+        let held = limit_rung(plan.rungs, high, Some(2_126_000));
+        assert!(held < top);
+        let mut failures = UpFailures::NONE;
+        let after = failures.failed_up(&plan, held, high);
+        assert_eq!(after, AfterUpFailure::Lowered(top));
+        // From a rung between stage 1 and stage 2: the rung below stage 2.
+        let mut failures = UpFailures::NONE;
+        let after = failures.failed_up(&plan, top + 1, high);
+        assert_eq!(after, AfterUpFailure::Lowered(high - 1));
+        // From stage 1 itself: the rung below stage 2 too.
+        let mut failures = UpFailures::NONE;
+        let after = failures.failed_up(&plan, top, high);
+        assert_eq!(after, AfterUpFailure::Lowered(high - 1));
+        assert_eq!(lowered_ceiling(&plan, top, high), high - 1);
+    }
+}
+
+/// A mid rung fails: the rung below it; a ceiling never rises again within the limit.
+#[test]
+fn a_mid_rung_failing_lowers_the_ceiling_below_it() {
+    for bus in [0x0a, 0x09] {
+        let plan = card_plan(bus);
+        let high = plan.aim();
+        let (held, failed) = (
+            limit_rung(plan.rungs, high, Some(1_797_000)),
+            limit_rung(plan.rungs, high, Some(1_898_000)),
+        );
+        assert!(failed > held + 1);
+        let mut failures = UpFailures::NONE;
+        failures.follow(Some(1_898_000));
+        assert_eq!(
+            failures.failed_up(&plan, held, failed),
+            AfterUpFailure::Lowered(failed - 1)
+        );
+        assert_eq!(next_rung(&plan, &failures, Some(1_898_000)), failed - 1);
+        // A later failure higher up keeps the lower ceiling.
+        failures.failed_up(&plan, held, high);
+        assert_eq!(failures.ceiling(high), failed - 1);
+    }
+}
+
+/// Three failures in a row stop the moves up; a move up that arrives in between restarts the
+/// count (the ceiling stays).
+#[test]
+fn three_failures_in_a_row_stop_the_moves_up() {
+    let plan = card_plan(0x0a);
+    let mut failures = UpFailures::NONE;
+    failures.failed_up(&plan, 0, 49);
+    failures.failed_up(&plan, 0, 46);
+    failures.arrived_up();
+    assert!(!failures.stopped());
+    use AfterUpFailure::Lowered;
+    assert_eq!(failures.failed_up(&plan, 0, 45), Lowered(44));
+    assert_eq!(failures.failed_up(&plan, 0, 44), Lowered(43));
+    assert_eq!(failures.failed_up(&plan, 0, 43), AfterUpFailure::Stopped);
+    assert!(failures.stopped());
+    assert_eq!(failures.ceiling(49), 42);
+}
