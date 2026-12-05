@@ -318,6 +318,8 @@ unsafe extern "C" fn nvidia_get_rm_ops(ops: *mut nvidia_modeset_rm_ops_t) -> CUn
 
 #[cfg(nv_rs_modeset_freestanding)]
 mod freestanding;
+#[cfg(nv_rs_modeset_legacy_cfi)]
+mod legacy_cfi;
 
 #[cfg(not(nv_rs_bridge_classic_exports))]
 core::arch::global_asm!(

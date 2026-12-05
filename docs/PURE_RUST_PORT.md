@@ -350,6 +350,16 @@ Kbuild derives the stock `nvidia_get_rm_ops` CRC from the ABI
 declarations with genksyms or gendwarfksyms. Configurations outside the
 native and freestanding Rust build paths still select the C bridge.
 
+The Rust modeset bridge also supports enforcing Clang cross-DSO CFI on
+little-endian ARM64 kernels with 4 KiB pages and the Linux 5.15 CFI flags.
+Its page-aligned check matches each Clang C ABI type ID to the exact entry
+address, and Kbuild rejects ARM64 indirect branch instructions in the
+bridge object. On Acer, Linux 5.15.222 built with Clang 22 and CFI shadow
+enabled accepted all seven callbacks and unloaded the module. A separate
+guest rejected the `free_stack` type ID paired with `alloc_stack`'s address.
+The legacy C path still handles UVM cross-DSO CFI and the modeset
+configurations outside this selector.
+
 The freestanding UVM bridge initializes Linux RT mutexes using the split
 API on 7.3 and the base mutex plus lock-class initializer on 6.12. Acer
 KVM guests exercised the C and Rust bridges on both RT kernels and on

@@ -55,14 +55,14 @@ modinfo!(
 
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".init.text")]
-extern "C" fn init_module() -> CInt {
+pub(super) extern "C" fn init_module() -> CInt {
     info!("loaded (580.178.04 RM<->Modeset bridge)\n");
     0.into()
 }
 
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".exit.text")]
-extern "C" fn cleanup_module() {
+pub(super) extern "C" fn cleanup_module() {
     info!("unloaded\n");
 }
 

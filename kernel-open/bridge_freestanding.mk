@@ -87,7 +87,7 @@ quiet_cmd_nv_rs_freestanding = RUSTC [M] $@
             --crate-type lib -Copt-level=2 -Cpanic=abort -Crelocation-model=static \
             -Cjump-tables=no -Cforce-frame-pointers=yes $(nv_rs_bridge_flags) \
             --emit=dep-info=$(depfile),obj=$@ $<; $(nv_rs_rust_depfile) \
-            $(if $(NV_RS_BRIDGE_ELF_CRC),:,$(nv_rs_check_imports)) $(nv_rs_objtool)
+            $(NV_RS_BRIDGE_POST_COMPILE) $(if $(NV_RS_BRIDGE_ELF_CRC),:,$(nv_rs_check_imports)) $(nv_rs_objtool)
 
 ifeq ($(CONFIG_MODVERSIONS),y)
 NV_RS_BRIDGE_COMPILE = $(cmd_nv_rs_freestanding)
