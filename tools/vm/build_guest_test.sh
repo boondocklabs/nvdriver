@@ -27,7 +27,7 @@ cp "$ROOT/kernel-open/nvidia/gpu_bridge.h" "$ROOT/kernel-open/nvidia/system_memo
 # RM API control node: the production adapter, driven from guest userspace.
 cp "$ROOT/kernel-open/nvidia/rmapi_proc_native.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/rmapi_cpu_native.rs" "$ROOT/kernel-open/nvidia/rmapi_task_native.rs" "$ROOT/kernel-open/nvidia/rmapi_params_native.rs" "$ROOT/kernel-open/nvidia/rmapi_ioctl_native.rs" "$ROOT/kernel-open/nvidia/rmapi_nice.rs" "$ROOT/kernel-open/nvidia/rmapi_file.rs" "$ROOT/kernel-open/nvidia/rmapi_device_state.rs" "$ROOT/kernel-open/nvidia/rmapi_pci_node.rs" "$ROOT/kernel-open/nvidia/rmapi_platform_mmap.rs" "$ROOT/kernel-open/nvidia/rmapi_proc_gpu.rs" "$ROOT/kernel-open/nvidia/rmapi_proc_prio.rs" "$ROOT/kernel-open/nvidia/rmapi_userd.rs" "$ROOT/kernel-open/nvidia/rmapi_mmio.rs" "$ROOT/kernel-open/nvidia/rmapi_system_view.rs" "$ROOT/kernel-open/nvidia/rmapi_pages.rs" "$ROOT/kernel-open/nvidia/rmapi_host_dma.rs" "$ROOT/kernel-open/nvidia/rmapi_pins.rs" "$ROOT/kernel-open/nvidia/rmapi_kernel_init.rs" "$ROOT/kernel-open/nvidia/rmapi_globals.rs" "$ROOT/kernel-open/nvidia/rmapi_trace.rs" "$ROOT/kernel-open/nvidia/rmapi_mmap.rs" "$ROOT/kernel-open/nvidia/rmapi_node.h" "$ROOT/kernel-open/nvidia/rmapi_plat_io.h" "$ROOT/kernel-open/nvidia/uvm_node.h" "$ROOT/kernel-open/nvidia/dmabuf_native.rs" "$ROOT/kernel-open/nvidia/dmabuf_p2p.h" "$ROOT/kernel-open/nvidia/ioctl_policy.h" "$OUT/"
-cp "$ROOT/tests/vm/edu_adapter_test.c" "$ROOT/tests/vm/edu_irq_fixture.rs" "$ROOT/tests/vm/edu_pci_memory.rs" "$ROOT/tests/vm/edu_pci_config.rs" "$ROOT/tests/vm/edu_gsp_services.rs" "$ROOT/tests/vm/edu_probe.rs" "$ROOT/tests/vm/edu_gpu_lifetime.rs" "$ROOT/tests/vm/edu_lifetime_report.rs" "$ROOT/tests/vm/edu_rom_fw_types.rs" "$ROOT/tests/vm/edu_module_native.rs" "$ROOT/tests/vm/edu_fixtures.rs" "$ROOT/tests/vm/edu_hwmon_fixture.rs" "$ROOT/tests/vm/edu_uvm_ledger.rs" "$ROOT/tests/vm/edu_rmapi_memory.rs" "$ROOT/tests/vm/rom_fw_test.rs" "$ROOT/tests/vm/rom_fw_test.h" "$OUT/"
+cp "$ROOT/tests/vm/edu_scheduling.rs" "$ROOT/tests/vm/edu_irq_fixture.rs" "$ROOT/tests/vm/edu_pci_memory.rs" "$ROOT/tests/vm/edu_pci_config.rs" "$ROOT/tests/vm/edu_gsp_services.rs" "$ROOT/tests/vm/edu_probe.rs" "$ROOT/tests/vm/edu_gpu_lifetime.rs" "$ROOT/tests/vm/edu_lifetime_report.rs" "$ROOT/tests/vm/edu_rom_fw_types.rs" "$ROOT/tests/vm/edu_module_native.rs" "$ROOT/tests/vm/edu_fixtures.rs" "$ROOT/tests/vm/edu_hwmon_fixture.rs" "$ROOT/tests/vm/edu_uvm_ledger.rs" "$ROOT/tests/vm/edu_rmapi_memory.rs" "$ROOT/tests/vm/rom_fw_test.rs" "$ROOT/tests/vm/rom_fw_test.h" "$OUT/"
 cp "$ROOT/tests/vm/rom_cpu_test_native.rs" "$ROOT/tests/vm/fault_word_test.rs" "$ROOT/tests/vm/fault_word_test.h" "$OUT/"
 cp "$ROOT/tests/dma-mock/page_table_oracle_native.rs" "$OUT/"
 export NV_RS_PAGE_TABLE_ORACLE_FIELDS="$OUT/page-table-fields.rs"
@@ -80,7 +80,7 @@ objcopy --strip-debug --remove-section=.llvmbc --remove-section=.llvmcmd --remov
 cat > "$OUT/Makefile" <<'MAKEFILE'
 include $(src)/../../kernel-open/compat_probes.mk
 obj-m += nv_rs_edu_test.o
-nv_rs_edu_test-y := edu_module_native.o edu_adapter_test.o edu_pci_memory.o edu_fixtures.o edu_uvm_ledger.o edu_rmapi_memory.o hwmon_native.o pci_adapter_native.o gsp_native.o dma_native.o irq_native.o clock_native.o modeset_dma.o p2p_native.o nano_timer_native.o event_work_native.o rom_native.o rom_acpi_native.o uvm_memory_native.o uvm_dma_native.o rom_cpu_test_native.o scheduling_native.o thread_native.o thread_state_native.o rom_fw_native.o gpu_owner_native.o gpu_close_fault_native.o clock_store_native.o registry_native.o software_manager_native.o dmabuf_native.o rmapi_task_native.o rmapi_params_native.o rmapi_ioctl_native.o rust_backing.o page_table_oracle_native.o
+nv_rs_edu_test-y := edu_module_native.o edu_scheduling.o edu_pci_memory.o edu_fixtures.o edu_uvm_ledger.o edu_rmapi_memory.o hwmon_native.o pci_adapter_native.o gsp_native.o dma_native.o irq_native.o clock_native.o modeset_dma.o p2p_native.o nano_timer_native.o event_work_native.o rom_native.o rom_acpi_native.o uvm_memory_native.o uvm_dma_native.o rom_cpu_test_native.o scheduling_native.o thread_native.o thread_state_native.o rom_fw_native.o gpu_owner_native.o gpu_close_fault_native.o clock_store_native.o registry_native.o software_manager_native.o dmabuf_native.o rmapi_task_native.o rmapi_params_native.o rmapi_ioctl_native.o rust_backing.o page_table_oracle_native.o
 nv_rs_edu_test-y += rmapi_cpu_native.o uvm_page_native.o
 RUSTFLAGS_rmapi_cpu_native.o += --check-cfg='cfg(CONFIG_SMP, CONFIG_CPUMASK_OFFSTACK)'
 ifeq ($(CONFIG_PROC_FS),y)
@@ -93,7 +93,6 @@ export NV_RS_KERNEL_COMPILER := $(if $(NV_RS_COMPILER_HEADER),$(NV_RS_COMPILER_H
 RUSTFLAGS_rmapi_ioctl_native.o += $(NV_RS_PAGE_LAYOUT_RUST_FLAGS) --cfg nv_rs_rmapi_edu --check-cfg='cfg(nv_rs_rmapi_edu, CONFIG_ARM64_LPA2, CONFIG_COMPAT, CONFIG_PROC_FS, CONFIG_PREEMPT_RT, CONFIG_SPARSEMEM_VMEMMAP, CONFIG_DMA_API_DEBUG, CONFIG_NEED_SG_DMA_LENGTH, CONFIG_PCI_DOMAINS, CONFIG_PCI_DOMAINS_GENERIC, CONFIG_DEBUG_SPINLOCK)'
 RUSTFLAGS_gpu_owner_native.o += --cfg nv_rs_owner_edu --check-cfg='cfg(nv_rs_owner_edu, CONFIG_PCI_IOV)'
 RUSTFLAGS_uvm_page_native.o += $(NV_RS_PAGE_LAYOUT_RUST_FLAGS) --check-cfg='cfg(CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP, CONFIG_DEBUG_PAGE_REF, CONFIG_DEBUG_VM, CONFIG_DEBUG_VIRTUAL, CONFIG_DEBUG_BUGVERBOSE, CONFIG_GENERIC_BUG, CONFIG_JUMP_LABEL)'
-ccflags-y += -DNV_RS_PCI_TEST_EDU -DNV_RS_ROM_FW_VM_FIXTURE -Dnv_rs_dma_context_close=nv_rs_dma_context_close_inner
 RUSTFLAGS_pci_adapter_native.o += $(NV_RS_PCI_RUST_FLAGS) --cfg nv_rs_pci_edu --check-cfg='cfg(CONFIG_ACPI)'
 RUSTFLAGS_gsp_native.o += --cfg nv_rs_gsp_edu --check-cfg='cfg(nv_rs_gsp_edu, CONFIG_X86_5LEVEL)'
 RUSTFLAGS_edu_pci_memory.o += --check-cfg='cfg(CONFIG_NEED_SG_DMA_LENGTH)'
@@ -103,6 +102,7 @@ ifneq ($(shell test "$(VERSION)" -gt 6 || { test "$(VERSION)" -eq 6 && test "$(P
 RUSTFLAGS_edu_rmapi_memory.o += --cfg nv_rs_vm_sync_fput
 endif
 RUSTFLAGS_hwmon_native.o += $(NV_RS_HWMON_RUST_FLAGS) --cfg nv_rs_hwmon_guest --check-cfg='cfg(nv_rs_hwmon_guest)'
+RUSTFLAGS_edu_scheduling.o += --check-cfg='cfg(CONFIG_TRACE_IRQFLAGS, CONFIG_PREEMPT_RT, CONFIG_PREEMPT_COUNT, CONFIG_SMP, CONFIG_DEBUG_SPINLOCK)'
 RUSTFLAGS_scheduling_native.o += --check-cfg='cfg(CONFIG_HAS_SEPARATE_PREEMPT_RESCHED_BITS, CONFIG_SMP, CONFIG_XEN_PV, CONFIG_MITIGATION_RETPOLINE, CONFIG_PREEMPT_RT)'
 RUSTFLAGS_dma_native.o += --cfg nv_rs_dma_guest --check-cfg='cfg(nv_rs_dma_guest)'
 RUSTFLAGS_dmabuf_native.o += --cfg nv_rs_dmabuf_guest --check-cfg='cfg(nv_rs_dmabuf_guest)'

@@ -55,7 +55,7 @@ unsafe extern "C" {
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_thread_current(out: *mut ThreadContext) -> i32;
     fn vm_edu_irq_allowed() -> u32;
-    fn vm_edu_scheduling_context_matches() -> bool;
+    fn vm_edu_hardirq_context_matches() -> bool;
     fn vm_host_irq_services() -> i32;
     fn nv_rs_irq_prepare_cold_pci(
         pci: *mut c_void,
@@ -136,7 +136,7 @@ unsafe extern "C" fn top(context: *mut c_void, vector: u32) -> u32 {
             .irq_thread_context_valid
             .store(valid, Ordering::Relaxed);
         assert!(
-            vm_edu_scheduling_context_matches() && vm_host_irq_services() == 4,
+            vm_edu_hardirq_context_matches() && vm_host_irq_services() == 4,
             "NV_RS_VM_FAIL host OS IRQ services"
         );
         guest.host_irq_checks.fetch_add(4, Ordering::Relaxed);
