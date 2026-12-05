@@ -30,7 +30,10 @@ cp "$ROOT/kernel-open/nvidia/rmapi_node.c" "$ROOT/kernel-open/nvidia/rmapi_cpu_n
 gcc -O1 -Wall -Wextra -Werror -static -o "$OUT/rmapi_user_test" "$ROOT/tests/vm/rmapi_user_test.c"
 cp "$ROOT/tests/vm/edu_adapter_test.c" "$ROOT/tests/vm/rom_fw_test.rs" "$ROOT/tests/vm/rom_fw_test.h" "$OUT/"
 cp "$ROOT/tests/vm/rom_cpu_test_native.rs" "$ROOT/tests/vm/fault_word_test.rs" "$ROOT/tests/vm/fault_word_test.h" "$OUT/"
-cp "$ROOT/tests/dma-mock/page_table_oracle.c" "$ROOT/abi/mmu/volta_dev_mmu.h" "$ROOT/abi/mmu/gp100_dev_ram.h" "$ROOT/abi/mmu/gv100_dev_ram.h" "$OUT/"
+cp "$ROOT/tests/dma-mock/page_table_oracle_native.rs" "$OUT/"
+export NV_RS_PAGE_TABLE_ORACLE_FIELDS="$OUT/page-table-fields.rs"
+python3 "$ROOT/tools/generate_page_table_oracle.py" "$OUT/page_table_oracle_native.rs" "$NV_RS_PAGE_TABLE_ORACLE_FIELDS" \
+    "$ROOT/abi/mmu/volta_dev_mmu.h" "$ROOT/abi/mmu/gp100_dev_ram.h" "$ROOT/abi/mmu/gv100_dev_ram.h"
 cd "$ROOT"
 # Same header tree as the production build (utils.mk: SYSOUT / SYSSRC / KERNEL_OUTPUT).
 KERNEL_BUILD=${KERNEL_OUTPUT:-${SYSOUT:-${SYSSRC:-/lib/modules/$(uname -r)/build}}}
@@ -76,7 +79,7 @@ objcopy --strip-debug --remove-section=.llvmbc --remove-section=.llvmcmd --remov
 cat > "$OUT/Makefile" <<'MAKEFILE'
 include $(src)/../../kernel-open/compat_probes.mk
 obj-m += nv_rs_edu_test.o
-nv_rs_edu_test-y := edu_adapter_test.o hwmon_native.o pci_adapter_native.o gsp_native.o dma_native.o irq_native.o clock_native.o modeset_dma.o p2p_native.o nano_timer_native.o event_work_native.o rom_native.o rom_acpi_native.o uvm_memory_native.o uvm_dma_native.o rom_cpu_test_native.o scheduling_native.o thread_native.o thread_state_native.o rom_fw_native.o gpu_owner_native.o gpu_close_fault_native.o clock_store_native.o registry_native.o software_manager_native.o dmabuf_native.o rmapi_task_native.o rmapi_params_native.o rmapi_ioctl_native.o rust_backing.o page_table_oracle.o
+nv_rs_edu_test-y := edu_adapter_test.o hwmon_native.o pci_adapter_native.o gsp_native.o dma_native.o irq_native.o clock_native.o modeset_dma.o p2p_native.o nano_timer_native.o event_work_native.o rom_native.o rom_acpi_native.o uvm_memory_native.o uvm_dma_native.o rom_cpu_test_native.o scheduling_native.o thread_native.o thread_state_native.o rom_fw_native.o gpu_owner_native.o gpu_close_fault_native.o clock_store_native.o registry_native.o software_manager_native.o dmabuf_native.o rmapi_task_native.o rmapi_params_native.o rmapi_ioctl_native.o rust_backing.o page_table_oracle_native.o
 ifneq ($(NV_RS_NATIVE_UVM_PAGES),)
 RUSTFLAGS_rmapi_ioctl_native.o += --cfg nv_rs_native_rmapi
 else
