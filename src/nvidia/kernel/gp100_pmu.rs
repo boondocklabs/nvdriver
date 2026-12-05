@@ -523,8 +523,9 @@ pub(crate) mod note {
     /// After `LIMIT_BACK` outcome 0 (a move up failed, the way back arrived), 4 values: the
     /// rung that failed, the rung held, the highest rung limit moves now go to
     /// (`gp100_app_clock::lowered_ceiling`), the failed moves up in a row (at
-    /// `gp100_app_clock::MAX_UP_FAILURES`: no move up and no idle drop until the application
-    /// clock limit changes). A kernel warning says the same (`nv_rs_gp100_limit_log`).
+    /// `gp100_app_clock::MAX_UP_FAILURES`, or a ceiling below the floor rung: no move up and
+    /// no idle drop until the application clock limit changes; the value is then the failed
+    /// moves up in a row, else 0). A kernel warning says the same (`nv_rs_gp100_limit_log`).
     pub const LIMIT_CEILING: u32 = 0x4c47_03dd;
 }
 
@@ -3557,7 +3558,7 @@ impl Rtos {
         let after = self.up_failures.failed_up(plan, held, failed);
         let lowered = self.up_failures.ceiling(self.plan_rung as usize);
         let count = match after {
-            gp100_app_clock::AfterUpFailure::Stopped => gp100_app_clock::MAX_UP_FAILURES,
+            gp100_app_clock::AfterUpFailure::Stopped => self.up_failures.failures(),
             gp100_app_clock::AfterUpFailure::Lowered(_) => 0,
         };
         for value in [failed as u32, held as u32, lowered as u32, count] {
@@ -3629,7 +3630,8 @@ impl Rtos {
         let idle = self.idle_watch.idle() && !stopped;
         let target = gp100_idle::target_limit(self.clock_limit, idle, plan.rungs[0].clocks[0]);
         let lowered = self.up_failures.ceiling(ceiling);
-        let to = gp100_app_clock::limit_rung(plan.rungs, lowered, target);
+        // Not below the floor rung (`LIMIT_FLOOR_KHZ`), except for the idle drop.
+        let to = gp100_app_clock::target_rung(plan.rungs, lowered, target, idle);
         if stopped && to > from {
             return;
         }

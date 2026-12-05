@@ -263,6 +263,30 @@ pub fn limit_rung(rungs: &[Rung], ceiling: usize, limit_khz: Option<u32>) -> usi
         .unwrap_or(0)
 }
 
+/// The lowest GPC clock (kHz of the doubled clock) an application clock limit holds: 797 MHz,
+/// the lowest limit the fan service sets. A lower limit holds the floor rung
+/// (`floor_rung`: card 0a 1569000, card 09 1518000). Reason: from the plan's top voltage,
+/// clocks first, the low rungs do not settle (card test 2026-12-05: rung 3, 1113000, settled
+/// 3 to 5 % above on both cards; 2026-12-04: 0a's 987000 settled at 998900), and the plan's
+/// own moves only use rung 0, stage 1 and stage 2. Rung 0 stays reachable for the idle drop.
+pub const LIMIT_FLOOR_KHZ: u32 = 1_594_000;
+
+/// The floor rung: the highest rung at or below `LIMIT_FLOOR_KHZ` (rung 0 if none).
+pub fn floor_rung(rungs: &[Rung]) -> usize {
+    limit_rung(rungs, rungs.len().saturating_sub(1), Some(LIMIT_FLOOR_KHZ))
+}
+
+/// The rung a limit move aims at: `limit_rung` of the limit, at most `ceiling`; not below the
+/// floor rung (`floor_rung`) unless `idle` (the idle drop to rung 0) or the ceiling itself is
+/// lower.
+pub fn target_rung(rungs: &[Rung], ceiling: usize, limit_khz: Option<u32>, idle: bool) -> usize {
+    let to = limit_rung(rungs, ceiling, limit_khz);
+    if idle {
+        return to;
+    }
+    to.max(floor_rung(rungs)).min(ceiling)
+}
+
 /// The clock nvidia-smi shows for a rung's GPC clock (kHz of the doubled clock): half of it.
 pub const fn shown_khz(doubled_khz: u32) -> u32 {
     doubled_khz / 2
@@ -361,6 +385,8 @@ pub struct UpFailures {
     ceiling: usize,
     /// Failed moves up since the last move up that arrived.
     failed: u32,
+    /// The ceiling went below the floor rung (`floor_rung`): no move up either.
+    floored: bool,
 }
 
 impl UpFailures {
@@ -368,6 +394,7 @@ impl UpFailures {
         limit: None,
         ceiling: usize::MAX,
         failed: 0,
+        floored: false,
     };
 
     /// Lifts everything when the application clock limit is not the one they started under.
@@ -385,7 +412,12 @@ impl UpFailures {
 
     /// No move up until the limit changes.
     pub fn stopped(&self) -> bool {
-        self.failed >= MAX_UP_FAILURES
+        self.failed >= MAX_UP_FAILURES || self.floored
+    }
+
+    /// Failed moves up since the last move up that arrived.
+    pub fn failures(&self) -> u32 {
+        self.failed
     }
 
     /// A move up arrived: the count starts again (the ceiling stays).
@@ -393,10 +425,14 @@ impl UpFailures {
         self.failed = 0;
     }
 
-    /// A move up from `held` to `failed` did not arrive and the way back to `held` did.
+    /// A move up from `held` to `failed` did not arrive and the way back to `held` did. A
+    /// ceiling below the floor rung (`floor_rung`) stops the moves up too.
     pub fn failed_up(&mut self, plan: &Plan, held: usize, failed: usize) -> AfterUpFailure {
         self.failed = self.failed.saturating_add(1);
         self.ceiling = self.ceiling.min(lowered_ceiling(plan, held, failed));
+        if self.ceiling < floor_rung(plan.rungs) {
+            self.floored = true;
+        }
         if self.stopped() {
             AfterUpFailure::Stopped
         } else {

@@ -514,3 +514,35 @@ fn three_failures_in_a_row_stop_the_moves_up() {
     assert!(failures.stopped());
     assert_eq!(failures.ceiling(49), 42);
 }
+
+/// The floor: a limit below the 797 MHz points holds them; idle still reaches rung 0.
+#[test]
+fn limits_never_aim_below_the_floor_rung() {
+    for (bus, floor_khz) in [(0x0a, 1_569_000), (0x09, 1_518_000)] {
+        let plan = card_plan(bus);
+        let floor = floor_rung(plan.rungs);
+        assert_eq!(plan.rungs[floor].clocks[0], floor_khz);
+        let high = plan.aim();
+        // 797 MHz holds the floor; anything lower too (today's 1113000 mistake included).
+        for limit in [1_594_000, 1_113_000, 810_000, 50_000] {
+            assert_eq!(target_rung(plan.rungs, high, Some(limit), false), floor);
+        }
+        // Above it, the limit's own rung; no limit, the plan's.
+        let quiet = target_rung(plan.rungs, high, Some(1_797_000), false);
+        assert_eq!(plan.rungs[quiet].clocks[0], 1_797_000);
+        assert_eq!(target_rung(plan.rungs, high, None, false), high);
+        // The idle drop goes to rung 0.
+        assert_eq!(target_rung(plan.rungs, high, Some(810_000), true), 0);
+        // A ceiling below the floor stays the ceiling.
+        assert_eq!(target_rung(plan.rungs, floor - 1, None, false), floor - 1);
+        // A failure that would put the ceiling below the floor stops the moves up.
+        let mut failures = UpFailures::NONE;
+        let after = failures.failed_up(&plan, 0, floor);
+        assert_eq!(after, AfterUpFailure::Stopped);
+        assert_eq!(failures.failures(), 1);
+        // One just above the floor does not.
+        let mut failures = UpFailures::NONE;
+        let after = failures.failed_up(&plan, floor, floor + 1);
+        assert_eq!(after, AfterUpFailure::Lowered(floor));
+    }
+}
