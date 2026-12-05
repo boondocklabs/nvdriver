@@ -2519,6 +2519,14 @@ pub struct GpuFacts {
     /// GP100: the P0 GPC and video maxima from the VBIOS P-state table
     /// (`nvml_ctrl::read_prom_gp100_p0_max_khz`); `None` while unread.
     pub gp100_max_clocks: crate::rmapi::nvml_ctrl::Gp100MaxClocks,
+    /// GP100: true while the clock plan holds a point on this card (set by the runtime's hold
+    /// tick); then the vpstate controls behind `nvidia-smi -ac` / `-rac` are answered as
+    /// NVIDIA's driver answers them (`gp100_app_clock`). False: the answers of a card without
+    /// the plan (vpstates not supported).
+    pub gp100_plan: bool,
+    /// GP100: the application clock the vpstate controls set (`0x2080e0a6`, `0x2080e086`);
+    /// the hold tick moves the plan to it. Kept across runtime cycles of the same facts.
+    pub gp100_app_clock: crate::gpu::gp100_app_clock::AppClock,
     /// The VBIOS ECC gate (OBJVBIOS+0x2c2 / +0x53c bit 0 in 580.178.04): `Some(bit)` from
     /// PROM BIT `'i'` v2 data byte `0x43` (`nvml_ctrl::read_prom_vbios_ecc_capable`), `None`
     /// where stock leaves the gate unset or it was not read. `Some(false)` makes
@@ -2783,6 +2791,8 @@ impl GpuFacts {
                 gpc_khz: None,
                 video_khz: None,
             },
+            gp100_plan: false,
+            gp100_app_clock: crate::gpu::gp100_app_clock::AppClock::DEFAULT,
             vbios_ecc_capable: None,
             live_gpc_khz: base_gpc_khz,
             live_xbar_khz: xbar_khz, // 1230 MHz (0 on GP100)
@@ -7773,6 +7783,56 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PERF_GET_PSTATES20_BOOST => crate::rmapi::nvml_ctrl::perf_pstates20_boost(params),
             CMD_PERF_GET_CLOCKS_THROTTLE_REASONS_COUNTERS => {
                 crate::rmapi::nvml_ctrl::perf_clocks_throttle_reasons_counters(params)
+            }
+            // GP100 with the clock plan held: NVIDIA's own vpstates (the same on both P100s),
+            // vpstate 0's GPC value the application clock last set (`gp100_app_clock`). The set
+            // (0x2080e0a6, its answer echoes the input) and the enable (0x2080e086, likewise)
+            // only store the request; the runtime's hold tick moves the plan to it. 0x2080901a
+            // is the GPC frequency list nvidia-smi offers for `-ac`.
+            CMD_PERF_VPSTATES_GET_INFO if gpu.is_gp100() && gpu.gp100_plan => {
+                if crate::gpu::gp100_app_clock::vpstates_info(params) {
+                    status::OK
+                } else {
+                    status::INVALID_PARAM_STRUCT
+                }
+            }
+            CMD_PERF_VPSTATES_GET_CONTROL if gpu.is_gp100() && gpu.gp100_plan => {
+                let requested = gpu.gp100_app_clock.requested_mhz2;
+                if crate::gpu::gp100_app_clock::vpstates_control(params, requested) {
+                    status::OK
+                } else {
+                    status::INVALID_PARAM_STRUCT
+                }
+            }
+            ctrl_ext2::CMD_PERF_E0_E0A6 if gpu.is_gp100() && gpu.gp100_plan => {
+                match crate::gpu::gp100_app_clock::read_set(params) {
+                    Ok(mhz2) => {
+                        gpu.gp100_app_clock.requested_mhz2 = mhz2;
+                        status::OK
+                    }
+                    Err(crate::gpu::gp100_app_clock::SetRefused::Short) => {
+                        status::INVALID_PARAM_STRUCT
+                    }
+                    Err(_) => status::INVALID_ARGUMENT,
+                }
+            }
+            ctrl_ext2::CMD_PERF_E0_E086 if gpu.is_gp100() && gpu.gp100_plan => {
+                match crate::gpu::gp100_app_clock::read_enable(params) {
+                    Some(enabled) => {
+                        gpu.gp100_app_clock.enabled = enabled;
+                        status::OK
+                    }
+                    None => status::INVALID_PARAM_STRUCT,
+                }
+            }
+            ctrl_ext7::CMD_SUBDEV_901A
+                if gpu.is_gp100() && gpu.gp100_plan && params.len() >= 4 && get(params, 0) == 0 =>
+            {
+                if crate::gpu::gp100_app_clock::frequency_list(params) {
+                    status::OK
+                } else {
+                    status::INVALID_PARAM_STRUCT
+                }
             }
             // GP100: the static tables are GV100-SXM2's (1290/877 MHz applications, 1530 MHz
             // boost) and no GP100 table is read from the VBIOS, so there are no vpstates.

@@ -8694,6 +8694,103 @@ fn gp100_power_limits_accept_125_to_250_w_and_default_to_250_w() {
 }
 
 #[test]
+fn gp100_application_clocks_are_answered_only_while_the_plan_holds() {
+    use crate::gpu::gp100_app_clock as aclk;
+    let mut p100 = Gp100Subdevice::new();
+    let control = |p100: &mut Gp100Subdevice, cmd: u32, bytes: usize| {
+        let mut params = std::vec![0u8; bytes];
+        let rc = p100.control(cmd, &mut params);
+        (rc, params)
+    };
+    // No plan (boot clocks, other owners' cards): the answers as before, nothing stored.
+    assert_eq!(
+        control(&mut p100, 0x2080_a0a4, aclk::INFO_BYTES).0,
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        control(&mut p100, 0x2080_a0a6, aclk::CONTROL_BYTES).0,
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        control(&mut p100, 0x2080_901a, aclk::FREQUENCY_BYTES).0,
+        status::NOT_SUPPORTED.0
+    );
+    let mut set = std::vec![0u8; aclk::CONTROL_BYTES];
+    assert!(aclk::vpstates_control(&mut set, 2227));
+    assert_eq!(
+        p100.control(0x2080_e0a6, &mut set.clone()),
+        status::INVALID_STATE.0
+    );
+    assert_eq!(
+        p100.control(0x2080_e086, &mut std::vec![1, 1, 0]),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(p100.facts().gp100_app_clock, aclk::AppClock::DEFAULT);
+    // The plan holds: NVIDIA's vpstates, default 2379 (1189 MHz).
+    p100.facts().gp100_plan = true;
+    let (rc, info) = control(&mut p100, 0x2080_a0a4, aclk::INFO_BYTES);
+    assert_eq!((rc, word(&info, 0), word(&info, 4)), (0, 3, 0x7f));
+    let (rc, got) = control(&mut p100, 0x2080_a0a6, aclk::CONTROL_BYTES);
+    assert_eq!(rc, 0);
+    assert_eq!(aclk::read_set(&got), Ok(2379));
+    let (rc, list) = control(&mut p100, 0x2080_901a, aclk::FREQUENCY_BYTES);
+    assert_eq!((rc, word(&list, 0), word(&list, 4)), (0, 0x0096_0000, 50));
+    // `-ac 715,1113`: the set and the enable echo their input and store the request.
+    let mut params = set.clone();
+    assert_eq!(p100.control(0x2080_e0a6, &mut params), 0);
+    assert_eq!(params, set);
+    let mut enable = std::vec![1u8, 1, 0];
+    assert_eq!(p100.control(0x2080_e086, &mut enable), 0);
+    assert_eq!(enable, std::vec![1u8, 1, 0]);
+    assert_eq!(p100.facts().gp100_app_clock.limit_khz(), Some(2_227_000));
+    let (_, got) = control(&mut p100, 0x2080_a0a6, aclk::CONTROL_BYTES);
+    assert_eq!(aclk::read_set(&got), Ok(2227));
+    // `-rac`: 2379 and the enable byte 0.
+    let mut reset = std::vec![0u8; aclk::CONTROL_BYTES];
+    assert!(aclk::vpstates_control(&mut reset, aclk::DEFAULT_MHZ2));
+    assert_eq!(p100.control(0x2080_e0a6, &mut reset), 0);
+    assert_eq!(p100.control(0x2080_e086, &mut std::vec![0, 1, 0]), 0);
+    assert_eq!(p100.facts().gp100_app_clock, aclk::AppClock::DEFAULT);
+    assert_eq!(p100.facts().gp100_app_clock.limit_khz(), None);
+    // A set without vpstate 0 or with a zero clock is refused and stores nothing.
+    let mut bad = set.clone();
+    bad[4] = 0;
+    assert_eq!(
+        p100.control(0x2080_e0a6, &mut bad),
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(
+        p100.facts().gp100_app_clock.requested_mhz2,
+        aclk::DEFAULT_MHZ2
+    );
+    // A frequency list asked for another input stays unsupported.
+    let mut other = std::vec![0u8; aclk::FREQUENCY_BYTES];
+    other[0] = 1;
+    assert_eq!(
+        p100.control(0x2080_901a, &mut other),
+        status::NOT_SUPPORTED.0
+    );
+    // The held point's clock is the graphics clock (1328 MHz at the plan's top).
+    p100.facts().live_gpc_khz = aclk::shown_khz(2_657_000);
+    let mut gpc = std::vec![0u8; 1544];
+    gpc[4..8].copy_from_slice(&1u32.to_le_bytes());
+    gpc[12..16].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(p100.control(CMD_CLK_GET_INFO_V2, &mut gpc), 0);
+    assert_eq!(word(&gpc, 16), 1_328_500);
+}
+
+#[test]
+fn application_clocks_of_other_chips_ignore_the_gp100_plan_flag() {
+    use crate::gpu::gp100_app_clock as aclk;
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    v100.facts().gp100_plan = true;
+    let mut set = std::vec![0u8; aclk::CONTROL_BYTES];
+    assert!(aclk::vpstates_control(&mut set, 2227));
+    assert_eq!(v100.control(0x2080_e0a6, &mut set), status::INVALID_STATE.0);
+    assert_eq!(v100.facts().gp100_app_clock, aclk::AppClock::DEFAULT);
+}
+
+#[test]
 fn gp100_ecc_counters_are_na_and_the_mode_stays_the_read_one() {
     let mut p100 = Gp100Subdevice::new();
     p100.facts().ecc_enabled = true;

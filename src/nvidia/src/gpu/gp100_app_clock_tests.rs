@@ -1,0 +1,326 @@
+extern crate std;
+
+use super::*;
+use crate::gpu::gp100_ladder::{self, plan_window, Plan, PlanTop, Reason};
+use crate::gpu::gp100_operating_point::{window_caps, Order, Point, RAILS};
+use std::{vec, vec::Vec};
+
+const BOOT_0A: [u32; RAILS] = [687_500, 693_750];
+const BOOT_09: [u32; RAILS] = [718_750, 725_000];
+
+fn card_plan(bus: u8) -> Plan {
+    gp100_ladder::plan(0, bus, 0, 0, PlanTop::Stock).unwrap()
+}
+
+fn caps(plan: &Plan, boot_uv: [u32; RAILS]) -> [u32; RAILS] {
+    let (duty, code) = plan_window(plan, boot_uv, 160, 0, 0);
+    window_caps(code, duty, 160)
+}
+
+fn u16_at(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+}
+
+fn u32_at(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+/// What nvidia-smi sends for `-ac 715,<MHz>`: the frequency list's value whose half is the MHz.
+fn sent_for(mhz: u32) -> u16 {
+    *FREQUENCIES
+        .iter()
+        .find(|&&mhz2| u32::from(mhz2) / 2 == mhz)
+        .unwrap()
+}
+
+#[test]
+fn the_control_carries_the_clock_asked_for() {
+    let mut control = vec![0xa5u8; CONTROL_BYTES];
+    assert!(vpstates_control(&mut control, DEFAULT_MHZ2));
+    assert_eq!((u32_at(&control, 0), u32_at(&control, 4)), (VERSION, MASK));
+    assert_eq!(u32_at(&control, 8), 0);
+    // Vpstate 0: GPC 2379 / 2379, memory 715 / 715 (slot 3).
+    assert_eq!(u16_at(&control, CONTROL_HEADER), 0x0303);
+    assert_eq!(u16_at(&control, APP_CLOCK_OFFSET), 2379);
+    assert_eq!(u16_at(&control, APP_CLOCK_OFFSET + 2), 2379);
+    assert_eq!(u16_at(&control, CONTROL_HEADER + SLOT_BASE + 12), 715);
+    // Vpstate 2 at 2657, vpstate 5's second slot 1544 / 1088, nothing after vpstate 6.
+    assert_eq!(
+        u16_at(&control, CONTROL_HEADER + 2 * CONTROL_STRIDE + SLOT_BASE),
+        2657
+    );
+    let five = CONTROL_HEADER + 5 * CONTROL_STRIDE + SLOT_BASE + 4;
+    assert_eq!(
+        (u16_at(&control, five), u16_at(&control, five + 2)),
+        (1544, 1088)
+    );
+    assert!(control[CONTROL_HEADER + VPSTATES * CONTROL_STRIDE..]
+        .iter()
+        .all(|&b| b == 0));
+    // `-ac 715,1113` writes 2227 there; the set reads it back, nothing else differs.
+    let mut asked = control.clone();
+    assert!(vpstates_control(&mut asked, 2227));
+    assert_eq!(read_set(&asked), Ok(2227));
+    let differ: Vec<usize> = (0..CONTROL_BYTES)
+        .filter(|&i| asked[i] != control[i])
+        .collect();
+    assert_eq!(differ, vec![APP_CLOCK_OFFSET, APP_CLOCK_OFFSET + 1]);
+    assert_eq!(read_set(&control), Ok(DEFAULT_MHZ2));
+    // Too short for seven entries: refused, the buffer untouched.
+    let mut short = vec![1u8; CONTROL_HEADER + 6 * CONTROL_STRIDE];
+    assert!(!vpstates_control(&mut short, 2227));
+    assert!(short.iter().all(|&b| b == 1));
+}
+
+#[test]
+fn set_refusals() {
+    let mut control = vec![0u8; CONTROL_BYTES];
+    assert!(vpstates_control(&mut control, 2227));
+    assert_eq!(
+        read_set(&control[..CONTROL_HEADER + CONTROL_STRIDE - 1]),
+        Err(SetRefused::Short)
+    );
+    let mut no_zero = control.clone();
+    no_zero[4] = 0x7e;
+    assert_eq!(read_set(&no_zero), Err(SetRefused::NoVpstate0));
+    let mut zero = control.clone();
+    zero[APP_CLOCK_OFFSET] = 0;
+    zero[APP_CLOCK_OFFSET + 1] = 0;
+    assert_eq!(read_set(&zero), Err(SetRefused::Zero));
+    // The enable: byte 0 of three.
+    assert_eq!(read_enable(&[1, 1, 0]), Some(true));
+    assert_eq!(read_enable(&[0, 1, 0]), Some(false));
+    assert_eq!(read_enable(&[1, 1]), None);
+}
+
+#[test]
+fn the_info_layout() {
+    let mut info = vec![0x5au8; INFO_BYTES];
+    assert!(vpstates_info(&mut info));
+    assert_eq!((u32_at(&info, 0), u32_at(&info, 4)), (VERSION, MASK));
+    assert_eq!((u32_at(&info, 0x24), u32_at(&info, 0x28)), (0x30, 0x0a));
+    // The named-vpstate index bytes 0x38..0x3f: ff ff 04 06 01 00 02 03.
+    assert_eq!(&info[0x38..0x40], &[0xff, 0xff, 4, 6, 1, 0, 2, 3]);
+    // Vpstate 0: four times 2379, slot 3 four times 715.
+    for k in 0..4 {
+        assert_eq!(u16_at(&info, INFO_HEADER + SLOT_BASE + 2 * k), 2379);
+        assert_eq!(u16_at(&info, INFO_HEADER + SLOT_BASE + 24 + 2 * k), 715);
+    }
+    // Vpstate 6, slot 5: 1296.
+    assert_eq!(
+        u16_at(&info, INFO_HEADER + 6 * INFO_STRIDE + SLOT_BASE + 40),
+        1296
+    );
+    assert!(info[INFO_HEADER + VPSTATES * INFO_STRIDE..]
+        .iter()
+        .all(|&b| b == 0));
+    assert!(!vpstates_info(&mut [0u8; 64]));
+}
+
+#[test]
+fn the_frequency_list() {
+    let mut list = vec![0xffu8; FREQUENCY_BYTES];
+    assert!(frequency_list(&mut list));
+    assert_eq!(u32_at(&list, 0), 0x0096_0000);
+    assert_eq!(u32_at(&list, 4), 50);
+    assert_eq!(u32_at(&list, 4 + 4 * 149), 3822);
+    assert!(list[4 + 4 * 150..].iter().all(|&b| b == 0));
+    // Ascending; the default and the plan's top are in it.
+    assert!(FREQUENCIES.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(FREQUENCIES.contains(&DEFAULT_MHZ2));
+    assert!(FREQUENCIES.contains(&2657));
+    // The seven quiet-mode limits are offered, as nvidia-smi sent 2227 for 1113.
+    let sent: Vec<u16> = [1113, 1063, 1025, 999, 949, 898, 797]
+        .map(sent_for)
+        .to_vec();
+    assert_eq!(sent, vec![2227, 2126, 2050, 1999, 1898, 1797, 1594]);
+    assert!(!frequency_list(&mut [0u8; 100]));
+}
+
+#[test]
+fn the_limit_in_force() {
+    assert_eq!(AppClock::default(), AppClock::DEFAULT);
+    assert_eq!(AppClock::DEFAULT.limit_khz(), None);
+    let asked = AppClock {
+        requested_mhz2: 2227,
+        enabled: true,
+    };
+    assert_eq!(asked.limit_khz(), Some(2_227_000));
+    // `-rac`: 2379 and not enabled.
+    let reset = AppClock {
+        requested_mhz2: DEFAULT_MHZ2,
+        enabled: false,
+    };
+    assert_eq!(reset.limit_khz(), None);
+    assert_eq!(shown_khz(2_657_000), 1_328_500);
+}
+
+/// The rung each quiet-mode limit holds on each card (GPC clock in kHz, doubled).
+#[test]
+fn quiet_mode_limits_per_card() {
+    let limits = [1113, 1063, 1025, 999, 949, 898, 797];
+    let held = |plan: &Plan| -> Vec<u32> {
+        limits
+            .iter()
+            .map(|&mhz| {
+                let khz = u32::from(sent_for(mhz)) * 1000;
+                plan.rungs[limit_rung(plan.rungs, plan.aim(), Some(khz))].clocks[0]
+            })
+            .collect()
+    };
+    let (a, b) = (card_plan(0x0a), card_plan(0x09));
+    assert_eq!(
+        held(&a),
+        vec![2_227_000, 2_126_000, 2_050_000, 1_999_000, 1_898_000, 1_797_000, 1_569_000]
+    );
+    // Card 09 has no recorded point at 2227000 or 1594000: the next lower ones.
+    assert_eq!(
+        held(&b),
+        vec![2_176_000, 2_126_000, 2_050_000, 1_999_000, 1_898_000, 1_797_000, 1_518_000]
+    );
+    for plan in [a, b] {
+        let rung = |limit| limit_rung(plan.rungs, plan.aim(), limit);
+        // No limit: the plan's own rung; the default and the top as limits.
+        assert_eq!(rung(None), plan.aim());
+        assert_eq!(plan.rungs[rung(Some(2_379_000))].clocks[0], 2_379_000);
+        assert_eq!(rung(Some(2_657_000)), plan.aim());
+        assert_eq!(rung(Some(u32::MAX)), plan.aim());
+        // Below the lowest point: rung 0.
+        assert_eq!(rung(Some(50_000)), 0);
+        assert_eq!(rung(Some(810_000)), 0);
+        // Never above the ceiling (stage 1 held after a failed stage 2).
+        assert_eq!(limit_rung(plan.rungs, plan.top, None), plan.top);
+        assert_eq!(limit_rung(plan.rungs, plan.top, Some(2_657_000)), plan.top);
+        assert_eq!(limit_rung(plan.rungs, 1000, None), plan.rungs.len() - 1);
+        // Every limit gives a rung at or below it, and the highest such.
+        for &mhz2 in &FREQUENCIES {
+            let khz = u32::from(mhz2) * 1000;
+            let at = rung(Some(khz));
+            assert!(at <= plan.aim());
+            if at > 0 {
+                assert!(plan.rungs[at].clocks[0] <= khz);
+            }
+            if at < plan.aim() {
+                assert!(plan.rungs[at + 1].clocks[0] > khz);
+            }
+        }
+    }
+    assert_eq!(limit_rung(&[], 0, Some(1)), 0);
+}
+
+/// Every rung a limit can pick passes the plan's checks from the plan's rung and back, and
+/// between any two of them: down with the clocks first, up with the voltage first, never past
+/// the outer limit or the guard window, never below stock.
+#[test]
+fn every_limit_move_passes_the_plans_checks() {
+    for (plan, boot_uv) in [(card_plan(0x0a), BOOT_0A), (card_plan(0x09), BOOT_09)] {
+        let cap = caps(&plan, boot_uv);
+        let ceiling = plan.aim();
+        let at = |rung: usize| plan.point(rung).unwrap();
+        for to in 0..ceiling {
+            let (down, order) = plan
+                .check_limit_jump(ceiling, to, ceiling, &at(ceiling), cap)
+                .unwrap();
+            assert_eq!(down, at(to));
+            assert_eq!(order, Order::ClockFirst);
+            let (up, order) = plan
+                .check_limit_jump(to, ceiling, ceiling, &down, cap)
+                .unwrap();
+            assert_eq!(up, at(ceiling));
+            assert_eq!(order, Order::VoltageFirst);
+            for rail in 0..RAILS {
+                assert!(down.rails[rail].target_uv <= plan.outer_uv.min(cap[rail]));
+                assert!(down.rails[rail].target_uv >= plan.rungs[to].stock_uv[rail]);
+            }
+        }
+        // Between the quiet-mode rungs, both ways; and the teardown's way down from each.
+        for from in 1..ceiling {
+            for to in [0, from - 1, (from + 1).min(ceiling)] {
+                if to == from {
+                    continue;
+                }
+                let (point, order) = plan
+                    .check_limit_jump(from, to, ceiling, &at(from), cap)
+                    .unwrap();
+                assert_eq!(point, at(to));
+                let (old, new) = (targets(at(from)), targets(at(to)));
+                let rises = (0..RAILS).any(|rail| new[rail] > old[rail]);
+                let falls = (0..RAILS).any(|rail| new[rail] < old[rail]);
+                assert!(!(rises && falls));
+                let expected = if rises || (!falls && to > from) {
+                    Order::VoltageFirst
+                } else {
+                    Order::ClockFirst
+                };
+                assert_eq!(order, expected, "{from} -> {to}");
+            }
+        }
+    }
+}
+
+fn targets(point: Point) -> [u32; RAILS] {
+    point.rails.map(|rail| rail.target_uv)
+}
+
+#[test]
+fn limit_move_refusals() {
+    let plan = card_plan(0x0a);
+    let cap = caps(&plan, BOOT_0A);
+    let ceiling = plan.aim();
+    let at = |rung: usize| plan.point(rung).unwrap();
+    let code = |result: Result<(Point, Order), gp100_ladder::Refused>| {
+        result.map_or_else(|refused| refused.code(), |_| 0)
+    };
+    // Above the ceiling, a ceiling above the aim, no move.
+    assert_eq!(code(plan.check_limit_jump(10, 20, 15, &at(10), cap)), 0x300);
+    assert_eq!(code(plan.check_limit_jump(20, 10, 15, &at(20), cap)), 0x300);
+    assert_eq!(
+        code(plan.check_limit_jump(10, 10, ceiling, &at(10), cap)),
+        0x300
+    );
+    let past = plan.rungs.len();
+    assert_eq!(code(plan.check_limit_jump(0, 1, past, &at(0), cap)), 0x300);
+    // Stage 1 only: stage 2's rung is out of reach.
+    let one_only = Plan { high: None, ..plan };
+    assert_eq!(
+        code(one_only.check_limit_jump(plan.top, 49, 49, &at(plan.top), cap)),
+        0x300
+    );
+    // The window one step short of the target refuses the move up.
+    let short = targets(at(ceiling)).map(|uv| uv - 6_250);
+    assert_eq!(
+        plan.check_limit_jump(40, ceiling, ceiling, &at(40), short)
+            .map_err(|r| r.reason),
+        Err(Reason::AboveCap)
+    );
+    // Direction: down must not raise a target, up must not lower one.
+    let high = Point {
+        rails: at(ceiling).rails,
+        clocks: at(30).clocks,
+    };
+    assert_eq!(
+        plan.check_limit_jump(30, 40, ceiling, &high, cap)
+            .map_err(|r| r.reason),
+        Err(Reason::WrongDirection)
+    );
+    // No outer limit, a margin out of range.
+    let none = Plan {
+        outer_uv: 0,
+        ..plan
+    };
+    assert_eq!(
+        code(none.check_limit_jump(ceiling, 30, ceiling, &at(ceiling), cap)),
+        0xc00
+    );
+    let wide = Plan {
+        margin_uv: 4 * 6_250,
+        ..plan
+    };
+    assert_eq!(
+        code(wide.check_limit_jump(ceiling, 30, ceiling, &at(ceiling), cap)),
+        0xb00
+    );
+    // The plan's own rungs are its stops; a quiet-mode rung is not.
+    assert!(plan.is_stop(0) && plan.is_stop(plan.top) && plan.is_stop(49));
+    assert!(!plan.is_stop(37));
+}

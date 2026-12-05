@@ -1,0 +1,266 @@
+//! GP100 (Tesla P100): the application clock limit (`nvidia-smi -ac 715,<MHz>`, `-rac`) on a
+//! card that holds the clock plan (`gp100_ladder::Plan`).
+//!
+//! What nvidia-smi sends, as NVIDIA's 580 driver answered it on both P100s (`-ac`, `-rac`):
+//! 1. `0x2080a0a4` (vpstates info, `vpstates_info`) and `0x2080a0a6` (vpstates control,
+//!    `vpstates_control`): the seven vpstates, the same on both cards;
+//! 2. `0x2080e0a6` (vpstates control, set; 34720 bytes): the control as read, with vpstate 0's
+//!    GPC value (`APP_CLOCK_OFFSET`) replaced by the clock asked for, in MHz of the plan's
+//!    (doubled) GPC clock: `-ac 715,1113` sends 2227, `-rac` sends 2379 (`DEFAULT_MHZ2`, the
+//!    default applications clock nvidia-smi shows as 1189 MHz). The answer echoes the input;
+//! 3. `0x2080a084` (4 bytes, `0x01000001`, already answered so);
+//! 4. `0x2080e086` (3 bytes): `01 01 00` after `-ac`, `00 01 00` after `-rac` (byte 0: the
+//!    limit is in force, `ENABLE_OFFSET`); the answer echoes the input.
+//!
+//! Which values nvidia-smi accepts comes from `0x2080901a` (`frequency_list`): 150 GPC
+//! frequencies in MHz of the doubled clock, the same on both cards.
+//!
+//! The limit is a plan rung (`limit_rung`): the highest rung at or below the plan's held rung
+//! whose GPC clock (kHz, doubled) is at or below the limit; rung 0 below the lowest. Nothing
+//! here sends anything; the kernel's hold tick does the move with the plan's own checked moves.
+
+use super::gp100_ladder::Rung;
+
+/// The default applications clock in MHz of the doubled GPC clock (1189.5 MHz shown as 1189).
+pub const DEFAULT_MHZ2: u16 = 2379;
+
+/// Vpstates control (`0x2080a0a6` / `0x2080e0a6`): header bytes, entry stride, entry count.
+pub const CONTROL_HEADER: usize = 0x28;
+pub const CONTROL_STRIDE: usize = 0x88;
+/// Vpstates info (`0x2080a0a4`): header bytes, entry stride.
+pub const INFO_HEADER: usize = 0x4c;
+pub const INFO_STRIDE: usize = 0x108;
+/// Vpstates the card has (mask 0x7f).
+pub const VPSTATES: usize = 7;
+/// Clock slots per vpstate with a value on these cards.
+pub const SLOTS: usize = 6;
+/// Byte offset of slot 0's first value inside an entry (both layouts); a slot is 4 bytes in the
+/// control (two u16) and 8 bytes in the info (four u16).
+pub const SLOT_BASE: usize = 6;
+/// The vpstate 0 GPC value nvidia-smi rewrites (control, absolute offset).
+pub const APP_CLOCK_OFFSET: usize = CONTROL_HEADER + SLOT_BASE;
+/// `0x2080e086` byte 0: 1 while the limit is in force.
+pub const ENABLE_OFFSET: usize = 0;
+/// Sizes of the controls (the RM method table's parameter sizes).
+pub const CONTROL_BYTES: usize = 34720;
+pub const INFO_BYTES: usize = 67396;
+pub const ENABLE_BYTES: usize = 3;
+pub const FREQUENCY_BYTES: usize = 2052;
+
+/// The vpstates as NVIDIA's driver reports them on both P100s: per vpstate, per slot, the four
+/// info values (the control carries the first two). 0: no value.
+#[rustfmt::skip]
+pub const VPSTATE_VALUES: [[[u16; 4]; SLOTS]; VPSTATES] = {
+    const Z: [u16; 4] = [0; 4];
+    const fn all(value: u16) -> [u16; 4] {
+        [value; 4]
+    }
+    [
+        [all(2379), Z, Z, all(715), Z, Z],
+        [all(2379), Z, Z, Z, Z, Z],
+        [all(2657), Z, Z, Z, Z, Z],
+        [all(2657), Z, Z, Z, Z, Z],
+        [Z, all(810), all(810), all(715), all(810), all(810)],
+        [Z, [1544, 1088, 1544, 1544], [1544, 1088, 1544, 1544], all(715),
+            [1670, 1215, 1670, 1670], all(1080)],
+        [Z, [1544, 1088, 1544, 1544], [1544, 1088, 1544, 1544], all(715),
+            [1670, 1215, 1670, 1670], all(1296)],
+    ]
+};
+
+/// The info header words other than the version and mask (offset, little-endian word): two
+/// counts and the vpstate index of each named vpstate (0xff: none).
+pub const INFO_HEADER_WORDS: [(usize, u32); 9] = [
+    (0x24, 0x30),
+    (0x28, 0x0a),
+    (0x2c, 0xffff_ffff),
+    (0x30, 0xffff_ffff),
+    (0x34, 0xffff_ffff),
+    (0x38, 0x0604_ffff),
+    (0x3c, 0x0302_0001),
+    (0x40, 0xffff_ffff),
+    (0x44, 0xffff_ffff),
+];
+/// Header word 0 of info and control, and the vpstate mask at byte 4.
+pub const VERSION: u32 = 3;
+pub const MASK: u32 = 0x7f;
+/// Bytes 0 and 1 of every entry.
+pub const ENTRY_HEAD: u16 = 0x0303;
+
+/// `0x2080901a`: the GPC frequencies (MHz of the doubled clock) nvidia-smi offers.
+#[rustfmt::skip]
+pub const FREQUENCIES: [u16; 150] = [
+    50, 75, 101, 126, 151, 177, 202, 227, 253, 278, 303, 329, 354, 379, 405, 430, 455, 480, 506,
+    531, 556, 582, 607, 632, 658, 683, 708, 734, 759, 784, 810, 835, 860, 885, 911, 936, 961, 987,
+    1012, 1037, 1063, 1088, 1113, 1139, 1164, 1189, 1215, 1240, 1265, 1290, 1316, 1341, 1366,
+    1392, 1417, 1442, 1468, 1493, 1518, 1544, 1569, 1594, 1620, 1645, 1670, 1695, 1721, 1746,
+    1771, 1797, 1822, 1847, 1873, 1898, 1923, 1949, 1974, 1999, 2025, 2050, 2075, 2100, 2126,
+    2151, 2176, 2202, 2227, 2252, 2278, 2303, 2328, 2354, 2379, 2404, 2430, 2455, 2480, 2505,
+    2531, 2556, 2581, 2607, 2632, 2657, 2683, 2708, 2733, 2759, 2784, 2809, 2835, 2860, 2885,
+    2910, 2936, 2961, 2986, 3012, 3037, 3062, 3088, 3113, 3138, 3164, 3189, 3214, 3240, 3265,
+    3290, 3315, 3341, 3366, 3391, 3417, 3442, 3467, 3493, 3518, 3543, 3569, 3594, 3619, 3645,
+    3670, 3695, 3720, 3746, 3771, 3796, 3822,
+];
+
+/// The application clock state of one GPU, as the controls set it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppClock {
+    /// The last vpstate 0 GPC value set (`0x2080e0a6`), MHz of the doubled clock.
+    pub requested_mhz2: u16,
+    /// `0x2080e086` byte 0.
+    pub enabled: bool,
+}
+
+impl AppClock {
+    pub const DEFAULT: Self = Self {
+        requested_mhz2: DEFAULT_MHZ2,
+        enabled: false,
+    };
+
+    /// The limit in force, kHz of the doubled GPC clock (None: none).
+    pub const fn limit_khz(self) -> Option<u32> {
+        if self.enabled {
+            Some(self.requested_mhz2 as u32 * 1000)
+        } else {
+            None
+        }
+    }
+}
+
+impl Default for AppClock {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Why a set is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetRefused {
+    /// Shorter than vpstate 0's control entry.
+    Short,
+    /// Vpstate 0 is not in the input's mask.
+    NoVpstate0,
+    /// Vpstate 0's GPC value is 0.
+    Zero,
+}
+
+/// The GPC value (MHz of the doubled clock) a `0x2080e0a6` input asks for.
+pub fn read_set(params: &[u8]) -> Result<u16, SetRefused> {
+    if params.len() < CONTROL_HEADER + CONTROL_STRIDE {
+        return Err(SetRefused::Short);
+    }
+    if params[4] & 1 == 0 {
+        return Err(SetRefused::NoVpstate0);
+    }
+    let value = u16::from_le_bytes([params[APP_CLOCK_OFFSET], params[APP_CLOCK_OFFSET + 1]]);
+    if value == 0 {
+        return Err(SetRefused::Zero);
+    }
+    Ok(value)
+}
+
+/// `0x2080e086` byte 0 (None: the input is shorter than 3 bytes).
+pub fn read_enable(params: &[u8]) -> Option<bool> {
+    (params.len() >= ENABLE_BYTES).then(|| params[ENABLE_OFFSET] != 0)
+}
+
+fn zero(out: &mut [u8]) {
+    for byte in out.iter_mut() {
+        *byte = core::hint::black_box(0);
+    }
+}
+
+fn put16(out: &mut [u8], offset: usize, value: u16) {
+    if let Some(bytes) = out.get_mut(offset..offset + 2) {
+        bytes[0] = value as u8;
+        bytes[1] = (value >> 8) as u8;
+    }
+}
+
+fn put32(out: &mut [u8], offset: usize, value: u32) {
+    put16(out, offset, value as u16);
+    put16(out, offset + 2, (value >> 16) as u16);
+}
+
+/// The vpstates info (`0x2080a0a4`) into `out` (zeroed first). False when `out` is too short
+/// for the seven entries.
+pub fn vpstates_info(out: &mut [u8]) -> bool {
+    if out.len() < INFO_HEADER + VPSTATES * INFO_STRIDE {
+        return false;
+    }
+    zero(out);
+    put32(out, 0, VERSION);
+    put32(out, 4, MASK);
+    for &(offset, word) in &INFO_HEADER_WORDS {
+        put32(out, offset, word);
+    }
+    for (index, slots) in VPSTATE_VALUES.iter().enumerate() {
+        let entry = INFO_HEADER + index * INFO_STRIDE;
+        put16(out, entry, ENTRY_HEAD);
+        for (slot, values) in slots.iter().enumerate() {
+            for (k, &value) in values.iter().enumerate() {
+                put16(out, entry + SLOT_BASE + 8 * slot + 2 * k, value);
+            }
+        }
+    }
+    true
+}
+
+/// The vpstates control (`0x2080a0a6`) into `out` (zeroed first), vpstate 0's GPC value set to
+/// `requested_mhz2`. False when `out` is too short for the seven entries.
+pub fn vpstates_control(out: &mut [u8], requested_mhz2: u16) -> bool {
+    if out.len() < CONTROL_HEADER + VPSTATES * CONTROL_STRIDE {
+        return false;
+    }
+    zero(out);
+    put32(out, 0, VERSION);
+    put32(out, 4, MASK);
+    for (index, slots) in VPSTATE_VALUES.iter().enumerate() {
+        let entry = CONTROL_HEADER + index * CONTROL_STRIDE;
+        put16(out, entry, ENTRY_HEAD);
+        for (slot, values) in slots.iter().enumerate() {
+            put16(out, entry + SLOT_BASE + 4 * slot, values[0]);
+            put16(out, entry + SLOT_BASE + 4 * slot + 2, values[1]);
+        }
+    }
+    put16(out, APP_CLOCK_OFFSET, requested_mhz2);
+    true
+}
+
+/// The frequency list (`0x2080901a`) into `out` (zeroed first): byte 2 the count, then one u32
+/// per frequency. False when `out` is too short.
+pub fn frequency_list(out: &mut [u8]) -> bool {
+    if out.len() < 4 + 4 * FREQUENCIES.len() {
+        return false;
+    }
+    zero(out);
+    out[2] = FREQUENCIES.len() as u8;
+    for (index, &mhz2) in FREQUENCIES.iter().enumerate() {
+        put32(out, 4 + 4 * index, u32::from(mhz2));
+    }
+    true
+}
+
+/// The rung to hold: with no limit, `ceiling` (the rung the plan holds without one); with a
+/// limit (kHz of the doubled GPC clock), the highest rung at or below `ceiling` whose GPC clock
+/// is at or below it, rung 0 when even rung 0 is above it. `ceiling` past the ladder's end is
+/// taken as its last rung.
+pub fn limit_rung(rungs: &[Rung], ceiling: usize, limit_khz: Option<u32>) -> usize {
+    let ceiling = ceiling.min(rungs.len().saturating_sub(1));
+    let Some(limit) = limit_khz else {
+        return ceiling;
+    };
+    (0..=ceiling)
+        .rev()
+        .find(|&index| rungs.get(index).is_some_and(|rung| rung.clocks[0] <= limit))
+        .unwrap_or(0)
+}
+
+/// The clock nvidia-smi shows for a rung's GPC clock (kHz of the doubled clock): half of it.
+pub const fn shown_khz(doubled_khz: u32) -> u32 {
+    doubled_khz / 2
+}
+
+#[cfg(test)]
+#[path = "gp100_app_clock_tests.rs"]
+mod tests;
