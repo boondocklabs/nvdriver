@@ -62,8 +62,11 @@ reset, checks the chip identity, and publishes synthetic RMAPI BDF
 `ffff:00:00.0`. The shared RMAPI slot code in `rmapi_pci_node.rs` handles
 registration and removal. `rmapi_platform_mmap.rs` faults in register pages
 and revokes live mappings before the platform driver releases power.
-The original platform code lives in `kernel-open/nvidia/platform_driver.c`;
-the original mapping code lives in `kernel-open/nvidia/rmapi_plat_io.h`.
+Before the Rust port, the platform code lived in
+`kernel-open/nvidia/platform_driver.c` and the mapping code lived in
+`kernel-open/nvidia/rmapi_plat_io.h`. The host fixture in
+`tests/platform-mock` exercises the native driver and mapping code, including
+power rollback, VMA forks, revocation, and file release.
 The platform driver is enabled with `tegra_gv11b=1` and has no autoload alias.
 
 The ARM64 main driver object cross-linked against Linux 7.3 with Tegra and

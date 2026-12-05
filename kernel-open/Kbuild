@@ -17,6 +17,7 @@ nvidia_rs-y := nvidia/diagnostic_native.o nvidia/rmapi_task_native.o nvidia/rmap
 ifeq ($(CONFIG_COMMON_CLK)$(CONFIG_RESET_CONTROLLER)$(CONFIG_PM),yyy)
 nvidia_rs-y += nvidia/platform_driver_native.o
 endif
+RUSTFLAGS_nvidia/platform_driver_native.o += --check-cfg='cfg(nv_rs_platform_host)'
 RUSTFLAGS_nvidia/pci_driver_native.o += --check-cfg='cfg(CONFIG_COMMON_CLK, CONFIG_RESET_CONTROLLER, CONFIG_PM)'
 ifeq ($(CONFIG_PROC_FS),y)
 nvidia_rs-y += nvidia/rmapi_proc_native.o
@@ -75,4 +76,4 @@ RUSTFLAGS_nvidia/rmapi_params_native.o += --check-cfg='cfg(nv_rs_rmapi_edu)'
 RUSTFLAGS_nvidia/rmapi_cpu_native.o += --check-cfg='cfg(CONFIG_SMP, CONFIG_CPUMASK_OFFSTACK)'
 NV_RS_COMPILER_HEADER := $(shell sed -n 's/^#define LINUX_COMPILER[[:space:]]*"\(.*\)"$$/\1/p' "$(objtree)/include/generated/compile.h" 2>/dev/null)
 export NV_RS_KERNEL_COMPILER := $(if $(NV_RS_COMPILER_HEADER),$(NV_RS_COMPILER_HEADER),$(CC_VERSION_TEXT))
-RUSTFLAGS_nvidia/rmapi_ioctl_native.o += $(NV_RS_PAGE_LAYOUT_RUST_FLAGS) --check-cfg='cfg(nv_rs_rmapi_edu, CONFIG_ARM64_LPA2, CONFIG_COMPAT, CONFIG_PROC_FS, CONFIG_PREEMPT_RT, CONFIG_SPARSEMEM_VMEMMAP, CONFIG_DMA_API_DEBUG, CONFIG_NEED_SG_DMA_LENGTH, CONFIG_PCI_DOMAINS, CONFIG_PCI_DOMAINS_GENERIC, CONFIG_DEBUG_SPINLOCK)'
+RUSTFLAGS_nvidia/rmapi_ioctl_native.o += $(NV_RS_PAGE_LAYOUT_RUST_FLAGS) --check-cfg='cfg(nv_rs_platform_host, nv_rs_rmapi_edu, CONFIG_ARM64_LPA2, CONFIG_COMPAT, CONFIG_PROC_FS, CONFIG_PREEMPT_RT, CONFIG_SPARSEMEM_VMEMMAP, CONFIG_DMA_API_DEBUG, CONFIG_NEED_SG_DMA_LENGTH, CONFIG_PCI_DOMAINS, CONFIG_PCI_DOMAINS_GENERIC, CONFIG_DEBUG_SPINLOCK)'

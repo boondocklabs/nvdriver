@@ -3,12 +3,18 @@
 //! Fault-driven platform BAR mappings that can be revoked before power is removed.
 
 use super::{gpu_node, rmapi_device_state::DeviceLock, MAX_GPUS};
-use core::{mem::MaybeUninit, pin::Pin, ptr};
+use core::{mem::MaybeUninit, ptr};
+#[cfg(not(nv_rs_platform_host))]
+use core::pin::Pin;
+#[cfg(not(nv_rs_platform_host))]
 use kernel::{
     alloc::{flags::GFP_KERNEL, KBox},
     bindings as b,
     sync::Mutex,
 };
+
+#[cfg(nv_rs_platform_host)]
+use crate::host::{GFP_KERNEL, KBox, bindings as b};
 
 const SIGBUS: b::vm_fault_t = b::vm_fault_reason_VM_FAULT_SIGBUS;
 const PAGE: u64 = 1 << b::PAGE_SHIFT;
@@ -34,18 +40,33 @@ struct Registry {
 // SAFETY: The registry mutex serializes all accesses and the VMA lifetime pins its record.
 unsafe impl Send for Registry {}
 
+#[cfg(not(nv_rs_platform_host))]
 kernel::sync::global_lock! {
     unsafe(uninit) static MAPPINGS: Mutex<Registry> = Registry {
         head: ptr::null_mut(), next_pgoff: 1 << 20,
     };
 }
 
-#[no_mangle]
+#[cfg(nv_rs_platform_host)]
+static MAPPINGS: std::sync::Mutex<Registry> = std::sync::Mutex::new(Registry {
+    head: ptr::null_mut(),
+    next_pgoff: 1 << 20,
+});
+
+fn lock_mappings() -> impl core::ops::DerefMut<Target = Registry> {
+    #[cfg(not(nv_rs_platform_host))]
+    return MAPPINGS.lock();
+    #[cfg(nv_rs_platform_host)]
+    return MAPPINGS.lock().expect("mock mapping registry");
+}
+
+#[unsafe(no_mangle)]
 pub(super) extern "C" fn nv_rs_rmapi_platform_mappings_init() {
+    #[cfg(not(nv_rs_platform_host))]
     unsafe { MAPPINGS.init() };
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub(super) extern "C" fn nv_rs_rmapi_platform_node_live(minor: u32, generation: u32) -> bool {
     if minor as usize >= MAX_GPUS {
         return false;
@@ -73,7 +94,7 @@ unsafe fn unlink(mut head: *mut *mut Mapping, target: *mut Mapping) {
 }
 
 unsafe extern "C" fn open(vma: *mut b::vm_area_struct) {
-    let _guard = MAPPINGS.lock();
+    let _guard = lock_mappings();
     unsafe {
         let entry = (*vma).vm_private_data.cast::<Mapping>();
         // Linux bounds the number of VMAs well below usize::MAX.
@@ -82,7 +103,7 @@ unsafe extern "C" fn open(vma: *mut b::vm_area_struct) {
 }
 
 unsafe extern "C" fn close(vma: *mut b::vm_area_struct) {
-    let mut guard = MAPPINGS.lock();
+    let mut guard = lock_mappings();
     unsafe {
         let entry = (*vma).vm_private_data.cast::<Mapping>();
         (*entry).vmas = (*entry).vmas.wrapping_sub(1);
@@ -96,7 +117,7 @@ unsafe extern "C" fn close(vma: *mut b::vm_area_struct) {
 
 unsafe extern "C" fn fault(fault: *mut b::vm_fault) -> b::vm_fault_t {
     // Removal takes this mutex before invalidating the PTEs that a fault may install.
-    let _guard = MAPPINGS.lock();
+    let _guard = lock_mappings();
     unsafe {
         let input = (*fault).__bindgen_anon_1;
         let vma = input.vma;
@@ -122,7 +143,7 @@ static mut OPS: b::vm_operations_struct = b::vm_operations_struct {
     ..unsafe { MaybeUninit::zeroed().assume_init() }
 };
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub(super) unsafe extern "C" fn nv_rs_rmapi_platform_mmap(
     file: *mut b::file,
     vma: *mut b::vm_area_struct,
@@ -154,7 +175,7 @@ pub(super) unsafe extern "C" fn nv_rs_rmapi_platform_mmap(
     ) else {
         return -(b::ENOMEM as i32);
     };
-    let mut guard = MAPPINGS.lock();
+    let mut guard = lock_mappings();
     if !nv_rs_rmapi_platform_node_live(minor, generation) {
         return -(b::ENODEV as i32);
     }
@@ -180,7 +201,7 @@ pub(super) unsafe extern "C" fn nv_rs_rmapi_platform_mmap(
 
 // Backstop for files without VMAs, including an mmap that failed after the callback.
 pub(super) unsafe fn release_file(file: *mut b::file) {
-    let mut guard = MAPPINGS.lock();
+    let mut guard = lock_mappings();
     let mut link = &raw mut guard.head;
     unsafe {
         while !(*link).is_null() {
@@ -198,7 +219,7 @@ pub(super) unsafe fn release_file(file: *mut b::file) {
 pub(super) fn revoke(minor: u32, generation: u32) {
     loop {
         let range = {
-            let guard = MAPPINGS.lock();
+            let guard = lock_mappings();
             let mut entry = guard.head;
             let mut range = None;
             unsafe {
@@ -232,3 +253,7 @@ pub(super) fn revoke(minor: u32, generation: u32) {
         }
     }
 }
+
+#[cfg(nv_rs_platform_host)]
+#[path = "../../tests/platform-mock/mappings.rs"]
+mod host_mappings;

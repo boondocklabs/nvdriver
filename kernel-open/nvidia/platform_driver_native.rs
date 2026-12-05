@@ -8,11 +8,17 @@ use core::{
     ptr,
     sync::atomic::{AtomicI32, Ordering},
 };
+#[cfg(not(nv_rs_platform_host))]
 use kernel::{
     alloc::{flags::GFP_KERNEL, KBox},
     bindings as b,
     ffi::c_char,
 };
+
+#[cfg(nv_rs_platform_host)]
+use core::ffi::c_char;
+#[cfg(nv_rs_platform_host)]
+use crate::host::{GFP_KERNEL, KBox, bindings as b};
 
 const NAME: &core::ffi::CStr = c"nvidia_rs_gv11b";
 const BOOT42_OFFSET: u64 = 0xa00;
@@ -25,16 +31,19 @@ const ENXIO: i32 = -(b::ENXIO as i32);
 const ERANGE: i32 = -(b::ERANGE as i32);
 const EIO: i32 = -(b::EIO as i32);
 
+#[cfg(not(nv_rs_platform_host))]
 #[repr(transparent)]
 struct Parameter {
     _record: b::kernel_param,
 }
 // SAFETY: Linux serializes access to module parameter records. The parameter is read-only.
+#[cfg(not(nv_rs_platform_host))]
 unsafe impl Sync for Parameter {}
 
 static mut ENABLED: bool = false;
 static mut REGISTERED: bool = false;
 
+#[cfg(not(nv_rs_platform_host))]
 #[used(compiler)]
 #[link_section = "__param"]
 static TEGRA: Parameter = Parameter {
@@ -51,9 +60,11 @@ static TEGRA: Parameter = Parameter {
     },
 };
 
+#[cfg(not(nv_rs_platform_host))]
 #[used(compiler)]
 #[link_section = ".modinfo"]
 static PARAM_TYPE: [u8; b"parmtype=tegra_gv11b:bool\0".len()] = *b"parmtype=tegra_gv11b:bool\0";
+#[cfg(not(nv_rs_platform_host))]
 #[used(compiler)]
 #[link_section = ".modinfo"]
 static PARAM_INFO: [u8; b"parm=tegra_gv11b:Opt-in Tegra194 internal GV11B platform binding\0"
@@ -305,6 +316,7 @@ unsafe fn bind(pdev: *mut b::platform_device) -> Result<(), i32> {
             gpu.cast(),
         );
         (*gpu).listed = minor >= 0;
+        #[cfg(not(nv_rs_platform_host))]
         if minor < 0 {
             b::_printk(
                 c"\x014nvidia_rs: GV11B not listed on RMAPI (%d)\n"
@@ -313,6 +325,7 @@ unsafe fn bind(pdev: *mut b::platform_device) -> Result<(), i32> {
                 minor,
             );
         }
+        #[cfg(not(nv_rs_platform_host))]
         b::_printk(
             c"\x016nvidia_rs: GV11B platform probe boot0=0x%08x boot42=0x%08x dma=%u-bit irq=%d\n"
                 .as_ptr()
@@ -370,7 +383,7 @@ static mut DRIVER: b::platform_driver = b::platform_driver {
     ..unsafe { MaybeUninit::zeroed().assume_init() }
 };
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn nv_rs_platform_driver_register() -> i32 {
     if !unsafe { ptr::read(&raw const ENABLED) } {
         return 0;
@@ -386,7 +399,7 @@ extern "C" fn nv_rs_platform_driver_register() -> i32 {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn nv_rs_platform_driver_unregister() {
     unsafe {
         if REGISTERED {
@@ -395,3 +408,7 @@ extern "C" fn nv_rs_platform_driver_unregister() {
         }
     }
 }
+
+#[cfg(nv_rs_platform_host)]
+#[path = "../../tests/platform-mock/probe.rs"]
+mod host_probe;
