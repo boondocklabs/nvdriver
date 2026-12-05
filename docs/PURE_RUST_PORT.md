@@ -110,6 +110,12 @@ through both simulated and production GPU leases. The file cleanup fixture
 exercises the diagnostic driver's Rust retry policy, including the retained
 module reference and the queue's join of the finishing worker.
 
+The host IRQ fixture drives the production Rust adapter through a simulated
+PCI core and interrupt lines. Its 23 cases exercise partial registration
+unwind, MSI-X/MSI/INTx fallback, masking errors, and failed closes. During
+unload, a failed close with no available module pin disables the MSI/MSI-X
+vectors or the device's PCI INTx source and synchronizes its handlers.
+
 On Acer, the main, DRM, modeset, and peermem modules have Rust
 implementations for all 29 of their original C build inputs.
 

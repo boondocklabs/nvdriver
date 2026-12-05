@@ -107,7 +107,7 @@ RUSTFLAGS_edu_scheduling.o += --check-cfg='cfg(CONFIG_TRACE_IRQFLAGS, CONFIG_TRA
 RUSTFLAGS_scheduling_native.o += --check-cfg='cfg(CONFIG_HAS_SEPARATE_PREEMPT_RESCHED_BITS, CONFIG_SMP, CONFIG_XEN_PV, CONFIG_MITIGATION_RETPOLINE, CONFIG_PREEMPT_RT)'
 RUSTFLAGS_dma_native.o += --cfg nv_rs_dma_guest --check-cfg='cfg(nv_rs_dma_guest, nv_rs_dma_host)'
 RUSTFLAGS_dmabuf_native.o += --cfg nv_rs_dmabuf_guest --check-cfg='cfg(nv_rs_dmabuf_guest)'
-RUSTFLAGS_irq_native.o += --cfg nv_rs_irq_guest --check-cfg='cfg(nv_rs_irq_guest)'
+RUSTFLAGS_irq_native.o += --cfg nv_rs_irq_guest --check-cfg='cfg(nv_rs_irq_guest, nv_rs_irq_host)'
 RUSTFLAGS_rom_native.o += --check-cfg='cfg(nv_rs_rom_host)'
 RUSTFLAGS_rom_fw_native.o += --cfg nv_rs_rom_fw_vm_fixture --check-cfg='cfg(nv_rs_rom_fw_vm_fixture)' \
     --check-cfg='cfg(CONFIG_X86, CONFIG_HAS_DMA, CONFIG_DMA_NEED_SYNC, CONFIG_DMA_API_DEBUG)'

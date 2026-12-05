@@ -8,11 +8,21 @@ use core::{
     ptr,
     sync::atomic::{AtomicBool, Ordering},
 };
+#[cfg(not(nv_rs_irq_host))]
 use kernel::{
     alloc::{flags::GFP_KERNEL, KBox},
     bindings, static_lock_class,
     types::Opaque,
 };
+
+#[cfg(nv_rs_irq_host)]
+#[path = "../../tests/irq-mock/host.rs"]
+mod host;
+#[cfg(nv_rs_irq_host)]
+use host::{bindings, Opaque};
+#[cfg(all(nv_rs_irq_host, test))]
+#[path = "../../tests/irq-mock/fixture.rs"]
+mod fixture;
 
 const MAX_VECTORS: usize = 8;
 const MSIX: u32 = 1;
@@ -91,7 +101,7 @@ struct Vector {
 
 struct Owner {
     pci: PciLease,
-    pinned: bool,
+    pinned: Cell<bool>,
     pdev: *mut bindings::pci_dev,
     transition: Opaque<bindings::mutex>,
     bound: UnsafeCell<Option<Bound>>,
@@ -133,7 +143,15 @@ unsafe fn release_owner(owner: *mut Owner) {
         }
     }
     // The PCI vectors and lease are freed only after the last handler returns.
-    unsafe { drop(KBox::from_raw(owner)) };
+    #[cfg(not(nv_rs_irq_host))]
+    unsafe {
+        drop(KBox::from_raw(owner))
+    };
+    #[cfg(nv_rs_irq_host)]
+    unsafe {
+        ptr::drop_in_place(shared.transition.get());
+        drop(Box::from_raw(owner));
+    }
 }
 
 struct Transition<'a>(&'a Owner);
@@ -216,7 +234,10 @@ unsafe extern "C" fn thread(_: i32, cookie: *mut c_void) -> bindings::irqreturn_
 unsafe fn pci_device(pci: *mut c_void) -> *mut bindings::pci_dev {
     // The PCI lease owns a pci_dev. Its device is the embedded dev member.
     let dev = unsafe { nv_rs_pci_device(pci) }.cast::<bindings::device>();
-    kernel::container_of!(dev, bindings::pci_dev, dev)
+    #[cfg(not(nv_rs_irq_host))]
+    return kernel::container_of!(dev, bindings::pci_dev, dev);
+    #[cfg(nv_rs_irq_host)]
+    dev.cast()
 }
 
 fn alloc_vectors(pdev: *mut bindings::pci_dev, min: u32, max: u32, flags: u32) -> i32 {
@@ -285,40 +306,42 @@ unsafe fn prepare(
     #[cfg(nv_rs_irq_guest)]
     let pinned = true;
     if unsafe {
-        nv_rs_pci_is_removed(pci) ||
-            (pinned && !bindings::try_module_get(&raw mut bindings::__this_module))
+        nv_rs_pci_is_removed(pci)
+            || (pinned && !bindings::try_module_get(&raw mut bindings::__this_module))
     } {
         return -(bindings::ENODEV as i32);
     }
     // The runtime worker is joined during module exit and must not pin itself.
     let pin = if pinned { Some(ModulePin) } else { None };
     let pdev = unsafe { pci_device(pci) };
-    let Ok(mut owner) = KBox::new(
-        Owner {
-            pci: lease,
-            pinned,
-            pdev,
-            transition: Opaque::uninit(),
-            bound: UnsafeCell::new(bound),
-            count: 0,
-            mode: 0,
-            armed: AtomicBool::new(false),
-            lines_enabled: Cell::new(false),
-            installed: Cell::new(0),
-            allocated: Cell::new(false),
-            vectors: [const {
-                UnsafeCell::new(Vector {
-                    owner: ptr::null_mut(),
-                    index: 0,
-                    irq: 0,
-                })
-            }; MAX_VECTORS],
-        },
-        GFP_KERNEL,
-    ) else {
+    let owner = Owner {
+        pci: lease,
+        pinned: Cell::new(pinned),
+        pdev,
+        transition: Opaque::uninit(),
+        bound: UnsafeCell::new(bound),
+        count: 0,
+        mode: 0,
+        armed: AtomicBool::new(false),
+        lines_enabled: Cell::new(false),
+        installed: Cell::new(0),
+        allocated: Cell::new(false),
+        vectors: [const {
+            UnsafeCell::new(Vector {
+                owner: ptr::null_mut(),
+                index: 0,
+                irq: 0,
+            })
+        }; MAX_VECTORS],
+    };
+    #[cfg(not(nv_rs_irq_host))]
+    let Ok(mut owner) = KBox::new(owner, GFP_KERNEL) else {
         return -(bindings::ENOMEM as i32);
     };
+    #[cfg(nv_rs_irq_host)]
+    let mut owner = Box::new(owner);
     // Initialize the lock at its permanent allocation address.
+    #[cfg(not(nv_rs_irq_host))]
     unsafe {
         bindings::__mutex_init(
             owner.transition.get(),
@@ -326,6 +349,13 @@ unsafe fn prepare(
             static_lock_class!().as_ptr(),
         );
     }
+    #[cfg(nv_rs_irq_host)]
+    unsafe {
+        owner
+            .transition
+            .get()
+            .write(host::bindings::mutex::default())
+    };
     if let Some(bound) = bound {
         let error = unsafe { (bound.mask)(bound.context) };
         if error != 0 {
@@ -352,7 +382,10 @@ unsafe fn prepare(
         return -(bindings::EINVAL as i32);
     }
 
+    #[cfg(not(nv_rs_irq_host))]
     let owner_ptr = KBox::into_raw(owner);
+    #[cfg(nv_rs_irq_host)]
+    let owner_ptr = Box::into_raw(owner);
     let pending = Pending(owner_ptr);
     // After handler registration begins, only interior mutable fields change.
     let owner_ref = unsafe { &*owner_ptr };
@@ -432,7 +465,7 @@ unsafe fn prepare_cold(
 /// # Safety
 /// Input pointers must be live, and non-null output writable. Callback data
 /// remains valid until successful close.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_irq_prepare(
     pci: *mut c_void,
     allowed: u32,
@@ -447,7 +480,7 @@ pub unsafe extern "C" fn nv_rs_irq_prepare(
 /// Prepare the cold PCI interrupt mode with a live HAL.
 /// # Safety
 /// Pointer and callback lifetime requirements are the same as prepare.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_irq_prepare_cold_pci(
     pci: *mut c_void,
     msi_config: u32,
@@ -468,7 +501,7 @@ pub unsafe extern "C" fn nv_rs_irq_prepare_cold_pci(
 /// Reserve cold PCI interrupts without binding HAL callbacks.
 /// # Safety
 /// PCI and output must be live and the device must be unable to interrupt.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_irq_register_cold_pci(
     pci: *mut c_void,
     msi_config: u32,
@@ -495,7 +528,7 @@ pub unsafe extern "C" fn nv_rs_irq_register_cold_pci(
 /// Bind the HAL once after registering a cold unbound owner.
 /// # Safety
 /// The pointers must be live, and context remain valid through close.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_irq_bind(
     owner: *mut c_void,
     ops: *const c_void,
@@ -524,7 +557,7 @@ pub unsafe extern "C" fn nv_rs_irq_bind(
 /// Read the Linux PCI capabilities used during cold admission.
 /// # Safety
 /// Non-null outputs must be writable and PCI lease must be live.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_irq_cold_capabilities(
     pci: *mut c_void,
     query: bool,
@@ -558,7 +591,7 @@ pub unsafe extern "C" fn nv_rs_irq_cold_capabilities(
 /// Report a rate-limited MSI-X firmware admission timeout.
 /// # Safety
 /// A non-null PCI lease must be live.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_irq_msix_boot_timeout(pci: *mut c_void, progress: u8) {
     if !pci.is_null()
         && unsafe { bindings::__printk_ratelimit(c"nv_rs_irq_msix_boot_timeout".as_ptr().cast()) }
@@ -579,7 +612,7 @@ pub unsafe extern "C" fn nv_rs_irq_msix_boot_timeout(pci: *mut c_void, progress:
 /// Enable vectors and unmask the hardware.
 /// # Safety
 /// A non-null owner must be live.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_irq_arm(owner: *mut c_void) -> i32 {
     let Some(owner) = (unsafe { owner.cast::<Owner>().as_ref() }) else {
         return -(bindings::EINVAL as i32);
@@ -617,7 +650,7 @@ pub unsafe extern "C" fn nv_rs_irq_arm(owner: *mut c_void) -> i32 {
 /// Mask and synchronize every vector.
 /// # Safety
 /// A non-null owner must be live.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_irq_quiesce(owner: *mut c_void) -> i32 {
     unsafe { owner.cast::<Owner>().as_ref() }.map_or(-(bindings::EINVAL as i32), Owner::quiesce)
 }
@@ -625,22 +658,53 @@ pub unsafe extern "C" fn nv_rs_irq_quiesce(owner: *mut c_void) -> i32 {
 /// Close a quiesced owner, or retain it if masking failed.
 /// # Safety
 /// The caller must own and serialize final teardown.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_irq_close(owner: *mut c_void) -> i32 {
     let owner = owner.cast::<Owner>();
-    let result = unsafe { nv_rs_irq_quiesce(owner.cast()) };
-    if result == 0 {
-        let pinned = unsafe { (*owner).pinned };
-        unsafe { release_owner(owner) };
-        if pinned { drop(ModulePin); }
+    if owner.is_null() {
+        return -(bindings::EINVAL as i32);
     }
-    result
+    let result = unsafe { nv_rs_irq_quiesce(owner.cast()) };
+    if result != 0 {
+        // Failed masking can leave callbacks live. A runtime worker does
+        // not pin the module for itself, so acquire a pin for the retained
+        // IRQ owner before returning the error.
+        let shared = unsafe { &*owner };
+        let guard = shared.lock();
+        if shared.pinned.get() {
+            return result;
+        }
+        if unsafe { bindings::try_module_get(&raw mut bindings::__this_module) } {
+            shared.pinned.set(true);
+            return result;
+        }
+
+        // Unload has already started. Stop dispatch and disable the local
+        // source before joining and freeing handlers. INTx shares its Linux
+        // line with other devices, so disable it at the PCI function instead.
+        shared.armed.store(false, Ordering::Relaxed);
+        if shared.mode == INTX {
+            unsafe { bindings::pci_intx(shared.pdev, 0) };
+        } else {
+            shared.disable_lines(&guard);
+        }
+        for i in 0..shared.count {
+            unsafe { bindings::synchronize_irq((*shared.vector(i)).irq) };
+        }
+    }
+
+    let pinned = unsafe { (*owner).pinned.get() };
+    unsafe { release_owner(owner) };
+    if pinned {
+        drop(ModulePin);
+    }
+    0
 }
 
 /// Return the number of allocated vectors.
 /// # Safety
 /// A non-null owner must be live.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_irq_vectors(owner: *const c_void) -> u32 {
     unsafe { owner.cast::<Owner>().as_ref() }.map_or(0, |owner| owner.count)
 }
@@ -648,7 +712,7 @@ pub unsafe extern "C" fn nv_rs_irq_vectors(owner: *const c_void) -> u32 {
 /// Return the Linux PCI interrupt mode.
 /// # Safety
 /// A non-null owner must be live.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_irq_mode(owner: *const c_void) -> u32 {
     unsafe { owner.cast::<Owner>().as_ref() }.map_or(0, |owner| owner.mode)
 }

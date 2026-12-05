@@ -15,7 +15,7 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 | Symbol | Boundary | Site |
 |---|---|---|
 | `vma->vm_flags` const (`vm_flags_set`/`vm_flags_clear`) | **6.3** (or `RHEL_RELEASE_CODE`) | `rmapi_node.c` ×4, `uvm_node.c` ×1 |
-| `PCI_IRQ_LEGACY` → `PCI_IRQ_INTX` | `#ifndef PCI_IRQ_INTX` (6.10 & RHEL 9.8) | `irq_adapter.c` ×2 (via `NV_RS_PCI_IRQ_INTX`) |
+| `PCI_IRQ_LEGACY` → `PCI_IRQ_INTX` | `#ifndef PCI_IRQ_INTX` (6.10 & RHEL 9.8) | `irq_native.rs` uses the kernel Rust `PCI_IRQ_INTX` binding |
 | `MODULE_IMPORT_NS` (`DMA_BUF` / `"DMA_BUF"`) | **5.16** / `RHEL_RELEASE_CODE` (ident), **6.13** (string) | `dmabuf_p2p.c` |
 | `hrtimer_init` → `hrtimer_setup` | **6.15** | `nano_timer_adapter.c` |
 | `class_create(owner, name)` → `class_create(name)`; `class.devnode` `const struct device *` | declarations in `device/class.h` (**6.4** / **6.2**; RHEL 9 backports both to 5.14) | `rmapi_node.c` (via `NV_RS_CLASS_CREATE_NO_OWNER` / `NV_RS_CLASS_DEVNODE_CONST_DEV` from `kernel-open/compat_probes.mk`) |

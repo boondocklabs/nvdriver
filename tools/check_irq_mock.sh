@@ -1,7 +1,12 @@
 #!/bin/sh
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-mkdir -p "$ROOT/target/irq-mock"
-cc -std=c11 -Wall -Wextra -Werror -I"$ROOT/tests/irq-mock" "$ROOT/tests/irq-mock/test.c" -o "$ROOT/target/irq-mock/test"
-"$ROOT/target/irq-mock/test"
-printf '%s\n' '{"irq_adapter_mock_cases_passed":20,"hardware_exercised":false}'
+cd "$ROOT"
+OUT="$ROOT/target/irq-mock"
+mkdir -p "$OUT"
+if [ -z "${RUSTC:-}" ]; then
+    RUSTC=$(command -v rustc || echo "$HOME/.cargo/bin/rustc")
+fi
+"$RUSTC" --edition=2024 --cfg nv_rs_irq_host --test -D warnings kernel-open/nvidia/irq_native.rs -o "$OUT/test"
+"$OUT/test" --quiet
+printf '%s\n' '{"irq_adapter_mock_cases_passed":23,"hardware_exercised":false}'
