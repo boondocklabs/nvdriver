@@ -635,6 +635,9 @@ unsafe extern "C" fn nv_rs_rom_fw_info(raw: *mut c_void, token: u64, out: *mut I
 }
 
 #[cfg(nv_rs_rom_fw_vm_fixture)]
+mod rom_fw_test;
+
+#[cfg(nv_rs_rom_fw_vm_fixture)]
 mod fixture {
     use super::*;
     use core::sync::atomic::AtomicU32;
@@ -643,15 +646,15 @@ mod fixture {
     static WB_FAILURES: AtomicU32 = AtomicU32::new(0);
 
     #[repr(C)]
-    struct Audit {
+    pub(super) struct Audit {
         bytes: u64,
-        allocated: u64,
-        hash: u64,
-        pages: u32,
+        pub(super) allocated: u64,
+        pub(super) hash: u64,
+        pub(super) pages: u32,
         reserved: u32,
-        pfn: [u64; MAX_PAGES],
-        pte: [u64; MAX_PAGES],
-        level: [u32; MAX_PAGES],
+        pub(super) pfn: [u64; MAX_PAGES],
+        pub(super) pte: [u64; MAX_PAGES],
+        pub(super) level: [u32; MAX_PAGES],
     }
 
     // The EDU fixture serializes all ROM operations and reads of this audit.
@@ -675,12 +678,12 @@ mod fixture {
     }
 
     #[no_mangle]
-    extern "C" fn nv_rs_rom_fw_vm_fail_wb(count: u32) {
+    pub(super) extern "C" fn nv_rs_rom_fw_vm_fail_wb(count: u32) {
         WB_FAILURES.store(count, Ordering::Relaxed);
     }
 
     #[no_mangle]
-    unsafe extern "C" fn nv_rs_rom_fw_vm_last_free(out: *mut Audit) {
+    pub(super) unsafe extern "C" fn nv_rs_rom_fw_vm_last_free(out: *mut Audit) {
         unsafe { ptr::copy_nonoverlapping(&raw const LAST_FREE, out, 1) };
     }
 
@@ -721,7 +724,7 @@ mod fixture {
     }
 
     #[no_mangle]
-    unsafe extern "C" fn nv_rs_rom_fw_vm_audit(
+    pub(super) unsafe extern "C" fn nv_rs_rom_fw_vm_audit(
         raw: *mut c_void,
         token: u64,
         out: *mut Audit,

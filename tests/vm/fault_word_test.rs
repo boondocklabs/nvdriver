@@ -249,3 +249,72 @@ unsafe extern "C" fn vm_fault_words_removed(owner: *mut Owner) -> i32 {
     }
     0
 }
+
+#[no_mangle]
+unsafe extern "C" fn vm_edu_check_firmware_dma(
+    pci: *mut c_void,
+    source: u64,
+    expected: *const u8,
+    bytes: u64,
+    checks: *mut u32,
+) {
+    const PAGE: usize = bindings::PAGE_SIZE;
+    const SRAM: u64 = 0x40000;
+    let mut scratch =
+        kernel::alloc::KBox::<[u8; PAGE]>::new_uninit(kernel::alloc::flags::GFP_KERNEL).unwrap();
+    let mut context = ptr::null_mut();
+    let mut backing = mem::MaybeUninit::<Backing>::uninit();
+    let mut mapping = mem::MaybeUninit::<Mapping>::uninit();
+
+    unsafe {
+        *checks += 1;
+        assert_eq!(nv_rs_dma_context_create(pci, 32, &mut context), 0);
+        assert_eq!(
+            nv_rs_dma_allocate(context, PAGE as u64, PAGE as u64, backing.as_mut_ptr()),
+            0
+        );
+        assert_eq!(
+            nv_rs_dma_map(context, backing.as_ptr(), mapping.as_mut_ptr()),
+            0
+        );
+        assert_eq!(nv_rs_pci_bus_master(pci, true), 0);
+        *checks += 4;
+
+        let dma = mapping.assume_init_ref().address;
+        let mut offset = 0;
+        while offset < bytes {
+            // EDU rejects a transfer ending at its last scratch byte.
+            let length = (bytes - offset).min((PAGE / 2) as u64);
+            let scratch_ptr = scratch.as_mut_ptr().cast::<u8>();
+            assert_eq!(
+                nv_rs_dma_sync_device(context, backing.as_ptr(), mapping.as_ptr(), 0, length),
+                0
+            );
+            vm_edu_copy(pci, source + offset, SRAM, length as u32, 1);
+            vm_edu_copy(pci, SRAM, dma, length as u32, 3);
+            assert_eq!(
+                nv_rs_dma_sync_cpu(context, backing.as_ptr(), mapping.as_ptr(), 0, length),
+                0
+            );
+            assert_eq!(
+                nv_rs_dma_read(context, backing.as_ptr(), 0, scratch_ptr.cast(), length),
+                0
+            );
+            assert_eq!(
+                core::slice::from_raw_parts(scratch_ptr, length as usize),
+                core::slice::from_raw_parts(expected.add(offset as usize), length as usize)
+            );
+            *checks += 4;
+            offset += length;
+        }
+
+        assert_eq!(nv_rs_pci_bus_master(pci, false), 0);
+        assert_eq!(
+            nv_rs_dma_unmap(context, backing.as_ptr(), mapping.as_ptr()),
+            0
+        );
+        assert_eq!(nv_rs_dma_release(context, backing.as_ptr()), 0);
+        assert_eq!(nv_rs_dma_context_close(context), 0);
+        *checks += 4;
+    }
+}
