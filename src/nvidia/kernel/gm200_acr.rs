@@ -329,6 +329,12 @@ pub(super) fn start_graphics(
             .initialize(aperture.guard)
             .map_err(failed(pci, 8))?,
     );
+    // Opt-in (gp100_gating, default 0): NVIDIA's clock-gating words, after the GP100 graphics
+    // init and before the context-switch firmware (report 40). The Tesla P100 starts here, not
+    // in `gp107_firmware::start_graphics`.
+    if let PascalGraphics::Gp100(_) = graphics {
+        crate::gp100_gate::apply(aperture.guard);
+    }
     step(pci, 9);
     if let Some(rtos) = rtos.as_deref_mut() {
         rtos.arm(aperture).map_err(failed(pci, 9))?;
