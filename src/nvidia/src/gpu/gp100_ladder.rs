@@ -382,6 +382,54 @@ impl Plan {
         rung == 0 || rung == self.top || Some(rung) == self.high
     }
 
+    /// `rung` is one of the plan's own rungs (0, stage 1, stage 2), which `check_jump` moves
+    /// between; any other rung is reached only by an application clock limit
+    /// (`check_limit_jump`).
+    pub fn is_stop(&self, rung: usize) -> bool {
+        self.stop(rung)
+    }
+
+    /// One move of the application clock limit (`gp100_app_clock`) while the plan holds: from
+    /// the rung held (`from`) straight to any other rung at or below `ceiling`, the rung the
+    /// plan holds without a limit (at most `aim`). Every limit of `check_jump` applies to the
+    /// rung moved to (clock ceiling, stock and the one step above it in the table, never below
+    /// stock with the margin and the outer limit, the guard window, the direction of both
+    /// rails, not mixed); only the plan's rungs are replaced by every rung up to `ceiling`, all
+    /// of them points NVIDIA's driver sent to this card.
+    pub fn check_limit_jump(
+        &self,
+        from: usize,
+        to: usize,
+        ceiling: usize,
+        current: &Point,
+        cap_uv: [u32; RAILS],
+    ) -> Result<(Point, Order), Refused> {
+        let margin_uv = self.margin_uv;
+        if !margin_uv.is_multiple_of(STEP_UV) || margin_uv / STEP_UV > MARGIN_MAX_STEPS {
+            return refuse(Reason::Margin, 0);
+        }
+        if ceiling > self.aim() || from > ceiling || to > ceiling || from == to {
+            return refuse(Reason::NotAdjacent, 0);
+        }
+        let Some(rung) = self.rungs.get(to) else {
+            return refuse(Reason::BeyondLadder, 0);
+        };
+        if self.rungs.get(from).is_none() {
+            return refuse(Reason::BeyondLadder, 0);
+        }
+        if self.outer_uv == 0 {
+            return refuse(Reason::NoPlan, 0);
+        }
+        check_to(
+            rung,
+            Some(to > from),
+            current,
+            cap_uv,
+            margin_uv,
+            self.outer_uv,
+        )
+    }
+
     /// One move of the plan: into rung 0 from the state step 9 left (`from` None), or from one
     /// of the plan's rungs (0, stage 1, stage 2) straight to another. Every limit of a ladder
     /// move applies to the rung moved to (ceiling, stock and the one step above it in the table,

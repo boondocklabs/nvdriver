@@ -25,13 +25,19 @@
 //! at 1037000 kHz and back, all at the read-back voltages. The guard window is one step above
 //! the voltage at arm (12: the PWM duty may also rise one step) and a PMU halt is a full trip.
 //!
-//! Child module of `gm200` (gm200_acr.rs). Notes 0x4c47_0360..0x4c47_03d5 (`note`).
+//! Step 15 with the plan also follows the application clock limit (`nvidia-smi -ac`,
+//! `gp100_app_clock`) from the hold tick: one checked plan move to the rung the limit allows and
+//! back when it is lifted (`Rtos::follow_limit`).
+//!
+//! Child module of `gm200` (gm200_acr.rs). Notes 0x4c47_0360..0x4c47_03dd (`note`).
 use core::ffi::c_void;
 
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
     firmware_pack::Pack,
     firmware_unpack::Workspace,
+    gp100_app_clock,
+    gp100_idle::{self, Change, IdleWatch},
     gp100_guard::{self, Breach, Window},
     gp100_halt,
     gp100_ladder::{
@@ -68,10 +74,12 @@ use crate::{
 
 unsafe extern "C" {
     fn nv_rs_gp100_pmu_rtos() -> u32;
+    fn nv_rs_gp100_limit_log(pci: *mut c_void, event: u32, a: u32, b: u32, c: u32);
     fn nv_rs_gp100_pmu_query() -> u32;
     fn nv_rs_gp100_pmu_step() -> u32;
     fn nv_rs_gp100_pmu_point() -> u32;
     fn nv_rs_gp100_pmu_hold_s() -> u32;
+    fn nv_rs_gp100_pmu_idle_s() -> u32;
     fn nv_rs_gp100_pmu_margin() -> u32;
     fn nv_rs_gp100_pmu_perf() -> u32;
     fn nv_rs_gp100_pmu_plan_top() -> u32;
@@ -476,6 +484,52 @@ pub(crate) mod note {
     /// the word read back (0: none), and where: 1 the way down, 2 a guard trip, 3 a failed or
     /// ended climb, 4 teardown, 5 at once after a bad read back.
     pub const HUB_OFF: u32 = 0x4c47_03d5;
+    /// The application clock limit (`Rtos::follow_limit`), before a move, 5 values: the limit
+    /// (kHz of the doubled GPC clock; u32::MAX: none), the rung held, the rung the limit
+    /// allows, the rung the plan holds without a limit, the GPC clock of the rung moved to
+    /// (kHz). Then `RUNG`, the requests, `RUNG_ARRIVAL` and `POINT_RAILS` as for every move.
+    pub const LIMIT_MOVE: u32 = 0x4c47_03d6;
+    /// After that move, 4 values: the rung moved to, the outcome (`gp100_ladder::Outcome` as
+    /// 0 arrived, 1 not arrived, 2 rails, 3 not sent; 4 an error or a guard trip during the
+    /// move), the ms the move took (under the node lock), the rung the card is at. Not arrived
+    /// or rails on a move up, not arrived on a move down: `LIMIT_BACK` follows. Rails on a
+    /// move down:
+    /// `HOLD_END` (reason 4) follows, the plan walked down to rung 0 and stopped holding. Not
+    /// sent: the card stays at the rung it held, and the same rung is not tried again until
+    /// the limit changes.
+    pub const LIMIT_DONE: u32 = 0x4c47_03d7;
+    /// The limit asks for a move that is not made now, 3 values, noted once per reason and
+    /// rung: the reason (1 controllers on, 2 the transport not ready or failed, 3 no request
+    /// buffer), the rung held, the rung the limit allows.
+    pub const LIMIT_SKIPPED: u32 = 0x4c47_03d8;
+    /// After a limit move that was sent and did not arrive (`LIMIT_DONE` outcome 1, or 2 on a
+    /// move up), the checked move back to the rung held before (clocks first after a move up,
+    /// voltage first after a move down), 4 values: the rung that failed, the outcome of the
+    /// move back (as `LIMIT_DONE`), the ms since the failed move started, the rung the card is
+    /// at. Outcome 0: that rung is held, and the failed rung is not tried again until the
+    /// limit changes. Any other: `HOLD_END` (reason 4) follows.
+    pub const LIMIT_BACK: u32 = 0x4c47_03d9;
+    /// Idle clocks (`gp100_pmu_idle_s`): no engine worked for the idle time, the target is
+    /// rung 0 now (`LIMIT_MOVE` and `LIMIT_DONE` follow at once, in the same tick), 4 values:
+    /// the ms without work, the rung held, the engines looked at (`ENGINE_STATUS` indices as
+    /// a mask), the GR status word of the last look.
+    pub const IDLE: u32 = 0x4c47_03da;
+    /// Idle clocks: work seen while idle, the target is the application clock limit's again
+    /// (`LIMIT_MOVE` and `LIMIT_DONE` follow at once; their ms is the move back), 4 values:
+    /// the ms the target was rung 0, what saw the work (bit 31: GR status; else the engine's
+    /// `ENGINE_STATUS` index), its word, the rung held.
+    pub const WOKE: u32 = 0x4c47_03db;
+    /// Idle clocks stay off for this hold (once), 2 values: why (1 no engine in the device
+    /// info, 2 a device info read failed, 3 the idle drop to rung 0 did not arrive and the card
+    /// went back up), the word or error (the rung for 3).
+    pub const IDLE_OFF: u32 = 0x4c47_03dc;
+    /// After `LIMIT_BACK` outcome 0 (a move up failed, the way back arrived), 4 values: the
+    /// rung that failed, the rung held, the highest rung limit moves now go to
+    /// (`gp100_app_clock::lowered_ceiling`), the failed moves up in a row (at
+    /// `gp100_app_clock::MAX_UP_FAILURES`, or a ceiling below the floor rung: no move up and
+    /// no idle drop until the application clock limit changes; the value is then the failed
+    /// moves up in a row, else 0). A kernel warning says the same (`nv_rs_gp100_limit_log`).
+    pub const LIMIT_CEILING: u32 = 0x4c47_03dd;
 }
 
 /// The halt dump as notes (`note::HALT_*`). Process context.
@@ -1034,7 +1088,33 @@ pub(crate) struct Rtos {
     /// (from the write until it is put back).
     hub_parameter: u32,
     hub_written: bool,
+    /// The application clock limit in force (kHz of the doubled GPC clock; None: none), as the
+    /// hold tick's caller last gave it (`set_clock_limit`).
+    clock_limit: Option<u32>,
+    /// The rung the plan's climb held (`NO_RUNG`: no hold): the rung held without a limit, and
+    /// the highest a limit move may go.
+    plan_rung: u32,
+    /// The rung a limit move last refused unsent, or that failed on the way up and was left
+    /// again (`gp100_app_clock::Blocked`): not tried again until the limit changes.
+    limit_blocked: Option<gp100_app_clock::Blocked>,
+    /// The last `LIMIT_SKIPPED` noted (reason << 16 | rung; 0: none).
+    limit_skipped: u32,
+    /// `gp100_pmu_idle_s` as ms, with the plan only (0: idle clocks off).
+    idle_after_ms: u64,
+    /// The `ENGINE_STATUS` indices of the engines (`gp100_idle::engine_mask`; `NO_ENGINES`:
+    /// not read yet).
+    idle_engines: u32,
+    /// Idle or not, from the looks (`idle_look`).
+    idle_watch: IdleWatch,
+    /// `IDLE_OFF` noted.
+    idle_off_noted: bool,
+    /// Failed limit moves up in this hold: the lowered ceiling and the count
+    /// (`gp100_app_clock::UpFailures`), until the application clock limit changes.
+    up_failures: gp100_app_clock::UpFailures,
 }
+
+/// `Rtos::idle_engines` before the device info was read.
+const NO_ENGINES: u32 = u32::MAX;
 
 /// `Rtos::rung` before the ladder.
 const NO_RUNG: u32 = u32::MAX;
@@ -1162,6 +1242,17 @@ impl RtosStorage {
             (&raw mut (*rtos).ctrl_on).write(false);
             (&raw mut (*rtos).hub_parameter).write(settings.hub);
             (&raw mut (*rtos).hub_written).write(false);
+            (&raw mut (*rtos).clock_limit).write(None);
+            (&raw mut (*rtos).plan_rung).write(NO_RUNG);
+            (&raw mut (*rtos).limit_blocked).write(None);
+            (&raw mut (*rtos).limit_skipped).write(0);
+            let idle_s = nv_rs_gp100_pmu_idle_s();
+            let idle_after_ms = if plan.is_some() { gp100_idle::after_ms(idle_s) } else { 0 };
+            (&raw mut (*rtos).idle_after_ms).write(idle_after_ms);
+            (&raw mut (*rtos).idle_engines).write(NO_ENGINES);
+            (&raw mut (*rtos).idle_watch).write(IdleWatch::NEW);
+            (&raw mut (*rtos).idle_off_noted).write(false);
+            (&raw mut (*rtos).up_failures).write(gp100_app_clock::UpFailures::NONE);
         }
         Ok(Self(storage))
     }
@@ -2888,6 +2979,7 @@ impl Rtos {
         if completed && self.hold_limit_s > 0 {
             self.holding = true;
             self.hold_ns = LinuxClock.monotonic_ns();
+            self.plan_rung = self.rung;
             note(pci, note::HOLD, self.rung);
             note(pci, note::HOLD, self.hold_limit_s);
             self.ctrl_start(aperture, transport, buffer)?;
@@ -2927,8 +3019,9 @@ impl Rtos {
         let mut from: Option<usize> = None;
         let mut reached: Option<usize> = None;
         for to in 0..=top {
+            let check = MoveCheck::Ladder;
             let moved =
-                self.rung_move(aperture, transport, buffer, rungs, from, to, &at, false, summary)?;
+                self.rung_move(aperture, transport, buffer, rungs, from, to, &at, check, summary)?;
             match moved {
                 Moved::Arrived(point) => {
                     at = point;
@@ -2967,8 +3060,9 @@ impl Rtos {
         let (mut at, mut from, mut reached) = (current, None, None);
         let first = if plan.top == 0 { &[0][..] } else { &[0, plan.top][..] };
         for &to in first {
+            let check = MoveCheck::Plan;
             let moved =
-                self.rung_move(aperture, transport, buffer, rungs, from, to, &at, true, summary)?;
+                self.rung_move(aperture, transport, buffer, rungs, from, to, &at, check, summary)?;
             match moved {
                 Moved::Arrived(point) => {
                     (at, from, reached) = (point, Some(to), Some(to));
@@ -2993,8 +3087,9 @@ impl Rtos {
         };
         let top = plan.top;
         let to_two = Some(top);
+        let check = MoveCheck::Plan;
         let moved =
-            self.rung_move(aperture, transport, buffer, rungs, to_two, high, &at, true, summary)?;
+            self.rung_move(aperture, transport, buffer, rungs, to_two, high, &at, check, summary)?;
         let (two, outcome) = moved.outcome(at);
         let left = match AfterStage2::of(outcome) {
             AfterStage2::Hold => {
@@ -3008,8 +3103,9 @@ impl Rtos {
             AfterStage2::BackToStage1(left) => left,
         };
         let from_two = Some(high);
-        let back =
-            self.rung_move(aperture, transport, buffer, rungs, from_two, top, &two, true, summary)?;
+        let back = self.rung_move(
+            aperture, transport, buffer, rungs, from_two, top, &two, check, summary,
+        )?;
         let (one, outcome) = back.outcome(two);
         if ladder::hold_after_fallback(outcome) {
             self.note_stage(1, Some(top), left, true);
@@ -3036,8 +3132,9 @@ impl Rtos {
 
     /// One move of the ladder, from rung `from` (None: the state step 9 left) to rung `to`,
     /// `at` the point the card is at: `check_move` (`check_jump` for the plan's one move,
-    /// `jump`), the three requests in its order, the arrival watch after the clock request
-    /// (`point_triplet`), the rails.
+    /// `check_limit_jump` for a move of the application clock limit; `check`), the three
+    /// requests in its order, the arrival watch after the clock request (`point_triplet`), the
+    /// rails.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn rung_move(
@@ -3049,18 +3146,24 @@ impl Rtos {
         from: Option<usize>,
         to: usize,
         at: &point::Point,
-        jump: bool,
+        check: MoveCheck,
         summary: &mut Summary,
     ) -> Result<Moved, i32> {
         let pci = self.pci;
         let (cap_uv, margin_uv) = (self.ladder_cap_uv, self.margin_uv);
-        let checked = match (jump, self.plan) {
-            (true, Some(plan)) => plan.check_jump(from, to, at, cap_uv),
-            (true, None) => Err(ladder::Refused {
-                reason: ladder::Reason::NoPlan,
-                index: 0,
-            }),
-            (false, _) => ladder::check_move_with(rungs, from, to, at, cap_uv, margin_uv),
+        let refused = |reason| ladder::Refused { reason, index: 0 };
+        let checked = match (check, self.plan) {
+            (MoveCheck::Plan, Some(plan)) => plan.check_jump(from, to, at, cap_uv),
+            (MoveCheck::Limit { ceiling }, Some(plan)) => match from {
+                Some(from) => plan.check_limit_jump(from, to, ceiling, at, cap_uv),
+                None => Err(refused(ladder::Reason::NotAdjacent)),
+            },
+            (MoveCheck::Plan | MoveCheck::Limit { .. }, None) => {
+                Err(refused(ladder::Reason::NoPlan))
+            }
+            (MoveCheck::Ladder, _) => {
+                ladder::check_move_with(rungs, from, to, at, cap_uv, margin_uv)
+            }
         };
         let (target, order) = match checked {
             Ok(checked) => checked,
@@ -3167,7 +3270,7 @@ impl Rtos {
                 Some(rung),
                 to,
                 &at,
-                false,
+                MoveCheck::Ladder,
                 &mut summary,
             )?;
             match moved {
@@ -3184,7 +3287,8 @@ impl Rtos {
     }
 
     /// Back to rung 0 from `rung` (the card at `at`): with the plan in one move, clocks first
-    /// (`check_jump`), otherwise rung by rung (`walk_down`). Returns as `walk_down`.
+    /// (`check_jump` from the plan's own rungs, `check_limit_jump` from a rung an application
+    /// clock limit moved to), otherwise rung by rung (`walk_down`). Returns as `walk_down`.
     #[inline(never)]
     fn descend(
         &mut self,
@@ -3195,9 +3299,14 @@ impl Rtos {
         rung: usize,
         at: point::Point,
     ) -> Result<(usize, bool), i32> {
-        if self.plan.is_none() || rung == 0 {
+        let Some(plan) = self.plan.filter(|_| rung != 0) else {
             return self.walk_down(aperture, transport, buffer, rungs, rung, at);
-        }
+        };
+        let check = if plan.is_stop(rung) {
+            MoveCheck::Plan
+        } else {
+            MoveCheck::Limit { ceiling: rung }
+        };
         let mut summary = Summary::default();
         let moved = self.rung_move(
             aperture,
@@ -3207,7 +3316,7 @@ impl Rtos {
             Some(rung),
             0,
             &at,
-            true,
+            check,
             &mut summary,
         )?;
         let (after, clean) = match moved {
@@ -3269,9 +3378,24 @@ impl Rtos {
         self.holding
     }
 
+    /// The application clock limit in force for the next `hold_tick` (kHz of the doubled GPC
+    /// clock; None: none). Only stored here; the tick moves.
+    pub(crate) fn set_clock_limit(&mut self, khz: Option<u32>) {
+        self.clock_limit = khz;
+    }
+
+    /// The GPC clock of the rung held (kHz of the doubled clock; None: not holding).
+    pub(crate) fn held_khz(&self) -> Option<u32> {
+        if !self.holding {
+            return None;
+        }
+        self.held_point().map(|point| point.clocks[0])
+    }
+
     /// Runtime tick while holding (process context, the node lock held, about once a second):
     /// a latched guard ends the hold (the guard already stopped the PMU and put both regulators
-    /// back to the boot voltages, so nothing is sent); `gp100_pmu_hold_s` passed walks down.
+    /// back to the boot voltages, so nothing is sent); `gp100_pmu_hold_s` passed walks down;
+    /// otherwise the application clock limit is followed (`follow_limit`) before the sample.
     #[inline(never)]
     pub(crate) fn hold_tick(&mut self, aperture: &mut Aperture<'_>) {
         if !self.holding {
@@ -3289,6 +3413,16 @@ impl Rtos {
             self.release(aperture, HoldEnd::TimeLimit);
         } else {
             if self.ctrl_on && self.ctrl_low(aperture.guard) {
+                self.end_tripped(aperture.guard);
+                return;
+            }
+            self.idle_look(aperture.guard);
+            self.follow_limit(aperture);
+            if !self.holding {
+                // The move failed and the plan walked down (`release`).
+                return;
+            }
+            if self.tripped() {
                 self.end_tripped(aperture.guard);
                 return;
             }
@@ -3333,6 +3467,339 @@ impl Rtos {
         let _ = self.trip(guard, 17, breach, &readings);
         self.ctrl_on = false;
         true
+    }
+
+    /// The park loop's period while holding (ms): `gp100_idle::POLL_MS` with idle clocks on,
+    /// 0 (once a second) otherwise.
+    pub(crate) fn idle_poll_ms(&self) -> u32 {
+        if self.holding && self.idle_after_ms > 0 {
+            gp100_idle::POLL_MS
+        } else {
+            0
+        }
+    }
+
+    /// A short wake of the park loop (between ticks, node lock held): one look for work
+    /// (`idle_look`, reads only). True when the hold needs a tick now: the idle state changed
+    /// (the target moved), or the guard latched.
+    #[inline(never)]
+    pub(crate) fn hold_poll(&mut self, guard: &mut LockedGpuRegisters) -> bool {
+        if !self.holding || self.idle_after_ms == 0 {
+            return false;
+        }
+        if self.tripped() {
+            return true;
+        }
+        self.idle_look(guard)
+    }
+
+    /// One look for work (`gp100_idle::look`: GR status, then `ENGINE_STATUS` of every engine
+    /// in the device info; reads only), with idle clocks on and the plan held. Notes `IDLE`
+    /// and `WOKE` when the state changes; true then.
+    #[inline(never)]
+    fn idle_look(&mut self, guard: &mut LockedGpuRegisters) -> bool {
+        if !self.holding || self.idle_after_ms == 0 || self.plan.is_none() {
+            return false;
+        }
+        if self.idle_engines == NO_ENGINES {
+            let mut failed = None;
+            let words = (0..gp100_idle::DEVICE_INFO_WORDS).map_while(|index| {
+                match guard.read(gp100_idle::DEVICE_INFO + 4 * index) {
+                    Ok(word) => Some(word),
+                    Err(error) => {
+                        failed = Some(error);
+                        None
+                    }
+                }
+            });
+            let mask = gp100_idle::engine_mask(words);
+            if let Some(error) = failed {
+                self.idle_off(2, error as u32);
+                return false;
+            }
+            if mask == 0 {
+                self.idle_off(1, 0);
+                return false;
+            }
+            self.idle_engines = u32::from(mask);
+        }
+        let mask = self.idle_engines as u16;
+        // nouveau reads 0x400700 first, so that ENGINE_STATUS is up to date.
+        let _ = guard.read(gp100_idle::GR_ACTIVITY);
+        let gr = guard.read(gp100_idle::GR_STATUS).ok();
+        let seen = gp100_idle::look(gr, mask, |id| {
+            let offset = gp100_idle::ENGINE_STATUS + gp100_idle::ENGINE_STATUS_STRIDE * id;
+            guard.read(offset).ok()
+        });
+        let now_ms = LinuxClock.monotonic_ns() / 1_000_000;
+        match self.idle_watch.sample(now_ms, seen.idle(), self.idle_after_ms) {
+            Change::None => false,
+            Change::WentIdle(quiet_ms) => {
+                let quiet = quiet_ms.min(u64::from(u32::MAX)) as u32;
+                for value in [quiet, self.rung, u32::from(mask), gr.unwrap_or(u32::MAX)] {
+                    note(self.pci, note::IDLE, value);
+                }
+                true
+            }
+            Change::Woke(idle_ms) => {
+                let (who, word) = seen.code();
+                let idle = idle_ms.min(u64::from(u32::MAX)) as u32;
+                for value in [idle, who, word, self.rung] {
+                    note(self.pci, note::WOKE, value);
+                }
+                true
+            }
+        }
+    }
+
+    /// A limit move up from `held` to `failed` did not arrive and the way back to `held` did:
+    /// `UpFailures::failed_up` lowers the ceiling (or stops the moves up), `LIMIT_CEILING`,
+    /// and one kernel warning per event (`nv_rs_gp100_limit_log`: 1 the failed move up,
+    /// 2 the lowered ceiling, 3 the moves up stopped), in MHz as nvidia-smi shows them.
+    #[inline(never)]
+    fn lower_ceiling(&mut self, plan: &Plan, held: usize, failed: usize) {
+        let after = self.up_failures.failed_up(plan, held, failed);
+        let lowered = self.up_failures.ceiling(self.plan_rung as usize);
+        let count = match after {
+            gp100_app_clock::AfterUpFailure::Stopped => self.up_failures.failures(),
+            gp100_app_clock::AfterUpFailure::Lowered(_) => 0,
+        };
+        for value in [failed as u32, held as u32, lowered as u32, count] {
+            note(self.pci, note::LIMIT_CEILING, value);
+        }
+        let mhz = |rung: usize| {
+            plan.rungs.get(rung).map_or(0, |rung| gp100_app_clock::shown_khz(rung.clocks[0]) / 1000)
+        };
+        let (asked, now) = (mhz(failed), mhz(held));
+        unsafe {
+            nv_rs_gp100_limit_log(self.pci, 1, asked, now, 0);
+            match after {
+                gp100_app_clock::AfterUpFailure::Lowered(_) => {
+                    nv_rs_gp100_limit_log(self.pci, 2, asked, now, mhz(lowered));
+                }
+                gp100_app_clock::AfterUpFailure::Stopped => {
+                    nv_rs_gp100_limit_log(self.pci, 3, asked, now, count);
+                }
+            }
+        }
+    }
+
+    /// A limit move down from `held` to `failed` did not arrive and the way back to `held` did
+    /// (the failed rung is blocked by the caller): one kernel warning (`nv_rs_gp100_limit_log`
+    /// 4); when it was the idle drop, idle clocks end for this hold (`IDLE_OFF` reason 3,
+    /// warning 5).
+    #[inline(never)]
+    fn failed_down(&mut self, plan: &Plan, held: usize, failed: usize, idle: bool) {
+        let mhz = |rung: usize| {
+            plan.rungs.get(rung).map_or(0, |rung| gp100_app_clock::shown_khz(rung.clocks[0]) / 1000)
+        };
+        let (asked, now) = (mhz(failed), mhz(held));
+        if idle && failed == 0 {
+            self.idle_off(3, failed as u32);
+            self.idle_watch = IdleWatch::NEW;
+            unsafe { nv_rs_gp100_limit_log(self.pci, 5, asked, now, 0) };
+        } else {
+            unsafe { nv_rs_gp100_limit_log(self.pci, 4, asked, now, 0) };
+        }
+    }
+
+    /// Idle clocks off for this hold (`IDLE_OFF`, once).
+    fn idle_off(&mut self, reason: u32, value: u32) {
+        self.idle_after_ms = 0;
+        if !self.idle_off_noted {
+            self.idle_off_noted = true;
+            note(self.pci, note::IDLE_OFF, reason);
+            note(self.pci, note::IDLE_OFF, value);
+        }
+    }
+
+    /// The application clock limit, from `hold_tick` (node lock held), with the plan only: the
+    /// rung to hold is `gp100_app_clock::limit_rung` of the limit, at most the rung the climb
+    /// held (`plan_rung`). When it is not the rung held, one move straight to it through
+    /// `rung_move` with `Plan::check_limit_jump` (every limit of the plan's own moves, the
+    /// voltage first up, the clocks first down, the arrival watch and the rails read-back).
+    /// What follows is `gp100_app_clock::after_limit_move`:
+    /// - arrived: that rung is held;
+    /// - refused unsent (nothing set): the rung held stays held, and that rung is not tried
+    ///   again until the limit changes (`limit_blocked`);
+    /// - a move up sent but not arrived, or rails not at the targets: one checked move back
+    ///   to the rung held before, clocks first, as the plan's stage 2 does (`LIMIT_BACK`);
+    ///   arrived, that rung is held and the failed rung blocked until the limit changes;
+    ///   otherwise the failure path, `release`, from where the card is
+    ///   (`rung_after_failed_back`);
+    /// - a move down whose clock did not arrive (clocks first: its voltage was not sent yet):
+    ///   one checked move back to the rung held before (voltage first, the voltage still
+    ///   there), held when it arrives, the failed rung blocked until the limit changes, nothing
+    ///   lowered (`failed_down`; a failed idle drop also ends idle clocks for this hold);
+    ///   a failed way back takes the failure path, `release`;
+    /// - a move down whose rails did not read back (its voltage request was sent): the
+    ///   failure path, `release` (walk down to rung 0 in one move, clocks first; the hold ends);
+    /// - an error (a register read failed, the guard latched): a latch is left to the caller
+    ///   (`end_tripped`), anything else walks down (`release`).
+    ///
+    /// Nothing moves while the controllers are on (`gp100_pmu_ctrl`), without a ready
+    /// transport, or with a stopped one (`LIMIT_SKIPPED`, once per reason and rung).
+    #[inline(never)]
+    fn follow_limit(&mut self, aperture: &mut Aperture<'_>) {
+        let Some(plan) = self.plan else {
+            return;
+        };
+        if self.plan_rung == NO_RUNG || self.rung == NO_RUNG {
+            return;
+        }
+        let (from, ceiling) = (self.rung as usize, self.plan_rung as usize);
+        // Failed moves up lower the ceiling until the application clock limit changes; after
+        // `MAX_UP_FAILURES` nothing moves up, and idle does not drop the card either (it could
+        // not come back).
+        self.up_failures.follow(self.clock_limit);
+        let stopped = self.up_failures.stopped();
+        // The lower of the application clock limit and, while idle, rung 0's clock.
+        let idle = self.idle_watch.idle() && !stopped;
+        let target = gp100_idle::target_limit(self.clock_limit, idle, plan.rungs[0].clocks[0]);
+        let lowered = self.up_failures.ceiling(ceiling);
+        // Not below the floor rung (`LIMIT_FLOOR_KHZ`), except for the idle drop.
+        let to = gp100_app_clock::target_rung(plan.rungs, lowered, target, idle);
+        if stopped && to > from {
+            return;
+        }
+        // The point the card is at; a rung that is not in the plan's table moves nowhere.
+        let Some(at) = plan.point(from) else {
+            return;
+        };
+        let limit = self.clock_limit;
+        if self.limit_blocked.is_some_and(|blocked| !blocked.holds(limit)) {
+            self.limit_blocked = None;
+        }
+        if to == from {
+            self.limit_skipped = 0;
+            return;
+        }
+        if self.limit_blocked.is_some_and(|blocked| blocked.blocks(to, limit)) {
+            return;
+        }
+        let skip = if self.ctrl_on {
+            Some(1)
+        } else if self.transport.is_null() {
+            Some(2)
+        } else {
+            let transport = unsafe { &*self.transport };
+            (!transport.is_ready() || transport.has_failed()).then_some(2)
+        };
+        let raw = match skip {
+            Some(_) => core::ptr::null_mut(),
+            None => unsafe { nv_rs_rom_buffer_alloc(gp100_replay::MAX_REQUEST) }.cast::<u8>(),
+        };
+        if raw.is_null() {
+            let reason = skip.unwrap_or(3);
+            let key = reason << 16 | to as u32;
+            if self.limit_skipped != key {
+                self.limit_skipped = key;
+                for value in [reason, from as u32, to as u32] {
+                    note(self.pci, note::LIMIT_SKIPPED, value);
+                }
+            }
+            return;
+        }
+        self.limit_skipped = 0;
+        let to_khz = plan.rungs.get(to).map_or(0, |rung| rung.clocks[0]);
+        let shown = target.unwrap_or(u32::MAX);
+        for value in [shown, from as u32, to as u32, ceiling as u32, to_khz] {
+            note(self.pci, note::LIMIT_MOVE, value);
+        }
+        let started = LinuxClock.monotonic_ns();
+        let transport = unsafe { &mut *self.transport };
+        let buffer = unsafe { &mut *raw.cast::<[u8; gp100_replay::MAX_REQUEST]>() };
+        let mut summary = Summary::default();
+        let check = MoveCheck::Limit { ceiling };
+        let moved = self.rung_move(
+            aperture,
+            transport,
+            buffer,
+            plan.rungs,
+            Some(from),
+            to,
+            &at,
+            check,
+            &mut summary,
+        );
+        let blocked = gp100_app_clock::Blocked { rung: to, limit };
+        let (code, failed, back) = match moved {
+            Ok(Moved::Arrived(_)) => {
+                self.rung = to as u32;
+                if to > from {
+                    self.up_failures.arrived_up();
+                }
+                (0, false, None)
+            }
+            Ok(Moved::Sent(point, outcome)) => {
+                let code = if outcome == Outcome::Rails { 2 } else { 1 };
+                match gp100_app_clock::after_limit_move(from, to, outcome) {
+                    gp100_app_clock::AfterLimitMove::Back => {
+                        // Sent: the card is taken as at `to` until the way back arrives.
+                        self.rung = to as u32;
+                        (code, false, Some(point))
+                    }
+                    _ => {
+                        // Something of the move was set: the card is taken as at `to` for
+                        // the way down, as the plan's own failure path does.
+                        self.rung = to as u32;
+                        (code, true, None)
+                    }
+                }
+            }
+            Ok(Moved::NotSent) => {
+                self.limit_blocked = Some(blocked);
+                (3, false, None)
+            }
+            Err(_) => (4, !self.tripped(), None),
+        };
+        for value in [to as u32, code, elapsed_ms(started), self.rung] {
+            note(self.pci, note::LIMIT_DONE, value);
+        }
+        let failed = match back {
+            Some(point) => {
+                let back = self.rung_move(
+                    aperture,
+                    transport,
+                    buffer,
+                    plan.rungs,
+                    Some(to),
+                    from,
+                    &point,
+                    check,
+                    &mut summary,
+                );
+                let (code, failed) = match back {
+                    Ok(moved) => {
+                        let (_, outcome) = moved.outcome(point);
+                        if ladder::hold_after_fallback(outcome) {
+                            self.rung = from as u32;
+                            self.limit_blocked = Some(blocked);
+                            if to > from {
+                                self.lower_ceiling(&plan, from, to);
+                            } else {
+                                self.failed_down(&plan, from, to, idle);
+                            }
+                            (0, false)
+                        } else {
+                            let at = gp100_app_clock::rung_after_failed_back(from, to, outcome);
+                            self.rung = at as u32;
+                            (outcome as u32, true)
+                        }
+                    }
+                    Err(_) => (4, !self.tripped()),
+                };
+                for value in [to as u32, code, elapsed_ms(started), self.rung] {
+                    note(self.pci, note::LIMIT_BACK, value);
+                }
+                failed
+            }
+            None => failed,
+        };
+        unsafe { nv_rs_rom_buffer_free(raw.cast()) };
+        if failed {
+            self.release(aperture, HoldEnd::Failure);
+        }
     }
 
     /// Controllers-on mode, right after the hold starts (`HOLD`): when `gp100_ladder::
@@ -3895,6 +4362,18 @@ impl Rtos {
         }
         self.snapshot = None;
     }
+}
+
+/// Which hard limits a move is checked against (`Rtos::rung_move`).
+#[derive(Clone, Copy)]
+enum MoveCheck {
+    /// One rung up or down the ladder (`gp100_ladder::check_move_with`).
+    Ladder,
+    /// Between the plan's own rungs (`Plan::check_jump`).
+    Plan,
+    /// The application clock limit: from the rung held to any rung up to `ceiling`
+    /// (`Plan::check_limit_jump`).
+    Limit { ceiling: usize },
 }
 
 /// What one move of the ladder did (`Rtos::rung_move`).
