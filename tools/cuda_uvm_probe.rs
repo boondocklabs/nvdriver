@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! CUDA driver API entry points shared by the managed-memory parity probes.
+//! CUDA driver API entry points shared by the parity probes.
 #![allow(dead_code)]
 
 use std::{
@@ -28,6 +28,7 @@ unsafe extern "C" {
     fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
     fn dlerror() -> *const c_char;
+    fn dlclose(handle: *mut c_void) -> c_int;
 }
 
 pub struct Library(NonNull<c_void>);
@@ -39,7 +40,7 @@ impl Library {
     }
 
     pub fn open_path(path: &CStr, global: bool) -> Result<Self, String> {
-        // These probes use the CUDA driver for the lifetime of the process.
+        // Callers keep the handle open while using the CUDA entry points.
         const RTLD_NOW: c_int = 2;
         const RTLD_GLOBAL: c_int = 0x100;
         let flags = RTLD_NOW | if global { RTLD_GLOBAL } else { 0 };
@@ -54,6 +55,11 @@ impl Library {
     pub fn symbol(&self, name: &CStr) -> Result<NonNull<c_void>, String> {
         NonNull::new(unsafe { dlsym(self.0.as_ptr(), name.as_ptr()) })
             .ok_or_else(|| format!("missing symbol: {}", name.to_string_lossy()))
+    }
+
+    /// All function pointers obtained through this loader must be unused after closing it.
+    pub unsafe fn close(self) {
+        unsafe { dlclose(self.0.as_ptr()) };
     }
 }
 
@@ -76,6 +82,9 @@ macro_rules! entry_points {
         }
     };
 }
+
+#[allow(unused_imports)]
+pub(crate) use entry_points;
 
 entry_points! {
     Cuda {

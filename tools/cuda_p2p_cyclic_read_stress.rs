@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: MIT
+//! Concurrent CUDA PCIe P2P reads across a ring of 2–16 GPUs.
+//! Build: rustc --edition=2024 -O tools/cuda_p2p_cyclic_read_stress.rs -o target/hardware-hello/cuda-p2p-cyclic-read-stress
+
+mod cuda_stress_probe;
+mod cuda_uvm_probe;
+
+use cuda_stress_probe::*;
+use std::{ffi::CStr, fmt::Display, process::ExitCode, ptr};
+
+const MAX_GPUS: i32 = 16;
+const WORDS: usize = 131072;
+const BYTES: usize = WORDS * size_of::<u32>();
+const ROUNDS: u32 = 8;
+const PEER_ACCESS_UNSUPPORTED: Status = 704;
+
+const PTX: &CStr = c".version 6.0
+.target sm_70
+.address_size 64
+
+.visible .entry p2p_cyclic_read(
+    .param .u64 peer_src_ptr,
+    .param .u64 local_dst_ptr,
+    .param .u32 round_xor,
+    .param .u32 count
+) {
+    .reg .u32 %r<9>;
+    .reg .u64 %rd<6>;
+    .reg .pred %p<2>;
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+    ld.param.u32 %r5, [count];
+    setp.ge.u32 %p1, %r4, %r5;
+    @%p1 bra DONE;
+    ld.param.u64 %rd1, [peer_src_ptr];
+    ld.param.u64 %rd2, [local_dst_ptr];
+    ld.param.u32 %r6, [round_xor];
+    mul.wide.u32 %rd3, %r4, 4;
+    add.u64 %rd4, %rd1, %rd3;
+    add.u64 %rd5, %rd2, %rd3;
+    ld.global.u32 %r7, [%rd4];
+    xor.b32 %r8, %r7, %r6;
+    st.global.u32 [%rd5], %r8;
+DONE:
+    ret;
+}
+";
+
+entry_points! {
+    Peer {
+        can_access: fn(*mut i32, Device, Device) = c"cuDeviceCanAccessPeer";
+        enable: fn(Context, u32) = c"cuCtxEnablePeerAccess";
+        disable: fn(Context) = c"cuCtxDisablePeerAccess";
+    }
+}
+
+#[derive(Default)]
+struct Gpu {
+    device: Device,
+    kernel: Kernel,
+    source: DevicePtr,
+    dest: DevicePtr,
+    peer_enabled: bool,
+    mismatches: u32,
+    timeouts: u32,
+    digest: u64,
+}
+
+fn status(code: Status) -> Result<(), Status> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(code)
+    }
+}
+
+fn pattern(gpu: usize, word: usize) -> u32 {
+    (((gpu as u32) + 1) << 24) ^ (word as u32).wrapping_mul(2654435761) ^ 0x5a3c9617
+}
+
+fn exercise(
+    runtime: &Runtime,
+    peer: &Peer,
+    gpus: &mut [Gpu],
+    input: &mut [u32],
+    output: &mut [u32],
+) -> Result<(), Status> {
+    let count = gpus.len();
+    for (index, gpu) in gpus.iter_mut().enumerate() {
+        unsafe {
+            status((runtime.device_get)(&mut gpu.device, index as i32))?;
+            status((runtime.context_create)(
+                &mut gpu.kernel.context,
+                0,
+                gpu.device,
+            ))?;
+            status((runtime.module_load)(
+                &mut gpu.kernel.module,
+                PTX.as_ptr().cast(),
+            ))?;
+            status((runtime.module_function)(
+                &mut gpu.kernel.function,
+                gpu.kernel.module,
+                c"p2p_cyclic_read".as_ptr(),
+            ))?;
+            status((runtime.alloc)(&mut gpu.source, BYTES))?;
+            status((runtime.alloc)(&mut gpu.dest, BYTES))?;
+            for (word, value) in input.iter_mut().enumerate() {
+                *value = pattern(index, word);
+            }
+            status((runtime.upload)(gpu.source, input.as_ptr().cast(), BYTES))?;
+        }
+    }
+
+    for index in 0..count {
+        let next = (index + 1) % count;
+        let mut can = 0;
+        unsafe {
+            status((peer.can_access)(
+                &mut can,
+                gpus[index].device,
+                gpus[next].device,
+            ))?;
+            if can == 0 {
+                return Err(PEER_ACCESS_UNSUPPORTED);
+            }
+            status((runtime.context_current)(gpus[index].kernel.context))?;
+            status((peer.enable)(gpus[next].kernel.context, 0))?;
+        }
+        gpus[index].peer_enabled = true;
+    }
+
+    for round in 0..ROUNDS {
+        let mask = 0x13579bdfu32.wrapping_mul(round + 1);
+        // Submit the entire ring before waiting on any context.
+        for index in 0..count {
+            let gpu = &gpus[index];
+            let mut source = gpus[(index + 1) % count].source;
+            let mut dest = gpu.dest;
+            let mut mask_arg = mask;
+            let mut words = WORDS as u32;
+            unsafe { status((runtime.context_current)(gpu.kernel.context))? };
+            status(runtime.launch_1d(
+                gpu.kernel.function,
+                words,
+                ptr::null_mut(),
+                &mut [
+                    argument(&mut source),
+                    argument(&mut dest),
+                    argument(&mut mask_arg),
+                    argument(&mut words),
+                ],
+            ))?;
+        }
+        for gpu in gpus.iter() {
+            unsafe {
+                status((runtime.context_current)(gpu.kernel.context))?;
+                status((runtime.context_sync)())?;
+            }
+        }
+        for (index, gpu) in gpus.iter_mut().enumerate() {
+            let next = (index + 1) % count;
+            unsafe {
+                status((runtime.context_current)(gpu.kernel.context))?;
+                status((runtime.download)(
+                    output.as_mut_ptr().cast(),
+                    gpu.dest,
+                    BYTES,
+                ))?;
+            }
+            for (word, &actual) in output.iter().enumerate() {
+                if actual != pattern(next, word) ^ mask {
+                    gpu.mismatches += 1;
+                    gpu.timeouts += u32::from(actual ^ mask == u32::MAX);
+                }
+            }
+            if round == ROUNDS - 1 {
+                gpu.digest = hash_bytes(
+                    HASH_OFFSET,
+                    output.iter().flat_map(|word| word.to_ne_bytes()),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cleanup(runtime: &Runtime, peer: &Peer, gpus: &[Gpu]) {
+    let count = gpus.len();
+    for (index, gpu) in gpus.iter().enumerate().filter(|(_, gpu)| gpu.peer_enabled) {
+        unsafe {
+            (runtime.context_current)(gpu.kernel.context);
+            (peer.disable)(gpus[(index + 1) % count].kernel.context);
+        }
+    }
+    for gpu in gpus.iter().filter(|gpu| !gpu.kernel.context.is_null()) {
+        unsafe {
+            (runtime.context_current)(gpu.kernel.context);
+            if gpu.source != 0 {
+                (runtime.free)(gpu.source);
+            }
+            if gpu.dest != 0 {
+                (runtime.free)(gpu.dest);
+            }
+            if !gpu.kernel.module.is_null() {
+                (runtime.module_unload)(gpu.kernel.module);
+            }
+            (runtime.context_destroy)(gpu.kernel.context);
+        }
+    }
+}
+
+fn print_list(values: impl IntoIterator<Item = impl Display>) {
+    for (index, value) in values.into_iter().enumerate() {
+        if index != 0 {
+            print!(",");
+        }
+        print!("{value}");
+    }
+}
+
+fn host_words() -> Result<Vec<u32>, std::collections::TryReserveError> {
+    let mut words = Vec::new();
+    words.try_reserve_exact(WORDS)?;
+    words.resize(WORDS, 0);
+    Ok(words)
+}
+
+fn run(runtime: &Runtime, peer: &Peer) -> ExitCode {
+    let mut count = 0;
+    let code = unsafe {
+        status((runtime.init)(0)).and_then(|()| status((runtime.device_count)(&mut count)))
+    };
+    if code.is_err() || !(2..=MAX_GPUS).contains(&count) {
+        let code = code.err().unwrap_or(0);
+        println!(r#"{{"passed":false,"rc":{code},"device_count":{count}}}"#);
+        return 1.into();
+    }
+
+    let (Ok(mut input), Ok(mut output)) = (host_words(), host_words()) else {
+        eprintln!("malloc({BYTES}) failed");
+        return 2.into();
+    };
+    let mut gpus: Vec<_> = (0..count).map(|_| Gpu::default()).collect();
+    let code = exercise(runtime, peer, &mut gpus, &mut input, &mut output)
+        .err()
+        .unwrap_or(0);
+    cleanup(runtime, peer, &gpus);
+
+    let mismatches: u32 = gpus.iter().map(|gpu| gpu.mismatches).sum();
+    let timeouts: u32 = gpus.iter().map(|gpu| gpu.timeouts).sum();
+    let passed = code == 0 && mismatches == 0 && timeouts == 0;
+    print!(
+        concat!(
+            r#"{{"passed":{},"rc":{},"device_count":{},"bytes_per_gpu":{},"rounds":{},"#,
+            r#""total_mismatches":{},"total_ff_timeouts":{},"per_gpu_mismatches":["#
+        ),
+        passed, code, count, BYTES, ROUNDS, mismatches, timeouts
+    );
+    print_list(gpus.iter().map(|gpu| gpu.mismatches));
+    print!(r#"],"per_gpu_ff_timeouts":["#);
+    print_list(gpus.iter().map(|gpu| gpu.timeouts));
+    print!(r#"],"per_gpu_digests":["#);
+    print_list(gpus.iter().map(|gpu| format!(r#""0x{:016x}""#, gpu.digest)));
+    println!("]}}");
+    u8::from(!passed).into()
+}
+
+fn main() -> ExitCode {
+    let loaded = open_library(false)
+        .and_then(|library| Ok((Runtime::load(&library)?, Peer::load(&library)?)));
+    match loaded {
+        Ok((runtime, peer)) => run(&runtime, &peer),
+        Err(error) => report_loader_error(error),
+    }
+}
