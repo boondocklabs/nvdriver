@@ -127,7 +127,7 @@ pub(super) unsafe fn release_all(pci: &Lease) {
     Window::Bar1.release(pci.pdev, &mut windows.bar1);
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_pci_bar0_info(
     raw: *mut c_void,
     mapped: *mut u64,
@@ -151,7 +151,7 @@ unsafe extern "C" fn nv_rs_pci_bar0_info(
     })())
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_pci_bar1_bytes(raw: *mut c_void, bytes: *mut u64) -> i32 {
     errno((|| {
         let pci = unsafe { lease(raw) }?;
@@ -213,17 +213,17 @@ fn access32(raw: *mut c_void, window: Option<Window>, offset: u64, access: Acces
     access.run(map, offset)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_pci_read32(raw: *mut c_void, offset: u64, out: *mut u32) -> i32 {
     errno(access32(raw, None, offset, Access32::Read(out)))
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_pci_write32(raw: *mut c_void, offset: u64, value: u32) -> i32 {
     errno(access32(raw, None, offset, Access32::Write(value)))
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_pci_flush32(raw: *mut c_void, offset: u64, out: *mut u32) -> i32 {
     // The caller chooses a readback register with safe hardware semantics.
     unsafe { nv_rs_pci_read32(raw, offset, out) }
@@ -239,24 +239,24 @@ fn irq_access32(raw: *mut c_void, offset: u64, access: Access32) -> Status {
     access.run(pci.bar0, offset)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_pci_read32_irq(raw: *mut c_void, offset: u64, out: *mut u32) -> i32 {
     errno(irq_access32(raw, offset, Access32::Read(out)))
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_pci_write32_irq(raw: *mut c_void, offset: u64, value: u32) -> i32 {
     errno(irq_access32(raw, offset, Access32::Write(value)))
 }
 
 macro_rules! aperture {
     ($window:ident, $unmap:ident, $read:ident, $write:ident) => {
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         unsafe extern "C" fn $unmap(raw: *mut c_void) {
             Window::$window.unmap(raw);
         }
 
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         unsafe extern "C" fn $read(raw: *mut c_void, offset: u64, out: *mut u32) -> i32 {
             errno(access32(
                 raw,
@@ -266,7 +266,7 @@ macro_rules! aperture {
             ))
         }
 
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         unsafe extern "C" fn $write(raw: *mut c_void, offset: u64, value: u32) -> i32 {
             errno(access32(
                 raw,
@@ -290,12 +290,12 @@ aperture!(
     nv_rs_pci_bar2_write32
 );
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_pci_bar1_map(raw: *mut c_void, offset: u64, bytes: u64) -> i32 {
     errno(Window::Bar1.map(raw, offset, bytes))
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_pci_bar2_map(raw: *mut c_void, bytes: u64) -> i32 {
     errno(Window::Bar2.map(raw, 0, bytes))
 }
@@ -311,7 +311,7 @@ unsafe fn map_wc(pci: *mut bindings::pci_dev, offset: u64, bytes: u64) -> *mut c
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_pci_bar1_zero(raw: *mut c_void, offset: u64, bytes: u64) -> i32 {
     errno((|| {
         let pci = unsafe { lease(raw) }?;
@@ -339,12 +339,12 @@ unsafe extern "C" fn nv_rs_pci_bar1_zero(raw: *mut c_void, offset: u64, bytes: u
     })())
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_pci_bar1_wc_map(raw: *mut c_void, offset: u64, bytes: u64) -> i32 {
     errno(Window::Wc.map(raw, offset, bytes))
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_pci_bar1_wc_unmap(raw: *mut c_void) {
     if !cfg!(nv_rs_pci_edu) {
         Window::Wc.unmap(raw);
@@ -368,7 +368,7 @@ fn wc_address(raw: *mut c_void, offset: u64, width: u64, count: u32) -> Status<*
     mapping.within(offset, u64::from(count).wrapping_mul(width))
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_pci_bar1_wc_read64(raw: *mut c_void, offset: u64, out: *mut u64) -> i32 {
     errno((|| {
         if out.is_null() {
@@ -384,7 +384,7 @@ unsafe extern "C" fn nv_rs_pci_bar1_wc_read64(raw: *mut c_void, offset: u64, out
     })())
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_pci_bar1_wc_write64(raw: *mut c_void, offset: u64, value: u64) -> i32 {
     errno((|| {
         let address = wc_address(raw, offset, 8, 1)?;
@@ -397,7 +397,7 @@ unsafe extern "C" fn nv_rs_pci_bar1_wc_write64(raw: *mut c_void, offset: u64, va
     })())
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 extern "C" fn nv_rs_pci_context_wc_flush() {
     // Preserve the write-combining flush in atomic and interrupt contexts.
     #[cfg(target_arch = "x86_64")]
@@ -420,7 +420,7 @@ fn wc_write32(
     Ok(())
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_pci_bar1_wc_write_words(
     raw: *mut c_void,
     offset: u64,
@@ -435,7 +435,7 @@ unsafe extern "C" fn nv_rs_pci_bar1_wc_write_words(
     }))
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_pci_bar1_wc_fill32(
     raw: *mut c_void,
     offset: u64,
@@ -445,7 +445,7 @@ unsafe extern "C" fn nv_rs_pci_bar1_wc_fill32(
     errno(wc_write32(raw, offset, count, |_| value))
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_pci_bar0_fill32(
     raw: *mut c_void,
     offset: u64,
@@ -520,7 +520,7 @@ fn wc_write_ptes(
 
 macro_rules! ptes {
     ($write:ident, $vram:ident, $sysmem:ident) => {
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         unsafe extern "C" fn $vram(
             raw: *mut c_void,
             offset: u64,
@@ -534,7 +534,7 @@ macro_rules! ptes {
             }))
         }
 
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         unsafe extern "C" fn $sysmem(
             raw: *mut c_void,
             offset: u64,
@@ -564,13 +564,13 @@ ptes!(
 
 macro_rules! irq_lock {
     ($lock:ident, $unlock:ident, $field:ident) => {
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         unsafe extern "C" fn $lock(raw: *mut c_void) -> c_ulong {
             let pci = unsafe { &*raw.cast::<Lease>() };
             unsafe { bindings::_raw_spin_lock_irqsave(pci.$field.get()) }
         }
 
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         unsafe extern "C" fn $unlock(raw: *mut c_void, flags: c_ulong) {
             let pci = unsafe { &*raw.cast::<Lease>() };
             unsafe { bindings::_raw_spin_unlock_irqrestore(pci.$field.get(), flags) };

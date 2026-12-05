@@ -197,7 +197,7 @@ Whenever a side-by-side VM run produces even a **single differing bit** — a mi
 
 And at every single artificial gate we uncovered in `nv-kernel.o_binary`, **`nvdriver` intentionally chooses the hardware over the product tier**:
 - **PCIe P2P & BAR1 P2P:** Enabled across all GPUs, chipsets, PCIe switches, and VFIO passthrough VMs (`p2p_get_caps_v2` in `src/nvidia/src/rmapi/client.rs`).
-- **Resizable BAR1:** Automatically expanded to the largest supported ReBAR aperture on probe (`enable_resizable_bar=1` default-on in `kernel-open/nvidia/pci_adapter.c`).
+- **Resizable BAR1:** Automatically expanded to the largest supported ReBAR aperture on probe (`enable_resizable_bar=1` default-on in `kernel-open/nvidia/pci_rebar_native.rs`).
 - **GPUDirect RDMA (`0x503c`):** Unlocked with no brand, CC/APM, or OS-flag `0x2f7/0x2f8` rejection.
 - **Pre-GSP & GSP-RM Architectures:** Native clean-room Rust RM for Maxwell/Pascal/Volta alongside Turing–Blackwell GSP-RM — no artificial `arch <= 0x15` or `arch <= 0x17` cutoffs.
 - **No Hypervisor CPUID Blocks, No Per-CSP PCI ID Allowlists, No 20-Min/24-Hr GRID Throttling, No NVENC Session Caps, and No GeForce GR/PCIe/Perf Downgrades.**

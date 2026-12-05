@@ -13,8 +13,6 @@ if [ -z "${RUSTC:-}" ]; then
         RUSTC="$HOME/.cargo/bin/rustc"
     fi
 fi
-cc -std=c11 -Wall -Wextra -Werror -I src/nvidia/kernel src/nvidia/kernel/pci-fixtures.c -o "$TASK_OUT/c-fixture"
-"$TASK_OUT/c-fixture"
 # Cover both primary-device probes and the old and new resize helper signatures.
 REBAR_CFG='cfg(test, nv_rs_rebar_host, nv_rs_pci_edu, nv_rs_pci_has_video_is_primary, nv_rs_pci_resize_exclude, CONFIG_VGA_ARB)'
 for resize_abi in legacy exclude; do
@@ -34,8 +32,9 @@ for resize_abi in legacy exclude; do
 done
 cc -std=c11 -Wall -Wextra -Werror -I kernel-open/nvidia tests/platform-mock/platform_fixture.c -o "$TASK_OUT/platform-fixture"
 "$TASK_OUT/platform-fixture"
-cc -fPIC -std=c11 -Wall -Wextra -Werror -I src/nvidia/kernel -c tests/pci-mock/ffi.c -o "$TASK_OUT/c-adapter.o"
 "$RUSTC" --edition=2024 --crate-name nv_rs_abi --crate-type=rlib src/common/abi/src/lib.rs -o "$TASK_OUT/libnv_rs_abi.rlib"
 "$RUSTC" --edition=2024 --crate-name nv_rs_core --crate-type=rlib src/nvidia/src/lib.rs --extern nv_rs_abi="$TASK_OUT/libnv_rs_abi.rlib" -o "$TASK_OUT/libnv_rs_core.rlib"
-"$RUSTC" --edition=2024 --test --crate-name nv_pci_bridge tests/pci-mock/ffi.rs --extern nv_rs_core="$TASK_OUT/libnv_rs_core.rlib" --extern nv_rs_abi="$TASK_OUT/libnv_rs_abi.rlib" -L dependency="$TASK_OUT" -C link-arg="$TASK_OUT/c-adapter.o" -o "$TASK_OUT/rust-fixture"
+PCI_HOST_CFG='cfg(test, nv_rs_pci_host, nv_rs_rebar_host, nv_rs_pci_edu, nv_rs_pci_has_video_is_primary, nv_rs_pci_resize_exclude, CONFIG_DEBUG_SPINLOCK, CONFIG_PM, CONFIG_VGA_ARB, CONFIG_PCI_DOMAINS, CONFIG_PCI_DOMAINS_GENERIC)'
+"$RUSTC" --edition=2024 --test -D warnings --check-cfg="$PCI_HOST_CFG" \
+    --cfg nv_rs_pci_host --cfg nv_rs_rebar_host --crate-name nv_pci_bridge tests/pci-mock/ffi.rs --extern nv_rs_core="$TASK_OUT/libnv_rs_core.rlib" --extern nv_rs_abi="$TASK_OUT/libnv_rs_abi.rlib" -L dependency="$TASK_OUT" -o "$TASK_OUT/rust-fixture"
 "$TASK_OUT/rust-fixture"

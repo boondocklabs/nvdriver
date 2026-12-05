@@ -63,36 +63,14 @@ mod clock {
     }
 }
 
-unsafe extern "C" {
-    fn nv_rs_fixture_owner() -> *mut c_void;
-    fn nv_rs_fixture_queries() -> u32;
-    fn nv_rs_fixture_balanced() -> bool;
-    fn nv_rs_fixture_clean() -> bool;
-    fn nv_rs_fixture_no_access() -> bool;
-    fn nv_rs_fixture_disconnect_target();
-    fn nv_rs_fixture_config(offset: u32, value: u32, error: i32);
-    fn nv_rs_fixture_config_reads() -> u32;
-    fn nv_rs_fixture_set_pending(value: u32);
-    fn nv_rs_fixture_pending() -> u32;
-    fn nv_rs_fixture_set_timer(lo: u32, hi: u32);
-    fn nv_rs_fixture_alarm() -> u32;
-    fn nv_rs_fixture_countdown() -> u32;
-    fn nv_rs_fixture_reads() -> u32;
-    fn nv_rs_fixture_writes() -> u32;
-    fn nv_rs_fixture_lock_state(pci: *mut c_void) -> u32;
-    fn nv_rs_fixture_context_word(offset: u32) -> u32;
-    fn nv_rs_fixture_pmu_mutex_setup();
-    fn nv_rs_fixture_pmu_mutex_owner() -> u32;
-    fn nv_rs_fixture_pmu_return_id() -> u32;
-    fn nv_rs_fixture_pmu_init_setup(pci: *mut c_void);
-    fn nv_rs_fixture_pmu_reply_setup(pci: *mut c_void, sequence: u32);
-    fn nv_rs_fixture_pmu_consume_commands();
-    fn nv_rs_fixture_pmu_init_finish() -> u32;
-    fn nv_rs_fixture_pmu_irq_set() -> u32;
-    fn nv_rs_fixture_pmu_irq_clear() -> u32;
-}
+#[path = "../../kernel-open/nvidia/pci_adapter_native.rs"]
+mod native;
+mod host;
+use host::*;
+
 #[test]
 fn actual_pci_and_fifo_owners_preserve_reference_and_irq_boundaries() {
+    let _fixture = host::start();
     let mut owner = unsafe { pci::LinuxPci::from_probe(nv_rs_fixture_owner()).unwrap() };
     let address = PciAddress {
         domain: i32::MAX as u32,
@@ -583,7 +561,7 @@ impl deadline::Timer for FixtureTimer {
     }
 }
 
-// Called from the existing fixture test because the C fixture is a singleton.
+// The integration case exercises FIFO and PMU ownership within one test model.
 fn validate_fifo_deadlines() {
     let pci = unsafe { pci::LinuxPci::from_probe(nv_rs_fixture_owner()).unwrap() };
     validate_fifo_context(&pci);

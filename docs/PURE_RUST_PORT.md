@@ -277,7 +277,9 @@ adapter and checks BAR metadata, PCI configuration errors, runtime PM reference
 counts, DMA, and IRQ behavior. The host ReBAR fixture now runs the production
 policy in `kernel-open/nvidia/pci_rebar_native.rs`, including both Linux resize
 helper signatures, primary-display and framebuffer guards, fallback, and
-rollback. The C adapter still backs the separate PCI lifetime and FIFO fixtures.
+rollback. The PCI lifetime and FIFO fixtures also run the native adapter.
+They cover failed probe cleanup, deferred DMA drain and rebind, foreign-device
+configuration, per-owner IRQ locks, FIFO deadlines, and PMU mailbox traffic.
 
 ## RTX 2060 passthrough baseline
 
