@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Boot a disposable QEMU/KVM guest running the host Linux kernel, load standalone
 nvidia_rs.ko + nvidia_rs_modeset.ko + nvidia_rs_drm.ko (zero stock modules),
-execute tools/desktop_drm_smoke.c against /dev/dri/card0 and /dev/nvidia-rs-modeset,
+execute tools/desktop_drm_smoke.rs against /dev/dri/card0 and /dev/nvidia-rs-modeset,
 and verify clean module unload with zero kernel oops/warnings.
 """
 from pathlib import Path
@@ -107,15 +107,24 @@ def resolve_kernel_dep_closure(krel: str, project_ko_paths: list[Path]) -> list[
 
 def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
-    smoke_src = ROOT / "tools" / "desktop_drm_smoke.c"
+    smoke_src = ROOT / "tools" / "desktop_drm_smoke.rs"
     smoke_bin = OUT / "desktop-drm-smoke"
     if not smoke_src.exists():
         print(f"ERROR: missing {smoke_src}", file=sys.stderr)
         return 2
 
     subprocess.run(
-        ["gcc", "-static", "-O2", "-Wall", "-Wextra", "-o", str(smoke_bin), str(smoke_src)],
+        [
+            os.environ.get("RUSTC", "rustc"),
+            "--edition=2024",
+            "-C", "target-feature=+crt-static",
+            "-O",
+            "-D", "warnings",
+            "-o", str(smoke_bin),
+            str(smoke_src),
+        ],
         check=True,
+        cwd=ROOT,
     )
 
     krel = os.uname().release

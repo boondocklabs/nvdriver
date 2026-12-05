@@ -1,0 +1,897 @@
+// SPDX-License-Identifier: MIT
+//! DRM/KMS and NVKMS smoke test for nvidia_rs_drm and nvidia_rs_modeset.
+//! Build: rustc --edition=2024 -O tools/desktop_drm_smoke.rs -o target/desktop-drm-smoke
+//! Use -C target-feature=+crt-static for an initramfs executable.
+
+mod desktop_drm_abi;
+
+use desktop_drm_abi::*;
+use std::{
+    env,
+    ffi::{c_int, c_long, c_ulong, c_void, OsStr},
+    fmt::Write,
+    fs::{File, OpenOptions},
+    io,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        unix::ffi::OsStrExt,
+    },
+    path::Path,
+    process::ExitCode,
+    ptr,
+};
+
+unsafe extern "C" {
+    fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+    fn mmap(
+        address: *mut c_void,
+        length: usize,
+        protection: c_int,
+        flags: c_int,
+        fd: c_int,
+        offset: i64,
+    ) -> *mut c_void;
+    fn munmap(address: *mut c_void, length: usize) -> c_int;
+    fn poll(fds: *mut pollfd, count: c_ulong, timeout: c_int) -> c_int;
+    fn sysconf(name: c_int) -> c_long;
+}
+
+#[derive(Default)]
+struct Report {
+    open_drm: bool,
+    version: bool,
+    client_caps: bool,
+    resources: bool,
+    connector: bool,
+    dumb_fb: bool,
+    dev_info: bool,
+    dmabuf_fence_supported: bool,
+    gem_nvkms: bool,
+    prime_dmabuf: bool,
+    gem_usermem: bool,
+    semsurf_sync: bool,
+    dpy_conn_roundtrip: bool,
+    crtc_crc32: bool,
+    unique_id: bool,
+    modeset_ioctl: bool,
+    driver_name: Vec<u8>,
+    modeset_path: Vec<u8>,
+    gpu_id: u32,
+    count_crtcs: u32,
+    count_connectors: u32,
+    count_encoders: u32,
+    count_modes: u32,
+    first_crtc_id: u32,
+    first_connector_id: u32,
+    dpy_id: u32,
+    unique_id_1: u64,
+    unique_id_2: u64,
+}
+
+impl Report {
+    fn checks(&self) -> [(&'static str, bool); 16] {
+        [
+            ("open_drm", self.open_drm),
+            ("version", self.version),
+            ("client_caps", self.client_caps),
+            ("resources", self.resources),
+            ("connector", self.connector),
+            ("dumb_fb", self.dumb_fb),
+            ("dev_info", self.dev_info),
+            ("dmabuf_fence_supported", self.dmabuf_fence_supported),
+            ("gem_nvkms", self.gem_nvkms),
+            ("prime_dmabuf", self.prime_dmabuf),
+            ("gem_usermem", self.gem_usermem),
+            ("semsurf_sync", self.semsurf_sync),
+            ("dpy_conn_roundtrip", self.dpy_conn_roundtrip),
+            ("crtc_crc32", self.crtc_crc32),
+            ("unique_id", self.unique_id),
+            ("modeset_ioctl", self.modeset_ioctl),
+        ]
+    }
+
+    fn print(&self, path: &Path) -> bool {
+        let checks = self.checks();
+        let passed = checks.iter().all(|(_, ok)| *ok);
+        print!(
+            concat!(
+                "{{\"passed\": {}, \"drm_path\": {}, \"driver_name\": {}, \"modeset_path\": {}, ",
+                "\"gpu_id\": {}, \"counts\": {{\"crtcs\": {}, \"connectors\": {}, \"encoders\": {}, \"modes\": {}}}, ",
+                "\"dpy_id\": {}, \"unique_ids\": [{}, {}], \"checks\": {{"
+            ),
+            passed, json_string(path.as_os_str().as_bytes()), json_string(&self.driver_name),
+            json_string(&self.modeset_path), self.gpu_id, self.count_crtcs, self.count_connectors,
+            self.count_encoders, self.count_modes, self.dpy_id, self.unique_id_1, self.unique_id_2,
+        );
+        for (index, (name, ok)) in checks.into_iter().enumerate() {
+            if index != 0 {
+                print!(", ");
+            }
+            print!("\"{name}\": {ok}");
+        }
+        println!("}}}}");
+        passed
+    }
+}
+
+fn json_string(bytes: &[u8]) -> String {
+    let mut out = String::from("\"");
+    for &byte in bytes {
+        match byte {
+            b'"' | b'\\' => {
+                out.push('\\');
+                out.push(byte.into());
+            }
+            0x20..=0x7e => out.push(byte.into()),
+            _ => write!(&mut out, "\\u{byte:04x}").expect("string write"),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn open_device(path: &Path) -> Option<File> {
+    OpenOptions::new().read(true).write(true).open(path).ok()
+}
+
+fn send<T>(fd: RawFd, request: c_ulong, value: &mut T) -> i32 {
+    debug_assert_eq!(((request >> 16) & 0x3fff) as usize, size_of::<T>());
+    unsafe { ioctl(fd, request, ptr::from_mut(value)) }
+}
+
+fn call<T>(fd: RawFd, request: c_ulong, value: &mut T) -> Option<()> {
+    require(send(fd, request, value) == 0)
+}
+
+fn require(condition: bool) -> Option<()> {
+    condition.then_some(())
+}
+
+fn address<T>(value: *mut T) -> u64 {
+    value.expose_provenance() as u64
+}
+
+fn descriptor(fd: RawFd) -> Option<OwnedFd> {
+    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn c_bytes<const N: usize>(data: &[core::ffi::c_char; N]) -> &[u8] {
+    let length = data.iter().position(|&b| b == 0).unwrap_or(N);
+    unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), length) }
+}
+
+fn check_version(fd: RawFd, report: &mut Report) -> Option<()> {
+    let mut name = [0; 64];
+    let mut date = [0; 64];
+    let mut desc = [0; 128];
+    let mut version = drm_version {
+        name: name.as_mut_ptr(),
+        name_len: (name.len() - 1) as _,
+        date: date.as_mut_ptr(),
+        date_len: (date.len() - 1) as _,
+        desc: desc.as_mut_ptr(),
+        desc_len: (desc.len() - 1) as _,
+        ..Default::default()
+    };
+    call(fd, DRM_IOCTL_VERSION, &mut version)?;
+    name[(version.name_len as usize).min(name.len() - 1)] = 0;
+    report.driver_name = c_bytes(&name).to_vec();
+    require(matches!(
+        report.driver_name.as_slice(),
+        b"nvidia-drm" | b"nvidia-rs-drm"
+    ))
+}
+
+fn check_client_caps(fd: RawFd) -> Option<()> {
+    for capability in [DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_CLIENT_CAP_ATOMIC].map(u64::from) {
+        call(
+            fd,
+            DRM_IOCTL_SET_CLIENT_CAP,
+            &mut drm_set_client_cap {
+                capability,
+                value: 1,
+            },
+        )?;
+        let mut caps = drm_nvidia_get_client_capability_params {
+            capability,
+            value: 0,
+        };
+        call(fd, DRM_IOCTL_NVIDIA_GET_CLIENT_CAPABILITY, &mut caps)?;
+        require(caps.value == 1)?;
+    }
+    Some(())
+}
+
+fn connector_edid(fd: RawFd, props: &[u32], values: &[u64]) -> Option<()> {
+    const EDID_HEADER: [u8; 8] = [0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0];
+    let mut bytes = [0u8; 2048];
+
+    for (&prop_id, &value) in props.iter().zip(values) {
+        let mut prop = drm_mode_get_property {
+            prop_id,
+            ..Default::default()
+        };
+        if call(fd, DRM_IOCTL_MODE_GETPROPERTY, &mut prop).is_none()
+            || c_bytes(&prop.name) != b"EDID"
+        {
+            continue;
+        }
+        let mut blob = drm_mode_get_blob {
+            blob_id: value as u32,
+            ..Default::default()
+        };
+        require(blob.blob_id != 0)?;
+        call(fd, DRM_IOCTL_MODE_GETPROPBLOB, &mut blob)?;
+        let len = blob.length as usize;
+        require((128..=bytes.len()).contains(&len) && len % 128 == 0)?;
+        blob.data = address(bytes.as_mut_ptr());
+        call(fd, DRM_IOCTL_MODE_GETPROPBLOB, &mut blob)?;
+        require(blob.length as usize == len && bytes.starts_with(&EDID_HEADER))?;
+        return require(
+            bytes[..len]
+                .chunks_exact(128)
+                .all(|block| block.iter().copied().fold(0u8, u8::wrapping_add) == 0),
+        );
+    }
+    None
+}
+
+fn resources_and_connector(fd: RawFd, report: &mut Report) -> Option<()> {
+    let mut res = drm_mode_card_res::default();
+    call(fd, DRM_IOCTL_MODE_GETRESOURCES, &mut res)?;
+    report.count_crtcs = res.count_crtcs;
+    report.count_connectors = res.count_connectors;
+    report.count_encoders = res.count_encoders;
+    require(res.count_crtcs >= 1 && res.count_connectors >= 1 && res.count_encoders >= 1)?;
+
+    let (mut fbs, mut crtcs, mut connectors, mut encoders) =
+        ([0u32; 32], [0u32; 32], [0u32; 32], [0u32; 32]);
+    res.fb_id_ptr = address(fbs.as_mut_ptr());
+    res.crtc_id_ptr = address(crtcs.as_mut_ptr());
+    res.connector_id_ptr = address(connectors.as_mut_ptr());
+    res.encoder_id_ptr = address(encoders.as_mut_ptr());
+    res.count_fbs = res.count_fbs.min(fbs.len() as u32);
+    res.count_crtcs = res.count_crtcs.min(crtcs.len() as u32);
+    res.count_connectors = res.count_connectors.min(connectors.len() as u32);
+    res.count_encoders = res.count_encoders.min(encoders.len() as u32);
+    call(fd, DRM_IOCTL_MODE_GETRESOURCES, &mut res)?;
+    require(crtcs[0] != 0 && connectors[0] != 0)?;
+    report.first_crtc_id = crtcs[0];
+    report.first_connector_id = connectors[0];
+    report.resources = true;
+
+    let mut conn = drm_mode_get_connector {
+        connector_id: report.first_connector_id,
+        ..Default::default()
+    };
+    call(fd, DRM_IOCTL_MODE_GETCONNECTOR, &mut conn)?;
+    report.count_modes = conn.count_modes;
+    require(conn.count_modes >= 1)?;
+    let mut modes = [drm_mode_modeinfo::default(); 64];
+    let mut props = [0u32; 32];
+    let mut values = [0u64; 32];
+    let mut encoders = [0u32; 16];
+    conn.modes_ptr = address(modes.as_mut_ptr());
+    conn.props_ptr = address(props.as_mut_ptr());
+    conn.prop_values_ptr = address(values.as_mut_ptr());
+    conn.encoders_ptr = address(encoders.as_mut_ptr());
+    conn.count_modes = conn.count_modes.min(modes.len() as u32);
+    conn.count_props = conn.count_props.min(props.len() as u32);
+    conn.count_encoders = conn.count_encoders.min(encoders.len() as u32);
+    call(fd, DRM_IOCTL_MODE_GETCONNECTOR, &mut conn)?;
+    require(conn.count_modes >= 1 && modes[0].hdisplay != 0 && modes[0].vdisplay != 0)?;
+    let count = conn.count_props as usize;
+    connector_edid(fd, props.get(..count)?, values.get(..count)?)?;
+    report.connector = true;
+    Some(())
+}
+
+struct Mapping {
+    start: *mut u8,
+    bytes: usize,
+}
+
+impl Mapping {
+    fn new(bytes: usize, flags: u32, fd: RawFd, offset: u64) -> Option<Self> {
+        let start = unsafe {
+            mmap(
+                ptr::null_mut(),
+                bytes,
+                (PROT_READ | PROT_WRITE) as c_int,
+                flags as c_int,
+                fd,
+                offset as i64,
+            )
+        };
+        (start.addr() != usize::MAX).then(|| Self {
+            start: start.cast(),
+            bytes,
+        })
+    }
+
+    fn round_trip(&self, expected: [u32; 2]) -> Option<()> {
+        require(self.bytes >= size_of_val(&expected))?;
+        let words = self.start.cast::<u32>();
+        unsafe {
+            words.write_volatile(expected[0]);
+            words.add(1).write_volatile(expected[1]);
+            require([words.read_volatile(), words.add(1).read_volatile()] == expected)
+        }
+    }
+
+    fn fill(&self, byte: u8) {
+        unsafe { self.start.write_bytes(byte, self.bytes) };
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        unsafe { munmap(self.start.cast(), self.bytes) };
+    }
+}
+
+struct Dumb {
+    fd: RawFd,
+    info: drm_mode_create_dumb,
+}
+
+impl Dumb {
+    fn create(fd: RawFd, width: u32, height: u32) -> Option<Self> {
+        let mut info = drm_mode_create_dumb {
+            width,
+            height,
+            bpp: 32,
+            ..Default::default()
+        };
+        call(fd, DRM_IOCTL_MODE_CREATE_DUMB, &mut info)?;
+        Some(Self { fd, info })
+    }
+
+    fn destroy(&mut self) -> Option<()> {
+        let handle = std::mem::take(&mut self.info.handle);
+        call(
+            self.fd,
+            DRM_IOCTL_MODE_DESTROY_DUMB,
+            &mut drm_mode_destroy_dumb { handle },
+        )
+    }
+
+    fn map(&self) -> Option<Mapping> {
+        let mut req = drm_mode_map_dumb {
+            handle: self.info.handle,
+            ..Default::default()
+        };
+        call(self.fd, DRM_IOCTL_MODE_MAP_DUMB, &mut req)?;
+        Mapping::new(
+            usize::try_from(self.info.size).ok()?,
+            MAP_SHARED,
+            self.fd,
+            req.offset,
+        )
+    }
+
+    fn framebuffer(&self) -> Option<Framebuffer> {
+        let mut fb = drm_mode_fb_cmd2 {
+            width: self.info.width,
+            height: self.info.height,
+            pixel_format: NV_DRM_FORMAT_XRGB8888,
+            handles: [self.info.handle, 0, 0, 0],
+            pitches: [self.info.pitch, 0, 0, 0],
+            ..Default::default()
+        };
+        call(self.fd, DRM_IOCTL_MODE_ADDFB2, &mut fb)?;
+        Some(Framebuffer {
+            fd: self.fd,
+            id: fb.fb_id,
+        })
+    }
+}
+
+impl Drop for Dumb {
+    fn drop(&mut self) {
+        if self.info.handle != 0 {
+            let _ = self.destroy();
+        }
+    }
+}
+
+struct Framebuffer {
+    fd: RawFd,
+    id: u32,
+}
+
+impl Framebuffer {
+    fn remove(&mut self) -> Option<()> {
+        let mut id = std::mem::take(&mut self.id);
+        call(self.fd, DRM_IOCTL_MODE_RMFB, &mut id)
+    }
+}
+
+impl Drop for Framebuffer {
+    fn drop(&mut self) {
+        if self.id != 0 {
+            let _ = self.remove();
+        }
+    }
+}
+
+fn check_vblank(fd: RawFd, report: &Report) -> Option<()> {
+    let mut modes = [drm_mode_modeinfo::default(); 64];
+    let mut connector = drm_mode_get_connector {
+        connector_id: report.first_connector_id,
+        ..Default::default()
+    };
+    call(fd, DRM_IOCTL_MODE_GETCONNECTOR, &mut connector)?;
+    require((1..=modes.len() as u32).contains(&connector.count_modes))?;
+    connector.modes_ptr = address(modes.as_mut_ptr());
+    connector.count_props = 0;
+    connector.count_encoders = 0;
+    call(fd, DRM_IOCTL_MODE_GETCONNECTOR, &mut connector)?;
+    require((1..=modes.len() as u32).contains(&connector.count_modes))?;
+
+    let mode = modes[0];
+    let dumb = Dumb::create(fd, u32::from(mode.hdisplay), u32::from(mode.vdisplay))?;
+    let fb = dumb.framebuffer()?;
+    let mut connector_id = report.first_connector_id;
+    let mut crtc = drm_mode_crtc {
+        crtc_id: report.first_crtc_id,
+        mode_valid: 1,
+        count_connectors: 1,
+        set_connectors_ptr: address(&raw mut connector_id),
+        fb_id: fb.id,
+        mode,
+        ..Default::default()
+    };
+    call(fd, DRM_IOCTL_MODE_SETCRTC, &mut crtc)?;
+
+    // The reply variant initializes the entire union, including the request's signal slot.
+    let mut first = drm_wait_vblank {
+        reply: drm_wait_vblank_reply {
+            type_: DRM_VBLANK_RELATIVE,
+            ..Default::default()
+        },
+    };
+    let mut next = drm_wait_vblank {
+        reply: drm_wait_vblank_reply {
+            type_: DRM_VBLANK_RELATIVE,
+            sequence: 2,
+            ..Default::default()
+        },
+    };
+    let ok = call(fd, DRM_IOCTL_WAIT_VBLANK, &mut first).is_some()
+        && call(fd, DRM_IOCTL_WAIT_VBLANK, &mut next).is_some()
+        && unsafe { next.reply.sequence.wrapping_sub(first.reply.sequence) >= 2 };
+
+    crtc.fb_id = 0;
+    crtc.mode_valid = 0;
+    crtc.count_connectors = 0;
+    crtc.set_connectors_ptr = 0;
+    call(fd, DRM_IOCTL_MODE_SETCRTC, &mut crtc)?;
+    require(ok)
+}
+
+fn check_dumb_fb(fd: RawFd) -> Option<()> {
+    let mut dumb = Dumb::create(fd, 256, 256)?;
+    require(dumb.info.handle != 0 && dumb.info.pitch >= 256 * 4 && dumb.info.size != 0)?;
+    dumb.map()?.round_trip([0xdeadbeef, 0x12345678])?;
+    let mut fb = dumb.framebuffer()?;
+    require(fb.id != 0)?;
+    fb.remove()?;
+    dumb.destroy()
+}
+
+fn check_dev_info(fd: RawFd, report: &mut Report) -> Option<()> {
+    let mut info = drm_nvidia_get_dev_info_params::default();
+    call(fd, DRM_IOCTL_NVIDIA_GET_DEV_INFO, &mut info)?;
+    report.gpu_id = info.gpu_id;
+    require(info.supports_alloc == 1 && info.supports_sync_fd == 1 && info.supports_semsurf == 1)
+}
+
+fn check_dmabuf_and_fence_supported(fd: RawFd) -> bool {
+    unsafe {
+        ioctl(
+            fd,
+            DRM_IOCTL_NVIDIA_DMABUF_SUPPORTED,
+            ptr::null_mut::<c_void>(),
+        ) == 0
+            && ioctl(
+                fd,
+                DRM_IOCTL_NVIDIA_FENCE_SUPPORTED,
+                ptr::null_mut::<c_void>(),
+            ) == 0
+    }
+}
+
+fn check_fence(fd: &OwnedFd, timeout: i32, status: i32) -> Option<()> {
+    let mut poll_fd = pollfd {
+        fd: fd.as_raw_fd(),
+        events: POLLIN as i16,
+        revents: 0,
+    };
+    require(unsafe { poll(&mut poll_fd, 1, timeout) } == i32::from(status != 0))?;
+    let mut info = sync_file_info::default();
+    call(fd.as_raw_fd(), SYNC_IOC_FILE_INFO, &mut info)?;
+    require(info.status == status)
+}
+
+struct Gem {
+    fd: RawFd,
+    handle: u32,
+}
+
+impl Gem {
+    fn nvkms(fd: RawFd, size: u64) -> Option<Self> {
+        let mut alloc = drm_nvidia_gem_alloc_nvkms_memory_params {
+            memory_size: size,
+            ..Default::default()
+        };
+        call(fd, DRM_IOCTL_NVIDIA_GEM_ALLOC_NVKMS_MEMORY, &mut alloc)?;
+        require(alloc.handle != 0)?;
+        Some(Self {
+            fd,
+            handle: alloc.handle,
+        })
+    }
+
+    fn prime(&self) -> Option<OwnedFd> {
+        let mut req = drm_prime_handle {
+            handle: self.handle,
+            flags: DRM_CLOEXEC | DRM_RDWR,
+            fd: -1,
+        };
+        call(self.fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &mut req)?;
+        descriptor(req.fd)
+    }
+
+    fn identify(&self, expected: u32) -> Option<()> {
+        let mut req = drm_nvidia_gem_identify_object_params {
+            handle: self.handle,
+            ..Default::default()
+        };
+        call(self.fd, DRM_IOCTL_NVIDIA_GEM_IDENTIFY_OBJECT, &mut req)?;
+        require(req.object_type == expected)
+    }
+}
+
+impl Drop for Gem {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            let _ = call(
+                self.fd,
+                DRM_IOCTL_GEM_CLOSE,
+                &mut drm_gem_close {
+                    handle: self.handle,
+                    pad: 0,
+                },
+            );
+        }
+    }
+}
+
+fn allocate_fence(fd: RawFd, handle: u32, ms: u32, value: u64) -> Option<OwnedFd> {
+    let mut req = drm_nvidia_semsurf_fence_create_params {
+        fence_context_handle: handle,
+        timeout_value_ms: ms,
+        wait_value: value,
+        fd: -1,
+        ..Default::default()
+    };
+    call(fd, DRM_IOCTL_NVIDIA_SEMSURF_FENCE_CREATE, &mut req)?;
+    descriptor(req.fd)
+}
+
+fn check_gem_nvkms_prime_and_semsurf(fd: RawFd, report: &mut Report) -> Option<()> {
+    const SIZE: usize = 65536;
+    let nvkms = Gem::nvkms(fd, SIZE as u64)?;
+    let mut map = drm_nvidia_gem_map_offset_params {
+        handle: nvkms.handle,
+        ..Default::default()
+    };
+    call(fd, DRM_IOCTL_NVIDIA_GEM_MAP_OFFSET, &mut map)?;
+    Mapping::new(SIZE, MAP_SHARED, fd, map.offset)?.round_trip([0xcafebabe, 0xdeadbeef])?;
+    nvkms.identify(0)?;
+
+    let mut export_id = 0u64;
+    let mut export = drm_nvidia_gem_export_nvkms_memory_params {
+        handle: nvkms.handle,
+        nvkms_params_ptr: address(&raw mut export_id),
+        nvkms_params_size: size_of_val(&export_id) as u64,
+        ..Default::default()
+    };
+    call(fd, DRM_IOCTL_NVIDIA_GEM_EXPORT_NVKMS_MEMORY, &mut export)?;
+    require(export_id != 0)?;
+    let mut import = drm_nvidia_gem_import_nvkms_memory_params {
+        mem_size: SIZE as u64,
+        nvkms_params_ptr: address(&raw mut export_id),
+        nvkms_params_size: size_of_val(&export_id) as u64,
+        ..Default::default()
+    };
+    call(fd, DRM_IOCTL_NVIDIA_GEM_IMPORT_NVKMS_MEMORY, &mut import)?;
+    require(import.handle != 0)?;
+    let _imported = Gem {
+        fd,
+        handle: import.handle,
+    };
+    report.gem_nvkms = true;
+
+    let dmabuf = nvkms.prime()?;
+    let mut prime_import = drm_prime_handle {
+        fd: dmabuf.as_raw_fd(),
+        ..Default::default()
+    };
+    call(fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &mut prime_import)?;
+    require(prime_import.handle != 0)?;
+    let _prime = (prime_import.handle != nvkms.handle).then(|| Gem {
+        fd,
+        handle: prime_import.handle,
+    });
+    drop(dmabuf);
+    report.prime_dmabuf = true;
+
+    let mut context = drm_nvidia_semsurf_fence_ctx_create_params::default();
+    call(fd, DRM_IOCTL_NVIDIA_SEMSURF_FENCE_CTX_CREATE, &mut context)?;
+    require(context.handle != 0)?;
+    let _fence_context = Gem {
+        fd,
+        handle: context.handle,
+    };
+    let signaled = allocate_fence(fd, context.handle, 100, 0)?;
+    let mut attach = drm_nvidia_semsurf_fence_attach_params {
+        handle: nvkms.handle,
+        fence_context_handle: context.handle,
+        timeout_value_ms: 100,
+        ..Default::default()
+    };
+    call(fd, DRM_IOCTL_NVIDIA_SEMSURF_FENCE_ATTACH, &mut attach)?;
+
+    let pending = allocate_fence(fd, context.handle, 2000, 1)?;
+    check_fence(&pending, 0, 0)?;
+    let mut wait = drm_nvidia_semsurf_fence_wait_params {
+        fence_context_handle: context.handle,
+        fd: signaled.as_raw_fd(),
+        pre_wait_value: 0,
+        post_wait_value: 1,
+    };
+    call(fd, DRM_IOCTL_NVIDIA_SEMSURF_FENCE_WAIT, &mut wait)?;
+    check_fence(&pending, 1000, 1)?;
+    drop(pending);
+
+    // No producer writes value 2, so the pending fence must time out.
+    let timeout = allocate_fence(fd, context.handle, 40, 2)?;
+    check_fence(&timeout, 1000, -(ETIMEDOUT as i32))?;
+    drop(signaled);
+    report.semsurf_sync = true;
+    Some(())
+}
+
+fn check_gem_usermem(fd: RawFd) -> Option<()> {
+    let page = unsafe { sysconf(_SC_PAGESIZE) };
+    let size = if page > 0 { page as usize * 4 } else { 16384 };
+    let buffer = Mapping::new(size, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)?;
+    buffer.fill(0x5a);
+
+    let mut import = drm_nvidia_gem_import_userspace_memory_params {
+        size: size as u64,
+        address: address(buffer.start),
+        handle: 0,
+    };
+    call(
+        fd,
+        DRM_IOCTL_NVIDIA_GEM_IMPORT_USERSPACE_MEMORY,
+        &mut import,
+    )?;
+    require(import.handle != 0)?;
+    let gem = Gem {
+        fd,
+        handle: import.handle,
+    };
+    gem.identify(2)
+}
+
+fn check_dpy_conn_roundtrip(fd: RawFd, report: &mut Report) -> Option<()> {
+    require(report.first_connector_id != 0)?;
+    let mut to_dpy = drm_nvidia_get_dpy_id_for_connector_id_params {
+        connector_id: report.first_connector_id,
+        dpy_id: 0,
+    };
+    call(
+        fd,
+        DRM_IOCTL_NVIDIA_GET_DPY_ID_FOR_CONNECTOR_ID,
+        &mut to_dpy,
+    )?;
+    require(to_dpy.dpy_id != 0)?;
+    report.dpy_id = to_dpy.dpy_id;
+    let mut to_conn = drm_nvidia_get_connector_id_for_dpy_id_params {
+        dpy_id: to_dpy.dpy_id,
+        connector_id: 0,
+    };
+    call(
+        fd,
+        DRM_IOCTL_NVIDIA_GET_CONNECTOR_ID_FOR_DPY_ID,
+        &mut to_conn,
+    )?;
+    require(to_conn.connector_id == report.first_connector_id)
+}
+
+fn check_crtc_crc32(fd: RawFd, crtc_id: u32) -> Option<()> {
+    require(crtc_id != 0)?;
+    let mut v1 = drm_nvidia_get_crtc_crc32_params {
+        crtc_id,
+        ..Default::default()
+    };
+    let mut v2 = drm_nvidia_get_crtc_crc32_v2_params {
+        crtc_id,
+        ..Default::default()
+    };
+    call(fd, DRM_IOCTL_NVIDIA_GET_CRTC_CRC32, &mut v1)?;
+    call(fd, DRM_IOCTL_NVIDIA_GET_CRTC_CRC32_V2, &mut v2)?;
+    require(
+        v2.crc32.compositor_crc32.supported == 1
+            && v2.crc32.raster_generator_crc32.supported == 1
+            && v2.crc32.output_crc32.supported == 1
+            && v2.crc32.compositor_crc32.value == v1.crc32,
+    )
+}
+
+fn check_unique_id(fd: RawFd, path: &Path, report: &mut Report) -> Option<()> {
+    fn query(fd: RawFd) -> Option<u64> {
+        let mut value = drm_nvidia_get_drm_file_unique_id_params::default();
+        call(fd, DRM_IOCTL_NVIDIA_GET_DRM_FILE_UNIQUE_ID, &mut value)?;
+        Some(value.id)
+    }
+
+    let first = query(fd)?;
+    let repeated = query(fd)?;
+    require(first != 0 && first == repeated)?;
+    let second = query(open_device(path)?.as_raw_fd())?;
+    report.unique_id_1 = first;
+    report.unique_id_2 = second;
+    require(second != 0 && second != first)
+}
+
+fn nvkms<T>(fd: RawFd, cmd: u32, payload: &mut T) -> io::Result<()> {
+    let mut request = nv_rs_nvkms_ioctl_params {
+        cmd,
+        size: size_of::<T>() as u32,
+        address: address(ptr::from_mut(payload)),
+    };
+    match send(fd, NVKMS_IOCTL_IOWR, &mut request) {
+        0 => Ok(()),
+        -1 => Err(io::Error::last_os_error()),
+        result => Err(io::Error::other(format!(
+            "unexpected NVKMS ioctl result {result}"
+        ))),
+    }
+}
+
+fn read_u32(payload: &[u8], offset: usize) -> u32 {
+    u32::from_ne_bytes(payload[offset..][..4].try_into().expect("u32 field"))
+}
+
+fn allocate_modeset_device(fd: RawFd, gpu_id: u32) -> Option<u32> {
+    let mut payload = [0; 1512];
+    let version = b"580.178.04\0";
+    payload[..version.len()].copy_from_slice(version);
+    payload[32..36].copy_from_slice(&gpu_id.to_ne_bytes());
+    payload[624..628].copy_from_slice(&u32::MAX.to_ne_bytes());
+    nvkms(fd, 0, &mut payload).ok()?;
+    let device = read_u32(&payload, 628);
+    (read_u32(&payload, 624) == 0 && device != 0).then_some(device)
+}
+
+fn check_surface_grant(
+    owner: RawFd,
+    path: &Path,
+    gpu_id: u32,
+    device: u32,
+    surface: u32,
+) -> Option<()> {
+    let grant_file = open_device(path)?;
+    let peer_file = open_device(path)?;
+    let peer = peer_file.as_raw_fd();
+    let grant = grant_file.as_raw_fd();
+    let peer_device = allocate_modeset_device(peer, gpu_id)?;
+    let mut grant_payload = [device, surface, grant as u32, 0];
+    nvkms(owner, 19, &mut grant_payload).ok()?;
+    require(nvkms(grant, 19, &mut grant_payload).err()?.raw_os_error() == Some(EINVAL as i32))?;
+
+    let mut acquire = [grant as u32, 0, 0];
+    nvkms(peer, 20, &mut acquire).ok()?;
+    require(acquire[1] == peer_device && acquire[2] != 0)?;
+    nvkms(peer, 21, &mut [acquire[1], acquire[2], 0]).ok()
+}
+
+fn check_modeset_ioctl(
+    drm_fd: RawFd,
+    override_path: Option<&Path>,
+    report: &mut Report,
+) -> Option<()> {
+    let defaults = [
+        Path::new("/dev/nvidia-rs-modeset"),
+        Path::new("/dev/nvidia-modeset"),
+    ];
+    let (path, modeset) = override_path
+        .as_slice()
+        .iter()
+        .copied()
+        .chain(defaults.into_iter().filter(|_| override_path.is_none()))
+        .find_map(|path| open_device(path).map(|file| (path, file)))?;
+    let path_bytes = path.as_os_str().as_bytes();
+    report.modeset_path = path_bytes[..path_bytes.len().min(63)].to_vec();
+    let modeset_path = Path::new(OsStr::from_bytes(&report.modeset_path));
+    let fd = modeset.as_raw_fd();
+    let device = allocate_modeset_device(fd, report.gpu_id)?;
+
+    const WIDTH: u32 = 64;
+    const HEIGHT: u32 = 64;
+    const PITCH: u32 = 256;
+    const SIZE: u64 = PITCH as u64 * HEIGHT as u64;
+    let gem = Gem::nvkms(drm_fd, SIZE)?;
+    let prime = gem.prime()?;
+    let result = (|| {
+        // Register a single-plane, pitch-linear ARGB8888 surface backed by the dma-buf.
+        let mut payload = [0; 152];
+        payload[..4].copy_from_slice(&device.to_ne_bytes());
+        payload[4] = 1;
+        payload[16..20].copy_from_slice(&prime.as_raw_fd().to_ne_bytes());
+        payload[32..36].copy_from_slice(&PITCH.to_ne_bytes());
+        payload[40..48].copy_from_slice(&SIZE.to_ne_bytes());
+        payload[112..116].copy_from_slice(&WIDTH.to_ne_bytes());
+        payload[116..120].copy_from_slice(&HEIGHT.to_ne_bytes());
+        payload[120..124].copy_from_slice(&1_u32.to_ne_bytes());
+        payload[124..128].copy_from_slice(&4_u32.to_ne_bytes());
+        nvkms(fd, 17, &mut payload).ok()?;
+        let surface = read_u32(&payload, 144);
+        require(surface != 0)?;
+        check_surface_grant(fd, modeset_path, report.gpu_id, device, surface)?;
+        nvkms(fd, 18, &mut [device, surface, 0, 0]).ok()?;
+        nvkms(fd, 1, &mut [device, 0]).ok()?;
+        require(nvkms(fd, 0, &mut [0_u8; 64]).err()?.raw_os_error() == Some(EINVAL as i32))
+    })();
+    drop(modeset);
+    drop(prime);
+    drop(gem);
+    result
+}
+
+fn inspect_drm(path: &Path, modeset_path: Option<&Path>, report: &mut Report) -> Option<()> {
+    let file = open_device(path)?;
+    let fd = file.as_raw_fd();
+    report.open_drm = true;
+    report.version = check_version(fd, report).is_some();
+    report.client_caps = check_client_caps(fd).is_some();
+    let _ = resources_and_connector(fd, report);
+    if env::var_os("NV_RS_TEST_VBLANK").is_some() {
+        report.connector = report.connector && check_vblank(fd, report).is_some();
+        eprintln!(
+            "NV_RS_VIRTUAL_VBLANK_{}",
+            if report.connector { "OK" } else { "FAIL" }
+        );
+    }
+    report.dumb_fb = check_dumb_fb(fd).is_some();
+    report.dev_info = check_dev_info(fd, report).is_some();
+    report.dmabuf_fence_supported = check_dmabuf_and_fence_supported(fd);
+    let _ = check_gem_nvkms_prime_and_semsurf(fd, report);
+    report.gem_usermem = check_gem_usermem(fd).is_some();
+    report.dpy_conn_roundtrip = check_dpy_conn_roundtrip(fd, report).is_some();
+    report.crtc_crc32 = check_crtc_crc32(fd, report.first_crtc_id).is_some();
+    report.unique_id = check_unique_id(fd, path, report).is_some();
+    report.modeset_ioctl = check_modeset_ioctl(fd, modeset_path, report).is_some();
+    Some(())
+}
+
+fn main() -> ExitCode {
+    let mut args = env::args_os().skip(1);
+    let drm = args.next().filter(|path| !path.is_empty());
+    let modeset = args.next().filter(|path| !path.is_empty());
+    let path = drm
+        .as_deref()
+        .map_or(Path::new("/dev/dri/card0"), Path::new);
+    let mut report = Report::default();
+    let _ = inspect_drm(path, modeset.as_deref().map(Path::new), &mut report);
+    if report.print(path) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
