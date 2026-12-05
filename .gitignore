@@ -41,3 +41,4 @@ __pycache__/
 /kernel-open/uvm_bridge/uvm_bindings.rs
 /kernel-open/modeset_bridge/nv_bridge_abi_types.c
 /kernel-open/uvm_bridge/nv_bridge_abi_types.c
+/kernel-open/*_bridge/nv_bridge_selected_exports.rs

@@ -332,23 +332,9 @@ core::arch::global_asm!(
 );
 
 #[cfg(nv_rs_bridge_classic_exports)]
-core::arch::global_asm!(
-    ".pushsection __ksymtab_strings,\"aMS\",%progbits,1",
-    "__kstrtab_nvidia_get_rm_ops:",
-    ".asciz \"nvidia_get_rm_ops\"",
-    "__kstrtabns_nvidia_get_rm_ops:",
-    ".asciz \"\"",
-    ".popsection",
-);
+#[macro_use]
+#[path = "../bridge_classic_exports.rs"]
+mod classic_exports;
 
-// Older modpost reads the PREL32 ksymtab entry directly from the object.
 #[cfg(nv_rs_bridge_classic_exports)]
-core::arch::global_asm!(
-    ".pushsection \"___ksymtab+nvidia_get_rm_ops\",\"a\"",
-    ".balign 4",
-    "__ksymtab_nvidia_get_rm_ops:",
-    ".long nvidia_get_rm_ops - .",
-    ".long __kstrtab_nvidia_get_rm_ops - .",
-    ".long __kstrtabns_nvidia_get_rm_ops - .",
-    ".popsection",
-);
+export_classic_symbol!(nvidia_get_rm_ops);

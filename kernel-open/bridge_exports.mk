@@ -3,10 +3,8 @@
 nv_rs_bridge_modern_exports := $(shell grep -ls '__EXPORT_SYMBOL_REF' $(srctree)/include/linux/export.h)
 # Kbuild with classic PREL32 exports and either genksyms CRC format.
 ifeq ($(CONFIG_HAVE_ARCH_PREL32_RELOCATIONS),y)
-ifneq ($(CONFIG_TRIM_UNUSED_KSYMS),y)
 nv_rs_bridge_classic_exports := $(shell grep -lsE '^(gen_symversions|cmd_modversions_c) *=' $(srctree)/scripts/Makefile.build)
 nv_rs_bridge_elf_crcs := $(shell grep -ls '^cmd_modversions_c *=' $(srctree)/scripts/Makefile.build)
-endif
 endif
 # FineIBT-BHI reads argument arity from the KCFI function prefix.
 nv_rs_bridge_kcfi_arity := $(if $(filter -fsanitize-kcfi-arity,$(CC_FLAGS_CFI)),-Zsanitizer-kcfi-arity)

@@ -49,39 +49,14 @@ macro_rules! export_uvm_symbol {
 }
 
 #[cfg(nv_rs_bridge_classic_exports)]
+#[macro_use]
+#[path = "../bridge_classic_exports.rs"]
+mod classic_exports;
+
+#[cfg(nv_rs_bridge_classic_exports)]
 macro_rules! export_uvm_symbol {
     ($name:ident) => {
-        core::arch::global_asm!(concat!(
-            ".pushsection __ksymtab_strings,\"aMS\",%progbits,1\n",
-            "__kstrtab_",
-            stringify!($name),
-            ":\n",
-            ".asciz \"",
-            stringify!($name),
-            "\"\n",
-            "__kstrtabns_",
-            stringify!($name),
-            ":\n",
-            ".asciz \"\"\n",
-            ".popsection\n",
-            ".pushsection \"___ksymtab+",
-            stringify!($name),
-            "\",\"a\"\n",
-            ".balign 4\n",
-            "__ksymtab_",
-            stringify!($name),
-            ":\n",
-            ".long ",
-            stringify!($name),
-            " - .\n",
-            ".long __kstrtab_",
-            stringify!($name),
-            " - .\n",
-            ".long __kstrtabns_",
-            stringify!($name),
-            " - .\n",
-            ".popsection\n",
-        ));
+        export_classic_symbol!($name);
     };
 }
 

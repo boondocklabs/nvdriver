@@ -38,7 +38,7 @@ endif
 ifneq ($(NV_RS_BRIDGE_ELF_CRC),)
 nv_rs_crc_record := __crc_.* =
 nv_rs_apply_bridge_crc = $(LD) $(KBUILD_LDFLAGS) -r -o $@.symvers.o $@ -T $@.symvers.tmp && \
-    mv -f $@.symvers.o $@ && rm -f $@.symvers.tmp
+    mv -f $@.symvers.o $@ && rm -f $@.symvers.tmp && { $(nv_rs_check_imports); }
 else
 nv_rs_crc_record := ^\#SYMVER
 nv_rs_apply_bridge_crc = cat $@.symvers.tmp >> $(dot-target).cmd && rm -f $@.symvers.tmp
@@ -46,11 +46,15 @@ endif
 
 nv_rs_write_bridge_crc = \
 	exports=$$($(NM) $@ | sed -n 's/.* __export_symbol_//p; s/.* __ksymtab_//p'); \
-	test -n "$$exports"; \
-	versions=$$($(nv_rs_bridge_versions)); \
-	test "$$(printf '%s\n' "$$exports" | wc -l)" = \
-		"$$(printf '%s\n' "$$versions" | grep -c '$(nv_rs_crc_record)')"; \
-	printf '%s\n' "$$versions" > $@.symvers.tmp
+	if [ -n "$$exports" ]; then \
+		versions=$$($(nv_rs_bridge_versions)); \
+		test "$$(printf '%s\n' "$$exports" | wc -l)" = \
+			"$$(printf '%s\n' "$$versions" | grep -c '$(nv_rs_crc_record)')"; \
+		printf '%s\n' "$$versions" > $@.symvers.tmp; \
+	else \
+		test -n "$(nv_rs_bridge_trim_exports)"; \
+		: > $@.symvers.tmp; \
+	fi
 
 # Kbuild compiles module-common.c after modpost. Its KCFI addressability
 # records must also be visible before modpost so it versions their imports.
@@ -76,6 +80,7 @@ quiet_cmd_nv_rs_versioned = $(quiet_cmd_rustc_o_rs)
 
 define rule_nv_rs_versioned
 	$(call cmd_and_fixdep,nv_rs_versioned)
+	$(nv_rs_bridge_gen_ksymdeps)
 	$(call cmd,gen_objtooldep)
 	$(Q)$(nv_rs_apply_bridge_crc)
 endef

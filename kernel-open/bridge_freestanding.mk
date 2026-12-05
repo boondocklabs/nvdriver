@@ -38,6 +38,24 @@ endif
 
 ifeq ($(nv_rs_bridge_modern_exports),)
 nv_rs_bridge_flags += --cfg nv_rs_bridge_classic_exports
+ifeq ($(CONFIG_TRIM_UNUSED_KSYMS),y)
+nv_rs_bridge_trim_exports := y
+nv_rs_bridge_flags += --cfg nv_rs_bridge_trim_exports
+targets += nv_bridge_selected_exports.rs
+export NV_RS_BRIDGE_SELECTED_EXPORTS := $(abspath $(obj)/nv_bridge_selected_exports.rs)
+
+# Follow the same autoksyms selection as Linux's classic EXPORT_SYMBOL.
+quiet_cmd_nv_rs_select_exports = BRIDGETRIM $@
+      cmd_nv_rs_select_exports = { printf '%s\n' 'macro_rules! nv_rs_bridge_export_selected {'; \
+            sed -nE 's/^\#define __KSYM_(nvUvmInterface[[:alnum:]_]*|nvidia_get_rm_ops|nv_vma_start_write)[[:space:]]+1$$/    (\1, $$body:item) => { $$body };/p' $<; \
+            printf '%s\n' '    ($$_name:ident, $$_body:item) => {};' '}'; } >$@
+
+$(obj)/nv_bridge_selected_exports.rs: $(objtree)/include/generated/autoksyms.h FORCE
+	$(call if_changed,nv_rs_select_exports)
+
+$(obj)/$(NV_RS_BRIDGE_OBJECT).o: $(obj)/nv_bridge_selected_exports.rs
+nv_rs_bridge_gen_ksymdeps = $(call cmd,gen_ksymdeps)
+endif
 endif
 
 ifneq ($(strip $(NV_RS_BRIDGE_SANITIZERS)),)
@@ -68,15 +86,21 @@ quiet_cmd_nv_rs_freestanding = RUSTC [M] $@
             --target $(nv_rs_bridge_target) \
             --crate-type lib -Copt-level=2 -Cpanic=abort -Crelocation-model=static \
             -Cjump-tables=no -Cforce-frame-pointers=yes $(nv_rs_bridge_flags) \
-            --emit=dep-info=$(depfile),obj=$@ $<; $(nv_rs_rust_depfile) $(nv_rs_check_imports) $(nv_rs_objtool)
+            --emit=dep-info=$(depfile),obj=$@ $<; $(nv_rs_rust_depfile) \
+            $(if $(NV_RS_BRIDGE_ELF_CRC),:,$(nv_rs_check_imports)) $(nv_rs_objtool)
 
 ifeq ($(CONFIG_MODVERSIONS),y)
 NV_RS_BRIDGE_COMPILE = $(cmd_nv_rs_freestanding)
 NV_RS_BRIDGE_ELF_CRC := $(if $(nv_rs_bridge_modern_exports),,$(nv_rs_bridge_elf_crcs))
+ifneq ($(NV_RS_BRIDGE_ELF_CRC),)
+nv_rs_bridge_flags += --cfg nv_rs_bridge_elf_crc_table
+nv_rs_bridge_flags += $(if $(filter y,$(CONFIG_MODULE_REL_CRCS)),--cfg nv_rs_bridge_relative_crcs)
+endif
 include $(src)/../bridge_crc.mk
 else
 define rule_nv_rs_freestanding
 	$(call cmd_and_fixdep,nv_rs_freestanding)
+	$(nv_rs_bridge_gen_ksymdeps)
 	$(call cmd,gen_objtooldep)
 endef
 

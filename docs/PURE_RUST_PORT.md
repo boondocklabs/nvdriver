@@ -409,6 +409,14 @@ PREEMPT_RT when enabled. A Linux 6.12 debug guest checked that the Rust
 bridge accepts a held write lock and emits the same recoverable
 warning as C when the test caller holds only the read lock.
 
+Classic PREL32 kernels can trim the Rust bridges' unused exports.
+Both bridges follow Kbuild's autoksyms selection and emit the dependency
+markers that trigger a rebuild when it changes. For older kernels such as
+Linux 5.15, Rust also supplies the ELF CRC table the module loader reads.
+Linux 5.15 and 6.1 guests matched all 81 selected export CRCs against C,
+checked a trimmed UVM symbol, and loaded and unloaded both bridges
+with every export trimmed. Restoring the selection restored the CRCs.
+
 ## RTX 2060 passthrough baseline
 
 Acer passed an RTX 2060 (TU106, 10de:1f08) through to a QEMU/KVM guest running
