@@ -15,8 +15,8 @@ core and Linux-facing layer on this one compiler version.
 
 The build still links C objects from `kernel-open/` into `nvidia_rs.ko`,
 `nvidia_rs_modeset.ko`, and `nvidia_rs_drm.ko`.
-The main C owners are `rmapi_node.c`, `gpu_owner.c`, `pci_adapter.c`,
-and the standalone modeset and DRM modules. These include
+The main C owners on Acer are `rmapi_node.c`, `gpu_owner.c`, and the
+standalone modeset and DRM modules. These include
 registration, file lifetime, locking, mmap, and hot-unplug behavior; they
 cannot be removed by changing Kbuild alone.
 
@@ -55,10 +55,9 @@ truncation, duplicate and malformed keys, and raw string reads. The prior C
 implementation remains an offline host fixture.
 
 The GSP Linux services now use Rust for module options, logging, clocks, PCI
-configuration and system information, and ACPI result decoding. The PCI owner
-still provides three Linux queries for task size, PCI domain, and primary
-display selection. QEMU exercises the PCI wire fields, clock selectors, ACPI
-buffer bounds, and writable route-trace parameter.
+configuration and system information, and ACPI result decoding. QEMU exercises
+the PCI wire fields, clock selectors, ACPI buffer bounds, and writable
+route-trace parameter.
 
 The coherent PCI DMA adapter now uses Rust for leases, token and slot
 ownership, mapping validation, and the Linux DMA barriers. QEMU checks live-slot
@@ -131,6 +130,14 @@ to the GPU owner and gives RMAPI its separate reference. The native callback
 tables cover system and runtime power management, shutdown and PCIe AER.
 The driver still registers without PCI module aliases.
 
+The x86-64 PCI adapter now uses Rust for lease references, PCI and runtime
+power ownership, streaming and coherent DMA mask policy, BAR apertures, ReBAR,
+and serialized and interrupt-context MMIO. It also supplies the GSP task-size,
+PCI domain, and primary-display queries. The EDU guest links the native
+adapter and checks BAR metadata, PCI configuration errors, runtime PM reference
+counts, DMA, and IRQ behavior. The C version remains for the host comparison
+fixtures and other architectures.
+
 ## RTX 2060 passthrough baseline
 
 Acer passed an RTX 2060 (TU106, 10de:1f08) through to a QEMU/KVM guest running
@@ -202,6 +209,12 @@ RTX 2060. UVM, the compiled CUDA kernel, and 64-page managed-memory checks
 passed before clean unload of module SHA-256
 `7f97e70b075b5f03a17141fa11f842e4cb982a24ef3475bf90e3ff53d67e2efe`.
 Physical PM and PCIe AER callback execution remain unverified.
+The x86-64 PCI adapter build passed a bidirectional BAR1 readback, UVM,
+the compiled CUDA kernel, and the 64-page managed-memory test in
+`vfio-pci-adapter`. The driver unloaded cleanly with module SHA-256
+`6a718e1b43466a0d49caa0dae623f82250d8d0fe38d78767d6911c600243c95c`.
+The EDU guests passed 220 assertions per IRQ mode with and without IOMMU.
+Live ReBAR resizing requires separate verification.
 
 ## Migration order
 

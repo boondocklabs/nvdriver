@@ -2,9 +2,11 @@
 # Included by kernel-open/Kbuild, kernel-open/uvm_bridge/Kbuild, and tools/vm/build_guest_test.sh.
 ccflags-y += -DNV_RS_KBUILD_PROBED
 
+NV_RS_PCI_RUST_FLAGS := --check-cfg='cfg(nv_rs_pci_edu, nv_rs_pci_resize_exclude, nv_rs_pci_has_video_is_primary, CONFIG_PM, CONFIG_DEBUG_SPINLOCK, CONFIG_PCI_DOMAINS, CONFIG_VGA_ARB)'
 NV_RS_PCI_H := $(srctree)/include/linux/pci.h
 ifeq ($(shell grep -A2 -E 'pci_resize_resource' $(NV_RS_PCI_H) 2>/dev/null | grep -q exclude_bars && echo y),y)
 ccflags-y += -DNV_RS_PCI_RESIZE_EXCLUDE_BARS
+NV_RS_PCI_RUST_FLAGS += --cfg nv_rs_pci_resize_exclude
 endif
 
 NV_RS_TIMER_H := $(srctree)/include/linux/timer.h
@@ -30,6 +32,9 @@ endif
 # video_is_primary_device() moved to <asm/video.h> in 6.9 (fb_is_primary_device() before)
 ifeq ($(shell grep -qs 'video_is_primary_device' $(srctree)/arch/$(SRCARCH)/include/asm/video.h $(srctree)/include/asm-generic/video.h && echo y),y)
 ccflags-y += -DNV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
+ifneq ($(CONFIG_VIDEO),)
+NV_RS_PCI_RUST_FLAGS += --cfg nv_rs_pci_has_video_is_primary
+endif
 endif
 
 NV_RS_MODULE_H := $(srctree)/include/linux/module.h

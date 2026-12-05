@@ -320,6 +320,49 @@ static bool scheduling_context_transitions(void)
     return process && irq_disabled && bh_disabled && preempt_disabled;
 }
 
+static bool pci_metadata_matches(struct pci_dev *pdev, struct nv_rs_pci *lease)
+{
+    u32 domain = pci_domain_nr(pdev->bus), bus = pdev->bus->number;
+    u32 slot = PCI_SLOT(pdev->devfn), fn = PCI_FUNC(pdev->devfn);
+    u32 value;
+    u64 mapped, physical, bytes;
+    bool present;
+    int usage, elevated;
+
+    if (nv_rs_pci_bar0_info(lease, &mapped, &physical, &bytes) || !mapped ||
+        physical != pci_resource_start(pdev, 0) || bytes != pci_resource_len(pdev, 0))
+        return false;
+    if (nv_rs_pci_read_config32(lease, domain, bus, slot, fn, 0, &value) ||
+        value != ((u32)pdev->device << 16 | pdev->vendor))
+        return false;
+    if (nv_rs_pci_function_present(lease, domain, bus, slot, fn, &present) || !present)
+        return false;
+    if (nv_rs_pci_function_present(lease, domain, bus, 32, fn, &present) != -EINVAL ||
+        present)
+        return false;
+    if (nv_rs_pci_read_config32(lease, domain, bus, slot, fn, 0x1000, &value) != -ERANGE ||
+        value)
+        return false;
+
+    usage = vm_pci_power_usage(lease);
+    nv_rs_pci_pm_resume_enter(lease);
+    if (nv_rs_pci_power_get(lease)) {
+        nv_rs_pci_pm_resume_leave(lease);
+        return false;
+    }
+    elevated = vm_pci_power_usage(lease);
+    nv_rs_pci_power_put(lease);
+    nv_rs_pci_pm_resume_leave(lease);
+#ifdef CONFIG_PM
+    if (elevated != usage + 1)
+        return false;
+#else
+    if (elevated != usage)
+        return false;
+#endif
+    return vm_pci_power_usage(lease) == usage;
+}
+
 static int mask(void *opaque)
 {
  struct test_device *t=opaque;u32 busy,pending;int e;
@@ -441,6 +484,7 @@ static int probe(struct pci_dev*pdev,const struct pci_device_id*id)
  struct nv_rs_vm_fault_words fault_words;
  struct nv_rs_irq_ops ops={mask,unmask,top,thread};u8 data[64],result[64];u32 value;unsigned int i,mode;bool translated;struct iommu_domain *domain;(void)id;
  memset(&t,0,sizeof(t));init_completion(&t.interrupt);CHECK(!nv_rs_pci_open(pdev,&t.pci));
+ CHECK(pci_metadata_matches(pdev,t.pci));
  registry_native_check();
  gsp_services_check(t.pci, pdev);
  {
@@ -516,7 +560,7 @@ static int probe(struct pci_dev*pdev,const struct pci_device_id*id)
  CHECK(!kms_dma.cpu_va&&!kms_dma.os_handle&&!kms_dma.dma_addr&&!kms_dma.size);
  nv_rs_modeset_dma_free(&kms_dma);
  CHECK(!nv_rs_pci_read32(t.pci,0,&value));CHECK((value&0xff)==0xed);
- CHECK(!nv_rs_pci_write32(t.pci,4,0x12345678));CHECK(!nv_rs_pci_read32(t.pci,4,&value));CHECK(value==~0x12345678U);
+ CHECK(!nv_rs_pci_bar0_fill32(t.pci,4,0x12345678,1));CHECK(!nv_rs_pci_read32(t.pci,4,&value));CHECK(value==~0x12345678U);
  CHECK(scheduling_context_transitions());
  host_os_checks=vm_host_services();CHECK(host_os_checks==9);
  thread_state_checks=vm_thread_state();CHECK(thread_state_checks==12);
