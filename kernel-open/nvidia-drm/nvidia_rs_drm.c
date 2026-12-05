@@ -368,11 +368,6 @@ static DEFINE_MUTEX(nv_rs_drm_list_lock);
 static DEFINE_MUTEX(nv_rs_drm_reg_lock);
 static bool nv_rs_drm_exiting;
 static LIST_HEAD(nv_rs_drm_devices);
-static atomic64_t nv_rs_drm_file_id_gen = ATOMIC64_INIT(1);
-
-struct nv_rs_drm_file_priv {
-	u64 unique_id;
-};
 
 struct nv_rs_drm_crtc {
 	struct drm_crtc base;
@@ -479,42 +474,6 @@ static inline struct nv_rs_drm_connector *to_nv_conn(struct drm_connector *conn)
 /* =========================================================================
  * Pixel Formats & NVIDIA BlockLinear 2D Modifiers
  * ========================================================================= */
-
-static const u32 nv_rs_primary_formats[] = {
-	DRM_FORMAT_XRGB8888,
-	DRM_FORMAT_ARGB8888,
-	DRM_FORMAT_XBGR8888,
-	DRM_FORMAT_ABGR8888,
-	DRM_FORMAT_ABGR2101010,
-	DRM_FORMAT_XBGR2101010,
-#ifdef DRM_FORMAT_ABGR16161616F
-	DRM_FORMAT_ABGR16161616F,
-#endif
-	DRM_FORMAT_RGB565,
-	DRM_FORMAT_NV12,
-};
-
-static const u32 nv_rs_cursor_formats[] = {
-	DRM_FORMAT_ARGB8888,
-};
-
-static void nv_rs_fill_modifiers(struct nv_rs_drm_device *nv_dev)
-{
-	int idx = 0;
-#ifdef DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D
-	u32 gob;
-	u32 gen = nv_dev->caps.page_kind_generation;
-	u32 kind = nv_dev->caps.generic_page_kind;
-	u32 sector = nv_dev->caps.sector_layout;
-
-	for (gob = 0; gob <= 5 && idx < 6; gob++) {
-		nv_dev->modifiers[idx++] =
-			DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, sector, gen, kind, gob);
-	}
-#endif
-	nv_dev->modifiers[idx++] = DRM_FORMAT_MOD_LINEAR;
-	nv_dev->modifiers[idx] = DRM_FORMAT_MOD_INVALID;
-}
 
 /* =========================================================================
  * GEM / PRIME / DMA-BUF / mmap Operations
@@ -830,104 +789,16 @@ static void nv_rs_semsurf_wait_cb_fn(struct dma_fence *fence,
  * All 24 DRM_IOCTL_NVIDIA_* Handlers (Exact 580.178.04 ABI)
  * ========================================================================= */
 
-static int nv_rs_ioctl_get_dev_info(struct drm_device *dev, void *data,
-				    struct drm_file *file_priv)
-{
-	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
-	struct drm_nvidia_get_dev_info_params *p = data;
-	int idx;
-
-	(void)file_priv;
-	if (!drm_dev_enter(dev, &idx))
-		return -ENODEV;
-	if (!dev->primary) {
-		drm_dev_exit(idx);
-		return -ENOENT;
-	}
-
-	memset(p, 0, sizeof(*p));
-	p->gpu_id = nv_dev->gpu_id;
-	p->mig_device = 0;
-	p->primary_index = (u32)dev->primary->index;
-	if (nv_rs_drm_modeset_enabled() && nv_dev->kms_dev) {
-		p->supports_alloc = 1;
-		p->generic_page_kind = nv_dev->caps.generic_page_kind;
-		p->page_kind_generation = nv_dev->caps.page_kind_generation;
-		p->sector_layout = nv_dev->caps.sector_layout;
-		p->supports_sync_fd = 1;
-		p->supports_semsurf = 1;
-	}
-	drm_dev_exit(idx);
-	return 0;
-}
-
-static int nv_rs_ioctl_get_client_capability(struct drm_device *dev, void *data,
-					     struct drm_file *file_priv)
-{
-	struct drm_nvidia_get_client_capability_params *p = data;
-
-	(void)dev;
-	switch (p->capability) {
-#ifdef DRM_CLIENT_CAP_STEREO_3D
-	case DRM_CLIENT_CAP_STEREO_3D:
-		p->value = file_priv->stereo_allowed ? 1 : 0;
-		return 0;
-#endif
-#ifdef DRM_CLIENT_CAP_UNIVERSAL_PLANES
-	case DRM_CLIENT_CAP_UNIVERSAL_PLANES:
-		p->value = file_priv->universal_planes ? 1 : 0;
-		return 0;
-#endif
-#ifdef DRM_CLIENT_CAP_ATOMIC
-	case DRM_CLIENT_CAP_ATOMIC:
-		p->value = file_priv->atomic ? 1 : 0;
-		return 0;
-#endif
-	default:
-		return -EINVAL;
-	}
-}
-
-static int nv_rs_ioctl_get_drm_file_unique_id(struct drm_device *dev, void *data,
-					      struct drm_file *file_priv)
-{
-	struct drm_nvidia_get_drm_file_unique_id_params *p = data;
-	struct nv_rs_drm_file_priv *fp = file_priv->driver_priv;
-
-	(void)dev;
-	p->id = fp ? fp->unique_id : 0;
-	return 0;
-}
-
-static int nv_rs_ioctl_dmabuf_supported(struct drm_device *dev, void *data,
-					struct drm_file *file_priv)
-{
-	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
-	int idx, ret;
-
-	(void)data;
-	(void)file_priv;
-	if (!drm_dev_enter(dev, &idx))
-		return -ENODEV;
-	ret = (nv_rs_drm_modeset_enabled() && nv_dev->kms_dev) ? 0 : -EINVAL;
-	drm_dev_exit(idx);
-	return ret;
-}
-
-static int nv_rs_ioctl_fence_supported(struct drm_device *dev, void *data,
-				       struct drm_file *file_priv)
-{
-	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
-	int idx, ret;
-
-	(void)data;
-	(void)file_priv;
-	if (!drm_dev_enter(dev, &idx))
-		return -ENODEV;
-	ret = (nv_rs_drm_modeset_enabled() && nv_dev->kms_dev) ? 0 : -EINVAL;
-	drm_dev_exit(idx);
-	return ret;
-}
+extern int nv_rs_ioctl_get_dev_info(struct drm_device *dev, void *data,
+				    struct drm_file *file_priv);
+extern int nv_rs_ioctl_get_client_capability(struct drm_device *dev, void *data,
+					     struct drm_file *file_priv);
+extern int nv_rs_ioctl_get_drm_file_unique_id(struct drm_device *dev, void *data,
+					      struct drm_file *file_priv);
+extern int nv_rs_ioctl_dmabuf_supported(struct drm_device *dev, void *data,
+					struct drm_file *file_priv);
+extern int nv_rs_ioctl_fence_supported(struct drm_device *dev, void *data,
+				       struct drm_file *file_priv);
 
 extern int nv_rs_ioctl_gem_alloc_nvkms_memory(struct drm_device *dev, void *data,
 					      struct drm_file *file_priv);
@@ -1556,285 +1427,20 @@ extern struct drm_framebuffer *nv_rs_fb_create(
 extern int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
                              struct drm_mode_create_dumb *args);
 
-static const struct drm_mode_config_funcs nv_rs_mode_config_funcs = {
+const struct drm_mode_config_funcs nv_rs_mode_config_funcs = {
 	.fb_create     = nv_rs_fb_create,
 	.atomic_check  = drm_atomic_helper_check,
 	.atomic_commit = drm_atomic_helper_commit,
 };
 
-extern const struct drm_plane_funcs nv_rs_plane_funcs;
-extern const struct drm_plane_helper_funcs nv_rs_plane_helper_funcs;
-extern const struct drm_crtc_funcs nv_rs_crtc_funcs;
-extern const struct drm_crtc_helper_funcs nv_rs_crtc_helper_funcs;
-
-/* ---- Encoders & Connectors ---- */
-
-static const struct drm_encoder_funcs nv_rs_encoder_funcs = {
-	.destroy = drm_encoder_cleanup,
-};
-
-#ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM
-struct nv_rs_edid_ctx {
-	const u8 *buf;
-	u32 len;
-};
-
-static int nv_rs_edid_read_block(void *context, u8 *buf, unsigned int block, size_t len)
-{
-	struct nv_rs_edid_ctx *ctx = context;
-	size_t off = (size_t)block * 128;
-
-	if (off + len > ctx->len)
-		return -ENODATA;
-	memcpy(buf, ctx->buf + off, len);
-	return 0;
-}
-#endif
-
-static int nv_rs_conn_get_modes(struct drm_connector *connector)
-{
-	struct nv_rs_drm_connector *nv_conn = to_nv_conn(connector);
-	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(connector->dev);
-	u8 *edid_buf;
-	u32 edid_len = 0;
-	int count = 0;
-
-	edid_buf = kzalloc(NV_RS_KMS_EDID_MAX_BYTES, GFP_KERNEL);
-	if (edid_buf && nv_dev->kms_dev &&
-	    nv_kms.get_edid(nv_dev->kms_dev, nv_conn->info.dpy_id,
-			    edid_buf, NV_RS_KMS_EDID_MAX_BYTES, &edid_len) == 0 &&
-	    edid_len >= 128) {
-#ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM
-		struct nv_rs_edid_ctx ctx = { .buf = edid_buf, .len = edid_len };
-		const struct drm_edid *drm_edid =
-			drm_edid_read_custom(connector, nv_rs_edid_read_block, &ctx);
-
-		drm_edid_connector_update(connector, drm_edid);
-		if (drm_edid) {
-			count = drm_edid_connector_add_modes(connector);
-			drm_edid_free(drm_edid);
-		}
-#else
-		drm_connector_update_edid_property(connector, (const struct edid *)edid_buf);
-		count = drm_add_edid_modes(connector, (struct edid *)edid_buf);
-#endif
-	}
-	kfree(edid_buf);
-
-	if (count == 0) {
-		count = drm_add_modes_noedid(connector, 1920, 1080);
-		drm_set_preferred_mode(connector, 1920, 1080);
-	}
-	return count;
-}
-
-static enum drm_connector_status nv_rs_conn_detect(struct drm_connector *connector,
-						   bool force)
-{
-	struct nv_rs_drm_connector *nv_conn = to_nv_conn(connector);
-	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(connector->dev);
-
-	if (force && nv_dev->kms_dev) {
-		struct nv_rs_kms_connector_info *conns;
-		u32 count = 0, i;
-
-		conns = kcalloc(NV_RS_KMS_MAX_CONNECTORS, sizeof(*conns), GFP_KERNEL);
-		if (conns) {
-			if (nv_kms.query_connectors(nv_dev->kms_dev, conns,
-						    NV_RS_KMS_MAX_CONNECTORS, &count) == 0) {
-				for (i = 0; i < count; i++) {
-					if (conns[i].dpy_id == nv_conn->info.dpy_id) {
-						nv_conn->info.connected = conns[i].connected;
-						nv_conn->info.sor_index = conns[i].sor_index;
-						nv_conn->info.type = conns[i].type;
-						break;
-					}
-				}
-			}
-			kfree(conns);
-		}
-	}
-	return nv_conn->info.connected ? connector_status_connected
-				       : connector_status_disconnected;
-}
-
-static const struct drm_connector_helper_funcs nv_rs_conn_helper_funcs = {
-	.get_modes = nv_rs_conn_get_modes,
-};
-
-static const struct drm_connector_funcs nv_rs_conn_funcs = {
-	.detect                 = nv_rs_conn_detect,
-	.fill_modes             = drm_helper_probe_single_connector_modes,
-	.destroy                = drm_connector_cleanup,
-	.reset                  = drm_atomic_helper_connector_reset,
-	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
-	.atomic_destroy_state   = drm_atomic_helper_connector_destroy_state,
-};
-
-static int nv_rs_drm_connector_type(u32 kms_type)
-{
-	switch (kms_type) {
-	case NV_RS_KMS_CONN_DP:
-		return DRM_MODE_CONNECTOR_DisplayPort;
-	case NV_RS_KMS_CONN_HDMI:
-		return DRM_MODE_CONNECTOR_HDMIA;
-	case NV_RS_KMS_CONN_EDP:
-		return DRM_MODE_CONNECTOR_eDP;
-	case NV_RS_KMS_CONN_DVI:
-		return DRM_MODE_CONNECTOR_DVID;
-	case NV_RS_KMS_CONN_VGA:
-		return DRM_MODE_CONNECTOR_VGA;
-	default:
-		return DRM_MODE_CONNECTOR_DisplayPort;
-	}
-}
-
-static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
-{
-	struct drm_device *dev = nv_dev->dev;
-	struct nv_rs_kms_connector_info *conns;
-	u32 i, conn_count = 0;
-	int ret;
-
-	drm_mode_config_init(dev);
-	nv_dev->mode_config_inited = true;
-	dev->mode_config.min_width = 1;
-	dev->mode_config.min_height = 1;
-	dev->mode_config.max_width = 16384;
-	dev->mode_config.max_height = 16384;
-	dev->mode_config.cursor_width = 256;
-	dev->mode_config.cursor_height = 256;
-	dev->mode_config.funcs = &nv_rs_mode_config_funcs;
-
-	nv_rs_fill_modifiers(nv_dev);
-
-	nv_dev->num_heads = nv_dev->caps.max_heads;
-	if (nv_dev->num_heads == 0 || nv_dev->num_heads > NV_RS_KMS_MAX_HEADS)
-		nv_dev->num_heads = 1;
-
-	for (i = 0; i < nv_dev->num_heads; i++) {
-		u32 crtc_mask = 1U << i;
-
-		ret = drm_universal_plane_init(dev, &nv_dev->primary_planes[i],
-					       crtc_mask, &nv_rs_plane_funcs,
-					       nv_rs_primary_formats,
-					       ARRAY_SIZE(nv_rs_primary_formats),
-					       nv_dev->modifiers,
-					       DRM_PLANE_TYPE_PRIMARY, NULL);
-		if (ret)
-			goto err_cleanup;
-		drm_plane_helper_add(&nv_dev->primary_planes[i],
-				     &nv_rs_plane_helper_funcs);
-
-		ret = drm_universal_plane_init(dev, &nv_dev->cursor_planes[i],
-					       crtc_mask, &nv_rs_plane_funcs,
-					       nv_rs_cursor_formats,
-					       ARRAY_SIZE(nv_rs_cursor_formats),
-					       NULL, DRM_PLANE_TYPE_CURSOR, NULL);
-		if (ret)
-			goto err_cleanup;
-		drm_plane_helper_add(&nv_dev->cursor_planes[i],
-				     &nv_rs_plane_helper_funcs);
-
-		nv_dev->crtcs[i].head = i;
-		ret = drm_crtc_init_with_planes(dev, &nv_dev->crtcs[i].base,
-						&nv_dev->primary_planes[i],
-						&nv_dev->cursor_planes[i],
-						&nv_rs_crtc_funcs, NULL);
-		if (ret)
-			goto err_cleanup;
-		drm_crtc_helper_add(&nv_dev->crtcs[i].base, &nv_rs_crtc_helper_funcs);
-	}
-
-	ret = drm_vblank_init(dev, nv_dev->num_heads);
-	if (ret)
-		goto err_cleanup;
-
-	conns = kcalloc(NV_RS_KMS_MAX_CONNECTORS, sizeof(*conns), GFP_KERNEL);
-	if (!conns) {
-		ret = -ENOMEM;
-		goto err_cleanup;
-	}
-	if (nv_dev->kms_dev) {
-		(void)nv_kms.query_connectors(nv_dev->kms_dev, conns,
-					      NV_RS_KMS_MAX_CONNECTORS, &conn_count);
-	}
-	if (conn_count > NV_RS_KMS_MAX_CONNECTORS)
-		conn_count = NV_RS_KMS_MAX_CONNECTORS;
-
-	for (i = 0; i < conn_count; i++) {
-		struct nv_rs_drm_connector *nv_conn = &nv_dev->connectors[i];
-		int enc_type = (conns[i].type == NV_RS_KMS_CONN_VGA)
-				       ? DRM_MODE_ENCODER_DAC
-				       : DRM_MODE_ENCODER_TMDS;
-
-		nv_conn->info = conns[i];
-		nv_conn->encoder.possible_crtcs = conns[i].possible_heads
-							  ? conns[i].possible_heads
-							  : ((1U << nv_dev->num_heads) - 1U);
-		ret = drm_encoder_init(dev, &nv_conn->encoder,
-				       &nv_rs_encoder_funcs, enc_type, NULL);
-		if (ret) {
-			kfree(conns);
-			goto err_cleanup;
-		}
-
-		ret = drm_connector_init(dev, &nv_conn->base, &nv_rs_conn_funcs,
-					 nv_rs_drm_connector_type(conns[i].type));
-		if (ret) {
-			kfree(conns);
-			goto err_cleanup;
-		}
-		drm_connector_helper_add(&nv_conn->base, &nv_rs_conn_helper_funcs);
-		nv_conn->base.polled = DRM_CONNECTOR_POLL_HPD;
-		nv_conn->base.status = conns[i].connected
-					       ? connector_status_connected
-					       : connector_status_disconnected;
-		drm_connector_attach_encoder(&nv_conn->base, &nv_conn->encoder);
-	}
-	nv_dev->num_connectors = conn_count;
-	kfree(conns);
-
-	drm_mode_config_reset(dev);
-	mutex_lock(&dev->mode_config.mutex);
-	for (i = 0; i < nv_dev->num_connectors; i++) {
-		(void)drm_helper_probe_single_connector_modes(
-			&nv_dev->connectors[i].base,
-			dev->mode_config.max_width,
-			dev->mode_config.max_height);
-	}
-	mutex_unlock(&dev->mode_config.mutex);
-	return 0;
-
-err_cleanup:
-	drm_mode_config_cleanup(dev);
-	nv_dev->mode_config_inited = false;
-	return ret;
-}
+extern int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev);
 
 /* =========================================================================
  * DRM File Open/Close & Driver Struct
  * ========================================================================= */
 
-static int nv_rs_drm_open(struct drm_device *dev, struct drm_file *file_priv)
-{
-	struct nv_rs_drm_file_priv *fp;
-
-	(void)dev;
-	fp = kzalloc(sizeof(*fp), GFP_KERNEL);
-	if (!fp)
-		return -ENOMEM;
-	fp->unique_id = (u64)atomic64_inc_return(&nv_rs_drm_file_id_gen);
-	file_priv->driver_priv = fp;
-	return 0;
-}
-
-static void nv_rs_drm_postclose(struct drm_device *dev, struct drm_file *file_priv)
-{
-	(void)dev;
-	kfree(file_priv->driver_priv);
-	file_priv->driver_priv = NULL;
-}
+extern int nv_rs_drm_open(struct drm_device *dev, struct drm_file *file_priv);
+extern void nv_rs_drm_postclose(struct drm_device *dev, struct drm_file *file_priv);
 
 static void nv_rs_drm_release(struct drm_device *dev)
 {

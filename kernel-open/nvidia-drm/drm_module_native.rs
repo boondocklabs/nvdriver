@@ -21,6 +21,9 @@ mod drm_ext {
 #[path = "drm_atomic_native.rs"]
 mod atomic;
 
+#[path = "drm_file_native.rs"]
+mod file;
+
 #[path = "drm_gem_native.rs"]
 mod gem;
 
@@ -47,7 +50,14 @@ struct Callbacks {
 struct KmsOps {
     enumerate_gpus: Option<unsafe extern "C" fn(*mut u32, u32) -> u32>,
     set_drm_callbacks: Option<unsafe extern "C" fn(*const Callbacks) -> i32>,
-    device_ops: [Option<unsafe extern "C" fn()>; 5],
+    device_ops: [Option<unsafe extern "C" fn()>; 3],
+    query_connectors: unsafe extern "C" fn(
+        *mut c_void,
+        *mut drm_ext::nv_rs_kms_connector_info,
+        u32,
+        *mut u32,
+    ) -> i32,
+    get_edid: unsafe extern "C" fn(*mut c_void, u32, *mut u8, u32, *mut u32) -> i32,
     alloc_memory: unsafe extern "C" fn(*mut c_void, u64, u8, u8, u32) -> *mut gem::Memory,
     import_memory: unsafe extern "C" fn(*mut c_void, u64, u64) -> *mut gem::Memory,
     import_memory_fd: Option<unsafe extern "C" fn(*mut c_void, u32, u64, u8) -> *mut gem::Memory>,

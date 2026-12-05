@@ -468,10 +468,10 @@ static nv_rs_gem_object_funcs: ObjectFuncs = ObjectFuncs(b::drm_gem_object_funcs
 const EFAULT: i32 = -(b::EFAULT as i32);
 const ENOENT: i32 = -(b::ENOENT as i32);
 
-struct DeviceAccess(i32);
+pub(super) struct DeviceAccess(i32);
 
 impl DeviceAccess {
-    unsafe fn enter(dev: *mut b::drm_device) -> Result<Self, i32> {
+    pub(super) unsafe fn enter(dev: *mut b::drm_device) -> Result<Self, i32> {
         let mut index = 0;
         if unsafe { b::drm_dev_enter(dev, &mut index) } {
             Ok(Self(index))

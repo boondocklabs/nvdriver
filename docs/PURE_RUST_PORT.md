@@ -361,3 +361,12 @@ state with DRM TEST_ONLY, verified CUDA, managed memory and both BAR1
 and system-memory GEM mappings, and unloaded cleanly. The offline gate
 passed with 1,425 tests. The tested DRM module SHA-256 was
 `6d8a557d1ec5317578ad4728eefcc797973dfc277255415ecd0e9914eab5351d`.
+
+DRM now sets up its planes, CRTCs, encoders, and connectors in Rust. EDID
+probes and per-file capabilities and identifiers also use Rust. The virtual
+guest checked the EDID and its checksums, performed a modeset, observed
+vblank, and unloaded cleanly. The RTX 2060 VFIO guest found four CRTCs and
+eight connectors, with 24 modes on the connected display, and validated
+1920x1080 with DRM TEST_ONLY. The offline gate passed with 1,425 tests.
+The tested DRM module SHA-256 was
+`a713b6d375226efbd49c845fc9824b16001a37c8918d8de2c6e54b43f41b05f3`.

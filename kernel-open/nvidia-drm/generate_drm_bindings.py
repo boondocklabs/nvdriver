@@ -30,7 +30,13 @@ def main():
         "crtc_vblank_off|crtc_vblank_get|crtc_arm_vblank_event|crtc_send_vblank_event|"
         "connector|connector_state|encoder|gem_plane_helper_prepare_fb)|"
         "DRM_PLANE_NO_SCALING|DRM_FORMAT_MOD_(LINEAR|INVALID)|"
-        "nv_rs_kms_(gpu_caps|head_commit|connector_info)"
+        "nv_rs_kms_(gpu_caps|head_commit|connector_info|connector_type)|"
+        "drm_connector_(funcs|helper_funcs|status|init|cleanup|attach_encoder)|"
+        "drm_atomic_helper_connector_(reset|duplicate_state|destroy_state)|"
+        "drm_(universal_plane_init|crtc_init_with_planes|encoder_init|encoder_funcs|"
+        "encoder_cleanup|vblank_init|add_modes_noedid|set_preferred_mode|"
+        "helper_probe_single_connector_modes)|drm_edid_(read_custom|connector_update|"
+        "connector_add_modes|free)|DRM_CONNECTOR_POLL_HPD"
     )
     cmd = [
         options.bindgen, str(options.header), "--use-core", "--ctypes-prefix", "kernel::ffi",

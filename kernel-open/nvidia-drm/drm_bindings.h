@@ -14,3 +14,5 @@
 #include <drm/drm_plane.h>
 #include <drm/drm_vblank.h>
 #include "../nvidia-modeset/nv_rs_kms_abi.h"
+#include <drm/drm_edid.h>
+#include <drm/drm_probe_helper.h>

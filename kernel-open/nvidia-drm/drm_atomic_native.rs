@@ -28,8 +28,8 @@ pub(super) struct Device {
     pci: *mut b::pci_dev,
     platform: *mut b::platform_device,
     pub(super) kms: *mut c_void,
-    caps: d::nv_rs_kms_gpu_caps,
-    gpu_id: u32,
+    pub(super) caps: d::nv_rs_kms_gpu_caps,
+    pub(super) gpu_id: u32,
     heads: u32,
     connectors: u32,
     mode_config_inited: bool,
@@ -40,7 +40,7 @@ pub(super) struct Device {
     links: [Connector; 16],
 }
 
-unsafe fn device(dev: *mut b::drm_device) -> *mut Device {
+pub(super) unsafe fn device(dev: *mut b::drm_device) -> *mut Device {
     unsafe { (*dev).dev_private.cast() }
 }
 
@@ -84,8 +84,6 @@ unsafe extern "C" fn format_mod_supported(
     _format: u32,
     modifier: u64,
 ) -> bool {
-    const LINEAR: u64 = 0;
-    const INVALID: u64 = (1 << 56) - 1;
     if modifier == LINEAR {
         return true;
     }
@@ -280,3 +278,361 @@ ops_table!(
     enable_vblank = enable_vblank,
     disable_vblank = disable_vblank,
 );
+
+const MAX_EDID_BYTES: usize = 2048;
+const MAX_CONNECTORS: usize = 16;
+const LINEAR: u64 = 0;
+const INVALID: u64 = (1 << 56) - 1;
+
+fn connection_status(connected: u8) -> d::drm_connector_status {
+    if connected != 0 {
+        d::drm_connector_status_connector_status_connected
+    } else {
+        d::drm_connector_status_connector_status_disconnected
+    }
+}
+
+struct Edid {
+    bytes: *const u8,
+    len: usize,
+}
+
+unsafe extern "C" fn read_edid(
+    context: *mut c_void,
+    output: *mut u8,
+    block: u32,
+    len: usize,
+) -> i32 {
+    const ENODATA: i32 = -(b::ENODATA as i32);
+    unsafe {
+        let source = &*context.cast::<Edid>();
+        let offset = block as usize * 128;
+        if offset > source.len || len > source.len - offset {
+            return ENODATA;
+        }
+        ptr::copy_nonoverlapping(source.bytes.add(offset), output, len);
+        0
+    }
+}
+
+unsafe extern "C" fn connector_modes(connector: *mut d::drm_connector) -> i32 {
+    unsafe {
+        let dev = device((*connector).dev);
+        let kms = (*dev).kms;
+        let mut count = 0;
+        if !kms.is_null() {
+            let bytes =
+                b::__kmalloc_noprof(MAX_EDID_BYTES, b::GFP_KERNEL | b::__GFP_ZERO).cast::<u8>();
+            if !bytes.is_null() {
+                let mut len = 0;
+                let id = (*connector.cast::<Connector>()).info.dpy_id;
+                let ret = (ops().get_edid)(kms, id, bytes, MAX_EDID_BYTES as u32, &mut len);
+                if ret == 0 && (128..=MAX_EDID_BYTES).contains(&(len as usize)) {
+                    let mut source = Edid {
+                        bytes,
+                        len: len as usize,
+                    };
+                    let edid = d::drm_edid_read_custom(
+                        connector,
+                        Some(read_edid),
+                        (&raw mut source).cast(),
+                    );
+                    d::drm_edid_connector_update(connector, edid);
+                    if !edid.is_null() {
+                        count = d::drm_edid_connector_add_modes(connector);
+                        d::drm_edid_free(edid);
+                    }
+                }
+                b::kfree(bytes.cast());
+            }
+        }
+        if count == 0 {
+            count = d::drm_add_modes_noedid(connector, 1920, 1080);
+            d::drm_set_preferred_mode(connector, 1920, 1080);
+        }
+        count
+    }
+}
+
+unsafe fn query_connectors(
+    kms: *mut c_void,
+    snapshot: &mut [d::nv_rs_kms_connector_info; MAX_CONNECTORS],
+) -> (i32, usize) {
+    if kms.is_null() {
+        return (0, 0);
+    }
+    let mut count = 0;
+    let status = unsafe {
+        (ops().query_connectors)(
+            kms,
+            snapshot.as_mut_ptr(),
+            snapshot.len() as u32,
+            &mut count,
+        )
+    };
+    (status, (count as usize).min(snapshot.len()))
+}
+
+unsafe extern "C" fn connector_detect(
+    connector: *mut d::drm_connector,
+    force: bool,
+) -> d::drm_connector_status {
+    unsafe {
+        let private = connector.cast::<Connector>();
+        let kms = (*device((*connector).dev)).kms;
+        if force && !kms.is_null() {
+            // Query to a private buffer and publish the new status of this connector.
+            let mut snapshot = [const { core::mem::zeroed() }; MAX_CONNECTORS];
+            let (status, count) = query_connectors(kms, &mut snapshot);
+            if status == 0 {
+                let id = (*private).info.dpy_id;
+                if let Some(actual) = snapshot[..count].iter().find(|item| item.dpy_id == id) {
+                    (*private).info.connected = actual.connected;
+                    (*private).info.sor_index = actual.sor_index;
+                    (*private).info.type_ = actual.type_;
+                }
+            }
+        }
+        connection_status((*private).info.connected)
+    }
+}
+
+ops_table!(
+    ConnectorHelper,
+    nv_rs_conn_helper_funcs,
+    drm_connector_helper_funcs,
+    get_modes = connector_modes,
+);
+
+ops_table!(
+    ConnectorOps,
+    nv_rs_conn_funcs,
+    drm_connector_funcs,
+    detect = connector_detect,
+    fill_modes = d::drm_helper_probe_single_connector_modes,
+    destroy = d::drm_connector_cleanup,
+    reset = d::drm_atomic_helper_connector_reset,
+    atomic_duplicate_state = d::drm_atomic_helper_connector_duplicate_state,
+    atomic_destroy_state = d::drm_atomic_helper_connector_destroy_state,
+);
+
+ops_table!(
+    EncoderOps,
+    nv_rs_encoder_funcs,
+    drm_encoder_funcs,
+    destroy = d::drm_encoder_cleanup,
+);
+
+fn connector_type(kms_type: u32) -> i32 {
+    match kms_type {
+        d::nv_rs_kms_connector_type_NV_RS_KMS_CONN_HDMI => b::DRM_MODE_CONNECTOR_HDMIA as i32,
+        d::nv_rs_kms_connector_type_NV_RS_KMS_CONN_EDP => b::DRM_MODE_CONNECTOR_eDP as i32,
+        d::nv_rs_kms_connector_type_NV_RS_KMS_CONN_DVI => b::DRM_MODE_CONNECTOR_DVID as i32,
+        d::nv_rs_kms_connector_type_NV_RS_KMS_CONN_VGA => b::DRM_MODE_CONNECTOR_VGA as i32,
+        _ => b::DRM_MODE_CONNECTOR_DisplayPort as i32,
+    }
+}
+
+fn fill_modifiers(device: &mut Device) {
+    let generation = u64::from(device.caps.page_kind_generation);
+    let kind = u64::from(device.caps.generic_page_kind);
+    let sector = u64::from(device.caps.sector_layout);
+    let nvidia = u64::from(b::DRM_FORMAT_MOD_VENDOR_NVIDIA) << 56;
+    for (height, modifier) in device.modifiers[..6].iter_mut().enumerate() {
+        // DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D, without compression.
+        *modifier = nvidia
+            | 0x10
+            | height as u64
+            | ((kind & 0xff) << 12)
+            | ((generation & 0x3) << 20)
+            | ((sector & 0x1) << 22)
+            | ((sector & 0x6) << 25);
+    }
+    device.modifiers[6] = LINEAR;
+    device.modifiers[7] = INVALID;
+}
+
+const PRIMARY_FORMATS: [u32; 9] = [
+    u32::from_le_bytes(*b"XR24"),
+    u32::from_le_bytes(*b"AR24"),
+    u32::from_le_bytes(*b"XB24"),
+    u32::from_le_bytes(*b"AB24"),
+    u32::from_le_bytes(*b"AB30"),
+    u32::from_le_bytes(*b"XB30"),
+    u32::from_le_bytes(*b"AB4H"),
+    u32::from_le_bytes(*b"RG16"),
+    u32::from_le_bytes(*b"NV12"),
+];
+const CURSOR_FORMATS: [u32; 1] = [u32::from_le_bytes(*b"AR24")];
+
+unsafe fn init_head(device: *mut Device, index: usize) -> Result<(), i32> {
+    unsafe {
+        let dev = (*device).dev;
+        let crtc = &raw mut (*device).crtcs[index];
+        let primary = &raw mut (*device).primary_planes[index];
+        let cursor = &raw mut (*device).cursor_planes[index];
+        let mask = 1 << index;
+        let ret = d::drm_universal_plane_init(
+            dev,
+            primary,
+            mask,
+            &raw const nv_rs_plane_funcs.0,
+            PRIMARY_FORMATS.as_ptr(),
+            PRIMARY_FORMATS.len() as u32,
+            (*device).modifiers.as_ptr(),
+            d::drm_plane_type_DRM_PLANE_TYPE_PRIMARY,
+            ptr::null(),
+        );
+        if ret != 0 {
+            return Err(ret);
+        }
+        (*primary).helper_private = &raw const nv_rs_plane_helper_funcs.0;
+        let ret = d::drm_universal_plane_init(
+            dev,
+            cursor,
+            mask,
+            &raw const nv_rs_plane_funcs.0,
+            CURSOR_FORMATS.as_ptr(),
+            CURSOR_FORMATS.len() as u32,
+            ptr::null(),
+            d::drm_plane_type_DRM_PLANE_TYPE_CURSOR,
+            ptr::null(),
+        );
+        if ret != 0 {
+            return Err(ret);
+        }
+        (*cursor).helper_private = &raw const nv_rs_plane_helper_funcs.0;
+        (*crtc).head = index as u32;
+        let ret = d::drm_crtc_init_with_planes(
+            dev,
+            &raw mut (*crtc).base,
+            primary,
+            cursor,
+            &raw const nv_rs_crtc_funcs.0,
+            ptr::null(),
+        );
+        if ret != 0 {
+            return Err(ret);
+        }
+        (*crtc).base.helper_private = &raw const nv_rs_crtc_helper_funcs.0;
+        Ok(())
+    }
+}
+
+unsafe fn init_connector(
+    device: *mut Device,
+    index: usize,
+    info: d::nv_rs_kms_connector_info,
+) -> Result<(), i32> {
+    unsafe {
+        let dev = (*device).dev;
+        let connector = &raw mut (*device).links[index];
+        let encoder_type = if info.type_ == d::nv_rs_kms_connector_type_NV_RS_KMS_CONN_VGA {
+            b::DRM_MODE_ENCODER_DAC
+        } else {
+            b::DRM_MODE_ENCODER_TMDS
+        };
+        (*connector).encoder.possible_crtcs = if info.possible_heads == 0 {
+            (1 << (*device).heads) - 1
+        } else {
+            info.possible_heads
+        };
+        let ret = d::drm_encoder_init(
+            dev,
+            &raw mut (*connector).encoder,
+            &raw const nv_rs_encoder_funcs.0,
+            encoder_type as i32,
+            ptr::null(),
+        );
+        if ret != 0 {
+            return Err(ret);
+        }
+        let ret = d::drm_connector_init(
+            dev,
+            &raw mut (*connector).base,
+            &raw const nv_rs_conn_funcs.0,
+            connector_type(info.type_),
+        );
+        if ret != 0 {
+            return Err(ret);
+        }
+        (*connector).base.helper_private = &raw const nv_rs_conn_helper_funcs.0;
+        (*connector).base.polled = d::DRM_CONNECTOR_POLL_HPD as u8;
+        (*connector).base.status = connection_status(info.connected);
+        (*connector).info = info;
+        let ret = d::drm_connector_attach_encoder(
+            &raw mut (*connector).base,
+            &raw mut (*connector).encoder,
+        );
+        if ret != 0 {
+            return Err(ret);
+        }
+        Ok(())
+    }
+}
+
+#[allow(improper_ctypes)]
+unsafe extern "C" {
+    static nv_rs_mode_config_funcs: b::drm_mode_config_funcs;
+}
+
+unsafe fn init_objects(device: *mut Device) -> Result<(), i32> {
+    unsafe {
+        let dev = (*device).dev;
+        let config = &raw mut (*dev).mode_config;
+        (*config).min_width = 1;
+        (*config).min_height = 1;
+        (*config).max_width = 16384;
+        (*config).max_height = 16384;
+        (*config).cursor_width = 256;
+        (*config).cursor_height = 256;
+        (*config).funcs = &raw const nv_rs_mode_config_funcs;
+        fill_modifiers(&mut *device);
+        let heads = u32::from((*device).caps.max_heads);
+        let heads = if (1..=4).contains(&heads) { heads } else { 1 };
+        (*device).heads = heads;
+        for head in 0..heads as usize {
+            init_head(device, head)?;
+        }
+        let ret = d::drm_vblank_init(dev, heads);
+        if ret != 0 {
+            return Err(ret);
+        }
+        let mut snapshot = [const { core::mem::zeroed() }; MAX_CONNECTORS];
+        let (_, count) = query_connectors((*device).kms, &mut snapshot);
+        for (index, info) in snapshot.into_iter().take(count).enumerate() {
+            init_connector(device, index, info)?;
+        }
+        (*device).connectors = count as u32;
+
+        b::drm_mode_config_reset(dev);
+        let lock = &raw mut (*config).mutex;
+        b::mutex_lock(lock);
+        for index in 0..count {
+            d::drm_helper_probe_single_connector_modes(
+                &raw mut (*device).links[index].base,
+                (*config).max_width,
+                (*config).max_height,
+            );
+        }
+        b::mutex_unlock(lock);
+        Ok(())
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_setup_kms_objects(device: *mut Device) -> i32 {
+    unsafe {
+        let ret = b::drmm_mode_config_init((*device).dev);
+        if ret != 0 {
+            return ret;
+        }
+        (*device).mode_config_inited = true;
+        if let Err(error) = init_objects(device) {
+            b::drm_mode_config_cleanup((*device).dev);
+            (*device).mode_config_inited = false;
+            return error;
+        }
+        0
+    }
+}
