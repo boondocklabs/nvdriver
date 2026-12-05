@@ -217,3 +217,138 @@ fn packing() {
     assert_eq!(pack_source_enables(2, [7, 0x1ff, 0]), 0x00ff_0702);
     assert_eq!(pack_seen(0b1011, 70_000), 0xffff_000b);
 }
+
+/// `NV_PMC_INTR(0)` reads come from a script (the last value repeats); writes are recorded.
+struct Script {
+    stall: Vec<u32>,
+    reads: usize,
+    writes: Vec<(u32, u32)>,
+}
+
+impl Script {
+    fn new(stall: &[u32]) -> Self {
+        Self {
+            stall: stall.to_vec(),
+            reads: 0,
+            writes: Vec::new(),
+        }
+    }
+    fn wrote(&self) -> Vec<(u32, u32)> {
+        self.writes.clone()
+    }
+}
+
+impl Bar0 for Script {
+    fn rd(&mut self, a: u32) -> u32 {
+        assert_eq!(a, PMC_INTR_STALL);
+        let v = self.stall[self.reads.min(self.stall.len() - 1)];
+        self.reads += 1;
+        v
+    }
+    fn wr(&mut self, a: u32, v: u32) {
+        self.writes.push((a, v));
+    }
+}
+
+const GR: u32 = 1 << 12;
+
+#[test]
+fn rearm_enables_the_stall_bit_after_one_clean_service() {
+    let mut io = Script::new(&[0, 0]);
+    let mut n = 0;
+    let r = service_and_rearm(&mut io, GR, STALL_REARM_ROUNDS, |_| n += 1);
+    assert_eq!(
+        r,
+        Rearm {
+            enabled: true,
+            services: 1,
+            races: 0
+        }
+    );
+    assert_eq!(n, 1);
+    assert_eq!(io.wrote(), [(PMC_INTR_EN_SET_STALL, GR)]);
+}
+
+#[test]
+fn rearm_services_a_trap_that_arrived_after_the_service_instead_of_parking_it() {
+    // The latch of report 34: the next software-method trap is pending (masked) when the
+    // thread looks. It must be serviced and the bit enabled, not left masked for good.
+    let mut io = Script::new(&[GR, 0, 0]);
+    let mut n = 0;
+    let r = service_and_rearm(&mut io, GR, STALL_REARM_ROUNDS, |_| n += 1);
+    assert_eq!(
+        r,
+        Rearm {
+            enabled: true,
+            services: 2,
+            races: 1
+        }
+    );
+    assert_eq!(n, 2);
+    assert_eq!(io.wrote(), [(PMC_INTR_EN_SET_STALL, GR)]);
+}
+
+#[test]
+fn rearm_takes_back_a_trap_that_raced_the_enable() {
+    let mut io = Script::new(&[0, GR, 0, 0]);
+    let r = service_and_rearm(&mut io, GR, STALL_REARM_ROUNDS, |_| {});
+    assert_eq!(
+        r,
+        Rearm {
+            enabled: true,
+            services: 2,
+            races: 1
+        }
+    );
+    assert_eq!(
+        io.wrote(),
+        [
+            (PMC_INTR_EN_SET_STALL, GR),
+            (PMC_INTR_EN_CLEAR_STALL, GR),
+            (PMC_INTR_EN_SET_STALL, GR),
+        ]
+    );
+}
+
+#[test]
+fn rearm_gives_up_masked_after_the_round_limit() {
+    let mut io = Script::new(&[GR]);
+    let mut n = 0;
+    let r = service_and_rearm(&mut io, GR, STALL_REARM_ROUNDS, |_| n += 1);
+    assert!(!r.enabled);
+    assert_eq!(r.services, STALL_REARM_ROUNDS);
+    assert_eq!(r.races, STALL_REARM_ROUNDS);
+    assert_eq!(n, STALL_REARM_ROUNDS);
+    // the bit was never enabled while it was pending
+    assert!(io.wrote().is_empty());
+}
+
+#[test]
+fn rearm_ignores_other_pending_stall_bits() {
+    let mut io = Script::new(&[1 << 8 | 1 << 30]);
+    let r = service_and_rearm(&mut io, GR, STALL_REARM_ROUNDS, |_| {});
+    assert!(r.enabled);
+    assert_eq!((r.services, r.races), (1, 0));
+}
+
+#[test]
+fn rearm_without_a_stall_bit_or_on_a_lost_gpu() {
+    let mut io = Script::new(&[GR]);
+    let mut n = 0;
+    assert_eq!(
+        service_and_rearm(&mut io, 0, 4, |_| n += 1),
+        Rearm::default()
+    );
+    assert_eq!(n, 0);
+    assert!(io.wrote().is_empty());
+    let mut io = Script::new(&[u32::MAX]);
+    let r = service_and_rearm(&mut io, GR, 4, |_| {});
+    assert!(r.enabled);
+    assert_eq!(r.services, 1);
+}
+
+#[test]
+fn first_park_packing() {
+    assert_eq!(pack_first_park(5, false), 5);
+    assert_eq!(pack_first_park(0x1_2345, true), 0x1_ffff);
+}

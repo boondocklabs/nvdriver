@@ -70,6 +70,8 @@ pub const STORM_LIMIT: u32 = 20_000;
 /// PGRAPH stall services per window before the stall service is turned off for the session.
 /// Software-method traps come a few per context creation; 500 in 100 ms is far above that.
 pub const STALL_LIMIT: u32 = 500;
+/// Services one [`service_and_rearm`] runs at most before it leaves the PGRAPH stall bit masked.
+pub const STALL_REARM_ROUNDS: u32 = 16;
 
 /// What the module parameter `gp100_events` turns on.
 pub mod mode {
@@ -80,7 +82,7 @@ pub mod mode {
     pub const GR_STALL: u32 = 2;
 }
 
-/// Bring-up notes `0x4c47_03e0..0x4c47_03f0`.
+/// Bring-up notes `0x4c47_03e0..0x4c47_03f4`.
 pub mod note {
     /// Start result: 0 armed; `0x8000_0000 | -errno` for a failure; 1 off (parameter);
     /// 2 nothing to enable (no GR / LCE bit decoded); 3 no free entry.
@@ -115,6 +117,20 @@ pub mod note {
     /// At stop, after everything is off: `NV_PMC_INTR_EN(1)` and `(0)`.
     pub const EN_NONSTALL_AFTER: u32 = 0x4c47_03ef;
     pub const EN_STALL_AFTER: u32 = 0x4c47_03f0;
+    /// At stop: times a PGRAPH stall interrupt was found pending again right after a service
+    /// or right after the enable, and was serviced again instead of being left masked
+    /// (saturating). Before this count existed, the first such race left the stall service
+    /// off for the rest of the activation (report 34).
+    pub const STALL_RACES: u32 = 0x4c47_03f1;
+    /// At stop: times the stall bit was left masked and pending after [`STALL_REARM_ROUNDS`]
+    /// services or a busy RM API lock (saturating).
+    pub const STALL_PARKS: u32 = 0x4c47_03f2;
+    /// At stop: times `MC_SERVICE_INTERRUPTS` found the stall bit masked and enabled it again
+    /// (saturating). Each one is a CUDA wait that ran to libcuda's 1 s timeout.
+    pub const STALL_KICKS: u32 = 0x4c47_03f3;
+    /// At the first park of an activation: bits 15:0 the stall services so far, bit 16 the
+    /// RM API lock was busy (otherwise the round limit was hit).
+    pub const FIRST_PARK: u32 = 0x4c47_03f4;
 }
 
 pub mod flags {
@@ -294,6 +310,67 @@ fn routing_bits_of_slots(routing: &Routing, slots: u32) -> u32 {
         }
     }
     m
+}
+
+/// What [`service_and_rearm`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rearm {
+    /// The stall bit is enabled again and was not pending after the enable.
+    pub enabled: bool,
+    /// Services run.
+    pub services: u32,
+    /// Times the bit was pending again after a service or after the enable.
+    pub races: u32,
+}
+
+/// IRQ thread (or `MC_SERVICE_INTERRUPTS`), with the RM API node lock held, while our PGRAPH
+/// stall bit is masked: runs `service`, then enables `stall_mask` again so that the next trap
+/// raises an interrupt.
+///
+/// GR resumes as soon as a software-method trap is acknowledged, so the next trap can arrive
+/// after `service` has seen 0x400100 clear and before the enable. Such a trap is pending while
+/// masked and raises no interrupt; it must not be left there, or the stall service is off for
+/// good and every later trap waits for libcuda's 1 s `MC_SERVICE_INTERRUPTS`. So:
+/// - service, then read `NV_PMC_INTR(0)`; pending again: service again;
+/// - not pending: enable, read again; pending now (the trap raced the enable): mask again and
+///   service again, so the outcome does not depend on whether the enable of a pending bit sends
+///   an MSI;
+/// - at most `rounds` services; then the bit is left masked (`enabled == false`).
+///
+/// A GPU that reads all ones counts as not pending (nothing more to do for it).
+pub fn service_and_rearm<B: Bar0>(
+    io: &mut B,
+    stall_mask: u32,
+    rounds: u32,
+    mut service: impl FnMut(&mut B),
+) -> Rearm {
+    let mut r = Rearm::default();
+    if stall_mask == 0 {
+        return r;
+    }
+    while r.services < rounds {
+        service(io);
+        r.services += 1;
+        let p = io.rd(PMC_INTR_STALL);
+        if p != u32::MAX && p & stall_mask != 0 {
+            r.races += 1;
+            continue;
+        }
+        io.wr(PMC_INTR_EN_SET_STALL, stall_mask);
+        let p = io.rd(PMC_INTR_STALL);
+        if p == u32::MAX || p & stall_mask == 0 {
+            r.enabled = true;
+            return r;
+        }
+        io.wr(PMC_INTR_EN_CLEAR_STALL, stall_mask);
+        r.races += 1;
+    }
+    r
+}
+
+/// `note::FIRST_PARK`.
+pub fn pack_first_park(services: u64, lock_busy: bool) -> u32 {
+    (services.min(0xffff) as u32) | u32::from(lock_busy) << 16
 }
 
 /// One event counted against a rate window of `window_ns`. Returns the new window start and
