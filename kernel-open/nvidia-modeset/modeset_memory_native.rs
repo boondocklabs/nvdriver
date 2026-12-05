@@ -59,6 +59,8 @@ unsafe extern "C" {
         reply: *mut Vram,
     ) -> i32;
     fn nv_rs_modeset_vram_free(gpu: u32, token: u64);
+    fn nv_rs_modeset_query_rm_mem(client: u32, handle: u32, info: *mut Vram) -> i32;
+    fn nv_rs_modeset_vram_bar1_info(gpu: u32, offset: u64, size: u64, address: *mut u64) -> i32;
     fn nv_rs_modeset_gsp_register_mem(
         gpu: u32,
         client: u32,
@@ -358,41 +360,68 @@ fn control<T>(display: &Display, command: u32, reply: &mut T) -> u32 {
     }
 }
 
-fn aliases(display: &Display, memory: &mut Memory, ptr: u64, kind: u32) {
-    let slot = (memory.handle_id & 0xffff) as u32;
-    let handle = MEMORY_BASE.wrapping_add(slot);
-    let context = CONTEXT_BASE.wrapping_add(slot);
+fn attach_ctxdma(display: &Display, memory: &mut Memory) -> bool {
+    let context = CONTEXT_BASE + (memory.handle_id & 0xffff) as u32;
     let client = display.h_client;
-    let gpu = display.gpu_id;
-    let size = memory.size;
     if unsafe {
-        nv_rs_modeset_gsp_register_mem(gpu, client, DEVICE, handle, RM_VIDMEM, ptr, size, kind, 0)
-    } == 0
+        nv_rs_modeset_gsp_alloc_ctxdma(
+            display.gpu_id,
+            client,
+            DEVICE,
+            SUBDEVICE,
+            context,
+            memory.rm_mem_handle,
+            0,
+            0,
+            memory.size - 1,
+        )
+    } != 0
     {
-        memory.rm_mem_handle = handle;
-        if unsafe {
-            nv_rs_modeset_gsp_alloc_ctxdma(
-                gpu,
-                client,
-                DEVICE,
-                SUBDEVICE,
-                context,
-                handle,
-                0,
-                0,
-                size.wrapping_sub(1),
-            )
-        } == 0
-        {
-            memory.rm_ctxdma_handle = context;
-            unsafe { kms_display_bind_ctxdma(display, context) };
-        }
+        return false;
     }
+    if !unsafe { kms_display_bind_ctxdma(display, context) } {
+        unsafe { kms_rm_free(client, DEVICE, context) };
+        return false;
+    }
+    memory.rm_ctxdma_handle = context;
+    true
 }
 
-fn alloc_rm(display: &Display, size: u64, tiled: u8, compressible: u8) -> Option<Memory> {
+fn register_scanout(display: &Display, memory: &mut Memory, kind: u32) -> bool {
+    let handle = MEMORY_BASE + (memory.handle_id & 0xffff) as u32;
+    if unsafe {
+        nv_rs_modeset_gsp_register_mem(
+            display.gpu_id,
+            display.h_client,
+            DEVICE,
+            handle,
+            RM_VIDMEM,
+            memory.vram_offset,
+            memory.size,
+            kind,
+            0,
+        )
+    } != 0
+    {
+        return false;
+    }
+    memory.rm_mem_handle = handle;
+    attach_ctxdma(display, memory)
+}
+
+fn alloc_rm(
+    display: &Display,
+    size: u64,
+    tiled: u8,
+    compressible: u8,
+) -> Result<Option<Memory>, ()> {
     let handle_id = unsafe { kms_next_handle() };
-    let handle = MEMORY_BASE.wrapping_add((handle_id & 0xffff) as u32);
+    let handle = MEMORY_BASE + (handle_id & 0xffff) as u32;
+    let kind = if tiled == 0 {
+        0
+    } else {
+        u32::from(display.caps.generic_page_kind)
+    };
     let mut packet = RmAlloc {
         owner: 0x4b4d_5300,
         reserved: 0,
@@ -405,6 +434,7 @@ fn alloc_rm(display: &Display, size: u64, tiled: u8, compressible: u8) -> Option
         offset: 0,
         tail: [0; 40],
     };
+    packet.before_size[1] = kind; // NV_MEMORY_ALLOCATION_PARAMS::pteKind at 0x20.
     let client = display.h_client;
     if unsafe {
         kms_rm_alloc_sized(
@@ -417,49 +447,77 @@ fn alloc_rm(display: &Display, size: u64, tiled: u8, compressible: u8) -> Option
         )
     } != 0
     {
-        return None;
+        return Ok(None);
     }
-    let result = Memory::new(handle_id, packet.size.max(size), tiled, compressible)
-        .zip(display.caps.bar1_phys.checked_add(packet.offset));
-    let Some((mut memory, bar1)) = result else {
+    let size = packet.size.max(size);
+    let mut info = Vram::default();
+    let bar1 = if unsafe { nv_rs_modeset_query_rm_mem(client, handle, &mut info) } == 0
+        && info.bar1 != 0
+    {
+        info.bar1
+    } else {
+        let mut address = 0;
+        if unsafe {
+            nv_rs_modeset_vram_bar1_info(display.gpu_id, packet.offset, size, &mut address)
+        } != 0
+        {
+            address = 0;
+        }
+        address
+    };
+    let Some(mut memory) = Memory::new(handle_id, size, tiled, compressible).filter(|_| bar1 != 0)
+    else {
         unsafe { kms_rm_free(client, DEVICE, handle) };
-        return None;
+        return Ok(None);
     };
     memory.is_vidmem = 1;
     memory.vram_offset = packet.offset;
     memory.bar1_phys = bar1;
     memory.rm_mem_handle = handle;
-    let kind = if tiled == 0 {
-        0
-    } else {
-        u32::from(display.caps.generic_page_kind)
-    };
-    aliases(display, &mut memory, packet.offset, kind);
-    Some(memory)
+    if !register_scanout(display, &mut memory, kind) && display.caps.window_channel_class < 0xc97e {
+        unsafe { kms_rm_free(client, DEVICE, handle) };
+        return Err(());
+    }
+    Ok(Some(memory))
 }
 
-fn alloc_vram(display: &Display, size: u64, tiled: u8, compressible: u8) -> Option<Memory> {
+fn alloc_vram(
+    display: &Display,
+    size: u64,
+    tiled: u8,
+    compressible: u8,
+) -> Result<Option<Memory>, ()> {
     let mut vram = Vram::default();
     let flags = if tiled == 0 { 1 } else { 3 };
     let gpu = display.gpu_id;
     if unsafe { nv_rs_modeset_vram_alloc(gpu, size, 65536, flags, &mut vram) } != 0 {
-        return None;
+        return Ok(None);
     }
     let Some(mut memory) =
         Memory::new(unsafe { kms_next_handle() }, vram.size, tiled, compressible)
             .filter(|mem| mem.size >= size)
     else {
         unsafe { nv_rs_modeset_vram_free(gpu, vram.token) };
-        return None;
+        return Ok(None);
     };
     memory.is_vidmem = 1;
     memory.vram_offset = vram.offset;
     memory.vram_token = vram.token;
     memory.bar1_phys = vram.bar1;
-    if display.rm_disp_ready && display.h_client != 0 {
-        aliases(display, &mut memory, vram.offset, u32::from(vram.kind));
+    if display.rm_disp_ready
+        && display.h_client != 0
+        && !register_scanout(display, &mut memory, u32::from(vram.kind))
+        && display.caps.window_channel_class < 0xc97e
+    {
+        unsafe {
+            if memory.rm_mem_handle != 0 {
+                kms_rm_free(display.h_client, DEVICE, memory.rm_mem_handle);
+            }
+            nv_rs_modeset_vram_free(gpu, vram.token);
+        }
+        return Err(());
     }
-    Some(memory)
+    Ok(Some(memory))
 }
 
 pub(super) fn allocate(
@@ -484,15 +542,23 @@ pub(super) fn allocate(
     };
     if display.caps.bar1_phys != 0 && flags & NO_SCANOUT == 0 {
         if display.rm_disp_ready && display.h_client != 0 {
-            if let Some(memory) = alloc_rm(display, size, tiled, compressible) {
-                entry.memory = memory;
-                return publish(entry);
+            match alloc_rm(display, size, tiled, compressible) {
+                Ok(Some(memory)) => {
+                    entry.memory = memory;
+                    return publish(entry);
+                }
+                Ok(None) => {}
+                Err(()) => return ptr::null_mut(),
             }
         }
         if display.rm_open {
-            if let Some(memory) = alloc_vram(display, size, tiled, compressible) {
-                entry.memory = memory;
-                return publish(entry);
+            match alloc_vram(display, size, tiled, compressible) {
+                Ok(Some(memory)) => {
+                    entry.memory = memory;
+                    return publish(entry);
+                }
+                Ok(None) => {}
+                Err(()) => return ptr::null_mut(),
             }
         }
     }
@@ -531,12 +597,32 @@ pub(super) fn import_fd(
     }
     memory.is_vidmem = u8::from(vidmem != 0);
     memory.rm_mem_handle = handle;
-    if let Some(entry) = Entry::allocate(memory, None) {
-        publish(entry)
-    } else {
+    let Some(mut entry) = Entry::allocate(memory, None) else {
         unsafe { kms_rm_free(display.h_client, DEVICE, handle) };
-        ptr::null_mut()
+        return ptr::null_mut();
+    };
+    let mut info = Vram::default();
+    if unsafe { nv_rs_modeset_query_rm_mem(display.h_client, handle, &mut info) } == 0 {
+        let Some(mut imported) =
+            Memory::new(id, info.size, u8::from(info.kind != 0), 0).filter(|_| info.size >= size)
+        else {
+            entry.destroy(display);
+            return ptr::null_mut();
+        };
+        imported.is_vidmem = 1;
+        imported.vram_offset = info.offset;
+        imported.bar1_phys = info.bar1;
+        imported.rm_mem_handle = handle;
+        entry.memory = imported;
+        if display.rm_disp_ready
+            && !attach_ctxdma(display, &mut entry.memory)
+            && display.caps.window_channel_class < 0xc97e
+        {
+            entry.destroy(display);
+            return ptr::null_mut();
+        }
     }
+    publish(entry)
 }
 
 pub(super) fn export_fd(display: &Display, memory: &Memory, fd: u32) -> i32 {

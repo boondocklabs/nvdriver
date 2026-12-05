@@ -83,6 +83,14 @@ unsafe fn framebuffer(
         if planes == 0 || planes > gems.len() || mode.width == 0 || mode.height == 0 {
             return Err(EINVAL);
         }
+        let has_modifier = mode.flags & drm::DRM_MODE_FB_MODIFIERS != 0;
+        if has_modifier {
+            let modifier = mode.modifier[0];
+            let device = &*crate::atomic::device(dev);
+            if !device.supports_fb_modifier(modifier) {
+                return Err(EINVAL);
+            }
+        }
         for (plane, slot) in gems.iter_mut().take(planes).enumerate() {
             let width = if plane == 0 {
                 mode.width

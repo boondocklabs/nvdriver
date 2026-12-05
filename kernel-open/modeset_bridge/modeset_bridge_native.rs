@@ -203,7 +203,7 @@ unsafe fn trace(command: *mut c_void, op: u32) {
                 field(4),
                 class,
                 suffix.as_ptr(),
-                field(8),
+                field(12),
             );
         }
         0x36 => {

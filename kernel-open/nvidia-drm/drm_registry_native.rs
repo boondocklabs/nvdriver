@@ -265,6 +265,9 @@ unsafe fn disconnect_device(device: *mut Device) {
     unsafe {
         let dev = (*device).dev;
         let _base = DeviceReference(dev);
+        if nv_rs_drm_modeset_enabled() {
+            d::drm_kms_helper_poll_disable(dev);
+        }
         b::drm_dev_unplug(dev);
         if nv_rs_drm_modeset_enabled() {
             d::drm_atomic_helper_shutdown(dev);

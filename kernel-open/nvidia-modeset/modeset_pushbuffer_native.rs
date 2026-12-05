@@ -36,36 +36,34 @@ pub(super) unsafe fn nvdisp_pb_make_room(
     buffer: *const Dma,
     put: *mut u32,
     need: u32,
-) {
+) -> bool {
     let (Some(buffer), Some(put)) = (unsafe { buffer.as_ref() }, unsafe { put.as_mut() }) else {
-        return;
+        return false;
     };
     let Some(ring) = ring(buffer, *put) else {
-        return;
+        return false;
     };
     if control.is_null() {
-        return;
+        return false;
     }
     let get_register = control.cast::<u8>().wrapping_add(GET_OFFSET).cast();
-    if put.saturating_add(need).saturating_add(4) > PUT_LIMIT {
-        // Wait until the consumer has moved away from the start of the ring.
-        for _ in 0..POLLS {
-            let get = unsafe { bindings::readl(get_register) };
-            if get > need && get != u32::MAX {
-                break;
-            }
-            unsafe { bindings::udelay(POLL_DELAY_US) };
-        }
-        unsafe { ring.add((*put >> 2) as usize).write_volatile(JUMP_TO_START) };
-        *put = 0;
-    }
+    let wrap = put.saturating_add(need).saturating_add(4) > PUT_LIMIT;
     for _ in 0..POLLS {
         let get = unsafe { bindings::readl(get_register) };
-        if get == u32::MAX || get <= *put || get.wrapping_sub(*put) > need.saturating_add(16) {
-            break;
+        if get != u32::MAX {
+            if wrap {
+                if get <= *put && get > need + 16 {
+                    unsafe { ring.add((*put >> 2) as usize).write_volatile(JUMP_TO_START) };
+                    *put = 0;
+                    return true;
+                }
+            } else if get <= *put || get - *put > need + 16 {
+                return true;
+            }
         }
         unsafe { bindings::udelay(POLL_DELAY_US) };
     }
+    false
 }
 
 pub(super) unsafe fn nvdisp_pb_push1(buffer: *const Dma, put: *mut u32, method: u32, value: u32) {
@@ -159,14 +157,103 @@ pub(super) fn kms_enable_hdmi_native(client: u32, display: u32, enable: bool) {
     );
 }
 
-pub(super) fn kms_train_dp_native(client: u32, display: u32, pclk_hz: u32) {
-    if client == 0 || display == 0 {
-        return;
+pub(super) const HDMI_FRL: u32 = 0xc;
+
+pub(super) fn kms_query_protocol(client: u32, display: u32, connector: u32, tmds_hz: u64) -> u32 {
+    if connector == super::HDMI && tmds_hz > 600_000_000 {
+        return HDMI_FRL;
     }
-    // Four lanes, enhanced framing, and HBR2 for clocks above HDMI 1.4 rates.
-    let bandwidth = if pclk_hz > 340_000_000 { 0x14 } else { 0x0a };
-    let mut params = [0u32, display, 0x83, (bandwidth << 8) | 4, 0, 0, 0];
-    control(client, TRAIN_DP, &mut params);
+    let fallback = kms_sor_protocol_for_conn(connector);
+    if client == 0 || display == 0 {
+        return fallback;
+    }
+    let mut params = [0u32; 14];
+    params[1] = display;
+    if control(client, 0x0073_028b, &mut params) == 0
+        && params[3] == 2
+        && matches!(params[4], 1 | 2 | 5 | 8 | 9)
+    {
+        params[4]
+    } else {
+        fallback
+    }
+}
+
+pub(super) fn kms_train_hdmi_frl(client: u32, display: u32, tmds_hz: u64) -> bool {
+    if client == 0 || display == 0 {
+        return false;
+    }
+    let rate = match tmds_hz {
+        0..=880_000_000 => 3,
+        880_000_001..=1_180_000_000 => 4,
+        1_180_000_001..=1_480_000_000 => 5,
+        _ => 6,
+    };
+    control(client, 0x0073_029a, &mut [0, display, rate, 0]) == 0
+}
+
+fn kms_set_sor_flush(client: u32, sor: u32, head: u32, enable: bool) -> bool {
+    // The exit request sets bImmediate in the byte following bEnable.
+    let enable_immediate = if enable { 1u32 } else { 1 << 8 };
+    let mut params = [0, sor, enable_immediate, 1u32 << head, 0];
+    unsafe {
+        kms_rm_control(
+            client,
+            0x0008_0004,
+            0x5070_0457,
+            params.as_mut_ptr().cast(),
+            20,
+        ) == 0
+    }
+}
+
+pub(super) fn kms_train_dp_native(
+    client: u32,
+    display: u32,
+    sor: u32,
+    head: u32,
+    pclk_hz: u32,
+    deep_color: bool,
+) -> bool {
+    if client == 0 || display == 0 {
+        return false;
+    }
+    let mut caps = [0u32; 15];
+    caps[1] = sor;
+    let max_bw = if control(client, 0x0073_1369, &mut caps) == 0 {
+        match caps[2] {
+            1 => 0x06,
+            2 => 0x0a,
+            3 => 0x14,
+            _ => 0x1e,
+        }
+    } else {
+        0x1e
+    };
+    let bits_per_pixel = if deep_color { 30 } else { 24 };
+    let mbps = (u64::from(pclk_hz) * bits_per_pixel).div_ceil(1_000_000);
+    let bandwidth = match mbps {
+        0..=5_184 => 0x06,
+        5_185..=8_640 => 0x0a,
+        8_641..=17_280 => 0x14,
+        17_281..=25_920 => 0x1e,
+        _ => return false,
+    };
+    if bandwidth > max_bw {
+        return false;
+    }
+
+    let entered = kms_set_sor_flush(client, sor, head, true);
+    let data = (bandwidth << 8) | 4;
+    let status = control(client, TRAIN_DP, &mut [0, display, 0x83, data, 0, 0, 0]);
+    let trained =
+        status == 0 || control(client, TRAIN_DP, &mut [0, display, 0x4083, data, 0, 0, 0]) == 0;
+    let exited = !entered || kms_set_sor_flush(client, sor, head, false);
+    trained && exited
+}
+
+pub(super) fn nvdisp_fourcc_is_10bpc(format: u32) -> bool {
+    matches!(&format.to_le_bytes(), b"AB30" | b"XB30" | b"AB4H" | b"XB4H")
 }
 
 pub(super) fn kms_set_monitor_power_native(client: u32, display: u32, on: bool) {
@@ -197,7 +284,7 @@ pub(super) fn nvdisp_fourcc_to_hw_fmt(window_class: u32, format: u32) -> u32 {
         b"XB24" => 0xf9,
         b"XB30" if window_class == 0xc37e => 0x22,
         b"AB30" | b"XB30" => 0xd1,
-        b"AB4H" => 0xca,
+        b"AB4H" | b"XB4H" => 0xca,
         // XRGB8888 is also the fallback format.
         _ => 0xe6,
     }

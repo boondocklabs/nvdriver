@@ -39,6 +39,20 @@ pub(super) struct Device {
     links: [Connector; 16],
 }
 
+impl Device {
+    pub(super) fn supports_fb_modifier(&self, modifier: u64) -> bool {
+        // Bits 25:23 select compression on NVIDIA block-linear modifiers.
+        if modifier >> 56 == 3 && (modifier >> 23) & 7 != 0 {
+            return false;
+        }
+        self.modifiers
+            .iter()
+            .copied()
+            .take_while(|&value| value != INVALID)
+            .any(|value| value == modifier)
+    }
+}
+
 pub(super) unsafe fn device(dev: *mut b::drm_device) -> *mut Device {
     unsafe { (*dev).dev_private.cast() }
 }
@@ -155,15 +169,39 @@ unsafe extern "C" fn atomic_enable(crtc: *mut d::drm_crtc, _: *mut d::drm_atomic
     unsafe { d::drm_crtc_vblank_on(crtc) };
 }
 
+fn submit_head(kms: *mut c_void, commit: &d::nv_rs_kms_head_commit) {
+    let mut status = 0;
+    for _ in 0..3 {
+        status = unsafe { (ops().commit_head)(kms, commit) };
+        if status != -(b::EBUSY as i32) {
+            break;
+        }
+        unsafe { b::usleep_range_state(1000, 2000, b::TASK_UNINTERRUPTIBLE) };
+    }
+    let operation = if commit.enable == 0 {
+        c"nv_rs_drm_disable"
+    } else {
+        c"nv_rs_drm_flip"
+    };
+    if status != 0 && unsafe { b::__printk_ratelimit(operation.as_ptr().cast()) } != 0 {
+        kernel::pr_warn!(
+            "nvidia_rs_drm: head {} enable={} commit failed ({})\n",
+            commit.head,
+            commit.enable,
+            status
+        );
+    }
+}
+
 unsafe extern "C" fn atomic_disable(crtc: *mut d::drm_crtc, _: *mut d::drm_atomic_commit) {
     unsafe {
-        d::drm_crtc_vblank_off(crtc);
         let kms = (*device((*crtc).dev)).kms;
         if !kms.is_null() {
             let mut commit: d::nv_rs_kms_head_commit = core::mem::zeroed();
             commit.head = (*crtc.cast::<Crtc>()).head;
-            (ops().commit_head)(kms, &raw const commit);
+            submit_head(kms, &commit);
         }
+        d::drm_crtc_vblank_off(crtc);
     }
 }
 
@@ -176,7 +214,11 @@ unsafe fn fill_plane(commit: &mut d::nv_rs_kms_head_commit, crtc: *mut d::drm_cr
                     commit.fb_height = fb.height;
                     commit.fb_pitch = fb.pitches[0];
                     commit.fb_format = fb.format.as_ref().map_or(0, |format| format.format);
-                    commit.fb_modifier = fb.modifier;
+                    commit.fb_modifier = if fb.flags as u32 & d::DRM_MODE_FB_MODIFIERS != 0 {
+                        fb.modifier
+                    } else {
+                        INVALID
+                    };
                     commit.fb_offset = fb.offsets[0];
                     (commit.primary_mem, commit.primary_dma_addr) = gem::scanout_backing(fb.obj[0]);
                 }
@@ -249,7 +291,7 @@ unsafe extern "C" fn atomic_flush(crtc: *mut d::drm_crtc, state: *mut d::drm_ato
             commit.mode.vtotal = u32::from(mode.vtotal);
             commit.mode.flags = mode.flags;
             fill_plane(&mut commit, crtc);
-            (ops().commit_head)(kms, &raw const commit);
+            submit_head(kms, &commit);
         }
         send_event(crtc);
     }
@@ -281,7 +323,7 @@ ops_table!(
 const MAX_EDID_BYTES: usize = 2048;
 const MAX_CONNECTORS: usize = 16;
 const LINEAR: u64 = 0;
-const INVALID: u64 = (1 << 56) - 1;
+pub(super) const INVALID: u64 = (1 << 56) - 1;
 
 fn connection_status(connected: u8) -> d::drm_connector_status {
     if connected != 0 {
@@ -460,7 +502,7 @@ const PRIMARY_FORMATS: [u32; 9] = [
     u32::from_le_bytes(*b"XB30"),
     u32::from_le_bytes(*b"AB4H"),
     u32::from_le_bytes(*b"RG16"),
-    u32::from_le_bytes(*b"NV12"),
+    u32::from_le_bytes(*b"XB4H"),
 ];
 const CURSOR_FORMATS: [u32; 1] = [u32::from_le_bytes(*b"AR24")];
 
@@ -602,6 +644,7 @@ unsafe fn init_objects(device: *mut Device) -> Result<(), i32> {
         (*config).max_height = 16384;
         (*config).cursor_width = 256;
         (*config).cursor_height = 256;
+        (*config).preferred_depth = 24;
         (*config).funcs = &raw const MODE_CONFIG_FUNCS.0;
         fill_modifiers(&mut *device);
         let heads = u32::from((*device).caps.max_heads);
@@ -636,6 +679,10 @@ unsafe fn init_objects(device: *mut Device) -> Result<(), i32> {
     }
 }
 
+unsafe extern "C" fn finish_polling(dev: *mut b::drm_device, _: *mut c_void) {
+    unsafe { d::drm_kms_helper_poll_fini(dev) };
+}
+
 pub(super) unsafe fn setup_kms_objects(device: *mut Device) -> i32 {
     unsafe {
         let ret = b::drmm_mode_config_init((*device).dev);
@@ -645,7 +692,14 @@ pub(super) unsafe fn setup_kms_objects(device: *mut Device) -> i32 {
         if let Err(error) = init_objects(device) {
             return error;
         }
-        0
+        let dev = (*device).dev;
+        d::drm_kms_helper_poll_init(dev);
+        d::__drmm_add_action_or_reset(
+            dev,
+            Some(finish_polling),
+            ptr::null_mut(),
+            c"nv_rs_drm_poll".as_ptr().cast(),
+        )
     }
 }
 

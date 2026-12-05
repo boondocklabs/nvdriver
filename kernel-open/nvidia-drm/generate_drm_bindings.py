@@ -32,7 +32,7 @@ def main():
         "crtc|crtc_state|crtc_funcs|crtc_helper_funcs|crtc_cleanup|crtc_vblank_on|"
         "crtc_vblank_off|crtc_vblank_get|crtc_arm_vblank_event|crtc_send_vblank_event|"
         "connector|connector_state|encoder|gem_plane_helper_prepare_fb)|"
-        "DRM_PLANE_NO_SCALING|DRM_FORMAT_MOD_(LINEAR|INVALID|VENDOR_NVIDIA)|"
+        "DRM_MODE_FB_MODIFIERS|DRM_PLANE_NO_SCALING|DRM_FORMAT_MOD_(LINEAR|INVALID|VENDOR_NVIDIA)|"
         "nv_rs_kms_(gpu_caps|head_commit|connector_info|connector_type)|"
         "drm_connector_(funcs|helper_funcs|status|init|cleanup|attach_encoder)|"
         "drm_atomic_helper_connector_(reset|duplicate_state|destroy_state)|"
@@ -41,7 +41,7 @@ def main():
         "helper_probe_single_connector_modes)|drm_edid_(read_custom|connector_update|"
         "connector_add_modes|free)|DRM_CONNECTOR_POLL_HPD|"
         "aperture_remove_conflicting_pci_devices|drm_client_setup|__drmm_add_action_or_reset|"
-        "drm_atomic_helper_shutdown|drm_kms_helper_(poll_enable|poll_disable|hotplug_event)|"
+        "drm_atomic_helper_shutdown|drm_kms_helper_(poll_init|poll_fini|poll_enable|poll_disable|hotplug_event)|"
         "drm_crtc_handle_vblank|drm_fbdev_ttm_driver_fbdev_probe|drm_mode_object_(find|put)|"
         "drm_connector_list_iter_(begin|next|end)|sync_file_(create|get_fence)"
     )

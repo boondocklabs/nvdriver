@@ -40,6 +40,7 @@ struct Head {
     gpu: u32,
     index: u32,
     enabled: AtomicBool,
+    hardware_seen: AtomicBool,
     irq_slot: AtomicI32,
     frame_ms: AtomicU32,
     display: AtomicU32,
@@ -78,6 +79,11 @@ impl Head {
             unsafe {
                 let delay =
                     bindings::__msecs_to_jiffies(self.frame_ms.load(Ordering::Relaxed)).max(1);
+                let delay = if self.hardware_seen.swap(false, Ordering::Relaxed) {
+                    (delay * 4).max(bindings::__msecs_to_jiffies(100))
+                } else {
+                    delay
+                };
                 bindings::queue_delayed_work_on(UNBOUND, queue, self.work.get(), delay);
             }
         }
@@ -116,7 +122,11 @@ unsafe extern "C" fn vblank_irq(data: c_ulong, index: u32) {
     let Some(head) = (unsafe { (data as *const Head).as_ref() }) else {
         return;
     };
-    if head.index != index || !head.enabled.load(Ordering::Acquire) {
+    if head.index != index {
+        return;
+    }
+    head.hardware_seen.store(true, Ordering::Relaxed);
+    if !head.enabled.load(Ordering::Acquire) {
         return;
     }
     let queue = unsafe { nv_rs_modeset_workqueue() };
@@ -204,6 +214,7 @@ unsafe extern "C" fn kms_vblank_enable_native(raw: *mut Vblank, index: u32) -> i
     let Some(head) = (unsafe { &*raw }).head(index) else {
         return EINVAL;
     };
+    head.hardware_seen.store(false, Ordering::Relaxed);
     if !head.enabled.swap(true, Ordering::AcqRel) {
         head.queue_next();
     }
@@ -235,7 +246,7 @@ unsafe extern "C" fn kms_vblank_record_flip(
     if enable {
         let pixels = u64::from(htotal).wrapping_mul(u64::from(vtotal));
         let frame_ms = pixels.checked_div(u64::from(clock_khz)).unwrap_or(0);
-        let delay = if (4..=33).contains(&frame_ms) {
+        let delay = if (2..=33).contains(&frame_ms) {
             frame_ms as u32
         } else {
             DEFAULT_FRAME_MS

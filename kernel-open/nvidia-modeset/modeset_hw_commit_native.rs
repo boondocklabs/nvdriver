@@ -24,10 +24,13 @@ const CORE_WIN_FMT_BOUNDS_OFF: u32 = 0x0004;
 const CORE_WIN_USAGE_BOUNDS_OFF: u32 = 0x0010;
 const CORE_HEAD_BASE: u32 = 0x2000;
 const HEAD_SET_CONTROL_OR: u32 = 0x0004;
+const HEAD_SET_CONTROL: u32 = 0x0008;
 const HEAD_SET_PCLK_FREQ: u32 = 0x000c;
 const HEAD_SET_OUTPUT_SCALER: u32 = 0x0014;
+const HEAD_SET_PCLK_CFG: u32 = 0x001c;
 const HEAD_SET_DISPLAY_ID0: u32 = 0x0020;
 const HEAD_SET_PCLK_MAX: u32 = 0x0028;
+const HEAD_SET_USAGE_BOUNDS: u32 = 0x0030;
 const HEAD_SET_VP_POINT_IN: u32 = 0x0048;
 const HEAD_SET_VP_SIZE_IN: u32 = 0x004c;
 const HEAD_SET_VP_SIZE_OUT: u32 = 0x0058;
@@ -37,6 +40,7 @@ const HEAD_SET_RASTER_BLK_END: u32 = 0x006c;
 const HEAD_SET_RASTER_BLK_ST: u32 = 0x0070;
 const HEAD_SET_CTX_CURSOR0: u32 = 0x0088;
 const HEAD_SET_OFF_CURSOR0: u32 = 0x0090;
+const HEAD_SET_STORAGE_CURSOR: u32 = 0x0098;
 const HEAD_SET_CTRL_CURSOR: u32 = 0x009c;
 const HEAD_SET_CUR_ADDR_HI: u32 = 0x0170;
 const HEAD_SET_CUR_ADDR_LO: u32 = 0x0178;
@@ -59,6 +63,7 @@ const EDP: u32 = 3;
 const DP: u32 = 1;
 
 #[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Mode {
     pixel_clock_khz: u32,
     hdisplay: u32,
@@ -97,6 +102,25 @@ struct Commit {
     cursor_h: u32,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct CursorState {
+    handle: u32,
+    address: u64,
+    width: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct HeadState {
+    active: bool,
+    display: u32,
+    mode: Mode,
+    deep_color: bool,
+    cursor: CursorState,
+}
+
+const EBUSY: i32 = -(bindings::EBUSY as i32);
+const EIO: i32 = -(bindings::EIO as i32);
+
 struct Stream<'a> {
     control: *mut c_void,
     buffer: &'a Dma,
@@ -104,8 +128,8 @@ struct Stream<'a> {
 }
 
 impl Stream<'_> {
-    fn reserve(&mut self, bytes: u32) {
-        unsafe { nvdisp_pb_make_room(self.control, self.buffer, self.put, bytes) };
+    fn reserve(&mut self, bytes: u32) -> bool {
+        unsafe { nvdisp_pb_make_room(self.control, self.buffer, self.put, bytes) }
     }
     fn emit(&mut self, methods: &[(u32, u32)]) {
         for &(offset, value) in methods {
@@ -121,28 +145,42 @@ fn dimensions(width: u32, height: u32) -> u32 {
     ((height & 0x7fff) << 16) | (width & 0x7fff)
 }
 
-fn window(display: &Display, commit: &Commit, index: usize) {
-    if !display.win_ready.get(index).copied().unwrap_or(false)
+fn window_stream<'a>(display: &'a Display, commit: &Commit, index: usize) -> Option<Stream<'a>> {
+    if !display.win_ready[index]
         || commit.fb_width == 0
         || commit.fb_height == 0
+        || (commit.primary_mem.is_null() && commit.primary_dma_addr == 0)
     {
-        return;
+        return None;
     }
-    let Some(buffer) = display.win_pb.get(index) else {
-        return;
-    };
+    let buffer = &display.win_pb[index];
+    if buffer.cpu.is_null() {
+        return None;
+    }
     // The caller holds the KMS mutex for every pushbuffer update.
-    let Some(put) = (unsafe { &mut *display.win_put.get() }).get_mut(index) else {
-        return;
-    };
+    let put = unsafe { &mut (*display.win_put.get())[index] };
+    let control = display
+        .bar
+        .cast::<u8>()
+        .wrapping_add(0x10000 + index * CHANNEL_STRIDE)
+        .cast();
+    Some(Stream {
+        control,
+        buffer,
+        put,
+    })
+}
+
+fn window(display: &Display, commit: &Commit, stream: &mut Stream<'_>) {
     let primary = unsafe { commit.primary_mem.as_ref() };
-    if buffer.cpu.is_null() || (primary.is_none() && commit.primary_dma_addr == 0) {
-        return;
-    }
     let class = display.caps.window_channel_class;
     let format = nvdisp_fourcc_to_hw_fmt(class, commit.fb_format);
     let size = dimensions(commit.fb_width, commit.fb_height);
-    let block_linear = primary.is_some_and(|mem| mem.block_linear != 0);
+    let block_linear = match commit.fb_modifier {
+        0 => false,
+        modifier if modifier >> 56 == 3 => modifier & 0x10 != 0,
+        _ => primary.is_some_and(|mem| mem.block_linear != 0),
+    };
     let vidmem = primary.filter(|mem| mem.is_vidmem != 0);
     let addr = vidmem
         .map_or(commit.primary_dma_addr, |mem| mem.vram_offset)
@@ -158,22 +196,11 @@ fn window(display: &Display, commit: &Commit, index: usize) {
     } else {
         0x10
     };
-    let control = display
-        .bar
-        .cast::<u8>()
-        .wrapping_add(0x10000 + index * CHANNEL_STRIDE)
-        .cast();
-    let mut stream = Stream {
-        control,
-        buffer,
-        put,
-    };
-    stream.reserve(128);
     stream.emit(&[
         (WIN_SET_SIZE, size),
         (WIN_SET_STORAGE, storage),
         (WIN_SET_PARAMS, format),
-        (WIN_SET_PLANAR_STRG0, (commit.fb_pitch >> 6) & 0x3fff),
+        (WIN_SET_PLANAR_STRG0, (commit.fb_pitch >> 6) & 0x1fff),
     ]);
     if class >= 0xc97e {
         let aperture = if vidmem.is_some() { 0x4 } else { 0xc };
@@ -197,12 +224,15 @@ fn window(display: &Display, commit: &Commit, index: usize) {
     stream.kickoff();
 }
 
-fn core_channel(display: &Display, commit: &Commit, head_base: u32) {
+fn core_channel(
+    display: &Display,
+    commit: &Commit,
+    head_base: u32,
+    deep_color: bool,
+) -> Result<(), i32> {
     let m = &commit.mode;
-    if m.hdisplay == 0 || m.vdisplay == 0 {
-        return;
-    }
     let pixel_clock = m.pixel_clock_khz.wrapping_mul(1000);
+    let tmds_hz = u64::from(pixel_clock) * if deep_color { 5 } else { 4 } / 4;
     let sync_w = m.hsync_end.saturating_sub(m.hsync_start).max(1);
     let sync_h = m.vsync_end.saturating_sub(m.vsync_start).max(1);
     let h_blank_end = if m.htotal > m.hsync_start {
@@ -236,11 +266,23 @@ fn core_channel(display: &Display, commit: &Commit, head_base: u32) {
     } else {
         fallback
     };
-    let protocol = kms_sor_protocol_for_conn(commit.connector_type);
+    let protocol = kms_query_protocol(client, commit.display, commit.connector_type, tmds_hz);
     if commit.connector_type == HDMI {
         kms_enable_hdmi_native(client, commit.display, true);
-    } else if matches!(commit.connector_type, DP | EDP) {
-        kms_train_dp_native(client, commit.display, pixel_clock);
+        if protocol == HDMI_FRL && !kms_train_hdmi_frl(client, commit.display, tmds_hz) {
+            return Err(EIO);
+        }
+    } else if matches!(commit.connector_type, DP | EDP)
+        && !kms_train_dp_native(
+            client,
+            commit.display,
+            sor,
+            commit.head,
+            pixel_clock,
+            deep_color,
+        )
+    {
+        return Err(EIO);
     }
     kms_set_monitor_power_native(client, commit.display, true);
     let wb = CORE_WIN_SET_CTRL_BASE.wrapping_add(commit.head.wrapping_mul(0x80));
@@ -250,7 +292,11 @@ fn core_channel(display: &Display, commit: &Commit, head_base: u32) {
         buffer: &display.core_pb,
         put: unsafe { &mut *display.core_put.get() },
     };
-    stream.reserve(256);
+    if !stream.reserve(256) {
+        return Err(EBUSY);
+    }
+    let control =
+        (if deep_color { 0x51 } else { 0x41 }) | ((m.flags & (1 << 1)) << 1) | (m.flags & (1 << 3));
     stream.emit(&[
         (wb, commit.head & 15),
         (wb.wrapping_add(CORE_WIN_FMT_BOUNDS_OFF), 0x0003ffff),
@@ -259,11 +305,14 @@ fn core_channel(display: &Display, commit: &Commit, head_base: u32) {
             CORE_SOR_SET_CTRL_BASE.wrapping_add(sor.wrapping_mul(0x20)),
             ((protocol & 15) << 8) | 1u32.wrapping_shl(commit.head),
         ),
-        (hb(HEAD_SET_CONTROL_OR), 0x41),
+        (hb(HEAD_SET_CONTROL_OR), control),
+        (hb(HEAD_SET_CONTROL), 0),
         (hb(HEAD_SET_OUTPUT_SCALER), 0x11),
+        (hb(HEAD_SET_PCLK_CFG), 0),
         (hb(HEAD_SET_DISPLAY_ID0), commit.display),
         (hb(HEAD_SET_PCLK_FREQ), pixel_clock),
         (hb(HEAD_SET_PCLK_MAX), pixel_clock),
+        (hb(HEAD_SET_USAGE_BOUNDS), 4),
         (hb(HEAD_SET_RASTER_SIZE), dimensions(m.htotal, m.vtotal)),
         (
             hb(HEAD_SET_RASTER_SYNC),
@@ -282,6 +331,14 @@ fn core_channel(display: &Display, commit: &Commit, head_base: u32) {
         (hb(HEAD_SET_VP_SIZE_OUT), viewport),
     ]);
 
+    core_cursor(display, commit, head_base, &mut stream);
+    stream.emit(&[(CORE_UPDATE, 0)]);
+    stream.kickoff();
+    Ok(())
+}
+
+fn core_cursor(display: &Display, commit: &Commit, head_base: u32, stream: &mut Stream<'_>) {
+    let hb = |offset| head_base.wrapping_add(offset);
     if let Some(cursor) = (unsafe { commit.cursor_mem.as_ref() }).filter(|_| commit.cursor_w > 0) {
         let code = nvdisp_cursor_size_code(commit.cursor_w);
         if display.caps.core_channel_class >= 0xc97d {
@@ -300,27 +357,27 @@ fn core_channel(display: &Display, commit: &Commit, head_base: u32) {
                 (hb(HEAD_SET_OFF_CURSOR0), 0),
             ]);
         }
-        stream.emit(&[(hb(HEAD_SET_CTRL_CURSOR), 0x8000_00cf | ((code & 3) << 8))]);
+        stream.emit(&[
+            (hb(HEAD_SET_STORAGE_CURSOR), 0),
+            (hb(HEAD_SET_CTRL_CURSOR), 0x8000_00cf | ((code & 3) << 8)),
+        ]);
     } else {
         stream.emit(&[(hb(HEAD_SET_CTRL_CURSOR), 0)]);
     }
-    stream.emit(&[(CORE_UPDATE, 0)]);
-    stream.kickoff();
 }
 
-#[no_mangle]
-unsafe extern "C" fn kms_hw_commit_head_native(display: *const Display, commit: *const Commit) {
-    let (Some(display), Some(commit)) = (unsafe { display.as_ref() }, unsafe { commit.as_ref() })
-    else {
-        return;
-    };
+fn kms_hw_commit_head_native(
+    display: &Display,
+    commit: &Commit,
+    state: &mut HeadState,
+) -> Result<(), i32> {
     if !display.hw_channels_ready
         || display.bar.is_null()
         || !display.has_physical_connectors()
         || display.core_pb.cpu.is_null()
         || commit.head >= 4
     {
-        return;
+        return Ok(());
     }
 
     let index = commit.head as usize;
@@ -336,7 +393,9 @@ unsafe extern "C" fn kms_hw_commit_head_native(display: *const Display, commit: 
             buffer: &display.core_pb,
             put: unsafe { &mut *display.core_put.get() },
         };
-        stream.reserve(48);
+        if !stream.reserve(48) {
+            return Err(EBUSY);
+        }
         stream.emit(&[
             (
                 CORE_WIN_SET_CTRL_BASE.wrapping_add(commit.head.wrapping_mul(0x80)),
@@ -347,10 +406,63 @@ unsafe extern "C" fn kms_hw_commit_head_native(display: *const Display, commit: 
             (CORE_UPDATE, 0),
         ]);
         stream.kickoff();
-        return;
+        if state.display != 0 {
+            kms_set_monitor_power_native(display.h_client, state.display, false);
+        }
+        *state = HeadState::default();
+        return Ok(());
     }
-    window(display, commit, index);
-    core_channel(display, commit, hb);
+
+    let cursor = unsafe { commit.cursor_mem.as_ref() };
+    let cursor_state = CursorState {
+        handle: cursor.map_or(0, |cursor| cursor.rm_ctxdma_handle),
+        address: cursor
+            .filter(|cursor| cursor.is_vidmem != 0 && display.caps.core_channel_class >= 0xc97d)
+            .map_or(0, |cursor| cursor.vram_offset),
+        width: commit.cursor_w,
+    };
+    let deep_color = nvdisp_fourcc_is_10bpc(commit.fb_format);
+    let needs_modeset = !state.active
+        || state.display != commit.display
+        || state.mode != commit.mode
+        || state.deep_color != deep_color;
+
+    // Reserve the window ring before publishing any corresponding core update.
+    let mut window_stream = window_stream(display, commit, index);
+    if let Some(stream) = window_stream.as_mut() {
+        if !stream.reserve(128) {
+            return Err(EBUSY);
+        }
+    }
+    if needs_modeset && commit.mode.hdisplay > 0 && commit.mode.vdisplay > 0 {
+        if let Err(status) = core_channel(display, commit, hb, deep_color) {
+            state.active = false;
+            return Err(status);
+        }
+        *state = HeadState {
+            active: true,
+            display: commit.display,
+            mode: commit.mode,
+            deep_color,
+            cursor: cursor_state,
+        };
+    } else if state.cursor != cursor_state {
+        let mut stream = Stream {
+            control: display.bar,
+            buffer: &display.core_pb,
+            put: unsafe { &mut *display.core_put.get() },
+        };
+        if !stream.reserve(64) {
+            return Err(EBUSY);
+        }
+        core_cursor(display, commit, hb, &mut stream);
+        stream.emit(&[(CORE_UPDATE, 0)]);
+        stream.kickoff();
+        state.cursor = cursor_state;
+    }
+    if let Some(mut stream) = window_stream {
+        window(display, commit, &mut stream);
+    }
 
     if !commit.cursor_mem.is_null()
         && display.cursor_ready.get(index).copied().unwrap_or(false)
@@ -369,4 +481,5 @@ unsafe extern "C" fn kms_hw_commit_head_native(display: *const Display, commit: 
             }
         }
     }
+    Ok(())
 }

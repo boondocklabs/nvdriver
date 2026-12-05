@@ -431,9 +431,20 @@ unsafe extern "C" fn gem_mmap(obj: *mut b::drm_gem_object, vma: *mut b::vm_area_
                 if (*memory).is_vidmem != 0 && (*memory).bar1_phys != 0 {
                     let bounds = (*vma).__bindgen_anon_1.__bindgen_anon_1;
                     let size = bounds.vm_end - bounds.vm_start;
-                    if size as u64 > (*memory).size {
+                    let Some(relative) = (*vma)
+                        .vm_pgoff
+                        .checked_sub((*obj).vma_node.vm_node.start as usize)
+                    else {
+                        return EINVAL;
+                    };
+                    if relative as u64 > ((*memory).size >> b::PAGE_SHIFT) {
                         return EINVAL;
                     }
+                    let offset = (relative as u64) << b::PAGE_SHIFT;
+                    if size as u64 > (*memory).size - offset {
+                        return EINVAL;
+                    }
+                    (*vma).vm_pgoff = relative;
                     let flags = update_vma_flags(
                         vma,
                         0,
@@ -444,7 +455,7 @@ unsafe extern "C" fn gem_mmap(obj: *mut b::drm_gem_object, vma: *mut b::vm_area_
                     return b::remap_pfn_range(
                         vma,
                         bounds.vm_start,
-                        ((*memory).bar1_phys >> b::PAGE_SHIFT) as usize,
+                        (((*memory).bar1_phys >> b::PAGE_SHIFT) as usize) + relative,
                         size,
                         io_prot,
                     );

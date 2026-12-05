@@ -37,6 +37,7 @@ export_modeset_symbol!(nv_rs_modeset_dispatch_irq);
 export_modeset_symbol!(nv_rs_modeset_vram_alloc);
 export_modeset_symbol!(nv_rs_modeset_vram_free);
 export_modeset_symbol!(nv_rs_modeset_vram_bar1_info);
+export_modeset_symbol!(nv_rs_modeset_query_rm_mem);
 export_modeset_symbol!(nv_rs_modeset_dma_alloc);
 export_modeset_symbol!(nv_rs_modeset_dma_free);
 export_modeset_symbol!(nv_rs_modeset_gsp_register_mem);

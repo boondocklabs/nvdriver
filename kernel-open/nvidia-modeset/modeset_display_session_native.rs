@@ -409,18 +409,26 @@ pub(crate) unsafe extern "C" fn kms_display_set_physical(display: *const Display
 }
 
 #[no_mangle]
-pub(crate) unsafe extern "C" fn kms_display_bind_ctxdma(display: *const Display, context: u32) {
+pub(crate) unsafe extern "C" fn kms_display_bind_ctxdma(
+    display: *const Display,
+    context: u32,
+) -> bool {
     let display = unsafe { &*display };
     if !display.hw_channels_ready {
-        return;
+        return true;
     }
     let gpu = display.gpu_id;
     let client = display.h_client;
-    unsafe { nv_rs_modeset_gsp_bind_ctxdma(gpu, client, CORE_CHANNEL, context) };
+    if unsafe { nv_rs_modeset_gsp_bind_ctxdma(gpu, client, CORE_CHANNEL, context) } != 0 {
+        return false;
+    }
     for (index, ready) in display.win_ready.iter().enumerate() {
         if *ready {
-            let channel = WIN_CHANNEL_BASE.wrapping_add(index as u32);
-            unsafe { nv_rs_modeset_gsp_bind_ctxdma(gpu, client, channel, context) };
+            let channel = WIN_CHANNEL_BASE + index as u32;
+            if unsafe { nv_rs_modeset_gsp_bind_ctxdma(gpu, client, channel, context) } != 0 {
+                return false;
+            }
         }
     }
+    true
 }

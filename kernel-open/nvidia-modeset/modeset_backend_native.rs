@@ -6,7 +6,7 @@ use super::{
     kms_hw_commit_head_native,
     memory::{self, Inventory, Memory},
     session::{kms_display_close, kms_display_open, Display, GpuCaps},
-    Commit,
+    Commit, HeadState,
 };
 use core::{cell::UnsafeCell, ffi::c_void, ptr};
 use kernel::{
@@ -50,6 +50,7 @@ struct KmsDevice {
     display: Display,
     vblank: *mut Vblank,
     memory: UnsafeCell<Inventory>,
+    heads: UnsafeCell<[HeadState; 4]>,
 }
 
 impl KmsDevice {
@@ -159,6 +160,7 @@ unsafe extern "C" fn open_device(gpu: u32, output: *mut *mut KmsDevice) -> i32 {
         (&raw mut (*raw).display).write_bytes(0, 1);
         (&raw mut (*raw).vblank).write(vblank);
         (&raw mut (*raw).memory).write(UnsafeCell::new(Inventory::new()));
+        (&raw mut (*raw).heads).write(UnsafeCell::new([HeadState::default(); 4]));
         kms_display_open(&raw mut (*raw).display, gpu);
         if (*raw).display.rm_open {
             kms_vblank_register_irqs(vblank, gpu, (*raw).display.num_heads);
@@ -332,10 +334,14 @@ unsafe extern "C" fn commit_head(raw: *mut KmsDevice, commit: *const Commit) -> 
     let (Some(device), Some(config)) = (unsafe { raw.as_ref() }, unsafe { commit.as_ref() }) else {
         return EINVAL;
     };
-    if config.head >= device.display.num_heads {
+    if config.head >= device.display.num_heads || config.head >= 4 {
         return EINVAL;
     }
     let _guard = Guard::lock();
+    let state = unsafe { &mut (*device.heads.get())[config.head as usize] };
+    if let Err(status) = kms_hw_commit_head_native(&device.display, config, state) {
+        return status;
+    }
     unsafe {
         kms_vblank_record_flip(
             device.vblank,
@@ -346,7 +352,6 @@ unsafe extern "C" fn commit_head(raw: *mut KmsDevice, commit: *const Commit) -> 
             config.mode.htotal,
             config.mode.vtotal,
         );
-        kms_hw_commit_head_native(&device.display, commit);
     }
     0
 }
