@@ -15,6 +15,36 @@ struct vm_area_struct {
     opaque: [u8; 0],
 }
 
+#[cfg(nv_rs_vma_write_assert)]
+#[inline]
+unsafe fn assert_mmap_write_locked(mm: *const u8) {
+    let field = unsafe { mm.add(b::NV_RS_MMAP_LOCK_CHECK_OFFSET as usize) };
+    #[cfg(CONFIG_LOCKDEP)]
+    let unlocked = unsafe {
+        unsafe extern "C" {
+            static debug_locks: i32;
+            fn lock_is_held_type(map: *const c_void, read: i32) -> i32;
+        }
+        (&raw const debug_locks).read_volatile() != 0 && lock_is_held_type(field.cast(), 0) == 0
+    };
+    #[cfg(all(not(CONFIG_LOCKDEP), CONFIG_PREEMPT_RT))]
+    let unlocked = unsafe { field.cast::<u32>().read_volatile() != b::NV_RS_MMAP_WRITER_BIAS };
+    #[cfg(all(not(CONFIG_LOCKDEP), not(CONFIG_PREEMPT_RT)))]
+    let unlocked =
+        unsafe { field.cast::<usize>().read_volatile() & b::NV_RS_MMAP_WRITER_BIT as usize == 0 };
+    if unlocked {
+        warn_mmap_write_lock();
+    }
+}
+
+#[cfg(nv_rs_vma_write_assert)]
+#[cold]
+#[inline(never)]
+#[allow(binary_asm_labels)] // The kernel supplies the warning label and its references.
+fn warn_mmap_write_lock() {
+    unsafe { super::uvm_platform::warn_trap!(b::NV_RS_WARN_FLAGS) };
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn nv_vma_start_write(_vma: *mut vm_area_struct) {
     #[cfg(CONFIG_PER_VMA_LOCK)]
@@ -27,6 +57,8 @@ unsafe extern "C" fn nv_vma_start_write(_vma: *mut vm_area_struct) {
             .byte_add(b::NV_RS_VMA_MM_OFFSET as usize)
             .cast::<*const u8>()
             .read();
+        #[cfg(nv_rs_vma_write_assert)]
+        assert_mmap_write_locked(mm);
         let vma_seq = _vma
             .byte_add(b::NV_RS_VMA_LOCK_SEQ_OFFSET as usize)
             .cast::<u32>();

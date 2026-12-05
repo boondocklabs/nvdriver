@@ -7,7 +7,9 @@
     CONFIG_ARCH_MODULE_NEEDS_WEAK_PER_CPU
 ))]
 use super::bindings::alloc_tag_counters;
-use super::bindings::{alloc_tag, codetag, static_key, NV_RS_TASK_ALLOC_TAG_OFFSET};
+#[cfg(nv_rs_uvm_profile_key)]
+use super::bindings::static_key;
+use super::bindings::{alloc_tag, codetag, NV_RS_TASK_ALLOC_TAG_OFFSET};
 use core::{arch::asm, ffi::c_void};
 
 unsafe extern "C" {
@@ -116,54 +118,16 @@ pub(super) fn profile<T>(tag: *mut alloc_tag, allocate: impl FnOnce() -> T) -> T
 #[cfg(nv_rs_uvm_alloc_profile_warn)]
 #[cold]
 #[inline(never)]
-#[allow(binary_asm_labels)] // The kernel supplies the warning label and its matching references.
+#[allow(binary_asm_labels)] // The kernel supplies the warning label and its references.
 fn warn_changed_tag() {
-    use super::bindings::{NV_RS_ALLOC_WARN_ENTRY_SIZE, NV_RS_ALLOC_WARN_FLAGS};
     use core::ffi::c_char;
 
     unsafe extern "C" {
         fn __warn_printk(format: *const c_char, ...);
     }
 
-    #[cfg(CONFIG_DEBUG_BUGVERBOSE)]
-    static FILE: [u8; file!().len() + 1] =
-        *concat!(file!(), "\0").as_bytes().first_chunk().unwrap();
-
-    // Kernel-generated x86 assembly uses AT&T syntax, where 1b refers
-    // to a local label instead of a binary literal.
-    #[cfg(target_arch = "x86_64")]
-    macro_rules! warn_asm {
-        ($template:expr, $($args:tt)*) => {
-            asm!($template, options(att_syntax), $($args)*)
-        };
-    }
-    #[cfg(target_arch = "aarch64")]
-    use core::arch::asm as warn_asm;
-
-    // The preprocessor expands the architecture template as adjacent C
-    // string literals. Join those tokens the same way the kernel Rust does.
-    macro_rules! concat_warn_asm {
-        ($($part:literal)*) => { concat!($($part),*) };
-    }
-
-    macro_rules! warn_trap {
-        ($($location:tt)*) => {
-            warn_asm!(
-                include!(env!("NV_RS_UVM_WARN_ASM")),
-                flags = const NV_RS_ALLOC_WARN_FLAGS,
-                size = const NV_RS_ALLOC_WARN_ENTRY_SIZE,
-                $($location)*
-            )
-        };
-    }
-
-    // The trap resumes execution after the kernel reports the warning. Its
-    // metadata comes from the kernel's architecture headers when available.
     unsafe {
         __warn_printk(c"current->alloc_tag was changed:\n".as_ptr());
-        #[cfg(CONFIG_DEBUG_BUGVERBOSE)]
-        warn_trap!(file = sym FILE, line = const line!());
-        #[cfg(not(CONFIG_DEBUG_BUGVERBOSE))]
-        warn_trap!();
+        super::warn_trap!(super::bindings::NV_RS_WARN_PRINTK_FLAGS);
     }
 }

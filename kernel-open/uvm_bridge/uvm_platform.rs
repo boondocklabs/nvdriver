@@ -32,6 +32,11 @@ mod uvm_mmio_trace;
 #[cfg(nv_rs_uvm_alloc_profile)]
 mod uvm_alloc_profile;
 
+#[cfg(nv_rs_uvm_warn)]
+mod uvm_warn;
+#[cfg(nv_rs_uvm_warn)]
+pub(super) use uvm_warn::{concat_warn_asm, emit_warn, warn_asm, warn_trap};
+
 pub(super) const PAGE_SHIFT: usize = bindings::NV_RS_PAGE_SHIFT as usize;
 
 #[cfg_attr(nv_rs_uvm_partition_random, track_caller)]

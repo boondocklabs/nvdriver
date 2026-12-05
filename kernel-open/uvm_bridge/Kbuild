@@ -84,6 +84,7 @@ endif
 endif
 endif
 endif
+include $(src)/uvm_warn.mk
 include $(src)/../bridge_freestanding.mk
 endif
 endif

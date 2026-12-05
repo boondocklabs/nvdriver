@@ -42,16 +42,8 @@ NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|mem_alloc_profiling_key
 endif
 ifeq ($(CONFIG_MEM_ALLOC_PROFILING_DEBUG)$(CONFIG_BUG),yy)
 NV_RS_BRIDGE_FLAGS += --cfg nv_rs_uvm_alloc_profile_warn
-NV_RS_BRIDGE_FLAGS += $(if $(filter y,$(CONFIG_DEBUG_BUGVERBOSE)),--cfg CONFIG_DEBUG_BUGVERBOSE)
+nv_rs_uvm_warn := y
 NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|__warn_printk
-targets += uvm_warn_asm.rs
-export NV_RS_UVM_WARN_ASM := $(abspath $(obj)/uvm_warn_asm.rs)
-quiet_cmd_uvm_warn_asm = RSCPP $@
-      cmd_uvm_warn_asm = $(CPP) $(c_flags) -xc -C -P $< -o $@.tmp && \
-            sed -e '1,/^\/\/ Cut here.$$/d' $@.tmp >$@ && rm -f $@.tmp
-$(obj)/uvm_warn_asm.rs: $(src)/uvm_warn_asm.rs.S FORCE
-	$(call if_changed_dep,uvm_warn_asm)
-$(obj)/uvm_bridge_leaf.o: $(obj)/uvm_warn_asm.rs
 endif
 endif
 NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|(__kvmalloc_node_noprof|kvmalloc_node(_noprof)?|kvfree|__mutex_init|__mutex_rt_init|rt_mutex_base_init|mutex_(rt_)?init_(generic|lockdep)|mutex_(lock(_nested)?|unlock)|__virt_to_phys|__phys_addr|memstart_addr|page_offset_base|is_vmalloc_addr|vmalloc_to_pfn|alloc_pages_exact(_noprof)?|free_pages_exact|nv_rs_uvm_bridge_set_tsg_bar0|ioread32|iowrite32|dma_set_(coherent_)?mask|system_(percpu_)?wq|(init_timer|timer_init)_key|__init_work|lockdep_init_map_type|delayed_work_timer_fn|queue_delayed_work_on|(cancel_delayed_work_sync|flush_delayed_work)|__x86_indirect_thunk_[a-z0-9]+)

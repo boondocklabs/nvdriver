@@ -29,12 +29,15 @@ enum {
 #ifndef NV_RS_UVM_GCC_LAYOUT_BINDGEN
 enum { NV_RS_TASK_ALLOC_TAG_OFFSET = offsetof(struct task_struct, alloc_tag) };
 #endif
-#if defined(CONFIG_MEM_ALLOC_PROFILING_DEBUG) && defined(CONFIG_BUG)
-enum {
-    NV_RS_ALLOC_WARN_ENTRY_SIZE = sizeof(struct bug_entry),
-    NV_RS_ALLOC_WARN_FLAGS = BUGFLAG_WARNING | BUGFLAG_NO_CUT_HERE | BUGFLAG_TAINT(TAINT_WARN),
-};
 #endif
+
+#if defined(CONFIG_BUG) && (defined(NV_RS_UVM_VMA_WRITE_ASSERT) || defined(CONFIG_MEM_ALLOC_PROFILING_DEBUG))
+#include <linux/bug.h>
+enum {
+    NV_RS_WARN_ENTRY_SIZE = sizeof(struct bug_entry),
+    NV_RS_WARN_FLAGS = BUGFLAG_WARNING | BUGFLAG_TAINT(TAINT_WARN),
+    NV_RS_WARN_PRINTK_FLAGS = NV_RS_WARN_FLAGS | BUGFLAG_NO_CUT_HERE,
+};
 #endif
 
 enum {
@@ -83,6 +86,21 @@ enum {
 
 #if defined(NV_RS_UVM_VMA_BINDGEN) && defined(CONFIG_PER_VMA_LOCK)
 #include <linux/sched.h>
+
+#ifdef NV_RS_UVM_VMA_WRITE_ASSERT
+#if defined(CONFIG_LOCKDEP)
+#define NV_RS_MMAP_LOCK_FIELD mmap_lock.dep_map
+#elif defined(CONFIG_PREEMPT_RT)
+#define NV_RS_MMAP_LOCK_FIELD mmap_lock.rwbase.readers.counter
+enum { NV_RS_MMAP_WRITER_BIAS = WRITER_BIAS };
+#else
+#define NV_RS_MMAP_LOCK_FIELD mmap_lock.count.counter
+enum { NV_RS_MMAP_WRITER_BIT = RWSEM_WRITER_LOCKED };
+#endif
+#ifndef NV_RS_UVM_GCC_LAYOUT_BINDGEN
+enum { NV_RS_MMAP_LOCK_CHECK_OFFSET = offsetof(struct mm_struct, NV_RS_MMAP_LOCK_FIELD) };
+#endif
+#endif
 
 enum {
     NV_RS_TASK_UNINTERRUPTIBLE = TASK_UNINTERRUPTIBLE,

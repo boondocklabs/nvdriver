@@ -26,4 +26,4 @@
 #endif
 
 // Cut here.
-concat_warn_asm!("/* {size} */\n" ARCH_WARN_ASM("{file}", "{line}", "{flags}", "{size}") ARCH_WARN_REACHABLE)
+crate::uvm_platform::concat_warn_asm!("/* {size} */\n" ARCH_WARN_ASM("{file}", "{line}", "{flags}", "{size}") ARCH_WARN_REACHABLE)

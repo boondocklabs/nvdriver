@@ -402,6 +402,13 @@ constants from compiler output and links the Rust bridge object. Acer
 guests exercised both UVM callback table variants, live DMA masks,
 VMA write sequencing, allocation profiling, and modeset callbacks.
 
+The freestanding UVM bridge follows the kernel's mmap write-lock
+assertion before reading the VMA sequence. It checks lock ownership
+through lockdep or reads the rwsem's writer state, using the layout for
+PREEMPT_RT when enabled. A Linux 6.12 debug guest checked that the Rust
+bridge accepts a held write lock and emits the same recoverable
+warning as C when the test caller holds only the read lock.
+
 ## RTX 2060 passthrough baseline
 
 Acer passed an RTX 2060 (TU106, 10de:1f08) through to a QEMU/KVM guest running
