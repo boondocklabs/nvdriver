@@ -295,7 +295,7 @@ fn log_pbdma(index: usize, fifo: usize, interrupt: u32, bar0: u64) {
     );
 }
 
-unsafe extern "C" fn poll(_: *mut b::work_struct) {
+pub(super) unsafe extern "C" fn poll(_: *mut b::work_struct) {
     for index in 0..MAX_GPUS {
         let (uuid, bar0, callback) = {
             let state = REGISTRY.lock();
@@ -355,7 +355,14 @@ unsafe extern "C" fn poll(_: *mut b::work_struct) {
                     *const NvProcessorUuid,
                 ) -> super::uvm_exports::c_types::CUInt =
                     unsafe { core::mem::transmute(callback) };
-                unsafe { callback(&uuid) };
+                #[cfg(nv_rs_uvm_legacy_cfi)]
+                unsafe {
+                    super::legacy_cfi::nv_rs_uvm_legacy_call_isr(callback, &uuid)
+                };
+                #[cfg(not(nv_rs_uvm_legacy_cfi))]
+                unsafe {
+                    callback(&uuid)
+                };
             }
         }
     }

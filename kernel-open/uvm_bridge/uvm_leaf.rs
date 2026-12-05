@@ -101,7 +101,7 @@ const _: unsafe extern "C" fn(
     nv_rs_uvm_kcfi_plain,
     cfi_encoding = "PFjS_yPyjyy23UvmPmaGpuMemoryType_tagE"
 )]
-struct PmaEvictPages(*mut c_void);
+pub(super) struct PmaEvictPages(*mut c_void);
 
 #[repr(transparent)]
 #[cfg_attr(
@@ -109,7 +109,7 @@ struct PmaEvictPages(*mut c_void);
     cfi_encoding = "PFS_S0_S1_S1_S3_E"
 )]
 #[cfg_attr(nv_rs_uvm_kcfi_plain, cfi_encoding = "PFjS_yyS1_E")]
-struct PmaEvictRange(*mut c_void);
+pub(super) struct PmaEvictRange(*mut c_void);
 
 uvm_export! {
     fn nvUvmInterfacePmaRegisterEvictionCallbacks(

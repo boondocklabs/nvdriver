@@ -357,8 +357,15 @@ address, and Kbuild rejects ARM64 indirect branch instructions in the
 bridge object. On Acer, Linux 5.15.222 built with Clang 22 and CFI shadow
 enabled accepted all seven callbacks and unloaded the module. A separate
 guest rejected the `free_stack` type ID paired with `alloc_stack`'s address.
-The legacy C path still handles UVM cross-DSO CFI and the modeset
-configurations outside this selector.
+The Rust UVM bridge uses the same enforcing cross-DSO CFI entry on
+qualifying ARM64 kernels. Its timer calls Linux directly through a Rust
+callback with its own checked address. The ISR trampoline asks the
+kernel to check the exact stock UUID callback signature before invoking
+it. Kbuild permits only the trampoline's indirect branch. The Acer
+5.15 guest checked all 81 exported function addresses, ran the deferred
+worker and stock-style ISR, and unloaded the module. Separate guests
+rejected a mismatched incoming type and a mismatched ISR signature.
+Other legacy CFI configurations still select C.
 
 The freestanding UVM bridge initializes Linux RT mutexes using the split
 API on 7.3 and the base mutex plus lock-class initializer on 6.12. Acer

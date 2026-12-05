@@ -53,14 +53,14 @@ type CInt = i32;
 
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".init.text")]
-extern "C" fn init_module() -> CInt {
+pub(super) extern "C" fn init_module() -> CInt {
     nv_rs_uvm_bridge_resources_init();
     0.into()
 }
 
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".exit.text")]
-extern "C" fn cleanup_module() {
+pub(super) extern "C" fn cleanup_module() {
     nv_rs_uvm_bridge_resources_drain();
 }
 

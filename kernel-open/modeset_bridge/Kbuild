@@ -22,22 +22,9 @@ endif
 endif
 endif
 endif
-# The old Clang cross-DSO checker is a different ABI from KCFI. This
-# bridge has only direct calls. The aligned Rust check handles incoming
-# calls on the enforcing 4 KiB ARM64 configuration verified with Linux 5.15.
-ifeq ($(CONFIG_ARM64_4K_PAGES)$(CONFIG_CFI_CLANG),yy)
-ifeq ($(filter y,$(CONFIG_SHADOW_CALL_STACK) $(CONFIG_ARM64_PTR_AUTH_KERNEL) $(CONFIG_ARM64_BTI_KERNEL) $(CONFIG_CFI_PERMISSIVE)),)
-nv_rs_modeset_cfi_flags := -fsanitize=cfi -fsanitize-cfi-cross-dso \
-    -fno-sanitize-cfi-canonical-jump-tables -fno-sanitize-trap=cfi -fno-sanitize-blacklist
-ifeq ($(sort $(CC_FLAGS_CFI)),$(sort $(nv_rs_modeset_cfi_flags)))
-nv_rs_modeset_legacy_cfi := $(nv_rs_bridge_exports)
-endif
-endif
-endif
-
 # Use freestanding Rust when the kernel export format and instrumentation permit it.
 ifndef nvidia_rs_modeset_bridge-y
-ifneq ($(strip $(nv_rs_bridge_freestanding) $(nv_rs_bridge_kcfi) $(nv_rs_bridge_scs) $(nv_rs_modeset_legacy_cfi)),)
+ifneq ($(strip $(nv_rs_bridge_freestanding) $(nv_rs_bridge_kcfi) $(nv_rs_bridge_scs) $(nv_rs_bridge_legacy_cfi)),)
 nvidia_rs_modeset_bridge-y := modeset_bridge_native.o
 NV_RS_BRIDGE_OBJECT := modeset_bridge_native
 NV_RS_BRIDGE_HEADER := nv_modeset_abi.h
@@ -54,17 +41,9 @@ NV_RS_BRIDGE_FLAGS += --cfg nv_rs_modeset_kcfi_plain
 endif
 endif
 NV_RS_BRIDGE_IMPORTS := __this_module|_printk|param_ops_bool|__x86_return_thunk|nv_rs_modeset_(get_rm_ops|alloc_stack|free_stack|enumerate_gpus|open_gpu|close_gpu|op|set_callbacks)
-ifneq ($(nv_rs_modeset_legacy_cfi),)
+ifneq ($(nv_rs_bridge_legacy_cfi),)
 NV_RS_BRIDGE_FLAGS += --cfg nv_rs_modeset_legacy_cfi
 NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|__ubsan_handle_cfi_check_fail_abort
-# No Rust-generated indirect transfer can bypass the compiler's incoming
-# type check. AArch64 authenticated indirect branches are also rejected.
-define NV_RS_BRIDGE_POST_COMPILE
-disassembly=$$($(OBJDUMP) -d --no-show-raw-insn $@) || exit 1; \
-if printf '%s\n' "$$disassembly" | grep -Eq '^[[:space:]]*[[:xdigit:]]+:[[:space:]]+(br|blr|braa|braaz|brab|brabz|blraa|blraaz|blrab|blrabz)([[:space:]]|$$)'; then \
-    printf 'Indirect branch in cross-DSO CFI bridge %s\n' '$@' >&2; exit 1; \
-fi;
-endef
 endif
 include $(src)/../bridge_freestanding.mk
 endif

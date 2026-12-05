@@ -42,3 +42,15 @@ endif
 endif
 endif
 endif
+
+# The old Clang cross-DSO checker has a different ABI from KCFI. Use
+# the enforcing 4 KiB ARM64 configuration verified with Linux 5.15.
+ifeq ($(CONFIG_ARM64_4K_PAGES)$(CONFIG_CFI_CLANG),yy)
+ifeq ($(filter y,$(CONFIG_SHADOW_CALL_STACK) $(CONFIG_ARM64_PTR_AUTH_KERNEL) $(CONFIG_ARM64_BTI_KERNEL) $(CONFIG_CFI_PERMISSIVE)),)
+nv_rs_bridge_cfi_flags := -fsanitize=cfi -fsanitize-cfi-cross-dso \
+    -fno-sanitize-cfi-canonical-jump-tables -fno-sanitize-trap=cfi -fno-sanitize-blacklist
+ifeq ($(sort $(CC_FLAGS_CFI)),$(sort $(nv_rs_bridge_cfi_flags)))
+nv_rs_bridge_legacy_cfi := $(nv_rs_bridge_exports)
+endif
+endif
+endif

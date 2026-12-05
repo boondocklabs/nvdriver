@@ -107,7 +107,7 @@ macro_rules! uvm_export {
 macro_rules! uvm_export {
     (fn $name:ident($($parameter:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block) => {
         #[unsafe(no_mangle)]
-        unsafe extern "C" fn $name($($parameter: $ty),*) $(-> $ret)? $body
+        pub(super) unsafe extern "C" fn $name($($parameter: $ty),*) $(-> $ret)? $body
         export_uvm_symbol!($name);
     };
 }

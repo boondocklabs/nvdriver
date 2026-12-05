@@ -11,6 +11,9 @@ use uvm_exports::{abi, handle, pointer};
 
 mod uvm_leaf;
 
+#[cfg(nv_rs_uvm_legacy_cfi)]
+mod legacy_cfi;
+
 mod uvm_mapping;
 
 #[cfg(nv_rs_uvm_gpu_standalone)]

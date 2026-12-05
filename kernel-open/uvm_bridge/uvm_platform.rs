@@ -277,6 +277,13 @@ pub(super) fn poll_work() -> *mut bindings::delayed_work {
     (&raw mut POLL_WORK).cast()
 }
 
+// On cross-DSO CFI kernels the exported timer symbol names the function
+// body, while indirect callers must go through a checked entry address.
+#[cfg(nv_rs_uvm_legacy_cfi)]
+pub(super) unsafe extern "C" fn legacy_poll_timer(timer: *mut bindings::timer_list) {
+    unsafe { bindings::delayed_work_timer_fn(timer) };
+}
+
 #[cfg(nv_rs_uvm_gpu_standalone)]
 pub(super) unsafe fn init_poll_work(callback: unsafe extern "C" fn(*mut bindings::work_struct)) {
     let delayed = poll_work();
@@ -305,9 +312,13 @@ pub(super) unsafe fn init_poll_work(callback: unsafe extern "C" fn(*mut bindings
         let init_timer = bindings::timer_init_key;
         #[cfg(not(nv_rs_timer_init_key))]
         let init_timer = bindings::init_timer_key;
+        #[cfg(nv_rs_uvm_legacy_cfi)]
+        let timer_callback = legacy_poll_timer;
+        #[cfg(not(nv_rs_uvm_legacy_cfi))]
+        let timer_callback = bindings::delayed_work_timer_fn;
         init_timer(
             &raw mut (*delayed).timer,
-            Some(bindings::delayed_work_timer_fn),
+            Some(timer_callback),
             bindings::NV_RS_TIMER_IRQSAFE,
             c"uvm_poll_timer".as_ptr(),
             (&raw mut TIMER_KEY).cast(),

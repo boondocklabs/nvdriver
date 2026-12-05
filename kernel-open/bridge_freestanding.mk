@@ -80,6 +80,21 @@ nv_rs_check_imports = \
 nv_rs_rust_depfile = $(if $(nv_rs_bridge_modern_exports),,sed -i '/^\# env-dep:/d' $(depfile);)
 
 nv_rs_objtool = $(if $(nv_rs_bridge_elf_crcs),$(if $(strip $(cmd_objtool)),; $(cmd_objtool)),$(cmd_objtool))
+ifneq ($(nv_rs_bridge_legacy_cfi),)
+# The module has no compiler-instrumented outgoing calls. The UVM
+# trampoline is the sole indirect branch, after the kernel type check.
+define NV_RS_BRIDGE_POST_COMPILE
+disassembly=$$($(OBJDUMP) -d --no-show-raw-insn $@) || exit 1; \
+printf '%s\n' "$$disassembly" | awk -v expected='$(NV_RS_BRIDGE_CFI_TRAMPOLINE)' -v target='$@' \
+    '/^[[:xdigit:]]+ <[^>]+>:$$/ { symbol=$$2; sub(/^</, "", symbol); sub(/>:$$/, "", symbol) } \
+    $$1 ~ /^[[:xdigit:]]+:$$/ && $$2 ~ /^(br|blr|braa|braaz|brab|brabz|blraa|blraaz|blrab|blrabz)$$/ { \
+        if (expected != "" && symbol == expected && $$2 == "blr" && $$3 == "x19") { ++calls; next } \
+        printf "Indirect branch in cross-DSO CFI bridge %s: %s\n", target, $$0; failed=1 \
+    } \
+    END { if (expected != "" && calls != 1) { print "Missing or repeated CFI trampoline call in " target; failed=1 } exit failed }' >&2 || exit 1;
+endef
+endif
+
 quiet_cmd_nv_rs_freestanding = RUSTC [M] $@
       cmd_nv_rs_freestanding = RUSTC_BOOTSTRAP=1 $(RUSTC) --edition=2024 \
             $(NV_RS_BRIDGE_FLAGS) \
