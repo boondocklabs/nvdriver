@@ -20,7 +20,11 @@ priority procfs handling, shared RMAPI state, and rate-limited tracing
 to Rust.
 
 The optional stock-module compatibility bridges are built separately
-and are outside the standalone input count.
+and are outside the standalone input count. On Acer, the modeset bridge
+uses a Rust RM operation table and exports `nvidia_get_rm_ops` from a
+single Rust object. A QEMU guest exercised the stock ABI with a test
+caller, including version checks, stack handling, GPU enumeration, and
+clean unload. The stock UVM compatibility bridge still uses C.
 
 The peermem companion now builds as a native Rust kernel module on the Rust 1.100 kernel. Its two exported BAR1 symbols and load-time peer_mem_enable parameter are retained. Linux 7.3 Rust module parameters have permission 0, so the previous read-only sysfs parameter (0444) is not exposed.
 

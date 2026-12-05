@@ -3,4 +3,9 @@
 # stock nvidia.ko during Dual-GPU Parity runs without colliding on the global
 # EXPORT_SYMBOL(nvidia_get_rm_ops) namespace.
 obj-m += nvidia_rs_modeset_bridge.o
+# The C build supplies genksyms CRCs on kernels that enable symbol versioning.
+ifeq ($(CONFIG_X86_64)$(CONFIG_RUST)$(CONFIG_MODVERSIONS),yy)
+nvidia_rs_modeset_bridge-y := modeset_bridge_native.o
+else
 nvidia_rs_modeset_bridge-y := modeset_bridge.o
+endif
