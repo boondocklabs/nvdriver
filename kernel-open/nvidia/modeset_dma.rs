@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: MIT
+
+//! Modeset bridge exports and coherent DMA ownership for nvdriver.
+
+use core::ffi::{c_int, c_void};
+use kernel::alloc::flags::GFP_KERNEL;
+use kernel::alloc::KBox;
+use kernel::bindings;
+
+#[repr(C)]
+struct ModesetDmaBuf {
+    cpu_va: *mut c_void,
+    dma_addr: u64,
+    size: u64,
+    os_handle: *mut c_void,
+}
+
+#[repr(C)]
+struct ModesetDmaHandle {
+    pdev: *mut bindings::pci_dev,
+    cpu_va: *mut c_void,
+    dma_addr: bindings::dma_addr_t,
+    size: usize,
+}
+
+/// Allocate page-aligned coherent DMA memory for a modeset GPU.
+///
+/// # Safety
+/// `out` must be null or point to a writable `ModesetDmaBuf`. A successful
+/// allocation must be released exactly once with `nv_rs_modeset_dma_free`.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_modeset_dma_alloc(
+    gpu_id: u32,
+    size: u64,
+    out: *mut c_void,
+) -> c_int {
+    if out.is_null() || size == 0 || size > (64u64 << 20) {
+        return -(bindings::EINVAL as c_int);
+    }
+    let out = out.cast::<ModesetDmaBuf>();
+    // SAFETY: The caller supplies a writable ABI buffer.
+    unsafe {
+        *out = ModesetDmaBuf {
+            cpu_va: core::ptr::null_mut(),
+            dma_addr: 0,
+            size: 0,
+            os_handle: core::ptr::null_mut(),
+        }
+    };
+
+    let page_size = bindings::PAGE_SIZE as u64;
+    let aligned = (size + page_size - 1) & !(page_size - 1);
+    if aligned == 0 {
+        return -(bindings::EINVAL as c_int);
+    }
+    let pdev = unsafe {
+        bindings::pci_get_domain_bus_and_slot(
+            ((gpu_id >> 16) & 0xffff) as c_int,
+            (gpu_id >> 8) & 0xff,
+            (gpu_id & 0x1f) << 3,
+        )
+    };
+    if pdev.is_null() {
+        return -(bindings::ENODEV as c_int);
+    }
+    let mut handle = match KBox::new(
+        ModesetDmaHandle {
+            pdev,
+            cpu_va: core::ptr::null_mut(),
+            dma_addr: 0,
+            size: aligned as usize,
+        },
+        GFP_KERNEL,
+    ) {
+        Ok(handle) => handle,
+        Err(_) => {
+            // SAFETY: pci_get_domain_bus_and_slot returned this held reference.
+            unsafe { bindings::pci_dev_put(pdev) };
+            return -(bindings::ENOMEM as c_int);
+        }
+    };
+
+    let mut dma_addr: bindings::dma_addr_t = 0;
+    // SAFETY: pdev is held; the DMA API writes dma_addr on success.
+    let cpu_va = unsafe {
+        bindings::dma_alloc_attrs(
+            core::ptr::addr_of_mut!((*pdev).dev),
+            aligned as usize,
+            &mut dma_addr,
+            bindings::GFP_KERNEL | bindings::__GFP_ZERO,
+            0,
+        )
+    };
+    if cpu_va.is_null() {
+        drop(handle);
+        // SAFETY: This matches the acquired PCI reference.
+        unsafe { bindings::pci_dev_put(pdev) };
+        return -(bindings::ENOMEM as c_int);
+    }
+    handle.cpu_va = cpu_va;
+    handle.dma_addr = dma_addr;
+    // SAFETY: The caller owns `out`; the raw handle remains valid until free.
+    unsafe {
+        (*out).cpu_va = cpu_va;
+        (*out).dma_addr = dma_addr as u64;
+        (*out).size = aligned;
+        (*out).os_handle = KBox::into_raw(handle).cast();
+    }
+    0
+}
+
+/// Free a coherent DMA buffer and its held PCI device reference.
+///
+/// # Safety
+/// `buf` must be null or point to a buffer initialized by the matching alloc.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_modeset_dma_free(buf: *mut c_void) {
+    if buf.is_null() {
+        return;
+    }
+    let buf = buf.cast::<ModesetDmaBuf>();
+    // SAFETY: The caller owns a writable ABI buffer.
+    let raw = unsafe { (*buf).os_handle.cast::<ModesetDmaHandle>() };
+    if raw.is_null() {
+        return;
+    }
+    // SAFETY: `raw` was produced by KBox::into_raw in the successful alloc.
+    let mut handle = unsafe { KBox::from_raw(raw) };
+    // SAFETY: The caller owns a writable ABI buffer.
+    unsafe {
+        (*buf).os_handle = core::ptr::null_mut();
+        (*buf).cpu_va = core::ptr::null_mut();
+        (*buf).dma_addr = 0;
+        (*buf).size = 0;
+    }
+    if !handle.pdev.is_null() {
+        if !handle.cpu_va.is_null() && handle.size != 0 {
+            // SAFETY: This DMA allocation belongs to the held PCI device.
+            unsafe {
+                bindings::dma_free_attrs(
+                    core::ptr::addr_of_mut!((*handle.pdev).dev),
+                    handle.size,
+                    handle.cpu_va,
+                    handle.dma_addr,
+                    0,
+                )
+            };
+        }
+        // SAFETY: This matches the PCI reference acquired during allocation.
+        unsafe { bindings::pci_dev_put(handle.pdev) };
+    }
+}

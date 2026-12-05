@@ -28,6 +28,8 @@ ROM source and cache storage now use the kernel Rust KVmalloc allocator with zer
 
 The UVM interface export shim has been removed. A Rust object now emits the Linux export records for all 81 existing Rust-core UVM functions; the exported name set matches the former C object exactly.
 
+The main module modeset export adapter is now Rust. It preserves all 55 exported names, and its coherent DMA ownership uses a Rust KBox handle, held PCI reference, and kernel DMA bindings. The QEMU guest exercises size rejection, zeroed allocation, page alignment, and release with and without IOMMU.
+
 The first migrated boundary is `nv_rs_copy_owned`: the Rust owner transfer
 copies `MaybeUninit<u8>` bytewise, and `nvidia/memory_copy.o` is no longer
 linked into `nvidia_rs.ko`. The C fixture remains for its separate host test.

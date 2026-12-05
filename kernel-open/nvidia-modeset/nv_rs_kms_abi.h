@@ -121,7 +121,7 @@ struct nv_rs_modeset_vram_alloc {
 	u8  pad[6];
 };
 
-/* Must match modeset_iface_exports.c nv_rs_modeset_dma_alloc / dma_free. */
+/* Must match modeset_dma.rs nv_rs_modeset_dma_alloc / dma_free. */
 struct nv_rs_modeset_dma_buf {
 	void *cpu_va;
 	u64   dma_addr;

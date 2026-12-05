@@ -16,6 +16,7 @@
 #include <linux/file.h>
 #include <linux/fdtable.h>
 #include <linux/interrupt.h>
+#include <linux/string.h>
 #include "rmapi_node.h"
 #include "pci_adapter.h"
 #include "dma_adapter.h"
@@ -27,6 +28,7 @@
 #include "rom_fw_test.h"
 #include "fault_word_test.h"
 #include "uvm_node.h"
+#include "nv_rs_kms_abi.h"
 #include <linux/version.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
 #include <linux/unaligned.h>
@@ -34,6 +36,9 @@
 #include <asm/unaligned.h>
 #endif
 void nv_rs_uvm_unmap_gpu_dev(struct device *dev) { (void)dev; }
+extern int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
+                                  struct nv_rs_modeset_dma_buf *out);
+extern void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf);
 void *nv_rs_uvm_kvzalloc(size_t size);
 void nv_rs_uvm_kvfree(void *ptr);
 void *nv_rs_uvm_kvzalloc(size_t size) { return kvzalloc(size, GFP_KERNEL); }
@@ -301,11 +306,21 @@ static void transfer(struct test_device*t,u64 source,u64 destination,u32 bytes,u
 static int probe(struct pci_dev*pdev,const struct pci_device_id*id)
 {
  struct test_device t;struct nv_rs_dma_context*dma;struct nv_rs_dma_backing b;struct nv_rs_dma_mapping m;struct nv_rs_irq*irq;
+ struct nv_rs_modeset_dma_buf kms_dma;
  void *rust_storage; size_t rust_size; int rust_checks;
  struct nv_rs_vm_fw_result fw;struct nv_rs_vm_fw_pending fw_pending;
  struct nv_rs_vm_fault_words fault_words;
  struct nv_rs_irq_ops ops={mask,unmask,top,thread};u8 data[64],result[64];u32 value;unsigned int i,mode;bool translated;struct iommu_domain *domain;(void)id;
  memset(&t,0,sizeof(t));init_completion(&t.interrupt);CHECK(!nv_rs_pci_open(pdev,&t.pci));
+ CHECK(nv_rs_modeset_dma_alloc(1,0,&kms_dma)==-EINVAL);
+ CHECK(nv_rs_modeset_dma_alloc(1,(64ULL<<20)+1,&kms_dma)==-EINVAL);
+ CHECK(!nv_rs_modeset_dma_alloc(1,4097,&kms_dma));
+ CHECK(kms_dma.cpu_va&&kms_dma.os_handle);
+ CHECK(kms_dma.size==8192);
+ CHECK(!memchr_inv(kms_dma.cpu_va,0,kms_dma.size));
+ nv_rs_modeset_dma_free(&kms_dma);
+ CHECK(!kms_dma.cpu_va&&!kms_dma.os_handle&&!kms_dma.dma_addr&&!kms_dma.size);
+ nv_rs_modeset_dma_free(&kms_dma);
  CHECK(!nv_rs_pci_read32(t.pci,0,&value));CHECK((value&0xff)==0xed);
  CHECK(!nv_rs_pci_write32(t.pci,4,0x12345678));CHECK(!nv_rs_pci_read32(t.pci,4,&value));CHECK(value==~0x12345678U);
  host_os_checks=vm_host_services();CHECK(host_os_checks==9);
