@@ -74,11 +74,8 @@ and GPU execution still need silicon validation.
 
 ## Current boundary
 
-On Acer, all 29 original C build inputs for the four standalone modules
-have been ported. The main, DRM, modeset, and peermem modules link 44
-driver-owned Rust objects in total. The last conversion moves GPU
-priority procfs handling, shared RMAPI state, and rate-limited tracing
-to Rust.
+On Acer, the main, DRM, modeset, and peermem modules have Rust
+implementations for all 29 of their original C build inputs.
 
 The optional stock-module compatibility bridges are built separately
 and are outside the standalone input count. On Acer, the modeset bridge
@@ -97,8 +94,17 @@ build. Both bridges load and unload, and the standalone CUDA and managed
 memory tests pass in the same VFIO guest.
 
 On Acer's kernel, all six modules link without driver-owned C objects.
-The optional bridge targets retain the C builds for kernels that require
-stock `CONFIG_MODVERSIONS` CRCs.
+On ARM64, the native PCI and scheduling adapters and both compatibility
+bridges also build from Rust. The UVM page primitives use Rust on ARM64
+with SPARSEMEM_VMEMMAP when software and hardware KASAN memory tagging are
+disabled. An ARM64 QEMU guest loaded the main module and both bridges,
+verified page allocation, address translation, refcounts, stores and
+interrupt-context detection, and unloaded the modules cleanly.
+
+The ARM64 main build still uses `kernel-open/nvidia/rmapi_node.c` for
+RMAPI state, system-memory and mmap support. The bridge targets retain
+the C build for stock `CONFIG_MODVERSIONS` CRCs. Other architectures,
+memory models and tagged KASAN still have conditional C paths.
 
 The peermem companion now builds as a native Rust kernel module on the Rust 1.100 kernel. Its two exported BAR1 symbols and load-time peer_mem_enable parameter are retained. Linux 7.3 Rust module parameters have permission 0, so the previous read-only sysfs parameter (0444) is not exposed.
 

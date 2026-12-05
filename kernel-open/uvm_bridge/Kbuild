@@ -4,7 +4,8 @@
 # EXPORT_SYMBOL(nvUvmInterface*) namespace.
 obj-m += nvidia_rs_uvm_bridge.o
 # Retain genksyms CRCs for stock modules built with CONFIG_MODVERSIONS.
-ifeq ($(CONFIG_X86_64)$(CONFIG_SPARSEMEM_VMEMMAP)$(CONFIG_RUST)$(CONFIG_MODVERSIONS),yyy)
+ifneq ($(filter yy,$(CONFIG_X86_64)$(CONFIG_SPARSEMEM_VMEMMAP))$(CONFIG_ARM64),)
+ifeq ($(CONFIG_RUST)$(CONFIG_MODVERSIONS),y)
 nvidia_rs_uvm_bridge-y := uvm_bridge_native.o
 
 targets += uvm_bindings.rs
@@ -21,6 +22,7 @@ quiet_cmd_nv_uvm_bindgen = UVMBIND $@
 $(obj)/uvm_bindings.rs: $(src)/uvm_bridge_exports.h $(src)/nv_uvm_abi.h FORCE
 	$(call if_changed_dep,nv_uvm_bindgen)
 $(obj)/uvm_bridge_native.o: $(obj)/uvm_bindings.rs
-else
-nvidia_rs_uvm_bridge-y := uvm_bridge.o
+RUSTFLAGS_uvm_bridge_native.o += --check-cfg='cfg(CONFIG_DEBUG_VIRTUAL, CONFIG_PER_VMA_LOCK, MODULE)'
 endif
+endif
+nvidia_rs_uvm_bridge-y ?= uvm_bridge.o

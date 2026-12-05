@@ -25,11 +25,15 @@ ifeq ($(CONFIG_PROC_FS),y)
 nvidia_rs-y += nvidia/rmapi_proc_native.o
 endif
 ifeq ($(CONFIG_X86_64),y)
-nvidia_rs-y += nvidia/scheduling_native.o nvidia/pci_adapter_native.o nvidia/rmapi_cpu_native.o
-else
-nvidia_rs-y += nvidia/scheduling_adapter.o nvidia/pci_adapter.o
+nvidia_rs-y += nvidia/rmapi_cpu_native.o
 endif
-ifeq ($(CONFIG_X86_64)$(CONFIG_SPARSEMEM_VMEMMAP),yy)
+ifneq ($(filter y,$(CONFIG_X86_64) $(CONFIG_ARM64)),)
+nvidia_rs-y += nvidia/pci_adapter_native.o nvidia/scheduling_native.o
+else
+nvidia_rs-y += nvidia/pci_adapter.o nvidia/scheduling_adapter.o
+endif
+RUSTFLAGS_nvidia/scheduling_native.o += --check-cfg='cfg(CONFIG_HAS_SEPARATE_PREEMPT_RESCHED_BITS, CONFIG_SMP, CONFIG_XEN_PV, CONFIG_MITIGATION_RETPOLINE, CONFIG_PREEMPT_RT)'
+ifneq ($(NV_RS_NATIVE_UVM_PAGES),)
 nvidia_rs-y += nvidia/uvm_page_native.o
 else
 nvidia_rs-y += nvidia/uvm_node.o

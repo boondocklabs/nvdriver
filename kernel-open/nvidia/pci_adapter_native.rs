@@ -820,6 +820,7 @@ unsafe extern "C" fn nv_rs_pci_read_config32(
     })())
 }
 
+#[cfg(target_arch = "x86_64")]
 #[no_mangle]
 extern "C" fn nv_rs_pci_gsp_task_size() -> u64 {
     let task = kernel::task::Task::current_raw();
@@ -844,17 +845,49 @@ extern "C" fn nv_rs_pci_gsp_task_size() -> u64 {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+extern "C" fn nv_rs_pci_gsp_task_size() -> u64 {
+    #[cfg(CONFIG_COMPAT)]
+    unsafe {
+        let task = kernel::task::Task::current_raw();
+        let flags = ptr::read_volatile(&raw const (*task).thread_info.flags);
+        if flags & (1 << bindings::TIF_32BIT) != 0 {
+            return if bindings::PAGE_SIZE == 65536 && cfg!(CONFIG_KUSER_HELPERS) {
+                1u64 << 32
+            } else {
+                (1u64 << 32) - bindings::PAGE_SIZE as u64
+            };
+        }
+    }
+    let bits = if bindings::CONFIG_ARM64_VA_BITS > 48 {
+        // The kernel uses TCR_EL1.T1SZ for vabits_actual on a 52-bit build.
+        let tcr: u64;
+        unsafe {
+            core::arch::asm!("mrs {}, tcr_el1", out(reg) tcr, options(nomem, nostack, preserves_flags));
+        }
+        64u32.wrapping_sub(((tcr >> 16) & 63) as u32)
+    } else {
+        bindings::CONFIG_ARM64_VA_BITS
+    };
+    1u64.wrapping_shl(bits)
+}
+
 #[no_mangle]
 unsafe extern "C" fn nv_rs_pci_gsp_domain(raw: *mut c_void) -> u32 {
     let Ok(pci) = (unsafe { lease(raw) }) else {
         return 0;
     };
-    #[cfg(CONFIG_PCI_DOMAINS)]
+    #[cfg(CONFIG_PCI_DOMAINS_GENERIC)]
+    unsafe {
+        return (*(*pci.pdev).bus).domain_nr as u32;
+    }
+    #[cfg(all(CONFIG_PCI_DOMAINS, not(CONFIG_PCI_DOMAINS_GENERIC), target_arch = "x86_64"))]
     unsafe {
         let sysdata = (*(*pci.pdev).bus).sysdata.cast::<bindings::pci_sysdata>();
         return (*sysdata).domain as u32;
     }
-    #[cfg(not(CONFIG_PCI_DOMAINS))]
+    #[cfg(not(any(CONFIG_PCI_DOMAINS_GENERIC, all(CONFIG_PCI_DOMAINS, target_arch = "x86_64"))))]
     {
         let _ = pci;
         0
@@ -863,21 +896,21 @@ unsafe extern "C" fn nv_rs_pci_gsp_domain(raw: *mut c_void) -> u32 {
 
 fn is_primary(dev: *mut bindings::pci_dev) -> bool {
     unsafe extern "C" {
-        #[cfg(nv_rs_pci_has_video_is_primary)]
+        #[cfg(all(target_arch = "x86_64", nv_rs_pci_has_video_is_primary))]
         fn video_is_primary_device(dev: *mut c_void) -> bool;
-        #[cfg(CONFIG_VGA_ARB)]
+        #[cfg(all(target_arch = "x86_64", CONFIG_VGA_ARB))]
         fn vga_default_device() -> *mut c_void;
     }
 
-    #[cfg(nv_rs_pci_has_video_is_primary)]
+    #[cfg(all(target_arch = "x86_64", nv_rs_pci_has_video_is_primary))]
     if unsafe { video_is_primary_device((&raw mut (*dev).dev).cast()) } {
         return true;
     }
-    #[cfg(CONFIG_VGA_ARB)]
+    #[cfg(all(target_arch = "x86_64", CONFIG_VGA_ARB))]
     {
         return unsafe { vga_default_device() } == dev.cast();
     }
-    #[cfg(not(CONFIG_VGA_ARB))]
+    #[cfg(not(all(target_arch = "x86_64", CONFIG_VGA_ARB)))]
     {
         let _ = dev;
         false

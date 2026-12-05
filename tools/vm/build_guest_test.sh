@@ -88,7 +88,7 @@ RUSTFLAGS_rmapi_cpu_native.o += --check-cfg='cfg(CONFIG_SMP, CONFIG_CPUMASK_OFFS
 ifeq ($(CONFIG_PROC_FS),y)
 nv_rs_edu_test-y += rmapi_proc_native.o
 endif
-ifeq ($(CONFIG_X86_64)$(CONFIG_SPARSEMEM_VMEMMAP),yy)
+ifneq ($(NV_RS_NATIVE_UVM_PAGES),)
 nv_rs_edu_test-y += uvm_page_native.o
 else
 nv_rs_edu_test-y += uvm_node.o

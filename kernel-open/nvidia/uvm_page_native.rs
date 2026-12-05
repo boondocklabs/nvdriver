@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! Page primitives shared by UVM and ROM firmware on x86-64 SPARSEMEM_VMEMMAP.
+//! Page primitives shared by UVM and ROM firmware on SPARSEMEM_VMEMMAP kernels.
 
 mod page_ref;
 
@@ -13,37 +13,76 @@ const PAGE_SHIFT: u32 = bindings::PAGE_SHIFT;
 
 unsafe extern "C" {
     fn nv_rs_uvm_unmap_cpu_dma(cpu: *mut c_void);
-    #[cfg(CONFIG_DEBUG_VIRTUAL)]
+    #[cfg(all(target_arch = "x86_64", CONFIG_DEBUG_VIRTUAL))]
     fn __phys_addr(address: usize) -> usize;
+    #[cfg(all(target_arch = "aarch64", CONFIG_DEBUG_VIRTUAL))]
+    fn __virt_to_phys(address: usize) -> usize;
     #[cfg(CONFIG_DEBUG_PAGE_REF)]
     fn __page_ref_mod(page: *mut c_void, amount: i32);
     #[cfg(CONFIG_DEBUG_PAGE_REF)]
     fn __page_ref_mod_and_test(page: *mut c_void, amount: i32, zero: i32);
 }
 
+#[cfg(target_arch = "x86_64")]
 fn direct_map_base() -> usize {
     unsafe { ptr::read_volatile(&raw const bindings::page_offset_base) }
 }
 
+#[cfg(target_arch = "x86_64")]
 fn vmemmap_base() -> usize {
     unsafe { ptr::read_volatile(&raw const bindings::vmemmap_base) }
 }
 
+#[cfg(target_arch = "aarch64")]
+const ARM64_VA_BITS: u32 = bindings::CONFIG_ARM64_VA_BITS;
+
+#[cfg(target_arch = "aarch64")]
+fn direct_map_base() -> usize {
+    0usize.wrapping_sub(1usize << ARM64_VA_BITS)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn direct_map_phys_base() -> usize {
+    0
+}
+
+#[cfg(target_arch = "aarch64")]
+fn direct_map_phys_base() -> usize {
+    unsafe { ptr::read_volatile(&raw const bindings::memstart_addr) as usize }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn vmemmap_base() -> usize {
+    // See arch/arm64/include/asm/memory.h. A 52-bit kernel reserves the
+    // vmemmap needed by the whole linear range, including the 48-bit fallback
+    // window (47 bits for 16 KiB pages).
+    let va_bits_min = ARM64_VA_BITS.min(if PAGE_SHIFT == 14 { 47 } else { 48 });
+    let page_end = 0usize.wrapping_sub(1usize << va_bits_min.wrapping_sub(1));
+    let span = page_end.wrapping_sub(direct_map_base()) >> PAGE_SHIFT;
+    const VMEMMAP_END: usize = 0usize.wrapping_sub(1 << 30);
+    VMEMMAP_END.wrapping_sub(span.wrapping_mul(size_of::<bindings::page>()))
+}
+
 fn direct_page_phys(cpu: *mut c_void) -> usize {
-    // The caller supplies a linear-map address. PAGE_OFFSET is selected at
-    // boot, and removing the page offset gives the PFN's physical address.
-    #[cfg(CONFIG_DEBUG_VIRTUAL)]
+    // The caller supplies a linear-map address. Use Linux's checked
+    // translation when the kernel enables DEBUG_VIRTUAL.
+    #[cfg(all(target_arch = "x86_64", CONFIG_DEBUG_VIRTUAL))]
     let physical = unsafe { __phys_addr(cpu.addr()) };
+    #[cfg(all(target_arch = "aarch64", CONFIG_DEBUG_VIRTUAL))]
+    let physical = unsafe { __virt_to_phys(cpu.addr()) };
     #[cfg(not(CONFIG_DEBUG_VIRTUAL))]
-    let physical = cpu.addr().wrapping_sub(direct_map_base());
+    let physical = cpu
+        .addr()
+        .wrapping_sub(direct_map_base())
+        .wrapping_add(direct_map_phys_base());
     physical & !(PAGE_SIZE - 1)
 }
 
 fn direct_page(cpu: *mut c_void) -> *mut bindings::page {
-    let pfn = direct_page_phys(cpu) >> PAGE_SHIFT;
+    let index = direct_page_phys(cpu).wrapping_sub(direct_map_phys_base()) >> PAGE_SHIFT;
     // SPARSEMEM_VMEMMAP gives each PFN one fixed-size page descriptor.
     ptr::with_exposed_provenance_mut(
-        vmemmap_base().wrapping_add(pfn.wrapping_mul(size_of::<bindings::page>())),
+        vmemmap_base().wrapping_add(index.wrapping_mul(size_of::<bindings::page>())),
     )
 }
 
@@ -58,7 +97,7 @@ unsafe fn bad_page_ref(page: *mut bindings::page) -> ! {
             c"nvidia_rs: invalid UVM page reference".as_ptr().cast(),
         )
     };
-    // Linux's x86 BUG instruction and the same metadata layout that Rust WARN uses.
+    // Emit the architecture BUG instruction with the kernel-generated bug table.
     #[cfg(all(CONFIG_GENERIC_BUG, CONFIG_DEBUG_BUGVERBOSE))]
     unsafe {
         const NAME: &[u8] = file!().as_bytes();
@@ -89,9 +128,13 @@ unsafe fn bad_page_ref(page: *mut bindings::page) -> ! {
             options(noreturn),
         );
     }
-    #[cfg(not(CONFIG_GENERIC_BUG))]
+    #[cfg(all(not(CONFIG_GENERIC_BUG), target_arch = "x86_64"))]
     unsafe {
         asm!("ud2", options(noreturn));
+    }
+    #[cfg(all(not(CONFIG_GENERIC_BUG), target_arch = "aarch64"))]
+    unsafe {
+        asm!("brk #0x800", options(noreturn));
     }
 }
 
@@ -167,10 +210,11 @@ unsafe extern "C" fn nv_rs_uvm_alloc_phys_pages(
     if page.is_null() {
         return -(bindings::ENOMEM as i32);
     }
-    let pfn = page.addr().wrapping_sub(vmemmap_base()) / size_of::<bindings::page>();
-    let phys = pfn << PAGE_SHIFT;
-    // GFP_KERNEL pages use the permanent linear mapping on this target.
-    let cpu = ptr::with_exposed_provenance_mut(direct_map_base().wrapping_add(phys));
+    let index = page.addr().wrapping_sub(vmemmap_base()) / size_of::<bindings::page>();
+    let offset = index << PAGE_SHIFT;
+    let phys = direct_map_phys_base().wrapping_add(offset);
+    // GFP_KERNEL pages use the permanent linear mapping on these targets.
+    let cpu = ptr::with_exposed_provenance_mut(direct_map_base().wrapping_add(offset));
     unsafe {
         phys_out.write(phys as u64);
         cpu_out.write(cpu);
@@ -206,12 +250,15 @@ unsafe extern "C" fn nv_rs_uvm_insert_page(vma: *mut c_void, addr: u64, cpu: *mu
 unsafe extern "C" fn nv_rs_uvm_write32(cpu: *mut c_void, offset: u32, value: u32) {
     let offset = offset as usize;
     if !cpu.is_null() && offset <= PAGE_SIZE - size_of::<u32>() {
-        // WRITE_ONCE permits an unaligned store on x86. A single explicit
-        // instruction preserves that behavior without a Rust alignment promise.
+        // Use a single WRITE_ONCE-equivalent store without a Rust alignment promise.
         unsafe {
             let dest = cpu.cast::<u8>().add(offset);
             bindings::smp_wmb();
+            #[cfg(target_arch = "x86_64")]
             asm!("mov dword ptr [{dest}], {value:e}", dest = in(reg) dest,
+                value = in(reg) value, options(nostack, preserves_flags));
+            #[cfg(target_arch = "aarch64")]
+            asm!("str {value:w}, [{dest}]", dest = in(reg) dest,
                 value = in(reg) value, options(nostack, preserves_flags));
         }
     }
@@ -224,7 +271,11 @@ unsafe extern "C" fn nv_rs_uvm_write64(cpu: *mut c_void, offset: u32, value: u64
         unsafe {
             let dest = cpu.cast::<u8>().add(offset);
             bindings::smp_wmb();
+            #[cfg(target_arch = "x86_64")]
             asm!("mov qword ptr [{dest}], {value}", dest = in(reg) dest,
+                value = in(reg) value, options(nostack, preserves_flags));
+            #[cfg(target_arch = "aarch64")]
+            asm!("str {value:x}, [{dest}]", dest = in(reg) dest,
                 value = in(reg) value, options(nostack, preserves_flags));
         }
     }

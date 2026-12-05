@@ -13,9 +13,9 @@ use core::{
 };
 use kernel::{
     alloc::{
-        Allocator, NumaNode,
         allocator::KVmalloc,
         flags::{__GFP_ZERO, GFP_KERNEL},
+        Allocator, NumaNode,
     },
     bindings as b,
 };
@@ -48,9 +48,29 @@ pub(super) fn page_align(size: usize) -> Option<usize> {
         .map(|rounded| rounded & !(PAGE_SIZE - 1))
 }
 
+#[cfg(target_arch = "x86_64")]
 pub(super) fn direct_phys(cpu: *const c_void) -> u64 {
     let base = unsafe { ptr::read_volatile(&raw const b::page_offset_base) };
     cpu.addr().wrapping_sub(base) as u64
+}
+
+#[cfg(all(target_arch = "aarch64", CONFIG_DEBUG_VIRTUAL))]
+pub(super) fn direct_phys(cpu: *const c_void) -> u64 {
+    unsafe extern "C" {
+        fn __virt_to_phys(address: usize) -> u64;
+    }
+    // Use the kernel's checked translation when the caller's build enables it.
+    unsafe { __virt_to_phys(cpu.addr()) }
+}
+
+#[cfg(all(target_arch = "aarch64", not(CONFIG_DEBUG_VIRTUAL)))]
+pub(super) fn direct_phys(cpu: *const c_void) -> u64 {
+    // This path receives only linear-map addresses from the page or kmalloc
+    // allocator. Linux's arm64 __lm_to_phys uses PAGE_OFFSET and PHYS_OFFSET.
+    const PAGE_OFFSET: u64 = 0u64.wrapping_sub(1u64 << b::CONFIG_ARM64_VA_BITS);
+    let address = ((cpu.addr() as i64) << 8 >> 8) as u64;
+    let start = unsafe { ptr::read_volatile(&raw const b::memstart_addr) } as u64;
+    address.wrapping_sub(PAGE_OFFSET).wrapping_add(start)
 }
 
 struct Buffer {

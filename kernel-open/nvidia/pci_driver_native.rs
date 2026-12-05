@@ -43,7 +43,7 @@ unsafe extern "C" {
         subvendor: u16,
         subdevice: u16,
     ) -> bool;
-    #[cfg(CONFIG_X86_64)]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fn nv_rs_pci_init_retained();
     fn nv_rs_pci_open(pdev: *mut c_void, out: *mut *mut c_void) -> i32;
     fn nv_rs_pci_read32(lease: *mut c_void, offset: u64, value: *mut u32) -> i32;
@@ -684,7 +684,7 @@ unsafe extern "C" {
 
 #[no_mangle]
 extern "C" fn nv_rs_pci_driver_register() -> i32 {
-    #[cfg(CONFIG_X86_64)]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     unsafe { nv_rs_pci_init_retained() };
     let rc = unsafe { nv_rs_gpu_owner_queue_init() };
     if rc != 0 {

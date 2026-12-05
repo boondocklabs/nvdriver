@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 
-//! Linux x86-64 scheduling primitives for the existing driver policy.
+//! Linux scheduling primitives for the existing driver policy.
 
 use core::arch::asm;
-#[cfg(any(CONFIG_XEN_PV, CONFIG_PREEMPT_RT))]
+#[cfg(any(target_arch = "aarch64", CONFIG_XEN_PV, CONFIG_PREEMPT_RT))]
 use core::ptr;
 use kernel::bindings;
 
@@ -22,6 +22,7 @@ const NMI_MASK: u32 = field_mask(
     bindings::NMI_SHIFT,
 );
 
+#[cfg(target_arch = "x86_64")]
 fn preempt_count() -> u32 {
     let count: u32;
     // SAFETY: Match x86's current-CPU access to the low word of __preempt_count.
@@ -50,7 +51,14 @@ fn preempt_count() -> u32 {
     }
 }
 
-#[cfg(CONFIG_XEN_PV)]
+#[cfg(target_arch = "aarch64")]
+fn preempt_count() -> u32 {
+    // On arm64 the low-level thread state is embedded in the current task.
+    let task = kernel::task::Task::current_raw();
+    unsafe { ptr::read_volatile(&raw const (*task).thread_info.__bindgen_anon_1.preempt.count) }
+}
+
+#[cfg(all(target_arch = "x86_64", CONFIG_XEN_PV))]
 fn xen_irq_flags() -> u64 {
     #[cfg(CONFIG_MITIGATION_RETPOLINE)]
     unsafe extern "C" {
@@ -75,19 +83,40 @@ fn xen_irq_flags() -> u64 {
     }
 }
 
-fn irq_flags() -> u64 {
+#[cfg(target_arch = "x86_64")]
+fn irqs_disabled() -> bool {
     #[cfg(CONFIG_XEN_PV)]
     // SAFETY: The domain type is set during boot and is stable after module load.
     if unsafe { ptr::read_volatile(&raw const bindings::xen_domain_type) }
         == bindings::xen_domain_type_XEN_PV_DOMAIN
     {
-        return xen_irq_flags();
+        return xen_irq_flags() & (1 << bindings::X86_EFLAGS_IF_BIT) == 0;
     }
 
     let flags: u64;
     // SAFETY: Read RFLAGS like native_save_fl, balancing the temporary stack slot.
     unsafe { asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags)) };
-    flags
+    flags & (1 << bindings::X86_EFLAGS_IF_BIT) == 0
+}
+
+#[cfg(target_arch = "aarch64")]
+fn irqs_disabled() -> bool {
+    // ARM64_HAS_GIC_PRIO_MASKING is fixed during boot. With this capability Linux
+    // masks interrupts through ICC_PMR_EL1. Other systems use DAIF.I.
+    let capability = bindings::ARM64_HAS_GIC_PRIO_MASKING;
+    let word = unsafe {
+        let bitmap = (&raw const bindings::system_cpucaps).cast::<usize>();
+        ptr::read_volatile(bitmap.add((capability / usize::BITS) as usize))
+    };
+    let flags: u64;
+    if word & (1usize << (capability % usize::BITS)) != 0 {
+        unsafe {
+            asm!("mrs {}, s3_0_c4_c6_0", out(reg) flags, options(nomem, nostack, preserves_flags))
+        };
+        return flags != u64::from(bindings::GIC_PRIO_IRQON);
+    }
+    unsafe { asm!("mrs {}, daif", out(reg) flags, options(nomem, nostack, preserves_flags)) };
+    flags & u64::from(bindings::PSR_I_BIT) != 0
 }
 
 #[no_mangle]
@@ -103,7 +132,7 @@ extern "C" fn nv_rs_os_context() -> u32 {
         ptr::read_volatile(&raw const (*task).softirq_disable_cnt) as u32 & SOFTIRQ_MASK
     };
     let interrupt = (count & (HARDIRQ_MASK | NMI_MASK)) != 0 || softirq != 0;
-    let irqs_disabled = irq_flags() & (1 << bindings::X86_EFLAGS_IF_BIT) == 0;
+    let irqs_disabled = irqs_disabled();
     let atomic = count != 0;
 
     u32::from(hardirq)

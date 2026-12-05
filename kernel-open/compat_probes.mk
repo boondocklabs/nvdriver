@@ -2,7 +2,7 @@
 # Included by kernel-open/Kbuild, kernel-open/uvm_bridge/Kbuild, and tools/vm/build_guest_test.sh.
 ccflags-y += -DNV_RS_KBUILD_PROBED
 
-NV_RS_PCI_RUST_FLAGS := --check-cfg='cfg(nv_rs_pci_edu, nv_rs_pci_resize_exclude, nv_rs_pci_has_video_is_primary, CONFIG_PM, CONFIG_DEBUG_SPINLOCK, CONFIG_PCI_DOMAINS, CONFIG_VGA_ARB)'
+NV_RS_PCI_RUST_FLAGS := --check-cfg='cfg(nv_rs_pci_edu, nv_rs_pci_resize_exclude, nv_rs_pci_has_video_is_primary, CONFIG_PM, CONFIG_DEBUG_SPINLOCK, CONFIG_PCI_DOMAINS, CONFIG_PCI_DOMAINS_GENERIC, CONFIG_COMPAT, CONFIG_KUSER_HELPERS, CONFIG_VGA_ARB)'
 NV_RS_PCI_H := $(srctree)/include/linux/pci.h
 ifeq ($(shell grep -A2 -E 'pci_resize_resource' $(NV_RS_PCI_H) 2>/dev/null | grep -q exclude_bars && echo y),y)
 ccflags-y += -DNV_RS_PCI_RESIZE_EXCLUDE_BARS
@@ -145,4 +145,10 @@ ccflags-y += -DNV_RS_HAVE_DMA_RESV_USAGE
 endif
 ifeq ($(shell grep -q 'get_file_active' $(NV_RS_LINUX_FS_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_GET_FILE_ACTIVE
+endif
+
+# ARM64 tagged KASAN needs page_to_virt's allocation tag restoration.
+NV_RS_NATIVE_UVM_PAGES := $(filter yy,$(CONFIG_X86_64)$(CONFIG_SPARSEMEM_VMEMMAP))
+ifeq ($(CONFIG_ARM64)$(CONFIG_SPARSEMEM_VMEMMAP)$(filter y,$(CONFIG_KASAN_SW_TAGS) $(CONFIG_KASAN_HW_TAGS)),yy)
+NV_RS_NATIVE_UVM_PAGES := y
 endif

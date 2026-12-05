@@ -89,10 +89,7 @@ impl Window {
             match self {
                 Self::Bar1 => bindings::pci_iomap_range(pci.pdev, 1, offset as _, bytes as _),
                 Self::Bar2 => bindings::pci_iomap(pci.pdev, 3, bytes as _),
-                Self::Wc => bindings::ioremap_wc(
-                    resource_start(pci.pdev, bar).wrapping_add(offset),
-                    bytes as _,
-                ),
+                Self::Wc => map_wc(pci.pdev, offset, bytes),
             }
         };
         if base.is_null() {
@@ -303,6 +300,17 @@ unsafe extern "C" fn nv_rs_pci_bar2_map(raw: *mut c_void, bytes: u64) -> i32 {
     errno(Window::Bar2.map(raw, 0, bytes))
 }
 
+unsafe fn map_wc(pci: *mut bindings::pci_dev, offset: u64, bytes: u64) -> *mut c_void {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        bindings::pci_iomap_wc_range(pci, 1, offset as _, bytes as _)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    unsafe {
+        bindings::ioremap_wc(resource_start(pci, 1).wrapping_add(offset), bytes as _)
+    }
+}
+
 #[no_mangle]
 unsafe extern "C" fn nv_rs_pci_bar1_zero(raw: *mut c_void, offset: u64, bytes: u64) -> i32 {
     errno((|| {
@@ -316,8 +324,8 @@ unsafe extern "C" fn nv_rs_pci_bar1_zero(raw: *mut c_void, offset: u64, bytes: u
             resource_len(pci.pdev, 1).checked_sub(bytes).is_none_or(|max| offset > max) {
             return Err(ENXIO);
         }
-        let physical = start.checked_add(offset).ok_or(ERANGE)?;
-        let mapped = unsafe { bindings::ioremap_wc(physical, bytes as _) }.cast::<u8>();
+        start.checked_add(offset).ok_or(ERANGE)?;
+        let mapped = unsafe { map_wc(pci.pdev, offset, bytes) }.cast::<u8>();
         if mapped.is_null() { return Err(ENOMEM); }
         unsafe {
             for at in (0..bytes as usize).step_by(8) {
@@ -392,7 +400,10 @@ unsafe extern "C" fn nv_rs_pci_bar1_wc_write64(raw: *mut c_void, offset: u64, va
 #[no_mangle]
 extern "C" fn nv_rs_pci_context_wc_flush() {
     // Preserve the write-combining flush in atomic and interrupt contexts.
+    #[cfg(target_arch = "x86_64")]
     unsafe { core::arch::asm!("sfence", options(nostack, preserves_flags)) };
+    #[cfg(target_arch = "aarch64")]
+    unsafe { core::arch::asm!("dsb st", options(nostack, preserves_flags)) };
 }
 
 fn wc_write32(
