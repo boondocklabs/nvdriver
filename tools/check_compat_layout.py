@@ -41,20 +41,39 @@ def main():
     incs = resolve_include_dirs()
     results = {}
     with tempfile.TemporaryDirectory() as d:
-        for bits in (32, 64):
+        header = Path(d) / "layout.h"
+        header.write_text('#include "nv-ioctl.h"\n#include "nvos.h"\n')
+        for bits, arch in [(32, "i686"), (64, "x86_64")]:
+            target = f"{arch}-unknown-linux-gnu"
             obj = Path(d) / f"layout{bits}.o"
             raw = Path(d) / f"layout{bits}.bin"
+            bindings = Path(d) / f"layout{bits}.rs"
             subprocess.run(
                 [
-                    "cc", f"-m{bits}", "-std=c11", "-Wall", "-Werror", "-ffreestanding", "-fno-pic",
-                    "-c", *[f"-I{i}" for i in incs], str(R / "tests/oracles/compat-layout.c"),
-                    "-o", str(obj),
+                    os.environ.get("BINDGEN", "bindgen"), str(header), "--output", str(bindings),
+                    "--use-core", "--ctypes-prefix", "core::ffi", "--no-doc-comments",
+                    "--no-layout-tests", "--no-rustfmt-bindings", "--rust-target", "1.85",
+                    "--rust-edition", "2024",
+                    "--allowlist-type",
+                    "^(nv_ioctl_(xfer|card_info|rm_api_version|alloc_os_event|free_os_event)_t|NVOS(00|21|54|64)_PARAMETERS)$",
+                    "--", f"--target={target}", "-ffreestanding", *[f"-I{i}" for i in incs],
                 ],
                 check=True,
             )
-            subprocess.run(["objcopy", "--dump-section", f".rodata={raw}", str(obj)], check=True)
-            data = raw.read_bytes()
-            results[str(bits)] = list(struct.unpack("<" + "I" * (len(data) // 4), data))
+            subprocess.run(
+                [
+                    os.environ.get("RUSTC", "rustc"), "--edition=2024", "--target", target,
+                    "--crate-type=lib", "--emit=obj", str(R / "tests/oracles/compat-layout.rs"),
+                    "-o", str(obj),
+                ],
+                env={**os.environ, "NV_RS_COMPAT_BINDINGS": str(bindings)},
+                check=True,
+            )
+            subprocess.run(
+                ["objcopy", "--dump-section", f".rodata.compat_layout={raw}", str(obj)],
+                check=True,
+            )
+            results[str(bits)] = list(struct.unpack("<33I", raw.read_bytes()))
     if not (results["32"] and results["64"] and results["32"][0] == 4 and results["64"][0] == 8):
         raise SystemExit(f"unexpected pointer widths: 32-bit={results['32'][:1]}, 64-bit={results['64'][:1]}")
     if results["32"][1:] != results["64"][1:]:
@@ -66,7 +85,7 @@ def main():
         "all_wire_sizes_offsets_alignment_equal": True,
         "files": {
             str(p): hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in [R / "tests/oracles/compat-layout.c", incs[0] / "nv-ioctl.h", incs[0] / "nvtypes.h", incs[1] / "nvos.h"]
+            for p in [R / "tests/oracles/compat-layout.rs", incs[0] / "nv-ioctl.h", incs[0] / "nvtypes.h", incs[1] / "nvos.h"]
         },
     }
     report_path = R / "reports/compat-layout-validation.json"

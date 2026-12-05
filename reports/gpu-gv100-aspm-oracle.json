@@ -1,5 +1,6 @@
 {
   "source_sha256": "6997a3f7d9f025bcc556643b6e1d60367226d1db188167cce5a92b840d61731a",
+  "oracle_rust_sha256": "65335cda96810622fd4d0264b43970c236b4bc4d969b1a9436faf6607bfd8d5a",
   "original_input_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
   "literal_functions": [
     "_nv012119rm",

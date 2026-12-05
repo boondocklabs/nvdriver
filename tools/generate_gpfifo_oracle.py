@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate or verify GPFIFO C-oracle vectors from shipped 580 kernel headers."""
+"""Generate or verify GPFIFO oracle vectors from shipped 580 kernel headers."""
 import argparse
 import hashlib
 import json
@@ -38,7 +38,7 @@ def _discover_kernel_source(explicit=None) -> Path:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
-        description="Generate or verify GPFIFO C-oracle vectors."
+        description="Generate or verify GPFIFO oracle vectors."
     )
     parser.add_argument(
         "--source",
@@ -53,7 +53,7 @@ def main(argv=None) -> int:
     if not (source / "common/inc/nvtypes.h").is_file():
         if args.check:
             print(
-                f"SKIP: GPFIFO C-oracle headers not found at {source} "
+                f"SKIP: GPFIFO oracle headers not found at {source} "
                 "(set NV_RS_KERNEL_SRC, NV_RS_ANALYSIS_ROOT, or --source)"
             )
             return 0
@@ -64,19 +64,26 @@ def main(argv=None) -> int:
 
     with tempfile.TemporaryDirectory(prefix="nv-rs-gpfifo-oracle-") as tmp:
         exe = Path(tmp) / "oracle"
+        bindings = Path(tmp) / "gpfifo-fields.rs"
         subprocess.run(
             [
-                "cc",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-UNDEBUG",
+                os.environ.get("BINDGEN", "bindgen"),
+                str(ROOT / "tests/oracles/gpfifo-fields.h"),
+                "--output", str(bindings),
+                "--allowlist-file", ".*gpfifo-fields[.]h",
+                "--no-layout-tests", "--no-doc-comments", "--no-prepend-enum-name",
+                "--no-rustfmt-bindings", "--",
                 f"-I{source / 'common/inc'}",
                 f"-I{source / 'nvidia-uvm'}",
-                str(ROOT / "tests/oracles/gpfifo.c"),
-                "-o",
-                str(exe),
             ],
+            check=True,
+        )
+        subprocess.run(
+            [
+                os.environ.get("RUSTC", "rustc"), "--edition=2024",
+                str(ROOT / "tests/oracles/gpfifo.rs"), "-o", str(exe),
+            ],
+            env={**os.environ, "NV_RS_GPFIFO_BINDINGS": str(bindings)},
             check=True,
         )
         vectors = "[\n" + subprocess.check_output([str(exe)], text=True) + "]\n"
@@ -84,7 +91,7 @@ def main(argv=None) -> int:
     out = ROOT / "tests/oracles/gpfifo-vectors.rs"
     if args.check:
         if not out.is_file() or out.read_text() != vectors:
-            raise SystemExit(f"GPFIFO C-oracle vectors differ: {out}")
+            raise SystemExit(f"GPFIFO oracle vectors differ: {out}")
     else:
         out.write_text(vectors)
         files = [source / "common/inc" / n for n in ["nvtypes.h", "nvmisc.h"]] + [
@@ -99,14 +106,14 @@ def main(argv=None) -> int:
             ]
         ]
         provenance = {
-            "scope": "C oracle evaluates actual shipped class macros and UVM host packing formula; not runtime GPU execution. Rust adds checked-input failures instead of truncation.",
+            "scope": "Rust host oracle evaluates shipped class bit ranges and the UVM host packing formula. The production packer also rejects out-of-range inputs.",
             "cases": 120,
             "files": {str(f): hashlib.sha256(f.read_bytes()).hexdigest() for f in files},
         }
         (ROOT / "tests/oracles/gpfifo-provenance.json").write_text(
             json.dumps(provenance, indent=2) + "\n"
         )
-    print("120 GPFIFO C-oracle cases verified")
+    print("120 GPFIFO oracle cases verified")
     return 0
 
 

@@ -1,17 +1,8 @@
 use core::num::NonZeroU32;
 use nv_rs_core::compute::gv100::*;
-unsafe extern "C" {
-    fn native_qmd_oracle(
-        qmd: *mut u32,
-        constants: *mut u32,
-        code: u64,
-        cb: u64,
-        output: u64,
-        completion: u64,
-        seed: u32,
-        payload: u32,
-    );
-}
+
+mod oracle;
+
 fn binding(base: u64) -> Bindings {
     Bindings {
         code: base,
@@ -38,19 +29,8 @@ fn payload_matches_independent_vendor_header_packing() {
                     ([0xa5a5a5a5; QMD_WORDS], [0xa5a5a5a5; CONSTANT_WORDS]);
                 write_qmd(&mut qmd, validated, NonZeroU32::new(payload).unwrap());
                 write_constants(&mut constants, validated, seed);
-                let (mut reference, mut cb) = ([0u32; QMD_WORDS], [0u32; CONSTANT_WORDS]);
-                unsafe {
-                    native_qmd_oracle(
-                        reference.as_mut_ptr(),
-                        cb.as_mut_ptr(),
-                        b.code,
-                        b.constants,
-                        b.output,
-                        b.completion,
-                        seed,
-                        payload,
-                    );
-                }
+                let (reference, cb) =
+                    oracle::pack(b.code, b.constants, b.output, b.completion, seed, payload);
                 assert_eq!(qmd, reference);
                 assert_eq!(constants, cb);
             }

@@ -107,15 +107,15 @@ class TestOracleCheckAndPtDecoderTools(unittest.TestCase):
             (inc0 / "nvtypes.h").write_text("")
             (inc1 / "nvos.h").write_text("")
             (root / "tests/oracles").mkdir(parents=True)
-            (root / "tests/oracles/compat-layout.c").write_text("")
+            (root / "tests/oracles/compat-layout.rs").write_text("")
 
             def fake_run(cmd, check=False, **_kwargs):
                 if cmd[0] == "objcopy":
                     out_path = Path(cmd[2].split("=", 1)[1])
                     if "layout32" in cmd[3]:
-                        out_path.write_bytes(struct.pack("<II", 4, 16))
+                        out_path.write_bytes(struct.pack("<33I", 4, 16, *([0] * 31)))
                     else:
-                        out_path.write_bytes(struct.pack("<II", 8, 24))
+                        out_path.write_bytes(struct.pack("<33I", 8, 24, *([0] * 31)))
                 return subprocess.CompletedProcess(cmd, 0)
 
             with (

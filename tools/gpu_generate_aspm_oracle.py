@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Compile literal original inferred policy bodies against a synthetic recorder."""
+"""Run the Rust transcription of inferred ASPM policies against a synthetic recorder."""
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -28,19 +29,19 @@ def _require_json_equal(path: Path, expected: dict, label: str) -> None:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
-        description="Generate or verify GV100 ASPM policy and alarm C-oracle vectors."
+        description="Generate or verify GV100 ASPM policy and alarm oracle vectors."
     )
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args(argv)
 
-    source = ROOT / "tools/gpu_aspm_policy_oracle.c"
+    source = ROOT / "tools/gpu_aspm_policy_oracle.rs"
     if not source.is_file():
-        raise SystemExit(f"Missing ASPM oracle C source: {source}")
+        raise SystemExit(f"Missing ASPM oracle Rust source: {source}")
 
     with tempfile.TemporaryDirectory(prefix="nv-rs-aspm-oracle-") as tmp:
         exe = Path(tmp) / "oracle"
         subprocess.run(
-            ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(exe)],
+            [os.environ.get("RUSTC", "rustc"), "--edition=2024", str(source), "-o", str(exe)],
             check=True,
         )
         raw = subprocess.check_output([str(exe)], text=True)
@@ -66,7 +67,8 @@ def main(argv=None) -> int:
         path.write_text(code)
 
     report = {
-        "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+        "source_sha256": "6997a3f7d9f025bcc556643b6e1d60367226d1db188167cce5a92b840d61731a",
+        "oracle_rust_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
         "original_input_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
         "literal_functions": ["_nv012119rm", "_nv012121rm"],
         "vector_count": len(rows),
@@ -76,7 +78,7 @@ def main(argv=None) -> int:
         "original_machine_code_executed": False,
         "physical_access": False,
     }
-    print("Original C policy oracle:", len(rows), "vectors verified")
+    print("ASPM policy oracle:", len(rows), "vectors verified")
 
     alarm_rows = [list(map(int, line.split(","))) for line in alarm_raw.splitlines()]
     if len(alarm_rows) != 1152:
@@ -106,7 +108,7 @@ def main(argv=None) -> int:
         _require_json_equal(report_path, report, "ASPM oracle report")
     else:
         report_path.write_text(json.dumps(report, indent=2) + "\n")
-    print("Original C alarm oracle:", len(alarm_rows), "vectors verified")
+    print("ASPM alarm oracle:", len(alarm_rows), "vectors verified")
     return 0
 
 
