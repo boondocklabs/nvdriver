@@ -199,7 +199,7 @@ uvm_abi! {
 
 uvm_abi! {
     fn nvUvmInterfaceAccessBitsDump(device: uvmGpuDeviceHandle, info: *mut UvmGpuAccessBitsBufferAlloc, mode: UVM_ACCESS_BITS_DUMP_MODE) -> NV_STATUS {
-        if mode > UVM_ACCESS_BITS_DUMP_MODE_UVM_ACCESS_BITS_DUMP_MODE_CURRENT {
+        if mode.0 > NV_RS_UVM_ACCESS_BITS_DUMP_MODE_CURRENT {
             return NV_ERR_INVALID_ARGUMENT;
         }
         access_bits_status(device, info)

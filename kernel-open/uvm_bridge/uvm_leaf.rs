@@ -97,18 +97,28 @@ const _: unsafe extern "C" fn(
     *mut core::ffi::c_void,
 ) -> NV_STATUS = abi::nvUvmInterfacePmaRegisterEvictionCallbacks;
 
+// Both callbacks are nullable. These encodings reproduce the callback
+// types in Clang's normalized PMA registration signature, whose S entries
+// refer to types already emitted in that signature.
+#[repr(transparent)]
+#[cfg_attr(
+    any(nv_rs_uvm_kcfi, CONFIG_CFI),
+    cfi_encoding = "PFS_S0_u3u64PS1_S_S1_S1_23UvmPmaGpuMemoryType_tagE"
+)]
+struct PmaEvictPages(*mut c_void);
+
+#[repr(transparent)]
+#[cfg_attr(any(nv_rs_uvm_kcfi, CONFIG_CFI), cfi_encoding = "PFS_S0_S1_S1_S3_E")]
+struct PmaEvictRange(*mut c_void);
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn nvUvmInterfacePmaRegisterEvictionCallbacks(
-    _pma: *mut core::ffi::c_void,
-    evict_pages: uvmPmaEvictPagesCallback,
-    _evict_range: uvmPmaEvictRangeCallback,
-    _callback_data: *mut core::ffi::c_void,
+    _pma: *mut c_void,
+    evict_pages: PmaEvictPages,
+    _evict_range: PmaEvictRange,
+    _callback_data: *mut c_void,
 ) -> NV_STATUS {
-    unsafe {
-        nv_rs_uvm_iface_pma_register_eviction_callbacks(
-            evict_pages.map_or(0, |callback| (callback as *const ()).expose_provenance()),
-        )
-    }
+    unsafe { nv_rs_uvm_iface_pma_register_eviction_callbacks(evict_pages.0.expose_provenance()) }
 }
 export_uvm_symbol!(nvUvmInterfacePmaRegisterEvictionCallbacks);
 
@@ -434,10 +444,11 @@ const _: unsafe extern "C" fn(
     NvU32,
 ) -> NV_STATUS = abi::nvUvmInterfacePagingChannelPushStream;
 
+// Clang normalizes a pointer to plain char as a pointer to u8 for CFI.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn nvUvmInterfacePagingChannelPushStream(
     channel: UvmGpuPagingChannelHandle,
-    method_stream: *mut core::ffi::c_char,
+    method_stream: *mut u8,
     method_stream_size: NvU32,
 ) -> NV_STATUS {
     unsafe {

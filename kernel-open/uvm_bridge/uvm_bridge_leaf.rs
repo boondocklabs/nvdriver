@@ -2,6 +2,7 @@
 //! Stock UVM exports for freestanding bridge builds.
 
 #![no_std]
+#![cfg_attr(nv_rs_uvm_kcfi, feature(cfi_encoding))]
 #![cfg_attr(nv_rs_uvm_module_standalone, feature(used_with_arg))]
 
 #[macro_use]

@@ -348,7 +348,11 @@ bridges.
 The freestanding UVM bridge also builds with normalized KCFI, FineIBT,
 and static ARM64 shadow call stacks. The instrumented guests matched
 all 82 exports and passed the deferred polling callback and module
-unload checks.
+unload checks. With FineIBT and BHI protection enabled, Clang and Rust
+emitted the same type hashes and argument arities for all 82 UVM exports
+and the seven modeset callbacks. The Acer guest verified the kernel's
+FineIBT+BHI mode and exercised indirect calls through both bridges. The
+Clang 22 build was also verified with bindgen 0.72.1 and libclang 22.
 
 ## RTX 2060 passthrough baseline
 

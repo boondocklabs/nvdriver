@@ -13,6 +13,18 @@
 pub(super) mod abi {
     #[cfg(not(nv_rs_uvm_leaf_standalone))]
     use kernel::bindings::pci_dev;
+    // CFI incorporates the C enum names even in normalized mode. Transparent
+    // wrappers accept the full set of values representable by the C ABI.
+    macro_rules! c_enum {
+        ($name:ident, $encoding:literal) => {
+            #[repr(transparent)]
+            #[cfg_attr(any(nv_rs_uvm_kcfi, CONFIG_CFI), cfi_encoding = $encoding)]
+            pub struct $name(pub u32);
+        };
+    }
+    c_enum!(UvmCslOperation, "15UvmCslOperation");
+    c_enum!(UVM_ACCESS_BITS_DUMP_MODE, "25UVM_ACCESS_BITS_DUMP_MODE");
+
     include!(env!("NV_RS_UVM_BINDINGS"));
 }
 

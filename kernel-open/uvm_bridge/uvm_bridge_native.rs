@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Native stock UVM compatibility module.
 
+#![cfg_attr(CONFIG_CFI, feature(cfi_encoding))]
+
 use kernel::prelude::*;
 
 #[macro_use]

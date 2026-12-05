@@ -4,6 +4,10 @@
 
 #include "nv_uvm_abi.h"
 
+#ifdef NV_RS_UVM_BINDGEN
+enum { NV_RS_UVM_ACCESS_BITS_DUMP_MODE_CURRENT = UVM_ACCESS_BITS_DUMP_MODE_CURRENT };
+#endif
+
 /* Prototypes for all 81 exported nvUvmInterface* symbols (-Wmissing-prototypes on Linux 6.8+). */
 NV_STATUS nvUvmInterfaceRegisterUvmCallbacks(struct UvmOpsUvmEvents *importedUvmOps);
 void nvUvmInterfaceDeRegisterUvmOps(void);

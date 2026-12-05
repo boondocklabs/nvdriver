@@ -1,13 +1,24 @@
 // SPDX-License-Identifier: MIT
 //! Stock UVM's compatibility export for Linux per-VMA write locking.
 
+#[cfg(CONFIG_PER_VMA_LOCK)]
 use core::ffi::c_void;
 
 #[cfg(CONFIG_PER_VMA_LOCK)]
 use super::uvm_platform::bindings as b;
 
+// Linux's named struct is part of the CFI type even when its contents are
+// accessed through generated field offsets.
+#[allow(non_camel_case_types)]
+#[repr(C)]
+struct vm_area_struct {
+    opaque: [u8; 0],
+}
+
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_vma_start_write(_vma: *mut c_void) {
+unsafe extern "C" fn nv_vma_start_write(_vma: *mut vm_area_struct) {
+    #[cfg(CONFIG_PER_VMA_LOCK)]
+    let _vma = _vma.cast::<c_void>();
     #[cfg(CONFIG_PER_VMA_LOCK)]
     unsafe {
         // The caller holds the mmap write lock, so these sequence counters

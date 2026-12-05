@@ -10,6 +10,7 @@ ifeq ($(CONFIG_RUST),y)
 # Native bridges support unversioned kernels and DWARF-based module versions.
 ifeq ($(filter-out $(CONFIG_GENDWARFKSYMS),$(CONFIG_MODVERSIONS)),)
 nvidia_rs_modeset_bridge-y := modeset_bridge_native.o
+RUSTFLAGS_modeset_bridge_native.o += $(nv_rs_bridge_kcfi_arity)
 RUSTFLAGS_modeset_bridge_native.o += --check-cfg='cfg(MODULE, nv_rs_modeset_freestanding, nv_rs_modeset_kcfi_plain, nv_rs_modeset_no_printk, nv_rs_bridge_classic_exports)'
 RUSTFLAGS_modeset_bridge_native.o += $(if $(CONFIG_PRINTK),,--cfg nv_rs_modeset_no_printk)
 ifeq ($(CONFIG_GENDWARFKSYMS),y)
@@ -30,7 +31,7 @@ NV_RS_BRIDGE_HEADER := nv_modeset_abi.h
 NV_RS_BRIDGE_FLAGS := --cfg nv_rs_modeset_freestanding $(if $(CONFIG_PRINTK),,--cfg nv_rs_modeset_no_printk)
 ifneq ($(nv_rs_bridge_kcfi),)
 # The allowlist below keeps calls out of the uninstrumented Rust core.
-NV_RS_BRIDGE_FLAGS += -Zsanitizer=kcfi -Zmerge-functions=disabled $(PADDING_RUSTFLAGS)
+NV_RS_BRIDGE_FLAGS += -Zsanitizer=kcfi -Zmerge-functions=disabled $(PADDING_RUSTFLAGS) $(nv_rs_bridge_kcfi_arity)
 NV_RS_BRIDGE_ABI_MISMATCHES := sanitizer
 ifneq ($(filter -fsanitize-cfi-icall-experimental-normalize-integers,$(CC_FLAGS_CFI)),)
 NV_RS_BRIDGE_FLAGS += -Zsanitizer-cfi-normalize-integers
