@@ -20,25 +20,9 @@ unsafe extern "C" {
     );
 }
 
-#[repr(C)]
-struct Pending {
-    context: *mut c_void,
-    token: u64,
-}
-
-#[repr(C)]
-struct TestResult {
-    checks: u32,
-    uc_pages: u32,
-    cached_pages: u32,
-    wb_pages: u32,
-    wb_retries: u32,
-    removed: u32,
-    dma_bytes: u64,
-}
-
-const _: () =
-    assert!(core::mem::size_of::<Pending>() == 16 && core::mem::size_of::<TestResult>() == 32);
+#[path = "edu_rom_fw_types.rs"]
+mod edu_rom_fw_types;
+use edu_rom_fw_types::{Pending, TestResult};
 
 macro_rules! check {
     ($result:ident, $condition:expr) => {

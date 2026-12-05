@@ -40,11 +40,11 @@ struct ThreadContext {
 }
 
 #[repr(C)]
-struct Report {
-    checks: u32,
-    mode: u32,
-    host_irq_checks: u32,
-    dma_poll_reads: u32,
+pub(super) struct Report {
+    pub(super) checks: u32,
+    pub(super) mode: u32,
+    pub(super) host_irq_checks: u32,
+    pub(super) dma_poll_reads: u32,
 }
 
 unsafe extern "C" {
@@ -221,7 +221,7 @@ unsafe fn transfer(
 }
 
 #[no_mangle]
-unsafe extern "C" fn vm_edu_dma_irq_checks(pci: *mut c_void, out: *mut Report) {
+pub(super) unsafe extern "C" fn vm_edu_dma_irq_checks(pci: *mut c_void, out: *mut Report) {
     let mut checks = 0;
     let mut report = Report {
         checks: 0,

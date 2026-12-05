@@ -2,11 +2,9 @@
 /* Guest-only exercise of production Linux adapters, not an NVIDIA HAL. */
 #include <linux/module.h>
 #include <linux/pci.h>
-#include <linux/page_ref.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/jiffies.h>
-#include <linux/iommu.h>
 #include <linux/mm.h>
 #include <linux/slab.h>
 #include <linux/mm.h>
@@ -28,9 +26,7 @@
 #include "gpu_owner.h"
 #include "event_work_adapter.h"
 #include "system_memory_bridge.h"
-#include "rom_fw_test.h"
 #include <linux/acpi.h>
-#include "fault_word_test.h"
 #include "uvm_node.h"
 #include <linux/version.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
@@ -38,10 +34,6 @@
 #else
 #include <asm/unaligned.h>
 #endif
-extern u32 vm_edu_pci_memory_checks(struct pci_dev *, struct nv_rs_pci *, u32);
-extern size_t vm_rust_backing_size(void);
-extern size_t vm_rust_backing_align(void);
-extern int vm_rust_backing(struct nv_rs_pci *, void *, size_t);
 extern size_t vm_gpu_lease_size(void);
 extern int vm_gpu_lease_acquire(void *, void *);
 extern bool vm_gpu_lease_ready(void *);
@@ -58,9 +50,6 @@ extern int vm_gpu_locked_read(void *,u32,u32 *);
 extern int vm_gpu_locked_write(void *,u32,u32);
 extern void vm_gpu_locked_drop(void *);
 extern int vm_gpu_waited_acquire(void *);
-extern int vm_host_services(void);
-extern int vm_thread_state(void);
-extern int vm_rom_cpu_test(void);
 extern int vm_nano_timer(void *);
 extern int vm_os_event(void *);
 extern int vm_device_software(void *, struct nv_rs_pci *);
@@ -90,7 +79,6 @@ int vm_nano_call_irqoff(void *timer,int (*call)(void *))
  local_irq_save(flags);result=call(timer);local_irq_restore(flags);
  return result;
 }
-extern int vm_host_irq_services(void);
 extern void vm_gpu_fail_closes(unsigned int);
 extern int vm_native_memory(void *,struct nv_rs_pci *);
 static unsigned int native_memory_checks,os_event_checks,device_software_checks;
@@ -98,11 +86,8 @@ static unsigned int checks;
 static unsigned int gpu_cleanup_retries;
 static unsigned int gpu_register_checks;
 static unsigned int gpu_operation_checks;
-static unsigned int dma_poll_reads;
-static unsigned int host_os_checks,host_irq_checks,thread_state_checks,nano_timer_checks,rom_cpu_checks,gpu_registry_checks,gpu_registry_cleanup_retries;
+static unsigned int nano_timer_checks,gpu_registry_checks,gpu_registry_cleanup_retries;
 extern u32 vm_edu_irq_allowed(void);
-extern void vm_edu_probe_passed(void);
-extern int vm_edu_probe(struct pci_dev *pdev, const struct pci_device_id *id);
 extern void vm_edu_host_checks(void);
 #define CHECK(x) do { if (!(x)) panic("NV_RS_VM_FAIL line %d",__LINE__); checks++; } while(0)
 #define REGISTER_CHECK(x) do { CHECK(x); gpu_register_checks++; } while(0)
@@ -277,7 +262,8 @@ bool vm_edu_scheduling_context_matches(void)
     return nv_rs_os_context() == expected;
 }
 
-static bool scheduling_context_transitions(void)
+bool vm_edu_scheduling_context_transitions(void);
+bool vm_edu_scheduling_context_transitions(void)
 {
     unsigned long irq_flags;
     bool process, irq_disabled, bh_disabled, preempt_disabled;
@@ -296,7 +282,8 @@ static bool scheduling_context_transitions(void)
     return process && irq_disabled && bh_disabled && preempt_disabled;
 }
 
-static bool pci_metadata_matches(struct pci_dev *pdev, struct nv_rs_pci *lease)
+bool vm_edu_pci_metadata_matches(struct pci_dev *pdev, struct nv_rs_pci *lease);
+bool vm_edu_pci_metadata_matches(struct pci_dev *pdev, struct nv_rs_pci *lease)
 {
     u32 domain = pci_domain_nr(pdev->bus), bus = pdev->bus->number;
     u32 slot = PCI_SLOT(pdev->devfn), fn = PCI_FUNC(pdev->devfn);
@@ -339,13 +326,6 @@ static bool pci_metadata_matches(struct pci_dev *pdev, struct nv_rs_pci *lease)
     return vm_pci_power_usage(lease) == usage;
 }
 
-struct vm_irq_report {
-    u32 checks, mode, host_irq_checks, dma_poll_reads;
-};
-extern void vm_edu_dma_irq_checks(struct nv_rs_pci *pci, struct vm_irq_report *report);
-
-extern u32 vm_registry_native_check(void);
-
 struct gsp_test_pci_info {
  u64 bar[6], bar_len[6];
  u32 io_bars;
@@ -362,7 +342,8 @@ extern void nv_rs_ga10x_fill_acpi_sysinfo(struct nv_rs_pci *, u8 *, u32);
 extern u64 nv_rs_os_cpu_clock(u32);
 extern bool nv_rs_ga10x_route_trace(void);
 
-static noinline void gsp_services_check(struct nv_rs_pci *pci, struct pci_dev *pdev)
+void vm_edu_gsp_services_check(struct nv_rs_pci *pci, struct pci_dev *pdev);
+void vm_edu_gsp_services_check(struct nv_rs_pci *pci, struct pci_dev *pdev)
 {
  struct gsp_test_pci_info info;
  u32 id;
@@ -389,43 +370,28 @@ static noinline void gsp_services_check(struct nv_rs_pci *pci, struct pci_dev *p
  CHECK(image[0x380] == nv_rs_pci_gsp_is_primary(pci));
 }
 
-int vm_edu_probe(struct pci_dev*pdev,const struct pci_device_id*id)
+u32 vm_edu_expected_rom_status(struct pci_dev *pdev);
+u32 vm_edu_expected_rom_status(struct pci_dev *pdev)
 {
- struct nv_rs_pci *pci;struct vm_irq_report irq_report;
- void *rust_storage; size_t rust_size; int rust_checks;
- struct nv_rs_vm_fw_result fw;struct nv_rs_vm_fw_pending fw_pending;
- struct nv_rs_vm_fault_words fault_words;
- u32 value;bool translated;struct iommu_domain *domain;(void)id;
- CHECK(!nv_rs_pci_open(pdev,&pci));
- CHECK(pci_metadata_matches(pdev,pci));
- checks += vm_registry_native_check();
- gsp_services_check(pci, pdev);
- checks += vm_edu_pci_memory_checks(pdev, pci,
-    IS_ENABLED(CONFIG_ACPI) ? (ACPI_HANDLE(&pdev->dev) ? 0xffff : 0x1f) : 0x56);
- CHECK(!nv_rs_pci_read32(pci,0,&value));CHECK((value&0xff)==0xed);
- CHECK(!nv_rs_pci_bar0_fill32(pci,4,0x12345678,1));CHECK(!nv_rs_pci_read32(pci,4,&value));CHECK(value==~0x12345678U);
- CHECK(scheduling_context_transitions());
- host_os_checks=vm_host_services();CHECK(host_os_checks==9);
- thread_state_checks=vm_thread_state();CHECK(thread_state_checks==12);
- rom_cpu_checks=vm_rom_cpu_test();CHECK(rom_cpu_checks==5);
- CHECK(!vm_rom_fw_test(pci,&fw));
- CHECK(!vm_fault_words_test(pci,&fault_words));
- rust_size=vm_rust_backing_size();CHECK(rust_size>0&&rust_size<65536);
- rust_storage=kzalloc(rust_size,GFP_KERNEL);CHECK(rust_storage!=NULL);
- CHECK(IS_ALIGNED((unsigned long)rust_storage,vm_rust_backing_align()));
- rust_checks=vm_rust_backing(pci,rust_storage,rust_size);CHECK(rust_checks>=35);kfree(rust_storage);
- domain=iommu_get_domain_for_dev(&pdev->dev);translated=domain&&(domain->type==IOMMU_DOMAIN_DMA||domain->type==IOMMU_DOMAIN_DMA_FQ);
- vm_edu_dma_irq_checks(pci, &irq_report);
- checks += irq_report.checks;
- dma_poll_reads = irq_report.dma_poll_reads;
- host_irq_checks = irq_report.host_irq_checks;
- CHECK(!vm_rom_fw_hold(pci,&fw_pending,&fw));
- gpu_lifetime(pci);
- CHECK(!vm_rom_fw_removed(&fw_pending,&fw));
- CHECK(!vm_fault_words_removed(&fault_words));
- CHECK(host_irq_checks>=8);
- nv_rs_pci_mark_removed(pci);nv_rs_pci_put(pci);vm_edu_probe_passed();
- pr_info("NV_RS_VM_PASS {\"checks\":%u,\"rust_backing_checks\":%d,\"gpu_cleanup_retries\":%u,\"gpu_register_checks\":%u,\"gpu_operation_checks\":%u,\"dma_poll_reads\":%u,\"host_os_checks\":%u,\"host_irq_checks\":%u,\"thread_state_checks\":%u,\"nano_timer_checks\":%u,\"os_event_checks\":%u,\"device_software_checks\":%u,\"gpu_registry_checks\":%u,\"native_memory_checks\":%u,\"gpu_registry_cleanup_retries\":%u,\"rom_cpu_checks\":%u,\"fault_word_checks\":%u,\"rom_fw_checks\":%u,\"rom_fw_uc_pages\":%u,\"rom_fw_cached_pages\":%u,\"rom_fw_wb_pages\":%u,\"rom_fw_wb_retries\":%u,\"rom_fw_dma_bytes\":%llu,\"rom_fw_removed\":%u,\"dma_roundtrip_bytes\":64,\"irq_mode\":%u,\"iommu_dma_domain\":%s,\"gpu_parity\":false}\n",checks,rust_checks,gpu_cleanup_retries,gpu_register_checks,gpu_operation_checks,dma_poll_reads,host_os_checks,host_irq_checks,thread_state_checks,nano_timer_checks,os_event_checks,device_software_checks,gpu_registry_checks,native_memory_checks,gpu_registry_cleanup_retries,rom_cpu_checks,fault_words.checks,fw.checks,fw.uc_pages,fw.cached_pages,fw.wb_pages,fw.wb_retries,(unsigned long long)fw.dma_bytes,fw.removed,irq_report.mode,translated?"true":"false");return 0;
+    return IS_ENABLED(CONFIG_ACPI) ?
+           (ACPI_HANDLE(&pdev->dev) ? 0xffff : 0x1f) : 0x56;
+}
+
+struct vm_lifetime_report {
+    u32 checks, gpu_cleanup_retries, gpu_register_checks, gpu_operation_checks,
+        nano_timer_checks, os_event_checks, device_software_checks,
+        gpu_registry_checks, native_memory_checks, gpu_registry_cleanup_retries;
+};
+
+void vm_edu_gpu_lifetime(struct nv_rs_pci *pci, struct vm_lifetime_report *report);
+void vm_edu_gpu_lifetime(struct nv_rs_pci *pci, struct vm_lifetime_report *report)
+{
+    gpu_lifetime(pci);
+    *report = (struct vm_lifetime_report) {
+        checks, gpu_cleanup_retries, gpu_register_checks, gpu_operation_checks,
+        nano_timer_checks, os_event_checks, device_software_checks,
+        gpu_registry_checks, native_memory_checks, gpu_registry_cleanup_retries,
+    };
 }
 static void thread_native_check(void)
 {

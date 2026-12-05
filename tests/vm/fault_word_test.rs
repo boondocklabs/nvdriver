@@ -64,11 +64,11 @@ unsafe extern "C" fn vm_edu_copy(
 }
 
 #[repr(C)]
-struct Owner {
+pub(super) struct Owner {
     context: *mut c_void,
     backing: Backing,
     mapping: Mapping,
-    checks: u32,
+    pub(super) checks: u32,
 }
 
 const _: () = assert!(mem::offset_of!(Owner, checks) == 72 && mem::size_of::<Owner>() == 80);
@@ -81,7 +81,7 @@ macro_rules! check {
 }
 
 #[no_mangle]
-unsafe extern "C" fn vm_fault_words_test(pci: *mut c_void, owner: *mut Owner) -> i32 {
+pub(super) unsafe extern "C" fn vm_fault_words_test(pci: *mut c_void, owner: *mut Owner) -> i32 {
     const PAGE: u64 = 4096;
     const PACKET_BYTES: u64 = 32;
     const SRAM: u64 = 0x40000;
@@ -226,7 +226,7 @@ unsafe extern "C" fn vm_fault_words_test(pci: *mut c_void, owner: *mut Owner) ->
 }
 
 #[no_mangle]
-unsafe extern "C" fn vm_fault_words_removed(owner: *mut Owner) -> i32 {
+pub(super) unsafe extern "C" fn vm_fault_words_removed(owner: *mut Owner) -> i32 {
     const ENODEV: i32 = -(bindings::ENODEV as i32);
     unsafe {
         let owner = &mut *owner;
