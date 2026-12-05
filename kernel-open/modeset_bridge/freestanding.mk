@@ -30,18 +30,20 @@ nv_rs_check_imports = \
 		exit 1; \
 	fi
 
+nv_rs_objtool = $(if $(nv_rs_modeset_elf_crcs),$(if $(strip $(cmd_objtool)),; $(cmd_objtool)),$(cmd_objtool))
 quiet_cmd_nv_rs_freestanding = RUSTC [M] $@
       cmd_nv_rs_freestanding = RUSTC_BOOTSTRAP=1 $(RUSTC) --edition=2024 \
             --cfg nv_rs_modeset_freestanding $(if $(CONFIG_PRINTK),,--cfg nv_rs_modeset_no_printk) \
             --target $(nv_rs_modeset_target) \
             --crate-type lib -Copt-level=2 -Cpanic=abort -Crelocation-model=static \
             -Cjump-tables=no -Cforce-frame-pointers=yes $(nv_rs_modeset_flags) \
-            --emit=dep-info=$(depfile),obj=$@ $<; $(nv_rs_check_imports) $(cmd_objtool)
+            --emit=dep-info=$(depfile),obj=$@ $<; $(nv_rs_check_imports) $(nv_rs_objtool)
 
 ifeq ($(CONFIG_MODVERSIONS),y)
 NV_RS_BRIDGE_HEADER := nv_modeset_abi.h
 NV_RS_BRIDGE_OBJECT := modeset_bridge_native
 NV_RS_BRIDGE_COMPILE = $(cmd_nv_rs_freestanding)
+NV_RS_BRIDGE_ELF_CRC := $(if $(nv_rs_modeset_modern_exports),,$(nv_rs_modeset_elf_crcs))
 include $(src)/../bridge_crc.mk
 else
 define rule_nv_rs_freestanding
