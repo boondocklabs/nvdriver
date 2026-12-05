@@ -2,7 +2,7 @@
 
 //! Linux module metadata for kernels built without the Rust kernel crate.
 
-use super::{c_char, c_void, TRACE};
+use super::{CInt, TRACE, c_char, c_void};
 
 // The field order matches struct kernel_param in the Linux module loader.
 #[repr(C)]
@@ -55,9 +55,9 @@ modinfo!(
 
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".init.text")]
-extern "C" fn init_module() -> i32 {
+extern "C" fn init_module() -> CInt {
     info!("loaded (580.178.04 RM<->Modeset bridge)\n");
-    0
+    0.into()
 }
 
 #[unsafe(no_mangle)]
@@ -69,7 +69,7 @@ extern "C" fn cleanup_module() {
 // Keep the entry points reachable when objtool seals indirect branches.
 #[used(compiler)]
 #[unsafe(link_section = ".init.data")]
-static INIT: extern "C" fn() -> i32 = init_module;
+static INIT: extern "C" fn() -> CInt = init_module;
 
 #[used(compiler)]
 #[unsafe(link_section = ".exit.data")]

@@ -10,7 +10,7 @@ nv_rs_bridge_flags := $(if $(CONFIG_ARM64_BTI_KERNEL),-Zbranch-protection=bti$(c
 ifneq ($(nv_rs_bridge_flags),)
 # The installed core is unprotected. Inlined code uses this object's flags
 # and the undefined-symbol check below excludes calls into the Rust runtime.
-nv_rs_bridge_flags += -Cunsafe-allow-abi-mismatch=branch-protection
+NV_RS_BRIDGE_ABI_MISMATCHES += branch-protection
 endif
 else
 nv_rs_bridge_target := x86_64-unknown-none
@@ -21,6 +21,10 @@ endif
 
 ifeq ($(nv_rs_bridge_modern_exports),)
 nv_rs_bridge_flags += --cfg nv_rs_bridge_classic_exports
+endif
+
+ifneq ($(strip $(NV_RS_BRIDGE_ABI_MISMATCHES)),)
+nv_rs_bridge_flags += -Cunsafe-allow-abi-mismatch=$(subst $(space),$(comma),$(strip $(NV_RS_BRIDGE_ABI_MISMATCHES)))
 endif
 
 nv_rs_check_imports = \

@@ -14,3 +14,13 @@ ifeq ($(filter y,$(CONFIG_CFI) $(CONFIG_CFI_CLANG) $(CONFIG_LTO) $(CONFIG_SHADOW
 nv_rs_bridge_freestanding := $(strip $(nv_rs_bridge_modern_exports) $(nv_rs_bridge_classic_exports))
 endif
 endif
+
+# The modeset operation table matches the C ABI's KCFI type IDs.
+# Older CFI modes, FineIBT and shadow-call-stack need different code generation.
+ifneq ($(filter y,$(CONFIG_X86_64) $(CONFIG_ARM64)),)
+ifeq ($(filter y,$(CONFIG_LTO) $(CONFIG_SHADOW_CALL_STACK) $(CONFIG_RANDSTRUCT) $(CONFIG_GCC_PLUGIN_RANDSTRUCT) $(CONFIG_CPU_BIG_ENDIAN) $(CONFIG_FINEIBT)),)
+ifneq ($(filter -fsanitize=kcfi,$(CC_FLAGS_CFI)),)
+nv_rs_bridge_kcfi := $(strip $(nv_rs_bridge_modern_exports) $(nv_rs_bridge_classic_exports))
+endif
+endif
+endif

@@ -313,9 +313,13 @@ The freestanding modeset bridge uses the same Rust operation table on x86-64
 and little-endian arm64 kernels with `.export_symbol` records and compatible
 instrumentation. It uses the pinned Rust toolchain's `x86_64-unknown-none`
 or `aarch64-unknown-none-softfloat` target and follows arm64 PAC and BTI
-settings. Kbuild derives the stock `nvidia_get_rm_ops` CRC from the ABI
-declarations with genksyms or gendwarfksyms. Other configurations outside
-the native Rust build still select the C bridge.
+settings. The freestanding bridge also supports Clang KCFI with either
+integer encoding. An x86-64 KVM guest built with each encoding loaded the
+Rust module, checked all seven callback types against a C caller, and
+unloaded it cleanly. Rust and Clang emitted matching type IDs for the
+ARM64 build. Kbuild derives the stock `nvidia_get_rm_ops` CRC from the ABI
+declarations with genksyms or gendwarfksyms. Configurations outside the
+native and freestanding Rust build paths still select the C bridge.
 
 ## RTX 2060 passthrough baseline
 
