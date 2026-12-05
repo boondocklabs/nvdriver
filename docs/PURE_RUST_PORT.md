@@ -350,6 +350,14 @@ Kbuild derives the stock `nvidia_get_rm_ops` CRC from the ABI
 declarations with genksyms or gendwarfksyms. Configurations outside the
 native and freestanding Rust build paths still select the C bridge.
 
+On big-endian ARM64, the freestanding modeset and UVM bridges use
+`aarch64_be-unknown-none-softfloat`. Kbuild compiles `core` and
+`compiler_builtins` from the pinned toolchain's `rust-src` component.
+UVM converts little-endian MMIO values at the device access. On Acer,
+a big-endian Linux 6.6 guest matched the C bridges' 83 export CRCs
+and exercised all seven modeset callbacks, UVM VMA locking, deferred
+polling, register reads and writes, and clean module unloads.
+
 The Rust modeset bridge also supports Clang cross-DSO CFI on
 little-endian ARM64 kernels with the Linux 5.15 CFI flags.
 Its page-aligned check matches each Clang C ABI type ID to the exact entry

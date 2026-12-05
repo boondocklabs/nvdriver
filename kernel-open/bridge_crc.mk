@@ -86,5 +86,6 @@ define rule_nv_rs_versioned
 endef
 
 $(obj)/$(NV_RS_BRIDGE_OBJECT).o: $(src)/$(NV_RS_BRIDGE_OBJECT).rs $(nv_rs_bridge_abi) \
-			       $(src)/../bridge_crc.mk $(nv_rs_crc_tool) $(nv_rs_bridge_common_refs) FORCE
+			       $(src)/../bridge_crc.mk $(nv_rs_crc_tool) $(nv_rs_bridge_common_refs) \
+			       $(nv_rs_bridge_rust_deps) FORCE
 	+$(call if_changed_rule,nv_rs_versioned)

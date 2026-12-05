@@ -412,6 +412,8 @@ pub(super) unsafe fn read_mmio(address: *const c_void) -> u32 {
             options(nostack, preserves_flags),
         );
     }
+    // Device registers are little-endian. The trace records the CPU value.
+    let value = u32::from_le(value);
     #[cfg(nv_rs_uvm_trace_mmio)]
     unsafe {
         trace.after_read(address, value);
@@ -438,7 +440,7 @@ pub(super) unsafe fn write_mmio(address: *mut c_void, value: u32) {
             "dmb oshst",
             "str {value:w}, [{address}]",
             address = in(reg) address,
-            value = in(reg) value,
+            value = in(reg) value.to_le(),
             options(nostack, preserves_flags),
         );
     }

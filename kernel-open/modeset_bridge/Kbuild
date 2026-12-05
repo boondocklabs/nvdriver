@@ -6,6 +6,7 @@ obj-m += nvidia_rs_modeset_bridge.o
 include $(src)/../bridge_exports.mk
 ifneq ($(filter y,$(CONFIG_X86_64) $(CONFIG_ARM64)),)
 ifneq ($(nv_rs_bridge_modern_exports),)
+ifneq ($(CONFIG_CPU_BIG_ENDIAN),y)
 ifeq ($(CONFIG_RUST),y)
 # Native bridges support unversioned kernels and DWARF-based module versions.
 ifeq ($(filter-out $(CONFIG_GENDWARFKSYMS),$(CONFIG_MODVERSIONS)),)
@@ -17,6 +18,7 @@ ifeq ($(CONFIG_GENDWARFKSYMS),y)
 NV_RS_BRIDGE_HEADER := nv_modeset_abi.h
 NV_RS_BRIDGE_OBJECT := modeset_bridge_native
 include $(src)/../bridge_crc.mk
+endif
 endif
 endif
 endif

@@ -16,11 +16,10 @@ nv_rs_bridge_randstruct_cflags := $(if $(nv_rs_bridge_randstruct_seed),$(RANDSTR
 # The UVM bridge measures GCC plugin offsets using the active compiler.
 nv_rs_bridge_randstruct := $(if $(nv_rs_bridge_randstruct_cflags)$(filter y,$(CONFIG_GCC_PLUGIN_RANDSTRUCT)),y)
 
-# The freestanding targets cover little-endian x86-64 and ARM64.
+# The freestanding targets cover x86-64 and both ARM64 byte orders.
 ifneq ($(filter y,$(CONFIG_X86_64) $(CONFIG_ARM64)),)
 ifeq ($(filter-out $(filter y,$(CONFIG_LTO_CLANG_THIN) $(CONFIG_LTO_CLANG_FULL) $(CONFIG_LTO_CLANG_THIN_DIST)),$(CONFIG_LTO)),)
 ifeq ($(filter-out $(nv_rs_bridge_randstruct),$(CONFIG_RANDSTRUCT)),)
-ifeq ($(filter y,$(CONFIG_CPU_BIG_ENDIAN)),)
 nv_rs_bridge_exports := $(strip $(nv_rs_bridge_modern_exports) $(nv_rs_bridge_classic_exports))
 
 ifeq ($(filter y,$(CONFIG_CFI) $(CONFIG_CFI_CLANG) $(CONFIG_SHADOW_CALL_STACK)),)
@@ -41,10 +40,9 @@ endif
 endif
 endif
 endif
-endif
 
 # The old Clang cross-DSO checker has a different ABI from KCFI.
-ifeq ($(CONFIG_ARM64)$(CONFIG_CFI_CLANG),yy)
+ifeq ($(CONFIG_ARM64)$(CONFIG_CFI_CLANG)$(filter y,$(CONFIG_CPU_BIG_ENDIAN)),yy)
 ifeq ($(filter y,$(CONFIG_ARM64_4K_PAGES) $(CONFIG_ARM64_16K_PAGES) $(CONFIG_ARM64_64K_PAGES)),y)
 # The legacy UVM trampoline supports static shadow stacks. Dynamic mode
 # also needs unwind records for the kernel's return-address patcher.

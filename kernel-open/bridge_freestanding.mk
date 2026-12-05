@@ -5,7 +5,12 @@
 RUSTC ?= rustc
 
 ifeq ($(CONFIG_ARM64),y)
+ifeq ($(CONFIG_CPU_BIG_ENDIAN),y)
+nv_rs_bridge_target := aarch64_be-unknown-none-softfloat
+include $(src)/../bridge_big_endian.mk
+else
 nv_rs_bridge_target := aarch64-unknown-none-softfloat
+endif
 nv_rs_bridge_flags := $(if $(CONFIG_ARM64_BTI_KERNEL),-Zbranch-protection=bti$(comma)pac-ret,$(if $(CONFIG_ARM64_PTR_AUTH_KERNEL),-Zbranch-protection=pac-ret))
 ifneq ($(nv_rs_bridge_flags),)
 # The installed core is unprotected. Inlined code uses this object's flags
@@ -106,7 +111,7 @@ endif
 quiet_cmd_nv_rs_freestanding = RUSTC [M] $@
       cmd_nv_rs_freestanding = RUSTC_BOOTSTRAP=1 $(RUSTC) --edition=2024 \
             $(NV_RS_BRIDGE_FLAGS) \
-            --target $(nv_rs_bridge_target) \
+            --target $(nv_rs_bridge_target) $(nv_rs_bridge_rust_externs) \
             --crate-type lib -Copt-level=2 -Cpanic=abort -Crelocation-model=static \
             -Cjump-tables=no -Cforce-frame-pointers=yes $(nv_rs_bridge_flags) \
             --emit=dep-info=$(depfile),obj=$@ $<; $(nv_rs_rust_depfile) \
@@ -127,6 +132,6 @@ define rule_nv_rs_freestanding
 	$(call cmd,gen_objtooldep)
 endef
 
-$(obj)/$(NV_RS_BRIDGE_OBJECT).o: $(src)/$(NV_RS_BRIDGE_OBJECT).rs $(src)/../bridge_freestanding.mk FORCE
+$(obj)/$(NV_RS_BRIDGE_OBJECT).o: $(src)/$(NV_RS_BRIDGE_OBJECT).rs $(src)/../bridge_freestanding.mk $(nv_rs_bridge_rust_deps) FORCE
 	+$(call if_changed_rule,nv_rs_freestanding)
 endif
