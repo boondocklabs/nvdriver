@@ -53,13 +53,11 @@ impl Drop for DeviceLock {
     }
 }
 
-#[cfg(nv_rs_native_rmapi)]
 pub(super) enum MappingLease {
     Owner { lease: *mut c_void },
     Device { _reference: PciRef },
 }
 
-#[cfg(nv_rs_native_rmapi)]
 impl Drop for MappingLease {
     fn drop(&mut self) {
         if let Self::Owner { lease } = self {
@@ -68,7 +66,6 @@ impl Drop for MappingLease {
     }
 }
 
-#[cfg(nv_rs_native_rmapi)]
 pub(super) fn mapping_lease(minor: usize, generation: u32) -> Option<MappingLease> {
     if minor >= MAX_GPUS {
         return None;

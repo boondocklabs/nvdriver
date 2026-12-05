@@ -469,7 +469,6 @@ unsafe extern "C" fn nv_rs_rmapi_handle_rc_fault(gpu: u32, instance: u64, addres
 }
 
 // Module removal normally retires every entry through PCI unregister first.
-#[cfg(nv_rs_native_rmapi)]
 pub(super) unsafe fn retire_remaining() {
     for minor in 0..MAX_GPUS as u32 {
         let lock = NodeLock::uninterruptible();

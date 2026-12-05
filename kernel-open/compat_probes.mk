@@ -147,9 +147,4 @@ ifeq ($(shell grep -q 'get_file_active' $(NV_RS_LINUX_FS_H) 2>/dev/null && echo 
 ccflags-y += -DNV_RS_HAVE_GET_FILE_ACTIVE
 endif
 
-NV_RS_NATIVE_UVM_PAGES := $(filter yy,$(CONFIG_X86_64)$(CONFIG_SPARSEMEM_VMEMMAP))
-ifeq ($(CONFIG_ARM64)$(CONFIG_SPARSEMEM_VMEMMAP),yy)
-NV_RS_NATIVE_UVM_PAGES := y
-endif
-
 NV_RS_PAGE_LAYOUT_RUST_FLAGS := --check-cfg='cfg(CONFIG_KASAN_SW_TAGS, CONFIG_KASAN_HW_TAGS, CONFIG_ARCH_DEFER_KASAN)'

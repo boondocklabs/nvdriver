@@ -32,25 +32,16 @@ mod rmapi_userd;
 mod rmapi_mmio;
 #[cfg(not(nv_rs_rmapi_edu))]
 mod rmapi_dmabuf;
-#[cfg(all(nv_rs_native_rmapi, target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 mod arm64_page_protection;
-#[cfg(nv_rs_native_rmapi)]
 mod page_layout;
-#[cfg(nv_rs_native_rmapi)]
 mod rmapi_system_view;
-#[cfg(nv_rs_native_rmapi)]
 mod rmapi_pages;
-#[cfg(nv_rs_native_rmapi)]
 mod rmapi_host_dma;
-#[cfg(nv_rs_native_rmapi)]
 mod rmapi_pins;
-#[cfg(nv_rs_native_rmapi)]
 mod rmapi_kernel_init;
-#[cfg(nv_rs_native_rmapi)]
 mod rmapi_globals;
-#[cfg(nv_rs_native_rmapi)]
 mod rmapi_trace;
-#[cfg(nv_rs_native_rmapi)]
 mod rmapi_mmap;
 
 const ENOTTY: i32 = -(b::ENOTTY as i32);
