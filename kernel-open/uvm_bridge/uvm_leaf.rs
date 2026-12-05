@@ -64,31 +64,23 @@ unsafe extern "C" {
     fn nv_rs_uvm_iface_report_fatal_error(error: u32);
 }
 
-const _: unsafe extern "C" fn(uvmGpuSessionHandle) -> NV_STATUS = abi::nvUvmInterfaceSessionDestroy;
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn nvUvmInterfaceSessionDestroy(session: uvmGpuSessionHandle) -> NV_STATUS {
-    unsafe { nv_rs_uvm_iface_session_destroy(handle(session)) }
-}
-export_uvm_symbol!(nvUvmInterfaceSessionDestroy);
-
-const _: unsafe extern "C" fn(
-    uvmGpuDeviceHandle,
-    uvmGpuDeviceHandle,
-    *mut UvmGpuP2PCapsParams,
-) -> NV_STATUS = abi::nvUvmInterfaceGetP2PCaps;
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn nvUvmInterfaceGetP2PCaps(
-    device1: uvmGpuDeviceHandle,
-    device2: uvmGpuDeviceHandle,
-    p2p_caps_params: *mut UvmGpuP2PCapsParams,
-) -> NV_STATUS {
-    unsafe {
-        nv_rs_uvm_iface_get_p2p_caps(handle(device1), handle(device2), p2p_caps_params.cast())
+uvm_abi! {
+    fn nvUvmInterfaceSessionDestroy(session: uvmGpuSessionHandle) -> NV_STATUS {
+        unsafe { nv_rs_uvm_iface_session_destroy(handle(session)) }
     }
 }
-export_uvm_symbol!(nvUvmInterfaceGetP2PCaps);
+
+uvm_abi! {
+    fn nvUvmInterfaceGetP2PCaps(
+        device1: uvmGpuDeviceHandle,
+        device2: uvmGpuDeviceHandle,
+        p2p_caps_params: *mut UvmGpuP2PCapsParams,
+    ) -> NV_STATUS {
+        unsafe {
+            nv_rs_uvm_iface_get_p2p_caps(handle(device1), handle(device2), p2p_caps_params.cast())
+        }
+    }
+}
 
 const _: unsafe extern "C" fn(
     *mut core::ffi::c_void,
@@ -102,341 +94,267 @@ const _: unsafe extern "C" fn(
 // refer to types already emitted in that signature.
 #[repr(transparent)]
 #[cfg_attr(
-    any(nv_rs_uvm_kcfi, CONFIG_CFI),
+    all(not(nv_rs_uvm_kcfi_plain), any(nv_rs_uvm_kcfi, CONFIG_CFI)),
     cfi_encoding = "PFS_S0_u3u64PS1_S_S1_S1_23UvmPmaGpuMemoryType_tagE"
+)]
+#[cfg_attr(
+    nv_rs_uvm_kcfi_plain,
+    cfi_encoding = "PFjS_yPyjyy23UvmPmaGpuMemoryType_tagE"
 )]
 struct PmaEvictPages(*mut c_void);
 
 #[repr(transparent)]
-#[cfg_attr(any(nv_rs_uvm_kcfi, CONFIG_CFI), cfi_encoding = "PFS_S0_S1_S1_S3_E")]
+#[cfg_attr(
+    all(not(nv_rs_uvm_kcfi_plain), any(nv_rs_uvm_kcfi, CONFIG_CFI)),
+    cfi_encoding = "PFS_S0_S1_S1_S3_E"
+)]
+#[cfg_attr(nv_rs_uvm_kcfi_plain, cfi_encoding = "PFjS_yyS1_E")]
 struct PmaEvictRange(*mut c_void);
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn nvUvmInterfacePmaRegisterEvictionCallbacks(
-    _pma: *mut c_void,
-    evict_pages: PmaEvictPages,
-    _evict_range: PmaEvictRange,
-    _callback_data: *mut c_void,
-) -> NV_STATUS {
-    unsafe { nv_rs_uvm_iface_pma_register_eviction_callbacks(evict_pages.0.expose_provenance()) }
-}
-export_uvm_symbol!(nvUvmInterfacePmaRegisterEvictionCallbacks);
-
-const _: unsafe extern "C" fn(*mut core::ffi::c_void) =
-    abi::nvUvmInterfacePmaUnregisterEvictionCallbacks;
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn nvUvmInterfacePmaUnregisterEvictionCallbacks(_pma: *mut core::ffi::c_void) {
-    unsafe { nv_rs_uvm_iface_pma_unregister_eviction_callbacks() };
-}
-export_uvm_symbol!(nvUvmInterfacePmaUnregisterEvictionCallbacks);
-
-const _: unsafe extern "C" fn(
-    *mut core::ffi::c_void,
-    *mut NvU64,
-    NvLength,
-    NvU64,
-    NvU32,
-) -> NV_STATUS = abi::nvUvmInterfacePmaPinPages;
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn nvUvmInterfacePmaPinPages(
-    pma: *mut core::ffi::c_void,
-    pages: *mut NvU64,
-    page_count: NvLength,
-    page_size: NvU64,
-    _flags: NvU32,
-) -> NV_STATUS {
-    unsafe { nv_rs_uvm_iface_pma_pin_pages(handle(pma), pages, page_count as usize, page_size) }
-}
-export_uvm_symbol!(nvUvmInterfacePmaPinPages);
-
-const _: unsafe extern "C" fn(*mut core::ffi::c_void, *mut NvU64, NvLength, NvU64, NvU32) =
-    abi::nvUvmInterfacePmaFreePages;
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn nvUvmInterfacePmaFreePages(
-    pma: *mut core::ffi::c_void,
-    pages: *mut NvU64,
-    page_count: NvLength,
-    page_size: NvU64,
-    _flags: NvU32,
-) {
-    unsafe { nv_rs_uvm_iface_pma_free_pages(handle(pma), pages, page_count as usize, page_size) };
-}
-export_uvm_symbol!(nvUvmInterfacePmaFreePages);
-
-const _: unsafe extern "C" fn(uvmGpuAddressSpaceHandle, *mut core::ffi::c_void) =
-    abi::nvUvmInterfaceMemoryCpuUnMap;
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn nvUvmInterfaceMemoryCpuUnMap(
-    va_space: uvmGpuAddressSpaceHandle,
-    cpu_ptr: *mut core::ffi::c_void,
-) {
-    unsafe { nv_rs_uvm_iface_memory_cpu_unmap(handle(va_space), handle(cpu_ptr)) };
-}
-export_uvm_symbol!(nvUvmInterfaceMemoryCpuUnMap);
-
-const _: unsafe extern "C" fn(uvmGpuDeviceHandle, *mut UvmGpuCaps) -> NV_STATUS =
-    abi::nvUvmInterfaceQueryCaps;
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn nvUvmInterfaceQueryCaps(
-    device: uvmGpuDeviceHandle,
-    caps: *mut UvmGpuCaps,
-) -> NV_STATUS {
-    unsafe { nv_rs_uvm_iface_query_caps(handle(device), caps.cast()) }
-}
-export_uvm_symbol!(nvUvmInterfaceQueryCaps);
-
-const _: unsafe extern "C" fn(uvmGpuDeviceHandle, *mut UvmGpuCopyEnginesCaps) -> NV_STATUS =
-    abi::nvUvmInterfaceQueryCopyEnginesCaps;
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn nvUvmInterfaceQueryCopyEnginesCaps(
-    device: uvmGpuDeviceHandle,
-    caps: *mut UvmGpuCopyEnginesCaps,
-) -> NV_STATUS {
-    unsafe { nv_rs_uvm_iface_query_copy_engines_caps(handle(device), caps.cast()) }
-}
-export_uvm_symbol!(nvUvmInterfaceQueryCopyEnginesCaps);
-
-const _: unsafe extern "C" fn(uvmGpuDeviceHandle) -> NV_STATUS =
-    abi::nvUvmInterfaceServiceDeviceInterruptsRM;
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn nvUvmInterfaceServiceDeviceInterruptsRM(
-    device: uvmGpuDeviceHandle,
-) -> NV_STATUS {
-    unsafe { nv_rs_uvm_iface_service_device_interrupts_rm(handle(device)) }
-}
-export_uvm_symbol!(nvUvmInterfaceServiceDeviceInterruptsRM);
-
-const _: unsafe extern "C" fn(uvmGpuAddressSpaceHandle) -> NV_STATUS =
-    abi::nvUvmInterfaceUnsetPageDirectory;
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn nvUvmInterfaceUnsetPageDirectory(
-    va_space: uvmGpuAddressSpaceHandle,
-) -> NV_STATUS {
-    unsafe { nv_rs_uvm_iface_unset_page_directory(handle(va_space)) }
-}
-export_uvm_symbol!(nvUvmInterfaceUnsetPageDirectory);
-
-const _: unsafe extern "C" fn(
-    uvmGpuAddressSpaceHandle,
-    NvU64,
-    uvmGpuAddressSpaceHandle,
-    NvU64,
-    *mut NvU64,
-) -> NV_STATUS = abi::nvUvmInterfaceDupAllocation;
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn nvUvmInterfaceDupAllocation(
-    src_va_space: uvmGpuAddressSpaceHandle,
-    src_address: NvU64,
-    dst_va_space: uvmGpuAddressSpaceHandle,
-    dst_va_alignment: NvU64,
-    dst_address: *mut NvU64,
-) -> NV_STATUS {
-    unsafe {
-        nv_rs_uvm_iface_dup_allocation(
-            handle(src_va_space),
-            src_address,
-            handle(dst_va_space),
-            dst_va_alignment,
-            dst_address,
-        )
+uvm_export! {
+    fn nvUvmInterfacePmaRegisterEvictionCallbacks(
+        _pma: *mut c_void,
+        evict_pages: PmaEvictPages,
+        _evict_range: PmaEvictRange,
+        _callback_data: *mut c_void,
+    ) -> NV_STATUS {
+        unsafe { nv_rs_uvm_iface_pma_register_eviction_callbacks(evict_pages.0.expose_provenance()) }
     }
 }
-export_uvm_symbol!(nvUvmInterfaceDupAllocation);
 
-const _: unsafe extern "C" fn(uvmGpuDeviceHandle, NvHandle) -> NV_STATUS =
-    abi::nvUvmInterfaceFreeDupedHandle;
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn nvUvmInterfaceFreeDupedHandle(
-    device: uvmGpuDeviceHandle,
-    h_phys_handle: NvHandle,
-) -> NV_STATUS {
-    unsafe { nv_rs_uvm_iface_free_duped_handle(handle(device), h_phys_handle) }
-}
-export_uvm_symbol!(nvUvmInterfaceFreeDupedHandle);
-
-const _: unsafe extern "C" fn(uvmGpuDeviceHandle, *mut UvmGpuFbInfo) -> NV_STATUS =
-    abi::nvUvmInterfaceGetFbInfo;
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn nvUvmInterfaceGetFbInfo(
-    device: uvmGpuDeviceHandle,
-    fb_info: *mut UvmGpuFbInfo,
-) -> NV_STATUS {
-    unsafe { nv_rs_uvm_iface_get_fb_info(handle(device), fb_info.cast()) }
-}
-export_uvm_symbol!(nvUvmInterfaceGetFbInfo);
-
-const _: unsafe extern "C" fn(uvmGpuDeviceHandle, *mut UvmGpuEccInfo) -> NV_STATUS =
-    abi::nvUvmInterfaceGetEccInfo;
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn nvUvmInterfaceGetEccInfo(
-    device: uvmGpuDeviceHandle,
-    ecc_info: *mut UvmGpuEccInfo,
-) -> NV_STATUS {
-    unsafe { nv_rs_uvm_iface_get_ecc_info(handle(device), ecc_info.cast()) }
-}
-export_uvm_symbol!(nvUvmInterfaceGetEccInfo);
-
-const _: unsafe extern "C" fn(uvmGpuDeviceHandle, NvBool) -> NV_STATUS =
-    abi::nvUvmInterfaceOwnPageFaultIntr;
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn nvUvmInterfaceOwnPageFaultIntr(
-    device: uvmGpuDeviceHandle,
-    b_own_interrupts: NvBool,
-) -> NV_STATUS {
-    unsafe { nv_rs_uvm_iface_own_page_fault_intr(handle(device), b_own_interrupts != 0) }
-}
-export_uvm_symbol!(nvUvmInterfaceOwnPageFaultIntr);
-
-const _: unsafe extern "C" fn(uvmGpuDeviceHandle, *mut UvmGpuAccessCntrInfo, NvU32) -> NV_STATUS =
-    abi::nvUvmInterfaceInitAccessCntrInfo;
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn nvUvmInterfaceInitAccessCntrInfo(
-    device: uvmGpuDeviceHandle,
-    access_cntr_info: *mut UvmGpuAccessCntrInfo,
-    _access_cntr_index: NvU32,
-) -> NV_STATUS {
-    unsafe { nv_rs_uvm_iface_init_access_cntr_info(handle(device), access_cntr_info.cast()) }
-}
-export_uvm_symbol!(nvUvmInterfaceInitAccessCntrInfo);
-
-const _: unsafe extern "C" fn(uvmGpuDeviceHandle, *mut UvmGpuFaultInfo) -> NV_STATUS =
-    abi::nvUvmInterfaceDestroyFaultInfo;
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn nvUvmInterfaceDestroyFaultInfo(
-    device: uvmGpuDeviceHandle,
-    _fault_info: *mut UvmGpuFaultInfo,
-) -> NV_STATUS {
-    unsafe { nv_rs_uvm_iface_destroy_fault_info(handle(device)) }
-}
-export_uvm_symbol!(nvUvmInterfaceDestroyFaultInfo);
-
-const _: unsafe extern "C" fn(uvmGpuDeviceHandle, *mut UvmGpuNvlinkInfo) -> NV_STATUS =
-    abi::nvUvmInterfaceGetNvlinkInfo;
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn nvUvmInterfaceGetNvlinkInfo(
-    device: uvmGpuDeviceHandle,
-    nvlink_info: *mut UvmGpuNvlinkInfo,
-) -> NV_STATUS {
-    unsafe { nv_rs_uvm_iface_get_nvlink_info(handle(device), nvlink_info.cast()) }
-}
-export_uvm_symbol!(nvUvmInterfaceGetNvlinkInfo);
-
-const _: unsafe extern "C" fn(uvmGpuDeviceHandle, uvmGpuDeviceHandle, *mut NvHandle) -> NV_STATUS =
-    abi::nvUvmInterfaceP2pObjectCreate;
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn nvUvmInterfaceP2pObjectCreate(
-    device1: uvmGpuDeviceHandle,
-    device2: uvmGpuDeviceHandle,
-    h_p2p_object: *mut NvHandle,
-) -> NV_STATUS {
-    unsafe { nv_rs_uvm_iface_p2p_object_create(handle(device1), handle(device2), h_p2p_object) }
-}
-export_uvm_symbol!(nvUvmInterfaceP2pObjectCreate);
-
-const _: unsafe extern "C" fn(uvmGpuSessionHandle, NvHandle) = abi::nvUvmInterfaceP2pObjectDestroy;
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn nvUvmInterfaceP2pObjectDestroy(
-    session: uvmGpuSessionHandle,
-    h_p2p_object: NvHandle,
-) {
-    unsafe { nv_rs_uvm_iface_p2p_object_destroy(handle(session), h_p2p_object) };
-}
-export_uvm_symbol!(nvUvmInterfaceP2pObjectDestroy);
-
-const _: unsafe extern "C" fn(*mut core::ffi::c_void) = abi::nvUvmInterfaceReleaseChannel;
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn nvUvmInterfaceReleaseChannel(retained_channel: *mut core::ffi::c_void) {
-    unsafe { nv_rs_uvm_iface_release_channel(handle(retained_channel)) };
-}
-export_uvm_symbol!(nvUvmInterfaceReleaseChannel);
-
-const _: unsafe extern "C" fn(*mut core::ffi::c_void, NvBool) = abi::nvUvmInterfaceStopChannel;
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn nvUvmInterfaceStopChannel(
-    retained_channel: *mut core::ffi::c_void,
-    b_immediate: NvBool,
-) {
-    unsafe { nv_rs_uvm_iface_stop_channel(handle(retained_channel), b_immediate != 0) };
-}
-export_uvm_symbol!(nvUvmInterfaceStopChannel);
-
-const _: unsafe extern "C" fn(uvmGpuDeviceHandle, *const core::ffi::c_void) -> NV_STATUS =
-    abi::nvUvmInterfaceReportNonReplayableFault;
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn nvUvmInterfaceReportNonReplayableFault(
-    device: uvmGpuDeviceHandle,
-    _fault_packet: *const core::ffi::c_void,
-) -> NV_STATUS {
-    unsafe { nv_rs_uvm_iface_report_non_replayable_fault(handle(device)) }
-}
-export_uvm_symbol!(nvUvmInterfaceReportNonReplayableFault);
-
-const _: unsafe extern "C" fn(UvmGpuPagingChannelHandle) = abi::nvUvmInterfacePagingChannelDestroy;
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn nvUvmInterfacePagingChannelDestroy(channel: UvmGpuPagingChannelHandle) {
-    unsafe { nv_rs_uvm_iface_paging_channel_destroy(handle(channel)) };
-}
-export_uvm_symbol!(nvUvmInterfacePagingChannelDestroy);
-
-const _: unsafe extern "C" fn(
-    uvmGpuAddressSpaceHandle,
-    UvmGpuPointer,
-    uvmGpuDeviceHandle,
-    *mut NvU64,
-) -> NV_STATUS = abi::nvUvmInterfacePagingChannelsMap;
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn nvUvmInterfacePagingChannelsMap(
-    src_va_space: uvmGpuAddressSpaceHandle,
-    src_address: UvmGpuPointer,
-    device: uvmGpuDeviceHandle,
-    dst_address: *mut NvU64,
-) -> NV_STATUS {
-    unsafe {
-        nv_rs_uvm_iface_paging_channels_map(
-            handle(src_va_space),
-            src_address,
-            handle(device),
-            dst_address,
-        )
+uvm_abi! {
+    fn nvUvmInterfacePmaUnregisterEvictionCallbacks(_pma: *mut c_void) {
+        unsafe { nv_rs_uvm_iface_pma_unregister_eviction_callbacks() };
     }
 }
-export_uvm_symbol!(nvUvmInterfacePagingChannelsMap);
 
-const _: unsafe extern "C" fn(uvmGpuAddressSpaceHandle, UvmGpuPointer, uvmGpuDeviceHandle) =
-    abi::nvUvmInterfacePagingChannelsUnmap;
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn nvUvmInterfacePagingChannelsUnmap(
-    src_va_space: uvmGpuAddressSpaceHandle,
-    _src_address: UvmGpuPointer,
-    device: uvmGpuDeviceHandle,
-) {
-    unsafe { nv_rs_uvm_iface_paging_channels_unmap(handle(src_va_space), handle(device)) };
+uvm_abi! {
+    fn nvUvmInterfacePmaPinPages(
+        pma: *mut c_void,
+        pages: *mut NvU64,
+        page_count: NvLength,
+        page_size: NvU64,
+        _flags: NvU32,
+    ) -> NV_STATUS {
+        unsafe { nv_rs_uvm_iface_pma_pin_pages(handle(pma), pages, page_count as usize, page_size) }
+    }
 }
-export_uvm_symbol!(nvUvmInterfacePagingChannelsUnmap);
+
+uvm_abi! {
+    fn nvUvmInterfacePmaFreePages(
+        pma: *mut c_void,
+        pages: *mut NvU64,
+        page_count: NvLength,
+        page_size: NvU64,
+        _flags: NvU32,
+    ) {
+        unsafe { nv_rs_uvm_iface_pma_free_pages(handle(pma), pages, page_count as usize, page_size) };
+    }
+}
+
+uvm_abi! {
+    fn nvUvmInterfaceMemoryCpuUnMap(
+        va_space: uvmGpuAddressSpaceHandle,
+        cpu_ptr: *mut c_void,
+    ) {
+        unsafe { nv_rs_uvm_iface_memory_cpu_unmap(handle(va_space), handle(cpu_ptr)) };
+    }
+}
+
+uvm_abi! {
+    fn nvUvmInterfaceQueryCaps(
+        device: uvmGpuDeviceHandle,
+        caps: *mut UvmGpuCaps,
+    ) -> NV_STATUS {
+        unsafe { nv_rs_uvm_iface_query_caps(handle(device), caps.cast()) }
+    }
+}
+
+uvm_abi! {
+    fn nvUvmInterfaceQueryCopyEnginesCaps(
+        device: uvmGpuDeviceHandle,
+        caps: *mut UvmGpuCopyEnginesCaps,
+    ) -> NV_STATUS {
+        unsafe { nv_rs_uvm_iface_query_copy_engines_caps(handle(device), caps.cast()) }
+    }
+}
+
+uvm_abi! {
+    fn nvUvmInterfaceServiceDeviceInterruptsRM(
+        device: uvmGpuDeviceHandle,
+    ) -> NV_STATUS {
+        unsafe { nv_rs_uvm_iface_service_device_interrupts_rm(handle(device)) }
+    }
+}
+
+uvm_abi! {
+    fn nvUvmInterfaceUnsetPageDirectory(
+        va_space: uvmGpuAddressSpaceHandle,
+    ) -> NV_STATUS {
+        unsafe { nv_rs_uvm_iface_unset_page_directory(handle(va_space)) }
+    }
+}
+
+uvm_abi! {
+    fn nvUvmInterfaceDupAllocation(
+        src_va_space: uvmGpuAddressSpaceHandle,
+        src_address: NvU64,
+        dst_va_space: uvmGpuAddressSpaceHandle,
+        dst_va_alignment: NvU64,
+        dst_address: *mut NvU64,
+    ) -> NV_STATUS {
+        unsafe {
+            nv_rs_uvm_iface_dup_allocation(
+                handle(src_va_space),
+                src_address,
+                handle(dst_va_space),
+                dst_va_alignment,
+                dst_address,
+            )
+        }
+    }
+}
+
+uvm_abi! {
+    fn nvUvmInterfaceFreeDupedHandle(
+        device: uvmGpuDeviceHandle,
+        h_phys_handle: NvHandle,
+    ) -> NV_STATUS {
+        unsafe { nv_rs_uvm_iface_free_duped_handle(handle(device), h_phys_handle) }
+    }
+}
+
+uvm_abi! {
+    fn nvUvmInterfaceGetFbInfo(
+        device: uvmGpuDeviceHandle,
+        fb_info: *mut UvmGpuFbInfo,
+    ) -> NV_STATUS {
+        unsafe { nv_rs_uvm_iface_get_fb_info(handle(device), fb_info.cast()) }
+    }
+}
+
+uvm_abi! {
+    fn nvUvmInterfaceGetEccInfo(
+        device: uvmGpuDeviceHandle,
+        ecc_info: *mut UvmGpuEccInfo,
+    ) -> NV_STATUS {
+        unsafe { nv_rs_uvm_iface_get_ecc_info(handle(device), ecc_info.cast()) }
+    }
+}
+
+uvm_abi! {
+    fn nvUvmInterfaceOwnPageFaultIntr(
+        device: uvmGpuDeviceHandle,
+        b_own_interrupts: NvBool,
+    ) -> NV_STATUS {
+        unsafe { nv_rs_uvm_iface_own_page_fault_intr(handle(device), b_own_interrupts != 0) }
+    }
+}
+
+uvm_abi! {
+    fn nvUvmInterfaceInitAccessCntrInfo(
+        device: uvmGpuDeviceHandle,
+        access_cntr_info: *mut UvmGpuAccessCntrInfo,
+        _access_cntr_index: NvU32,
+    ) -> NV_STATUS {
+        unsafe { nv_rs_uvm_iface_init_access_cntr_info(handle(device), access_cntr_info.cast()) }
+    }
+}
+
+uvm_abi! {
+    fn nvUvmInterfaceDestroyFaultInfo(
+        device: uvmGpuDeviceHandle,
+        _fault_info: *mut UvmGpuFaultInfo,
+    ) -> NV_STATUS {
+        unsafe { nv_rs_uvm_iface_destroy_fault_info(handle(device)) }
+    }
+}
+
+uvm_abi! {
+    fn nvUvmInterfaceGetNvlinkInfo(
+        device: uvmGpuDeviceHandle,
+        nvlink_info: *mut UvmGpuNvlinkInfo,
+    ) -> NV_STATUS {
+        unsafe { nv_rs_uvm_iface_get_nvlink_info(handle(device), nvlink_info.cast()) }
+    }
+}
+
+uvm_abi! {
+    fn nvUvmInterfaceP2pObjectCreate(
+        device1: uvmGpuDeviceHandle,
+        device2: uvmGpuDeviceHandle,
+        h_p2p_object: *mut NvHandle,
+    ) -> NV_STATUS {
+        unsafe { nv_rs_uvm_iface_p2p_object_create(handle(device1), handle(device2), h_p2p_object) }
+    }
+}
+
+uvm_abi! {
+    fn nvUvmInterfaceP2pObjectDestroy(
+        session: uvmGpuSessionHandle,
+        h_p2p_object: NvHandle,
+    ) {
+        unsafe { nv_rs_uvm_iface_p2p_object_destroy(handle(session), h_p2p_object) };
+    }
+}
+
+uvm_abi! {
+    fn nvUvmInterfaceReleaseChannel(retained_channel: *mut c_void) {
+        unsafe { nv_rs_uvm_iface_release_channel(handle(retained_channel)) };
+    }
+}
+
+uvm_abi! {
+    fn nvUvmInterfaceStopChannel(
+        retained_channel: *mut c_void,
+        b_immediate: NvBool,
+    ) {
+        unsafe { nv_rs_uvm_iface_stop_channel(handle(retained_channel), b_immediate != 0) };
+    }
+}
+
+uvm_abi! {
+    fn nvUvmInterfaceReportNonReplayableFault(
+        device: uvmGpuDeviceHandle,
+        _fault_packet: *const c_void,
+    ) -> NV_STATUS {
+        unsafe { nv_rs_uvm_iface_report_non_replayable_fault(handle(device)) }
+    }
+}
+
+uvm_abi! {
+    fn nvUvmInterfacePagingChannelDestroy(channel: UvmGpuPagingChannelHandle) {
+        unsafe { nv_rs_uvm_iface_paging_channel_destroy(handle(channel)) };
+    }
+}
+
+uvm_abi! {
+    fn nvUvmInterfacePagingChannelsMap(
+        src_va_space: uvmGpuAddressSpaceHandle,
+        src_address: UvmGpuPointer,
+        device: uvmGpuDeviceHandle,
+        dst_address: *mut NvU64,
+    ) -> NV_STATUS {
+        unsafe {
+            nv_rs_uvm_iface_paging_channels_map(
+                handle(src_va_space),
+                src_address,
+                handle(device),
+                dst_address,
+            )
+        }
+    }
+}
+
+uvm_abi! {
+    fn nvUvmInterfacePagingChannelsUnmap(
+        src_va_space: uvmGpuAddressSpaceHandle,
+        _src_address: UvmGpuPointer,
+        device: uvmGpuDeviceHandle,
+    ) {
+        unsafe { nv_rs_uvm_iface_paging_channels_unmap(handle(src_va_space), handle(device)) };
+    }
+}
 
 const _: unsafe extern "C" fn(
     UvmGpuPagingChannelHandle,
@@ -444,30 +362,34 @@ const _: unsafe extern "C" fn(
     NvU32,
 ) -> NV_STATUS = abi::nvUvmInterfacePagingChannelPushStream;
 
+#[cfg(nv_rs_uvm_kcfi_plain)]
+use super::uvm_exports::c_types::CChar;
+
 // Clang normalizes a pointer to plain char as a pointer to u8 for CFI.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn nvUvmInterfacePagingChannelPushStream(
-    channel: UvmGpuPagingChannelHandle,
-    method_stream: *mut u8,
-    method_stream_size: NvU32,
-) -> NV_STATUS {
-    unsafe {
-        nv_rs_uvm_iface_paging_channel_push_stream(
-            handle(channel),
-            method_stream.cast(),
-            method_stream_size as usize,
-        )
+#[cfg(not(nv_rs_uvm_kcfi_plain))]
+type CChar = u8;
+
+uvm_export! {
+    fn nvUvmInterfacePagingChannelPushStream(
+        channel: UvmGpuPagingChannelHandle,
+        method_stream: *mut CChar,
+        method_stream_size: NvU32,
+    ) -> NV_STATUS {
+        unsafe {
+            nv_rs_uvm_iface_paging_channel_push_stream(
+                handle(channel),
+                method_stream.cast(),
+                method_stream_size as usize,
+            )
+        }
     }
 }
-export_uvm_symbol!(nvUvmInterfacePagingChannelPushStream);
 
-const _: unsafe extern "C" fn(NV_STATUS) = abi::nvUvmInterfaceReportFatalError;
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn nvUvmInterfaceReportFatalError(error: NV_STATUS) {
-    unsafe { nv_rs_uvm_iface_report_fatal_error(error) };
+uvm_abi! {
+    fn nvUvmInterfaceReportFatalError(error: NV_STATUS) {
+        unsafe { nv_rs_uvm_iface_report_fatal_error(error) };
+    }
 }
-export_uvm_symbol!(nvUvmInterfaceReportFatalError);
 
 unsafe extern "C" {
     fn nv_rs_uvm_iface_session_create(session: *mut u64, platform: *mut c_void) -> u32;
@@ -500,7 +422,7 @@ unsafe extern "C" {
         length: usize,
     ) -> u32;
     fn nv_rs_uvm_iface_csl_sign(context: u64, input: *const u8, length: usize, tag: *mut u8)
-        -> u32;
+    -> u32;
     fn nv_rs_uvm_iface_csl_query_message_pool(context: u64, remaining: *mut u64) -> u32;
     fn nv_rs_uvm_iface_csl_increment_iv(context: u64, increment: u64, iv: *mut u64) -> u32;
     fn nv_rs_uvm_iface_csl_log_encryption(context: u64, size: u32) -> u32;

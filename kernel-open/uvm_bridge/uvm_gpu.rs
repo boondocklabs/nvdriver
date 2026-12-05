@@ -347,6 +347,13 @@ unsafe extern "C" fn poll(_: *mut b::work_struct) {
                 && intr != u32::MAX
                 && (get != put || intr & REPLAYABLE_FAULT_INTR != 0)
             {
+                // SAFETY: The unnormalized C status type is transparent
+                // over u32. The callback came from the stock C ABI table.
+                #[cfg(nv_rs_uvm_kcfi_plain)]
+                let callback: unsafe extern "C" fn(
+                    *const NvProcessorUuid,
+                ) -> super::uvm_exports::c_types::CUInt =
+                    unsafe { core::mem::transmute(callback) };
                 unsafe { callback(&uuid) };
             }
         }

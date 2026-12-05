@@ -85,12 +85,62 @@ macro_rules! export_uvm_symbol {
     };
 }
 
-macro_rules! uvm_abi {
+#[cfg(nv_rs_uvm_kcfi_plain)]
+pub(super) mod c_types;
+
+#[cfg(nv_rs_uvm_kcfi_plain)]
+macro_rules! c_abi_type {
+    ($(* $access:ident)* NvU8) => { $(* $access)* $crate::uvm_exports::c_types::CUChar };
+    ($(* $access:ident)* NvBool) => { $(* $access)* $crate::uvm_exports::c_types::CUChar };
+    ($(* $access:ident)* NvU32) => { $(* $access)* $crate::uvm_exports::c_types::CUInt };
+    ($(* $access:ident)* NvHandle) => { $(* $access)* $crate::uvm_exports::c_types::CUInt };
+    ($(* $access:ident)* NV_STATUS) => { $(* $access)* $crate::uvm_exports::c_types::CUInt };
+    ($(* $access:ident)* NvU64) => { $(* $access)* $crate::uvm_exports::c_types::CULLong };
+    ($(* $access:ident)* NvLength) => { $(* $access)* $crate::uvm_exports::c_types::CULLong };
+    ($(* $access:ident)* UvmGpuPointer) => { $(* $access)* $crate::uvm_exports::c_types::CULLong };
+    ($(* $access:ident)* $ty:ident) => { $(* $access)* $ty };
+}
+
+#[cfg(nv_rs_uvm_kcfi_plain)]
+macro_rules! from_c_abi {
+    ($value:ident; * $access:ident $($ty:tt)+) => {
+        $value.cast()
+    };
+    ($value:ident; $ty:ident) => {
+        <$ty>::from($value)
+    };
+}
+
+#[cfg(nv_rs_uvm_kcfi_plain)]
+macro_rules! uvm_export {
+    (fn $name:ident($($parameter:ident: $(* $access:ident)* $ty:ident),* $(,)?) $(-> $ret:ident)? $body:block) => {
+        #[unsafe(no_mangle)]
+        unsafe extern "C" fn $name(
+            $($parameter: c_abi_type!($(* $access)* $ty)),*
+        ) $(-> c_abi_type!($ret))? {
+            // Every changed scalar is repr(transparent) over the original
+            // type. Pointers keep their address, qualification, and layout.
+            $(let $parameter: $(* $access)* $ty = from_c_abi!($parameter; $(* $access)* $ty);)*
+            let result $(: $ret)? = (|| $body)();
+            result.into()
+        }
+        export_uvm_symbol!($name);
+    };
+}
+
+#[cfg(not(nv_rs_uvm_kcfi_plain))]
+macro_rules! uvm_export {
     (fn $name:ident($($parameter:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block) => {
-        const _: unsafe extern "C" fn($($ty),*) $(-> $ret)? = abi::$name;
         #[unsafe(no_mangle)]
         unsafe extern "C" fn $name($($parameter: $ty),*) $(-> $ret)? $body
         export_uvm_symbol!($name);
+    };
+}
+
+macro_rules! uvm_abi {
+    (fn $name:ident($($parameter:ident: $(* $access:ident)* $ty:ident),* $(,)?) $(-> $ret:ident)? $body:block) => {
+        const _: unsafe extern "C" fn($($(* $access)* $ty),*) $(-> $ret)? = abi::$name;
+        uvm_export! { fn $name($($parameter: $(* $access)* $ty),*) $(-> $ret)? $body }
     };
 }
 

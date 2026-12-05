@@ -361,6 +361,11 @@ and the seven modeset callbacks. The Acer guest verified the kernel's
 FineIBT+BHI mode and exercised indirect calls through both bridges. The
 Clang 22 build was also verified with bindgen 0.72.1 and libclang 22.
 
+Unnormalized KCFI uses C scalar encodings at the UVM entry points and
+when the deferred worker calls a stock event handler. Plain KCFI and
+FineIBT+BHI guests both matched the hashes for all 82 UVM exports and
+passed indirect-call, polling, and unload checks.
+
 ## RTX 2060 passthrough baseline
 
 Acer passed an RTX 2060 (TU106, 10de:1f08) through to a QEMU/KVM guest running

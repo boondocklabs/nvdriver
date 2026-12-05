@@ -101,7 +101,7 @@ unsafe extern "C" {
 }
 
 uvm_abi! {
-    fn nvUvmInterfaceSetPageDirectory(space: uvmGpuAddressSpaceHandle, physical: NvU64, entries: core::ffi::c_uint, vidmem: NvBool, pasid: NvU32, dma: *mut NvU64) -> NV_STATUS {
+    fn nvUvmInterfaceSetPageDirectory(space: uvmGpuAddressSpaceHandle, physical: NvU64, entries: NvU32, vidmem: NvBool, pasid: NvU32, dma: *mut NvU64) -> NV_STATUS {
         let space = handle(space);
         let status = unsafe { nv_rs_uvm_iface_set_page_directory(space, physical, entries, vidmem != 0, pasid, dma) };
         trace_abi!("SetPageDirectory(vas=0x%llx, phys=0x%llx, n=%u, vid=%u) -> st=0x%x", space, physical, entries, u32::from(vidmem), status);

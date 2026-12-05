@@ -46,11 +46,16 @@ modinfo!(
 );
 modinfo!(TRACE_TYPE, b"parmtype=debug_trace:bool\0");
 
+#[cfg(nv_rs_uvm_kcfi_plain)]
+use super::uvm_exports::c_types::CInt;
+#[cfg(not(nv_rs_uvm_kcfi_plain))]
+type CInt = i32;
+
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".init.text")]
-extern "C" fn init_module() -> i32 {
+extern "C" fn init_module() -> CInt {
     nv_rs_uvm_bridge_resources_init();
-    0
+    0.into()
 }
 
 #[unsafe(no_mangle)]
@@ -62,7 +67,7 @@ extern "C" fn cleanup_module() {
 // Keep the entry points visible to objtool's indirect branch target validation.
 #[used(compiler)]
 #[unsafe(link_section = ".init.data")]
-static INIT: extern "C" fn() -> i32 = init_module;
+static INIT: extern "C" fn() -> CInt = init_module;
 
 #[used(compiler)]
 #[unsafe(link_section = ".exit.data")]

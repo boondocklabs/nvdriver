@@ -14,7 +14,7 @@ nvidia_rs_uvm_bridge-y := uvm_bridge_native.o
 RUSTFLAGS_uvm_bridge_native.o += $(nv_rs_bridge_kcfi_arity)
 
 RUSTFLAGS_uvm_bridge_native.o += $(if $(CONFIG_PRINTK),,--cfg nv_rs_uvm_no_printk)
-RUSTFLAGS_uvm_bridge_native.o += --check-cfg='cfg(CONFIG_CFI, CONFIG_DEBUG_VIRTUAL, CONFIG_PER_VMA_LOCK, MODULE, nv_rs_uvm_kcfi, nv_rs_bridge_classic_exports, nv_rs_uvm_leaf_standalone, nv_rs_uvm_no_printk, nv_rs_uvm_resources_standalone, nv_rs_uvm_gpu_standalone)'
+RUSTFLAGS_uvm_bridge_native.o += --check-cfg='cfg(CONFIG_CFI, CONFIG_DEBUG_VIRTUAL, CONFIG_PER_VMA_LOCK, MODULE, nv_rs_uvm_kcfi, nv_rs_uvm_kcfi_plain, nv_rs_bridge_classic_exports, nv_rs_uvm_leaf_standalone, nv_rs_uvm_no_printk, nv_rs_uvm_resources_standalone, nv_rs_uvm_gpu_standalone)'
 ifeq ($(CONFIG_GENDWARFKSYMS),y)
 NV_RS_BRIDGE_HEADER := uvm_bridge_exports.h
 NV_RS_BRIDGE_OBJECT := uvm_bridge_native
@@ -26,7 +26,7 @@ endif
 endif
 
 ifndef nvidia_rs_uvm_bridge-y
-nv_rs_uvm_kcfi := $(and $(nv_rs_bridge_kcfi),$(filter -fsanitize-cfi-icall-experimental-normalize-integers,$(CC_FLAGS_CFI)))
+nv_rs_uvm_kcfi := $(nv_rs_bridge_kcfi)
 ifneq ($(strip $(nv_rs_bridge_freestanding) $(nv_rs_uvm_kcfi) $(nv_rs_bridge_scs)),)
 nv_rs_uvm_freestanding := y
 nvidia_rs_uvm_bridge-y := uvm_bridge.o uvm_bridge_leaf.o
@@ -35,8 +35,14 @@ NV_RS_BRIDGE_OBJECT := uvm_bridge_leaf
 NV_RS_BRIDGE_HEADER := uvm_bridge_exports.h
 NV_RS_BRIDGE_FLAGS := --cfg nv_rs_uvm_leaf_standalone $(if $(CONFIG_PRINTK),,--cfg nv_rs_uvm_no_printk)
 ifneq ($(nv_rs_uvm_kcfi),)
-NV_RS_BRIDGE_FLAGS += --cfg nv_rs_uvm_kcfi -Zsanitizer=kcfi -Zsanitizer-cfi-normalize-integers -Zmerge-functions=disabled $(PADDING_RUSTFLAGS) $(nv_rs_bridge_kcfi_arity)
-NV_RS_BRIDGE_ABI_MISMATCHES += sanitizer sanitizer-cfi-normalize-integers
+NV_RS_BRIDGE_FLAGS += --cfg nv_rs_uvm_kcfi -Zsanitizer=kcfi -Zmerge-functions=disabled $(PADDING_RUSTFLAGS) $(nv_rs_bridge_kcfi_arity)
+NV_RS_BRIDGE_ABI_MISMATCHES += sanitizer
+ifneq ($(filter -fsanitize-cfi-icall-experimental-normalize-integers,$(CC_FLAGS_CFI)),)
+NV_RS_BRIDGE_FLAGS += -Zsanitizer-cfi-normalize-integers
+NV_RS_BRIDGE_ABI_MISMATCHES += sanitizer-cfi-normalize-integers
+else
+NV_RS_BRIDGE_FLAGS += --cfg nv_rs_uvm_kcfi_plain
+endif
 endif
 ifneq ($(nv_rs_bridge_scs),)
 NV_RS_BRIDGE_FLAGS += -Zfixed-x18 -Zsanitizer=shadow-call-stack
