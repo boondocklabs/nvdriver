@@ -449,8 +449,11 @@ struct nv_rs_rmapi_alloc {
     struct page *pages[];
 };
 /* The user mappings of system memory (nv_rs_rmapi_mmap); vm_private_data is the allocation. */
+#if defined(CONFIG_X86_64) && defined(CONFIG_SPARSEMEM_VMEMMAP)
+extern const struct vm_operations_struct nv_rs_rmapi_vm_operations;
+#else
 static const struct vm_operations_struct nv_rs_rmapi_vm_operations;
-static unsigned long nv_rs_rmapi_gpu_cache_flushes;
+#endif
 static atomic64_t nv_rs_rmapi_kvalloc_live = ATOMIC64_INIT(0);
 
 /*
@@ -1413,6 +1416,7 @@ static struct nv_rs_rmapi_alloc *nv_rs_rmapi_alloc_find(u64 token)
     return nv_rs_alloc_reg_find(token);
 }
 
+#if !(defined(CONFIG_X86_64) && defined(CONFIG_SPARSEMEM_VMEMMAP))
 /* The kernel mapping of an allocation of this node is the page's own linear address for one page, as
  * nv_alloc_kernel_mapping returns at->page_table[pageIndex].virt_addr for it (580.178.04 nv.c:3730-3737), and a vmap
  * otherwise. Pinned user pages are always vmapped, as the original vmaps user memory of any size (isUserAllocatedMem,
@@ -1428,6 +1432,10 @@ static void nv_rs_rmapi_alloc_unmap(struct nv_rs_rmapi_alloc *alloc)
         vunmap(alloc->kernel);
     alloc->kernel = NULL;
 }
+
+#else
+extern void nv_rs_rmapi_alloc_unmap(struct nv_rs_rmapi_alloc *alloc);
+#endif
 
 static void nv_rs_rmapi_put_sources(struct nv_rs_rmapi_alloc **sources, u64 count);
 
@@ -1801,6 +1809,7 @@ void nv_rs_rmapi_os_free_pages(u64 token)
         nv_rs_rmapi_alloc_destroy(ptr);
 }
 
+#if !(defined(CONFIG_X86_64) && defined(CONFIG_SPARSEMEM_VMEMMAP))
 /* nv_vmap (580.178.04 nv-vm.c:634-656), which nv_alloc_kernel_mapping asks for a cached mapping only for
  * NV_MEMORY_CACHED (nv.c:3762-3763): PAGE_KERNEL_NOCACHE for pages whose kernel mapping was made uncached, the
  * write-combined allocation's own vmap included (nv_vmap has no write-combined protection). Pinned user pages whose
@@ -1844,6 +1853,8 @@ u32 nv_rs_rmapi_os_kernel_map(u64 token, u64 size)
     return rc;
 }
 
+#endif
+
 #ifdef NV_RS_PCI_TEST_EDU
 /* EDU guest test only (tests/vm/edu_adapter_test.c): the kernel mapping of an allocation, NULL before one is made,
  * so the test can read the cache mode of its page-table entries. */
@@ -1885,6 +1896,7 @@ u64 nv_rs_rmapi_os_pinned_sources(u64 token, u64 source, u64 *of_source)
 }
 #endif
 
+#if !(defined(CONFIG_X86_64) && defined(CONFIG_SPARSEMEM_VMEMMAP))
 void nv_rs_rmapi_os_kernel_unmap(u64 token)
 {
     struct nv_rs_rmapi_alloc *alloc;
@@ -1955,6 +1967,8 @@ u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys)
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     return rc;
 }
+
+#endif
 
 /* Resolves one 4 KiB page of a system-memory allocation for `gpu_id`. The first request for a GPU DMA-maps the whole
  * allocation (nv_rs_rmapi_dma_map_whole); when that fails, each page is mapped as it is first asked for. */
@@ -2122,6 +2136,7 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
     return rc;
 }
 
+#if !(defined(CONFIG_X86_64) && defined(CONFIG_SPARSEMEM_VMEMMAP))
 /* nv_alloc_user_mapping: the physical address of the page plus the offset in it. */
 u32 nv_rs_rmapi_os_user_map(u64 token, u64 page_index, u32 page_offset, u64 *address)
 {
@@ -2158,6 +2173,9 @@ u32 nv_rs_rmapi_os_match_offset(u64 token, u64 address, u64 *page_index)
     return rc;
 }
 
+#endif
+
+#if !(defined(CONFIG_X86_64) && defined(CONFIG_SPARSEMEM_VMEMMAP))
 /* nv_add_mapping_context_to_file for system memory: the descriptor must name a file of
  * this driver's control node (INVALID_ARGUMENT otherwise, as for a closed descriptor), and
  * a file takes one context for its lifetime (STATE_IN_USE). The file is only looked at
@@ -2204,6 +2222,8 @@ u32 nv_rs_rmapi_os_add_context(s32 descriptor, u32 protection, u64 token, u64 pa
     fput(target);
     return status;
 }
+
+#endif
 
 /* The offsets the map functions below receive are relative to the BARs of the GPU that
  * owns the object (`gpu_id`), but they are checked against and mapped from the BARs of the
@@ -2331,6 +2351,7 @@ put:
     return status;
 }
 
+#if !(defined(CONFIG_X86_64) && defined(CONFIG_SPARSEMEM_VMEMMAP))
 static u32 nv_rs_rmapi_alloc_ensure_kernel_locked(struct nv_rs_rmapi_alloc *alloc)
 {
     if (!alloc->kernel) {
@@ -2395,6 +2416,8 @@ u32 nv_rs_rmapi_os_kernel_read_u64(u64 token, u64 offset, u64 *val_out)
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     return rc;
 }
+
+#endif
 
 /* Mark dead before releasing the fault lock, but keep the cookie and block
  * reserved until the zap completes. The revoke mutex pins the context against
@@ -2502,35 +2525,6 @@ void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume)
     mutex_unlock(&nv_rs_rmapi_userd_revoke_lock);
 }
 
-/* The release of GPU-cacheable system memory. The original writes 1 to the BAR0
- * registers 0x70000, 0x70010 and 0x70004 and polls each; that needs the GPU's register
- * mapping, which these nodes do not have. Counted, nothing else. */
-void nv_rs_rmapi_os_flush_gpu_cache(void)
-{
-    nv_rs_rmapi_gpu_cache_flushes++;
-}
-
-/* Resolves a POSIX fd belonging to the calling process to the `owner` token of the
- * `/dev/nvidiactl` file it refers to, or 0 if invalid or not a control node file.
- * Caller holds nv_rs_rmapi_lock, preventing concurrent release of that owner. */
-u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor);
-u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor)
-{
-    struct file *target;
-    struct nv_rs_rmapi_file *context;
-    u64 owner = 0;
-    if (descriptor < 0)
-        return 0;
-    target = fget(descriptor);
-    if (target) {
-        context = target->private_data;
-        if (target->f_op == &nv_rs_rmapi_operations && context && context->gpu < 0)
-            owner = context->owner;
-        fput(target);
-    }
-    return owner;
-}
-
 void nv_rs_rmapi_ioctl_trace(u32 command, const u8 *top, size_t size, int result);
 void nv_rs_rmapi_ioctl_trace(u32 command, const u8 *top, size_t size, int result)
 {
@@ -2573,6 +2567,7 @@ extern long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
 extern long nv_rs_rmapi_compat_ioctl(struct file *file, unsigned int command, unsigned long argument);
 #endif
 
+#if !(defined(CONFIG_X86_64) && defined(CONFIG_SPARSEMEM_VMEMMAP))
 /* All pages are inserted by mmap; nothing is ever faulted in (nvidia_fault on the
  * control node). */
 static vm_fault_t nv_rs_rmapi_fault(struct vm_fault *fault)
@@ -2622,12 +2617,16 @@ static inline void nv_rs_vm_flags_clear(struct vm_area_struct *vma, vm_flags_t f
 #endif
 }
 
-static bool nv_rs_rmapi_userd_live_locked(struct nv_rs_rmapi_file *context)
+#endif
+
+bool nv_rs_rmapi_userd_live_locked(struct nv_rs_rmapi_file *context);
+bool nv_rs_rmapi_userd_live_locked(struct nv_rs_rmapi_file *context)
 {
     return context->userd_map_refs &&
         nv_rs_rmapi_userd_admitted_locked(context, context->userd_gpu_id);
 }
 
+#if !(defined(CONFIG_X86_64) && defined(CONFIG_SPARSEMEM_VMEMMAP))
 static vm_fault_t nv_rs_rmapi_userd_fault(struct vm_fault *vmf)
 {
     struct vm_area_struct *vma = vmf->vma;
@@ -2783,6 +2782,8 @@ int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
     }
     return 0;
 }
+
+#endif
 
 #ifndef NV_RS_PCI_TEST_EDU
 extern void nv_rs_rmapi_events_init(void);

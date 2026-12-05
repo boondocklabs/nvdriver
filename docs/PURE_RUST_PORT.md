@@ -470,3 +470,11 @@ checks. The RTX 2060 VFIO guest passed CUDA, 64-page managed memory,
 DRM BAR1 and system-memory mapping, and clean unload. The offline gate
 passed 1,425 tests. The tested main module SHA-256 was
 `eea382f4f202b8febed09cd0152fd68454821b1c1ccf6307756b0b61b0750bfa`.
+
+RMAPI's x86-64 system-memory views, mapping context setup, and mmap
+and fault callbacks now use Rust with sparse VMEMMAP. The EDU guest
+passed the system-memory and pinned-page cache checks with and without
+IOMMU. The RTX 2060 VFIO guest passed CUDA, 64-page managed memory,
+DRM buffer mappings, and clean unload. The offline gate passed 1,425
+tests. The tested main module SHA-256 was
+`abc829ab6e151f37b383d8e44a07d822544e8c7f15d71588fceb64e808e4a21b`.

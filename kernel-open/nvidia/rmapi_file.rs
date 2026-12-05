@@ -16,15 +16,15 @@ const ENODEV: i32 = -(b::ENODEV as i32);
 const COMPAT_MAJOR: u32 = 195;
 
 #[repr(C)]
-struct FileMapping {
-    owner: u64,
-    allocation: *mut c_void,
-    page_index: u64,
-    io_phys: u64,
-    io_bytes: u64,
-    protection: u32,
-    caching: u32,
-    is_io: bool,
+pub(super) struct FileMapping {
+    pub(super) owner: u64,
+    pub(super) allocation: *mut c_void,
+    pub(super) page_index: u64,
+    pub(super) io_phys: u64,
+    pub(super) io_bytes: u64,
+    pub(super) protection: u32,
+    pub(super) caching: u32,
+    pub(super) is_io: bool,
 }
 
 #[allow(improper_ctypes)]
@@ -47,7 +47,7 @@ unsafe extern "C" {
         count: u32,
     ) -> i32;
     fn nv_rs_file_map_take(owner: u64, mapping: *mut FileMapping) -> bool;
-    fn nv_rs_rmapi_alloc_put(allocation: *mut c_void);
+    pub(super) fn nv_rs_rmapi_alloc_put(allocation: *mut c_void);
     fn nv_rs_rmapi_trim_page_pools_on_client_close();
     fn nv_rs_rmapi_mmap(file: *mut b::file, vma: *mut b::vm_area_struct) -> i32;
 }
@@ -294,3 +294,36 @@ pub(super) static mut nv_rs_rmapi_operations: b::file_operations = operations(op
 
 #[no_mangle]
 pub(super) static mut nv_rs_rmapi_gpu_operations: b::file_operations = operations(open_gpu);
+
+pub(super) fn control_reference(descriptor: i32) -> Option<(super::FileRef, *mut FileContext)> {
+    if descriptor < 0 {
+        return None;
+    }
+    unsafe {
+        let reference = super::FileRef(b::fget(descriptor as u32));
+        let file = reference.0;
+        if file.is_null() || (*file).f_op != &raw const nv_rs_rmapi_operations {
+            return None;
+        }
+        let context = (*file).private_data.cast::<FileContext>();
+        if context.is_null() || (*context).owner != context.addr() as u64 || (*context).gpu >= 0 {
+            return None;
+        }
+        Some((reference, context))
+    }
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64 {
+    let Some((_reference, context)) = control_reference(descriptor) else {
+        return 0;
+    };
+    unsafe { (*context).owner }
+}
+
+static CACHE_FLUSHES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+#[no_mangle]
+extern "C" fn nv_rs_rmapi_os_flush_gpu_cache() {
+    CACHE_FLUSHES.fetch_add(1, Ordering::Relaxed);
+}

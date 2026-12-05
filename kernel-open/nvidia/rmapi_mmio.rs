@@ -24,15 +24,15 @@ struct Extent {
 }
 
 #[repr(C)]
-struct Segment {
-    io_phys: u64,
-    io_bytes: u64,
+pub(super) struct Segment {
+    pub(super) io_phys: u64,
+    pub(super) io_bytes: u64,
 }
 
 #[repr(C)]
-struct ScatterHeader {
-    count: u32,
-    pad: u32,
+pub(super) struct ScatterHeader {
+    pub(super) count: u32,
+    pub(super) pad: u32,
 }
 
 unsafe extern "C" {

@@ -52,6 +52,45 @@ impl Drop for DeviceLock {
     }
 }
 
+#[cfg(all(target_arch = "x86_64", CONFIG_SPARSEMEM_VMEMMAP))]
+pub(super) enum MappingLease {
+    Owner { lease: *mut c_void },
+    Device { _reference: PciRef },
+}
+
+#[cfg(all(target_arch = "x86_64", CONFIG_SPARSEMEM_VMEMMAP))]
+impl Drop for MappingLease {
+    fn drop(&mut self) {
+        if let Self::Owner { lease } = self {
+            unsafe { nv_rs_pci_put(*lease) };
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", CONFIG_SPARSEMEM_VMEMMAP))]
+pub(super) fn mapping_lease(minor: usize, generation: u32) -> Option<MappingLease> {
+    if minor >= MAX_GPUS {
+        return None;
+    }
+    let _guard = DeviceLock::lock();
+    unsafe {
+        let node = gpu_node(minor);
+        if !(*node).live || (*node).generation != generation {
+            return None;
+        }
+        let owner = (*node).owner;
+        if !owner.is_null() {
+            let lease = nv_rs_gpu_owner_pci_get(owner);
+            return (!lease.is_null()).then_some(MappingLease::Owner { lease });
+        }
+        let device = (*node).pdev;
+        if device.is_null() {
+            return None;
+        }
+        Some(MappingLease::Device { _reference: PciRef(b::pci_dev_get(device)) })
+    }
+}
+
 pub(super) fn pci_device(gpu_id: u32) -> Option<PciRef> {
     let guard = DeviceLock::lock();
     let node = guard.node(gpu_id)?;

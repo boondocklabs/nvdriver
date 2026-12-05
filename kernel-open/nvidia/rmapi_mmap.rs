@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: MIT
+
+//! RMAPI file mappings for I/O apertures, system pages and the USERD fault path.
+
+use core::{ffi::c_void, mem};
+use kernel::bindings as b;
+
+use super::{
+    nv_rs_rmapi_userd_lock,
+    rmapi_device_state::mapping_lease,
+    rmapi_file::FileMapping,
+    rmapi_mmio::{ScatterHeader, Segment},
+    rmapi_system_view::{page_at, AllocLock, Allocation},
+    FileContext,
+};
+
+const EINVAL: i32 = -(b::EINVAL as i32);
+const ENODEV: i32 = -(b::ENODEV as i32);
+const ERANGE: i32 = -(b::ERANGE as i32);
+const EAGAIN: i32 = -(b::EAGAIN as i32);
+const SIGBUS: b::vm_fault_t = b::vm_fault_reason_VM_FAULT_SIGBUS;
+
+const PAGE_SIZE: usize = 1 << b::PAGE_SHIFT;
+const IO_FLAGS: b::vm_flags_t = b::VM_IO | b::VM_PFNMAP | b::VM_DONTEXPAND | b::VM_DONTDUMP;
+
+unsafe extern "C" {
+    fn nv_rs_rmapi_userd_live_locked(context: *mut c_void) -> bool;
+    fn nv_rs_file_map_get(owner: u64, out: *mut FileMapping) -> bool;
+}
+
+struct FaultLock;
+
+impl FaultLock {
+    fn lock() -> Self {
+        unsafe { b::mutex_lock(&raw mut nv_rs_rmapi_userd_lock) };
+        Self
+    }
+}
+
+impl Drop for FaultLock {
+    fn drop(&mut self) {
+        unsafe { b::mutex_unlock(&raw mut nv_rs_rmapi_userd_lock) };
+    }
+}
+
+fn lookup(_fault_lock: &FaultLock, owner: u64) -> Option<FileMapping> {
+    let _alloc = AllocLock::lock();
+    let mut mapping = mem::MaybeUninit::<FileMapping>::uninit();
+    unsafe { nv_rs_file_map_get(owner, mapping.as_mut_ptr()).then(|| mapping.assume_init()) }
+}
+
+unsafe fn update_flags(
+    vma: *mut b::vm_area_struct,
+    clear: b::vm_flags_t,
+    set: b::vm_flags_t,
+) -> b::vm_flags_t {
+    unsafe {
+        // The mmap callback owns the VMA exclusively before publication.
+        let flags = &raw mut (*vma).__bindgen_anon_2.flags.__vma_flags[0];
+        let updated = (flags.read() & !clear) | set;
+        flags.write(updated);
+        updated
+    }
+}
+
+unsafe fn apply_protection(vma: *mut b::vm_area_struct, protection: u32, cache: u32) {
+    unsafe {
+        if protection & 2 == 0 {
+            let flags = update_flags(vma, b::VM_WRITE | b::VM_MAYWRITE, 0);
+            (*vma).vm_page_prot = b::vm_get_page_prot(flags);
+        }
+        let prot = (*vma).vm_page_prot;
+        (*vma).vm_page_prot = match cache {
+            2 => b::pgprot_writecombine(prot),
+            1 => b::pgprot_t {
+                pgprot: prot.pgprot | b::cachemode2protval(b::page_cache_mode__PAGE_CACHE_MODE_UC_MINUS),
+            },
+            _ => prot,
+        };
+    }
+}
+
+unsafe fn map_io(
+    context: *mut FileContext,
+    vma: *mut b::vm_area_struct,
+    mapping: FileMapping,
+    start: usize,
+    size: usize,
+) -> i32 {
+    if size == 0 || size as u64 > mapping.io_bytes {
+        return ERANGE;
+    }
+    unsafe {
+        let Some(_lease) = mapping_lease((*context).gpu as usize, (*context).generation) else {
+            return ENODEV;
+        };
+        apply_protection(vma, mapping.protection, if mapping.caching == 2 { 2 } else { 1 });
+        update_flags(vma, 0, IO_FLAGS);
+        let protection = (*vma).vm_page_prot;
+        if mapping.allocation.is_null() {
+            return b::remap_pfn_range(
+                vma, start, (mapping.io_phys >> b::PAGE_SHIFT) as usize, size, protection,
+            );
+        }
+
+        let header = mapping.allocation.cast::<ScatterHeader>();
+        let count = (*header).count as usize;
+        let segments = header.add(1).cast::<Segment>();
+        let mut address = start;
+        let mut remaining = size;
+        for index in 0..count {
+            if remaining == 0 {
+                break;
+            }
+            let segment = segments.add(index);
+            let bytes = (remaining as u64).min((*segment).io_bytes) as usize;
+            let result = b::remap_pfn_range(
+                vma, address, ((*segment).io_phys >> b::PAGE_SHIFT) as usize, bytes, protection,
+            );
+            if result != 0 {
+                return result;
+            }
+            // Both values are bounded by the original VMA and its remaining length.
+            address = address.wrapping_add(bytes);
+            remaining = remaining.wrapping_sub(bytes);
+        }
+        if remaining != 0 { ERANGE } else { 0 }
+    }
+}
+
+unsafe fn map_ram(vma: *mut b::vm_area_struct, mapping: FileMapping, start: usize, pages: usize) -> i32 {
+    let Some(end) = mapping.page_index.checked_add(pages as u64) else {
+        return ERANGE;
+    };
+    unsafe {
+        let allocation = mapping.allocation.cast::<Allocation>();
+        if allocation.is_null() || end > (*allocation).count {
+            return ERANGE;
+        }
+        let cache = if !(*allocation).kernel_uc {
+            0
+        } else if (*allocation).cache == 2 {
+            2
+        } else {
+            1
+        };
+        apply_protection(vma, mapping.protection, cache);
+        update_flags(vma, 0, b::VM_DONTEXPAND | b::VM_DONTDUMP);
+        (*vma).vm_ops = &raw const nv_rs_rmapi_vm_operations;
+        (*vma).vm_private_data = allocation.cast();
+        for (index, page) in (mapping.page_index..end).enumerate() {
+            // The index is bounded by the VMA length measured in whole pages.
+            let address = start.wrapping_add(index << b::PAGE_SHIFT);
+            if b::vm_insert_page(vma, address, page_at(allocation, page)) != 0 {
+                return EAGAIN;
+            }
+        }
+        0
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_rmapi_mmap(file: *mut b::file, vma: *mut b::vm_area_struct) -> i32 {
+    unsafe {
+        if (*vma).vm_pgoff != 0 || (*vma).__bindgen_anon_2.vm_flags & b::VM_SHARED == 0 {
+            return EINVAL;
+        }
+        let bounds = (*vma).__bindgen_anon_1.__bindgen_anon_1;
+        let Some(size) = bounds.vm_end.checked_sub(bounds.vm_start) else {
+            return EINVAL;
+        };
+        let pages = size >> b::PAGE_SHIFT;
+        let context = (*file).private_data.cast::<FileContext>();
+        let guard = FaultLock::lock();
+        if (*context).userd_file {
+            if !nv_rs_rmapi_userd_live_locked(context.cast()) {
+                return ENODEV;
+            }
+            if pages != 1 {
+                return ERANGE;
+            }
+            // An mmap racing revocation keeps its old immutable cookie.
+            (*vma).vm_pgoff = (*context).userd_pgoff;
+            drop(guard);
+            (*vma).vm_page_prot = b::pgprot_writecombine((*vma).vm_page_prot);
+            update_flags(vma, 0, IO_FLAGS);
+            (*vma).vm_ops = &raw const USERD_OPS;
+            return 0;
+        }
+        let mapping = lookup(&guard, (*context).owner);
+        drop(guard);
+        let Some(mapping) = mapping else {
+            return EINVAL;
+        };
+        if mapping.is_io {
+            map_io(context, vma, mapping, bounds.vm_start, size)
+        } else {
+            map_ram(vma, mapping, bounds.vm_start, pages)
+        }
+    }
+}
+
+unsafe extern "C" fn fail_fault(_: *mut b::vm_fault) -> b::vm_fault_t {
+    SIGBUS
+}
+
+#[no_mangle]
+static mut nv_rs_rmapi_vm_operations: b::vm_operations_struct = b::vm_operations_struct {
+    fault: Some(fail_fault),
+    ..unsafe { mem::MaybeUninit::zeroed().assume_init() }
+};
+
+unsafe extern "C" fn userd_fault(fault: *mut b::vm_fault) -> b::vm_fault_t {
+    unsafe {
+        let fault = (*fault).__bindgen_anon_1;
+        let vma = fault.vma;
+        let context = (*(*vma).vm_file).private_data.cast::<FileContext>();
+        let guard = FaultLock::lock();
+        if fault.pgoff != (*context).userd_pgoff || !nv_rs_rmapi_userd_live_locked(context.cast()) {
+            return SIGBUS;
+        }
+        let Some(mapping) = lookup(&guard, (*context).owner) else {
+            return SIGBUS;
+        };
+        if !mapping.is_io || mapping.io_bytes != PAGE_SIZE as u64 {
+            return SIGBUS;
+        }
+        b::vmf_insert_pfn_prot(
+            vma, fault.address, (mapping.io_phys >> b::PAGE_SHIFT) as usize, (*vma).vm_page_prot,
+        )
+    }
+}
+
+static mut USERD_OPS: b::vm_operations_struct = b::vm_operations_struct {
+    fault: Some(userd_fault),
+    ..unsafe { mem::MaybeUninit::zeroed().assume_init() }
+};
