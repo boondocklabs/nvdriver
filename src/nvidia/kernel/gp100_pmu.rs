@@ -44,6 +44,7 @@ use nv_rs_core::gpu::{
         self as ladder, AfterStage2, Ctrl, CtrlRefused, HoldEnd, HoldSamples, Hub, HubRefused, Left,
         Outcome, Perf, Plan, PlanTop, Rung,
     },
+    gp100_move_watch::{self as move_watch, AfterLeg, Leg, LegEnd, LimitLeg, Step, Then},
     gp100_operating_point::{self as point, Action, Limits, SubStep},
     gp100_plan_default::{self as plan_default, Choice, Settings},
     gp100_replay,
@@ -1121,6 +1122,14 @@ pub(crate) struct Rtos {
     /// Failed limit moves up in this hold: the lowered ceiling and the count
     /// (`gp100_app_clock::UpFailures`), until the application clock limit changes.
     up_failures: gp100_app_clock::UpFailures,
+    /// The move in its arrival watch (`move_begin` to `move_end`; one at a time per card).
+    pending: Pending,
+    /// A limit move (or its way back) in its watch, taken on by the hold's ticks and polls
+    /// (`watch_step`): its request buffer, kept until the leg ends (null: none), the leg, and
+    /// since when (`LIMIT_DONE`/`LIMIT_BACK` ms).
+    watch_buffer: *mut u8,
+    watch_leg: LimitLeg,
+    watch_started_ns: u64,
 }
 
 /// `Rtos::idle_engines` before the device info was read.
@@ -1267,6 +1276,21 @@ impl RtosStorage {
             (&raw mut (*rtos).idle_watch).write(IdleWatch::NEW);
             (&raw mut (*rtos).idle_off_noted).write(false);
             (&raw mut (*rtos).up_failures).write(gp100_app_clock::UpFailures::NONE);
+            // Field by field: `Pending` is larger than 64 bytes.
+            (&raw mut (*rtos).pending.target).write(point::Point::default());
+            (&raw mut (*rtos).pending.order).write(point::Order::VoltageFirst);
+            (&raw mut (*rtos).pending.rung).write(0);
+            (&raw mut (*rtos).pending.watch).write(move_watch::Watch::new(0, 0));
+            (&raw mut (*rtos).watch_buffer).write(core::ptr::null_mut());
+            (&raw mut (*rtos).watch_leg).write(LimitLeg {
+                leg: Leg::Limit,
+                from: 0,
+                to: 0,
+                ceiling: 0,
+                limit: None,
+                idle: false,
+            });
+            (&raw mut (*rtos).watch_started_ns).write(0);
         }
         Ok(Self(storage))
     }
@@ -2582,13 +2606,12 @@ impl Rtos {
                         });
                     match checked {
                         Ok(order) => {
-                            let (posted, sent, _) = self.point_triplet(
+                            let (posted, sent) = self.point_triplet(
                                 aperture,
                                 transport,
                                 buffer,
                                 &target,
                                 order,
-                                None,
                                 &mut summary,
                             )?;
                             point_ns = LinuxClock.monotonic_ns();
@@ -2864,11 +2887,10 @@ impl Rtos {
 
     /// One point that passed its hard limits, in the `order` `gp100_operating_point::order`
     /// gave for it (the only way a point is sent): sanity check, voltage, clocks when a target
-    /// rises; sanity check, clocks, voltage when one falls. With `rung` (the ladder) the GPC
-    /// clock's arrival is watched right after the clock request (`rung_arrival`): with the
-    /// clocks first the voltage request waits for it and is not sent if the clock does not
-    /// arrive. Returns (posted: the sanity check answered 0 so a setting request went out, all
-    /// three answered status 0, the clock arrived (false without `rung`)).
+    /// rises; sanity check, clocks, voltage when one falls. Returns (posted: the sanity check
+    /// answered 0 so a setting request went out, all three answered status 0). The ladder's
+    /// moves send the same requests in two parts around the arrival watch (`move_begin`,
+    /// `move_end`).
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn point_triplet(
@@ -2878,18 +2900,46 @@ impl Rtos {
         buffer: &mut [u8; gp100_replay::MAX_REQUEST],
         target: &point::Point,
         order: point::Order,
-        rung: Option<usize>,
         summary: &mut Summary,
-    ) -> Result<(bool, bool, bool), i32> {
-        let pci = self.pci;
+    ) -> Result<(bool, bool), i32> {
+        self.note_targets(target, order);
+        let parts = 0..3;
+        let failed =
+            self.point_requests(aperture, transport, buffer, target, order, parts, summary)?;
+        Ok(match failed {
+            None => (true, true),
+            Some(index) => (index > 0, false),
+        })
+    }
+
+    /// `POINT_TARGET`: both rails' target and floor, then 1 when the clocks go first.
+    fn note_targets(&self, target: &point::Point, order: point::Order) {
         for rail in &target.rails {
-            note(pci, note::POINT_TARGET, rail.target_uv);
-            note(pci, note::POINT_TARGET, rail.floor_uv);
+            note(self.pci, note::POINT_TARGET, rail.target_uv);
+            note(self.pci, note::POINT_TARGET, rail.floor_uv);
         }
         let down = matches!(order, point::Order::ClockFirst);
-        note(pci, note::POINT_TARGET, u32::from(down));
-        let mut arrived = false;
+        note(self.pci, note::POINT_TARGET, u32::from(down));
+    }
+
+    /// The requests `parts` of the point's triplet (`gp100_operating_point::triplet`), in
+    /// order. Returns the index of the first that did not answer 0 (None: all did).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn point_requests(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        target: &point::Point,
+        order: point::Order,
+        parts: core::ops::Range<usize>,
+        summary: &mut Summary,
+    ) -> Result<Option<usize>, i32> {
         for (index, (unit, function, stock)) in point::triplet(order).into_iter().enumerate() {
+            if !parts.contains(&index) {
+                continue;
+            }
             let bytes = if unit == point::VOLT_UNIT {
                 point::volt_request(target, function, buffer)
             } else {
@@ -2898,16 +2948,10 @@ impl Rtos {
             let request = &mut buffer[..bytes.unwrap_or(0)];
             let stock = u32::from(stock);
             if self.point_send(aperture, transport, request, stock, true, summary)? != 0 {
-                return Ok((index > 0, false, arrived));
-            }
-            if let (point::CLK_UNIT, Some(rung)) = (unit, rung) {
-                arrived = self.rung_arrival(aperture, transport, buffer, rung, target, summary)?;
-                if !arrived {
-                    return Ok((true, false, false));
-                }
+                return Ok(Some(index));
             }
         }
-        Ok((true, true, arrived))
+        Ok(None)
     }
 
     /// This card's ladder (`gp100_ladder::ladder`; None for any other address).
@@ -3194,10 +3238,9 @@ impl Rtos {
     }
 
     /// One move of the ladder, from rung `from` (None: the state step 9 left) to rung `to`,
-    /// `at` the point the card is at: `check_move` (`check_jump` for the plan's one move,
-    /// `check_limit_jump` for a move of the application clock limit; `check`), the three
-    /// requests in its order, the arrival watch after the clock request (`point_triplet`), the
-    /// rails.
+    /// `at` the point the card is at, in one piece (the climb, the ways down, the plan's
+    /// stages): `move_begin`, its arrival watch with `ARRIVAL_GAP_MS` of dwell between the
+    /// samples (the guard checked on every pass), `move_end`.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn rung_move(
@@ -3212,6 +3255,40 @@ impl Rtos {
         check: MoveCheck,
         summary: &mut Summary,
     ) -> Result<Moved, i32> {
+        let begun =
+            self.move_begin(aperture, transport, buffer, rungs, from, to, at, check, summary)?;
+        if let Begun::Done(moved) = begun {
+            return Ok(moved);
+        }
+        let arrived = loop {
+            self.dwell(aperture, ladder::ARRIVAL_GAP_MS)?;
+            match self.move_sample(aperture, transport, buffer, summary)? {
+                Step::Wait => {}
+                step => break step == Step::Arrived,
+            }
+        };
+        self.move_end(aperture, transport, buffer, arrived, summary)
+    }
+
+    /// The first part of a move: `check_move` (`check_jump` for the plan's one move,
+    /// `check_limit_jump` for a move of the application clock limit; `check`), the requests
+    /// of its order up to and with the clock request, and the arrival watch's first sample.
+    /// `Begun::Watch` when the clock has not arrived yet: the caller takes the next samples
+    /// (`move_sample`, every `ARRIVAL_GAP_MS`) and ends the move (`move_end`).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn move_begin(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        rungs: &'static [Rung],
+        from: Option<usize>,
+        to: usize,
+        at: &point::Point,
+        check: MoveCheck,
+        summary: &mut Summary,
+    ) -> Result<Begun, i32> {
         let pci = self.pci;
         let (cap_uv, margin_uv) = (self.ladder_cap_uv, self.margin_uv);
         let refused = |reason| ladder::Refused { reason, index: 0 };
@@ -3233,7 +3310,7 @@ impl Rtos {
             Err(refused) => {
                 note(pci, note::RUNG_REFUSED, refused.code());
                 note(pci, note::RUNG_REFUSED, to as u32);
-                return Ok(Moved::NotSent);
+                return Ok(Begun::Done(Moved::NotSent));
             }
         };
         let down = from.is_some_and(|from| to < from);
@@ -3242,69 +3319,82 @@ impl Rtos {
         note(pci, note::RUNG, target.rails[1].target_uv);
         note(pci, note::RUNG, target.clocks[0]);
         note(pci, note::RUNG, u32::from(matches!(order, point::Order::ClockFirst)));
-        let (posted, sent, arrived) =
-            self.point_triplet(aperture, transport, buffer, &target, order, Some(to), summary)?;
-        if !posted {
-            return Ok(Moved::NotSent);
+        self.note_targets(&target, order);
+        let clock = clock_part(order);
+        let parts = 0..clock + 1;
+        let failed =
+            self.point_requests(aperture, transport, buffer, &target, order, parts, summary)?;
+        match failed {
+            None => {}
+            Some(0) => return Ok(Begun::Done(Moved::NotSent)),
+            // A setting request went out, a later one did not answer 0.
+            Some(_) => return Ok(Begun::Done(Moved::Sent(target, Outcome::NotArrived))),
         }
-        let want = [target.rails[0].target_uv, target.rails[1].target_uv];
-        let rails = sent && self.point_rails(aperture, transport, buffer, want, summary)?;
-        Ok(match (arrived, rails) {
-            (true, true) => Moved::Arrived(target),
-            (false, _) => Moved::Sent(target, Outcome::NotArrived),
-            (true, false) => Moved::Sent(target, Outcome::Rails),
+        self.pending.target = target;
+        self.pending.order = order;
+        self.pending.rung = to;
+        self.pending.watch = move_watch::Watch::new(target.clocks[0], now_ms());
+        Ok(match self.move_sample(aperture, transport, buffer, summary)? {
+            Step::Wait => Begun::Watch,
+            step => {
+                let arrived = step == Step::Arrived;
+                Begun::Done(self.move_end(aperture, transport, buffer, arrived, summary)?)
+            }
         })
     }
 
-    /// Samples the 0x1000 counter every `ARRIVAL_GAP_MS` (guard checked on every pass) until it
-    /// shows the rung's GPC clock (`gp100_ladder::Arrival`) or `ARRIVAL_MS` pass.
+    /// One sample of the 0x1000 counter for a move's arrival watch (`gp100_move_watch::
+    /// Watch`): a request whose status is not 0 ends the watch, not arrived.
     #[inline(never)]
-    fn rung_arrival(
+    fn move_sample(
         &mut self,
         aperture: &mut Aperture<'_>,
         transport: &mut pmu_fbq::Transport,
         buffer: &mut [u8; gp100_replay::MAX_REQUEST],
-        rung: usize,
-        target: &point::Point,
         summary: &mut Summary,
-    ) -> Result<bool, i32> {
-        let pci = self.pci;
-        let started = LinuxClock.monotonic_ns();
-        let mut arrival = ladder::Arrival::default();
-        let (mut samples, mut khz, mut at) = (0u32, 0u32, None);
-        // The lowest and highest sample within 1 % of the rung's clock (how far the counter wanders).
-        let (mut low, mut high) = (u32::MAX, 0u32);
-        loop {
-            let domain = point::DOMAINS[0];
-            let bytes = point::sample_request(domain, buffer).unwrap_or(0);
-            let request = &mut buffer[..bytes];
-            if self.point_send(aperture, transport, request, 154, false, summary)? != 0 {
-                break;
-            }
-            khz = point::sample_khz(&buffer[..bytes], domain);
-            samples += 1;
-            let now = elapsed_ms(started);
-            let clock = target.clocks[0];
-            if khz != 0 && u64::from(khz.abs_diff(clock)) * 100 <= u64::from(clock) {
-                low = low.min(khz);
-                high = high.max(khz);
-            }
-            if khz != 0 && arrival.feed(target.clocks[0], khz, now) {
-                at = Some(now);
-                break;
-            }
-            if elapsed_ms(started) >= ladder::ARRIVAL_MS {
-                break;
-            }
-            self.dwell(aperture, ladder::ARRIVAL_GAP_MS)?;
+    ) -> Result<Step, i32> {
+        let domain = point::DOMAINS[0];
+        let bytes = point::sample_request(domain, buffer).unwrap_or(0);
+        let request = &mut buffer[..bytes];
+        if self.point_send(aperture, transport, request, 154, false, summary)? != 0 {
+            return Ok(Step::NotArrived);
         }
-        note(pci, note::RUNG_ARRIVAL, rung as u32);
-        note(pci, note::RUNG_ARRIVAL, at.unwrap_or(u32::MAX));
-        note(pci, note::RUNG_ARRIVAL, khz);
-        note(pci, note::RUNG_ARRIVAL, samples);
-        note(pci, note::RUNG_ARRIVAL, if high == 0 { 0 } else { low });
-        note(pci, note::RUNG_ARRIVAL, high);
-        Ok(at.is_some())
+        let khz = point::sample_khz(&buffer[..bytes], domain);
+        Ok(self.pending.watch.feed(now_ms(), khz))
+    }
+
+    /// The end of a move after its watch: `RUNG_ARRIVAL`; not arrived, nothing more is sent
+    /// (with the clocks first its voltage request stays unsent); arrived, the rest of its
+    /// requests (the voltage when the clocks went first) and the rails read back.
+    #[inline(never)]
+    fn move_end(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        arrived: bool,
+        summary: &mut Summary,
+    ) -> Result<Moved, i32> {
+        let pci = self.pci;
+        note(pci, note::RUNG_ARRIVAL, self.pending.rung as u32);
+        for value in self.pending.watch.notes() {
+            note(pci, note::RUNG_ARRIVAL, value);
+        }
+        let (target, order) = (self.pending.target, self.pending.order);
+        if !arrived {
+            return Ok(Moved::Sent(target, Outcome::NotArrived));
+        }
+        let parts = clock_part(order) + 1..3;
+        let sent = self
+            .point_requests(aperture, transport, buffer, &target, order, parts, summary)?
+            .is_none();
+        let want = [target.rails[0].target_uv, target.rails[1].target_uv];
+        let rails = sent && self.point_rails(aperture, transport, buffer, want, summary)?;
+        Ok(if rails {
+            Moved::Arrived(target)
+        } else {
+            Moved::Sent(target, Outcome::Rails)
+        })
     }
 
     /// Rung by rung from `rung` (the card at `at`) down to rung 0, clocks first. A move that
@@ -3456,19 +3546,41 @@ impl Rtos {
         self.held_point().map(|point| point.clocks)
     }
 
-    /// Runtime tick while holding (process context, the node lock held, about once a second):
-    /// a latched guard ends the hold (the guard already stopped the PMU and put both regulators
-    /// back to the boot voltages, so nothing is sent); `gp100_pmu_hold_s` passed walks down;
-    /// otherwise the application clock limit is followed (`follow_limit`) before the sample.
+    /// Runtime tick while holding (process context, the node lock held, about once a second,
+    /// and from every poll while a limit move is watched): a latched guard ends the hold (the
+    /// guard already stopped the PMU and put both regulators back to the boot voltages, so
+    /// nothing is sent); a limit move in its watch takes its next sample and nothing else is
+    /// done until it ends (`gp100_move_watch::tick_work`); `gp100_pmu_hold_s` passed walks
+    /// down; otherwise the application clock limit is followed (`follow_limit`) before the
+    /// sample.
     #[inline(never)]
     pub(crate) fn hold_tick(&mut self, aperture: &mut Aperture<'_>) {
         if !self.holding {
             return;
         }
         let failed = self.check(aperture.guard, 16).is_err();
+        if failed {
+            // As a failed check inside the watch: the move ends as an error.
+            self.watch_failed(aperture);
+        }
         if self.tripped() {
-            self.end_tripped(aperture.guard);
+            self.end_tripped_watch(aperture);
             return;
+        }
+        if !failed && move_watch::tick_work(self.watching()).sample {
+            if self.watch_step(aperture) {
+                self.release(aperture, HoldEnd::Failure);
+                return;
+            }
+            if self.tripped() {
+                self.end_tripped_watch(aperture);
+                return;
+            }
+            if !move_watch::tick_work(self.watching()).hold || !self.holding {
+                return;
+            }
+            // The watch ended in this tick: the hold's work follows at once, so a limit, idle
+            // or wake change that came during the watch is taken up now.
         }
         if failed {
             // A register read failed without a trip: try to walk down now.
@@ -3477,7 +3589,7 @@ impl Rtos {
             self.release(aperture, HoldEnd::TimeLimit);
         } else {
             if self.ctrl_on && self.ctrl_low(aperture.guard) {
-                self.end_tripped(aperture.guard);
+                self.end_tripped_watch(aperture);
                 return;
             }
             self.idle_look(aperture.guard);
@@ -3487,14 +3599,25 @@ impl Rtos {
                 return;
             }
             if self.tripped() {
-                self.end_tripped(aperture.guard);
+                self.end_tripped_watch(aperture);
+                return;
+            }
+            if self.watching() {
+                // A limit move began its watch: its samples come first.
                 return;
             }
             self.hold_sample(aperture);
             if self.tripped() {
-                self.end_tripped(aperture.guard);
+                self.end_tripped_watch(aperture);
             }
         }
+    }
+
+    /// `end_tripped`, a limit move in its watch ended first (`watch_failed`, `LIMIT_DONE` or
+    /// `LIMIT_BACK` 4).
+    fn end_tripped_watch(&mut self, aperture: &mut Aperture<'_>) {
+        self.watch_failed(aperture);
+        self.end_tripped(aperture.guard);
     }
 
     /// Controllers on: both regulators as the host reads them, each against the held target
@@ -3533,10 +3656,10 @@ impl Rtos {
         true
     }
 
-    /// The park loop's period while holding (ms): `gp100_idle::POLL_MS` with idle clocks on,
-    /// 0 (once a second) otherwise.
+    /// The park loop's period while holding (ms): `gp100_idle::POLL_MS` with idle clocks on or
+    /// a limit move in its watch (`ARRIVAL_GAP_MS` apart), 0 (once a second) otherwise.
     pub(crate) fn idle_poll_ms(&self) -> u32 {
-        if self.holding && self.idle_after_ms > 0 {
+        if self.holding && (self.idle_after_ms > 0 || self.watching()) {
             gp100_idle::POLL_MS
         } else {
             0
@@ -3545,10 +3668,18 @@ impl Rtos {
 
     /// A short wake of the park loop (between ticks, node lock held): one look for work
     /// (`idle_look`, reads only). True when the hold needs a tick now: the idle state changed
-    /// (the target moved), or the guard latched.
+    /// (the target moved), the guard latched, or a limit move is watched (its next sample).
     #[inline(never)]
     pub(crate) fn hold_poll(&mut self, guard: &mut LockedGpuRegisters) -> bool {
-        if !self.holding || self.idle_after_ms == 0 {
+        if !self.holding {
+            return false;
+        }
+        if self.watching() {
+            // Idle and wake are still seen during the watch; the move they ask for waits.
+            self.idle_look(guard);
+            return true;
+        }
+        if self.idle_after_ms == 0 {
             return false;
         }
         if self.tripped() {
@@ -3701,6 +3832,11 @@ impl Rtos {
     /// - an error (a register read failed, the guard latched): a latch is left to the caller
     ///   (`end_tripped`), anything else walks down (`release`).
     ///
+    /// The node lock is held only for the requests: a move whose clock has not arrived at the
+    /// first sample (`move_begin`) is watched by the following ticks and polls, one sample
+    /// each (`watch_step`), and ends there (its voltage request when the clocks went first,
+    /// the rails, the way back); no other limit move starts meanwhile.
+    ///
     /// Nothing moves while the controllers are on (`gp100_pmu_ctrl`), without a ready
     /// transport, or with a stopped one (`LIMIT_SKIPPED`, once per reason and rung).
     #[inline(never)]
@@ -3708,7 +3844,7 @@ impl Rtos {
         let Some(plan) = self.plan else {
             return;
         };
-        if self.plan_rung == NO_RUNG || self.rung == NO_RUNG {
+        if self.plan_rung == NO_RUNG || self.rung == NO_RUNG || self.watching() {
             return;
         }
         let (from, ceiling) = (self.rung as usize, self.plan_rung as usize);
@@ -3770,99 +3906,210 @@ impl Rtos {
         for value in [shown, from as u32, to as u32, ceiling as u32, to_khz] {
             note(self.pci, note::LIMIT_MOVE, value);
         }
-        let started = LinuxClock.monotonic_ns();
+        let leg = LimitLeg {
+            leg: Leg::Limit,
+            from,
+            to,
+            ceiling,
+            limit,
+            idle,
+        };
+        let started_ns = LinuxClock.monotonic_ns();
+        if self.leg_begin(aperture, &plan, leg, &at, started_ns, raw) {
+            self.release(aperture, HoldEnd::Failure);
+        }
+    }
+
+    /// Begins one leg of a limit change (`move_begin` with `MoveCheck::Limit`), `at` the point
+    /// the card is at, with the request buffer `raw` (freed here when the leg ends, kept with
+    /// the watch otherwise). A move whose clock has not arrived at the first sample goes on in
+    /// the hold's ticks and polls (`watch_buffer`, `watch_step`); the node lock is free between
+    /// them. True when the failure path (`release`) is to follow.
+    #[inline(never)]
+    fn leg_begin(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        plan: &Plan,
+        leg: LimitLeg,
+        at: &point::Point,
+        started_ns: u64,
+        raw: *mut u8,
+    ) -> bool {
         let transport = unsafe { &mut *self.transport };
         let buffer = unsafe { &mut *raw.cast::<[u8; gp100_replay::MAX_REQUEST]>() };
         let mut summary = Summary::default();
-        let check = MoveCheck::Limit { ceiling };
-        let moved = self.rung_move(
+        let check = MoveCheck::Limit {
+            ceiling: leg.ceiling,
+        };
+        let (from, to) = leg.rungs();
+        let rungs = plan.rungs;
+        let begun = self.move_begin(
             aperture,
             transport,
             buffer,
-            plan.rungs,
+            rungs,
             Some(from),
             to,
-            &at,
+            at,
             check,
             &mut summary,
         );
-        let blocked = gp100_app_clock::Blocked { rung: to, limit };
-        let (code, failed, back) = match moved {
-            Ok(Moved::Arrived(_)) => {
-                self.rung = to as u32;
-                if to > from {
-                    self.up_failures.arrived_up();
-                }
-                (0, false, None)
+        let (end, point) = match begun {
+            Ok(Begun::Watch) => {
+                self.watch_leg = leg;
+                self.watch_started_ns = started_ns;
+                self.watch_buffer = raw;
+                return false;
             }
-            Ok(Moved::Sent(point, outcome)) => {
-                let code = if outcome == Outcome::Rails { 2 } else { 1 };
-                match gp100_app_clock::after_limit_move(from, to, outcome) {
-                    gp100_app_clock::AfterLimitMove::Back => {
-                        // Sent: the card is taken as at `to` until the way back arrives.
-                        self.rung = to as u32;
-                        (code, false, Some(point))
-                    }
-                    _ => {
-                        // Something of the move was set: the card is taken as at `to` for
-                        // the way down, as the plan's own failure path does.
-                        self.rung = to as u32;
-                        (code, true, None)
-                    }
-                }
-            }
-            Ok(Moved::NotSent) => {
-                self.limit_blocked = Some(blocked);
-                (3, false, None)
-            }
-            Err(_) => (4, !self.tripped(), None),
+            Ok(Begun::Done(moved)) => leg_end(moved),
+            Err(_) => (LegEnd::Error { tripped: self.tripped() }, None),
         };
-        for value in [to as u32, code, elapsed_ms(started), self.rung] {
-            note(self.pci, note::LIMIT_DONE, value);
+        self.leg_ended(aperture, plan, leg, end, point, started_ns, raw)
+    }
+
+    /// The end of a leg (`gp100_move_watch::after_leg`): the rung, the blocked rung, the
+    /// ceiling or `failed_down`, `LIMIT_DONE` or `LIMIT_BACK`, then the way back (`leg_begin`)
+    /// when it follows. Frees the request buffer unless the way back keeps it. True when the
+    /// failure path (`release`) is to follow.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn leg_ended(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        plan: &Plan,
+        leg: LimitLeg,
+        end: LegEnd,
+        point: Option<point::Point>,
+        started_ns: u64,
+        raw: *mut u8,
+    ) -> bool {
+        let AfterLeg { rung, code, then } = move_watch::after_leg(leg, end);
+        if let Some(rung) = rung {
+            self.rung = rung as u32;
         }
-        let failed = match back {
-            Some(point) => {
-                let back = self.rung_move(
-                    aperture,
-                    transport,
-                    buffer,
-                    plan.rungs,
-                    Some(to),
-                    from,
-                    &point,
-                    check,
-                    &mut summary,
-                );
-                let (code, failed) = match back {
-                    Ok(moved) => {
-                        let (_, outcome) = moved.outcome(point);
-                        if ladder::hold_after_fallback(outcome) {
-                            self.rung = from as u32;
-                            self.limit_blocked = Some(blocked);
-                            if to > from {
-                                self.lower_ceiling(&plan, from, to);
-                            } else {
-                                self.failed_down(&plan, from, to, idle);
-                            }
-                            (0, false)
-                        } else {
-                            let at = gp100_app_clock::rung_after_failed_back(from, to, outcome);
-                            self.rung = at as u32;
-                            (outcome as u32, true)
-                        }
-                    }
-                    Err(_) => (4, !self.tripped()),
-                };
-                for value in [to as u32, code, elapsed_ms(started), self.rung] {
-                    note(self.pci, note::LIMIT_BACK, value);
-                }
-                failed
-            }
-            None => failed,
+        let (from, to) = (leg.from, leg.to);
+        let blocked = gp100_app_clock::Blocked {
+            rung: to,
+            limit: leg.limit,
         };
+        match then {
+            Then::ArrivedUp => self.up_failures.arrived_up(),
+            Then::Block => self.limit_blocked = Some(blocked),
+            Then::BackHeld => {
+                self.limit_blocked = Some(blocked);
+                if to > from {
+                    self.lower_ceiling(plan, from, to);
+                } else {
+                    self.failed_down(plan, from, to, leg.idle);
+                }
+            }
+            Then::Hold | Then::Back | Then::Release | Then::Tripped => {}
+        }
+        let code_note = match leg.leg {
+            Leg::Limit => note::LIMIT_DONE,
+            Leg::Back => note::LIMIT_BACK,
+        };
+        for value in [to as u32, code, elapsed_ms(started_ns), self.rung] {
+            note(self.pci, code_note, value);
+        }
+        if let (Then::Back, Some(point)) = (then, point) {
+            // Sent: the card is taken as at `to` until the way back arrives.
+            return self.leg_begin(aperture, plan, leg.back(), &point, started_ns, raw);
+        }
         unsafe { nv_rs_rom_buffer_free(raw.cast()) };
-        if failed {
-            self.release(aperture, HoldEnd::Failure);
+        then == Then::Release
+    }
+
+    /// The limit move in its watch (`watch_buffer`), from a hold tick or poll (node lock
+    /// held): the next sample when due (`Watch::due`); when the watch ends, the end of the move
+    /// (`move_end`) and of its leg (`leg_ended`, which may begin the way back). A stopped
+    /// transport ends the move as an error. True when the failure path (`release`) is to
+    /// follow.
+    #[inline(never)]
+    fn watch_step(&mut self, aperture: &mut Aperture<'_>) -> bool {
+        if !self.watching() || !self.pending.watch.due(now_ms()) {
+            return false;
+        }
+        let (leg, started_ns, raw) = (self.watch_leg, self.watch_started_ns, self.watch_buffer);
+        self.watch_buffer = core::ptr::null_mut();
+        let Some(plan) = self.plan else {
+            // Not reached: a limit move needs the plan.
+            unsafe { nv_rs_rom_buffer_free(raw.cast()) };
+            return true;
+        };
+        let usable = !self.transport.is_null() && {
+            let transport = unsafe { &*self.transport };
+            transport.is_ready() && !transport.has_failed()
+        };
+        if !usable {
+            let end = LegEnd::Error {
+                tripped: self.tripped(),
+            };
+            return self.leg_ended(aperture, &plan, leg, end, None, started_ns, raw);
+        }
+        let transport = unsafe { &mut *self.transport };
+        let buffer = unsafe { &mut *raw.cast::<[u8; gp100_replay::MAX_REQUEST]>() };
+        let mut summary = Summary::default();
+        let ended = match self.move_sample(aperture, transport, buffer, &mut summary) {
+            Ok(Step::Wait) => {
+                self.watch_buffer = raw;
+                return false;
+            }
+            Ok(step) => {
+                let arrived = step == Step::Arrived;
+                self.move_end(aperture, transport, buffer, arrived, &mut summary)
+            }
+            Err(error) => Err(error),
+        };
+        let (end, point) = match ended {
+            Ok(moved) => leg_end(moved),
+            Err(_) => (
+                LegEnd::Error {
+                    tripped: self.tripped(),
+                },
+                None,
+            ),
+        };
+        self.leg_ended(aperture, &plan, leg, end, point, started_ns, raw)
+    }
+
+    /// A limit move is in its watch (`watch_step`).
+    fn watching(&self) -> bool {
+        !self.watch_buffer.is_null()
+    }
+
+    /// The limit move in its watch ends as an error (`LIMIT_DONE` or `LIMIT_BACK` 4): the
+    /// guard check before the hold tick's work failed, as a failed check inside the watch did.
+    /// What follows (`end_tripped`, `release`) is the tick's.
+    fn watch_failed(&mut self, aperture: &mut Aperture<'_>) {
+        if !self.watching() {
+            return;
+        }
+        let (leg, started_ns, raw) = (self.watch_leg, self.watch_started_ns, self.watch_buffer);
+        self.watch_buffer = core::ptr::null_mut();
+        let Some(plan) = self.plan else {
+            unsafe { nv_rs_rom_buffer_free(raw.cast()) };
+            return;
+        };
+        let end = LegEnd::Error {
+            tripped: self.tripped(),
+        };
+        let _ = self.leg_ended(aperture, &plan, leg, end, None, started_ns, raw);
+    }
+
+    /// The hold ends while a limit move is watched (teardown): the move goes on to its end in
+    /// one piece, as it did before it was spread over the ticks (samples every
+    /// `ARRIVAL_GAP_MS`, the guard checked on every pass of the dwell), with its way back when
+    /// it fails, so that the walk down starts from a rung the card is known to be at.
+    #[inline(never)]
+    fn settle_watch(&mut self, aperture: &mut Aperture<'_>) {
+        while self.watching() {
+            if self.dwell(aperture, ladder::ARRIVAL_GAP_MS).is_err() {
+                self.watch_failed(aperture);
+                return;
+            }
+            // The failure path is the walk down that follows anyway.
+            let _ = self.watch_step(aperture);
         }
     }
 
@@ -4225,6 +4472,8 @@ impl Rtos {
         if !self.holding {
             return;
         }
+        // A limit move in its watch ends first (`settle_watch`).
+        self.settle_watch(aperture);
         self.holding = false;
         self.note_samples();
         let held = self.rung as usize;
@@ -4440,6 +4689,23 @@ enum MoveCheck {
     Limit { ceiling: usize },
 }
 
+/// A move whose clock request went out and whose GPC clock is watched (`Rtos::move_begin`):
+/// what its end needs (`Rtos::move_end`). Kept in place (`Rtos::pending`) and changed field
+/// by field: it is larger than 64 bytes, and the kernel object must not call `memcpy`.
+struct Pending {
+    target: point::Point,
+    order: point::Order,
+    rung: usize,
+    watch: move_watch::Watch,
+}
+
+/// The first part of a move (`Rtos::move_begin`): over (refused, a request not answering 0,
+/// or the clock arrived at the first sample), or in its watch (`Rtos::pending`).
+enum Begun {
+    Done(Moved),
+    Watch,
+}
+
 /// What one move of the ladder did (`Rtos::rung_move`).
 enum Moved {
     /// Sent, the counter arrived, both rails read back their targets.
@@ -4503,6 +4769,26 @@ fn word_at(bytes: &[u8], offset: usize) -> u32 {
     bytes
         .get(offset..offset + 4)
         .map_or(u32::MAX, |w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+}
+
+/// A leg's end from its move: the outcome and the point the card is at when something was set.
+fn leg_end(moved: Moved) -> (LegEnd, Option<point::Point>) {
+    match moved {
+        Moved::Arrived(point) => (LegEnd::Arrived, Some(point)),
+        Moved::Sent(point, outcome) => (LegEnd::Sent(outcome), Some(point)),
+        Moved::NotSent => (LegEnd::NotSent, None),
+    }
+}
+
+/// The monotonic clock in ms (`gp100_move_watch::Watch`).
+fn now_ms() -> u64 {
+    LinuxClock.monotonic_ns() / 1_000_000
+}
+
+/// The index of the clock request in a point's triplet (`gp100_operating_point::triplet`).
+fn clock_part(order: point::Order) -> usize {
+    let parts = point::triplet(order);
+    parts.iter().position(|part| part.0 == point::CLK_UNIT).unwrap_or(parts.len() - 1)
 }
 
 fn elapsed_ms(started: u64) -> u32 {

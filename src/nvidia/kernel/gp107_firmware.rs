@@ -2220,9 +2220,10 @@ impl Gp100Hold<'_, '_> {
         self.rtos.idle_poll_ms()
     }
 
-    /// A short wake between ticks (idle clocks, `gp100_pmu_idle_s`): one look for work under
-    /// the register lock (reads only, no PRAMIN window); when the idle state changed or the
-    /// guard latched, a full tick (`tick`) at once. True when it ticked.
+    /// A short wake between ticks (idle clocks, `gp100_pmu_idle_s`, or a limit move in its
+    /// arrival watch): one look for work under the register lock (reads only, no PRAMIN
+    /// window); when the idle state changed, the guard latched or a move is watched (its next
+    /// sample), a full tick (`tick`) at once. True when it ticked.
     pub(crate) fn poll(&mut self, clock_limit: Option<u32>) -> bool {
         if !self.holding() {
             return false;

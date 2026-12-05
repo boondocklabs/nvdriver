@@ -759,6 +759,11 @@ pub struct Arrival {
 }
 
 impl Arrival {
+    /// No stable stretch yet (`default`, usable in a `const fn`).
+    pub const fn new() -> Self {
+        Self { since_ms: None }
+    }
+
     /// `ms`: the time of this sample on any steady clock.
     pub fn feed(&mut self, clock: u32, khz: u32, ms: u32) -> bool {
         if clock <= FFR_LIMIT_KHZ {
