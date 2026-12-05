@@ -2280,13 +2280,40 @@ fn park_legacy_runtime(
         fn nv_rs_runtime_clock_tick_due(pci: *mut core::ffi::c_void) -> bool;
         fn nv_rs_runtime_get_clock_request(pci: *mut core::ffi::c_void, args: *mut u32) -> bool;
         fn nv_rs_runtime_complete_clock_request(pci: *mut core::ffi::c_void, status: u32);
+        fn nv_rs_runtime_set_park_ms(pci: *mut core::ffi::c_void, ms: u32);
     }
     unsafe {
         if clock.is_some() {
             nv_rs_runtime_set_clock_available(pci, true);
         }
+        // GP100 idle clocks (`gp100_pmu_idle_s`): wake every 100 ms while the plan holds, to
+        // look for work (park event 6 between the once-a-second wakes).
+        let mut park_ms = 0;
+        let mut set_park_ms = |hold: Option<&crate::gp107_firmware::Gp100Hold<'_, '_>>| {
+            let want = hold.map_or(0, |hold| hold.poll_ms());
+            if want != park_ms {
+                park_ms = want;
+                nv_rs_runtime_set_park_ms(pci, want);
+            }
+        };
+        set_park_ms(hold.as_deref());
         loop {
-            match nv_rs_runtime_park_wait(pci) {
+            let event = nv_rs_runtime_park_wait(pci);
+            if event == 6 {
+                // A short wake: one look for work, under the node mutex when it is free (a
+                // full tick at once when the idle state changed); nothing else.
+                if let Some(hold) = hold.as_deref_mut() {
+                    if hold.holding() && nv_rs_rmapi_node_trylock() != 0 {
+                        if hold.poll(crate::rmapi_node::gp100_clock_limit(pci)) {
+                            crate::rmapi_node::gp100_plan_state(pci, true, hold.held_khz());
+                        }
+                        nv_rs_rmapi_node_unlock();
+                    }
+                }
+                set_park_ms(hold.as_deref());
+                continue;
+            }
+            match event {
                 1 => nv_rs_runtime_gr_reset_complete(pci, -95),
                 2 => {
                     if nv_rs_rmapi_node_trylock() != 0 {
@@ -2343,6 +2370,7 @@ fn park_legacy_runtime(
                     nv_rs_rmapi_node_unlock();
                 }
             }
+            set_park_ms(hold.as_deref());
         }
     }
 }

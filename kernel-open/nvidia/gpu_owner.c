@@ -50,6 +50,9 @@ struct nv_rs_gpu_owner {
     unsigned long runtime_clock_tick;
     u32 runtime_clock_args[5];
     u32 runtime_clock_status;
+    /* Park wake period in ms (0: 1000) and when the next full (1 s) wake is due. */
+    unsigned int runtime_park_ms;
+    unsigned long runtime_park_due;
     wait_queue_head_t runtime_wq;
     atomic_t runtime_starting;
     struct task_struct *runtime_task;
@@ -138,6 +141,11 @@ static unsigned int gp100_pmu_hold_s = 90;
 module_param(gp100_pmu_hold_s, uint, 0400);
 MODULE_PARM_DESC(gp100_pmu_hold_s, "With gp100_pmu_step=15 only, seconds the card stays at rung gp100_pmu_point after the bring-up before the driver walks it back down to the first point on its own (unbind or remove walks down sooner); 0 = walk down at once; at most 3600 (default: 90)");
 unsigned int nv_rs_gp100_pmu_hold_s(void) { return gp100_pmu_hold_s; }
+
+static unsigned int gp100_pmu_idle_s;
+module_param(gp100_pmu_idle_s, uint, 0400);
+MODULE_PARM_DESC(gp100_pmu_idle_s, "With the card's built-in plan held (gp100_pmu_perf) only, seconds without work on any engine (GR busy, or any FIFO engine busy or switching context; read only) before the driver moves the card to NVIDIA's own idle point (rung 0, 405 MHz) through the application clock limit's checked move, and back to the plan's point (or the application clock limit's, the lower) as soon as work is seen, looking every 100 ms; 0 = off; at most 3600 (default: 0)");
+unsigned int nv_rs_gp100_pmu_idle_s(void) { return gp100_pmu_idle_s; }
 
 static unsigned int gp100_pmu_margin;
 module_param(gp100_pmu_margin, uint, 0400);
@@ -866,7 +874,7 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
                            READ_ONCE(owner->runtime_gr_reset_req) ||
                            READ_ONCE(owner->runtime_hshub_req) ||
                            READ_ONCE(owner->runtime_clock_pending),
-                       msecs_to_jiffies(1000));
+                       msecs_to_jiffies(READ_ONCE(owner->runtime_park_ms) ?: 1000));
     if (READ_ONCE(owner->runtime_gr_reset_req) && !READ_ONCE(owner->runtime_stop_req)) {
         WRITE_ONCE(owner->runtime_gr_reset_req, false);
         return 1;
@@ -885,10 +893,33 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     mutex_unlock(&owner->runtime_clock_lock);
     /* Observe a later stop in the next iteration, where it can cancel
      * any request submitted before stop_runtime closed admission. */
-    if (!stopping)
+    if (!stopping) {
+        /* A short wake (nv_rs_runtime_set_park_ms) before the next full one: 6, which
+         * the caller serves without the once-a-second work. */
+        if (READ_ONCE(owner->runtime_park_ms) &&
+            time_before(jiffies, owner->runtime_park_due))
+            return 6;
+        owner->runtime_park_due = jiffies + msecs_to_jiffies(1000);
         return 2;
+    }
     nv_rs_rm_api_lock();
     return READ_ONCE(owner->runtime_abandon) ? 5 : 0;
+}
+
+/* The park wake period of the runtime thread: ms in 10..999 wakes that often (return 6
+ * between the once-a-second wakes, which still return 2); anything else, once a second.
+ * Only the runtime thread itself calls it. */
+void nv_rs_runtime_set_park_ms(struct nv_rs_pci *pci, unsigned int ms)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+
+    if (!owner || READ_ONCE(owner->runtime_task) != current)
+        return;
+    if (ms < 10 || ms >= 1000)
+        ms = 0;
+    if (ms && !READ_ONCE(owner->runtime_park_ms))
+        owner->runtime_park_due = jiffies + msecs_to_jiffies(1000);
+    WRITE_ONCE(owner->runtime_park_ms, ms);
 }
 
 void nv_rs_runtime_park(struct nv_rs_pci *pci)
@@ -1186,6 +1217,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     init_waitqueue_head(&owner->runtime_wq);
     owner->runtime_parked = false;
     owner->runtime_stop_req = false;
+    owner->runtime_park_ms = 0;
     WRITE_ONCE(owner->runtime_stopping, false);
     owner->runtime_gr_reset_req = false;
     owner->runtime_gr_reset_rc = 0;
