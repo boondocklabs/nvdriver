@@ -74,6 +74,19 @@ and GPU execution still need silicon validation.
 
 ## Current boundary
 
+The EDU guest module also builds entirely from Rust. Its PCI probe is in
+`tests/vm/edu_probe.rs`, GPU ownership and teardown tests are in
+`tests/vm/edu_gpu_lifetime.rs`, and interrupt-context checks are in
+`tests/vm/edu_scheduling.rs`. These checks previously lived in
+`tests/vm/edu_adapter_test.c`.
+
+The freestanding i386 RM control probe is in
+`tests/oracles/compat32-client.rs`, replacing `tests/oracles/compat32-client.c`.
+The existing `tools/build_compat32_probe.py` entry point uses the
+`i686-unknown-linux-gnu` Rust target and the toolchain’s bundled linker.
+The old and new binaries passed the same five software control cases in
+Acer’s MSI and INTx guests, both with and without a translating IOMMU.
+
 On Acer, the main, DRM, modeset, and peermem modules have Rust
 implementations for all 29 of their original C build inputs.
 

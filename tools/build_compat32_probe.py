@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Build the freestanding i386 compat32 RM control probe binary."""
+"""Build the freestanding i386 RM control probe with the Rust i686 Linux target."""
 import argparse
+import os
 from pathlib import Path
 import subprocess
 
@@ -15,18 +16,21 @@ def main(argv=None) -> None:
     args = parser.parse_args(argv)
     if args.node not in ALLOWED_NODES:
         raise SystemExit('Explicit original or replacement control node required')
-    source = ROOT / 'tests/oracles/compat32-client.c'
+    source = ROOT / 'tests/oracles/compat32-client.rs'
     if not source.is_file():
         raise SystemExit(f'compat32 probe source not found: {source}')
     args.out.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(
         [
-            'cc', '-m32', '-std=c11', '-Wall', '-Wextra', '-Werror',
-            '-Wno-misleading-indentation', '-ffreestanding', '-fno-pic', '-fno-pie',
-            '-nostdlib', '-static', '-fno-stack-protector', '-Wl,-e,_start',
-            '-DCONTROL_NODE="' + args.node + '"', str(source), '-o', str(args.out),
+            os.environ.get('RUSTC', 'rustc'),
+            '--edition=2024', '--target=i686-unknown-linux-gnu', '-D', 'warnings',
+            '-C', 'opt-level=2', '-C', 'panic=abort', '-C', 'relocation-model=static',
+            '-C', 'linker=rust-lld', '-C', 'linker-flavor=ld.lld', '-C', 'link-arg=-static',
+            '-C', 'link-arg=--entry=_start', str(source), '-o', str(args.out.absolute()),
         ],
         check=True,
+        cwd=ROOT,
+        env=dict(os.environ, NV_RS_COMPAT_CONTROL_NODE=args.node),
     )
     print(args.out)
 
