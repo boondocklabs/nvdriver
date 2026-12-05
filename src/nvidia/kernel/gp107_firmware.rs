@@ -3037,6 +3037,11 @@ fn start_graphics(
     channel.bind_userd_bar(aperture, layout)?;
     channel.publish(aperture.guard)?;
     state.floorsweeping = Some(graphics.initialize(aperture.guard)?);
+    // Opt-in (gp100_gating, default 0): NVIDIA's clock-gating words, after the GP100 graphics
+    // init and before the context-switch firmware, where NVIDIA's host writes them (report 40).
+    if let PascalGraphics::Gp100(_) = graphics {
+        crate::gp100_gate::apply(aperture.guard);
+    }
     let main_bytes = if let Some(pmu) = pmu {
         pmu.start_graphics(aperture)?;
         start_graphics_falcons(aperture.guard)?

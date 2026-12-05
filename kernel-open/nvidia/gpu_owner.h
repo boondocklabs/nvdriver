@@ -85,6 +85,7 @@ bool nv_rs_gp107_runtime_quarantined(struct nv_rs_pci *pci);
 bool nv_rs_gp107_pmu_runtime_clock_control(void);
 bool nv_rs_gp100_cold_post(void);
 unsigned int nv_rs_gp100_cold_fb(void);
+unsigned int nv_rs_gp100_gating(void);
 unsigned int nv_rs_gp100_events(void);
 unsigned int nv_rs_gp100_pmu_rtos(void);
 unsigned int nv_rs_gp100_pmu_query(void);
