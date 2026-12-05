@@ -256,3 +256,11 @@ managed-memory workload verified 64 pages without mismatches. Hwmon reported
 56.0–56.3 °C during repeated compute launches, and the module unloaded cleanly.
 The tested production module SHA-256 was
 `535ab29e6d90c33d3d9e25795f1dcaf45470c6811f4286632aff06d1de705c1b`.
+
+The RMAPI capability character device and procfs `params`, `registry`, and
+capability files now use Rust. The RTX 2060 VFIO guest opened the dynamic
+`nvidia-caps` major, checked the MIG minor table and file modes, verified
+the procfs metadata, ran CUDA and managed memory, and unloaded cleanly.
+The full offline gate and the virtual DRM/NVKMS smoke test passed. The
+tested production module SHA-256 was
+`09546c8c6859bca72921ad9cf627463643ad8b8fb91ad581e626fe60a7942800`.
