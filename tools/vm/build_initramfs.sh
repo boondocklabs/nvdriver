@@ -87,9 +87,9 @@ mount -t devtmpfs devtmpfs /dev
 echo NV_RS_VM_START
 for irq_mode in 2 4; do
     if [ "$irq_mode" -eq 2 ]; then
-        set -- NVreg_EnableMSI=0 NVreg_RegistryDwords=EnableMSI=1
+        set -- NVreg_EnableMSI=0 'NVreg_RegistryDwords=EnableMSI=1;Probe=0x100000013tail;Dup=1;dup=2;Bad=1=2'
     else
-        set -- NVreg_EnableMSI=1 'NVreg_RegistryDwordsPerDevice=pci=0000:00:01.0;EnableMSI=0'
+        set -- NVreg_EnableMSI=1 'registry_dwords=Probe=0x100000013tail;Dup=1;dup=2;Bad=1=2' 'NVreg_RegistryDwordsPerDevice=pci=0000:00:01.0;EnableMSI=0'
     fi
     if insmod /test.ko irq_allowed=$irq_mode "$@"; then
         echo NV_RS_VM_MODULE_LOADED_$irq_mode

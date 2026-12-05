@@ -21,6 +21,7 @@
 #include <linux/dma-buf.h>
 #include <linux/err.h>
 #include "rmapi_node.h"
+#include "registry_adapter.h"
 #include "pci_adapter.h"
 #include "dma_adapter.h"
 #include "irq_adapter.h"
@@ -318,6 +319,28 @@ static void transfer(struct test_device*t,u64 source,u64 destination,u32 bytes,u
  CHECK(!error);
  CHECK(!(busy&1));CHECK(wait_for_completion_timeout(&t->interrupt,HZ)!=0);
 }
+static void registry_native_check(void)
+{
+ static const char value_string[] = { 'a', 0, 'b' };
+ struct nv_rs_registry *registry = NULL;
+ u32 status, value, bytes;
+ char buffer[3];
+
+ CHECK(!nv_rs_registry_open(&registry) && registry);
+ CHECK(!nv_rs_registry_read(registry, "Probe", &status, &value) && !status && value == 0x13);
+ CHECK(!nv_rs_registry_read(registry, "DUP", &status, &value) && !status && value == 2);
+ CHECK(!nv_rs_registry_read(registry, "Bad", &status, &value) && status == 0xffff && value == 2);
+ CHECK(!nv_rs_registry_write(registry, true, "Raw", 3, value_string, sizeof(value_string)));
+ bytes = 2;
+ buffer[0] = 1;
+ CHECK(!nv_rs_registry_read_string(registry, "Raw", &status, buffer, &bytes) &&
+       status == 0x3a && !bytes && !buffer[0]);
+ bytes = sizeof(buffer);
+ CHECK(!nv_rs_registry_read_string(registry, "RAW", &status, buffer, &bytes) &&
+       !status && bytes == sizeof(buffer) && !memcmp(buffer, value_string, sizeof(buffer)));
+ CHECK(!nv_rs_registry_close(registry));
+}
+
 static int probe(struct pci_dev*pdev,const struct pci_device_id*id)
 {
  struct test_device t;struct nv_rs_dma_context*dma;struct nv_rs_dma_backing b;struct nv_rs_dma_mapping m;struct nv_rs_irq*irq;
@@ -332,6 +355,7 @@ static int probe(struct pci_dev*pdev,const struct pci_device_id*id)
  struct nv_rs_vm_fault_words fault_words;
  struct nv_rs_irq_ops ops={mask,unmask,top,thread};u8 data[64],result[64];u32 value;unsigned int i,mode;bool translated;struct iommu_domain *domain;(void)id;
  memset(&t,0,sizeof(t));init_completion(&t.interrupt);CHECK(!nv_rs_pci_open(pdev,&t.pci));
+ registry_native_check();
  {
   u32 status=0xcafe;
   u8 byte=0x5a;
