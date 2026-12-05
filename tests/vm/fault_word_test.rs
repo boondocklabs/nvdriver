@@ -13,7 +13,54 @@ use super::{
 
 unsafe extern "C" {
     fn nv_rs_pci_bus_master(pci: *mut c_void, enable: bool) -> i32;
-    fn vm_edu_copy(pci: *mut c_void, source: u64, destination: u64, size: u32, command: u32);
+    fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
+    fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+}
+
+fn ticks() -> usize {
+    unsafe { ptr::read_volatile(&raw const bindings::jiffies) }
+}
+
+#[no_mangle]
+unsafe extern "C" fn vm_edu_copy(
+    pci: *mut c_void,
+    source: u64,
+    destination: u64,
+    size: u32,
+    command: u32,
+) {
+    let deadline = ticks().wrapping_add(3 * bindings::CONFIG_HZ as usize);
+    const DMA_COMMAND: u64 = 0x98;
+    const DMA_RUNNING: u32 = 1;
+    let registers = [
+        (0x80, source as u32),
+        (0x84, (source >> 32) as u32),
+        (0x88, destination as u32),
+        (0x8c, (destination >> 32) as u32),
+        (0x90, size),
+        (0x94, 0),
+        (DMA_COMMAND, command),
+    ];
+    for (offset, value) in registers {
+        assert_eq!(unsafe { nv_rs_pci_write32(pci, offset, value) }, 0);
+    }
+    loop {
+        let mut status = 0;
+        assert_eq!(
+            unsafe { nv_rs_pci_read32(pci, DMA_COMMAND, &mut status) },
+            0
+        );
+        if status & DMA_RUNNING == 0 {
+            return;
+        }
+        unsafe { bindings::msleep(1) };
+        // Match Linux time_before across wrap. The caller owns backing until
+        // DMA has quiesced, so timeout aborts the guest instead of releasing it.
+        assert!(
+            (ticks().wrapping_sub(deadline) as isize) < 0,
+            "EDU DMA did not quiesce"
+        );
+    }
 }
 
 #[repr(C)]

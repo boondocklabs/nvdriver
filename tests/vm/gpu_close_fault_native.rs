@@ -21,7 +21,7 @@ extern "C" fn vm_gpu_fail_closes(count: u32) {
 
 #[no_mangle]
 unsafe extern "C" fn nv_rs_dma_context_close(context: *mut c_void) -> i32 {
-    let failure = FAILURES.fetch_update(Ordering::SeqCst, Ordering::Relaxed, |remaining| {
+    let failure = FAILURES.try_update(Ordering::SeqCst, Ordering::Relaxed, |remaining| {
         (remaining > 0).then(|| remaining - 1)
     });
     if failure.is_ok() {

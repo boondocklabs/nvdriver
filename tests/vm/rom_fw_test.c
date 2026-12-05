@@ -2,8 +2,6 @@
 /* Guest-only measurement of actual PFNs/PTEs and read-only EDU DMA. */
 #include <linux/slab.h>
 #include <linux/mm.h>
-#include <linux/delay.h>
-#include <linux/jiffies.h>
 #include <linux/printk.h>
 #include <asm/pgtable.h>
 #include "rom_fw_adapter.h"
@@ -32,21 +30,6 @@ static void audit(const struct nv_rs_rom_fw_audit *a,u32 cache,
         if(a->level[i]>PG_LEVEL_4K)flags=protval_large_2_4k(flags);
         FW_CHECK((flags&_PAGE_CACHE_MASK)==expected);
     }
-}
-void vm_edu_copy(struct nv_rs_pci *pci,u64 source,u64 destination,u32 bytes,u32 command)
-{
-    unsigned long deadline=jiffies+3*HZ;u32 busy=1;
-    if(nv_rs_pci_write32(pci,0x80,(u32)source) || nv_rs_pci_write32(pci,0x84,source>>32) ||
-       nv_rs_pci_write32(pci,0x88,(u32)destination) || nv_rs_pci_write32(pci,0x8c,destination>>32) ||
-       nv_rs_pci_write32(pci,0x90,bytes) || nv_rs_pci_write32(pci,0x94,0) ||
-       nv_rs_pci_write32(pci,0x98,command)) panic("NV_RS_VM_FAIL firmware DMA issue");
-    do {
-        if(nv_rs_pci_read32(pci,0x98,&busy))panic("NV_RS_VM_FAIL firmware DMA poll");
-        if(!(busy&1))return;
-        msleep(1);
-    }while(time_before(jiffies,deadline));
-    /* This fixture cannot free an allocation still owned by a DMA producer. */
-    panic("NV_RS_VM_FAIL firmware DMA did not quiesce");
 }
 static void device_read(struct nv_rs_pci *pci,u64 source,const u8 *expected,u64 bytes,
                         struct nv_rs_vm_fw_result *result)
