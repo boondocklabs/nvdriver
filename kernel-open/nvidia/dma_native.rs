@@ -20,6 +20,9 @@ use kernel::{
     types::Opaque,
 };
 
+#[cfg(nv_rs_dma_guest)]
+mod fault_word_test;
+
 const SLOTS: usize = 64;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 

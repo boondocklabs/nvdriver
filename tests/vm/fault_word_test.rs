@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: MIT
+
+//! Exercise coherent DMA word access with a packet produced by QEMU EDU.
+
+use core::{ffi::c_void, mem, ptr};
+
+use super::{
+    bindings, nv_rs_dma_allocate, nv_rs_dma_context_close, nv_rs_dma_context_create, nv_rs_dma_map,
+    nv_rs_dma_read, nv_rs_dma_read_word, nv_rs_dma_release, nv_rs_dma_sync_cpu,
+    nv_rs_dma_sync_device, nv_rs_dma_unmap, nv_rs_dma_write, nv_rs_dma_write_word, Backing,
+    Mapping,
+};
+
+unsafe extern "C" {
+    fn nv_rs_pci_bus_master(pci: *mut c_void, enable: bool) -> i32;
+    fn vm_edu_copy(pci: *mut c_void, source: u64, destination: u64, size: u32, command: u32);
+}
+
+#[repr(C)]
+struct Owner {
+    context: *mut c_void,
+    backing: Backing,
+    mapping: Mapping,
+    checks: u32,
+}
+
+const _: () = assert!(mem::offset_of!(Owner, checks) == 72 && mem::size_of::<Owner>() == 80);
+
+macro_rules! check {
+    ($owner:ident, $condition:expr) => {
+        assert!($condition);
+        $owner.checks += 1;
+    };
+}
+
+#[no_mangle]
+unsafe extern "C" fn vm_fault_words_test(pci: *mut c_void, owner: *mut Owner) -> i32 {
+    const PAGE: u64 = 4096;
+    const PACKET_BYTES: u64 = 32;
+    const SRAM: u64 = 0x40000;
+    const SOURCE: u64 = 64;
+    const PACKET: u64 = 256;
+    const VALID: u64 = PACKET + 28;
+    const READBACK: u64 = 512;
+    const EINVAL: i32 = -(bindings::EINVAL as i32);
+
+    unsafe {
+        owner.write_bytes(0, 1);
+        let owner = &mut *owner;
+        check!(
+            owner,
+            nv_rs_dma_context_create(pci, 32, &mut owner.context) == 0
+        );
+        let context = owner.context;
+        check!(
+            owner,
+            nv_rs_dma_allocate(context, PAGE, PAGE, &mut owner.backing) == 0
+        );
+        check!(
+            owner,
+            nv_rs_dma_map(context, &owner.backing, &mut owner.mapping) == 0
+        );
+        let backing = &raw const owner.backing;
+        let mapping = &raw const owner.mapping;
+        let mut value = 0xdead_beef;
+        let invalid = Mapping {
+            token: owner.mapping.token + 1,
+            ..owner.mapping
+        };
+        for offset in [1, PAGE, u64::MAX - 3] {
+            check!(
+                owner,
+                nv_rs_dma_read_word(context, backing, mapping, offset, &mut value) == EINVAL
+            );
+            if offset == 1 {
+                assert_eq!(value, 0xdead_beef);
+            }
+            check!(
+                owner,
+                nv_rs_dma_write_word(context, backing, mapping, offset, 0) == EINVAL
+            );
+        }
+        check!(
+            owner,
+            nv_rs_dma_read_word(context, backing, &invalid, 0, &mut value) == EINVAL
+        );
+        check!(
+            owner,
+            nv_rs_dma_write_word(context, backing, &invalid, 0, 0) == EINVAL
+        );
+        check!(
+            owner,
+            nv_rs_dma_read_word(context, backing, mapping, VALID, &mut value) == 0 && value == 0
+        );
+
+        let mut packet =
+            core::array::from_fn::<_, 8, _>(|index| (0x1020_3040 + index as u32).to_le());
+        packet[7] = 0x8000_0007u32.to_le();
+        check!(
+            owner,
+            nv_rs_dma_write(
+                context,
+                backing,
+                SOURCE,
+                packet.as_ptr().cast(),
+                PACKET_BYTES
+            ) == 0
+        );
+        check!(
+            owner,
+            nv_rs_dma_sync_device(context, backing, mapping, SOURCE, PACKET_BYTES) == 0
+        );
+        check!(owner, nv_rs_pci_bus_master(pci, true) == 0);
+        let dma = owner.mapping.address;
+
+        vm_edu_copy(pci, dma + SOURCE, SRAM, 32, 1);
+        vm_edu_copy(pci, SRAM, dma + PACKET, 28, 3);
+        check!(
+            owner,
+            nv_rs_dma_sync_cpu(context, backing, mapping, PACKET, PACKET_BYTES) == 0
+        );
+        check!(
+            owner,
+            nv_rs_dma_read_word(context, backing, mapping, VALID, &mut value) == 0 && value == 0
+        );
+
+        // The device publishes the valid word after the payload DMA completes.
+        vm_edu_copy(pci, SRAM + 28, dma + VALID, 4, 3);
+        check!(
+            owner,
+            nv_rs_dma_read_word(context, backing, mapping, VALID, &mut value) == 0
+                && value == packet[7]
+        );
+        check!(
+            owner,
+            nv_rs_dma_sync_cpu(context, backing, mapping, PACKET, PACKET_BYTES) == 0
+        );
+        for (index, word) in packet.into_iter().enumerate() {
+            let offset = PACKET + 4 * index as u64;
+            check!(
+                owner,
+                nv_rs_dma_read_word(context, backing, mapping, offset, &mut value) == 0
+                    && value == word
+            );
+        }
+        for offset in (PACKET..PACKET + PACKET_BYTES).step_by(4) {
+            check!(
+                owner,
+                nv_rs_dma_write_word(context, backing, mapping, offset, 0) == 0
+            );
+        }
+        check!(
+            owner,
+            nv_rs_dma_sync_device(context, backing, mapping, PACKET, PACKET_BYTES) == 0
+        );
+
+        // Device readback must see all 32 bytes cleared.
+        vm_edu_copy(pci, dma + PACKET, SRAM, 32, 1);
+        vm_edu_copy(pci, SRAM, dma + READBACK, 32, 3);
+        check!(
+            owner,
+            nv_rs_dma_sync_cpu(context, backing, mapping, READBACK, PACKET_BYTES) == 0
+        );
+        let mut output = [0xffu8; 32];
+        check!(
+            owner,
+            nv_rs_dma_read(
+                context,
+                backing,
+                READBACK,
+                output.as_mut_ptr().cast(),
+                PACKET_BYTES
+            ) == 0
+        );
+        check!(owner, output == [0; 32]);
+        check!(owner, nv_rs_pci_bus_master(pci, false) == 0);
+    }
+    0
+}
+
+#[no_mangle]
+unsafe extern "C" fn vm_fault_words_removed(owner: *mut Owner) -> i32 {
+    const ENODEV: i32 = -(bindings::ENODEV as i32);
+    unsafe {
+        let owner = &mut *owner;
+        let mut value = 0;
+        let context = owner.context;
+        let backing = &raw const owner.backing;
+        let mapping = &raw const owner.mapping;
+        check!(
+            owner,
+            nv_rs_dma_read_word(context, backing, mapping, 0, &mut value) == ENODEV
+        );
+        check!(
+            owner,
+            nv_rs_dma_write_word(context, backing, mapping, 0, 0) == ENODEV
+        );
+        check!(owner, nv_rs_dma_unmap(context, backing, mapping) == 0);
+        check!(owner, nv_rs_dma_release(context, backing) == 0);
+        check!(owner, nv_rs_dma_context_close(context) == 0);
+        owner.context = ptr::null_mut();
+    }
+    0
+}
