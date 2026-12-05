@@ -2301,7 +2301,8 @@ fn park_legacy_runtime(
             let event = nv_rs_runtime_park_wait(pci);
             if event == 6 {
                 // A short wake: one look for work, under the node mutex when it is free (a
-                // full tick at once when the idle state changed); nothing else.
+                // full tick at once when the idle state changed, or for the next sample of a
+                // limit move's arrival watch); nothing else.
                 if let Some(hold) = hold.as_deref_mut() {
                     if hold.holding() && nv_rs_rmapi_node_trylock() != 0 {
                         if hold.poll(crate::rmapi_node::gp100_clock_limit(pci)) {
