@@ -110,30 +110,21 @@ pub(super) extern "C" fn nv_rs_rmapi_gpu_device_get(gpu_id: u32) -> *mut b::devi
     let Some(node) = guard.node(gpu_id) else {
         return ptr::null_mut();
     };
-    unsafe {
-        let pdev = (*node).pdev;
-        if pdev.is_null() {
-            ptr::null_mut()
-        } else {
-            b::get_device(&raw mut (*pdev).dev)
-        }
-    }
+    unsafe { b::get_device((*node).device) }
 }
 
 #[no_mangle]
 pub(super) extern "C" fn nv_rs_rmapi_gpu_device_live(gpu_id: u32, device: *mut b::device) -> bool {
     let guard = DeviceLock::lock();
-    guard.node(gpu_id).is_some_and(|node| unsafe {
-        let pdev = (*node).pdev;
-        !pdev.is_null() && (&raw mut (*pdev).dev) == device
-    })
+    !device.is_null() && guard.node(gpu_id).is_some_and(|node| unsafe { (*node).device == device })
 }
 
 #[no_mangle]
 pub(super) extern "C" fn nv_rs_rmapi_gpu_dma_bits(gpu_id: u32) -> u32 {
     let guard = DeviceLock::lock();
     guard.node(gpu_id).map_or(47, |node| unsafe {
-        u32::from(nv_rs_uvm_dma_bits_for_boot0((*node).boot0))
+        let bits = (*node).dma_bits;
+        u32::from(if bits != 0 { bits } else { nv_rs_uvm_dma_bits_for_boot0((*node).boot0) })
     })
 }
 

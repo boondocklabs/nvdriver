@@ -17,6 +17,10 @@ nvidia_rs-y := nvidia/diagnostic_native.o nvidia/rmapi_task_native.o nvidia/rmap
 ifneq ($(CONFIG_X86_64)$(CONFIG_SPARSEMEM_VMEMMAP),yy)
 nvidia_rs-y += nvidia/rmapi_node.o
 endif
+ifeq ($(CONFIG_COMMON_CLK)$(CONFIG_RESET_CONTROLLER)$(CONFIG_PM),yyy)
+nvidia_rs-y += nvidia/platform_driver_native.o
+endif
+RUSTFLAGS_nvidia/pci_driver_native.o += --check-cfg='cfg(CONFIG_COMMON_CLK, CONFIG_RESET_CONTROLLER, CONFIG_PM)'
 ifeq ($(CONFIG_PROC_FS),y)
 nvidia_rs-y += nvidia/rmapi_proc_native.o
 endif

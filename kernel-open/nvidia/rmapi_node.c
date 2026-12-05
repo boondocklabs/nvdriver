@@ -257,6 +257,10 @@ struct nv_rs_rmapi_gpu_node {
     void *cookie;
     struct nv_rs_gpu_owner *owner;
     struct pci_dev *pdev;
+    struct device *device;
+    u16 device_id;
+    u8 dma_bits;
+    u32 irq;
     u32 gpu_id;
     u32 boot0;
     atomic_t runtime_start_users;
@@ -704,7 +708,7 @@ static void nv_rs_rmapi_alloc_unmap_dma(struct nv_rs_rmapi_alloc *alloc)
 
 /* Unmap all retained per-GPU DMA records for `dev` before its PCI driver
  * tears down the device's DMA context on removal. */
-static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
+void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
 {
     struct nv_rs_rmapi_dma_map *dm;
     if (!dev)
@@ -1743,6 +1747,10 @@ static const struct vm_operations_struct nv_rs_rmapi_userd_vm_operations = {
     .fault = nv_rs_rmapi_userd_fault,
 };
 
+extern bool nv_rs_rmapi_platform_node_live(u32 minor, u32 generation);
+extern int nv_rs_rmapi_platform_mmap(struct file *file, struct vm_area_struct *vma,
+                                    u32 minor, u32 generation, u64 physical, u64 bytes);
+
 int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma);
 int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
 {
@@ -1787,12 +1795,14 @@ int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
         struct pci_dev *pdev = NULL;
         unsigned long flags;
         int rc;
+        bool platform;
         if (!size || size > mapping.io_bytes) {
 
             return -ERANGE;
         }
         if (context->gpu < 0 || context->gpu >= NV_RS_RMAPI_MAX_GPUS)
             return -ENODEV;
+        platform = nv_rs_rmapi_platform_node_live(context->gpu, context->generation);
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
         if (nv_rs_rmapi_gpu_nodes[context->gpu].live &&
             nv_rs_rmapi_gpu_nodes[context->gpu].generation == context->generation) {
@@ -1802,7 +1812,7 @@ int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
                 pdev = pci_dev_get(nv_rs_rmapi_gpu_nodes[context->gpu].pdev);
         }
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
-        if (!pci && !pdev)
+        if (!pci && !pdev && !platform)
             return -ENODEV;
         if (!(mapping.protection & 2)) {
             nv_rs_vm_flags_clear(vma, VM_WRITE | VM_MAYWRITE);
@@ -1813,6 +1823,12 @@ int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
         else
             vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
         nv_rs_vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
+        if (platform) {
+            if (mapping.alloc_ptr)
+                return -EOPNOTSUPP;
+            return nv_rs_rmapi_platform_mmap(file, vma, context->gpu, context->generation,
+                                             mapping.io_phys, size);
+        }
         if (mapping.alloc_ptr) {
             const struct nv_rs_io_scatter *sc = (const struct nv_rs_io_scatter *)mapping.alloc_ptr;
             unsigned long cur_addr = vma->vm_start;
@@ -1973,10 +1989,13 @@ static void nv_rs_rmapi_probe_cpu_info(void *state)
 #endif
 }
 
+extern void nv_rs_rmapi_platform_mappings_init(void);
+
 int nv_rs_rmapi_node_init(void)
 {
     void *state;
     int result;
+    nv_rs_rmapi_platform_mappings_init();
     if (nv_rs_rmapi_state_align() > ARCH_KMALLOC_MINALIGN ||
         nv_rs_rmapi_state_size() > 8 * 1024 * 1024)
         return -EINVAL;

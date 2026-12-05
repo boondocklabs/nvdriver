@@ -676,6 +676,12 @@ static mut DRIVER: bindings::pci_driver = bindings::pci_driver {
     ..unsafe { MaybeUninit::zeroed().assume_init() }
 };
 
+#[cfg(all(CONFIG_COMMON_CLK, CONFIG_RESET_CONTROLLER, CONFIG_PM))]
+unsafe extern "C" {
+    fn nv_rs_platform_driver_register() -> i32;
+    fn nv_rs_platform_driver_unregister();
+}
+
 #[no_mangle]
 extern "C" fn nv_rs_pci_driver_register() -> i32 {
     #[cfg(CONFIG_X86_64)]
@@ -694,13 +700,25 @@ extern "C" fn nv_rs_pci_driver_register() -> i32 {
     };
     if rc != 0 {
         unsafe { nv_rs_gpu_owner_queue_destroy() };
+        return rc;
     }
-    rc
+    #[cfg(all(CONFIG_COMMON_CLK, CONFIG_RESET_CONTROLLER, CONFIG_PM))]
+    unsafe {
+        let rc = nv_rs_platform_driver_register();
+        if rc != 0 {
+            bindings::pci_unregister_driver(&raw mut DRIVER);
+            nv_rs_gpu_owner_queue_destroy();
+            return rc;
+        }
+    }
+    0
 }
 
 #[no_mangle]
 extern "C" fn nv_rs_pci_driver_unregister() {
     unsafe {
+        #[cfg(all(CONFIG_COMMON_CLK, CONFIG_RESET_CONTROLLER, CONFIG_PM))]
+        nv_rs_platform_driver_unregister();
         bindings::pci_unregister_driver(&raw mut DRIVER);
         // Retained teardown owners can still have pending timers after unbind.
         nv_rs_gpu_owner_queue_destroy();

@@ -321,6 +321,9 @@ unsafe fn map_kernel(gpu_id: u32, bar: Bar, offset: u64, length: u64, out: *mut 
         let phys = kernel_phys(device.0, bar, offset, length)?;
         let address = match bar {
             Bar::Registers => b::ioremap(phys, length_native),
+            #[cfg(target_arch = "aarch64")]
+            Bar::Video => b::pci_iomap_wc_range(device.0, 1, offset as _, length_native as _),
+            #[cfg(not(target_arch = "aarch64"))]
             Bar::Video => b::ioremap_wc(phys, length_native as _),
         };
         if address.is_null() {

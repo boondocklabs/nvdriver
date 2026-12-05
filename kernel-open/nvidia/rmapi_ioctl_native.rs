@@ -23,6 +23,7 @@ mod rmapi_nice;
 mod rmapi_file;
 mod rmapi_device_state;
 mod rmapi_pci_node;
+mod rmapi_platform_mmap;
 #[cfg(CONFIG_PROC_FS)]
 mod rmapi_proc_gpu;
 #[cfg(CONFIG_PROC_FS)]
@@ -118,6 +119,10 @@ struct GpuNode {
     cookie: *mut c_void,
     owner: *mut c_void,
     pdev: *mut b::pci_dev,
+    device: *mut b::device,
+    device_id: u16,
+    dma_bits: u8,
+    irq: u32,
     gpu_id: u32,
     boot0: u32,
     runtime_start_users: AtomicI32,

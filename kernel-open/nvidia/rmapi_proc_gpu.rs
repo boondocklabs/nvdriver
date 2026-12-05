@@ -29,6 +29,7 @@ struct Snapshot {
     subdevice: u32,
     irq: u32,
     pcie: bool,
+    platform: bool,
     present: bool,
     gpu_id: u32,
     boot0: u32,
@@ -41,7 +42,7 @@ struct Snapshot {
 impl Snapshot {
     unsafe fn read(node: *mut GpuNode) -> Self {
         let mut snapshot = Self {
-            vendor: 0, device: 0, subvendor: 0, subdevice: 0, irq: 0, pcie: true, present: false,
+            vendor: 0, device: 0, subvendor: 0, subdevice: 0, irq: 0, pcie: true, platform: false, present: false,
             gpu_id: 0, boot0: 0, minor: -1, dma_mask: 0, rate: 0, bdf: [0; 32],
         };
         if node.is_null() {
@@ -58,6 +59,15 @@ impl Snapshot {
                 snapshot.irq = (*pdev).irq;
                 snapshot.dma_mask = (*pdev).dma_mask;
                 snapshot.pcie = (*pdev).pcie_cap != 0;
+                snapshot.present = true;
+            } else if (*node).live && !(*node).device.is_null() {
+                snapshot.vendor = 0x10de;
+                snapshot.device = u32::from((*node).device_id);
+                snapshot.subvendor = snapshot.vendor;
+                snapshot.subdevice = snapshot.device;
+                snapshot.irq = (*node).irq;
+                snapshot.dma_mask = 1u64.checked_shl(u32::from((*node).dma_bits)).unwrap_or(0).wrapping_sub(1);
+                snapshot.platform = true;
                 snapshot.present = true;
             }
             snapshot.gpu_id = (*node).gpu_id;
@@ -120,7 +130,7 @@ unsafe extern "C" fn nv_rs_proc_gpu_info_show(file: *mut b::seq_file, _: *mut c_
             __seq_puts(file, text(c"GPU UUID: \t GPU-????????-????-????-????-????????????\n"));
         }
         __seq_puts(file, text(c"Video BIOS: \t ??.??.??.??.??\n"));
-        let bus = if data.pcie { c"PCIe" } else { c"PCI" };
+        let bus = if data.platform { c"Platform" } else if data.pcie { c"PCIe" } else { c"PCI" };
         b::seq_printf(file, text(c"Bus Type: \t %s\n"), text(bus));
         b::seq_printf(file, text(c"DMA Size: \t %u bits\n"), data.dma_mask.count_ones());
         b::seq_printf(file, text(c"DMA Mask: \t 0x%llx\n"), data.dma_mask);

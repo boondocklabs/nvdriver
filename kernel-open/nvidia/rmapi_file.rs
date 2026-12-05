@@ -226,6 +226,7 @@ unsafe fn take_mapping(owner: u64) -> Option<FileMapping> {
 }
 
 unsafe extern "C" fn release(_: *mut b::inode, file: *mut b::file) -> i32 {
+    unsafe { super::rmapi_platform_mmap::release_file(file) };
     unsafe {
         let context = (*file).private_data.cast::<FileContext>();
         let lock = NodeLock::uninterruptible();

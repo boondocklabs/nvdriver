@@ -349,6 +349,25 @@ static VMA_OPS: VmaOps = VmaOps(b::vm_operations_struct {
     ..unsafe { core::mem::MaybeUninit::zeroed().assume_init() }
 });
 
+#[cfg(target_arch = "aarch64")]
+fn writecombine(protection: b::pgprot_t) -> b::pgprot_t {
+    // Match arm64 pgprot_writecombine: replace AttrIndx and disallow execution.
+    const ATTR_INDEX_MASK: u64 = 7 << 2;
+    const PXN: u64 = 1 << 53;
+    const UXN: u64 = 1 << 54;
+    b::pgprot_t {
+        pgprot: (protection.pgprot & !ATTR_INDEX_MASK)
+            | (u64::from(b::MT_NORMAL_NC) << 2)
+            | PXN
+            | UXN,
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn writecombine(protection: b::pgprot_t) -> b::pgprot_t {
+    unsafe { b::pgprot_writecombine(protection) }
+}
+
 unsafe extern "C" fn mmap(dmabuf: *mut b::dma_buf, vma: *mut b::vm_area_struct) -> i32 {
     let raw = address(dmabuf);
     let _registry = REGISTRY.lock();
@@ -375,7 +394,7 @@ unsafe extern "C" fn mmap(dmabuf: *mut b::dma_buf, vma: *mut b::vm_area_struct) 
         {
             return EINVAL;
         }
-        (*vma).vm_page_prot = b::pgprot_writecombine((*vma).vm_page_prot);
+        (*vma).vm_page_prot = writecombine((*vma).vm_page_prot);
         flags.write(current | b::VM_IO | b::VM_PFNMAP | b::VM_DONTEXPAND | b::VM_DONTDUMP);
         (*vma).vm_ops = &raw const VMA_OPS.0;
         (*vma).vm_private_data = raw.cast();

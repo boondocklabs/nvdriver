@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! RMAPI PCI slot publication and teardown.
+//! RMAPI PCI and platform slot publication and teardown.
 
 use core::{ffi::c_void, mem, ptr, sync::atomic::{AtomicU32, Ordering}};
 use kernel::{bindings as b, task::Task};
@@ -15,6 +15,7 @@ use super::rmapi_proc_gpu::nv_rs_rmapi_proc_gpu_register;
 
 const ENODEV: i32 = -(b::ENODEV as i32);
 const ENOENT: i32 = -(b::ENOENT as i32);
+const EEXIST: i32 = -(b::EEXIST as i32);
 const ENOSPC: i32 = -(b::ENOSPC as i32);
 const COMPAT_MAJOR: u32 = 195;
 type Reader = unsafe extern "C" fn(*mut c_void, u64, *mut u32) -> i32;
@@ -66,6 +67,16 @@ unsafe extern "C" {
 // A slot stays reserved while its miscdevice and callbacks are being retired.
 // Changes to this mask are serialized by RMAPI.
 static RESERVED: AtomicU32 = AtomicU32::new(0);
+
+const PLATFORM_ADDRESS: Address = Address { domain: 0xffff, bus: 0, slot: 0, function: 0 };
+
+struct Registration {
+    device: *mut b::device,
+    pdev: *mut b::pci_dev,
+    dma_bits: u8,
+    reader: Option<Reader>,
+    cookie: *mut c_void,
+}
 
 struct Address {
     domain: u32,
@@ -144,7 +155,7 @@ fn compat_class() -> Option<*mut b::class> {
     }
 }
 
-unsafe fn publish(node: *mut GpuNode, minor: u32, pdev: *mut b::pci_dev, gpu: &Gpu, gpu_id: u32) {
+unsafe fn publish(node: *mut GpuNode, minor: u32, registration: &Registration, gpu: &Gpu, gpu_id: u32) {
     unsafe {
         (*node).misc = mem::zeroed();
         let name = (&raw mut (*node).name).cast::<_>();
@@ -153,13 +164,17 @@ unsafe fn publish(node: *mut GpuNode, minor: u32, pdev: *mut b::pci_dev, gpu: &G
         (*node).misc.name = name;
         (*node).misc.fops = &raw const nv_rs_rmapi_gpu_operations;
         (*node).misc.mode = 0o666;
-        (*node).read32 = None;
+        (*node).read32 = registration.reader;
         (*node).release = None;
-        (*node).cookie = ptr::null_mut();
+        (*node).cookie = registration.cookie;
         (*node).minor_index = minor as i32;
         (*node).generation = nv_rs_gpu_slot_activate(minor, gpu_id, gpu.bar0, gpu.bar0_size, gpu.bar1, gpu.bar1_size);
         let _device = DeviceLock::lock();
-        (*node).pdev = pdev;
+        (*node).pdev = registration.pdev;
+        (*node).device = registration.device;
+        (*node).device_id = gpu.device;
+        (*node).dma_bits = registration.dma_bits;
+        (*node).irq = gpu.irq;
         (*node).gpu_id = gpu_id;
         (*node).boot0 = gpu.boot0;
         (*node).idle_pstate_mode.store(0, Ordering::Relaxed);
@@ -174,16 +189,16 @@ unsafe fn publish(node: *mut GpuNode, minor: u32, pdev: *mut b::pci_dev, gpu: &G
     }
 }
 
-#[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_node_gpu_add(pdev: *mut b::pci_dev, boot0: u32) -> i32 {
+unsafe fn add_gpu(address: &Address, gpu: &Gpu, registration: &Registration) -> i32 {
     unsafe {
-        let address = Address::from_device(pdev);
-        let gpu = Gpu::from_device(pdev, &address, boot0);
         let lock = NodeLock::uninterruptible();
         if lock.state().is_null() {
             return ENODEV;
         }
-        let minor = nv_rs_rmapi_gpu_add(lock.state(), &gpu);
+        if (address.minor(&lock) as usize) < MAX_GPUS {
+            return EEXIST;
+        }
+        let minor = nv_rs_rmapi_gpu_add(lock.state(), gpu);
         if minor < 0 {
             return minor;
         }
@@ -194,7 +209,7 @@ unsafe extern "C" fn nv_rs_rmapi_node_gpu_add(pdev: *mut b::pci_dev, boot0: u32)
 
         RESERVED.fetch_or(1 << minor, Ordering::Relaxed);
         let node = gpu_node(minor as usize);
-        publish(node, minor as u32, pdev, &gpu, address.id());
+        publish(node, minor as u32, registration, gpu, address.id());
         drop(lock);
 
         // misc_open can enter RMAPI as soon as Linux publishes the device.
@@ -206,12 +221,15 @@ unsafe extern "C" fn nv_rs_rmapi_node_gpu_add(pdev: *mut b::pci_dev, boot0: u32)
                 let _device = DeviceLock::lock();
                 (*node).live = false;
                 (*node).pdev = ptr::null_mut();
+                (*node).device = ptr::null_mut();
             }
+            (*node).read32 = None;
+            (*node).cookie = ptr::null_mut();
             address.remove(&lock);
             RESERVED.fetch_and(!(1 << minor), Ordering::Relaxed);
             return status;
         }
-        let device = &raw mut (*pdev).dev;
+        let device = registration.device;
         if let Some(class) = compat_class() {
             let created = b::device_create(
                 class, device, compat_device_number(minor as u32), ptr::null_mut(),
@@ -229,6 +247,35 @@ unsafe extern "C" fn nv_rs_rmapi_node_gpu_add(pdev: *mut b::pci_dev, boot0: u32)
         nv_rs_rmapi_proc_gpu_register(node, address.domain, address.bus, address.slot, address.function);
         minor
     }
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_rmapi_node_gpu_add(pdev: *mut b::pci_dev, boot0: u32) -> i32 {
+    unsafe {
+        let address = Address::from_device(pdev);
+        let gpu = Gpu::from_device(pdev, &address, boot0);
+        add_gpu(&address, &gpu, &Registration {
+            device: &raw mut (*pdev).dev, pdev, dma_bits: 0,
+            reader: None, cookie: ptr::null_mut(),
+        })
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_rmapi_platform_add(
+    device: *mut b::device, boot0: u32, chip: u16, irq: u32, dma_bits: u8,
+    bars: *const [u64; 4], reader: Reader, cookie: *mut c_void,
+) -> i32 {
+    let [bar0, bar0_size, bar1, bar1_size] = unsafe { bars.read() };
+    let gpu = Gpu {
+        domain: PLATFORM_ADDRESS.domain, bus: PLATFORM_ADDRESS.bus, slot: PLATFORM_ADDRESS.slot,
+        function: PLATFORM_ADDRESS.function, reserved: 0, vendor: 0x10de, device: chip, irq,
+        bar0, bar0_size, bar1, bar1_size, bar2: 0, bar2_size: 0, subsystem_vendor: 0x10de,
+        subsystem: chip, revision: boot0 as u8, boot0,
+    };
+    unsafe { add_gpu(&PLATFORM_ADDRESS, &gpu, &Registration {
+        device, pdev: ptr::null_mut(), dma_bits, reader: Some(reader), cookie,
+    }) }
 }
 
 fn live_node(lock: &NodeLock, address: &Address) -> Result<*mut GpuNode, i32> {
@@ -304,6 +351,7 @@ impl Retiring {
                 let _device = DeviceLock::lock();
                 (*node).live = false;
                 (*node).pdev = ptr::null_mut();
+                (*node).device = ptr::null_mut();
                 mem::replace(&mut (*node).owner, ptr::null_mut())
             };
             let generation = mem::replace(&mut (*node).generation, nv_rs_gpu_slot_deactivate(minor));
@@ -322,6 +370,7 @@ impl Retiring {
     }
 
     unsafe fn join_runtime(&self) {
+        super::rmapi_platform_mmap::revoke(self.minor, self.generation);
         unsafe {
             nv_rs_rmapi_revoke_gpu_userd(self.minor as i32, self.generation);
             let mut entry = mem::MaybeUninit::<b::wait_queue_entry>::uninit();
@@ -362,10 +411,8 @@ impl Retiring {
     }
 }
 
-#[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_node_gpu_remove(pdev: *mut b::pci_dev) {
+unsafe fn remove_gpu(address: &Address, device: *mut b::device) {
     unsafe {
-        let address = Address::from_device(pdev);
         if NodeLock::uninterruptible().state().is_null() {
             return;
         }
@@ -380,13 +427,22 @@ unsafe extern "C" fn nv_rs_rmapi_node_gpu_remove(pdev: *mut b::pci_dev) {
         if let Some(retiring) = &retiring {
             retiring.join_runtime();
         }
-        let device = &raw mut (*pdev).dev;
         nv_rs_rmapi_allocs_unmap_dev(device);
         nv_rs_uvm_unmap_gpu_dev(device);
         if let Some(retiring) = retiring {
             retiring.deregister();
         }
     }
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_rmapi_node_gpu_remove(pdev: *mut b::pci_dev) {
+    unsafe { remove_gpu(&Address::from_device(pdev), &raw mut (*pdev).dev) };
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_rmapi_platform_remove(device: *mut b::device) {
+    unsafe { remove_gpu(&PLATFORM_ADDRESS, device) };
 }
 
 #[no_mangle]

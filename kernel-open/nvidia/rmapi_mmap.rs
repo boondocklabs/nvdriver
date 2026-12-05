@@ -9,6 +9,7 @@ use super::{
     rmapi_device_state::mapping_lease,
     rmapi_file::FileMapping,
     rmapi_mmio::{ScatterHeader, Segment},
+    rmapi_platform_mmap::{nv_rs_rmapi_platform_mmap, nv_rs_rmapi_platform_node_live},
     rmapi_system_view::{page_at, AllocLock, Allocation},
     rmapi_userd::{nv_rs_rmapi_userd_live_locked, UserdLock},
     FileContext,
@@ -17,6 +18,7 @@ use super::{
 const EINVAL: i32 = -(b::EINVAL as i32);
 const ENODEV: i32 = -(b::ENODEV as i32);
 const ERANGE: i32 = -(b::ERANGE as i32);
+const EOPNOTSUPP: i32 = -(b::EOPNOTSUPP as i32);
 const EAGAIN: i32 = -(b::EAGAIN as i32);
 const SIGBUS: b::vm_fault_t = b::vm_fault_reason_VM_FAULT_SIGBUS;
 
@@ -65,6 +67,7 @@ unsafe fn apply_protection(vma: *mut b::vm_area_struct, protection: u32, cache: 
 }
 
 unsafe fn map_io(
+    file: *mut b::file,
     context: *mut FileContext,
     vma: *mut b::vm_area_struct,
     mapping: FileMapping,
@@ -75,6 +78,16 @@ unsafe fn map_io(
         return ERANGE;
     }
     unsafe {
+        let minor = (*context).gpu as u32;
+        let generation = (*context).generation;
+        if nv_rs_rmapi_platform_node_live(minor, generation) {
+            if !mapping.allocation.is_null() {
+                return EOPNOTSUPP;
+            }
+            apply_protection(vma, mapping.protection, if mapping.caching == 2 { 2 } else { 1 });
+            update_flags(vma, 0, IO_FLAGS);
+            return nv_rs_rmapi_platform_mmap(file, vma, minor, generation, mapping.io_phys, size as u64);
+        }
         let Some(_lease) = mapping_lease((*context).gpu as usize, (*context).generation) else {
             return ENODEV;
         };
@@ -177,7 +190,7 @@ unsafe extern "C" fn nv_rs_rmapi_mmap(file: *mut b::file, vma: *mut b::vm_area_s
             return EINVAL;
         };
         if mapping.is_io {
-            map_io(context, vma, mapping, bounds.vm_start, size)
+            map_io(file, context, vma, mapping, bounds.vm_start, size)
         } else {
             map_ram(vma, mapping, bounds.vm_start, pages)
         }

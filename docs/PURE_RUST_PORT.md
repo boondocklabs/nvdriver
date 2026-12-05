@@ -55,9 +55,22 @@ disposable Acer guest with all three options enabled verified page-reference
 increments and decrements in tracefs and passed the CUDA VRAM dma-buf suite
 with the RTX 2060 passed through.
 
-The Tegra194 GV11B platform driver in `kernel-open/nvidia/platform_driver.c`
-still needs a native Rust port on an ARM64 target. Acer's x86 PCIe passthrough
-guest cannot exercise the Tegra platform probe, clocks, resets or interrupts.
+The opt-in Tegra194 GV11B bus driver is in
+`kernel-open/nvidia/platform_driver_native.rs`. It maps the device-tree
+register resources, negotiates the DMA mask, manages runtime PM, clocks and
+reset, checks the chip identity, and publishes synthetic RMAPI BDF
+`ffff:00:00.0`. The shared RMAPI slot code in `rmapi_pci_node.rs` handles
+registration and removal. `rmapi_platform_mmap.rs` faults in register pages
+and revokes live mappings before the platform driver releases power.
+The original platform code lives in `kernel-open/nvidia/platform_driver.c`;
+the original mapping code lives in `kernel-open/nvidia/rmapi_plat_io.h`.
+The platform driver is enabled with `tegra_gv11b=1` and has no autoload alias.
+
+The ARM64 main driver object cross-linked against Linux 7.3 with Tegra and
+Rust enabled. Acer's QEMU register fixture exercised opt-in binding, RMAPI
+enumeration, BAR0 reads, the disabled and invalid-identity cases, and SIGBUS
+on a live BAR mapping after removal. Physical Tegra clocks, resets, interrupts
+and GPU execution still need silicon validation.
 
 ## Current boundary
 
