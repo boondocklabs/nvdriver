@@ -11,7 +11,7 @@ Real ioctl transcripts of the stock NVIDIA 620.73.04 open modules, recorded on t
 
 ## Files
 
-- `tools/ioctl_capture/nv_ioctl_capture.c`: `LD_PRELOAD` shim; records each `/dev/nvidia*` ioctl
+- `tools/ioctl_capture/nv_ioctl_capture.rs`: `LD_PRELOAD` shim; records each `/dev/nvidia*` ioctl
   (top struct before/after, and the RM_CONTROL/RM_ALLOC parameter buffer) as JSONL. It only reads
   memory. Nested pointers inside parameter buffers are not followed.
 - `tools/ioctl_capture/capture_stock.sh`: `swap` (nvidia_rs → stock modules), `run NAME -- CMD`

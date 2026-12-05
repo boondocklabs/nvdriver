@@ -85,10 +85,11 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             # Run inside a temporary copy layout so repo captures/ stays clean.
             tmp_root = Path(td)
             (tmp_root / "tools/ioctl_capture").mkdir(parents=True)
-            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+            for name in ("capture_stock.sh", "nv_ioctl_capture.rs"):
                 (tmp_root / "tools/ioctl_capture" / name).write_text(
                     (ROOT / "tools/ioctl_capture" / name).read_text()
                 )
+            (tmp_root / "rust-toolchain.toml").write_text((ROOT / "rust-toolchain.toml").read_text())
             tmp_script = str(tmp_root / "tools/ioctl_capture/capture_stock.sh")
             ok = subprocess.run(
                 ["sh", tmp_script, "run", "sub/ok_case", "--", "sh", "-c", "echo hi"],

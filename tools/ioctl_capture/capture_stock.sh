@@ -68,7 +68,8 @@ run)
     esac
     [ "$#" -gt 0 ] || { echo "missing command for capture '$name'"; exit 2; }
     mkdir -p captures "$SHIM_DIR"
-    gcc -shared -fPIC -O1 -pthread -o "$SHIM_DIR/nv_ioctl_capture.so" tools/ioctl_capture/nv_ioctl_capture.c -ldl || exit 2
+    "${RUSTC:-rustc}" --edition=2024 --crate-type=cdylib -O \
+        tools/ioctl_capture/nv_ioctl_capture.rs -o "$SHIM_DIR/nv_ioctl_capture.so" || exit 2
     out=captures/$name.jsonl
     mkdir -p "$(dirname "$out")"
     : > "$out"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline unit and C-build tests for tools/ioctl_capture/{nv_ioctl_capture.c,replay_diff.py}."""
+"""Offline unit and shim-build tests for tools/ioctl_capture/{nv_ioctl_capture.rs,replay_diff.py}."""
 
 from __future__ import annotations
 
@@ -169,18 +169,15 @@ class IoctlCaptureTests(unittest.TestCase):
 
             subprocess.run(
                 [
-                    "gcc",
-                    "-shared",
-                    "-fPIC",
-                    "-O2",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
+                    os.environ.get("RUSTC", "rustc"),
+                    "--edition=2024",
+                    "--crate-type=cdylib",
+                    "-O",
+                    "-D",
+                    "warnings",
                     "-o",
                     str(so_path),
-                    str(ROOT / "tools" / "ioctl_capture" / "nv_ioctl_capture.c"),
-                    "-ldl",
-                    "-pthread",
+                    str(ROOT / "tools" / "ioctl_capture" / "nv_ioctl_capture.rs"),
                 ],
                 check=True,
             )
