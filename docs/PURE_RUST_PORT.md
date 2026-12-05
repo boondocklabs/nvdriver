@@ -16,7 +16,7 @@ core and Linux-facing layer on this one compiler version.
 The build still links C objects from `kernel-open/` into `nvidia_rs.ko`,
 `nvidia_rs_modeset.ko`, and `nvidia_rs_drm.ko`.
 The main C owners are `rmapi_node.c`, `gpu_owner.c`, `pci_adapter.c`,
-`uvm_node.c`, and the standalone modeset and DRM modules. These include
+and the standalone modeset and DRM modules. These include
 registration, file lifetime, locking, mmap, and hot-unplug behavior; they
 cannot be removed by changing Kbuild alone.
 
@@ -77,16 +77,14 @@ destruction joins the callback before releasing its owner. QEMU runs the native
 high resolution timer and the jiffy-based deferred event tests.
 
 UVM's coherent page and fault ring allocation, device references, and zeroed
-CPU storage now use kernel Rust. The physical page fallback still calls the
-existing Linux page allocation and PFN translation in the C UVM adapter.
+CPU storage now use kernel Rust.
 
 The UVM character device now registers and handles file lifetime, native and
 compat ioctls, user copies, mmap, and VMA close in Rust. The deferred-free
 and replayable-fault workers also use kernel Rust, including work item setup,
 delayed polling, and shutdown. The workers share the UVM lock with the
 character device and acquire RMAPI before UVM. The CPU DMA ledger lock, DMA
-map and unmap, and device detach now use Rust. The C UVM object still supplies
-Linux page translation, page references, and page insertion. QEMU exercises a
+map and unmap, and device detach now use Rust. QEMU exercises a
 cached mapping, GPU detach, remapping, and CPU teardown in both IRQ modes with
 and without IOMMU translation.
 
@@ -104,6 +102,13 @@ primitives, and sleeps via `schedule_timeout_interruptible(1)`. The EDU guest
 compares the exported context bits with Linux's predicates in process context,
 with local IRQs disabled, with bottom halves disabled, with preemption disabled,
 and in a hard IRQ. Other architectures retain the C adapter.
+
+Acer's x86-64 SPARSEMEM_VMEMMAP build now uses Rust for UVM and ROM
+direct-map translation, page allocation, VMA insertion, page-table stores, and
+DMA page references. A compound tail maps as the requested page while the
+reference is held on its head folio. The EDU guest compares physical addresses
+and references against Linux and verifies zeroing and single-width writes.
+Other memory models and page-debug configurations retain the Linux C adapter.
 
 ## RTX 2060 passthrough baseline
 
@@ -153,6 +158,9 @@ and one injected write-back restoration retry. The RTX 2060 run used
 The scheduling port repeated the UVM file, CUDA and 64-page managed-memory
 checks in `vfio-scheduling` with module SHA-256
 `2bdfcca1bc6c32190098ee2c060f46df1684dd47343be2b1bda1888e2ecbed6c`.
+The UVM page port repeated the UVM file, CUDA and 64-page managed-memory checks
+in `vfio-uvm-page` with module SHA-256
+`32463b6d4b58339287fdabedc2d050a5c860d3ca5baa540cddd2f9d8f9e35ad4`.
 Display, fan operation and sustained load still require separate tests.
 
 ## Migration order

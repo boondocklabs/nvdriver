@@ -20,7 +20,7 @@ cp "$ROOT/kernel-open/nvidia/event_work_adapter.h" "$ROOT/kernel-open/nvidia/eve
 cp "$ROOT/kernel-open/nvidia/software_manager_adapter.h" "$ROOT/kernel-open/nvidia/software_manager_native.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/rom_fw_adapter.h" "$ROOT/kernel-open/nvidia/rom_fw_native.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/rom_buffer.h" "$ROOT/kernel-open/nvidia/rom_native.rs" "$OUT/"
-cp "$ROOT/kernel-open/nvidia/rom_acpi_adapter.h" "$ROOT/kernel-open/nvidia/rom_acpi_native.rs" "$ROOT/kernel-open/nvidia/uvm_memory_native.rs" "$ROOT/kernel-open/nvidia/uvm_node.c" "$ROOT/kernel-open/nvidia/uvm_dma_native.rs" "$OUT/"
+cp "$ROOT/kernel-open/nvidia/rom_acpi_adapter.h" "$ROOT/kernel-open/nvidia/rom_acpi_native.rs" "$ROOT/kernel-open/nvidia/uvm_memory_native.rs" "$ROOT/kernel-open/nvidia/uvm_node.c" "$ROOT/kernel-open/nvidia/uvm_page_native.rs" "$ROOT/kernel-open/nvidia/uvm_dma_native.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/modeset_dma.rs" "$ROOT/kernel-open/nvidia-modeset/nv_rs_kms_abi.h" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/p2p_native.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/gpu_bridge.h" "$ROOT/kernel-open/nvidia/system_memory_bridge.h" "$ROOT/tests/vm/gpu_close_fault.c" "$OUT/"
@@ -75,7 +75,13 @@ objcopy --strip-debug --remove-section=.llvmbc --remove-section=.llvmcmd --remov
 cat > "$OUT/Makefile" <<'MAKEFILE'
 include $(src)/../../kernel-open/compat_probes.mk
 obj-m += nv_rs_edu_test.o
-nv_rs_edu_test-y := edu_adapter_test.o pci_adapter.o gsp_native.o dma_native.o irq_native.o clock_native.o modeset_dma.o p2p_native.o nano_timer_native.o event_work_native.o rom_native.o rom_acpi_native.o uvm_node.o uvm_memory_native.o uvm_dma_native.o rom_cpu_test.o scheduling_native.o thread_native.o thread_state_native.o rom_fw_native.o rom_fw_test.o fault_word_test.o gpu_owner.o gpu_close_fault.o memory_copy.o clock_store_native.o registry_native.o software_manager_native.o dmabuf_native.o rmapi_node.o rust_backing.o page_table_oracle.o
+nv_rs_edu_test-y := edu_adapter_test.o pci_adapter.o gsp_native.o dma_native.o irq_native.o clock_native.o modeset_dma.o p2p_native.o nano_timer_native.o event_work_native.o rom_native.o rom_acpi_native.o uvm_memory_native.o uvm_dma_native.o rom_cpu_test.o scheduling_native.o thread_native.o thread_state_native.o rom_fw_native.o rom_fw_test.o fault_word_test.o gpu_owner.o gpu_close_fault.o memory_copy.o clock_store_native.o registry_native.o software_manager_native.o dmabuf_native.o rmapi_node.o rust_backing.o page_table_oracle.o
+ifeq ($(CONFIG_X86_64)$(CONFIG_SPARSEMEM_VMEMMAP)$(filter y,$(CONFIG_DEBUG_PAGE_REF) $(CONFIG_DEBUG_VM) $(CONFIG_DEBUG_VIRTUAL)),yy)
+nv_rs_edu_test-y += uvm_page_native.o
+else
+nv_rs_edu_test-y += uvm_node.o
+endif
+RUSTFLAGS_uvm_page_native.o += --check-cfg='cfg(CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP)'
 ccflags-y += -DNV_RS_PCI_TEST_EDU -DNV_RS_ROM_FW_VM_FIXTURE -Dnv_rs_dma_context_close=nv_rs_dma_context_close_inner
 RUSTFLAGS_scheduling_native.o += --check-cfg='cfg(CONFIG_HAS_SEPARATE_PREEMPT_RESCHED_BITS, CONFIG_SMP, CONFIG_XEN_PV, CONFIG_MITIGATION_RETPOLINE, CONFIG_PREEMPT_RT)'
 RUSTFLAGS_dma_native.o += --cfg nv_rs_dma_guest --check-cfg='cfg(nv_rs_dma_guest)'

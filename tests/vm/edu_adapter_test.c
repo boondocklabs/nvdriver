@@ -51,6 +51,13 @@ void nv_rs_uvm_kvfree(void *ptr);
 extern void nv_rs_uvm_dma_lock_init(void);
 extern void nv_rs_uvm_drain_cpu_dma_ht(void);
 extern u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu);
+extern u64 nv_rs_uvm_cpu_to_phys(void *cpu);
+extern int nv_rs_uvm_alloc_pt_page(u64 *phys, void **cpu);
+extern void nv_rs_uvm_free_pt_page(void *cpu);
+extern void nv_rs_uvm_write32(void *cpu, u32 offset, u32 value);
+extern void nv_rs_uvm_write64(void *cpu, u32 offset, u64 value);
+extern struct page *nv_rs_uvm_dma_page_get(void *cpu);
+extern void nv_rs_uvm_dma_page_put(struct page *page);
 extern void nv_rs_uvm_unmap_cpu_dma(void *cpu);
 extern int nv_rs_uvm_alloc_pt_page_for_dev(void *, u64 *, void **);
 extern void nv_rs_uvm_free_pt_page_for_dev(void *, void *, u64);
@@ -887,37 +894,80 @@ static void clock_store_native_check(void)
  CHECK(nv_rs_clock_store_free(NULL)==-EWOULDBLOCK);
  local_irq_restore(flags);
 }
-static int uvm_dma_ledger_check(struct pci_dev *pdev)
+static int uvm_dma_ledger_page(struct pci_dev *pdev, void *cpu, struct page *head)
 {
  u32 gpu_id = ((u32)pci_domain_nr(pdev->bus) << 16) |
               ((u32)pdev->bus->number << 8) | PCI_SLOT(pdev->devfn);
- unsigned long cpu = __get_free_page(GFP_KERNEL);
- struct page *page;
  u64 first, cached, remapped;
+ struct page *exact;
  int rc = -EIO;
 
- if (!cpu)
-     return -ENOMEM;
- page = virt_to_page(cpu);
- first = nv_rs_uvm_cpu_to_dma(gpu_id, (void *)cpu);
- cached = nv_rs_uvm_cpu_to_dma(gpu_id, (void *)cpu);
- if (!first || first != cached || page_ref_count(page) != 2)
+ exact = nv_rs_uvm_dma_page_get(cpu);
+ if (exact != virt_to_page(cpu) || page_ref_count(head) != 2) {
+     nv_rs_uvm_dma_page_put(exact);
+     return -EIO;
+ }
+ nv_rs_uvm_dma_page_put(exact);
+ if (page_ref_count(head) != 1)
+     return -EIO;
+
+ first = nv_rs_uvm_cpu_to_dma(gpu_id, cpu);
+ cached = nv_rs_uvm_cpu_to_dma(gpu_id, cpu);
+ if (!first || first != cached || page_ref_count(head) != 2)
      goto out;
 
  nv_rs_uvm_unmap_gpu_dev(&pdev->dev);
- if (page_ref_count(page) != 1)
+ if (page_ref_count(head) != 1)
      goto out;
 
- remapped = nv_rs_uvm_cpu_to_dma(gpu_id, (void *)cpu);
- if (!remapped || page_ref_count(page) != 2)
+ remapped = nv_rs_uvm_cpu_to_dma(gpu_id, cpu);
+ if (!remapped || page_ref_count(head) != 2)
      goto out;
 
- nv_rs_uvm_unmap_cpu_dma((void *)cpu);
- if (page_ref_count(page) == 1)
+ nv_rs_uvm_unmap_cpu_dma(cpu);
+ if (page_ref_count(head) == 1)
      rc = 0;
 out:
- nv_rs_uvm_unmap_cpu_dma((void *)cpu);
- free_page(cpu);
+ nv_rs_uvm_unmap_cpu_dma(cpu);
+ return rc;
+}
+
+static int uvm_dma_ledger_check(struct pci_dev *pdev)
+{
+ void *cpu;
+ u8 *bytes;
+ u64 phys;
+ struct page *compound;
+ int rc;
+
+ rc = nv_rs_uvm_alloc_pt_page(&phys, &cpu);
+ if (rc)
+     return rc;
+ bytes = cpu;
+ if (phys != page_to_phys(virt_to_page(cpu)) ||
+     phys != nv_rs_uvm_cpu_to_phys(bytes + 1) || memchr_inv(cpu, 0, PAGE_SIZE)) {
+     nv_rs_uvm_free_pt_page(cpu);
+     return -EIO;
+ }
+ nv_rs_uvm_write32(cpu, 1, 0x01234567);
+ nv_rs_uvm_write64(cpu, PAGE_SIZE - sizeof(u64), 0xfedcba9876543210ULL);
+ nv_rs_uvm_write32(cpu, PAGE_SIZE - 1, 0);
+ if (get_unaligned_le32(bytes + 1) != 0x01234567 ||
+     get_unaligned_le64(bytes + PAGE_SIZE - sizeof(u64)) != 0xfedcba9876543210ULL) {
+     nv_rs_uvm_free_pt_page(cpu);
+     return -EIO;
+ }
+ rc = uvm_dma_ledger_page(pdev, cpu, virt_to_page(cpu));
+ nv_rs_uvm_free_pt_page(cpu);
+ if (rc)
+     return rc;
+
+ /* Map the tail while proving that references stay on the compound head. */
+ compound = alloc_pages(GFP_KERNEL | __GFP_COMP, 1);
+ if (!compound)
+     return -ENOMEM;
+ rc = uvm_dma_ledger_page(pdev, page_address(compound + 1), compound);
+ __free_pages(compound, 1);
  if (!rc)
      pr_info("NV_RS_VM_UVM_DMA_LEDGER_OK\n");
  else
