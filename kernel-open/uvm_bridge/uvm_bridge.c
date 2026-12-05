@@ -102,7 +102,6 @@ extern u32 nv_rs_uvm_iface_access_bits_buf_dump(u64 device, u64 handle, u32 *cou
 extern u32 nv_rs_uvm_iface_register_uvm_events(size_t cookie);
 extern void nv_rs_uvm_iface_deregister_uvm_events(void);
 
-static UvmPmaStatistics g_pma_stats;
 static bool debug_trace;
 module_param(debug_trace, bool, 0644);
 #define UVM_TRACE(fmt, ...) do { if (debug_trace) pr_info("uvm_bridge: " fmt "\n", ##__VA_ARGS__); } while (0)
@@ -551,26 +550,6 @@ void nvUvmInterfaceUnregisterGpu(const NvProcessorUuid *gpuUuid)
 }
 EXPORT_SYMBOL(nvUvmInterfaceUnregisterGpu);
 
-NV_STATUS nvUvmInterfaceSessionCreate(uvmGpuSessionHandle *session, UvmPlatformInfo *platformInfo)
-{
-	u64 h = 0;
-	NV_STATUS st;
-
-	if (!session || !platformInfo)
-		return NV_ERR_INVALID_ARGUMENT;
-	st = nv_rs_uvm_iface_session_create(&h, platformInfo);
-	if (st == NV_OK)
-		*session = (uvmGpuSessionHandle)u2h(h);
-	return st;
-}
-EXPORT_SYMBOL(nvUvmInterfaceSessionCreate);
-
-NV_STATUS nvUvmInterfaceSessionDestroy(uvmGpuSessionHandle session)
-{
-	return nv_rs_uvm_iface_session_destroy(h2u(session));
-}
-EXPORT_SYMBOL(nvUvmInterfaceSessionDestroy);
-
 NV_STATUS nvUvmInterfaceDeviceCreate(uvmGpuSessionHandle session,
 				     const UvmGpuInfo *pGpuInfo,
 				     const NvProcessorUuid *gpuUuid,
@@ -734,93 +713,12 @@ NV_STATUS nvUvmInterfaceMemoryAllocSys(uvmGpuAddressSpaceHandle vaSpace,
 }
 EXPORT_SYMBOL(nvUvmInterfaceMemoryAllocSys);
 
-NV_STATUS nvUvmInterfaceGetP2PCaps(uvmGpuDeviceHandle device1,
-				   uvmGpuDeviceHandle device2,
-				   UvmGpuP2PCapsParams *p2pCapsParams)
-{
-	return nv_rs_uvm_iface_get_p2p_caps(h2u(device1), h2u(device2), p2pCapsParams);
-}
-EXPORT_SYMBOL(nvUvmInterfaceGetP2PCaps);
-
-NV_STATUS nvUvmInterfaceGetPmaObject(uvmGpuDeviceHandle device,
-				     void **pPma,
-				     const UvmPmaStatistics **pPmaPubStats)
-{
-	u64 pma = 0;
-	NV_STATUS st;
-
-	if (!pPma || !pPmaPubStats)
-		return NV_ERR_INVALID_ARGUMENT;
-	st = nv_rs_uvm_iface_get_pma_object(h2u(device), &pma);
-	if (st == NV_OK) {
-		*pPma = u2h(pma);
-		*pPmaPubStats = &g_pma_stats;
-	}
-	return st;
-}
-EXPORT_SYMBOL(nvUvmInterfaceGetPmaObject);
-
-NV_STATUS nvUvmInterfacePmaRegisterEvictionCallbacks(void *pPma,
-						     uvmPmaEvictPagesCallback evictPages,
-						     uvmPmaEvictRangeCallback evictRange,
-						     void *callbackData)
-{
-	(void)pPma;
-	(void)evictRange;
-	(void)callbackData;
-	return nv_rs_uvm_iface_pma_register_eviction_callbacks((size_t)(uintptr_t)evictPages);
-}
-EXPORT_SYMBOL(nvUvmInterfacePmaRegisterEvictionCallbacks);
-
-void nvUvmInterfacePmaUnregisterEvictionCallbacks(void *pPma)
-{
-	(void)pPma;
-	nv_rs_uvm_iface_pma_unregister_eviction_callbacks();
-}
-EXPORT_SYMBOL(nvUvmInterfacePmaUnregisterEvictionCallbacks);
-
-NV_STATUS nvUvmInterfacePmaAllocPages(void *pPma,
-				      NvLength pageCount,
-				      NvU64 pageSize,
-				      UvmPmaAllocationOptions *pPmaAllocOptions,
-				      NvU64 *pPages)
-{
-	NV_STATUS st = nv_rs_uvm_iface_pma_alloc_pages(h2u(pPma), pageSize, pPages, (size_t)pageCount);
-
-	if (st == NV_OK && pPmaAllocOptions)
-		pPmaAllocOptions->numPagesAllocated = pageCount;
-	return st;
-}
-EXPORT_SYMBOL(nvUvmInterfacePmaAllocPages);
-
-NV_STATUS nvUvmInterfacePmaPinPages(void *pPma,
-				    NvU64 *pPages,
-				    NvLength pageCount,
-				    NvU64 pageSize,
-				    NvU32 flags)
-{
-	(void)flags;
-	return nv_rs_uvm_iface_pma_pin_pages(h2u(pPma), pPages, (size_t)pageCount, pageSize);
-}
-EXPORT_SYMBOL(nvUvmInterfacePmaPinPages);
-
 void nvUvmInterfaceMemoryFree(uvmGpuAddressSpaceHandle vaSpace, UvmGpuPointer gpuPointer)
 {
 	bridge_mem_remove(h2u(vaSpace), gpuPointer);
 	nv_rs_uvm_iface_memory_free(h2u(vaSpace), gpuPointer);
 }
 EXPORT_SYMBOL(nvUvmInterfaceMemoryFree);
-
-void nvUvmInterfacePmaFreePages(void *pPma,
-				NvU64 *pPages,
-				NvLength pageCount,
-				NvU64 pageSize,
-				NvU32 flags)
-{
-	(void)flags;
-	(void)nv_rs_uvm_iface_pma_free_pages(h2u(pPma), pPages, (size_t)pageCount, pageSize);
-}
-EXPORT_SYMBOL(nvUvmInterfacePmaFreePages);
 
 NV_STATUS nvUvmInterfaceMemoryCpuMap(uvmGpuAddressSpaceHandle vaSpace,
 				     UvmGpuPointer gpuPointer,
@@ -843,12 +741,6 @@ NV_STATUS nvUvmInterfaceMemoryCpuMap(uvmGpuAddressSpaceHandle vaSpace,
 	return st;
 }
 EXPORT_SYMBOL(nvUvmInterfaceMemoryCpuMap);
-
-void nvUvmInterfaceMemoryCpuUnMap(uvmGpuAddressSpaceHandle vaSpace, void *cpuPtr)
-{
-	(void)nv_rs_uvm_iface_memory_cpu_unmap(h2u(vaSpace), h2u(cpuPtr));
-}
-EXPORT_SYMBOL(nvUvmInterfaceMemoryCpuUnMap);
 
 NV_STATUS nvUvmInterfaceTsgAllocate(uvmGpuAddressSpaceHandle vaSpace,
 				    const UvmGpuTsgAllocParams *allocParams,
@@ -959,34 +851,6 @@ void nvUvmInterfaceChannelDestroy(uvmGpuChannelHandle channel)
 }
 EXPORT_SYMBOL(nvUvmInterfaceChannelDestroy);
 
-NV_STATUS nvUvmInterfaceQueryCaps(uvmGpuDeviceHandle device, UvmGpuCaps *caps)
-{
-	return nv_rs_uvm_iface_query_caps(h2u(device), caps);
-}
-EXPORT_SYMBOL(nvUvmInterfaceQueryCaps);
-
-NV_STATUS nvUvmInterfaceQueryCopyEnginesCaps(uvmGpuDeviceHandle device, UvmGpuCopyEnginesCaps *caps)
-{
-	return nv_rs_uvm_iface_query_copy_engines_caps(h2u(device), caps);
-}
-EXPORT_SYMBOL(nvUvmInterfaceQueryCopyEnginesCaps);
-
-NV_STATUS nvUvmInterfaceGetGpuInfo(const NvProcessorUuid *gpuUuid,
-				   const UvmGpuClientInfo *pGpuClientInfo,
-				   UvmGpuInfo *pGpuInfo)
-{
-	if (!gpuUuid || !pGpuClientInfo || !pGpuInfo)
-		return NV_ERR_INVALID_ARGUMENT;
-	return nv_rs_uvm_iface_get_gpu_info(gpuUuid->uuid, pGpuClientInfo, pGpuInfo);
-}
-EXPORT_SYMBOL(nvUvmInterfaceGetGpuInfo);
-
-NV_STATUS nvUvmInterfaceServiceDeviceInterruptsRM(uvmGpuDeviceHandle device)
-{
-	return nv_rs_uvm_iface_service_device_interrupts_rm(h2u(device));
-}
-EXPORT_SYMBOL(nvUvmInterfaceServiceDeviceInterruptsRM);
-
 NV_STATUS nvUvmInterfaceSetPageDirectory(uvmGpuAddressSpaceHandle vaSpace,
 					 NvU64 physAddress,
 					 unsigned numEntries,
@@ -1002,23 +866,6 @@ NV_STATUS nvUvmInterfaceSetPageDirectory(uvmGpuAddressSpaceHandle vaSpace,
 	return st;
 }
 EXPORT_SYMBOL(nvUvmInterfaceSetPageDirectory);
-
-NV_STATUS nvUvmInterfaceUnsetPageDirectory(uvmGpuAddressSpaceHandle vaSpace)
-{
-	return nv_rs_uvm_iface_unset_page_directory(h2u(vaSpace));
-}
-EXPORT_SYMBOL(nvUvmInterfaceUnsetPageDirectory);
-
-NV_STATUS nvUvmInterfaceDupAllocation(uvmGpuAddressSpaceHandle srcVaSpace,
-				      NvU64 srcAddress,
-				      uvmGpuAddressSpaceHandle dstVaSpace,
-				      NvU64 dstVaAlignment,
-				      NvU64 *dstAddress)
-{
-	return nv_rs_uvm_iface_dup_allocation(h2u(srcVaSpace), srcAddress, h2u(dstVaSpace),
-					      dstVaAlignment, dstAddress);
-}
-EXPORT_SYMBOL(nvUvmInterfaceDupAllocation);
 
 NV_STATUS nvUvmInterfaceDupMemory(uvmGpuDeviceHandle device,
 				  NvHandle hClient,
@@ -1055,30 +902,6 @@ NV_STATUS nvUvmInterfaceDupMemory(uvmGpuDeviceHandle device,
 	return st;
 }
 EXPORT_SYMBOL(nvUvmInterfaceDupMemory);
-
-NV_STATUS nvUvmInterfaceFreeDupedHandle(uvmGpuDeviceHandle device, NvHandle hPhysHandle)
-{
-	return nv_rs_uvm_iface_free_duped_handle(h2u(device), hPhysHandle);
-}
-EXPORT_SYMBOL(nvUvmInterfaceFreeDupedHandle);
-
-NV_STATUS nvUvmInterfaceGetFbInfo(uvmGpuDeviceHandle device, UvmGpuFbInfo *fbInfo)
-{
-	return nv_rs_uvm_iface_get_fb_info(h2u(device), fbInfo);
-}
-EXPORT_SYMBOL(nvUvmInterfaceGetFbInfo);
-
-NV_STATUS nvUvmInterfaceGetEccInfo(uvmGpuDeviceHandle device, UvmGpuEccInfo *eccInfo)
-{
-	return nv_rs_uvm_iface_get_ecc_info(h2u(device), eccInfo);
-}
-EXPORT_SYMBOL(nvUvmInterfaceGetEccInfo);
-
-NV_STATUS nvUvmInterfaceOwnPageFaultIntr(uvmGpuDeviceHandle device, NvBool bOwnInterrupts)
-{
-	return nv_rs_uvm_iface_own_page_fault_intr(h2u(device), !!bOwnInterrupts);
-}
-EXPORT_SYMBOL(nvUvmInterfaceOwnPageFaultIntr);
 
 NV_STATUS nvUvmInterfaceInitFaultInfo(uvmGpuDeviceHandle device, UvmGpuFaultInfo *pFaultInfo)
 {
@@ -1119,15 +942,6 @@ NV_STATUS nvUvmInterfaceInitFaultInfo(uvmGpuDeviceHandle device, UvmGpuFaultInfo
 }
 EXPORT_SYMBOL(nvUvmInterfaceInitFaultInfo);
 
-NV_STATUS nvUvmInterfaceInitAccessCntrInfo(uvmGpuDeviceHandle device,
-					   UvmGpuAccessCntrInfo *pAccessCntrInfo,
-					   NvU32 accessCntrIndex)
-{
-	(void)accessCntrIndex;
-	return nv_rs_uvm_iface_init_access_cntr_info(h2u(device), pAccessCntrInfo);
-}
-EXPORT_SYMBOL(nvUvmInterfaceInitAccessCntrInfo);
-
 NV_STATUS nvUvmInterfaceEnableAccessCntr(uvmGpuDeviceHandle device,
 					 UvmGpuAccessCntrInfo *pAccessCntrInfo,
 					 const UvmGpuAccessCntrConfig *pAccessCntrConfig)
@@ -1139,13 +953,6 @@ NV_STATUS nvUvmInterfaceEnableAccessCntr(uvmGpuDeviceHandle device,
 						  pAccessCntrConfig);
 }
 EXPORT_SYMBOL(nvUvmInterfaceEnableAccessCntr);
-
-NV_STATUS nvUvmInterfaceDestroyFaultInfo(uvmGpuDeviceHandle device, UvmGpuFaultInfo *pFaultInfo)
-{
-	(void)pFaultInfo;
-	return nv_rs_uvm_iface_destroy_fault_info(h2u(device));
-}
-EXPORT_SYMBOL(nvUvmInterfaceDestroyFaultInfo);
 
 NV_STATUS nvUvmInterfaceHasPendingNonReplayableFaults(UvmGpuFaultInfo *pFaultInfo,
 						      NvBool *hasPendingFaults)
@@ -1289,26 +1096,6 @@ void nvUvmInterfaceDeRegisterUvmEvents(void)
 }
 EXPORT_SYMBOL(nvUvmInterfaceDeRegisterUvmEvents);
 
-NV_STATUS nvUvmInterfaceGetNvlinkInfo(uvmGpuDeviceHandle device, UvmGpuNvlinkInfo *nvlinkInfo)
-{
-	return nv_rs_uvm_iface_get_nvlink_info(h2u(device), nvlinkInfo);
-}
-EXPORT_SYMBOL(nvUvmInterfaceGetNvlinkInfo);
-
-NV_STATUS nvUvmInterfaceP2pObjectCreate(uvmGpuDeviceHandle device1,
-					uvmGpuDeviceHandle device2,
-					NvHandle *hP2pObject)
-{
-	return nv_rs_uvm_iface_p2p_object_create(h2u(device1), h2u(device2), hP2pObject);
-}
-EXPORT_SYMBOL(nvUvmInterfaceP2pObjectCreate);
-
-void nvUvmInterfaceP2pObjectDestroy(uvmGpuSessionHandle session, NvHandle hP2pObject)
-{
-	(void)nv_rs_uvm_iface_p2p_object_destroy(h2u(session), hP2pObject);
-}
-EXPORT_SYMBOL(nvUvmInterfaceP2pObjectDestroy);
-
 NV_STATUS nvUvmInterfaceGetExternalAllocPtes(uvmGpuAddressSpaceHandle vaSpace,
 					     NvHandle hDupedMemory,
 					     NvU64 offset,
@@ -1436,18 +1223,6 @@ NV_STATUS nvUvmInterfaceBindChannelResources(void *retainedChannel,
 }
 EXPORT_SYMBOL(nvUvmInterfaceBindChannelResources);
 
-void nvUvmInterfaceReleaseChannel(void *retainedChannel)
-{
-	(void)nv_rs_uvm_iface_release_channel(h2u(retainedChannel));
-}
-EXPORT_SYMBOL(nvUvmInterfaceReleaseChannel);
-
-void nvUvmInterfaceStopChannel(void *retainedChannel, NvBool bImmediate)
-{
-	(void)nv_rs_uvm_iface_stop_channel(h2u(retainedChannel), !!bImmediate);
-}
-EXPORT_SYMBOL(nvUvmInterfaceStopChannel);
-
 NV_STATUS nvUvmInterfaceGetChannelResourcePtes(uvmGpuAddressSpaceHandle vaSpace,
 					       NvP64 resourceDescriptor,
 					       NvU64 offset,
@@ -1477,13 +1252,6 @@ NV_STATUS nvUvmInterfaceGetChannelResourcePtes(uvmGpuAddressSpaceHandle vaSpace,
 }
 EXPORT_SYMBOL(nvUvmInterfaceGetChannelResourcePtes);
 
-NV_STATUS nvUvmInterfaceReportNonReplayableFault(uvmGpuDeviceHandle device, const void *pFaultPacket)
-{
-	(void)pFaultPacket;
-	return nv_rs_uvm_iface_report_non_replayable_fault(h2u(device));
-}
-EXPORT_SYMBOL(nvUvmInterfaceReportNonReplayableFault);
-
 NV_STATUS nvUvmInterfacePagingChannelAllocate(uvmGpuDeviceHandle device,
 					      const UvmGpuPagingChannelAllocParams *allocParams,
 					      UvmGpuPagingChannelHandle *channel,
@@ -1502,6 +1270,241 @@ NV_STATUS nvUvmInterfacePagingChannelAllocate(uvmGpuDeviceHandle device,
 	return st;
 }
 EXPORT_SYMBOL(nvUvmInterfacePagingChannelAllocate);
+
+#ifndef NV_RS_UVM_RUST_LEAF
+/* Forwarders for kernels that require C compiler instrumentation. */
+static UvmPmaStatistics g_pma_stats;
+
+NV_STATUS nvUvmInterfaceSessionCreate(uvmGpuSessionHandle *session, UvmPlatformInfo *platformInfo)
+{
+	u64 h = 0;
+	NV_STATUS st;
+
+	if (!session || !platformInfo)
+		return NV_ERR_INVALID_ARGUMENT;
+	st = nv_rs_uvm_iface_session_create(&h, platformInfo);
+	if (st == NV_OK)
+		*session = (uvmGpuSessionHandle)u2h(h);
+	return st;
+}
+EXPORT_SYMBOL(nvUvmInterfaceSessionCreate);
+
+NV_STATUS nvUvmInterfaceSessionDestroy(uvmGpuSessionHandle session)
+{
+	return nv_rs_uvm_iface_session_destroy(h2u(session));
+}
+EXPORT_SYMBOL(nvUvmInterfaceSessionDestroy);
+
+NV_STATUS nvUvmInterfaceGetP2PCaps(uvmGpuDeviceHandle device1,
+				   uvmGpuDeviceHandle device2,
+				   UvmGpuP2PCapsParams *p2pCapsParams)
+{
+	return nv_rs_uvm_iface_get_p2p_caps(h2u(device1), h2u(device2), p2pCapsParams);
+}
+EXPORT_SYMBOL(nvUvmInterfaceGetP2PCaps);
+
+NV_STATUS nvUvmInterfaceGetPmaObject(uvmGpuDeviceHandle device,
+				     void **pPma,
+				     const UvmPmaStatistics **pPmaPubStats)
+{
+	u64 pma = 0;
+	NV_STATUS st;
+
+	if (!pPma || !pPmaPubStats)
+		return NV_ERR_INVALID_ARGUMENT;
+	st = nv_rs_uvm_iface_get_pma_object(h2u(device), &pma);
+	if (st == NV_OK) {
+		*pPma = u2h(pma);
+		*pPmaPubStats = &g_pma_stats;
+	}
+	return st;
+}
+EXPORT_SYMBOL(nvUvmInterfaceGetPmaObject);
+
+NV_STATUS nvUvmInterfacePmaRegisterEvictionCallbacks(void *pPma,
+						     uvmPmaEvictPagesCallback evictPages,
+						     uvmPmaEvictRangeCallback evictRange,
+						     void *callbackData)
+{
+	(void)pPma;
+	(void)evictRange;
+	(void)callbackData;
+	return nv_rs_uvm_iface_pma_register_eviction_callbacks((size_t)(uintptr_t)evictPages);
+}
+EXPORT_SYMBOL(nvUvmInterfacePmaRegisterEvictionCallbacks);
+
+void nvUvmInterfacePmaUnregisterEvictionCallbacks(void *pPma)
+{
+	(void)pPma;
+	nv_rs_uvm_iface_pma_unregister_eviction_callbacks();
+}
+EXPORT_SYMBOL(nvUvmInterfacePmaUnregisterEvictionCallbacks);
+
+NV_STATUS nvUvmInterfacePmaAllocPages(void *pPma,
+				      NvLength pageCount,
+				      NvU64 pageSize,
+				      UvmPmaAllocationOptions *pPmaAllocOptions,
+				      NvU64 *pPages)
+{
+	NV_STATUS st = nv_rs_uvm_iface_pma_alloc_pages(h2u(pPma), pageSize, pPages, (size_t)pageCount);
+
+	if (st == NV_OK && pPmaAllocOptions)
+		pPmaAllocOptions->numPagesAllocated = pageCount;
+	return st;
+}
+EXPORT_SYMBOL(nvUvmInterfacePmaAllocPages);
+
+NV_STATUS nvUvmInterfacePmaPinPages(void *pPma,
+				    NvU64 *pPages,
+				    NvLength pageCount,
+				    NvU64 pageSize,
+				    NvU32 flags)
+{
+	(void)flags;
+	return nv_rs_uvm_iface_pma_pin_pages(h2u(pPma), pPages, (size_t)pageCount, pageSize);
+}
+EXPORT_SYMBOL(nvUvmInterfacePmaPinPages);
+
+void nvUvmInterfacePmaFreePages(void *pPma,
+				NvU64 *pPages,
+				NvLength pageCount,
+				NvU64 pageSize,
+				NvU32 flags)
+{
+	(void)flags;
+	(void)nv_rs_uvm_iface_pma_free_pages(h2u(pPma), pPages, (size_t)pageCount, pageSize);
+}
+EXPORT_SYMBOL(nvUvmInterfacePmaFreePages);
+
+void nvUvmInterfaceMemoryCpuUnMap(uvmGpuAddressSpaceHandle vaSpace, void *cpuPtr)
+{
+	(void)nv_rs_uvm_iface_memory_cpu_unmap(h2u(vaSpace), h2u(cpuPtr));
+}
+EXPORT_SYMBOL(nvUvmInterfaceMemoryCpuUnMap);
+
+NV_STATUS nvUvmInterfaceQueryCaps(uvmGpuDeviceHandle device, UvmGpuCaps *caps)
+{
+	return nv_rs_uvm_iface_query_caps(h2u(device), caps);
+}
+EXPORT_SYMBOL(nvUvmInterfaceQueryCaps);
+
+NV_STATUS nvUvmInterfaceQueryCopyEnginesCaps(uvmGpuDeviceHandle device, UvmGpuCopyEnginesCaps *caps)
+{
+	return nv_rs_uvm_iface_query_copy_engines_caps(h2u(device), caps);
+}
+EXPORT_SYMBOL(nvUvmInterfaceQueryCopyEnginesCaps);
+
+NV_STATUS nvUvmInterfaceGetGpuInfo(const NvProcessorUuid *gpuUuid,
+				   const UvmGpuClientInfo *pGpuClientInfo,
+				   UvmGpuInfo *pGpuInfo)
+{
+	if (!gpuUuid || !pGpuClientInfo || !pGpuInfo)
+		return NV_ERR_INVALID_ARGUMENT;
+	return nv_rs_uvm_iface_get_gpu_info(gpuUuid->uuid, pGpuClientInfo, pGpuInfo);
+}
+EXPORT_SYMBOL(nvUvmInterfaceGetGpuInfo);
+
+NV_STATUS nvUvmInterfaceServiceDeviceInterruptsRM(uvmGpuDeviceHandle device)
+{
+	return nv_rs_uvm_iface_service_device_interrupts_rm(h2u(device));
+}
+EXPORT_SYMBOL(nvUvmInterfaceServiceDeviceInterruptsRM);
+
+NV_STATUS nvUvmInterfaceUnsetPageDirectory(uvmGpuAddressSpaceHandle vaSpace)
+{
+	return nv_rs_uvm_iface_unset_page_directory(h2u(vaSpace));
+}
+EXPORT_SYMBOL(nvUvmInterfaceUnsetPageDirectory);
+
+NV_STATUS nvUvmInterfaceDupAllocation(uvmGpuAddressSpaceHandle srcVaSpace,
+				      NvU64 srcAddress,
+				      uvmGpuAddressSpaceHandle dstVaSpace,
+				      NvU64 dstVaAlignment,
+				      NvU64 *dstAddress)
+{
+	return nv_rs_uvm_iface_dup_allocation(h2u(srcVaSpace), srcAddress, h2u(dstVaSpace),
+					      dstVaAlignment, dstAddress);
+}
+EXPORT_SYMBOL(nvUvmInterfaceDupAllocation);
+
+NV_STATUS nvUvmInterfaceFreeDupedHandle(uvmGpuDeviceHandle device, NvHandle hPhysHandle)
+{
+	return nv_rs_uvm_iface_free_duped_handle(h2u(device), hPhysHandle);
+}
+EXPORT_SYMBOL(nvUvmInterfaceFreeDupedHandle);
+
+NV_STATUS nvUvmInterfaceGetFbInfo(uvmGpuDeviceHandle device, UvmGpuFbInfo *fbInfo)
+{
+	return nv_rs_uvm_iface_get_fb_info(h2u(device), fbInfo);
+}
+EXPORT_SYMBOL(nvUvmInterfaceGetFbInfo);
+
+NV_STATUS nvUvmInterfaceGetEccInfo(uvmGpuDeviceHandle device, UvmGpuEccInfo *eccInfo)
+{
+	return nv_rs_uvm_iface_get_ecc_info(h2u(device), eccInfo);
+}
+EXPORT_SYMBOL(nvUvmInterfaceGetEccInfo);
+
+NV_STATUS nvUvmInterfaceOwnPageFaultIntr(uvmGpuDeviceHandle device, NvBool bOwnInterrupts)
+{
+	return nv_rs_uvm_iface_own_page_fault_intr(h2u(device), !!bOwnInterrupts);
+}
+EXPORT_SYMBOL(nvUvmInterfaceOwnPageFaultIntr);
+
+NV_STATUS nvUvmInterfaceInitAccessCntrInfo(uvmGpuDeviceHandle device,
+					   UvmGpuAccessCntrInfo *pAccessCntrInfo,
+					   NvU32 accessCntrIndex)
+{
+	(void)accessCntrIndex;
+	return nv_rs_uvm_iface_init_access_cntr_info(h2u(device), pAccessCntrInfo);
+}
+EXPORT_SYMBOL(nvUvmInterfaceInitAccessCntrInfo);
+
+NV_STATUS nvUvmInterfaceDestroyFaultInfo(uvmGpuDeviceHandle device, UvmGpuFaultInfo *pFaultInfo)
+{
+	(void)pFaultInfo;
+	return nv_rs_uvm_iface_destroy_fault_info(h2u(device));
+}
+EXPORT_SYMBOL(nvUvmInterfaceDestroyFaultInfo);
+
+NV_STATUS nvUvmInterfaceGetNvlinkInfo(uvmGpuDeviceHandle device, UvmGpuNvlinkInfo *nvlinkInfo)
+{
+	return nv_rs_uvm_iface_get_nvlink_info(h2u(device), nvlinkInfo);
+}
+EXPORT_SYMBOL(nvUvmInterfaceGetNvlinkInfo);
+
+NV_STATUS nvUvmInterfaceP2pObjectCreate(uvmGpuDeviceHandle device1,
+					uvmGpuDeviceHandle device2,
+					NvHandle *hP2pObject)
+{
+	return nv_rs_uvm_iface_p2p_object_create(h2u(device1), h2u(device2), hP2pObject);
+}
+EXPORT_SYMBOL(nvUvmInterfaceP2pObjectCreate);
+
+void nvUvmInterfaceP2pObjectDestroy(uvmGpuSessionHandle session, NvHandle hP2pObject)
+{
+	(void)nv_rs_uvm_iface_p2p_object_destroy(h2u(session), hP2pObject);
+}
+EXPORT_SYMBOL(nvUvmInterfaceP2pObjectDestroy);
+
+void nvUvmInterfaceReleaseChannel(void *retainedChannel)
+{
+	(void)nv_rs_uvm_iface_release_channel(h2u(retainedChannel));
+}
+EXPORT_SYMBOL(nvUvmInterfaceReleaseChannel);
+
+void nvUvmInterfaceStopChannel(void *retainedChannel, NvBool bImmediate)
+{
+	(void)nv_rs_uvm_iface_stop_channel(h2u(retainedChannel), !!bImmediate);
+}
+EXPORT_SYMBOL(nvUvmInterfaceStopChannel);
+
+NV_STATUS nvUvmInterfaceReportNonReplayableFault(uvmGpuDeviceHandle device, const void *pFaultPacket)
+{
+	(void)pFaultPacket;
+	return nv_rs_uvm_iface_report_non_replayable_fault(h2u(device));
+}
+EXPORT_SYMBOL(nvUvmInterfaceReportNonReplayableFault);
 
 void nvUvmInterfacePagingChannelDestroy(UvmGpuPagingChannelHandle channel)
 {
@@ -1698,6 +1701,7 @@ NV_STATUS nvUvmInterfaceCslLogEncryption(UvmCslContext *uvmCslContext,
 	return nv_rs_uvm_iface_csl_log_encryption(h2u(uvmCslContext->ctx), bufferSize);
 }
 EXPORT_SYMBOL(nvUvmInterfaceCslLogEncryption);
+#endif
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
 /* Stock 580.178.04+ exports nv_vma_start_write() from nvidia.ko when the kernel's

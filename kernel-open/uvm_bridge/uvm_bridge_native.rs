@@ -3,55 +3,9 @@
 
 use kernel::prelude::*;
 
-#[allow(
-    dead_code,
-    improper_ctypes,
-    non_camel_case_types,
-    non_snake_case,
-    non_upper_case_globals,
-    unreachable_pub,
-    unsafe_op_in_unsafe_fn
-)]
-mod abi {
-    use kernel::bindings::pci_dev;
-    include!(env!("NV_RS_UVM_BINDINGS"));
-}
-
-macro_rules! export_uvm_symbol {
-    ($name:ident) => {
-        core::arch::global_asm!(concat!(
-            ".pushsection .export_symbol,\"a\"\n",
-            ".balign 8\n",
-            "__export_symbol_",
-            stringify!($name),
-            ":\n",
-            ".asciz \"\"\n",
-            ".ascii \"\\0\"\n",
-            ".balign 8\n",
-            ".quad ",
-            stringify!($name),
-            "\n",
-            ".popsection\n",
-        ));
-    };
-}
-
-macro_rules! uvm_abi {
-    (fn $name:ident($($parameter:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block) => {
-        const _: unsafe extern "C" fn($($ty),*) $(-> $ret)? = abi::$name;
-        #[no_mangle]
-        unsafe extern "C" fn $name($($parameter: $ty),*) $(-> $ret)? $body
-        export_uvm_symbol!($name);
-    };
-}
-
-fn handle<T>(pointer: *const T) -> u64 {
-    pointer.expose_provenance() as u64
-}
-
-fn pointer<T>(handle: u64) -> *mut T {
-    core::ptr::with_exposed_provenance_mut(handle as usize)
-}
+#[macro_use]
+mod uvm_exports;
+use uvm_exports::{abi, handle, pointer};
 
 static mut DEBUG_TRACE: bool = false;
 

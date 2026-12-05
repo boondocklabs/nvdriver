@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: MIT
+//! Stock UVM declarations, handle conversion, and Linux symbol exports.
+
+#[allow(
+    dead_code,
+    improper_ctypes,
+    non_camel_case_types,
+    non_snake_case,
+    non_upper_case_globals,
+    unreachable_pub,
+    unsafe_op_in_unsafe_fn
+)]
+pub(super) mod abi {
+    #[cfg(not(nv_rs_uvm_leaf_standalone))]
+    use kernel::bindings::pci_dev;
+    include!(env!("NV_RS_UVM_BINDINGS"));
+}
+
+#[cfg(not(nv_rs_bridge_classic_exports))]
+macro_rules! export_uvm_symbol {
+    ($name:ident) => {
+        core::arch::global_asm!(concat!(
+            ".pushsection .export_symbol,\"a\"\n",
+            ".balign 8\n",
+            "__export_symbol_",
+            stringify!($name),
+            ":\n",
+            ".asciz \"\"\n",
+            ".ascii \"\\0\"\n",
+            ".balign 8\n",
+            ".quad ",
+            stringify!($name),
+            "\n",
+            ".popsection\n",
+        ));
+    };
+}
+
+#[cfg(nv_rs_bridge_classic_exports)]
+macro_rules! export_uvm_symbol {
+    ($name:ident) => {
+        core::arch::global_asm!(concat!(
+            ".pushsection __ksymtab_strings,\"aMS\",%progbits,1\n",
+            "__kstrtab_",
+            stringify!($name),
+            ":\n",
+            ".asciz \"",
+            stringify!($name),
+            "\"\n",
+            "__kstrtabns_",
+            stringify!($name),
+            ":\n",
+            ".asciz \"\"\n",
+            ".popsection\n",
+            ".pushsection \"___ksymtab+",
+            stringify!($name),
+            "\",\"a\"\n",
+            ".balign 4\n",
+            "__ksymtab_",
+            stringify!($name),
+            ":\n",
+            ".long ",
+            stringify!($name),
+            " - .\n",
+            ".long __kstrtab_",
+            stringify!($name),
+            " - .\n",
+            ".long __kstrtabns_",
+            stringify!($name),
+            " - .\n",
+            ".popsection\n",
+        ));
+    };
+}
+
+macro_rules! uvm_abi {
+    (fn $name:ident($($parameter:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block) => {
+        const _: unsafe extern "C" fn($($ty),*) $(-> $ret)? = abi::$name;
+        #[unsafe(no_mangle)]
+        unsafe extern "C" fn $name($($parameter: $ty),*) $(-> $ret)? $body
+        export_uvm_symbol!($name);
+    };
+}
+
+pub(super) fn handle<T>(pointer: *const T) -> u64 {
+    pointer.expose_provenance() as u64
+}
+
+pub(super) fn pointer<T>(handle: u64) -> *mut T {
+    core::ptr::with_exposed_provenance_mut(handle as usize)
+}

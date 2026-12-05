@@ -277,7 +277,7 @@ unsafe extern "C" fn nvidia_get_rm_ops(ops: *mut Operations) -> u32 {
 #[cfg(nv_rs_modeset_freestanding)]
 mod freestanding;
 
-#[cfg(not(nv_rs_modeset_classic_exports))]
+#[cfg(not(nv_rs_bridge_classic_exports))]
 core::arch::global_asm!(
     ".pushsection .export_symbol,\"a\"",
     ".balign 8",
@@ -289,7 +289,7 @@ core::arch::global_asm!(
     ".popsection",
 );
 
-#[cfg(nv_rs_modeset_classic_exports)]
+#[cfg(nv_rs_bridge_classic_exports)]
 core::arch::global_asm!(
     ".pushsection __ksymtab_strings,\"aMS\",%progbits,1",
     "__kstrtab_nvidia_get_rm_ops:",
@@ -300,7 +300,7 @@ core::arch::global_asm!(
 );
 
 // Older modpost reads the PREL32 ksymtab entry directly from the object.
-#[cfg(nv_rs_modeset_classic_exports)]
+#[cfg(nv_rs_bridge_classic_exports)]
 core::arch::global_asm!(
     ".pushsection \"___ksymtab+nvidia_get_rm_ops\",\"a\"",
     ".balign 4",

@@ -3,21 +3,14 @@
 # stock nvidia.ko during Dual-GPU Parity runs without colliding on the global
 # EXPORT_SYMBOL(nvidia_get_rm_ops) namespace.
 obj-m += nvidia_rs_modeset_bridge.o
-nv_rs_modeset_modern_exports := $(shell grep -ls '__EXPORT_SYMBOL_REF' $(srctree)/include/linux/export.h)
-# Kbuild with classic PREL32 exports and either genksyms CRC format.
-ifeq ($(CONFIG_HAVE_ARCH_PREL32_RELOCATIONS),y)
-ifneq ($(CONFIG_TRIM_UNUSED_KSYMS),y)
-nv_rs_modeset_classic_exports := $(shell grep -lsE '^(gen_symversions|cmd_modversions_c) *=' $(srctree)/scripts/Makefile.build)
-nv_rs_modeset_elf_crcs := $(shell grep -ls '^cmd_modversions_c *=' $(srctree)/scripts/Makefile.build)
-endif
-endif
+include $(src)/../bridge_exports.mk
 ifneq ($(filter y,$(CONFIG_X86_64) $(CONFIG_ARM64)),)
-ifneq ($(nv_rs_modeset_modern_exports),)
+ifneq ($(nv_rs_bridge_modern_exports),)
 ifeq ($(CONFIG_RUST),y)
 # Native bridges support unversioned kernels and DWARF-based module versions.
 ifeq ($(filter-out $(CONFIG_GENDWARFKSYMS),$(CONFIG_MODVERSIONS)),)
 nvidia_rs_modeset_bridge-y := modeset_bridge_native.o
-RUSTFLAGS_modeset_bridge_native.o += --check-cfg='cfg(MODULE, nv_rs_modeset_freestanding, nv_rs_modeset_no_printk, nv_rs_modeset_classic_exports)'
+RUSTFLAGS_modeset_bridge_native.o += --check-cfg='cfg(MODULE, nv_rs_modeset_freestanding, nv_rs_modeset_no_printk, nv_rs_bridge_classic_exports)'
 RUSTFLAGS_modeset_bridge_native.o += $(if $(CONFIG_PRINTK),,--cfg nv_rs_modeset_no_printk)
 ifeq ($(CONFIG_GENDWARFKSYMS),y)
 NV_RS_BRIDGE_HEADER := nv_modeset_abi.h
@@ -30,13 +23,13 @@ endif
 endif
 # Use freestanding Rust when the kernel export format and instrumentation permit it.
 ifndef nvidia_rs_modeset_bridge-y
-ifneq ($(filter y,$(CONFIG_X86_64) $(CONFIG_ARM64)),)
-ifeq ($(filter y,$(CONFIG_CFI) $(CONFIG_CFI_CLANG) $(CONFIG_LTO) $(CONFIG_SHADOW_CALL_STACK) $(CONFIG_RANDSTRUCT) $(CONFIG_GCC_PLUGIN_RANDSTRUCT) $(CONFIG_CPU_BIG_ENDIAN)),)
-ifneq ($(strip $(nv_rs_modeset_modern_exports) $(nv_rs_modeset_classic_exports)),)
+ifneq ($(nv_rs_bridge_freestanding),)
 nvidia_rs_modeset_bridge-y := modeset_bridge_native.o
-include $(src)/freestanding.mk
-endif
-endif
+NV_RS_BRIDGE_OBJECT := modeset_bridge_native
+NV_RS_BRIDGE_HEADER := nv_modeset_abi.h
+NV_RS_BRIDGE_FLAGS := --cfg nv_rs_modeset_freestanding $(if $(CONFIG_PRINTK),,--cfg nv_rs_modeset_no_printk)
+NV_RS_BRIDGE_IMPORTS := __this_module|_printk|param_ops_bool|__x86_return_thunk|nv_rs_modeset_(get_rm_ops|alloc_stack|free_stack|enumerate_gpus|open_gpu|close_gpu|op|set_callbacks)
+include $(src)/../bridge_freestanding.mk
 endif
 endif
 nvidia_rs_modeset_bridge-y ?= modeset_bridge.o
