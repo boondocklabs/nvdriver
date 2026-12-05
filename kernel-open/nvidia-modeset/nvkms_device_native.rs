@@ -17,6 +17,8 @@ use kernel::{
     uaccess::{UserPtr, UserSlice, UserSliceWriter},
 };
 
+#[path = "nvkms_controls_native.rs"]
+mod controls;
 #[path = "nvkms_surface_native.rs"]
 mod surface;
 
@@ -38,7 +40,6 @@ const DEVICE_REPLY: usize = 624;
 const MAX_REQUEST: usize = 65_536;
 
 unsafe extern "C" {
-    fn nv_rs_nvkms_param_size_580(cmd: u32) -> u32;
     fn nv_rs_nvkms_validate_alloc_device(address: u64, size: u32, gpu: u32, mig: u32) -> i32;
     fn nv_rs_nvkms_validate_free_device(address: u64, size: u32, device: u32) -> i32;
     fn nv_rs_nvkms_validate_query_disp(
@@ -404,12 +405,6 @@ fn ioctl_request(file: &File, request: &Request) -> Status {
             check(unsafe { nv_rs_nvkms_validate_event_interest(address, size, mask) })?;
             request.write(4, &0u32)
         }
-        34 => {
-            request.exact(8)?;
-            let _fd = surface::ModesetFd::get(request.read::<i32>()?)?;
-            // Ordinary modeset descriptors currently have no unicast-event registration.
-            Err(EOPNOTSUPP)
-        }
         38 => ownership(file, request, true),
         39 => ownership(file, request, false),
         46 => alloc_group(file, request),
@@ -422,18 +417,7 @@ fn ioctl_request(file: &File, request: &Request) -> Status {
                 nv_rs_nvkms_validate_fbcon_disabled_userspace(address, size, u8::from(exists))
             })
         }
-        command => {
-            let expected = unsafe { nv_rs_nvkms_param_size_580(command) };
-            if expected == 0 {
-                return Err(EINVAL);
-            }
-            request.exact(expected)?;
-            let device = request.read::<u32>()?;
-            if !file.with_state(|state| state.device(device).is_some()) {
-                return Err(EINVAL);
-            }
-            Err(EOPNOTSUPP)
-        }
+        _ => controls::ioctl(file, request),
     }
 }
 

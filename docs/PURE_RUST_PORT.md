@@ -18,10 +18,37 @@ native ABI callers. The native target also adopts the upstream RMAPI prepare
 fast path, GPU-specific DMA width, retained Devinit DMA cleanup, BAR1 zeroing,
 and DRM PRIME scanout checks.
 
-The incoming Tegra platform driver, RM/UVM VRAM dma-buf FD exports, and
-additional C NVKMS handlers still need native Linux-facing implementations.
-Their upstream source is available in the merge ancestry and is outside
-the Acer Rust Kbuild targets.
+The Acer build now uses native Rust for upstream RM/UVM VRAM dma-buf exports
+and the additional 580 NVKMS ioctl handlers.
+
+| Path | Native Rust implementation | Upstream C at `f3838d69` |
+| --- | --- | --- |
+| VRAM dma-buf backing, mmap faults, peer mappings and revocation | `kernel-open/nvidia/dmabuf_vram_native.rs`, with shared layouts in `kernel-open/nvidia/dmabuf_vram_abi.rs` | `kernel-open/nvidia/dmabuf_p2p.c` |
+| RM handle and CUDA VA export ioctls | `kernel-open/nvidia/rmapi_dmabuf.rs`, dispatched by `rmapi_ioctl_native.rs` and `uvm_device_native.rs` in the same directory | `kernel-open/nvidia/rmapi_node.c` and `kernel-open/nvidia/uvm_node.c` |
+| Standalone NVKMS control handlers | `kernel-open/nvidia-modeset/nvkms_controls_native.rs`, dispatched by `nvkms_device_native.rs` in the same directory, with existing validators in `src/nvidia/kernel/modeset_ffi.rs` and `src/nvidia/src/nvkms/mod.rs` | `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` |
+
+The NVKMS port copies the upstream wire prefixes, validates inputs, checks
+per-file handles and file descriptors, and preserves the standalone headless
+return codes. The underlying C handlers also lacked backends for these control
+operations. The existing DRM KMS backend is separate.
+
+Validation on Acer used the RTX 2060 passed through to the Debian 7.3.4
+Rust 1.100.0 guest. The CUDA VA test in `tools/cuda_dmabuf_uvm_export_test.c`
+verified full and partial VRAM maps, data in both directions, fd rollback on
+a failed reply, and backing retention after a CUDA free. The RM smoke test
+in `tests/hardware/rm_vram_dmabuf_smoke.py` verified a 4 MiB export assembled
+from two RM handles. Unbinding the GPU inside the guest with a live mapping
+revoked it and produced SIGBUS on the next access. No peer PCIe importer was
+attached for these tests.
+
+`tests/hardware/nvkms_controls_smoke.py` exercised NVKMS wire validation and
+return codes. The same guest also passed DRM GEM mapping and a 1920×1080
+atomic test-only modeset and unloaded cleanly. Physical scanout was outside
+this test.
+
+The Tegra194 GV11B platform driver in `kernel-open/nvidia/platform_driver.c`
+still needs a native Rust port on an ARM64 target. Acer's x86 PCIe passthrough
+guest cannot exercise the Tegra platform probe, clocks, resets or interrupts.
 
 ## Current boundary
 
