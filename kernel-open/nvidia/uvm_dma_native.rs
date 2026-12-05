@@ -10,6 +10,7 @@ const BIDIRECTIONAL: bindings::dma_data_direction = bindings::dma_data_direction
 
 // Matches UvmCpuDmaRecord in the portable Rust core, including pointer integers.
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
 struct Record {
     cpu: usize,
     page: usize,
@@ -36,7 +37,7 @@ unsafe extern "C" {
     fn nv_rs_uvm_dma_pop_cpu(cpu: *mut c_void, out: *mut Record) -> bool;
     fn nv_rs_uvm_dma_detach_dev(dev: *mut c_void) -> u32;
     fn nv_rs_uvm_dma_pop_detached(head: *mut u32, out: *mut Record) -> bool;
-    fn nv_rs_uvm_dma_pop_any(out: *mut Record) -> bool;
+    fn nv_rs_uvm_dma_pop_batch(out: *mut Record, capacity: u32) -> u32;
     fn nv_rs_uvm_dma_release_storage();
 }
 
@@ -153,13 +154,16 @@ fn drain(mut pop: impl FnMut(*mut Record) -> bool) {
             }
         }
         // A successful pop initialized the record and transferred ownership.
-        let record = unsafe { record.assume_init() };
-        drop(Mapping {
-            page: ptr::with_exposed_provenance_mut(record.page),
-            dev: ptr::with_exposed_provenance_mut(record.dev),
-            dma: record.dma as _,
-        });
+        release_record(unsafe { record.assume_init() });
     }
+}
+
+fn release_record(record: Record) {
+    drop(Mapping {
+        page: ptr::with_exposed_provenance_mut(record.page),
+        dev: ptr::with_exposed_provenance_mut(record.dev),
+        dma: record.dma as _,
+    });
 }
 
 /// Release mappings belonging to a CPU page before it is freed.
@@ -190,7 +194,20 @@ pub unsafe extern "C" fn nv_rs_uvm_unmap_gpu_dev(dev: *mut c_void) {
 /// No new DMA mappings may be created after this teardown begins.
 #[no_mangle]
 pub unsafe extern "C" fn nv_rs_uvm_drain_cpu_dma_ht() {
-    drain(|record| unsafe { nv_rs_uvm_dma_pop_any(record) });
+    let mut records = [Record::default(); 16];
+    loop {
+        let count = {
+            let _guard = LedgerGuard::lock();
+            unsafe { nv_rs_uvm_dma_pop_batch(records.as_mut_ptr(), records.len() as u32) }
+        };
+        if count == 0 {
+            break;
+        }
+        // Only the returned prefix owns mappings. Release them outside the lock.
+        for &record in records.iter().take(count as usize) {
+            release_record(record);
+        }
+    }
     let _guard = LedgerGuard::lock();
     unsafe { nv_rs_uvm_dma_release_storage() };
 }

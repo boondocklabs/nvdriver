@@ -100,7 +100,7 @@ unsafe extern "C" fn vm_registry_native_check() -> u32 {
 }
 
 // The EDU function has no NVIDIA registers. Supply the GV100 transcript for
-// first open, copy engines and PTOP/FUSE topology.
+// first open, copy engines, PTOP/FUSE topology and framebuffer geometry.
 #[no_mangle]
 unsafe extern "C" fn vm_rmapi_read32(_: *mut c_void, offset: u64, value: *mut u32) -> i32 {
     const COPY_ENGINES: [u32; 9] = [2, 3, 4, 4, 5, 5, 6, 7, 0xf];
@@ -118,6 +118,14 @@ unsafe extern "C" fn vm_rmapi_read32(_: *mut c_void, offset: u64, value: *mut u3
         0x9a050c => 0x111,
         0xa10000..=0xa38000 if (offset - 0xa10000) & 0x7fff == 0 => 0,
         0x20400 => 30 << 8,
+        // Match the full V100 geometry in fb_geometry_decodes_gv100_v100_and_cmp100_210.
+        0x22438 => 8,
+        0x2243c | 0x12006c => 16,
+        0x21d38 | 0x21c14 | 0x21c00 => 0,
+        0x17e480 => 4 << 28,
+        0x14058c | 0x17e58c => (4 << 16) | 96,
+        0x9a0590 => 7,
+        0x10f590 => 0xbadf_0000,
         _ => return -(bindings::ERANGE as i32),
     };
     unsafe { value.write(word) };

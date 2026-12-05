@@ -18,7 +18,7 @@ const ALLOC_FLAGS: b::gfp_t = b::GFP_KERNEL | b::__GFP_ZERO;
 unsafe extern "C" {
     static mut nv_rs_sysmem_pool_lock: b::mutex;
     static mut nv_rs_rmapi_pool_retain: i32;
-    fn nv_rs_sysmem_pool_pop() -> *mut b::page;
+    fn nv_rs_sysmem_pool_pop_batch(out: *mut *mut b::page, limit: u32) -> u32;
     fn nv_rs_sysmem_pool_push(page: *mut b::page) -> bool;
     fn nv_rs_sysmem_pool_pop_for_trim(retain: u64) -> *mut b::page;
     fn nv_rs_sysmem_pool_len() -> u64;
@@ -74,16 +74,17 @@ unsafe extern "C" fn nv_rs_rmapi_kvfree(allocation: *mut c_void) {
     }
 }
 
-fn pooled_page() -> *mut b::page {
-    let page = {
+unsafe fn pop_pooled_pages(pages: *mut *mut b::page, limit: u32) -> usize {
+    let count = {
         let _pool = PoolLock::lock();
-        unsafe { nv_rs_sysmem_pool_pop() }
+        unsafe { nv_rs_sysmem_pool_pop_batch(pages, limit) as usize }
     };
-    if !page.is_null() {
-        // Pool admission only accepts pages whose direct mapping is write-back.
+    // Pool admission only accepts pages whose direct mapping is write-back.
+    for index in 0..count {
+        let page = unsafe { pages.add(index).read() };
         unsafe { ptr::write_bytes(direct_address(page).cast::<u8>(), 0, PAGE_SIZE) };
     }
-    page
+    count
 }
 
 #[no_mangle]
@@ -204,13 +205,16 @@ impl NewAllocation {
                 }
             }
         } else {
-            for _ in 0..count {
-                let pooled = pooled_page();
-                let page = if pooled.is_null() {
-                    unsafe { b::alloc_pages_noprof(ALLOC_FLAGS, 0) }
-                } else {
-                    pooled
-                };
+            while self.initialized < count {
+                let limit = (count - self.initialized).min(32);
+                let pages = unsafe { self.pages().add(self.initialized) };
+                let pooled = unsafe { pop_pooled_pages(pages, limit as u32) };
+                self.initialized = self.initialized.wrapping_add(pooled);
+                if pooled == limit {
+                    continue;
+                }
+                // Allocate one fresh page before retrying a pool that may refill.
+                let page = unsafe { b::alloc_pages_noprof(ALLOC_FLAGS, 0) };
                 if page.is_null() {
                     return Err(NO_MEMORY);
                 }

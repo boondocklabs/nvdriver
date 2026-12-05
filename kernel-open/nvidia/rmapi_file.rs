@@ -83,7 +83,7 @@ unsafe extern "C" fn open_control(inode: *mut b::inode, file: *mut b::file) -> i
 }
 
 unsafe fn read_attach_registers(state: *mut c_void, node: *mut GpuNode, minor: u32) {
-    const REGISTERS: usize = 32;
+    const REGISTERS: usize = 48;
     unsafe {
         let Some(read32) = (*node).read32 else { return };
         let count = nv_rs_rmapi_attach_register_count() as usize;
