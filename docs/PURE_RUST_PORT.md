@@ -26,6 +26,8 @@ The main module now links a native Rust clock adapter in place of the C clock ob
 
 ROM source and cache storage now use the kernel Rust KVmalloc allocator with zero initialization and the prior u32 size limit. The QEMU guest links this Rust allocator and exercises ROM paths; its former C source remains only for host comparison fixtures.
 
+The UVM interface export shim has been removed. A Rust object now emits the Linux export records for all 81 existing Rust-core UVM functions; the exported name set matches the former C object exactly.
+
 The first migrated boundary is `nv_rs_copy_owned`: the Rust owner transfer
 copies `MaybeUninit<u8>` bytewise, and `nvidia/memory_copy.o` is no longer
 linked into `nvidia_rs.ko`. The C fixture remains for its separate host test.
