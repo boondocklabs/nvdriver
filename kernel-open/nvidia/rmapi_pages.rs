@@ -5,6 +5,7 @@
 use core::{ffi::c_void, mem, ptr, sync::atomic::{AtomicI64, Ordering}};
 use kernel::bindings as b;
 
+use super::rmapi_pins::nv_rs_rmapi_alloc_destroy;
 use super::rmapi_system_view::{direct_address, nv_rs_rmapi_alloc_unmap, AllocLock, Allocation};
 
 const INVALID_ARGUMENT: u32 = 0x1f;
@@ -27,7 +28,6 @@ unsafe extern "C" {
     fn nv_rs_alloc_reg_can_admit(count: u64, pinned: bool, pool: u64, total: u64, scoped: u64) -> bool;
     fn nv_rs_alloc_reg_insert(allocation: *mut Allocation, count: u64, pinned: bool, token: *mut u64) -> bool;
     fn nv_rs_alloc_reg_mark_freed_and_put(token: u64, allocation: *mut *mut Allocation) -> bool;
-    fn nv_rs_rmapi_alloc_destroy(allocation: *mut Allocation);
     fn nv_rs_sysmem_make_uncached(pages: *mut *mut b::page, count: u64) -> i32;
     fn nv_rs_sysmem_may_release(pages: *mut *mut b::page, count: u64, uncached: bool) -> bool;
     fn set_pages_array_uc(pages: *mut *mut b::page, count: i32) -> i32;
@@ -51,7 +51,7 @@ impl Drop for PoolLock {
     }
 }
 
-fn allocate_zeroed(size: usize, align: usize) -> *mut c_void {
+pub(super) fn allocate_zeroed(size: usize, align: usize) -> *mut c_void {
     unsafe { b::__kvmalloc_node_noprof(size, ptr::null_mut(), align, ALLOC_FLAGS, b::NUMA_NO_NODE) }
 }
 
@@ -85,7 +85,7 @@ fn pooled_page() -> *mut b::page {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_sysmem_pool_push_page(page: *mut b::page) {
+pub(super) unsafe extern "C" fn nv_rs_sysmem_pool_push_page(page: *mut b::page) {
     let pooled = {
         let _pool = PoolLock::lock();
         unsafe { nv_rs_sysmem_pool_push(page) }
@@ -138,6 +138,12 @@ unsafe extern "C" fn nv_rs_rmapi_os_pages_wb(pages: *mut *mut b::page, count: u6
     i32::try_from(count).map_or(true, |count| unsafe { set_pages_array_wb(pages, count) == 0 })
 }
 
+pub(super) fn allocation_bytes(count: usize) -> Result<usize, u32> {
+    count.checked_mul(mem::size_of::<*mut b::page>())
+        .and_then(|bytes| bytes.checked_add(mem::size_of::<Allocation>()))
+        .ok_or(NO_MEMORY)
+}
+
 struct NewAllocation {
     raw: *mut Allocation,
     initialized: usize,
@@ -145,9 +151,7 @@ struct NewAllocation {
 
 impl NewAllocation {
     fn new(count: usize) -> Result<Self, u32> {
-        let bytes = count.checked_mul(mem::size_of::<*mut b::page>())
-            .and_then(|bytes| bytes.checked_add(mem::size_of::<Allocation>()))
-            .ok_or(NO_MEMORY)?;
+        let bytes = allocation_bytes(count)?;
         let raw = allocate_zeroed(bytes, mem::align_of::<Allocation>()).cast::<Allocation>();
         if raw.is_null() {
             return Err(NO_MEMORY);
@@ -216,7 +220,7 @@ impl Drop for NewAllocation {
     }
 }
 
-fn log_uncached_leak(count: u64) {
+pub(super) fn log_uncached_leak(count: u64) {
     unsafe {
         if b::__printk_ratelimit(c"nv_rs_rmapi_os_alloc_pages".as_ptr().cast()) != 0 {
             b::_printk(

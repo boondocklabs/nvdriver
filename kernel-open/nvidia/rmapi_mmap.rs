@@ -189,7 +189,7 @@ unsafe extern "C" fn fail_fault(_: *mut b::vm_fault) -> b::vm_fault_t {
 }
 
 #[no_mangle]
-static mut nv_rs_rmapi_vm_operations: b::vm_operations_struct = b::vm_operations_struct {
+pub(super) static mut nv_rs_rmapi_vm_operations: b::vm_operations_struct = b::vm_operations_struct {
     fault: Some(fail_fault),
     ..unsafe { mem::MaybeUninit::zeroed().assume_init() }
 };

@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: MIT
+
+//! RMAPI long-term user pins and the system-memory allocation lifetime.
+
+use core::{ffi::c_void, mem, ptr};
+use kernel::{bindings as b, task::Task};
+
+use super::{
+    rmapi_host_dma::nv_rs_rmapi_alloc_unmap_dma,
+    rmapi_mmap::nv_rs_rmapi_vm_operations,
+    rmapi_pages::{allocation_bytes, allocate_zeroed, log_uncached_leak, nv_rs_sysmem_pool_push_page},
+    rmapi_system_view::{nv_rs_rmapi_alloc_unmap, AllocLock, Allocation},
+};
+
+const INSUFFICIENT_RESOURCES: u32 = 0x1a;
+const INVALID_ADDRESS: u32 = 0x1e;
+const INVALID_ARGUMENT: u32 = 0x1f;
+const NO_MEMORY: u32 = 0x51;
+const PAGE_SIZE: usize = 1 << b::PAGE_SHIFT;
+const MAX_SOURCES: usize = 1024;
+
+#[allow(improper_ctypes)]
+unsafe extern "C" {
+    static mut nv_rs_rmapi_pool_retain: i32;
+    fn nv_rs_sysmem_pool_len() -> u64;
+    fn nv_rs_rmapi_total_max_pages() -> u64;
+    fn nv_rs_rmapi_memory_max_pages() -> u64;
+    fn nv_rs_alloc_reg_can_admit(count: u64, pinned: bool, pool: u64, total: u64, scoped: u64) -> bool;
+    fn nv_rs_alloc_reg_insert(allocation: *mut Allocation, count: u64, pinned: bool, token: *mut u64) -> bool;
+    fn nv_rs_alloc_reg_mark_freed_and_put(token: u64, allocation: *mut *mut Allocation) -> bool;
+    fn nv_rs_alloc_reg_put_ptr(allocation: *mut c_void) -> bool;
+    fn nv_rs_alloc_reg_retain_ptr(allocation: *mut c_void) -> bool;
+    fn nv_rs_sysmem_may_release(pages: *mut *mut b::page, count: u64, uncached: bool) -> bool;
+    fn nv_rs_pinned_area_bytes(start: u64, end: u64, vma_start: u64, vma_end: u64) -> u64;
+    fn nv_rs_pinned_range_cache(bytes: u64, uncached: u64, write_combined: u64) -> u32;
+    fn nv_rs_pinned_sources_add(
+        owners: *mut *mut c_void, owner_count: *mut u64, sources: *mut *mut c_void,
+        source_count: *mut u64, capacity: u64, owner: *mut c_void,
+        held: *const *mut c_void, held_count: u64,
+    ) -> bool;
+}
+
+struct MapReadLock(*mut b::mm_struct);
+
+impl MapReadLock {
+    fn lock(mm: *mut b::mm_struct) -> Self {
+        unsafe { b::mmap_read_lock(mm) };
+        Self(mm)
+    }
+}
+
+impl Drop for MapReadLock {
+    fn drop(&mut self) {
+        unsafe { b::mmap_read_unlock(self.0) };
+    }
+}
+
+unsafe fn pages(allocation: *mut Allocation) -> *mut *mut b::page {
+    unsafe { (&raw mut (*allocation).pages).cast() }
+}
+
+struct PinAttempt {
+    allocation: *mut Allocation,
+    pinned: usize,
+}
+
+impl PinAttempt {
+    fn new(count: usize) -> Result<Self, u32> {
+        let allocation = allocate_zeroed(allocation_bytes(count)?, mem::align_of::<Allocation>())
+            .cast::<Allocation>();
+        if allocation.is_null() {
+            return Err(NO_MEMORY);
+        }
+        Ok(Self { allocation, pinned: 0 })
+    }
+
+    fn pin(&mut self, _lock: &MapReadLock, start: usize, count: usize, flags: u32) -> Result<(), u32> {
+        unsafe {
+            let pages = pages(self.allocation);
+            while self.pinned < count {
+                let chunk = count.wrapping_sub(self.pinned).min(1024);
+                let next = start.wrapping_add(self.pinned << b::PAGE_SHIFT);
+                let got = b::pin_user_pages(next, chunk, flags, pages.add(self.pinned));
+                if got <= 0 {
+                    return Err(INVALID_ADDRESS);
+                }
+                self.pinned = self.pinned.wrapping_add(got as usize);
+            }
+        }
+        Ok(())
+    }
+
+    fn retain_sources(&mut self, scan: &Scan) -> Result<(), u32> {
+        let count = scan.source_count;
+        if count == 0 {
+            return Ok(());
+        }
+        let kept = allocate_zeroed(
+            (count as usize).wrapping_mul(mem::size_of::<*mut Allocation>()),
+            mem::align_of::<*mut Allocation>(),
+        ).cast::<*mut Allocation>();
+        if kept.is_null() {
+            return Err(NO_MEMORY);
+        }
+        let _lock = AllocLock::lock();
+        unsafe {
+            (*self.allocation).sources = kept;
+            for index in 0..count as usize {
+                let source = scan.set.add(index).read();
+                if !nv_rs_alloc_reg_retain_ptr(source) {
+                    return Err(INVALID_ADDRESS);
+                }
+                kept.add(index).write(source.cast());
+                (*self.allocation).source_count = (index as u64).wrapping_add(1);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PinAttempt {
+    fn drop(&mut self) {
+        unsafe {
+            if self.pinned != 0 {
+                b::unpin_user_pages(pages(self.allocation), self.pinned);
+            }
+            put_sources(self.allocation);
+            b::kvfree(self.allocation.cast());
+        }
+    }
+}
+
+struct Scan {
+    set: *mut *mut c_void,
+    owner_count: u64,
+    source_count: u64,
+    uncached: u64,
+    write_combined: u64,
+    error: Option<u32>,
+}
+
+impl Scan {
+    fn new() -> Self {
+        Self {
+            set: ptr::null_mut(),
+            owner_count: 0,
+            source_count: 0,
+            uncached: 0,
+            write_combined: 0,
+            error: None,
+        }
+    }
+
+    unsafe fn collect(&mut self, owner: *mut Allocation, overlap: u64) {
+        unsafe {
+            if (*owner).kernel_uc {
+                if (*owner).cache == 2 {
+                    self.write_combined = self.write_combined.wrapping_add(overlap);
+                } else {
+                    self.uncached = self.uncached.wrapping_add(overlap);
+                }
+            }
+            if self.error.is_some() {
+                return;
+            }
+            if self.set.is_null() {
+                self.set = allocate_zeroed(
+                    2 * MAX_SOURCES * mem::size_of::<*mut c_void>(),
+                    mem::align_of::<*mut c_void>(),
+                ).cast();
+                if self.set.is_null() {
+                    self.error = Some(NO_MEMORY);
+                    return;
+                }
+            }
+            let owner_ptr: *mut c_void = owner.cast();
+            let (held, count) = if (*owner).user_pinned {
+                ((*owner).sources.cast::<*mut c_void>().cast_const(), (*owner).source_count)
+            } else {
+                (&raw const owner_ptr, 1)
+            };
+            if !nv_rs_pinned_sources_add(
+                self.set.add(MAX_SOURCES), &mut self.owner_count, self.set, &mut self.source_count,
+                MAX_SOURCES as u64, owner_ptr, held, count,
+            ) {
+                self.error = Some(INSUFFICIENT_RESOURCES);
+            }
+        }
+    }
+
+    fn range(lock: &MapReadLock, start: usize, end: usize) -> Self {
+        let mut scan = Self::new();
+        unsafe {
+            let mut vma = b::find_vma(lock.0, start);
+            while !vma.is_null() {
+                let bounds = (*vma).__bindgen_anon_1.__bindgen_anon_1;
+                if bounds.vm_start >= end {
+                    break;
+                }
+                if (*vma).vm_ops == &raw const nv_rs_rmapi_vm_operations {
+                    let owner = (*vma).vm_private_data.cast::<Allocation>();
+                    if !owner.is_null() {
+                        let overlap = nv_rs_pinned_area_bytes(
+                            start as u64, end as u64, bounds.vm_start as u64, bounds.vm_end as u64,
+                        );
+                        scan.collect(owner, overlap);
+                    }
+                }
+                vma = b::find_vma(lock.0, bounds.vm_end);
+            }
+        }
+        scan
+    }
+}
+
+impl Drop for Scan {
+    fn drop(&mut self) {
+        unsafe { b::kvfree(self.set.cast()) };
+    }
+}
+
+unsafe fn put_sources(allocation: *mut Allocation) {
+    unsafe {
+        let sources = (*allocation).sources;
+        for index in (0..(*allocation).source_count as usize).rev() {
+            nv_rs_rmapi_alloc_put(sources.add(index).read().cast());
+        }
+        b::kvfree(sources.cast());
+    }
+}
+
+#[no_mangle]
+pub(super) unsafe extern "C" fn nv_rs_rmapi_alloc_destroy(allocation: *mut Allocation) {
+    unsafe {
+        nv_rs_rmapi_alloc_unmap_dma(allocation.cast());
+        nv_rs_rmapi_alloc_unmap(allocation);
+        let pages = pages(allocation);
+        let count = (*allocation).count;
+        if (*allocation).user_pinned {
+            b::unpin_user_pages_dirty_lock(pages, count as usize, (*allocation).writable);
+            // Only then may owners of pages pinned through their VMAs restore write-back.
+            put_sources(allocation);
+        } else if nv_rs_sysmem_may_release(pages, count, (*allocation).kernel_uc) {
+            let retain = ptr::read_volatile(&raw const nv_rs_rmapi_pool_retain);
+            for index in 0..count as usize {
+                let page = pages.add(index).read();
+                if retain == 0 {
+                    b::__free_pages(page, 0);
+                } else {
+                    nv_rs_sysmem_pool_push_page(page);
+                }
+            }
+        } else {
+            log_uncached_leak(count);
+        }
+        b::kvfree(allocation.cast());
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_rmapi_alloc_put(allocation: *mut c_void) {
+    let destroy = {
+        let _lock = AllocLock::lock();
+        unsafe { nv_rs_alloc_reg_put_ptr(allocation) }
+    };
+    if destroy {
+        unsafe { nv_rs_rmapi_alloc_destroy(allocation.cast()) };
+    }
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_rmapi_os_unlock_user_pages(token: u64) {
+    let mut allocation = ptr::null_mut();
+    let destroy = {
+        let _lock = AllocLock::lock();
+        unsafe { nv_rs_alloc_reg_mark_freed_and_put(token, &mut allocation) }
+    };
+    if destroy && !allocation.is_null() {
+        unsafe { nv_rs_rmapi_alloc_destroy(allocation) };
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_rmapi_os_lock_user_pages(
+    address: u64, count: u64, writable: bool, out: *mut u64,
+) -> u32 {
+    let result = (|| unsafe {
+        let mm = (*Task::current_raw()).mm;
+        let start = usize::try_from(address).map_err(|_| INVALID_ARGUMENT)?;
+        if count == 0 || out.is_null() || mm.is_null() || start & (PAGE_SIZE - 1) != 0 {
+            return Err(INVALID_ARGUMENT);
+        }
+        let pool = nv_rs_sysmem_pool_len();
+        {
+            let _lock = AllocLock::lock();
+            if !nv_rs_alloc_reg_can_admit(
+                count, true, pool, nv_rs_rmapi_total_max_pages(), nv_rs_rmapi_memory_max_pages(),
+            ) {
+                return Err(NO_MEMORY);
+            }
+        }
+        let pages = usize::try_from(count).map_err(|_| NO_MEMORY)?;
+        let bytes = pages.checked_mul(PAGE_SIZE).ok_or(INVALID_ADDRESS)?;
+        let end = start.checked_add(bytes).ok_or(INVALID_ADDRESS)?;
+        let mut pin = PinAttempt::new(pages)?;
+        let cache = {
+            // The VMAs and their owners remain stable until the source references are held.
+            let lock = MapReadLock::lock(mm);
+            let flags = b::FOLL_LONGTERM | if writable { b::FOLL_WRITE } else { 0 };
+            pin.pin(&lock, start, pages, flags)?;
+            let scan = Scan::range(&lock, start, end);
+            let cache = nv_rs_pinned_range_cache(bytes as u64, scan.uncached, scan.write_combined);
+            if cache == u32::MAX {
+                return Err(INVALID_ADDRESS);
+            }
+            if let Some(error) = scan.error {
+                return Err(error);
+            }
+            pin.retain_sources(&scan)?;
+            cache
+        };
+        let allocation = pin.allocation;
+        (*allocation).count = count;
+        (*allocation).cache = cache;
+        (*allocation).kernel_uc = cache != 0;
+        (*allocation).user_pinned = true;
+        (*allocation).writable = writable;
+        let mut token = 0;
+        let inserted = {
+            let _lock = AllocLock::lock();
+            nv_rs_alloc_reg_insert(allocation, count, true, &mut token)
+        };
+        if !inserted {
+            return Err(NO_MEMORY);
+        }
+        (*allocation).token = token;
+        out.write(token);
+        mem::forget(pin);
+        Ok(())
+    })();
+    result.err().unwrap_or(0)
+}

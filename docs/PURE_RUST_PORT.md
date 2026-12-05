@@ -495,3 +495,12 @@ single DMA lookups agree with and without IOMMU. The RTX 2060 VFIO
 guest passed CUDA, 64-page managed memory, and clean unload. The
 offline gate passed 1,425 tests. The tested main module SHA-256 was
 `076f711f5b1252924a81720cb75bce51e66f998dcf8d9131521b36a7a5a597b0`.
+
+Long-term RMAPI user pins and system-memory allocation teardown now
+use Rust on the x86-64 sparse VMEMMAP build. Emulated guests checked
+pinning through cached, uncached and write-combined areas, alias
+rejection, and retention of backing allocations until the last pin
+was released, with and without IOMMU. The RTX 2060 VFIO guest passed
+CUDA, 64-page managed memory, and clean unload. The offline gate passed
+1,425 tests. The tested main module SHA-256 was
+`62aace47e43eb785498ea3c6104ae7a08197887a7f02c65c0a8b0a52b5a6e060`.

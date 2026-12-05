@@ -264,7 +264,7 @@ fn unmap_all(mut pop: impl FnMut() -> *mut Mapping) {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_alloc_unmap_dma(allocation: *mut c_void) {
+pub(super) extern "C" fn nv_rs_rmapi_alloc_unmap_dma(allocation: *mut c_void) {
     unmap_all(|| unsafe { nv_rs_dma_reg_pop_for_alloc(allocation).cast() });
 }
 

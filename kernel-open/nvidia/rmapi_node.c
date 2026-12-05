@@ -1455,6 +1455,7 @@ static void nv_rs_rmapi_alloc_unmap(struct nv_rs_rmapi_alloc *alloc)
 extern void nv_rs_rmapi_alloc_unmap(struct nv_rs_rmapi_alloc *alloc);
 #endif
 
+#if !(defined(CONFIG_X86_64) && defined(CONFIG_SPARSEMEM_VMEMMAP))
 static void nv_rs_rmapi_put_sources(struct nv_rs_rmapi_alloc **sources, u64 count);
 
 /* Releases DMA maps, kernel mapping, OS page references, and the record itself
@@ -1717,6 +1718,10 @@ void nv_rs_rmapi_os_unlock_user_pages(u64 token)
     if (destroy && ptr)
         nv_rs_rmapi_alloc_destroy(ptr);
 }
+
+#else
+extern void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc);
+#endif
 
 #if !(defined(CONFIG_X86_64) && defined(CONFIG_SPARSEMEM_VMEMMAP))
 /* nv_alloc_pages: `count` zeroed 4 KiB pages. Granules other than 4 KiB and contiguous

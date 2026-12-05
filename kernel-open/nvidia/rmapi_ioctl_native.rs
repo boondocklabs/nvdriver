@@ -30,6 +30,8 @@ mod rmapi_pages;
 #[cfg(all(target_arch = "x86_64", CONFIG_SPARSEMEM_VMEMMAP))]
 mod rmapi_host_dma;
 #[cfg(all(target_arch = "x86_64", CONFIG_SPARSEMEM_VMEMMAP))]
+mod rmapi_pins;
+#[cfg(all(target_arch = "x86_64", CONFIG_SPARSEMEM_VMEMMAP))]
 mod rmapi_mmap;
 
 const ENOTTY: i32 = -(b::ENOTTY as i32);
