@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: MIT
+
+//! Load-time and live GPU owner parameters, with their Linux sysfs ABI.
+
+use core::{
+    mem::MaybeUninit,
+    ptr,
+    sync::atomic::{AtomicU32, Ordering},
+};
+use kernel::{bindings, ffi::c_char, module_param::KernelParam};
+
+macro_rules! metadata {
+    ($id:ident, $key:literal, $name:literal, $value:literal) => {
+        #[used(compiler)]
+        #[link_section = ".modinfo"]
+        static $id: [u8; concat!($key, $name, ":", $value, "\0").len()] = unsafe {
+            *concat!($key, $name, ":", $value, "\0")
+                .as_bytes()
+                .as_ptr()
+                .cast()
+        };
+    };
+}
+
+macro_rules! parameter {
+    ($name:literal, $mode:expr, $ops:expr, $argument:expr, $desc:literal $(, $type:literal)?) => {
+        const _: () = {
+            #[used(compiler)]
+            #[link_section = "__param"]
+            static PARAM: KernelParam = KernelParam::new(bindings::kernel_param {
+                name: concat!($name, "\0").as_ptr().cast(),
+                mod_: &raw mut bindings::__this_module,
+                ops: $ops,
+                perm: $mode,
+                level: -1,
+                flags: 0,
+                __bindgen_anon_1: bindings::kernel_param__bindgen_ty_1 { arg: $argument },
+            });
+            $(metadata!(TYPE, "parmtype=", $name, $type);)?
+            metadata!(DESC, "parm=", $name, $desc);
+        };
+    };
+}
+
+macro_rules! scalar {
+    ($storage:ident, $get:ident, $name:literal, $ty:ty, $type:literal, $ops:ident,
+     $default:expr, $mode:expr, $desc:literal) => {
+        static mut $storage: $ty = $default;
+        parameter!(
+            $name,
+            $mode,
+            &raw const bindings::$ops,
+            (&raw mut $storage).cast(),
+            $desc,
+            $type
+        );
+
+        #[no_mangle]
+        pub(super) extern "C" fn $get() -> $ty {
+            unsafe { ptr::read_volatile(&raw const $storage) }
+        }
+    };
+}
+
+unsafe fn copy_map(map: *const u8, output: *mut u8, capacity: usize, writable: bool) -> usize {
+    if output.is_null() || capacity == 0 {
+        return 0;
+    }
+    if writable {
+        unsafe { bindings::kernel_param_lock(&raw mut bindings::__this_module) };
+    }
+    let count = unsafe { bindings::strnlen(map.cast(), 256) }.min(capacity);
+    for index in 0..count {
+        // The caller owns output; copy only the bytes before the NUL, as in
+        // the existing map ABI. The parameter mutex covers mutable strings.
+        unsafe { output.add(index).write_volatile(map.add(index).read()) };
+    }
+    if writable {
+        unsafe { bindings::kernel_param_unlock(&raw mut bindings::__this_module) };
+    }
+    count
+}
+
+macro_rules! map {
+    ($storage:ident, $param:ident, $get:ident, $name:literal, $mode:expr, $ops:expr, $desc:literal $(, $type:literal)?) => {
+        static mut $storage: [u8; 256] = [0; 256];
+        static mut $param: bindings::kparam_string = bindings::kparam_string {
+            maxlen: 256,
+            string: (&raw mut $storage).cast(),
+        };
+        parameter!(
+            $name,
+            $mode,
+            $ops,
+            (&raw mut $param).cast(),
+            $desc $(, $type)?
+        );
+
+        #[no_mangle]
+        unsafe extern "C" fn $get(out: *mut u8, cap: usize) -> usize {
+            unsafe { copy_map((&raw const $storage).cast(), out, cap, $mode & 0o200 != 0) }
+        }
+    };
+}
+
+static HBM_GENERATION: AtomicU32 = AtomicU32::new(0);
+static HBM_MAP_GENERATION: AtomicU32 = AtomicU32::new(0);
+
+unsafe extern "C" fn set_hbm(value: *const c_char, param: *const bindings::kernel_param) -> i32 {
+    let rc = unsafe { bindings::param_set_uint(value, param) };
+    if rc == 0 {
+        HBM_GENERATION.fetch_add(1, Ordering::Release);
+    }
+    rc
+}
+
+unsafe extern "C" fn set_hbm_map(
+    value: *const c_char,
+    param: *const bindings::kernel_param,
+) -> i32 {
+    let rc = unsafe { bindings::param_set_copystring(value, param) };
+    if rc == 0 {
+        HBM_MAP_GENERATION.fetch_add(1, Ordering::Release);
+    }
+    rc
+}
+
+static HBM_OPS: bindings::kernel_param_ops = bindings::kernel_param_ops {
+    set: Some(set_hbm),
+    get: Some(bindings::param_get_uint),
+    ..unsafe { MaybeUninit::zeroed().assume_init() }
+};
+
+static HBM_MAP_OPS: bindings::kernel_param_ops = bindings::kernel_param_ops {
+    set: Some(set_hbm_map),
+    get: Some(bindings::param_get_string),
+    ..unsafe { MaybeUninit::zeroed().assume_init() }
+};
+
+#[no_mangle]
+extern "C" fn nv_rs_v100_hbm_ndiv_gen() -> u32 {
+    HBM_GENERATION.load(Ordering::Acquire)
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_v100_hbm_ndiv_map_gen() -> u32 {
+    HBM_MAP_GENERATION.load(Ordering::Acquire)
+}
+
+scalar!(
+    HARDWARE_INVENTORY,
+    nv_rs_hardware_inventory,
+    "hardware_inventory",
+    bool,
+    "bool",
+    param_ops_bool,
+    false,
+    0o400,
+    "Log a read-only register inventory at first open"
+);
+
+scalar!(BRINGUP, nv_rs_bringup_level, "bringup", u32, "uint", param_ops_uint, 0, 0o400, "Faithful first-open stage bring-up bound (stage::pre_init -> stage::init -> stage::load): 0 software-only gate (no register writes), 1 MC engine enable, 2 adds timer init, 3 pre-stage engine reset first, 4 adds BAR2 setup, 5 adds NVDEC HS Falcon run + reset, 6 adds PFIFO host load + unload, 7 adds Graphics InitLocked/StateLoad/StateUnload with BAR2 bound, 8 adds OBJACR Load/Unload on SEC2/PMU, 9 adds LS PMU/SEC2/FECS/GPCCS + golden GR context + reverse-order unload");
+
+scalar!(BRINGUP_BAR1, nv_rs_bringup_bar1, "bringup_bar1", bool, "bool", param_ops_bool, false, 0o400, "With bringup >= 4: during first-open stage::load while BAR2 is bound, run BAR1 KernelBus PostLoad setup, proof mapping, and unbind (notes 4231xxxx). Off: levels 1 to 9 make no BAR1 access");
+
+scalar!(RUNTIME_ENGINES, nv_rs_runtime_engines, "runtime_engines", bool, "bool", param_ops_bool, !cfg!(nv_rs_owner_edu), 0o400, "Run faithful first-open stages through Level 9 + BAR1 and keep engines live across RM API / UVM sessions (default: 1); tears down on remove");
+
+scalar!(
+    LIVE_PCI_IRQ,
+    nv_rs_live_pci_irq,
+    "live_pci_irq",
+    bool,
+    "bool",
+    param_ops_bool,
+    true,
+    0o444,
+    "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)"
+);
+
+scalar!(P100_HBM_NDIV, nv_rs_p100_hbm_ndiv, "p100_hbm_ndiv", u32, "uint", param_ops_uint, 0, 0o644, "Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 PLL NDIV target (default 0=stock 715.5MHz; range 45..66 at 13.5MHz/step; restored on teardown, #1 #170)");
+
+scalar!(GA100_HBM_NDIV, nv_rs_ga100_hbm_ndiv, "ga100_hbm_ndiv", u32, "uint", param_ops_uint, 0, 0o644, "Opt-in GA100 (A100 / CMP 170HX) HBM2e PLL NDIV target (default 0=leave the device clock unchanged; requires unlocked PLM WRITE_L0; range 30..80 at 27MHz/step; restored on teardown, #170)");
+
+scalar!(V100_P0_GPC_NDIV, nv_rs_v100_p0_gpc_ndiv, "v100_p0_gpc_ndiv", u32, "uint", param_ops_uint, 190, 0o644, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (runtime-writable via sysfs; default 190=1425MHz w/ PMU VOLT V/F scaling, auto-caps to 172=1290MHz if VOLT HS scaling unavailable; 204=1530MHz; 0=boot 555MHz)");
+
+static mut V100_P0_VOLT_UV: u32 = 0;
+parameter!("v100_p0_volt_uv", 0o444, &raw const bindings::param_ops_uint,
+    (&raw mut V100_P0_VOLT_UV).cast(), "Live GV100/V100 PMU VOLT LOGIC rail target voltage in uV (0=auto V/F curve, clamped to [800000, 1050000] uV)", "uint");
+#[no_mangle]
+extern "C" fn nv_rs_v100_p0_volt_uv() -> u32 {
+    let raw = unsafe { ptr::read_volatile(&raw const V100_P0_VOLT_UV) };
+    if raw == 0 {
+        0
+    } else {
+        raw.clamp(800000, 1050000)
+    }
+}
+
+scalar!(V100_PMU_POWER, nv_rs_v100_pmu_power, "v100_pmu_power", bool, "bool", param_ops_bool, false, 0o444, "GV100: build the PMU PERF/PMGR groups from the VBIOS for live board power and power capping (#136; default: 0)");
+
+scalar!(FORCE_PCIE_GEN, nv_rs_force_pcie_gen, "force_pcie_gen", u32, "uint", param_ops_uint, 0, 0o644, "Opt-in PCIe link-speed override (0=untouched default, 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s for CMP/P10x/legacy hosts, #168)");
+
+scalar!(IDLE_PSTATE, nv_rs_idle_pstate, "idle_pstate", bool, "bool", param_ops_bool, false, 0o644, "Opt-in built-in headless idle P-state power governor (default 0; 1 steps GPC to low-power idle after idle_pstate_delay_s, #169)");
+
+scalar!(
+    IDLE_PSTATE_DELAY_S,
+    nv_rs_idle_pstate_delay_s,
+    "idle_pstate_delay_s",
+    u32,
+    "uint",
+    param_ops_uint,
+    5,
+    0o644,
+    "Consecutive idle seconds before idle_pstate steps down clocks (default 5, #169)"
+);
+
+scalar!(
+    IDLE_PSTATE_GPC_KHZ,
+    nv_rs_idle_pstate_gpc_khz,
+    "idle_pstate_gpc_khz",
+    u32,
+    "uint",
+    param_ops_uint,
+    0,
+    0o644,
+    "Explicit idle GPC clock floor in kHz for idle_pstate=1 (0=safe 555 MHz arch default, #169)"
+);
+
+scalar!(VRAM_LIMIT_MB, nv_rs_vram_limit_mb, "vram_limit_mb", u32, "uint", param_ops_uint, 0, 0o444, "Opt-in downward VRAM ceiling in MiB (0=full detected hardware VRAM; clamps unlocked CMP/bad-upper-HBM boards safely, #174)");
+
+scalar!(GDDR5X_TIMING_PROFILE, nv_rs_gddr5x_timing_profile, "gddr5x_timing_profile", u32, "uint", param_ops_uint, 0, 0o644, "Opt-in Pascal GP102/GP104 GDDR5X runtime memory-timing profile (0=stock default, 1=mild t0=20/t1=5, 2=aggressive t0=16/t1=4; restored on teardown, #171)");
+
+scalar!(NVLINK, nv_rs_nvlink_enabled, "nvlink", bool, "bool", param_ops_bool, true, 0o444, "Automatically bring up GV100 NVLink 2.0 (MINION + AN0 discovery + ACTIVE + HSHUB) on all NVLink GPUs (default: 1)");
+
+scalar!(UNLOCK_ADA_TENSOR, nv_rs_unlock_ada_tensor, "unlock_ada_tensor", bool, "bool", param_ops_bool, false, 0o444, "Opt-in Turing/Ampere/Ada pre-GSP SM speed-select FP32-accumulate Tensor Core unlock (alias: unlock_tensor_fp32_acc; default: 0)");
+
+scalar!(DYN_BAR1_P2P, nv_rs_dyn_bar1_p2p, "dyn_bar1_p2p", bool, "bool", param_ops_bool, true, 0o444, "Enable Dynamic BAR1 P2P (RMDynBar1P2PEnable=1 + RMDisableFeatureDisablement=1) in GSP-RM registry (default: 1)");
+
+scalar!(DISABLE_ECC, nv_rs_disable_ecc, "disable_ecc", bool, "bool", param_ops_bool, false, 0o444, "Zero-reboot dynamic ECC disable toggle for RMAPI/UVM/GSP-RM without flashing InfoROM (default: 0)");
+
+scalar!(UNPRIV_PROFILING, nv_rs_unpriv_profiling, "unpriv_profiling", bool, "bool", param_ops_bool, true, 0o444, "Allow non-root userspace CUPTI/ncu/nsys hardware performance counters (RMRestrictProfilingToAdminUsers=0; default: 1)");
+
+parameter!("unlock_tensor_fp32_acc", 0o444, &raw const bindings::param_ops_bool,
+    (&raw mut UNLOCK_ADA_TENSOR).cast(), "Opt-in Turing/Ampere/Ada pre-GSP SM speed-select FP32-accumulate Tensor Core unlock (SS0=0x88888888, SS1=0x8; default: 0)", "bool");
+
+static mut V100_HBM_NDIV: u32 = 0;
+parameter!("v100_hbm_ndiv", 0o644, &raw const HBM_OPS,
+    (&raw mut V100_HBM_NDIV).cast(), "Live GV100/V100 HBM2 PLL NDIV target (runtime-writable via sysfs; default 0=stock 877.5MHz safe across all silicon bins; opt-in 82=1107MHz V100S +26%, 80=1080MHz +23%, 78=1053MHz +20%, 67=905MHz)");
+#[no_mangle]
+extern "C" fn nv_rs_v100_hbm_ndiv() -> u32 {
+    unsafe { ptr::read_volatile(&raw const V100_HBM_NDIV) }
+}
+
+map!(V100_HBM_NDIV_MAP, V100_HBM_NDIV_MAP_PARAM, nv_rs_v100_hbm_ndiv_map_copy,
+    "v100_hbm_ndiv_map", 0o644, &raw const HBM_MAP_OPS, "Optional per-PCI-BDF GV100 HBM2 NDIV overrides, e.g. '0000:81:00.0=67,82:00.0=82' (runtime-writable via sysfs)");
+
+map!(P100_HBM_NDIV_MAP, P100_HBM_NDIV_MAP_PARAM, nv_rs_p100_hbm_ndiv_map_copy, "p100_hbm_ndiv_map", 0o644, &raw const bindings::param_ops_string, "Optional per-PCI-BDF GP100 HBM2 NDIV overrides, e.g. '0000:01:00.0=58,02:00.0=0' (runtime-writable via sysfs, #1 #170)", "string");
+
+map!(GA100_HBM_NDIV_MAP, GA100_HBM_NDIV_MAP_PARAM, nv_rs_ga100_hbm_ndiv_map_copy, "ga100_hbm_ndiv_map", 0o644, &raw const bindings::param_ops_string, "Optional per-PCI-BDF GA100 HBM2e NDIV overrides, e.g. '0000:01:00.0=70,02:00.0=0' (runtime-writable via sysfs, #170)", "string");
+
+map!(V100_P0_GPC_NDIV_MAP, V100_P0_GPC_NDIV_MAP_PARAM, nv_rs_v100_p0_gpc_ndiv_map_copy, "v100_p0_gpc_ndiv_map", 0o644, &raw const bindings::param_ops_string, "Optional per-PCI-BDF GV100 P0 GPC NDIV overrides, e.g. '0000:81:00.0=172,82:00.0=190' (runtime-writable via sysfs)", "string");
+
+map!(FORCE_PCIE_GEN_MAP, FORCE_PCIE_GEN_MAP_PARAM, nv_rs_force_pcie_gen_map_copy, "force_pcie_gen_map", 0o644, &raw const bindings::param_ops_string, "Optional per-PCI-BDF PCIe link-speed overrides, e.g. '0000:01:00.0=2,02:00.0=3' (0 disables on that BDF, #168)", "string");
+
+map!(VRAM_LIMIT_MB_MAP, VRAM_LIMIT_MB_MAP_PARAM, nv_rs_vram_limit_mb_map_copy, "vram_limit_mb_map", 0o444, &raw const bindings::param_ops_string, "Optional per-PCI-BDF downward VRAM ceiling in MiB, e.g. '0000:41:00.0=40960,42:00.0=0' (0=full detected hardware VRAM, #174)", "string");
+
+map!(GDDR5X_TIMING_MAP, GDDR5X_TIMING_MAP_PARAM, nv_rs_gddr5x_timing_map_copy, "gddr5x_timing_map", 0o644, &raw const bindings::param_ops_string, "Optional per-PCI-BDF Pascal GDDR5X timing profile overrides, e.g. '0000:01:00.0=1,02:00.0=0' (runtime-writable via sysfs, #171)", "string");

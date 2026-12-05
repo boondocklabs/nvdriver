@@ -594,6 +594,10 @@ impl Startup {
 }
 
 unsafe fn start() -> Status {
+    unsafe extern "C" {
+        fn nv_rs_gpu_owner_init_globals();
+    }
+    unsafe { nv_rs_gpu_owner_init_globals() };
     let version = unsafe { nv_rs_protocol_version() };
     unsafe { PROTOCOL_VERSION = version };
     let state_size = unsafe { nv_rs_device_size() };

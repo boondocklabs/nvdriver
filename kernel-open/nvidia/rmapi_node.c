@@ -4570,7 +4570,7 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
         wait_event(nv_rs_rmapi_owner_wq, nv_rs_rmapi_node_start_idle(minor));
     }
     if (owner)
-        nv_rs_gpu_owner_runtime_stop(owner);
+        nv_rs_gpu_owner_runtime_join(owner);
     nv_rs_rmapi_allocs_unmap_dev(&pdev->dev);
     nv_rs_uvm_unmap_gpu_dev(&pdev->dev);
     if (minor >= 0) {

@@ -329,7 +329,7 @@ pub const fn next_lower_hbm_ndiv(current_ndiv: u8) -> Option<u8> {
 
 /// Memory-subsystem trigger reason for adaptive HBM2 stability backoff (#260).
 ///
-/// Bitmask values are shared with `nv_rs_hbm_clock_backoff_log` in `gpu_owner.c` so each
+/// Bitmask values are shared with `nv_rs_hbm_clock_backoff_log` in `gpu_owner_log.rs` so each
 /// de-rate logs the exact hardware signal(s) that caused it at `pr_warn`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]

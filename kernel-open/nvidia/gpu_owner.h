@@ -3,6 +3,8 @@
 #define NV_RS_GPU_OWNER_H
 #include "gpu_bridge.h"
 struct nv_rs_gpu_owner;
+
+void nv_rs_gpu_owner_init_globals(void);
 /* External GPU references pin module text; driver base refs do not. The final
  * put runs in active VFS/probe or exit-joined work context, which keeps current
  * callback code alive through the return after module_put. */
@@ -65,6 +67,7 @@ void nv_rs_nvlink_link_log(u32 gpu_a, u32 link_a, u32 gpu_b, u32 link_b, u32 sta
 void nv_rs_nvlink_hshub_log(u32 gpu_id, u32 peer_id, u32 link_mask, u32 cfg0, u32 cfg1, u32 cfg2);
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
+void nv_rs_gpu_owner_runtime_join(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
 void nv_rs_runtime_park(struct nv_rs_pci *pci);

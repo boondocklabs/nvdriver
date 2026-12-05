@@ -15,10 +15,9 @@ core and Linux-facing layer on this one compiler version.
 
 The build still links C objects from `kernel-open/` into `nvidia_rs.ko`,
 `nvidia_rs_modeset.ko`, and `nvidia_rs_drm.ko`.
-The main C owners on Acer are `rmapi_node.c`, `gpu_owner.c`, and the
-standalone modeset and DRM modules. These include
-registration, file lifetime, locking, mmap, and hot-unplug behavior; they
-cannot be removed by changing Kbuild alone.
+The three remaining C build inputs on Acer are `rmapi_node.c` and the
+standalone modeset and DRM modules. They implement registration, file
+lifetime, locking, mmap, and hot-unplug behavior.
 
 The peermem companion now builds as a native Rust kernel module on the Rust 1.100 kernel. Its two exported BAR1 symbols and load-time peer_mem_enable parameter are retained. Linux 7.3 Rust module parameters have permission 0, so the previous read-only sysfs parameter (0444) is not exposed. The other three modules still link C objects.
 
@@ -241,3 +240,19 @@ Live ReBAR resizing requires separate verification.
   sustained load, and thermal/fan checks through the namespace launcher.
 - Verify the loaded module and userspace remain functional after each native
   Rust boundary replacement. Do not infer display support from compute success.
+
+GPU ownership now uses native Rust for the PCI reference, registry publication,
+first-open misc node, operation lease, and delayed cleanup. The runtime worker
+keeps the existing power-reference and RMAPI lock order, parks between GPU
+requests, and joins before PCI removal can release memory mappings. Module
+parameters keep their existing names, defaults, and sysfs permissions. The
+EDU guest uses the same Rust owner, with automatic engine startup disabled.
+
+On Acer, the full offline gate passed with 1,425 Rust tests and both EDU IRQ
+modes with and without IOMMU. The RTX 2060 VFIO guest opened the per-GPU misc
+node and verified the read-only runtime parameter and a writable parameter.
+UVM loaded, the compiled SM 7.5 CUDA kernel verified 64 output words, and the
+managed-memory workload verified 64 pages without mismatches. Hwmon reported
+56.0–56.3 °C during repeated compute launches, and the module unloaded cleanly.
+The tested production module SHA-256 was
+`535ab29e6d90c33d3d9e25795f1dcaf45470c6811f4286632aff06d1de705c1b`.
