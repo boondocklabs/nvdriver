@@ -446,6 +446,18 @@ static int probe(struct pci_dev*pdev,const struct pci_device_id*id)
  CHECK(IS_ALIGNED((unsigned long)rust_storage,vm_rust_backing_align()));
  rust_checks=vm_rust_backing(t.pci,rust_storage,rust_size);CHECK(rust_checks>=35);kfree(rust_storage);
  CHECK(!nv_rs_dma_context_create(t.pci,32,&dma));CHECK(!nv_rs_dma_allocate(dma,4096,4096,&b));CHECK(!nv_rs_dma_map(dma,&b,&m));
+ {
+  struct nv_rs_dma_mapping duplicate;
+  u64 bytes;
+  void *cpu;
+
+  CHECK(nv_rs_dma_map(dma, &b, &duplicate) == -EBUSY);
+  CHECK(nv_rs_dma_release(dma, &b) == -EBUSY);
+  CHECK(nv_rs_dma_context_close(dma) == -EBUSY && nv_rs_dma_context_live(dma) == 1);
+  CHECK(!nv_rs_dma_cpu_ptr(dma, &b, &m, &cpu, &bytes) &&
+        cpu && bytes == 4096 && !memchr_inv(cpu, 0, bytes));
+ }
+
  domain=iommu_get_domain_for_dev(&pdev->dev);translated=domain&&(domain->type==IOMMU_DOMAIN_DMA||domain->type==IOMMU_DOMAIN_DMA_FQ);
  CHECK(!nv_rs_pci_bus_master(t.pci,true));
  CHECK(!nv_rs_irq_prepare_cold_pci(t.pci, irq_allowed == NV_RS_IRQ_MSI, 0,

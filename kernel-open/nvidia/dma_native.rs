@@ -1,0 +1,713 @@
+// SPDX-License-Identifier: MIT
+
+//! Coherent PCI DMA allocations, backing identity, and mapping lifetime.
+
+use core::{
+    alloc::Layout,
+    cell::UnsafeCell,
+    ffi::c_void,
+    mem::size_of,
+    ptr,
+    sync::atomic::{AtomicU64, Ordering},
+};
+use kernel::{
+    alloc::{
+        allocator::Kmalloc,
+        flags::{__GFP_ZERO, GFP_KERNEL},
+        Allocator, NumaNode,
+    },
+    bindings, static_lock_class,
+    types::Opaque,
+};
+
+const SLOTS: usize = 64;
+const MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+unsafe extern "C" {
+    fn nv_rs_pci_get(pci: *mut c_void) -> bool;
+    fn nv_rs_pci_put(pci: *mut c_void);
+    fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
+    fn nv_rs_pci_dma_acquire(pci: *mut c_void, bits: u32) -> i32;
+    fn nv_rs_pci_dma_release(pci: *mut c_void);
+    fn nv_rs_pci_device(pci: *mut c_void) -> *mut c_void;
+}
+
+#[repr(C)]
+/// Stable token describing the allocation and its CPU-side limits.
+pub struct Backing {
+    token: u64,
+    cpu_token: u64,
+    bytes: u64,
+    alignment: u64,
+    coherent: u32,
+    reserved: u32,
+}
+
+#[repr(C)]
+/// Stable token describing one live logical DMA mapping.
+pub struct Mapping {
+    token: u64,
+    address: u64,
+    bytes: u64,
+}
+
+const _: () = assert!(size_of::<Backing>() == 40 && size_of::<Mapping>() == 24);
+
+#[derive(Default)]
+struct Slot {
+    token: u64,
+    bytes: u64,
+    alignment: u64,
+    allocated: usize,
+    cpu: *mut c_void,
+    dma: bindings::dma_addr_t,
+    mapped: bool,
+}
+
+impl Slot {
+    fn live(&self) -> bool {
+        !self.cpu.is_null()
+    }
+
+    fn matches(&self, backing: &Backing) -> bool {
+        self.live()
+            && self.token == backing.token
+            && self.token == backing.cpu_token
+            && self.bytes == backing.bytes
+            && self.alignment == backing.alignment
+    }
+
+    fn mapped_as(&self, mapping: Option<&Mapping>) -> bool {
+        self.mapped
+            && mapping.is_some_and(|mapping| {
+                self.token == mapping.token
+                    && self.dma as u64 == mapping.address
+                    && self.bytes == mapping.bytes
+            })
+    }
+
+    fn free(&mut self, dev: *mut bindings::device) {
+        // The caller owns this live slot and has proven that its DMA is idle.
+        unsafe { bindings::dma_free_attrs(dev, self.allocated, self.cpu, self.dma, 0) };
+        *self = Slot::default();
+    }
+}
+
+struct Lease {
+    pci: *mut c_void,
+    acquired: bool,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        unsafe {
+            if self.acquired {
+                nv_rs_pci_dma_release(self.pci);
+            }
+            nv_rs_pci_put(self.pci);
+        }
+    }
+}
+
+struct Context {
+    device: *mut bindings::device,
+    pci: *mut c_void,
+    lock: Opaque<bindings::mutex>,
+    mask: u64,
+    slots: UnsafeCell<[Slot; SLOTS]>,
+}
+
+struct Locked<'a>(&'a Context);
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        unsafe { bindings::mutex_unlock(self.0.lock.get()) };
+    }
+}
+
+impl Locked<'_> {
+    fn slots(&mut self) -> &mut [Slot; SLOTS] {
+        // The context mutex serializes access to every slot.
+        unsafe { &mut *self.0.slots.get() }
+    }
+
+    fn lookup(&mut self, backing: Option<&Backing>) -> Option<&mut Slot> {
+        let backing = backing?;
+        if backing.token == 0 || backing.reserved != 0 || backing.coherent != 1 {
+            return None;
+        }
+        self.slots().iter_mut().find(|slot| slot.matches(backing))
+    }
+}
+
+impl Context {
+    fn lock(&self) -> Locked<'_> {
+        unsafe { bindings::mutex_lock(self.lock.get()) };
+        Locked(self)
+    }
+
+    fn removed(&self) -> bool {
+        unsafe { nv_rs_pci_is_removed(self.pci) }
+    }
+}
+
+#[inline]
+fn err(code: u32) -> i32 {
+    -(code as i32)
+}
+
+unsafe fn destroy(ctx: *mut Context) {
+    // Close is serialized against every operation and has emptied the ledger.
+    let lease = Lease {
+        pci: unsafe { (*ctx).pci },
+        acquired: true,
+    };
+    unsafe {
+        bindings::mutex_destroy((*ctx).lock.get());
+        drop(lease);
+        bindings::kfree(ctx.cast());
+    }
+}
+
+/// Acquire a PCI DMA lease and create an empty coherent slot table.
+/// # Safety
+/// A non-null PCI lease must be live and a non-null output must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_dma_context_create(
+    pci: *mut c_void,
+    bits: u32,
+    out: *mut *mut c_void,
+) -> i32 {
+    if out.is_null() {
+        return err(bindings::EINVAL);
+    }
+    unsafe { out.write(ptr::null_mut()) };
+    if pci.is_null() || !unsafe { nv_rs_pci_get(pci) } {
+        return err(bindings::ENODEV);
+    }
+    let mut lease = Lease {
+        pci,
+        acquired: false,
+    };
+    let result = unsafe { nv_rs_pci_dma_acquire(pci, bits) };
+    if result != 0 {
+        return result;
+    }
+    lease.acquired = true;
+    let dev = unsafe { nv_rs_pci_device(pci) }.cast::<bindings::device>();
+    if dev.is_null() || bits == 0 || bits > 64 || unsafe { (*dev).dma_mask.is_null() } {
+        return err(bindings::EINVAL);
+    }
+    if unsafe { nv_rs_pci_is_removed(pci) } {
+        return err(bindings::ENODEV);
+    }
+    let mask = u64::MAX >> (64u32.wrapping_sub(bits));
+    if unsafe { mask > *(*dev).dma_mask || mask > (*dev).coherent_dma_mask } {
+        return err(bindings::ERANGE);
+    }
+    // The slot table is larger than the kernel stack budget. Allocate zeroed
+    // storage directly: null pointers, zero integers, false bools, and the
+    // uninitialized Opaque mutex are valid before explicit lock setup.
+    let Ok(allocation) = Kmalloc::alloc(
+        Layout::new::<Context>(),
+        GFP_KERNEL | __GFP_ZERO,
+        NumaNode::NO_NODE,
+    ) else {
+        return err(bindings::ENOMEM);
+    };
+    let ctx = allocation.as_ptr().cast::<u8>().cast::<Context>();
+    unsafe {
+        (*ctx).device = dev;
+        (*ctx).pci = pci;
+        (*ctx).mask = mask;
+        bindings::__mutex_init(
+            (*ctx).lock.get(),
+            c"nv_rs_dma_context_lock".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
+        out.write(ctx.cast());
+    }
+    core::mem::forget(lease);
+    0
+}
+
+/// Close an empty context, retaining a busy context for later cleanup.
+/// # Safety
+/// Caller must serialize close against all other context operations.
+#[cfg_attr(not(nv_rs_dma_guest), no_mangle)]
+#[cfg_attr(nv_rs_dma_guest, export_name = "nv_rs_dma_context_close_inner")]
+pub unsafe extern "C" fn nv_rs_dma_context_close(ctx: *mut c_void) -> i32 {
+    let raw = ctx.cast::<Context>();
+    let Some(ctx) = (unsafe { raw.as_ref() }) else {
+        return err(bindings::EINVAL);
+    };
+    if ctx.lock().slots().iter().any(Slot::live) {
+        return err(bindings::EBUSY);
+    }
+    unsafe { destroy(raw) };
+    0
+}
+
+/// Free all allocations and close. The device must already be DMA-quiesced.
+/// # Safety
+/// The caller owns and serializes final teardown; non-null freed is writable.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_dma_context_force_close(ctx: *mut c_void, freed: *mut u32) -> i32 {
+    let raw = ctx.cast::<Context>();
+    let Some(ctx) = (unsafe { raw.as_ref() }) else {
+        return err(bindings::EINVAL);
+    };
+    let mut count = 0u32;
+    {
+        let mut locked = ctx.lock();
+        for slot in locked.slots().iter_mut().filter(|slot| slot.live()) {
+            slot.free(ctx.device);
+            count = count.wrapping_add(1);
+        }
+    }
+    if !freed.is_null() {
+        unsafe { freed.write(count) };
+    }
+    unsafe { destroy(raw) };
+    0
+}
+
+/// Count live allocations.
+/// # Safety
+/// A non-null context must be live.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_dma_context_live(ctx: *mut c_void) -> u32 {
+    unsafe { ctx.cast::<Context>().as_ref() }.map_or(0, |ctx| {
+        let mut locked = ctx.lock();
+        // At most SLOTS live entries fit in this context.
+        locked.slots().iter().fold(0u32, |count, slot| {
+            count.wrapping_add(u32::from(slot.live()))
+        })
+    })
+}
+
+/// Warn about an open context without releasing its leases or memory.
+/// # Safety
+/// A non-null context must be live.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_dma_context_leaked(ctx: *mut c_void) {
+    if let Some(context) = unsafe { ctx.cast::<Context>().as_ref() } {
+        unsafe {
+            bindings::_dev_warn(context.device,
+                c"nvidia_rs: a DMA context was dropped open with %u allocations; its memory and its PCI reference are kept\n".as_ptr().cast(),
+                nv_rs_dma_context_live(ctx))
+        };
+    }
+}
+
+/// Allocate and clear coherent backing within the negotiated address mask.
+/// # Safety
+/// A non-null context must be live and a non-null output writable.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_dma_allocate(
+    ctx: *mut c_void,
+    bytes: u64,
+    alignment: u64,
+    out: *mut Backing,
+) -> i32 {
+    let Some(ctx) = (unsafe { ctx.cast::<Context>().as_ref() }) else {
+        return err(bindings::EINVAL);
+    };
+    if out.is_null()
+        || bytes == 0
+        || bytes > MAX_BYTES
+        || alignment < bindings::PAGE_SIZE as u64
+        || alignment > MAX_BYTES
+        || !alignment.is_power_of_two()
+    {
+        return err(bindings::EINVAL);
+    }
+    let mut locked = ctx.lock();
+    if ctx.removed() {
+        return err(bindings::ENODEV);
+    }
+    let Ok(token) = NEXT_TOKEN.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+        (old > 0 && old < i64::MAX as u64).then(|| old.wrapping_add(1))
+    }) else {
+        return err(bindings::ENOSPC);
+    };
+    let Some(slot) = locked.slots().iter_mut().find(|slot| !slot.live()) else {
+        return err(bindings::ENOSPC);
+    };
+    let allocated = bytes.max(alignment) as usize;
+    let mut dma = 0;
+    let cpu = unsafe {
+        bindings::dma_alloc_attrs(ctx.device, allocated, &mut dma, bindings::GFP_KERNEL, 0)
+    };
+    if cpu.is_null() {
+        return err(bindings::ENOMEM);
+    }
+    *slot = Slot {
+        token,
+        bytes,
+        alignment,
+        allocated,
+        cpu,
+        dma,
+        mapped: false,
+    };
+    if ctx.removed() {
+        slot.free(ctx.device);
+        return err(bindings::ENODEV);
+    }
+    let address = dma as u64;
+    if address & alignment.wrapping_sub(1) != 0
+        || address
+            .checked_add(bytes.wrapping_sub(1))
+            .is_none_or(|last| last > ctx.mask)
+    {
+        slot.free(ctx.device);
+        return err(bindings::ERANGE);
+    }
+    unsafe {
+        ptr::write_bytes(cpu.cast::<u8>(), 0, allocated);
+        out.write(Backing {
+            token,
+            cpu_token: token,
+            bytes,
+            alignment,
+            coherent: 1,
+            reserved: 0,
+        });
+    }
+    0
+}
+
+/// Publish the logical mapping for coherent backing.
+/// # Safety
+/// Any non-null pointers must be live, and the output writable.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_dma_map(
+    ctx: *mut c_void,
+    backing: *const Backing,
+    out: *mut Mapping,
+) -> i32 {
+    let Some(ctx) = (unsafe { ctx.cast::<Context>().as_ref() }) else {
+        return err(bindings::EINVAL);
+    };
+    if out.is_null() {
+        return err(bindings::EINVAL);
+    }
+    let mut locked = ctx.lock();
+    if ctx.removed() {
+        return err(bindings::ENODEV);
+    }
+    let Some(slot) = locked.lookup(unsafe { backing.as_ref() }) else {
+        return err(bindings::EINVAL);
+    };
+    if slot.mapped {
+        return err(bindings::EBUSY);
+    }
+    unsafe { bindings::dma_wmb() };
+    slot.mapped = true;
+    unsafe {
+        out.write(Mapping {
+            token: slot.token,
+            address: slot.dma as u64,
+            bytes: slot.bytes,
+        })
+    };
+    0
+}
+
+unsafe fn sync(
+    ctx: *mut c_void,
+    backing: *const Backing,
+    mapping: *const Mapping,
+    offset: u64,
+    bytes: u64,
+    device: bool,
+) -> i32 {
+    let Some(ctx) = (unsafe { ctx.cast::<Context>().as_ref() }) else {
+        return err(bindings::EINVAL);
+    };
+    let Some(end) = offset.checked_add(bytes).filter(|_| bytes != 0) else {
+        return err(bindings::EINVAL);
+    };
+    let mut locked = ctx.lock();
+    let Some(slot) = locked.lookup(unsafe { backing.as_ref() }) else {
+        return err(bindings::EINVAL);
+    };
+    if end > slot.bytes || !slot.mapped_as(unsafe { mapping.as_ref() }) {
+        return err(bindings::EINVAL);
+    }
+    // Coherent memory needs ordering rather than streaming DMA cache sync.
+    unsafe {
+        if device {
+            bindings::dma_wmb()
+        } else {
+            bindings::dma_rmb()
+        }
+    }
+    0
+}
+
+/// Publish writes to the device for a valid mapped range.
+/// # Safety
+/// Any non-null pointers must be live and the caller must retain backing pins.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_dma_sync_device(
+    ctx: *mut c_void,
+    b: *const Backing,
+    m: *const Mapping,
+    offset: u64,
+    size: u64,
+) -> i32 {
+    unsafe { sync(ctx, b, m, offset, size, true) }
+}
+
+/// Order CPU reads of a valid mapped range.
+/// # Safety
+/// Any non-null pointers must be live and the caller must retain backing pins.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_dma_sync_cpu(
+    ctx: *mut c_void,
+    b: *const Backing,
+    m: *const Mapping,
+    offset: u64,
+    size: u64,
+) -> i32 {
+    unsafe { sync(ctx, b, m, offset, size, false) }
+}
+
+/// Retire the logical mapping. The coherent allocation survives until release.
+/// # Safety
+/// Any non-null pointers must be live and the caller must have drained GPU work.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_dma_unmap(
+    ctx: *mut c_void,
+    b: *const Backing,
+    m: *const Mapping,
+) -> i32 {
+    let Some(ctx) = (unsafe { ctx.cast::<Context>().as_ref() }) else {
+        return err(bindings::EINVAL);
+    };
+    let mut locked = ctx.lock();
+    let Some(slot) = locked.lookup(unsafe { b.as_ref() }) else {
+        return err(bindings::EINVAL);
+    };
+    if !slot.mapped_as(unsafe { m.as_ref() }) {
+        return err(bindings::EINVAL);
+    }
+    slot.mapped = false;
+    0
+}
+
+/// Release a coherent allocation after its logical mapping has retired.
+/// # Safety
+/// Any non-null pointers must be live and the caller must have removed GPU access.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_dma_release(ctx: *mut c_void, b: *const Backing) -> i32 {
+    let Some(ctx) = (unsafe { ctx.cast::<Context>().as_ref() }) else {
+        return err(bindings::EINVAL);
+    };
+    let mut locked = ctx.lock();
+    let Some(slot) = locked.lookup(unsafe { b.as_ref() }) else {
+        return err(bindings::EINVAL);
+    };
+    if slot.mapped {
+        return err(bindings::EBUSY);
+    }
+    slot.free(ctx.device);
+    0
+}
+
+unsafe fn transfer(
+    ctx: *mut c_void,
+    b: *const Backing,
+    offset: u64,
+    buffer: *mut c_void,
+    size: u64,
+    write: bool,
+) -> i32 {
+    let Some(ctx) = (unsafe { ctx.cast::<Context>().as_ref() }) else {
+        return err(bindings::EINVAL);
+    };
+    if buffer.is_null() && size != 0 {
+        return err(bindings::EINVAL);
+    }
+    let Some(end) = offset.checked_add(size) else {
+        return err(bindings::EINVAL);
+    };
+    let mut locked = ctx.lock();
+    let Some(slot) = locked.lookup(unsafe { b.as_ref() }) else {
+        return err(bindings::EINVAL);
+    };
+    if end > slot.bytes {
+        return err(bindings::EINVAL);
+    }
+    if size != 0 {
+        let dma_buffer = unsafe { slot.cpu.cast::<u8>().add(offset as usize) };
+        unsafe {
+            if write {
+                ptr::copy_nonoverlapping(buffer.cast::<u8>(), dma_buffer, size as usize);
+                bindings::dma_wmb();
+            } else {
+                bindings::dma_rmb();
+                ptr::copy_nonoverlapping(dma_buffer, buffer.cast::<u8>(), size as usize);
+            }
+        }
+    }
+    0
+}
+
+/// Read coherent backing into a nonoverlapping kernel destination.
+/// # Safety
+/// Any non-null pointers must be live, and destination writable for size bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_dma_read(
+    ctx: *mut c_void,
+    b: *const Backing,
+    offset: u64,
+    destination: *mut c_void,
+    size: u64,
+) -> i32 {
+    unsafe { transfer(ctx, b, offset, destination, size, false) }
+}
+
+/// Write coherent backing from nonoverlapping kernel memory.
+/// # Safety
+/// Any non-null pointers must be live, and source readable for size bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_dma_write(
+    ctx: *mut c_void,
+    b: *const Backing,
+    offset: u64,
+    source: *const c_void,
+    size: u64,
+) -> i32 {
+    unsafe { transfer(ctx, b, offset, source.cast_mut(), size, true) }
+}
+
+unsafe fn shared_word(
+    ctx: *mut c_void,
+    b: *const Backing,
+    m: *const Mapping,
+    offset: u64,
+    word: *mut u32,
+    write: bool,
+) -> i32 {
+    let Some(ctx) = (unsafe { ctx.cast::<Context>().as_ref() }) else {
+        return err(bindings::EINVAL);
+    };
+    if word.is_null() || offset & 3 != 0 {
+        return err(bindings::EINVAL);
+    }
+    let Some(end) = offset.checked_add(4) else {
+        return err(bindings::EINVAL);
+    };
+    let mut locked = ctx.lock();
+    if ctx.removed() {
+        return err(bindings::ENODEV);
+    }
+    let Some(slot) = locked.lookup(unsafe { b.as_ref() }) else {
+        return err(bindings::EINVAL);
+    };
+    if end > slot.bytes || !slot.mapped_as(unsafe { m.as_ref() }) {
+        return err(bindings::EINVAL);
+    }
+    let address = unsafe { slot.cpu.cast::<u8>().add(offset as usize).cast::<u32>() };
+    // The owner orders ring polling via sync at the protocol boundaries.
+    unsafe {
+        if write {
+            address.write_volatile(word.read())
+        } else {
+            word.write(address.read_volatile())
+        }
+    }
+    0
+}
+
+/// Read an aligned device-shared word without an implicit DMA barrier.
+/// # Safety
+/// Pointers must be live when non-null. Output is writable and CPU/GPU access
+/// must obey the device protocol.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_dma_read_word(
+    ctx: *mut c_void,
+    b: *const Backing,
+    m: *const Mapping,
+    offset: u64,
+    value: *mut u32,
+) -> i32 {
+    unsafe { shared_word(ctx, b, m, offset, value, false) }
+}
+
+/// Write an aligned device-shared word without an implicit DMA barrier.
+/// # Safety
+/// Pointers must be live when non-null and CPU/GPU access must obey the protocol.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_dma_write_word(
+    ctx: *mut c_void,
+    b: *const Backing,
+    m: *const Mapping,
+    offset: u64,
+    mut value: u32,
+) -> i32 {
+    unsafe { shared_word(ctx, b, m, offset, &mut value, true) }
+}
+
+/// Borrow a mapped kernel address until unmap or release.
+/// # Safety
+/// Non-null pointers must be live and outputs writable. Caller serializes use
+/// of the returned pointer against unmap and release.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_dma_cpu_ptr(
+    ctx: *mut c_void,
+    b: *const Backing,
+    m: *const Mapping,
+    cpu: *mut *mut c_void,
+    bytes: *mut u64,
+) -> i32 {
+    let Some(ctx) = (unsafe { ctx.cast::<Context>().as_ref() }) else {
+        return err(bindings::EINVAL);
+    };
+    if cpu.is_null() || bytes.is_null() {
+        return err(bindings::EINVAL);
+    }
+    unsafe {
+        cpu.write(ptr::null_mut());
+        bytes.write(0)
+    };
+    let mut locked = ctx.lock();
+    if ctx.removed() {
+        return err(bindings::ENODEV);
+    }
+    let Some(slot) = locked.lookup(unsafe { b.as_ref() }) else {
+        return err(bindings::EINVAL);
+    };
+    if !slot.mapped_as(unsafe { m.as_ref() }) {
+        return err(bindings::EINVAL);
+    }
+    unsafe {
+        cpu.write(slot.cpu);
+        bytes.write(slot.bytes)
+    };
+    0
+}
+
+/// Publish coherent system memory with a full CPU barrier.
+/// # Safety
+/// Non-null pointers must be live and backing retained.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_dma_flush_sysmem(ctx: *mut c_void, b: *const Backing) -> i32 {
+    let Some(ctx) = (unsafe { ctx.cast::<Context>().as_ref() }) else {
+        return err(bindings::EINVAL);
+    };
+    let mut locked = ctx.lock();
+    let Some(slot) = locked.lookup(unsafe { b.as_ref() }) else {
+        return err(bindings::EINVAL);
+    };
+    if !slot.mapped {
+        return err(bindings::EINVAL);
+    }
+    unsafe { bindings::mb() };
+    0
+}

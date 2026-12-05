@@ -54,6 +54,11 @@ read-only sysfs permissions. QEMU exercises both global names, numeric
 truncation, duplicate and malformed keys, and raw string reads. The prior C
 implementation remains an offline host fixture.
 
+The coherent PCI DMA adapter now uses Rust for leases, token and slot
+ownership, mapping validation, and the Linux DMA barriers. QEMU checks live-slot
+close, duplicate mapping, mapped release, and zero-filled coherent memory. The
+prior C adapter remains an offline host fixture.
+
 The PCI IRQ adapter now uses Rust for vector admission, handler registration,
 HAL binding, and shutdown. QEMU covers MSI and INTx and verifies that failed
 unmask and mask callbacks retain interrupt delivery until a later clean close.
@@ -111,6 +116,8 @@ The registry port repeated those checks in `vfio-registry` with module SHA-256
 `74b247f3511500aba2d7fdc5dbb5d5b4336621c4b2504217eb99830a4c1688bd`.
 The IRQ port repeated those checks in `vfio-irq` with module SHA-256
 `0ea28c402755ba681f1150ec23ace8007f632cd8918578afa38f2eb515a3de44`.
+The coherent DMA port repeated those checks in `vfio-dma` with module SHA-256
+`a97b1c8b157fa1704f854c291693767738c4973e65081a61dece30b896cfaf9c`.
 Display, fan operation and sustained load still require separate tests.
 
 ## Migration order
