@@ -8,12 +8,18 @@ use core::{
     ptr,
     sync::atomic::{AtomicU64, Ordering},
 };
+#[cfg(not(nv_rs_rom_fw_host))]
 use kernel::{
     alloc::{flags::GFP_KERNEL, KBox},
     bindings,
     prelude::*,
     sync::{new_mutex, Mutex},
 };
+
+#[cfg(nv_rs_rom_fw_host)]
+use crate::backend::{bindings, KBox, GFP_KERNEL};
+#[cfg(nv_rs_rom_fw_host)]
+use std::sync::Mutex;
 
 const PAGE_SIZE: usize = bindings::PAGE_SIZE as usize;
 const MAX_BYTES: usize = 0x80000;
@@ -42,10 +48,15 @@ unsafe extern "C" {
     fn nv_rs_uvm_dma_page_put(page: *mut c_void);
 }
 
+#[cfg(all(CONFIG_X86, nv_rs_rom_fw_host))]
+use core::ffi::c_ulong;
+#[cfg(all(CONFIG_X86, not(nv_rs_rom_fw_host)))]
+use kernel::ffi::c_ulong;
+
 #[cfg(CONFIG_X86)]
 unsafe extern "C" {
-    fn set_memory_uc(address: kernel::ffi::c_ulong, pages: i32) -> i32;
-    fn set_memory_wb(address: kernel::ffi::c_ulong, pages: i32) -> i32;
+    fn set_memory_uc(address: c_ulong, pages: i32) -> i32;
+    fn set_memory_wb(address: c_ulong, pages: i32) -> i32;
 }
 
 #[repr(C)]
@@ -183,6 +194,7 @@ impl Drop for Lease {
     }
 }
 
+#[cfg(not(nv_rs_rom_fw_host))]
 #[pin_data]
 struct Context {
     lease: Lease,
@@ -193,7 +205,23 @@ struct Context {
     descriptor: Mutex<Option<KBox<Descriptor>>>,
 }
 
+#[cfg(nv_rs_rom_fw_host)]
+struct Context {
+    lease: Lease,
+    dev: *mut bindings::device,
+    mask: u64,
+    alignment: u64,
+    descriptor: Mutex<Option<KBox<Descriptor>>>,
+}
+
 impl Context {
+    fn lock_descriptor(&self) -> impl core::ops::DerefMut<Target = Option<KBox<Descriptor>>> + '_ {
+        #[cfg(not(nv_rs_rom_fw_host))]
+        return self.descriptor.lock();
+        #[cfg(nv_rs_rom_fw_host)]
+        return self.descriptor.lock().expect("ROM fixture descriptor lock");
+    }
+
     fn check_live(&self) -> RomResult {
         if unsafe { nv_rs_pci_is_removed(self.lease.pci) } {
             return Err(ENODEV);
@@ -231,7 +259,7 @@ unsafe fn context<'a>(raw: *mut c_void) -> RomResult<&'a Context> {
     unsafe { raw.cast::<Context>().as_ref() }.ok_or(EINVAL)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_rom_fw_create(
     pci: *mut c_void,
     bits: u32,
@@ -267,6 +295,7 @@ unsafe extern "C" fn nv_rs_rom_fw_create(
             return Err(ENODEV);
         }
 
+        #[cfg(not(nv_rs_rom_fw_host))]
         let ctx = KBox::pin_init(
             pin_init!(Context {
                 lease,
@@ -278,6 +307,20 @@ unsafe extern "C" fn nv_rs_rom_fw_create(
             GFP_KERNEL,
         )
         .map_err(|_| ENOMEM)?;
+        #[cfg(nv_rs_rom_fw_host)]
+        let ctx = Pin::new(
+            KBox::new(
+                Context {
+                    lease,
+                    dev,
+                    mask,
+                    alignment,
+                    descriptor: Mutex::new(None),
+                },
+                GFP_KERNEL,
+            )
+            .map_err(|_| ENOMEM)?,
+        );
         // SAFETY: The context remains at this address until close drops it.
         let raw = KBox::into_raw(unsafe { Pin::into_inner_unchecked(ctx) });
         unsafe { out.write(raw.cast()) };
@@ -285,11 +328,11 @@ unsafe extern "C" fn nv_rs_rom_fw_create(
     })())
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_rom_fw_close(raw: *mut c_void) -> i32 {
     status((|| {
         let ctx = unsafe { context(raw) }?;
-        if ctx.descriptor.lock().is_some() {
+        if ctx.lock_descriptor().is_some() {
             return Err(EBUSY);
         }
         // SAFETY: The ABI requires the caller to exclude other users of ctx.
@@ -298,7 +341,7 @@ unsafe extern "C" fn nv_rs_rom_fw_close(raw: *mut c_void) -> i32 {
     })())
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_rom_fw_desc_create(
     raw: *mut c_void,
     spec: *const Spec,
@@ -323,7 +366,7 @@ unsafe extern "C" fn nv_rs_rom_fw_desc_create(
         if spec.address_space != 1 || spec.cpu_cache > 1 {
             return Err(EOPNOTSUPP);
         }
-        let mut slot = ctx.descriptor.lock();
+        let mut slot = ctx.lock_descriptor();
         ctx.check_live()?;
         if slot.is_some() {
             return Err(EBUSY);
@@ -346,21 +389,21 @@ unsafe extern "C" fn nv_rs_rom_fw_desc_create(
     })())
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_rom_fw_tag(raw: *mut c_void, token: u64, tag: u32) -> i32 {
     status((|| {
         let ctx = unsafe { context(raw) }?;
-        let mut slot = ctx.descriptor.lock();
+        let mut slot = ctx.lock_descriptor();
         descriptor(&mut slot, token).ok_or(EINVAL)?.tag = tag;
         Ok(())
     })())
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_rom_fw_allocate(raw: *mut c_void, token: u64) -> i32 {
     status((|| {
         let ctx = unsafe { context(raw) }?;
-        let mut slot = ctx.descriptor.lock();
+        let mut slot = ctx.lock_descriptor();
         let d = descriptor(&mut slot, token)
             .filter(|d| d.allocation.is_none())
             .ok_or(EINVAL)?;
@@ -435,7 +478,9 @@ unsafe extern "C" fn nv_rs_rom_fw_allocate(raw: *mut c_void, token: u64) -> i32 
 }
 
 fn sync_dma(_dev: *mut bindings::device, _dma: bindings::dma_addr_t, _len: usize, _for_cpu: bool) {
-    #[cfg(all(CONFIG_HAS_DMA, CONFIG_DMA_NEED_SYNC))]
+    #[cfg(nv_rs_rom_fw_host)]
+    crate::backend::sync_dma(_dma, _len, _for_cpu);
+    #[cfg(all(not(nv_rs_rom_fw_host), CONFIG_HAS_DMA, CONFIG_DMA_NEED_SYNC))]
     {
         use core::sync::atomic::AtomicUsize;
 
@@ -456,7 +501,7 @@ fn sync_dma(_dev: *mut bindings::device, _dma: bindings::dma_addr_t, _len: usize
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_rom_fw_map(
     raw: *mut c_void,
     token: u64,
@@ -472,7 +517,7 @@ unsafe extern "C" fn nv_rs_rom_fw_map(
             return Err(EINVAL);
         }
         unsafe { cookie.write(0) };
-        let mut slot = ctx.descriptor.lock();
+        let mut slot = ctx.lock_descriptor();
         let d = descriptor(&mut slot, token).ok_or(EINVAL)?;
         let backing = d.allocation.as_mut().ok_or(EINVAL)?;
         if !backing.verified
@@ -495,7 +540,7 @@ unsafe extern "C" fn nv_rs_rom_fw_map(
     })())
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_rom_fw_copy(
     raw: *mut c_void,
     token: u64,
@@ -508,7 +553,7 @@ unsafe extern "C" fn nv_rs_rom_fw_copy(
         if source.is_null() {
             return Err(EINVAL);
         }
-        let mut slot = ctx.descriptor.lock();
+        let mut slot = ctx.lock_descriptor();
         let d = descriptor(&mut slot, token).ok_or(EINVAL)?;
         let backing = d.allocation.as_mut().ok_or(EINVAL)?;
         if backing.cookie != Some(cookie) || bytes != d.spec.bytes {
@@ -533,11 +578,11 @@ unsafe extern "C" fn nv_rs_rom_fw_copy(
     })())
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_rom_fw_unmap(raw: *mut c_void, token: u64, cookie: u64) -> i32 {
     status((|| {
         let ctx = unsafe { context(raw) }?;
-        let mut slot = ctx.descriptor.lock();
+        let mut slot = ctx.lock_descriptor();
         let backing = descriptor(&mut slot, token)
             .and_then(|d| d.allocation.as_mut())
             .filter(|backing| backing.cookie == Some(cookie))
@@ -549,11 +594,11 @@ unsafe extern "C" fn nv_rs_rom_fw_unmap(raw: *mut c_void, token: u64, cookie: u6
     })())
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_rom_fw_free(raw: *mut c_void, token: u64) -> i32 {
     status((|| {
         let ctx = unsafe { context(raw) }?;
-        let mut slot = ctx.descriptor.lock();
+        let mut slot = ctx.lock_descriptor();
         let d = descriptor(&mut slot, token).ok_or(EBUSY)?;
         let Some(backing) = d.allocation.as_mut() else {
             return Ok(());
@@ -586,11 +631,11 @@ unsafe extern "C" fn nv_rs_rom_fw_free(raw: *mut c_void, token: u64) -> i32 {
     })())
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_rom_fw_destroy(raw: *mut c_void, token: u64) -> i32 {
     status((|| {
         let ctx = unsafe { context(raw) }?;
-        let mut slot = ctx.descriptor.lock();
+        let mut slot = ctx.lock_descriptor();
         if descriptor(&mut slot, token)
             .ok_or(EINVAL)?
             .allocation
@@ -603,14 +648,14 @@ unsafe extern "C" fn nv_rs_rom_fw_destroy(raw: *mut c_void, token: u64) -> i32 {
     })())
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_rom_fw_info(raw: *mut c_void, token: u64, out: *mut Info) -> i32 {
     status((|| {
         let ctx = unsafe { context(raw) }?;
         if out.is_null() {
             return Err(EINVAL);
         }
-        let mut slot = ctx.descriptor.lock();
+        let mut slot = ctx.lock_descriptor();
         let d = descriptor(&mut slot, token).ok_or(EINVAL)?;
         let backing = d.allocation.as_ref().ok_or(EINVAL)?;
         if !backing.verified || backing.cookie.is_some() || !backing.copied {
@@ -677,12 +722,12 @@ mod fixture {
             .is_ok()
     }
 
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     pub(super) extern "C" fn nv_rs_rom_fw_vm_fail_wb(count: u32) {
         WB_FAILURES.store(count, Ordering::Relaxed);
     }
 
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     pub(super) unsafe extern "C" fn nv_rs_rom_fw_vm_last_free(out: *mut Audit) {
         unsafe { ptr::copy_nonoverlapping(&raw const LAST_FREE, out, 1) };
     }
@@ -723,7 +768,7 @@ mod fixture {
         audit(d, &raw mut LAST_FREE)
     }
 
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     pub(super) unsafe extern "C" fn nv_rs_rom_fw_vm_audit(
         raw: *mut c_void,
         token: u64,
@@ -734,8 +779,15 @@ mod fixture {
             if out.is_null() {
                 return Err(EINVAL);
             }
-            let mut slot = ctx.descriptor.lock();
+            let mut slot = ctx.lock_descriptor();
             audit(descriptor(&mut slot, token).ok_or(EINVAL)?, out)
         })())
     }
 }
+
+#[cfg(nv_rs_rom_fw_host)]
+#[path = "../../tests/rom-fw-mock/firmware_contract.rs"]
+mod firmware_contract;
+
+#[cfg(nv_rs_rom_fw_host)]
+pub(crate) use firmware_contract::check as check_contract;

@@ -134,6 +134,14 @@ impl nv_rs_core::gpu::rom_tail::RegistryObserver for RemoveDuringRegistry {
 use nv_rs_core::gpu::timeout;
 #[path = "acpi_time.rs"]
 mod acpi_time;
+#[path = "../../kernel-open/nvidia/rom_fw_native.rs"]
+mod firmware_adapter;
+#[path = "../../kernel-open/nvidia/rom_acpi_native.rs"]
+mod acpi_adapter;
+mod backend;
+mod contracts;
+mod fifo_hooks;
+
 use core::{ffi::c_void, mem::MaybeUninit};
 use nv_rs_core::gpu::RuntimeVariant;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -162,8 +170,6 @@ unsafe extern "C" {
     fn fixture_fw_sync_cpu() -> u32;
     fn fixture_fw_sync_device() -> u32;
     fn fixture_fw_compare(source: *const u8, bytes: u32) -> u32;
-    fn fixture_fw_c_checks() -> u32;
-    fn fixture_acpi_checks() -> u32;
     fn fixture_acpi_mode(mode: u32);
     fn fixture_acpi_calls() -> u32;
     fn fixture_acpi_live() -> u32;
@@ -251,19 +257,19 @@ unsafe fn close(mut owner: rom_fw::Pipeline) {
     }
 }
 #[test]
-fn actual_lease_and_c_adapter_contiguity_cache_dma_failure_and_removal() {
+fn native_rom_firmware_and_acpi_preserve_ownership_and_retryable_cleanup() {
     unsafe {
         fixture_fw_reset();
         assert_eq!(fixture_rom_allocation_bounds(), 3);
-        assert_eq!(fixture_fw_c_checks(), 43);
-        assert_eq!(fixture_acpi_checks(), 13);
+        firmware_adapter::check_contract();
+        contracts::acpi();
         fixture_fw_reset();
         let (pci, raw, lease) = prepare();
         rm_devices_test::check(&lease);
         fifo_test::check(&lease, pci);
         fifo_methods_test::check(&lease, pci);
         fifo_methods_test::check_native(&lease, pci);
-        // Actual owning GPU operation guard + C MMIO bridge at selected1580.
+        // Actual owning GPU operation guard + mock MMIO bridge at selected1580.
         fixture_rom_source(1, 0);
         let mut source = nv_rs_core::gpu::rom_source::State::default();
         let mut interface = DisplayInterface {

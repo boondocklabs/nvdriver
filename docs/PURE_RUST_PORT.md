@@ -281,6 +281,11 @@ rollback. The PCI lifetime and FIFO fixtures also run the native adapter.
 They cover failed probe cleanup, deferred DMA drain and rebind, foreign-device
 configuration, per-owner IRQ locks, FIFO deadlines, and PMU mailbox traffic.
 
+The ROM firmware and ACPI fixtures now use `rom_fw_native.rs` and
+`rom_acpi_native.rs`. They exercise the production descriptor and DMA ownership
+rules, cache restoration and retry, and ACPI output cleanup through a Rust host
+model.
+
 ## RTX 2060 passthrough baseline
 
 Acer passed an RTX 2060 (TU106, 10de:1f08) through to a QEMU/KVM guest running

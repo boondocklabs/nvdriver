@@ -2,7 +2,10 @@
 
 //! ACPI _ROM reads for a retained, driver-owned PCI device.
 
+#[cfg(nv_rs_rom_fw_host)]
+use crate::backend::bindings;
 use core::ffi::c_void;
+#[cfg(not(nv_rs_rom_fw_host))]
 use kernel::bindings;
 
 unsafe extern "C" {
@@ -28,7 +31,7 @@ impl Drop for PciRef {
 /// # Safety
 /// A non-null PCI pointer must refer to the caller's guarded device. Non-null
 /// output pointers must be writable for their specified lengths.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rom_acpi_read(
     pci: *mut c_void,
     offset: u32,
@@ -88,6 +91,7 @@ unsafe fn evaluate(
     }
     // SAFETY: Match Linux ACPI_COMPANION, validating the fwnode kind before
     // obtaining its enclosing acpi_device.
+    #[cfg(not(nv_rs_rom_fw_host))]
     let handle = unsafe {
         let fwnode = (*device).fwnode;
         if !bindings::is_acpi_device_node(fwnode) {
@@ -98,6 +102,8 @@ unsafe fn evaluate(
             .cast::<bindings::acpi_device>();
         (*companion).handle
     };
+    #[cfg(nv_rs_rom_fw_host)]
+    let handle = crate::backend::acpi_handle();
     if handle.is_null() {
         return Ok(0x1f);
     }

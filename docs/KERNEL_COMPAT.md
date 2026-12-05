@@ -8,7 +8,6 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 
 - **`.llseek` omitted (`NULL`)** across `diagnostic_native.rs`, `gpu_owner_native.rs`, `uvm_node.c`, and `rmapi_node.c` (×2): matches stock `nvidia_fops` (`nv.c:227`) and `uvm_fops` (`uvm.c:1076`). Returns `-ESPIPE` on every kernel version (5.15–7.3+) without referencing the removed `no_llseek` macro (gone in v6.12).
 - **`container_of()` for `struct timer_list`** in `nano_timer_adapter.c`: matches stock `common/inc/nv-timer.h:39` and works on every kernel version without `from_timer` / `timer_container_of` (v6.16) guards.
-- **`#if defined(MAX_PAGE_ORDER)`** in `rom_fw_adapter.c`: matches stock `common/inc/nv-linux.h:335` (`order > MAX_PAGE_ORDER` on ≥6.8, `order >= MAX_ORDER` on older kernels and distro backports).
 
 ## Version guards
 
@@ -29,7 +28,7 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 | `struct drm_atomic_state` → `struct drm_atomic_commit` in the plane / CRTC atomic helper callbacks | definition in `drm_atomic.h` (seen in **7.3**) | `nvidia-drm/nvidia_rs_drm.c` ×5 (via `NV_RS_HAVE_DRM_ATOMIC_COMMIT` from `kernel-open/compat_probes.mk`) |
 | `drm_edid_read_custom` / `drm_edid_connector_add_modes` | **6.3** | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DRM_EDID_READ_CUSTOM`) |
 | `pin_user_pages(..., vmas)` → without `vmas` | declaration in `mm.h` (**6.5**), as stock's `NV_PIN_USER_PAGES_HAS_ARGS_VMAS` | `rmapi_node.c` (via `NV_RS_PIN_USER_PAGES_HAS_VMAS` from `kernel-open/compat_probes.mk`) |
-| `MAX_ORDER` → `MAX_PAGE_ORDER` | `#if defined(MAX_PAGE_ORDER)` (**6.8**) | `rmapi_node.c`, `rom_fw_adapter.c` |
+| `MAX_ORDER` → `MAX_PAGE_ORDER` | `#if defined(MAX_PAGE_ORDER)` (**6.8**) | `rmapi_node.c`; `rom_fw_native.rs` uses the Rust `MAX_PAGE_ORDER` binding |
 | `dma_resv_reserve_shared` / `dma_resv_add_{shared,excl}_fence` → `dma_resv_reserve_fences` / `dma_resv_add_fence` | declarations in `dma-resv.h` (**5.19**; Ubuntu 5.15 backported `dma_resv_reserve_fences` independently) | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DMA_RESV_RESERVE_FENCES` / `NV_RS_HAVE_DMA_RESV_ADD_FENCE` from `kernel-open/compat_probes.mk`) |
 | `dma_fence_ops.use_64bit_seqno` → `dma_fence_init64` | declaration in `dma-fence.h` (**6.17**) | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DMA_FENCE_INIT64` from `kernel-open/compat_probes.mk`) |
 | `DRM_PLANE_HELPER_NO_SCALING` → `DRM_PLANE_NO_SCALING` | `#ifndef DRM_PLANE_NO_SCALING` (**6.1**) | `nvidia-drm/nvidia_rs_drm.c` |
@@ -39,8 +38,6 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 | `file->f_count` → `get_file_active()` | declaration in `fs.h` (6.8+, required on 6.12+ `file_ref_t f_ref`) | `dmabuf_p2p.c` (via `NV_RS_HAVE_GET_FILE_ACTIVE` from `kernel-open/compat_probes.mk`) |
 | `dma_buf_attach_revocable()` (without it importers cannot attach: CPU mmap only) | declaration in `dma-buf.h` (7.x) | `dmabuf_p2p.c` (via `NV_RS_HAVE_DMABUF_ATTACH_REVOCABLE` from `kernel-open/compat_probes.mk`) |
 | `dma_resv_wait_timeout(obj, bool wait_all, …)` → `(obj, enum dma_resv_usage, …)` | `enum dma_resv_usage` in `dma-resv.h` (**5.19**) | `dmabuf_p2p.c` (via `NV_RS_HAVE_DMA_RESV_USAGE` from `kernel-open/compat_probes.mk`) |
-
-- Host-fixture builds (`NV_RS_*_HOST_FIXTURE`) do not pull `<linux/version.h>`. `tests/irq-mock/irq_mock.h` and `tests/rom-fw-mock/rom_fw_mock.h` define `LINUX_VERSION_CODE 0` and `KERNEL_VERSION(a,b,c)` so the guards preprocess cleanly on the host-fixture side.
 
 ## ENDBR / IBT (`CONFIG_X86_KERNEL_IBT=y` + `CONFIG_OBJTOOL_WERROR=y`)
 

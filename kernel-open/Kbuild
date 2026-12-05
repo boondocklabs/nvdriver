@@ -32,7 +32,8 @@ RUSTFLAGS_nvidia/uvm_page_native.o += $(NV_RS_PAGE_LAYOUT_RUST_FLAGS) --check-cf
 RUSTFLAGS_nvidia/dma_native.o += --check-cfg='cfg(nv_rs_dma_guest, nv_rs_dma_host)'
 RUSTFLAGS_nvidia/irq_native.o += --check-cfg='cfg(nv_rs_irq_guest, nv_rs_irq_host)'
 RUSTFLAGS_nvidia/rom_native.o += --check-cfg='cfg(nv_rs_rom_host)'
-RUSTFLAGS_rom_fw_native.o += --check-cfg='cfg(nv_rs_rom_fw_vm_fixture)'
+RUSTFLAGS_nvidia/rom_fw_native.o += --check-cfg='cfg(nv_rs_rom_fw_vm_fixture, nv_rs_rom_fw_host, CONFIG_X86, CONFIG_HAS_DMA, CONFIG_DMA_NEED_SYNC, CONFIG_DMA_API_DEBUG)'
+RUSTFLAGS_nvidia/rom_acpi_native.o += --check-cfg='cfg(nv_rs_rom_fw_host, CONFIG_ACPI)'
 RUSTFLAGS_nvidia/dmabuf_native.o += --check-cfg='cfg(nv_rs_dmabuf_guest)'
 # Record Kbuild command metadata for modpost, as with shipped binary objects.
 # Kernels with CONFIG_DEBUG_INFO_BTF encode the linked module with pahole, which
