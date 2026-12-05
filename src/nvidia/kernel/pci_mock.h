@@ -68,17 +68,10 @@ static inline bool device_trylock(struct device *d)
 static inline void device_unlock(struct device *d)
 { assert(d->locked); d->locked = false; }
 struct pci_driver {const char *name;};
-#ifdef NV_RS_PCI_TEST_REBAR
-struct resource {struct resource *child; resource_size_t start,len; unsigned long flags;};
-struct pci_host_bridge {bool preserve_config;};
-#endif
 struct pci_dev {struct pci_driver *driver;unsigned int vendor,class,domain,bus,slot,function;struct device dev;int references,enables,region,mappings;bool disconnected,master;resource_size_t start,length;unsigned long flags;
 bool pcie, pending_timeout;
 int command_read_error, device_status_read_error;
 u16 device_status;
-#ifdef NV_RS_PCI_TEST_REBAR
-struct resource resource[6];
-#endif
 };
 static int fail_at,allocations,warnings;
 static struct pci_dev *current,*lookup_device;
@@ -107,55 +100,9 @@ static int pci_read_config_dword(struct pci_dev*p,unsigned int offset,u32*value)
  assert(p==lookup_device&&offset<=0xffc&&!(offset&3));config_reads++;
  *value=config_read_error?UINT32_MAX:config_space[offset/4];return config_read_error;
 }
-#ifdef NV_RS_PCI_TEST_REBAR
-static unsigned long pci_resource_flags(struct pci_dev*p,int bar){return bar==0?p->flags:p->resource[bar].flags;}
-static resource_size_t pci_resource_start(struct pci_dev*p,int bar){return bar==0?p->start:p->resource[bar].start;}
-static resource_size_t pci_resource_len(struct pci_dev*p,int bar){return bar==0?p->length:p->resource[bar].len;}
-static unsigned long rebar_possible_sizes;
-static struct pci_host_bridge rebar_host_bridge;
-static struct pci_dev *rebar_vga_default;
-static bool rebar_video_primary;
-static u16 rebar_pci_cmd;
-static unsigned int rebar_cmd_writes,rebar_releases,rebar_release_mask,rebar_resize_calls,rebar_assign_calls;
-static int rebar_resize_history[8];
-static int rebar_enospc_above_size;
-static int rebar_resize_error_size;
-static bool rebar_assign_leaves_bar1_unset;
-static bool rebar_assign_leaves_bar3_unset;
-static bool rebar_assign_fail_once;
-static int fls(unsigned long x){int r=0;while(x){x>>=1;r++;}return r;}
-static void clear_bit(int nr,unsigned long *addr){*addr &= ~(1UL<<nr);}
-static unsigned long pci_rebar_get_possible_sizes(struct pci_dev *p,int bar){(void)p;(void)bar;return rebar_possible_sizes;}
-static int pci_rebar_bytes_to_size(u64 bytes){if(bytes<(1ULL<<20))return -1;int s=0;u64 sz=1ULL<<20;while(sz<bytes&&s<30){sz<<=1;s++;}return sz==bytes?s:-1;}
-static struct pci_host_bridge *pci_find_host_bridge(unsigned int bus){(void)bus;return &rebar_host_bridge;}
-static struct pci_dev *vga_default_device(void){return rebar_vga_default;}
-#ifdef NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
-static inline bool video_is_primary_device(struct device *dev){(void)dev;return rebar_video_primary;}
-#endif
-static int pci_read_config_word(struct pci_dev *p,int where,u16 *val){(void)p;assert(where==PCI_COMMAND);*val=rebar_pci_cmd;return 0;}
-static int pci_write_config_word(struct pci_dev *p,int where,u16 val){(void)p;assert(where==PCI_COMMAND);rebar_pci_cmd=val;rebar_cmd_writes++;return 0;}
-static void pci_release_resource(struct pci_dev *p,int bar){rebar_releases++;rebar_release_mask|=(1u<<bar);p->resource[bar].flags|=IORESOURCE_UNSET;}
-static int pci_resize_resource(struct pci_dev *p,int bar,int size){
- if(rebar_resize_calls<8)rebar_resize_history[rebar_resize_calls]=size;
- rebar_resize_calls++;
- if(rebar_resize_error_size>=0&&size==rebar_resize_error_size)return -EIO;
- if(rebar_enospc_above_size>=0&&size>rebar_enospc_above_size)return -ENOSPC;
- p->resource[bar].len=(1ULL<<20)<<size;
- return 0;
-}
-static void pci_assign_unassigned_bus_resources(unsigned int bus){
- (void)bus;rebar_assign_calls++;
- bool fail_this = !rebar_assign_fail_once || rebar_assign_calls == 1;
- if(!(fail_this && rebar_assign_leaves_bar1_unset))
-  current->resource[1].flags &= ~IORESOURCE_UNSET;
- if(!(fail_this && rebar_assign_leaves_bar3_unset))
-  current->resource[3].flags &= ~IORESOURCE_UNSET;
-}
-#else
 static unsigned long pci_resource_flags(struct pci_dev*p,int bar){(void)bar;return p->flags;}
 static resource_size_t pci_resource_start(struct pci_dev*p,int bar){(void)bar;return p->start;}
 static resource_size_t pci_resource_len(struct pci_dev*p,int bar){(void)bar;return p->length;}
-#endif
 static int pci_enable_device_mem(struct pci_dev*p){if(fail_at==2)return -EIO;p->enables++;return 0;}
 static void pci_disable_device(struct pci_dev*p){assert(p->enables);p->enables--;}
 static int pci_request_region(struct pci_dev*p,int bar,const char*name){(void)bar;(void)name;if(fail_at==3||p->region)return -EBUSY;p->region=1;return 0;}
@@ -178,14 +125,12 @@ static bool pci_is_pcie(struct pci_dev *p)
 {
     return p->pcie;
 }
-#ifndef NV_RS_PCI_TEST_REBAR
 static int pci_read_config_word(struct pci_dev *p, int where, u16 *value)
 {
     assert(where == PCI_COMMAND);
     *value = p->master ? PCI_COMMAND_MASTER : 0;
     return p->command_read_error;
 }
-#endif
 static int pci_wait_for_pending_transaction(struct pci_dev *p)
 {
     return !p->pending_timeout;

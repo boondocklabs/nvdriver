@@ -15,10 +15,23 @@ if [ -z "${RUSTC:-}" ]; then
 fi
 cc -std=c11 -Wall -Wextra -Werror -I src/nvidia/kernel src/nvidia/kernel/pci-fixtures.c -o "$TASK_OUT/c-fixture"
 "$TASK_OUT/c-fixture"
-cc -std=c11 -Wall -Wextra -Werror -DNV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE -DCONFIG_VIDEO=1 -I src/nvidia/kernel tests/pci-mock/rebar_fixture.c -o "$TASK_OUT/rebar-fixture-video"
-"$TASK_OUT/rebar-fixture-video"
-cc -std=c11 -Wall -Wextra -Werror -DNV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE -I src/nvidia/kernel tests/pci-mock/rebar_fixture.c -o "$TASK_OUT/rebar-fixture-vga"
-"$TASK_OUT/rebar-fixture-vga"
+# Cover both primary-device probes and the old and new resize helper signatures.
+REBAR_CFG='cfg(test, nv_rs_rebar_host, nv_rs_pci_edu, nv_rs_pci_has_video_is_primary, nv_rs_pci_resize_exclude, CONFIG_VGA_ARB)'
+for resize_abi in legacy exclude; do
+    set --
+    if [ "$resize_abi" = exclude ]; then
+        set -- --cfg nv_rs_pci_resize_exclude
+    fi
+    for video in vga video; do
+        if [ "$video" = video ]; then
+            set -- "$@" --cfg nv_rs_pci_has_video_is_primary
+        fi
+        "$RUSTC" --edition=2024 --test -D warnings --check-cfg="$REBAR_CFG" \
+            --cfg nv_rs_rebar_host --cfg CONFIG_VGA_ARB "$@" \
+            tests/pci-mock/rebar_fixture.rs -o "$TASK_OUT/rebar-fixture-$resize_abi-$video"
+        "$TASK_OUT/rebar-fixture-$resize_abi-$video"
+    done
+done
 cc -std=c11 -Wall -Wextra -Werror -I kernel-open/nvidia tests/platform-mock/platform_fixture.c -o "$TASK_OUT/platform-fixture"
 "$TASK_OUT/platform-fixture"
 cc -fPIC -std=c11 -Wall -Wextra -Werror -I src/nvidia/kernel -c tests/pci-mock/ffi.c -o "$TASK_OUT/c-adapter.o"

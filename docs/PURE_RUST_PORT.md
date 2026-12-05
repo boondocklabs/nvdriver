@@ -274,8 +274,10 @@ power ownership, streaming and coherent DMA mask policy, BAR apertures, ReBAR,
 and serialized and interrupt-context MMIO. It also supplies the GSP task-size,
 PCI domain, and primary-display queries. The EDU guest links the native
 adapter and checks BAR metadata, PCI configuration errors, runtime PM reference
-counts, DMA, and IRQ behavior. The C version remains for the host comparison
-fixtures and other architectures.
+counts, DMA, and IRQ behavior. The host ReBAR fixture now runs the production
+policy in `kernel-open/nvidia/pci_rebar_native.rs`, including both Linux resize
+helper signatures, primary-display and framebuffer guards, fallback, and
+rollback. The C adapter still backs the separate PCI lifetime and FIFO fixtures.
 
 ## RTX 2060 passthrough baseline
 

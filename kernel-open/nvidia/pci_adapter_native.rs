@@ -15,6 +15,9 @@ use kernel::{bindings, ffi::c_ulong, static_lock_class, types::Opaque};
 mod bars;
 use bars::{Mapping, Windows};
 
+#[path = "pci_rebar_native.rs"]
+mod rebar;
+
 #[cfg(nv_rs_pci_edu)]
 mod edu_pci_config;
 
@@ -295,7 +298,7 @@ unsafe extern "C" fn nv_rs_pci_open(pdev: *mut c_void, out: *mut *mut c_void) ->
             recover_retained(pdev)?;
         }
         #[cfg(not(nv_rs_pci_edu))]
-        bars::resize_bar1(pdev);
+        rebar::resize_bar1(pdev);
 
         // Locks are initialized in place. All other fields accept their
         // zeroed representations until set or published below.
@@ -897,30 +900,7 @@ unsafe extern "C" fn nv_rs_pci_gsp_domain(raw: *mut c_void) -> u32 {
     }
 }
 
-fn is_primary(dev: *mut bindings::pci_dev) -> bool {
-    unsafe extern "C" {
-        #[cfg(all(target_arch = "x86_64", nv_rs_pci_has_video_is_primary))]
-        fn video_is_primary_device(dev: *mut c_void) -> bool;
-        #[cfg(all(target_arch = "x86_64", CONFIG_VGA_ARB))]
-        fn vga_default_device() -> *mut c_void;
-    }
-
-    #[cfg(all(target_arch = "x86_64", nv_rs_pci_has_video_is_primary))]
-    if unsafe { video_is_primary_device((&raw mut (*dev).dev).cast()) } {
-        return true;
-    }
-    #[cfg(all(target_arch = "x86_64", CONFIG_VGA_ARB))]
-    {
-        return unsafe { vga_default_device() } == dev.cast();
-    }
-    #[cfg(not(all(target_arch = "x86_64", CONFIG_VGA_ARB)))]
-    {
-        let _ = dev;
-        false
-    }
-}
-
 #[no_mangle]
 unsafe extern "C" fn nv_rs_pci_gsp_is_primary(raw: *mut c_void) -> bool {
-    unsafe { lease(raw) }.is_ok_and(|pci| is_primary(pci.pdev))
+    unsafe { lease(raw) }.is_ok_and(|pci| rebar::is_primary(pci.pdev))
 }

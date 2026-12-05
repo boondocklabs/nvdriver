@@ -2,10 +2,9 @@
 # Included by kernel-open/Kbuild, kernel-open/uvm_bridge/Kbuild, and tools/vm/build_guest_test.sh.
 ccflags-y += -DNV_RS_KBUILD_PROBED
 
-NV_RS_PCI_RUST_FLAGS := --check-cfg='cfg(nv_rs_pci_edu, nv_rs_pci_resize_exclude, nv_rs_pci_has_video_is_primary, CONFIG_PM, CONFIG_DEBUG_SPINLOCK, CONFIG_PCI_DOMAINS, CONFIG_PCI_DOMAINS_GENERIC, CONFIG_COMPAT, CONFIG_KUSER_HELPERS, CONFIG_VGA_ARB)'
+NV_RS_PCI_RUST_FLAGS := --check-cfg='cfg(nv_rs_pci_edu, nv_rs_rebar_host, nv_rs_pci_resize_exclude, nv_rs_pci_has_video_is_primary, CONFIG_PM, CONFIG_DEBUG_SPINLOCK, CONFIG_PCI_DOMAINS, CONFIG_PCI_DOMAINS_GENERIC, CONFIG_COMPAT, CONFIG_KUSER_HELPERS, CONFIG_VGA_ARB)'
 NV_RS_PCI_H := $(srctree)/include/linux/pci.h
 ifeq ($(shell grep -A2 -E 'pci_resize_resource' $(NV_RS_PCI_H) 2>/dev/null | grep -q exclude_bars && echo y),y)
-ccflags-y += -DNV_RS_PCI_RESIZE_EXCLUDE_BARS
 NV_RS_PCI_RUST_FLAGS += --cfg nv_rs_pci_resize_exclude
 endif
 
