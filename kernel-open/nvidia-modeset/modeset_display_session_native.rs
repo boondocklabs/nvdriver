@@ -1,0 +1,432 @@
+// SPDX-License-Identifier: MIT
+
+//! Display RM session and lifetime of its BAR and DMA pushbuffers.
+
+use core::{
+    cell::UnsafeCell,
+    ffi::c_void,
+    mem::size_of,
+    ptr,
+    sync::atomic::{AtomicBool, Ordering},
+};
+use kernel::bindings;
+
+const MAX_HEADS: usize = 4;
+const CORE_MMIO_OFFSET: u64 = 0x0068_0000;
+const DISPLAY_MMIO_BYTES: u64 = 0x6_0000;
+const PUSHBUFFER_BYTES: u64 = 0x1000;
+const GET_NUM_HEADS: u32 = 0x0073_0102;
+
+const DEVICE: u32 = 0x0008_0001;
+const SUBDEVICE: u32 = 0x0008_0002;
+const DISP_COMMON: u32 = 0x0008_0003;
+const NVDISPLAY: u32 = 0x0008_0004;
+const SF_USER: u32 = 0x0008_0005;
+const CORE_PB_MEM: u32 = 0x0008_0008;
+const CORE_PB_CTX: u32 = 0x0008_0009;
+const WIN_PB_MEM_BASE: u32 = 0x0008_0010;
+const WIN_PB_CTX_BASE: u32 = 0x0008_0018;
+const CORE_CHANNEL: u32 = 0x0008_0020;
+const WIN_CHANNEL_BASE: u32 = 0x0008_0030;
+const CURSOR_CHANNEL_BASE: u32 = 0x0008_0040;
+
+#[repr(C)]
+pub(crate) struct GpuCaps {
+    pub(crate) gpu_id: u32,
+    boot0: u32,
+    arch_family: u32,
+    pub(crate) display_present: u8,
+    is_gsp_rm: u8,
+    max_heads: u8,
+    pub(crate) max_sors: u8,
+    pub(crate) max_windows: u8,
+    pub(crate) generic_page_kind: u8,
+    page_kind_generation: u8,
+    sector_layout: u8,
+    disp_class: u32,
+    sf_user_class: u32,
+    pub(crate) core_channel_class: u32,
+    pub(crate) window_channel_class: u32,
+    window_imm_channel_class: u32,
+    pub(crate) cursor_channel_class: u32,
+    reserved: u32,
+    bar0_phys: u64,
+    bar0_size: u64,
+    bar1_phys: u64,
+    bar1_size: u64,
+    os_device_ptr: *mut c_void,
+}
+
+#[repr(C)]
+pub(crate) struct Dma {
+    pub(crate) cpu: *mut c_void,
+    dma_addr: u64,
+    pub(crate) size: u64,
+    owner: *mut c_void,
+}
+
+#[repr(C)]
+pub(crate) struct Display {
+    pub(crate) gpu_id: u32,
+    pub(crate) h_client: u32,
+    pub(crate) rm_open: bool,
+    pub(crate) rm_disp_ready: bool,
+    pub(crate) hw_channels_ready: bool,
+    has_physical_connectors: AtomicBool,
+    pub(crate) caps: GpuCaps,
+    pub(crate) bar: *mut c_void,
+    pub(crate) core_pb: Dma,
+    pub(crate) core_put: UnsafeCell<u32>,
+    pub(crate) win_pb: [Dma; MAX_HEADS],
+    pub(crate) win_put: UnsafeCell<[u32; MAX_HEADS]>,
+    pub(crate) win_ready: [bool; MAX_HEADS],
+    pub(crate) cursor_ready: [bool; MAX_HEADS],
+    pub(crate) num_heads: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct DmaChannelParams {
+    channel_instance: u32,
+    object_buffer: u32,
+    object_notify: u32,
+    offset: u32,
+    control: u64,
+    flags: u32,
+    initial_get_put_offset: u32,
+    object_error: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct CursorChannelParams {
+    channel_instance: u32,
+    object_notify: u32,
+    control: u64,
+}
+
+const _: () = {
+    assert!(size_of::<DmaChannelParams>() == 40);
+    assert!(size_of::<CursorChannelParams>() == 16);
+};
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    use core::mem::offset_of;
+    assert!(size_of::<GpuCaps>() == 88);
+    assert!(size_of::<Display>() == 312);
+    assert!(offset_of!(Display, caps) == 16);
+    assert!(offset_of!(Display, core_put) == 144);
+    assert!(offset_of!(Display, win_put) == 280);
+    assert!(offset_of!(Display, num_heads) == 304);
+};
+
+unsafe extern "C" {
+    fn kms_find_device_instance(gpu: u32) -> u32;
+    fn kms_rm_alloc_root(out_client: *mut u32) -> u32;
+    fn kms_rm_alloc(client: u32, parent: u32, handle: u32, class: u32, params: *mut c_void) -> u32;
+    fn kms_rm_control(
+        client: u32,
+        object: u32,
+        command: u32,
+        params: *mut c_void,
+        size: u32,
+    ) -> u32;
+    fn kms_rm_free(client: u32, parent: u32, handle: u32);
+    fn nv_rs_modeset_query_gpu_caps(gpu: u32, caps: *mut GpuCaps) -> i32;
+    fn nv_rs_modeset_open_gpu(gpu: u32, stack: *mut c_void) -> i32;
+    fn nv_rs_modeset_close_gpu(gpu: u32, stack: *mut c_void);
+    fn nv_rs_modeset_dma_alloc(gpu: u32, size: u64, out: *mut Dma) -> i32;
+    fn nv_rs_modeset_dma_free(buffer: *mut Dma);
+    fn nv_rs_modeset_gsp_register_mem(
+        gpu: u32,
+        client: u32,
+        device: u32,
+        memory: u32,
+        class: u32,
+        address: u64,
+        size: u64,
+        kind: u32,
+        flags: u32,
+    ) -> u32;
+    fn nv_rs_modeset_gsp_alloc_ctxdma(
+        gpu: u32,
+        client: u32,
+        device: u32,
+        subdevice: u32,
+        context: u32,
+        memory: u32,
+        flags: u32,
+        offset: u64,
+        limit: u64,
+    ) -> u32;
+    fn nv_rs_modeset_gsp_bind_ctxdma(gpu: u32, client: u32, channel: u32, context: u32) -> u32;
+}
+
+fn alloc_pushbuffer(gpu: u32, client: u32, memory: u32, context: u32, pb: &mut Dma) -> bool {
+    unsafe {
+        nv_rs_modeset_dma_alloc(gpu, PUSHBUFFER_BYTES, pb) == 0
+            && nv_rs_modeset_gsp_register_mem(
+                gpu,
+                client,
+                DEVICE,
+                memory,
+                0x003e,
+                pb.dma_addr,
+                pb.size,
+                0,
+                0,
+            ) == 0
+            && nv_rs_modeset_gsp_alloc_ctxdma(
+                gpu,
+                client,
+                DEVICE,
+                SUBDEVICE,
+                context,
+                memory,
+                0,
+                0,
+                pb.size.wrapping_sub(1),
+            ) == 0
+    }
+}
+
+fn valid_heads(heads: u32) -> bool {
+    (1..=MAX_HEADS as u32).contains(&heads)
+}
+
+impl GpuCaps {
+    fn fallback(&mut self, gpu: u32) {
+        self.gpu_id = gpu;
+        self.display_present = 1;
+        self.max_heads = if gpu == 0 { 1 } else { 2 };
+        self.max_sors = if gpu == 0 { 1 } else { 4 };
+        self.max_windows = if gpu == 0 { 2 } else { 4 };
+        self.generic_page_kind = 0x06;
+        self.page_kind_generation = 2;
+        self.sector_layout = 1;
+    }
+}
+
+impl Display {
+    pub(crate) fn has_physical_connectors(&self) -> bool {
+        self.has_physical_connectors.load(Ordering::Acquire)
+    }
+
+    fn alloc<T>(&self, parent: u32, handle: u32, class: u32, args: &mut T) -> u32 {
+        unsafe {
+            kms_rm_alloc(
+                self.h_client,
+                parent,
+                handle,
+                class,
+                ptr::from_mut(args).cast(),
+            )
+        }
+    }
+
+    fn alloc_display_object(&self, parent: u32, handle: u32, class: u32) -> u32 {
+        unsafe { kms_rm_alloc(self.h_client, parent, handle, class, ptr::null_mut()) }
+    }
+
+    fn setup_display(&mut self) {
+        let gpu = self.gpu_id;
+        let mut client = 0;
+        if unsafe { kms_rm_alloc_root(&mut client) } != 0 || client == 0 {
+            return;
+        }
+        self.h_client = client;
+
+        let mut device_params = [0u32; 14];
+        device_params[0] = unsafe { kms_find_device_instance(gpu) };
+        let mut subdevice = 0u32;
+        if self.alloc(client, DEVICE, 0x0080, &mut device_params) != 0
+            || self.alloc(DEVICE, SUBDEVICE, 0x2080, &mut subdevice) != 0
+            || self.alloc_display_object(DEVICE, DISP_COMMON, 0x0073) != 0
+        {
+            return;
+        }
+
+        if self.caps.disp_class != 0 {
+            self.alloc_display_object(DEVICE, NVDISPLAY, self.caps.disp_class);
+        }
+        if self.caps.sf_user_class != 0 {
+            self.alloc_display_object(SUBDEVICE, SF_USER, self.caps.sf_user_class);
+        }
+
+        let mut reply = [0u32; 3];
+        let rc = unsafe {
+            kms_rm_control(
+                client,
+                DISP_COMMON,
+                GET_NUM_HEADS,
+                reply.as_mut_ptr().cast(),
+                12,
+            )
+        };
+        if rc == 0 && valid_heads(reply[2]) {
+            self.num_heads = reply[2];
+        }
+        let mut heads = if self.num_heads == 0 {
+            u32::from(self.caps.max_heads)
+        } else {
+            self.num_heads
+        };
+        if !valid_heads(heads) {
+            heads = 1;
+        }
+        self.setup_channels(heads);
+        self.rm_disp_ready = true;
+    }
+
+    fn setup_channels(&mut self, heads: u32) {
+        let gpu = self.gpu_id;
+        let client = self.h_client;
+        let caps = &self.caps;
+        if caps.display_present == 0
+            || caps.core_channel_class == 0
+            || caps.window_channel_class == 0
+            || !alloc_pushbuffer(gpu, client, CORE_PB_MEM, CORE_PB_CTX, &mut self.core_pb)
+        {
+            return;
+        }
+
+        let mut core = DmaChannelParams {
+            object_buffer: CORE_PB_CTX,
+            ..DmaChannelParams::default()
+        };
+        if self.alloc(NVDISPLAY, CORE_CHANNEL, caps.core_channel_class, &mut core) != 0 {
+            return;
+        }
+        for index in 0..heads {
+            let context = WIN_PB_CTX_BASE.wrapping_add(index);
+            let Some(pushbuffer) = self.win_pb.get_mut(index as usize) else {
+                break;
+            };
+            if !alloc_pushbuffer(
+                gpu,
+                client,
+                WIN_PB_MEM_BASE.wrapping_add(index),
+                context,
+                pushbuffer,
+            ) {
+                continue;
+            }
+            let mut window = DmaChannelParams {
+                channel_instance: index,
+                object_buffer: context,
+                ..DmaChannelParams::default()
+            };
+            if self.alloc(
+                NVDISPLAY,
+                WIN_CHANNEL_BASE.wrapping_add(index),
+                caps.window_channel_class,
+                &mut window,
+            ) == 0
+            {
+                if let Some(ready) = self.win_ready.get_mut(index as usize) {
+                    *ready = true;
+                }
+                self.hw_channels_ready = true;
+            }
+            if caps.cursor_channel_class != 0 {
+                let mut cursor = CursorChannelParams {
+                    channel_instance: index,
+                    ..CursorChannelParams::default()
+                };
+                if self.alloc(
+                    NVDISPLAY,
+                    CURSOR_CHANNEL_BASE.wrapping_add(index),
+                    caps.cursor_channel_class,
+                    &mut cursor,
+                ) == 0
+                {
+                    if let Some(ready) = self.cursor_ready.get_mut(index as usize) {
+                        *ready = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn kms_display_open(display: *mut Display, gpu: u32) {
+    let display = unsafe { &mut *display };
+    display.gpu_id = gpu;
+    if gpu == 0 || unsafe { nv_rs_modeset_query_gpu_caps(gpu, &mut display.caps) } != 0 {
+        display.caps.fallback(gpu);
+    } else if unsafe { nv_rs_modeset_open_gpu(gpu, ptr::null_mut()) } == 0 {
+        display.rm_open = true;
+        display.setup_display();
+    }
+
+    if display.num_heads == 0 {
+        display.num_heads = u32::from(display.caps.max_heads);
+        if !valid_heads(display.num_heads) {
+            display.num_heads = 1;
+        }
+    }
+
+    let caps = &display.caps;
+    if caps.display_present != 0
+        && caps.bar0_phys != 0
+        && caps.bar0_size >= CORE_MMIO_OFFSET + DISPLAY_MMIO_BYTES
+    {
+        if let Some(start) = caps.bar0_phys.checked_add(CORE_MMIO_OFFSET) {
+            display.bar = unsafe { bindings::ioremap(start, DISPLAY_MMIO_BYTES as _) };
+        }
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn kms_display_close(display: *mut Display) {
+    let display = unsafe { &mut *display };
+    if !display.bar.is_null() {
+        unsafe { bindings::iounmap(display.bar) };
+        display.bar = ptr::null_mut();
+    }
+    if display.h_client != 0 {
+        unsafe { kms_rm_free(display.h_client, 0, display.h_client) };
+        display.h_client = 0;
+    }
+    for buffer in core::iter::once(&mut display.core_pb).chain(display.win_pb.iter_mut()) {
+        if !buffer.owner.is_null() {
+            unsafe { nv_rs_modeset_dma_free(buffer) };
+        }
+    }
+    if display.rm_open {
+        unsafe { nv_rs_modeset_close_gpu(display.gpu_id, ptr::null_mut()) };
+        display.rm_open = false;
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn kms_display_set_physical(display: *const Display, physical: bool) {
+    unsafe { &*display }
+        .has_physical_connectors
+        .store(physical, Ordering::Release);
+}
+
+#[no_mangle]
+unsafe extern "C" fn kms_display_has_physical(display: *const Display) -> bool {
+    unsafe { &*display }.has_physical_connectors()
+}
+
+#[no_mangle]
+unsafe extern "C" fn kms_display_bind_ctxdma(display: *const Display, context: u32) {
+    let display = unsafe { &*display };
+    if !display.hw_channels_ready {
+        return;
+    }
+    let gpu = display.gpu_id;
+    let client = display.h_client;
+    unsafe { nv_rs_modeset_gsp_bind_ctxdma(gpu, client, CORE_CHANNEL, context) };
+    for (index, ready) in display.win_ready.iter().enumerate() {
+        if *ready {
+            let channel = WIN_CHANNEL_BASE.wrapping_add(index as u32);
+            unsafe { nv_rs_modeset_gsp_bind_ctxdma(gpu, client, channel, context) };
+        }
+    }
+}

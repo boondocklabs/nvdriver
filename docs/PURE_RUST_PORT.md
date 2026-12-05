@@ -302,3 +302,12 @@ the vblank sequence to advance by at least two frames, disabled the CRTC,
 and unloaded cleanly. The full offline gate and RTX 2060 VFIO NVKMS, CUDA,
 managed-memory and unload checks passed. The tested modeset module SHA-256 was
 `dc7936cc54912d1b3abd9ca10c4dc26be7f6149c67296edc64079d90e3a636b2`.
+
+Display RM sessions, BAR mappings, coherent pushbuffers, and NvDisplay
+head programming now use Rust. The virtual desktop guest passed the
+modeset and vblank checks. With the virtual connector disabled, the RTX 2060
+VFIO guest registered the real DRM device and reported four CRTCs, eight
+connectors, and 24 modes on one connected display. The same run passed
+CUDA and managed memory and unloaded the DRM, modeset, and main modules.
+The tested modeset module SHA-256 was
+`7a6f0e37a53503184bf80a266b583ac9f7b58f04e5a56f87d6ce86a7d6c350ce`.
