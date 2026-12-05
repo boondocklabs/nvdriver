@@ -2,24 +2,22 @@
 //! FP16/FP32 transformer feed-forward training with cuBLAS, NVRTC, cuRAND, and CUDA Graph replay.
 //! Build: rustc --edition=2024 -O tools/cuda_ml_training_parity.rs -o target/hardware-hello/cuda-ml-training-parity
 
+mod cuda_training_probe;
 mod cuda_uvm_probe;
+
+use cuda_training_probe::*;
 
 use cuda_uvm_probe::{
     argument, entry_points, Context, Device, DevicePtr, Function, Library, Module, Status, Stream,
 };
 use std::{
     ffi::{c_char, c_void, CStr},
-    fmt,
     process::ExitCode,
     ptr,
 };
 
 type Graph = *mut c_void;
 type GraphExec = *mut c_void;
-type BlasHandle = *mut c_void;
-type Generator = *mut c_void;
-type Program = *mut c_void;
-
 const BATCH: i32 = 64;
 const MODEL: i32 = 256;
 const FF: i32 = 512;
@@ -297,50 +295,6 @@ entry_points! {
     }
 }
 
-entry_points! {
-    Blas {
-        create: fn(*mut BlasHandle) = c"cublasCreate_v2";
-        destroy: fn(BlasHandle) = c"cublasDestroy_v2";
-        set_stream: fn(BlasHandle, Stream) = c"cublasSetStream_v2";
-    }
-}
-
-entry_points! {
-    Compiler {
-        create: fn(*mut Program, *const c_char, *const c_char, i32, *const *const c_char, *const *const c_char) = c"nvrtcCreateProgram";
-        compile: fn(Program, i32, *const *const c_char) = c"nvrtcCompileProgram";
-        log_size: fn(Program, *mut usize) = c"nvrtcGetProgramLogSize";
-        log: fn(Program, *mut c_char) = c"nvrtcGetProgramLog";
-        ptx_size: fn(Program, *mut usize) = c"nvrtcGetPTXSize";
-        ptx: fn(Program, *mut c_char) = c"nvrtcGetPTX";
-        destroy: fn(*mut Program) = c"nvrtcDestroyProgram";
-    }
-}
-
-entry_points! {
-    Random {
-        create: fn(*mut Generator, i32) = c"curandCreateGenerator";
-        seed: fn(Generator, u64) = c"curandSetPseudoRandomGeneratorSeed";
-        normal: fn(Generator, *mut f32, usize, f32, f32) = c"curandGenerateNormal";
-        destroy: fn(Generator) = c"curandDestroyGenerator";
-    }
-}
-
-entry_points! {
-    Launch {
-        kernel: fn(Function, u32, u32, u32, u32, u32, u32, u32, Stream,
-            *mut *mut c_void, *mut *mut c_void) = c"cuLaunchKernel";
-    }
-}
-
-entry_points! {
-    Matmul {
-        gemm: fn(BlasHandle, i32, i32, i32, i32, i32,
-            *const c_void, *const c_void, i32, i32, *const c_void, i32, i32,
-            *const c_void, *mut c_void, i32, i32, i32, i32) = c"cublasGemmEx";
-    }
-}
-
 #[derive(Default)]
 struct Buffers {
     d_x: DevicePtr,
@@ -429,79 +383,15 @@ const WEIGHTS: [i32; 10] = [
     MODEL,
     MODEL,
 ];
-const FP32: i32 = 0;
-const FP16: i32 = 2;
-const BLAS_OP_N: i32 = 0;
-const BLAS_OP_T: i32 = 1;
-const BLAS_FAST_FP16: i32 = 74;
-const BLAS_TENSOR_OP: i32 = 99;
-
-#[track_caller]
-fn check(rc: Status, domain: &str, step: &str) {
-    if rc != 0 {
-        let at = std::panic::Location::caller();
-        let step = step.split_whitespace().collect::<Vec<_>>().join(" ");
-        eprintln!("{domain} error {rc} at {}:{}: {step}", at.file(), at.line());
-        std::process::exit(1);
-    }
-}
-
-macro_rules! cu {
-    ($operation:expr) => {
-        check($operation, "CUDA", stringify!($operation))
-    };
-}
-
-macro_rules! lib {
-    ($operation:expr) => {
-        check($operation, "Library", stringify!($operation))
-    };
-}
-
-fn malloc<T: Clone>(elems: usize, fill: T) -> Vec<T> {
-    let mut buffer = Vec::new();
-    if buffer.try_reserve_exact(elems).is_err() {
-        eprintln!("malloc({}) failed", elems.saturating_mul(size_of::<T>()));
-        std::process::exit(2);
-    }
-    buffer.resize(elems, fill);
-    buffer
-}
-
-struct Train {
-    launch: Launch,
-    blas: Matmul,
-    stream: Stream,
-    handle: BlasHandle,
+struct Train<'a> {
+    compute: Compute<'a>,
     kernels: Kernels,
     buffers: Buffers,
 }
 
-impl Train {
-    fn launch(&self, fn_: Function, blocks: u32, threads: u32, args: &mut [*mut c_void]) {
-        unsafe {
-            cu!((self.launch.kernel)(
-                fn_,
-                blocks,
-                1,
-                1,
-                threads,
-                1,
-                1,
-                0,
-                self.stream,
-                args.as_mut_ptr(),
-                ptr::null_mut()
-            ))
-        };
-    }
-
-    fn launch_1d(&self, fn_: Function, count: i32, args: &mut [*mut c_void]) {
-        self.launch(fn_, (count as u32).div_ceil(256), 256, args);
-    }
-
+impl Train<'_> {
     fn cast(&self, mut input: DevicePtr, mut output: DevicePtr, mut count: i32) {
-        self.launch_1d(
+        self.compute.launch_1d(
             self.kernels.fn_cast_f32_f16,
             count,
             &mut [
@@ -523,7 +413,7 @@ impl Train {
     ) {
         let (mut lr, mut beta1, mut beta2, mut eps) = (3e-3_f32, 0.9_f32, 0.999_f32, 1e-8_f32);
         let mut step = self.buffers.d_step;
-        self.launch_1d(
+        self.compute.launch_1d(
             self.kernels.fn_adamw,
             count,
             &mut [
@@ -541,76 +431,8 @@ impl Train {
             ],
         );
     }
-
-    fn gemm(
-        &self,
-        [trans_a, trans_b]: [i32; 2],
-        [m, n, k]: [i32; 3],
-        [a, b, c]: [DevicePtr; 3],
-        [lda, ldb, ldc]: [i32; 3],
-    ) {
-        let (alpha, beta) = (1.0f32, 0.0f32);
-        unsafe {
-            lib!((self.blas.gemm)(
-                self.handle,
-                trans_a,
-                trans_b,
-                m,
-                n,
-                k,
-                ptr::from_ref(&alpha).cast(),
-                device_const(a),
-                FP16,
-                lda,
-                device_const(b),
-                FP16,
-                ldb,
-                ptr::from_ref(&beta).cast(),
-                device_mut(c),
-                FP32,
-                ldc,
-                BLAS_FAST_FP16,
-                BLAS_TENSOR_OP
-            ));
-        }
-    }
-
-    fn gemm_forward(&self, a: DevicePtr, b: DevicePtr, c: DevicePtr, m: i32, n: i32, k: i32) {
-        self.gemm([BLAS_OP_N, BLAS_OP_N], [n, m, k], [b, a, c], [n, k, n]);
-    }
-
-    fn gemm_weight_gradient(
-        &self,
-        a: DevicePtr,
-        dc: DevicePtr,
-        dw: DevicePtr,
-        m: i32,
-        n: i32,
-        k: i32,
-    ) {
-        self.gemm([BLAS_OP_N, BLAS_OP_T], [n, k, m], [dc, a, dw], [n, k, n]);
-    }
-
-    fn gemm_activation_gradient(
-        &self,
-        dc: DevicePtr,
-        b: DevicePtr,
-        da: DevicePtr,
-        m: i32,
-        n: i32,
-        k: i32,
-    ) {
-        self.gemm([BLAS_OP_T, BLAS_OP_N], [k, m, n], [b, dc, da], [n, n, k]);
-    }
 }
 
-fn device_mut<T>(address: DevicePtr) -> *mut T {
-    ptr::without_provenance_mut(address as usize)
-}
-
-fn device_const<T>(address: DevicePtr) -> *const T {
-    ptr::without_provenance(address as usize)
-}
 fn enqueue_training_step(s: &mut Train) {
     let (mut b, mut d, mut f, mut c) = (BATCH, MODEL, FF, CLASSES);
     let mut ln_eps = 1e-5f32;
@@ -628,13 +450,14 @@ fn enqueue_training_step(s: &mut Train) {
             argument(&mut d),
             argument(&mut ln_eps),
         ];
-        s.launch(s.kernels.fn_ln_fwd, b as u32, 256, &mut args);
+        s.compute
+            .launch(s.kernels.fn_ln_fwd, b as u32, 256, &mut args);
     }
 
     /* 2. Cast X_ln1 & W1 to FP16, then Tensor Core GEMM: H1_raw[b, f] = X_ln1_h @ W1_h */
     s.cast(s.buffers.d_x_ln1, s.buffers.d_x_ln1_h, b * d);
     s.cast(s.buffers.d_w1, s.buffers.d_w1_h, d * f);
-    s.gemm_forward(
+    s.compute.gemm_forward(
         s.buffers.d_x_ln1_h,
         s.buffers.d_w1_h,
         s.buffers.d_h1_raw,
@@ -653,13 +476,14 @@ fn enqueue_training_step(s: &mut Train) {
             argument(&mut b),
             argument(&mut f),
         ];
-        s.launch_1d(s.kernels.fn_bias_gelu_fwd, b * f, &mut args);
+        s.compute
+            .launch_1d(s.kernels.fn_bias_gelu_fwd, b * f, &mut args);
     }
 
     /* 4. Cast H1 & W2 to FP16, then Tensor Core GEMM: H2_raw[b, d] = H1_h @ W2_h */
     s.cast(s.buffers.d_h1, s.buffers.d_h1_h, b * f);
     s.cast(s.buffers.d_w2, s.buffers.d_w2_h, f * d);
-    s.gemm_forward(
+    s.compute.gemm_forward(
         s.buffers.d_h1_h,
         s.buffers.d_w2_h,
         s.buffers.d_h2_raw,
@@ -678,7 +502,7 @@ fn enqueue_training_step(s: &mut Train) {
             argument(&mut b),
             argument(&mut d),
         ];
-        s.launch_1d(s.kernels.fn_res_bias, b * d, &mut args);
+        s.compute.launch_1d(s.kernels.fn_res_bias, b * d, &mut args);
     }
 
     /* 6. LayerNorm 2 forward */
@@ -694,13 +518,14 @@ fn enqueue_training_step(s: &mut Train) {
             argument(&mut d),
             argument(&mut ln_eps),
         ];
-        s.launch(s.kernels.fn_ln_fwd, b as u32, 256, &mut args);
+        s.compute
+            .launch(s.kernels.fn_ln_fwd, b as u32, 256, &mut args);
     }
 
     /* 7. Cast X_ln2 & W3 to FP16, then Tensor Core GEMM: Logits[b, c] = X_ln2_h @ W3_h + b3 */
     s.cast(s.buffers.d_x_ln2, s.buffers.d_x_ln2_h, b * d);
     s.cast(s.buffers.d_w3, s.buffers.d_w3_h, d * c);
-    s.gemm_forward(
+    s.compute.gemm_forward(
         s.buffers.d_x_ln2_h,
         s.buffers.d_w3_h,
         s.buffers.d_logits,
@@ -715,7 +540,7 @@ fn enqueue_training_step(s: &mut Train) {
             argument(&mut b),
             argument(&mut c),
         ];
-        s.launch_1d(s.kernels.fn_add_bias, b * c, &mut args);
+        s.compute.launch_1d(s.kernels.fn_add_bias, b * c, &mut args);
     }
 
     /* 8. Softmax + Cross-Entropy loss & dLogits */
@@ -728,7 +553,8 @@ fn enqueue_training_step(s: &mut Train) {
             argument(&mut b),
             argument(&mut c),
         ];
-        s.launch(s.kernels.fn_softmax_ce, b as u32, c as u32, &mut args);
+        s.compute
+            .launch(s.kernels.fn_softmax_ce, b as u32, c as u32, &mut args);
     }
     {
         let mut args = [
@@ -736,7 +562,7 @@ fn enqueue_training_step(s: &mut Train) {
             argument(&mut s.buffers.d_loss),
             argument(&mut b),
         ];
-        s.launch(s.kernels.fn_mean_loss, 1, 1, &mut args);
+        s.compute.launch(s.kernels.fn_mean_loss, 1, 1, &mut args);
     }
 
     /* 9. Backward through Classifier Head */
@@ -747,10 +573,10 @@ fn enqueue_training_step(s: &mut Train) {
             argument(&mut b),
             argument(&mut c),
         ];
-        s.launch_1d(s.kernels.fn_reduce_bias, c, &mut args);
+        s.compute.launch_1d(s.kernels.fn_reduce_bias, c, &mut args);
     }
     s.cast(s.buffers.d_dlogits, s.buffers.d_dlogits_h, b * c);
-    s.gemm_weight_gradient(
+    s.compute.gemm_weight_gradient(
         s.buffers.d_x_ln2_h,
         s.buffers.d_dlogits_h,
         s.buffers.d_dw3,
@@ -758,7 +584,7 @@ fn enqueue_training_step(s: &mut Train) {
         c,
         d,
     );
-    s.gemm_activation_gradient(
+    s.compute.gemm_activation_gradient(
         s.buffers.d_dlogits_h,
         s.buffers.d_w3_h,
         s.buffers.d_dx_ln2,
@@ -779,7 +605,8 @@ fn enqueue_training_step(s: &mut Train) {
             argument(&mut b),
             argument(&mut d),
         ];
-        s.launch(s.kernels.fn_ln_bwd_dx, b as u32, 256, &mut args);
+        s.compute
+            .launch(s.kernels.fn_ln_bwd_dx, b as u32, 256, &mut args);
     }
     {
         let mut args = [
@@ -792,7 +619,7 @@ fn enqueue_training_step(s: &mut Train) {
             argument(&mut b),
             argument(&mut d),
         ];
-        s.launch_1d(s.kernels.fn_ln_bwd_dg, d, &mut args);
+        s.compute.launch_1d(s.kernels.fn_ln_bwd_dg, d, &mut args);
     }
 
     /* 11. Backward through FFN Layer 2 */
@@ -803,10 +630,10 @@ fn enqueue_training_step(s: &mut Train) {
             argument(&mut b),
             argument(&mut d),
         ];
-        s.launch_1d(s.kernels.fn_reduce_bias, d, &mut args);
+        s.compute.launch_1d(s.kernels.fn_reduce_bias, d, &mut args);
     }
     s.cast(s.buffers.d_dres, s.buffers.d_dres_h, b * d);
-    s.gemm_weight_gradient(
+    s.compute.gemm_weight_gradient(
         s.buffers.d_h1_h,
         s.buffers.d_dres_h,
         s.buffers.d_dw2,
@@ -814,7 +641,7 @@ fn enqueue_training_step(s: &mut Train) {
         d,
         f,
     );
-    s.gemm_activation_gradient(
+    s.compute.gemm_activation_gradient(
         s.buffers.d_dres_h,
         s.buffers.d_w2_h,
         s.buffers.d_dh1,
@@ -832,7 +659,7 @@ fn enqueue_training_step(s: &mut Train) {
             argument(&mut s.buffers.d_dh1_pre),
             argument(&mut n),
         ];
-        s.launch_1d(s.kernels.fn_gelu_bwd, n, &mut args);
+        s.compute.launch_1d(s.kernels.fn_gelu_bwd, n, &mut args);
     }
     {
         let mut args = [
@@ -841,10 +668,10 @@ fn enqueue_training_step(s: &mut Train) {
             argument(&mut b),
             argument(&mut f),
         ];
-        s.launch_1d(s.kernels.fn_reduce_bias, f, &mut args);
+        s.compute.launch_1d(s.kernels.fn_reduce_bias, f, &mut args);
     }
     s.cast(s.buffers.d_dh1_pre, s.buffers.d_dh1_pre_h, b * f);
-    s.gemm_weight_gradient(
+    s.compute.gemm_weight_gradient(
         s.buffers.d_x_ln1_h,
         s.buffers.d_dh1_pre_h,
         s.buffers.d_dw1,
@@ -852,7 +679,7 @@ fn enqueue_training_step(s: &mut Train) {
         f,
         d,
     );
-    s.gemm_activation_gradient(
+    s.compute.gemm_activation_gradient(
         s.buffers.d_dh1_pre_h,
         s.buffers.d_w1_h,
         s.buffers.d_dx_ln1,
@@ -873,7 +700,8 @@ fn enqueue_training_step(s: &mut Train) {
             argument(&mut b),
             argument(&mut d),
         ];
-        s.launch(s.kernels.fn_ln_bwd_dx, b as u32, 256, &mut args);
+        s.compute
+            .launch(s.kernels.fn_ln_bwd_dx, b as u32, 256, &mut args);
     }
     {
         let mut args = [
@@ -886,7 +714,7 @@ fn enqueue_training_step(s: &mut Train) {
             argument(&mut b),
             argument(&mut d),
         ];
-        s.launch_1d(s.kernels.fn_ln_bwd_dg, d, &mut args);
+        s.compute.launch_1d(s.kernels.fn_ln_bwd_dg, d, &mut args);
     }
 
     /* 14. AdamW optimizer step on all 10 parameter tensors */
@@ -974,7 +802,7 @@ fn enqueue_training_step(s: &mut Train) {
     /* 15. Increment device step counter for next AdamW bias correction */
     {
         let mut args = [argument(&mut s.buffers.d_step)];
-        s.launch(s.kernels.fn_inc_step, 1, 1, &mut args);
+        s.compute.launch(s.kernels.fn_inc_step, 1, 1, &mut args);
     }
 }
 
@@ -1154,40 +982,6 @@ fn load_kernels(driver: &Driver, module: Module, kernels: &mut Kernels) {
     }
 }
 
-fn compile_kernels(compiler: &Compiler) -> Vec<u8> {
-    let mut program = ptr::null_mut();
-    let opts = [c"--gpu-architecture=compute_70".as_ptr()];
-    unsafe {
-        lib!((compiler.create)(
-            &mut program,
-            TRAINING_SOURCE.as_ptr(),
-            c"ml_training_kernels.cu".as_ptr(),
-            0,
-            ptr::null(),
-            ptr::null()
-        ));
-        let rc = (compiler.compile)(program, opts.len() as i32, opts.as_ptr());
-        if rc != 0 {
-            let mut size = 0;
-            (compiler.log_size)(program, &mut size);
-            let mut log = malloc(size.saturating_add(1), 0u8);
-            (compiler.log)(program, log.as_mut_ptr().cast());
-            let message = CStr::from_bytes_until_nul(&log)
-                .map_or_else(|_| String::from_utf8_lossy(&log), CStr::to_string_lossy);
-            eprintln!("NVRTC compile failed ({rc}):\n{message}");
-            (compiler.destroy)(&mut program);
-            std::process::exit(1);
-        }
-        let mut size = 0;
-        lib!((compiler.ptx_size)(program, &mut size));
-        let mut ptx = malloc(size.saturating_add(1), 0u8);
-        lib!((compiler.ptx)(program, ptx.as_mut_ptr().cast()));
-        ptx[size] = 0;
-        lib!((compiler.destroy)(&mut program));
-        ptx
-    }
-}
-
 fn initialize(driver: &Driver, random: &Random, data: &Buffers) {
     let (b, d, f, c) = (
         BATCH as usize,
@@ -1253,7 +1047,7 @@ fn train(driver: &Driver, state: &mut Train) -> [f32; STEPS] {
     let (gamma, half, single) = (data.d_gamma1, data.d_x_ln1_h, data.d_x_ln1);
     state.cast(gamma, half, MODEL);
     let (mut half, mut single, mut count) = (half, single, MODEL);
-    state.launch_1d(
+    state.compute.launch_1d(
         state.kernels.fn_cast_f16_f32,
         count,
         &mut [
@@ -1267,7 +1061,7 @@ fn train(driver: &Driver, state: &mut Train) -> [f32; STEPS] {
     let mut losses = [0.0; STEPS];
     enqueue_training_step(state);
     unsafe {
-        cu!((driver.stream_sync)(state.stream));
+        cu!((driver.stream_sync)(state.compute.stream));
         cu!((driver.download)(
             ptr::from_mut(&mut losses[0]).cast(),
             state.buffers.d_loss,
@@ -1277,14 +1071,14 @@ fn train(driver: &Driver, state: &mut Train) -> [f32; STEPS] {
 
     let mut graph = ptr::null_mut();
     let mut exec = ptr::null_mut();
-    unsafe { cu!((driver.begin_capture)(state.stream, 0)) };
+    unsafe { cu!((driver.begin_capture)(state.compute.stream, 0)) };
     enqueue_training_step(state);
     unsafe {
-        cu!((driver.end_capture)(state.stream, &mut graph));
+        cu!((driver.end_capture)(state.compute.stream, &mut graph));
         cu!((driver.graph_instantiate)(&mut exec, graph, 0));
         for loss in &mut losses[1..] {
-            cu!((driver.graph_launch)(exec, state.stream));
-            cu!((driver.stream_sync)(state.stream));
+            cu!((driver.graph_launch)(exec, state.compute.stream));
+            cu!((driver.stream_sync)(state.compute.stream));
             cu!((driver.download)(
                 ptr::from_mut(loss).cast(),
                 state.buffers.d_loss,
@@ -1330,22 +1124,6 @@ fn weight_digest(driver: &Driver, data: &Buffers) -> (u32, bool) {
     (digest, finite)
 }
 
-struct Loss(f32);
-
-impl fmt::Display for Loss {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.0.is_nan() {
-            f.write_str(if self.0.is_sign_negative() {
-                "-nan"
-            } else {
-                "nan"
-            })
-        } else {
-            write!(f, "{:.6}", self.0)
-        }
-    }
-}
-
 fn print_report(losses: [f32; STEPS], digest: u32, finite: bool) -> bool {
     let first = losses[0];
     let last = losses[STEPS - 1];
@@ -1386,29 +1164,6 @@ fn print_report(losses: [f32; STEPS], digest: u32, finite: bool) -> bool {
     passed
 }
 
-fn library(name: &CStr) -> Library {
-    Library::open_path(name, false).unwrap_or_else(|error| {
-        eprintln!("dlopen {} failed: {error}", name.to_string_lossy());
-        std::process::exit(2);
-    })
-}
-
-fn symbols<T>(result: Result<T, String>) -> T {
-    unsafe extern "C" {
-        fn dlerror() -> *const c_char;
-    }
-    result.unwrap_or_else(|error| {
-        let detail = unsafe { dlerror() };
-        if let (Some(name), false) = (error.strip_prefix("missing symbol: "), detail.is_null()) {
-            let detail = unsafe { CStr::from_ptr(detail) }.to_string_lossy();
-            eprintln!("dlsym({name}) failed: {detail}");
-        } else {
-            eprintln!("{error}");
-        }
-        std::process::exit(2);
-    })
-}
-
 fn main() -> ExitCode {
     let cuda_lib = library(c"libcuda.so.1");
     let blas_lib = library(c"libcublas.so.11");
@@ -1426,23 +1181,30 @@ fn main() -> ExitCode {
         cu!((driver.device)(&mut device, 0));
         cu!((driver.create)(&mut context, 0, device));
     }
+    let launch = symbols(Launch::load(&cuda_lib));
+    let matmul = symbols(Matmul::load(&blas_lib));
     let mut state = Train {
-        launch: symbols(Launch::load(&cuda_lib)),
-        blas: symbols(Matmul::load(&blas_lib)),
-        stream: ptr::null_mut(),
-        handle: ptr::null_mut(),
+        compute: Compute {
+            launch: &launch,
+            blas: &matmul,
+            stream: ptr::null_mut(),
+            handle: ptr::null_mut(),
+        },
         kernels: Kernels::default(),
         buffers: Buffers::default(),
     };
-    let ptx = compile_kernels(&compiler);
+    let ptx = compile_kernels(&compiler, TRAINING_SOURCE, c"ml_training_kernels.cu");
     let mut module = ptr::null_mut();
     unsafe { cu!((driver.module)(&mut module, ptx.as_ptr().cast())) };
     drop(ptx);
     load_kernels(&driver, module, &mut state.kernels);
     unsafe {
-        cu!((driver.stream_create)(&mut state.stream, 1));
-        lib!((blas.create)(&mut state.handle));
-        lib!((blas.set_stream)(state.handle, state.stream));
+        cu!((driver.stream_create)(&mut state.compute.stream, 1));
+        lib!((blas.create)(&mut state.compute.handle));
+        lib!((blas.set_stream)(
+            state.compute.handle,
+            state.compute.stream
+        ));
     }
 
     allocate(&driver, &mut state.buffers);
@@ -1452,8 +1214,8 @@ fn main() -> ExitCode {
     let passed = print_report(losses, digest, finite);
 
     unsafe {
-        lib!((blas.destroy)(state.handle));
-        cu!((driver.stream_destroy)(state.stream));
+        lib!((blas.destroy)(state.compute.handle));
+        cu!((driver.stream_destroy)(state.compute.stream));
         cu!((driver.unload)(module));
     }
     free_buffers(&driver, &state.buffers);
