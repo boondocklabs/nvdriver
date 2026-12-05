@@ -102,7 +102,7 @@ quiet_cmd_nv_uvm_bindgen = UVMBIND $@
             --allowlist-function '^nvUvmInterface.*' --allowlist-var '^(NV_(OK|ERR_.*|RS_UVM_ACCESS_BITS_DUMP_MODE_CURRENT)|UVM_CSL_.*_SIZE_BYTES)' \
             --blocklist-type '^($(if $(nv_rs_uvm_freestanding),,pci_dev|)device|vm_area_struct|page)$$' \
             --depfile "$(depfile)" -o "$@" -- \
-            -x c --target=$(NV_RS_UVM_BINDGEN_TARGET) -DNV_RS_UVM_BINDGEN
+            -x c --target=$(NV_RS_UVM_BINDGEN_TARGET) -DNV_RS_UVM_BINDGEN $(nv_rs_bridge_randstruct_cflags)
 $(obj)/uvm_bindings.rs: $(src)/uvm_bridge_exports.h $(src)/nv_uvm_abi.h FORCE
 	$(call if_changed_dep,nv_uvm_bindgen)
 $(obj)/uvm_bridge_native.o $(obj)/uvm_bridge_leaf.o: $(obj)/uvm_bindings.rs

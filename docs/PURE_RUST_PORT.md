@@ -385,6 +385,17 @@ native code to Kbuild. Acer guests verified the 82 UVM type IDs,
 seven modeset callbacks, and clean module unloads under FineIBT+BHI
 for each LTO mode.
 
+Clang RANDSTRUCT builds pass Kbuild's layout flags to bindgen so
+Rust sees the same offsets as the kernel. On KCFI kernels with module
+versions, the bridge build makes Kbuild's discardable addressability
+records visible to modpost. The module linker removes those records.
+An Acer guest with full randomization, genksyms and FineIBT+BHI loaded
+both Rust bridges, verified live UVM DMA masks and callback calls, and
+unloaded the modules cleanly.
+A separate PREEMPT_RT guest with allocation profiling verified
+8,192 live tagged bytes for virtual memory and 8,192 for exact pages,
+matching the C bridge.
+
 ## RTX 2060 passthrough baseline
 
 Acer passed an RTX 2060 (TU106, 10de:1f08) through to a QEMU/KVM guest running

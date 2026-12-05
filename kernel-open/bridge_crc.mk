@@ -52,8 +52,27 @@ nv_rs_write_bridge_crc = \
 		"$$(printf '%s\n' "$$versions" | grep -c '$(nv_rs_crc_record)')"; \
 	printf '%s\n' "$$versions" > $@.symvers.tmp
 
+# Kbuild compiles module-common.c after modpost. Its KCFI addressability
+# records must also be visible before modpost so it versions their imports.
+ifneq ($(and $(filter y,$(CONFIG_CFI)),$(wildcard $(srctree)/scripts/module-common.c)),)
+nv_rs_bridge_common_refs := $(obj)/nv_bridge_common_refs.o
+targets += nv_bridge_common_refs.o
+clean-files += nv_bridge_common_refs.o.tmp $(NV_RS_BRIDGE_OBJECT).o.refs.tmp
+quiet_cmd_nv_rs_common_refs = BRIDGEREF $@
+      cmd_nv_rs_common_refs = $(CC) $(c_flags) -fno-lto -c $< -o $@.tmp && \
+        printf '%s\n' 'SECTIONS { .discard.addressable : { *(.discard.addressable) }' \
+          '.symtab : { *(.symtab) } .strtab : { *(.strtab) } .shstrtab : { *(.shstrtab) }' \
+          '/DISCARD/ : { *(*) } }' | $(LD) $(KBUILD_LDFLAGS) -r -T /dev/stdin -o $@ $@.tmp && rm -f $@.tmp
+
+$(obj)/nv_bridge_common_refs.o: $(srctree)/scripts/module-common.c FORCE
+	$(call if_changed_dep,nv_rs_common_refs)
+
+nv_rs_add_bridge_common_refs = $(LD) $(KBUILD_LDFLAGS) -r -o $@.refs.tmp $@ $(nv_rs_bridge_common_refs) && \
+    mv -f $@.refs.tmp $@;
+endif
+
 quiet_cmd_nv_rs_versioned = $(quiet_cmd_rustc_o_rs)
-      cmd_nv_rs_versioned = $(NV_RS_BRIDGE_COMPILE); $(nv_rs_write_bridge_crc)
+      cmd_nv_rs_versioned = $(NV_RS_BRIDGE_COMPILE); $(nv_rs_add_bridge_common_refs) $(nv_rs_write_bridge_crc)
 
 define rule_nv_rs_versioned
 	$(call cmd_and_fixdep,nv_rs_versioned)
@@ -62,5 +81,5 @@ define rule_nv_rs_versioned
 endef
 
 $(obj)/$(NV_RS_BRIDGE_OBJECT).o: $(src)/$(NV_RS_BRIDGE_OBJECT).rs $(nv_rs_bridge_abi) \
-			       $(src)/../bridge_crc.mk $(nv_rs_crc_tool) FORCE
+			       $(src)/../bridge_crc.mk $(nv_rs_crc_tool) $(nv_rs_bridge_common_refs) FORCE
 	+$(call if_changed_rule,nv_rs_versioned)

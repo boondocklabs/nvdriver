@@ -11,10 +11,14 @@ endif
 # FineIBT-BHI reads argument arity from the KCFI function prefix.
 nv_rs_bridge_kcfi_arity := $(if $(filter -fsanitize-kcfi-arity,$(CC_FLAGS_CFI)),-Zsanitizer-kcfi-arity)
 
+# Bindgen must use the same Clang layout selection as the kernel.
+nv_rs_bridge_randstruct_cflags := $(if $(filter -frandomize-layout-seed-file=%,$(RANDSTRUCT_CFLAGS)),$(RANDSTRUCT_CFLAGS))
+
 # The freestanding targets cover little-endian x86-64 and ARM64.
 ifneq ($(filter y,$(CONFIG_X86_64) $(CONFIG_ARM64)),)
 ifeq ($(filter-out $(filter y,$(CONFIG_LTO_CLANG_THIN) $(CONFIG_LTO_CLANG_FULL) $(CONFIG_LTO_CLANG_THIN_DIST)),$(CONFIG_LTO)),)
-ifeq ($(filter y,$(CONFIG_RANDSTRUCT) $(CONFIG_GCC_PLUGIN_RANDSTRUCT) $(CONFIG_CPU_BIG_ENDIAN)),)
+ifeq ($(filter-out $(if $(nv_rs_bridge_randstruct_cflags),y),$(CONFIG_RANDSTRUCT)),)
+ifeq ($(filter y,$(CONFIG_GCC_PLUGIN_RANDSTRUCT) $(CONFIG_CPU_BIG_ENDIAN)),)
 nv_rs_bridge_exports := $(strip $(nv_rs_bridge_modern_exports) $(nv_rs_bridge_classic_exports))
 
 ifeq ($(filter y,$(CONFIG_CFI) $(CONFIG_CFI_CLANG) $(CONFIG_SHADOW_CALL_STACK)),)
@@ -30,6 +34,7 @@ endif
 ifeq ($(CONFIG_ARM64)$(CONFIG_SHADOW_CALL_STACK),yy)
 ifneq ($(if $(filter y,$(CONFIG_CFI) $(CONFIG_CFI_CLANG)),$(nv_rs_bridge_kcfi),y),)
 nv_rs_bridge_scs := $(nv_rs_bridge_exports)
+endif
 endif
 endif
 endif
