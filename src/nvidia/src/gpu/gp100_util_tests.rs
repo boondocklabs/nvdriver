@@ -1,0 +1,97 @@
+extern crate std;
+use super::*;
+use std::vec;
+
+#[test]
+fn registers_are_nvgpus_idle_counts() {
+    assert_eq!(count_register(0), 0x10_a508);
+    assert_eq!(count_register(3), 0x10_a538);
+    assert_eq!(count_register(7), 0x10_a578);
+    assert_eq!((COUNTERS[BASE], COUNTERS[GR]), (0, 3));
+    // The counters read are the ones stock programs (`gp100_replay::PMU_IDLE`).
+    for counter in COUNTERS {
+        let mask = 0x10_a504 + 16 * counter;
+        assert!(super::super::gp100_replay::PMU_IDLE
+            .iter()
+            .any(|&(register, _)| register == mask));
+    }
+}
+
+#[test]
+fn deltas_wrap_at_31_bits() {
+    let before = [0x7fff_fff0, 0, 10, 0, 0, 0, 0];
+    let now = [0x10, 5, 10, 0, 0, 0, 0];
+    assert_eq!(deltas(&before, &now), [0x20, 5, 0, 0, 0, 0, 0]);
+}
+
+#[test]
+fn gpu_percent_is_gr_over_the_reference() {
+    assert_eq!(gpu_pct(&[1000, 0, 500, 0, 0, 0, 0]), Some(50));
+    assert_eq!(gpu_pct(&[1000, 0, 0, 0, 0, 0, 0]), Some(0));
+    assert_eq!(gpu_pct(&[1000, 0, 1200, 0, 0, 0, 0]), Some(100));
+    assert_eq!(gpu_pct(&[0, 0, 500, 0, 0, 0, 0]), None);
+}
+
+#[test]
+fn the_reader_needs_two_reads_and_restarts_after_a_failed_one() {
+    let mut reader = Reader::NEW;
+    let a = [100, 0, 50, 0, 0, 0, 0];
+    let b = [300, 0, 150, 0, 0, 0, 0];
+    assert_eq!(reader.read(Some(a)), None);
+    assert_eq!(reader.read(Some(b)), Some([200, 0, 100, 0, 0, 0, 0]));
+    assert_eq!(reader.read(None), None);
+    assert_eq!(reader.read(Some(a)), None);
+    assert!(reader.noted());
+    for _ in 0..20 {
+        reader.read(Some(a));
+    }
+    assert!(!reader.noted() || reader.seconds.is_multiple_of(NOTE_EVERY_S));
+}
+
+#[test]
+fn gpumon_answer_has_the_controls_layout() {
+    assert_eq!(PARAMS_BYTES, 55_888);
+    let mut ring = Ring::NEW;
+    ring.push(1_000_000_000, 87);
+    ring.push(2_000_000_000, 150);
+    let mut params = vec![0xa5u8; PARAMS_BYTES];
+    assert!(gpumon_samples(&ring, &mut params));
+    let word = |at: usize| u32::from_le_bytes(params[at..at + 4].try_into().unwrap());
+    assert_eq!(params[0], SAMPLE_TYPE);
+    assert_eq!(word(4), (SAMPLES * SAMPLE_BYTES) as u32);
+    assert_eq!((word(8), word(12)), (2, 2));
+    let first = HEADER_BYTES;
+    assert_eq!(
+        u64::from_le_bytes(params[first..first + 8].try_into().unwrap()),
+        1_000_000_000
+    );
+    assert_eq!(word(first + 8), 0); // fb: not known
+    assert_eq!(word(first + 8 + ENGINE_BYTES), 8700); // gr
+    assert_eq!(word(first + 8 + 8), PID_INVALID);
+    // Clamped to 100 %.
+    assert_eq!(word(first + SAMPLE_BYTES + 8 + ENGINE_BYTES), 10_000);
+    // An empty slot: util 0, no timestamp.
+    let empty = HEADER_BYTES + 5 * SAMPLE_BYTES;
+    assert_eq!(word(empty), 0);
+    assert_eq!(word(empty + 8 + ENGINE_BYTES), 0);
+    assert!(!gpumon_samples(&ring, &mut params[..100]));
+}
+
+#[test]
+fn the_ring_keeps_the_last_72_seconds() {
+    let mut ring = Ring::NEW;
+    for second in 0..100u64 {
+        ring.push(second * SAMPLE_NS, 50);
+    }
+    assert_eq!(ring.len(), SAMPLES);
+    // The newest sample (slot 99 % 72 = 27) carries its own time, older ones one second less each.
+    assert_eq!(ring.stamp(27), 99 * SAMPLE_NS);
+    assert_eq!(ring.stamp(28), 28 * SAMPLE_NS);
+    assert_eq!(ring.stamp(0), 72 * SAMPLE_NS);
+    let mut params = vec![0u8; PARAMS_BYTES];
+    gpumon_samples(&ring, &mut params);
+    let tracker = u32::from_le_bytes(params[12..16].try_into().unwrap());
+    assert_eq!(tracker as usize, 100 % SAMPLES);
+    ring.clear();
+    assert!(ring.is_empty());
+}

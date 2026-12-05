@@ -2548,6 +2548,9 @@ pub struct GpuFacts {
     pub power_limit_mw: u32,
     pub live_gpu_util_pct: u32,
     pub live_mem_util_pct: u32,
+    /// GP100 (`gp100_util`): the last 72 seconds of utilization from the PMU idle counters,
+    /// answered as GPUMON samples (`0x20802096`); empty while that source is off.
+    pub gp100_util: crate::gpu::gp100_util::Ring,
     pub live_volt_uv: u32,
     /// Live BAR0 GV100 FBPA DRAM ECC counters refreshed at 1 Hz (volatile deltas since
     /// module load, baselined on first snapshot so sticky hardware latches clear on reload).
@@ -2808,6 +2811,7 @@ impl GpuFacts {
             power_limit_mw: default_pwr_mw,
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
+            gp100_util: crate::gpu::gp100_util::Ring::NEW,
             live_volt_uv: volt_uv, // 0.83 V VBIOS boot voltage (0 on GP100)
             live_ecc_dram_sbe: 0,
             live_ecc_dram_dbe: 0,
@@ -9604,6 +9608,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // generic answer is GV100's INVALID_STATE, which NVML prints as "Unknown Error".
             // GP100 samples no clock, so it answers NOT_SUPPORTED (N/A).
             ctrl_ext7::CMD_SUBDEV_9040 if gpu.is_gp100() => status::NOT_SUPPORTED,
+            // 0x20802096 (GPUMON perfmon utilization samples, V2): on GP100 with `gp100_util`
+            // the PMU idle counters' last 72 seconds; otherwise NOT_SUPPORTED as before.
+            ctrl_ext6::CMD_PERF20_2096 if gpu.is_gp100() && !gpu.gp100_util.is_empty() => {
+                if crate::gpu::gp100_util::gpumon_samples(&gpu.gp100_util, params) {
+                    status::OK
+                } else {
+                    status::INVALID_PARAM_STRUCT
+                }
+            }
             _ => ctrl_ext::dispatch(method.id, params)
                 .or_else(|| ctrl_ext2::dispatch(method.id, params))
                 .or_else(|| ctrl_ext3::dispatch(method.id, params))

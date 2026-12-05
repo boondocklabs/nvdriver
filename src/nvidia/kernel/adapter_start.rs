@@ -2327,7 +2327,15 @@ fn park_legacy_runtime(
                         let cap_mw = crate::rmapi_node::gp100_power_cap(pci);
                         let pmgr_mw = hold.as_deref_mut().and_then(|hold| hold.power(cap_mw));
                         let power_mw = pmgr_mw.or(power_mw);
-                        crate::rmapi_node::update_live_telemetry(pci, 0, None, power_mw, None);
+                        // utilization.gpu from the PMU idle counters (`gp100_util`); memory stays as before.
+                        let util = hold.as_deref_mut().and_then(|hold| hold.utilization());
+                        crate::rmapi_node::update_live_telemetry(
+                            pci,
+                            0,
+                            util.map(|gpu| (gpu, 0)),
+                            power_mw,
+                            None,
+                        );
                         nv_rs_rmapi_node_unlock();
                     } else {
                         // An ioctl holds the node mutex (a CUDA program start holds it for

@@ -2282,6 +2282,16 @@ impl Gp100Hold<'_, '_> {
         power
     }
 
+    /// utilization.gpu (percent) from the PMU idle counters (`gp100_util`, `Rtos::util_tick`)
+    /// under the register lock; None when off or not known this second.
+    pub(crate) fn utilization(&mut self) -> Option<u32> {
+        if !self.holding() {
+            return None;
+        }
+        let mut guard = unsafe { self.lease.lock_register_io() }.ok()?;
+        self.rtos.util_tick(&mut guard)
+    }
+
     fn pmgr_power(&mut self) -> Option<u32> {
         if !self.holding() {
             return None;

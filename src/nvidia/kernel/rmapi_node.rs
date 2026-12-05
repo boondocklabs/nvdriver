@@ -2195,6 +2195,18 @@ pub(crate) unsafe fn update_live_telemetry(
                 f.live_volt_uv = uv;
             }
         }
+        // GP100 (`gp100_util`): the counters' utilization also goes into the GPUMON samples
+        // (`0x20802096`); without it the samples are emptied (that control: NOT_SUPPORTED).
+        if gp100 {
+            match hw_util {
+                Some((gpu_pct, _)) => {
+                    let now_ns = crate::clock::LinuxClock.monotonic_ns();
+                    f.gp100_util.push(now_ns, gpu_pct);
+                }
+                None if !f.gp100_util.is_empty() => f.gp100_util.clear(),
+                None => {}
+            }
+        }
         let _util = if let Some((gpu_pct, mem_pct)) = hw_util {
             f.live_gpu_util_pct = gpu_pct.min(100);
             f.live_mem_util_pct = mem_pct.min(100);
