@@ -45,6 +45,34 @@ fn warn_mmap_write_lock() {
     unsafe { super::uvm_platform::warn_trap!(b::NV_RS_WARN_FLAGS) };
 }
 
+#[cfg(nv_rs_vma_legacy_debug)]
+#[inline]
+unsafe fn assert_mmap_locked(mm: *const u8) {
+    let state = unsafe { mm.add(b::NV_RS_MMAP_LOCK_STATE_OFFSET as usize) };
+    #[cfg(CONFIG_PREEMPT_RT)]
+    let unlocked = unsafe { state.cast::<u32>().read_volatile() == b::NV_RS_MMAP_READER_BIAS };
+    #[cfg(not(CONFIG_PREEMPT_RT))]
+    let unlocked = unsafe { state.cast::<usize>().read_volatile() == 0 };
+    if unlocked {
+        unsafe { bug_mmap_unlocked(mm) };
+    }
+}
+
+#[cfg(nv_rs_vma_legacy_debug)]
+#[cold]
+#[inline(never)]
+#[allow(binary_asm_labels)] // The kernel supplies the BUG label and its references.
+unsafe fn bug_mmap_unlocked(mm: *const u8) -> ! {
+    unsafe extern "C" {
+        fn dump_mm(mm: *const c_void);
+    }
+
+    unsafe {
+        dump_mm(mm.cast());
+        super::uvm_platform::bug_trap!()
+    }
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn nv_vma_start_write(_vma: *mut vm_area_struct) {
     #[cfg(CONFIG_PER_VMA_LOCK)]
@@ -59,6 +87,8 @@ unsafe extern "C" fn nv_vma_start_write(_vma: *mut vm_area_struct) {
             .read();
         #[cfg(nv_rs_vma_write_assert)]
         assert_mmap_write_locked(mm);
+        #[cfg(nv_rs_vma_legacy_debug)]
+        assert_mmap_locked(mm);
         let vma_seq = _vma
             .byte_add(b::NV_RS_VMA_LOCK_SEQ_OFFSET as usize)
             .cast::<u32>();

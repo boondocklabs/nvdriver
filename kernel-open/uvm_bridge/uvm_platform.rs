@@ -32,10 +32,14 @@ mod uvm_mmio_trace;
 #[cfg(nv_rs_uvm_alloc_profile)]
 mod uvm_alloc_profile;
 
-#[cfg(nv_rs_uvm_warn)]
+#[cfg(any(nv_rs_uvm_warn, nv_rs_vma_legacy_debug))]
 mod uvm_warn;
+#[cfg(nv_rs_vma_legacy_debug)]
+pub(super) use uvm_warn::bug_trap;
+#[cfg(any(nv_rs_uvm_warn, nv_rs_vma_legacy_debug))]
+pub(super) use uvm_warn::{concat_warn_asm, emit_trap, trap_at_caller, warn_asm};
 #[cfg(nv_rs_uvm_warn)]
-pub(super) use uvm_warn::{concat_warn_asm, emit_warn, warn_asm, warn_trap};
+pub(super) use uvm_warn::warn_trap;
 
 pub(super) const PAGE_SHIFT: usize = bindings::NV_RS_PAGE_SHIFT as usize;
 

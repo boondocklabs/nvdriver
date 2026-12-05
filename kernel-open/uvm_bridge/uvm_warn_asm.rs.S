@@ -25,5 +25,11 @@
 #endif
 #endif
 
+#ifdef NV_RS_UVM_BUG_ASM
+#define NV_RS_TRAP_REACHABLE ""
+#else
+#define NV_RS_TRAP_REACHABLE ARCH_WARN_REACHABLE
+#endif
+
 // Cut here.
-crate::uvm_platform::concat_warn_asm!("/* {size} */\n" ARCH_WARN_ASM("{file}", "{line}", "{flags}", "{size}") ARCH_WARN_REACHABLE)
+crate::uvm_platform::concat_warn_asm!("/* {size} */\n" ARCH_WARN_ASM("{file}", "{line}", "{flags}", "{size}") NV_RS_TRAP_REACHABLE)

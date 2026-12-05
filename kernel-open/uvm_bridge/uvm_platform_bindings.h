@@ -31,7 +31,8 @@ enum { NV_RS_TASK_ALLOC_TAG_OFFSET = offsetof(struct task_struct, alloc_tag) };
 #endif
 #endif
 
-#if defined(CONFIG_BUG) && (defined(NV_RS_UVM_VMA_WRITE_ASSERT) || defined(CONFIG_MEM_ALLOC_PROFILING_DEBUG))
+#if defined(CONFIG_BUG) && (defined(NV_RS_UVM_VMA_WRITE_ASSERT) || \
+                           defined(NV_RS_UVM_VMA_LEGACY_DEBUG) || defined(CONFIG_MEM_ALLOC_PROFILING_DEBUG))
 #include <linux/bug.h>
 enum {
     NV_RS_WARN_ENTRY_SIZE = sizeof(struct bug_entry),
@@ -87,18 +88,34 @@ enum {
 #if defined(NV_RS_UVM_VMA_BINDGEN) && defined(CONFIG_PER_VMA_LOCK)
 #include <linux/sched.h>
 
+#ifdef CONFIG_PREEMPT_RT
+#define NV_RS_MMAP_LOCK_STATE mmap_lock.rwbase.readers.counter
+#else
+#define NV_RS_MMAP_LOCK_STATE mmap_lock.count.counter
+#endif
+
 #ifdef NV_RS_UVM_VMA_WRITE_ASSERT
 #if defined(CONFIG_LOCKDEP)
 #define NV_RS_MMAP_LOCK_FIELD mmap_lock.dep_map
-#elif defined(CONFIG_PREEMPT_RT)
-#define NV_RS_MMAP_LOCK_FIELD mmap_lock.rwbase.readers.counter
+#else
+#define NV_RS_MMAP_LOCK_FIELD NV_RS_MMAP_LOCK_STATE
+#ifdef CONFIG_PREEMPT_RT
 enum { NV_RS_MMAP_WRITER_BIAS = WRITER_BIAS };
 #else
-#define NV_RS_MMAP_LOCK_FIELD mmap_lock.count.counter
 enum { NV_RS_MMAP_WRITER_BIT = RWSEM_WRITER_LOCKED };
+#endif
 #endif
 #ifndef NV_RS_UVM_GCC_LAYOUT_BINDGEN
 enum { NV_RS_MMAP_LOCK_CHECK_OFFSET = offsetof(struct mm_struct, NV_RS_MMAP_LOCK_FIELD) };
+#endif
+#endif
+
+#ifdef NV_RS_UVM_VMA_LEGACY_DEBUG
+#ifndef NV_RS_UVM_GCC_LAYOUT_BINDGEN
+enum { NV_RS_MMAP_LOCK_STATE_OFFSET = offsetof(struct mm_struct, NV_RS_MMAP_LOCK_STATE) };
+#endif
+#ifdef CONFIG_PREEMPT_RT
+enum { NV_RS_MMAP_READER_BIAS = READER_BIAS };
 #endif
 #endif
 

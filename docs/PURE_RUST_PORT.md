@@ -409,6 +409,13 @@ PREEMPT_RT when enabled. A Linux 6.12 debug guest checked that the Rust
 bridge accepts a held write lock and emits the same recoverable
 warning as C when the test caller holds only the read lock.
 
+For the older mmap assertion used by Linux 6.6, the freestanding
+UVM bridge checks lockdep write ownership and preserves DEBUG_VM's
+separate rwsem check. Acer guests compared C and Rust with a write
+lock, a read lock, and no lock in configurations with and without
+lockdep. An unlocked rwsem produced the kernel's `dump_mm` output and
+a fatal BUG in both implementations.
+
 Classic PREL32 kernels can trim the Rust bridges' unused exports.
 Both bridges follow Kbuild's autoksyms selection and emit the dependency
 markers that trigger a rebuild when it changes. For older kernels such as
