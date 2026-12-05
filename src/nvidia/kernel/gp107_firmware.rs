@@ -2282,9 +2282,10 @@ impl Gp100Hold<'_, '_> {
         power
     }
 
-    /// utilization.gpu (percent) from the PMU idle counters (`gp100_util`, `Rtos::util_tick`)
-    /// under the register lock; None when off or not known this second.
-    pub(crate) fn utilization(&mut self) -> Option<u32> {
+    /// utilization.gpu and utilization.memory (percent) from the PMU idle counters
+    /// (`gp100_util`, `Rtos::util_tick`) under the register lock; None when off or not known
+    /// this second.
+    pub(crate) fn utilization(&mut self) -> Option<(u32, u32)> {
         if !self.holding() {
             return None;
         }

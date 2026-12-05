@@ -48,6 +48,25 @@ fn gpu_percent_is_gr_over_the_reference() {
     assert_eq!(gpu_pct(&[1000, 0, 0, 0, 0, 0, 0]), Some(0));
     assert_eq!(gpu_pct(&[1000, 0, 1200, 0, 0, 0, 0]), Some(100));
     assert_eq!(gpu_pct(&[0, 0, 500, 0, 0, 0, 0]), None);
+    // utilization.memory: counter 4 over the same reference.
+    assert_eq!(
+        (COUNTERS[MEM], count_register(COUNTERS[MEM])),
+        (4, 0x10_a548)
+    );
+    assert_eq!(mem_pct(&[1000, 0, 900, 610, 0, 0, 0]), Some(61));
+    assert_eq!(mem_pct(&[1000, 0, 900, 4, 0, 0, 0]), Some(0));
+    assert_eq!(mem_pct(&[0, 0, 900, 610, 0, 0, 0]), None);
+}
+
+#[test]
+fn utilization_v2_answer_words_are_nvidias() {
+    assert_eq!(util_v2_extra(UTIL_V2_GPU), Some((40, 20)));
+    assert_eq!(util_v2_extra(UTIL_V2_FB), Some((58, 29)));
+    assert_eq!(util_v2_extra(1), None);
+    assert_eq!(
+        (UTIL_V2_GPU, UTIL_V2_FB, UTIL_V2_PERIOD_US),
+        (0x1000, 0x10, 167_000)
+    );
 }
 
 #[test]

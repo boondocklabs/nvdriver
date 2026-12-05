@@ -8708,18 +8708,35 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if num_domains == 0 || num_domains > 32 || num_clk_samples > 32 {
                     return status::INVALID_ARGUMENT;
                 }
+                // GP100: nvidia-smi asks for utilization.gpu as domain 0x1000 there, and NVIDIA's
+                // answer has two more words per domain and its own tail (`gp100_util`).
+                let gp100 = gpu.is_gp100();
                 for i in 0..num_domains {
                     let dom = get(params, 4 + 16 * i);
                     let pct = match dom {
                         0x1 => gpu.live_gpu_util_pct.min(100),
                         0x10 => gpu.live_mem_util_pct.min(100),
+                        crate::gpu::gp100_util::UTIL_V2_GPU if gp100 => {
+                            gpu.live_gpu_util_pct.min(100)
+                        }
                         0x20 | 0x1000 | 0x10_0000 => 0,
                         _ => return status::INVALID_ARGUMENT,
                     };
                     put(params, 8 + 16 * i, pct);
+                    if let Some((first, second)) =
+                        crate::gpu::gp100_util::util_v2_extra(dom).filter(|_| gp100)
+                    {
+                        put(params, 12 + 16 * i, first);
+                        put(params, 16 + 16 * i, second);
+                    }
                 }
-                put(params, 0x488, 166_667); // samplingPeriodUs
-                put(params, 0x48c, 1); // bValid
+                if gp100 {
+                    put(params, 0x488, crate::gpu::gp100_util::UTIL_V2_PERIOD_US);
+                    put(params, 0x48c, 0);
+                } else {
+                    put(params, 0x488, 166_667); // samplingPeriodUs
+                    put(params, 0x48c, 1); // bValid
+                }
                 status::OK
             }
             // 0x20800513 `_nv058657rm` [A]: NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2 (1432 bytes).

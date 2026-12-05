@@ -9753,6 +9753,37 @@ fn gp100_application_clock_outside_the_list_is_refused() {
     }
 }
 
+/// `0x2080a097` on GP100: nvidia-smi asks for utilization.gpu as domain 0x1000 and
+/// utilization.memory as 0x10; the answer carries NVIDIA's two extra words per domain and its
+/// tail (`gp100_util`). Domain 1 is still answered.
+#[test]
+fn gp100_utilization_v2_answers_the_domains_nvidia_smi_asks() {
+    let mut p100 = Gp100Subdevice::new();
+    p100.facts().live_gpu_util_pct = 99;
+    p100.facts().live_mem_util_pct = 61;
+    let mut util = std::vec![0u8; 1168];
+    util[0] = 2;
+    util[4..8].copy_from_slice(&0x1000u32.to_le_bytes());
+    util[20..24].copy_from_slice(&0x10u32.to_le_bytes());
+    assert_eq!(p100.control(CMD_PERF_GET_UTILIZATION_V2, &mut util), 0);
+    let entry = |at: usize| {
+        (
+            word(&util, at),
+            word(&util, at + 4),
+            word(&util, at + 8),
+            word(&util, at + 12),
+        )
+    };
+    assert_eq!(entry(4), (0x1000, 99, 40, 20));
+    assert_eq!(entry(20), (0x10, 61, 58, 29));
+    assert_eq!((word(&util, 0x488), word(&util, 0x48c)), (167_000, 0));
+    let mut gr = std::vec![0u8; 1168];
+    gr[0] = 1;
+    gr[4] = 1;
+    assert_eq!(p100.control(CMD_PERF_GET_UTILIZATION_V2, &mut gr), 0);
+    assert_eq!((word(&gr, 8), word(&gr, 12)), (99, 0));
+}
+
 /// GP100 boards other than the recorded PCIe 16 GB board (the 12 GB PCIe board 10de:15f7 and
 /// the SXM2 module 10de:15f9) keep the clock answers they had before the recorded ones: the
 /// 1x domains, the GV100 P-state table with their own VBIOS maxima and the live memory clock,

@@ -20,8 +20,19 @@
 //!   this is the one write here that stock does not make: `IDLE_CTRL(2)` = 3, made only when
 //!   the register reads 0 (unused) or 3 (ours already) (`reference_control`).
 //!
-//! utilization.gpu = 100 x delta(counter 3) / delta(counter 2). The raw deltas of all seven
-//! counters read are noted for the first seconds so that a run checks the reference.
+//! - counter 4, mask 0x80, control busy: taken as FB busy **[I]**. The driver's own V100 FB
+//!   mask (`pmu_pmgr::IDLE_MASK_FB`) has the same bit, and under a steady compute load it
+//!   counts 0.4 % of the cycles where NVIDIA's driver shows utilization.memory 0 %.
+//!
+//! utilization.gpu = 100 x delta(counter 3) / delta(counter 2), utilization.memory = 100 x
+//! delta(counter 4) / delta(counter 2). The raw deltas of all seven counters read are noted for
+//! the first seconds so that a run checks the reference.
+//!
+//! nvidia-smi reads both through `0x2080a097` (`PERF_GET_UTILIZATION_V2`), and on this board
+//! it asks for domain 0x1000 (utilization.gpu) and 0x10 (utilization.memory), not for domain
+//! 1 (recorded from nvidia-smi 580.178.04 on NVIDIA's driver, plain query and `dmon`; run
+//! `util2`: the counters gave 99 % and nvidia-smi still showed 0 %). `UTIL_V2_*` below is
+//! NVIDIA's answer on our cards.
 
 /// `NV_PPWR_PMU_IDLE_COUNT(i)` (nvgpu `pwr_pmu_idle_count_r`): 0x10a508 + 16 i, 31-bit count.
 pub const IDLE_COUNT: u32 = 0x10_a508;
@@ -37,9 +48,27 @@ pub const REFERENCE: u32 = 2;
 /// The counters read, in order: the reference, then stock's 1, 3..7 (stock's counter 0 never
 /// counts on this board and is not read).
 pub const COUNTERS: [u32; 7] = [REFERENCE, 1, 3, 4, 5, 6, 7];
-/// Index into `COUNTERS` of the reference (counter 2) and of GR (counter 3).
+/// Index into `COUNTERS` of the reference (counter 2), of GR (counter 3) and of FB (counter 4).
 pub const BASE: usize = 0;
 pub const GR: usize = 2;
+pub const MEM: usize = 3;
+
+/// `0x2080a097` on this board: the domain nvidia-smi asks utilization.gpu as.
+pub const UTIL_V2_GPU: u32 = 0x1000;
+/// `0x2080a097`: the domain of utilization.memory.
+pub const UTIL_V2_FB: u32 = 0x10;
+/// `0x2080a097`: `samplingPeriodUs` in NVIDIA's answer on this board (the word after it is 0).
+pub const UTIL_V2_PERIOD_US: u32 = 167_000;
+
+/// `0x2080a097`: the two words NVIDIA's answer carries after a domain's percentage on this
+/// board. They were the same idle and under load, on both cards.
+pub const fn util_v2_extra(domain: u32) -> Option<(u32, u32)> {
+    match domain {
+        UTIL_V2_GPU => Some((40, 20)),
+        UTIL_V2_FB => Some((58, 29)),
+        _ => None,
+    }
+}
 
 pub const fn count_register(counter: u32) -> u32 {
     IDLE_COUNT + IDLE_STRIDE * counter
@@ -78,14 +107,24 @@ pub fn deltas(before: &[u32; 7], now: &[u32; 7]) -> [u32; 7] {
     out
 }
 
-/// utilization.gpu in percent from one second's deltas; None when the reference did not count.
-pub fn gpu_pct(deltas: &[u32; 7]) -> Option<u32> {
+fn pct_of(deltas: &[u32; 7], counter: usize) -> Option<u32> {
     let base = u64::from(deltas[BASE]);
     if base == 0 {
         return None;
     }
-    let pct = u64::from(deltas[GR]) * 100 / base;
+    let pct = u64::from(deltas[counter]) * 100 / base;
     Some(pct.min(100) as u32)
+}
+
+/// utilization.gpu in percent from one second's deltas; None when the reference did not count.
+pub fn gpu_pct(deltas: &[u32; 7]) -> Option<u32> {
+    pct_of(deltas, GR)
+}
+
+/// utilization.memory in percent from one second's deltas; None when the reference did not
+/// count.
+pub fn mem_pct(deltas: &[u32; 7]) -> Option<u32> {
+    pct_of(deltas, MEM)
 }
 
 /// The once-a-second reader's state.

@@ -2327,12 +2327,13 @@ fn park_legacy_runtime(
                         let cap_mw = crate::rmapi_node::gp100_power_cap(pci);
                         let pmgr_mw = hold.as_deref_mut().and_then(|hold| hold.power(cap_mw));
                         let power_mw = pmgr_mw.or(power_mw);
-                        // utilization.gpu from the PMU idle counters (`gp100_util`); memory stays as before.
+                        // utilization.gpu and utilization.memory from the PMU idle counters
+                        // (`gp100_util`).
                         let util = hold.as_deref_mut().and_then(|hold| hold.utilization());
                         crate::rmapi_node::update_live_telemetry(
                             pci,
                             0,
-                            util.map(|gpu| (gpu, 0)),
+                            util,
                             power_mw,
                             None,
                         );

@@ -3977,9 +3977,10 @@ impl Rtos {
     /// holds, under the register lock (`Gp100Hold::utilization`). The first call programs the
     /// counters with stock's 15 writes (`gp100_replay::PMU_IDLE`, PMU registers only) and sets
     /// the unused counter 2 to count every cycle (the reference); every call reads counters 2,
-    /// 1, 3..7 (reads only). None while off, before the second read, after a failed read, or
-    /// when the reference counter did not count.
-    pub(crate) fn util_tick(&mut self, guard: &mut LockedGpuRegisters) -> Option<u32> {
+    /// 1, 3..7 (reads only). Returns utilization.gpu and utilization.memory in percent; None
+    /// while off, before the second read, after a failed read, or when the reference counter
+    /// did not count.
+    pub(crate) fn util_tick(&mut self, guard: &mut LockedGpuRegisters) -> Option<(u32, u32)> {
         if !self.util_on || !self.holding || self.tripped() {
             return None;
         }
@@ -4023,7 +4024,7 @@ impl Rtos {
             }
             note(self.pci, note::UTIL, self.util.seconds);
         }
-        pct
+        Some((pct?, gp100_util::mem_pct(&deltas)?))
     }
 
     /// Idle clocks off for this hold (`IDLE_OFF`, once).
