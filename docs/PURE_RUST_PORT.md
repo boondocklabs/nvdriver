@@ -289,6 +289,13 @@ The ROM firmware and ACPI fixtures now use `rom_fw_native.rs` and
 rules, cache restoration and retry, and ACPI output cleanup through a Rust host
 model.
 
+The standalone modeset bridge builds the same Rust operation table with or
+without the Linux Rust kernel crate on x86-64 kernels that use
+`.export_symbol` records and compatible instrumentation. The freestanding build
+uses the pinned toolchain's `x86_64-unknown-none` target. On versioned kernels, Kbuild calculates the stock
+`nvidia_get_rm_ops` CRC from the ABI declarations with genksyms or
+gendwarfksyms. Other configurations outside the native Rust build still select the C bridge.
+
 ## RTX 2060 passthrough baseline
 
 Acer passed an RTX 2060 (TU106, 10de:1f08) through to a QEMU/KVM guest running
