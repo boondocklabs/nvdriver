@@ -46,6 +46,24 @@ Thread registry storage, IRQ state preservation, and task references now use a n
 
 ACPI ROM reads now use native Rust for PCI reference ownership, firmware evaluation, result validation and output cleanup. The guest covers rejected requests and a PCI device without an ACPI ROM method. The previous C source remains a host test fixture.
 
+The ordered event workqueue now has a native Rust owner and one message per enqueue. Shutdown waits for live owners and flushes the queue before releasing callback payloads. The guest uses the production Rust event object.
+
+## RTX 2060 passthrough baseline
+
+Acer passed an RTX 2060 (TU106, 10de:1f08) through to a QEMU/KVM guest running
+`7.3.4+deb13-amd64-rust100`. The guest loaded and unloaded the main module
+from commit `2778806d` (SHA-256
+`208dd621864859015d3d29b352ea879fdf07f678c4638945ecbcdf5245a1acad`).
+With `gsp_abi=580 driver_version=580.178.04 strict_version_check=1` and the
+RMAPI namespace launcher, the compiled SM75 CUDA smoke test returned Driver
+API version 13000, matched all 64 output words, and destroyed its context.
+The same CUDA binary returned status 803 under the default module parameters,
+both directly and through the launcher. This run covers compute and teardown.
+The event workqueue port repeated the same CUDA and teardown pass with module
+SHA-256 `13d95996e2d03a58f06e5e5308eccde33c424173f8d916f962d60b8a97654d13`
+in Acer's `vfio-2060` tmux window. Display, fan operation and sustained load
+still require separate tests.
+
 ## Migration order
 
 1. Build and boot the matching Rust 1.100 kernel. Retain the old kernel as a
