@@ -88,7 +88,7 @@ RUSTFLAGS_rmapi_cpu_native.o += --check-cfg='cfg(CONFIG_SMP, CONFIG_CPUMASK_OFFS
 ifeq ($(CONFIG_PROC_FS),y)
 nv_rs_edu_test-y += rmapi_proc_native.o
 endif
-ifeq ($(CONFIG_X86_64)$(CONFIG_SPARSEMEM_VMEMMAP)$(filter y,$(CONFIG_DEBUG_PAGE_REF) $(CONFIG_DEBUG_VM) $(CONFIG_DEBUG_VIRTUAL)),yy)
+ifeq ($(CONFIG_X86_64)$(CONFIG_SPARSEMEM_VMEMMAP),yy)
 nv_rs_edu_test-y += uvm_page_native.o
 else
 nv_rs_edu_test-y += uvm_node.o
@@ -99,7 +99,7 @@ NV_RS_COMPILER_HEADER := $(shell sed -n 's/^#define LINUX_COMPILER[[:space:]]*"\
 export NV_RS_KERNEL_COMPILER := $(if $(NV_RS_COMPILER_HEADER),$(NV_RS_COMPILER_HEADER),$(CC_VERSION_TEXT))
 RUSTFLAGS_rmapi_ioctl_native.o += --cfg nv_rs_rmapi_edu --check-cfg='cfg(nv_rs_rmapi_edu, CONFIG_COMPAT, CONFIG_PROC_FS, CONFIG_PREEMPT_RT, CONFIG_SPARSEMEM_VMEMMAP, CONFIG_DMA_API_DEBUG, CONFIG_NEED_SG_DMA_LENGTH, CONFIG_PCI_DOMAINS, CONFIG_PCI_DOMAINS_GENERIC, CONFIG_DEBUG_SPINLOCK)'
 RUSTFLAGS_gpu_owner_native.o += --cfg nv_rs_owner_edu --check-cfg='cfg(nv_rs_owner_edu, CONFIG_PCI_IOV)'
-RUSTFLAGS_uvm_page_native.o += --check-cfg='cfg(CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP)'
+RUSTFLAGS_uvm_page_native.o += --check-cfg='cfg(CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP, CONFIG_DEBUG_PAGE_REF, CONFIG_DEBUG_VM, CONFIG_DEBUG_VIRTUAL, CONFIG_DEBUG_BUGVERBOSE, CONFIG_GENERIC_BUG, CONFIG_JUMP_LABEL)'
 ccflags-y += -DNV_RS_PCI_TEST_EDU -DNV_RS_ROM_FW_VM_FIXTURE -Dnv_rs_dma_context_close=nv_rs_dma_context_close_inner
 RUSTFLAGS_pci_adapter_native.o += $(NV_RS_PCI_RUST_FLAGS) --cfg nv_rs_pci_edu
 RUSTFLAGS_hwmon_native.o += $(NV_RS_HWMON_RUST_FLAGS)

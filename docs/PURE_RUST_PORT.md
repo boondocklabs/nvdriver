@@ -46,6 +46,15 @@ return codes. The same guest also passed DRM GEM mapping and a 1920×1080
 atomic test-only modeset and unloaded cleanly. Physical scanout was outside
 this test.
 
+On x86-64 with SPARSEMEM_VMEMMAP, `kernel-open/nvidia/uvm_page_native.rs`
+also replaces the `uvm_node.c` page primitives in kernels built with
+DEBUG_PAGE_REF, DEBUG_VM, or DEBUG_VIRTUAL. It uses Linux's page-ref
+tracepoints, reference sanity checks, and checked address translation.
+Kbuild retains the C fallback for other architectures or memory models. A
+disposable Acer guest with all three options enabled verified page-reference
+increments and decrements in tracefs and passed the CUDA VRAM dma-buf suite
+with the RTX 2060 passed through.
+
 The Tegra194 GV11B platform driver in `kernel-open/nvidia/platform_driver.c`
 still needs a native Rust port on an ARM64 target. Acer's x86 PCIe passthrough
 guest cannot exercise the Tegra platform probe, clocks, resets or interrupts.

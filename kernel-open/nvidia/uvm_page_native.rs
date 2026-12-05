@@ -13,6 +13,12 @@ const PAGE_SHIFT: u32 = bindings::PAGE_SHIFT;
 
 unsafe extern "C" {
     fn nv_rs_uvm_unmap_cpu_dma(cpu: *mut c_void);
+    #[cfg(CONFIG_DEBUG_VIRTUAL)]
+    fn __phys_addr(address: usize) -> usize;
+    #[cfg(CONFIG_DEBUG_PAGE_REF)]
+    fn __page_ref_mod(page: *mut c_void, amount: i32);
+    #[cfg(CONFIG_DEBUG_PAGE_REF)]
+    fn __page_ref_mod_and_test(page: *mut c_void, amount: i32, zero: i32);
 }
 
 fn direct_map_base() -> usize {
@@ -26,7 +32,11 @@ fn vmemmap_base() -> usize {
 fn direct_page_phys(cpu: *mut c_void) -> usize {
     // The caller supplies a linear-map address. PAGE_OFFSET is selected at
     // boot, and removing the page offset gives the PFN's physical address.
-    cpu.addr().wrapping_sub(direct_map_base()) & !(PAGE_SIZE - 1)
+    #[cfg(CONFIG_DEBUG_VIRTUAL)]
+    let physical = unsafe { __phys_addr(cpu.addr()) };
+    #[cfg(not(CONFIG_DEBUG_VIRTUAL))]
+    let physical = cpu.addr().wrapping_sub(direct_map_base());
+    physical & !(PAGE_SIZE - 1)
 }
 
 fn direct_page(cpu: *mut c_void) -> *mut bindings::page {
@@ -37,12 +47,74 @@ fn direct_page(cpu: *mut c_void) -> *mut bindings::page {
     )
 }
 
+#[cfg(CONFIG_DEBUG_VM)]
+#[allow(binary_asm_labels)] // The kernel-generated x86 BUG template uses label 1.
+#[cold]
+#[inline(never)]
+unsafe fn bad_page_ref(page: *mut bindings::page) -> ! {
+    unsafe {
+        bindings::dump_page(
+            page,
+            c"nvidia_rs: invalid UVM page reference".as_ptr().cast(),
+        )
+    };
+    // Linux's x86 BUG instruction and the same metadata layout that Rust WARN uses.
+    #[cfg(all(CONFIG_GENERIC_BUG, CONFIG_DEBUG_BUGVERBOSE))]
+    unsafe {
+        const NAME: &[u8] = file!().as_bytes();
+        static FILE: [u8; NAME.len() + 1] = {
+            let mut bytes = [0; NAME.len() + 1];
+            let mut offset = 0;
+            while offset < NAME.len() {
+                bytes[offset] = NAME[offset];
+                offset += 1;
+            }
+            bytes
+        };
+        asm!(
+            include!(concat!(env!("OBJTREE"), "/rust/kernel/generated_arch_warn_asm.rs")),
+            file = sym FILE,
+            line = const line!(),
+            flags = const 0,
+            size = const size_of::<bindings::bug_entry>(),
+            options(noreturn),
+        );
+    }
+    #[cfg(all(CONFIG_GENERIC_BUG, not(CONFIG_DEBUG_BUGVERBOSE)))]
+    unsafe {
+        asm!(
+            include!(concat!(env!("OBJTREE"), "/rust/kernel/generated_arch_warn_asm.rs")),
+            flags = const 0,
+            size = const size_of::<bindings::bug_entry>(),
+            options(noreturn),
+        );
+    }
+    #[cfg(not(CONFIG_GENERIC_BUG))]
+    unsafe {
+        asm!("ud2", options(noreturn));
+    }
+}
+
 #[no_mangle]
 unsafe extern "C" fn nv_rs_uvm_dma_page_get(cpu: *mut c_void) -> *mut c_void {
     let page = direct_page(cpu);
     let head = unsafe { compound_head(page) };
     if let Some(refcount) = unsafe { folio_refcount(head) } {
+        #[cfg(CONFIG_DEBUG_VM)]
+        if (refcount.load(Ordering::Relaxed) as u32).wrapping_add(127) <= 127 {
+            unsafe { bad_page_ref(head) };
+        }
         refcount.fetch_add(1, Ordering::Relaxed);
+        #[cfg(CONFIG_DEBUG_PAGE_REF)]
+        unsafe {
+            if kernel::static_branch_unlikely!(
+                bindings::__tracepoint_page_ref_mod,
+                bindings::tracepoint,
+                key
+            ) {
+                __page_ref_mod(head.cast(), 1);
+            }
+        }
     }
     // The DMA mapping uses the exact page, even when the reference is on the head.
     page.cast()
@@ -52,8 +124,23 @@ unsafe extern "C" fn nv_rs_uvm_dma_page_get(cpu: *mut c_void) -> *mut c_void {
 unsafe extern "C" fn nv_rs_uvm_dma_page_put(page: *mut c_void) {
     let head = unsafe { compound_head(page.cast()) };
     if let Some(refcount) = unsafe { folio_refcount(head) } {
+        #[cfg(CONFIG_DEBUG_VM)]
+        if refcount.load(Ordering::Relaxed) == 0 {
+            unsafe { bad_page_ref(head) };
+        }
         // Match Linux's fully ordered folio_put_testzero before final release.
-        if refcount.fetch_sub(1, Ordering::SeqCst) == 1 {
+        let zero = refcount.fetch_sub(1, Ordering::SeqCst) == 1;
+        #[cfg(CONFIG_DEBUG_PAGE_REF)]
+        unsafe {
+            if kernel::static_branch_unlikely!(
+                bindings::__tracepoint_page_ref_mod_and_test,
+                bindings::tracepoint,
+                key
+            ) {
+                __page_ref_mod_and_test(head.cast(), -1, i32::from(zero));
+            }
+        }
+        if zero {
             unsafe { bindings::__folio_put(head.cast()) };
         }
     }
