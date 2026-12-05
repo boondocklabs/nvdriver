@@ -1912,6 +1912,13 @@ fn ecc_status_keeps_prior_reply_without_a_clear_vbios_ecc_gate() {
     });
     assert_eq!(st, 0);
     assert_eq!(word(&reply, 0), 0x0001_0101);
+    // Tesla P100 PCIe: the unit records NVIDIA's driver flags on the card (0, 1, 3, 7).
+    for off in [0x00usize, 0x28, 0x78, 0x118] {
+        assert_eq!(word(&reply, off), 0x0001_0101, "P100 unit at {off:#x}");
+    }
+    for off in [0x50usize, 0xa0, 0xc8, 0xf0, 0x140] {
+        assert_eq!(word(&reply, off), 0, "P100 unit at {off:#x}");
+    }
     // A virtual GP102 is not answered from the gate: a VF's handler (`_nv057873rm`) never
     // reads it [D]; the reply is this model's prior one.
     let (st, reply) = ecc_status_reply(0x1320_00a1, 0x1b06, |f| {

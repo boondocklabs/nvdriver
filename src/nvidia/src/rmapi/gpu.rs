@@ -8205,7 +8205,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 {
                     return status::NOT_SUPPORTED;
                 }
-                if gpu.ecc_enabled && params.len() >= 0xf4 {
+                if gpu.ecc_enabled && is_gp100_recorded_board(gpu) && params.len() >= 0x11c {
+                    // Tesla P100 PCIe 16 GB: NVIDIA's 580.178.04 flags the unit records 0, 1, 3
+                    // and 7 (offsets 0x00, 0x28, 0x78, 0x118) and leaves 4, 5, 6 clear, on
+                    // both of our cards (control recording of a CUDA program start, call
+                    // by call against ours). Measured on these boards only.
+                    for &off in &[0x00usize, 0x28, 0x78, 0x118] {
+                        put(params, off, 0x0001_0101);
+                    }
+                } else if gpu.ecc_enabled && params.len() >= 0xf4 {
                     // NV2080_CTRL_GPU_QUERY_ECC_UNIT_STATUS: enabled(1), scrubComplete(1), supported(1)
                     // for units 0 (FBPA), 1 (L2), 3 (L1), 4 (RF), 5 (CBU), 6 (TEX), matching 580.178.04.
                     for &off in &[0x00usize, 0x28, 0x78, 0xa0, 0xc8, 0xf0] {
