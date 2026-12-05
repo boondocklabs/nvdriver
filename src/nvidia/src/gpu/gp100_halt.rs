@@ -20,6 +20,13 @@
 //!   (`PMU_MODE_MISMATCH_STATUS_*`, pmu_gk20a.h). No public source found gives the meaning of
 //!   falcon MAILBOX0/1 after an RTOS halt (nvgpu writes the boot arguments there before start).
 //!
+//! - the PMGR I2C port of the P100's power monitors (`PORT`, absolute BAR0 addresses, reads
+//!   only): its CNTL and override registers (`gp100_power_sensor::cntl_reg`/`override_reg`,
+//!   nouveau's gm200 i2c pad layout as in report 35), the word 0xd7a0 + 4 x port (which reads
+//!   0xcf for this port under NVIDIA's driver; its meaning as a priv level mask is from memory,
+//!   not checked), 0xd7d0, and 0xd794/0xd798 (NVIDIA's host reads them and writes them back
+//!   unchanged). Added for the PMGR_LOAD halt (report 37 addendum).
+//!
 //! The ICD reads are made only when CPUCTL shows the falcon halted (nvgpu reads them on a halt);
 //! otherwise their words are `NOT_READ`.
 use super::registers::RegisterIo;
@@ -58,6 +65,18 @@ const MAILBOXES: u32 = 12;
 const MAILBOX_BASE: u32 = 0x450;
 const DEBUGS: u32 = 4;
 const DEBUG_BASE: u32 = 0x5c0;
+/// The I2C port of the power monitors in the recorded P100 layout (VBIOS CCB, report 35).
+pub const PMGR_PORT: u8 = 2;
+/// The port's registers read in a dump (absolute BAR0): CNTL, override, 0xd7a0 + 4 x port,
+/// 0xd7d0, 0xd794, 0xd798.
+pub const PORT: [u32; 6] = [
+    super::gp100_power_sensor::cntl_reg(PMGR_PORT),
+    super::gp100_power_sensor::override_reg(PMGR_PORT),
+    0xd7a0 + 4 * PMGR_PORT as u32,
+    0xd7d0,
+    0xd794,
+    0xd798,
+];
 
 /// Word ranges of a dump, one note code each (`kernel/gp100_pmu.rs`, `note::HALT_*`).
 pub mod range {
@@ -77,9 +96,11 @@ pub mod range {
     pub const ICD: Range<usize> = 42..49;
     /// TRACEIDX, then up to eight TRACEPC entries (most recent first).
     pub const TRACE: Range<usize> = 49..58;
+    /// `PORT` in order.
+    pub const PORT: Range<usize> = 58..64;
 }
 /// Words of one dump.
-pub const WORDS: usize = range::TRACE.end;
+pub const WORDS: usize = range::PORT.end;
 
 /// MSGQ head and tail inside a dump.
 pub const fn msgq(dump: &[u32; WORDS]) -> (u32, u32) {
@@ -158,6 +179,10 @@ pub fn capture(io: &mut impl RegisterIo, out: &mut [u32; WORDS]) {
         };
         at += 1;
     }
+    for &address in &PORT {
+        out[at] = io.read32(address).unwrap_or(NOT_READ);
+        at += 1;
+    }
     debug_assert_eq!(at, WORDS);
 }
 
@@ -180,7 +205,7 @@ mod tests {
 
     impl RegisterIo for Mock {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-            Ok(match offset - PMU {
+            Ok(match offset.wrapping_sub(PMU) {
                 ICD_RDATA => 0xc0de_0000 | self.icd,
                 TRACEPC => 0x7000_0000 | self.trace,
                 _ => *self.values.get(&offset).unwrap_or(&(offset ^ 0x5a5a_0000)),
@@ -188,7 +213,7 @@ mod tests {
         }
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             self.writes.push((offset, value));
-            match offset - PMU {
+            match offset.wrapping_sub(PMU) {
                 ICD_CMD => self.icd = (value >> 8) & 0x1f,
                 TRACEIDX => self.trace = value,
                 _ => {}
@@ -207,6 +232,7 @@ mod tests {
             range::DEBUG,
             range::ICD,
             range::TRACE,
+            range::PORT,
         ];
         let mut end = 0;
         for range in ranges {
@@ -220,6 +246,8 @@ mod tests {
         assert_eq!(range::TRACE.len(), 1 + TRACE_ENTRIES);
         assert_eq!(range::MAILBOX.len(), MAILBOXES as usize);
         assert_eq!(range::DEBUG.len(), DEBUGS as usize);
+        assert_eq!(range::PORT.len(), PORT.len());
+        assert_eq!(PORT[..3], [0xd040, 0xd054, 0xd7a8]);
     }
 
     #[test]
@@ -255,7 +283,10 @@ mod tests {
         }
         assert_eq!(out[range::TRACE.start], 0x0010_0003);
         // Sixteen entries reported, eight kept, most recent first.
-        for (entry, word) in out[range::TRACE.start + 1..].iter().enumerate() {
+        for (entry, word) in out[range::TRACE.start + 1..range::TRACE.end]
+            .iter()
+            .enumerate()
+        {
             assert_eq!(*word, 0x7000_0000 | entry as u32);
         }
         // Only ICD commands and trace indices were written.
@@ -265,6 +296,10 @@ mod tests {
             .writes
             .iter()
             .all(|&(offset, _)| offset == PMU + ICD_CMD || offset == PMU + TRACEIDX));
+        // The port words are plain reads of the absolute addresses.
+        for (word, address) in out[range::PORT].iter().zip(PORT) {
+            assert_eq!(*word, address ^ 0x5a5a_0000);
+        }
     }
 
     #[test]
@@ -283,7 +318,7 @@ mod tests {
         assert!(out[range::ICD].iter().all(|&word| word == NOT_READ));
         assert_eq!(out[range::TRACE.start + 1], 0x7000_0000);
         assert_eq!(out[range::TRACE.start + 2], 0x7000_0001);
-        assert!(out[range::TRACE.start + 3..]
+        assert!(out[range::TRACE.start + 3..range::TRACE.end]
             .iter()
             .all(|&word| word == NOT_READ));
         assert!(mock

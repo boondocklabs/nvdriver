@@ -47,6 +47,7 @@ use nv_rs_core::gpu::{
     gp100_move_watch::{self as move_watch, AfterLeg, Leg, LegEnd, LimitLeg, Step, Then},
     gp100_operating_point::{self as point, Action, Limits, SubStep},
     gp100_plan_default::{self as plan_default, Choice, Settings},
+    gp100_pmgr::Pmgr,
     gp100_replay,
     gp100_rtos::{self, Framing, Pwm, PWM},
     gp107_acr::AcrFirmware,
@@ -72,6 +73,9 @@ use crate::{
     firmware_pack::{FirmwareBytes, LoadedPack},
     gpu::LockedGpuRegisters,
 };
+
+#[path = "gp100_pmgr.rs"]
+mod pmgr;
 
 unsafe extern "C" {
     fn nv_rs_gp100_pmu_rtos() -> u32;
@@ -197,6 +201,22 @@ pub(crate) mod note {
     pub const GRAPHICS_SCTL: u32 = 0x4c47_0384;
     /// Mode 2, an event message seen during a request: unit << 8 | type.
     pub const EVENT: u32 = 0x4c47_0385;
+    /// `gp100_pmgr`: each PMGR request's answer, stock index << 24 | status (0 OK; 0x1_0000 |
+    /// status the transport refused or failed, 0x2_0000 the transport stopped, 0x3_0000 | code
+    /// not built from the image; #138/#167 are THERM fn 2, `gp100_pmgr` bit 1); then the first
+    /// board power reading (mW, channel 0 as read).
+    pub const PMGR: u32 = 0x4c47_0450;
+    pub const PMGR_READING: u32 = 0x4c47_0451;
+    /// `gp100_pmgr`, 7 values, read only: the moment (1 before the first SET, 2 before
+    /// PMGR_LOAD, 3 when a check first sees the guard latched after PMGR requests went out),
+    /// then the power monitors' I2C port words as `gp100_halt::PORT` (CNTL 0xd040, override
+    /// 0xd054, 0xd7a8, 0xd7d0, 0xd794, 0xd798).
+    pub const PMGR_PORT: u32 = 0x4c47_0452;
+    /// In the halt dump: the same port words, read by the guard before its trip.
+    pub const HALT_PORT: u32 = 0x4c47_0453;
+    /// `gp100_pmu_step` bit 9 (`EXTRA_IDLE`): the moment (1 right before #15, 2 right after
+    /// its answer), then how many of the 15 idle counter writes (`PMU_IDLE`) the lock took.
+    pub const PMU_IDLE: u32 = 0x4c47_0454;
     /// Mode 3 (stage 2), `Rtos::query_board`. Per VOLT_RAIL_GET_VOLTAGE (rail 0, then rail 1):
     /// the rail, the status (firmware status; 0x1_0000 | status when the transport refused),
     /// then reply words +0x10 (microvolts) and +0x14.
@@ -560,6 +580,7 @@ pub(crate) fn note_halt_dump(
         (note::HALT_DEBUG, range::DEBUG),
         (note::HALT_ICD, range::ICD),
         (note::HALT_TRACE, range::TRACE),
+        (note::HALT_PORT, range::PORT),
     ] {
         for &word in &dump[words] {
             note(pci, code, word);
@@ -629,6 +650,17 @@ const IRQ_SWGEN0: u32 = 0x40;
 
 fn note(pci: *mut c_void, code: u32, value: u32) {
     unsafe { nv_rs_bringup_note(pci, code, value) };
+}
+
+/// `gp100_pmu_step` bit 9: stock's PMU idle counter writes (`gp100_replay::PMU_IDLE`), noted
+/// (`note::PMU_IDLE`: the moment, then how many the lock took).
+fn idle_counters(pci: *mut c_void, guard: &mut LockedGpuRegisters, moment: u32) {
+    let written = gp100_replay::PMU_IDLE
+        .iter()
+        .filter(|&&(register, value)| guard.write(register, value).is_ok())
+        .count();
+    note(pci, note::PMU_IDLE, moment);
+    note(pci, note::PMU_IDLE, written as u32);
 }
 
 /// The PMU instance block for the ACR and the RTOS: the ACR code at `CODE_VA` and the surface at
@@ -1136,6 +1168,14 @@ pub(crate) struct Rtos {
     watch_buffer: *mut u8,
     watch_leg: LimitLeg,
     watch_started_ns: u64,
+    /// `gp100_pmgr` (`pmgr`): where the PMGR sequence is, the status GET's region header (from
+    /// SET #8's record), the readings logged (`pmgr::NOTED_*`) and the last reading.
+    pmgr: Pmgr,
+    /// `gp100_pmgr` bits 1..4: THERM function 2 around PMGR, the SETs left out.
+    pmgr_options: nv_rs_core::gpu::gp100_pmgr::Options,
+    pmgr_head: [u8; nv_rs_core::gpu::gp100_pmgr::STATUS_HEAD_BYTES],
+    pmgr_noted: u8,
+    pmgr_last_mw: Option<u32>,
 }
 
 /// `Rtos::idle_engines` before the device info was read.
@@ -1297,6 +1337,12 @@ impl RtosStorage {
                 idle: false,
             });
             (&raw mut (*rtos).watch_started_ns).write(0);
+            let (pmgr, options) = pmgr::start(pci, mode, settings.step, plan.is_some());
+            (&raw mut (*rtos).pmgr).write(pmgr);
+            (&raw mut (*rtos).pmgr_options).write(options);
+            // `pmgr_head` stays all zero until the first SET (`pmgr_status_head`).
+            (&raw mut (*rtos).pmgr_noted).write(0);
+            (&raw mut (*rtos).pmgr_last_mw).write(None);
         }
         Ok(Self(storage))
     }
@@ -1447,6 +1493,7 @@ impl Rtos {
                 self.latched = latched;
                 note(self.pci, note::GUARD_LATCH, latched);
                 note(self.pci, note::GUARD_LATCH, phase);
+                self.pmgr_halted(guard, latched, phase);
                 if latched & gp100_guard::state::TRIPPED != 0 {
                     // The guard stopped the PMU and restored both regulators in its callback.
                     // Retire it (it no longer runs) and restore once more from here: this
@@ -1478,6 +1525,7 @@ impl Rtos {
     ) -> i32 {
         let pci = self.pci;
         note(pci, note::TRIP, (phase << 8) | breach.code);
+        self.pmgr_halted(guard, gp100_guard::state::TRIPPED, phase);
         for &word in &now[..self.window.watched().len()] {
             note(pci, note::TRIP, word);
         }
@@ -2392,7 +2440,15 @@ impl Rtos {
         let mut last = 0u32;
         let mut readback = [0u32; point::RAILS];
         let mut evaluated = None;
-        for request in gp100_replay::plan().iter().filter(|request| steps.sends(request)) {
+        for request in gp100_replay::plan().iter() {
+            // `gp100_pmgr`: the PMGR SETs at their stock place; their answers do not end the plan.
+            if request.pmgr && self.pmgr.wants(request.stock) {
+                self.pmgr_set(aperture, transport, request, image, buffer)?;
+                continue;
+            }
+            if !steps.sends(request) {
+                continue;
+            }
             let stock = u32::from(request.stock);
             note(
                 pci,
@@ -2415,6 +2471,11 @@ impl Rtos {
             note(pci, note::REPLAY_BODY_CRC, gp100_replay::body_crc32(built));
             if request.stock == 40 {
                 mask = Some(word_at(built, gp100_replay::HEADER_BYTES));
+            }
+            let idle = steps.extra & gp100_replay::EXTRA_IDLE != 0
+                && request.stock == gp100_replay::PERFMON_INIT;
+            if idle {
+                idle_counters(pci, aperture.guard, 1);
             }
             let posting = Posting {
                 queue: if request.high {
@@ -2443,6 +2504,9 @@ impl Rtos {
             }
             if status != posting.expect || summary.stopped {
                 break;
+            }
+            if idle {
+                idle_counters(pci, aperture.guard, 2);
             }
             match request.stock {
                 21 | 22 => {
@@ -3108,6 +3172,11 @@ impl Rtos {
             };
             let started = LinuxClock.monotonic_ns();
             let walked = self.descend(aperture, transport, buffer, rungs, rung, at);
+            // Stock unloads PMGR after its last point (`gp100_pmgr`); a trip in it is seen
+            // by the next check.
+            if walked.is_ok() {
+                let _ = self.pmgr_unload(aperture, transport, buffer);
+            }
             self.hub_restore(aperture.guard, hub_at::CLIMB);
             let (after, down) = walked?;
             self.end_hold(reason, rung, started, after, down);
@@ -3182,8 +3251,10 @@ impl Rtos {
                 Moved::Arrived(point) => {
                     (at, from, reached) = (point, Some(to), Some(to));
                     if to == 0 {
-                        // Stock raises the host clock divider once its first load point is set.
+                        // Stock raises the host clock divider once its first load point is set,
+                        // then loads PMGR (`gp100_pmgr`; the card check has passed).
                         self.hub_raise(aperture.guard);
+                        self.pmgr_load(aperture, transport, buffer)?;
                     }
                 }
                 Moved::Sent(point, _) => {
@@ -4532,6 +4603,10 @@ impl Rtos {
             Ok(()) => self.descend(aperture, transport, buffer, rungs, held, at),
             Err(error) => Err(error),
         };
+        // Stock unloads PMGR after its last point (`gp100_pmgr`); a trip in it is seen below.
+        if walked.is_ok() {
+            let _ = self.pmgr_unload(aperture, transport, buffer);
+        }
         unsafe { nv_rs_rom_buffer_free(raw.cast()) };
         // Stock puts the divider back after its last point, before the PMU stops.
         let at = if self.tripped() { hub_at::TRIP } else { hub_at::DOWN };

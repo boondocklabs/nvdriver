@@ -2268,6 +2268,33 @@ impl Gp100Hold<'_, '_> {
     }
 }
 
+impl Gp100Hold<'_, '_> {
+    /// Board power (mW) from NVIDIA's firmware (`gp100_pmgr`: one status GET under the register
+    /// lock and the PRAMIN window, `Rtos::pmgr_power`); None when not holding, PMGR is not
+    /// loaded, or the reading is outside 0..=300 W.
+    pub(crate) fn power(&mut self) -> Option<u32> {
+        if !self.holding() {
+            return None;
+        }
+        let pci = self.lease.pci_token();
+        let mut guard = unsafe { self.lease.lock_register_io() }.ok()?;
+        let mut aperture = match Aperture::open(&mut guard) {
+            Ok(aperture) => aperture,
+            Err(error) => {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_01c9, error as u32) };
+                return None;
+            }
+        };
+        let power = self.rtos.pmgr_power(&mut aperture);
+        if let Err(error) = aperture.close() {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_01bc, error as u32) };
+            self.aperture_lost = true;
+            return None;
+        }
+        power
+    }
+}
+
 impl PreparedFirmware {
     /// Run with the verified golden context and its globals resident. The
     /// callback owns runtime BAR1 and must return only after unpublishing it.

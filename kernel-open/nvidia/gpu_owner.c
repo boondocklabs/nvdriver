@@ -133,7 +133,7 @@ MODULE_PARM_DESC(gp100_pmu_query, "With gp100_pmu_rtos=3 only, which read-only P
 unsigned int nv_rs_gp100_pmu_query(void) { return gp100_pmu_query; }
 static unsigned int gp100_pmu_step = NV_RS_GP100_PMU_AUTO;
 module_param(gp100_pmu_step, uint, 0400);
-MODULE_PARM_DESC(gp100_pmu_step, "With gp100_pmu_rtos=4 only, the stage 3 step: 0 = nothing sent (baseline with the tightened guard); 1 = PERF, VOLT device, rail and policy SETs; 2 = step 1, VOLT_LOAD and both rail voltage reads; 3 = step 2, THERM, CLK SETs and loads (VIN, effective average), VFE on, the rail limits and the VF curve read back; 4..8 = step 2 plus one group of NVIDIA's requests before its VOLT_LOAD, in its place: 4 the PMGR GPIO pin table, 5 unit 0x0c (needs image v2), 6 unit 0x06 (PG loading, high-priority queue), 7 the perfmon INIT, 8 all four; 9 = step 3 with the PMGR GPIO pin table; 10..12 = step 9, then the first operating point (step 3.4): 10 the clock counters, both rails and the frequency controllers off, 11 also one point at today's voltages with NVIDIA's first-point clocks, 12 also one 6.25 mV step up on both rails and back (the PWM guard then allows one duty step; pass gp100_pmu_vid_floor = snapshot code - 1 for the GPIO-VID step, else the step up is refused unsent); 13 = step 11 with read-only clock-area snapshots and a 4 s clock counter watch after the point (step 3.5a); 14 = step 13, then NVIDIA's point with the graphics clock at 1037000 kHz at today's voltages, watched, and back to the first point, watched (step 3.5c; no voltage rise allowed); 15 = step 10, then the ladder (stage 3.6): one of NVIDIA's own recorded operating points of this card at a time, from its first point up to rung gp100_pmu_point, each at NVIDIA's highest voltage for it (at most one 6.25 mV step above), voltage before clocks going up and clocks before voltage going down, watched until the graphics clock arrives; then held until unbind, remove or gp100_pmu_hold_s, and walked back down rung by rung (the guard window is gp100_pmu_pwm_cap and gp100_pmu_vid_floor as given, not tightened, and never past the card's outer limit: 0a 800 mV, 09 850 mV; or the card's built-in plan with gp100_pmu_perf); add 16 to send the PMGR SETs too; add 32, 64, 128, 256 to any step 1..15 for the pin table, unit 0x0c, unit 0x06, perfmon groups. Steps 1..15 need the private per-card image nvidia-rs/gp100-replay-<bus>.bin and refuse without it; the first unexpected reply stops the step; other values send none. Default: auto, which on a plain load (none of gp100_pmu_rtos, gp100_pmu_step, gp100_pmu_perf, gp100_pmu_hub given) means 4, 15, 1, 1 on a card whose private per-card image nvidia-rs/gp100-replay-<bus>.bin is installed and passes its checks, and 0, 0, 0, 0 (boot clocks) on any other; once any of the four is given, every one not given is 0 (gp100_pmu_rtos=0 alone switches the plan off)");
+MODULE_PARM_DESC(gp100_pmu_step, "With gp100_pmu_rtos=4 only, the stage 3 step: 0 = nothing sent (baseline with the tightened guard); 1 = PERF, VOLT device, rail and policy SETs; 2 = step 1, VOLT_LOAD and both rail voltage reads; 3 = step 2, THERM, CLK SETs and loads (VIN, effective average), VFE on, the rail limits and the VF curve read back; 4..8 = step 2 plus one group of NVIDIA's requests before its VOLT_LOAD, in its place: 4 the PMGR GPIO pin table, 5 unit 0x0c (needs image v2), 6 unit 0x06 (PG loading, high-priority queue), 7 the perfmon INIT, 8 all four; 9 = step 3 with the PMGR GPIO pin table; 10..12 = step 9, then the first operating point (step 3.4): 10 the clock counters, both rails and the frequency controllers off, 11 also one point at today's voltages with NVIDIA's first-point clocks, 12 also one 6.25 mV step up on both rails and back (the PWM guard then allows one duty step; pass gp100_pmu_vid_floor = snapshot code - 1 for the GPIO-VID step, else the step up is refused unsent); 13 = step 11 with read-only clock-area snapshots and a 4 s clock counter watch after the point (step 3.5a); 14 = step 13, then NVIDIA's point with the graphics clock at 1037000 kHz at today's voltages, watched, and back to the first point, watched (step 3.5c; no voltage rise allowed); 15 = step 10, then the ladder (stage 3.6): one of NVIDIA's own recorded operating points of this card at a time, from its first point up to rung gp100_pmu_point, each at NVIDIA's highest voltage for it (at most one 6.25 mV step above), voltage before clocks going up and clocks before voltage going down, watched until the graphics clock arrives; then held until unbind, remove or gp100_pmu_hold_s, and walked back down rung by rung (the guard window is gp100_pmu_pwm_cap and gp100_pmu_vid_floor as given, not tightened, and never past the card's outer limit: 0a 800 mV, 09 850 mV; or the card's built-in plan with gp100_pmu_perf); add 16 to send the PMGR SETs too; add 32, 64, 128, 256 to any step 1..15 for the pin table, unit 0x0c, unit 0x06, perfmon groups; add 512 for NVIDIA's own PMU idle counter writes (15 PMU registers, the values its driver writes on these cards) right before the perfmon INIT and right after its answer (no request; only with the perfmon INIT sent). Steps 1..15 need the private per-card image nvidia-rs/gp100-replay-<bus>.bin and refuse without it; the first unexpected reply stops the step; other values send none. Default: auto, which on a plain load (none of gp100_pmu_rtos, gp100_pmu_step, gp100_pmu_perf, gp100_pmu_hub given) means 4, 15, 1, 1 on a card whose private per-card image nvidia-rs/gp100-replay-<bus>.bin is installed and passes its checks, and 0, 0, 0, 0 (boot clocks) on any other; once any of the four is given, every one not given is 0 (gp100_pmu_rtos=0 alone switches the plan off)");
 unsigned int nv_rs_gp100_pmu_step(void) { return gp100_pmu_step; }
 
 static unsigned int gp100_pmu_point;
@@ -154,6 +154,10 @@ static unsigned int gp100_pwr_sensor;
 module_param(gp100_pwr_sensor, uint, 0400);
 MODULE_PARM_DESC(gp100_pwr_sensor, "Tesla P100 PCIe 16 GB (10de:15f8) only: read the board power from the board's two INA3221 power monitors on the PMGR I2C port the VBIOS names (bit-banged by the host; the only bytes ever sent are a device address and the pointer of a read-only register, never a configuration or data byte). 0 = off; 1 = check the port is quiet, read the sensors' IDs, configuration and every input once and log them, then leave the bus alone; 2 = the same, then read the two board inputs once a second so nvidia-smi shows power.draw. Refused (logged) on any other board, when the VBIOS tables are not the recorded P100 layout, when the PMU plan sends PMGR requests (gp100_pmu_rtos=3, or gp100_pmu_step with 16 added), when the port is not quiet, or when a sensor's IDs or configuration do not fit; polling stops at the first sign of another bus user or after 3 failed reads in a row (default: 0)");
 unsigned int nv_rs_gp100_pwr_sensor(void) { return gp100_pwr_sensor; }
+static unsigned int gp100_pmgr;
+module_param(gp100_pmgr, uint, 0400);
+MODULE_PARM_DESC(gp100_pmgr, "Tesla P100 with the card's built-in clock plan only (gp100_pmu_rtos=4 gp100_pmu_step=15 gp100_pmu_perf, the default plan included): board power from NVIDIA's own PMU firmware. Bit 0 (1) = send NVIDIA's five PMGR SETs (power sensors, channels and policies, from the card's private replay image) at their stock place in the plan, PMGR_LOAD once the card check passed and the plan's first point is set, 250 ms at that point with nothing sent, then while the plan holds one power status request a second for nvidia-smi power.draw (N/A outside 0..300 W), and the PMGR unload after the last point. Any answer that is not status 0, or none, and any PMU halt or guard trip once a PMGR request went out, stops PMGR for the module's life (logged); the plan goes on, a failed bring-up's retry runs without PMGR. Bit 1 (2, only with bit 0, so 3) = also send NVIDIA's THERM function 2 with body 1 right after PMGR_LOAD and with body 0 before the PMGR unload, as NVIDIA's driver does. Bits 2..4 (bisect, only with bit 0): 4 leaves out the policy SET (class 0x29), 8 also the monitor and channel SET (0x28; no power.draw then), 16 also the power device SET (0x27); a class only together with every later one, so 5, 13 or 29 (add 2 for THERM); PMGR_LOAD follows the SETs sent. No power limit is ever written. Turns gp100_pwr_sensor off (default: 0)");
+unsigned int nv_rs_gp100_pmgr(void) { return gp100_pmgr; }
 
 static unsigned int gp100_pmu_margin;
 module_param(gp100_pmu_margin, uint, 0400);
@@ -397,8 +401,8 @@ void nv_rs_gp100_pwr_log(struct nv_rs_pci *pci, u32 kind, u32 a, u32 b, u32 c, u
                      b >> 16, b & 0xffff);
             break;
         case 3:
-            dev_warn(dev, "GP100 power sensor off: the PMU plan sends PMGR requests (gp100_pmu_rtos=%u gp100_pmu_step=%u), so NVIDIA's firmware may use the sensor's I2C port\n",
-                     b, c);
+            dev_warn(dev, "GP100 power sensor off: the PMU plan sends PMGR requests (gp100_pmu_rtos=%u gp100_pmu_step=%u gp100_pmgr=%u), so NVIDIA's firmware may use the sensor's I2C port\n",
+                     b, c, d);
             break;
         case 4:
             dev_warn(dev, "GP100 power sensor off: %s (VBIOS reason %u)\n",
@@ -421,14 +425,17 @@ void nv_rs_gp100_pwr_log(struct nv_rs_pci *pci, u32 kind, u32 a, u32 b, u32 c, u
         }
         break;
     case 2:
-        dev_info(dev, "GP100 power sensor: port %u quiet before the first write: override 0x%08x, CNTL 0x%08x, %u samples\n",
-                 a, b, c, d);
+        dev_info(dev, "GP100 power sensor: port %u quiet before the first write: override 0x%08x, CNTL 0x%08x, %u samples; 0x%x = 0x%08x (bit 4 clear: host writes likely blocked)\n",
+                 a, b, c, d, 0xd7a0 + 4 * a, e);
         break;
     case 3:
         dev_info(dev, "GP100 power sensor: 0x%02x: manufacturer 0x%04x, die 0x%04x%s, configuration 0x%04x%s (bus error %u)\n",
                  a & 0xff, b >> 16, b & 0xffff,
                  b == 0x54493220 ? " (TI INA3221)" : " (not an INA3221: nothing more is read from it)", c,
                  (c & 7) == 7 ? " (continuous shunt and bus)" : " (NOT continuous shunt and bus)", d);
+        if (d == 6)
+            dev_warn(dev, "GP100 power sensor: 0x%02x: the port did not follow the override register: read back 0x%08x after writing 7 (enable, both lines released), 0x%08x after writing 5 (START: SDA low); bit 2 = enable taken, bit 5 = SDA in\n",
+                     a & 0xff, e, f);
         break;
     case 4:
         dev_info(dev, "GP100 power sensor: 0x%02x input %u: bus %u.%03u V, shunt %d uV over %u.%03u mOhm = %u mA, %u.%03u W%s\n",
@@ -1889,6 +1896,64 @@ void nv_rs_gp100_runtime_fallback_log(struct nv_rs_pci *pci, u32 reason, u32 a, 
  * Rtos::ladder_refused, before the first voltage request): event 6 a vendor << 16 | device;
  * event 7 a rail << 24 | its evaluated limit (uV), b..c the ladder card's range; event 8 a the
  * refusal code, b the word. */
+/* GP100 board power through NVIDIA's PMU firmware (gp100_pmgr.rs). kind: 1 not started (a = why,
+ * b = gp100_pmgr, c = gp100_pmu_step), 2 the SETs answered (a = the SETs left out, bit stock
+ * index - 5), 3 PMGR_LOAD answered, 4 the first reading (a = mW, b = mask, c = channel 0's first
+ * word), 5 stopped (a = stock index, b = function, c = status), 6 the unload answered, 7 the first reading outside the window, 8 dropped
+ * after a PMU halt or guard trip (a = 1 after PMGR_LOAD, b = latch bits, c = phase), 9 THERM
+ * function 2 answered (a = body). */
+void nv_rs_gp100_pmgr_log(struct nv_rs_pci *pci, u32 kind, u32 a, u32 b, u32 c)
+{
+    static const char *const off[] = {
+        "?", "gp100_pmgr has a bit other than 1, 2, 4, 8 and 16, a bit without 1, or leaves out a SET class without every later one", "PMGR stopped earlier in this module's life",
+        "the clock plan's settings are not in force (gp100_pmu_rtos=4, gp100_pmu_step=15 without 16 added)",
+        "this card has no built-in clock plan (gp100_pmu_perf, board and address)",
+    };
+    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+
+    if (!device)
+        return;
+    switch (kind) {
+    case 1:
+        dev_warn(device, "GP100 PMGR off: %s (gp100_pmgr=%u gp100_pmu_step=%u); nothing PMGR is sent\n",
+                 a < ARRAY_SIZE(off) ? off[a] : off[0], b, c);
+        break;
+    case 2:
+        dev_info(device, "GP100 PMGR: the PMGR SETs (classes 0x2a, 0x26, 0x27, 0x28, 0x29, from this card's private image) were sent in stock order and answered; left out (gp100_pmgr bits 4, 8, 16): %s%s%s\n",
+                 a & 0x10 ? "0x29 " : "", a & 0x08 ? "0x28 " : "", a & 0x04 ? "0x27" : (a ? "" : "none"));
+        break;
+    case 3:
+        dev_info(device, "GP100 PMGR: PMGR_LOAD answered; NVIDIA's firmware runs its power monitor and policies with the limits in this card's image; power.draw is read from it once a second while the plan holds\n");
+        break;
+    case 4:
+        dev_info(device, "GP100 PMGR: first board power reading %u.%03u W (mask 0x%x, channel 0 word 0x%x)\n",
+                 a / 1000, a % 1000, b, c);
+        break;
+    case 5:
+        dev_warn(device, "GP100 PMGR stopped for this module's life: stock request #%u (PMGR function %u) got 0x%x (0x1xxxx: the transport refused or failed, 0x20000: the transport stopped, 0x3xxxx: not built from the image); no more PMGR requests are sent, power.draw is N/A, the clock plan goes on\n",
+                 a, b, c);
+        break;
+    case 6:
+        dev_info(device, "GP100 PMGR: unloaded after the last point\n");
+        break;
+    case 7:
+        dev_warn(device, "GP100 PMGR: a board power reading of %u mW (mask 0x%x, channel 0 word 0x%x) is outside 0..300 W or not filled; power.draw is N/A for it\n",
+                 a, b, c);
+        break;
+    case 8:
+        dev_warn(device, "GP100 PMGR dropped for this module's life: the PMU %s after %s (latch 0x%x, phase %u); the bring-up's retry runs the clock plan without PMGR\n",
+                 b & 2 ? "halted" : "tripped the voltage guard", a ? "PMGR_LOAD" : "the PMGR SETs", b, c);
+        break;
+    case 9:
+        dev_info(device, "GP100 PMGR: THERM function 2 with body %u answered (gp100_pmgr bit 2, stock's request %s)\n",
+                 a, a ? "after PMGR_LOAD" : "before the PMGR unload");
+        break;
+    default:
+        dev_warn(device, "GP100 PMGR: event %u (0x%x, 0x%x, 0x%x)\n", kind, a, b, c);
+        break;
+    }
+}
+
 void nv_rs_gp100_limit_log(struct nv_rs_pci *pci, u32 event, u32 a, u32 b, u32 c)
 {
     struct device *device = pci ? nv_rs_pci_device(pci) : NULL;

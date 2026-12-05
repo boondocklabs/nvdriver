@@ -274,6 +274,7 @@ struct Fake {
     cntl: u32,
     found: u32,
     extra: u32,
+    drop_writes: bool,
     en: bool,
     scl_o: bool,
     sda_o: bool,
@@ -303,6 +304,7 @@ impl Fake {
             cntl: 0,
             found: 0,
             extra: 0,
+            drop_writes: false,
             en: false,
             scl_o: false,
             sda_o: false,
@@ -492,6 +494,9 @@ impl RegisterIo for Fake {
 
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         self.writes.push((offset, value));
+        if self.drop_writes {
+            return Ok(());
+        }
         if offset != override_reg(self.port) {
             self.violation(std::format!("write {value:#x} to {offset:#x}"));
             return Ok(());
@@ -636,6 +641,24 @@ fn another_master_on_the_bus_stops_us_without_a_data_byte() {
     assert_eq!(f.rises, 17);
     assert_eq!(f.txns[0].written, [0x00]);
     assert_eq!(f.writes.last(), Some(&(0xd054, 0)));
+}
+
+#[test]
+fn a_port_that_drops_our_writes_says_what_it_read_back() {
+    // As seen on both cards at rest: override 0x33 (lines released, enable clear).
+    let mut f = fake();
+    f.found = 3;
+    f.drop_writes = true;
+    let enable = 0x33;
+    let start = 0x33;
+    let expected = BusError::NoControl { enable, start };
+    assert_eq!(rd(&mut f, 0x40, 0xfe), Err(expected));
+    assert_eq!(BusError::NoControl { enable, start }.code(), 6);
+    assert_eq!(f.writes.first(), Some(&(0xd054, 7)));
+    assert_eq!(f.writes.get(1), Some(&(0xd054, 5)));
+    assert_eq!(f.writes.last(), Some(&(0xd054, 3)));
+    assert!(f.txns.is_empty() && f.cur.is_none());
+    f.check_transactions();
 }
 
 #[test]
