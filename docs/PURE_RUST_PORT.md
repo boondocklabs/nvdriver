@@ -425,3 +425,12 @@ topology, CPU identity, and cache-line size through the RMAPI ioctl. The
 physical guest also passed CUDA, 64-page managed memory, and clean unload.
 The offline gate passed 1,425 tests. The tested main module SHA-256 was
 `6968c543343b684011eaaed57e528917b21c3b11e4ab86ba3f6e4e663fda2f16`.
+
+The RMAPI ioctl transport now uses Rust for native and compat command
+decoding, GPU descriptor admission, and nested userspace copies. The
+virtual and RTX 2060 VFIO guests verified allocation and release
+through the transfer envelope, invalid command and buffer handling,
+and empty event reads. The physical guest passed CUDA, 64-page managed
+memory, DRM atomic TEST_ONLY, and clean unload. The offline gate passed
+1,425 tests. The tested main module SHA-256 was
+`c865b676b5ef6a9472d6f663588793dae13742dfa5412ce3d886e76d7b999506`.
