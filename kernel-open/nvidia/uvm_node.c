@@ -1,39 +1,20 @@
 // SPDX-License-Identifier: MIT
-/* Character-device adapter for /dev/nvidia-rs-uvm. User memory is copied here;
- * all UVM ioctl and VA-space rules live in Rust (src/nvidia/src/uvm). */
+/* UVM workers and Linux page/DMA mapping helpers. Character device operations
+ * live in uvm_device_native.rs. */
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/file.h>
 #include <linux/fs.h>
-#include <linux/miscdevice.h>
 #include <linux/version.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
-#include <linux/uaccess.h>
-#include <linux/vmalloc.h>
 #include <linux/workqueue.h>
-#ifdef CONFIG_COMPAT
-#include <linux/compat.h>
-#endif
 #include "gpu_owner.h"
 #include "rmapi_node.h"
 #include "uvm_node.h"
 
-#define NV_RS_UVM_MM_INITIALIZE 0x4b
-
-extern size_t nv_rs_uvm_file_size(void);
-extern size_t nv_rs_uvm_file_align(void);
-extern int nv_rs_uvm_file_init(void *file);
-extern int nv_rs_uvm_route_size(u32 command, size_t *size);
-extern int nv_rs_uvm_route_status_offset(u32 command, size_t *offset);
-extern int nv_rs_uvm_file_ioctl(void *file, u32 command, u8 *block, size_t length,
-                                bool mm_same, void *mm_other);
-extern int nv_rs_uvm_file_mmap(void *file, void *vma, u64 start, u64 end,
-                               u64 offset, bool shared_rw, bool same_mm);
-extern void nv_rs_uvm_file_vma_closed(void *file, u64 start);
-extern void nv_rs_uvm_file_release(void *file);
 extern void nv_rs_uvm_node_cleanup(void);
 extern void nv_rs_uvm_drain_deferred_frees(void);
 extern u32 nv_rs_uvm_service_replayable_faults(u32 *pages_mapped_out, u32 *replays_out,
@@ -41,7 +22,8 @@ extern u32 nv_rs_uvm_service_replayable_faults(u32 *pages_mapped_out, u32 *repla
                                                u64 *cancelled_inst_ptr_out,
                                                u64 *cancelled_va_out);
 
-static DEFINE_MUTEX(nv_rs_uvm_lock);
+extern struct mutex *nv_rs_uvm_mutex(void);
+extern void nv_rs_uvm_node_unregister(void);
 /* rmapi_node.c's lock, taken BEFORE nv_rs_uvm_lock where GPU state changes: UVM calls reach the RM objects of a GPU
  * run by GSP-RM (src/nvidia/kernel/gsp_route.rs) and GSP-RM's RPC channel, which the RM API node uses under its lock.
  * The RM API node pins user pages under its lock (nv_rs_rmapi_os_lock_user_pages: rmapi -> mmap_lock), and the kernel
@@ -56,9 +38,9 @@ static void nv_rs_uvm_drain_work_fn(struct work_struct *work)
 {
     (void)work;
     nv_rs_rmapi_node_lock();
-    mutex_lock(&nv_rs_uvm_lock);
+    mutex_lock(nv_rs_uvm_mutex());
     nv_rs_uvm_drain_deferred_frees();
-    mutex_unlock(&nv_rs_uvm_lock);
+    mutex_unlock(nv_rs_uvm_mutex());
     nv_rs_rmapi_node_unlock();
 }
 
@@ -71,7 +53,6 @@ void nv_rs_uvm_schedule_deferred_drain(void)
 static atomic_t nv_rs_uvm_fault_poll_active = ATOMIC_INIT(0);
 static void nv_rs_uvm_fault_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_uvm_fault_work, nv_rs_uvm_fault_work_fn);
-static const struct file_operations nv_rs_uvm_fops;
 
 /* Coherent zeroed 4 KiB sysmem page helpers for the 5-level GV100 GPU page-table tree
  * and UVM semaphore pools, plus 16 KiB contiguous ring for GV100 replayable faults. */
@@ -108,12 +89,12 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
     /* only tried: the RM API side may stop this worker while it holds the lock (same order as elsewhere) */
     if (nv_rs_rmapi_node_trylock()) {
         u32 chid = 0, tsg_id = 0, diag[3] = {0, 0, 0}, notified = 0;
-        if (mutex_trylock(&nv_rs_uvm_lock)) {
+        if (mutex_trylock(nv_rs_uvm_mutex())) {
             raw = nv_rs_uvm_service_replayable_faults(&mapped, &replays,
                                                       &cancelled_gpu_id,
                                                       &cancelled_inst_ptr,
                                                       &cancelled_va);
-            mutex_unlock(&nv_rs_uvm_lock);
+            mutex_unlock(nv_rs_uvm_mutex());
         }
         if (cancelled_inst_ptr != 0) {
             extern u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
@@ -321,202 +302,6 @@ int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr)
     return vm_insert_page(vma, (unsigned long)addr, page);
 }
 
-struct nv_rs_uvm_handle {
-    void *state;
-};
-
-static int nv_rs_uvm_open(struct inode *inode, struct file *file)
-{
-    struct nv_rs_uvm_handle *handle;
-    int err;
-    (void)inode;
-    if (nv_rs_uvm_file_align() > ARCH_KMALLOC_MINALIGN ||
-        nv_rs_uvm_file_size() > 4 * 1024 * 1024)
-        return -EINVAL;
-    handle = kzalloc(sizeof(*handle), GFP_KERNEL);
-    if (!handle)
-        return -ENOMEM;
-    handle->state = kvzalloc(nv_rs_uvm_file_size(), GFP_KERNEL);
-    if (!handle->state) {
-        kfree(handle);
-        return -ENOMEM;
-    }
-    err = nv_rs_uvm_file_init(handle->state);
-    if (err) {
-        kvfree(handle->state);
-        kfree(handle);
-        return err;
-    }
-    file->private_data = handle;
-    return 0;
-}
-
-static int nv_rs_uvm_release(struct inode *inode, struct file *file)
-{
-    struct nv_rs_uvm_handle *handle = file->private_data;
-    (void)inode;
-    if (!handle)
-        return 0;
-    nv_rs_rmapi_node_lock();
-    mutex_lock(&nv_rs_uvm_lock);
-    nv_rs_uvm_file_release(handle->state);
-    mutex_unlock(&nv_rs_uvm_lock);
-    nv_rs_rmapi_node_unlock();
-    kvfree(handle->state);
-    kfree(handle);
-    return 0;
-}
-
-static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
-{
-    struct nv_rs_uvm_handle *handle = file->private_data;
-    struct file *target_file = NULL;
-    void *mm_other = NULL;
-    bool mm_same = false;
-    size_t size = 0;
-    u8 *buf = NULL;
-    int route, rc;
-
-    if (!handle)
-        return -EBADFD;
-    route = nv_rs_uvm_route_size(cmd, &size);
-    if (route < 0)
-        return route;
-    if (route == 1)
-        return 0;
-    buf = kvmalloc(size ? size : 1, GFP_KERNEL);
-    if (!buf)
-        return -ENOMEM;
-    if (size && copy_from_user(buf, (void __user *)arg, size)) {
-        kvfree(buf);
-        return -EFAULT;
-    }
-    if (cmd == NV_RS_UVM_MM_INITIALIZE && size >= 4) {
-        s32 target_fd;
-        memcpy(&target_fd, buf, sizeof(target_fd));
-        target_file = fget(target_fd);
-        if (target_file && target_file->f_op == &nv_rs_uvm_fops) {
-            struct nv_rs_uvm_handle *other = target_file->private_data;
-            if (other == handle)
-                mm_same = true;
-            else if (other)
-                mm_other = other->state;
-        }
-    }
-    nv_rs_rmapi_node_lock();
-    if (mutex_lock_interruptible(&nv_rs_uvm_lock)) {
-        nv_rs_rmapi_node_unlock();
-        if (target_file)
-            fput(target_file);
-        kvfree(buf);
-        return -ERESTARTSYS;
-    }
-    rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other);
-    if (nv_rs_runtime_engines()) {
-        size_t status_off = 0;
-        u32 rm_st = 0;
-        if (nv_rs_uvm_route_status_offset(cmd, &status_off) == 0 && status_off + 4 <= size)
-            memcpy(&rm_st, buf + status_off, sizeof(rm_st));
-        if (rc != 0 || rm_st != 0) {
-            u64 a0 = 0, a1 = 0;
-            if (size >= 8)
-                memcpy(&a0, buf, sizeof(a0));
-            if (size >= 16)
-                memcpy(&a1, buf + 8, sizeof(a1));
-            pr_info("nvidia_rs: rt UVM cmd=0x%x rc=%d rmStatus=0x%x a0=0x%llx a1=0x%llx\n",
-                    cmd, rc, rm_st, (unsigned long long)a0, (unsigned long long)a1);
-        }
-    }
-    mutex_unlock(&nv_rs_uvm_lock);
-    nv_rs_rmapi_node_unlock();
-    if (target_file)
-        fput(target_file);
-    if (rc == 0 && size && copy_to_user((void __user *)arg, buf, size))
-        rc = -EFAULT;
-    kvfree(buf);
-    return rc;
-}
-
-#ifdef CONFIG_COMPAT
-static long nv_rs_uvm_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
-{
-    return nv_rs_uvm_ioctl(file, cmd, (unsigned long)compat_ptr(arg));
-}
-#endif
-
-static void nv_rs_uvm_vma_close(struct vm_area_struct *vma)
-{
-    struct nv_rs_uvm_handle *handle;
-    if (!vma || !vma->vm_file)
-        return;
-    handle = vma->vm_file->private_data;
-    if (!handle)
-        return;
-    mutex_lock(&nv_rs_uvm_lock);
-    nv_rs_uvm_file_vma_closed(handle->state, (u64)vma->vm_start);
-    mutex_unlock(&nv_rs_uvm_lock);
-}
-
-static const struct vm_operations_struct nv_rs_uvm_vm_ops = {
-    .close = nv_rs_uvm_vma_close,
-};
-
-static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
-{
-    struct nv_rs_uvm_handle *handle = file->private_data;
-    bool shared_rw;
-    int rc;
-
-    if (!handle)
-        return -EBADFD;
-    shared_rw = (vma->vm_flags & (VM_SHARED | VM_READ | VM_WRITE)) ==
-                (VM_SHARED | VM_READ | VM_WRITE);
-#if defined(NV_RS_HAVE_VMA_FLAGS_SET_WORD)
-    vma_flags_set_word(&vma->flags, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTCOPY);
-#elif defined(NV_RS_HAVE_VM_FLAGS_SET) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-    vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTCOPY);
-#else
-    vma->vm_flags |= VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTCOPY;
-#endif
-    vma->vm_ops = &nv_rs_uvm_vm_ops;
-
-    if (mutex_lock_interruptible(&nv_rs_uvm_lock))
-        return -ERESTARTSYS;
-    rc = nv_rs_uvm_file_mmap(handle->state, vma, (u64)vma->vm_start,
-                             (u64)vma->vm_end,
-                             (u64)vma->vm_pgoff << PAGE_SHIFT,
-                             shared_rw, true);
-    mutex_unlock(&nv_rs_uvm_lock);
-    if (nv_rs_runtime_engines() && rc != 0)
-        pr_info("nvidia_rs: rt UVM mmap [0x%lx, 0x%lx) off=0x%lx rc=%d\n",
-                vma->vm_start, vma->vm_end, vma->vm_pgoff << PAGE_SHIFT, rc);
-    return rc;
-}
-
-static const struct file_operations nv_rs_uvm_fops = {
-    .owner = THIS_MODULE,
-    .open = nv_rs_uvm_open,
-    .release = nv_rs_uvm_release,
-    .mmap = nv_rs_uvm_mmap,
-    .unlocked_ioctl = nv_rs_uvm_ioctl,
-#ifdef CONFIG_COMPAT
-    .compat_ioctl = nv_rs_uvm_compat_ioctl,
-#endif
-    /* Match stock 580.178.04 uvm_fops: omit .llseek (NULL -> -ESPIPE on all kernels). */
-};
-
-static struct miscdevice nv_rs_uvm_device = {
-    .minor = MISC_DYNAMIC_MINOR,
-    .name = "nvidia-rs-uvm",
-    .fops = &nv_rs_uvm_fops,
-    .mode = 0666,
-};
-
-int nv_rs_uvm_node_init(void)
-{
-    return misc_register(&nv_rs_uvm_device);
-}
-
 static void nv_rs_uvm_drain_cpu_dma_ht(void)
 {
     struct nv_rs_uvm_cpu_dma_record rec;
@@ -541,12 +326,12 @@ static void nv_rs_uvm_drain_cpu_dma_ht(void)
 void nv_rs_uvm_node_exit(void)
 {
     nv_rs_uvm_fault_poll_stop();
-    misc_deregister(&nv_rs_uvm_device);
+    nv_rs_uvm_node_unregister();
     cancel_work_sync(&nv_rs_uvm_drain_work);
     nv_rs_rmapi_node_lock();
-    mutex_lock(&nv_rs_uvm_lock);
+    mutex_lock(nv_rs_uvm_mutex());
     nv_rs_uvm_node_cleanup();
-    mutex_unlock(&nv_rs_uvm_lock);
+    mutex_unlock(nv_rs_uvm_mutex());
     nv_rs_rmapi_node_unlock();
     cancel_work_sync(&nv_rs_uvm_drain_work);
     nv_rs_uvm_drain_cpu_dma_ht();

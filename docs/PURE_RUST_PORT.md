@@ -52,6 +52,11 @@ UVM's coherent page and fault ring allocation, device references, and zeroed
 CPU storage now use kernel Rust. The physical page fallback still calls the
 existing Linux page allocation and PFN translation in the C UVM adapter.
 
+The UVM character device now registers and handles file lifetime, native and
+compat ioctls, user copies, mmap, and VMA close in Rust. The fault and
+deferred-free workers still share the same UVM lock. Code paths that take
+both locks continue to take RMAPI before UVM.
+
 ## RTX 2060 passthrough baseline
 
 Acer passed an RTX 2060 (TU106, 10de:1f08) through to a QEMU/KVM guest running
@@ -67,8 +72,10 @@ The event workqueue port repeated the same CUDA and teardown pass with module
 SHA-256 `13d95996e2d03a58f06e5e5308eccde33c424173f8d916f962d60b8a97654d13`
 in Acer's `vfio-2060` tmux window. The UVM memory port repeated that pass with
 module SHA-256 `b7b37d85a8010f771fc70846642a2764b1a71b95546ce82d3fe0982eb189a14d`
-in the `vfio-uvm` window. Display, fan operation and sustained load still
-require separate tests.
+in the `vfio-uvm` window. In `vfio-uvm-device`, module SHA-256
+`e6c23fddfbe3a6d6cbc7cea92cce6543697239586cddfa9c43671b29d88272cc`
+passed the UVM file smoke test and the same CUDA and teardown checks.
+Display, fan operation and sustained load still require separate tests.
 
 ## Migration order
 

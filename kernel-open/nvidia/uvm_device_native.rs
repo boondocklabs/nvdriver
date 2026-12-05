@@ -1,0 +1,408 @@
+// SPDX-License-Identifier: MIT
+
+//! Linux file operations for the native UVM character device.
+
+use core::{
+    ffi::c_void,
+    mem::{size_of, MaybeUninit},
+    ptr,
+};
+use kernel::{
+    alloc::{flags::GFP_KERNEL, KBox},
+    bindings,
+    ffi::{c_int, c_long, c_uint, c_ulong},
+    mm::virt::{flags, VmaNew},
+    static_lock_class,
+    types::Opaque,
+};
+
+const MM_INITIALIZE: u32 = 0x4b;
+const SHARED_RW: bindings::vm_flags_t = flags::SHARED | flags::READ | flags::WRITE;
+
+unsafe extern "C" {
+    fn nv_rs_uvm_file_size() -> usize;
+    fn nv_rs_uvm_file_align() -> usize;
+    fn nv_rs_uvm_file_init(state: *mut c_void) -> i32;
+    fn nv_rs_uvm_file_release(state: *mut c_void);
+    fn nv_rs_uvm_route_size(command: u32, size: *mut usize) -> i32;
+    fn nv_rs_uvm_route_status_offset(command: u32, offset: *mut usize) -> i32;
+    fn nv_rs_uvm_file_ioctl(
+        state: *mut c_void,
+        command: u32,
+        block: *mut u8,
+        size: usize,
+        mm_same: bool,
+        mm_other: *mut c_void,
+    ) -> i32;
+    fn nv_rs_uvm_file_mmap(
+        state: *mut c_void,
+        vma: *mut c_void,
+        start: u64,
+        end: u64,
+        offset: u64,
+        shared_rw: bool,
+        same_mm: bool,
+    ) -> i32;
+    fn nv_rs_uvm_file_vma_closed(state: *mut c_void, start: u64);
+    fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
+    fn nv_rs_uvm_kvfree(buffer: *mut c_void);
+    fn nv_rs_rmapi_node_lock();
+    fn nv_rs_rmapi_node_unlock();
+    fn nv_rs_runtime_engines() -> bool;
+}
+
+static mut UVM_LOCK: Opaque<bindings::mutex> = Opaque::uninit();
+
+/// The UVM lock shared with the fault and deferred-free workers.
+#[no_mangle]
+pub extern "C" fn nv_rs_uvm_mutex() -> *mut c_void {
+    Opaque::cast_into(&raw const UVM_LOCK).cast()
+}
+
+struct UvmGuard;
+
+impl UvmGuard {
+    fn lock() -> Self {
+        // SAFETY: Node initialization initializes the lock before any caller.
+        unsafe { bindings::mutex_lock(Opaque::cast_into(&raw const UVM_LOCK)) };
+        Self
+    }
+
+    fn interruptible() -> Result<Self, i32> {
+        // SAFETY: Node initialization initializes the lock before any caller.
+        if unsafe { bindings::mutex_lock_interruptible(Opaque::cast_into(&raw const UVM_LOCK)) }
+            != 0
+        {
+            return Err(-(bindings::ERESTARTSYS as i32));
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for UvmGuard {
+    fn drop(&mut self) {
+        // SAFETY: The guard can only be constructed after acquisition.
+        unsafe { bindings::mutex_unlock(Opaque::cast_into(&raw const UVM_LOCK)) };
+    }
+}
+
+struct RmapiGuard;
+
+impl RmapiGuard {
+    fn lock() -> Self {
+        // SAFETY: The RMAPI node is initialized before registering UVM. When
+        // both locks are needed, RMAPI is acquired first.
+        unsafe { nv_rs_rmapi_node_lock() };
+        Self
+    }
+}
+
+impl Drop for RmapiGuard {
+    fn drop(&mut self) {
+        unsafe { nv_rs_rmapi_node_unlock() };
+    }
+}
+
+struct Buffer(*mut c_void);
+
+impl Buffer {
+    fn new(size: usize) -> Option<Self> {
+        let ptr = unsafe { nv_rs_uvm_kvzalloc(size) };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self(ptr))
+        }
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        unsafe { nv_rs_uvm_kvfree(self.0) };
+    }
+}
+
+struct FileRef(*mut bindings::file);
+
+impl Drop for FileRef {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: The pointer is an owned reference obtained from fget.
+            unsafe { bindings::fput(self.0) };
+        }
+    }
+}
+
+type Handle = Buffer;
+
+unsafe extern "C" fn open(_: *mut bindings::inode, file: *mut bindings::file) -> c_int {
+    // SAFETY: The size and alignment functions return properties of UVM state.
+    let (size, align) = unsafe { (nv_rs_uvm_file_size(), nv_rs_uvm_file_align()) };
+    if align > bindings::ARCH_KMALLOC_MINALIGN || size > 4 * 1024 * 1024 {
+        return -(bindings::EINVAL as i32);
+    }
+    let Some(state) = Buffer::new(size) else {
+        return -(bindings::ENOMEM as i32);
+    };
+    let Ok(handle) = KBox::new(state, GFP_KERNEL) else {
+        return -(bindings::ENOMEM as i32);
+    };
+    // SAFETY: The buffer matches the required size and alignment.
+    let error = unsafe { nv_rs_uvm_file_init(handle.0) };
+    if error != 0 {
+        return error;
+    }
+    // SAFETY: VFS supplies the newly opened file with exclusive initialization.
+    unsafe { (*file).private_data = KBox::into_raw(handle).cast() };
+    0
+}
+
+unsafe extern "C" fn release(_: *mut bindings::inode, file: *mut bindings::file) -> c_int {
+    let handle = unsafe { (*file).private_data.cast::<Handle>() };
+    if !handle.is_null() {
+        // SAFETY: The VFS calls release once after the last file reference.
+        let handle = unsafe { KBox::from_raw(handle) };
+        let _rmapi = RmapiGuard::lock();
+        let _uvm = UvmGuard::lock();
+        unsafe { nv_rs_uvm_file_release(handle.0) };
+    }
+    0
+}
+
+unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ulong) -> c_long {
+    // SAFETY: The VFS holds a reference to file through this call.
+    let handle = unsafe { (*file).private_data.cast::<Handle>() };
+    if handle.is_null() {
+        return -(bindings::EBADFD as c_long);
+    }
+    let mut size = 0;
+    let route = unsafe { nv_rs_uvm_route_size(command, &mut size) };
+    if route < 0 {
+        return route as c_long;
+    }
+    if route == 1 {
+        return 0;
+    }
+    let Some(buffer) = Buffer::new(size.max(1)) else {
+        return -(bindings::ENOMEM as c_long);
+    };
+    let user = ptr::without_provenance_mut::<c_void>(arg as usize);
+    // SAFETY: The fresh buffer covers size bytes. The kernel's usercopy
+    // helper validates the untrusted user address and reports short copies.
+    if size != 0 && unsafe { bindings::copy_from_user(buffer.0, user.cast_const(), size) } != 0 {
+        return -(bindings::EFAULT as c_long);
+    }
+
+    let mut mm_same = false;
+    let mut mm_other = ptr::null_mut();
+    let target = if command == MM_INITIALIZE && size >= size_of::<c_uint>() {
+        // SAFETY: The copied ioctl block contains at least one fully initialized
+        // fd-sized field. fget accepts the unsigned conversion of negative fds.
+        let fd = unsafe { buffer.0.cast::<c_uint>().read_unaligned() };
+        let target = FileRef(unsafe { bindings::fget(fd) });
+        if !target.0.is_null() && unsafe { (*target.0).f_op == &raw const FOPS } {
+            // SAFETY: Checking f_op identifies files opened by this driver.
+            let other = unsafe { (*target.0).private_data.cast::<Handle>() };
+            if other == handle {
+                mm_same = true;
+            } else if !other.is_null() {
+                mm_other = unsafe { (*other).0 };
+            }
+        }
+        target
+    } else {
+        FileRef(ptr::null_mut())
+    };
+
+    let result = {
+        let _rmapi = RmapiGuard::lock();
+        let _uvm = match UvmGuard::interruptible() {
+            Ok(guard) => guard,
+            Err(error) => return error as c_long,
+        };
+        // SAFETY: Both file references and the copied argument remain live.
+        let result = unsafe {
+            nv_rs_uvm_file_ioctl(
+                (*handle).0,
+                command,
+                buffer.0.cast(),
+                size,
+                mm_same,
+                mm_other,
+            )
+        };
+        unsafe { log_ioctl(command, result, &buffer, size) };
+        result
+    };
+    drop(target);
+    // SAFETY: The successful copy-in initialized all bytes. The kernel
+    // usercopy helper handles invalid or partially accessible user addresses.
+    if result == 0
+        && size != 0
+        && unsafe { bindings::copy_to_user(user, buffer.0.cast_const(), size) } != 0
+    {
+        return -(bindings::EFAULT as c_long);
+    }
+    result as c_long
+}
+
+unsafe fn log_ioctl(command: u32, result: i32, buffer: &Buffer, size: usize) {
+    if !unsafe { nv_rs_runtime_engines() } {
+        return;
+    }
+    let mut offset = 0;
+    let mut status = 0;
+    if unsafe { nv_rs_uvm_route_status_offset(command, &mut offset) } == 0
+        && offset <= size.saturating_sub(4)
+        && size >= 4
+    {
+        status = unsafe {
+            buffer
+                .0
+                .cast::<u8>()
+                .add(offset)
+                .cast::<u32>()
+                .read_unaligned()
+        };
+    }
+    if result != 0 || status != 0 {
+        let a0 = if size >= 8 {
+            unsafe { buffer.0.cast::<u64>().read_unaligned() }
+        } else {
+            0
+        };
+        let a1 = if size >= 16 {
+            unsafe { buffer.0.cast::<u64>().add(1).read_unaligned() }
+        } else {
+            0
+        };
+        unsafe {
+            bindings::_printk(
+                c"\x016nvidia_rs: rt UVM cmd=0x%x rc=%d rmStatus=0x%x a0=0x%llx a1=0x%llx\n"
+                    .as_ptr()
+                    .cast(),
+                command,
+                result,
+                status,
+                a0,
+                a1,
+            )
+        };
+    }
+}
+
+#[cfg(CONFIG_COMPAT)]
+unsafe extern "C" fn compat_ioctl(
+    file: *mut bindings::file,
+    command: c_uint,
+    arg: c_ulong,
+) -> c_long {
+    // Linux compat_ptr clears bit 31 on s390 and zero-extends elsewhere.
+    let compat_arg = if cfg!(target_arch = "s390x") {
+        arg & 0x7fff_ffff
+    } else {
+        arg & 0xffff_ffff
+    };
+    unsafe { ioctl(file, command, compat_arg) }
+}
+
+unsafe extern "C" fn vma_close(vma: *mut bindings::vm_area_struct) {
+    if vma.is_null() {
+        return;
+    }
+    let file = unsafe { (*vma).vm_file };
+    if file.is_null() {
+        return;
+    }
+    let handle = unsafe { (*file).private_data.cast::<Handle>() };
+    if !handle.is_null() {
+        // SAFETY: The VMA close callback retains the file under mmap teardown.
+        let start = unsafe { (*vma).__bindgen_anon_1.__bindgen_anon_1.vm_start };
+        let _guard = UvmGuard::lock();
+        unsafe { nv_rs_uvm_file_vma_closed((*handle).0, start as u64) };
+    }
+}
+
+unsafe extern "C" fn mmap(file: *mut bindings::file, vma: *mut bindings::vm_area_struct) -> c_int {
+    let handle = unsafe { (*file).private_data.cast::<Handle>() };
+    if handle.is_null() {
+        return -(bindings::EBADFD as i32);
+    }
+    // SAFETY: VFS provides the new, exclusively initialized VMA here.
+    let new = unsafe { VmaNew::from_raw(vma) };
+    let shared_rw = new.flags() & SHARED_RW == SHARED_RW;
+    new.set_mixedmap();
+    new.set_dontexpand();
+    new.set_dontcopy();
+    let (start, end) = (new.start() as u64, new.end() as u64);
+    let offset = unsafe { (*vma).vm_pgoff as u64 }.wrapping_shl(bindings::PAGE_SHIFT);
+    unsafe { (*vma).vm_ops = &raw const VM_OPS };
+    let result = {
+        let _guard = match UvmGuard::interruptible() {
+            Ok(guard) => guard,
+            Err(error) => return error,
+        };
+        unsafe { nv_rs_uvm_file_mmap((*handle).0, vma.cast(), start, end, offset, shared_rw, true) }
+    };
+    if result != 0 && unsafe { nv_rs_runtime_engines() } {
+        unsafe {
+            bindings::_printk(
+                c"\x016nvidia_rs: rt UVM mmap [0x%llx, 0x%llx) off=0x%llx rc=%d\n"
+                    .as_ptr()
+                    .cast(),
+                start,
+                end,
+                offset,
+                result,
+            )
+        };
+    }
+    result
+}
+
+// C operation tables allow null function pointers in all unused slots.
+// These tables are immutable after initialization and have stable addresses.
+static mut VM_OPS: bindings::vm_operations_struct = bindings::vm_operations_struct {
+    close: Some(vma_close),
+    ..unsafe { MaybeUninit::zeroed().assume_init() }
+};
+static mut FOPS: bindings::file_operations = bindings::file_operations {
+    owner: &raw mut bindings::__this_module,
+    open: Some(open),
+    release: Some(release),
+    mmap: Some(mmap),
+    unlocked_ioctl: Some(ioctl),
+    #[cfg(CONFIG_COMPAT)]
+    compat_ioctl: Some(compat_ioctl),
+    ..unsafe { MaybeUninit::zeroed().assume_init() }
+};
+static mut DEVICE: bindings::miscdevice = bindings::miscdevice {
+    minor: bindings::MISC_DYNAMIC_MINOR as i32,
+    name: c"nvidia-rs-uvm".as_ptr().cast(),
+    fops: &raw const FOPS,
+    mode: 0o666,
+    ..unsafe { MaybeUninit::zeroed().assume_init() }
+};
+
+/// Initialize the UVM lock and publish the character device.
+/// # Safety
+/// Module initialization must call this once before workers or file operations.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_uvm_node_init() -> i32 {
+    unsafe {
+        bindings::__mutex_init(
+            Opaque::cast_into(&raw const UVM_LOCK),
+            c"nv_rs_uvm_lock".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
+        bindings::misc_register(&raw mut DEVICE)
+    }
+}
+
+/// Stop accepting opens before C worker and DMA cleanup.
+/// # Safety
+/// Module teardown must call this once after successful registration.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_uvm_node_unregister() {
+    unsafe { bindings::misc_deregister(&raw mut DEVICE) };
+}
