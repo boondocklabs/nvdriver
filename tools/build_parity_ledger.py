@@ -573,9 +573,11 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
     device_path = "kernel-open/nvidia-modeset/nvkms_device_native.rs"
     surface_path = "kernel-open/nvidia-modeset/nvkms_surface_native.rs"
     permissions_path = "kernel-open/nvidia-modeset/nvkms_permissions_native.rs"
+    events_path = "kernel-open/nvidia-modeset/nvkms_events_native.rs"
     dispatch = (ROOT / device_path).read_text()
     surface = (ROOT / surface_path).read_text()
     permissions = (ROOT / permissions_path).read_text()
+    events = (ROOT / events_path).read_text()
     nvkms_rs = ROOT / "src" / "nvidia" / "src" / "nvkms" / "mod.rs"
     nvkms_rs_text = nvkms_rs.read_text()
     m_arr = re.search(r"NVKMS_PARAM_SIZES_580:\s*\[u32;\s*66\]\s*=\s*\[([^\]]+)\]", nvkms_rs_text)
@@ -631,6 +633,8 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
         ffi_pair = verified_ffi_tests.get(idx)
         if 17 <= idx <= 21:
             handler_path = surface_path
+        elif idx in (2, 34, 58):
+            handler_path = events_path
         elif 40 <= idx <= 42:
             handler_path = permissions_path
         else:
@@ -639,7 +643,9 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
             idx in implemented
             and our_sizes.get(idx) == stock_sz
             and ffi_pair is not None
-            and (dispatch.count(ffi_pair[0]) + surface.count(ffi_pair[0]) + permissions.count(ffi_pair[0])) >= 2
+            and sum(
+                source.count(ffi_pair[0]) for source in (dispatch, surface, permissions, events)
+            ) >= 2
             and f"fn {ffi_pair[1]}()" in nvkms_rs_text
         )
         if is_verified:

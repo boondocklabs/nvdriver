@@ -2,7 +2,7 @@
 
 //! NVKMS control validation for the standalone, headless NVKMS device.
 
-use super::{bindings, check, surface, File, Request, Status, EBADF, EINVAL, EOPNOTSUPP};
+use super::{bindings, check, File, Request, Status, EBADF, EINVAL, EOPNOTSUPP};
 
 unsafe extern "C" {
     fn nv_rs_nvkms_validate_query_connector_static_data(
@@ -155,7 +155,6 @@ unsafe extern "C" {
         size: u32,
         framelock_handle: u32,
     ) -> i32;
-    fn nv_rs_nvkms_validate_clear_unicast_event(address: u64, size: u32, event_fd: i32) -> i32;
     fn nv_rs_nvkms_validate_get_3dvision_dongle_param_bytes(
         address: u64,
         size: u32,
@@ -252,13 +251,6 @@ unsafe extern "C" {
         head: u32,
     ) -> i32;
     fn nv_rs_nvkms_validate_disable_vblank_sync_object(
-        address: u64,
-        size: u32,
-        device_handle: u32,
-        disp_handle: u32,
-        head: u32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_notify_vblank(
         address: u64,
         size: u32,
         device_handle: u32,
@@ -490,12 +482,6 @@ pub(super) fn ioctl(file: &File, request: &Request) -> Status {
             nv_rs_nvkms_validate_get_framelock_attr_valid_values(framelock_handle),
             Err(EINVAL)
         ),
-        34 => validate!(
-            8,
-            [event_fd],
-            nv_rs_nvkms_validate_clear_unicast_event(event_fd as i32),
-            surface::ModesetFd::get(event_fd as i32).map(|_| ())
-        ),
         35 => validate!(
             32,
             [device_handle, disp_handle],
@@ -595,12 +581,6 @@ pub(super) fn ioctl(file: &File, request: &Request) -> Status {
             20,
             [device_handle, disp_handle, head],
             nv_rs_nvkms_validate_disable_vblank_sync_object(device_handle, disp_handle, head),
-            Err(EINVAL)
-        ),
-        58 => validate!(
-            20,
-            [device_handle, disp_handle, head],
-            nv_rs_nvkms_validate_notify_vblank(device_handle, disp_handle, head),
             Err(EINVAL)
         ),
         59 => validate!(

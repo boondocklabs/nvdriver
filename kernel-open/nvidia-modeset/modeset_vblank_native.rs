@@ -3,9 +3,11 @@
 //! Vblank timing, per-head sequence numbers, and IRQ callback ownership.
 
 use core::{
+    cell::UnsafeCell,
+    ffi::c_void,
     mem::offset_of,
     ptr,
-    sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
 };
 use kernel::{
     alloc::{flags::GFP_KERNEL, KBox},
@@ -16,12 +18,16 @@ use kernel::{
 };
 
 const EINVAL: i32 = -(bindings::EINVAL as i32);
+const EOPNOTSUPP: i32 = -(bindings::EOPNOTSUPP as i32);
+const ENOMEM: i32 = -(bindings::ENOMEM as i32);
 const HEADS: usize = 4;
 const UNBOUND: i32 = bindings::wq_misc_consts_WORK_CPU_UNBOUND as i32;
 const DEFAULT_FRAME_MS: u32 = 16;
 
 unsafe extern "C" {
     fn nv_rs_modeset_workqueue() -> *mut bindings::workqueue_struct;
+    fn nv_rs_nvkms_arm_unicast(file: *mut core::ffi::c_void) -> i32;
+    fn nv_rs_nvkms_signal_unicast(file: *mut core::ffi::c_void);
     fn nv_rs_modeset_notify_vblank(gpu: u32, head: u32);
     fn nv_rs_modeset_notify_hotplug(gpu: u32, mask: u32);
     fn nv_rs_modeset_register_irq_callback(
@@ -35,7 +41,27 @@ unsafe extern "C" {
     fn nv_rs_modeset_unregister_irq_callback(slot: u32) -> bool;
 }
 
+struct Waiter {
+    next: *mut Waiter,
+    event: *mut bindings::file,
+    owner: *const c_void,
+    // Virtual waiters have no IRQ sequence requirement.
+    armed_irq: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+enum Waiters {
+    Ready,
+    Owner(*const c_void),
+    All,
+}
+
 struct Head {
+    waiters_lock: Opaque<bindings::mutex>,
+    delivery_lock: Opaque<bindings::mutex>,
+    waiters: UnsafeCell<*mut Waiter>,
+    pending: AtomicBool,
+    irq_sequence: AtomicU64,
     work: Opaque<bindings::delayed_work>,
     gpu: u32,
     index: u32,
@@ -55,6 +81,15 @@ impl Head {
             ptr::addr_of_mut!((*raw).index).write(index);
             (*raw).irq_slot.store(-1, Ordering::Relaxed);
             (*raw).frame_ms.store(DEFAULT_FRAME_MS, Ordering::Relaxed);
+            bindings::__mutex_init(
+                (*raw).waiters_lock.get(),
+                c"nv_rs_vblank_waiters".as_ptr().cast(),
+                static_lock_class!().as_ptr(),
+            );
+            bindings::__mutex_init(
+                (*raw).delivery_lock.get(), c"nv_rs_vblank_delivery".as_ptr().cast(),
+                static_lock_class!().as_ptr(),
+            );
             let work = (*raw).work.get();
             bindings::init_work_with_key(
                 &raw mut (*work).work,
@@ -73,20 +108,62 @@ impl Head {
         }
     }
 
-    fn queue_next(&self) {
+    fn queue(&self, delay: usize) {
         let queue = unsafe { nv_rs_modeset_workqueue() };
         if !queue.is_null() {
-            unsafe {
-                let delay =
-                    bindings::__msecs_to_jiffies(self.frame_ms.load(Ordering::Relaxed)).max(1);
-                let delay = if self.hardware_seen.swap(false, Ordering::Relaxed) {
-                    (delay * 4).max(bindings::__msecs_to_jiffies(100))
-                } else {
-                    delay
-                };
-                bindings::queue_delayed_work_on(UNBOUND, queue, self.work.get(), delay);
-            }
+            unsafe { bindings::queue_delayed_work_on(UNBOUND, queue, self.work.get(), delay) };
         }
+    }
+
+    // Called under delivery_lock to synchronize delivery and owner teardown.
+    fn take_waiters(&self, selection: Waiters) -> *mut Waiter {
+        let mut ready = ptr::null_mut();
+        unsafe {
+            bindings::mutex_lock(self.waiters_lock.get());
+            let irq = self.irq_sequence.load(Ordering::SeqCst);
+            let mut link = self.waiters.get();
+            while let Some(waiter) = (*link).as_mut() {
+                let matches = match selection {
+                    Waiters::Owner(owner) => waiter.owner == owner,
+                    Waiters::Ready => waiter.armed_irq != Some(irq),
+                    Waiters::All => true,
+                };
+                if matches {
+                    let detached = *link;
+                    *link = waiter.next;
+                    waiter.next = ready;
+                    ready = detached;
+                } else {
+                    link = &raw mut waiter.next;
+                }
+            }
+            self.pending
+                .store(!(*self.waiters.get()).is_null(), Ordering::SeqCst);
+            // Pair with the IRQ path so a new IRQ after this pass's sequence
+            // snapshot causes another delivery pass.
+            if matches!(selection, Waiters::Ready)
+                && self.pending.load(Ordering::SeqCst)
+                && self.irq_sequence.load(Ordering::SeqCst) != irq
+            {
+                self.queue(0);
+            }
+            bindings::mutex_unlock(self.waiters_lock.get());
+        }
+        ready
+    }
+
+    fn frame_delay(&self) -> usize {
+        unsafe { bindings::__msecs_to_jiffies(self.frame_ms.load(Ordering::Relaxed)) }.max(1)
+    }
+
+    fn queue_next(&self) {
+        let delay = self.frame_delay();
+        let delay = if self.hardware_seen.swap(false, Ordering::Relaxed) {
+            (delay * 4).max(unsafe { bindings::__msecs_to_jiffies(100) })
+        } else {
+            delay
+        };
+        self.queue(delay);
     }
 }
 
@@ -101,6 +178,20 @@ impl Vblank {
     }
 }
 
+fn retire_waiters(mut raw: *mut Waiter, notify: bool) {
+    while !raw.is_null() {
+        // The worker or teardown detached each waiter under the head lock.
+        let waiter = unsafe { KBox::from_raw(raw) };
+        raw = waiter.next;
+        unsafe {
+            if notify {
+                nv_rs_nvkms_signal_unicast(waiter.event.cast());
+            }
+            bindings::fput(waiter.event);
+        }
+    }
+}
+
 unsafe extern "C" fn vblank_work(work: *mut bindings::work_struct) {
     let raw = unsafe {
         work.cast::<u8>()
@@ -108,13 +199,15 @@ unsafe extern "C" fn vblank_work(work: *mut bindings::work_struct) {
             .cast::<Head>()
     };
     let head = unsafe { &*raw };
-    if !head.enabled.load(Ordering::Acquire) {
-        return;
-    }
-    head.sequence.fetch_add(1, Ordering::Relaxed);
-    unsafe { nv_rs_modeset_notify_vblank(head.gpu, head.index) };
+    unsafe { bindings::mutex_lock(head.delivery_lock.get()) };
+    retire_waiters(head.take_waiters(Waiters::Ready), true);
+    unsafe { bindings::mutex_unlock(head.delivery_lock.get()) };
     if head.enabled.load(Ordering::Acquire) {
-        head.queue_next();
+        head.sequence.fetch_add(1, Ordering::Relaxed);
+        unsafe { nv_rs_modeset_notify_vblank(head.gpu, head.index) };
+        if head.enabled.load(Ordering::Acquire) {
+            head.queue_next();
+        }
     }
 }
 
@@ -126,7 +219,8 @@ unsafe extern "C" fn vblank_irq(data: c_ulong, index: u32) {
         return;
     }
     head.hardware_seen.store(true, Ordering::Relaxed);
-    if !head.enabled.load(Ordering::Acquire) {
+    head.irq_sequence.fetch_add(1, Ordering::SeqCst);
+    if !head.enabled.load(Ordering::Acquire) && !head.pending.load(Ordering::SeqCst) {
         return;
     }
     let queue = unsafe { nv_rs_modeset_workqueue() };
@@ -204,9 +298,70 @@ unsafe extern "C" fn kms_vblank_destroy(raw: *mut Vblank) {
     }
     for head in &state.heads {
         unsafe { bindings::cancel_delayed_work_sync(head.work.get()) };
+        retire_waiters(head.take_waiters(Waiters::All), false);
+        unsafe { bindings::mutex_destroy(head.delivery_lock.get()) };
+        unsafe { bindings::mutex_destroy(head.waiters_lock.get()) };
     }
     // IRQ unregistration joins callbacks and cancel_delayed_work_sync joins the worker.
     drop(unsafe { KBox::from_raw(raw) });
+}
+
+// The caller holds the device alive. Ownership of the event reference transfers
+// to the waiter only when the function succeeds.
+#[no_mangle]
+unsafe extern "C" fn kms_vblank_arm_event(
+    raw: *mut Vblank,
+    index: u32,
+    hardware: bool,
+    owner: *const c_void,
+    event: *mut c_void,
+) -> i32 {
+    let Some(head) = (unsafe { &*raw }).head(index) else {
+        return EINVAL;
+    };
+    if hardware && head.irq_slot.load(Ordering::Relaxed) < 0 {
+        return EOPNOTSUPP;
+    }
+    let Ok(mut waiter) = KBox::new(
+        Waiter {
+            next: ptr::null_mut(),
+            event: event.cast(),
+            owner,
+            armed_irq: None,
+        },
+        GFP_KERNEL,
+    ) else {
+        return ENOMEM;
+    };
+    let rc = unsafe { nv_rs_nvkms_arm_unicast(event) };
+    if rc != 0 {
+        return rc;
+    }
+    unsafe {
+        bindings::mutex_lock(head.waiters_lock.get());
+        let irq = head.irq_sequence.load(Ordering::SeqCst);
+        waiter.armed_irq = hardware.then_some(irq);
+        waiter.next = *head.waiters.get();
+        *head.waiters.get() = KBox::into_raw(waiter);
+        head.pending.store(true, Ordering::SeqCst);
+        if !hardware {
+            head.queue(head.frame_delay());
+        } else if irq != head.irq_sequence.load(Ordering::SeqCst) {
+            head.queue(0);
+        }
+        bindings::mutex_unlock(head.waiters_lock.get());
+    }
+    0
+}
+
+#[no_mangle]
+unsafe extern "C" fn kms_vblank_cancel_owner(raw: *mut Vblank, owner: *const c_void) {
+    let state = unsafe { &*raw };
+    for head in &state.heads {
+        unsafe { bindings::mutex_lock(head.delivery_lock.get()) };
+        retire_waiters(head.take_waiters(Waiters::Owner(owner)), false);
+        unsafe { bindings::mutex_unlock(head.delivery_lock.get()) };
+    }
 }
 
 #[no_mangle]
@@ -225,7 +380,6 @@ unsafe extern "C" fn kms_vblank_enable_native(raw: *mut Vblank, index: u32) -> i
 unsafe extern "C" fn kms_vblank_disable_native(raw: *mut Vblank, index: u32) {
     if let Some(head) = (unsafe { &*raw }).head(index) {
         head.enabled.store(false, Ordering::Release);
-        unsafe { bindings::cancel_delayed_work(head.work.get()) };
     }
 }
 

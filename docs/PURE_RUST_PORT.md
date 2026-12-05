@@ -21,8 +21,19 @@ The DRM module uses `nv_rs_kms_get_ops_v2` for the expanded table, including
 the issuer cleanup callback. An older module paired with one of the new
 modules fails symbol resolution instead of using the wrong table layout.
 
-The remaining Stage 2 port includes the live NVKMS device, display and
-event handlers in `kernel-open/nvidia-modeset/`, the DRM modifier, dma-buf,
+Standalone NVKMS now advertises display heads, returns connector metadata
+from QUERY_DISP and delivers one-shot vblank notifications to pollable event
+descriptors. DRM and NVKMS share one Rust KMS session per GPU. Freeing an
+NVKMS device cancels that device's waiters under the vblank delivery lock.
+The virtual guest verifies notification, clear, rearm, failed-reply rollback
+and independent waiter lifetime across device close. Unicast descriptors
+accept event ioctls and cannot own display devices that pin other events.
+The Acer RTX 2060 passthrough guest reported four heads and eight connectors
+and unloaded cleanly. After DRM accepted a modeset on head 0, the NVKMS
+event poll timed out and the guest recorded zero display interrupts.
+
+The remaining Stage 2 port includes the remaining NVKMS connector, modeset and
+control handlers in `kernel-open/nvidia-modeset/`, the DRM modifier, dma-buf,
 CRC and atomic changes in `kernel-open/nvidia-drm/`, and extended
 coverage in `tools/desktop_drm_smoke.rs`. The corresponding C changes are
 available at `c777e5cc` in `kernel-open/nvidia-modeset/nvidia_rs_modeset.c`,

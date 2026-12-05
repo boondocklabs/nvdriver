@@ -76,6 +76,12 @@ impl ModesetFd {
         })
     }
 
+    pub(super) fn into_raw(self) -> *mut bindings::file {
+        let raw = self._file.0;
+        core::mem::forget(self);
+        raw
+    }
+
     pub(super) fn data(&self) -> &File {
         // fget pins this VFS file and release cannot free private_data until fput.
         unsafe { &*self.data }

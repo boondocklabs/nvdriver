@@ -4,9 +4,9 @@
 
 use core::{
     cell::UnsafeCell,
-    mem::{size_of, MaybeUninit},
+    mem::{self, size_of, MaybeUninit},
     ptr,
-    sync::atomic::{AtomicI32, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, Ordering},
 };
 use kernel::{
     bindings,
@@ -19,6 +19,8 @@ use kernel::{
 
 #[path = "nvkms_controls_native.rs"]
 mod controls;
+#[path = "nvkms_events_native.rs"]
+mod events;
 #[path = "nvkms_permissions_native.rs"]
 mod permissions;
 #[path = "nvkms_surface_native.rs"]
@@ -39,6 +41,7 @@ const CLIENT: i32 = 1;
 const GRANT: i32 = 2;
 const RESERVING: i32 = 3;
 const PERMISSION_GRANT: i32 = 4;
+const UNICAST_EVENT: i32 = 5;
 const IOCTL: u32 = kernel::ioctl::_IOWR::<Request>(b'm' as u32, 0);
 const DEVICE_REPLY: usize = 624;
 const MAX_REQUEST: usize = 65_536;
@@ -60,7 +63,7 @@ unsafe extern "C" {
         boards: u32,
     ) -> i32;
     fn nv_rs_nvkms_validate_get_next_event(address: u64, size: u32) -> i32;
-    fn nv_rs_nvkms_validate_event_interest(address: u64, size: u32, mask: u32) -> i32;
+    fn nv_rs_nvkms_event_interest_ok(address: u64, size: u32, mask: u32) -> i32;
     fn nv_rs_nvkms_validate_fbcon_disabled_userspace(address: u64, size: u32, exists: u8) -> i32;
     fn nv_rs_nvkms_validate_alloc_swap_group(address: u64, size: u32, masks: *const u32) -> i32;
     fn nv_rs_nvkms_validate_free_swap_group(
@@ -105,6 +108,8 @@ fn owner_lock() -> Lock {
 struct Device {
     handle: u32,
     gpu: u32,
+    display: *mut events::Display,
+    heads: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -146,6 +151,8 @@ impl State {
 struct File {
     lock: Opaque<bindings::mutex>,
     role: AtomicI32,
+    event_pending: AtomicBool,
+    event_wait: Opaque<bindings::wait_queue_head>,
     state: UnsafeCell<State>,
 }
 
@@ -161,23 +168,29 @@ impl File {
     }
 
     fn release_device(&self, handle: u32) -> Status {
-        let _owner = owner_lock();
-        self.with_state(|state| {
-            let dev = state
-                .devices
-                .iter_mut()
-                .find(|dev| dev.handle == handle && handle != 0)
-                .ok_or(EINVAL)?;
-            dev.handle = 0;
-            state.clear_groups(handle);
-            unsafe {
-                nv_rs_nvkms_ownership_release_device(self.id(), handle);
-                nv_rs_nvkms_surface_release_device(self.id(), handle);
-                nv_rs_nvkms_state_rel_dev(self.id(), handle);
-            }
-            surface::drain();
-            Ok(())
-        })
+        let display = {
+            let _owner = owner_lock();
+            self.with_state(|state| {
+                let dev = state
+                    .devices
+                    .iter_mut()
+                    .find(|dev| dev.handle == handle && handle != 0)
+                    .ok_or(EINVAL)?;
+                let display = mem::replace(&mut dev.display, ptr::null_mut());
+                dev.handle = 0;
+                state.clear_groups(handle);
+                unsafe {
+                    nv_rs_nvkms_ownership_release_device(self.id(), handle);
+                    nv_rs_nvkms_surface_release_device(self.id(), handle);
+                    nv_rs_nvkms_state_rel_dev(self.id(), handle);
+                }
+                surface::drain();
+                Ok::<_, i32>(display)
+            })?
+        };
+        // Closing joins vblank work. The device is already detached from this file.
+        unsafe { events::kms_standalone_close(display) };
+        Ok(())
     }
 }
 
@@ -253,20 +266,36 @@ fn allocate_device(file: &File, request: &Request) -> Status {
     check(unsafe {
         nv_rs_nvkms_validate_alloc_device(request.address, request.size, gpu, data[9])
     })?;
-    let handle = file.with_state(|state| {
+    let mut heads = 0;
+    let display = unsafe { events::kms_standalone_open(gpu, &mut heads) };
+    let handle = match file.with_state(|state| {
         let slot = state
             .devices
             .iter_mut()
             .find(|dev| dev.handle == 0)
             .ok_or(ENOSPC)?;
         let handle = next_handle(&mut state.next_device);
-        *slot = Device { handle, gpu };
+        *slot = Device {
+            handle,
+            gpu,
+            display,
+            heads,
+        };
         Ok::<u32, i32>(handle)
-    })?;
+    }) {
+        Ok(handle) => handle,
+        Err(error) => {
+            unsafe { events::kms_standalone_close(display) };
+            return Err(error);
+        }
+    };
     // Emit the fixed header followed by zeros through the entire caller-supplied reply.
     let mut header = [0u32; 13];
     header[1] = handle;
     header[2] = 1;
+    header[3] = heads;
+    header[4] = u32::from(heads != 0);
+    header[5] = header[4];
     let reply_size = size.wrapping_sub(DEVICE_REPLY);
     let mut writer = request.writer(DEVICE_REPLY, reply_size);
     let result = (|| {
@@ -384,14 +413,7 @@ fn ioctl_request(file: &File, request: &Request) -> Status {
     match request.command {
         0 => allocate_device(file, request),
         1 => free_device(file, request),
-        2 => {
-            request.exact(172)?;
-            let [device, display] = request.read::<[u32; 2]>()?;
-            let exists = file.with_state(|state| state.device(device).is_some());
-            check(unsafe {
-                nv_rs_nvkms_validate_query_disp(address, size, u8::from(exists), display, 0)
-            })
-        }
+        2 => events::query_display(file, request),
         17 => surface::register(file, request),
         18 => surface::unregister(file, request),
         19 => surface::grant(file, request),
@@ -409,9 +431,13 @@ fn ioctl_request(file: &File, request: &Request) -> Status {
         33 => {
             request.exact(8)?;
             let mask = request.read::<u32>()?;
-            check(unsafe { nv_rs_nvkms_validate_event_interest(address, size, mask) })?;
+            check(unsafe { nv_rs_nvkms_event_interest_ok(address, size, mask) })?;
+            if mask != 0 {
+                return Err(EOPNOTSUPP);
+            }
             request.write(4, &0u32)
         }
+        34 => events::clear(request),
         38 => ownership(file, request, true),
         39 => ownership(file, request, false),
         40 => permissions::grant(file, request),
@@ -419,6 +445,7 @@ fn ioctl_request(file: &File, request: &Request) -> Status {
         42 => permissions::revoke(file, request),
         46 => alloc_group(file, request),
         47 => free_group(file, request),
+        58 => events::notify(file, request),
         65 => {
             request.exact(8)?;
             let device = request.read::<u32>()?;
@@ -450,6 +477,11 @@ unsafe extern "C" fn open(_: *mut bindings::inode, file: *mut bindings::file) ->
             c"nv_rs_modeset_file".as_ptr().cast(),
             static_lock_class!().as_ptr(),
         );
+        bindings::__init_waitqueue_head(
+            (*raw).event_wait.get(),
+            c"nv_rs_nvkms_event".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
         (*file).private_data = raw.cast();
     }
     0
@@ -458,13 +490,20 @@ unsafe extern "C" fn open(_: *mut bindings::inode, file: *mut bindings::file) ->
 unsafe extern "C" fn release(_: *mut bindings::inode, file: *mut bindings::file) -> i32 {
     let raw = unsafe { (*file).private_data }.cast::<File>();
     if let Some(file) = unsafe { raw.as_ref() } {
-        let _owner = owner_lock();
-        unsafe {
-            nv_rs_nvkms_ownership_release_file(file.id());
-            nv_rs_nvkms_surface_release_file(file.id());
-            nv_rs_nvkms_state_rel_file(file.id());
+        {
+            let _owner = owner_lock();
+            unsafe {
+                nv_rs_nvkms_ownership_release_file(file.id());
+                nv_rs_nvkms_surface_release_file(file.id());
+                nv_rs_nvkms_state_rel_file(file.id());
+            }
+            surface::drain();
         }
-        surface::drain();
+        // Final fput prevents new ioctls and poll calls on this file.
+        let state = unsafe { &mut *file.state.get() };
+        for device in &state.devices {
+            unsafe { events::kms_standalone_close(device.display) };
+        }
         unsafe { bindings::mutex_destroy(file.lock.get()) };
     }
     unsafe {
@@ -478,21 +517,39 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: u32, arg: c_ulong
     let Some(file) = (unsafe { (*file).private_data.cast::<File>().as_ref() }) else {
         return EINVAL as c_long;
     };
-    match file.role.compare_exchange(FRESH, CLIENT, Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) | Err(CLIENT) => {}
-        Err(_) => return EINVAL as c_long,
-    }
+    let event_fd =
+        match file
+            .role
+            .compare_exchange(FRESH, CLIENT, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) | Err(CLIENT) => false,
+            Err(UNICAST_EVENT) => true,
+            Err(_) => return EINVAL as c_long,
+        };
     if command != IOCTL {
         return ENOTTY as c_long;
     }
-    let result = read_user::<Request>(arg as usize, size_of::<Request>())
-        .and_then(|request| ioctl_request(file, &request));
+    let result = read_user::<Request>(arg as usize, size_of::<Request>()).and_then(|request| {
+        // An event file may be pinned by other files' waiters. Keeping it
+        // event-only prevents cycles between files that each own a waiter.
+        if event_fd && !matches!(request.command, 32..=34) {
+            return Err(EINVAL);
+        }
+        ioctl_request(file, &request)
+    });
     result.err().unwrap_or(0) as c_long
 }
 
-unsafe extern "C" fn poll(file: *mut bindings::file, _: *mut bindings::poll_table_struct) -> u32 {
-    if unsafe { (*file).private_data.is_null() } {
-        POLLERR
+unsafe extern "C" fn poll(raw: *mut bindings::file, wait: *mut bindings::poll_table_struct) -> u32 {
+    let Some(file) = (unsafe { (*raw).private_data.cast::<File>().as_ref() }) else {
+        return POLLERR;
+    };
+    if let Some(queue) = unsafe { wait.as_ref().and_then(|table| table._qproc) } {
+        unsafe { queue(raw, file.event_wait.get(), wait) };
+        core::sync::atomic::fence(Ordering::SeqCst);
+    }
+    if file.event_pending.load(Ordering::SeqCst) {
+        bindings::POLLIN | bindings::POLLRDNORM
     } else {
         0
     }

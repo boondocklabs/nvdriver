@@ -8,7 +8,7 @@ use super::{
     session::{kms_display_close, kms_display_open, Display, GpuCaps},
     Commit, HeadState,
 };
-use core::{cell::UnsafeCell, ffi::c_void, ptr};
+use core::{cell::UnsafeCell, ffi::c_void, mem::MaybeUninit, ptr};
 use kernel::{
     alloc::{flags::GFP_KERNEL, KBox},
     bindings, static_lock_class,
@@ -18,6 +18,8 @@ use kernel::{
 const EINVAL: i32 = -(bindings::EINVAL as i32);
 const ENOMEM: i32 = -(bindings::ENOMEM as i32);
 static mut KMS_LOCK: Opaque<bindings::mutex> = Opaque::uninit();
+static mut OPEN_LOCK: Opaque<bindings::mutex> = Opaque::uninit();
+static mut OPEN_DEVICES: *mut KmsDevice = ptr::null_mut();
 
 #[no_mangle]
 extern "C" fn kms_init_backend() {
@@ -27,14 +29,18 @@ extern "C" fn kms_init_backend() {
             c"nv_rs_kms_lock".as_ptr().cast(),
             static_lock_class!().as_ptr(),
         );
+        bindings::__mutex_init(
+            Opaque::cast_into(&raw const OPEN_LOCK),
+            c"nv_rs_kms_open".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
     };
 }
 
 struct Guard(*mut bindings::mutex);
 
 impl Guard {
-    fn lock() -> Self {
-        let lock = Opaque::cast_into(&raw const KMS_LOCK);
+    fn lock(lock: *mut bindings::mutex) -> Self {
         unsafe { bindings::mutex_lock(lock) };
         Self(lock)
     }
@@ -47,6 +53,9 @@ impl Drop for Guard {
 }
 
 struct KmsDevice {
+    // OPEN_LOCK serializes the GPU registry and its reference counts.
+    next: UnsafeCell<*mut KmsDevice>,
+    references: UnsafeCell<usize>,
     display: Display,
     vblank: *mut Vblank,
     memory: UnsafeCell<Inventory>,
@@ -55,7 +64,7 @@ struct KmsDevice {
 
 impl KmsDevice {
     fn with_memory<T>(&self, work: impl FnOnce(&mut Inventory) -> T) -> T {
-        let _guard = Guard::lock();
+        let _guard = Guard::lock(Opaque::cast_into(&raw const KMS_LOCK));
         // The backend lock covers the list and all token/reference updates.
         work(unsafe { &mut *self.memory.get() })
     }
@@ -67,8 +76,18 @@ struct Vblank {
 }
 #[repr(C)]
 struct Connector {
-    _private: [u8; 0],
+    dpy_id: u32,
+    physical_index: u32,
+    sor_index: u32,
+    possible_heads: u32,
+    connector_type: u32,
+    connected: u8,
+    is_dp_mst: u8,
+    internal: u8,
+    pad: u8,
 }
+const _: () = assert!(core::mem::size_of::<Connector>() == 24);
+
 #[repr(C)]
 struct DrmCallbacks {
     _private: [u8; 0],
@@ -88,6 +107,11 @@ unsafe extern "C" {
     fn kms_vblank_destroy(vblank: *mut Vblank);
     fn kms_vblank_enable_native(vblank: *mut Vblank, index: u32) -> i32;
     fn kms_vblank_disable_native(vblank: *mut Vblank, index: u32);
+    fn kms_vblank_arm_event(
+        raw: *mut Vblank, head: u32, hardware: bool, owner: *const c_void, event: *mut c_void,
+    ) -> i32;
+    fn kms_vblank_cancel_owner(raw: *mut Vblank, owner: *const c_void);
+    fn nv_rs_modeset_virtual_display() -> bool;
     fn kms_vblank_record_flip(
         vblank: *mut Vblank,
         index: u32,
@@ -147,6 +171,22 @@ unsafe extern "C" fn open_device(gpu: u32, output: *mut *mut KmsDevice) -> i32 {
     if output.is_null() {
         return EINVAL;
     }
+    let _open = Guard::lock(Opaque::cast_into(&raw const OPEN_LOCK));
+    unsafe {
+        let mut entry = OPEN_DEVICES;
+        while let Some(dev) = entry.as_ref() {
+            if dev.display.gpu_id == gpu {
+                let refs = dev.references.get();
+                let Some(next) = (*refs).checked_add(1) else {
+                    return ENOMEM;
+                };
+                refs.write(next);
+                output.write(entry);
+                return 0;
+            }
+            entry = *dev.next.get();
+        }
+    }
     let Ok(mut owner) = KBox::<KmsDevice>::new_uninit(GFP_KERNEL) else {
         return ENOMEM;
     };
@@ -156,6 +196,8 @@ unsafe extern "C" fn open_device(gpu: u32, output: *mut *mut KmsDevice) -> i32 {
     }
     unsafe {
         let raw = owner.as_mut_ptr();
+        (&raw mut (*raw).next).write(UnsafeCell::new(OPEN_DEVICES));
+        (&raw mut (*raw).references).write(UnsafeCell::new(1));
         // Display has zero-valid fields, including the initial atomic flag.
         (&raw mut (*raw).display).write_bytes(0, 1);
         (&raw mut (*raw).vblank).write(vblank);
@@ -165,7 +207,8 @@ unsafe extern "C" fn open_device(gpu: u32, output: *mut *mut KmsDevice) -> i32 {
         if (*raw).display.rm_open {
             kms_vblank_register_irqs(vblank, gpu, (*raw).display.num_heads);
         }
-        output.write(KBox::into_raw(owner.assume_init()));
+        OPEN_DEVICES = KBox::into_raw(owner.assume_init());
+        output.write(OPEN_DEVICES);
     }
     0
 }
@@ -173,6 +216,20 @@ unsafe extern "C" fn open_device(gpu: u32, output: *mut *mut KmsDevice) -> i32 {
 unsafe extern "C" fn close_device(raw: *mut KmsDevice) {
     if raw.is_null() {
         return;
+    }
+    let _open = Guard::lock(Opaque::cast_into(&raw const OPEN_LOCK));
+    unsafe {
+        let refs = (*raw).references.get();
+        *refs -= 1;
+        if *refs != 0 {
+            return;
+        }
+        // Only the last reference removes an entry from OPEN_DEVICES.
+        let mut link = &raw mut OPEN_DEVICES;
+        while *link != raw {
+            link = (**link).next.get();
+        }
+        *link = *(*raw).next.get();
     }
     // Stop references from callbacks and workers before releasing device state.
     unsafe { kms_vblank_destroy((*raw).vblank) };
@@ -221,6 +278,105 @@ unsafe extern "C" fn query_connectors(
         unsafe { super::session::kms_display_set_physical(display, physical) };
     }
     rc
+}
+
+const DISPLAY_CONNECTORS: usize = 16;
+
+struct StandaloneDisplay {
+    device: *mut KmsDevice,
+}
+
+#[no_mangle]
+unsafe extern "C" fn kms_standalone_open(instance: u32, heads: *mut u32) -> *mut StandaloneDisplay {
+    let mut gpus = [0u32; 32];
+    let count = unsafe { kms_enumerate_gpus(gpus.as_mut_ptr(), gpus.len() as u32) };
+    let gpu = if instance < count {
+        gpus[instance as usize]
+    } else if unsafe { nv_rs_modeset_virtual_display() } {
+        0
+    } else {
+        return ptr::null_mut();
+    };
+    let mut raw = ptr::null_mut();
+    if unsafe { open_device(gpu, &mut raw) } != 0 {
+        return ptr::null_mut();
+    }
+    let mut connector = MaybeUninit::<Connector>::uninit();
+    let mut count = 0;
+    let rc = unsafe { query_connectors(raw, connector.as_mut_ptr(), 1, &mut count) };
+    let device = unsafe { &*raw };
+    if rc != 0 || (count == 0 && device.display.caps.display_present == 0) {
+        unsafe { close_device(raw) };
+        return ptr::null_mut();
+    }
+    let Ok(owner) = KBox::new(StandaloneDisplay { device: raw }, GFP_KERNEL) else {
+        unsafe { close_device(raw) };
+        return ptr::null_mut();
+    };
+    unsafe { heads.write(device.display.num_heads) };
+    KBox::into_raw(owner)
+}
+
+#[no_mangle]
+unsafe extern "C" fn kms_standalone_close(raw: *mut StandaloneDisplay) {
+    if raw.is_null() {
+        return;
+    }
+    let display = unsafe { KBox::from_raw(raw) };
+    let device = display.device;
+    unsafe {
+        kms_vblank_cancel_owner((*device).vblank, raw.cast());
+        close_device(device);
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn kms_standalone_query_display(raw: *mut StandaloneDisplay, reply: *mut u32) -> i32 {
+    let device = unsafe { (*raw).device };
+    let mut connectors = [const { MaybeUninit::<Connector>::uninit() }; DISPLAY_CONNECTORS];
+    let mut count = 0;
+    let rc = unsafe {
+        query_connectors(
+            device,
+            connectors.as_mut_ptr().cast(),
+            DISPLAY_CONNECTORS as u32,
+            &mut count,
+        )
+    };
+    if rc != 0 {
+        return rc;
+    }
+    let mut valid = 0;
+    let mut boot = 0;
+    for (i, connector) in connectors.iter().take(count as usize).enumerate() {
+        let connector = unsafe { connector.assume_init_ref() };
+        valid |= connector.dpy_id;
+        if connector.connected != 0 && boot == 0 {
+            boot = connector.dpy_id;
+        }
+        unsafe { reply.add(5 + i).write(i as u32 + 1) };
+    }
+    // NVKMS QUERY_DISP reply starts with validDpys, bootDpys and numConnectors at word 4.
+    unsafe {
+        reply.write(valid);
+        reply.add(1).write(boot);
+        reply.add(4).write(count);
+    }
+    0
+}
+
+#[no_mangle]
+unsafe extern "C" fn kms_standalone_arm_vblank(
+    raw: *mut StandaloneDisplay,
+    head: u32,
+    event: *mut c_void,
+) -> i32 {
+    let device = unsafe { &*(*raw).device };
+    unsafe {
+        kms_vblank_arm_event(
+            device.vblank, head, device.display.has_physical_connectors(), raw.cast(), event,
+        )
+    }
 }
 
 unsafe extern "C" fn get_edid(
@@ -337,7 +493,7 @@ unsafe extern "C" fn commit_head(raw: *mut KmsDevice, commit: *const Commit) -> 
     if config.head >= device.display.num_heads || config.head >= 4 {
         return EINVAL;
     }
-    let _guard = Guard::lock();
+    let _guard = Guard::lock(Opaque::cast_into(&raw const KMS_LOCK));
     let state = unsafe { &mut (*device.heads.get())[config.head as usize] };
     if let Err(status) = kms_hw_commit_head_native(&device.display, config, state) {
         return status;

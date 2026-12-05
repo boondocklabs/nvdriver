@@ -52,7 +52,7 @@ def main():
             (errno.EINVAL, 34, payload(8, 0xFFFFFFFF)),  # Negative FD.
             (errno.EBADF, 34, payload(8, closed_fd)),
             (errno.EINVAL, 34, payload(8, other_fd)),  # Wrong file type.
-            (errno.EOPNOTSUPP, 34, payload(8, fd)),
+            (errno.EINVAL, 34, payload(8, fd)),  # A client is not a unicast event descriptor.
             (errno.EINVAL, 40, payload(144, closed_fd, device, 4)),  # Invalid permission.
             (errno.EBADF, 40, payload(144, closed_fd, device, 2)),
             (errno.EINVAL, 40, payload(144, other_fd, device, 2)),  # Wrong file type.
