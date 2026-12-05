@@ -7,9 +7,9 @@ mod page_ref;
 
 use core::{arch::asm, ffi::c_void, mem::size_of, ptr, sync::atomic::Ordering};
 use kernel::bindings;
-use page_layout::{direct_map_phys_base, vmemmap_base};
 #[cfg(not(CONFIG_DEBUG_VIRTUAL))]
 use page_layout::direct_map_base;
+use page_layout::{direct_map_phys_base, vmemmap_base};
 use page_ref::{compound_head, folio_refcount};
 
 const PAGE_SIZE: usize = bindings::PAGE_SIZE;
@@ -28,15 +28,21 @@ unsafe extern "C" {
 }
 
 fn direct_page_phys(cpu: *mut c_void) -> usize {
+    let address = cpu.addr();
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(CONFIG_KASAN_SW_TAGS, CONFIG_KASAN_HW_TAGS)
+    ))]
+    // ARM64 __untagged_addr sign-extends bit 55.
+    let address = ((address << 8) as isize >> 8) as usize;
     // The caller supplies a linear-map address. Use Linux's checked
     // translation when the kernel enables DEBUG_VIRTUAL.
     #[cfg(all(target_arch = "x86_64", CONFIG_DEBUG_VIRTUAL))]
-    let physical = unsafe { __phys_addr(cpu.addr()) };
+    let physical = unsafe { __phys_addr(address) };
     #[cfg(all(target_arch = "aarch64", CONFIG_DEBUG_VIRTUAL))]
-    let physical = unsafe { __virt_to_phys(cpu.addr()) };
+    let physical = unsafe { __virt_to_phys(address) };
     #[cfg(not(CONFIG_DEBUG_VIRTUAL))]
-    let physical = cpu
-        .addr()
+    let physical = address
         .wrapping_sub(direct_map_base())
         .wrapping_add(direct_map_phys_base());
     physical & !(PAGE_SIZE - 1)

@@ -57,5 +57,43 @@ pub(super) fn physical(page: *mut bindings::page) -> usize {
 }
 
 pub(super) fn direct_address(page: *mut bindings::page) -> *mut c_void {
-    ptr::with_exposed_provenance_mut(direct_map_base().wrapping_add(page_offset(page)))
+    let address = direct_map_base().wrapping_add(page_offset(page));
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(CONFIG_KASAN_SW_TAGS, CONFIG_KASAN_HW_TAGS)
+    ))]
+    let address = restore_tag(address, page);
+    ptr::with_exposed_provenance_mut(address)
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    any(CONFIG_KASAN_SW_TAGS, CONFIG_KASAN_HW_TAGS)
+))]
+fn restore_tag(address: usize, page: *mut bindings::page) -> usize {
+    // Match ARM64 page_to_virt and page_kasan_tag. The page must be live.
+    const TAG_SHIFT: u32 = 56;
+    const KERNEL_TAG: u8 = 0xff;
+    const PAGE_TAG_SHIFT: u32 = usize::BITS
+        - bindings::SECTIONS_WIDTH
+        - bindings::NODES_WIDTH
+        - bindings::ZONES_WIDTH
+        - bindings::LAST_CPUPID_WIDTH
+        - bindings::KASAN_TAG_WIDTH;
+    #[cfg(any(CONFIG_ARCH_DEFER_KASAN, CONFIG_KASAN_HW_TAGS))]
+    let enabled = unsafe {
+        use core::sync::atomic::{AtomicI32, Ordering};
+        AtomicI32::from_ptr(&raw mut bindings::kasan_flag_enabled.key.enabled.counter)
+            .load(Ordering::Relaxed)
+            != 0
+    };
+    #[cfg(not(any(CONFIG_ARCH_DEFER_KASAN, CONFIG_KASAN_HW_TAGS)))]
+    let enabled = true;
+    let tag = if enabled {
+        let flags = unsafe { ptr::read_volatile(&raw const (*page).flags.f) };
+        ((flags >> PAGE_TAG_SHIFT) & bindings::KASAN_TAG_MASK as usize) as u8 ^ KERNEL_TAG
+    } else {
+        KERNEL_TAG
+    };
+    (address & ((1usize << TAG_SHIFT) - 1)) | (usize::from(tag) << TAG_SHIFT)
 }
