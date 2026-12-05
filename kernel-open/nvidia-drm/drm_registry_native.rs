@@ -22,8 +22,7 @@ const ENOMEM: i32 = -(b::ENOMEM as i32);
 
 static EXITING: AtomicBool = AtomicBool::new(false);
 
-#[no_mangle]
-extern "C" fn nv_rs_drm_is_exiting() -> bool {
+pub(super) fn nv_rs_drm_is_exiting() -> bool {
     EXITING.load(Ordering::Acquire)
 }
 

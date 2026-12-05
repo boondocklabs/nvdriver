@@ -30,6 +30,12 @@ mod file;
 #[path = "drm_ioctls_native.rs"]
 mod ioctls;
 
+#[path = "drm_fence_native.rs"]
+mod fence;
+
+#[path = "drm_sync_native.rs"]
+mod sync;
+
 #[path = "drm_gem_native.rs"]
 mod gem;
 
@@ -95,8 +101,7 @@ struct KmsOps {
 
 const _: () = assert!(core::mem::size_of::<KmsOps>() == 26 * core::mem::size_of::<usize>());
 
-#[no_mangle]
-static mut nv_kms: core::mem::MaybeUninit<KmsOps> = core::mem::MaybeUninit::zeroed();
+static mut KMS_OPS: core::mem::MaybeUninit<KmsOps> = core::mem::MaybeUninit::zeroed();
 
 module! {
     type: NvDrm,
@@ -174,20 +179,17 @@ param!(
     "Report DRM driver name \"nvidia-drm\" for Mesa GBM/EGL auto-discovery (default 1; 0=\"nvidia-rs-drm\")"
 );
 
-#[no_mangle]
-extern "C" fn nv_rs_drm_modeset_enabled() -> bool {
+fn nv_rs_drm_modeset_enabled() -> bool {
     unsafe { ptr::read(&raw const MODESET) }
 }
 
-#[no_mangle]
-extern "C" fn nv_rs_drm_fbdev_enabled() -> bool {
+fn nv_rs_drm_fbdev_enabled() -> bool {
     unsafe { ptr::read(&raw const FBDEV) }
 }
 
 static FENCE_WORKQUEUE: AtomicPtr<bindings::workqueue_struct> = AtomicPtr::new(ptr::null_mut());
 
-#[no_mangle]
-extern "C" fn nv_rs_drm_fence_workqueue() -> *mut bindings::workqueue_struct {
+fn nv_rs_drm_fence_workqueue() -> *mut bindings::workqueue_struct {
     FENCE_WORKQUEUE.load(Ordering::Acquire)
 }
 
@@ -195,7 +197,6 @@ extern "C" fn nv_rs_drm_fence_workqueue() -> *mut bindings::workqueue_struct {
 #[allow(improper_ctypes)]
 unsafe extern "C" {
     fn nv_rs_kms_get_ops(output: *mut core::ffi::c_void) -> i32;
-    fn nv_rs_drm_drain_fences();
 }
 
 fn setup_driver() {
@@ -231,7 +232,7 @@ fn fallback_pci() -> *mut bindings::pci_dev {
 
 fn ops() -> &'static KmsOps {
     // Initialization fills the table before publishing any callbacks.
-    unsafe { &*(&raw const nv_kms).cast::<KmsOps>() }
+    unsafe { &*(&raw const KMS_OPS).cast::<KmsOps>() }
 }
 
 fn destroy_queue() {
@@ -247,7 +248,8 @@ struct NvDrm;
 impl kernel::Module for NvDrm {
     fn init(_module: &'static ThisModule) -> Result<Self> {
         registry::init();
-        let rc = unsafe { nv_rs_kms_get_ops((&raw mut nv_kms).cast()) };
+        fence::init();
+        let rc = unsafe { nv_rs_kms_get_ops((&raw mut KMS_OPS).cast()) };
         if rc != 0 {
             return Err(kernel::error::Error::from_errno(rc));
         }
@@ -310,7 +312,7 @@ impl Drop for NvDrm {
                 set_callbacks(ptr::null());
             }
             registry::destroy_devices();
-            nv_rs_drm_drain_fences();
+            fence::drain();
         }
         destroy_queue();
         unsafe { bindings::rcu_barrier() };
@@ -348,8 +350,8 @@ static mut DRM_DRIVER: bindings::drm_driver = bindings::drm_driver {
     open: Some(file::nv_rs_drm_open),
     postclose: Some(file::nv_rs_drm_postclose),
     fops: &raw const DRM_FOPS.0,
-    ioctls: (&raw const ioctls::nv_rs_drm_ioctls.0).cast(),
-    num_ioctls: ioctls::nv_rs_drm_ioctls.0.len() as i32,
+    ioctls: (&raw const ioctls::DRM_IOCTLS.0).cast(),
+    num_ioctls: ioctls::DRM_IOCTLS.0.len() as i32,
     prime_handle_to_fd: Some(bindings::drm_gem_prime_handle_to_fd),
     prime_fd_to_handle: Some(bindings::drm_gem_prime_fd_to_handle),
     gem_prime_import_sg_table: Some(gem::nv_rs_gem_prime_import_sg_table),

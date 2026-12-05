@@ -20,3 +20,4 @@
 #include <drm/clients/drm_client_setup.h>
 #include <drm/drm_managed.h>
 #include <drm/drm_fbdev_ttm.h>
+#include <linux/sync_file.h>

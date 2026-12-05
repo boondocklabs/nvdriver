@@ -32,7 +32,6 @@ pub(super) struct Device {
     pub(super) gpu_id: u32,
     pub(super) heads: u32,
     pub(super) connectors: u32,
-    mode_config_inited: bool,
     modifiers: [u64; 8],
     pub(super) crtcs: [Crtc; 4],
     primary_planes: [d::drm_plane; 4],
@@ -643,7 +642,6 @@ pub(super) unsafe fn setup_kms_objects(device: *mut Device) -> i32 {
         if ret != 0 {
             return ret;
         }
-        (*device).mode_config_inited = true;
         if let Err(error) = init_objects(device) {
             return error;
         }
@@ -701,7 +699,7 @@ struct Revoke {
     kind: u32,
 }
 
-unsafe fn kms_for_ioctls(dev: *mut b::drm_device) -> Result<*mut c_void, i32> {
+pub(super) unsafe fn kms_for_ioctls(dev: *mut b::drm_device) -> Result<*mut c_void, i32> {
     unsafe {
         let kms = (*device(dev)).kms;
         if !crate::nv_rs_drm_modeset_enabled() || kms.is_null() {

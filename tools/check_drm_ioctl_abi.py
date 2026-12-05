@@ -2,16 +2,16 @@
 """Compiler-exact C/Rust ABI conformance verifier for NVIDIA DRM & NVKMS ioctls.
 
 Verifies 100% binary ABI parity across three boundaries:
-1. `kernel-open/nvidia-drm/nvidia_rs_drm.c` vs stock
+1. `tests/drm/nvidia_ioctl_abi.h` vs stock
    `/usr/src/nvidia-580.178.04/nvidia-drm/nvidia-drm-ioctl.h`:
    - Compiles two independent C probes with `gcc` against kernel UAPI `<drm/drm.h>`:
      one including stock `nvidia-drm-ioctl.h` (`-DNV_LINUX`) and one compiling
-     the exact UAPI block extracted from `kernel-open/nvidia-drm/nvidia_rs_drm.c`.
+     the project ABI fixture in `tests/drm/nvidia_ioctl_abi.h`.
    - Verifies all 24 `DRM_IOCTL_NVIDIA_*` ioctls (command indices `0x00`..`0x18`,
      encoded `unsigned long` `_IO`/`_IOW`/`_IOWR` ioctl numbers, `sizeof`,
      `_Alignof`, and `offsetof` + field `sizeof` for every field of every struct,
      including nested helper structs and shared constants/enums), plus completeness
-     against stock headers and `nv_rs_drm_ioctls[]` registration.
+     against stock headers and the native DRM ioctl descriptor table.
 2. `kernel-open/nvidia-modeset/nv_rs_kms_abi.h` vs stock
    `/usr/src/nvidia-580.178.04/nvidia-modeset/nvkms-ioctl.h`:
    - Verifies `NV_RS_NVKMS_IOCTL_MAGIC == NVKMS_IOCTL_MAGIC`,
@@ -46,7 +46,8 @@ STOCK_DRM_IOCTL_H = STOCK_NVIDIA_SRC / "nvidia-drm" / "nvidia-drm-ioctl.h"
 STOCK_NVKMS_IOCTL_H = STOCK_NVIDIA_SRC / "nvidia-modeset" / "nvkms-ioctl.h"
 STOCK_COMMON_INC = STOCK_NVIDIA_SRC / "common" / "inc"
 
-RS_DRM_C = ROOT / "kernel-open" / "nvidia-drm" / "nvidia_rs_drm.c"
+RS_DRM_ABI_H = ROOT / "tests" / "drm" / "nvidia_ioctl_abi.h"
+RS_DRM_IOCTLS_RS = ROOT / "kernel-open" / "nvidia-drm" / "drm_ioctls_native.rs"
 RS_KMS_ABI_H = ROOT / "kernel-open" / "nvidia-modeset" / "nv_rs_kms_abi.h"
 RS_MODESET_FFI_RS = ROOT / "src" / "nvidia" / "kernel" / "modeset_ffi.rs"
 
@@ -240,29 +241,18 @@ def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def extract_rs_drm_uapi_section(source_text: str) -> str:
-    """Extract the exact UAPI defines/structs/enums/ioctls block from nvidia_rs_drm.c."""
-    lines = source_text.splitlines()
-    start_idx = None
-    for idx, line in enumerate(lines):
-        if re.match(r"^\s*#\s*define\s+DRM_NVIDIA_", line):
-            start_idx = idx
-            break
-    if start_idx is None:
-        raise ValueError("Could not find '#define DRM_NVIDIA_' in nvidia_rs_drm.c")
-
-    # End after the last '#define DRM_IOCTL_NVIDIA_*' macro (following line continuations).
-    last_ioctl_idx = None
-    for idx in range(start_idx, len(lines)):
-        if re.match(r"^\s*#\s*define\s+DRM_IOCTL_NVIDIA_", lines[idx]):
-            last_ioctl_idx = idx
-    if last_ioctl_idx is None:
-        raise ValueError("Could not find '#define DRM_IOCTL_NVIDIA_' in nvidia_rs_drm.c")
-
-    end_idx = last_ioctl_idx
-    while end_idx < len(lines) and lines[end_idx].rstrip().endswith("\\"):
-        end_idx += 1
-    return "\n".join(lines[start_idx : end_idx + 1]) + "\n"
+def read_rust_ioctl_table() -> dict[str, tuple[int, str, int, str]]:
+    source = RS_DRM_IOCTLS_RS.read_text(encoding="utf-8")
+    entries = re.findall(
+        r'ioctl!\(\s*(0x[0-9a-f]+),\s*(\w+),\s*(\d+),\s*(\w+),\s*c"NVIDIA_([A-Z0-9_]+)"',
+        source,
+    )
+    table = {}
+    for index, direction, size, permission, name in entries:
+        if name in table:
+            raise ValueError(f"Duplicate DRM ioctl descriptor {name}")
+        table[name] = (int(index, 16), direction, int(size), permission)
+    return table
 
 
 def extract_c_struct_fields(source_text: str, struct_name: str) -> list[str]:
@@ -427,10 +417,10 @@ def compile_and_run_rust(source: str, label: str) -> dict:
 
 def verify_drm_ioctl_abi() -> dict:
     stock_text = STOCK_DRM_IOCTL_H.read_text(encoding="utf-8")
-    rs_text = RS_DRM_C.read_text(encoding="utf-8")
-    rs_uapi_snippet = extract_rs_drm_uapi_section(rs_text)
+    rs_uapi_snippet = RS_DRM_ABI_H.read_text(encoding="utf-8")
+    rs_table = read_rust_ioctl_table()
 
-    # Completeness checks against stock header & nvidia_rs_drm.c ioctl dispatch table.
+    # Completeness checks against the stock header and Rust dispatch table.
     spec_suffixes = {s for s, _, _, _ in DRM_IOCTL_SPECS}
     stock_cmd_suffixes = set(re.findall(r"^\s*#\s*define\s+DRM_NVIDIA_([A-Z0-9_]+)\b", stock_text, re.M))
     stock_ioctl_suffixes = set(
@@ -440,9 +430,7 @@ def verify_drm_ioctl_abi() -> dict:
     spec_structs = {st for _, _, st, _ in DRM_IOCTL_SPECS if st is not None} | {
         st for st, _ in DRM_HELPER_STRUCTS
     }
-    rs_table_suffixes = set(
-        re.findall(r"\bDRM_IOCTL_DEF_DRV\s*\(\s*NVIDIA_([A-Z0-9_]+)\s*,", rs_text)
-    )
+    rs_table_suffixes = set(rs_table)
 
     completeness_diffs: list[dict] = []
     if stock_cmd_suffixes != spec_suffixes:
@@ -478,7 +466,7 @@ def verify_drm_ioctl_abi() -> dict:
             }
         )
 
-    # Verify every field present in both stock header and nvidia_rs_drm.c matches our spec.
+    # Verify every field present in both ABI headers matches our spec.
     for _suffix, _idx, st_name, fields in DRM_IOCTL_SPECS:
         if st_name is None:
             continue
@@ -557,6 +545,21 @@ def verify_drm_ioctl_abi() -> dict:
         s_entry = stock_data["ioctls"][suffix]
         r_entry = rs_data["ioctls"][suffix]
         entry_diffs: list[dict] = []
+        if suffix in rs_table:
+            index, direction, size, permission = rs_table[suffix]
+            ioctl_number = s_entry["ioctl_nr"]
+            expected_direction = {"NONE": 0, "WRITE": 1, "READ_WRITE": 3}.get(direction)
+            required_permission = (
+                "MASTER" if suffix in {"GRANT_PERMISSIONS", "REVOKE_PERMISSIONS"}
+                else "0" if suffix == "GET_CLIENT_CAPABILITY"
+                else "RENDER"
+            )
+            if (index, expected_direction, size, permission) != (
+                expected_idx, ioctl_number >> 30, (ioctl_number >> 16) & 0x3fff, required_permission,
+            ):
+                entry_diffs.append(
+                    {"item": f"Rust DRM descriptor {suffix}", "descriptor": rs_table[suffix]}
+                )
 
         if s_entry["cmd_index"] != expected_idx or r_entry["cmd_index"] != expected_idx:
             entry_diffs.append(
@@ -894,7 +897,8 @@ def main() -> int:
         STOCK_DRM_IOCTL_H,
         STOCK_NVKMS_IOCTL_H,
         STOCK_COMMON_INC / "nvtypes.h",
-        RS_DRM_C,
+        RS_DRM_ABI_H,
+        RS_DRM_IOCTLS_RS,
         RS_KMS_ABI_H,
         RS_MODESET_FFI_RS,
     )
@@ -916,7 +920,8 @@ def main() -> int:
         "files_sha256": {
             str(STOCK_DRM_IOCTL_H): sha256_file(STOCK_DRM_IOCTL_H),
             str(STOCK_NVKMS_IOCTL_H): sha256_file(STOCK_NVKMS_IOCTL_H),
-            str(RS_DRM_C.relative_to(ROOT)): sha256_file(RS_DRM_C),
+            str(RS_DRM_ABI_H.relative_to(ROOT)): sha256_file(RS_DRM_ABI_H),
+            str(RS_DRM_IOCTLS_RS.relative_to(ROOT)): sha256_file(RS_DRM_IOCTLS_RS),
             str(RS_KMS_ABI_H.relative_to(ROOT)): sha256_file(RS_KMS_ABI_H),
             str(RS_MODESET_FFI_RS.relative_to(ROOT)): sha256_file(RS_MODESET_FFI_RS),
         },
@@ -929,7 +934,7 @@ def main() -> int:
         print(json.dumps(report, indent=2))
         return 0 if overall_passed else 1
 
-    print("[1/3] DRM UAPI: kernel-open/nvidia-drm/nvidia_rs_drm.c vs stock nvidia-drm-ioctl.h")
+    print("[1/3] DRM UAPI: tests/drm/nvidia_ioctl_abi.h and Rust dispatch vs stock nvidia-drm-ioctl.h")
     for entry in drm_res["ioctls"]:
         tag = "PASS" if entry["passed"] else "FAIL"
         st_desc = (

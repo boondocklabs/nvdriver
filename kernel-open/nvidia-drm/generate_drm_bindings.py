@@ -41,7 +41,7 @@ def main():
         "aperture_remove_conflicting_pci_devices|drm_client_setup|__drmm_add_action_or_reset|"
         "drm_atomic_helper_shutdown|drm_kms_helper_(poll_enable|poll_disable|hotplug_event)|"
         "drm_crtc_handle_vblank|drm_fbdev_ttm_driver_fbdev_probe|drm_mode_object_(find|put)|"
-        "drm_connector_list_iter_(begin|next|end)"
+        "drm_connector_list_iter_(begin|next|end)|sync_file_(create|get_fence)"
     )
     cmd = [
         options.bindgen, str(options.header), "--use-core", "--ctypes-prefix", "kernel::ffi",

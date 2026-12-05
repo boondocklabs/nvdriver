@@ -13,10 +13,10 @@ core and Linux-facing layer on this one compiler version.
 
 ## Current boundary
 
-On Acer, 27 of the 29 original driver C build inputs have been ported.
-The two remaining C build inputs are `rmapi_node.c` in `nvidia_rs.ko`
-and the standalone `nvidia_rs_drm.c` module. The standalone modeset and
-peermem modules build exclusively from project Rust objects.
+On Acer, 28 of the 29 original driver C build inputs have been ported.
+The only remaining input is `rmapi_node.c` in `nvidia_rs.ko`. The
+standalone DRM, modeset, and peermem modules build exclusively from
+project Rust objects.
 
 The peermem companion now builds as a native Rust kernel module on the Rust 1.100 kernel. Its two exported BAR1 symbols and load-time peer_mem_enable parameter are retained. Linux 7.3 Rust module parameters have permission 0, so the previous read-only sysfs parameter (0444) is not exposed.
 
@@ -387,3 +387,15 @@ matched across all 25 slots, including the reserved slot, command values
 and permission flags. The virtual desktop verified the connector and CRC
 ioctls, and both virtual and RTX 2060 VFIO guests passed clean unload.
 The offline gate passed with 1,425 tests.
+
+The standalone DRM module now builds entirely from kernel Rust. The
+SEMSURF and PRIME fence contexts, synchronization ioctls, queue callbacks,
+and reservation updates moved to Rust. The native ioctl table matches
+all 24 encoded commands in the independently compiled reference fixture.
+The virtual guest verified a pending PRIME fence that signaled after its
+semaphore was updated, SEMSURF synchronization, vblank, and unload. The
+RTX 2060 VFIO guest passed 1920x1080 atomic TEST_ONLY, BAR1 and system
+memory GEM mappings, CUDA, 64-page managed memory, and clean unload.
+The full offline gate passed with 1,425 tests. The tested DRM module
+SHA-256 was
+`9275fc057ecaa30af3d8639b491aaf84751f1d78dd808a574fa5758c9fa8ae3a`.

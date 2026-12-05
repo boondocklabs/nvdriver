@@ -2,10 +2,10 @@
 
 //! NVIDIA DRM private ioctl dispatch, including the userspace ABI sizes.
 
-use core::{ffi::c_void, ptr};
+use core::ptr;
 use kernel::bindings as b;
 
-use crate::{atomic, file, gem};
+use crate::{atomic, file, gem, sync};
 
 const READ_WRITE: u32 = b::_IOC_READ | b::_IOC_WRITE;
 const WRITE: u32 = b::_IOC_WRITE;
@@ -40,42 +40,7 @@ macro_rules! ioctl {
     };
 }
 
-#[allow(improper_ctypes)]
-unsafe extern "C" {
-    fn nv_rs_ioctl_prime_fence_ctx_create(
-        dev: *mut b::drm_device,
-        data: *mut c_void,
-        file: *mut b::drm_file,
-    ) -> i32;
-    fn nv_rs_ioctl_gem_prime_fence_attach(
-        dev: *mut b::drm_device,
-        data: *mut c_void,
-        file: *mut b::drm_file,
-    ) -> i32;
-    fn nv_rs_ioctl_semsurf_fence_ctx_create(
-        dev: *mut b::drm_device,
-        data: *mut c_void,
-        file: *mut b::drm_file,
-    ) -> i32;
-    fn nv_rs_ioctl_semsurf_fence_create(
-        dev: *mut b::drm_device,
-        data: *mut c_void,
-        file: *mut b::drm_file,
-    ) -> i32;
-    fn nv_rs_ioctl_semsurf_fence_wait(
-        dev: *mut b::drm_device,
-        data: *mut c_void,
-        file: *mut b::drm_file,
-    ) -> i32;
-    fn nv_rs_ioctl_semsurf_fence_attach(
-        dev: *mut b::drm_device,
-        data: *mut c_void,
-        file: *mut b::drm_file,
-    ) -> i32;
-}
-
-#[no_mangle]
-pub(super) static nv_rs_drm_ioctls: Ioctls = Ioctls([
+pub(super) static DRM_IOCTLS: Ioctls = Ioctls([
     ioctl!(
         0x00,
         READ_WRITE,
@@ -122,7 +87,7 @@ pub(super) static nv_rs_drm_ioctls: Ioctls = Ioctls([
         48,
         RENDER,
         c"NVIDIA_PRIME_FENCE_CONTEXT_CREATE",
-        nv_rs_ioctl_prime_fence_ctx_create
+        sync::nv_rs_ioctl_prime_fence_ctx_create
     ),
     ioctl!(
         0x06,
@@ -130,7 +95,7 @@ pub(super) static nv_rs_drm_ioctls: Ioctls = Ioctls([
         16,
         RENDER,
         c"NVIDIA_GEM_PRIME_FENCE_ATTACH",
-        nv_rs_ioctl_gem_prime_fence_attach
+        sync::nv_rs_ioctl_gem_prime_fence_attach
     ),
     EMPTY,
     ioctl!(
@@ -235,7 +200,7 @@ pub(super) static nv_rs_drm_ioctls: Ioctls = Ioctls([
         32,
         RENDER,
         c"NVIDIA_SEMSURF_FENCE_CTX_CREATE",
-        nv_rs_ioctl_semsurf_fence_ctx_create
+        sync::nv_rs_ioctl_semsurf_fence_ctx_create
     ),
     ioctl!(
         0x15,
@@ -243,7 +208,7 @@ pub(super) static nv_rs_drm_ioctls: Ioctls = Ioctls([
         24,
         RENDER,
         c"NVIDIA_SEMSURF_FENCE_CREATE",
-        nv_rs_ioctl_semsurf_fence_create
+        sync::nv_rs_ioctl_semsurf_fence_create
     ),
     ioctl!(
         0x16,
@@ -251,7 +216,7 @@ pub(super) static nv_rs_drm_ioctls: Ioctls = Ioctls([
         24,
         RENDER,
         c"NVIDIA_SEMSURF_FENCE_WAIT",
-        nv_rs_ioctl_semsurf_fence_wait
+        sync::nv_rs_ioctl_semsurf_fence_wait
     ),
     ioctl!(
         0x17,
@@ -259,7 +224,7 @@ pub(super) static nv_rs_drm_ioctls: Ioctls = Ioctls([
         24,
         RENDER,
         c"NVIDIA_SEMSURF_FENCE_ATTACH",
-        nv_rs_ioctl_semsurf_fence_attach
+        sync::nv_rs_ioctl_semsurf_fence_attach
     ),
     ioctl!(
         0x18,

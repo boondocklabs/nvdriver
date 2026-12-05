@@ -22,11 +22,11 @@ use super::atomic::Device;
 #[repr(C)]
 pub(super) struct Memory {
     handle_id: u64,
-    size: u64,
+    pub(super) size: u64,
     page_count: u32,
     block_linear: u8,
     compressible: u8,
-    is_vidmem: u8,
+    pub(super) is_vidmem: u8,
     no_scanout: u8,
     vram_offset: u64,
     vram_token: u64,
@@ -38,33 +38,33 @@ pub(super) struct Memory {
 }
 
 #[repr(C)]
-struct Gem {
-    base: b::drm_gem_object,
+pub(super) struct Gem {
+    pub(super) base: b::drm_gem_object,
     device: *mut Device,
-    kind: u32,
-    memory: *mut Memory,
+    pub(super) kind: u32,
+    pub(super) memory: *mut Memory,
     user_pages: *mut *mut b::page,
     user_pages_count: usize,
     pinned_mm: *mut b::mm_struct,
     import_sgt: *mut b::sg_table,
-    semsurf: *mut c_void,
-    fence_ctx_id: u64,
-    fence_sem_index: u64,
-    fence_seqno: b::atomic64_t,
+    pub(super) semsurf: *mut c_void,
+    pub(super) fence_ctx_id: u64,
+    pub(super) fence_sem_index: u64,
+    pub(super) fence_seqno: b::atomic64_t,
 }
 
 const NVKMS: u32 = 0;
 const DMABUF: u32 = 1;
 const USERMEMORY: u32 = 2;
-const FENCE_CTX: u32 = 3;
-const PRIME_FENCE_CTX: u32 = 4;
+pub(super) const FENCE_CTX: u32 = 3;
+pub(super) const PRIME_FENCE_CTX: u32 = 4;
 
 const EINVAL: i32 = -(b::EINVAL as i32);
 const ENODEV: i32 = -(b::ENODEV as i32);
 const ENOMEM: i32 = -(b::ENOMEM as i32);
 const EOPNOTSUPP: i32 = -(b::EOPNOTSUPP as i32);
 
-fn err_ptr<T>(errno: i32) -> *mut T {
+pub(super) fn err_ptr<T>(errno: i32) -> *mut T {
     ptr::without_provenance_mut(errno as isize as usize)
 }
 
@@ -131,7 +131,7 @@ unsafe extern "C" fn nv_rs_gem_get_sg_table(obj: *mut b::drm_gem_object) -> *mut
     }
 }
 
-unsafe fn init_object(
+pub(super) unsafe fn init_object(
     device: *mut Device,
     size: usize,
     kind: u32,
@@ -149,7 +149,7 @@ unsafe fn init_object(
         (*gem).kind = kind;
         (*gem).memory = memory;
         (*gem).import_sgt = import_sgt;
-        (*gem).base.funcs = &raw const nv_rs_gem_object_funcs.0;
+        (*gem).base.funcs = &raw const GEM_OBJECT_FUNCS.0;
         let dev = (*device).dev;
         let ret = b::drm_gem_object_init(dev, &raw mut (*gem).base, size);
         if ret != 0 {
@@ -161,8 +161,7 @@ unsafe fn init_object(
     }
 }
 
-#[no_mangle]
-unsafe extern "C" fn nv_rs_gem_create_nvkms(
+unsafe fn nv_rs_gem_create_nvkms(
     device: *mut Device,
     size: u64,
     block_linear: u8,
@@ -232,7 +231,7 @@ unsafe extern "C" {
     fn vunmap(address: *mut c_void);
 }
 
-unsafe fn map_memory(memory: *mut Memory) -> Result<(*mut c_void, bool), i32> {
+pub(super) unsafe fn map_memory(memory: *mut Memory) -> Result<(*mut c_void, bool), i32> {
     // All callers own a memory reference. The owner destroys the winning
     // mapping only after the last reference has been released.
     unsafe {
@@ -274,16 +273,7 @@ unsafe fn map_memory(memory: *mut Memory) -> Result<(*mut c_void, bool), i32> {
     }
 }
 
-#[no_mangle]
-unsafe extern "C" fn nv_rs_drm_gem_map_memory(memory: *mut Memory) -> i32 {
-    match unsafe { map_memory(memory) } {
-        Ok(_) => 0,
-        Err(errno) => errno,
-    }
-}
-
-#[no_mangle]
-unsafe extern "C" fn nv_rs_drm_gem_mapped_address(memory: *const Memory) -> *mut c_void {
+pub(super) unsafe fn mapped_address(memory: *const Memory) -> *mut c_void {
     unsafe { (*memory).kmap_addr.load(Ordering::Acquire) }
 }
 
@@ -451,8 +441,7 @@ struct ObjectFuncs(b::drm_gem_object_funcs);
 // Linux only reads the callback table.
 unsafe impl Sync for ObjectFuncs {}
 
-#[no_mangle]
-static nv_rs_gem_object_funcs: ObjectFuncs = ObjectFuncs(b::drm_gem_object_funcs {
+static GEM_OBJECT_FUNCS: ObjectFuncs = ObjectFuncs(b::drm_gem_object_funcs {
     free: Some(nv_rs_gem_free_object),
     export: Some(b::drm_gem_prime_export),
     get_sg_table: Some(nv_rs_gem_get_sg_table),
@@ -486,10 +475,10 @@ impl Drop for DeviceAccess {
     }
 }
 
-struct GemRef(*mut Gem);
+pub(super) struct GemRef(pub(super) *mut Gem);
 
 impl GemRef {
-    unsafe fn lookup(file: *mut b::drm_file, handle: u32) -> Result<Self, i32> {
+    pub(super) unsafe fn lookup(file: *mut b::drm_file, handle: u32) -> Result<Self, i32> {
         let object = unsafe { b::drm_gem_object_lookup(file, handle) };
         if object.is_null() {
             Err(ENOENT)
@@ -507,7 +496,7 @@ impl GemRef {
         }
     }
 
-    unsafe fn create_handle(&self, file: *mut b::drm_file, handle: *mut u32) -> i32 {
+    pub(super) unsafe fn create_handle(&self, file: *mut b::drm_file, handle: *mut u32) -> i32 {
         unsafe { b::drm_gem_handle_create(file, self.0.cast(), handle) }
     }
 }
@@ -518,7 +507,7 @@ impl Drop for GemRef {
     }
 }
 
-unsafe fn put_object(object: *mut b::drm_gem_object) {
+pub(super) unsafe fn put_object(object: *mut b::drm_gem_object) {
     unsafe {
         let refs = &raw mut (*object).refcount;
         if b::refcount_dec_and_test(&raw mut (*refs).refcount) {
@@ -596,7 +585,7 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-fn copy_user<const N: usize>(address: u64) -> Result<[u8; N], i32> {
+pub(super) fn copy_user<const N: usize>(address: u64) -> Result<[u8; N], i32> {
     let mut data = [0; N];
     let missing = unsafe {
         b::copy_from_user(

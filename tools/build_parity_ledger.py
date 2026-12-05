@@ -421,34 +421,29 @@ def audit_drm(stock_dir: pathlib.Path) -> list[dict]:
         for s in set(re.findall(r"\bnv_drm_\w*_ioctl\b", nm_drm))
         if s != "nv_drm_ioctl"
     )
-    our_drm = (ROOT / "kernel-open" / "nvidia-drm" / "nvidia_rs_drm.c").read_text()
+    our_drm = (ROOT / "kernel-open" / "nvidia-drm" / "drm_ioctls_native.rs").read_text()
     drm_aliases = {
         "nv_drm_grant_permission_ioctl": "NVIDIA_GRANT_PERMISSIONS",
         "nv_drm_revoke_permission_ioctl": "NVIDIA_REVOKE_PERMISSIONS",
     }
     drm_partial_pending_rm_bridge = {
-        "nv_drm_gem_export_nvkms_memory_ioctl": "UAPI + Rust FFI + RM fd validation wired in nvidia_rs_drm.c (returns -EOPNOTSUPP until RM EXPORT_OBJECT_TO_FD bridge)",
-        "nv_drm_gem_export_dmabuf_memory_ioctl": "UAPI + Rust FFI + sgt + RM fd validation wired in nvidia_rs_drm.c (returns -EOPNOTSUPP until RM EXPORT_OBJECT_TO_FD bridge)",
+        "nv_drm_gem_export_nvkms_memory_ioctl": "UAPI + Rust FFI + RM fd validation wired in drm_ioctls_native.rs (returns -EOPNOTSUPP until RM EXPORT_OBJECT_TO_FD bridge)",
+        "nv_drm_gem_export_dmabuf_memory_ioctl": "UAPI + Rust FFI + sgt + RM fd validation wired in drm_ioctls_native.rs (returns -EOPNOTSUPP until RM EXPORT_OBJECT_TO_FD bridge)",
     }
     entries = []
     for sym in drm_ioctls:
         stem = sym[len("nv_drm_") : -len("_ioctl")].upper()
         macro = drm_aliases.get(sym, f"NVIDIA_{stem}")
-        if macro in our_drm:
-            if re.search(
-                rf"DRM_IOCTL_DEF_DRV\({macro},\s*nv_rs_drm_eopnotsupp\b", our_drm
-            ):
-                status = "PARTIAL"
-                note = f"UAPI struct + ioctl {macro} wired in nvidia_rs_drm.c (returns -EOPNOTSUPP until GEM/fence backend)"
-            elif sym in drm_partial_pending_rm_bridge:
+        if f'c"{macro}"' in our_drm:
+            if sym in drm_partial_pending_rm_bridge:
                 status = "PARTIAL"
                 note = drm_partial_pending_rm_bridge[sym]
             else:
                 status = "PORTED"
-                note = f"Wired in kernel-open/nvidia-drm/nvidia_rs_drm.c as {macro}"
+                note = f"Wired in kernel-open/nvidia-drm/drm_ioctls_native.rs as {macro}"
         else:
             status = "MISSING"
-            note = f"In stock nvidia-drm.ko ({sym}); not wired in nvidia_rs_drm.c"
+            note = f"In stock nvidia-drm.ko ({sym}); not wired in drm_ioctls_native.rs"
         entries.append(
             {
                 "id": sym,
