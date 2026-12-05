@@ -4015,7 +4015,9 @@ impl Rtos {
                 _ => ok = false,
             }
         }
-        let deltas = self.util.read(ok.then_some(counts))?;
+        let deltas = self
+            .util
+            .read(ok.then_some(counts), LinuxClock.monotonic_ns())?;
         let pct = gp100_util::gpu_pct(&deltas);
         if self.util.noted() {
             note(self.pci, note::UTIL, pct.unwrap_or(u32::MAX));

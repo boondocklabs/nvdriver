@@ -112,7 +112,8 @@ fn pct_of(deltas: &[u32; 7], counter: usize) -> Option<u32> {
     if base == 0 {
         return None;
     }
-    let pct = u64::from(deltas[counter]) * 100 / base;
+    // to the nearest percent: a card that computes all the time reads 100, as on NVIDIA's driver
+    let pct = (u64::from(deltas[counter]) * 100 + base / 2) / base;
     Some(pct.min(100) as u32)
 }
 
@@ -133,9 +134,16 @@ pub struct Reader {
     /// The counters were programmed (`gp100_replay::PMU_IDLE`).
     pub programmed: bool,
     last: Option<[u32; 7]>,
+    /// When `last` was read (monotonic ns).
+    last_ns: u64,
     /// Seconds read so far (raw deltas are noted for the first `NOTED_S`).
     pub seconds: u32,
 }
+
+/// The longest time between two reads that still gives deltas: the reference counts about 570
+/// million cycles a second (runs `util2`, `util3`), so its 31 bits wrap after 3.7 s. A read
+/// later than this starts over (the ticks wait while a program start holds the node lock).
+pub const MAX_GAP_NS: u64 = 3_000_000_000;
 
 /// Seconds whose raw deltas are noted, then one in every `NOTE_EVERY_S`.
 pub const NOTED_S: u32 = 10;
@@ -145,18 +153,25 @@ impl Reader {
     pub const NEW: Self = Self {
         programmed: false,
         last: None,
+        last_ns: 0,
         seconds: 0,
     };
 
-    /// One read of the counters (None for any that could not be read): the deltas since the
-    /// previous read (None for the first read or after a failed one).
-    pub fn read(&mut self, now: Option<[u32; 7]>) -> Option<[u32; 7]> {
+    /// One read of the counters at `now_ns` (None for any that could not be read): the deltas
+    /// since the previous read (None for the first read, after a failed one, or when the
+    /// previous read is more than `MAX_GAP_NS` back: a counter may have wrapped).
+    pub fn read(&mut self, now: Option<[u32; 7]>, now_ns: u64) -> Option<[u32; 7]> {
         let Some(now) = now else {
             self.last = None;
             return None;
         };
-        let out = self.last.map(|before| deltas(&before, &now));
+        let fresh = now_ns.saturating_sub(self.last_ns) <= MAX_GAP_NS;
+        let out = self
+            .last
+            .filter(|_| fresh)
+            .map(|before| deltas(&before, &now));
         self.last = Some(now);
+        self.last_ns = now_ns;
         if out.is_some() {
             self.seconds = self.seconds.saturating_add(1);
         }

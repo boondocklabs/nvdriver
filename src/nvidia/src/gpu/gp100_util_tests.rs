@@ -47,6 +47,12 @@ fn gpu_percent_is_gr_over_the_reference() {
     assert_eq!(gpu_pct(&[1000, 0, 500, 0, 0, 0, 0]), Some(50));
     assert_eq!(gpu_pct(&[1000, 0, 0, 0, 0, 0, 0]), Some(0));
     assert_eq!(gpu_pct(&[1000, 0, 1200, 0, 0, 0, 0]), Some(100));
+    // to the nearest percent: run util3's steady load (99.997 %) reads 100
+    assert_eq!(
+        gpu_pct(&[574_367_250, 0, 574_348_770, 0, 0, 0, 0]),
+        Some(100)
+    );
+    assert_eq!(gpu_pct(&[1000, 0, 994, 0, 0, 0, 0]), Some(99));
     assert_eq!(gpu_pct(&[0, 0, 500, 0, 0, 0, 0]), None);
     // utilization.memory: counter 4 over the same reference.
     assert_eq!(
@@ -74,15 +80,38 @@ fn the_reader_needs_two_reads_and_restarts_after_a_failed_one() {
     let mut reader = Reader::NEW;
     let a = [100, 0, 50, 0, 0, 0, 0];
     let b = [300, 0, 150, 0, 0, 0, 0];
-    assert_eq!(reader.read(Some(a)), None);
-    assert_eq!(reader.read(Some(b)), Some([200, 0, 100, 0, 0, 0, 0]));
-    assert_eq!(reader.read(None), None);
-    assert_eq!(reader.read(Some(a)), None);
+    const S: u64 = 1_000_000_000;
+    assert_eq!(reader.read(Some(a), 10 * S), None);
+    assert_eq!(
+        reader.read(Some(b), 11 * S),
+        Some([200, 0, 100, 0, 0, 0, 0])
+    );
+    assert_eq!(reader.read(None, 12 * S), None);
+    assert_eq!(reader.read(Some(a), 13 * S), None);
     assert!(reader.noted());
-    for _ in 0..20 {
-        reader.read(Some(a));
+    for second in 14..34 {
+        reader.read(Some(a), second * S);
     }
     assert!(!reader.noted() || reader.seconds.is_multiple_of(NOTE_EVERY_S));
+}
+
+#[test]
+fn a_read_after_a_long_pause_starts_over() {
+    const S: u64 = 1_000_000_000;
+    let mut reader = Reader::NEW;
+    let a = [100, 0, 50, 0, 0, 0, 0];
+    let b = [300, 0, 150, 0, 0, 0, 0];
+    assert_eq!(reader.read(Some(a), 10 * S), None);
+    // 3 s still counts, more does not: the reference may have wrapped
+    assert_eq!(
+        reader.read(Some(b), 13 * S),
+        Some([200, 0, 100, 0, 0, 0, 0])
+    );
+    assert_eq!(reader.read(Some(a), 13 * S + MAX_GAP_NS + 1), None);
+    assert_eq!(
+        reader.read(Some(b), 14 * S + MAX_GAP_NS),
+        Some([200, 0, 100, 0, 0, 0, 0])
+    );
 }
 
 #[test]
