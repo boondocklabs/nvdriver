@@ -14,20 +14,9 @@ use super::{
 mod edu_rom_fw_types;
 use edu_rom_fw_types::{Pending, TestResult};
 
-#[repr(C)]
-#[derive(Default)]
-struct LifetimeReport {
-    checks: u32,
-    gpu_cleanup_retries: u32,
-    gpu_register_checks: u32,
-    gpu_operation_checks: u32,
-    nano_timer_checks: u32,
-    os_event_checks: u32,
-    device_software_checks: u32,
-    gpu_registry_checks: u32,
-    native_memory_checks: u32,
-    gpu_registry_cleanup_retries: u32,
-}
+#[path = "edu_lifetime_report.rs"]
+mod edu_lifetime_report;
+use edu_lifetime_report::LifetimeReport;
 
 unsafe extern "C" {
     fn nv_rs_pci_open(dev: *mut b::pci_dev, pci: *mut *mut c_void) -> i32;
@@ -40,6 +29,7 @@ unsafe extern "C" {
     fn vm_edu_expected_rom_status(dev: *mut b::pci_dev) -> u32;
     fn vm_edu_pci_memory_checks(dev: *mut b::pci_dev, pci: *mut c_void, rom_status: u32) -> u32;
     fn vm_edu_scheduling_context_transitions() -> bool;
+    fn vm_edu_host_check_count() -> u32;
     fn vm_edu_gpu_lifetime(pci: *mut c_void, report: *mut LifetimeReport);
     fn vm_registry_native_check() -> u32;
     fn vm_host_services() -> i32;
@@ -138,7 +128,7 @@ unsafe extern "C" fn vm_edu_probe(pdev: *mut b::pci_dev, _: *const b::pci_device
         );
         let mut lifetime = LifetimeReport::default();
         vm_edu_gpu_lifetime(pci, &mut lifetime);
-        checks += lifetime.checks;
+        checks += lifetime.checks + vm_edu_host_check_count();
         check!(
             checks,
             vm_rom_fw_removed(fw_pending.as_mut_ptr(), &mut fw) == 0

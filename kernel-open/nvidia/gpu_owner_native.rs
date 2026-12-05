@@ -22,6 +22,8 @@ mod log;
 mod params;
 #[path = "gpu_runtime_native.rs"]
 mod runtime;
+#[cfg(nv_rs_owner_edu)]
+mod edu_gpu_lifetime;
 
 const EINVAL: i32 = -(bindings::EINVAL as i32);
 const ENODEV: i32 = -(bindings::ENODEV as i32);
