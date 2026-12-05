@@ -98,7 +98,7 @@ for irq_mode in 2 4; do
            [ "$(cat "$trace")" != N ]; then
             echo NV_RS_VM_FAIL GSP route parameter read/write
         fi
-        # RM API control and device nodes from userspace (tests/vm/rmapi_user_test.c).
+        # RM API control and device nodes from userspace (tests/vm/rmapi_user_test.rs).
         # Exercise the native hwmon callbacks through their sysfs ABI.
         if (
             for sensor in /sys/class/hwmon/hwmon*; do

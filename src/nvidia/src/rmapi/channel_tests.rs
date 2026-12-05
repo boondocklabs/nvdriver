@@ -3741,7 +3741,7 @@ fn rules_of_the_physical_side() {
     );
 }
 
-/// The sequence of the guest test (`tests/vm/rmapi_user_test.c`, slice 6 block): what the
+/// The sequence of the guest test (`tests/vm/rmapi_user_test.rs`, slice 6 block): what the
 /// kernel node answers without an engine side, statuses in the same order.
 #[test]
 fn kernel_node_exposure_sequence() {

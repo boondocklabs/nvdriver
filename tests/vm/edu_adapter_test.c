@@ -616,7 +616,7 @@ static int probe(struct pci_dev*pdev,const struct pci_device_id*id)
 static void remove_device(struct pci_dev*p){(void)p;}
 static const struct pci_device_id ids[]={{PCI_DEVICE(0x1234,0x11e8)},{0}};
 static struct pci_driver driver={.name="nvidia_rs",.id_table=ids,.probe=probe,.remove=remove_device};
-/* RM API control node for the guest userspace test (tests/vm/rmapi_user_test.c): the EDU
+/* RM API control node for the guest userspace test (tests/vm/rmapi_user_test.rs): the EDU
  * function stands for the one GPU the driver has bound. Registered after the adapter tests
  * have passed and removed before the driver goes away. */
 static struct pci_dev *rmapi_gpu;

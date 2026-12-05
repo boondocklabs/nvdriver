@@ -27,7 +27,6 @@ cp "$ROOT/kernel-open/nvidia/gpu_bridge.h" "$ROOT/kernel-open/nvidia/system_memo
 # RM API control node: the production adapter, driven from guest userspace.
 cp "$ROOT/kernel-open/nvidia/rmapi_proc_native.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/rmapi_cpu_native.rs" "$ROOT/kernel-open/nvidia/rmapi_task_native.rs" "$ROOT/kernel-open/nvidia/rmapi_params_native.rs" "$ROOT/kernel-open/nvidia/rmapi_ioctl_native.rs" "$ROOT/kernel-open/nvidia/rmapi_nice.rs" "$ROOT/kernel-open/nvidia/rmapi_file.rs" "$ROOT/kernel-open/nvidia/rmapi_device_state.rs" "$ROOT/kernel-open/nvidia/rmapi_pci_node.rs" "$ROOT/kernel-open/nvidia/rmapi_platform_mmap.rs" "$ROOT/kernel-open/nvidia/rmapi_proc_gpu.rs" "$ROOT/kernel-open/nvidia/rmapi_proc_prio.rs" "$ROOT/kernel-open/nvidia/rmapi_userd.rs" "$ROOT/kernel-open/nvidia/rmapi_mmio.rs" "$ROOT/kernel-open/nvidia/rmapi_system_view.rs" "$ROOT/kernel-open/nvidia/rmapi_pages.rs" "$ROOT/kernel-open/nvidia/rmapi_host_dma.rs" "$ROOT/kernel-open/nvidia/rmapi_pins.rs" "$ROOT/kernel-open/nvidia/rmapi_kernel_init.rs" "$ROOT/kernel-open/nvidia/rmapi_globals.rs" "$ROOT/kernel-open/nvidia/rmapi_trace.rs" "$ROOT/kernel-open/nvidia/rmapi_mmap.rs" "$ROOT/kernel-open/nvidia/rmapi_node.h" "$ROOT/kernel-open/nvidia/rmapi_plat_io.h" "$ROOT/kernel-open/nvidia/uvm_node.h" "$ROOT/kernel-open/nvidia/dmabuf_native.rs" "$ROOT/kernel-open/nvidia/dmabuf_p2p.h" "$ROOT/kernel-open/nvidia/ioctl_policy.h" "$OUT/"
-gcc -O1 -Wall -Wextra -Werror -static -o "$OUT/rmapi_user_test" "$ROOT/tests/vm/rmapi_user_test.c"
 cp "$ROOT/tests/vm/edu_adapter_test.c" "$ROOT/tests/vm/rom_fw_test.rs" "$ROOT/tests/vm/rom_fw_test.h" "$OUT/"
 cp "$ROOT/tests/vm/rom_cpu_test_native.rs" "$ROOT/tests/vm/fault_word_test.rs" "$ROOT/tests/vm/fault_word_test.h" "$OUT/"
 cp "$ROOT/tests/dma-mock/page_table_oracle_native.rs" "$OUT/"
@@ -39,6 +38,8 @@ cd "$ROOT"
 KERNEL_BUILD=${KERNEL_OUTPUT:-${SYSOUT:-${SYSSRC:-/lib/modules/$(uname -r)/build}}}
 KERNEL_CONFIG="$KERNEL_BUILD/.config"
 RUSTC=${RUSTC:-$(command -v rustc || echo "$HOME/.cargo/bin/rustc")}
+"$RUSTC" --edition=2024 -D warnings -C opt-level=1 -C target-feature=+crt-static \
+    "$ROOT/tests/vm/rmapi_user_test.rs" -o "$OUT/rmapi_user_test"
 RUSTFLAGS="--cfg=nv_rs_build_product_resolved --cfg=nv_rs_edu_guest --edition=2024 --target=x86_64-unknown-none -C opt-level=2 -C panic=abort -C relocation-model=static -C code-model=kernel -C llvm-args=--max-store-memcpy=4096 -C llvm-args=--max-store-memset=4096 -C no-redzone=yes -C force-frame-pointers=yes -C overflow-checks=yes -C embed-bitcode=yes"
 # Mirror utils.mk kernel mitigation flags so the EDU guest module links and loads cleanly
 # on IBT / call-padding / rethunk / retpoline / SLS kernels (e.g. Arch 7.x, Ubuntu 7.0).

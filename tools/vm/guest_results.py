@@ -4,7 +4,7 @@
 import json
 import re
 
-# Assertions of tests/vm/rmapi_user_test.c.
+# Assertions of tests/vm/rmapi_user_test.rs.
 RMAPI_USER_CHECKS = 457
 
 
