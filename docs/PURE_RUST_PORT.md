@@ -434,3 +434,13 @@ and empty event reads. The physical guest passed CUDA, 64-page managed
 memory, DRM atomic TEST_ONLY, and clean unload. The offline gate passed
 1,425 tests. The tested main module SHA-256 was
 `c865b676b5ef6a9472d6f663588793dae13742dfa5412ce3d886e76d7b999506`.
+
+The remaining direct RMAPI ioctls and the dataless file-event poll and
+wakeup callbacks now use Rust. Guest checks exercised control-fd
+association, empty events and polling, the NUMA and raw BAR1 export
+capability checks, and a zero-byte export. The RTX 2060 VFIO guest
+also verified the device interrupt ioctl, rejected an invalid
+device NUMA state, passed CUDA and 64-page managed memory, and
+unloaded cleanly. The offline gate passed 1,425 tests. The tested main
+module SHA-256 was
+`038f81412d52cf721dc272d254b59d0a5a3f33628dccd40707a9a2284f346d66`.

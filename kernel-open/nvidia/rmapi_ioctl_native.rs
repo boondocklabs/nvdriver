@@ -6,6 +6,7 @@ use core::{
     ffi::c_void,
     mem::{self, MaybeUninit},
     ptr,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 use kernel::{bindings as b, task::Task};
 
@@ -43,13 +44,54 @@ struct Write {
     use_inline: bool,
 }
 
-// Initial immutable fields and the control-file reference in nv_rs_rmapi_file.
+// Shared layout of nv_rs_rmapi_file in rmapi_node.c.
 #[repr(C)]
 struct FileContext {
     owner: u64,
     gpu: i32,
     generation: u32,
     control: *mut b::file,
+    file: *mut b::file,
+    userd_control: *mut b::file,
+    userd_pgoff: usize,
+    userd_file: bool,
+    userd_gpu_id: u32,
+    userd_block: u32,
+    userd_map_refs: u32,
+    userd_link: b::list_head,
+    wait: b::wait_queue_head,
+    events: AtomicUsize,
+}
+
+// Shared layout of nv_rs_rmapi_gpu_node in rmapi_node.c.
+#[repr(C)]
+struct GpuNode {
+    misc: b::miscdevice,
+    name: [core::ffi::c_char; 32],
+    bdf: [core::ffi::c_char; 32],
+    live: bool,
+    pascal_userd_gpu: bool,
+    userd_runtime_live: bool,
+    userd_pm_lost: bool,
+    generation: u32,
+    read32: Option<unsafe extern "C" fn(*mut c_void, u64, *mut u32) -> i32>,
+    release: Option<unsafe extern "C" fn(*mut c_void)>,
+    cookie: *mut c_void,
+    owner: *mut c_void,
+    pdev: *mut b::pci_dev,
+    gpu_id: u32,
+    boot0: u32,
+    runtime_start_users: b::atomic_t,
+    idle_pstate_mode: b::atomic_t,
+    idle_pstate_transitions: b::atomic64_t,
+    idle_pstate_total_secs: b::atomic64_t,
+    power_cap_mw: b::atomic64_t,
+    tensor_fp32_rate: b::atomic_t,
+    minor_index: i32,
+    #[cfg(CONFIG_PROC_FS)]
+    proc_dir: *mut b::proc_dir_entry,
+    #[cfg(CONFIG_PROC_FS)]
+    caps_dir: *mut b::proc_dir_entry,
 }
 
 #[allow(improper_ctypes)]
@@ -58,13 +100,20 @@ unsafe extern "C" {
     static mut nv_rs_rmapi_state: *mut c_void;
     static nv_rs_rmapi_gpu_operations: b::file_operations;
     fn nv_rs_gpu_slot_is_live_gen(minor: u32, generation: u32) -> bool;
-    fn nv_rs_rmapi_register(file: *mut b::file, top: *const u8, len: usize) -> i32;
-    fn nv_rs_rmapi_query_device_intr(file: *mut b::file, top: *mut u8, len: usize) -> i32;
-    fn nv_rs_rmapi_set_numa_status(file: *mut b::file, top: *const u8, len: usize) -> i32;
-    fn nv_rs_rmapi_export_dmabuf(file: *mut b::file, top: *mut u8, len: usize) -> i32;
-    fn nv_rs_rmapi_get_event(file: *mut b::file, top: *mut u8) -> i32;
+    static nv_rs_rmapi_operations: b::file_operations;
+    static mut nv_rs_rmapi_userd_lock: b::mutex;
+    static mut nv_rs_rmapi_gpu_nodes: [GpuNode; MAX_GPUS];
+    fn nv_rs_rmapi_register_fd(
+        caller_registered: bool,
+        target_control: bool,
+        target_registered: bool,
+        same_file: bool,
+    ) -> u32;
+    fn nv_rs_runtime_engines() -> bool;
+    fn nv_rs_gpu_slot_set_numa(gpu: u32, status: i32) -> bool;
+    fn nv_rs_dmabuf_export_bar1_fd(device: *mut b::pci_dev, offset: u64, size: u64) -> i32;
     fn nv_rs_rmapi_ioctl_trace(command: u32, top: *const u8, len: usize, result: i32);
-    fn nv_rs_rmapi_profile_unprivileged() -> bool;
+    fn nv_rs_unpriv_profiling() -> bool;
     fn nv_rs_gpu_nice_apply_params_locked(drain: bool);
     fn nv_rs_gpu_nice_schedule_if_active(has_tracked: bool);
     fn nv_rs_gpu_nice_has_tracked(node: *mut c_void) -> bool;
@@ -120,6 +169,11 @@ impl NodeLock {
             return Err(ERESTARTSYS);
         }
         Ok(Self)
+    }
+
+    fn uninterruptible() -> Self {
+        unsafe { b::mutex_lock(&raw mut nv_rs_rmapi_lock) };
+        Self
     }
 
     fn state(&self) -> *mut c_void {
@@ -217,6 +271,14 @@ impl Buffer {
         // Callers check the command-specific minimum length before reading.
         unsafe { self.data.add(offset).cast::<u32>().read_unaligned() }
     }
+
+    fn qword(&self, offset: usize) -> u64 {
+        unsafe { self.data.add(offset).cast::<u64>().read_unaligned() }
+    }
+
+    fn set_word(&self, offset: usize, value: u32) {
+        unsafe { self.data.add(offset).cast::<u32>().write_unaligned(value) };
+    }
 }
 
 impl Drop for Buffer {
@@ -301,19 +363,208 @@ fn profiling_request(command: u32, top: &Buffer) -> bool {
     }
 }
 
+const EPERM: i32 = -(b::EPERM as i32);
+const INVALID_ARGUMENT: u32 = 0x1f;
+const NO_EVENT: u32 = 0x57;
+
+struct UserdLock;
+
+impl UserdLock {
+    fn lock(_node: &NodeLock) -> Self {
+        unsafe { b::mutex_lock(&raw mut nv_rs_rmapi_userd_lock) };
+        Self
+    }
+}
+
+impl Drop for UserdLock {
+    fn drop(&mut self) {
+        unsafe { b::mutex_unlock(&raw mut nv_rs_rmapi_userd_lock) };
+    }
+}
+
+struct FileRef(*mut b::file);
+
+impl Drop for FileRef {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { b::fput(self.0) };
+        }
+    }
+}
+
+struct PciRef(*mut b::pci_dev);
+
+impl Drop for PciRef {
+    fn drop(&mut self) {
+        unsafe { b::pci_dev_put(self.0) };
+    }
+}
+
+unsafe fn register(file: *mut b::file, context: *mut FileContext, top: &Buffer) -> i32 {
+    if top.len != 4 {
+        return EINVAL;
+    }
+    unsafe {
+        let mut target = FileRef(b::fget(top.word(0)));
+        let target_context = if !target.0.is_null()
+            && (*target.0).f_op == &raw const nv_rs_rmapi_operations
+        {
+            (*target.0).private_data.cast::<FileContext>()
+        } else {
+            ptr::null_mut()
+        };
+        let node = NodeLock::uninterruptible();
+        let status = {
+            let _userd = UserdLock::lock(&node);
+            nv_rs_rmapi_register_fd(
+                !(*context).control.is_null()
+                    || (!(*context).userd_control.is_null() && (*context).userd_control != target.0),
+                !target_context.is_null(),
+                !target_context.is_null() && !(*target_context).control.is_null(),
+                target.0 == file,
+            )
+        };
+        if status != 0 {
+            return EINVAL;
+        }
+        (*context).control = mem::replace(&mut target.0, ptr::null_mut());
+        0
+    }
+}
+
+fn query_interrupt(gpu: i32, top: &Buffer) -> i32 {
+    if gpu < 0 || top.len != 8 {
+        return EINVAL;
+    }
+    let mut interrupt = 0;
+    if (gpu as usize) < MAX_GPUS {
+        let _lock = NodeLock::uninterruptible();
+        unsafe {
+            let node = gpu_node(gpu as usize);
+            if (*node).live {
+                if let Some(read32) = (*node).read32 {
+                    read32((*node).cookie, 0x100, &mut interrupt);
+                }
+            }
+        }
+    }
+    top.set_word(0, interrupt);
+    top.set_word(4, 0);
+    0
+}
+
+fn set_numa(gpu: i32, top: &Buffer) -> i32 {
+    if !unsafe { b::capable(b::CAP_SYS_ADMIN as i32) } {
+        return EPERM;
+    }
+    if gpu < 0 || top.len != 4 {
+        return EINVAL;
+    }
+    let status = top.word(0) as i32;
+    if !(0..=5).contains(&status) {
+        return EINVAL;
+    }
+    if (gpu as usize) < MAX_GPUS {
+        let _lock = NodeLock::uninterruptible();
+        unsafe { nv_rs_gpu_slot_set_numa(gpu as u32, status) };
+    }
+    0
+}
+
+unsafe fn gpu_node(index: usize) -> *mut GpuNode {
+    unsafe { (&raw mut nv_rs_rmapi_gpu_nodes).cast::<GpuNode>().add(index) }
+}
+
+fn bar1_device(gpu: i32) -> Option<PciRef> {
+    let _lock = NodeLock::uninterruptible();
+    unsafe {
+        let node = if (gpu as usize) < MAX_GPUS && (*gpu_node(gpu as usize)).live {
+            gpu_node(gpu as usize)
+        } else {
+            (0..MAX_GPUS)
+                .map(|index| gpu_node(index))
+                .find(|node| (**node).live && !(**node).pdev.is_null())?
+        };
+        let device = (*node).pdev;
+        // A raw export could outlive a reprogramming of the aperture.
+        if device.is_null() || ((*node).pascal_userd_gpu && nv_rs_runtime_engines()) {
+            return None;
+        }
+        Some(PciRef(b::pci_dev_get(device)))
+    }
+}
+
+fn export_dmabuf(gpu: i32, top: &Buffer) -> i32 {
+    // Raw BAR1 export operates outside per-client RM allocation ownership.
+    if !unsafe { b::capable(b::CAP_SYS_ADMIN as i32) } {
+        return EPERM;
+    }
+    if top.len != 2608 {
+        return EINVAL;
+    }
+    let offset = top.qword(552);
+    let chunk_size = top.qword(1576);
+    let size = if chunk_size != 0 { chunk_size } else { top.qword(24) };
+    let fd = match bar1_device(gpu) {
+        Some(device) if size > 0 => unsafe { nv_rs_dmabuf_export_bar1_fd(device.0, offset, size) },
+        _ => -1,
+    };
+    top.set_word(0, fd.max(-1) as u32);
+    top.set_word(2600, if fd >= 0 { 0 } else { INVALID_ARGUMENT });
+    0
+}
+
+// The caller holds the RMAPI mutex and keeps the context alive during wakeup.
+#[no_mangle]
+unsafe extern "C" fn nv_rs_rmapi_file_post(owner: u64) {
+    if owner == 0 {
+        return;
+    }
+    let context = ptr::with_exposed_provenance_mut::<FileContext>(owner as usize);
+    unsafe {
+        (*context).events.fetch_or(1, Ordering::Relaxed);
+        b::__wake_up(&raw mut (*context).wait, b::TASK_INTERRUPTIBLE, 1, ptr::null_mut());
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_rmapi_poll(file: *mut b::file, wait: *mut b::poll_table_struct) -> u32 {
+    unsafe {
+        let context = (*file).private_data.cast::<FileContext>();
+        if (*file).f_flags & b::O_NONBLOCK == 0 && !wait.is_null() {
+            if let Some(queue) = (*wait)._qproc {
+                queue(file, &raw mut (*context).wait, wait);
+                // Pair with the wait-queue sleeper check, as Linux poll_wait does.
+                core::sync::atomic::fence(Ordering::SeqCst);
+            }
+        }
+        if (*context).events.fetch_and(!1, Ordering::SeqCst) & 1 != 0 {
+            b::POLLPRI | b::POLLIN
+        } else {
+            0
+        }
+    }
+}
+
 unsafe fn direct(file: *mut b::file, req: &Request, top: &Buffer) -> Option<Result<i32, i32>> {
-    let result = unsafe {
-        match req.command {
-            REGISTER_FD => nv_rs_rmapi_register(file, top.data, top.len),
-            QUERY_INTR => nv_rs_rmapi_query_device_intr(file, top.data, top.len),
-            SET_NUMA => nv_rs_rmapi_set_numa_status(file, top.data, top.len),
-            EXPORT_DMABUF => nv_rs_rmapi_export_dmabuf(file, top.data, top.len),
-            GET_EVENT if top.len == 16 => nv_rs_rmapi_get_event(file, top.data),
+    unsafe {
+        let context = (*file).private_data.cast::<FileContext>();
+        let result = match req.command {
+            REGISTER_FD => register(file, context, top),
+            QUERY_INTR => query_interrupt((*context).gpu, top),
+            SET_NUMA => set_numa((*context).gpu, top),
+            EXPORT_DMABUF => export_dmabuf((*context).gpu, top),
+            GET_EVENT if top.len == 16 => {
+                let pending = (*context).events.fetch_and(!1, Ordering::SeqCst) & 1 != 0;
+                top.set_word(8, 0);
+                top.set_word(12, if pending { 0 } else { NO_EVENT });
+                0
+            }
             GET_EVENT => return Some(Err(EINVAL)),
             _ => return None,
-        }
-    };
-    Some(Ok(result))
+        };
+        Some(Ok(result))
+    }
 }
 
 fn transport(file: *mut b::file, req: &Request, top: &Buffer) -> Result<i32, i32> {
@@ -403,7 +654,7 @@ fn transport(file: *mut b::file, req: &Request, top: &Buffer) -> Result<i32, i32
         let scheduling = matches!(req.command, CONTROL | ALLOC);
         let has_nice_tsgs = {
             let lock = NodeLock::lock()?;
-            if !admin && nv_rs_rmapi_profile_unprivileged() && profiling_request(req.command, top) {
+            if !admin && nv_rs_unpriv_profiling() && profiling_request(req.command, top) {
                 admin = true;
             }
             if scheduling {

@@ -327,7 +327,6 @@ static void nv_rs_gpu_nice_work_fn(struct work_struct *work)
 #define NV_RS_ESC_QUERY_DEVICE_INTR 0xd5
 #define NV_RS_ESC_SET_NUMA_STATUS 0xd8
 #define NV_RS_ESC_EXPORT_TO_DMABUF_FD 0xd9
-#define NV_RS_DMABUF_EXPORT_IOCTL_SIZE 2608U
 struct nv_rs_file_map_record {
     u64 owner;
     void *alloc_ptr;
@@ -428,16 +427,16 @@ struct nv_rs_rmapi_gpu_node {
 static DECLARE_WAIT_QUEUE_HEAD(nv_rs_rmapi_owner_wq);
 #define NV_RS_RMAPI_ATTACH_REGISTERS 32
 /* Indexed by the minor number the Rust table gave the GPU; guarded by nv_rs_rmapi_lock. */
-static struct nv_rs_rmapi_gpu_node nv_rs_rmapi_gpu_nodes[NV_RS_RMAPI_MAX_GPUS];
+struct nv_rs_rmapi_gpu_node nv_rs_rmapi_gpu_nodes[NV_RS_RMAPI_MAX_GPUS];
 static DEFINE_SPINLOCK(nv_rs_rmapi_gpu_dev_lock);
 static DEFINE_MUTEX(nv_rs_rmapi_alloc_lock);
 /* Revoke serializes zaps and keeps file contexts alive across the unlocked zap.
  * mmap/fault take only USERD then allocation lock, never the revoke or RM lock. */
 static DEFINE_MUTEX(nv_rs_rmapi_userd_revoke_lock);
-static DEFINE_MUTEX(nv_rs_rmapi_userd_lock);
+DEFINE_MUTEX(nv_rs_rmapi_userd_lock);
 static LIST_HEAD(nv_rs_rmapi_userd_files);
 static unsigned long nv_rs_rmapi_userd_last_pgoff;
-static const struct file_operations nv_rs_rmapi_operations;
+const struct file_operations nv_rs_rmapi_operations;
 const struct file_operations nv_rs_rmapi_gpu_operations;
 
 static struct nv_rs_rmapi_file *nv_rs_rmapi_context(struct file *file, int gpu)
@@ -3146,163 +3145,6 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     return 0;
 }
 
-/* NV_ESC_REGISTER_FD: associates a control file with the calling file. */
-int nv_rs_rmapi_register(struct file *file, const u8 *top, size_t size);
-int nv_rs_rmapi_register(struct file *file, const u8 *top, size_t size)
-{
-    struct nv_rs_rmapi_file *context = file->private_data, *target_context = NULL;
-    struct file *target;
-    s32 fd;
-    u32 status;
-    if (size != sizeof(fd))
-        return -EINVAL;
-    memcpy(&fd, top, sizeof(fd));
-    target = fget(fd);
-    if (target && target->f_op == &nv_rs_rmapi_operations)
-        target_context = target->private_data;
-    mutex_lock(&nv_rs_rmapi_lock);
-    mutex_lock(&nv_rs_rmapi_userd_lock);
-    status = nv_rs_rmapi_register_fd(context->control != NULL ||
-                                     (context->userd_control && context->userd_control != target),
-                                     target_context != NULL,
-                                     target_context && target_context->control != NULL,
-                                     target == file);
-    mutex_unlock(&nv_rs_rmapi_userd_lock);
-    if (!status) {
-        context->control = target;
-        target = NULL;
-    }
-    mutex_unlock(&nv_rs_rmapi_lock);
-    if (target)
-        fput(target);
-    /* rm_ioctl's non-zero result becomes -EINVAL; the block goes back unchanged. */
-    return status ? -EINVAL : 0;
-}
-
-/* NV_ESC_QUERY_DEVICE_INTR (0xd5): 8-byte { u32 intrStatus; u32 status; } — device node only. */
-int nv_rs_rmapi_query_device_intr(struct file *file, u8 *top, size_t size);
-int nv_rs_rmapi_query_device_intr(struct file *file, u8 *top, size_t size)
-{
-    struct nv_rs_rmapi_file *context = file->private_data;
-    u32 intr = 0, status = 0;
-
-    if (context->gpu < 0 || size != 8)
-        return -EINVAL;
-    mutex_lock(&nv_rs_rmapi_lock);
-    if (context->gpu < NV_RS_RMAPI_MAX_GPUS) {
-        struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[context->gpu];
-        if (node->live && node->read32)
-            (void)node->read32(node->cookie, 0x100, &intr);
-    }
-    mutex_unlock(&nv_rs_rmapi_lock);
-    memcpy(top, &intr, sizeof(intr));
-    memcpy(top + 4, &status, sizeof(status));
-    return 0;
-}
-
-/* NV_ESC_SET_NUMA_STATUS (0xd8): 4-byte { s32 status; } — device node only. */
-int nv_rs_rmapi_set_numa_status(struct file *file, const u8 *top, size_t size);
-int nv_rs_rmapi_set_numa_status(struct file *file, const u8 *top, size_t size)
-{
-    struct nv_rs_rmapi_file *context = file->private_data;
-    s32 st = 0;
-
-    if (!capable(CAP_SYS_ADMIN))
-        return -EPERM;
-    if (context->gpu < 0 || size != 4)
-        return -EINVAL;
-    memcpy(&st, top, sizeof(st));
-    if (st < 0 || st > 5)
-        return -EINVAL;
-    mutex_lock(&nv_rs_rmapi_lock);
-    if (context->gpu >= 0 && context->gpu < NV_RS_RMAPI_MAX_GPUS)
-        (void)nv_rs_gpu_slot_set_numa((u32)context->gpu, st);
-    mutex_unlock(&nv_rs_rmapi_lock);
-    return 0;
-}
-
-/* NV_ESC_EXPORT_TO_DMABUF_FD (0xd9): stock-ABI dma-buf export backed by BAR1 P2PDMA.
- * Layout verified against stock 580.178.04 nv_ioctl_export_to_dma_buf_fd_t (2608 bytes):
- *   off 0:    s32 fd (OUT)
- *   off 24:   u64 totalSize (IN)
- *   off 552:  u64 offsets[128] (IN)
- *   off 1576: u64 sizes[128] (IN)
- *   off 2600: u32 status (OUT) */
-int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t size);
-int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t size)
-{
-    struct nv_rs_rmapi_file *context = file->private_data;
-    struct pci_dev *pdev = NULL;
-    u64 total_size = 0, offset0 = 0, size0 = 0, export_size;
-    s32 fd = -1;
-    u32 status = 0x0000001fu; /* NV_ERR_INVALID_ARGUMENT */
-    int gpu;
-
-    /* Raw BAR1 range export bypasses per-client RM allocation ownership checks,
-     * so require CAP_SYS_ADMIN now that RMAPI device nodes are 0666. */
-    if (!capable(CAP_SYS_ADMIN))
-        return -EPERM;
-
-    if (size != NV_RS_DMABUF_EXPORT_IOCTL_SIZE)
-        return -EINVAL;
-
-    memcpy(&total_size, top + 24, sizeof(total_size));
-    memcpy(&offset0, top + 552, sizeof(offset0));
-    memcpy(&size0, top + 1576, sizeof(size0));
-    export_size = size0 ? size0 : total_size;
-
-    mutex_lock(&nv_rs_rmapi_lock);
-    gpu = context->gpu;
-    if (gpu >= 0 && gpu < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[gpu].live) {
-        pdev = nv_rs_rmapi_gpu_nodes[gpu].pdev;
-    } else {
-        for (gpu = 0; gpu < NV_RS_RMAPI_MAX_GPUS; gpu++) {
-            if (nv_rs_rmapi_gpu_nodes[gpu].live && nv_rs_rmapi_gpu_nodes[gpu].pdev) {
-                pdev = nv_rs_rmapi_gpu_nodes[gpu].pdev;
-                break;
-            }
-        }
-    }
-    /* A raw export could outlive a reprogramming of the aperture. */
-    if (pdev && nv_rs_rmapi_gpu_nodes[gpu].pascal_userd_gpu && nv_rs_runtime_engines())
-        pdev = NULL;
-    if (pdev)
-        pci_dev_get(pdev);
-    mutex_unlock(&nv_rs_rmapi_lock);
-
-    if (pdev && export_size > 0) {
-        int res = nv_rs_dmabuf_export_bar1_fd(pdev, offset0, export_size);
-        if (res >= 0) {
-            fd = res;
-            status = 0;
-        }
-    }
-    if (pdev)
-        pci_dev_put(pdev);
-
-    memcpy(top, &fd, sizeof(fd));
-    memcpy(top + 2600, &status, sizeof(status));
-    return 0;
-}
-
-int nv_rs_rmapi_get_event(struct file *file, u8 *top);
-int nv_rs_rmapi_get_event(struct file *file, u8 *top)
-{
-    struct nv_rs_rmapi_file *context = file->private_data;
-    u32 more = 0;
-    u32 status = test_and_clear_bit(0, &context->events) ? 0u : 0x57u;
-
-    memcpy(top + 8, &more, sizeof(more));
-    memcpy(top + 12, &status, sizeof(status));
-    return 0;
-}
-
-bool nv_rs_rmapi_profile_unprivileged(void);
-bool nv_rs_rmapi_profile_unprivileged(void)
-{
-    return nv_rs_unpriv_profiling();
-}
-
 void nv_rs_rmapi_ioctl_trace(u32 command, const u8 *top, size_t size, int result);
 void nv_rs_rmapi_ioctl_trace(u32 command, const u8 *top, size_t size, int result)
 {
@@ -3555,17 +3397,6 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
     return 0;
 }
 
-/* Post a dataless OS event to `owner` (matching stock `nv_post_event` without data).
- * Caller must hold `nv_rs_rmapi_lock` so the file context stays alive. */
-void nv_rs_rmapi_file_post(u64 owner)
-{
-    struct nv_rs_rmapi_file *context = (struct nv_rs_rmapi_file *)(unsigned long)owner;
-    if (!context)
-        return;
-    set_bit(0, &context->events);
-    wake_up_interruptible(&context->wait);
-}
-
 /* The engines' non-stall interrupts of `gpu` whose event slots are in `mask` happened (ga10x_events.rs, from an IRQ
  * thread): the OS-event files registered for them are posted (nv_rs_gpu_events). The lock is only tried: -EBUSY while
  * the node is busy (the caller tries again; it never waits, so stopping it under the lock cannot deadlock); otherwise
@@ -3630,18 +3461,9 @@ void nv_rs_rmapi_engine_events_now(void)
 }
 #endif
 
-static __poll_t nv_rs_rmapi_poll(struct file *file, poll_table *wait)
-{
-    struct nv_rs_rmapi_file *context = file->private_data;
-    if (!(file->f_flags & O_NONBLOCK))
-        poll_wait(file, &context->wait, wait);
-    /* Report a posted dataless event once, matching stock `nvidia_poll`. */
-    if (test_and_clear_bit(0, &context->events))
-        return EPOLLPRI | EPOLLIN;
-    return 0;
-}
+extern __poll_t nv_rs_rmapi_poll(struct file *file, poll_table *wait);
 
-static const struct file_operations nv_rs_rmapi_operations = {
+const struct file_operations nv_rs_rmapi_operations = {
     .owner = THIS_MODULE, .open = nv_rs_rmapi_open, .release = nv_rs_rmapi_release,
     .unlocked_ioctl = nv_rs_rmapi_ioctl,
 #ifdef CONFIG_COMPAT

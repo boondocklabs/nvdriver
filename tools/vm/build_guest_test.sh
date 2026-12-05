@@ -92,7 +92,7 @@ nv_rs_edu_test-y += uvm_node.o
 endif
 RUSTFLAGS_rmapi_proc_native.o += --cfg nv_rs_rmapi_edu --check-cfg='cfg(nv_rs_rmapi_edu)'
 RUSTFLAGS_rmapi_params_native.o += --cfg nv_rs_rmapi_edu --check-cfg='cfg(nv_rs_rmapi_edu)'
-RUSTFLAGS_rmapi_ioctl_native.o += --cfg nv_rs_rmapi_edu --check-cfg='cfg(nv_rs_rmapi_edu, CONFIG_COMPAT)'
+RUSTFLAGS_rmapi_ioctl_native.o += --cfg nv_rs_rmapi_edu --check-cfg='cfg(nv_rs_rmapi_edu, CONFIG_COMPAT, CONFIG_PROC_FS)'
 RUSTFLAGS_gpu_owner_native.o += --cfg nv_rs_owner_edu --check-cfg='cfg(nv_rs_owner_edu, CONFIG_PCI_IOV)'
 RUSTFLAGS_uvm_page_native.o += --check-cfg='cfg(CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP)'
 ccflags-y += -DNV_RS_PCI_TEST_EDU -DNV_RS_ROM_FW_VM_FIXTURE -Dnv_rs_dma_context_close=nv_rs_dma_context_close_inner
