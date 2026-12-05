@@ -21,7 +21,7 @@ class ResultGate(unittest.TestCase):
 
         for field, value in (
             ("irq_mode", 2.0),
-            ("checks", 179.0),
+            ("checks", 184.0),
             ("thread_state_checks", 12.0),
             ("rom_fw_removed", True),
             ("rom_fw_uc_pages", 133.0),

@@ -44,6 +44,8 @@ linked into `nvidia_rs.ko`. The C fixture remains for its separate host test.
 
 Thread registry storage, IRQ state preservation, and task references now use a native Rust object. The QEMU guest exercises the same registry adapter as the production module.
 
+ACPI ROM reads now use native Rust for PCI reference ownership, firmware evaluation, result validation and output cleanup. The guest covers rejected requests and a PCI device without an ACPI ROM method. The previous C source remains a host test fixture.
+
 ## Migration order
 
 1. Build and boot the matching Rust 1.100 kernel. Retain the old kernel as a

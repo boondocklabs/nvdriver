@@ -28,6 +28,8 @@
 #include "event_work_adapter.h"
 #include "system_memory_bridge.h"
 #include "rom_fw_test.h"
+#include "rom_acpi_adapter.h"
+#include <linux/acpi.h>
 #include "fault_word_test.h"
 #include "uvm_node.h"
 #include "nv_rs_kms_abi.h"
@@ -324,6 +326,17 @@ static int probe(struct pci_dev*pdev,const struct pci_device_id*id)
  struct nv_rs_vm_fault_words fault_words;
  struct nv_rs_irq_ops ops={mask,unmask,top,thread};u8 data[64],result[64];u32 value;unsigned int i,mode;bool translated;struct iommu_domain *domain;(void)id;
  memset(&t,0,sizeof(t));init_completion(&t.interrupt);CHECK(!nv_rs_pci_open(pdev,&t.pci));
+ {
+  u32 status=0xcafe;
+  u8 byte=0x5a;
+  CHECK(nv_rs_rom_acpi_read(t.pci,0,1,&byte,NULL)==-EINVAL);
+  CHECK(!nv_rs_rom_acpi_read(NULL,0,1,NULL,&status) && status==0x3d);
+  CHECK(!nv_rs_rom_acpi_read(NULL,0,4097,&byte,&status) && status==0x1f);
+  CHECK(nv_rs_rom_acpi_read(NULL,0,1,&byte,&status)==-ENODEV && status==0x1f);
+  /* EDU has no firmware ROM method. Confirm the status and preserve output. */
+  CHECK(!nv_rs_rom_acpi_read(t.pci,0,1,&byte,&status) && byte==0x5a &&
+        status==(IS_ENABLED(CONFIG_ACPI)?(ACPI_HANDLE(&pdev->dev)?0xffff:0x1f):0x56));
+ }
  CHECK(nv_rs_modeset_dma_alloc(1,0,&kms_dma)==-EINVAL);
  CHECK(nv_rs_modeset_dma_alloc(1,(64ULL<<20)+1,&kms_dma)==-EINVAL);
  CHECK(!nv_rs_modeset_dma_alloc(1,4097,&kms_dma));
