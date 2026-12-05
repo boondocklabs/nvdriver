@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 
-# Use the Rust bridge when the kernel supports this export record but cannot
+# Use the Rust bridge when Kbuild supports its export records but cannot
 # provide the Rust kernel crate. Rust's core comes from the pinned rustup target.
 ifeq ($(CONFIG_ARM64),y)
 nv_rs_modeset_target := aarch64-unknown-none-softfloat
@@ -15,6 +15,10 @@ nv_rs_modeset_target := x86_64-unknown-none
 nv_rs_modeset_flags := -Cno-redzone=yes -Ccode-model=kernel
 nv_rs_modeset_flags += $(if $(CONFIG_X86_KERNEL_IBT),-Zcf-protection=branch)
 nv_rs_modeset_flags += $(if $(filter y,$(CONFIG_RETHUNK) $(CONFIG_MITIGATION_RETHUNK)),-Zfunction-return=thunk-extern)
+endif
+
+ifeq ($(nv_rs_modeset_modern_exports),)
+nv_rs_modeset_flags += --cfg nv_rs_modeset_classic_exports
 endif
 
 nv_rs_check_imports = \

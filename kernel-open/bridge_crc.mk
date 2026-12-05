@@ -34,7 +34,7 @@ nv_rs_bridge_versions = { cat $(nv_rs_bridge_abi); \
 endif
 
 nv_rs_write_bridge_crc = \
-	exports=$$($(NM) $@ | sed -n 's/.* __export_symbol_//p'); \
+	exports=$$($(NM) $@ | sed -n 's/.* __export_symbol_//p; s/.* __ksymtab_//p'); \
 	test -n "$$exports"; \
 	versions=$$($(nv_rs_bridge_versions)); \
 	test "$$(printf '%s\n' "$$exports" | wc -l)" = \
