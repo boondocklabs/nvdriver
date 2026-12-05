@@ -26,6 +26,7 @@
 #include "dma_adapter.h"
 #include "irq_adapter.h"
 #include "thread_adapter.h"
+#include "scheduling_adapter.h"
 #include "gpu_owner.h"
 #include "event_work_adapter.h"
 #include "system_memory_bridge.h"
@@ -283,6 +284,34 @@ static void gpu_lifetime(struct nv_rs_pci *pci)
  CHECK(nv_rs_gpu_owner_pending()==0);
  gpu_cleanup_retries=nv_rs_gpu_owner_retries()-retry_before;
 }
+/* Compare the production bits to Linux predicates before restoring each state. */
+static bool scheduling_context_matches(void)
+{
+    u32 expected = (in_hardirq() ? 1 : 0) | (in_interrupt() ? 2 : 0) |
+                   (irqs_disabled() ? 4 : 0) | (in_atomic() ? 8 : 0);
+
+    return nv_rs_os_context() == expected;
+}
+
+static bool scheduling_context_transitions(void)
+{
+    unsigned long irq_flags;
+    bool process, irq_disabled, bh_disabled, preempt_disabled;
+
+    process = scheduling_context_matches();
+    local_irq_save(irq_flags);
+    irq_disabled = scheduling_context_matches();
+    local_irq_restore(irq_flags);
+    local_bh_disable();
+    bh_disabled = scheduling_context_matches();
+    local_bh_enable();
+    preempt_disable();
+    preempt_disabled = scheduling_context_matches();
+    preempt_enable();
+
+    return process && irq_disabled && bh_disabled && preempt_disabled;
+}
+
 static int mask(void *opaque)
 {
  struct test_device *t=opaque;u32 busy,pending;int e;
@@ -306,7 +335,7 @@ static unsigned int top(void *opaque,unsigned int vector)
  if(nv_rs_pci_write32_irq(t->pci,0x64,pending))return NV_RS_IRQ_NONE;
  WRITE_ONCE(t->irq_thread_context_valid,
      !nv_rs_thread_current(&context) && context.thread_id==0 && context.in_interrupt==1);
- if(vm_host_irq_services()!=4)panic("NV_RS_VM_FAIL host OS IRQ services");
+ if(!scheduling_context_matches() || vm_host_irq_services()!=4)panic("NV_RS_VM_FAIL host OS IRQ services");
  host_irq_checks+=4;
  complete(&t->interrupt);return NV_RS_IRQ_HANDLED;
 }
@@ -480,6 +509,7 @@ static int probe(struct pci_dev*pdev,const struct pci_device_id*id)
  nv_rs_modeset_dma_free(&kms_dma);
  CHECK(!nv_rs_pci_read32(t.pci,0,&value));CHECK((value&0xff)==0xed);
  CHECK(!nv_rs_pci_write32(t.pci,4,0x12345678));CHECK(!nv_rs_pci_read32(t.pci,4,&value));CHECK(value==~0x12345678U);
+ CHECK(scheduling_context_transitions());
  host_os_checks=vm_host_services();CHECK(host_os_checks==9);
  thread_state_checks=vm_thread_state();CHECK(thread_state_checks==12);
  rom_cpu_checks=vm_rom_cpu_test();CHECK(rom_cpu_checks==5);

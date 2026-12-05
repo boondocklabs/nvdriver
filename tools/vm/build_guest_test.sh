@@ -3,9 +3,10 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 OUT="$ROOT/target/vm-module"
 mkdir -p "$OUT"
-for source in pci_adapter scheduling_adapter gpu_owner memory_copy; do
+for source in pci_adapter gpu_owner memory_copy; do
  cp "$ROOT/kernel-open/nvidia/$source.c" "$ROOT/kernel-open/nvidia/$source.h" "$OUT/"
 done
+cp "$ROOT/kernel-open/nvidia/scheduling_adapter.h" "$ROOT/kernel-open/nvidia/scheduling_native.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/clock_adapter.h" "$ROOT/kernel-open/nvidia/clock_native.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/clock_store_adapter.h" "$ROOT/kernel-open/nvidia/clock_store_native.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/thread_adapter.h" "$ROOT/kernel-open/nvidia/thread_native.rs" "$OUT/"
@@ -74,8 +75,9 @@ objcopy --strip-debug --remove-section=.llvmbc --remove-section=.llvmcmd --remov
 cat > "$OUT/Makefile" <<'MAKEFILE'
 include $(src)/../../kernel-open/compat_probes.mk
 obj-m += nv_rs_edu_test.o
-nv_rs_edu_test-y := edu_adapter_test.o pci_adapter.o gsp_native.o dma_native.o irq_native.o clock_native.o modeset_dma.o p2p_native.o nano_timer_native.o event_work_native.o rom_native.o rom_acpi_native.o uvm_node.o uvm_memory_native.o uvm_dma_native.o rom_cpu_test.o scheduling_adapter.o thread_native.o thread_state_native.o rom_fw_native.o rom_fw_test.o fault_word_test.o gpu_owner.o gpu_close_fault.o memory_copy.o clock_store_native.o registry_native.o software_manager_native.o dmabuf_native.o rmapi_node.o rust_backing.o page_table_oracle.o
+nv_rs_edu_test-y := edu_adapter_test.o pci_adapter.o gsp_native.o dma_native.o irq_native.o clock_native.o modeset_dma.o p2p_native.o nano_timer_native.o event_work_native.o rom_native.o rom_acpi_native.o uvm_node.o uvm_memory_native.o uvm_dma_native.o rom_cpu_test.o scheduling_native.o thread_native.o thread_state_native.o rom_fw_native.o rom_fw_test.o fault_word_test.o gpu_owner.o gpu_close_fault.o memory_copy.o clock_store_native.o registry_native.o software_manager_native.o dmabuf_native.o rmapi_node.o rust_backing.o page_table_oracle.o
 ccflags-y += -DNV_RS_PCI_TEST_EDU -DNV_RS_ROM_FW_VM_FIXTURE -Dnv_rs_dma_context_close=nv_rs_dma_context_close_inner
+RUSTFLAGS_scheduling_native.o += --check-cfg='cfg(CONFIG_HAS_SEPARATE_PREEMPT_RESCHED_BITS, CONFIG_SMP, CONFIG_XEN_PV, CONFIG_MITIGATION_RETPOLINE, CONFIG_PREEMPT_RT)'
 RUSTFLAGS_dma_native.o += --cfg nv_rs_dma_guest --check-cfg='cfg(nv_rs_dma_guest)'
 RUSTFLAGS_rom_fw_native.o += --cfg nv_rs_rom_fw_vm_fixture --check-cfg='cfg(nv_rs_rom_fw_vm_fixture)' \
     --check-cfg='cfg(CONFIG_X86, CONFIG_HAS_DMA, CONFIG_DMA_NEED_SYNC, CONFIG_DMA_API_DEBUG)'

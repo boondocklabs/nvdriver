@@ -34,9 +34,9 @@ GPUDirect BAR1 P2P page-table metadata is now owned by a native Rust kernel obje
 
 The software manager mutex and owner tracking now live in a native kernel Rust object. Module initialization pins the global mutex before manager access, and the QEMU guest links the same object for its software manager tests. The C adapter remains solely as a host test fixture.
 
-Clock-store CPU buffers now use a native Rust KVmalloc owner with zero initialization and the same process-context requirement. The QEMU guest links that Rust object; the C source remains as an offline comparison fixture. Context classification still comes from the scheduling adapter, which has not yet been ported.
+Clock-store CPU buffers now use a native Rust KVmalloc owner with zero initialization and the same process-context requirement. The QEMU guest links that Rust object; the C source remains as an offline comparison fixture.
 
-The current-thread snapshot and CPU count adapter now use kernel Rust task and CPU APIs. Process snapshots pin CPU migration across the PID and CPU read; interrupt snapshots use thread ID zero. The QEMU guest uses this Rust object in its interrupt test, while context classification still comes from the C scheduling adapter.
+The current-thread snapshot and CPU count adapter now use kernel Rust task and CPU APIs. Process snapshots pin CPU migration across the PID and CPU read; interrupt snapshots use thread ID zero. The QEMU guest uses this Rust object in its interrupt test.
 
 The first migrated boundary is `nv_rs_copy_owned`: the Rust owner transfer
 copies `MaybeUninit<u8>` bytewise, and `nvidia/memory_copy.o` is no longer
@@ -98,6 +98,13 @@ PFNs and page-table entries, reads back the firmware over DMA, and injects a
 write-back restore failure to verify that the pages stay owned until retry.
 The former ROM firmware C adapter remains for the host comparison fixture.
 
+The x86-64 build now supplies the scheduling ABI in Rust. It reads the
+current CPU's preemption counter and interrupt flags, uses the kernel busy-delay
+primitives, and sleeps via `schedule_timeout_interruptible(1)`. The EDU guest
+compares the exported context bits with Linux's predicates in process context,
+with local IRQs disabled, with bottom halves disabled, with preemption disabled,
+and in a hard IRQ. Other architectures retain the C adapter.
+
 ## RTX 2060 passthrough baseline
 
 Acer passed an RTX 2060 (TU106, 10de:1f08) through to a QEMU/KVM guest running
@@ -143,6 +150,9 @@ checks in `vfio-rom` with module SHA-256
 Both EDU guests passed 947 ROM assertions, including 12,305 DMA readback bytes
 and one injected write-back restoration retry. The RTX 2060 run used
 `--rombar-off` and covered compute and teardown.
+The scheduling port repeated the UVM file, CUDA and 64-page managed-memory
+checks in `vfio-scheduling` with module SHA-256
+`2bdfcca1bc6c32190098ee2c060f46df1684dd47343be2b1bda1888e2ecbed6c`.
 Display, fan operation and sustained load still require separate tests.
 
 ## Migration order
