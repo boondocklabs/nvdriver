@@ -14,6 +14,7 @@
 
 #include <drm/drm.h>
 #include <drm/drm_mode.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <linux/ioctl.h>
 #include <stdint.h>
@@ -830,105 +831,103 @@ static int check_unique_id(int fd, const char *drm_path, struct smoke_result *r)
 	return (p2.id != 0 && p2.id != p1a.id);
 }
 
-static int check_modeset_ioctl(const char *override_path, uint32_t gpu_id,
-			       struct smoke_result *r)
+static int check_modeset_ioctl(int drm_fd, const char *override_path,
+                               uint32_t gpu_id, struct smoke_result *r)
 {
-	const char *candidates[3];
-	size_t n = 0;
-	size_t i;
-	int ms_fd = -1;
-	uint8_t payload[64];
-	struct nv_rs_nvkms_ioctl_params req;
-	int ok = 0;
+	const char *candidates[2] = { "/dev/nvidia-rs-modeset", "/dev/nvidia-modeset" };
+	struct drm_nvidia_gem_alloc_nvkms_memory_params alloc = { 0 };
+	struct drm_prime_handle prime = { .fd = -1, .flags = DRM_CLOEXEC | DRM_RDWR };
+	struct nv_rs_nvkms_ioctl_params req = { 0 };
+	uint8_t alloc_dev[1512] = { 0 };
+	uint8_t reg_surf[152] = { 0 };
+	uint32_t unreg_surf[4] = { 0 };
+	uint32_t free_dev[2] = { 0 };
+	const uint32_t width = 64, height = 64, pitch = 256;
+	const uint32_t pitch_layout = 1, argb8888 = 4;
+	const uint64_t size = (uint64_t)pitch * height;
+	uint32_t status = UINT32_MAX, device = 0, surface = 0;
+	int ms_fd = -1, ok = 0;
+	size_t count = 2;
 
 	if (override_path && override_path[0] != '\0') {
-		candidates[n++] = override_path;
-	} else {
-		candidates[n++] = "/dev/nvidia-rs-modeset";
-		candidates[n++] = "/dev/nvidia-modeset";
+		candidates[0] = override_path;
+		count = 1;
 	}
-
-	for (i = 0; i < n; i++) {
+	for (size_t i = 0; i < count; i++) {
 		ms_fd = open(candidates[i], O_RDWR | O_CLOEXEC);
 		if (ms_fd >= 0) {
-			strncpy(r->modeset_path, candidates[i],
-				sizeof(r->modeset_path) - 1);
-			r->modeset_path[sizeof(r->modeset_path) - 1] = '\0';
+			snprintf(r->modeset_path, sizeof(r->modeset_path), "%s", candidates[i]);
 			break;
 		}
 	}
 	if (ms_fd < 0)
 		return 0;
 
-	/* Real 580.178.04 NVKMS AllocDevice (cmd 0, 1512 B): versionString @ +0x00,
-	 * gpu_id @ +0x28; expects status == 1 @ +0x274 and deviceHandle != 0 @ +0x278. */
-	{
-		uint8_t alloc_dev[1512];
-		uint8_t reg_surf[152];
-		uint8_t free_dev[8];
-		uint32_t status_out = 0, dev_handle = 0, surf_handle = 0;
-
-		memset(alloc_dev, 0, sizeof(alloc_dev));
-		memcpy(alloc_dev, "580.178.04", 11);
-		memcpy(alloc_dev + 0x28, &gpu_id, sizeof(gpu_id));
-
-		memset(&req, 0, sizeof(req));
-		req.cmd = 0;
-		req.size = sizeof(alloc_dev);
-		req.address = (uint64_t)(uintptr_t)alloc_dev;
-		if (ioctl(ms_fd, NVKMS_IOCTL_IOWR, &req) != 0)
-			goto out_close;
-		memcpy(&status_out, alloc_dev + 0x274, 4);
-		memcpy(&dev_handle, alloc_dev + 0x278, 4);
-		if (status_out != 1 || dev_handle == 0)
-			goto out_close;
-
-		/* NVKMS RegisterSurface (cmd 17, 152 B) -> non-zero handle @ +0x90. */
-		memset(reg_surf, 0, sizeof(reg_surf));
-		memcpy(reg_surf, &dev_handle, 4);
-		memset(&req, 0, sizeof(req));
-		req.cmd = 17;
-		req.size = sizeof(reg_surf);
-		req.address = (uint64_t)(uintptr_t)reg_surf;
-		if (ioctl(ms_fd, NVKMS_IOCTL_IOWR, &req) != 0)
-			goto out_close;
-		memcpy(&surf_handle, reg_surf + 0x90, 4);
-		if (surf_handle == 0)
-			goto out_close;
-
-		/* NVKMS FreeDevice (cmd 1, 8 B). */
-		memset(free_dev, 0, sizeof(free_dev));
-		memcpy(free_dev, &dev_handle, 4);
-		memset(&req, 0, sizeof(req));
-		req.cmd = 1;
-		req.size = sizeof(free_dev);
-		req.address = (uint64_t)(uintptr_t)free_dev;
-		if (ioctl(ms_fd, NVKMS_IOCTL_IOWR, &req) != 0)
-			goto out_close;
-	}
-
-	/* Also keep coverage of compact payload layout. */
-	memset(payload, 0, sizeof(payload));
-	memcpy(payload, &gpu_id, sizeof(gpu_id));
-
-	memset(&req, 0, sizeof(req));
+	/* Allocate a device using its 32-byte version field and full reply. */
+	memcpy(alloc_dev, "580.178.04", sizeof("580.178.04"));
+	memcpy(alloc_dev + 32, &gpu_id, sizeof(gpu_id));
+	memcpy(alloc_dev + 624, &status, sizeof(status));
 	req.cmd = 0;
-	req.size = sizeof(payload);
-	req.address = (uint64_t)(uintptr_t)payload;
+	req.size = sizeof(alloc_dev);
+	req.address = (uint64_t)(uintptr_t)alloc_dev;
 	if (ioctl(ms_fd, NVKMS_IOCTL_IOWR, &req) != 0)
-		goto out_close;
+		goto out;
+	memcpy(&status, alloc_dev + 624, sizeof(status));
+	memcpy(&device, alloc_dev + 628, sizeof(device));
+	if (status != 0 || device == 0)
+		goto out;
 
-	memset(&req, 0, sizeof(req));
+	alloc.memory_size = size;
+	if (ioctl(drm_fd, DRM_IOCTL_NVIDIA_GEM_ALLOC_NVKMS_MEMORY, &alloc) != 0)
+		goto out;
+	prime.handle = alloc.handle;
+	if (ioctl(drm_fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &prime) != 0 || prime.fd < 0)
+		goto out;
+
+	/* Register a single-plane, pitch-linear surface backed by the DMA-BUF. */
+	memcpy(reg_surf, &device, sizeof(device));
+	reg_surf[4] = 1;
+	memcpy(reg_surf + 16, &prime.fd, sizeof(prime.fd));
+	memcpy(reg_surf + 32, &pitch, sizeof(pitch));
+	memcpy(reg_surf + 40, &size, sizeof(size));
+	memcpy(reg_surf + 112, &width, sizeof(width));
+	memcpy(reg_surf + 116, &height, sizeof(height));
+	memcpy(reg_surf + 120, &pitch_layout, sizeof(pitch_layout));
+	memcpy(reg_surf + 124, &argb8888, sizeof(argb8888));
+	req.cmd = 17;
+	req.size = sizeof(reg_surf);
+	req.address = (uint64_t)(uintptr_t)reg_surf;
+	if (ioctl(ms_fd, NVKMS_IOCTL_IOWR, &req) != 0)
+		goto out;
+	memcpy(&surface, reg_surf + 144, sizeof(surface));
+	if (surface == 0)
+		goto out;
+
+	unreg_surf[0] = device;
+	unreg_surf[1] = surface;
+	req.cmd = 18;
+	req.size = sizeof(unreg_surf);
+	req.address = (uint64_t)(uintptr_t)unreg_surf;
+	if (ioctl(ms_fd, NVKMS_IOCTL_IOWR, &req) != 0)
+		goto out;
+
+	free_dev[0] = device;
 	req.cmd = 1;
-	req.size = sizeof(payload);
-	req.address = (uint64_t)(uintptr_t)payload;
+	req.size = sizeof(free_dev);
+	req.address = (uint64_t)(uintptr_t)free_dev;
 	if (ioctl(ms_fd, NVKMS_IOCTL_IOWR, &req) != 0)
-		goto out_close;
+		goto out;
 
-	ok = 1;
+	req.cmd = 0;
+	req.size = 64;
+	req.address = (uint64_t)(uintptr_t)alloc_dev;
+	ok = ioctl(ms_fd, NVKMS_IOCTL_IOWR, &req) == -1 && errno == EINVAL;
 
-out_close:
+out:
 	close(ms_fd);
+	if (prime.fd >= 0)
+		close(prime.fd);
+	gem_close(drm_fd, alloc.handle);
 	return ok;
 }
 
@@ -960,10 +959,9 @@ int main(int argc, char **argv)
 		r.dpy_conn_roundtrip = check_dpy_conn_roundtrip(fd, &r);
 		r.crtc_crc32 = check_crtc_crc32(fd, &r);
 		r.unique_id = check_unique_id(fd, drm_path, &r);
+		r.modeset_ioctl = check_modeset_ioctl(fd, ms_override, r.gpu_id, &r);
 		close(fd);
 	}
-
-	r.modeset_ioctl = check_modeset_ioctl(ms_override, r.gpu_id, &r);
 
 	passed = (r.open_drm &&
 		  r.version &&
