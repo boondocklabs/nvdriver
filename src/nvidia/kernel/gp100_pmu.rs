@@ -3384,12 +3384,13 @@ impl Rtos {
         self.clock_limit = khz;
     }
 
-    /// The GPC clock of the rung held (kHz of the doubled clock; None: not holding).
-    pub(crate) fn held_khz(&self) -> Option<u32> {
+    /// The clocks of the rung held (kHz of the doubled clocks, `DOMAINS` order: GPC2, XBAR2,
+    /// LTC2, SYS2; None: not holding).
+    pub(crate) fn held_clocks(&self) -> Option<[u32; 4]> {
         if !self.holding {
             return None;
         }
-        self.held_point().map(|point| point.clocks[0])
+        self.held_point().map(|point| point.clocks)
     }
 
     /// Runtime tick while holding (process context, the node lock held, about once a second):

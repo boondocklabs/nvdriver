@@ -572,3 +572,24 @@ fn the_way_back_from_every_limit_move_down_passes_the_checks() {
         }
     }
 }
+
+/// The default flag (input word 0x24 = 1): word 0 0xff, the flag kept, the default clock.
+#[test]
+fn the_default_control_carries_the_default_clock() {
+    let mut control = vec![0u8; CONTROL_BYTES];
+    control[DEFAULT_FLAG_OFFSET] = 1;
+    assert!(vpstates_control(&mut control, 2227));
+    let word = |offset: usize| u32::from_le_bytes(control[offset..offset + 4].try_into().unwrap());
+    assert_eq!(
+        (word(0), word(4), word(DEFAULT_FLAG_OFFSET)),
+        (DEFAULT_VERSION, MASK, 1)
+    );
+    let gpc = u16::from_le_bytes([control[APP_CLOCK_OFFSET], control[APP_CLOCK_OFFSET + 1]]);
+    assert_eq!(gpc, DEFAULT_MHZ2);
+    // Any other value there is the plain control.
+    let mut plain = vec![0u8; CONTROL_BYTES];
+    plain[DEFAULT_FLAG_OFFSET] = 2;
+    assert!(vpstates_control(&mut plain, 2227));
+    assert_eq!(plain[0..4], VERSION.to_le_bytes());
+    assert_eq!(plain[DEFAULT_FLAG_OFFSET], 0);
+}

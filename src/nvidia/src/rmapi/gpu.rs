@@ -2519,9 +2519,6 @@ pub struct GpuFacts {
     /// (fuse words at BAR0 0x21344, low 32 bits, and 0x21358, high 16 bits); `None` while
     /// unread.
     pub gp100_pdi: Option<u64>,
-    /// GP100: the P0 GPC and video maxima from the VBIOS P-state table
-    /// (`nvml_ctrl::read_prom_gp100_p0_max_khz`); `None` while unread.
-    pub gp100_max_clocks: crate::rmapi::nvml_ctrl::Gp100MaxClocks,
     /// GP100: true while the clock plan holds a point on this card (set by the runtime's hold
     /// tick); then the vpstate controls behind `nvidia-smi -ac` / `-rac` are answered as
     /// NVIDIA's driver answers them (`gp100_app_clock`). False: the answers of a card without
@@ -2791,10 +2788,6 @@ impl GpuFacts {
             vbios_chip_sku: [0; 4],
             gp100_inforom: None,
             gp100_pdi: None,
-            gp100_max_clocks: crate::rmapi::nvml_ctrl::Gp100MaxClocks {
-                gpc_khz: None,
-                video_khz: None,
-            },
             gp100_plan: false,
             gp100_app_clock: crate::gpu::gp100_app_clock::AppClock::DEFAULT,
             vbios_ecc_capable: None,
@@ -7840,7 +7833,24 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PERF_GET_PERF_DECREASE_INFO_A014 => {
                 crate::rmapi::nvml_ctrl::perf_get_perf_decrease_info_a014(params)
             }
+            // GP100: NVIDIA's answer (`gp100_clock_domains::PSTATES_A060_WORDS`).
+            CMD_PERF_GET_PSTATES20_BOOST if gpu.is_gp100() => {
+                if crate::gpu::gp100_clock_domains::pstates_a060(params) {
+                    status::OK
+                } else {
+                    status::INVALID_PARAM_STRUCT
+                }
+            }
             CMD_PERF_GET_PSTATES20_BOOST => crate::rmapi::nvml_ctrl::perf_pstates20_boost(params),
+            // GP100: NVIDIA's clock units (`gp100_clock_domains::units_info`), which NVML reads
+            // on the way to `-ac` and for the supported clocks; nothing is sampled from them.
+            ctrl_ext4::CMD_CLK_90B0 if gpu.is_gp100() => {
+                if crate::gpu::gp100_clock_domains::units_info(params) {
+                    status::OK
+                } else {
+                    status::INVALID_PARAM_STRUCT
+                }
+            }
             CMD_PERF_GET_CLOCKS_THROTTLE_REASONS_COUNTERS => {
                 crate::rmapi::nvml_ctrl::perf_clocks_throttle_reasons_counters(params)
             }
@@ -7901,19 +7911,22 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_PERF_VPSTATES_GET_INFO => crate::rmapi::nvml_ctrl::perf_vpstates_info(params),
             CMD_PERF_VPSTATES_GET_CONTROL => crate::rmapi::nvml_ctrl::perf_vpstates_control(params),
+            // GP100: NVIDIA's P0 clocks in the doubled domains (`gp100_clock_domains`), the
+            // same on both P100s: "Max Clocks" 1328 / 1328 / 715 / 1328 and the range of the
+            // supported graphics clocks.
             CMD_PERF_PSTATES_GET_INFO if gpu.is_gp100() => {
-                crate::rmapi::nvml_ctrl::perf_pstates_info_gp100(
-                    gpu.live_mclk_khz,
-                    gpu.gp100_max_clocks,
-                    params,
-                )
+                if crate::gpu::gp100_clock_domains::pstates_info(params) {
+                    status::OK
+                } else {
+                    status::INVALID_PARAM_STRUCT
+                }
             }
             CMD_PERF_PSTATES_GET_STATUS if gpu.is_gp100() => {
-                crate::rmapi::nvml_ctrl::perf_pstates_status_gp100(
-                    gpu.live_mclk_khz,
-                    gpu.gp100_max_clocks,
-                    params,
-                )
+                if crate::gpu::gp100_clock_domains::pstates_status(params) {
+                    status::OK
+                } else {
+                    status::INVALID_PARAM_STRUCT
+                }
             }
             CMD_PERF_PSTATES_GET_INFO => {
                 crate::rmapi::nvml_ctrl::perf_pstates_info_with_mclk(None, params)

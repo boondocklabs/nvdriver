@@ -2032,21 +2032,25 @@ pub(crate) unsafe fn gp100_clock_limit(pci: *mut core::ffi::c_void) -> Option<u3
 }
 
 /// GP100 clock plan: `plan` true while the runtime's hold runs (the vpstate controls are then
-/// answered and their limit followed), `held_khz` the held rung's GPC clock (kHz of the doubled
-/// clock), which nvidia-smi shows halved as the graphics and SM clock; None: not known (N/A).
-/// The caller holds the RM API node's lock (or the API lock before the first client).
+/// answered and their limit followed), `held` the held rung's clocks (kHz of the doubled
+/// clocks, GPC2, XBAR2, LTC2, SYS2), which nvidia-smi shows halved (graphics and SM from GPC2,
+/// video from SYS2); None: not known (N/A). The caller holds the RM API node's lock (or the
+/// API lock before the first client).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn gp100_plan_state(
     pci: *mut core::ffi::c_void,
     plan: bool,
-    held_khz: Option<u32>,
+    held: Option<[u32; 4]>,
 ) {
     unsafe {
         let Some(facts) = facts_of(pci) else {
             return;
         };
         facts.gp100_plan = plan;
-        facts.live_gpc_khz = held_khz.map_or(0, nv_rs_core::gpu::gp100_app_clock::shown_khz);
+        let [gpc, xbar, sys] = nv_rs_core::gpu::gp100_clock_domains::shown_clocks(held);
+        facts.live_gpc_khz = gpc;
+        facts.live_xbar_khz = xbar;
+        facts.live_sys_khz = sys;
     }
 }
 
@@ -2349,13 +2353,6 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 }
                 facts.gp100_pdi =
                     nv_rs_core::rmapi::gpu::gp100_pdi_from_fuses(rd(0x2_1344), rd(0x2_1358));
-                {
-                    use nv_rs_core::rmapi::nvml_ctrl as nvml;
-                    facts.gp100_max_clocks = nvml::Gp100MaxClocks {
-                        gpc_khz: nvml::read_prom_gp100_gpc_max_khz(&rd),
-                        video_khz: nvml::read_prom_gp100_p0_max_khz(&rd, nvml::GP100_VIDEO_DOMAIN),
-                    };
-                }
             }
             if profile.id.is_pascal() {
                 let ecc_ctl = rd(0x9a_050c);
@@ -2475,6 +2472,8 @@ pub(crate) unsafe fn deactivate_runtime_checked(
                     if facts.is_gp100() {
                         facts.gp100_plan = false;
                         facts.live_gpc_khz = 0;
+                        facts.live_xbar_khz = 0;
+                        facts.live_sys_khz = 0;
                     }
                     if gp107 {
                         facts.gr_fs = None;
