@@ -155,6 +155,53 @@ fn cold_reset_values_pass_by_rule() {
 }
 
 #[test]
+fn memory_side_words_pass_after_our_cold_start() {
+    // Both cards after our own cold start (2026-12-05, read-only): BLCG words 0, SLCG words with
+    // every sub-unit clock running. The hub and crossbar SLCG words are not in nvgpu's lists.
+    let cold = [
+        (0x100d10, 0),
+        (0x100d30, 0),
+        (0x100d3c, 0),
+        (0x100d48, 0),
+        (0x100c98, 0),
+        (0x1facb0, 0),
+        (0x17e030, 0),
+        (0x17e040, 0),
+        (0x17e3e0, 0),
+        (0x17e3c8, 0),
+        (0x100d14, 0xffff_fffe),
+        (0x100c9c, 0x1fe),
+        (0x1facb4, 0x1fe),
+        (0x17e050, 0xffff_fffe),
+        (0x17e35c, 0xffff_fffe),
+        (0x13c824, 0x7fff_fffe),
+        (0x13dc08, 0xffff_fffe),
+        (0x13c924, 0x7fff_fffe),
+        (0x13cbe4, 0x1fff_fffe),
+        (0x13c820, 0),
+        (0x13dc04, 0),
+        (0x13c920, 0),
+        (0x13cbe0, 0),
+    ];
+    let mut card = Card::ours();
+    let readable = TABLE
+        .iter()
+        .filter(|e| e.group == GROUP_MEM && e.read_at != 0)
+        .count();
+    assert_eq!(readable, cold.len());
+    for (register, value) in cold {
+        card.regs.insert(register, value);
+    }
+    let out = apply(&mut card, GROUP_MEM).unwrap();
+    assert_eq!(out.refused, 0);
+    assert_eq!(out.written, GROUP_MEM);
+    // A bit outside the cold value still refuses the group.
+    let mut card = Card::ours();
+    card.regs.insert(0x1facb4, 0x200);
+    assert_eq!(apply(&mut card, GROUP_MEM).unwrap().refused, GROUP_MEM);
+}
+
+#[test]
 fn unexpected_value_refuses_only_its_group() {
     let mut card = Card::ours();
     // An SLCG word with a bit outside nvgpu's disable mask and not recorded anywhere.

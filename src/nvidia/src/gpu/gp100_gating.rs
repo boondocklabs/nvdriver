@@ -29,7 +29,8 @@
 //!
 //! **Checks.** Each readable word must hold, before any write of its group: NVIDIA's value, the
 //! value our driver was recorded with (card 09, 2026-12-04), 0 for a BLCG word, or for an SLCG
-//! word a value whose set bits all lie in nvgpu's disable mask. A sentinel (`0xbad.....`) never
+//! word a value whose set bits all lie in nvgpu's disable mask (for the four hub and crossbar SLCG
+//! words nvgpu does not list: in the value they read after a cold start). A sentinel (`0xbad.....`) never
 //! passes. One word that fails refuses its whole group (nothing of it written); other groups go on.
 //! After the writes each readable word is read again and compared with what NVIDIA's driver
 //! reads there (some written bits read back 0, e.g. bit 15 of every BLCG word).
@@ -109,7 +110,10 @@ pub struct Entry {
     pub stock_read: u32,
     /// Read there under our driver (card 09, after NVIDIA's driver had the card).
     pub ours_read: u32,
-    /// nvgpu's disable value (`gp106_gating_reglist.c`), when nvgpu lists the word.
+    /// nvgpu's disable value (`gp106_gating_reglist.c`), when nvgpu lists the word. For the four
+    /// hub and crossbar SLCG words nvgpu does not list (`0x1facb4`, `0x13c824`, `0x13dc08`,
+    /// `0x13c924`): the value both cards read after our own cold start (every sub-unit clock
+    /// running, 2026-12-05), used the same way.
     pub disable: Option<u32>,
     pub kind: Kind,
 }
@@ -163,13 +167,13 @@ pub const TABLE: &[Entry] = &[
     e(MEM, 0x17e3c8, 0x00000044, 0x17e3c8, 0x00000044, 0x00000044, 0x00000000, Kind::Block), // blcg_ltc
     e(MEM, 0x100d14, 0x00000000, 0x100d14, 0x00000000, 0x00000000, 0xfffffffe, Kind::Second), // slcg_fb
     e(MEM, 0x100c9c, 0x00000000, 0x100c9c, 0x00000000, 0x00000000, 0x000001fe, Kind::Second), // slcg_fb
-    e(MEM, 0x1facb4, 0x00000000, 0x1facb4, 0x00000000, 0x00000000, NONE, Kind::Second), // hshub
+    e(MEM, 0x1facb4, 0x00000000, 0x1facb4, 0x00000000, 0x00000000, 0x000001fe, Kind::Second), // hshub (cold read)
     e(MEM, 0x17e050, 0x00000000, 0x17e050, 0x00000000, 0x00000000, 0xfffffffe, Kind::Second), // slcg_ltc
     e(MEM, 0x17e35c, 0x00000000, 0x17e35c, 0x00000000, 0x00000000, 0xfffffffe, Kind::Second), // slcg_ltc
     e(FBPA, 0x9a0280, 0x00000000, NO_READ, 0, 0, NONE, Kind::Second), // fbpa_bcast
-    e(MEM, 0x13c824, 0x00000000, 0x13c824, 0x00000000, 0x00000000, NONE, Kind::Second), // xbar
-    e(MEM, 0x13dc08, 0x00000000, 0x13dc08, 0x00000000, 0x00000000, NONE, Kind::Second), // xbar
-    e(MEM, 0x13c924, 0x00000000, 0x13c924, 0x00000000, 0x00000000, NONE, Kind::Second), // xbar
+    e(MEM, 0x13c824, 0x00000000, 0x13c824, 0x00000000, 0x00000000, 0x7ffffffe, Kind::Second), // xbar (cold read)
+    e(MEM, 0x13dc08, 0x00000000, 0x13dc08, 0x00000000, 0x00000000, 0xfffffffe, Kind::Second), // xbar (cold read)
+    e(MEM, 0x13c924, 0x00000000, 0x13c924, 0x00000000, 0x00000000, 0x7ffffffe, Kind::Second), // xbar (cold read)
     e(MEM, 0x13cbe4, 0x00000000, 0x13cbe4, 0x00000000, 0x1ffffffe, 0x1ffffffe, Kind::Second), // slcg_xbar
     e(HOST, 0x001c00, 0x00000042, 0x001c00, 0x00000042, 0x00000042, 0x00000000, Kind::Block), // blcg_bus
     e(HOST, 0x001c04, 0x00000000, 0x001c04, 0x00000000, 0x00000000, 0x000003fe, Kind::Second), // slcg_bus
