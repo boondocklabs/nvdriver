@@ -9,6 +9,8 @@ use std::{vec, vec::Vec};
 
 const CARD_0A: Option<(u16, u8, u8, u8)> = Some((0, 0x0a, 0, 0));
 const CARD_09: Option<(u16, u8, u8, u8)> = Some((0, 0x09, 0, 0));
+/// Tesla P100 PCIe 16 GB, the board the ladders were made on.
+const P100_16GB: (u16, u16) = (0x10de, 0x15f8);
 const ALL_AUTO: Settings = Settings {
     rtos: AUTO,
     step: AUTO,
@@ -56,7 +58,7 @@ fn check(
     plan_top: u32,
     file: Result<&[u8], i32>,
 ) -> Result<(), Refusal> {
-    check_card(address, plan_top)?;
+    check_card(address, P100_16GB, plan_top)?;
     check_image(file)
 }
 
@@ -159,7 +161,7 @@ fn auto_without_valid_file_is_no_plan() {
     }
     // A function other than 0 at a card's bus has no plan either.
     assert_eq!(
-        check_card(Some((0, 0x0a, 0, 1)), 0),
+        check_card(Some((0, 0x0a, 0, 1)), P100_16GB, 0),
         Err(Refusal::new(Why::Card, 0x0a01))
     );
     // A refused gp100_pmu_plan_top: no plan (with the four given it sends nothing either).
@@ -173,7 +175,7 @@ fn auto_without_valid_file_is_no_plan() {
 fn card_checked_first() {
     let requested = Cell::new(false);
     let choice = choose(ALL_AUTO, || {
-        check_card(Some((0, 0x0b, 0, 0)), 0)?;
+        check_card(Some((0, 0x0b, 0, 0)), P100_16GB, 0)?;
         requested.set(true);
         check_image(Err(-2))
     });
@@ -222,4 +224,29 @@ fn explicit_zero_is_off_with_valid_file() {
 fn record_header_size_is_the_builders() {
     // `image` writes four header bytes and four words per record.
     assert_eq!(RECORD_HEADER_BYTES, 4 + 4 * 4);
+}
+
+/// Another board at either ladder address (the 12 GB PCIe board, the SXM2 module, unreadable
+/// ids): no plan, before the file is requested; ours passes.
+#[test]
+fn other_boards_get_no_plan() {
+    for (ids, detail) in [
+        ((0x10de, 0x15f7), 0x10de_15f7),
+        ((0x10de, 0x15f9), 0x10de_15f9),
+        ((0, 0), 0),
+    ] {
+        for card in [CARD_0A, CARD_09] {
+            let requested = Cell::new(false);
+            let choice = choose(ALL_AUTO, || {
+                check_card(card, ids, 0)?;
+                requested.set(true);
+                check_image(Err(-2))
+            });
+            assert_eq!(choice, Choice::Boot(Refusal::new(Why::Board, detail)));
+            assert_eq!(choice.settings(), Settings::OFF);
+            assert!(!requested.get());
+        }
+    }
+    assert_eq!(check_card(CARD_0A, P100_16GB, 0), Ok(()));
+    assert_eq!(check_card(CARD_09, P100_16GB, 0), Ok(()));
 }

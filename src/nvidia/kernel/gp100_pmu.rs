@@ -98,6 +98,7 @@ unsafe extern "C" {
         dev: *mut u8,
         func: *mut u8,
     ) -> bool;
+    fn nv_rs_pci_ids(pci: *mut c_void) -> u32;
 }
 
 /// Bring-up notes of the GP100 PMU RTOS path.
@@ -312,7 +313,9 @@ pub(crate) mod note {
     /// At the end: requests sent, the stock index of the last one, 1 if the step completed.
     pub const REPLAY_SUMMARY: u32 = 0x4c47_03ac;
     /// The step was not started or stopped before a request: reason (1 transport not ready,
-    /// 2 no image, 3 image refused, 4 request not buildable), then the detail.
+    /// 2 no image, 3 image refused, 4 request not buildable, 5 the card is not one the ladders
+    /// were made for: 1 board, 2 address, 3 no evaluation, 4 a shared word, 5 a rail limit),
+    /// then the detail.
     pub const REPLAY_REFUSED: u32 = 0x4c47_03ad;
     /// After a copy-out (#39, #42): CRC32 of the whole member region, then its non-zero words.
     pub const REPLAY_READBACK: u32 = 0x4c47_03ae;
@@ -897,13 +900,20 @@ pub(crate) unsafe fn choose_plan(pci: *mut c_void) -> (Choice, u8) {
     let choice = plan_default::choose(given_settings(), || {
         let known = unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) };
         let address = known.then_some((domain, bus, dev, func));
-        plan_default::check_card(address, unsafe { nv_rs_gp100_pmu_plan_top() })?;
+        let plan_top = unsafe { nv_rs_gp100_pmu_plan_top() };
+        plan_default::check_card(address, pci_ids(pci), plan_top)?;
         let mut name = [0u8; gp100_replay::IMAGE_NAME_BYTES];
         let used = gp100_replay::image_name(bus, &mut name);
         let file = unsafe { FirmwareBytes::request_nowarn(pci, &name[..used]) };
         plan_default::check_image(file.as_ref().map(FirmwareBytes::bytes).map_err(|e| *e))
     });
     (choice, bus)
+}
+
+/// The card's PCI (vendor, device); (0, 0) when they could not be read.
+fn pci_ids(pci: *mut c_void) -> (u16, u16) {
+    let ids = unsafe { nv_rs_pci_ids(pci) };
+    ((ids >> 16) as u16, ids as u16)
 }
 
 /// The devices whose bring-up runs the plan by the automatic choice (`plan_settings`), marked by
@@ -1166,8 +1176,12 @@ impl RtosStorage {
         let settings = plan_settings(pci);
         let perf = Perf::from_parameter(settings.perf);
         let plan_top_parameter = unsafe { nv_rs_gp100_pmu_plan_top() };
+        // Only on the board the ladders were made on; the card's own data is checked before
+        // the first voltage request (`Rtos::ladder_refused`).
+        let (vendor, device) = pci_ids(pci);
+        let board = ladder::ladder_board(vendor, device);
         let plan = match (perf, PlanTop::from_parameter(plan_top_parameter)) {
-            (Some(Perf::UntilTeardown | Perf::TimeLimit), Some(top)) if known => {
+            (Some(Perf::UntilTeardown | Perf::TimeLimit), Some(top)) if known && board => {
                 ladder::plan(domain, bus, dev, func, top)
             }
             _ => None,
@@ -2347,6 +2361,7 @@ impl Rtos {
         let mut mask = None;
         let mut last = 0u32;
         let mut readback = [0u32; point::RAILS];
+        let mut evaluated = None;
         for request in gp100_replay::plan().iter().filter(|request| steps.sends(request)) {
             let stock = u32::from(request.stock);
             note(
@@ -2406,9 +2421,12 @@ impl Rtos {
                     readback[usize::from(request.stock - 21)] = microvolts;
                 }
                 41 => {
-                    for index in 0..6 {
-                        note(pci, note::REPLAY_VALUE, word_at(built, 0x10 + 4 * index));
+                    let mut words = [0u32; ladder::EVALUATED_WORDS];
+                    for (index, word) in words.iter_mut().enumerate() {
+                        *word = word_at(built, 0x10 + 4 * index);
+                        note(pci, note::REPLAY_VALUE, *word);
                     }
+                    evaluated = Some(words);
                 }
                 _ => {}
             }
@@ -2420,6 +2438,11 @@ impl Rtos {
         note(pci, note::REPLAY_SUMMARY, summary.sent);
         note(pci, note::REPLAY_SUMMARY, last);
         note(pci, note::REPLAY_SUMMARY, u32::from(completed));
+        // Every step that sends a voltage or clock request (a point) first checks that the
+        // ladders, first points and limits at this address were made for this card.
+        if completed && steps.point != 0 && self.ladder_refused(evaluated) {
+            return Ok(false);
+        }
         match SubStep::from_u8(steps.point) {
             Some(sub) if completed => {
                 self.operating_point(aperture, transport, sub, readback, buffer)
@@ -2429,6 +2452,45 @@ impl Rtos {
             }
             _ => Ok(completed),
         }
+    }
+
+    /// Whether the card is refused for the per-card values (`gp100_ladder::ladder_fits`: the
+    /// board, a ladder at the address, the rail limits NVIDIA's firmware evaluated for it in
+    /// #41). Refused: one note (`REPLAY_REFUSED` 5, the code), one kernel warning, and nothing
+    /// is sent, so the card keeps its boot clocks and boot voltage. A card that fits gets no
+    /// note.
+    fn ladder_refused(&self, evaluated: Option<[u32; ladder::EVALUATED_WORDS]>) -> bool {
+        let pci = self.pci;
+        let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
+        let known = unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) };
+        let address = if known {
+            (domain, bus, dev, func)
+        } else {
+            (u16::MAX, 0, 0, 0)
+        };
+        let (vendor, device) = pci_ids(pci);
+        let Err(refusal) = ladder::ladder_fits(vendor, device, address, evaluated) else {
+            return false;
+        };
+        let (code, event, a, b, c) = match refusal {
+            ladder::NotThisCard::Board { vendor, device } => {
+                let ids = u32::from(vendor) << 16 | u32::from(device);
+                (1, 6, ids, 0, 0)
+            }
+            ladder::NotThisCard::Address => (2, 8, 2, 0, 0),
+            ladder::NotThisCard::Unevaluated => (3, 8, 3, 0, 0),
+            ladder::NotThisCard::Same { index, uv } => (4, 8, 4 << 8 | u32::from(index), uv, 0),
+            ladder::NotThisCard::Limit {
+                rail,
+                uv,
+                low_uv,
+                high_uv,
+            } => (5, 7, u32::from(rail) << 24 | uv & 0xff_ffff, low_uv, high_uv),
+        };
+        note(pci, note::REPLAY_REFUSED, 5);
+        note(pci, note::REPLAY_REFUSED, code);
+        unsafe { nv_rs_gp100_limit_log(pci, event, a, b, c) };
+        true
     }
 
     /// Step 3.4 sub-step `sub` after step 9's requests (`gp100_operating_point`), `readback` the
@@ -2852,7 +2914,8 @@ impl Rtos {
     fn card_ladder(&self) -> Option<&'static [Rung]> {
         let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
         let known = unsafe { nv_rs_pci_bdf(self.pci, &mut domain, &mut bus, &mut dev, &mut func) };
-        if !known {
+        let (vendor, device) = pci_ids(self.pci);
+        if !known || !ladder::ladder_board(vendor, device) {
             return None;
         }
         ladder::ladder(domain, bus, dev, func)

@@ -327,6 +327,108 @@ pub fn outer_limit_uv(domain: u16, bus: u8, device: u8, function: u8) -> Option<
     }
 }
 
+/// The board both ladders were made on: Tesla P100 PCIe 16 GB (PCI 10de:15f8). The ladders, the
+/// first points and the outer limits are NVIDIA's own values on two such cards; a card of any
+/// other board gets none of them.
+pub const LADDER_VENDOR: u16 = 0x10de;
+pub const LADDER_DEVICE: u16 = 0x15f8;
+
+/// True for the board the ladders were made on (`LADDER_VENDOR`:`LADDER_DEVICE`).
+pub const fn ladder_board(vendor: u16, device: u16) -> bool {
+    vendor == LADDER_VENDOR && device == LADDER_DEVICE
+}
+
+/// The rail limit evaluation (stock #41, `gp100_replay`): six words, µV, that NVIDIA's PMU
+/// firmware computes for the card it runs on from that card's own VBIOS and fuses, before any
+/// voltage or clock request. Per rail (rail 0, then rail 1) three words: the first and the last
+/// are the same on both cards (`EVALUATED_SAME_UV`); the middle one is the card's own, about
+/// 32 mV apart between the two cards (`evaluated_range`). It is a voltage, shared by every chip
+/// of the same speed class, not an identity.
+pub const EVALUATED_WORDS: usize = 6;
+pub const EVALUATED_SAME_UV: [u32; 2] = [1_068_750, 1_125_000];
+/// How far the card's own word may lie outside the range recorded on the ladder's card, each
+/// way (it moved 3.7 mV between the recorded starts, likely with temperature).
+pub const EVALUATED_TOLERANCE_UV: u32 = 2 * STEP_UV;
+
+/// The card's own evaluated word (the middle one) per rail, lowest and highest, over every start
+/// of our driver on the card the ladder at this address was made on (dmesg note 0x4c4703ab
+/// after #41: 0a 32 starts, 09 27 starts). None for any other address.
+pub fn evaluated_range(
+    domain: u16,
+    bus: u8,
+    device: u8,
+    function: u8,
+) -> Option<[[u32; 2]; RAILS]> {
+    match (domain, bus, device, function) {
+        (0, 0x0a, 0, 0) => Some([[675_972, 678_628], [681_505, 684_161]]),
+        (0, 0x09, 0, 0) => Some([[706_922, 710_605], [711_654, 715_337]]),
+        _ => None,
+    }
+}
+
+/// Why the ladder at a card's address is not the one for that card (nothing is sent).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotThisCard {
+    /// Another board than the one the ladders were made on (vendor, device).
+    Board { vendor: u16, device: u16 },
+    /// No ladder at this address.
+    Address,
+    /// The firmware's evaluation did not answer (no #41 values).
+    Unevaluated,
+    /// A word that is the same on both ladder cards differs (index, µV).
+    Same { index: u8, uv: u32 },
+    /// The card's own word of `rail` lies outside the ladder card's range with the tolerance.
+    Limit {
+        rail: u8,
+        uv: u32,
+        low_uv: u32,
+        high_uv: u32,
+    },
+}
+
+/// Whether the ladder at `address` was made for this card: the board, a ladder at the
+/// address, and the rail limits NVIDIA's firmware evaluated for this card (`evaluated`, #41)
+/// those of the card the ladder was made on (`evaluated_range`, `EVALUATED_TOLERANCE_UV`).
+pub fn ladder_fits(
+    vendor: u16,
+    device: u16,
+    address: (u16, u8, u8, u8),
+    evaluated: Option<[u32; EVALUATED_WORDS]>,
+) -> Result<(), NotThisCard> {
+    if !ladder_board(vendor, device) {
+        return Err(NotThisCard::Board { vendor, device });
+    }
+    let (domain, bus, dev, func) = address;
+    let range = evaluated_range(domain, bus, dev, func).ok_or(NotThisCard::Address)?;
+    let words = evaluated.ok_or(NotThisCard::Unevaluated)?;
+    for (rail, [low, high]) in range.iter().copied().enumerate() {
+        let triple = &words[3 * rail..3 * rail + 3];
+        for (k, same) in [(0usize, EVALUATED_SAME_UV[0]), (2, EVALUATED_SAME_UV[1])] {
+            if triple[k] != same {
+                let index = (3 * rail + k) as u8;
+                return Err(NotThisCard::Same {
+                    index,
+                    uv: triple[k],
+                });
+            }
+        }
+        let (low_uv, high_uv) = (
+            low.saturating_sub(EVALUATED_TOLERANCE_UV),
+            high.saturating_add(EVALUATED_TOLERANCE_UV),
+        );
+        let uv = triple[1];
+        if !(low_uv..=high_uv).contains(&uv) {
+            return Err(NotThisCard::Limit {
+                rail: rail as u8,
+                uv,
+                low_uv,
+                high_uv,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// `gp100_pmu_plan_top`: how high the plan goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlanTop {
@@ -1138,6 +1240,103 @@ mod tests {
 
     const BOOT_0A: [u32; RAILS] = [687_500, 693_750];
     const BOOT_09: [u32; RAILS] = [718_750, 725_000];
+
+    const CARD_0A: (u16, u8, u8, u8) = (0, 0x0a, 0, 0);
+    const CARD_09: (u16, u8, u8, u8) = (0, 0x09, 0, 0);
+
+    /// #41's six words with the card's own words `own` (rail 0, rail 1).
+    fn evaluated(own: [u32; RAILS]) -> Option<[u32; EVALUATED_WORDS]> {
+        let [low, high] = EVALUATED_SAME_UV;
+        Some([low, own[0], high, low, own[1], high])
+    }
+
+    /// Our two cards pass with every evaluation recorded on them (the range ends, and values
+    /// recorded in single starts: 0a 0x0a59ac / 0x0a6f49, 09 0x0ad704 / 0x0ae980).
+    #[test]
+    fn our_two_cards_fit_their_ladders() {
+        for own in [
+            [675_972, 681_505],
+            [678_628, 684_161],
+            [0x0a_59ac, 0x0a_6f49],
+        ] {
+            assert_eq!(ladder_fits(0x10de, 0x15f8, CARD_0A, evaluated(own)), Ok(()));
+        }
+        for own in [
+            [706_922, 711_654],
+            [710_605, 715_337],
+            [0x0a_d704, 0x0a_e980],
+        ] {
+            assert_eq!(ladder_fits(0x10de, 0x15f8, CARD_09, evaluated(own)), Ok(()));
+        }
+        // The tolerance: two steps beyond the recorded range, not more.
+        let edge = [675_972 - 12_500, 684_161 + 12_500];
+        assert_eq!(
+            ladder_fits(0x10de, 0x15f8, CARD_0A, evaluated(edge)),
+            Ok(())
+        );
+    }
+
+    /// A 15f8 card with other evaluated limits is refused at either address: the other card's
+    /// values (the two ranges do not meet), and values just past the tolerance.
+    #[test]
+    fn a_15f8_card_with_other_limits_is_refused_at_either_address() {
+        let card_09 = evaluated([0x0a_d704, 0x0a_e980]);
+        let card_0a = evaluated([0x0a_59ac, 0x0a_6f49]);
+        let refused = |address, own| ladder_fits(0x10de, 0x15f8, address, own).is_err();
+        assert!(refused(CARD_0A, card_09));
+        assert!(refused(CARD_09, card_0a));
+        assert!(refused(CARD_0A, evaluated([675_972 - 12_501, 681_505])));
+        assert!(refused(CARD_0A, evaluated([678_628, 684_161 + 12_501])));
+        assert!(refused(CARD_09, evaluated([706_922 - 12_501, 711_654])));
+        assert!(refused(CARD_09, evaluated([710_605, 715_337 + 12_501])));
+        assert_eq!(
+            ladder_fits(0x10de, 0x15f8, CARD_0A, card_09),
+            Err(NotThisCard::Limit {
+                rail: 0,
+                uv: 0x0a_d704,
+                low_uv: 663_472,
+                high_uv: 691_128,
+            })
+        );
+        // A word that is the same on both ladder cards, changed.
+        let mut words = card_0a.unwrap();
+        words[5] = 1_100_000;
+        assert_eq!(
+            ladder_fits(0x10de, 0x15f8, CARD_0A, Some(words)),
+            Err(NotThisCard::Same {
+                index: 5,
+                uv: 1_100_000
+            })
+        );
+        // No evaluation, or no ladder at the address.
+        let none = ladder_fits(0x10de, 0x15f8, CARD_0A, None);
+        assert_eq!(none, Err(NotThisCard::Unevaluated));
+        let elsewhere = ladder_fits(0x10de, 0x15f8, (0, 0x0b, 0, 0), card_0a);
+        assert_eq!(elsewhere, Err(NotThisCard::Address));
+        // The ranges of the two ladders are apart even with the tolerance.
+        let a = evaluated_range(0, 0x0a, 0, 0).unwrap();
+        let b = evaluated_range(0, 0x09, 0, 0).unwrap();
+        for rail in 0..RAILS {
+            assert!(a[rail][1] + EVALUATED_TOLERANCE_UV < b[rail][0] - EVALUATED_TOLERANCE_UV);
+        }
+    }
+
+    /// Other boards (the 12 GB PCIe board, the SXM2 module, any other id) are refused at
+    /// either address, whatever their evaluation.
+    #[test]
+    fn other_boards_are_refused() {
+        let own = evaluated([0x0a_59ac, 0x0a_6f49]);
+        for (vendor, device) in [(0x10de, 0x15f7), (0x10de, 0x15f9), (0x10de, 0x1db1), (0, 0)] {
+            for address in [CARD_0A, CARD_09] {
+                assert_eq!(
+                    ladder_fits(vendor, device, address, own),
+                    Err(NotThisCard::Board { vendor, device })
+                );
+            }
+        }
+        assert!(ladder_board(0x10de, 0x15f8));
+        assert!(!ladder_board(0x10df, 0x15f8));
+    }
 
     /// The state step 9 left on a card: the read-backs, the boot clocks.
     fn boot(uv: [u32; RAILS]) -> Point {
