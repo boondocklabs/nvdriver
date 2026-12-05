@@ -405,27 +405,7 @@ static void transfer(struct test_device*t,u64 source,u64 destination,u32 bytes,u
  CHECK(!error);
  CHECK(!(busy&1));CHECK(wait_for_completion_timeout(&t->interrupt,HZ)!=0);
 }
-static void registry_native_check(void)
-{
- static const char value_string[] = { 'a', 0, 'b' };
- struct nv_rs_registry *registry = NULL;
- u32 status, value, bytes;
- char buffer[3];
-
- CHECK(!nv_rs_registry_open(&registry) && registry);
- CHECK(!nv_rs_registry_read(registry, "Probe", &status, &value) && !status && value == 0x13);
- CHECK(!nv_rs_registry_read(registry, "DUP", &status, &value) && !status && value == 2);
- CHECK(!nv_rs_registry_read(registry, "Bad", &status, &value) && status == 0xffff && value == 2);
- CHECK(!nv_rs_registry_write(registry, true, "Raw", 3, value_string, sizeof(value_string)));
- bytes = 2;
- buffer[0] = 1;
- CHECK(!nv_rs_registry_read_string(registry, "Raw", &status, buffer, &bytes) &&
-       status == 0x3a && !bytes && !buffer[0]);
- bytes = sizeof(buffer);
- CHECK(!nv_rs_registry_read_string(registry, "RAW", &status, buffer, &bytes) &&
-       !status && bytes == sizeof(buffer) && !memcmp(buffer, value_string, sizeof(buffer)));
- CHECK(!nv_rs_registry_close(registry));
-}
+extern u32 vm_registry_native_check(void);
 
 struct gsp_test_pci_info {
  u64 bar[6], bar_len[6];
@@ -485,7 +465,7 @@ static int probe(struct pci_dev*pdev,const struct pci_device_id*id)
  struct nv_rs_irq_ops ops={mask,unmask,top,thread};u8 data[64],result[64];u32 value;unsigned int i,mode;bool translated;struct iommu_domain *domain;(void)id;
  memset(&t,0,sizeof(t));init_completion(&t.interrupt);CHECK(!nv_rs_pci_open(pdev,&t.pci));
  CHECK(pci_metadata_matches(pdev,t.pci));
- registry_native_check();
+ checks += vm_registry_native_check();
  gsp_services_check(t.pci, pdev);
  {
   u32 status=0xcafe;
@@ -620,30 +600,7 @@ static struct pci_driver driver={.name="nvidia_rs",.id_table=ids,.probe=probe,.r
  * function stands for the one GPU the driver has bound. Registered after the adapter tests
  * have passed and removed before the driver goes away. */
 static struct pci_dev *rmapi_gpu;
-/* Fixture register reader: the EDU function has no GPU registers. It answers the two words
- * the first open of the device node reads with the values the physical transcript of a V100
- * shows (Jtag 0x1373a0 = 0xa, display fuse 0x21c04 = 1) and counts the reads. */
-static unsigned int rmapi_register_reads;
-static int rmapi_read32(void *cookie,u64 offset,u32 *value)
-{
- (void)cookie;rmapi_register_reads++;
- if(offset==0x1373a0){*value=0xa;return 0;}
- if(offset==0x21c04){*value=1;return 0;}
- /* PCE-LCE words of the copy engines as the transcript shows them: PCE 0..7 on LCE 2, 3, 4,
-  * 4, 5, 5, 6, 7, PCE 8 unassigned, both graphics copy engines shared. */
- if(offset>=0x104040&&offset<=0x104060&&!(offset&3)){static const u32 lce[9]={2,3,4,4,5,5,6,7,0xf};*value=lce[(offset-0x104040)/4];return 0;}
- if(offset==0x104034){*value=0x40000004;return 0;}
- if(offset==0x104038){*value=0x40000005;return 0;}
- /* GV100 GPC/TPC floorsweeping registers (PTOP + FUSE) matching V100-SXM2-32GB. */
- if(offset==0x22430){*value=6;return 0;}
- if(offset==0x22434){*value=7;return 0;}
- if(offset==0x21c1c){*value=0;return 0;}
- if(offset>=0x21c38&&offset<=0x21c4c&&!(offset&3)){static const u32 opt[6]={0,0,0,1,0,1};*value=opt[(offset-0x21c38)/4];return 0;}
- if(offset==0x9a050c){*value=0x111;return 0;}
- if(offset>=0xa10000&&offset<=0xa38000&&!((offset-0xa10000)&0x7fff)){*value=0;return 0;}
- if(offset==0x20400){*value=30<<8;return 0;}
- return -ERANGE;
-}
+extern int vm_rmapi_read32(void *cookie, u64 offset, u32 *value);
 /* System memory of the RM API (rmapi_node.c) DMA-mapped for the listed GPU: an allocation of more than one page is
  * mapped in one scatterlist, as the original does (nv_dma_map_scatterlist), so behind a translating IOMMU its pages
  * get one IOVA range, in order; without one each page's DMA address is its own physical address. An allocation that
@@ -1020,46 +977,13 @@ static int uvm_dma_ledger_check(struct pci_dev *pdev)
  return rc;
 }
 
-/* Guest-only telemetry source. The production adapter must keep the newer
- * mirror sample and discard the stale polling result. */
-static atomic_t hwmon_polls = ATOMIC_INIT(0);
-int nv_rs_ga10x_hwmon_poll(u32 gpu_id, struct nv_rs_hwmon_sample *out);
-int nv_rs_ga10x_hwmon_poll(u32 gpu_id, struct nv_rs_hwmon_sample *out)
-{
-    struct nv_rs_hwmon_sample mirror = {
-        .valid_mask = NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_PSTATE,
-        .temp_mc = 47000,
-        .pstate = 2,
-    };
-
-    bool first = atomic_inc_return(&hwmon_polls) == 1;
-
-    if (first)
-        nv_rs_hwmon_update_sample(gpu_id, &mirror);
-    out->valid_mask = NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_POWER;
-    out->temp_mc = first ? 46000 : 48000;
-    out->power_uw = 52000000;
-    return 0;
-}
+extern int vm_hwmon_start(struct device *dev, u32 gpu_id);
 
 static int hwmon_start(struct pci_dev *pdev)
 {
     u32 gpu_id = ((u32)pci_domain_nr(pdev->bus) << 16) |
                  ((u32)pdev->bus->number << 8) | PCI_SLOT(pdev->devfn);
-    int err;
-
-    nv_rs_hwmon_init();
-    err = nv_rs_hwmon_register_dev(&pdev->dev, gpu_id);
-    if (err)
-        return err;
-    err = nv_rs_hwmon_register_dev(&pdev->dev, gpu_id);
-    if (err != -EEXIST) {
-        nv_rs_hwmon_unregister_dev(&pdev->dev);
-        return -EINVAL;
-    }
-    nv_rs_hwmon_update(gpu_id, 0, 0, 1020000, 1500, 2000, 150, 2);
-    nv_rs_hwmon_set_limits(gpu_id, 125000, 83, 96);
-    return 0;
+    return vm_hwmon_start(&pdev->dev, gpu_id);
 }
 
 static int rmapi_start(void)
@@ -1071,7 +995,7 @@ static int rmapi_start(void)
  e=nv_rs_rmapi_node_gpu_add(rmapi_gpu,0x140000a1);
  if(e!=0){pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();return e<0?e:-EINVAL;}
  e=uvm_dma_ledger_check(rmapi_gpu);
- if(!e)e=nv_rs_rmapi_node_gpu_reader(rmapi_gpu,rmapi_read32,NULL,NULL);
+ if(!e)e=nv_rs_rmapi_node_gpu_reader(rmapi_gpu,vm_rmapi_read32,NULL,NULL);
  if(!e)e=rmapi_sysmem_check(rmapi_gpu,0);
  if(!e)e=rmapi_sysmem_check(rmapi_gpu,2);
  if(!e)e=rmapi_user_pages_check();

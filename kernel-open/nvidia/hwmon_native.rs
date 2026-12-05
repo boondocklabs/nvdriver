@@ -17,6 +17,9 @@ use kernel::{
     types::Opaque,
 };
 
+#[cfg(nv_rs_hwmon_guest)]
+mod edu_hwmon_fixture;
+
 const MAX_GPUS: usize = 32;
 const MAX_POLL_MS: u32 = 60_000;
 const EINVAL: i32 = -(bindings::EINVAL as i32);
