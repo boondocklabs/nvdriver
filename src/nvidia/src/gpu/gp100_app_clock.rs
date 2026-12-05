@@ -83,6 +83,9 @@ pub const INFO_HEADER_WORDS: [(usize, u32); 9] = [
 ];
 /// Header word 0 of info and control, and the vpstate mask at byte 4.
 pub const VERSION: u32 = 3;
+/// The control's input word that asks for the default (1), and word 0 of that answer.
+pub const DEFAULT_FLAG_OFFSET: usize = 0x24;
+pub const DEFAULT_VERSION: u32 = 0xff;
 pub const MASK: u32 = 0x7f;
 /// Bytes 0 and 1 of every entry.
 pub const ENTRY_HEAD: u16 = 0x0303;
@@ -214,13 +217,33 @@ pub fn vpstates_info(out: &mut [u8]) -> bool {
 }
 
 /// The vpstates control (`0x2080a0a6`) into `out` (zeroed first), vpstate 0's GPC value set to
-/// `requested_mhz2`. False when `out` is too short for the seven entries.
+/// `requested_mhz2`. With `DEFAULT_FLAG_OFFSET` 1 in the input, NVIDIA's answer has word 0
+/// `DEFAULT_VERSION` and the flag kept (recorded, nvidia-smi `-q -d CLOCK`); that call is
+/// taken as the default applications clock's, so its GPC value is `DEFAULT_MHZ2`. (Recorded
+/// only with no limit set, when both are 2379: which value it carries after `-ac` is
+/// inferred.) False when `out` is too short for the seven entries.
 pub fn vpstates_control(out: &mut [u8], requested_mhz2: u16) -> bool {
     if out.len() < CONTROL_HEADER + VPSTATES * CONTROL_STRIDE {
         return false;
     }
+    let default = u32::from_le_bytes([
+        out[DEFAULT_FLAG_OFFSET],
+        out[DEFAULT_FLAG_OFFSET + 1],
+        out[DEFAULT_FLAG_OFFSET + 2],
+        out[DEFAULT_FLAG_OFFSET + 3],
+    ]) == 1;
     zero(out);
-    put32(out, 0, VERSION);
+    if default {
+        put32(out, 0, DEFAULT_VERSION);
+        put32(out, DEFAULT_FLAG_OFFSET, 1);
+    } else {
+        put32(out, 0, VERSION);
+    }
+    let requested_mhz2 = if default {
+        DEFAULT_MHZ2
+    } else {
+        requested_mhz2
+    };
     put32(out, 4, MASK);
     for (index, slots) in VPSTATE_VALUES.iter().enumerate() {
         let entry = CONTROL_HEADER + index * CONTROL_STRIDE;

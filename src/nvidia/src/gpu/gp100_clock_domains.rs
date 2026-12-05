@@ -163,6 +163,218 @@ pub fn domains_info(out: &mut [u8]) -> bool {
     true
 }
 
+/// The clocks nvidia-smi shows for the rung the plan holds (kHz of the 1x clocks: half of the
+/// rung's doubled clocks): GPC, XBAR, SYS. The rung's clocks are in
+/// `gp100_operating_point::DOMAINS` order (GPC2, XBAR2, LTC2, SYS2); `0x20809004` doubles them
+/// back (`doubled`), and the video clock is SYS2CLK at 50 % (`public_domain`). None (no rung
+/// held): all 0, unknown.
+pub const fn shown_clocks(held: Option<[u32; 4]>) -> [u32; 3] {
+    match held {
+        Some(clocks) => [clocks[0] / 2, clocks[1] / 2, clocks[3] / 2],
+        None => [0; 3],
+    }
+}
+
+/// One clock domain of the P0 entry of `0x2080a0a7` (P-states info) and `0x2080a0a8`
+/// (P-states status), kHz.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PstateClock {
+    /// The domain bit (the entries follow the domain order of `0x20809019`).
+    pub domain: u32,
+    /// Entry word 0: 3 for a fixed clock, 5 or 6 for a range.
+    pub flags: u32,
+    pub min_khz: u32,
+    pub max_khz: u32,
+    pub nominal_khz: u32,
+    /// The status answer's second maximum. For the four plan domains it is the highest clock
+    /// NVIDIA's own points set (`gp100_operating_point::STOCK_MAX_KHZ`); its meaning is not
+    /// known from public sources, the value is the recorded one.
+    pub status_max_khz: u32,
+}
+
+const fn pstate_clock(domain: u32, flags: u32, khz: [u32; 3], status_max_khz: u32) -> PstateClock {
+    PstateClock {
+        domain,
+        flags,
+        min_khz: khz[0],
+        max_khz: khz[1],
+        nominal_khz: khz[2],
+        status_max_khz,
+    }
+}
+
+/// The P0 clocks NVIDIA's driver answers on both P100s (parity3 and parity5 recordings, every
+/// call the same), in the doubled domains: nvidia-smi's "Max Clocks" are GPC2CLK's maximum at
+/// 50 % (graphics, SM 1328), MCLK's (memory 715) and SYS2CLK's at 50 % (video 1328). PCIEGEN's
+/// "clock" is the link generation (3).
+pub const PSTATE_P0: [PstateClock; 10] = [
+    pstate_clock(GPC2CLK, 5, [810_000, 2_657_000, 810_000], 2_657_000),
+    pstate_clock(XBAR2CLK, 6, [1_544_000, 2_657_000, 1_544_000], 2_607_000),
+    pstate_clock(LTC2CLK, 6, [1_544_000, 2_657_000, 1_544_000], 2_556_000),
+    pstate_clock(MCLK, 3, [715_000; 3], 715_000),
+    pstate_clock(SYS2CLK, 6, [1_670_000, 2_657_000, 1_670_000], 2_379_000),
+    pstate_clock(HUB2CLK, 6, [810_000, 1_296_000, 810_000], 1_296_000),
+    pstate_clock(0x10_0000, 3, [600_000; 3], 600_000),
+    pstate_clock(0x8_0000, 3, [540_000; 3], 540_000),
+    pstate_clock(0x40, 5, [648_000, 1_080_000, 810_000], 1_080_000),
+    pstate_clock(0x20_0000, 3, [3; 3], 3),
+];
+
+/// `0x2080a0a7` / `0x2080a0a8`: sizes, the P0 entry's first domain, the domain stride.
+pub const PSTATES_INFO_BYTES: usize = 14988;
+pub const PSTATES_STATUS_BYTES: usize = 19724;
+pub const PSTATES_INFO_P0: usize = 0x59c;
+pub const PSTATES_STATUS_P0: usize = 0x74c;
+pub const PSTATE_STRIDE: usize = 0x1c;
+/// The header words of each (the same as on GV100: one P-state, P0).
+pub const PSTATES_INFO_HEADER: [(usize, u32); 8] = [
+    (0x000, 0x4),
+    (0x004, 0x8),
+    (0x008, 0x30),
+    (0x588, 0x3),
+    (0x58c, 0x1),
+    (0x590, 0x480),
+    (0x594, 0x3_ff00),
+    (0x598, 0xffff_0000),
+];
+pub const PSTATES_STATUS_HEADER: [(usize, u32); 4] =
+    [(0x000, 0x4), (0x004, 0x8), (0x008, 0x30), (0x744, 0x303)];
+
+fn zero(out: &mut [u8]) {
+    for byte in out.iter_mut() {
+        *byte = core::hint::black_box(0);
+    }
+}
+
+fn put_words(out: &mut [u8], words: &[(usize, u32)]) {
+    for &(offset, word) in words {
+        out[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+    }
+}
+
+/// `0x2080a0a7` into `out` (zeroed first): per domain, flags then min, max and nominal, each
+/// twice. False when shorter than `PSTATES_INFO_BYTES`.
+pub fn pstates_info(out: &mut [u8]) -> bool {
+    if out.len() < PSTATES_INFO_BYTES {
+        return false;
+    }
+    zero(out);
+    put_words(out, &PSTATES_INFO_HEADER);
+    for (index, clock) in PSTATE_P0.iter().enumerate() {
+        let entry = PSTATES_INFO_P0 + index * PSTATE_STRIDE;
+        let values = [clock.min_khz, clock.max_khz, clock.nominal_khz];
+        put_words(out, &[(entry, clock.flags)]);
+        for (k, &khz) in values.iter().enumerate() {
+            put_words(out, &[(entry + 4 + 8 * k, khz), (entry + 8 + 8 * k, khz)]);
+        }
+    }
+    true
+}
+
+/// `0x2080a0a8` into `out` (zeroed first): as `pstates_info`, the second of each pair being
+/// 0 for a fixed clock (flags 3) and `status_max_khz` for the maximum of a range. False when
+/// shorter than `PSTATES_STATUS_BYTES`.
+pub fn pstates_status(out: &mut [u8]) -> bool {
+    if out.len() < PSTATES_STATUS_BYTES {
+        return false;
+    }
+    zero(out);
+    put_words(out, &PSTATES_STATUS_HEADER);
+    for (index, clock) in PSTATE_P0.iter().enumerate() {
+        let entry = PSTATES_STATUS_P0 + index * PSTATE_STRIDE;
+        let fixed = clock.flags == 3;
+        let second = |khz: u32| if fixed { 0 } else { khz };
+        let pairs = [
+            (clock.min_khz, second(clock.min_khz)),
+            (clock.max_khz, second(clock.status_max_khz)),
+            (clock.nominal_khz, second(clock.nominal_khz)),
+        ];
+        put_words(out, &[(entry, clock.flags)]);
+        for (k, &(first, other)) in pairs.iter().enumerate() {
+            put_words(
+                out,
+                &[(entry + 4 + 8 * k, first), (entry + 8 + 8 * k, other)],
+            );
+        }
+    }
+    true
+}
+
+/// `0x2080a060` (28 bytes): NVIDIA's answer. Word 4 is the P-state clock domain mask (MCLK and
+/// the programmable domains, `DOMAINS_PROGRAMMABLE`); the other words' meaning is not known
+/// from public sources.
+pub const PSTATES_A060_WORDS: [(usize, u32); 6] = [
+    (0x00, 0x27),
+    (0x04, 0x1),
+    (0x08, 0x1_0e00),
+    (0x0c, 0x7),
+    (0x10, MCLK | DOMAINS_PROGRAMMABLE),
+    (0x18, 0x1010),
+];
+
+/// `0x2080a060` into `out` (zeroed first); false when shorter than 28 bytes.
+pub fn pstates_a060(out: &mut [u8]) -> bool {
+    if out.len() < 28 {
+        return false;
+    }
+    zero(out);
+    put_words(out, &PSTATES_A060_WORDS);
+    true
+}
+
+/// `0x208090b0` (928 bytes): NVIDIA's answer, a header and nine units, six on GPC2CLK and one
+/// each on LTC2CLK, XBAR2CLK and SYS2CLK. Only the domain bits are known from public sources;
+/// the other words are the recorded ones (the same on both cards). Per unit: words 0, 1, 4,
+/// the domain; words 2 and 5 are `UNIT_WORDS`.
+pub const UNITS_HEADER: [(usize, u32); 7] = [
+    (0x00, 0x1),
+    (0x04, 0x1ff),
+    (0x08, 0x5000_0440),
+    (0x0c, 0x2710),
+    (0x10, 0x6_ddd0),
+    (0x14, 0x1ff),
+    (0x18, 0x1c0),
+];
+pub const UNITS_FIRST: usize = 0x20;
+pub const UNIT_STRIDE: usize = 0x1c;
+pub const UNIT_WORDS: [u32; 2] = [0x1_0195, 0x032a_000a];
+pub const UNITS: [[u32; 4]; 9] = [
+    [0x1003_0101, 0x100, 0x000e_0600, GPC2CLK],
+    [0x1004_0101, 0x100, 0x010e_0601, GPC2CLK],
+    [0x1005_0101, 0x100, 0x020e_0602, GPC2CLK],
+    [0x1006_0101, 0x100, 0x030e_0603, GPC2CLK],
+    [0x1007_0101, 0x100, 0x040e_0604, GPC2CLK],
+    [0x1008_0101, 0x100, 0x050e_0605, GPC2CLK],
+    [0x1001_0101, 0x101, 0x060e_0607, LTC2CLK],
+    [0x1002_0101, 0x101, 0x070e_0607, XBAR2CLK],
+    [0x1000_0101, 0x101, 0x080e_0607, SYS2CLK],
+];
+pub const UNITS_BYTES: usize = 928;
+
+/// `0x208090b0` into `out` (zeroed first); false when shorter than `UNITS_BYTES`.
+pub fn units_info(out: &mut [u8]) -> bool {
+    if out.len() < UNITS_BYTES {
+        return false;
+    }
+    zero(out);
+    put_words(out, &UNITS_HEADER);
+    for (index, unit) in UNITS.iter().enumerate() {
+        let at = UNITS_FIRST + index * UNIT_STRIDE;
+        put_words(
+            out,
+            &[
+                (at, unit[0]),
+                (at + 4, unit[1]),
+                (at + 8, UNIT_WORDS[0]),
+                (at + 12, unit[3]),
+                (at + 16, unit[2]),
+                (at + 20, UNIT_WORDS[1]),
+            ],
+        );
+    }
+    true
+}
+
 #[cfg(test)]
 #[path = "gp100_clock_domains_tests.rs"]
 mod tests;

@@ -2305,7 +2305,7 @@ fn park_legacy_runtime(
                 if let Some(hold) = hold.as_deref_mut() {
                     if hold.holding() && nv_rs_rmapi_node_trylock() != 0 {
                         if hold.poll(crate::rmapi_node::gp100_clock_limit(pci)) {
-                            crate::rmapi_node::gp100_plan_state(pci, true, hold.held_khz());
+                            crate::rmapi_node::gp100_plan_state(pci, true, hold.held_clocks());
                         }
                         nv_rs_rmapi_node_unlock();
                     }
@@ -2366,7 +2366,7 @@ fn park_legacy_runtime(
             if let Some(hold) = hold.as_deref_mut() {
                 if hold.holding() && nv_rs_rmapi_node_trylock() != 0 {
                     hold.tick(crate::rmapi_node::gp100_clock_limit(pci));
-                    crate::rmapi_node::gp100_plan_state(pci, true, hold.held_khz());
+                    crate::rmapi_node::gp100_plan_state(pci, true, hold.held_clocks());
                     nv_rs_rmapi_node_unlock();
                 }
             }
@@ -2411,9 +2411,9 @@ fn serve_gp107_runtime(
         }
         // GP100 with the clock plan held: answer the vpstate controls and show the held rung
         // from the first client on (the park loop's ticks keep both current).
-        let held = hold.as_deref().filter(|hold| hold.holding()).map(|hold| hold.held_khz());
-        if let Some(khz) = held {
-            crate::rmapi_node::gp100_plan_state(pci, true, khz);
+        let held = hold.as_deref().filter(|hold| hold.holding()).map(|hold| hold.held_clocks());
+        if let Some(clocks) = held {
+            crate::rmapi_node::gp100_plan_state(pci, true, clocks);
         }
         // `deactivate_runtime_checked` clears both under the node lock.
         let stopped = park_legacy_runtime(pci, clock, hold);

@@ -8657,13 +8657,13 @@ fn gp100_memory_clock_is_na_until_read_then_the_live_pll_clock() {
     assert_eq!(p100.control(CMD_CLK_GET_INFO_V2, &mut params), 0);
     assert_eq!(word(&params, 16), 729_000);
     assert_eq!(word(&params, 20), 729_000);
-    // P-state P0 memory clock follows it.
+    // The P-state P0 memory clock is NVIDIA's rated 715000 (entry 3), not the live one.
     let mut info = std::vec![0u8; 14988];
     assert_eq!(p100.control(0x2080_a0a7, &mut info), 0);
-    assert_eq!(word(&info, 0x5d8), 729_000);
+    assert_eq!(word(&info, 0x5f8), 715_000);
     let mut st = std::vec![0u8; 19724];
     assert_eq!(p100.control(0x2080_a0a8, &mut st), 0);
-    assert_eq!(word(&st, 0x788), 729_000);
+    assert_eq!(word(&st, 0x7a4), 715_000);
 }
 
 #[test]
@@ -9251,41 +9251,118 @@ fn gp100_pdi_comes_from_the_fuse_words_gv100_unchanged() {
     assert_eq!(pdi(&mut v100), before);
 }
 
-/// GP100's "Max Clocks" come from the VBIOS P0 GPC and video maxima; one that could not be
-/// read is 0, never GV100's number. GV100 keeps its table (1530 / 1372 MHz).
+/// FNV-1a (64-bit) of `bytes`: the tests below compare whole answers with NVIDIA's recorded
+/// ones by this hash, so the recordings stay out of the source.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// GP100's P-state controls are NVIDIA's whole answers (parity5 recordings, card 09; the info
+/// answer is the same in the parity3 recordings of both cards): fed nvidia-smi's input, the
+/// recorded bytes (`0x2080a0a8` was recorded to 16384 bytes). "Max Clocks" 1328 / 1328 / 715
+/// / 1328: half of GPC2CLK's 2657000, MCLK 715000, half of SYS2CLK's 2657000. GV100 keeps its
+/// table (1530 / 1372 MHz).
 #[test]
-fn gp100_max_clocks_come_from_the_vbios_pstate_gv100_unchanged() {
-    let words = |sub: &mut Gp100Subdevice| {
-        let mut info = std::vec![0u8; 14988];
-        assert_eq!(sub.control(0x2080_a0a7, &mut info), status::OK.0);
-        let mut st = std::vec![0u8; 19724];
-        assert_eq!(sub.control(0x2080_a0a8, &mut st), status::OK.0);
-        (
-            word(&info, 0x5a8),
-            word(&info, 0x634),
-            word(&st, 0x758),
-            word(&st, 0x7e4),
-        )
-    };
-    let both = crate::rmapi::nvml_ctrl::Gp100MaxClocks {
-        gpc_khz: Some(1_328_500),
-        video_khz: Some(1_328_000),
+fn gp100_pstates_are_nvidia_s_answers_gv100_unchanged() {
+    let ask = |sub: &mut Gp100Subdevice, cmd: u32, bytes: usize, word1: u32| {
+        let mut params = std::vec![0u8; bytes];
+        params[4..8].copy_from_slice(&word1.to_le_bytes());
+        let rc = sub.control(cmd, &mut params);
+        (rc, params)
     };
     let mut p100 = Gp100Subdevice::new();
-    p100.facts().gp100_max_clocks = both;
-    assert_eq!(
-        words(&mut p100),
-        (1_328_500, 1_328_000, 1_328_500, 1_328_000)
-    );
-    p100.facts().gp100_max_clocks = Default::default();
-    assert_eq!(words(&mut p100), (0, 0, 0, 0));
+    let (rc, info) = ask(&mut p100, 0x2080_a0a7, 14988, 0);
+    assert_eq!((rc, fnv1a(&info)), (0, 0x6798_ec62_40e2_493f));
+    let max = (word(&info, 0x5a8), word(&info, 0x5fc), word(&info, 0x618));
+    assert_eq!(max, (2_657_000, 715_000, 2_657_000));
+    let (rc, status_) = ask(&mut p100, 0x2080_a0a8, 19724, 8);
+    assert_eq!((rc, fnv1a(&status_[..16384])), (0, 0x0092_704f_277a_e5ca));
+    assert!(status_[16384..].iter().all(|&b| b == 0));
+    // Without the plan or the live clocks the answers are the same.
+    p100.facts().gp100_plan = true;
+    p100.facts().live_mclk_khz = 729_000;
+    assert_eq!(ask(&mut p100, 0x2080_a0a7, 14988, 0).1, info);
     let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
-    v100.facts().gp100_max_clocks = both;
-    assert_eq!(
-        words(&mut v100),
-        (1_530_000, 1_372_000, 1_530_000, 1_372_000)
-    );
+    let (_, info) = ask(&mut v100, 0x2080_a0a7, 14988, 0);
+    let (_, st) = ask(&mut v100, 0x2080_a0a8, 19724, 8);
+    let words = (word(&info, 0x5a8), word(&info, 0x634), word(&st, 0x758));
+    assert_eq!(words, (1_530_000, 1_372_000, 1_530_000));
 }
+
+/// `0x2080a060` and `0x208090b0` on GP100 are NVIDIA's whole answers (parity5 and parity3
+/// recordings: zero input); GV100 keeps its own.
+#[test]
+fn gp100_a060_and_clock_units_are_nvidia_s_answers() {
+    let mut p100 = Gp100Subdevice::new();
+    let mut a060 = std::vec![0u8; 28];
+    assert_eq!(p100.control(0x2080_a060, &mut a060), 0);
+    assert_eq!(fnv1a(&a060), 0x5d69_e6a4_8e23_9792);
+    let mut units = std::vec![0u8; 928];
+    assert_eq!(p100.control(0x2080_90b0, &mut units), 0);
+    assert_eq!(fnv1a(&units), 0x1ec4_57b1_e7af_be53);
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    let mut a060 = std::vec![0u8; 28];
+    assert_eq!(v100.control(0x2080_a060, &mut a060), 0);
+    assert_eq!(word(&a060, 0x10), 0x0038_0037);
+    let mut units = std::vec![0u8; 928];
+    assert_eq!(v100.control(0x2080_90b0, &mut units), 0);
+    assert!(units.iter().all(|&b| b == 0));
+}
+
+/// The vpstates control with the default flag (input word 0x24 = 1) is NVIDIA's whole answer
+/// (parity5: input words 0 = 3, 1 = 0x7f, 0x24 = 1; the first 16384 bytes recorded), and the
+/// plain one too. After `-ac 715,1113` the plain one carries 2227 and the default one 2379.
+#[test]
+fn gp100_vpstates_control_default_is_nvidia_s_answer() {
+    use crate::gpu::gp100_app_clock as aclk;
+    let ask = |p100: &mut Gp100Subdevice, flag: u32| {
+        let mut params = std::vec![0u8; aclk::CONTROL_BYTES];
+        params[0..4].copy_from_slice(&3u32.to_le_bytes());
+        params[4..8].copy_from_slice(&0x7fu32.to_le_bytes());
+        params[0x24..0x28].copy_from_slice(&flag.to_le_bytes());
+        assert_eq!(p100.control(0x2080_a0a6, &mut params), 0);
+        params
+    };
+    let mut p100 = Gp100Subdevice::new();
+    p100.facts().gp100_plan = true;
+    let plain = ask(&mut p100, 0);
+    assert_eq!(fnv1a(&plain[..16384]), 0xaf22_9e6e_667b_1f3b);
+    let default = ask(&mut p100, 1);
+    assert_eq!(fnv1a(&default[..16384]), 0xf929_b846_63e0_5e8e);
+    p100.facts().gp100_app_clock.requested_mhz2 = 2227;
+    let gpc = |params: &[u8]| u16::from_le_bytes([params[0x2e], params[0x2f]]);
+    assert_eq!(gpc(&ask(&mut p100, 0)), 2227);
+    assert_eq!(gpc(&ask(&mut p100, 1)), aclk::DEFAULT_MHZ2);
+}
+
+/// `0x20809004` for SYS2CLK and XBAR2CLK: twice the clocks shown for the rung held. NVIDIA at
+/// its 2379000 point answered SYS2CLK 2151000 (parity5; nvidia-smi's video clock 1075 MHz),
+/// the SYS2 clock of that point; N/A without a rung.
+#[test]
+fn gp100_sys2_and_xbar2_are_the_held_rung_s() {
+    use crate::gpu::gp100_clock_domains as dom2;
+    let ask = |p100: &mut Gp100Subdevice, domain: u32| {
+        let mut params = std::vec![0u8; 1544];
+        params[4..8].copy_from_slice(&1u32.to_le_bytes());
+        params[12..16].copy_from_slice(&domain.to_le_bytes());
+        let rc = p100.control(CMD_CLK_GET_INFO_V2, &mut params);
+        (rc, word(&params, 16), word(&params, 20))
+    };
+    let mut p100 = Gp100Subdevice::new();
+    assert_eq!(ask(&mut p100, dom2::SYS2CLK).0, status::NOT_SUPPORTED.0);
+    let held = Some([2_379_000, 2_379_000, 2_328_000, 2_151_000]);
+    let [gpc, xbar, sys] = dom2::shown_clocks(held);
+    p100.facts().live_gpc_khz = gpc;
+    p100.facts().live_xbar_khz = xbar;
+    p100.facts().live_sys_khz = sys;
+    assert_eq!(ask(&mut p100, dom2::SYS2CLK), (0, 2_151_000, 2_151_000));
+    assert_eq!(ask(&mut p100, dom2::XBAR2CLK), (0, 2_379_000, 2_379_000));
+    assert_eq!(ask(&mut p100, dom2::GPC2CLK), (0, 2_379_000, 2_379_000));
+    assert_eq!(dom2::shown_clocks(None), [0; 3]);
+}
+
 /// Runs `cmd` on a fresh subdevice of a GPU with the given `PMC_BOOT_0` and PCI device id,
 /// with a caller-filled parameter block, and returns `(status, reply)`.
 fn subdevice_control_on(boot0: u32, device_id: u16, cmd: u32, params: Vec<u8>) -> (u32, Vec<u8>) {

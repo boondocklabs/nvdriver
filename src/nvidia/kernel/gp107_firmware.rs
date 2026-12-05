@@ -2203,13 +2203,13 @@ impl Gp100Hold<'_, '_> {
         !self.aperture_lost && self.rtos.holding()
     }
 
-    /// The GPC clock of the rung held (kHz of the doubled clock; None: not holding, or the
-    /// PRAMIN window was lost and the state is not known).
-    pub(crate) fn held_khz(&self) -> Option<u32> {
+    /// The clocks of the rung held (kHz of the doubled clocks, GPC2, XBAR2, LTC2, SYS2; None:
+    /// not holding, or the PRAMIN window was lost and the state is not known).
+    pub(crate) fn held_clocks(&self) -> Option<[u32; 4]> {
         if self.aperture_lost {
             return None;
         }
-        self.rtos.held_khz()
+        self.rtos.held_clocks()
     }
 
     /// The park loop's period (ms; 0: once a second): `Rtos::idle_poll_ms`.
