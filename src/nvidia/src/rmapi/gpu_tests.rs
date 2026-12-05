@@ -9604,3 +9604,81 @@ fn gp100_application_clock_outside_the_list_is_refused() {
         assert_eq!(p100.facts().gp100_app_clock, aclk::AppClock::DEFAULT);
     }
 }
+
+/// GP100 boards other than the recorded PCIe 16 GB board (the 12 GB PCIe board 10de:15f7 and
+/// the SXM2 module 10de:15f9) keep the clock answers they had before the recorded ones: the
+/// 1x domains, the GV100 P-state table with their own VBIOS maxima and the live memory clock,
+/// the GV100 `0x2080a060` and `0x20809019`, no clock units, no vpstates even with the plan.
+#[test]
+fn other_gp100_boards_keep_their_previous_clock_answers() {
+    use crate::gpu::gp100_clock_domains as dom2;
+    for pci in [0x15f7_10deu32, 0x15f9_10de] {
+        let mut p100 = Gp100Subdevice::with_chip(0x1300_00a1, pci);
+        assert!(p100.facts().is_gp100());
+        // Domains, public domains and the domains info: the 1x ones.
+        let mut domains = std::vec![0u8; 8];
+        assert_eq!(p100.control(CMD_CLK_GET_DOMAINS, &mut domains), 0);
+        assert_eq!(word(&domains, 0), 0x003c_0037, "{pci:#x}");
+        let mut public = std::vec![0u8; 520];
+        public[4] = 1;
+        public[8] = 1;
+        assert_eq!(p100.control(0x2080_9064, &mut public), 0);
+        assert_eq!((word(&public, 12), word(&public, 20)), (1, 100));
+        let mut info = std::vec![0u8; 10800];
+        assert_eq!(p100.control(CMD_CLK_DOMAINS_GET_INFO, &mut info), 0);
+        let mut gv100 = std::vec![0u8; 10800];
+        crate::rmapi::nvml_ctrl::clk_domains_info(&mut gv100);
+        assert!(info == gv100);
+        // P-states: the VBIOS maxima, 0 while unread, and the live memory clock.
+        let pstates = |p100: &mut Gp100Subdevice| {
+            let mut info = std::vec![0u8; 14988];
+            assert_eq!(p100.control(0x2080_a0a7, &mut info), 0);
+            let mut st = std::vec![0u8; 19724];
+            assert_eq!(p100.control(0x2080_a0a8, &mut st), 0);
+            let info = (word(&info, 0x5a8), word(&info, 0x634), word(&info, 0x5d8));
+            (info, word(&st, 0x758), word(&st, 0x7e4), word(&st, 0x788))
+        };
+        assert_eq!(pstates(&mut p100), ((0, 0, 0), 0, 0, 0));
+        p100.facts().gp100_max_clocks = crate::rmapi::nvml_ctrl::Gp100MaxClocks {
+            gpc_khz: Some(1_328_500),
+            video_khz: Some(1_328_000),
+        };
+        p100.facts().live_mclk_khz = 729_000;
+        let expected = (
+            (1_328_500, 1_328_000, 729_000),
+            1_328_500,
+            1_328_000,
+            729_000,
+        );
+        assert_eq!(pstates(&mut p100), expected);
+        // 0x2080a060 and the clock units: as before.
+        let mut a060 = std::vec![0u8; 28];
+        assert_eq!(p100.control(0x2080_a060, &mut a060), 0);
+        assert_eq!(word(&a060, 0x10), 0x0038_0037);
+        let mut units = std::vec![0u8; 928];
+        assert_eq!(p100.control(0x2080_90b0, &mut units), 0);
+        assert!(units.iter().all(|&b| b == 0));
+        // A doubled domain is not measured here: no value, never twice a live clock.
+        p100.facts().live_gpc_khz = 1_328_500;
+        let mut gpc2 = std::vec![0u8; 1544];
+        gpc2[4..8].copy_from_slice(&1u32.to_le_bytes());
+        gpc2[12..16].copy_from_slice(&dom2::GPC2CLK.to_le_bytes());
+        assert_eq!(p100.control(CMD_CLK_GET_INFO_V2, &mut gpc2), 0);
+        assert_eq!(word(&gpc2, 16), 0);
+        // The boost virtual pstate: the live memory clock, nothing for GPC2CLK.
+        let mut vp = std::vec![0u8; 532];
+        vp[0..4].copy_from_slice(&0x400u32.to_le_bytes());
+        vp[16..20].copy_from_slice(&2u32.to_le_bytes());
+        vp[20..24].copy_from_slice(&dom2::GPC2CLK.to_le_bytes());
+        vp[36..40].copy_from_slice(&dom2::MCLK.to_le_bytes());
+        assert_eq!(p100.control(CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut vp), 0);
+        assert_eq!((word(&vp, 28), word(&vp, 44)), (0, 729_000));
+        // No vpstates and no frequency list, even with the plan held.
+        p100.facts().gp100_plan = true;
+        let mut control = std::vec![0u8; crate::gpu::gp100_app_clock::CONTROL_BYTES];
+        let rc = p100.control(0x2080_a0a6, &mut control);
+        assert_eq!(rc, status::NOT_SUPPORTED.0);
+        let mut list = std::vec![0u8; crate::gpu::gp100_app_clock::FREQUENCY_BYTES];
+        assert_ne!(p100.control(0x2080_901a, &mut list), 0);
+    }
+}
