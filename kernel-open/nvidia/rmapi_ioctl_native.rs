@@ -19,6 +19,7 @@ mod rmapi_events;
 mod rmapi_nice;
 mod rmapi_file;
 mod rmapi_device_state;
+mod rmapi_mmio;
 
 const ENOTTY: i32 = -(b::ENOTTY as i32);
 const EINVAL: i32 = -(b::EINVAL as i32);

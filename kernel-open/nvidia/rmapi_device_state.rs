@@ -5,7 +5,7 @@
 use core::{ffi::c_void, ptr, sync::atomic::Ordering};
 use kernel::bindings as b;
 
-use super::{gpu_node, GpuNode, MAX_GPUS};
+use super::{gpu_node, GpuNode, PciRef, MAX_GPUS};
 
 #[allow(improper_ctypes)]
 unsafe extern "C" {
@@ -49,6 +49,18 @@ impl Drop for DeviceLock {
         unsafe { b::spin_unlock(lock) };
         #[cfg(not(CONFIG_PREEMPT_RT))]
         unsafe { b::_raw_spin_unlock_irqrestore(lock.cast(), self.flags) };
+    }
+}
+
+pub(super) fn pci_device(gpu_id: u32) -> Option<PciRef> {
+    let guard = DeviceLock::lock();
+    let node = guard.node(gpu_id)?;
+    unsafe {
+        let pdev = (*node).pdev;
+        if pdev.is_null() {
+            return None;
+        }
+        Some(PciRef(b::pci_dev_get(pdev)))
     }
 }
 

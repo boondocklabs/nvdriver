@@ -462,3 +462,11 @@ nonseekable file descriptors. The physical guest also verified the GPU
 device ioctl, CUDA, 64-page managed memory, and clean unload. The
 offline gate passed 1,425 tests. The tested main module SHA-256 was
 `39d00ed2820d937e4e26584bf208178fef442c7bf5d0b4ccd8cf540602ee5e77`.
+
+RMAPI BAR0 and BAR1 mapping setup now uses Rust for both user and
+kernel callers, including scatter-gather address validation and
+ownership transfer. The virtual guest passed desktop and file lifecycle
+checks. The RTX 2060 VFIO guest passed CUDA, 64-page managed memory,
+DRM BAR1 and system-memory mapping, and clean unload. The offline gate
+passed 1,425 tests. The tested main module SHA-256 was
+`eea382f4f202b8febed09cd0152fd68454821b1c1ccf6307756b0b61b0750bfa`.
