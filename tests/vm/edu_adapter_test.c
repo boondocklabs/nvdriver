@@ -46,8 +46,20 @@ extern int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
 extern void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf);
 void *nv_rs_uvm_kvzalloc(size_t size);
 void nv_rs_uvm_kvfree(void *ptr);
-void *nv_rs_uvm_kvzalloc(size_t size) { return kvzalloc(size, GFP_KERNEL); }
-void nv_rs_uvm_kvfree(void *ptr) { kvfree(ptr); }
+int nv_rs_uvm_alloc_phys_pages(u32 order, u64 *phys_out, void **cpu_out);
+int nv_rs_uvm_alloc_phys_pages(u32 order, u64 *phys_out, void **cpu_out)
+{
+ unsigned long base = __get_free_pages(GFP_KERNEL | __GFP_ZERO, order);
+ if (!base)
+     return -ENOMEM;
+ *cpu_out = (void *)base;
+ *phys_out = virt_to_phys(*cpu_out);
+ return 0;
+}
+extern int nv_rs_uvm_alloc_pt_page_for_dev(void *, u64 *, void **);
+extern void nv_rs_uvm_free_pt_page_for_dev(void *, void *, u64);
+extern int nv_rs_uvm_alloc_fault_ring(u32, u64 *, void **, void **, u32 *);
+extern void nv_rs_uvm_free_fault_ring(void *, void *, u64);
 extern size_t vm_rust_backing_size(void);
 extern size_t vm_rust_backing_align(void);
 extern int vm_rust_backing(struct nv_rs_pci *, void *, size_t);
@@ -336,6 +348,24 @@ static int probe(struct pci_dev*pdev,const struct pci_device_id*id)
   /* EDU has no firmware ROM method. Confirm the status and preserve output. */
   CHECK(!nv_rs_rom_acpi_read(t.pci,0,1,&byte,&status) && byte==0x5a &&
         status==(IS_ENABLED(CONFIG_ACPI)?(ACPI_HANDLE(&pdev->dev)?0xffff:0x1f):0x56));
+ }
+ {
+  u64 dma_addr;
+  void *cpu, *dev;
+  u32 entries;
+
+  CHECK(nv_rs_uvm_alloc_pt_page_for_dev(&pdev->dev, NULL, &cpu) == -EINVAL);
+  CHECK(!nv_rs_uvm_alloc_pt_page_for_dev(&pdev->dev, &dma_addr, &cpu));
+  CHECK(cpu && !memchr_inv(cpu, 0, PAGE_SIZE));
+  nv_rs_uvm_free_pt_page_for_dev(&pdev->dev, cpu, dma_addr);
+  CHECK(nv_rs_uvm_alloc_fault_ring(U32_MAX, NULL, &cpu, &dev, &entries) == -EINVAL);
+  CHECK(!nv_rs_uvm_alloc_fault_ring(U32_MAX, &dma_addr, &cpu, &dev, &entries));
+  CHECK(cpu && !dev && entries == (4 * PAGE_SIZE) / 32);
+  CHECK(dma_addr == virt_to_phys(cpu) && !memchr_inv(cpu, 0, 4 * PAGE_SIZE));
+  nv_rs_uvm_free_fault_ring(dev, cpu, dma_addr);
+  cpu = nv_rs_uvm_kvzalloc(0);
+  CHECK(cpu == ZERO_SIZE_PTR);
+  nv_rs_uvm_kvfree(cpu);
  }
  CHECK(nv_rs_modeset_dma_alloc(1,0,&kms_dma)==-EINVAL);
  CHECK(nv_rs_modeset_dma_alloc(1,(64ULL<<20)+1,&kms_dma)==-EINVAL);

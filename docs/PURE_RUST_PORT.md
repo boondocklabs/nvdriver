@@ -48,6 +48,10 @@ ACPI ROM reads now use native Rust for PCI reference ownership, firmware evaluat
 
 The ordered event workqueue now has a native Rust owner and one message per enqueue. Shutdown waits for live owners and flushes the queue before releasing callback payloads. The guest uses the production Rust event object.
 
+UVM's coherent page and fault ring allocation, device references, and zeroed
+CPU storage now use kernel Rust. The physical page fallback still calls the
+existing Linux page allocation and PFN translation in the C UVM adapter.
+
 ## RTX 2060 passthrough baseline
 
 Acer passed an RTX 2060 (TU106, 10de:1f08) through to a QEMU/KVM guest running
@@ -61,8 +65,10 @@ The same CUDA binary returned status 803 under the default module parameters,
 both directly and through the launcher. This run covers compute and teardown.
 The event workqueue port repeated the same CUDA and teardown pass with module
 SHA-256 `13d95996e2d03a58f06e5e5308eccde33c424173f8d916f962d60b8a97654d13`
-in Acer's `vfio-2060` tmux window. Display, fan operation and sustained load
-still require separate tests.
+in Acer's `vfio-2060` tmux window. The UVM memory port repeated that pass with
+module SHA-256 `b7b37d85a8010f771fc70846642a2764b1a71b95546ce82d3fe0982eb189a14d`
+in the `vfio-uvm` window. Display, fan operation and sustained load still
+require separate tests.
 
 ## Migration order
 

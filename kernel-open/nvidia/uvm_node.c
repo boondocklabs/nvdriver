@@ -172,102 +172,6 @@ extern void nv_rs_uvm_dma_release_storage(void);
 /* Leaf mutex serializing Rust's `UvmCpuDmaLedger` (never acquires uvm or rmapi locks). */
 static DEFINE_MUTEX(nv_rs_uvm_cpu_dma_lock);
 
-void *nv_rs_uvm_dev_get(u32 gpu_id)
-{
-    struct device *dev = nv_rs_rmapi_gpu_device_get(gpu_id);
-    if (dev)
-        nv_rs_rmapi_gpu_negotiate_dma(gpu_id, 47);
-    return dev;
-}
-
-void nv_rs_uvm_dev_put(void *dev_ptr)
-{
-    if (dev_ptr)
-        put_device(dev_ptr);
-}
-
-int nv_rs_uvm_alloc_pt_page_for_dev(void *dev_ptr, u64 *dma_out, void **cpu_out)
-{
-    struct device *dev = dev_ptr;
-    dma_addr_t dma = 0;
-    void *cpu;
-
-    if (!dma_out || !cpu_out)
-        return -EINVAL;
-    if (dev) {
-        cpu = dma_alloc_coherent(dev, PAGE_SIZE, &dma, GFP_KERNEL);
-        if (!cpu)
-            return -ENOMEM;
-        memset(cpu, 0, PAGE_SIZE);
-        *dma_out = (u64)dma;
-        *cpu_out = cpu;
-        return 0;
-    }
-    return nv_rs_uvm_alloc_pt_page(dma_out, cpu_out);
-}
-
-void nv_rs_uvm_free_pt_page_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr)
-{
-    struct device *dev = dev_ptr;
-    if (!cpu_ptr)
-        return;
-    if (dev)
-        dma_free_coherent(dev, PAGE_SIZE, cpu_ptr, (dma_addr_t)dma_addr);
-    else
-        free_page((unsigned long)cpu_ptr);
-}
-
-int nv_rs_uvm_alloc_fault_ring(u32 gpu_id, u64 *dma_out, void **cpu_out,
-                               void **dev_out, u32 *entries_out)
-{
-    struct device *dev;
-    dma_addr_t dma = 0;
-    void *cpu;
-    struct page *p;
-
-    if (!dma_out || !cpu_out || !dev_out || !entries_out)
-        return -EINVAL;
-    dev = nv_rs_uvm_dev_get(gpu_id);
-    if (dev) {
-        cpu = dma_alloc_coherent(dev, 4 * PAGE_SIZE, &dma, GFP_KERNEL);
-        if (!cpu) {
-            put_device(dev);
-            return -ENOMEM;
-        }
-        memset(cpu, 0, 4 * PAGE_SIZE);
-        *dma_out = (u64)dma;
-        *cpu_out = cpu;
-        *dev_out = dev;
-        *entries_out = (4 * PAGE_SIZE) / 32;
-        return 0;
-    }
-    /* Order 2 = 4 pages = 16 KiB = 512 x 32-byte NVC369_BUF_ENTRY slots. */
-    p = alloc_pages(GFP_KERNEL | __GFP_ZERO, 2);
-    if (!p)
-        return -ENOMEM;
-    *dma_out = (u64)PFN_PHYS(page_to_pfn(p));
-    *cpu_out = page_address(p);
-    *dev_out = NULL;
-    *entries_out = (4 * PAGE_SIZE) / 32;
-    return 0;
-}
-
-void nv_rs_uvm_free_fault_ring(void *dev_ptr, void *cpu_ptr, u64 dma_addr)
-{
-    struct device *dev = dev_ptr;
-    if (!cpu_ptr) {
-        if (dev)
-            put_device(dev);
-        return;
-    }
-    if (dev) {
-        dma_free_coherent(dev, 4 * PAGE_SIZE, cpu_ptr, (dma_addr_t)dma_addr);
-        put_device(dev);
-    } else {
-        __free_pages(virt_to_page(cpu_ptr), 2);
-    }
-}
-
 u64 nv_rs_uvm_cpu_to_phys(void *cpu_ptr)
 {
     if (!cpu_ptr)
@@ -371,27 +275,24 @@ void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val)
     }
 }
 
-void *nv_rs_uvm_kvzalloc(size_t size)
+int nv_rs_uvm_alloc_phys_pages(u32 order, u64 *phys_out, void **cpu_out);
+int nv_rs_uvm_alloc_phys_pages(u32 order, u64 *phys_out, void **cpu_out)
 {
-    return kvzalloc(size, GFP_KERNEL);
-}
+    struct page *page;
 
-void nv_rs_uvm_kvfree(void *ptr)
-{
-    kvfree(ptr);
+    if (!phys_out || !cpu_out)
+        return -EINVAL;
+    page = alloc_pages(GFP_KERNEL | __GFP_ZERO, order);
+    if (!page)
+        return -ENOMEM;
+    *phys_out = (u64)PFN_PHYS(page_to_pfn(page));
+    *cpu_out = page_address(page);
+    return 0;
 }
 
 int nv_rs_uvm_alloc_pt_page(u64 *phys_out, void **cpu_out)
 {
-    struct page *p;
-    if (!phys_out || !cpu_out)
-        return -EINVAL;
-    p = alloc_page(GFP_KERNEL | __GFP_ZERO);
-    if (!p)
-        return -ENOMEM;
-    *phys_out = (u64)PFN_PHYS(page_to_pfn(p));
-    *cpu_out = page_address(p);
-    return 0;
+    return nv_rs_uvm_alloc_phys_pages(0, phys_out, cpu_out);
 }
 
 void nv_rs_uvm_free_pt_page(void *cpu_ptr)
