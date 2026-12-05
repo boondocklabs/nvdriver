@@ -41,9 +41,9 @@ ifeq ($(CONFIG_PREEMPT_RT),y)
 nv_rs_uvm_mutex_rt_split := $(shell grep -lsF 'void mutex_rt_init_generic' $(nv_rs_uvm_mutex_header))
 nv_rs_uvm_mutex_rt_base := $(shell grep -lsF 'void __mutex_rt_init' $(nv_rs_uvm_mutex_header))
 endif
-# Profiling debug needs the kernel warning site. Partition caches
-# need a call-site token.
-ifeq ($(filter y,$(CONFIG_MEM_ALLOC_PROFILING_DEBUG) $(CONFIG_KMALLOC_PARTITION_CACHES)),)
+# Profiling debug needs the kernel warning site. Typed caches still
+# depend on the C compiler's type-based token generation.
+ifeq ($(filter y,$(CONFIG_MEM_ALLOC_PROFILING_DEBUG) $(CONFIG_KMALLOC_PARTITION_TYPED)),)
 ifneq ($(if $(filter y,$(CONFIG_PREEMPT_RT)),$(nv_rs_uvm_mutex_rt_split)$(nv_rs_uvm_mutex_rt_base),y),)
 CFLAGS_uvm_bridge.o += -DNV_RS_UVM_RUST_RESOURCES
 NV_RS_BRIDGE_FLAGS += --cfg nv_rs_uvm_resources_standalone

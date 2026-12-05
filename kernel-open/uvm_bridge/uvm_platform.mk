@@ -2,6 +2,7 @@
 
 # Allocation entry points changed with allocation profiling, slab buckets and alignment.
 nv_rs_uvm_slab_headers := $(srctree)/include/linux/mm.h $(srctree)/include/linux/slab.h
+NV_RS_BRIDGE_FLAGS += $(if $(filter y,$(CONFIG_KMALLOC_PARTITION_RANDOM)),--cfg nv_rs_uvm_partition_random)
 NV_RS_BRIDGE_FLAGS += $(if $(shell grep -lsF 'void *kvmalloc_node_noprof' $(nv_rs_uvm_slab_headers)),--cfg nv_rs_kvmalloc_noprof)
 NV_RS_BRIDGE_FLAGS += $(if $(shell grep -lsF 'void *__kvmalloc_node_noprof' $(nv_rs_uvm_slab_headers)),--cfg nv_rs_kvmalloc_internal)
 NV_RS_BRIDGE_FLAGS += $(if $(shell grep -lsF 'define kvmalloc_node_align_noprof' $(nv_rs_uvm_slab_headers)),--cfg nv_rs_kvmalloc_aligned)

@@ -31,10 +31,17 @@ mod uvm_alloc_profile;
 
 pub(super) const PAGE_SHIFT: usize = bindings::NV_RS_PAGE_SHIFT as usize;
 
+#[cfg_attr(nv_rs_uvm_partition_random, track_caller)]
 pub(super) fn allocate(size: usize, zeroed: bool) -> Option<NonNull<u8>> {
     let flags = (bindings::NV_RS_GFP_KERNEL | if zeroed { bindings::NV_RS_GFP_ZERO } else { 0 })
         as bindings::gfp_t;
     let node = bindings::NV_RS_NUMA_NO_NODE as i32;
+    #[cfg(nv_rs_uvm_partition_random)]
+    let token = bindings::kmalloc_token_t {
+        // The kernel hashes a call-site address with a per-boot seed. Rust
+        // provides a static location record for each caller of allocate.
+        v: core::panic::Location::caller() as *const _ as usize as _,
+    };
     let allocate = || unsafe {
         #[cfg(nv_rs_kvmalloc_internal)]
         {
@@ -42,6 +49,8 @@ pub(super) fn allocate(size: usize, zeroed: bool) -> Option<NonNull<u8>> {
                 size,
                 #[cfg(CONFIG_SLAB_BUCKETS)]
                 ptr::null_mut(),
+                #[cfg(nv_rs_uvm_partition_random)]
+                token,
                 #[cfg(nv_rs_kvmalloc_aligned)]
                 1,
                 flags,
