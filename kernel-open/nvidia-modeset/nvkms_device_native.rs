@@ -19,6 +19,8 @@ use kernel::{
 
 #[path = "nvkms_controls_native.rs"]
 mod controls;
+#[path = "nvkms_queries_native.rs"]
+mod queries;
 #[path = "nvkms_events_native.rs"]
 mod events;
 #[path = "nvkms_permissions_native.rs"]
@@ -414,6 +416,7 @@ fn ioctl_request(file: &File, request: &Request) -> Status {
         0 => allocate_device(file, request),
         1 => free_device(file, request),
         2 => events::query_display(file, request),
+        3..=6 => queries::ioctl(file, request),
         17 => surface::register(file, request),
         18 => surface::unregister(file, request),
         19 => surface::grant(file, request),

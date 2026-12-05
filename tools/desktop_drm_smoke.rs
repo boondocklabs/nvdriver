@@ -57,6 +57,7 @@ struct Report {
     modeset_ioctl: bool,
     nvkms_permissions: bool,
     nvkms_events: bool,
+    nvkms_connector_queries: bool,
     drm_permissions: bool,
     driver_name: Vec<u8>,
     modeset_path: Vec<u8>,
@@ -73,7 +74,7 @@ struct Report {
 }
 
 impl Report {
-    fn checks(&self) -> [(&'static str, bool); 19] {
+    fn checks(&self) -> [(&'static str, bool); 20] {
         [
             ("open_drm", self.open_drm),
             ("version", self.version),
@@ -93,6 +94,7 @@ impl Report {
             ("modeset_ioctl", self.modeset_ioctl),
             ("nvkms_permissions", self.nvkms_permissions),
             ("nvkms_events", self.nvkms_events),
+            ("nvkms_connector_queries", self.nvkms_connector_queries),
             ("drm_permissions", self.drm_permissions),
         ]
     }
@@ -906,6 +908,92 @@ fn check_nvkms_permissions(owner: RawFd, path: &Path, gpu: u32, device: u32) -> 
     nvkms(owner, 39, &mut [device, 0]).ok()
 }
 
+fn check_nvkms_connector_queries(fd: RawFd, device: &ModesetDevice) -> Option<()> {
+    const REPLY: usize = 0x818;
+    const EDID: usize = REPLY + 0xd1;
+    const NAME: &[u8] = b"Rust NVKMS";
+    let head = [device.handle, device.display];
+    let mut display = [0_u32; 43];
+    display[..2].copy_from_slice(&head);
+    nvkms(fd, 2, &mut display).ok()?;
+    let handle = display[7];
+    require(display[6] != 0 && handle != 0)?;
+
+    let mut connector = [u32::MAX; 11];
+    connector[..3].copy_from_slice(&[head[0], head[1], handle]);
+    nvkms(fd, 3, &mut connector).ok()?;
+    let dpy = connector[3];
+    require(dpy != 0 && display[2] & dpy != 0)?;
+    let tags = connector[4].to_ne_bytes();
+    require(tags[1..] == [0, 1, 0])?;
+    require(connector[5] == connector[7] && connector[5] == connector[9])?;
+    require(matches!(
+        (connector[6], connector[8], tags[0]),
+        (0, 3, 0 | 1) | (1, 0, 0) | (3 | 6, 2, 0)
+    ))?;
+    require(connector[10] == 0)?;
+    let mut detection = [head[0], head[1], handle, u32::MAX, u32::MAX];
+    nvkms(fd, 4, &mut detection).ok()?;
+    require(detection[3].to_ne_bytes() == [1, 0, 0, 0] && detection[4] == 0)?;
+
+    let mut static_data = [u32::MAX; 23];
+    static_data[..3].copy_from_slice(&[head[0], head[1], dpy]);
+    nvkms(fd, 5, &mut static_data).ok()?;
+    require(static_data[3] == handle && static_data[4..].iter().all(|word| *word == 0))?;
+
+    let mut dynamic = [0_u8; 37160];
+    for (index, value) in [head[0], head[1], dpy].into_iter().enumerate() {
+        dynamic[index * 4..index * 4 + 4].copy_from_slice(&value.to_ne_bytes());
+    }
+    nvkms(fd, 6, &mut dynamic).ok()?;
+    require(read_u32(&dynamic, REPLY + 0x80) == 1_620_000)?;
+
+    let mut override_edid = [0_u8; 128];
+    override_edid[..8].copy_from_slice(&[0, 255, 255, 255, 255, 255, 255, 0]);
+    override_edid[21..23].copy_from_slice(&[52, 31]);
+    override_edid[57] = 0xfc;
+    override_edid[59..59 + NAME.len()].copy_from_slice(NAME);
+    override_edid[59 + NAME.len()] = b'\n';
+    override_edid[127] = 0_u8.wrapping_sub(
+        override_edid
+            .iter()
+            .fold(0_u8, |sum, byte| sum.wrapping_add(*byte)),
+    );
+    dynamic[12] = 1;
+    dynamic[14] = 1;
+    dynamic[20..22].copy_from_slice(&128_u16.to_ne_bytes());
+    dynamic[22..150].copy_from_slice(&override_edid);
+    dynamic[REPLY..].fill(0xff);
+    nvkms(fd, 6, &mut dynamic).ok()?;
+    require(&dynamic[REPLY..REPLY + NAME.len()] == NAME && dynamic[REPLY + NAME.len()] == 0)?;
+    require(dynamic[REPLY + 0x84] == 1 && dynamic[REPLY + 0x86..REPLY + 0x88] == [31, 52])?;
+    require(dynamic[EDID - 3..EDID - 1] == 128_u16.to_ne_bytes() && dynamic[EDID - 1] == 1)?;
+    require(
+        dynamic[EDID..EDID + 128] == override_edid
+            && dynamic[EDID + 128..].iter().all(|byte| *byte == 0),
+    )?;
+
+    // Disconnection wins over forced connection. Ignored and malformed EDIDs
+    // also clear the full EDID reply while preserving the reported connection.
+    for (force_off, ignore, corrupt, connected) in [(1, 0, 0, 0), (0, 1, 0, 1), (0, 0, 1, 1)] {
+        dynamic[13] = force_off;
+        dynamic[15] = ignore;
+        dynamic[149] = override_edid[127] ^ corrupt;
+        nvkms(fd, 6, &mut dynamic).ok()?;
+        require(
+            dynamic[REPLY + 0x84] == connected && dynamic[EDID - 3..].iter().all(|byte| *byte == 0),
+        )?;
+    }
+    dynamic[20..22].copy_from_slice(&127_u16.to_ne_bytes());
+    require(nvkms(fd, 6, &mut dynamic).err()?.raw_os_error() == Some(EINVAL as i32))?;
+    connector[2] = u32::MAX;
+    require(nvkms(fd, 3, &mut connector).err()?.raw_os_error() == Some(EINVAL as i32))?;
+    detection[1] = 2;
+    require(nvkms(fd, 4, &mut detection).err()?.raw_os_error() == Some(EINVAL as i32))?;
+    static_data[0] = 0;
+    require(nvkms(fd, 5, &mut static_data).err()?.raw_os_error() == Some(EINVAL as i32))
+}
+
 fn check_nvkms_events(owner: RawFd, path: &Path, gpu: u32, device: &ModesetDevice) -> Option<()> {
     const EFAULT: i32 = 14;
     const EOPNOTSUPP: i32 = 95;
@@ -1004,6 +1092,7 @@ fn check_modeset_ioctl(
     let fd = modeset.as_raw_fd();
     let allocation = allocate_modeset_device(fd, report.gpu_id)?;
     let device = allocation.handle;
+    report.nvkms_connector_queries = check_nvkms_connector_queries(fd, &allocation).is_some();
     report.nvkms_events =
         check_nvkms_events(fd, modeset_path, report.gpu_id, &allocation).is_some();
 

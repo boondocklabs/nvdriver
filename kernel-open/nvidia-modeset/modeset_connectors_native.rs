@@ -21,11 +21,9 @@ const NOT_READY: u32 = 0x55;
 const EDID_BLOCK: usize = 128;
 const EDID_CAPACITY: usize = 2048;
 
-const DP: u32 = 1;
-const HDMI: u32 = 2;
-const EDP: u32 = 3;
-const DVI: u32 = 4;
-const VGA: u32 = 5;
+#[path = "modeset_connector_abi.rs"]
+mod connector;
+use connector::{Connector, DP, DVI, EDP, HDMI, VGA};
 
 static VIRTUAL_EDID: [u8; EDID_BLOCK] = [
     0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x3a, 0xd6, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00,
@@ -37,19 +35,6 @@ static VIRTUAL_EDID: [u8; EDID_BLOCK] = [
     0x56, 0x44, 0x52, 0x49, 0x56, 0x45, 0x52, 0x20, 0x44, 0x50, 0x0a, 0x20, 0x00, 0x00, 0x00, 0x10,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xee,
 ];
-
-#[repr(C)]
-struct Connector {
-    dpy_id: u32,
-    physical_index: u32,
-    sor_index: u32,
-    possible_heads: u32,
-    connector_type: u32,
-    connected: u8,
-    is_dp_mst: u8,
-    internal: u8,
-    pad: u8,
-}
 
 impl Connector {
     fn dp(id: u32, heads: u32) -> Self {
@@ -97,7 +82,6 @@ struct Edid {
 }
 
 const _: () = {
-    assert!(size_of::<Connector>() == 24);
     assert!(size_of::<ConnectorData>() == 72);
     assert!(size_of::<Edid>() == 2064);
 };

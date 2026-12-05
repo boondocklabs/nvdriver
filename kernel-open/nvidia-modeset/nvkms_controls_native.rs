@@ -5,34 +5,6 @@
 use super::{bindings, check, File, Request, Status, EBADF, EINVAL, EOPNOTSUPP};
 
 unsafe extern "C" {
-    fn nv_rs_nvkms_validate_query_connector_static_data(
-        address: u64,
-        size: u32,
-        device_handle: u32,
-        disp_handle: u32,
-        connector_handle: u32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_query_connector_dynamic_data(
-        address: u64,
-        size: u32,
-        device_handle: u32,
-        disp_handle: u32,
-        connector_handle: u32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_query_dpy_static_data(
-        address: u64,
-        size: u32,
-        device_handle: u32,
-        disp_handle: u32,
-        dpy_id: u32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_query_dpy_dynamic_data(
-        address: u64,
-        size: u32,
-        device_handle: u32,
-        disp_handle: u32,
-        dpy_id: u32,
-    ) -> i32;
     fn nv_rs_nvkms_validate_mode_index(
         address: u64,
         size: u32,
@@ -336,38 +308,6 @@ pub(super) fn ioctl(file: &File, request: &Request) -> Status {
         }};
     }
     match request.command {
-        3 => validate!(
-            44,
-            [device_handle, disp_handle, connector_handle],
-            nv_rs_nvkms_validate_query_connector_static_data(
-                device_handle,
-                disp_handle,
-                connector_handle
-            ),
-            Err(EINVAL)
-        ),
-        4 => validate!(
-            20,
-            [device_handle, disp_handle, connector_handle],
-            nv_rs_nvkms_validate_query_connector_dynamic_data(
-                device_handle,
-                disp_handle,
-                connector_handle
-            ),
-            Err(EINVAL)
-        ),
-        5 => validate!(
-            92,
-            [device_handle, disp_handle, dpy_id],
-            nv_rs_nvkms_validate_query_dpy_static_data(device_handle, disp_handle, dpy_id),
-            Err(EINVAL)
-        ),
-        6 => validate!(
-            37160,
-            [device_handle, disp_handle, dpy_id],
-            nv_rs_nvkms_validate_query_dpy_dynamic_data(device_handle, disp_handle, dpy_id),
-            Err(EINVAL)
-        ),
         7 => validate!(
             720,
             [device_handle, disp_handle, dpy_id],

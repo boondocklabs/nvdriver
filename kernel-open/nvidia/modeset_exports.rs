@@ -131,6 +131,7 @@ export_modeset_symbol!(nv_rs_nvkms_validate_580_cmd_63);
 export_modeset_symbol!(nv_rs_nvkms_validate_580_cmd_64);
 export_modeset_symbol!(nv_rs_nvkms_mode_from_edid);
 export_modeset_symbol!(nv_rs_nvkms_mode_validate);
+export_modeset_symbol!(nv_rs_nvkms_edid_base_valid);
 export_modeset_symbol!(nv_rs_nvkms_edid_name);
 export_modeset_symbol!(nv_rs_nvkms_surface_exists);
 export_modeset_symbol!(nv_rs_nvkms_validate_flip_580);

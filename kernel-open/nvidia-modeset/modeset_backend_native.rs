@@ -8,12 +8,18 @@ use super::{
     session::{kms_display_close, kms_display_open, Display, GpuCaps},
     Commit, HeadState,
 };
-use core::{cell::UnsafeCell, ffi::c_void, mem::MaybeUninit, ptr};
+use core::{cell::UnsafeCell, ffi::c_void, ptr};
 use kernel::{
     alloc::{flags::GFP_KERNEL, KBox},
     bindings, static_lock_class,
     types::Opaque,
 };
+
+// This adapter shares the connector layout with the NVKMS kind mappings.
+#[allow(dead_code)]
+#[path = "modeset_connector_abi.rs"]
+mod connector;
+use connector::Connector;
 
 const EINVAL: i32 = -(bindings::EINVAL as i32);
 const ENOMEM: i32 = -(bindings::ENOMEM as i32);
@@ -74,20 +80,6 @@ impl KmsDevice {
 struct Vblank {
     _private: [u8; 0],
 }
-#[repr(C)]
-struct Connector {
-    dpy_id: u32,
-    physical_index: u32,
-    sor_index: u32,
-    possible_heads: u32,
-    connector_type: u32,
-    connected: u8,
-    is_dp_mst: u8,
-    internal: u8,
-    pad: u8,
-}
-const _: () = assert!(core::mem::size_of::<Connector>() == 24);
-
 #[repr(C)]
 struct DrmCallbacks {
     _private: [u8; 0],
@@ -284,6 +276,29 @@ const DISPLAY_CONNECTORS: usize = 16;
 
 struct StandaloneDisplay {
     device: *mut KmsDevice,
+    // The NVKMS file mutex serializes snapshot updates and connector queries.
+    connectors: [Connector; DISPLAY_CONNECTORS],
+    count: usize,
+    valid: bool,
+}
+
+impl StandaloneDisplay {
+    fn refresh_connectors(&mut self) -> i32 {
+        let mut connectors = [Connector::default(); DISPLAY_CONNECTORS];
+        let mut count = 0;
+        let status = unsafe {
+            query_connectors(
+                self.device, connectors.as_mut_ptr(), DISPLAY_CONNECTORS as u32, &mut count,
+            )
+        };
+        // Keep the last successful snapshot across a transient discovery failure.
+        if status == 0 {
+            self.connectors = connectors;
+            self.count = (count as usize).min(DISPLAY_CONNECTORS);
+            self.valid = true;
+        }
+        if self.valid { 0 } else { status }
+    }
 }
 
 #[no_mangle]
@@ -301,15 +316,19 @@ unsafe extern "C" fn kms_standalone_open(instance: u32, heads: *mut u32) -> *mut
     if unsafe { open_device(gpu, &mut raw) } != 0 {
         return ptr::null_mut();
     }
-    let mut connector = MaybeUninit::<Connector>::uninit();
-    let mut count = 0;
-    let rc = unsafe { query_connectors(raw, connector.as_mut_ptr(), 1, &mut count) };
+    let mut display = StandaloneDisplay {
+        device: raw,
+        connectors: [Connector::default(); DISPLAY_CONNECTORS],
+        count: 0,
+        valid: false,
+    };
+    display.refresh_connectors();
     let device = unsafe { &*raw };
-    if rc != 0 || (count == 0 && device.display.caps.display_present == 0) {
+    if display.count == 0 && device.display.caps.display_present == 0 {
         unsafe { close_device(raw) };
         return ptr::null_mut();
     }
-    let Ok(owner) = KBox::new(StandaloneDisplay { device: raw }, GFP_KERNEL) else {
+    let Ok(owner) = KBox::new(display, GFP_KERNEL) else {
         unsafe { close_device(raw) };
         return ptr::null_mut();
     };
@@ -332,24 +351,14 @@ unsafe extern "C" fn kms_standalone_close(raw: *mut StandaloneDisplay) {
 
 #[no_mangle]
 unsafe extern "C" fn kms_standalone_query_display(raw: *mut StandaloneDisplay, reply: *mut u32) -> i32 {
-    let device = unsafe { (*raw).device };
-    let mut connectors = [const { MaybeUninit::<Connector>::uninit() }; DISPLAY_CONNECTORS];
-    let mut count = 0;
-    let rc = unsafe {
-        query_connectors(
-            device,
-            connectors.as_mut_ptr().cast(),
-            DISPLAY_CONNECTORS as u32,
-            &mut count,
-        )
-    };
-    if rc != 0 {
-        return rc;
+    let display = unsafe { &mut *raw };
+    let status = display.refresh_connectors();
+    if status != 0 {
+        return status;
     }
     let mut valid = 0;
     let mut boot = 0;
-    for (i, connector) in connectors.iter().take(count as usize).enumerate() {
-        let connector = unsafe { connector.assume_init_ref() };
+    for (i, connector) in display.connectors[..display.count].iter().enumerate() {
         valid |= connector.dpy_id;
         if connector.connected != 0 && boot == 0 {
             boot = connector.dpy_id;
@@ -360,9 +369,48 @@ unsafe extern "C" fn kms_standalone_query_display(raw: *mut StandaloneDisplay, r
     unsafe {
         reply.write(valid);
         reply.add(1).write(boot);
-        reply.add(4).write(count);
+        reply.add(4).write(display.count as u32);
     }
     0
+}
+
+#[no_mangle]
+unsafe extern "C" fn kms_standalone_connector(
+    raw: *const StandaloneDisplay, selector: u32, by_dpy: bool, output: *mut Connector,
+) -> u32 {
+    let display = unsafe { &*raw };
+    let connectors = &display.connectors[..display.count];
+    let index = if by_dpy {
+        connectors.iter().position(|connector| connector.dpy_id == selector)
+    } else {
+        selector.checked_sub(1).map(|value| value as usize)
+    };
+    let Some((index, connector)) = index.and_then(|i| connectors.get(i).map(|c| (i, c))) else {
+        return 0;
+    };
+    unsafe { output.write(*connector) };
+    index as u32 + 1
+}
+
+#[no_mangle]
+unsafe extern "C" fn kms_standalone_retain_device(raw: *const StandaloneDisplay) -> *mut KmsDevice {
+    let device = unsafe { (*raw).device };
+    let mut retained = ptr::null_mut();
+    // The standalone owner already pins this GPU in OPEN_DEVICES.
+    unsafe { open_device((*device).display.gpu_id, &mut retained) };
+    retained
+}
+
+#[no_mangle]
+unsafe extern "C" fn kms_standalone_put_device(raw: *mut KmsDevice) {
+    unsafe { close_device(raw) };
+}
+
+#[no_mangle]
+unsafe extern "C" fn kms_standalone_get_edid(
+    raw: *mut KmsDevice, id: u32, buffer: *mut u8, capacity: u32, length: *mut u32,
+) -> i32 {
+    unsafe { get_edid(raw, id, buffer, capacity, length) }
 }
 
 #[no_mangle]

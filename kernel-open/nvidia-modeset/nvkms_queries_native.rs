@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: MIT
+
+//! Standalone NVKMS connector and display metadata queries.
+
+use super::{check, events::Display, File, Request, State, Status, EINVAL, ENOMEM};
+use core::{ffi::c_void, mem::MaybeUninit};
+use kernel::{
+    alloc::{flags::GFP_KERNEL, KBox, KVBox},
+    uaccess::{UserPtr, UserSlice},
+};
+
+#[path = "modeset_connector_abi.rs"]
+mod connector;
+use connector::{Connector, DP, DVI, EDP, HDMI, VGA};
+
+const HEADER_SIZE: usize = 12;
+const EDID_CAPACITY: usize = 2048;
+const EDID_OVERRIDE: usize = 22;
+const DYNAMIC_REPLY: usize = 0x818;
+const DYNAMIC_SIZE: usize = 0x8910;
+type Validator = unsafe extern "C" fn(u64, u32, u32, u32, u32) -> i32;
+
+unsafe extern "C" {
+    fn nv_rs_nvkms_validate_query_connector_static_data(
+        address: u64,
+        size: u32,
+        device: u32,
+        display: u32,
+        connector: u32,
+    ) -> i32;
+    fn nv_rs_nvkms_validate_query_connector_dynamic_data(
+        address: u64,
+        size: u32,
+        device: u32,
+        display: u32,
+        connector: u32,
+    ) -> i32;
+    fn nv_rs_nvkms_validate_query_dpy_static_data(
+        address: u64,
+        size: u32,
+        device: u32,
+        display: u32,
+        dpy: u32,
+    ) -> i32;
+    fn nv_rs_nvkms_validate_query_dpy_dynamic_data(
+        address: u64,
+        size: u32,
+        device: u32,
+        display: u32,
+        dpy: u32,
+    ) -> i32;
+    fn kms_standalone_connector(
+        display: *const Display,
+        selector: u32,
+        by_dpy: bool,
+        output: *mut Connector,
+    ) -> u32;
+    fn kms_standalone_retain_device(display: *const Display) -> *mut c_void;
+    fn kms_standalone_put_device(device: *mut c_void);
+    fn kms_standalone_get_edid(
+        device: *mut c_void,
+        dpy: u32,
+        buffer: *mut u8,
+        capacity: u32,
+        length: *mut u32,
+    ) -> i32;
+    fn nv_rs_nvkms_edid_base_valid(edid: *const u8, len: u32) -> bool;
+    fn nv_rs_nvkms_edid_name(edid: *const u8, len: u32, output: *mut u8, capacity: u32) -> u32;
+}
+
+fn lookup(
+    state: &State,
+    [device, display, selector]: [u32; 3],
+    by_dpy: bool,
+) -> Status<(*mut Display, u32, Connector)> {
+    let device = state.device(device).ok_or(EINVAL)?;
+    if display != 1 || device.display.is_null() {
+        return Err(EINVAL);
+    }
+    let mut info = MaybeUninit::uninit();
+    // The file lock pins the standalone display and serializes snapshot updates.
+    let index =
+        unsafe { kms_standalone_connector(device.display, selector, by_dpy, info.as_mut_ptr()) };
+    if index == 0 {
+        return Err(EINVAL);
+    }
+    Ok((device.display, index, unsafe { info.assume_init() }))
+}
+
+fn validate(
+    request: &Request,
+    validator: Validator,
+    [device, display, selector]: [u32; 3],
+) -> Status {
+    check(unsafe { validator(request.address, request.size, device, display, selector) })
+}
+
+fn connector_static(file: &File, request: &Request) -> Status {
+    request.exact(44)?;
+    let header = request.read()?;
+    validate(
+        request,
+        nv_rs_nvkms_validate_query_connector_static_data,
+        header,
+    )?;
+    let (_, _, info) = file.with_state(|state| lookup(state, header, false))?;
+
+    // 580 NvKmsConnectorType and NvKmsConnectorSignalFormat.
+    let (kind, signal) = match info.connector_type {
+        HDMI => (6, 2),
+        DVI => (3, 2),
+        VGA => (1, 0),
+        _ => (0, 3),
+    };
+    let tags = u32::from_ne_bytes([u8::from(matches!(info.connector_type, DP | EDP)), 0, 1, 0]);
+    request.write(
+        HEADER_SIZE,
+        &[
+            info.dpy_id,
+            tags,
+            info.physical_index,
+            kind,
+            info.physical_index,
+            signal,
+            info.physical_index,
+            0,
+        ],
+    )
+}
+
+fn connector_dynamic(file: &File, request: &Request) -> Status {
+    request.exact(20)?;
+    let header = request.read()?;
+    validate(
+        request,
+        nv_rs_nvkms_validate_query_connector_dynamic_data,
+        header,
+    )?;
+    file.with_state(|state| lookup(state, header, false))?;
+    // detectComplete, followed by the reserved reply fields.
+    request.write(HEADER_SIZE, &[1_u8, 0, 0, 0, 0, 0, 0, 0])
+}
+
+fn dpy_static(file: &File, request: &Request) -> Status {
+    request.exact(92)?;
+    let header = request.read()?;
+    validate(request, nv_rs_nvkms_validate_query_dpy_static_data, header)?;
+    let (_, index, _) = file.with_state(|state| lookup(state, header, true))?;
+    let mut reply = [0_u32; 20];
+    reply[0] = index;
+    request.write(HEADER_SIZE, &reply)
+}
+
+struct EdidDevice(*mut c_void);
+
+impl Drop for EdidDevice {
+    fn drop(&mut self) {
+        unsafe { kms_standalone_put_device(self.0) };
+    }
+}
+
+fn dpy_dynamic(file: &File, request: &Request) -> Status {
+    request.exact((DYNAMIC_REPLY + DYNAMIC_SIZE) as u32)?;
+    let header = request.read::<[u8; EDID_OVERRIDE]>()?;
+    let word = |offset: usize| {
+        u32::from_ne_bytes([
+            header[offset],
+            header[offset + 1],
+            header[offset + 2],
+            header[offset + 3],
+        ])
+    };
+    let selector = [word(0), word(4), word(8)];
+    validate(
+        request,
+        nv_rs_nvkms_validate_query_dpy_dynamic_data,
+        selector,
+    )?;
+    let force_connect = header[12] != 0;
+    let force_disconnect = header[13] != 0;
+    let override_edid = header[14] != 0;
+    let ignore_edid = header[15] != 0;
+    let override_len = u16::from_ne_bytes([header[20], header[21]]) as usize;
+    if override_edid && !(128..=EDID_CAPACITY).contains(&override_len) {
+        return Err(EINVAL);
+    }
+    let (connected, device) = file.with_state(|state| {
+        let (display, _, info) = lookup(state, selector, true)?;
+        let connected = !force_disconnect && (force_connect || info.connected != 0);
+        let mut device = None;
+        if connected && !ignore_edid && !override_edid {
+            let pin = unsafe { kms_standalone_retain_device(display) };
+            if !pin.is_null() {
+                device = Some(EdidDevice(pin));
+            }
+        }
+        Ok::<_, i32>((connected, device))
+    })?;
+
+    let mut edid = KBox::<[u8; EDID_CAPACITY]>::zeroed(GFP_KERNEL).map_err(|_| ENOMEM)?;
+    let mut reply = KVBox::<[u8; DYNAMIC_SIZE]>::zeroed(GFP_KERNEL).map_err(|_| ENOMEM)?;
+    let mut len = 0;
+    if connected && !ignore_edid && override_edid {
+        let address = UserPtr::from_addr(request.address as usize).wrapping_byte_add(EDID_OVERRIDE);
+        UserSlice::new(address, override_len)
+            .reader()
+            .read_slice(&mut edid[..override_len])
+            .map_err(|error| error.to_errno())?;
+        len = override_len as u32;
+    } else if let Some(device) = device {
+        unsafe {
+            kms_standalone_get_edid(
+                device.0,
+                selector[2],
+                edid.as_mut_ptr(),
+                EDID_CAPACITY as u32,
+                &mut len,
+            )
+        };
+    }
+    // 580 NvKmsQueryDpyDynamicDataReply, with an optional EDID at +0xd1.
+    let mut name_len = 0;
+    if (128..=EDID_CAPACITY as u32).contains(&len)
+        && unsafe { nv_rs_nvkms_edid_base_valid(edid.as_ptr(), len) }
+    {
+        name_len = unsafe { nv_rs_nvkms_edid_name(edid.as_ptr(), len, reply.as_mut_ptr(), 127) };
+        reply[0x86] = edid[22];
+        reply[0x87] = edid[21];
+        reply[0xce..0xd0].copy_from_slice(&(len as u16).to_ne_bytes());
+        reply[0xd0] = 1;
+        reply[0xd1..0xd1 + len as usize].copy_from_slice(&edid[..len as usize]);
+    }
+    if name_len == 0 {
+        reply[..11].copy_from_slice(b"NVDRIVER DP");
+    }
+    reply[0x80..0x84].copy_from_slice(&1_620_000_u32.to_ne_bytes());
+    reply[0x84] = u8::from(connected);
+    request
+        .writer(DYNAMIC_REPLY, DYNAMIC_SIZE)
+        .write_slice(&reply[..])
+        .map_err(|error| error.to_errno())
+}
+
+pub(super) fn ioctl(file: &File, request: &Request) -> Status {
+    match request.command {
+        3 => connector_static(file, request),
+        4 => connector_dynamic(file, request),
+        5 => dpy_static(file, request),
+        6 => dpy_dynamic(file, request),
+        _ => Err(EINVAL),
+    }
+}

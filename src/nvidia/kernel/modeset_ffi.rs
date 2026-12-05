@@ -2600,6 +2600,18 @@ pub unsafe extern "C" fn nv_rs_nvkms_mode_validate(
     }
 }
 
+/// Check the header and checksum of an accessible EDID base block.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_edid_base_valid(edid: *const u8, len: u32) -> bool {
+    if edid.is_null() || len < 128 {
+        return false;
+    }
+    // SAFETY: the caller supplies at least 128 readable bytes.
+    nv_rs_core::nvkms::modes::edid_base_block_valid(unsafe {
+        core::slice::from_raw_parts(edid, 128)
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_nvkms_edid_name(
     edid: *const u8,

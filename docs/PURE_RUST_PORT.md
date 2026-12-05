@@ -32,7 +32,15 @@ The Acer RTX 2060 passthrough guest reported four heads and eight connectors
 and unloaded cleanly. After DRM accepted a modeset on head 0, the NVKMS
 event poll timed out and the guest recorded zero display interrupts.
 
-The remaining Stage 2 port includes the remaining NVKMS connector, modeset and
+Standalone NVKMS commands 3 through 6 now return connector and display
+metadata through `kernel-open/nvidia-modeset/nvkms_queries_native.rs`.
+The backend snapshots connector handles at allocation and refreshes them
+during QUERY_DISP. The desktop guest checks connector-to-display mapping,
+EDID overrides, invalid EDIDs, and disconnected replies. The original
+handlers are in `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` at
+`c777e5cc`.
+
+The remaining Stage 2 port includes NVKMS mode validation, modeset and
 control handlers in `kernel-open/nvidia-modeset/`, the DRM modifier, dma-buf,
 CRC and atomic changes in `kernel-open/nvidia-drm/`, and extended
 coverage in `tools/desktop_drm_smoke.rs`. The corresponding C changes are
@@ -356,7 +364,9 @@ On big-endian ARM64, the freestanding modeset and UVM bridges use
 UVM converts little-endian MMIO values at the device access. On Acer,
 a big-endian Linux 6.6 guest matched the C bridges' 83 export CRCs
 and exercised all seven modeset callbacks, UVM VMA locking, deferred
-polling, register reads and writes, and clean module unloads.
+polling, register reads and writes, and clean module unloads. Linux 5.15
+enables Clang LTO only on little-endian ARM64, which limits its legacy
+cross-DSO CFI to little-endian kernels.
 
 The Rust modeset bridge also supports Clang cross-DSO CFI on
 little-endian ARM64 kernels with the Linux 5.15 CFI flags.
