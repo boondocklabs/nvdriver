@@ -1,6 +1,7 @@
 {
   "source_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
   "oracle_c_sha256": "b340470b6d9af87651fe655ec03d36b3bd5c5461ffc833f165d12b2eb7a85dc6",
+  "oracle_rust_sha256": "a35d40f3e7fb12cecd2459a1c12bb8c945619a85ec47901ca747db5e7a856e09",
   "case_count": 3072,
   "fnv1a64": "c297735531cc554d",
   "runtime_variant_bindings": {
@@ -571,5 +572,5 @@
       ]
     }
   ],
-  "limits": "Synthetic memory and recorded writes. Literal inferred original C, not execution of original machine code or hardware. Only physical BIF regions 0 and 0x8b000 translated."
+  "limits": "Rust transcription of the inferred register selectors using tables from the verified RM object and a synthetic write recorder. Coverage is physical BIF regions 0 and 0x8b000."
 }

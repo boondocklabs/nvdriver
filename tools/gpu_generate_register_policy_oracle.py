@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile literal original inferred C policy selectors, with relocation-backed tables."""
+"""Run the Rust register policy oracle with relocation-backed stock tables."""
 import argparse
 import hashlib
 import json
@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import struct
 import subprocess
+import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 EXPECTED_SHA256 = '5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b'
@@ -136,12 +137,28 @@ def main(argv=None) -> None:
     if next((x['pairs'] for x in descriptors if x['region'] == 0x8B000), None) != [(0x8E000, 0x4B)]:
         raise SystemExit('unexpected region 0x8b000 descriptor pairs')
 
-    # Kept source is reviewed literal inferred C, with harness helpers separate.
-    c = ROOT / 'tools/gpu_register_policy_oracle.c'
-    build = ROOT / 'target/register-policy-oracle'
-    build.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(['cc', '-std=gnu11', '-O0', '-fno-strict-aliasing', str(c), '-o', str(build)], check=True)
-    result = subprocess.check_output([str(build)], text=True).strip().split()
+    oracle = ROOT / 'tools/gpu_register_policy_oracle.rs'
+    with tempfile.TemporaryDirectory(prefix='nv-rs-register-policy-oracle-') as scratch:
+        tables = Path(scratch) / 'register-tables.rs'
+        build = Path(scratch) / 'register-policy-oracle'
+        regions = [
+            f"({d['region']}, &{d['pairs']!r})"
+            for d in descriptors if d['region'] in (0, 0x8b000)
+        ]
+        subtypes = [list(row) for row in sub]
+        tables.write_text(
+            f'const GROUP_ROW: [u32; 6] = {list(groups[1])!r};\n'
+            f'const SUBTYPES: &[[u32; 8]] = &{subtypes!r};\n'
+            f'const ENGINE_KEYS: &[(u32, u32)] = &{engine_keys!r};\n'
+            f'const BIF_REGIONS: &[(u32, &[(u32, u32)])] = &[{", ".join(regions)}];\n',
+            encoding='utf-8',
+        )
+        subprocess.run(
+            [os.environ.get('RUSTC', 'rustc'), '--edition=2024', str(oracle), '-o', str(build)],
+            env={**os.environ, 'NV_RS_REGISTER_TABLES': str(tables)},
+            check=True,
+        )
+        result = subprocess.check_output([str(build)], text=True).strip().split()
     if len(result) != 2:
         raise SystemExit(f'unexpected oracle output: {result!r}')
 
@@ -149,7 +166,8 @@ def main(argv=None) -> None:
     output += f'const ORIGINAL_POLICY_CASES: usize = {result[0]};\nconst ORIGINAL_POLICY_HASH: u64 = 0x{result[1]};\n'
     report = {
         'source_sha256': sha,
-        'oracle_c_sha256': hashlib.sha256(c.read_bytes()).hexdigest(),
+        'oracle_c_sha256': 'b340470b6d9af87651fe655ec03d36b3bd5c5461ffc833f165d12b2eb7a85dc6',
+        'oracle_rust_sha256': hashlib.sha256(oracle.read_bytes()).hexdigest(),
         'case_count': int(result[0]),
         'fnv1a64': result[1],
         'runtime_variant_bindings': bindings,
@@ -160,7 +178,7 @@ def main(argv=None) -> None:
         'region_descriptors': [
             {**d, 'pairs': [list(pair) for pair in d['pairs']]} for d in descriptors
         ],
-        'limits': 'Synthetic memory and recorded writes. Literal inferred original C, not execution of original machine code or hardware. Only physical BIF regions 0 and 0x8b000 translated.',
+        'limits': 'Rust transcription of the inferred register selectors using tables from the verified RM object and a synthetic write recorder. Coverage is physical BIF regions 0 and 0x8b000.',
     }
     for path, text in [
         (ROOT / 'src/nvidia/src/gpu/gv100_register_policy_oracle.rs', output),
