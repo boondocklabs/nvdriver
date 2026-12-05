@@ -18,7 +18,7 @@ ifeq ($(CONFIG_PROC_FS),y)
 nvidia_rs-y += nvidia/rmapi_proc_native.o
 endif
 ifeq ($(CONFIG_X86_64),y)
-nvidia_rs-y += nvidia/scheduling_native.o nvidia/pci_adapter_native.o
+nvidia_rs-y += nvidia/scheduling_native.o nvidia/pci_adapter_native.o nvidia/rmapi_cpu_native.o
 else
 nvidia_rs-y += nvidia/scheduling_adapter.o nvidia/pci_adapter.o
 endif
@@ -69,3 +69,4 @@ $(obj)/nvidia-drm/drm_bindings.rs: $(src)/nvidia-drm/generate_drm_bindings.py $(
 $(obj)/nvidia-drm/drm_module_native.o: $(obj)/nvidia-drm/drm_bindings.rs
 endif
 RUSTFLAGS_nvidia/rmapi_params_native.o += --check-cfg='cfg(nv_rs_rmapi_edu)'
+RUSTFLAGS_nvidia/rmapi_cpu_native.o += --check-cfg='cfg(CONFIG_SMP, CONFIG_CPUMASK_OFFSTACK)'

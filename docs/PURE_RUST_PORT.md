@@ -418,3 +418,10 @@ requested firmware ABI and driver version, ran CUDA and managed memory,
 and unloaded cleanly. The offline gate passed with 1,425 tests. The
 tested main module SHA-256 was
 `bcb31e6c03b9dfbcddb01190ee240ef51348aec263db94bb9e55bd1ba2e360bf`.
+
+The RMAPI x86 CPU topology probe now uses Rust. The virtual guest verified
+the two-vCPU topology, and the RTX 2060 VFIO guest verified the four-vCPU
+topology, CPU identity, and cache-line size through the RMAPI ioctl. The
+physical guest also passed CUDA, 64-page managed memory, and clean unload.
+The offline gate passed 1,425 tests. The tested main module SHA-256 was
+`6968c543343b684011eaaed57e528917b21c3b11e4ab86ba3f6e4e663fda2f16`.

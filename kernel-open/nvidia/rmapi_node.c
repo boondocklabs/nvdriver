@@ -4224,9 +4224,13 @@ u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_
     return notified;
 }
 
+extern void nv_rs_rmapi_probe_cpu_info_x86(void *state);
+
 static void nv_rs_rmapi_probe_cpu_info(void *state)
 {
-#if defined(CONFIG_X86) || defined(CONFIG_ARM64)
+#if defined(CONFIG_X86_64)
+    nv_rs_rmapi_probe_cpu_info_x86(state);
+#elif defined(CONFIG_X86) || defined(CONFIG_ARM64)
     struct nv_rs_rmapi_cpu_info info;
     u32 logical = num_online_cpus();
     u32 physical;
