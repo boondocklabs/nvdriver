@@ -16,15 +16,15 @@ use kernel::{
 };
 
 mod file_cleanup;
+mod ioctl_envelope;
 use file_cleanup::{Attempt, Cleanup};
+use ioctl_envelope::Request;
 
 const EINVAL: i32 = -(bindings::EINVAL as i32);
 const ENOMEM: i32 = -(bindings::ENOMEM as i32);
 const EFAULT: i32 = -(bindings::EFAULT as i32);
 const ERESTARTSYS: i32 = -(bindings::ERESTARTSYS as i32);
-const OUTER_MAX: u32 = 16_384;
 const NESTED_MAX: usize = 1024 * 1024;
-const XFER: u32 = 211;
 type Status<T = ()> = Result<T, i32>;
 
 unsafe extern "C" {
@@ -334,55 +334,10 @@ unsafe extern "C" fn release(_: *mut bindings::inode, file: *mut bindings::file)
     file_cleanup::close(&DiagnosticCleanup, PendingFile(ctx), Attempt::Release)
 }
 
-#[repr(C)]
-struct Request {
-    command: u32,
-    size: u32,
-    pointer: u64,
-}
-
-const _: () = assert!(size_of::<Request>() == 16);
-
-impl Request {
-    fn read(command: u32, argument: c_ulong) -> Status<Self> {
-        let kind = (command >> bindings::_IOC_TYPESHIFT) & bindings::_IOC_TYPEMASK;
-        let direction = (command >> bindings::_IOC_DIRSHIFT) & bindings::_IOC_DIRMASK;
-        if kind != u32::from(b'F') {
-            return Err(-(bindings::ENOTTY as i32));
-        }
-        if direction != (bindings::_IOC_READ | bindings::_IOC_WRITE) {
-            return Err(EINVAL);
-        }
-        let mut request = Self {
-            command: (command >> bindings::_IOC_NRSHIFT) & bindings::_IOC_NRMASK,
-            size: (command >> bindings::_IOC_SIZESHIFT) & bindings::_IOC_SIZEMASK,
-            pointer: argument as u64,
-        };
-        if request.command == XFER {
-            if request.size as usize != size_of::<Self>() {
-                return Err(EINVAL);
-            }
-            let mut xfer = MaybeUninit::<Self>::uninit();
-            if unsafe {
-                bindings::copy_from_user(
-                    xfer.as_mut_ptr().cast(),
-                    user_ptr(request.pointer),
-                    size_of::<Self>(),
-                )
-            } != 0
-            {
-                return Err(EFAULT);
-            }
-            request = unsafe { xfer.assume_init() };
-            if request.command == XFER || request.command > 255 {
-                return Err(EINVAL);
-            }
-        }
-        if request.size > OUTER_MAX {
-            return Err(EINVAL);
-        }
-        Ok(request)
-    }
+fn request(command: u32, argument: c_ulong) -> Status<Request> {
+    Request::decode(command, argument as u64, |pointer, header| unsafe {
+        bindings::copy_from_user(header.as_mut_ptr().cast(), user_ptr(pointer), header.len()) == 0
+    })
 }
 
 fn user_ptr(address: u64) -> *mut c_void {
@@ -489,7 +444,7 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: u32, argument: c_
         if ctx.is_null() {
             return Err(-(bindings::EBADFD as i32));
         }
-        let request = Request::read(command, argument)?;
+        let request = request(command, argument)?;
         let size = request.size as usize;
         let user = user_ptr(request.pointer);
         let data = Buffer::new(size.max(1), false)?;

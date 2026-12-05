@@ -43,8 +43,9 @@ mod rmapi_kernel_init;
 mod rmapi_globals;
 mod rmapi_trace;
 mod rmapi_mmap;
+mod ioctl_envelope;
+use ioctl_envelope::Request;
 
-const ENOTTY: i32 = -(b::ENOTTY as i32);
 const EINVAL: i32 = -(b::EINVAL as i32);
 const EFAULT: i32 = -(b::EFAULT as i32);
 const ENOMEM: i32 = -(b::ENOMEM as i32);
@@ -59,16 +60,8 @@ const GET_EVENT: u32 = 0x52;
 const QUERY_INTR: u32 = 0xd5;
 const SET_NUMA: u32 = 0xd8;
 const EXPORT_DMABUF: u32 = 0xd9;
-const XFER: u32 = 211;
 const INLINE_IOCTL_WORDS: usize = 8;
 const MAX_GPUS: usize = 32;
-
-#[repr(C)]
-struct Request {
-    command: u32,
-    size: u32,
-    pointer: u64,
-}
 
 #[repr(C)]
 struct Write {
@@ -240,41 +233,9 @@ fn user(address: u64) -> *mut c_void {
 }
 
 fn request(command: u32, argument: usize) -> Result<Request, i32> {
-    if (command >> b::_IOC_TYPESHIFT) & b::_IOC_TYPEMASK != u32::from(b'F') {
-        return Err(ENOTTY);
-    }
-    if (command >> b::_IOC_DIRSHIFT) & b::_IOC_DIRMASK != b::_IOC_READ | b::_IOC_WRITE {
-        return Err(EINVAL);
-    }
-    let mut req = Request {
-        command: (command >> b::_IOC_NRSHIFT) & b::_IOC_NRMASK,
-        size: (command >> b::_IOC_SIZESHIFT) & b::_IOC_SIZEMASK,
-        pointer: argument as u64,
-    };
-    if req.command == XFER {
-        if req.size as usize != mem::size_of::<Request>() {
-            return Err(EINVAL);
-        }
-        let mut copied = MaybeUninit::<Request>::uninit();
-        if unsafe {
-            b::copy_from_user(
-                copied.as_mut_ptr().cast(),
-                user(req.pointer),
-                mem::size_of::<Request>(),
-            )
-        } != 0
-        {
-            return Err(EFAULT);
-        }
-        req = unsafe { copied.assume_init() };
-        if req.command == XFER || req.command > u8::MAX.into() {
-            return Err(EINVAL);
-        }
-    }
-    if req.size > 16 * 1024 {
-        return Err(EINVAL);
-    }
-    Ok(req)
+    Request::decode(command, argument as u64, |pointer, header| unsafe {
+        b::copy_from_user(header.as_mut_ptr().cast(), user(pointer), header.len()) == 0
+    })
 }
 
 struct Buffer<'scratch> {

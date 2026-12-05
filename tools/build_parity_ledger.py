@@ -209,13 +209,14 @@ def audit_escapes() -> list[dict]:
     )
     native_path = "kernel-open/nvidia/rmapi_ioctl_native.rs"
     native = strip_rust_comments((ROOT / native_path).read_text())
+    envelope_path = "kernel-open/nvidia/ioctl_envelope.rs"
+    envelope = strip_rust_comments((ROOT / envelope_path).read_text())
     # These operations are dispatched before the generic RM escape handler.
     native_names = {
         0x52: "GET_EVENT",
         0xc9: "REGISTER_FD",
         0xce: "ALLOC_OS_EVENT",
         0xcf: "FREE_OS_EVENT",
-        0xd3: "XFER",
         0xd5: "QUERY_INTR",
         0xd8: "SET_NUMA",
         0xd9: "EXPORT_DMABUF",
@@ -244,14 +245,20 @@ def audit_escapes() -> list[dict]:
             and native_constants.get(native_name) == code
             and re.search(rf"\b{native_name}\b", native_dispatch)
         )
+        in_envelope = (
+            code == 0xD3
+            and "const XFER: u32 = 211;" in envelope
+            and "request.command == XFER" in envelope
+            and "Request::decode(" in native
+        )
         in_rs = bool(re.search(rf"\b{hx}\s*=>", node_rs, re.I)) or (
             rs_ident is not None
             and (f"escape::{rs_ident}" in node_rs or f"ESC_{rs_ident}" in node_rs)
         )
-        if in_rs or in_native:
+        if in_rs or in_native or in_envelope:
             status = "PORTED"
             where = " + ".join(
-                w for w, b in [("rmapi/node.rs", in_rs), (native_path, in_native)] if b
+                w for w, b in [("rmapi/node.rs", in_rs), (native_path, in_native), (envelope_path, in_envelope)] if b
             )
             note = f"Dispatched in {where}"
         else:
