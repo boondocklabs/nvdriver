@@ -20,8 +20,7 @@ ifeq ($(CONFIG_DYNAMIC_SCS),y)
 # unwind records and patches them when the CPU needs shadow call stacks.
 NV_RS_BRIDGE_FLAGS += -Cforce-unwind-tables=yes -Zuse-sync-unwind=no
 else
-NV_RS_BRIDGE_FLAGS += -Zsanitizer=shadow-call-stack
-NV_RS_BRIDGE_ABI_MISMATCHES += sanitizer
+NV_RS_BRIDGE_SANITIZERS += shadow-call-stack
 endif
 endif
 else
@@ -33,6 +32,11 @@ endif
 
 ifeq ($(nv_rs_bridge_modern_exports),)
 nv_rs_bridge_flags += --cfg nv_rs_bridge_classic_exports
+endif
+
+ifneq ($(strip $(NV_RS_BRIDGE_SANITIZERS)),)
+NV_RS_BRIDGE_FLAGS += -Zsanitizer=$(subst $(space),$(comma),$(strip $(NV_RS_BRIDGE_SANITIZERS)))
+NV_RS_BRIDGE_ABI_MISMATCHES += sanitizer
 endif
 
 ifneq ($(strip $(NV_RS_BRIDGE_ABI_MISMATCHES)),)

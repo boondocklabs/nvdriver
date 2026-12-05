@@ -8,29 +8,28 @@ nv_rs_bridge_classic_exports := $(shell grep -lsE '^(gen_symversions|cmd_modvers
 nv_rs_bridge_elf_crcs := $(shell grep -ls '^cmd_modversions_c *=' $(srctree)/scripts/Makefile.build)
 endif
 endif
-# The freestanding compiler flags cover little-endian x86-64 and arm64.
-ifneq ($(filter y,$(CONFIG_X86_64) $(CONFIG_ARM64)),)
-ifeq ($(filter y,$(CONFIG_CFI) $(CONFIG_CFI_CLANG) $(CONFIG_LTO) $(CONFIG_SHADOW_CALL_STACK) $(CONFIG_RANDSTRUCT) $(CONFIG_GCC_PLUGIN_RANDSTRUCT) $(CONFIG_CPU_BIG_ENDIAN)),)
-nv_rs_bridge_freestanding := $(strip $(nv_rs_bridge_modern_exports) $(nv_rs_bridge_classic_exports))
-endif
-endif
-
-# The modeset operation table matches the C ABI's KCFI type IDs.
-# Older CFI modes and shadow-call-stack need different code generation.
-ifneq ($(filter y,$(CONFIG_X86_64) $(CONFIG_ARM64)),)
-ifeq ($(filter y,$(CONFIG_LTO) $(CONFIG_SHADOW_CALL_STACK) $(CONFIG_RANDSTRUCT) $(CONFIG_GCC_PLUGIN_RANDSTRUCT) $(CONFIG_CPU_BIG_ENDIAN)),)
-ifneq ($(filter -fsanitize=kcfi,$(CC_FLAGS_CFI)),)
-nv_rs_bridge_kcfi := $(strip $(nv_rs_bridge_modern_exports) $(nv_rs_bridge_classic_exports))
-endif
-endif
-endif
-
 # FineIBT-BHI reads argument arity from the KCFI function prefix.
 nv_rs_bridge_kcfi_arity := $(if $(filter -fsanitize-kcfi-arity,$(CC_FLAGS_CFI)),-Zsanitizer-kcfi-arity)
 
-# ARM64 shadow call stacks reserve x18 in both modes.
+# The freestanding targets cover little-endian x86-64 and ARM64.
+ifneq ($(filter y,$(CONFIG_X86_64) $(CONFIG_ARM64)),)
+ifeq ($(filter y,$(CONFIG_LTO) $(CONFIG_RANDSTRUCT) $(CONFIG_GCC_PLUGIN_RANDSTRUCT) $(CONFIG_CPU_BIG_ENDIAN)),)
+nv_rs_bridge_exports := $(strip $(nv_rs_bridge_modern_exports) $(nv_rs_bridge_classic_exports))
+
+ifeq ($(filter y,$(CONFIG_CFI) $(CONFIG_CFI_CLANG) $(CONFIG_SHADOW_CALL_STACK)),)
+nv_rs_bridge_freestanding := $(nv_rs_bridge_exports)
+endif
+
+ifneq ($(filter -fsanitize=kcfi,$(CC_FLAGS_CFI)),)
+nv_rs_bridge_kcfi := $(nv_rs_bridge_exports)
+endif
+
+# ARM64 reserves x18 in both shadow-stack modes. When CFI is enabled,
+# require the same KCFI instrumentation used by the C compiler.
 ifeq ($(CONFIG_ARM64)$(CONFIG_SHADOW_CALL_STACK),yy)
-ifeq ($(filter y,$(CONFIG_CFI) $(CONFIG_CFI_CLANG) $(CONFIG_LTO) $(CONFIG_RANDSTRUCT) $(CONFIG_GCC_PLUGIN_RANDSTRUCT) $(CONFIG_CPU_BIG_ENDIAN)),)
-nv_rs_bridge_scs := $(strip $(nv_rs_bridge_modern_exports) $(nv_rs_bridge_classic_exports))
+ifneq ($(if $(filter y,$(CONFIG_CFI) $(CONFIG_CFI_CLANG)),$(nv_rs_bridge_kcfi),y),)
+nv_rs_bridge_scs := $(nv_rs_bridge_exports)
+endif
+endif
 endif
 endif

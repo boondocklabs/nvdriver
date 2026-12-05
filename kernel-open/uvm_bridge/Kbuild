@@ -35,8 +35,8 @@ NV_RS_BRIDGE_OBJECT := uvm_bridge_leaf
 NV_RS_BRIDGE_HEADER := uvm_bridge_exports.h
 NV_RS_BRIDGE_FLAGS := --cfg nv_rs_uvm_leaf_standalone $(if $(CONFIG_PRINTK),,--cfg nv_rs_uvm_no_printk)
 ifneq ($(nv_rs_uvm_kcfi),)
-NV_RS_BRIDGE_FLAGS += --cfg nv_rs_uvm_kcfi -Zsanitizer=kcfi -Zmerge-functions=disabled $(PADDING_RUSTFLAGS) $(nv_rs_bridge_kcfi_arity)
-NV_RS_BRIDGE_ABI_MISMATCHES += sanitizer
+NV_RS_BRIDGE_FLAGS += --cfg nv_rs_uvm_kcfi -Zmerge-functions=disabled $(PADDING_RUSTFLAGS) $(nv_rs_bridge_kcfi_arity)
+NV_RS_BRIDGE_SANITIZERS += kcfi
 ifneq ($(filter -fsanitize-cfi-icall-experimental-normalize-integers,$(CC_FLAGS_CFI)),)
 NV_RS_BRIDGE_FLAGS += -Zsanitizer-cfi-normalize-integers
 NV_RS_BRIDGE_ABI_MISMATCHES += sanitizer-cfi-normalize-integers

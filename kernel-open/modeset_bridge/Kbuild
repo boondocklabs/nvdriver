@@ -31,8 +31,8 @@ NV_RS_BRIDGE_HEADER := nv_modeset_abi.h
 NV_RS_BRIDGE_FLAGS := --cfg nv_rs_modeset_freestanding $(if $(CONFIG_PRINTK),,--cfg nv_rs_modeset_no_printk)
 ifneq ($(nv_rs_bridge_kcfi),)
 # The allowlist below keeps calls out of the uninstrumented Rust core.
-NV_RS_BRIDGE_FLAGS += -Zsanitizer=kcfi -Zmerge-functions=disabled $(PADDING_RUSTFLAGS) $(nv_rs_bridge_kcfi_arity)
-NV_RS_BRIDGE_ABI_MISMATCHES := sanitizer
+NV_RS_BRIDGE_FLAGS += -Zmerge-functions=disabled $(PADDING_RUSTFLAGS) $(nv_rs_bridge_kcfi_arity)
+NV_RS_BRIDGE_SANITIZERS += kcfi
 ifneq ($(filter -fsanitize-cfi-icall-experimental-normalize-integers,$(CC_FLAGS_CFI)),)
 NV_RS_BRIDGE_FLAGS += -Zsanitizer-cfi-normalize-integers
 NV_RS_BRIDGE_ABI_MISMATCHES += sanitizer-cfi-normalize-integers

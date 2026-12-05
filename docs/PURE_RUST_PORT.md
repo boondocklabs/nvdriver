@@ -374,6 +374,11 @@ instructions into shadow-stack pushes with PAC disabled and retained
 PAC instructions with PAC enabled. Modeset callbacks, UVM polling,
 and module unload passed in both modes.
 
+Guests with KCFI and either static or dynamic shadow call stacks
+matched Clang's type hashes for the 82 UVM exports, the modeset
+export, and all seven modeset callbacks. Both configurations passed
+the indirect-call and unload checks.
+
 ## RTX 2060 passthrough baseline
 
 Acer passed an RTX 2060 (TU106, 10de:1f08) through to a QEMU/KVM guest running
