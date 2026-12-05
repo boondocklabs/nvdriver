@@ -35,6 +35,7 @@ VMLINUZ = ROOT / "target/vm/vmlinuz"
 INITRAMFS = OUT / "initramfs.cpio.gz"
 LOG_OUT = ROOT / "reports/vfio-guest-serial.log"
 REPORT_OUT = ROOT / "reports/vfio-guest-result.json"
+DEFAULT_GUEST_CMD = '/repo/target/hardware-hello/cuda-parity-suite /repo/target/hardware-hello/native_hello.sm70.cubin "$GPU_BDF"'
 
 # Only needed when --extra-blk is used; missing (built-in) entries are skipped.
 OPTIONAL_KMODS = [
@@ -961,12 +962,14 @@ def main() -> int:
     ap.add_argument("--force-unbind", action="store_true", help="Allow unbinding stock nvidia even if /dev/nvidia* holders exist")
     ap.add_argument(
         "--cmd",
-        default='/repo/target/hardware-hello/cuda-parity-suite /repo/target/hardware-hello/native_hello.sm70.cubin "$GPU_BDF"',
+        default=DEFAULT_GUEST_CMD,
         help="Command to execute inside the guest VM ($GPU_BDF is the first GPU BDF, $GPU_BDFS is comma-separated)",
     )
     args = ap.parse_args()
     if args.self_check:
         return run_self_check()
+    if args.cmd == DEFAULT_GUEST_CMD:
+        subprocess.run([sys.executable, str(ROOT / "tools/build_cuda_parity_suite.py")], check=True)
     bdfs = args.bdf if args.bdf else ["0000:b3:00.0"]
 
     tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs) + f"-{args.driver}"

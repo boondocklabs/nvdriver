@@ -95,6 +95,9 @@ python3 tools/vm/run_vfio_guest.py \
   --bdf 0000:b3:00.0 \
   --cmd 'timeout 15 nvidia-smi -q > /tmp/smi.txt; s=$?; head -n 60 /tmp/smi.txt; [ "$s" -eq 0 ]'
 
+# Build the parity executable before passing it in a custom guest command.
+python3 tools/build_cuda_parity_suite.py
+
 # Example: Turing card in an isolated single-device IOMMU group (sm_70 cubin is valid on Volta/Turing;
 # for Ampere/Ada/Blackwell, compile and pass a cubin targeting your GPU's compute capability, e.g. sm_86/sm_89)
 python3 tools/vm/run_vfio_guest.py \

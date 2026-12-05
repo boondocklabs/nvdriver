@@ -24,13 +24,13 @@ import time
 from pathlib import Path
 
 if __package__:
+    from .build_cuda_parity_suite import BINARY as SUITE_BIN, build as build_suite
     from .gpu_binding import blocked_nvidia_task
 else:
+    from build_cuda_parity_suite import BINARY as SUITE_BIN, build as build_suite
     from gpu_binding import blocked_nvidia_task
 
 ROOT = Path(__file__).resolve().parents[1]
-SUITE_SRC = ROOT / "tools/cuda_parity_suite.c"
-SUITE_BIN = ROOT / "target/hardware-hello/cuda-parity-suite"
 CUBIN = ROOT / "target/hardware-hello/native_hello.sm70.cubin"
 STOCK_BDF = "0000:1a:00.0"
 RUST_BDF = "0000:b3:00.0"
@@ -149,9 +149,7 @@ def main() -> int:
     args = ap.parse_args()
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    if not SUITE_BIN.exists() or SUITE_SRC.stat().st_mtime > SUITE_BIN.stat().st_mtime:
-        print("Compiling cuda-parity-suite...")
-        sh(f"cc -O2 -Wall -Wextra -Werror {SUITE_SRC} -ldl -o {SUITE_BIN}")
+    build_suite()
 
     taint_before, healthy = check_health()
     if not healthy:
