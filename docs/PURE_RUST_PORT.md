@@ -34,6 +34,8 @@ GPUDirect BAR1 P2P page-table metadata is now owned by a native Rust kernel obje
 
 The software manager mutex and owner tracking now live in a native kernel Rust object. Module initialization pins the global mutex before manager access, and the QEMU guest links the same object for its software manager tests. The C adapter remains solely as a host test fixture.
 
+Clock-store CPU buffers now use a native Rust KVmalloc owner with zero initialization and the same process-context requirement. The QEMU guest links that Rust object; the C source remains as an offline comparison fixture. Context classification still comes from the scheduling adapter, which has not yet been ported.
+
 The first migrated boundary is `nv_rs_copy_owned`: the Rust owner transfer
 copies `MaybeUninit<u8>` bytewise, and `nvidia/memory_copy.o` is no longer
 linked into `nvidia_rs.ko`. The C fixture remains for its separate host test.

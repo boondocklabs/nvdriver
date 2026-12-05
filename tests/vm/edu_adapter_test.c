@@ -82,6 +82,9 @@ int vm_pci_power_usage(struct nv_rs_pci *pci)
 }
 extern int vm_software_manager_init(void);
 extern void nv_rs_software_manager_lock_init(void);
+extern bool nv_rs_clock_store_process_context(void);
+extern void *nv_rs_clock_store_alloc(size_t bytes);
+extern int nv_rs_clock_store_free(void *buffer);
 extern int vm_software_manager_shutdown(void);
 extern size_t vm_nano_size(void);
 extern int vm_nano_hold(void *,void *);
@@ -695,6 +698,24 @@ static int rmapi_user_pages_split_check(void)
  if(e)pr_err("NV_RS_VM_FAIL rmapi pinned split mapping: %d\n",e);
  return e;
 }
+static void clock_store_native_check(void)
+{
+ unsigned long flags;
+ u8 *buffer;
+ size_t i;
+ CHECK(nv_rs_clock_store_process_context());
+ CHECK(nv_rs_clock_store_alloc(0)==NULL);
+ buffer=nv_rs_clock_store_alloc(PAGE_SIZE);
+ CHECK(buffer!=NULL);
+ for(i=0;i<PAGE_SIZE;i++)if(buffer[i])break;
+ CHECK(i==PAGE_SIZE);
+ CHECK(nv_rs_clock_store_free(buffer)==0);
+ local_irq_save(flags);
+ CHECK(!nv_rs_clock_store_process_context());
+ CHECK(nv_rs_clock_store_alloc(8)==NULL);
+ CHECK(nv_rs_clock_store_free(NULL)==-EWOULDBLOCK);
+ local_irq_restore(flags);
+}
 static int rmapi_start(void)
 {
  int e=nv_rs_rmapi_node_init();
@@ -714,6 +735,6 @@ static int rmapi_start(void)
  return 0;
 }
 static void rmapi_stop(void){if(!rmapi_gpu)return;nv_rs_rmapi_node_gpu_remove(rmapi_gpu);pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();}
-static int __init start(void){int e=nv_rs_event_workqueue_init();if(e)return e;nv_rs_software_manager_lock_init();e=vm_software_manager_init();if(e){WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}e=pci_register_driver(&driver);if(e){WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}if(!passed){pci_unregister_driver(&driver);WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return -ENODEV;}e=rmapi_start();if(e){pci_unregister_driver(&driver);WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}return 0;}
+static int __init start(void){int e=nv_rs_event_workqueue_init();if(e)return e;nv_rs_software_manager_lock_init();e=vm_software_manager_init();if(e){WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}clock_store_native_check();e=pci_register_driver(&driver);if(e){WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}if(!passed){pci_unregister_driver(&driver);WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return -ENODEV;}e=rmapi_start();if(e){pci_unregister_driver(&driver);WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}return 0;}
 static void __exit stop(void){rmapi_stop();pci_unregister_driver(&driver);nv_rs_event_workqueue_destroy();WARN_ON(vm_software_manager_shutdown());}
 module_init(start);module_exit(stop);MODULE_LICENSE("Dual MIT/GPL");MODULE_DESCRIPTION("Guest-only PCI/DMA/IRQ adapter validation on QEMU EDU");
