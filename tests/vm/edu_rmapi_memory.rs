@@ -2,7 +2,11 @@
 
 //! Guest RMAPI backing checks using Linux cache and IOMMU state.
 
-use core::{ffi::c_void, ptr};
+use core::{
+    ffi::c_void,
+    ptr,
+    sync::atomic::{AtomicPtr, Ordering},
+};
 use kernel::{
     bindings as b,
     prelude::*,
@@ -44,8 +48,7 @@ unsafe extern "C" {
 }
 
 // Inspect Linux's actual page tables, independent of the RMAPI mapping code.
-#[no_mangle]
-unsafe extern "C" fn vm_rmapi_pte_cache_is(address: usize, mode: b::page_cache_mode) -> bool {
+unsafe fn pte_cache_is(address: usize, mode: b::page_cache_mode) -> bool {
     let mut level = 0;
     let entry = unsafe { b::lookup_address(address, &mut level) };
     if entry.is_null() {
@@ -60,8 +63,7 @@ unsafe extern "C" fn vm_rmapi_pte_cache_is(address: usize, mode: b::page_cache_m
     value & CACHE_MASK == unsafe { b::cachemode2protval(mode) } & CACHE_MASK
 }
 
-#[no_mangle]
-unsafe extern "C" fn vm_rmapi_page_cache_is(phys: u64, uncached: bool) -> bool {
+unsafe fn page_cache_is(phys: u64, uncached: bool) -> bool {
     let mode = if uncached {
         b::page_cache_mode__PAGE_CACHE_MODE_UC_MINUS
     } else {
@@ -69,11 +71,10 @@ unsafe extern "C" fn vm_rmapi_page_cache_is(phys: u64, uncached: bool) -> bool {
     };
     let linear_map = unsafe { ptr::read_volatile(&raw const b::page_offset_base) };
     let address = linear_map + (phys as usize & !(PAGE_SIZE - 1));
-    unsafe { vm_rmapi_pte_cache_is(address, mode) }
+    unsafe { pte_cache_is(address, mode) }
 }
 
-#[no_mangle]
-unsafe extern "C" fn vm_rmapi_sysmem_check(device: *mut b::device, gpu_id: u32, cache: u32) -> i32 {
+unsafe fn sysmem_check(device: *mut b::device, gpu_id: u32, cache: u32) -> i32 {
     let mut token = 0;
     let mut first = 0;
     let mut phys = [0; PAGES];
@@ -112,7 +113,7 @@ unsafe extern "C" fn vm_rmapi_sysmem_check(device: *mut b::device, gpu_id: u32, 
                 if dma != expected {
                     return Err(ERANGE);
                 }
-                if !vm_rmapi_page_cache_is(*phys, cache != 0) {
+                if !page_cache_is(*phys, cache != 0) {
                     return Err(EPROTO);
                 }
             }
@@ -127,7 +128,7 @@ unsafe extern "C" fn vm_rmapi_sysmem_check(device: *mut b::device, gpu_id: u32, 
     if status.is_ok()
         && phys
             .iter()
-            .any(|&phys| !unsafe { vm_rmapi_page_cache_is(phys, false) })
+            .any(|&phys| !unsafe { page_cache_is(phys, false) })
     {
         status = Err(EPROTO);
     }
@@ -149,8 +150,7 @@ fn status_with_log(status: core::result::Result<(), i32>, test: &str, cache: u32
     }
 }
 
-#[no_mangle]
-unsafe extern "C" fn vm_rmapi_anonymous_pin_check() -> i32 {
+unsafe fn anonymous_pin_check() -> i32 {
     // Linux mmap flags for a writable anonymous mapping in the insmod task.
     const READ_WRITE: usize = 3;
     const PRIVATE_ANONYMOUS: usize = 0x02 | 0x20;
@@ -450,14 +450,13 @@ fn split_at(address: usize) -> bool {
 
 fn kernel_cache_is(token: u64, mode: b::page_cache_mode) -> bool {
     let address = unsafe { nv_rs_rmapi_os_kernel_address(token) }.addr();
-    address != 0
-        && (0..PAGES).all(|page| unsafe { vm_rmapi_pte_cache_is(address + page * PAGE_SIZE, mode) })
+    address != 0 && (0..PAGES).all(|page| unsafe { pte_cache_is(address + page * PAGE_SIZE, mode) })
 }
 
 fn direct_cache_is(pages: &[u64; PAGES], uncached: bool) -> bool {
     pages
         .iter()
-        .all(|&phys| unsafe { vm_rmapi_page_cache_is(phys, uncached) })
+        .all(|&phys| unsafe { page_cache_is(phys, uncached) })
 }
 
 fn write_byte(token: u64, offset: usize, byte: u8) -> Check {
@@ -583,12 +582,133 @@ fn check_split_pin() -> Check {
     Ok(())
 }
 
-#[no_mangle]
-extern "C" fn vm_rmapi_user_pages_memtype_check(cache: u32) -> i32 {
+fn user_pages_memtype_check(cache: u32) -> i32 {
     status_with_log(check_memtype(cache), "pinned mapping", cache)
 }
 
-#[no_mangle]
-extern "C" fn vm_rmapi_user_pages_split_check() -> i32 {
+fn user_pages_split_check() -> i32 {
     status_with_log(check_split_pin(), "pinned split mapping", 0)
+}
+
+type RegisterRead = unsafe extern "C" fn(*mut c_void, u64, *mut u32) -> i32;
+type RegisterRelease = unsafe extern "C" fn(*mut c_void);
+
+static FIXTURE_GPU: AtomicPtr<b::pci_dev> = AtomicPtr::new(ptr::null_mut());
+
+unsafe extern "C" {
+    fn nv_rs_rmapi_node_init() -> i32;
+    fn nv_rs_rmapi_node_exit();
+    fn nv_rs_rmapi_node_gpu_add(pdev: *mut b::pci_dev, boot0: u32) -> i32;
+    fn nv_rs_rmapi_node_gpu_remove(pdev: *mut b::pci_dev);
+    fn nv_rs_rmapi_node_gpu_reader(
+        pdev: *mut b::pci_dev,
+        read: Option<RegisterRead>,
+        release: Option<RegisterRelease>,
+        cookie: *mut c_void,
+    ) -> i32;
+    fn vm_rmapi_read32(cookie: *mut c_void, offset: u64, value: *mut u32) -> i32;
+    fn vm_uvm_dma_ledger_check(device: *mut b::device, gpu_id: u32) -> i32;
+    fn vm_hwmon_start(device: *mut c_void, gpu_id: u32) -> i32;
+    fn nv_rs_hwmon_unregister_dev(device: *mut c_void);
+}
+
+struct RegisteredFixture {
+    pdev: *mut b::pci_dev,
+    registered: bool,
+    hwmon: bool,
+}
+
+impl Drop for RegisteredFixture {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.pdev.is_null() {
+                if self.hwmon {
+                    nv_rs_hwmon_unregister_dev((&raw mut (*self.pdev).dev).cast());
+                }
+                if self.registered {
+                    nv_rs_rmapi_node_gpu_remove(self.pdev);
+                }
+                b::pci_dev_put(self.pdev);
+            }
+            nv_rs_rmapi_node_exit();
+        }
+    }
+}
+
+fn linux_status(status: i32) -> Check {
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(status)
+    }
+}
+
+unsafe fn fixture_gpu_id(pdev: *mut b::pci_dev) -> u32 {
+    let bus = unsafe { (*pdev).bus };
+    // The EDU harness builds for x86-64. pci_domain_nr reads x86 pci_sysdata.
+    #[cfg(CONFIG_PCI_DOMAINS)]
+    let domain = unsafe { (*(*bus).sysdata.cast::<b::pci_sysdata>()).domain as u32 };
+    #[cfg(not(CONFIG_PCI_DOMAINS))]
+    let domain = 0u32;
+    unsafe {
+        ((domain & 0xffff) << 16) | (u32::from((*bus).number) << 8) | (((*pdev).devfn >> 3) & 0x1f)
+    }
+}
+
+unsafe fn start_fixture() -> Check {
+    unsafe {
+        linux_status(nv_rs_rmapi_node_init())?;
+        let pdev = b::pci_get_device(0x1234, 0x11e8, ptr::null_mut());
+        let mut fixture = RegisteredFixture {
+            pdev,
+            registered: false,
+            hwmon: false,
+        };
+        expect(!pdev.is_null(), -(b::ENODEV as i32))?;
+        let minor = nv_rs_rmapi_node_gpu_add(pdev, 0x140000a1);
+        if minor != 0 {
+            return Err(if minor < 0 { minor } else { EINVAL });
+        }
+        fixture.registered = true;
+
+        let device = &raw mut (*pdev).dev;
+        let gpu_id = fixture_gpu_id(pdev);
+        linux_status(vm_uvm_dma_ledger_check(device, gpu_id))?;
+        linux_status(nv_rs_rmapi_node_gpu_reader(
+            pdev,
+            Some(vm_rmapi_read32),
+            None,
+            ptr::null_mut(),
+        ))?;
+        linux_status(sysmem_check(device, gpu_id, 0))?;
+        linux_status(sysmem_check(device, gpu_id, 2))?;
+        linux_status(anonymous_pin_check())?;
+        linux_status(user_pages_memtype_check(1))?;
+        linux_status(user_pages_memtype_check(2))?;
+        linux_status(user_pages_split_check())?;
+        linux_status(vm_hwmon_start(device.cast(), gpu_id))?;
+        fixture.hwmon = true;
+
+        // Module init and exit serialize the start/stop pair.
+        FIXTURE_GPU.store(fixture.pdev, Ordering::Release);
+        core::mem::forget(fixture);
+        Ok(())
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn vm_rmapi_start() -> i32 {
+    unsafe { start_fixture() }.err().unwrap_or(0)
+}
+
+#[no_mangle]
+unsafe extern "C" fn vm_rmapi_stop() {
+    let pdev = FIXTURE_GPU.swap(ptr::null_mut(), Ordering::AcqRel);
+    if !pdev.is_null() {
+        drop(RegisteredFixture {
+            pdev,
+            registered: true,
+            hwmon: true,
+        });
+    }
 }

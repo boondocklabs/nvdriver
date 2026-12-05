@@ -96,7 +96,7 @@ RUSTFLAGS_uvm_page_native.o += $(NV_RS_PAGE_LAYOUT_RUST_FLAGS) --check-cfg='cfg(
 ccflags-y += -DNV_RS_PCI_TEST_EDU -DNV_RS_ROM_FW_VM_FIXTURE -Dnv_rs_dma_context_close=nv_rs_dma_context_close_inner
 RUSTFLAGS_pci_adapter_native.o += $(NV_RS_PCI_RUST_FLAGS) --cfg nv_rs_pci_edu
 RUSTFLAGS_edu_uvm_ledger.o += --check-cfg='cfg(CONFIG_DEBUG_VIRTUAL)'
-RUSTFLAGS_edu_rmapi_memory.o += --check-cfg='cfg(nv_rs_vm_sync_fput)'
+RUSTFLAGS_edu_rmapi_memory.o += --check-cfg='cfg(nv_rs_vm_sync_fput, CONFIG_PCI_DOMAINS)'
 ifneq ($(shell test "$(VERSION)" -gt 6 || { test "$(VERSION)" -eq 6 && test "$(PATCHLEVEL)" -ge 6; } && echo y),)
 RUSTFLAGS_edu_rmapi_memory.o += --cfg nv_rs_vm_sync_fput
 endif

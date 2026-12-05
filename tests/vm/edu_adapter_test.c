@@ -596,15 +596,9 @@ static int probe(struct pci_dev*pdev,const struct pci_device_id*id)
 static void remove_device(struct pci_dev*p){(void)p;}
 static const struct pci_device_id ids[]={{PCI_DEVICE(0x1234,0x11e8)},{0}};
 static struct pci_driver driver={.name="nvidia_rs",.id_table=ids,.probe=probe,.remove=remove_device};
-/* RM API control node for the guest userspace test (tests/vm/rmapi_user_test.rs): the EDU
- * function stands for the one GPU the driver has bound. Registered after the adapter tests
- * have passed and removed before the driver goes away. */
-static struct pci_dev *rmapi_gpu;
-extern int vm_rmapi_read32(void *cookie, u64 offset, u32 *value);
-extern int vm_rmapi_sysmem_check(struct device *dev, u32 gpu_id, u32 cache);
-extern int vm_rmapi_anonymous_pin_check(void);
-extern int vm_rmapi_user_pages_memtype_check(u32 cache);
-extern int vm_rmapi_user_pages_split_check(void);
+extern int vm_rmapi_start(void);
+extern void vm_rmapi_stop(void);
+
 static void thread_native_check(void)
 {
  struct nv_rs_thread_context context;
@@ -633,38 +627,6 @@ static void clock_store_native_check(void)
 }
 extern int vm_uvm_dma_ledger_check(struct device *dev, u32 gpu_id);
 
-extern int vm_hwmon_start(struct device *dev, u32 gpu_id);
-
-static int hwmon_start(struct pci_dev *pdev)
-{
-    u32 gpu_id = ((u32)pci_domain_nr(pdev->bus) << 16) |
-                 ((u32)pdev->bus->number << 8) | PCI_SLOT(pdev->devfn);
-    return vm_hwmon_start(&pdev->dev, gpu_id);
-}
-
-static int rmapi_start(void)
-{
- int e=nv_rs_rmapi_node_init();
- if(e)return e;
- rmapi_gpu=pci_get_device(0x1234,0x11e8,NULL);
- if(!rmapi_gpu){nv_rs_rmapi_node_exit();return -ENODEV;}
- e=nv_rs_rmapi_node_gpu_add(rmapi_gpu,0x140000a1);
- if(e!=0){pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();return e<0?e:-EINVAL;}
- u32 gpu_id=((u32)(pci_domain_nr(rmapi_gpu->bus)&0xffff)<<16) |
-             ((u32)rmapi_gpu->bus->number<<8) | PCI_SLOT(rmapi_gpu->devfn);
- e=vm_uvm_dma_ledger_check(&rmapi_gpu->dev,gpu_id);
- if(!e)e=nv_rs_rmapi_node_gpu_reader(rmapi_gpu,vm_rmapi_read32,NULL,NULL);
- if(!e)e=vm_rmapi_sysmem_check(&rmapi_gpu->dev,gpu_id,0);
- if(!e)e=vm_rmapi_sysmem_check(&rmapi_gpu->dev,gpu_id,2);
- if(!e)e=vm_rmapi_anonymous_pin_check();
- if(!e)e=vm_rmapi_user_pages_memtype_check(1);
- if(!e)e=vm_rmapi_user_pages_memtype_check(2);
- if(!e)e=vm_rmapi_user_pages_split_check();
- if(!e)e=hwmon_start(rmapi_gpu);
- if(e){nv_rs_rmapi_node_gpu_remove(rmapi_gpu);pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();return e;}
- return 0;
-}
-static void rmapi_stop(void){if(!rmapi_gpu)return;nv_rs_hwmon_unregister_dev(&rmapi_gpu->dev);nv_rs_rmapi_node_gpu_remove(rmapi_gpu);pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();}
-static int __init start(void){nv_rs_gpu_owner_init_globals();int e=nv_rs_event_workqueue_init();if(e)return e;nv_rs_software_manager_lock_init();nv_rs_uvm_dma_lock_init();e=vm_software_manager_init();if(e){WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}clock_store_native_check();thread_native_check();e=pci_register_driver(&driver);if(e){WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}if(!passed){pci_unregister_driver(&driver);WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return -ENODEV;}e=rmapi_start();if(e){nv_rs_uvm_drain_cpu_dma_ht();pci_unregister_driver(&driver);WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}return 0;}
-static void __exit stop(void){rmapi_stop();nv_rs_uvm_drain_cpu_dma_ht();pci_unregister_driver(&driver);nv_rs_event_workqueue_destroy();WARN_ON(vm_software_manager_shutdown());}
+static int __init start(void){nv_rs_gpu_owner_init_globals();int e=nv_rs_event_workqueue_init();if(e)return e;nv_rs_software_manager_lock_init();nv_rs_uvm_dma_lock_init();e=vm_software_manager_init();if(e){WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}clock_store_native_check();thread_native_check();e=pci_register_driver(&driver);if(e){WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}if(!passed){pci_unregister_driver(&driver);WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return -ENODEV;}e=vm_rmapi_start();if(e){nv_rs_uvm_drain_cpu_dma_ht();pci_unregister_driver(&driver);WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}return 0;}
+static void __exit stop(void){vm_rmapi_stop();nv_rs_uvm_drain_cpu_dma_ht();pci_unregister_driver(&driver);nv_rs_event_workqueue_destroy();WARN_ON(vm_software_manager_shutdown());}
 module_init(start);module_exit(stop);MODULE_LICENSE("Dual MIT/GPL");MODULE_DESCRIPTION("Guest-only PCI/DMA/IRQ adapter validation on QEMU EDU");
