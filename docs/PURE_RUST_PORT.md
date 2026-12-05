@@ -370,3 +370,13 @@ eight connectors, with 24 modes on the connected display, and validated
 1920x1080 with DRM TEST_ONLY. The offline gate passed with 1,425 tests.
 The tested DRM module SHA-256 was
 `a713b6d375226efbd49c845fc9824b16001a37c8918d8de2c6e54b43f41b05f3`.
+
+The DRM driver and file-operation tables, GPU registration, and KMS
+hotplug, suspend, resume and vblank callbacks are Rust. Linux DRM owns
+the order of teardown so embedded KMS objects are released before the
+driver's device storage. The virtual desktop and the physical RTX 2060
+VFIO guest both unloaded cleanly. The physical guest verified the
+alternate driver name, the DRM module parameters, both GEM backing types
+and a 1920x1080 atomic TEST_ONLY state. The full offline gate passed with
+1,425 tests. The tested DRM module SHA-256 was
+`ab7dde98dc26f42bd26a17f19477fc9ab95315abd9a5a5eb49c193c06a380ec1`.

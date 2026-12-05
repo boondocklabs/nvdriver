@@ -21,6 +21,9 @@ mod drm_ext {
 #[path = "drm_atomic_native.rs"]
 mod atomic;
 
+#[path = "drm_registry_native.rs"]
+mod registry;
+
 #[path = "drm_file_native.rs"]
 mod file;
 
@@ -50,7 +53,9 @@ struct Callbacks {
 struct KmsOps {
     enumerate_gpus: Option<unsafe extern "C" fn(*mut u32, u32) -> u32>,
     set_drm_callbacks: Option<unsafe extern "C" fn(*const Callbacks) -> i32>,
-    device_ops: [Option<unsafe extern "C" fn()>; 3],
+    open_device: unsafe extern "C" fn(u32, *mut *mut c_void) -> i32,
+    close_device: unsafe extern "C" fn(*mut c_void),
+    get_gpu_caps: unsafe extern "C" fn(*mut c_void, *mut drm_ext::nv_rs_kms_gpu_caps) -> i32,
     query_connectors: unsafe extern "C" fn(
         *mut c_void,
         *mut drm_ext::nv_rs_kms_connector_info,
@@ -169,17 +174,11 @@ extern "C" fn nv_rs_drm_fence_workqueue() -> *mut bindings::workqueue_struct {
 unsafe extern "C" {
     static mut nv_kms: KmsOps;
     fn nv_rs_kms_get_ops(output: *mut core::ffi::c_void) -> i32;
-    static mut nv_rs_drm_driver: bindings::drm_driver;
-    static nv_rs_drm_kms_callbacks: Callbacks;
-    fn nv_rs_drm_register_gpu(gpu: u32, fallback: *mut bindings::pci_dev) -> i32;
-    fn nv_rs_drm_pci_fallback_id(fallback: *mut bindings::pci_dev) -> u32;
-    fn nv_rs_drm_begin_shutdown();
-    fn nv_rs_drm_destroy_devices();
     fn nv_rs_drm_drain_fences();
 }
 
 fn setup_driver() {
-    let driver = &raw mut nv_rs_drm_driver;
+    let driver = &raw mut DRM_DRIVER;
     if !unsafe { ptr::read(&raw const COMPAT_DRM_NAME) } {
         unsafe { (*driver).name = c"nvidia-rs-drm".as_ptr().cast_mut().cast() };
     }
@@ -226,6 +225,7 @@ struct NvDrm;
 
 impl kernel::Module for NvDrm {
     fn init(_module: &'static ThisModule) -> Result<Self> {
+        registry::init();
         let rc = unsafe { nv_rs_kms_get_ops((&raw mut nv_kms).cast()) };
         if rc != 0 {
             return Err(kernel::error::Error::from_errno(rc));
@@ -247,17 +247,17 @@ impl kernel::Module for NvDrm {
             return Err(ENOMEM);
         }
         FENCE_WORKQUEUE.store(queue, Ordering::Release);
+        let installed = Self;
         setup_driver();
-        let rc = unsafe { set_callbacks(&raw const nv_rs_drm_kms_callbacks) };
+        let rc = unsafe { set_callbacks(&raw const registry::CALLBACKS) };
         if rc != 0 {
-            destroy_queue();
             return Err(kernel::error::Error::from_errno(rc));
         }
 
         let mut handles = [0u32; 32];
         let count = unsafe { enumerate(handles.as_mut_ptr(), handles.len() as u32) };
         for &gpu in handles.iter().take(count as usize) {
-            let rc = unsafe { nv_rs_drm_register_gpu(gpu, ptr::null_mut()) };
+            let rc = registry::register_gpu(gpu, ptr::null_mut());
             if rc != 0 {
                 pr_warn!(
                     "nvidia_rs_drm: failed to register gpu_id=0x{:x}: {}\n",
@@ -268,30 +268,27 @@ impl kernel::Module for NvDrm {
         }
         if count == 0 {
             let fallback = fallback_pci();
-            let rc =
-                unsafe { nv_rs_drm_register_gpu(nv_rs_drm_pci_fallback_id(fallback), fallback) };
+            let rc = registry::register_gpu(unsafe { registry::fallback_id(fallback) }, fallback);
             if !fallback.is_null() {
                 unsafe { bindings::pci_dev_put(fallback) };
             }
             if rc != 0 {
-                unsafe { set_callbacks(ptr::null()) };
-                destroy_queue();
                 return Err(kernel::error::Error::from_errno(rc));
             }
         }
 
-        Ok(Self)
+        Ok(installed)
     }
 }
 
 impl Drop for NvDrm {
     fn drop(&mut self) {
         unsafe {
-            nv_rs_drm_begin_shutdown();
+            registry::begin_shutdown();
             if let Some(set_callbacks) = ops().set_drm_callbacks {
                 set_callbacks(ptr::null());
             }
-            nv_rs_drm_destroy_devices();
+            registry::destroy_devices();
             nv_rs_drm_drain_fences();
         }
         destroy_queue();
@@ -299,3 +296,55 @@ impl Drop for NvDrm {
         pr_info!("nvidia_rs_drm: unloaded\n");
     }
 }
+
+#[allow(improper_ctypes)]
+unsafe extern "C" {
+    static nv_rs_drm_ioctls: [bindings::drm_ioctl_desc; 25];
+}
+
+struct FileOps(bindings::file_operations);
+
+// Linux only reads the callback table and owns the module reference.
+unsafe impl Sync for FileOps {}
+
+static DRM_FOPS: FileOps = FileOps(bindings::file_operations {
+    owner: &raw mut bindings::__this_module,
+    open: Some(bindings::drm_open),
+    release: Some(bindings::drm_release),
+    unlocked_ioctl: Some(bindings::drm_ioctl),
+    #[cfg(CONFIG_COMPAT)]
+    compat_ioctl: Some(bindings::drm_compat_ioctl),
+    poll: Some(bindings::drm_poll),
+    read: Some(bindings::drm_read),
+    llseek: Some(bindings::noop_llseek),
+    get_unmapped_area: Some(bindings::drm_gem_get_unmapped_area),
+    mmap: Some(bindings::drm_gem_mmap),
+    fop_flags: bindings::FOP_UNSIGNED_OFFSET,
+    ..unsafe { core::mem::zeroed() }
+});
+
+// Populated before any drm_dev_alloc call and then immutable until unload.
+static mut DRM_DRIVER: bindings::drm_driver = bindings::drm_driver {
+    driver_features: bindings::drm_driver_feature_DRIVER_GEM
+        | bindings::drm_driver_feature_DRIVER_RENDER
+        | bindings::drm_driver_feature_DRIVER_SYNCOBJ
+        | bindings::drm_driver_feature_DRIVER_SYNCOBJ_TIMELINE,
+    open: Some(file::nv_rs_drm_open),
+    postclose: Some(file::nv_rs_drm_postclose),
+    fops: &raw const DRM_FOPS.0,
+    ioctls: (&raw const nv_rs_drm_ioctls).cast(),
+    num_ioctls: 25,
+    prime_handle_to_fd: Some(bindings::drm_gem_prime_handle_to_fd),
+    prime_fd_to_handle: Some(bindings::drm_gem_prime_fd_to_handle),
+    gem_prime_import_sg_table: Some(gem::nv_rs_gem_prime_import_sg_table),
+    dumb_create: Some(gem::nv_rs_dumb_create),
+    name: c"nvidia-drm".as_ptr().cast_mut().cast(),
+    desc: c"nvdriver clean-room Rust standalone DRM/KMS/GEM/Syncobj driver"
+        .as_ptr()
+        .cast_mut()
+        .cast(),
+    major: 1,
+    #[cfg(CONFIG_DRM_FBDEV_EMULATION)]
+    fbdev_probe: Some(drm_ext::drm_fbdev_ttm_driver_fbdev_probe),
+    ..unsafe { core::mem::zeroed() }
+};

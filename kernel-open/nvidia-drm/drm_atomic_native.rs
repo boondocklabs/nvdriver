@@ -9,8 +9,8 @@ use kernel::bindings as b;
 use crate::{drm_ext as d, gem, ops};
 
 #[repr(C)]
-struct Crtc {
-    base: d::drm_crtc,
+pub(super) struct Crtc {
+    pub(super) base: d::drm_crtc,
     head: u32,
 }
 
@@ -23,18 +23,18 @@ struct Connector {
 
 #[repr(C)]
 pub(super) struct Device {
-    link: b::list_head,
+    pub(super) link: b::list_head,
     pub(super) dev: *mut b::drm_device,
-    pci: *mut b::pci_dev,
-    platform: *mut b::platform_device,
+    pub(super) pci: *mut b::pci_dev,
+    pub(super) platform: *mut b::platform_device,
     pub(super) kms: *mut c_void,
     pub(super) caps: d::nv_rs_kms_gpu_caps,
     pub(super) gpu_id: u32,
-    heads: u32,
-    connectors: u32,
+    pub(super) heads: u32,
+    pub(super) connectors: u32,
     mode_config_inited: bool,
     modifiers: [u64; 8],
-    crtcs: [Crtc; 4],
+    pub(super) crtcs: [Crtc; 4],
     primary_planes: [d::drm_plane; 4],
     cursor_planes: [d::drm_plane; 4],
     links: [Connector; 16],
@@ -573,8 +573,25 @@ unsafe fn init_connector(
 
 #[allow(improper_ctypes)]
 unsafe extern "C" {
-    static nv_rs_mode_config_funcs: b::drm_mode_config_funcs;
+    fn drm_atomic_helper_check(dev: *mut b::drm_device, state: *mut b::drm_atomic_commit) -> i32;
+    fn drm_atomic_helper_commit(
+        dev: *mut b::drm_device,
+        state: *mut b::drm_atomic_commit,
+        nonblock: bool,
+    ) -> i32;
 }
+
+struct ModeConfigFuncs(b::drm_mode_config_funcs);
+
+// Linux only reads the mode configuration callback table.
+unsafe impl Sync for ModeConfigFuncs {}
+
+static MODE_CONFIG_FUNCS: ModeConfigFuncs = ModeConfigFuncs(b::drm_mode_config_funcs {
+    fb_create: Some(gem::framebuffer::nv_rs_fb_create),
+    atomic_check: Some(drm_atomic_helper_check),
+    atomic_commit: Some(drm_atomic_helper_commit),
+    ..unsafe { core::mem::zeroed() }
+});
 
 unsafe fn init_objects(device: *mut Device) -> Result<(), i32> {
     unsafe {
@@ -586,7 +603,7 @@ unsafe fn init_objects(device: *mut Device) -> Result<(), i32> {
         (*config).max_height = 16384;
         (*config).cursor_width = 256;
         (*config).cursor_height = 256;
-        (*config).funcs = &raw const nv_rs_mode_config_funcs;
+        (*config).funcs = &raw const MODE_CONFIG_FUNCS.0;
         fill_modifiers(&mut *device);
         let heads = u32::from((*device).caps.max_heads);
         let heads = if (1..=4).contains(&heads) { heads } else { 1 };
@@ -620,8 +637,7 @@ unsafe fn init_objects(device: *mut Device) -> Result<(), i32> {
     }
 }
 
-#[no_mangle]
-unsafe extern "C" fn nv_rs_setup_kms_objects(device: *mut Device) -> i32 {
+pub(super) unsafe fn setup_kms_objects(device: *mut Device) -> i32 {
     unsafe {
         let ret = b::drmm_mode_config_init((*device).dev);
         if ret != 0 {
@@ -629,8 +645,6 @@ unsafe extern "C" fn nv_rs_setup_kms_objects(device: *mut Device) -> i32 {
         }
         (*device).mode_config_inited = true;
         if let Err(error) = init_objects(device) {
-            b::drm_mode_config_cleanup((*device).dev);
-            (*device).mode_config_inited = false;
             return error;
         }
         0

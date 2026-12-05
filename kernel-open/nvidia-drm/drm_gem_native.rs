@@ -6,7 +6,7 @@
 mod page_ref;
 
 #[path = "drm_framebuffer_native.rs"]
-mod framebuffer;
+pub(super) mod framebuffer;
 
 use core::{
     ffi::c_void,
@@ -194,8 +194,7 @@ unsafe extern "C" fn nv_rs_gem_create_nvkms(
     }
 }
 
-#[no_mangle]
-unsafe extern "C" fn nv_rs_gem_prime_import_sg_table(
+pub(super) unsafe extern "C" fn nv_rs_gem_prime_import_sg_table(
     dev: *mut b::drm_device,
     attach: *mut b::dma_buf_attachment,
     sgt: *mut b::sg_table,
@@ -925,8 +924,7 @@ unsafe extern "C" fn nv_rs_ioctl_gem_identify_object(
     })())
 }
 
-#[no_mangle]
-unsafe extern "C" fn nv_rs_dumb_create(
+pub(super) unsafe extern "C" fn nv_rs_dumb_create(
     file: *mut b::drm_file,
     dev: *mut b::drm_device,
     args: *mut b::drm_mode_create_dumb,

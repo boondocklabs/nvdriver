@@ -16,3 +16,7 @@
 #include "../nvidia-modeset/nv_rs_kms_abi.h"
 #include <drm/drm_edid.h>
 #include <drm/drm_probe_helper.h>
+#include <linux/aperture.h>
+#include <drm/clients/drm_client_setup.h>
+#include <drm/drm_managed.h>
+#include <drm/drm_fbdev_ttm.h>

@@ -18,6 +18,7 @@ def main():
     existing = options.kernel_bindings.read_text()
     complete = set(re.findall(r"^pub (?:struct|type|enum|union) (\w+)", existing, re.MULTILINE))
     opaque = set(re.findall(r"^pub struct (drm_\w+) \{\s+(?:pub _address: u8|_unused: \[u8; 0\]),", existing, re.MULTILINE))
+    opaque -= {"drm_fb_helper", "drm_fb_helper_surface_size"}
     complete -= opaque
     names = (
         "drm_framebuffer|drm_framebuffer_funcs|drm_framebuffer_cleanup|"
@@ -36,7 +37,10 @@ def main():
         "drm_(universal_plane_init|crtc_init_with_planes|encoder_init|encoder_funcs|"
         "encoder_cleanup|vblank_init|add_modes_noedid|set_preferred_mode|"
         "helper_probe_single_connector_modes)|drm_edid_(read_custom|connector_update|"
-        "connector_add_modes|free)|DRM_CONNECTOR_POLL_HPD"
+        "connector_add_modes|free)|DRM_CONNECTOR_POLL_HPD|"
+        "aperture_remove_conflicting_pci_devices|drm_client_setup|__drmm_add_action_or_reset|"
+        "drm_atomic_helper_shutdown|drm_kms_helper_(poll_enable|poll_disable|hotplug_event)|"
+        "drm_crtc_handle_vblank|drm_fbdev_ttm_driver_fbdev_probe"
     )
     cmd = [
         options.bindgen, str(options.header), "--use-core", "--ctypes-prefix", "kernel::ffi",

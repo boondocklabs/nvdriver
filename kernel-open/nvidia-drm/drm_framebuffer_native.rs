@@ -137,8 +137,7 @@ unsafe fn framebuffer(
     }
 }
 
-#[no_mangle]
-unsafe extern "C" fn nv_rs_fb_create(
+pub(crate) unsafe extern "C" fn nv_rs_fb_create(
     dev: *mut b::drm_device,
     file: *mut b::drm_file,
     info: *const b::drm_format_info,

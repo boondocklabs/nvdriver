@@ -20,8 +20,10 @@ const ENOENT: i32 = -(b::ENOENT as i32);
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-#[no_mangle]
-unsafe extern "C" fn nv_rs_drm_open(_dev: *mut b::drm_device, file: *mut b::drm_file) -> i32 {
+pub(super) unsafe extern "C" fn nv_rs_drm_open(
+    _dev: *mut b::drm_device,
+    file: *mut b::drm_file,
+) -> i32 {
     match KBox::new(0, GFP_KERNEL) {
         Ok(mut owned) => {
             *owned = NEXT_ID.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
@@ -33,8 +35,10 @@ unsafe extern "C" fn nv_rs_drm_open(_dev: *mut b::drm_device, file: *mut b::drm_
     }
 }
 
-#[no_mangle]
-unsafe extern "C" fn nv_rs_drm_postclose(_dev: *mut b::drm_device, file: *mut b::drm_file) {
+pub(super) unsafe extern "C" fn nv_rs_drm_postclose(
+    _dev: *mut b::drm_device,
+    file: *mut b::drm_file,
+) {
     unsafe {
         let id = (&raw mut (*file).driver_priv)
             .replace(ptr::null_mut())
