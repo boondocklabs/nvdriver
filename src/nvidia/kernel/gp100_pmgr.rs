@@ -45,7 +45,7 @@ mod log {
     pub(super) const OFF: u32 = 1;
     /// The SETs answered 0: the SETs left out (`Options::leave`).
     pub(super) const SETS: u32 = 2;
-    /// PMGR_LOAD answered 0.
+    /// PMGR_LOAD answered 0: the SETs left out (`Options::leave`).
     pub(super) const LOADED: u32 = 3;
     /// The first reading: mW, the mask word, channel 0's first word.
     pub(super) const FIRST: u32 = 4;
@@ -67,6 +67,10 @@ mod log {
 const PORT_BEFORE_SETS: u32 = 1;
 const PORT_BEFORE_LOAD: u32 = 2;
 const PORT_AFTER_HALT: u32 = 3;
+
+/// Status GETs noted (`note::PMGR`) while they answer 0: the first ones only, so that a day of
+/// once-a-second readings does not fill the kernel log (any other status is always noted).
+const GETS_NOTED: u32 = 3;
 
 /// `Rtos::pmgr_noted` bits.
 const NOTED_FIRST: u8 = 1;
@@ -161,7 +165,13 @@ impl Rtos {
         let scratch = usize::from(request.scratch);
         let status = self.query_on(aperture, transport, bytes, scratch, &mut summary, plain)?;
         let status = if status == 0 && summary.stopped { 0x2_0000 } else { status };
-        note(self.pci, note::PMGR, u32::from(request.stock) << 24 | status & 0xff_ffff);
+        let get = request.stock == pg::STATUS.stock && status == 0;
+        if !get || self.pmgr_gets < GETS_NOTED {
+            note(self.pci, note::PMGR, u32::from(request.stock) << 24 | status & 0xff_ffff);
+        }
+        if get {
+            self.pmgr_gets = self.pmgr_gets.saturating_add(1);
+        }
         Ok(status)
     }
 
@@ -303,7 +313,7 @@ impl Rtos {
         if !self.pmgr_query(aperture, transport, &pg::LOAD, request)? {
             return Ok(());
         }
-        log(self.pci, log::LOADED, 0, 0, 0);
+        log(self.pci, log::LOADED, u32::from(self.pmgr_options.leave), 0, 0);
         if self.pmgr_options.therm {
             self.pmgr_therm(aperture, transport, &pg::THERM_ON, buffer)?;
         }

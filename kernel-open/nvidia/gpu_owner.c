@@ -159,6 +159,11 @@ module_param(gp100_pmgr, uint, 0400);
 MODULE_PARM_DESC(gp100_pmgr, "Tesla P100 with the card's built-in clock plan only (gp100_pmu_rtos=4 gp100_pmu_step=15 gp100_pmu_perf, the default plan included): board power from NVIDIA's own PMU firmware. Bit 0 (1) = send NVIDIA's five PMGR SETs (power sensors, channels and policies, from the card's private replay image) at their stock place in the plan, PMGR_LOAD once the card check passed and the plan's first point is set, 250 ms at that point with nothing sent, then while the plan holds one power status request a second for nvidia-smi power.draw (N/A outside 0..300 W), and the PMGR unload after the last point. Any answer that is not status 0, or none, and any PMU halt or guard trip once a PMGR request went out, stops PMGR for the module's life (logged); the plan goes on, a failed bring-up's retry runs without PMGR. Bit 1 (2, only with bit 0, so 3) = also send NVIDIA's THERM function 2 with body 1 right after PMGR_LOAD and with body 0 before the PMGR unload, as NVIDIA's driver does. Bits 2..4 (bisect, only with bit 0): 4 leaves out the policy SET (class 0x29), 8 also the monitor and channel SET (0x28; no power.draw then), 16 also the power device SET (0x27); a class only together with every later one, so 5, 13 or 29 (add 2 for THERM); PMGR_LOAD follows the SETs sent. No power limit is ever written. Turns gp100_pwr_sensor off (default: 0)");
 unsigned int nv_rs_gp100_pmgr(void) { return gp100_pmgr; }
 
+static unsigned int gp100_pwr_cap;
+module_param(gp100_pwr_cap, uint, 0400);
+MODULE_PARM_DESC(gp100_pwr_cap, "Tesla P100 with the card's built-in clock plan and gp100_pmgr's power reading only: 1 = keep the power limit nvidia-smi -pl sets (when below the 250 W default) on the host, through the application clock limit's own checked moves: the mean of the last 5 one-second readings above the limit lowers the highest clock point one point at a time (at most once per 5 s after the card arrived), never below 797 MHz (held there with one warning if the limit cannot be met) and never above the point -ac or the plan allows; 10 W below the limit for 20 s (120 s back into the point last left for being over) raises it one point; no reading for 3 s holds the point (never raised, one warning); -pl back to 250 W releases it. No register, voltage or power limit is written for it. 0 = the limit is stored and reported only (default: 0)");
+unsigned int nv_rs_gp100_pwr_cap(void) { return gp100_pwr_cap; }
+
 static unsigned int gp100_pmu_margin;
 module_param(gp100_pmu_margin, uint, 0400);
 MODULE_PARM_DESC(gp100_pmu_margin, "With gp100_pmu_step=15 only, steps of 6.25 mV added to both voltage targets of every rung (0..3, default 0; more is refused). The guard window (gp100_pmu_pwm_cap, gp100_pmu_vid_floor) still bounds every target.");
@@ -364,9 +369,14 @@ void nv_rs_xid_like_log(struct nv_rs_pci *pci, u32 kind, u32 a, u32 b, u32 c, u3
 }
 void nv_rs_gp100_power_limit_log(u32 gpu_id, u32 limit_mw)
 {
-    pr_info_ratelimited("nvidia_rs: GP100 gpu 0x%x power limit %u.%03u W stored, not enforced "
-                        "(no power control on GP100)\n",
-                        gpu_id, limit_mw / 1000, limit_mw % 1000);
+    if (gp100_pwr_cap)
+        pr_info_ratelimited("nvidia_rs: GP100 gpu 0x%x power limit %u.%03u W stored; with the clock plan "
+                            "and gp100_pmgr's reading the host keeps it through the clock points (gp100_pwr_cap)\n",
+                            gpu_id, limit_mw / 1000, limit_mw % 1000);
+    else
+        pr_info_ratelimited("nvidia_rs: GP100 gpu 0x%x power limit %u.%03u W stored, not enforced "
+                            "(no power control on GP100; gp100_pwr_cap=1 keeps it on the host)\n",
+                            gpu_id, limit_mw / 1000, limit_mw % 1000);
 }
 /* GP100 board power sensor (gp100_power.rs, nv_rs_core::gpu::gp100_power_sensor). kind: 0 the
  * layout found, 1 a refusal (a = stage, b = code, c, d detail), 2 the port watch, 3 one sensor's
@@ -1898,7 +1908,7 @@ void nv_rs_gp100_runtime_fallback_log(struct nv_rs_pci *pci, u32 reason, u32 a, 
  * refusal code, b the word. */
 /* GP100 board power through NVIDIA's PMU firmware (gp100_pmgr.rs). kind: 1 not started (a = why,
  * b = gp100_pmgr, c = gp100_pmu_step), 2 the SETs answered (a = the SETs left out, bit stock
- * index - 5), 3 PMGR_LOAD answered, 4 the first reading (a = mW, b = mask, c = channel 0's first
+ * index - 5), 3 PMGR_LOAD answered (a as for 2), 4 the first reading (a = mW, b = mask, c = channel 0's first
  * word), 5 stopped (a = stock index, b = function, c = status), 6 the unload answered, 7 the first reading outside the window, 8 dropped
  * after a PMU halt or guard trip (a = 1 after PMGR_LOAD, b = latch bits, c = phase), 9 THERM
  * function 2 answered (a = body). */
@@ -1923,7 +1933,11 @@ void nv_rs_gp100_pmgr_log(struct nv_rs_pci *pci, u32 kind, u32 a, u32 b, u32 c)
                  a & 0x10 ? "0x29 " : "", a & 0x08 ? "0x28 " : "", a & 0x04 ? "0x27" : (a ? "" : "none"));
         break;
     case 3:
-        dev_info(device, "GP100 PMGR: PMGR_LOAD answered; NVIDIA's firmware runs its power monitor and policies with the limits in this card's image; power.draw is read from it once a second while the plan holds\n");
+        if (a & 0x10)
+            dev_info(device, "GP100 PMGR: PMGR_LOAD answered; NVIDIA's firmware runs its power monitor without its power policies (none sent, so it caps nothing); power.draw is read from it once a second while the plan holds%s\n",
+                     a & 0x08 ? " (no monitor sent: N/A here)" : "");
+        else
+            dev_info(device, "GP100 PMGR: PMGR_LOAD answered; NVIDIA's firmware runs its power monitor and policies with the limits in this card's image; power.draw is read from it once a second while the plan holds\n");
         break;
     case 4:
         dev_info(device, "GP100 PMGR: first board power reading %u.%03u W (mask 0x%x, channel 0 word 0x%x)\n",
@@ -1950,6 +1964,45 @@ void nv_rs_gp100_pmgr_log(struct nv_rs_pci *pci, u32 kind, u32 a, u32 b, u32 c)
         break;
     default:
         dev_warn(device, "GP100 PMGR: event %u (0x%x, 0x%x, 0x%x)\n", kind, a, b, c);
+        break;
+    }
+}
+
+/* GP100 power cap (gp100_pwr_cap, gp100_power_cap.rs). kind: 1 engaged (a = cap mW, b = mean mW,
+ * c = MHz now the highest), 3 released (a = cap mW or 0 when cleared, b = mean mW), 4 at the floor
+ * (a = cap mW, b = mean mW, c = MHz), 5 reading lost (a = cap mW, c = MHz held at most, 0: none). */
+void nv_rs_gp100_cap_log(struct nv_rs_pci *pci, u32 kind, u32 a, u32 b, u32 c)
+{
+    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+
+    if (!device)
+        return;
+    switch (kind) {
+    case 1:
+        dev_info(device, "GP100 power cap: board power %u.%01u W is above the %u W limit (nvidia-smi -pl); the highest clock point is lowered one point at a time, now %u MHz\n",
+                 b / 1000, (b % 1000) / 100, a / 1000, c);
+        break;
+    case 3:
+        if (a)
+            dev_info(device, "GP100 power cap: board power %u.%01u W is well below the %u W limit; the clock points are no longer capped\n",
+                     b / 1000, (b % 1000) / 100, a / 1000);
+        else
+            dev_info(device, "GP100 power cap: the power limit is back at its default; the clock points are no longer capped\n");
+        break;
+    case 4:
+        dev_warn(device, "GP100 power cap: board power %u.%01u W is above the %u W limit at the lowest point the cap uses (%u MHz); the card holds it\n",
+                 b / 1000, (b % 1000) / 100, a / 1000, c);
+        break;
+    case 5:
+        if (c)
+            dev_warn(device, "GP100 power cap: no board power reading for 3 s (gp100_pmgr stopped or not answering); the %u W limit is not kept, the highest point stays at %u MHz and is not raised\n",
+                     a / 1000, c);
+        else
+            dev_warn(device, "GP100 power cap: no board power reading for 3 s (gp100_pmgr off, stopped or not answering); the %u W limit is not kept\n",
+                     a / 1000);
+        break;
+    default:
+        dev_warn(device, "GP100 power cap: event %u (0x%x, 0x%x, 0x%x)\n", kind, a, b, c);
         break;
     }
 }

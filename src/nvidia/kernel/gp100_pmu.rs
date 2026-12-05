@@ -48,6 +48,7 @@ use nv_rs_core::gpu::{
     gp100_operating_point::{self as point, Action, Limits, SubStep},
     gp100_plan_default::{self as plan_default, Choice, Settings},
     gp100_pmgr::Pmgr,
+    gp100_power_cap,
     gp100_replay,
     gp100_rtos::{self, Framing, Pwm, PWM},
     gp107_acr::AcrFirmware,
@@ -85,6 +86,8 @@ unsafe extern "C" {
     fn nv_rs_gp100_pmu_point() -> u32;
     fn nv_rs_gp100_pmu_hold_s() -> u32;
     fn nv_rs_gp100_pmu_idle_s() -> u32;
+    fn nv_rs_gp100_pwr_cap() -> u32;
+    fn nv_rs_gp100_cap_log(pci: *mut c_void, kind: u32, a: u32, b: u32, c: u32);
     fn nv_rs_gp100_pmu_margin() -> u32;
     fn nv_rs_gp100_pmu_perf() -> u32;
     fn nv_rs_gp100_pmu_plan_top() -> u32;
@@ -212,6 +215,11 @@ pub(crate) mod note {
     /// then the power monitors' I2C port words as `gp100_halt::PORT` (CNTL 0xd040, override
     /// 0xd054, 0xd7a8, 0xd7d0, 0xd794, 0xd798).
     pub const PMGR_PORT: u32 = 0x4c47_0452;
+    /// `gp100_pwr_cap`, every governor decision (`gp100_power_cap::Decision`), 5 values: kind
+    /// (1 down, 2 up, 3 released, 4 held at the floor, 5 reading lost), the mean of the
+    /// window (mW; 0 when not known), the cap (mW; 0 cleared), the rung from (held, or
+    /// `0xffffffff`), the rung to (the new ceiling; `0xffffffff` released or none).
+    pub const POWER_CAP: u32 = 0x4c47_0455;
     /// In the halt dump: the same port words, read by the guard before its trip.
     pub const HALT_PORT: u32 = 0x4c47_0453;
     /// `gp100_pmu_step` bit 9 (`EXTRA_IDLE`): the moment (1 right before #15, 2 right after
@@ -1168,6 +1176,10 @@ pub(crate) struct Rtos {
     watch_buffer: *mut u8,
     watch_leg: LimitLeg,
     watch_started_ns: u64,
+    /// `gp100_pwr_cap`: on, and the power cap governor (`gp100_power_cap::Governor`), whose
+    /// ceiling the limit moves use (`follow_limit`).
+    cap_on: bool,
+    governor: gp100_power_cap::Governor,
     /// `gp100_pmgr` (`pmgr`): where the PMGR sequence is, the status GET's region header (from
     /// SET #8's record), the readings logged (`pmgr::NOTED_*`) and the last reading.
     pmgr: Pmgr,
@@ -1175,6 +1187,8 @@ pub(crate) struct Rtos {
     pmgr_options: nv_rs_core::gpu::gp100_pmgr::Options,
     pmgr_head: [u8; nv_rs_core::gpu::gp100_pmgr::STATUS_HEAD_BYTES],
     pmgr_noted: u8,
+    /// Status GETs answered 0 so far (`pmgr::GETS_NOTED`: only the first are noted).
+    pmgr_gets: u32,
     pmgr_last_mw: Option<u32>,
 }
 
@@ -1322,6 +1336,8 @@ impl RtosStorage {
             (&raw mut (*rtos).idle_watch).write(IdleWatch::NEW);
             (&raw mut (*rtos).idle_off_noted).write(false);
             (&raw mut (*rtos).up_failures).write(gp100_app_clock::UpFailures::NONE);
+            (&raw mut (*rtos).cap_on).write(plan.is_some() && nv_rs_gp100_pwr_cap() != 0);
+            (&raw mut (*rtos).governor).write(gp100_power_cap::Governor::NEW);
             // Field by field: `Pending` is larger than 64 bytes.
             (&raw mut (*rtos).pending.target).write(point::Point::default());
             (&raw mut (*rtos).pending.order).write(point::Order::VoltageFirst);
@@ -1342,6 +1358,7 @@ impl RtosStorage {
             (&raw mut (*rtos).pmgr_options).write(options);
             // `pmgr_head` stays all zero until the first SET (`pmgr_status_head`).
             (&raw mut (*rtos).pmgr_noted).write(0);
+            (&raw mut (*rtos).pmgr_gets).write(0);
             (&raw mut (*rtos).pmgr_last_mw).write(None);
         }
         Ok(Self(storage))
@@ -3882,6 +3899,63 @@ impl Rtos {
         }
     }
 
+    /// `gp100_pwr_cap`: one governor tick (`gp100_power_cap::Governor::tick`) with the power
+    /// limit in force (`cap_mw`, `active_cap` of `nvidia-smi -pl`) and this second's reading
+    /// (`pmgr_power`), from `Gp100Hold::power` under the node lock, once a second while the plan
+    /// holds. The governor only sets the ceiling `follow_limit` uses on the next tick; every
+    /// decision is noted (`POWER_CAP`), engaging, releasing, the floor and a lost reading also
+    /// get a kernel line (`nv_rs_gp100_cap_log`).
+    pub(crate) fn cap_tick(&mut self, cap_mw: Option<u32>, reading_mw: Option<u32>) {
+        let Some(plan) = self.plan else {
+            return;
+        };
+        if !self.cap_on || !self.holding || self.plan_rung == NO_RUNG || self.rung == NO_RUNG {
+            return;
+        }
+        self.up_failures.follow(self.clock_limit);
+        let ceiling = self.up_failures.ceiling(self.plan_rung as usize);
+        let input = gp100_power_cap::Input {
+            cap_mw,
+            reading_mw,
+            held: self.rung as usize,
+            free: gp100_app_clock::target_rung(plan.rungs, ceiling, self.clock_limit, false),
+            floor: gp100_app_clock::floor_rung(plan.rungs),
+            settled: !self.watching() && !self.tripped(),
+        };
+        let engaged = self.governor.ceiling().is_none();
+        let decision = self.governor.tick(input);
+        let mhz = |rung: usize| {
+            plan.rungs.get(rung).map_or(0, |rung| gp100_app_clock::shown_khz(rung.clocks[0]) / 1000)
+        };
+        let none = u32::MAX;
+        let cap = cap_mw.unwrap_or(0);
+        let (kind, mean, from, to, line) = match decision {
+            gp100_power_cap::Decision::None => return,
+            gp100_power_cap::Decision::Down { from, to, mean_mw } => {
+                (1, mean_mw, from as u32, to as u32, engaged.then(|| (1, mhz(to))))
+            }
+            gp100_power_cap::Decision::Up { from, to, mean_mw } => {
+                (2, mean_mw, from as u32, to as u32, None)
+            }
+            gp100_power_cap::Decision::Released { mean_mw } => {
+                (3, mean_mw, self.rung, none, Some((3, 0)))
+            }
+            gp100_power_cap::Decision::Floor { rung, mean_mw } => {
+                (4, mean_mw, rung as u32, rung as u32, Some((4, mhz(rung))))
+            }
+            gp100_power_cap::Decision::Lost { ceiling } => {
+                let to = ceiling.map_or(none, |rung| rung as u32);
+                (5, 0, self.rung, to, Some((5, ceiling.map_or(0, mhz))))
+            }
+        };
+        for value in [kind, mean, cap, from, to] {
+            note(self.pci, note::POWER_CAP, value);
+        }
+        if let Some((event, clock)) = line {
+            unsafe { nv_rs_gp100_cap_log(self.pci, event, cap, mean, clock) };
+        }
+    }
+
     /// Idle clocks off for this hold (`IDLE_OFF`, once).
     fn idle_off(&mut self, reason: u32, value: u32) {
         self.idle_after_ms = 0;
@@ -3940,7 +4014,8 @@ impl Rtos {
         // The lower of the application clock limit and, while idle, rung 0's clock.
         let idle = self.idle_watch.idle() && !stopped;
         let target = gp100_idle::target_limit(self.clock_limit, idle, plan.rungs[0].clocks[0]);
-        let lowered = self.up_failures.ceiling(ceiling);
+        // The power cap governor's ceiling too (`gp100_pwr_cap`), never above the others.
+        let lowered = self.governor.apply(self.up_failures.ceiling(ceiling));
         // Not below the floor rung (`LIMIT_FLOOR_KHZ`), except for the idle drop.
         let to = gp100_app_clock::target_rung(plan.rungs, lowered, target, idle);
         if stopped && to > from {
