@@ -29,7 +29,7 @@
 //! `gp100_app_clock`) from the hold tick: one checked plan move to the rung the limit allows and
 //! back when it is lifted (`Rtos::follow_limit`).
 //!
-//! Child module of `gm200` (gm200_acr.rs). Notes 0x4c47_0360..0x4c47_03d8 (`note`).
+//! Child module of `gm200` (gm200_acr.rs). Notes 0x4c47_0360..0x4c47_03d9 (`note`).
 use core::ffi::c_void;
 
 use nv_rs_abi::NvStatus;
@@ -489,14 +489,21 @@ pub(crate) mod note {
     /// After that move, 4 values: the rung moved to, the outcome (`gp100_ladder::Outcome` as
     /// 0 arrived, 1 not arrived, 2 rails, 3 not sent; 4 an error or a guard trip during the
     /// move), the ms the move took (under the node lock), the rung the card is at. Not arrived
-    /// or rails: `HOLD_END` (reason 4) follows, the plan walked down to rung 0 and stopped
-    /// holding. Not sent: the card stays at the rung it held, and the same rung is not tried
-    /// again until the limit asks for another one.
+    /// or rails on a move up: `LIMIT_BACK` follows. Not arrived or rails on a move down:
+    /// `HOLD_END` (reason 4) follows, the plan walked down to rung 0 and stopped holding. Not
+    /// sent: the card stays at the rung it held, and the same rung is not tried again until
+    /// the limit changes.
     pub const LIMIT_DONE: u32 = 0x4c47_03d7;
     /// The limit asks for a move that is not made now, 3 values, noted once per reason and
     /// rung: the reason (1 controllers on, 2 the transport not ready or failed, 3 no request
     /// buffer), the rung held, the rung the limit allows.
     pub const LIMIT_SKIPPED: u32 = 0x4c47_03d8;
+    /// After a limit move up that was sent and did not arrive (`LIMIT_DONE` outcome 1 or 2),
+    /// the checked move back to the rung held before (clocks first), 4 values: the rung that
+    /// failed, the outcome of the move back (as `LIMIT_DONE`), the ms since the move up
+    /// started, the rung the card is at. Outcome 0: that rung is held, and the failed rung is
+    /// not tried again until the limit changes. Any other: `HOLD_END` (reason 4) follows.
+    pub const LIMIT_BACK: u32 = 0x4c47_03d9;
 }
 
 /// The halt dump as notes (`note::HALT_*`). Process context.
@@ -1061,9 +1068,9 @@ pub(crate) struct Rtos {
     /// The rung the plan's climb held (`NO_RUNG`: no hold): the rung held without a limit, and
     /// the highest a limit move may go.
     plan_rung: u32,
-    /// The rung a limit move last refused unsent (`NO_RUNG`: none), not tried again until the
-    /// limit asks for another rung.
-    limit_refused: u32,
+    /// The rung a limit move last refused unsent, or that failed on the way up and was left
+    /// again (`gp100_app_clock::Blocked`): not tried again until the limit changes.
+    limit_blocked: Option<gp100_app_clock::Blocked>,
     /// The last `LIMIT_SKIPPED` noted (reason << 16 | rung; 0: none).
     limit_skipped: u32,
 }
@@ -1196,7 +1203,7 @@ impl RtosStorage {
             (&raw mut (*rtos).hub_written).write(false);
             (&raw mut (*rtos).clock_limit).write(None);
             (&raw mut (*rtos).plan_rung).write(NO_RUNG);
-            (&raw mut (*rtos).limit_refused).write(NO_RUNG);
+            (&raw mut (*rtos).limit_blocked).write(None);
             (&raw mut (*rtos).limit_skipped).write(0);
         }
         Ok(Self(storage))
@@ -3418,11 +3425,17 @@ impl Rtos {
     /// held (`plan_rung`). When it is not the rung held, one move straight to it through
     /// `rung_move` with `Plan::check_limit_jump` (every limit of the plan's own moves, the
     /// voltage first up, the clocks first down, the arrival watch and the rails read-back).
+    /// What follows is `gp100_app_clock::after_limit_move`:
     /// - arrived: that rung is held;
-    /// - sent but not arrived, or rails not at the targets: the failure path, `release`
-    ///   (walk down to rung 0 in one move, clocks first; the hold ends);
     /// - refused unsent (nothing set): the rung held stays held, and that rung is not tried
-    ///   again until the limit asks for another;
+    ///   again until the limit changes (`limit_blocked`);
+    /// - a move up sent but not arrived, or rails not at the targets: one checked move back
+    ///   to the rung held before, clocks first, as the plan's stage 2 does (`LIMIT_BACK`);
+    ///   arrived, that rung is held and the failed rung blocked until the limit changes;
+    ///   otherwise the failure path, `release`, from where the card is
+    ///   (`rung_after_failed_back`);
+    /// - a move down sent but not arrived, or rails not at the targets: the failure path,
+    ///   `release` (walk down to rung 0 in one move, clocks first; the hold ends);
     /// - an error (a register read failed, the guard latched): a latch is left to the caller
     ///   (`end_tripped`), anything else walks down (`release`).
     ///
@@ -3442,12 +3455,15 @@ impl Rtos {
         let Some(at) = plan.point(from) else {
             return;
         };
+        let limit = self.clock_limit;
+        if self.limit_blocked.is_some_and(|blocked| !blocked.holds(limit)) {
+            self.limit_blocked = None;
+        }
         if to == from {
-            self.limit_refused = NO_RUNG;
             self.limit_skipped = 0;
             return;
         }
-        if to as u32 == self.limit_refused {
+        if self.limit_blocked.is_some_and(|blocked| blocked.blocks(to, limit)) {
             return;
         }
         let skip = if self.ctrl_on {
@@ -3475,8 +3491,8 @@ impl Rtos {
         }
         self.limit_skipped = 0;
         let to_khz = plan.rungs.get(to).map_or(0, |rung| rung.clocks[0]);
-        let limit = self.clock_limit.unwrap_or(u32::MAX);
-        for value in [limit, from as u32, to as u32, ceiling as u32, to_khz] {
+        let shown = limit.unwrap_or(u32::MAX);
+        for value in [shown, from as u32, to as u32, ceiling as u32, to_khz] {
             note(self.pci, note::LIMIT_MOVE, value);
         }
         let started = LinuxClock.monotonic_ns();
@@ -3495,28 +3511,73 @@ impl Rtos {
             check,
             &mut summary,
         );
-        unsafe { nv_rs_rom_buffer_free(raw.cast()) };
-        let (outcome, failed) = match moved {
+        let blocked = gp100_app_clock::Blocked { rung: to, limit };
+        let (code, failed, back) = match moved {
             Ok(Moved::Arrived(_)) => {
                 self.rung = to as u32;
-                self.limit_refused = NO_RUNG;
-                (0, false)
+                (0, false, None)
             }
-            Ok(Moved::Sent(_, outcome)) => {
-                // Something of the move was set: the card is taken as at `to` for the way
-                // down, as the plan's own failure path does.
-                self.rung = to as u32;
-                (if outcome == Outcome::Rails { 2 } else { 1 }, true)
+            Ok(Moved::Sent(point, outcome)) => {
+                let code = if outcome == Outcome::Rails { 2 } else { 1 };
+                match gp100_app_clock::after_limit_move(from, to, outcome) {
+                    gp100_app_clock::AfterLimitMove::Back => {
+                        // Sent: the card is taken as at `to` until the way back arrives.
+                        self.rung = to as u32;
+                        (code, false, Some(point))
+                    }
+                    _ => {
+                        // Something of the move was set: the card is taken as at `to` for
+                        // the way down, as the plan's own failure path does.
+                        self.rung = to as u32;
+                        (code, true, None)
+                    }
+                }
             }
             Ok(Moved::NotSent) => {
-                self.limit_refused = to as u32;
-                (3, false)
+                self.limit_blocked = Some(blocked);
+                (3, false, None)
             }
-            Err(_) => (4, !self.tripped()),
+            Err(_) => (4, !self.tripped(), None),
         };
-        for value in [to as u32, outcome, elapsed_ms(started), self.rung] {
+        for value in [to as u32, code, elapsed_ms(started), self.rung] {
             note(self.pci, note::LIMIT_DONE, value);
         }
+        let failed = match back {
+            Some(point) => {
+                let back = self.rung_move(
+                    aperture,
+                    transport,
+                    buffer,
+                    plan.rungs,
+                    Some(to),
+                    from,
+                    &point,
+                    check,
+                    &mut summary,
+                );
+                let (code, failed) = match back {
+                    Ok(moved) => {
+                        let (_, outcome) = moved.outcome(point);
+                        if ladder::hold_after_fallback(outcome) {
+                            self.rung = from as u32;
+                            self.limit_blocked = Some(blocked);
+                            (0, false)
+                        } else {
+                            let at = gp100_app_clock::rung_after_failed_back(from, to, outcome);
+                            self.rung = at as u32;
+                            (outcome as u32, true)
+                        }
+                    }
+                    Err(_) => (4, !self.tripped()),
+                };
+                for value in [to as u32, code, elapsed_ms(started), self.rung] {
+                    note(self.pci, note::LIMIT_BACK, value);
+                }
+                failed
+            }
+            None => failed,
+        };
+        unsafe { nv_rs_rom_buffer_free(raw.cast()) };
         if failed {
             self.release(aperture, HoldEnd::Failure);
         }

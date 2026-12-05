@@ -19,7 +19,7 @@
 //! whose GPC clock (kHz, doubled) is at or below the limit; rung 0 below the lowest. Nothing
 //! here sends anything; the kernel's hold tick does the move with the plan's own checked moves.
 
-use super::gp100_ladder::Rung;
+use super::gp100_ladder::{Outcome, Rung};
 
 /// The default applications clock in MHz of the doubled GPC clock (1189.5 MHz shown as 1189).
 pub const DEFAULT_MHZ2: u16 = 2379;
@@ -259,6 +259,65 @@ pub fn limit_rung(rungs: &[Rung], ceiling: usize, limit_khz: Option<u32>) -> usi
 /// The clock nvidia-smi shows for a rung's GPC clock (kHz of the doubled clock): half of it.
 pub const fn shown_khz(doubled_khz: u32) -> u32 {
     doubled_khz / 2
+}
+
+/// What follows a limit move (`Rtos::follow_limit`), from its outcome and direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterLimitMove {
+    /// Arrived: hold the rung moved to.
+    Hold,
+    /// Nothing was set: the rung held stays held, and the rung asked for is not tried again
+    /// until the limit changes (`Blocked`).
+    Stay,
+    /// A move up was sent and did not arrive (or its rails did not read back): one checked
+    /// move back to the rung held before, clocks first, as the plan's own stage 2 does
+    /// (`gp100_ladder::AfterStage2::BackToStage1`); hold that rung when it arrives
+    /// (`gp100_ladder::hold_after_fallback`), and block the failed rung (`Blocked`).
+    Back,
+    /// A move down was sent and failed: the failure path (`release`, down to rung 0).
+    Release,
+}
+
+/// `AfterLimitMove` of a move from rung `from` to rung `to` that ended in `outcome`.
+pub const fn after_limit_move(from: usize, to: usize, outcome: Outcome) -> AfterLimitMove {
+    match outcome {
+        Outcome::Arrived => AfterLimitMove::Hold,
+        Outcome::NotSent => AfterLimitMove::Stay,
+        Outcome::NotArrived | Outcome::Rails if to > from => AfterLimitMove::Back,
+        Outcome::NotArrived | Outcome::Rails => AfterLimitMove::Release,
+    }
+}
+
+/// The rung the card is taken to be at when the move back (`AfterLimitMove::Back`) from
+/// `failed` to `before` did not arrive, for the failure path: `failed` when nothing of the
+/// move back was set, otherwise `before` (as the plan's stage 2 fallback does).
+pub const fn rung_after_failed_back(before: usize, failed: usize, back: Outcome) -> usize {
+    match back {
+        Outcome::NotSent => failed,
+        _ => before,
+    }
+}
+
+/// A rung the limit asked for that is not tried again while the application clock limit is
+/// the one in force when it failed or was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Blocked {
+    /// The rung that failed or was refused.
+    pub rung: usize,
+    /// The application clock limit then (kHz of the doubled clock; None: none).
+    pub limit: Option<u32>,
+}
+
+impl Blocked {
+    /// Still in force with this application clock limit (any other limit lifts it).
+    pub fn holds(self, limit: Option<u32>) -> bool {
+        self.limit == limit
+    }
+
+    /// A move to `to` under `limit` is not made.
+    pub fn blocks(self, to: usize, limit: Option<u32>) -> bool {
+        self.holds(limit) && self.rung == to
+    }
 }
 
 #[cfg(test)]

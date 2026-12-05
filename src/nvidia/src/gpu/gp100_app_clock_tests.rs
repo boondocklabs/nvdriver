@@ -324,3 +324,72 @@ fn limit_move_refusals() {
     assert!(plan.is_stop(0) && plan.is_stop(plan.top) && plan.is_stop(49));
     assert!(!plan.is_stop(37));
 }
+
+/// A failed move up goes back to the rung held before; a failed move down walks down.
+#[test]
+fn a_failed_limit_move_up_goes_back_down_walks_down() {
+    use crate::gpu::gp100_ladder::{hold_after_fallback as hold, Outcome};
+    use AfterLimitMove::{Back, Hold, Release, Stay};
+    let after = |from, to, outcome| after_limit_move(from, to, outcome);
+    for (from, to) in [(37, 49), (0, 46), (21, 25)] {
+        assert_eq!(after(from, to, Outcome::Arrived), Hold);
+        assert_eq!(after(from, to, Outcome::NotSent), Stay);
+        assert_eq!(after(from, to, Outcome::NotArrived), Back);
+        assert_eq!(after(from, to, Outcome::Rails), Back);
+    }
+    for (from, to) in [(49, 37), (46, 0), (25, 21)] {
+        assert_eq!(after(from, to, Outcome::Arrived), Hold);
+        assert_eq!(after(from, to, Outcome::NotSent), Stay);
+        assert_eq!(after(from, to, Outcome::NotArrived), Release);
+        assert_eq!(after(from, to, Outcome::Rails), Release);
+    }
+    // The way back held only when it arrived (the plan's own rule).
+    assert!(hold(Outcome::Arrived));
+    for back in [Outcome::NotArrived, Outcome::Rails, Outcome::NotSent] {
+        assert!(!hold(back));
+    }
+    // Walking down after a failed way back starts where the card is.
+    assert_eq!(rung_after_failed_back(37, 49, Outcome::NotSent), 49);
+    assert_eq!(rung_after_failed_back(37, 49, Outcome::NotArrived), 37);
+    assert_eq!(rung_after_failed_back(37, 49, Outcome::Rails), 37);
+}
+
+/// The way back from a failed move up passes the plan's checks on both cards.
+#[test]
+fn the_way_back_from_every_limit_move_up_passes_the_checks() {
+    for (bus, boot_uv) in [(0x0a, BOOT_0A), (0x09, BOOT_09)] {
+        let plan = card_plan(bus);
+        let cap = caps(&plan, boot_uv);
+        let ceiling = plan.aim();
+        let at = |rung: usize| plan.point(rung).unwrap();
+        for from in 0..ceiling {
+            for to in from + 1..=ceiling {
+                let (up, _) = plan
+                    .check_limit_jump(from, to, ceiling, &at(from), cap)
+                    .unwrap();
+                let (back, order) = plan.check_limit_jump(to, from, ceiling, &up, cap).unwrap();
+                assert_eq!(back, at(from));
+                assert_eq!(order, Order::ClockFirst);
+            }
+        }
+    }
+}
+
+/// A failed or refused rung stays blocked only while the limit is the same.
+#[test]
+fn a_blocked_rung_is_tried_again_once_the_limit_changes() {
+    let blocked = Blocked {
+        rung: 49,
+        limit: None,
+    };
+    assert!(blocked.blocks(49, None));
+    assert!(!blocked.blocks(37, None));
+    assert!(!blocked.blocks(49, Some(2_227_000)));
+    assert!(!blocked.holds(Some(2_379_000)));
+    let limited = Blocked {
+        rung: 37,
+        limit: Some(2_227_000),
+    };
+    assert!(limited.blocks(37, Some(2_227_000)));
+    assert!(!limited.blocks(37, None));
+}
