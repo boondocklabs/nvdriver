@@ -19,6 +19,8 @@ use kernel::{
 
 #[path = "nvkms_controls_native.rs"]
 mod controls;
+#[path = "nvkms_permissions_native.rs"]
+mod permissions;
 #[path = "nvkms_surface_native.rs"]
 mod surface;
 
@@ -35,6 +37,8 @@ const POLLERR: u32 = 0x0008;
 const FRESH: i32 = 0;
 const CLIENT: i32 = 1;
 const GRANT: i32 = 2;
+const RESERVING: i32 = 3;
+const PERMISSION_GRANT: i32 = 4;
 const IOCTL: u32 = kernel::ioctl::_IOWR::<Request>(b'm' as u32, 0);
 const DEVICE_REPLY: usize = 624;
 const MAX_REQUEST: usize = 65_536;
@@ -70,6 +74,8 @@ unsafe extern "C" {
     fn nv_rs_nvkms_ownership_is_owner(gpu: u32, file: u64, device: u32) -> u8;
     fn nv_rs_nvkms_ownership_release_device(file: u64, device: u32);
     fn nv_rs_nvkms_ownership_release_file(file: u64);
+    fn nv_rs_nvkms_state_rel_dev(file: u64, device: u32);
+    fn nv_rs_nvkms_state_rel_file(file: u64);
     fn nv_rs_nvkms_surface_release_device(file: u64, device: u32);
     fn nv_rs_nvkms_surface_release_file(file: u64);
 }
@@ -167,6 +173,7 @@ impl File {
             unsafe {
                 nv_rs_nvkms_ownership_release_device(self.id(), handle);
                 nv_rs_nvkms_surface_release_device(self.id(), handle);
+                nv_rs_nvkms_state_rel_dev(self.id(), handle);
             }
             surface::drain();
             Ok(())
@@ -407,6 +414,9 @@ fn ioctl_request(file: &File, request: &Request) -> Status {
         }
         38 => ownership(file, request, true),
         39 => ownership(file, request, false),
+        40 => permissions::grant(file, request),
+        41 => permissions::acquire(file, request),
+        42 => permissions::revoke(file, request),
         46 => alloc_group(file, request),
         47 => free_group(file, request),
         65 => {
@@ -452,6 +462,7 @@ unsafe extern "C" fn release(_: *mut bindings::inode, file: *mut bindings::file)
         unsafe {
             nv_rs_nvkms_ownership_release_file(file.id());
             nv_rs_nvkms_surface_release_file(file.id());
+            nv_rs_nvkms_state_rel_file(file.id());
         }
         surface::drain();
         unsafe { bindings::mutex_destroy(file.lock.get()) };
@@ -467,12 +478,9 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: u32, arg: c_ulong
     let Some(file) = (unsafe { (*file).private_data.cast::<File>().as_ref() }) else {
         return EINVAL as c_long;
     };
-    if file
-        .role
-        .compare_exchange(FRESH, CLIENT, Ordering::AcqRel, Ordering::Acquire)
-        == Err(GRANT)
-    {
-        return EINVAL as c_long;
+    match file.role.compare_exchange(FRESH, CLIENT, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) | Err(CLIENT) => {}
+        Err(_) => return EINVAL as c_long,
     }
     if command != IOCTL {
         return ENOTTY as c_long;

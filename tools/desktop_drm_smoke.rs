@@ -31,6 +31,7 @@ unsafe extern "C" {
         fd: c_int,
         offset: i64,
     ) -> *mut c_void;
+    fn mprotect(address: *mut c_void, length: usize, protection: c_int) -> c_int;
     fn munmap(address: *mut c_void, length: usize) -> c_int;
     fn poll(fds: *mut pollfd, count: c_ulong, timeout: c_int) -> c_int;
     fn sysconf(name: c_int) -> c_long;
@@ -54,6 +55,8 @@ struct Report {
     crtc_crc32: bool,
     unique_id: bool,
     modeset_ioctl: bool,
+    nvkms_permissions: bool,
+    drm_permissions: bool,
     driver_name: Vec<u8>,
     modeset_path: Vec<u8>,
     gpu_id: u32,
@@ -69,7 +72,7 @@ struct Report {
 }
 
 impl Report {
-    fn checks(&self) -> [(&'static str, bool); 16] {
+    fn checks(&self) -> [(&'static str, bool); 18] {
         [
             ("open_drm", self.open_drm),
             ("version", self.version),
@@ -87,6 +90,8 @@ impl Report {
             ("crtc_crc32", self.crtc_crc32),
             ("unique_id", self.unique_id),
             ("modeset_ioctl", self.modeset_ioctl),
+            ("nvkms_permissions", self.nvkms_permissions),
+            ("drm_permissions", self.drm_permissions),
         ]
     }
 
@@ -750,10 +755,14 @@ fn check_unique_id(fd: RawFd, path: &Path, report: &mut Report) -> Option<()> {
 }
 
 fn nvkms<T>(fd: RawFd, cmd: u32, payload: &mut T) -> io::Result<()> {
+    nvkms_raw(fd, cmd, ptr::from_mut(payload).cast(), size_of::<T>())
+}
+
+fn nvkms_raw(fd: RawFd, cmd: u32, payload: *mut u8, bytes: usize) -> io::Result<()> {
     let mut request = nv_rs_nvkms_ioctl_params {
         cmd,
-        size: size_of::<T>() as u32,
-        address: address(ptr::from_mut(payload)),
+        size: bytes as u32,
+        address: address(payload),
     };
     match send(fd, NVKMS_IOCTL_IOWR, &mut request) {
         0 => Ok(()),
@@ -801,6 +810,88 @@ fn check_surface_grant(
     nvkms(peer, 21, &mut [acquire[1], acquire[2], 0]).ok()
 }
 
+fn check_nvkms_permissions(owner: RawFd, path: &Path, gpu: u32, device: u32) -> Option<()> {
+    const EPERM: i32 = 1;
+    const EFAULT: i32 = 14;
+    const MODESET: u32 = 2;
+    const SUB_OWNER: u32 = 3;
+    fn denied(result: io::Result<()>, errno: i32) -> Option<()> {
+        require(result.err()?.raw_os_error() == Some(errno))
+    }
+    fn grant_payload(fd: RawFd, device: u32, kind: u32) -> [u32; 36] {
+        let mut payload = [0; 36];
+        payload[..3].copy_from_slice(&[fd as u32, device, kind]);
+        payload[3] = u32::from_ne_bytes([3, 0, 0, 0]);
+        payload[35] = u32::MAX;
+        payload
+    }
+    fn acquire_payload(fd: RawFd) -> [u32; 35] {
+        let mut payload = [0; 35];
+        payload[0] = fd as u32;
+        payload
+    }
+    fn readonly_ioctl(fd: RawFd, cmd: u32, payload: &[u32]) -> Option<io::Result<()>> {
+        let bytes = size_of_val(payload);
+        let mapping = Mapping::new(bytes, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)?;
+        // The mapping stays live and readable until the ioctl completes.
+        unsafe {
+            ptr::copy_nonoverlapping(payload.as_ptr().cast(), mapping.start, bytes);
+            require(mprotect(mapping.start.cast(), bytes, PROT_READ as c_int) == 0)?;
+        }
+        Some(nvkms_raw(fd, cmd, mapping.start, bytes))
+    }
+
+    let peer_file = open_device(path)?;
+    let peer = peer_file.as_raw_fd();
+    let peer_device = allocate_modeset_device(peer, gpu)?;
+    let grant_file = open_device(path)?;
+    let grant = grant_file.as_raw_fd();
+    let mut payload = grant_payload(grant, peer_device, SUB_OWNER);
+    denied(nvkms(peer, 40, &mut payload), EPERM)?;
+    nvkms(owner, 38, &mut [device, 0]).ok()?;
+
+    payload[1] = device;
+    denied(readonly_ioctl(owner, 40, &payload)?, EFAULT)?;
+    nvkms(owner, 40, &mut payload).ok()?;
+    require(payload[35] == 0)?;
+    denied(nvkms(grant, 0, &mut [0u8; 1512]), EINVAL as i32)?;
+
+    let mut acquisition = acquire_payload(grant);
+    denied(readonly_ioctl(peer, 41, &acquisition)?, EFAULT)?;
+    nvkms(peer, 41, &mut acquisition).ok()?;
+    require(acquisition[1] == peer_device && acquisition[2] == SUB_OWNER)?;
+    require(acquisition[3] == payload[3] && acquisition[4..].iter().all(|word| *word == 0))?;
+    denied(nvkms(peer, 41, &mut acquisition), EINVAL as i32)?;
+
+    let delegate_file = open_device(path)?;
+    let delegate = delegate_file.as_raw_fd();
+    let mut delegation = grant_payload(delegate, peer_device, SUB_OWNER);
+    denied(nvkms(peer, 40, &mut delegation), EPERM)?;
+    delegation[2] = MODESET;
+    nvkms(peer, 40, &mut delegation).ok()?;
+
+    let mut revoke = [0u32; 36];
+    revoke[0] = device;
+    revoke[1] = 1 << SUB_OWNER;
+    revoke[2] = u32::MAX;
+    revoke[35] = u32::MAX;
+    nvkms(owner, 42, &mut revoke).ok()?;
+    require(revoke[35] == 0)?;
+    let next_file = open_device(path)?;
+    let next = next_file.as_raw_fd();
+    denied(
+        nvkms(peer, 40, &mut grant_payload(next, peer_device, MODESET)),
+        EPERM,
+    )?;
+
+    nvkms(peer, 1, &mut [peer_device, 0]).ok()?;
+    denied(
+        nvkms(owner, 41, &mut acquire_payload(delegate)),
+        EINVAL as i32,
+    )?;
+    nvkms(owner, 39, &mut [device, 0]).ok()
+}
+
 fn check_modeset_ioctl(
     drm_fd: RawFd,
     override_path: Option<&Path>,
@@ -844,6 +935,8 @@ fn check_modeset_ioctl(
         let surface = read_u32(&payload, 144);
         require(surface != 0)?;
         check_surface_grant(fd, modeset_path, report.gpu_id, device, surface)?;
+        report.nvkms_permissions =
+            check_nvkms_permissions(fd, modeset_path, report.gpu_id, device).is_some();
         nvkms(fd, 18, &mut [device, surface, 0, 0]).ok()?;
         nvkms(fd, 1, &mut [device, 0]).ok()?;
         require(nvkms(fd, 0, &mut [0_u8; 64]).err()?.raw_os_error() == Some(EINVAL as i32))
@@ -852,6 +945,62 @@ fn check_modeset_ioctl(
     drop(prime);
     drop(gem);
     result
+}
+
+fn check_drm_permissions(master: File, modeset: &Path, report: &Report) -> Option<()> {
+    const EPERM: i32 = 1;
+    const MODESET: u32 = 2;
+    const SUB_OWNER: u32 = 3;
+
+    let drm = master.as_raw_fd();
+    let peer_file = open_device(modeset)?;
+    let peer = peer_file.as_raw_fd();
+    let device = allocate_modeset_device(peer, report.gpu_id)?;
+    let grant_file = open_device(modeset)?;
+    let grant = grant_file.as_raw_fd() as u32;
+    let display = report.dpy_id;
+    require(display != 0)?;
+    call(
+        drm,
+        DRM_IOCTL_NVIDIA_GRANT_PERMISSIONS,
+        &mut [grant, display, SUB_OWNER],
+    )?;
+    let mut acquire = [0u32; 35];
+    acquire[0] = grant;
+    nvkms(peer, 41, &mut acquire).ok()?;
+    require(acquire[1..4] == [device, SUB_OWNER, display])?;
+
+    let delegated_file = open_device(modeset)?;
+    let mut delegate = [0u32; 36];
+    delegate[..3].copy_from_slice(&[delegated_file.as_raw_fd() as u32, device, MODESET]);
+    nvkms(peer, 40, &mut delegate).ok()?;
+
+    let revocable = open_device(modeset)?;
+    acquire[0] = revocable.as_raw_fd() as u32;
+    call(
+        drm,
+        DRM_IOCTL_NVIDIA_GRANT_PERMISSIONS,
+        &mut [acquire[0], display, MODESET],
+    )?;
+    call(
+        drm,
+        DRM_IOCTL_NVIDIA_REVOKE_PERMISSIONS,
+        &mut [display, MODESET],
+    )?;
+    require(nvkms(peer, 41, &mut acquire).err()?.raw_os_error() == Some(EINVAL as i32))?;
+
+    let pending = open_device(modeset)?;
+    acquire[0] = pending.as_raw_fd() as u32;
+    call(
+        drm,
+        DRM_IOCTL_NVIDIA_GRANT_PERMISSIONS,
+        &mut [acquire[0], display, MODESET],
+    )?;
+    drop(master);
+    require(nvkms(peer, 41, &mut acquire).err()?.raw_os_error() == Some(EINVAL as i32))?;
+    let denied = open_device(modeset)?;
+    delegate[0] = denied.as_raw_fd() as u32;
+    require(nvkms(peer, 40, &mut delegate).err()?.raw_os_error() == Some(EPERM))
 }
 
 fn inspect_drm(path: &Path, modeset_path: Option<&Path>, report: &mut Report) -> Option<()> {
@@ -877,6 +1026,8 @@ fn inspect_drm(path: &Path, modeset_path: Option<&Path>, report: &mut Report) ->
     report.crtc_crc32 = check_crtc_crc32(fd, report.first_crtc_id).is_some();
     report.unique_id = check_unique_id(fd, path, report).is_some();
     report.modeset_ioctl = check_modeset_ioctl(fd, modeset_path, report).is_some();
+    let modeset = Path::new(OsStr::from_bytes(&report.modeset_path));
+    report.drm_permissions = check_drm_permissions(file, modeset, report).is_some();
     Some(())
 }
 

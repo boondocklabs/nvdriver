@@ -175,25 +175,6 @@ unsafe extern "C" {
         disp_handle: u32,
         head: u32,
     ) -> i32;
-    fn nv_rs_nvkms_validate_grant_permissions(
-        address: u64,
-        size: u32,
-        device_handle: u32,
-        fd: i32,
-        perm_type: u32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_acquire_permissions(
-        address: u64,
-        size: u32,
-        device_handle: u32,
-        fd: i32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_revoke_permissions(
-        address: u64,
-        size: u32,
-        device_handle: u32,
-        type_mask: u32,
-    ) -> i32;
     fn nv_rs_nvkms_validate_query_dpy_crc32(
         address: u64,
         size: u32,
@@ -532,24 +513,6 @@ pub(super) fn ioctl(file: &File, request: &Request) -> Status {
             [device_handle, disp_handle, head],
             nv_rs_nvkms_validate_set_layer_position(device_handle, disp_handle, head),
             Err(EINVAL)
-        ),
-        40 => validate!(
-            144,
-            [fd, device_handle, perm_type],
-            nv_rs_nvkms_validate_grant_permissions(device_handle, fd as i32, perm_type),
-            require_device(file, device_handle).and_then(|()| require_fd(fd as i32))
-        ),
-        41 => validate!(
-            140,
-            [fd, device_handle],
-            nv_rs_nvkms_validate_acquire_permissions(device_handle, fd as i32),
-            require_device(file, device_handle).and_then(|()| require_fd(fd as i32))
-        ),
-        42 => validate!(
-            144,
-            [device_handle, type_mask],
-            nv_rs_nvkms_validate_revoke_permissions(device_handle, type_mask),
-            require_device(file, device_handle)
         ),
         43 => validate!(
             36,

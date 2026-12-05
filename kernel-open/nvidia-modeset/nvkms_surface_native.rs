@@ -76,7 +76,7 @@ impl ModesetFd {
         })
     }
 
-    fn data(&self) -> &File {
+    pub(super) fn data(&self) -> &File {
         // fget pins this VFS file and release cannot free private_data until fput.
         unsafe { &*self.data }
     }

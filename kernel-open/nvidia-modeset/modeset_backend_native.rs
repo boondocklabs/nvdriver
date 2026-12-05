@@ -403,20 +403,44 @@ unsafe extern "C" fn semsurf_import(
     unsafe { kms_semsurf_import_client(client, source_client, source, size) }
 }
 
-fn permission(kind: u32) -> i32 {
-    if matches!(kind, 2 | 3) {
-        0
-    } else {
-        EINVAL
+unsafe extern "C" {
+    fn kms_permissions_rm_instance(gpu_id: u32) -> i32;
+    fn kms_grant_drm_permissions(issuer: u64, gpu: u32, fd: i32, display: u32, kind: u32) -> i32;
+    fn kms_revoke_drm_permissions(issuer: u64, gpu: u32, display: u32, kind: u32) -> i32;
+    fn kms_release_drm_permissions(issuer: u64);
+}
+
+unsafe extern "C" fn grant_permissions(
+    raw: *mut KmsDevice,
+    issuer: u64,
+    fd: i32,
+    display: u32,
+    kind: u32,
+) -> i32 {
+    let Some(device) = (unsafe { raw.as_ref() }) else {
+        return EINVAL;
+    };
+    let gpu = unsafe { kms_permissions_rm_instance(device.display.gpu_id) };
+    if gpu < 0 {
+        return gpu;
     }
+    unsafe { kms_grant_drm_permissions(issuer, gpu as u32, fd, display, kind) }
 }
 
-unsafe extern "C" fn grant_permissions(_: *mut KmsDevice, _: i32, _: u32, kind: u32) -> i32 {
-    permission(kind)
-}
-
-unsafe extern "C" fn revoke_permissions(_: *mut KmsDevice, _: u32, kind: u32) -> i32 {
-    permission(kind)
+unsafe extern "C" fn revoke_permissions(
+    raw: *mut KmsDevice,
+    issuer: u64,
+    display: u32,
+    kind: u32,
+) -> i32 {
+    let Some(device) = (unsafe { raw.as_ref() }) else {
+        return EINVAL;
+    };
+    let gpu = unsafe { kms_permissions_rm_instance(device.display.gpu_id) };
+    if gpu < 0 {
+        return gpu;
+    }
+    unsafe { kms_revoke_drm_permissions(issuer, gpu as u32, display, kind) }
 }
 
 #[repr(C)]
@@ -456,14 +480,15 @@ struct Ops {
         *mut *mut SemWaiter,
     ) -> i32,
     semsurf_cancel_waiter: unsafe extern "C" fn(*mut Semaphore, *mut SemWaiter) -> bool,
-    grant_permissions: unsafe extern "C" fn(*mut KmsDevice, i32, u32, u32) -> i32,
-    revoke_permissions: unsafe extern "C" fn(*mut KmsDevice, u32, u32) -> i32,
+    grant_permissions: unsafe extern "C" fn(*mut KmsDevice, u64, i32, u32, u32) -> i32,
+    revoke_permissions: unsafe extern "C" fn(*mut KmsDevice, u64, u32, u32) -> i32,
+    release_issuer_permissions: unsafe extern "C" fn(u64),
 }
 
-const _: () = assert!(core::mem::size_of::<Ops>() == 27 * core::mem::size_of::<usize>());
+const _: () = assert!(core::mem::size_of::<Ops>() == 28 * core::mem::size_of::<usize>());
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_kms_get_ops(output: *mut Ops) -> i32 {
+unsafe extern "C" fn nv_rs_kms_get_ops_v2(output: *mut Ops) -> i32 {
     if output.is_null() {
         return EINVAL;
     }
@@ -496,6 +521,7 @@ unsafe extern "C" fn nv_rs_kms_get_ops(output: *mut Ops) -> i32 {
             semsurf_cancel_waiter: kms_semsurf_cancel_waiter,
             grant_permissions,
             revoke_permissions,
+            release_issuer_permissions: kms_release_drm_permissions,
         });
     }
     0
@@ -504,10 +530,10 @@ unsafe extern "C" fn nv_rs_kms_get_ops(output: *mut Ops) -> i32 {
 core::arch::global_asm!(
     ".pushsection .export_symbol,\"a\"",
     ".balign 8",
-    "__export_symbol_nv_rs_kms_get_ops:",
+    "__export_symbol_nv_rs_kms_get_ops_v2:",
     ".asciz \"\"",
     ".ascii \"\\0\"",
     ".balign 8",
-    ".quad nv_rs_kms_get_ops",
+    ".quad nv_rs_kms_get_ops_v2",
     ".popsection",
 );

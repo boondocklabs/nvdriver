@@ -892,7 +892,7 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_get_conn_for_dpy(
 pub(super) unsafe extern "C" fn nv_rs_ioctl_grant_permissions(
     dev: *mut b::drm_device,
     data: *mut c_void,
-    _file: *mut b::drm_file,
+    file: *mut b::drm_file,
 ) -> i32 {
     unsafe {
         let _access = match gem::DeviceAccess::enter(dev) {
@@ -904,14 +904,14 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_grant_permissions(
             Err(ret) => return ret,
         };
         let request = &*data.cast::<Grant>();
-        (ops().grant_permissions)(kms, request.fd, request.display, request.kind)
+        (ops().grant_permissions)(kms, (*file).driver_priv as u64, request.fd, request.display, request.kind)
     }
 }
 
 pub(super) unsafe extern "C" fn nv_rs_ioctl_revoke_permissions(
     dev: *mut b::drm_device,
     data: *mut c_void,
-    _file: *mut b::drm_file,
+    file: *mut b::drm_file,
 ) -> i32 {
     unsafe {
         let _access = match gem::DeviceAccess::enter(dev) {
@@ -923,6 +923,6 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_revoke_permissions(
             Err(ret) => return ret,
         };
         let request = &*data.cast::<Revoke>();
-        (ops().revoke_permissions)(kms, request.display, request.kind)
+        (ops().revoke_permissions)(kms, (*file).driver_priv as u64, request.display, request.kind)
     }
 }

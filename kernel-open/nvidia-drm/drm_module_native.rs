@@ -99,11 +99,12 @@ struct KmsOps {
         *mut *mut c_void,
     ) -> i32,
     semsurf_cancel_waiter: unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool,
-    grant_permissions: unsafe extern "C" fn(*mut c_void, i32, u32, u32) -> i32,
-    revoke_permissions: unsafe extern "C" fn(*mut c_void, u32, u32) -> i32,
+    grant_permissions: unsafe extern "C" fn(*mut c_void, u64, i32, u32, u32) -> i32,
+    revoke_permissions: unsafe extern "C" fn(*mut c_void, u64, u32, u32) -> i32,
+    release_issuer_permissions: unsafe extern "C" fn(u64),
 }
 
-const _: () = assert!(core::mem::size_of::<KmsOps>() == 27 * core::mem::size_of::<usize>());
+const _: () = assert!(core::mem::size_of::<KmsOps>() == 28 * core::mem::size_of::<usize>());
 
 static mut KMS_OPS: core::mem::MaybeUninit<KmsOps> = core::mem::MaybeUninit::zeroed();
 
@@ -200,7 +201,7 @@ fn nv_rs_drm_fence_workqueue() -> *mut bindings::workqueue_struct {
 // The generated kernel structs contain opaque Linux types reached through pointers.
 #[allow(improper_ctypes)]
 unsafe extern "C" {
-    fn nv_rs_kms_get_ops(output: *mut core::ffi::c_void) -> i32;
+    fn nv_rs_kms_get_ops_v2(output: *mut core::ffi::c_void) -> i32;
 }
 
 fn setup_driver() {
@@ -253,7 +254,7 @@ impl kernel::Module for NvDrm {
     fn init(_module: &'static ThisModule) -> Result<Self> {
         registry::init();
         fence::init();
-        let rc = unsafe { nv_rs_kms_get_ops((&raw mut KMS_OPS).cast()) };
+        let rc = unsafe { nv_rs_kms_get_ops_v2((&raw mut KMS_OPS).cast()) };
         if rc != 0 {
             return Err(kernel::error::Error::from_errno(rc));
         }

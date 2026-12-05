@@ -53,9 +53,9 @@ def main():
             (errno.EBADF, 34, payload(8, closed_fd)),
             (errno.EINVAL, 34, payload(8, other_fd)),  # Wrong file type.
             (errno.EOPNOTSUPP, 34, payload(8, fd)),
-            (errno.EINVAL, 40, payload(144, closed_fd, device, 3)),  # Invalid permission.
+            (errno.EINVAL, 40, payload(144, closed_fd, device, 4)),  # Invalid permission.
             (errno.EBADF, 40, payload(144, closed_fd, device, 2)),
-            (errno.EOPNOTSUPP, 40, payload(144, other_fd, device, 2)),
+            (errno.EINVAL, 40, payload(144, other_fd, device, 2)),  # Wrong file type.
             (errno.EBADF, 41, payload(140, closed_fd, device)),
             (errno.EINVAL, 44, payload(12, device, 0)),  # Invalid surface.
             (errno.EOPNOTSUPP, 44, payload(12, device, 1)),

@@ -462,8 +462,7 @@ def audit_drm(stock_dir: pathlib.Path) -> list[dict]:
                 status = "PARTIAL"
                 note = f"{note}; hardware CRC readout is unavailable"
             elif macro in ("NVIDIA_GRANT_PERMISSIONS", "NVIDIA_REVOKE_PERMISSIONS"):
-                status = "PARTIAL"
-                note = f"{note}; the Rust modeset backend lacks permission tracking"
+                note = f"{note}; permission tracking exercised by the Rust desktop guest"
         else:
             status = "MISSING"
             note = f"In stock nvidia-drm.ko ({sym}); not wired in drm_ioctls_native.rs"
@@ -573,8 +572,10 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
 
     device_path = "kernel-open/nvidia-modeset/nvkms_device_native.rs"
     surface_path = "kernel-open/nvidia-modeset/nvkms_surface_native.rs"
+    permissions_path = "kernel-open/nvidia-modeset/nvkms_permissions_native.rs"
     dispatch = (ROOT / device_path).read_text()
     surface = (ROOT / surface_path).read_text()
+    permissions = (ROOT / permissions_path).read_text()
     nvkms_rs = ROOT / "src" / "nvidia" / "src" / "nvkms" / "mod.rs"
     nvkms_rs_text = nvkms_rs.read_text()
     m_arr = re.search(r"NVKMS_PARAM_SIZES_580:\s*\[u32;\s*66\]\s*=\s*\[([^\]]+)\]", nvkms_rs_text)
@@ -628,11 +629,17 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
     for idx, stock_sz in enumerate(stock_sizes):
         cmd = names_580[idx]
         ffi_pair = verified_ffi_tests.get(idx)
+        if 17 <= idx <= 21:
+            handler_path = surface_path
+        elif 40 <= idx <= 42:
+            handler_path = permissions_path
+        else:
+            handler_path = device_path
         is_verified = (
             idx in implemented
             and our_sizes.get(idx) == stock_sz
             and ffi_pair is not None
-            and (dispatch.count(ffi_pair[0]) + surface.count(ffi_pair[0])) >= 2
+            and (dispatch.count(ffi_pair[0]) + surface.count(ffi_pair[0]) + permissions.count(ffi_pair[0])) >= 2
             and f"fn {ffi_pair[1]}()" in nvkms_rs_text
         )
         if is_verified:
@@ -654,7 +661,7 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
                 "status": status,
                 "stock_evidence": f"target/stock-580-kmods/nvidia-modeset.ko:.rodata+0x{table_base + idx * 72:x} (paramsSize={stock_sz})",
                 "rust_location": (
-                    "src/nvidia/src/nvkms/mod.rs + " + (surface_path if 17 <= idx <= 21 else device_path)
+                    "src/nvidia/src/nvkms/mod.rs + " + handler_path
                     if status == "PORTED"
                     else device_path if status == "PARTIAL" else None
                 ),

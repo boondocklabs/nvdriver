@@ -15,12 +15,15 @@ core and Linux-facing layer on this one compiler version.
 
 The merge from upstream `c777e5cc` adds the Blackwell core updates, EDID
 parsing and validation, NVKMS state tables, and 44 Stage 2 Rust FFI exports.
-The Linux-facing Rust code keeps its current KMS operation-table ABI until
-the permission issuer callbacks can be wired on both sides.
+Standalone NVKMS commands 40 through 42 and DRM grant/revoke now share the
+Rust permission registry through `kernel-open/nvidia-modeset/nvkms_permissions_native.rs`.
+The DRM module uses `nv_rs_kms_get_ops_v2` for the expanded table, including
+the issuer cleanup callback. An older module paired with one of the new
+modules fails symbol resolution instead of using the wrong table layout.
 
 The remaining Stage 2 port includes the live NVKMS device, display and
 event handlers in `kernel-open/nvidia-modeset/`, the DRM modifier, dma-buf,
-permission, CRC and atomic changes in `kernel-open/nvidia-drm/`, and extended
+CRC and atomic changes in `kernel-open/nvidia-drm/`, and extended
 coverage in `tools/desktop_drm_smoke.rs`. The corresponding C changes are
 available at `c777e5cc` in `kernel-open/nvidia-modeset/nvidia_rs_modeset.c`,
 `kernel-open/nvidia-drm/nvidia_rs_drm.c`, and `tools/desktop_drm_smoke.c`.

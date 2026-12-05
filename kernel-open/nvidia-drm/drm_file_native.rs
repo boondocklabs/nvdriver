@@ -44,6 +44,8 @@ pub(super) unsafe extern "C" fn nv_rs_drm_postclose(
             .replace(ptr::null_mut())
             .cast::<u64>();
         if !id.is_null() {
+            // The private allocation is a unique issuer key until postclose frees it.
+            (crate::ops().release_issuer_permissions)(id as u64);
             drop(KBox::from_raw(id));
         }
     }

@@ -203,6 +203,21 @@ extern "C" fn kms_find_device_instance(gpu_id: u32) -> u32 {
     .unwrap_or(0)
 }
 
+// DRM grants use the same RM device index as standalone NVKMS alloc-device.
+#[no_mangle]
+extern "C" fn kms_permissions_rm_instance(gpu_id: u32) -> i32 {
+    with_gpus(|gpus| {
+        if gpus.is_empty() && gpu_id == 0 {
+            0
+        } else {
+            gpus.iter()
+                .position(|gpu| gpu.gpu_id == gpu_id)
+                .map_or(-(bindings::ENODEV as i32), |index| index as i32)
+        }
+    })
+    .unwrap_or(-(bindings::ENOMEM as i32))
+}
+
 fn lifecycle_lock() -> *mut bindings::rw_semaphore {
     Opaque::cast_into(&raw const LIFECYCLE)
 }
