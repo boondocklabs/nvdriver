@@ -27,7 +27,7 @@ cp "$ROOT/kernel-open/nvidia/p2p_native.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/gpu_bridge.h" "$ROOT/kernel-open/nvidia/system_memory_bridge.h" "$ROOT/tests/vm/gpu_close_fault.c" "$OUT/"
 # RM API control node: the production adapter, driven from guest userspace.
 cp "$ROOT/kernel-open/nvidia/rmapi_proc_native.rs" "$OUT/"
-cp "$ROOT/kernel-open/nvidia/rmapi_node.c" "$ROOT/kernel-open/nvidia/rmapi_cpu_native.rs" "$ROOT/kernel-open/nvidia/rmapi_task_native.rs" "$ROOT/kernel-open/nvidia/rmapi_params_native.rs" "$ROOT/kernel-open/nvidia/rmapi_ioctl_native.rs" "$ROOT/kernel-open/nvidia/rmapi_nice.rs" "$ROOT/kernel-open/nvidia/rmapi_file.rs" "$ROOT/kernel-open/nvidia/rmapi_device_state.rs" "$ROOT/kernel-open/nvidia/rmapi_userd.rs" "$ROOT/kernel-open/nvidia/rmapi_mmio.rs" "$ROOT/kernel-open/nvidia/rmapi_system_view.rs" "$ROOT/kernel-open/nvidia/rmapi_mmap.rs" "$ROOT/kernel-open/nvidia/rmapi_node.h" "$ROOT/kernel-open/nvidia/uvm_node.h" "$ROOT/kernel-open/nvidia/dmabuf_native.rs" "$ROOT/kernel-open/nvidia/dmabuf_p2p.h" "$ROOT/kernel-open/nvidia/ioctl_policy.h" "$OUT/"
+cp "$ROOT/kernel-open/nvidia/rmapi_node.c" "$ROOT/kernel-open/nvidia/rmapi_cpu_native.rs" "$ROOT/kernel-open/nvidia/rmapi_task_native.rs" "$ROOT/kernel-open/nvidia/rmapi_params_native.rs" "$ROOT/kernel-open/nvidia/rmapi_ioctl_native.rs" "$ROOT/kernel-open/nvidia/rmapi_nice.rs" "$ROOT/kernel-open/nvidia/rmapi_file.rs" "$ROOT/kernel-open/nvidia/rmapi_device_state.rs" "$ROOT/kernel-open/nvidia/rmapi_userd.rs" "$ROOT/kernel-open/nvidia/rmapi_mmio.rs" "$ROOT/kernel-open/nvidia/rmapi_system_view.rs" "$ROOT/kernel-open/nvidia/rmapi_pages.rs" "$ROOT/kernel-open/nvidia/rmapi_host_dma.rs" "$ROOT/kernel-open/nvidia/rmapi_mmap.rs" "$ROOT/kernel-open/nvidia/rmapi_node.h" "$ROOT/kernel-open/nvidia/uvm_node.h" "$ROOT/kernel-open/nvidia/dmabuf_native.rs" "$ROOT/kernel-open/nvidia/dmabuf_p2p.h" "$ROOT/kernel-open/nvidia/ioctl_policy.h" "$OUT/"
 gcc -O1 -Wall -Wextra -Werror -static -o "$OUT/rmapi_user_test" "$ROOT/tests/vm/rmapi_user_test.c"
 cp "$ROOT/tests/vm/edu_adapter_test.c" "$ROOT/tests/vm/rom_fw_test.c" "$ROOT/tests/vm/rom_fw_test.h" "$OUT/"
 cp "$ROOT/tests/vm/rom_cpu_test.c" "$ROOT/tests/vm/fault_word_test.c" "$ROOT/tests/vm/fault_word_test.h" "$OUT/"
@@ -92,7 +92,7 @@ nv_rs_edu_test-y += uvm_node.o
 endif
 RUSTFLAGS_rmapi_proc_native.o += --cfg nv_rs_rmapi_edu --check-cfg='cfg(nv_rs_rmapi_edu)'
 RUSTFLAGS_rmapi_params_native.o += --cfg nv_rs_rmapi_edu --check-cfg='cfg(nv_rs_rmapi_edu)'
-RUSTFLAGS_rmapi_ioctl_native.o += --cfg nv_rs_rmapi_edu --check-cfg='cfg(nv_rs_rmapi_edu, CONFIG_COMPAT, CONFIG_PROC_FS, CONFIG_PREEMPT_RT, CONFIG_SPARSEMEM_VMEMMAP)'
+RUSTFLAGS_rmapi_ioctl_native.o += --cfg nv_rs_rmapi_edu --check-cfg='cfg(nv_rs_rmapi_edu, CONFIG_COMPAT, CONFIG_PROC_FS, CONFIG_PREEMPT_RT, CONFIG_SPARSEMEM_VMEMMAP, CONFIG_DMA_API_DEBUG, CONFIG_NEED_SG_DMA_LENGTH)'
 RUSTFLAGS_gpu_owner_native.o += --cfg nv_rs_owner_edu --check-cfg='cfg(nv_rs_owner_edu, CONFIG_PCI_IOV)'
 RUSTFLAGS_uvm_page_native.o += --check-cfg='cfg(CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP)'
 ccflags-y += -DNV_RS_PCI_TEST_EDU -DNV_RS_ROM_FW_VM_FIXTURE -Dnv_rs_dma_context_close=nv_rs_dma_context_close_inner

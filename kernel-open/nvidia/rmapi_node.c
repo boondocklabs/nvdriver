@@ -351,7 +351,8 @@ extern const struct file_operations nv_rs_rmapi_gpu_operations;
  * mappings do not count: the page references vm_insert_page took keep their pages after the
  * record is gone. */
 #define NV_RS_RMAPI_MEMORY_MAX_PAGES ((256ull << 20) >> PAGE_SHIFT)
-static u64 nv_rs_rmapi_memory_max_pages(void)
+u64 nv_rs_rmapi_memory_max_pages(void);
+u64 nv_rs_rmapi_memory_max_pages(void)
 {
     u64 live_gpus = 0;
     u64 base_pages;
@@ -372,7 +373,8 @@ static u64 nv_rs_rmapi_memory_max_pages(void)
 }
 /* Ceiling for every page this file holds, allocated or pinned user memory together: 7/8 of
  * RAM, so the two budgets cannot add up past what the host has. */
-static u64 nv_rs_rmapi_total_max_pages(void)
+u64 nv_rs_rmapi_total_max_pages(void);
+u64 nv_rs_rmapi_total_max_pages(void)
 {
     u64 ram = (u64)totalram_pages();
     return ram - ram / 8;
@@ -452,7 +454,9 @@ extern const struct vm_operations_struct nv_rs_rmapi_vm_operations;
 #else
 static const struct vm_operations_struct nv_rs_rmapi_vm_operations;
 #endif
+#if !(defined(CONFIG_X86_64) && defined(CONFIG_SPARSEMEM_VMEMMAP))
 static atomic64_t nv_rs_rmapi_kvalloc_live = ATOMIC64_INIT(0);
+#endif
 
 /*
  * System memory page pool with client-close trimming (ported from
@@ -505,7 +509,7 @@ static char *nv_rs_compat_devnode(struct device *dev, umode_t *mode)
     return NULL;
 }
 
-static DEFINE_MUTEX(nv_rs_sysmem_pool_lock);
+DEFINE_MUTEX(nv_rs_sysmem_pool_lock);
 
 #ifdef CONFIG_PROC_FS
 #ifdef LINUX_COMPILER
@@ -1174,6 +1178,7 @@ static inline void nv_rs_proc_init(void) {}
 static inline void nv_rs_proc_exit(void) {}
 #endif
 
+#if !(defined(CONFIG_X86_64) && defined(CONFIG_SPARSEMEM_VMEMMAP))
 static struct page *nv_rs_sysmem_pool_pop_page(void)
 {
     struct page *page;
@@ -1234,6 +1239,12 @@ void nv_rs_rmapi_trim_page_pools_on_client_close(void)
     nv_rs_rmapi_trim_page_pools((unsigned long)retain_pages);
 }
 
+#else
+extern void nv_rs_sysmem_pool_push_page(struct page *page);
+extern void nv_rs_rmapi_pool_exit(void);
+extern s64 nv_rs_rmapi_kvalloc_count(void);
+#endif
+
 /* The page-attribute changes of the original's nv_set_pages_array_type (580.178.04 nv-vm.c:106-128), which it has
  * on x86 only (conftest-guarded set_pages_array_*). nv_rs_sysmem_make_uncached and nv_rs_sysmem_may_release
  * (src/nvidia/kernel/rmapi_memory.rs) call them and decide what a failure means. set_pages_array_* take an int count:
@@ -1242,6 +1253,7 @@ int nv_rs_sysmem_make_uncached(struct page **pages, u64 count);
 bool nv_rs_sysmem_may_release(struct page **pages, u64 count, bool kernel_uc);
 bool nv_rs_rmapi_os_pages_uc(struct page **pages, u64 count);
 bool nv_rs_rmapi_os_pages_wb(struct page **pages, u64 count);
+#if !(defined(CONFIG_X86_64) && defined(CONFIG_SPARSEMEM_VMEMMAP))
 bool nv_rs_rmapi_os_pages_uc(struct page **pages, u64 count)
 {
 #ifdef CONFIG_X86
@@ -1277,6 +1289,8 @@ void nv_rs_rmapi_kvfree(void *ptr)
     atomic64_dec(&nv_rs_rmapi_kvalloc_live);
     kvfree(ptr);
 }
+
+#endif
 
 u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, u64 *token);
 void nv_rs_rmapi_os_free_pages(u64 token);
@@ -1314,6 +1328,7 @@ void nv_rs_rmapi_os_flush_gpu_cache(void);
 
 extern bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev);
 
+#if !(defined(CONFIG_X86_64) && defined(CONFIG_SPARSEMEM_VMEMMAP))
 static void nv_rs_rmapi_dma_map_destroy(struct nv_rs_rmapi_dma_map *dm)
 {
     u64 i;
@@ -1409,7 +1424,12 @@ static void nv_rs_rmapi_allocs_unmap_dev(struct device *dev)
     }
 }
 
-static struct nv_rs_rmapi_alloc *nv_rs_rmapi_alloc_find(u64 token)
+#else
+extern void nv_rs_rmapi_alloc_unmap_dma(struct nv_rs_rmapi_alloc *alloc);
+extern void nv_rs_rmapi_allocs_unmap_dev(struct device *dev);
+#endif
+
+static __maybe_unused struct nv_rs_rmapi_alloc *nv_rs_rmapi_alloc_find(u64 token)
 {
     return nv_rs_alloc_reg_find(token);
 }
@@ -1439,7 +1459,8 @@ static void nv_rs_rmapi_put_sources(struct nv_rs_rmapi_alloc **sources, u64 coun
 
 /* Releases DMA maps, kernel mapping, OS page references, and the record itself
  * after Rust's AllocLedger has dropped its final reference. */
-static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc)
+void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc);
+void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc)
 {
     u64 index;
     nv_rs_rmapi_alloc_unmap_dma(alloc);
@@ -1697,6 +1718,7 @@ void nv_rs_rmapi_os_unlock_user_pages(u64 token)
         nv_rs_rmapi_alloc_destroy(ptr);
 }
 
+#if !(defined(CONFIG_X86_64) && defined(CONFIG_SPARSEMEM_VMEMMAP))
 /* nv_alloc_pages: `count` zeroed 4 KiB pages. Granules other than 4 KiB and contiguous
  * runs of more than one page are not provided. */
 u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, u64 *token)
@@ -1806,6 +1828,8 @@ void nv_rs_rmapi_os_free_pages(u64 token)
     if (destroy)
         nv_rs_rmapi_alloc_destroy(ptr);
 }
+
+#endif
 
 #if !(defined(CONFIG_X86_64) && defined(CONFIG_SPARSEMEM_VMEMMAP))
 /* nv_vmap (580.178.04 nv-vm.c:634-656), which nv_alloc_kernel_mapping asks for a cached mapping only for
@@ -1968,6 +1992,7 @@ u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys)
 
 #endif
 
+#if !(defined(CONFIG_X86_64) && defined(CONFIG_SPARSEMEM_VMEMMAP))
 /* Resolves one 4 KiB page of a system-memory allocation for `gpu_id`. The first request for a GPU DMA-maps the whole
  * allocation (nv_rs_rmapi_dma_map_whole); when that fails, each page is mapped as it is first asked for. */
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
@@ -2133,6 +2158,8 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     return rc;
 }
+
+#endif
 
 #if !(defined(CONFIG_X86_64) && defined(CONFIG_SPARSEMEM_VMEMMAP))
 /* nv_alloc_user_mapping: the physical address of the page plus the offset in it. */
@@ -3058,13 +3085,23 @@ void nv_rs_rmapi_node_exit(void)
         nv_rs_alloc_reg_release_storage();
     }
     nv_rs_rmapi_close(nv_rs_rmapi_state, U64_MAX);
+#if defined(CONFIG_X86_64) && defined(CONFIG_SPARSEMEM_VMEMMAP)
+    nv_rs_rmapi_pool_exit();
+#else
     nv_rs_rmapi_trim_page_pools(0);
     mutex_lock(&nv_rs_sysmem_pool_lock);
     nv_rs_sysmem_pool_release_storage();
     mutex_unlock(&nv_rs_sysmem_pool_lock);
+#endif
     kvfree(nv_rs_rmapi_state);
     nv_rs_rmapi_state = NULL;
+#if defined(CONFIG_X86_64) && defined(CONFIG_SPARSEMEM_VMEMMAP)
+    if (nv_rs_rmapi_kvalloc_count() != 0)
+        pr_err("nvidia_rs: rmapi slab: %lld dynamic allocations still live at node exit\n",
+               (long long)nv_rs_rmapi_kvalloc_count());
+#else
     if (atomic64_read(&nv_rs_rmapi_kvalloc_live) != 0)
         pr_err("nvidia_rs: rmapi slab: %lld dynamic allocations still live at node exit\n",
                (long long)atomic64_read(&nv_rs_rmapi_kvalloc_live));
+#endif
 }

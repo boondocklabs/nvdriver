@@ -47,7 +47,7 @@ impl AllocLock {
         Self
     }
 
-    fn find(&self, token: u64) -> Result<*mut Allocation, u32> {
+    pub(super) fn find(&self, token: u64) -> Result<*mut Allocation, u32> {
         let allocation = unsafe { nv_rs_alloc_reg_find(token) };
         if allocation.is_null() { Err(INVALID_ARGUMENT) } else { Ok(allocation) }
     }
@@ -63,7 +63,7 @@ fn status(result: Result<(), u32>) -> u32 {
     result.err().unwrap_or(0)
 }
 
-fn physical(page: *mut b::page) -> u64 {
+pub(super) fn physical(page: *mut b::page) -> u64 {
     // The x86-64 sparse VMEMMAP uses a system-wide array indexed by PFN.
     let base = unsafe { ptr::read_volatile(&raw const b::vmemmap_base) };
     let pfn = page.addr().wrapping_sub(base) / mem::size_of::<b::page>();
@@ -100,6 +100,11 @@ unsafe fn protection(allocation: *mut Allocation) -> b::pgprot_t {
     }
 }
 
+pub(super) fn direct_address(page: *mut b::page) -> *mut c_void {
+    let base = unsafe { ptr::read_volatile(&raw const b::page_offset_base) };
+    ptr::with_exposed_provenance_mut(base.wrapping_add(physical(page) as usize))
+}
+
 unsafe fn uses_vmap(allocation: *mut Allocation) -> bool {
     unsafe { (*allocation).count > 1 || (*allocation).user_pinned }
 }
@@ -113,8 +118,7 @@ unsafe fn ensure_mapped(allocation: *mut Allocation) -> Result<*mut u8, u32> {
                 let pages = (&raw mut (*allocation).pages).cast::<*mut b::page>();
                 vmap(pages, count, VM_MAP, protection(allocation))
             } else {
-                let base = ptr::read_volatile(&raw const b::page_offset_base);
-                ptr::with_exposed_provenance_mut(base.wrapping_add(physical(page_at(allocation, 0)) as usize))
+                direct_address(page_at(allocation, 0))
             };
         }
         if (*allocation).kernel.is_null() {
@@ -139,7 +143,7 @@ unsafe fn region(token: u64, offset: u64, length: u64, action: impl FnOnce(*mut 
 
 // The caller owns the allocation and excludes other kernel mapping changes.
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_alloc_unmap(allocation: *mut Allocation) {
+pub(super) unsafe extern "C" fn nv_rs_rmapi_alloc_unmap(allocation: *mut Allocation) {
     unsafe {
         let address = (*allocation).kernel;
         if !address.is_null() && uses_vmap(allocation) {

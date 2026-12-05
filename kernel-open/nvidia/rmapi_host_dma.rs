@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: MIT
+
+//! Per-GPU DMA caches for RMAPI system pages.
+
+use core::{ffi::c_void, mem, ptr};
+use kernel::bindings as b;
+
+use super::{
+    rmapi_device_state::{
+        nv_rs_rmapi_gpu_device_get, nv_rs_rmapi_gpu_device_live, nv_rs_rmapi_gpu_negotiate_dma,
+    },
+    rmapi_system_view::{page_at, physical, AllocLock, Allocation},
+};
+
+const INVALID_ARGUMENT: u32 = 0x1f;
+const NO_MEMORY: u32 = 0x51;
+const PAGE_SIZE: usize = 1 << b::PAGE_SHIFT;
+const MAX_SEGMENT: u32 = 0x80000000;
+const BIDIRECTIONAL: b::dma_data_direction = b::dma_data_direction::DMA_BIDIRECTIONAL;
+
+#[repr(C)]
+struct Mapping {
+    device: *mut b::device,
+    gpu_id: u32,
+    contiguous: bool,
+    count: u64,
+    sg_table: b::sg_table,
+    sg_mapped: bool,
+    encoded: [u64; 0],
+}
+
+unsafe extern "C" {
+    fn nv_rs_dma_reg_find(allocation: *mut c_void, gpu_id: u32, device: *mut c_void) -> *mut c_void;
+    fn nv_rs_dma_reg_insert(
+        allocation: *mut c_void, gpu_id: u32, device: *mut c_void, mapping: *mut c_void,
+    ) -> bool;
+    fn nv_rs_dma_reg_pop_for_alloc(allocation: *mut c_void) -> *mut c_void;
+    fn nv_rs_dma_reg_pop_for_dev(device: *mut c_void) -> *mut c_void;
+}
+
+struct DeviceRef(*mut b::device);
+
+impl Drop for DeviceRef {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { b::put_device(self.0) };
+        }
+    }
+}
+
+unsafe fn entry(mapping: *mut Mapping, index: u64) -> *mut u64 {
+    unsafe { (&raw mut (*mapping).encoded).cast::<u64>().add(index as usize) }
+}
+
+unsafe fn dma_map(
+    device: *mut b::device,
+    page: *mut b::page,
+    bytes: usize,
+) -> Result<b::dma_addr_t, u32> {
+    let address = unsafe { b::dma_map_page_attrs(device, page, 0, bytes, BIDIRECTIONAL, 0) };
+    #[cfg(CONFIG_DMA_API_DEBUG)]
+    unsafe {
+        b::debug_dma_mapping_error(device, address);
+    }
+    if address == b::dma_addr_t::MAX {
+        Err(NO_MEMORY)
+    } else {
+        Ok(address)
+    }
+}
+
+unsafe fn dma_unmap(device: *mut b::device, encoded: u64, bytes: usize) {
+    if encoded != 0 {
+        unsafe { b::dma_unmap_page_attrs(device, encoded.wrapping_sub(1), bytes, BIDIRECTIONAL, 0) };
+    }
+}
+
+unsafe fn destroy(mapping: *mut Mapping) {
+    unsafe {
+        let device = (*mapping).device;
+        if (*mapping).sg_mapped {
+            let table = &raw mut (*mapping).sg_table;
+            b::dma_unmap_sgtable(device, table, BIDIRECTIONAL, 0);
+            b::sg_free_table(table);
+        } else if (*mapping).contiguous {
+            dma_unmap(device, entry(mapping, 0).read(), ((*mapping).count as usize) << b::PAGE_SHIFT);
+        } else {
+            for index in 0..(*mapping).count {
+                dma_unmap(device, entry(mapping, index).read(), PAGE_SIZE);
+            }
+        }
+        b::put_device(device);
+        b::kvfree(mapping.cast());
+    }
+}
+
+unsafe fn map_whole(mapping: *mut Mapping, allocation: *mut Allocation) {
+    unsafe {
+        let count = (*mapping).count;
+        if count < 2 || count > u64::from(u32::MAX) {
+            return;
+        }
+        let table = &raw mut (*mapping).sg_table;
+        let pages = (&raw mut (*allocation).pages).cast::<*mut b::page>();
+        if b::sg_alloc_table_from_pages_segment(
+            table, pages, count as u32, 0, (count as usize) << b::PAGE_SHIFT, MAX_SEGMENT, b::GFP_KERNEL,
+        ) != 0 {
+            return;
+        }
+
+        let device = (*mapping).device;
+        if b::dma_map_sgtable(device, table, BIDIRECTIONAL, 0) != 0 {
+            b::sg_free_table(table);
+            return;
+        }
+        let mut sg = (*table).sgl;
+        let mut index = 0;
+        for _ in 0..(*table).nents {
+            #[cfg(CONFIG_NEED_SG_DMA_LENGTH)]
+            let length = (*sg).dma_length as usize;
+            #[cfg(not(CONFIG_NEED_SG_DMA_LENGTH))]
+            let length = (*sg).length as usize;
+            let mut offset = 0;
+            while offset < length && index < count {
+                let encoded = (*sg).dma_address.wrapping_add(offset as u64).wrapping_add(1);
+                entry(mapping, index).write(encoded);
+                index = index.wrapping_add(1);
+                offset = offset.wrapping_add(PAGE_SIZE);
+            }
+            sg = b::sg_next(sg);
+        }
+        if index != count {
+            b::dma_unmap_sgtable(device, table, BIDIRECTIONAL, 0);
+            b::sg_free_table(table);
+            ptr::write_bytes(entry(mapping, 0), 0, count as usize);
+            return;
+        }
+        (*mapping).sg_mapped = true;
+    }
+}
+
+unsafe fn mapping_new(
+    device: &mut DeviceRef, gpu_id: u32, count: u64,
+) -> Result<*mut Mapping, u32> {
+    let bytes = (count as usize).checked_mul(mem::size_of::<u64>())
+        .and_then(|bytes| bytes.checked_add(mem::size_of::<Mapping>()))
+        .ok_or(NO_MEMORY)?;
+    let mapping = unsafe {
+        b::__kvmalloc_node_noprof(
+            bytes, ptr::null_mut(), mem::align_of::<Mapping>(),
+            b::GFP_KERNEL | b::__GFP_ZERO, b::NUMA_NO_NODE,
+        )
+    }.cast::<Mapping>();
+    if mapping.is_null() {
+        return Err(NO_MEMORY);
+    }
+    unsafe {
+        (*mapping).device = mem::replace(&mut device.0, ptr::null_mut());
+        (*mapping).gpu_id = gpu_id;
+        (*mapping).count = count;
+    }
+    Ok(mapping)
+}
+
+unsafe fn map_addresses(
+    mapping: *mut Mapping, allocation: *mut Allocation, start: u64, count: u64, out: *mut u64,
+) -> Result<(), u32> {
+    unsafe {
+        let device = (*mapping).device;
+        if (*allocation).contiguous && entry(mapping, start).read() == 0 {
+            let bytes = ((*allocation).count as usize) << b::PAGE_SHIFT;
+            let address = dma_map(device, page_at(allocation, 0), bytes)?;
+            (*mapping).contiguous = true;
+            for index in 0..(*allocation).count {
+                let encoded = address.wrapping_add(index << b::PAGE_SHIFT).wrapping_add(1);
+                entry(mapping, index).write(encoded);
+            }
+        }
+        for offset in 0..count {
+            let index = start.wrapping_add(offset);
+            let slot = entry(mapping, index);
+            let mut encoded = slot.read();
+            if encoded == 0 {
+                encoded = dma_map(device, page_at(allocation, index), PAGE_SIZE)?.wrapping_add(1);
+                slot.write(encoded);
+            }
+            out.add(offset as usize).write(encoded.wrapping_sub(1));
+        }
+        Ok(())
+    }
+}
+
+unsafe fn map_pages(
+    gpu_id: u32, token: u64, start: u64, count: u64, out: *mut u64, prefer_scatter: bool,
+) -> u32 {
+    let result = (|| unsafe {
+        if out.is_null() || count == 0 {
+            return Err(INVALID_ARGUMENT);
+        }
+        let mut reference = DeviceRef(nv_rs_rmapi_gpu_device_get(gpu_id));
+        let device = reference.0;
+        if !device.is_null() {
+            nv_rs_rmapi_gpu_negotiate_dma(gpu_id, 47);
+        }
+
+        let lock = AllocLock::lock();
+        let allocation = lock.find(token)?;
+        let end = start.checked_add(count).ok_or(INVALID_ARGUMENT)?;
+        if end > (*allocation).count {
+            return Err(INVALID_ARGUMENT);
+        }
+        if device.is_null() {
+            for offset in 0..count {
+                let index = start.wrapping_add(offset);
+                out.add(offset as usize).write(physical(page_at(allocation, index)));
+            }
+            return Ok(());
+        }
+        if !nv_rs_rmapi_gpu_device_live(gpu_id, device) {
+            return Err(INVALID_ARGUMENT);
+        }
+
+        let mut mapping = nv_rs_dma_reg_find(allocation.cast(), gpu_id, device.cast()).cast::<Mapping>();
+        if mapping.is_null() {
+            mapping = mapping_new(&mut reference, gpu_id, (*allocation).count)?;
+            // Preserve single-lookup versus batch-first scatter setup.
+            if prefer_scatter {
+                map_whole(mapping, allocation);
+            }
+            if !nv_rs_dma_reg_insert(allocation.cast(), gpu_id, device.cast(), mapping.cast()) {
+                drop(lock);
+                destroy(mapping);
+                return Err(NO_MEMORY);
+            }
+        }
+        map_addresses(mapping, allocation, start, count, out)
+    })();
+    result.err().unwrap_or(0)
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page: u64, out: *mut u64) -> u32 {
+    unsafe { map_pages(gpu_id, token, page, 1, out, true) }
+}
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_rmapi_os_page_dma_batch(
+    gpu_id: u32, token: u64, start: u64, count: u64, out: *mut u64,
+) -> u32 {
+    unsafe { map_pages(gpu_id, token, start, count, out, false) }
+}
+
+fn unmap_all(mut pop: impl FnMut() -> *mut Mapping) {
+    loop {
+        let mapping = {
+            let _lock = AllocLock::lock();
+            pop()
+        };
+        if mapping.is_null() {
+            return;
+        }
+        unsafe { destroy(mapping) };
+    }
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_rmapi_alloc_unmap_dma(allocation: *mut c_void) {
+    unmap_all(|| unsafe { nv_rs_dma_reg_pop_for_alloc(allocation).cast() });
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_rmapi_allocs_unmap_dev(device: *mut b::device) {
+    if !device.is_null() {
+        unmap_all(|| unsafe { nv_rs_dma_reg_pop_for_dev(device.cast()).cast() });
+    }
+}

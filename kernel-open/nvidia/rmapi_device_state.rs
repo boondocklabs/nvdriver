@@ -104,7 +104,7 @@ pub(super) fn pci_device(gpu_id: u32) -> Option<PciRef> {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_gpu_device_get(gpu_id: u32) -> *mut b::device {
+pub(super) extern "C" fn nv_rs_rmapi_gpu_device_get(gpu_id: u32) -> *mut b::device {
     let guard = DeviceLock::lock();
     let Some(node) = guard.node(gpu_id) else {
         return ptr::null_mut();
@@ -120,7 +120,7 @@ extern "C" fn nv_rs_rmapi_gpu_device_get(gpu_id: u32) -> *mut b::device {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_gpu_device_live(gpu_id: u32, device: *mut b::device) -> bool {
+pub(super) extern "C" fn nv_rs_rmapi_gpu_device_live(gpu_id: u32, device: *mut b::device) -> bool {
     let guard = DeviceLock::lock();
     guard.node(gpu_id).is_some_and(|node| unsafe {
         let pdev = (*node).pdev;
@@ -129,7 +129,7 @@ extern "C" fn nv_rs_rmapi_gpu_device_live(gpu_id: u32, device: *mut b::device) -
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_gpu_negotiate_dma(gpu_id: u32, bits: u32) {
+pub(super) extern "C" fn nv_rs_rmapi_gpu_negotiate_dma(gpu_id: u32, bits: u32) {
     let lease = {
         let guard = DeviceLock::lock();
         let Some(node) = guard.node(gpu_id) else {
