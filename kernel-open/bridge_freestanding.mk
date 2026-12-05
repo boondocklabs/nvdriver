@@ -30,7 +30,7 @@ nv_rs_bridge_flags += $(if $(CONFIG_X86_KERNEL_IBT),-Zcf-protection=branch)
 nv_rs_bridge_flags += $(if $(filter y,$(CONFIG_RETHUNK) $(CONFIG_MITIGATION_RETHUNK)),-Zfunction-return=thunk-extern)
 endif
 
-ifneq ($(filter y,$(CONFIG_LTO_CLANG_THIN) $(CONFIG_LTO_CLANG_FULL)),)
+ifneq ($(filter y,$(CONFIG_LTO_CLANG_THIN) $(CONFIG_LTO_CLANG_FULL) $(CONFIG_LTO_CLANG_THIN_DIST)),)
 # Rust optimizes the bridge crate in the corresponding LTO mode before
 # handing native code to Kbuild for the module link.
 nv_rs_bridge_flags += -Clto=$(if $(filter y,$(CONFIG_LTO_CLANG_FULL)),fat,thin)

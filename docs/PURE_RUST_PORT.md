@@ -379,10 +379,11 @@ matched Clang's type hashes for the 82 UVM exports, the modeset
 export, and all seven modeset callbacks. Both configurations passed
 the indirect-call and unload checks.
 
-On Clang ThinLTO and full-LTO kernels, Rust optimizes each bridge
-crate in the corresponding mode and supplies native code to Kbuild.
-Acer guests verified the 82 UVM type IDs, seven modeset callbacks,
-and clean module unloads under FineIBT+BHI for both LTO modes.
+On Clang ThinLTO, distributed ThinLTO, and full-LTO kernels, Rust
+optimizes each bridge crate in the corresponding mode and supplies
+native code to Kbuild. Acer guests verified the 82 UVM type IDs,
+seven modeset callbacks, and clean module unloads under FineIBT+BHI
+for each LTO mode.
 
 ## RTX 2060 passthrough baseline
 
