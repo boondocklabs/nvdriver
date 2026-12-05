@@ -33,8 +33,8 @@ return codes. The underlying C handlers also lacked backends for these control
 operations. The existing DRM KMS backend is separate.
 
 Validation on Acer used the RTX 2060 passed through to the Debian 7.3.4
-Rust 1.100.0 guest. The CUDA VA test in `tools/cuda_dmabuf_uvm_export_test.c`
-verified full and partial VRAM maps, data in both directions, fd rollback on
+Rust 1.100.0 guest. The CUDA VA test, now in
+`tools/cuda_dmabuf_uvm_export_test.rs`, verified full and partial VRAM maps, data in both directions, fd rollback on
 a failed reply, and backing retention after a CUDA free. The RM smoke test
 in `tests/hardware/rm_vram_dmabuf_smoke.py` verified a 4 MiB export assembled
 from two RM handles. Unbinding the GPU inside the guest with a live mapping

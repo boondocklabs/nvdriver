@@ -19,7 +19,7 @@ stops when <dir>/stop exists or its calls have failed for 3 s.
 
 The io_uring side (dma-buf registered buffers, Linux 7.4) is IoUring from fastsafetensors' io_uring dma-buf layer,
 fastsafetensors/io_uring_dmabuf.py on https://github.com/mcgrof/fastsafetensors/tree/2026-10-28-iouring-dma-buf:
-point NV_RS_FASTSAFETENSORS at a checkout of it. The export is the nvidia_rs ioctl of tools/nv_rs_dmabuf.h, below.
+point NV_RS_FASTSAFETENSORS at a checkout of it. The export is the nvidia_rs ioctl of tools/nv_rs_dmabuf.rs, below.
 """
 import ctypes
 import errno
@@ -36,7 +36,7 @@ from fastsafetensors.io_uring_dmabuf import IoUring  # noqa: E402
 
 MiB = 1 << 20
 
-# tools/nv_rs_dmabuf.h: NV_RS_UVM_EXPORT_DMABUF on the process's own UVM fd,
+# tools/nv_rs_dmabuf.rs: NV_RS_UVM_EXPORT_DMABUF on the process's own UVM fd,
 # { u64 va; u64 size; u32 flags; s32 fd; u32 status; s32 rm_fd; }
 NV_RS_UVM_EXPORT_DMABUF = 0x4E520001
 EXPORT_PARAMS = struct.Struct("=QQIiIi")
@@ -54,7 +54,7 @@ def _char_fds(names):
 
 
 def _nv_rs_export_dmabuf(ptr, size, flags=0):
-    """nv_rs_export_dmabuf() of tools/nv_rs_dmabuf.h: tries each UVM fd with each RM fd of this process (libcuda
+    """Like export() in tools/nv_rs_dmabuf.rs, this tries each UVM fd with each RM fd of this process (libcuda
     opens nvidiactl several times; only the one owning the memory's client is accepted). Returns the dma-buf fd."""
     last = "no nvidia_rs UVM fd in this process"
     for ufd in _char_fds(("nvidia-uvm", "nvidia-rs-uvm")):
