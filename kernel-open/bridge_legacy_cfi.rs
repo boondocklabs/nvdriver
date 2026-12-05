@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! Enforcing ARM64 Linux cross-DSO CFI entry and failure path.
+//! ARM64 Linux cross-DSO CFI entry and failure path.
 
 use core::{
     arch::{asm, global_asm},
@@ -8,18 +8,29 @@ use core::{
 };
 
 unsafe extern "C" {
-    fn __ubsan_handle_cfi_check_fail_abort(
-        diagnostic: *const c_void,
-        target: *const c_void,
-        vtable: usize,
-    );
+    #[cfg_attr(
+        nv_rs_bridge_cfi_permissive,
+        link_name = "__ubsan_handle_cfi_check_fail"
+    )]
+    #[cfg_attr(
+        not(nv_rs_bridge_cfi_permissive),
+        link_name = "__ubsan_handle_cfi_check_fail_abort"
+    )]
+    fn cfi_failure(diagnostic: *const c_void, target: *const c_void, vtable: usize);
 }
 
-// Linux's CFI shadow indexes the check function by a 4 KiB kernel page.
-// The branch is direct. Kbuild audits outgoing indirect calls separately.
+// Linux's CFI shadow indexes the check function by kernel page.
+const PAGE_SIZE: usize = if cfg!(nv_rs_bridge_cfi_64k) {
+    64 * 1024
+} else if cfg!(nv_rs_bridge_cfi_16k) {
+    16 * 1024
+} else {
+    4 * 1024
+};
+
 global_asm!(
     ".pushsection .text.__cfi_check,\"ax\",%progbits",
-    ".balign 4096",
+    ".balign {page_size}",
     ".global __cfi_check",
     ".type __cfi_check,%function",
     "__cfi_check:",
@@ -27,6 +38,7 @@ global_asm!(
     ".size __cfi_check, . - __cfi_check",
     ".popsection",
     checker = sym check_target,
+    page_size = const PAGE_SIZE,
 );
 
 // The parent checks the exact entry address, including init and exit.
@@ -36,10 +48,12 @@ extern "C" fn check_target(id: u64, target: *const c_void, diagnostic: *const c_
         return;
     }
     if !diagnostic.is_null() {
-        // The enforcing kernel reports the target and terminates the call.
-        unsafe { __ubsan_handle_cfi_check_fail_abort(diagnostic, target, 0) };
+        // Linux reports the target and returns only in its permissive mode.
+        unsafe { cfi_failure(diagnostic, target, 0) };
+        #[cfg(nv_rs_bridge_cfi_permissive)]
+        return;
     }
-    // Clang traps for a null diagnostic. Never return to a rejected call site,
-    // even if a mismatched failure handler returns unexpectedly.
+    // Clang traps for a null diagnostic in both modes. Also trap if an
+    // enforcing kernel's failure handler returns unexpectedly.
     unsafe { asm!("brk #0x5502", options(noreturn, nostack)) };
 }

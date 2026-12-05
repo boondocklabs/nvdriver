@@ -81,6 +81,10 @@ nv_rs_rust_depfile = $(if $(nv_rs_bridge_modern_exports),,sed -i '/^\# env-dep:/
 
 nv_rs_objtool = $(if $(nv_rs_bridge_elf_crcs),$(if $(strip $(cmd_objtool)),; $(cmd_objtool)),$(cmd_objtool))
 ifneq ($(nv_rs_bridge_legacy_cfi),)
+NV_RS_BRIDGE_FLAGS += $(if $(filter y,$(CONFIG_ARM64_16K_PAGES)),--cfg nv_rs_bridge_cfi_16k)
+NV_RS_BRIDGE_FLAGS += $(if $(filter y,$(CONFIG_ARM64_64K_PAGES)),--cfg nv_rs_bridge_cfi_64k)
+NV_RS_BRIDGE_FLAGS += $(if $(filter y,$(CONFIG_CFI_PERMISSIVE)),--cfg nv_rs_bridge_cfi_permissive)
+NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|__ubsan_handle_cfi_check_fail$(if $(filter y,$(CONFIG_CFI_PERMISSIVE)),,_abort)
 # The module has no compiler-instrumented outgoing calls. The UVM
 # trampoline is the sole indirect branch, after the kernel type check.
 define NV_RS_BRIDGE_POST_COMPILE

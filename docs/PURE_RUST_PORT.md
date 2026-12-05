@@ -350,8 +350,8 @@ Kbuild derives the stock `nvidia_get_rm_ops` CRC from the ABI
 declarations with genksyms or gendwarfksyms. Configurations outside the
 native and freestanding Rust build paths still select the C bridge.
 
-The Rust modeset bridge also supports enforcing Clang cross-DSO CFI on
-little-endian ARM64 kernels with 4 KiB pages and the Linux 5.15 CFI flags.
+The Rust modeset bridge also supports Clang cross-DSO CFI on
+little-endian ARM64 kernels with the Linux 5.15 CFI flags.
 Its page-aligned check matches each Clang C ABI type ID to the exact entry
 address, and Kbuild rejects ARM64 indirect branch instructions in the
 bridge object. On Acer, Linux 5.15.222 built with Clang 22 and CFI shadow
@@ -365,6 +365,11 @@ it. Kbuild permits only the trampoline's indirect branch. The Acer
 5.15 guest checked all 81 exported function addresses, ran the deferred
 worker and stock-style ISR, and unloaded the module. Separate guests
 rejected a mismatched incoming type and a mismatched ISR signature.
+Both bridges align their CFI entry to the kernel page size. Acer's
+16 KiB permissive guest validated the callbacks, warned and returned
+for a typed mismatch, and unloaded both modules. A null diagnostic
+still produced Clang's BRK trap. The 64 KiB enforcing guest validated
+the callbacks and panicked on the same typed mismatch.
 Other legacy CFI configurations still select C.
 
 The freestanding UVM bridge initializes Linux RT mutexes using the split

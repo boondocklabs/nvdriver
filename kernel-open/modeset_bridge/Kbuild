@@ -43,7 +43,6 @@ endif
 NV_RS_BRIDGE_IMPORTS := __this_module|_printk|param_ops_bool|__x86_return_thunk|nv_rs_modeset_(get_rm_ops|alloc_stack|free_stack|enumerate_gpus|open_gpu|close_gpu|op|set_callbacks)
 ifneq ($(nv_rs_bridge_legacy_cfi),)
 NV_RS_BRIDGE_FLAGS += --cfg nv_rs_modeset_legacy_cfi
-NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|__ubsan_handle_cfi_check_fail_abort
 endif
 include $(src)/../bridge_freestanding.mk
 endif

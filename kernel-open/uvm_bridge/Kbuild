@@ -94,7 +94,7 @@ endif
 include $(src)/uvm_warn.mk
 ifneq ($(nv_rs_uvm_legacy_cfi),)
 NV_RS_BRIDGE_FLAGS += --cfg nv_rs_uvm_legacy_cfi
-NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|__cfi_slowpath_diag|__ubsan_handle_cfi_check_fail_abort
+NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|__cfi_slowpath_diag
 NV_RS_BRIDGE_CFI_TRAMPOLINE := nv_rs_uvm_legacy_call_isr
 endif
 include $(src)/../bridge_freestanding.mk
