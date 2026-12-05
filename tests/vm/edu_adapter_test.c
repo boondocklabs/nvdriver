@@ -126,9 +126,10 @@ static unsigned int gpu_register_checks;
 static unsigned int gpu_operation_checks;
 static unsigned int dma_poll_reads;
 static unsigned int host_os_checks,host_irq_checks,thread_state_checks,nano_timer_checks,rom_cpu_checks,gpu_registry_checks,gpu_registry_cleanup_retries;
-static bool passed;
-static unsigned int irq_allowed = NV_RS_IRQ_MSI;
-module_param(irq_allowed, uint, 0400);
+extern u32 vm_edu_irq_allowed(void);
+extern void vm_edu_probe_passed(void);
+extern int vm_edu_probe(struct pci_dev *pdev, const struct pci_device_id *id);
+extern void vm_edu_host_checks(void);
 #define CHECK(x) do { if (!(x)) panic("NV_RS_VM_FAIL line %d",__LINE__); checks++; } while(0)
 #define REGISTER_CHECK(x) do { CHECK(x); gpu_register_checks++; } while(0)
 #define OPERATION_CHECK(x) do { CHECK(x); gpu_operation_checks++; } while(0)
@@ -158,7 +159,7 @@ static int open_fixture_node(const char *name)
 int vm_verify_open_irq(struct nv_rs_pci *pci, u32 mode)
 {
  struct pci_dev *pdev=to_pci_dev(nv_rs_pci_device(pci));
- if (mode!=irq_allowed || !irq_has_action(pdev->irq)) return -EIO;
+ if (mode!=vm_edu_irq_allowed() || !irq_has_action(pdev->irq)) return -EIO;
  if (pdev->msi_enabled!=(mode==NV_RS_IRQ_MSI)) return -EIO;
  return 0;
 }
@@ -231,7 +232,7 @@ static void gpu_lifetime(struct nv_rs_pci *pci)
  locked=kzalloc(vm_gpu_locked_size(),GFP_KERNEL);OPERATION_CHECK(locked!=NULL);
  rejected=kzalloc(vm_gpu_locked_size(),GFP_KERNEL);OPERATION_CHECK(rejected!=NULL);
  OPERATION_CHECK(!vm_gpu_locked_acquire(lease,locked));
- CHECK(!vm_cold_msi_config(locked,irq_allowed==NV_RS_IRQ_MSI));
+ CHECK(!vm_cold_msi_config(locked,vm_edu_irq_allowed()==NV_RS_IRQ_MSI));
  OPERATION_CHECK(!vm_gpu_locked_write(locked,4,0x11223344));
  OPERATION_CHECK(!vm_gpu_locked_read(locked,4,&value));OPERATION_CHECK(value==~0x11223344U);
  local_irq_save(flags);error=vm_gpu_locked_acquire(lease,rejected);local_irq_restore(flags);
@@ -450,7 +451,7 @@ static noinline void gsp_services_check(struct nv_rs_pci *pci, struct pci_dev *p
  CHECK(image[0x380] == nv_rs_pci_gsp_is_primary(pci));
 }
 
-static int probe(struct pci_dev*pdev,const struct pci_device_id*id)
+int vm_edu_probe(struct pci_dev*pdev,const struct pci_device_id*id)
 {
  struct test_device t;struct nv_rs_dma_context*dma;struct nv_rs_dma_backing b;struct nv_rs_dma_mapping m;struct nv_rs_irq*irq;
  struct nv_rs_modeset_dma_buf kms_dma;
@@ -566,9 +567,9 @@ static int probe(struct pci_dev*pdev,const struct pci_device_id*id)
 
  domain=iommu_get_domain_for_dev(&pdev->dev);translated=domain&&(domain->type==IOMMU_DOMAIN_DMA||domain->type==IOMMU_DOMAIN_DMA_FQ);
  CHECK(!nv_rs_pci_bus_master(t.pci,true));
- CHECK(!nv_rs_irq_prepare_cold_pci(t.pci, irq_allowed == NV_RS_IRQ_MSI, 0,
-                                  irq_allowed == NV_RS_IRQ_MSI, irq_allowed == NV_RS_IRQ_INTX,
-                                  &ops, &t, &irq));CHECK(nv_rs_irq_vectors(irq)==1);mode=nv_rs_irq_mode(irq);CHECK(mode==irq_allowed);
+ CHECK(!nv_rs_irq_prepare_cold_pci(t.pci, vm_edu_irq_allowed() == NV_RS_IRQ_MSI, 0,
+                                  vm_edu_irq_allowed() == NV_RS_IRQ_MSI, vm_edu_irq_allowed() == NV_RS_IRQ_INTX,
+                                  &ops, &t, &irq));CHECK(nv_rs_irq_vectors(irq)==1);mode=nv_rs_irq_mode(irq);CHECK(mode==vm_edu_irq_allowed());
  t.fail_unmask = true;
  t.fail_mask = true;
  /* An unmask that changed hardware and could not be rolled back leaves
@@ -590,15 +591,9 @@ static int probe(struct pci_dev*pdev,const struct pci_device_id*id)
  CHECK(!vm_rom_fw_removed(&fw_pending,&fw));
  CHECK(!vm_fault_words_removed(&fault_words));
  CHECK(host_irq_checks>=8);
- nv_rs_pci_mark_removed(t.pci);nv_rs_pci_put(t.pci);passed=true;
+ nv_rs_pci_mark_removed(t.pci);nv_rs_pci_put(t.pci);vm_edu_probe_passed();
  pr_info("NV_RS_VM_PASS {\"checks\":%u,\"rust_backing_checks\":%d,\"gpu_cleanup_retries\":%u,\"gpu_register_checks\":%u,\"gpu_operation_checks\":%u,\"dma_poll_reads\":%u,\"host_os_checks\":%u,\"host_irq_checks\":%u,\"thread_state_checks\":%u,\"nano_timer_checks\":%u,\"os_event_checks\":%u,\"device_software_checks\":%u,\"gpu_registry_checks\":%u,\"native_memory_checks\":%u,\"gpu_registry_cleanup_retries\":%u,\"rom_cpu_checks\":%u,\"fault_word_checks\":%u,\"rom_fw_checks\":%u,\"rom_fw_uc_pages\":%u,\"rom_fw_cached_pages\":%u,\"rom_fw_wb_pages\":%u,\"rom_fw_wb_retries\":%u,\"rom_fw_dma_bytes\":%llu,\"rom_fw_removed\":%u,\"dma_roundtrip_bytes\":64,\"irq_mode\":%u,\"iommu_dma_domain\":%s,\"gpu_parity\":false}\n",checks,rust_checks,gpu_cleanup_retries,gpu_register_checks,gpu_operation_checks,dma_poll_reads,host_os_checks,host_irq_checks,thread_state_checks,nano_timer_checks,os_event_checks,device_software_checks,gpu_registry_checks,native_memory_checks,gpu_registry_cleanup_retries,rom_cpu_checks,fault_words.checks,fw.checks,fw.uc_pages,fw.cached_pages,fw.wb_pages,fw.wb_retries,(unsigned long long)fw.dma_bytes,fw.removed,mode,translated?"true":"false");return 0;
 }
-static void remove_device(struct pci_dev*p){(void)p;}
-static const struct pci_device_id ids[]={{PCI_DEVICE(0x1234,0x11e8)},{0}};
-static struct pci_driver driver={.name="nvidia_rs",.id_table=ids,.probe=probe,.remove=remove_device};
-extern int vm_rmapi_start(void);
-extern void vm_rmapi_stop(void);
-
 static void thread_native_check(void)
 {
  struct nv_rs_thread_context context;
@@ -625,8 +620,8 @@ static void clock_store_native_check(void)
  CHECK(nv_rs_clock_store_free(NULL)==-EWOULDBLOCK);
  local_irq_restore(flags);
 }
-extern int vm_uvm_dma_ledger_check(struct device *dev, u32 gpu_id);
-
-static int __init start(void){nv_rs_gpu_owner_init_globals();int e=nv_rs_event_workqueue_init();if(e)return e;nv_rs_software_manager_lock_init();nv_rs_uvm_dma_lock_init();e=vm_software_manager_init();if(e){WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}clock_store_native_check();thread_native_check();e=pci_register_driver(&driver);if(e){WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}if(!passed){pci_unregister_driver(&driver);WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return -ENODEV;}e=vm_rmapi_start();if(e){nv_rs_uvm_drain_cpu_dma_ht();pci_unregister_driver(&driver);WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}return 0;}
-static void __exit stop(void){vm_rmapi_stop();nv_rs_uvm_drain_cpu_dma_ht();pci_unregister_driver(&driver);nv_rs_event_workqueue_destroy();WARN_ON(vm_software_manager_shutdown());}
-module_init(start);module_exit(stop);MODULE_LICENSE("Dual MIT/GPL");MODULE_DESCRIPTION("Guest-only PCI/DMA/IRQ adapter validation on QEMU EDU");
+void vm_edu_host_checks(void)
+{
+    clock_store_native_check();
+    thread_native_check();
+}

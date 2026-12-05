@@ -313,6 +313,14 @@ the compiled CUDA kernel, and the 64-page managed-memory test in
 The EDU guests passed 220 assertions per IRQ mode with and without IOMMU.
 Live ReBAR resizing requires separate verification.
 
+The EDU module entry point and PCI registration are in
+`tests/vm/edu_module_native.rs`. The RMAPI guest client in
+`tests/vm/rmapi_user_test.rs` preserves the 457 assertions from the original
+C client. The kernel-side Rust checks cover UVM DMA reference counts, RMAPI
+system-memory DMA and pin lifetime, and the telemetry and register fixtures.
+Acer's EDU guests passed with MSI and INTx, with and without a translating
+IOMMU.
+
 ## Migration order
 
 1. Build and boot the matching Rust 1.100 kernel. Retain the old kernel as a
