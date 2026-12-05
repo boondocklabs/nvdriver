@@ -56,8 +56,11 @@ The UVM character device now registers and handles file lifetime, native and
 compat ioctls, user copies, mmap, and VMA close in Rust. The deferred-free
 and replayable-fault workers also use kernel Rust, including work item setup,
 delayed polling, and shutdown. The workers share the UVM lock with the
-character device and acquire RMAPI before UVM. The C UVM object still supplies
-physical page translation, DMA ledger mapping, and page insertion.
+character device and acquire RMAPI before UVM. The CPU DMA ledger lock, DMA
+map and unmap, and device detach now use Rust. The C UVM object still supplies
+Linux page translation, page references, and page insertion. QEMU exercises a
+cached mapping, GPU detach, remapping, and CPU teardown in both IRQ modes with
+and without IOMMU translation.
 
 ## RTX 2060 passthrough baseline
 
@@ -82,6 +85,9 @@ SHA-256 `9a3ab3eae7aaffcdf7442004ab7adfb692138808b232a2cdb40e1d7de3b2b324`.
 The managed-memory workload verified 64 pages with zero mismatches and a block
 sum of 2080. The guest log did not record any replayable-fault batches, so this
 run does not establish that the fault polling path serviced a hardware fault.
+The UVM DMA port repeated the UVM file, CUDA, and 64-page managed-memory
+checks in `vfio-uvm-dma` with module SHA-256
+`d114ea07837d7392fcedbfc2779ccafa00d0bb057c0c11c1e73d975438207847`.
 Display, fan operation and sustained load still require separate tests.
 
 ## Migration order

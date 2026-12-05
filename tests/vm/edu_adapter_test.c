@@ -2,6 +2,7 @@
 /* Guest-only exercise of production Linux adapters, not an NVIDIA HAL. */
 #include <linux/module.h>
 #include <linux/pci.h>
+#include <linux/page_ref.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/jiffies.h>
@@ -40,22 +41,15 @@
 #else
 #include <asm/unaligned.h>
 #endif
-void nv_rs_uvm_unmap_gpu_dev(struct device *dev) { (void)dev; }
 extern int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
                                   struct nv_rs_modeset_dma_buf *out);
 extern void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf);
 void *nv_rs_uvm_kvzalloc(size_t size);
 void nv_rs_uvm_kvfree(void *ptr);
-int nv_rs_uvm_alloc_phys_pages(u32 order, u64 *phys_out, void **cpu_out);
-int nv_rs_uvm_alloc_phys_pages(u32 order, u64 *phys_out, void **cpu_out)
-{
- unsigned long base = __get_free_pages(GFP_KERNEL | __GFP_ZERO, order);
- if (!base)
-     return -ENOMEM;
- *cpu_out = (void *)base;
- *phys_out = virt_to_phys(*cpu_out);
- return 0;
-}
+extern void nv_rs_uvm_dma_lock_init(void);
+extern void nv_rs_uvm_drain_cpu_dma_ht(void);
+extern u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu);
+extern void nv_rs_uvm_unmap_cpu_dma(void *cpu);
 extern int nv_rs_uvm_alloc_pt_page_for_dev(void *, u64 *, void **);
 extern void nv_rs_uvm_free_pt_page_for_dev(void *, void *, u64);
 extern int nv_rs_uvm_alloc_fault_ring(u32, u64 *, void **, void **, u32 *);
@@ -767,6 +761,44 @@ static void clock_store_native_check(void)
  CHECK(nv_rs_clock_store_free(NULL)==-EWOULDBLOCK);
  local_irq_restore(flags);
 }
+static int uvm_dma_ledger_check(struct pci_dev *pdev)
+{
+ u32 gpu_id = ((u32)pci_domain_nr(pdev->bus) << 16) |
+              ((u32)pdev->bus->number << 8) | PCI_SLOT(pdev->devfn);
+ unsigned long cpu = __get_free_page(GFP_KERNEL);
+ struct page *page;
+ u64 first, cached, remapped;
+ int rc = -EIO;
+
+ if (!cpu)
+     return -ENOMEM;
+ page = virt_to_page(cpu);
+ first = nv_rs_uvm_cpu_to_dma(gpu_id, (void *)cpu);
+ cached = nv_rs_uvm_cpu_to_dma(gpu_id, (void *)cpu);
+ if (!first || first != cached || page_ref_count(page) != 2)
+     goto out;
+
+ nv_rs_uvm_unmap_gpu_dev(&pdev->dev);
+ if (page_ref_count(page) != 1)
+     goto out;
+
+ remapped = nv_rs_uvm_cpu_to_dma(gpu_id, (void *)cpu);
+ if (!remapped || page_ref_count(page) != 2)
+     goto out;
+
+ nv_rs_uvm_unmap_cpu_dma((void *)cpu);
+ if (page_ref_count(page) == 1)
+     rc = 0;
+out:
+ nv_rs_uvm_unmap_cpu_dma((void *)cpu);
+ free_page(cpu);
+ if (!rc)
+     pr_info("NV_RS_VM_UVM_DMA_LEDGER_OK\n");
+ else
+     pr_err("NV_RS_VM_FAIL UVM DMA ledger references\n");
+ return rc;
+}
+
 static int rmapi_start(void)
 {
  int e=nv_rs_rmapi_node_init();
@@ -775,7 +807,8 @@ static int rmapi_start(void)
  if(!rmapi_gpu){nv_rs_rmapi_node_exit();return -ENODEV;}
  e=nv_rs_rmapi_node_gpu_add(rmapi_gpu,0x140000a1);
  if(e!=0){pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();return e<0?e:-EINVAL;}
- e=nv_rs_rmapi_node_gpu_reader(rmapi_gpu,rmapi_read32,NULL,NULL);
+ e=uvm_dma_ledger_check(rmapi_gpu);
+ if(!e)e=nv_rs_rmapi_node_gpu_reader(rmapi_gpu,rmapi_read32,NULL,NULL);
  if(!e)e=rmapi_sysmem_check(rmapi_gpu,0);
  if(!e)e=rmapi_sysmem_check(rmapi_gpu,2);
  if(!e)e=rmapi_user_pages_check();
@@ -786,6 +819,6 @@ static int rmapi_start(void)
  return 0;
 }
 static void rmapi_stop(void){if(!rmapi_gpu)return;nv_rs_rmapi_node_gpu_remove(rmapi_gpu);pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();}
-static int __init start(void){int e=nv_rs_event_workqueue_init();if(e)return e;nv_rs_software_manager_lock_init();e=vm_software_manager_init();if(e){WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}clock_store_native_check();thread_native_check();e=pci_register_driver(&driver);if(e){WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}if(!passed){pci_unregister_driver(&driver);WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return -ENODEV;}e=rmapi_start();if(e){pci_unregister_driver(&driver);WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}return 0;}
-static void __exit stop(void){rmapi_stop();pci_unregister_driver(&driver);nv_rs_event_workqueue_destroy();WARN_ON(vm_software_manager_shutdown());}
+static int __init start(void){int e=nv_rs_event_workqueue_init();if(e)return e;nv_rs_software_manager_lock_init();nv_rs_uvm_dma_lock_init();e=vm_software_manager_init();if(e){WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}clock_store_native_check();thread_native_check();e=pci_register_driver(&driver);if(e){WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}if(!passed){pci_unregister_driver(&driver);WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return -ENODEV;}e=rmapi_start();if(e){nv_rs_uvm_drain_cpu_dma_ht();pci_unregister_driver(&driver);WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}return 0;}
+static void __exit stop(void){rmapi_stop();nv_rs_uvm_drain_cpu_dma_ht();pci_unregister_driver(&driver);nv_rs_event_workqueue_destroy();WARN_ON(vm_software_manager_shutdown());}
 module_init(start);module_exit(stop);MODULE_LICENSE("Dual MIT/GPL");MODULE_DESCRIPTION("Guest-only PCI/DMA/IRQ adapter validation on QEMU EDU");

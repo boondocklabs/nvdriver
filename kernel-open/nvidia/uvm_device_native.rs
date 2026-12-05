@@ -23,6 +23,7 @@ const MM_INITIALIZE: u32 = 0x4b;
 const SHARED_RW: bindings::vm_flags_t = flags::SHARED | flags::READ | flags::WRITE;
 
 unsafe extern "C" {
+    fn nv_rs_uvm_dma_lock_init();
     fn nv_rs_uvm_file_size() -> usize;
     fn nv_rs_uvm_file_align() -> usize;
     fn nv_rs_uvm_file_init(state: *mut c_void) -> i32;
@@ -403,6 +404,7 @@ pub unsafe extern "C" fn nv_rs_uvm_node_init() -> i32 {
             c"nv_rs_uvm_lock".as_ptr().cast(),
             static_lock_class!().as_ptr(),
         );
+        nv_rs_uvm_dma_lock_init();
         workers::init();
         bindings::misc_register(&raw mut DEVICE)
     }
