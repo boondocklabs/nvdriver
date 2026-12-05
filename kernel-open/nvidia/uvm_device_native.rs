@@ -16,6 +16,9 @@ use kernel::{
     types::Opaque,
 };
 
+#[path = "uvm_workers.rs"]
+mod workers;
+
 const MM_INITIALIZE: u32 = 0x4b;
 const SHARED_RW: bindings::vm_flags_t = flags::SHARED | flags::READ | flags::WRITE;
 
@@ -47,17 +50,12 @@ unsafe extern "C" {
     fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
     fn nv_rs_uvm_kvfree(buffer: *mut c_void);
     fn nv_rs_rmapi_node_lock();
+    fn nv_rs_rmapi_node_trylock() -> i32;
     fn nv_rs_rmapi_node_unlock();
     fn nv_rs_runtime_engines() -> bool;
 }
 
 static mut UVM_LOCK: Opaque<bindings::mutex> = Opaque::uninit();
-
-/// The UVM lock shared with the fault and deferred-free workers.
-#[no_mangle]
-pub extern "C" fn nv_rs_uvm_mutex() -> *mut c_void {
-    Opaque::cast_into(&raw const UVM_LOCK).cast()
-}
 
 struct UvmGuard;
 
@@ -66,6 +64,12 @@ impl UvmGuard {
         // SAFETY: Node initialization initializes the lock before any caller.
         unsafe { bindings::mutex_lock(Opaque::cast_into(&raw const UVM_LOCK)) };
         Self
+    }
+
+    fn try_lock() -> Option<Self> {
+        // SAFETY: Workers start only after the UVM lock has been initialized.
+        (unsafe { bindings::mutex_trylock(Opaque::cast_into(&raw const UVM_LOCK)) } != 0)
+            .then(|| Self)
     }
 
     fn interruptible() -> Result<Self, i32> {
@@ -94,6 +98,10 @@ impl RmapiGuard {
         // both locks are needed, RMAPI is acquired first.
         unsafe { nv_rs_rmapi_node_lock() };
         Self
+    }
+    fn try_lock() -> Option<Self> {
+        // SAFETY: Workers start only after RMAPI initialization.
+        (unsafe { nv_rs_rmapi_node_trylock() } != 0).then(|| Self)
     }
 }
 
@@ -395,14 +403,14 @@ pub unsafe extern "C" fn nv_rs_uvm_node_init() -> i32 {
             c"nv_rs_uvm_lock".as_ptr().cast(),
             static_lock_class!().as_ptr(),
         );
+        workers::init();
         bindings::misc_register(&raw mut DEVICE)
     }
 }
 
-/// Stop accepting opens before C worker and DMA cleanup.
+/// Stop accepting opens before worker and DMA cleanup.
 /// # Safety
 /// Module teardown must call this once after successful registration.
-#[no_mangle]
-pub unsafe extern "C" fn nv_rs_uvm_node_unregister() {
+unsafe fn unregister() {
     unsafe { bindings::misc_deregister(&raw mut DEVICE) };
 }

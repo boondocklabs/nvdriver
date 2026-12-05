@@ -53,9 +53,11 @@ CPU storage now use kernel Rust. The physical page fallback still calls the
 existing Linux page allocation and PFN translation in the C UVM adapter.
 
 The UVM character device now registers and handles file lifetime, native and
-compat ioctls, user copies, mmap, and VMA close in Rust. The fault and
-deferred-free workers still share the same UVM lock. Code paths that take
-both locks continue to take RMAPI before UVM.
+compat ioctls, user copies, mmap, and VMA close in Rust. The deferred-free
+and replayable-fault workers also use kernel Rust, including work item setup,
+delayed polling, and shutdown. The workers share the UVM lock with the
+character device and acquire RMAPI before UVM. The C UVM object still supplies
+physical page translation, DMA ledger mapping, and page insertion.
 
 ## RTX 2060 passthrough baseline
 
@@ -75,6 +77,11 @@ module SHA-256 `b7b37d85a8010f771fc70846642a2764b1a71b95546ce82d3fe0982eb189a14d
 in the `vfio-uvm` window. In `vfio-uvm-device`, module SHA-256
 `e6c23fddfbe3a6d6cbc7cea92cce6543697239586cddfa9c43671b29d88272cc`
 passed the UVM file smoke test and the same CUDA and teardown checks.
+The UVM worker port passed the same checks in `vfio-uvm-workers` with module
+SHA-256 `9a3ab3eae7aaffcdf7442004ab7adfb692138808b232a2cdb40e1d7de3b2b324`.
+The managed-memory workload verified 64 pages with zero mismatches and a block
+sum of 2080. The guest log did not record any replayable-fault batches, so this
+run does not establish that the fault polling path serviced a hardware fault.
 Display, fan operation and sustained load still require separate tests.
 
 ## Migration order

@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: MIT
+
+//! UVM deferred frees and replayable fault polling.
+
+use core::{
+    ffi::c_void,
+    sync::atomic::{AtomicBool, Ordering},
+};
+use kernel::{bindings, static_lock_class, task::Task, types::Opaque};
+
+use super::{RmapiGuard, UvmGuard};
+
+unsafe extern "C" {
+    fn nv_rs_uvm_node_cleanup();
+    fn nv_rs_uvm_drain_deferred_frees();
+    fn nv_rs_uvm_drain_cpu_dma_ht();
+    fn nv_rs_uvm_service_replayable_faults(
+        mapped: *mut u32,
+        replays: *mut u32,
+        cancelled_gpu_id: *mut u32,
+        cancelled_inst_ptr: *mut u64,
+        cancelled_va: *mut u64,
+    ) -> u32;
+    fn nv_rs_rmapi_rc_recover_fault(
+        gpu_id: u32,
+        inst_ptr: u64,
+        xid_code: u32,
+        channel: *mut u32,
+        tsg: *mut u32,
+        diagnostics: *mut u32,
+    ) -> u32;
+}
+
+static mut DRAIN_WORK: Opaque<bindings::work_struct> = Opaque::uninit();
+static mut FAULT_WORK: Opaque<bindings::delayed_work> = Opaque::uninit();
+static POLLING: AtomicBool = AtomicBool::new(false);
+
+const CPU_UNBOUND: i32 = bindings::wq_misc_consts_WORK_CPU_UNBOUND as i32;
+
+unsafe extern "C" fn drain_deferred(_: *mut bindings::work_struct) {
+    let _rmapi = RmapiGuard::lock();
+    let _uvm = UvmGuard::lock();
+    // SAFETY: Deferred cleanup is serialized with RMAPI and UVM operations.
+    unsafe { nv_rs_uvm_drain_deferred_frees() };
+}
+
+struct CancelledFault {
+    gpu: u32,
+    instance: u64,
+    address: u64,
+}
+
+struct Recovery {
+    channel: u32,
+    tsg: u32,
+    diag: [u32; 3],
+    notified: u32,
+}
+
+impl CancelledFault {
+    fn recover(&self, _: &RmapiGuard) -> Recovery {
+        let mut out = Recovery {
+            channel: 0,
+            tsg: 0,
+            diag: [0; 3],
+            notified: 0,
+        };
+        // SAFETY: The caller still holds RMAPI and has released UVM.
+        out.notified = unsafe {
+            nv_rs_rmapi_rc_recover_fault(
+                self.gpu,
+                self.instance,
+                31,
+                &mut out.channel,
+                &mut out.tsg,
+                out.diag.as_mut_ptr(),
+            )
+        };
+        out
+    }
+
+    fn log(&self, recovery: Recovery) {
+        let current = Task::current_raw();
+        // SAFETY: The current worker remains alive throughout printk. The task
+        // name is bounded to TASK_COMM_LEN even if it is renamed concurrently.
+        unsafe {
+            bindings::_printk(
+                c"\x013NVRM: Xid (PCI:%04x:%02x:%02x.0): 31, pid=%d, name=%.*s, Channel %08x, TSG %u, FaultVA 0x%llx (inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n".as_ptr().cast(),
+                (self.gpu >> 16) & 0xffff,
+                (self.gpu >> 8) & 0xff,
+                self.gpu & 0xff,
+                (*current).pid,
+                bindings::TASK_COMM_LEN as i32,
+                (&raw const (*current).comm).cast::<c_void>(),
+                recovery.channel, recovery.tsg, self.address, self.instance, recovery.notified,
+                recovery.diag[0], recovery.diag[1], recovery.diag[2],
+            )
+        };
+    }
+}
+
+unsafe extern "C" fn poll_faults(_: *mut bindings::work_struct) {
+    if !POLLING.load(Ordering::Acquire) {
+        return;
+    }
+    // RMAPI may stop this worker while holding its lock. Neither lock can be
+    // acquired in blocking mode here, and RMAPI always precedes UVM.
+    if let Some(rmapi) = RmapiGuard::try_lock() {
+        let (mut raw, mut mapped, mut replays) = (0, 0, 0);
+        let mut fault = CancelledFault {
+            gpu: 0,
+            instance: 0,
+            address: 0,
+        };
+        if let Some(_uvm) = UvmGuard::try_lock() {
+            // SAFETY: Both required locks are held and all outputs are writable.
+            raw = unsafe {
+                nv_rs_uvm_service_replayable_faults(
+                    &mut mapped,
+                    &mut replays,
+                    &mut fault.gpu,
+                    &mut fault.instance,
+                    &mut fault.address,
+                )
+            };
+        }
+        let recovery = (fault.instance != 0).then(|| fault.recover(&rmapi));
+        drop(rmapi);
+        if raw != 0 {
+            unsafe {
+                bindings::_printk(
+                    c"\x016nvidia_rs: UVM replayable fault batch serviced: raw=%u mapped=%u replays=%u\n".as_ptr().cast(),
+                    raw, mapped, replays,
+                )
+            };
+        }
+        if let Some(recovery) = recovery {
+            fault.log(recovery);
+        }
+    }
+    if POLLING.load(Ordering::Acquire) {
+        queue_fault_poll();
+    }
+}
+
+fn queue_fault_poll() {
+    // SAFETY: The static work remains valid until all teardown joins complete.
+    unsafe {
+        bindings::queue_delayed_work_on(
+            CPU_UNBOUND,
+            bindings::system_percpu_wq,
+            Opaque::cast_into(&raw const FAULT_WORK),
+            1,
+        )
+    };
+}
+
+/// Set up the static work items before publishing the UVM device.
+///
+/// # Safety
+/// Called once during module initialization, before any use of the work items.
+pub(super) unsafe fn init() {
+    let delayed = Opaque::cast_into(&raw const FAULT_WORK);
+    unsafe {
+        bindings::init_work_with_key(
+            Opaque::cast_into(&raw const DRAIN_WORK),
+            Some(drain_deferred),
+            false,
+            c"nv_rs_uvm_drain_work".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
+        bindings::init_work_with_key(
+            &raw mut (*delayed).work,
+            Some(poll_faults),
+            false,
+            c"nv_rs_uvm_fault_work".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
+        bindings::timer_init_key(
+            &raw mut (*delayed).timer,
+            Some(bindings::delayed_work_timer_fn),
+            bindings::TIMER_IRQSAFE,
+            c"nv_rs_uvm_fault_timer".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
+    }
+}
+
+/// Schedule the shared UVM deferred-free worker.
+#[no_mangle]
+pub(super) extern "C" fn nv_rs_uvm_schedule_deferred_drain() {
+    unsafe {
+        bindings::queue_work_on(
+            CPU_UNBOUND,
+            bindings::system_percpu_wq,
+            Opaque::cast_into(&raw const DRAIN_WORK),
+        )
+    };
+}
+
+/// Begin polling for replayable faults.
+#[no_mangle]
+pub(super) extern "C" fn nv_rs_uvm_fault_poll_start() {
+    POLLING.store(true, Ordering::Release);
+    queue_fault_poll();
+}
+
+/// Disable polling and wait for the last invocation.
+#[no_mangle]
+pub(super) extern "C" fn nv_rs_uvm_fault_poll_stop() {
+    POLLING.store(false, Ordering::Release);
+    unsafe { bindings::cancel_delayed_work_sync(Opaque::cast_into(&raw const FAULT_WORK)) };
+}
+
+/// Stop the device and drain remaining UVM work and DMA state.
+///
+/// # Safety
+/// Called once during module shutdown, after successful node registration and
+/// after PCI users are disconnected. No new fault polling may start.
+#[no_mangle]
+pub(super) unsafe extern "C" fn nv_rs_uvm_node_exit() {
+    nv_rs_uvm_fault_poll_stop();
+    unsafe { super::unregister() };
+    let deferred = Opaque::cast_into(&raw const DRAIN_WORK);
+    unsafe { bindings::cancel_work_sync(deferred) };
+    {
+        let _rmapi = RmapiGuard::lock();
+        let _uvm = UvmGuard::lock();
+        unsafe { nv_rs_uvm_node_cleanup() };
+    }
+    // Cleanup can enqueue a final deferred free, so join the work a second time.
+    unsafe {
+        bindings::cancel_work_sync(deferred);
+        nv_rs_uvm_drain_cpu_dma_ht();
+    }
+}
