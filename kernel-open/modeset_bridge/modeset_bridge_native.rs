@@ -87,23 +87,44 @@ static TRACE_DESCRIPTION: [u8;
 #[unsafe(link_section = ".modinfo")]
 static TRACE_TYPE: [u8; 26] = *b"parmtype=debug_trace:bool\0";
 
+// These names match the C tags and anonymous typedef names in
+// nv_modeset_abi.h. KCFI includes them in the callback type IDs.
+#[allow(non_camel_case_types)]
 #[repr(C)]
-struct Operations {
-    version: *const c_char,
-    allow_write_combining: u8,
-    alloc_stack: Option<unsafe extern "C" fn(*mut *mut c_void) -> i32>,
-    free_stack: Option<unsafe extern "C" fn(*mut c_void)>,
-    enumerate_gpus: Option<unsafe extern "C" fn(*mut c_void) -> u32>,
-    open_gpu: Option<unsafe extern "C" fn(u32, *mut c_void) -> i32>,
-    close_gpu: Option<unsafe extern "C" fn(u32, *mut c_void)>,
-    op: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
-    set_callbacks: Option<unsafe extern "C" fn(*const c_void) -> i32>,
+struct nvidia_stack_s {
+    opaque: [u8; 0],
 }
 
-const _: () = assert!(core::mem::size_of::<Operations>() == 72);
+#[allow(non_camel_case_types)]
+#[repr(C)]
+struct nv_gpu_info_t {
+    opaque: [u8; 0],
+}
+
+#[allow(non_camel_case_types)]
+#[repr(C)]
+struct nvidia_modeset_callbacks_t {
+    opaque: [u8; 0],
+}
+
+#[allow(non_camel_case_types)]
+#[repr(C)]
+struct nvidia_modeset_rm_ops_t {
+    version: *const c_char,
+    allow_write_combining: u8,
+    alloc_stack: Option<unsafe extern "C" fn(*mut *mut nvidia_stack_s) -> i32>,
+    free_stack: Option<unsafe extern "C" fn(*mut nvidia_stack_s)>,
+    enumerate_gpus: Option<unsafe extern "C" fn(*mut nv_gpu_info_t) -> u32>,
+    open_gpu: Option<unsafe extern "C" fn(u32, *mut nvidia_stack_s) -> i32>,
+    close_gpu: Option<unsafe extern "C" fn(u32, *mut nvidia_stack_s)>,
+    op: Option<unsafe extern "C" fn(*mut nvidia_stack_s, *mut c_void)>,
+    set_callbacks: Option<unsafe extern "C" fn(*const nvidia_modeset_callbacks_t) -> i32>,
+}
+
+const _: () = assert!(core::mem::size_of::<nvidia_modeset_rm_ops_t>() == 72);
 
 unsafe extern "C" {
-    fn nv_rs_modeset_get_rm_ops(ops: *mut Operations) -> u32;
+    fn nv_rs_modeset_get_rm_ops(ops: *mut c_void) -> u32;
     fn nv_rs_modeset_alloc_stack(sp: *mut *mut c_void) -> i32;
     fn nv_rs_modeset_free_stack(sp: *mut c_void);
     fn nv_rs_modeset_enumerate_gpus(info: *mut c_void) -> u32;
@@ -117,27 +138,35 @@ fn tracing() -> bool {
     !cfg!(nv_rs_modeset_no_printk) && unsafe { ptr::read_volatile(&raw const TRACE) }
 }
 
-unsafe extern "C" fn enumerate(info: *mut c_void) -> u32 {
-    let count = unsafe { nv_rs_modeset_enumerate_gpus(info) };
+unsafe extern "C" fn alloc_stack(stack: *mut *mut nvidia_stack_s) -> i32 {
+    unsafe { nv_rs_modeset_alloc_stack(stack.cast()) }
+}
+
+unsafe extern "C" fn free_stack(stack: *mut nvidia_stack_s) {
+    unsafe { nv_rs_modeset_free_stack(stack.cast()) };
+}
+
+unsafe extern "C" fn enumerate(info: *mut nv_gpu_info_t) -> u32 {
+    let count = unsafe { nv_rs_modeset_enumerate_gpus(info.cast()) };
     if tracing() {
         info!("enumerate_gpus -> %u\n", count);
     }
     count
 }
 
-unsafe extern "C" fn open(gpu: u32, stack: *mut c_void) -> i32 {
-    let status = unsafe { nv_rs_modeset_open_gpu(gpu, stack) };
+unsafe extern "C" fn open(gpu: u32, stack: *mut nvidia_stack_s) -> i32 {
+    let status = unsafe { nv_rs_modeset_open_gpu(gpu, stack.cast()) };
     if tracing() {
         info!("open_gpu(0x%x) -> %d\n", gpu, status);
     }
     status
 }
 
-unsafe extern "C" fn close(gpu: u32, stack: *mut c_void) {
+unsafe extern "C" fn close(gpu: u32, stack: *mut nvidia_stack_s) {
     if tracing() {
         info!("close_gpu(0x%x)\n", gpu);
     }
-    unsafe { nv_rs_modeset_close_gpu(gpu, stack) };
+    unsafe { nv_rs_modeset_close_gpu(gpu, stack.cast()) };
 }
 
 unsafe fn word(command: *const c_void, index: usize) -> u32 {
@@ -231,22 +260,22 @@ unsafe fn trace(command: *mut c_void, op: u32) {
     }
 }
 
-unsafe extern "C" fn dispatch(stack: *mut c_void, command: *mut c_void) {
+unsafe extern "C" fn dispatch(stack: *mut nvidia_stack_s, command: *mut c_void) {
     unsafe {
         let op = if command.is_null() {
             u32::MAX
         } else {
             word(command, 0)
         };
-        nv_rs_modeset_op(stack, command);
+        nv_rs_modeset_op(stack.cast(), command);
         if tracing() && !command.is_null() {
             trace(command, op);
         }
     }
 }
 
-unsafe extern "C" fn callbacks(value: *const c_void) -> i32 {
-    let status = unsafe { nv_rs_modeset_set_callbacks(value) };
+unsafe extern "C" fn callbacks(value: *const nvidia_modeset_callbacks_t) -> i32 {
+    let status = unsafe { nv_rs_modeset_set_callbacks(value.cast()) };
     if tracing() {
         info!("set_callbacks(%ps) -> %d\n", value, status);
     }
@@ -254,12 +283,12 @@ unsafe extern "C" fn callbacks(value: *const c_void) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nvidia_get_rm_ops(ops: *mut Operations) -> u32 {
+unsafe extern "C" fn nvidia_get_rm_ops(ops: *mut nvidia_modeset_rm_ops_t) -> u32 {
     let status = unsafe {
-        let status = nv_rs_modeset_get_rm_ops(ops);
+        let status = nv_rs_modeset_get_rm_ops(ops.cast());
         if status == 0 && !ops.is_null() {
-            (*ops).alloc_stack = Some(nv_rs_modeset_alloc_stack);
-            (*ops).free_stack = Some(nv_rs_modeset_free_stack);
+            (*ops).alloc_stack = Some(alloc_stack);
+            (*ops).free_stack = Some(free_stack);
             (*ops).enumerate_gpus = Some(enumerate);
             (*ops).open_gpu = Some(open);
             (*ops).close_gpu = Some(close);
