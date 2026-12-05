@@ -65,6 +65,15 @@ global_asm!(
     ".global nv_rs_uvm_legacy_call_isr",
     ".type nv_rs_uvm_legacy_call_isr,%function",
     "nv_rs_uvm_legacy_call_isr:",
+    // PACIASP also supplies a BTI call landing pad when PAC is enabled.
+    ".if {pac}",
+    "hint #25", // paciasp
+    ".elseif {bti}",
+    "hint #34", // bti c
+    ".endif",
+    ".if {scs}",
+    "str x30, [x18], #8",
+    ".endif",
     "stp x29, x30, [sp, #-32]!",
     "mov x29, sp",
     "stp x19, x20, [sp, #16]",
@@ -82,11 +91,22 @@ global_asm!(
     "blr x19",
     "ldp x19, x20, [sp, #16]",
     "ldp x29, x30, [sp], #32",
+    // Restore the shadow copy of LR, then authenticate it using the
+    // restored SP. This matches Clang's combined PAC and static SCS.
+    ".if {scs}",
+    "ldr x30, [x18, #-8]!",
+    ".endif",
+    ".if {pac}",
+    "hint #29", // autiasp
+    ".endif",
     "ret",
     ".size nv_rs_uvm_legacy_call_isr, . - nv_rs_uvm_legacy_call_isr",
     ".popsection",
     type_id = const ISR_TYPE_ID,
     diag = sym ISR_DIAGNOSTIC,
+    pac = const (cfg!(nv_rs_bridge_cfi_pac) as u8),
+    bti = const (cfg!(nv_rs_bridge_cfi_bti) as u8),
+    scs = const (cfg!(nv_rs_bridge_cfi_scs) as u8),
 );
 
 unsafe extern "C" {

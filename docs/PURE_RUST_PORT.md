@@ -370,7 +370,13 @@ Both bridges align their CFI entry to the kernel page size. Acer's
 for a typed mismatch, and unloaded both modules. A null diagnostic
 still produced Clang's BRK trap. The 64 KiB enforcing guest validated
 the callbacks and panicked on the same typed mismatch.
-Other legacy CFI configurations still select C.
+The 4 KiB guest also passed with pointer authentication, branch target
+identification and static shadow call stacks enabled together. Both
+bridges unloaded cleanly, and separate guest runs rejected wrong
+incoming types and wrong outgoing ISR signatures. The UVM trampoline
+preserves the signed return address and the shadow stack around the
+kernel's check and ISR call. Other legacy CFI configurations, including
+dynamic shadow call stacks, still select C.
 
 The freestanding UVM bridge initializes Linux RT mutexes using the split
 API on 7.3 and the base mutex plus lock-class initializer on 6.12. Acer

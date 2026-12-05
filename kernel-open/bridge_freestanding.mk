@@ -12,7 +12,7 @@ ifneq ($(nv_rs_bridge_flags),)
 # and the undefined-symbol check below excludes calls into the Rust runtime.
 NV_RS_BRIDGE_ABI_MISMATCHES += branch-protection
 endif
-ifneq ($(nv_rs_bridge_scs),)
+ifneq ($(strip $(nv_rs_bridge_scs) $(if $(nv_rs_bridge_legacy_cfi),$(filter y,$(CONFIG_SHADOW_CALL_STACK)))),)
 NV_RS_BRIDGE_FLAGS += -Zfixed-x18
 NV_RS_BRIDGE_ABI_MISMATCHES += fixed-x18
 ifeq ($(CONFIG_DYNAMIC_SCS),y)
@@ -84,6 +84,9 @@ ifneq ($(nv_rs_bridge_legacy_cfi),)
 NV_RS_BRIDGE_FLAGS += $(if $(filter y,$(CONFIG_ARM64_16K_PAGES)),--cfg nv_rs_bridge_cfi_16k)
 NV_RS_BRIDGE_FLAGS += $(if $(filter y,$(CONFIG_ARM64_64K_PAGES)),--cfg nv_rs_bridge_cfi_64k)
 NV_RS_BRIDGE_FLAGS += $(if $(filter y,$(CONFIG_CFI_PERMISSIVE)),--cfg nv_rs_bridge_cfi_permissive)
+NV_RS_BRIDGE_FLAGS += $(if $(filter y,$(CONFIG_ARM64_PTR_AUTH_KERNEL)),--cfg nv_rs_bridge_cfi_pac)
+NV_RS_BRIDGE_FLAGS += $(if $(filter y,$(CONFIG_ARM64_BTI_KERNEL)),--cfg nv_rs_bridge_cfi_bti)
+NV_RS_BRIDGE_FLAGS += $(if $(filter y,$(CONFIG_SHADOW_CALL_STACK)),--cfg nv_rs_bridge_cfi_scs)
 NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|__ubsan_handle_cfi_check_fail$(if $(filter y,$(CONFIG_CFI_PERMISSIVE)),,_abort)
 # The module has no compiler-instrumented outgoing calls. The UVM
 # trampoline is the sole indirect branch, after the kernel type check.

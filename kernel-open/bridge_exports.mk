@@ -46,7 +46,9 @@ endif
 # The old Clang cross-DSO checker has a different ABI from KCFI.
 ifeq ($(CONFIG_ARM64)$(CONFIG_CFI_CLANG),yy)
 ifeq ($(filter y,$(CONFIG_ARM64_4K_PAGES) $(CONFIG_ARM64_16K_PAGES) $(CONFIG_ARM64_64K_PAGES)),y)
-ifeq ($(filter y,$(CONFIG_SHADOW_CALL_STACK) $(CONFIG_ARM64_PTR_AUTH_KERNEL) $(CONFIG_ARM64_BTI_KERNEL)),)
+# The legacy UVM trampoline supports static shadow stacks. Dynamic mode
+# also needs unwind records for the kernel's return-address patcher.
+ifneq ($(CONFIG_DYNAMIC_SCS),y)
 nv_rs_bridge_cfi_flags := -fsanitize=cfi -fsanitize-cfi-cross-dso \
     -fno-sanitize-cfi-canonical-jump-tables -fno-sanitize-trap=cfi -fno-sanitize-blacklist
 nv_rs_bridge_cfi_flags += $(if $(filter y,$(CONFIG_CFI_PERMISSIVE)),-fsanitize-recover=cfi)

@@ -34,11 +34,15 @@ global_asm!(
     ".global __cfi_check",
     ".type __cfi_check,%function",
     "__cfi_check:",
+    ".if {bti}",
+    "hint #34", // bti c
+    ".endif",
     "b {checker}",
     ".size __cfi_check, . - __cfi_check",
     ".popsection",
     checker = sym check_target,
     page_size = const PAGE_SIZE,
+    bti = const (cfg!(nv_rs_bridge_cfi_bti) as u8),
 );
 
 // The parent checks the exact entry address, including init and exit.
