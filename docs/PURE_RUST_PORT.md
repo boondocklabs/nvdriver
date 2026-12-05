@@ -318,7 +318,9 @@ integer encoding. An x86-64 KVM guest built with each encoding loaded the
 Rust module, checked all seven callback types against a C caller, and
 unloaded it cleanly. Another x86-64 guest repeated that check with FineIBT
 active. Rust and Clang emitted matching type IDs for the
-ARM64 build. Kbuild derives the stock `nvidia_get_rm_ops` CRC from the ABI
+ARM64 build. An ARM64 QEMU guest with static shadow call stacks also
+loaded the Rust bridge, exercised all seven callbacks, and unloaded it.
+Kbuild derives the stock `nvidia_get_rm_ops` CRC from the ABI
 declarations with genksyms or gendwarfksyms. Configurations outside the
 native and freestanding Rust build paths still select the C bridge.
 

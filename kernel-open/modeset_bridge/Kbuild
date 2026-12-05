@@ -23,7 +23,7 @@ endif
 endif
 # Use freestanding Rust when the kernel export format and instrumentation permit it.
 ifndef nvidia_rs_modeset_bridge-y
-ifneq ($(strip $(nv_rs_bridge_freestanding) $(nv_rs_bridge_kcfi)),)
+ifneq ($(strip $(nv_rs_bridge_freestanding) $(nv_rs_bridge_kcfi) $(nv_rs_bridge_scs)),)
 nvidia_rs_modeset_bridge-y := modeset_bridge_native.o
 NV_RS_BRIDGE_OBJECT := modeset_bridge_native
 NV_RS_BRIDGE_HEADER := nv_modeset_abi.h
@@ -38,6 +38,10 @@ NV_RS_BRIDGE_ABI_MISMATCHES += sanitizer-cfi-normalize-integers
 else
 NV_RS_BRIDGE_FLAGS += --cfg nv_rs_modeset_kcfi_plain
 endif
+endif
+ifneq ($(nv_rs_bridge_scs),)
+NV_RS_BRIDGE_FLAGS += -Zfixed-x18 -Zsanitizer=shadow-call-stack
+NV_RS_BRIDGE_ABI_MISMATCHES += fixed-x18 sanitizer
 endif
 NV_RS_BRIDGE_IMPORTS := __this_module|_printk|param_ops_bool|__x86_return_thunk|nv_rs_modeset_(get_rm_ops|alloc_stack|free_stack|enumerate_gpus|open_gpu|close_gpu|op|set_callbacks)
 include $(src)/../bridge_freestanding.mk

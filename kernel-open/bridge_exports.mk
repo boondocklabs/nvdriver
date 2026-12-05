@@ -24,3 +24,10 @@ nv_rs_bridge_kcfi := $(strip $(nv_rs_bridge_modern_exports) $(nv_rs_bridge_class
 endif
 endif
 endif
+
+# Static ARM64 shadow call stacks use x18 and explicit push/pop code.
+ifeq ($(CONFIG_ARM64)$(CONFIG_SHADOW_CALL_STACK),yy)
+ifeq ($(filter y,$(CONFIG_DYNAMIC_SCS) $(CONFIG_CFI) $(CONFIG_CFI_CLANG) $(CONFIG_LTO) $(CONFIG_RANDSTRUCT) $(CONFIG_GCC_PLUGIN_RANDSTRUCT) $(CONFIG_CPU_BIG_ENDIAN)),)
+nv_rs_bridge_scs := $(strip $(nv_rs_bridge_modern_exports) $(nv_rs_bridge_classic_exports))
+endif
+endif
