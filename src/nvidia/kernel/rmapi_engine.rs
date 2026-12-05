@@ -49,6 +49,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_userd_block_available(gpu_id: u32, block: u32, owner: u64) -> bool;
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
+    fn nv_rs_vram_arena_full_log(pci: *mut c_void, used_kib: u32, left_kib: u32, request: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_os_schedule_tick();
     fn nv_rs_live_pci_irq() -> bool;
@@ -287,6 +288,19 @@ const NOTE_IRQ_SERVICED: u32 = 0x4952_0001;
 const NOTE_IRQ_STORM: u32 = 0x4952_0002;
 const NOTE_SCRUB_CE: u32 = 0x5343_0001;
 const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
+/// Internal VRAM arena of the legacy Pascal path (`alloc_vram`, a bump allocator with no free;
+/// GP100: `[fb - 512 MiB, WPR shadow)`, 384 MiB on a 16 GiB card). Values are bytes, saturated
+/// to 32 bits. While running, the pair 0x0400/0x0401 each time the use crosses a new 8 MiB
+/// boundary: bytes used (top minus cursor), bytes left (cursor minus floor).
+const NOTE_ARENA_USED: u32 = 0x4c47_0400;
+const NOTE_ARENA_LEFT: u32 = 0x4c47_0401;
+/// At engine teardown (`deactivate`): bytes used, bytes left, failed `alloc_vram` calls.
+const NOTE_ARENA_END_USED: u32 = 0x4c47_0402;
+const NOTE_ARENA_END_LEFT: u32 = 0x4c47_0403;
+const NOTE_ARENA_END_FAILED: u32 = 0x4c47_0404;
+/// The first failed `alloc_vram` of this engine since module load: the bytes asked for
+/// (with the kernel warning from `nv_rs_vram_arena_full_log`).
+const NOTE_ARENA_FULL: u32 = 0x4c47_0405;
 
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
 /// GV100 internal CE scrubber channel: CE3 (`runlist 7`) has PCE 1 in 1:1 default mode
@@ -546,6 +560,8 @@ pub struct LiveEngine {
     /// `activate_legacy`), so VRAM page-table pages kept for reuse are never handed out
     /// across a re-activation that reset the VRAM allocator.
     pub uvm_pt_epoch: u32,
+    /// Use of the internal VRAM arena on the legacy Pascal path (notes 0x4c47_0400..0405).
+    arena: nv_rs_core::mmu::vram::ArenaWatch,
 }
 
 /// Source of [`LiveEngine::uvm_pt_epoch`]; 0 is never handed out.
@@ -622,6 +638,7 @@ impl LiveEngine {
             last_pmu_rpc: [0; 16],
             last_throttle: ThermalThrottleLevel::Nominal,
             uvm_pt_epoch: 0,
+            arena: nv_rs_core::mmu::vram::ArenaWatch::new(),
         }
     }
 
@@ -896,12 +913,59 @@ impl LiveEngine {
 
     fn alloc_vram(&mut self, bytes: u64, align: u64) -> Option<u64> {
         let align = align.max(0x1000);
-        let next = self.vram_cursor.checked_sub(bytes)? & !(align - 1);
-        if next < self.vram_floor {
-            return None;
-        }
+        let next = match self.vram_cursor.checked_sub(bytes) {
+            Some(next) if next & !(align - 1) >= self.vram_floor => next & !(align - 1),
+            _ => {
+                self.arena_failed(bytes);
+                return None;
+            }
+        };
         self.vram_cursor = next;
+        if let Some((used, left)) = self.arena.allocated(next) {
+            use nv_rs_core::mmu::vram::note_bytes;
+            unsafe {
+                nv_rs_bringup_note(self.pci, NOTE_ARENA_USED, note_bytes(used));
+                nv_rs_bringup_note(self.pci, NOTE_ARENA_LEFT, note_bytes(left));
+            }
+        }
         Some(next)
+    }
+
+    /// A failed `alloc_vram`: counted; the first one since module load (on a watched arena)
+    /// gives the note and the kernel warning that the arena is full.
+    #[cold]
+    #[inline(never)]
+    fn arena_failed(&mut self, bytes: u64) {
+        if !self.arena.failed() {
+            return;
+        }
+        use nv_rs_core::mmu::vram::note_bytes;
+        let (used, left) = self.arena.usage(self.vram_cursor);
+        unsafe {
+            nv_rs_bringup_note(self.pci, NOTE_ARENA_FULL, note_bytes(bytes));
+            nv_rs_vram_arena_full_log(
+                self.pci,
+                note_bytes(used >> 10),
+                note_bytes(left >> 10),
+                note_bytes(bytes),
+            );
+        }
+    }
+
+    /// Teardown notes of the internal arena (0x4c47_0402..0404), once per activation.
+    fn note_arena_end(&mut self) {
+        if !self.arena.watching() {
+            return;
+        }
+        use nv_rs_core::mmu::vram::note_bytes;
+        let (used, left) = self.arena.usage(self.vram_cursor);
+        unsafe {
+            nv_rs_bringup_note(self.pci, NOTE_ARENA_END_USED, note_bytes(used));
+            nv_rs_bringup_note(self.pci, NOTE_ARENA_END_LEFT, note_bytes(left));
+            nv_rs_bringup_note(self.pci, NOTE_ARENA_END_FAILED, self.arena.failures());
+        }
+        let floor = self.vram_floor;
+        self.arena.start(0, floor);
     }
 
     fn pramin_write32(&self, phys: u64, val: u32) {
@@ -2820,6 +2884,7 @@ impl LiveEngine {
         if verified && (!self.active || self.pci.is_null()) {
             return Err(-16);
         }
+        self.note_arena_end();
         let mut drained = true;
         self.scrub_ce.active = false;
         self.scrub_ce.retire_pending = false;
@@ -3776,6 +3841,9 @@ impl LiveEngine {
         let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
         self.vram_floor = floor;
         self.vram_cursor = graphics.map_or(cursor, |saved| cursor.min(saved.vram_limit));
+        if !profile.id.is_maxwell() {
+            self.arena.start(self.vram_cursor, floor);
+        }
         if graphics.is_some() && self.vram_cursor <= floor {
             self.pci = core::ptr::null_mut();
             self.gpu_id = 0;
