@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /* Bindgen input for the freestanding bridge's kernel imports. */
+#ifndef KBUILD_MODNAME
+#define KBUILD_MODNAME "nvidia_rs_uvm_bridge"
+#endif
 #include <linux/dma-mapping.h>
 #ifdef CONFIG_TRACE_MMIO_ACCESS
 #include <linux/tracepoint-defs.h>
@@ -12,6 +15,12 @@
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
+
+#ifdef CONFIG_MEM_ALLOC_PROFILING
+#include <linux/alloc_tag.h>
+#include <linux/sched.h>
+enum { NV_RS_TASK_ALLOC_TAG_OFFSET = offsetof(struct task_struct, alloc_tag) };
+#endif
 
 enum {
     NV_RS_PAGE_SHIFT = PAGE_SHIFT,

@@ -22,6 +22,14 @@ NV_RS_BRIDGE_FLAGS += --cfg nv_rs_uvm_trace_mmio
 NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|__tracepoint_rwmmio_(post_)?(read|write)|log_(post_)?(read|write)_mmio
 endif
 endif
+ifeq ($(CONFIG_MEM_ALLOC_PROFILING),y)
+NV_RS_BRIDGE_FLAGS += --cfg nv_rs_uvm_alloc_profile
+NV_RS_BRIDGE_FLAGS += $(if $(filter y,$(CONFIG_SMP)),--cfg CONFIG_SMP)
+NV_RS_BRIDGE_FLAGS += $(if $(shell grep -lsF 'pcpu_hot' $(srctree)/arch/x86/include/asm/current.h),--cfg nv_rs_uvm_pcpu_hot)
+NV_RS_BRIDGE_FLAGS += $(if $(shell grep -lsF '.counters = NULL };' $(srctree)/include/linux/alloc_tag.h),--cfg nv_rs_uvm_layout_alloc_tags)
+NV_RS_BRIDGE_FLAGS += $(if $(filter y,$(CONFIG_ARCH_MODULE_NEEDS_WEAK_PER_CPU)),--cfg CONFIG_ARCH_MODULE_NEEDS_WEAK_PER_CPU)
+NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|mem_alloc_profiling_key|current_task|pcpu_hot|_shared_alloc_tag
+endif
 NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|(__kvmalloc_node_noprof|kvmalloc_node(_noprof)?|kvfree|__mutex_init|__mutex_rt_init|rt_mutex_base_init|mutex_(rt_)?init_(generic|lockdep)|mutex_(lock(_nested)?|unlock)|__virt_to_phys|__phys_addr|memstart_addr|page_offset_base|is_vmalloc_addr|vmalloc_to_pfn|alloc_pages_exact(_noprof)?|free_pages_exact|nv_rs_uvm_bridge_set_tsg_bar0|ioread32|iowrite32|dma_set_(coherent_)?mask|system_(percpu_)?wq|(init_timer|timer_init)_key|__init_work|lockdep_init_map_type|delayed_work_timer_fn|queue_delayed_work_on|(cancel_delayed_work_sync|flush_delayed_work)|__x86_indirect_thunk_[a-z0-9]+)
 
 targets += uvm_platform_bindings.rs
@@ -30,7 +38,7 @@ quiet_cmd_uvm_platform_bindgen = UVMBIND $@
       cmd_uvm_platform_bindgen = "$(BINDGEN)" "$(src)/uvm_platform_bindings.h" --output "$@" \
             --no-layout-tests --no-doc-comments --no-rustfmt-bindings --use-core \
             --ctypes-prefix core::ffi --rust-target 1.85 --rust-edition 2024 --wrap-unsafe-ops \
-            --allowlist-type '^(mutex|lock_class_key|delayed_work|workqueue_struct|kernel_param|tracepoint)$$' --allowlist-var '^(NV_RS_.*|system_(percpu_)?wq|param_ops_bool)$$' \
+            --allowlist-type '^(mutex|lock_class_key|delayed_work|workqueue_struct|kernel_param|tracepoint|alloc_tag|static_key)$$' --allowlist-var '^(NV_RS_.*|system_(percpu_)?wq|param_ops_bool)$$' \
             --allowlist-function '^(mutex_(lock(_nested)?|unlock|(rt_)?init_(generic|lockdep))|__mutex_init|__mutex_rt_init|rt_mutex_base_init|_*kvmalloc_node(_noprof)?|kvfree|vmalloc_to_pfn|is_vmalloc_addr|alloc_pages_exact(_noprof)?|free_pages_exact|(init_timer|timer_init)_key|__init_work|lockdep_init_map_type|delayed_work_timer_fn|queue_delayed_work_on|cancel_delayed_work_sync|flush_delayed_work|ioread32|iowrite32|dma_set_(coherent_)?mask)$$' \
             --blocklist-type '^(device|module)$$' --raw-line 'type device = core::ffi::c_void; type module = core::ffi::c_void;' \
             --depfile "$(depfile)" -- --target=$(NV_RS_UVM_BINDGEN_TARGET) \

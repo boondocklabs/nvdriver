@@ -332,6 +332,12 @@ post-MMIO trace events around each ordered access. An ARM64 QEMU guest
 with MMIO tracing enabled checked all four events, their register addresses,
 32-bit widths, and values through the C and Rust polling paths.
 
+With Linux allocation profiling enabled, the freestanding UVM bridge
+registers allocation tags and restores the calling task's tag around
+virtual and exact-page allocations. A 7.3 RT guest measured 8,192 tracked
+bytes in each allocation class for both the C and Rust bridge, while the
+allocations were still live. Both modules unloaded cleanly.
+
 ## RTX 2060 passthrough baseline
 
 Acer passed an RTX 2060 (TU106, 10de:1f08) through to a QEMU/KVM guest running

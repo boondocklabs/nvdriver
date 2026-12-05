@@ -26,13 +26,16 @@ pub(super) mod bindings {
 #[cfg(all(nv_rs_uvm_gpu_standalone, nv_rs_uvm_trace_mmio))]
 mod uvm_mmio_trace;
 
+#[cfg(nv_rs_uvm_alloc_profile)]
+mod uvm_alloc_profile;
+
 pub(super) const PAGE_SHIFT: usize = bindings::NV_RS_PAGE_SHIFT as usize;
 
 pub(super) fn allocate(size: usize, zeroed: bool) -> Option<NonNull<u8>> {
     let flags = (bindings::NV_RS_GFP_KERNEL | if zeroed { bindings::NV_RS_GFP_ZERO } else { 0 })
         as bindings::gfp_t;
     let node = bindings::NV_RS_NUMA_NO_NODE as i32;
-    let buffer = unsafe {
+    let allocate = || unsafe {
         #[cfg(nv_rs_kvmalloc_internal)]
         {
             bindings::__kvmalloc_node_noprof(
@@ -54,6 +57,10 @@ pub(super) fn allocate(size: usize, zeroed: bool) -> Option<NonNull<u8>> {
             bindings::kvmalloc_node(size, flags, node)
         }
     };
+    #[cfg(nv_rs_uvm_alloc_profile)]
+    let buffer = uvm_alloc_profile::profile(uvm_alloc_profile::virtual_tag(), allocate);
+    #[cfg(not(nv_rs_uvm_alloc_profile))]
+    let buffer = allocate();
     NonNull::new(buffer.cast())
 }
 
@@ -63,10 +70,20 @@ pub(super) unsafe fn free(buffer: NonNull<u8>) {
 
 pub(super) fn allocate_exact(size: usize) -> Option<NonNull<c_void>> {
     let flags = (bindings::NV_RS_GFP_KERNEL | bindings::NV_RS_GFP_ZERO) as bindings::gfp_t;
-    #[cfg(nv_rs_alloc_pages_noprof)]
-    let page = unsafe { bindings::alloc_pages_exact_noprof(size, flags) };
-    #[cfg(not(nv_rs_alloc_pages_noprof))]
-    let page = unsafe { bindings::alloc_pages_exact(size, flags) };
+    let allocate = || unsafe {
+        #[cfg(nv_rs_alloc_pages_noprof)]
+        {
+            bindings::alloc_pages_exact_noprof(size, flags)
+        }
+        #[cfg(not(nv_rs_alloc_pages_noprof))]
+        {
+            bindings::alloc_pages_exact(size, flags)
+        }
+    };
+    #[cfg(nv_rs_uvm_alloc_profile)]
+    let page = uvm_alloc_profile::profile(uvm_alloc_profile::exact_tag(), allocate);
+    #[cfg(not(nv_rs_uvm_alloc_profile))]
+    let page = allocate();
     NonNull::new(page)
 }
 
