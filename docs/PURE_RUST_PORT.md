@@ -444,3 +444,12 @@ device NUMA state, passed CUDA and 64-page managed memory, and
 unloaded cleanly. The offline gate passed 1,425 tests. The tested main
 module SHA-256 was
 `038f81412d52cf721dc272d254b59d0a5a3f33628dccd40707a9a2284f346d66`.
+
+Deferred RMAPI GPU event delivery and the GPU priority worker now use
+Rust. The priority worker keeps the 250 ms refresh, and teardown
+prevents further scheduling before joining it. The virtual and RTX 2060
+VFIO guests verified a live process's priority override after one
+second, then cleared it and unloaded. The physical guest also passed
+CUDA and 64-page managed memory. The offline gate passed 1,425 tests.
+The tested main module SHA-256 was
+`f83736677cbcaf25de4816e0c8fe34b2f3f9dd8730ad2749b34fbcb42c7c3db5`.

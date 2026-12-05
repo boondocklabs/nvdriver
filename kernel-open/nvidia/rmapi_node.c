@@ -198,58 +198,15 @@ void nv_rs_version_unlock(void)
     mutex_unlock(&nv_rs_version_lock_mtx);
 }
 void *nv_rs_rmapi_state;
-static DEFINE_SPINLOCK(nv_rs_gpu_nice_sched_lock);
-static atomic_t nv_rs_gpu_nice_stopping = ATOMIC_INIT(0);
-static void nv_rs_gpu_nice_work_fn(struct work_struct *work);
-static DECLARE_DELAYED_WORK(nv_rs_gpu_nice_work, nv_rs_gpu_nice_work_fn);
-
 extern int nv_rs_rmapi_nice_auto;
 extern int nv_rs_rmapi_desktop_boost;
-
-void nv_rs_gpu_nice_apply_params_locked(bool drain);
-void nv_rs_gpu_nice_apply_params_locked(bool drain)
-{
-    if (!nv_rs_rmapi_state)
-        return;
-    (void)nv_rs_gpu_nice_set_policy(nv_rs_rmapi_state,
-                                    READ_ONCE(nv_rs_rmapi_nice_auto) ? 1 : 0,
-                                    READ_ONCE(nv_rs_rmapi_desktop_boost) ? 1 : 0,
-                                    -1,
-                                    drain);
-}
-
-void nv_rs_gpu_nice_schedule_if_active(bool has_tracked);
-void nv_rs_gpu_nice_schedule_if_active(bool has_tracked)
-{
-    unsigned long flags;
-
-    if (!has_tracked)
-        return;
-    spin_lock_irqsave(&nv_rs_gpu_nice_sched_lock, flags);
-    if (!atomic_read(&nv_rs_gpu_nice_stopping))
-        schedule_delayed_work(&nv_rs_gpu_nice_work, msecs_to_jiffies(250));
-    spin_unlock_irqrestore(&nv_rs_gpu_nice_sched_lock, flags);
-}
-
-int nv_rs_rmapi_apply_gpu_nice_parameter(int *slot, int v);
-int nv_rs_rmapi_apply_gpu_nice_parameter(int *slot, int v)
-{
-    if (nv_rs_rmapi_state && !atomic_read(&nv_rs_gpu_nice_stopping)) {
-        bool has_tracked = false;
-        if (mutex_lock_interruptible(&nv_rs_rmapi_lock))
-            return -ERESTARTSYS;
-        WRITE_ONCE(*slot, v);
-        if (nv_rs_rmapi_state && !atomic_read(&nv_rs_gpu_nice_stopping)) {
-            nv_rs_gpu_nice_apply_params_locked(true);
-            has_tracked = nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
-        }
-        mutex_unlock(&nv_rs_rmapi_lock);
-        nv_rs_gpu_nice_schedule_if_active(has_tracked);
-    } else {
-        WRITE_ONCE(*slot, v);
-    }
-    return 0;
-}
+extern void nv_rs_gpu_nice_apply_params_locked(bool drain);
+extern void nv_rs_gpu_nice_schedule_if_active(bool tracked);
+extern void nv_rs_gpu_nice_reap_dead_locked(void);
+extern void nv_rs_gpu_nice_sync_all_locked(bool tick_backoff);
+extern void nv_rs_gpu_nice_init(void);
+extern void nv_rs_gpu_nice_stop_scheduling(void);
+extern void nv_rs_gpu_nice_join(void);
 
 extern struct task_struct *nv_rs_live_tg_thread(struct task_struct *leader);
 extern bool nv_rs_sample_tg_meta_rcu(struct task_struct *leader, u64 *start_time_out,
@@ -258,67 +215,6 @@ extern bool nv_rs_sample_tg_meta_rcu(struct task_struct *leader, u64 *start_time
 extern int nv_rs_pid_info(u32 init_pid, u64 *start_time_out, s32 *nice_out, u32 *uid_out,
                           u32 *euid_out, u8 *comm_out, size_t comm_len, bool *trusted_cap_out);
 
-static void nv_rs_gpu_nice_reap_dead_locked(void)
-{
-    u32 pids[64];
-    u32 count, i;
-
-    if (!nv_rs_rmapi_state)
-        return;
-    count = nv_rs_gpu_nice_list_pids(nv_rs_rmapi_state, pids, ARRAY_SIZE(pids));
-    for (i = 0; i < count; i++) {
-        u64 st = 0;
-        if (nv_rs_pid_info(pids[i], &st, NULL, NULL, NULL, NULL, 0, NULL) != 0) {
-            (void)nv_rs_gpu_nice_sync_pid(nv_rs_rmapi_state, pids[i], 0, 0, 0, NULL, 0,
-                                          -1, false, false);
-        } else {
-            (void)nv_rs_gpu_nice_query_pid(nv_rs_rmapi_state, pids[i], st, NULL, NULL, NULL,
-                                           NULL);
-        }
-    }
-}
-
-static void nv_rs_gpu_nice_sync_all_locked(bool tick_backoff)
-{
-    u32 pids[64];
-    u32 count, i;
-
-    if (!nv_rs_rmapi_state)
-        return;
-    nv_rs_gpu_nice_apply_params_locked(false);
-    count = nv_rs_gpu_nice_list_pids(nv_rs_rmapi_state, pids, ARRAY_SIZE(pids));
-    for (i = 0; i < count; i++) {
-        u64 start_time = 0;
-        s32 lnice = 0;
-        u32 uid = 0;
-        bool trusted_cap = false;
-        u8 comm[16] = { 0 };
-        int rc = nv_rs_pid_info(pids[i], &start_time, &lnice, &uid, NULL, comm, sizeof(comm),
-                                &trusted_cap);
-        (void)nv_rs_gpu_nice_sync_pid(nv_rs_rmapi_state, pids[i], start_time, uid, lnice,
-                                      (rc == 0) ? comm : NULL,
-                                      (rc == 0) ? strnlen((const char *)comm, sizeof(comm)) : 0,
-                                      (rc == 0) ? (trusted_cap ? 1 : 0) : -1,
-                                      rc == 0, false);
-    }
-    nv_rs_gpu_nice_drain(nv_rs_rmapi_state, tick_backoff);
-}
-
-static void nv_rs_gpu_nice_work_fn(struct work_struct *work)
-{
-    bool has_tracked = false;
-    (void)work;
-
-    if (atomic_read(&nv_rs_gpu_nice_stopping))
-        return;
-    mutex_lock(&nv_rs_rmapi_lock);
-    if (nv_rs_rmapi_state && !atomic_read(&nv_rs_gpu_nice_stopping)) {
-        nv_rs_gpu_nice_sync_all_locked(true);
-        has_tracked = nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
-    }
-    mutex_unlock(&nv_rs_rmapi_lock);
-    nv_rs_gpu_nice_schedule_if_active(has_tracked);
-}
 #define NV_RS_RMAPI_MAX_GPUS 32
 #define NV_RS_ESC_RM_GET_EVENT_DATA 0x52
 #define NV_RS_ESC_REGISTER_FD 0xc9
@@ -3397,68 +3293,9 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
     return 0;
 }
 
-/* The engines' non-stall interrupts of `gpu` whose event slots are in `mask` happened (ga10x_events.rs, from an IRQ
- * thread): the OS-event files registered for them are posted (nv_rs_gpu_events). The lock is only tried: -EBUSY while
- * the node is busy (the caller tries again; it never waits, so stopping it under the lock cannot deadlock); otherwise
- * the number of non-stall events registered on the GPU. */
-#ifndef NV_RS_PCI_TEST_EDU /* the guest test module has no GA10x / GV100 event code */
-int nv_rs_rmapi_engine_events(u32 gpu, u32 mask);
-int nv_rs_rmapi_engine_events(u32 gpu, u32 mask)
-{
-    extern u32 nv_rs_gpu_events(void *node, u32 gpu, u32 mask);
-    int n;
-
-    if (!mutex_trylock(&nv_rs_rmapi_lock))
-        return -EBUSY;
-    n = nv_rs_rmapi_state ? (int)nv_rs_gpu_events(nv_rs_rmapi_state, gpu, mask) : 0;
-    mutex_unlock(&nv_rs_rmapi_lock);
-    return n;
-}
-
-/* An IRQ thread ran out of tries (the node busy for ~200 ms in one go): the slots stay pending in the event code and
- * this work posts them once the lock is free (nv_rs_gpu_events_retry), without waiting for another interrupt. It
- * only tries the lock too (again every 5 ms), so a teardown holding the lock never waits for it; cancelled at node
- * exit. */
-struct nv_rs_pending_modeset {
-    u32 gpu_id;
-    u32 vblank_heads;
-    u32 plug_mask;
-    u32 unplug_mask;
-};
-
-static void nv_rs_rmapi_events_retry_fn(struct work_struct *work);
-static DECLARE_DELAYED_WORK(nv_rs_rmapi_events_retry, nv_rs_rmapi_events_retry_fn);
-static void nv_rs_rmapi_events_retry_fn(struct work_struct *work)
-{
-    extern u32 nv_rs_gpu_events_retry(void *node, struct nv_rs_pending_modeset *out, u32 cap);
-    extern void nv_rs_gpu_events_dispatch_modeset(const struct nv_rs_pending_modeset *items, u32 count);
-    static struct nv_rs_pending_modeset pending[NV_RS_RMAPI_MAX_GPUS];
-    u32 count = 0;
-
-    if (!mutex_trylock(&nv_rs_rmapi_lock)) {
-        schedule_delayed_work(&nv_rs_rmapi_events_retry, msecs_to_jiffies(1));
-        return;
-    }
-    if (nv_rs_rmapi_state)
-        count = nv_rs_gpu_events_retry(nv_rs_rmapi_state, pending, ARRAY_SIZE(pending));
-    mutex_unlock(&nv_rs_rmapi_lock);
-    if (count > 0)
-        nv_rs_gpu_events_dispatch_modeset(pending, count);
-    if (count >= ARRAY_SIZE(pending))
-        schedule_delayed_work(&nv_rs_rmapi_events_retry, msecs_to_jiffies(1));
-}
-
-void nv_rs_rmapi_engine_events_later(void);
-void nv_rs_rmapi_engine_events_later(void)
-{
-    schedule_delayed_work(&nv_rs_rmapi_events_retry, msecs_to_jiffies(1));
-}
-
-void nv_rs_rmapi_engine_events_now(void);
-void nv_rs_rmapi_engine_events_now(void)
-{
-    mod_delayed_work(system_wq, &nv_rs_rmapi_events_retry, 0);
-}
+#ifndef NV_RS_PCI_TEST_EDU
+extern void nv_rs_rmapi_events_init(void);
+extern void nv_rs_rmapi_events_stop(void);
 #endif
 
 extern __poll_t nv_rs_rmapi_poll(struct file *file, poll_table *wait);
@@ -3955,12 +3792,7 @@ int nv_rs_rmapi_node_init(void)
         kvfree(state);
         return result;
     }
-    {
-        unsigned long flags;
-        spin_lock_irqsave(&nv_rs_gpu_nice_sched_lock, flags);
-        atomic_set(&nv_rs_gpu_nice_stopping, 0);
-        spin_unlock_irqrestore(&nv_rs_gpu_nice_sched_lock, flags);
-    }
+    nv_rs_gpu_nice_init();
     (void)nv_rs_gpu_nice_set_policy(state,
                                     nv_rs_rmapi_nice_auto ? 1 : 0,
                                     nv_rs_rmapi_desktop_boost ? 1 : 0,
@@ -3983,6 +3815,9 @@ int nv_rs_rmapi_node_init(void)
         nv_rs_rmapi_set_driver_version(nv_rs_rmapi_driver_version ? nv_rs_rmapi_driver_version : "",
                                        nv_rs_rmapi_driver_version ? strlen(nv_rs_rmapi_driver_version) : 0);
     }
+#ifndef NV_RS_PCI_TEST_EDU
+    nv_rs_rmapi_events_init();
+#endif
     nv_rs_rmapi_state = state;
     result = misc_register(&nv_rs_rmapi_device);
     if (result) {
@@ -4046,14 +3881,9 @@ void nv_rs_rmapi_node_exit(void)
         return;
 #ifndef NV_RS_PCI_TEST_EDU
     /* the GPUs (and their interrupts) are gone: no IRQ thread schedules the RM-event retry any more */
-    cancel_delayed_work_sync(&nv_rs_rmapi_events_retry);
+    nv_rs_rmapi_events_stop();
 #endif
-    {
-        unsigned long flags;
-        spin_lock_irqsave(&nv_rs_gpu_nice_sched_lock, flags);
-        atomic_set(&nv_rs_gpu_nice_stopping, 1);
-        spin_unlock_irqrestore(&nv_rs_gpu_nice_sched_lock, flags);
-    }
+    nv_rs_gpu_nice_stop_scheduling();
     /* Deregistration waits for no one: open files pin the module, so none exist here. The
      * PCI driver removes its GPUs' device nodes before this runs; a node that is still
      * live is removed here. */
@@ -4090,7 +3920,7 @@ void nv_rs_rmapi_node_exit(void)
         nv_rs_compat_class = NULL;
     }
     misc_deregister(&nv_rs_rmapi_device);
-    cancel_delayed_work_sync(&nv_rs_gpu_nice_work);
+    nv_rs_gpu_nice_join();
     /* Every file is released by now, and with it every client and its memory objects: the
      * Rust registry is empty and no record exists. Anything else is a leak: report and drain. */
     {

@@ -10,6 +10,12 @@ use core::{
 };
 use kernel::{bindings as b, task::Task};
 
+use rmapi_nice::{nv_rs_gpu_nice_apply_params_locked, nv_rs_gpu_nice_schedule_if_active};
+
+#[cfg(not(nv_rs_rmapi_edu))]
+mod rmapi_events;
+mod rmapi_nice;
+
 const ENOTTY: i32 = -(b::ENOTTY as i32);
 const EINVAL: i32 = -(b::EINVAL as i32);
 const EFAULT: i32 = -(b::EFAULT as i32);
@@ -114,8 +120,6 @@ unsafe extern "C" {
     fn nv_rs_dmabuf_export_bar1_fd(device: *mut b::pci_dev, offset: u64, size: u64) -> i32;
     fn nv_rs_rmapi_ioctl_trace(command: u32, top: *const u8, len: usize, result: i32);
     fn nv_rs_unpriv_profiling() -> bool;
-    fn nv_rs_gpu_nice_apply_params_locked(drain: bool);
-    fn nv_rs_gpu_nice_schedule_if_active(has_tracked: bool);
     fn nv_rs_gpu_nice_has_tracked(node: *mut c_void) -> bool;
     #[cfg(not(nv_rs_rmapi_edu))]
     fn nv_rs_gpu_dispatch_pending_kcbs();
@@ -174,6 +178,11 @@ impl NodeLock {
     fn uninterruptible() -> Self {
         unsafe { b::mutex_lock(&raw mut nv_rs_rmapi_lock) };
         Self
+    }
+
+    #[cfg(not(nv_rs_rmapi_edu))]
+    fn try_lock() -> Option<Self> {
+        (unsafe { b::mutex_trylock(&raw mut nv_rs_rmapi_lock) } != 0).then_some(Self)
     }
 
     fn state(&self) -> *mut c_void {
