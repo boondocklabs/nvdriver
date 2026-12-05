@@ -1,8 +1,12 @@
 #![allow(dead_code)]
+mod host_alloc;
+mod host_lock;
 #[path = "../../src/nvidia/kernel/pf_software.rs"]
 mod pf_software;
 #[path = "../../src/nvidia/kernel/registry.rs"]
 mod registry;
+#[path = "../../kernel-open/nvidia/registry_native.rs"]
+mod registry_native;
 #[path = "../../src/nvidia/kernel/software_manager.rs"]
 mod software_manager;
 #[path = "../../src/nvidia/kernel/system_os.rs"]
@@ -16,21 +20,12 @@ use std::sync::{
     Arc, Mutex,
 };
 static TEST_LOCK: Mutex<()> = Mutex::new(());
-unsafe extern "C" {
-    fn fixture_set_alloc_fail(n: u32);
-    fn fixture_set_free_fail(n: u32);
-    fn fixture_set_process(value: bool);
-    fn fixture_live() -> u32;
-    fn fixture_held() -> bool;
-}
 fn clean() {
-    unsafe {
-        fixture_set_alloc_fail(0);
-        fixture_set_free_fail(0);
-        fixture_set_process(true);
-    }
+    host_alloc::set_alloc_fail(0);
+    host_alloc::set_free_fail(0);
+    host_alloc::set_process(true);
     manager::shutdown().unwrap();
-    assert_eq!(unsafe { fixture_live() }, 0);
+    assert_eq!(host_alloc::live(), 0);
 }
 #[test]
 fn every_initial_allocation_failure_retains_partial_parents_for_retry_or_abort() {
@@ -38,15 +33,11 @@ fn every_initial_allocation_failure_retains_partial_parents_for_retry_or_abort()
     clean();
     for retry in [false, true] {
         for nth in 1..=3 {
-            unsafe {
-                fixture_set_alloc_fail(nth);
-            }
+            host_alloc::set_alloc_fail(nth);
             assert_eq!(manager::initialize(HypervisorType::Unknown), Err(-12));
             assert_eq!(manager::with(|_| Ok(())), Err(-19));
-            assert_eq!(unsafe { fixture_live() }, nth - 1);
-            unsafe {
-                fixture_set_alloc_fail(0);
-            }
+            assert_eq!(host_alloc::live(), nth - 1);
+            host_alloc::set_alloc_fail(0);
             if retry {
                 manager::initialize(HypervisorType::Kvm).unwrap();
                 manager::initialize(HypervisorType::Unknown).unwrap();
@@ -54,11 +45,11 @@ fn every_initial_allocation_failure_retains_partial_parents_for_retry_or_abort()
                     manager::with(|m| Ok(m.hypervisor_type)).unwrap(),
                     HypervisorType::Kvm
                 );
-                assert_eq!(unsafe { fixture_live() }, 3);
+                assert_eq!(host_alloc::live(), 3);
             }
             manager::shutdown().unwrap();
             manager::shutdown().unwrap();
-            assert_eq!(unsafe { fixture_live() }, 0);
+            assert_eq!(host_alloc::live(), 0);
         }
     }
 }
@@ -88,7 +79,7 @@ fn pending_and_live_instances_block_shutdown_but_leave_cleanup_access_available(
     })
     .unwrap();
     manager::shutdown().unwrap();
-    assert_eq!(unsafe { fixture_live() }, 0);
+    assert_eq!(host_alloc::live(), 0);
 }
 #[test]
 fn child_references_and_each_close_failure_retain_real_parents_until_retry() {
@@ -96,18 +87,14 @@ fn child_references_and_each_close_failure_retain_real_parents_until_retry() {
     clean();
     for nth in 1..=3 {
         manager::initialize(HypervisorType::Unknown).unwrap();
-        unsafe {
-            fixture_set_free_fail(nth);
-        }
+        host_alloc::set_free_fail(nth);
         assert_eq!(manager::shutdown(), Err(-11));
-        assert!(unsafe { fixture_live() } > 0);
+        assert!(host_alloc::live() > 0);
         assert_eq!(manager::with(|_| Ok(())), Err(-19));
         assert_eq!(manager::initialize(HypervisorType::Unknown), Err(-16));
-        unsafe {
-            fixture_set_free_fail(0);
-        }
+        host_alloc::set_free_fail(0);
         manager::shutdown().unwrap();
-        assert_eq!(unsafe { fixture_live() }, 0);
+        assert_eq!(host_alloc::live(), 0);
     }
     manager::initialize(HypervisorType::Unknown).unwrap();
     let os = manager::with(|m| m.system_os.reference()).unwrap();
@@ -121,7 +108,7 @@ fn child_references_and_each_close_failure_retain_real_parents_until_retry() {
     assert_eq!(manager::shutdown(), Err(-16));
     drop(platform);
     manager::shutdown().unwrap();
-    assert_eq!(unsafe { fixture_live() }, 0);
+    assert_eq!(host_alloc::live(), 0);
 }
 #[test]
 fn namespaces_and_timeout_ids_are_distinct_and_never_reused_after_failure_or_reinitialize() {
@@ -152,16 +139,12 @@ fn real_sleepable_mutex_serializes_callbacks_and_rejects_recursive_or_atomic_acc
     let _serial = TEST_LOCK.lock().unwrap();
     clean();
     manager::initialize(HypervisorType::Unknown).unwrap();
-    unsafe {
-        fixture_set_process(false);
-    }
+    host_alloc::set_process(false);
     assert_eq!(manager::with(|_| Ok(())), Err(-11));
     assert_eq!(manager::shutdown(), Err(-11));
-    unsafe {
-        fixture_set_process(true);
-    }
+    host_alloc::set_process(true);
     manager::with(|_| {
-        assert!(unsafe { fixture_held() });
+        assert!(host_lock::held());
         assert_eq!(manager::with(|_| Ok(())), Err(-35));
         Ok(())
     })
@@ -175,7 +158,7 @@ fn real_sleepable_mutex_serializes_callbacks_and_rejects_recursive_or_atomic_acc
         handles.push(std::thread::spawn(move || {
             for _ in 0..16 {
                 manager::with(|m| {
-                    assert!(unsafe { fixture_held() });
+                    assert!(host_lock::held());
                     assert_eq!(active.fetch_add(1, Ordering::AcqRel), 0);
                     let _id = m.allocate_timeout_key()?;
                     std::thread::yield_now();
@@ -192,7 +175,7 @@ fn real_sleepable_mutex_serializes_callbacks_and_rejects_recursive_or_atomic_acc
     }
     assert_eq!(completed.load(Ordering::Acquire), 64);
     manager::shutdown().unwrap();
-    assert_eq!(unsafe { fixture_live() }, 0);
+    assert_eq!(host_alloc::live(), 0);
 }
 fn architecture_key() -> nv_rs_core::gpu::gpu_arch::Key {
     nv_rs_core::gpu::gpu_arch::Key {
@@ -218,7 +201,7 @@ fn actual_architecture_cache_refs_and_failed_last_free_remain_owned_until_drain(
     .unwrap();
     drop(external);
     manager::shutdown().unwrap();
-    assert_eq!(unsafe { fixture_live() }, 0);
+    assert_eq!(host_alloc::live(), 0);
     for nth in 1..=4 {
         manager::initialize(HypervisorType::Unknown).unwrap();
         manager::with(|m| {
@@ -226,16 +209,12 @@ fn actual_architecture_cache_refs_and_failed_last_free_remain_owned_until_drain(
             Ok(())
         })
         .unwrap();
-        assert_eq!(unsafe { fixture_live() }, 4);
-        unsafe {
-            fixture_set_free_fail(nth);
-        }
+        assert_eq!(host_alloc::live(), 4);
+        host_alloc::set_free_fail(nth);
         assert_eq!(manager::shutdown(), Err(-11));
-        assert!(unsafe { fixture_live() } > 0);
-        unsafe {
-            fixture_set_free_fail(0);
-        }
+        assert!(host_alloc::live() > 0);
+        host_alloc::set_free_fail(0);
         manager::shutdown().unwrap();
-        assert_eq!(unsafe { fixture_live() }, 0);
+        assert_eq!(host_alloc::live(), 0);
     }
 }

@@ -11,6 +11,7 @@ int nv_rs_dma_context_close(struct nv_rs_dma_context *context)
 }
 void fixture_fail_context_closes(unsigned count){fixture_close_failures=count;}
 void fixture_pci_remove(void *value){((struct nv_rs_pci*)value)->removed=true;}
+bool fixture_pci_is_removed(const struct nv_rs_pci *pci){return pci->removed;}
 static bool fixture_dma_pending;
 void fixture_set_dma_pending(bool pending){fixture_dma_pending=pending;}
 void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *pci){assert(!pci->removed);}

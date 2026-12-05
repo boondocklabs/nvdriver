@@ -7,12 +7,11 @@
 #undef nv_rs_clock_store_alloc
 #undef nv_rs_clock_store_free
 #undef nv_rs_clock_store_process_context
-extern _Thread_local bool fixture_process;
 static unsigned alloc_at,alloc_calls,free_at,free_calls;
 void fixture_cpu_alloc_at(unsigned n){alloc_at=n;alloc_calls=0;}
 void fixture_cpu_free_at(unsigned n){free_at=n;free_calls=0;}
 unsigned fixture_cpu_alloc_calls(void){return alloc_calls;}
-bool nv_rs_clock_store_process_context(void){return fixture_process;}
+bool nv_rs_clock_store_process_context(void){return true;}
 void *nv_rs_clock_store_alloc(size_t bytes)
 {alloc_calls++;if(alloc_at&&alloc_calls==alloc_at)return NULL;return foundation_cpu_alloc(bytes);}
 int nv_rs_clock_store_free(void *p)

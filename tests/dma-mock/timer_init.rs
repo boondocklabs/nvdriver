@@ -9,6 +9,7 @@ mod gpu;
 mod pci;
 #[path = "../../src/nvidia/kernel/timer.rs"]
 mod timer;
+mod timer_init_host;
 use core::{
     ffi::c_void,
     mem::MaybeUninit,
@@ -23,10 +24,6 @@ unsafe extern "C" {
     fn fixture_pci_create() -> *mut c_void;
     fn fixture_pci_close(pci: *mut c_void) -> i32;
     fn fixture_module_pins() -> u32;
-    fn fixture_timer_reset(fail: u32, control: u32);
-    fn fixture_timer_accesses() -> u32;
-    fn fixture_timer_offset(index: u32) -> u32;
-    fn fixture_timer_value(index: u32) -> u32;
 }
 static LOCKED: AtomicU32 = AtomicU32::new(0);
 static DESTROYED: AtomicU32 = AtomicU32::new(0);
@@ -127,7 +124,7 @@ fn actual_gpu_owner_lock_time_programming_partial_failure_and_removed_gate() {
                 Err(-95)
             ));
             assert_eq!(fixture_module_pins(), 1);
-            fixture_timer_reset(failure, 16);
+            timer_init_host::reset(failure, 16);
             let mut io = timer::InitBackend::acquire(
                 &lease,
                 RuntimeVariant::PfMonolithic,
@@ -150,20 +147,20 @@ fn actual_gpu_owner_lock_time_programming_partial_failure_and_removed_gate() {
             );
             let ns = 7_000_008_000u64;
             assert_eq!(
-                (fixture_timer_offset(0), fixture_timer_value(0)),
+                (timer_init_host::offset(0), timer_init_host::value(0)),
                 (0x9410, (ns >> 32) as u32)
             );
             assert_eq!(
-                (fixture_timer_offset(1), fixture_timer_value(1)),
+                (timer_init_host::offset(1), timer_init_host::value(1)),
                 (0x9400, ns as u32)
             );
             assert_eq!(state.busy(), if failure == 0 { 0 } else { 1 });
             if failure == 0 {
                 use nv_rs_core::gpu::timer::interrupt::{Kind, State};
-                fixture_timer_reset(0, 3);
+                timer_init_host::reset(0, 3);
                 assert!(io.callback_interrupt_pending(Kind::Alarm).unwrap());
                 assert!(io.callback_interrupt_pending(Kind::Countdown).unwrap());
-                fixture_timer_reset(0, 0x80);
+                timer_init_host::reset(0, 0x80);
                 let mut interrupts = State::from_owner(0xa5);
                 assert_eq!(
                     io.enable_callback_interrupt(&mut interrupts, Kind::Alarm)
@@ -174,11 +171,11 @@ fn actual_gpu_owner_lock_time_programming_partial_failure_and_removed_gate() {
                 assert_eq!(interrupts.alarm_enabled_byte(), 1);
                 io.enable_callback_interrupt(&mut interrupts, Kind::Countdown)
                     .unwrap();
-                assert_eq!(fixture_timer_value(0), 0x81);
-                assert_eq!(fixture_timer_value(1), 0x83);
-                assert_eq!(fixture_timer_offset(0), 0x9140);
-                assert_eq!(fixture_timer_offset(1), 0x9140);
-                fixture_timer_reset(1, 0x80);
+                assert_eq!(timer_init_host::value(0), 0x81);
+                assert_eq!(timer_init_host::value(1), 0x83);
+                assert_eq!(timer_init_host::offset(0), 0x9140);
+                assert_eq!(timer_init_host::offset(1), 0x9140);
+                timer_init_host::reset(1, 0x80);
                 let mut failed = State::from_owner(0xa5);
                 assert!(io
                     .enable_callback_interrupt(&mut failed, Kind::Alarm)
@@ -187,13 +184,13 @@ fn actual_gpu_owner_lock_time_programming_partial_failure_and_removed_gate() {
             }
             gpu::nv_rs_gpu_mark_removed(raw);
             gpu::nv_rs_gpu_release_driver(raw);
-            let calls = fixture_timer_accesses();
+            let calls = timer_init_host::accesses();
             assert!(init::initialize_locked(&mut io, &mut state, &selection()).is_err());
-            assert_eq!(fixture_timer_accesses(), calls);
+            assert_eq!(timer_init_host::accesses(), calls);
             assert!(io
                 .callback_interrupt_pending(nv_rs_core::gpu::timer::interrupt::Kind::Alarm)
                 .is_err());
-            assert_eq!(fixture_timer_accesses(), calls);
+            assert_eq!(timer_init_host::accesses(), calls);
             assert_eq!(state.unavailable(), Some(NvStatus(0xffff)));
             assert!(!(*raw).hardware_ready());
             drop(io);

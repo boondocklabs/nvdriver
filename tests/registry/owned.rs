@@ -5,6 +5,8 @@ mod mmu_init;
 mod pf_software;
 #[path = "../../src/nvidia/kernel/registry.rs"]
 mod registry;
+#[path = "../../kernel-open/nvidia/registry_native.rs"]
+mod registry_native;
 #[path = "../../src/nvidia/kernel/rm_device_controls.rs"]
 mod rm_device_controls;
 #[path = "../../src/nvidia/kernel/system_os.rs"]
@@ -35,9 +37,6 @@ unsafe extern "C" {
     fn fixture_process(value: bool);
     fn fixture_failure(value: u32);
     fn fixture_live() -> u32;
-    fn fixture_registry_parameters(text: *const core::ffi::c_char);
-    fn fixture_registry_allocations() -> u32;
-    fn fixture_registry_failure(at: u32);
 }
 struct Nbsi {
     reads: u32,
@@ -61,10 +60,10 @@ fn actual_linux_base_lookup_and_mandatory_nbsi_keep_source_status_and_owners() {
     unsafe {
         fixture_process(true);
         fixture_failure(0);
-        fixture_registry_failure(0);
-        let options =
-            std::ffi::CString::new("RMFermiBigPageSize=0x20000;RmDisableMmuInvalidate=1").unwrap();
-        fixture_registry_parameters(options.as_ptr());
+        registry_native::host::fail_at(0);
+        registry_native::host::set_options(Some(
+            c"RMFermiBigPageSize=0x20000;RmDisableMmuInvalidate=1",
+        ));
         let mut arch =
             pf_software::ArchitectureRegistry::<1>::new(NonZeroU64::new(0x24030000).unwrap());
         let architecture = arch
@@ -100,7 +99,7 @@ fn actual_linux_base_lookup_and_mandatory_nbsi_keep_source_status_and_owners() {
         parent.attach_system_os(reference.logical_base()).unwrap();
         let mut base = registry::LinuxRegistry::open(&parent, reference)
             .unwrap_or_else(|_| panic!("registry"));
-        assert!(fixture_registry_allocations() > 0);
+        assert!(registry_native::host::live() > 0);
         assert_eq!(sys.close(), Err(-16));
         {
             let mut bytes = [0xa5; 32];
@@ -208,11 +207,11 @@ fn actual_linux_base_lookup_and_mandatory_nbsi_keep_source_status_and_owners() {
             assert!(!complete.missing_nbsi());
         }
         assert!(base.close().is_err());
-        assert!(fixture_registry_allocations() > 0);
+        assert!(registry_native::host::live() > 0);
         assert_eq!(sys.close(), Err(-11));
         fixture_process(true);
         base.close().unwrap();
-        assert_eq!(fixture_registry_allocations(), 0);
+        assert_eq!(registry_native::host::live(), 0);
         let mut mmu = mmu_init::MmuInitialization::prepare_prefix(&parent).unwrap();
         mmu.attach_system_os(&parent, sys.reference().unwrap())
             .unwrap_or_else(|_| panic!("SYS link"));
@@ -233,10 +232,10 @@ fn actual_linux_base_lookup_and_mandatory_nbsi_keep_source_status_and_owners() {
         assert_eq!(mmu.configured_big_page(), None);
         fixture_process(false);
         assert!(mmu.close().is_err());
-        assert!(fixture_registry_allocations() > 0);
+        assert!(registry_native::host::live() > 0);
         fixture_process(true);
         mmu.close().unwrap();
-        assert_eq!(fixture_registry_allocations(), 0);
+        assert_eq!(registry_native::host::live(), 0);
         let mut platform =
             system_platform::SystemPlatform::construct(NonZeroU64::new(0x61000000).unwrap())
                 .unwrap();
@@ -310,19 +309,19 @@ fn actual_linux_base_lookup_and_mandatory_nbsi_keep_source_status_and_owners() {
         mmu.close().unwrap();
         drop(nbsi);
         platform.close().unwrap();
-        assert_eq!(fixture_registry_allocations(), 0);
+        assert_eq!(registry_native::host::live(), 0);
         // All individual C allocation-failure boundaries must unwind the open copy.
         for fail in 1..=8 {
-            fixture_registry_failure(fail);
+            registry_native::host::fail_at(fail);
             let reference = sys.reference().unwrap();
             match registry::LinuxRegistry::open(&parent, reference) {
                 Ok(mut owner) => owner.close().unwrap(),
                 Err(mut failure) => failure.owner.close().unwrap(),
             }
-            assert_eq!(fixture_registry_allocations(), 0);
+            assert_eq!(registry_native::host::live(), 0);
         }
-        fixture_registry_failure(0);
-        fixture_registry_parameters(core::ptr::null());
+        registry_native::host::fail_at(0);
+        registry_native::host::set_options(None);
         parent.close().unwrap();
         sys.close().unwrap();
         arch.close().unwrap();

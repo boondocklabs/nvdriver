@@ -1,4 +1,10 @@
 #![allow(dead_code)]
+#[path = "../../kernel-open/nvidia/registry_native.rs"]
+mod registry_native;
+#[path = "../software-manager/host_lock.rs"]
+mod host_lock;
+#[path = "../thread-state/host.rs"]
+mod thread_host;
 #[path = "../../src/nvidia/kernel/device_software.rs"]
 mod device_software;
 #[path = "../../src/nvidia/kernel/dma.rs"]

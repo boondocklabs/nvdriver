@@ -87,6 +87,14 @@ The existing `tools/build_compat32_probe.py` entry point uses the
 The old and new binaries passed the same five software control cases in
 Acer’s MSI and INTx guests, both with and without a translating IOMMU.
 
+The host registry suites run the production registry code from
+`kernel-open/nvidia/registry_native.rs` with a Rust allocation and failure
+injection fixture in `tests/registry/host.rs`. The former C registry adapter
+and its host wrappers were removed. Rust fixtures in `tests/software-manager/`,
+`tests/thread-state/`, and `tests/dma-mock/` now provide the software-manager
+lock, thread identity, clock strap and timer MMIO, and GPU registry lock.
+The clock and timer ownership suites still link the shared C DMA simulator.
+
 On Acer, the main, DRM, modeset, and peermem modules have Rust
 implementations for all 29 of their original C build inputs.
 

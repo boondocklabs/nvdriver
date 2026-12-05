@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 #[path = "../../src/nvidia/kernel/clock_store.rs"]
 mod clock_store;
+mod clock_store_host;
 #[path = "../../src/nvidia/kernel/dma.rs"]
 mod dma;
 #[path = "../../src/nvidia/kernel/gpu.rs"]
@@ -24,11 +25,6 @@ unsafe extern "C" {
     fn fixture_pci_create() -> *mut c_void;
     fn fixture_pci_close(pci: *mut c_void) -> i32;
     fn fixture_module_pins() -> u32;
-    fn fixture_clock_reads() -> u32;
-    fn fixture_clock_allocations() -> usize;
-    fn fixture_clock_process(allowed: bool);
-    fn fixture_clock_fail_after(count: u32);
-    fn fixture_clock_reset(strap: u32);
 }
 static LOCKED: AtomicU32 = AtomicU32::new(0);
 static DESTROYED: AtomicU32 = AtomicU32::new(0);
@@ -388,7 +384,7 @@ unsafe fn adopt(
 fn kernel_clock_owned_storage_real_gpu_leases_operation_guards_resume_failures_and_cleanup() {
     unsafe {
         let vector = &REGISTRY_VECTORS[18];
-        fixture_clock_reset(vector.seed.wrapping_mul(0x9e3779b9));
+        clock_store_host::reset(vector.seed.wrapping_mul(0x9e3779b9));
         let (raw, lease, pci) = prepare();
         let mut store = adopt(lease, pci, vector, false).unwrap_or_else(|_| panic!("adopt"));
         assert_eq!(
@@ -403,7 +399,7 @@ fn kernel_clock_owned_storage_real_gpu_leases_operation_guards_resume_failures_a
             store.inspect(|memory| memory.load(FUSE + 0x100, 64)),
             Err(clock_store::Error::Binding(NvStatus::NOT_SUPPORTED))
         );
-        assert!(fixture_clock_allocations() > 0);
+        assert!(clock_store_host::allocations() > 0);
         assert_eq!(fixture_module_pins(), 1);
         store.initialize().unwrap();
         let first = store
@@ -417,31 +413,31 @@ fn kernel_clock_owned_storage_real_gpu_leases_operation_guards_resume_failures_a
             })
             .unwrap();
         assert_eq!(first, vector.hashes[0]);
-        assert_eq!(fixture_clock_reads(), 1);
+        assert_eq!(clock_store_host::reads(), 1);
         assert_eq!(LOCKED.load(Ordering::SeqCst), 0);
         store.initialize().unwrap();
         store.reset().unwrap();
-        assert_eq!(fixture_clock_reads(), 1);
+        assert_eq!(clock_store_host::reads(), 1);
         assert_eq!(store.failed(), None);
         assert!(!(*raw).hardware_ready());
-        fixture_clock_process(false);
+        clock_store_host::set_process(false);
         assert_eq!(store.close(), Err(-11));
         assert_eq!(fixture_module_pins(), 1);
-        fixture_clock_process(true);
+        clock_store_host::set_process(true);
         gpu::nv_rs_gpu_mark_removed(raw);
         gpu::nv_rs_gpu_release_driver(raw);
-        let reads = fixture_clock_reads();
+        let reads = clock_store_host::reads();
         assert_eq!(store.initialize(), Err(clock_store::Error::Transport(-19)));
-        assert_eq!(fixture_clock_reads(), reads);
+        assert_eq!(clock_store_host::reads(), reads);
         assert_eq!(DESTROYED.load(Ordering::SeqCst), 0);
         store.close().unwrap();
-        assert_eq!(fixture_clock_allocations(), 0);
+        assert_eq!(clock_store_host::allocations(), 0);
         assert_eq!(fixture_module_pins(), 0);
         assert_eq!(DESTROYED.load(Ordering::SeqCst), 1);
         // All retained original parent cases also pass through typed encoding
         // and the production kernel owner. Input padding is A7 and unavailable.
         for vector in REGISTRY_VECTORS {
-            fixture_clock_reset(vector.seed.wrapping_mul(0x9e3779b9));
+            clock_store_host::reset(vector.seed.wrapping_mul(0x9e3779b9));
             let (raw, lease, pci) = prepare();
             let mut store =
                 adopt(lease, pci, vector, false).unwrap_or_else(|_| panic!("typed adopt"));
@@ -457,44 +453,44 @@ fn kernel_clock_owned_storage_real_gpu_leases_operation_guards_resume_failures_a
                 .unwrap();
             assert_eq!(hash, vector.hashes[0]);
             store.reset().unwrap();
-            assert_eq!(fixture_clock_reads(), 1);
+            assert_eq!(clock_store_host::reads(), 1);
             store.close().unwrap();
             gpu::nv_rs_gpu_mark_removed(raw);
             gpu::nv_rs_gpu_release_driver(raw);
-            assert_eq!(fixture_clock_allocations(), 0);
+            assert_eq!(clock_store_host::allocations(), 0);
             assert_eq!(fixture_module_pins(), 0);
         }
         // Every partial CPU allocation is still owned by the returned failure and
         // releases before the GPU/module pin; no callback/input borrow escapes.
         for allocation in 1..=18 {
             let (raw, lease, pci) = prepare();
-            fixture_clock_fail_after(allocation);
+            clock_store_host::fail_after(allocation);
             let failure = adopt(lease, pci, vector, false)
                 .err()
                 .expect("allocation failure");
             assert_eq!(failure.error, -12);
             drop(failure);
-            fixture_clock_fail_after(0);
-            assert_eq!(fixture_clock_allocations(), 0);
+            clock_store_host::fail_after(0);
+            assert_eq!(clock_store_host::allocations(), 0);
             assert_eq!(fixture_module_pins(), 0);
             gpu::nv_rs_gpu_mark_removed(raw);
             gpu::nv_rs_gpu_release_driver(raw);
         }
         let (raw, lease, pci) = prepare();
-        fixture_clock_reset(0);
+        clock_store_host::reset(0);
         let mut store = adopt(lease, pci, vector, true).unwrap_or_else(|_| panic!("adopt"));
         assert!(store.initialize().is_err());
         assert_eq!(
             store.inspect(|memory| memory.load(CLOCK + 0x8a0, 64)),
             Ok(0)
         );
-        let reads = fixture_clock_reads();
+        let reads = clock_store_host::reads();
         assert!(store.initialize().is_err());
-        assert_eq!(fixture_clock_reads(), reads);
+        assert_eq!(clock_store_host::reads(), reads);
         store.close().unwrap();
         gpu::nv_rs_gpu_mark_removed(raw);
         gpu::nv_rs_gpu_release_driver(raw);
-        assert_eq!(fixture_clock_allocations(), 0);
+        assert_eq!(clock_store_host::allocations(), 0);
         assert_eq!(fixture_module_pins(), 0);
         assert_eq!(
             PROVIDERS_DROPPED.load(Ordering::SeqCst),

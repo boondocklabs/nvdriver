@@ -3,106 +3,83 @@
 //! Driver registry storage and load-time module options.
 
 use core::{alloc::Layout, ffi::c_void, ptr};
-use kernel::{
-    alloc::{allocator::Kmalloc, flags::GFP_KERNEL, Allocator, KBox, NumaNode},
-    bindings,
-    ffi::c_char,
-};
 
-unsafe extern "C" {
-    fn nv_rs_clock_store_process_context() -> bool;
-}
+#[cfg(nv_rs_registry_host)]
+use core::ffi::c_char;
+#[cfg(not(nv_rs_registry_host))]
+use kernel::ffi::c_char;
 
-static mut GLOBAL_OPTIONS: *mut c_char = ptr::null_mut();
-static mut DEVICE_OPTIONS: *mut c_char = ptr::null_mut();
-static mut ENABLE_MSI: u32 = 1;
+#[cfg(not(nv_rs_registry_host))]
+#[path = "registry_params.rs"]
+mod params;
 
-macro_rules! param_metadata {
-    ($id:ident, $entry:literal) => {
-        #[used(compiler)]
-        #[link_section = ".modinfo"]
-        static $id: [u8; concat!($entry, "\0").len()] = {
-            let bytes = concat!($entry, "\0").as_bytes();
-            // SAFETY: The source has exactly the array length in this declaration.
-            unsafe { *bytes.as_ptr().cast() }
-        };
+#[cfg(not(nv_rs_registry_host))]
+pub use params::nv_rs_registry_msi_options;
+
+#[cfg(nv_rs_registry_host)]
+#[path = "../../tests/registry/host.rs"]
+pub(crate) mod host;
+
+#[cfg(not(nv_rs_registry_host))]
+mod backend {
+    use core::{alloc::Layout, ptr::NonNull};
+    use kernel::{
+        alloc::{allocator::Kmalloc, flags::GFP_KERNEL, Allocator, NumaNode},
+        bindings,
+        ffi::c_char,
     };
+
+    pub(super) const EINVAL: i32 = -(bindings::EINVAL as i32);
+    pub(super) const ENOMEM: i32 = -(bindings::ENOMEM as i32);
+    pub(super) const EWOULDBLOCK: i32 = -(bindings::EWOULDBLOCK as i32);
+
+    pub(super) fn alloc(layout: Layout) -> Option<NonNull<u8>> {
+        Kmalloc::alloc(layout, GFP_KERNEL, NumaNode::NO_NODE)
+            .ok()
+            .map(NonNull::cast)
+    }
+
+    pub(super) unsafe fn free(data: *mut u8) {
+        unsafe { bindings::kfree(data.cast()) };
+    }
+
+    pub(super) unsafe fn duplicate(key: *const c_char) -> *mut u8 {
+        unsafe { bindings::kstrdup(key, bindings::GFP_KERNEL) }.cast()
+    }
+
+    pub(super) unsafe fn key_matches(left: *const c_char, right: *const c_char) -> bool {
+        unsafe { bindings::strcasecmp(left, right) == 0 }
+    }
+
+    pub(super) fn options() -> *const c_char {
+        super::params::options()
+    }
+
+    pub(super) fn process_context() -> bool {
+        unsafe { nv_rs_clock_store_process_context() }
+    }
+
+    unsafe extern "C" {
+        fn nv_rs_clock_store_process_context() -> bool;
+    }
 }
 
-// The module parameter C ABI provides charp ownership, both aliases for the
-// global option, and the previous read-only sysfs permissions.
-macro_rules! registry_param {
-    ($id:ident, $name:literal, $ops:ident, $storage:ident) => {
-        #[used(compiler)]
-        #[link_section = "__param"]
-        static $id: kernel::module_param::KernelParam =
-            kernel::module_param::KernelParam::new(bindings::kernel_param {
-                name: concat!($name, "\0").as_ptr().cast(),
-                mod_: &raw mut bindings::__this_module,
-                ops: &raw const bindings::$ops,
-                perm: 0o400,
-                level: -1,
-                flags: 0,
-                __bindgen_anon_1: bindings::kernel_param__bindgen_ty_1 {
-                    arg: (&raw mut $storage).cast(),
-                },
-            });
-    };
+use backend::{process_context, EINVAL, ENOMEM, EWOULDBLOCK};
+#[cfg(nv_rs_registry_host)]
+use host as backend;
+
+fn allocate<T>(value: T) -> Option<*mut T> {
+    let storage = backend::alloc(Layout::new::<T>())?.cast::<T>().as_ptr();
+    // The allocator supplies aligned, uninitialized storage for this value.
+    unsafe { storage.write(value) };
+    Some(storage)
 }
 
-registry_param!(
-    PARAM_GLOBAL,
-    "registry_dwords",
-    param_ops_charp,
-    GLOBAL_OPTIONS
-);
-registry_param!(
-    PARAM_GLOBAL_ALIAS,
-    "NVreg_RegistryDwords",
-    param_ops_charp,
-    GLOBAL_OPTIONS
-);
-registry_param!(
-    PARAM_PER_DEVICE,
-    "NVreg_RegistryDwordsPerDevice",
-    param_ops_charp,
-    DEVICE_OPTIONS
-);
-registry_param!(PARAM_MSI, "NVreg_EnableMSI", param_ops_uint, ENABLE_MSI);
-param_metadata!(TYPE_GLOBAL, "parmtype=registry_dwords:charp");
-param_metadata!(TYPE_GLOBAL_ALIAS, "parmtype=NVreg_RegistryDwords:charp");
-param_metadata!(
-    TYPE_PER_DEVICE,
-    "parmtype=NVreg_RegistryDwordsPerDevice:charp"
-);
-param_metadata!(TYPE_MSI, "parmtype=NVreg_EnableMSI:uint");
-param_metadata!(
-    DESC_GLOBAL,
-    "parm=registry_dwords:Global registry DWORD configuration key=value;key=value"
-);
-param_metadata!(DESC_PER_DEVICE, "parm=NVreg_RegistryDwordsPerDevice:Per-PCI-function EnableMSI override for cold interrupt selection");
-param_metadata!(
-    DESC_MSI,
-    "parm=NVreg_EnableMSI:Default cold interrupt policy (1 enables MSI/MSI-X selection)"
-);
-
-/// Borrow the load-time MSI parameters for a live driver call.
-/// # Safety
-/// Non-null outputs must be writable. Returned strings are module-owned.
-#[no_mangle]
-pub unsafe extern "C" fn nv_rs_registry_msi_options(
-    global: *mut *const c_char,
-    per_device: *mut *const c_char,
-) -> u32 {
-    // These parameters are read-only after the module loader finishes.
+unsafe fn release<T>(storage: *mut T) {
+    // The caller transfers ownership of a live allocation from allocate.
     unsafe {
-        if !global.is_null() {
-            global.write(GLOBAL_OPTIONS);
-        }
-        if !per_device.is_null() {
-            per_device.write(DEVICE_OPTIONS);
-        }
-        ENABLE_MSI
+        ptr::drop_in_place(storage);
+        backend::free(storage.cast());
     }
 }
 
@@ -121,22 +98,21 @@ impl Buffer {
             return Some(Self(ptr::null_mut()));
         }
         let layout = Layout::from_size_align(size, 1).ok()?;
-        let storage = Kmalloc::alloc(layout, GFP_KERNEL, NumaNode::NO_NODE).ok()?;
-        let dst = storage.as_ptr().cast::<u8>();
+        let dst = backend::alloc(layout)?.as_ptr();
         // The caller guarantees readable input for size bytes.
         unsafe { ptr::copy_nonoverlapping(data.cast(), dst, size) };
         Some(Self(dst))
     }
 
     unsafe fn duplicate(key: *const c_char) -> Option<Self> {
-        let copy = unsafe { bindings::kstrdup(key, bindings::GFP_KERNEL) };
-        (!copy.is_null()).then_some(Self(copy.cast()))
+        let copy = unsafe { backend::duplicate(key) };
+        (!copy.is_null()).then_some(Self(copy))
     }
 }
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        unsafe { bindings::kfree(self.0.cast()) };
+        unsafe { backend::free(self.0) };
     }
 }
 
@@ -159,8 +135,9 @@ impl Drop for Registry {
         for mut current in [self.global, self.local] {
             while !current.is_null() {
                 // The registry exclusively owns the chain. Reclaim it iteratively.
-                let entry = unsafe { KBox::from_raw(current) };
-                current = entry.next;
+                let next = unsafe { (*current).next };
+                unsafe { release(current) };
+                current = next;
             }
         }
     }
@@ -169,7 +146,7 @@ impl Drop for Registry {
 unsafe fn find(mut entry: *mut Entry, key: *const c_char, kind: u32) -> *mut Entry {
     while !entry.is_null() {
         let node = unsafe { &*entry };
-        if node.kind == kind && unsafe { bindings::strcasecmp(node.key.0.cast(), key) } == 0 {
+        if node.kind == kind && unsafe { backend::key_matches(node.key.0.cast(), key) } {
             break;
         }
         entry = node.next;
@@ -196,7 +173,7 @@ impl Registry {
         size: usize,
     ) -> i32 {
         let Some(data) = (unsafe { Buffer::copy(input, size) }) else {
-            return -(bindings::ENOMEM as i32);
+            return ENOMEM;
         };
         let list = if local {
             &mut self.local
@@ -212,33 +189,26 @@ impl Registry {
             return 0;
         }
         let Some(key) = (unsafe { Buffer::duplicate(key) }) else {
-            return -(bindings::ENOMEM as i32);
+            return ENOMEM;
         };
-        let Ok(entry) = KBox::new(
-            Entry {
-                next: *list,
-                key,
-                kind,
-                size,
-                data,
-            },
-            GFP_KERNEL,
-        ) else {
-            return -(bindings::ENOMEM as i32);
+        let Some(entry) = allocate(Entry {
+            next: *list,
+            key,
+            kind,
+            size,
+            data,
+        }) else {
+            return ENOMEM;
         };
-        *list = KBox::into_raw(entry);
+        *list = entry;
         0
     }
-}
-
-fn process_context() -> bool {
-    unsafe { nv_rs_clock_store_process_context() }
 }
 
 /// Store an entry. Callers serialize registry mutation and close.
 /// # Safety
 /// Non-null context and C string pointers must be live. Input covers size bytes.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_registry_write(
     context: *mut c_void,
     local: bool,
@@ -254,10 +224,10 @@ pub unsafe extern "C" fn nv_rs_registry_write(
         || (kind == DWORD && size != 4)
         || (kind == STRING && size > u32::MAX as usize)
     {
-        return -(bindings::EINVAL as i32);
+        return EINVAL;
     }
     if !process_context() {
-        return -(bindings::EWOULDBLOCK as i32);
+        return EWOULDBLOCK;
     }
     unsafe { (&mut *context.cast::<Registry>()).store(local, key, kind, data, size) }
 }
@@ -265,7 +235,7 @@ pub unsafe extern "C" fn nv_rs_registry_write(
 /// Read a DWORD with local-first, then binary fallback lookup.
 /// # Safety
 /// A non-null registry and key must be live. Non-null outputs must be writable.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_registry_read(
     context: *const c_void,
     key: *const c_char,
@@ -273,10 +243,10 @@ pub unsafe extern "C" fn nv_rs_registry_read(
     value: *mut u32,
 ) -> i32 {
     if context.is_null() || status.is_null() {
-        return -(bindings::EINVAL as i32);
+        return EINVAL;
     }
     if !process_context() {
-        return -(bindings::EWOULDBLOCK as i32);
+        return EWOULDBLOCK;
     }
     if key.is_null() || value.is_null() {
         unsafe { status.write(INVALID_ARGUMENT) };
@@ -302,7 +272,7 @@ pub unsafe extern "C" fn nv_rs_registry_read(
 /// # Safety
 /// A non-null registry and key must be live. Non-null outputs must be writable
 /// and the buffer must cover at least one byte and the requested extent.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_registry_read_string(
     context: *const c_void,
     key: *const c_char,
@@ -311,10 +281,10 @@ pub unsafe extern "C" fn nv_rs_registry_read_string(
     bytes: *mut u32,
 ) -> i32 {
     if context.is_null() || status.is_null() {
-        return -(bindings::EINVAL as i32);
+        return EINVAL;
     }
     if !process_context() {
-        return -(bindings::EWOULDBLOCK as i32);
+        return EWOULDBLOCK;
     }
     if key.is_null() || buffer.is_null() || bytes.is_null() {
         unsafe { status.write(INVALID_ARGUMENT) };
@@ -346,15 +316,15 @@ pub unsafe extern "C" fn nv_rs_registry_read_string(
 /// Release one registry and its entries.
 /// # Safety
 /// A non-null pointer must be an exclusively owned registry from open.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_registry_close(context: *mut c_void) -> i32 {
     if context.is_null() {
         return 0;
     }
     if !process_context() {
-        return -(bindings::EWOULDBLOCK as i32);
+        return EWOULDBLOCK;
     }
-    unsafe { drop(KBox::from_raw(context.cast::<Registry>())) };
+    unsafe { release(context.cast::<Registry>()) };
     0
 }
 
@@ -392,7 +362,7 @@ unsafe fn load_options(registry: &mut Registry, options: *const c_char) -> i32 {
         return 0;
     }
     let Some(text) = (unsafe { Buffer::duplicate(options) }) else {
-        return -(bindings::ENOMEM as i32);
+        return ENOMEM;
     };
     // Normalize the private copy in place, then split on semicolons. Linux
     // isspace covers the five contiguous ASCII whitespace bytes and space.
@@ -448,22 +418,23 @@ unsafe fn load_options(registry: &mut Registry, options: *const c_char) -> i32 {
 /// Create a registry initialized from the module's global options.
 /// # Safety
 /// A non-null output pointer must be writable.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_registry_open(out: *mut *mut c_void) -> i32 {
     if out.is_null() {
-        return -(bindings::EINVAL as i32);
+        return EINVAL;
     }
     unsafe { out.write(ptr::null_mut()) };
     if !process_context() {
-        return -(bindings::EWOULDBLOCK as i32);
+        return EWOULDBLOCK;
     }
-    let Ok(mut registry) = KBox::new(Registry::default(), GFP_KERNEL) else {
-        return -(bindings::ENOMEM as i32);
+    let Some(registry) = allocate(Registry::default()) else {
+        return ENOMEM;
     };
-    let error = unsafe { load_options(&mut registry, GLOBAL_OPTIONS) };
+    let error = unsafe { load_options(&mut *registry, backend::options()) };
     if error != 0 {
+        unsafe { release(registry) };
         return error;
     }
-    unsafe { out.write(KBox::into_raw(registry).cast()) };
+    unsafe { out.write(registry.cast()) };
     0
 }

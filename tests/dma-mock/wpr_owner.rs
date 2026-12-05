@@ -1,4 +1,6 @@
 #![allow(dead_code)]
+#[path = "../../kernel-open/nvidia/registry_native.rs"]
+mod registry_native;
 include!("ffi.rs");
 #[path = "../../src/nvidia/kernel/wpr_shadow.rs"]
 mod native_shadow;
@@ -11,8 +13,6 @@ fn actual_native_registry_policy_and_same_guard_pramin_shadow_copy() {
         wpr_shadow::{self, CpuCopyIo, Region},
     };
     unsafe extern "C" {
-        fn fixture_native_registry_options(value: *const core::ffi::c_char);
-        fn fixture_native_registry_process(value: bool);
         fn fixture_vram_enable(scrub: bool);
         fn fixture_vram_disable();
         fn fixture_vram_word(address: u64) -> u32;
@@ -48,7 +48,7 @@ fn actual_native_registry_policy_and_same_guard_pramin_shadow_copy() {
             (c"RMAcrUseCeForShadowCopy=1", 1),
             (c"RMAcrUseCeForShadowCopy=0", 2),
         ] {
-            fixture_native_registry_options(options.as_ptr());
+            registry_native::host::set_options(Some(options));
             let result = native_shadow::NativeCpuPolicy::read(lease.try_clone().unwrap());
             match kind {
                 0 => {
@@ -67,14 +67,14 @@ fn actual_native_registry_policy_and_same_guard_pramin_shadow_copy() {
                 _ => {
                     let mut policy = result.unwrap_or_else(|_| panic!("policy0"));
                     assert_eq!(policy.value(), Ok(0));
-                    fixture_native_registry_process(false);
+                    registry_native::host::override_process(false);
                     assert_eq!(policy.close(), Err(native_shadow::Error::Kernel(-11)));
-                    fixture_native_registry_process(true);
+                    registry_native::host::override_process(true);
                     policy.close().unwrap();
                 }
             }
         }
-        fixture_native_registry_options(c"RMAcrUseCeForShadowCopy=0".as_ptr());
+        registry_native::host::set_options(Some(c"RMAcrUseCeForShadowCopy=0"));
         let mut policy = native_shadow::NativeCpuPolicy::read(lease.try_clone().unwrap())
             .unwrap_or_else(|_| panic!("real config"));
         let mut owner = vram::VramOwner::prepare_after_memory_init(lease.try_clone().unwrap())
@@ -165,6 +165,6 @@ fn actual_native_registry_policy_and_same_guard_pramin_shadow_copy() {
         kernel_gpu::nv_rs_gpu_release_driver(gpu);
         assert_eq!(destroyed.load(Ordering::Relaxed), 1);
         assert_eq!(closed.load(Ordering::Acquire), 0);
-        fixture_native_registry_options(core::ptr::null());
+        registry_native::host::set_options(None);
     }
 }

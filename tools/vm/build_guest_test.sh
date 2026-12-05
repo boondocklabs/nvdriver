@@ -14,7 +14,7 @@ cp "$ROOT/kernel-open/nvidia/thread_state_native.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/gsp_native.rs" "$ROOT/kernel-open/nvidia/gsp_acpi.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/dma_adapter.h" "$ROOT/kernel-open/nvidia/dma_native.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/irq_adapter.h" "$ROOT/kernel-open/nvidia/irq_native.rs" "$OUT/"
-cp "$ROOT/kernel-open/nvidia/registry_adapter.h" "$ROOT/kernel-open/nvidia/registry_native.rs" "$OUT/"
+cp "$ROOT/kernel-open/nvidia/registry_adapter.h" "$ROOT/kernel-open/nvidia/registry_native.rs" "$ROOT/kernel-open/nvidia/registry_params.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/nano_timer_adapter.h" "$ROOT/kernel-open/nvidia/nano_timer_native.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/event_work_adapter.h" "$ROOT/kernel-open/nvidia/event_work_native.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/software_manager_adapter.h" "$ROOT/kernel-open/nvidia/software_manager_native.rs" "$OUT/"
@@ -95,6 +95,7 @@ RUSTFLAGS_gpu_owner_native.o += --cfg nv_rs_owner_edu --check-cfg='cfg(nv_rs_own
 RUSTFLAGS_uvm_page_native.o += $(NV_RS_PAGE_LAYOUT_RUST_FLAGS) --check-cfg='cfg(CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP, CONFIG_DEBUG_PAGE_REF, CONFIG_DEBUG_VM, CONFIG_DEBUG_VIRTUAL, CONFIG_DEBUG_BUGVERBOSE, CONFIG_GENERIC_BUG, CONFIG_JUMP_LABEL)'
 RUSTFLAGS_pci_adapter_native.o += $(NV_RS_PCI_RUST_FLAGS) --cfg nv_rs_pci_edu --check-cfg='cfg(CONFIG_ACPI)'
 RUSTFLAGS_gsp_native.o += --cfg nv_rs_gsp_edu --check-cfg='cfg(nv_rs_gsp_edu, CONFIG_X86_5LEVEL)'
+RUSTFLAGS_registry_native.o += --check-cfg='cfg(nv_rs_registry_host)'
 RUSTFLAGS_edu_pci_memory.o += --check-cfg='cfg(CONFIG_NEED_SG_DMA_LENGTH)'
 RUSTFLAGS_edu_uvm_ledger.o += --check-cfg='cfg(CONFIG_DEBUG_VIRTUAL)'
 RUSTFLAGS_edu_rmapi_memory.o += --check-cfg='cfg(nv_rs_vm_sync_fput, CONFIG_PCI_DOMAINS)'

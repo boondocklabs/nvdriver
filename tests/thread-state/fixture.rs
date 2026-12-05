@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+mod host;
 #[path = "../../src/nvidia/kernel/thread.rs"]
 mod thread;
 #[path = "../../src/nvidia/kernel/thread_state.rs"]

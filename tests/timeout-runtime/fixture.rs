@@ -1,22 +1,26 @@
 #![allow(dead_code)]
+#[path = "../pf-software/cpu_fixture.rs"]
+mod cpu_fixture;
 #[path = "../../src/nvidia/kernel/hypervisor.rs"]
 mod hypervisor;
 #[path = "../../src/nvidia/kernel/pf_software.rs"]
 mod pf_software;
 #[path = "../../src/nvidia/kernel/registry.rs"]
 mod registry;
+#[path = "../../kernel-open/nvidia/registry_native.rs"]
+mod registry_native;
 #[path = "../../src/nvidia/kernel/system_os.rs"]
 mod system_os;
 #[path = "../../src/nvidia/kernel/system_platform.rs"]
 mod system_platform;
 #[path = "../../src/nvidia/kernel/thread.rs"]
 mod thread;
+#[path = "../thread-state/host.rs"]
+mod thread_host;
 #[path = "../../src/nvidia/kernel/thread_state.rs"]
 mod thread_state;
 #[path = "../../src/nvidia/kernel/timeout_runtime.rs"]
 mod timeout_runtime;
-#[path = "../pf-software/cpu_fixture.rs"]
-mod cpu_fixture;
 
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
@@ -29,7 +33,6 @@ use std::num::{NonZeroU32, NonZeroU64};
 static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 unsafe extern "C" {
     fn fixture_timeout_word(offset: usize, bytes: usize) -> u64;
-    fn fixture_registry_options(options: *const core::ffi::c_char);
     fn fixture_context(pid: u64, cpu: u32, context: u32, flags: u32);
     fn fixture_live() -> u32;
     fn fixture_process(value: bool);
@@ -282,7 +285,7 @@ fn reset_clock_failure_retains_actual_config_and_owner() {
 fn actual_named_base_then_owned_nbsi_prefix_without_missing_provider_default() {
     let _lock = LOCK.lock().unwrap();
     with_parent(|parent| unsafe {
-        fixture_registry_options(c"RmDefaultTimeout=19".as_ptr());
+        registry_native::host::set_options(Some(c"RmDefaultTimeout=19"));
         let mut sys = system_os::SystemOs::construct(NonZeroU64::new(0x60000000).unwrap()).unwrap();
         parent
             .attach_system_os(sys.reference().unwrap().logical_base())
@@ -332,7 +335,7 @@ fn actual_named_base_then_owned_nbsi_prefix_without_missing_provider_default() {
         drop(nbsi);
         platform.close().unwrap();
         sys.close().unwrap();
-        fixture_registry_options(core::ptr::null());
+        registry_native::host::set_options(None);
     });
 }
 struct Log {
@@ -377,7 +380,7 @@ fn canonical_registry_checkpoints_zero_override_and_assert_mutation_are_real() {
     let _lock = LOCK.lock().unwrap();
     for fail in [false, true] {
         with_parent(|parent| unsafe {
-            fixture_registry_options(c"RmOverrideInternalTimeoutsMs=0x80000000;RmDefaultTimeout=99;RmDefaultTimeoutFlags=999;RmThreadStateSetupFlags=0x83".as_ptr());
+            registry_native::host::set_options(Some(c"RmOverrideInternalTimeoutsMs=0x80000000;RmDefaultTimeout=99;RmDefaultTimeoutFlags=999;RmThreadStateSetupFlags=0x83"));
             let mut sys =
                 system_os::SystemOs::construct(NonZeroU64::new(0x60000000).unwrap()).unwrap();
             parent
@@ -436,7 +439,7 @@ fn canonical_registry_checkpoints_zero_override_and_assert_mutation_are_real() {
             drop(nbsi);
             platform.close().unwrap();
             sys.close().unwrap();
-            fixture_registry_options(core::ptr::null());
+            registry_native::host::set_options(None);
         });
     }
 }
@@ -503,7 +506,7 @@ fn persistent_failure_survives_distinct_operation_and_identity_scopes() {
 fn pending_database_publication_failure_survives_operation_drop() {
     let _lock = LOCK.lock().unwrap();
     with_parent(|parent| unsafe {
-        fixture_registry_options(c"RmThreadStateSetupFlags=0x80000087".as_ptr());
+        registry_native::host::set_options(Some(c"RmThreadStateSetupFlags=0x80000087"));
         let mut sys = system_os::SystemOs::construct(NonZeroU64::new(0x60000000).unwrap()).unwrap();
         parent
             .attach_system_os(sys.reference().unwrap().logical_base())
@@ -584,7 +587,7 @@ fn pending_database_publication_failure_survives_operation_drop() {
         drop(nbsi);
         platform.close().unwrap();
         sys.close().unwrap();
-        fixture_registry_options(core::ptr::null());
+        registry_native::host::set_options(None);
     });
 }
 

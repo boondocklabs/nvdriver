@@ -3,6 +3,7 @@
 mod dma;
 #[path = "../../src/nvidia/kernel/gpu.rs"]
 mod gpu;
+mod gpu_registry_host;
 #[path = "../../src/nvidia/kernel/gpu_registry.rs"]
 mod registry;
 use core::{ffi::c_void, mem::MaybeUninit, ptr};

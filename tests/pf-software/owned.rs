@@ -5,6 +5,8 @@ mod mmu_init;
 mod pf_software;
 #[path = "../../src/nvidia/kernel/registry.rs"]
 mod registry;
+#[path = "../../kernel-open/nvidia/registry_native.rs"]
+mod registry_native;
 #[path = "../../src/nvidia/kernel/system_os.rs"]
 mod system_os;
 #[path = "../../src/nvidia/kernel/wpr_policy.rs"]
@@ -358,9 +360,6 @@ fn actual_named_registry_zero_is_required_for_cpu_shadow_policy() {
     unsafe {
         fixture_process(true);
         fixture_failure(0);
-        unsafe extern "C" {
-            fn fixture_registry_options(options: *const core::ffi::c_char);
-        }
         let mut architectures =
             pf_software::ArchitectureRegistry::<1>::new(NonZeroU64::new(0x24030000).unwrap());
         let mut sys = system_os::SystemOs::construct(NonZeroU64::new(0x60000000).unwrap()).unwrap();
@@ -380,7 +379,7 @@ fn actual_named_registry_zero_is_required_for_cpu_shadow_policy() {
             (c"RMAcrUseCeForShadowCopy=1", 2),
             (c"RMAcrUseCeForShadowCopy=256", 1),
         ] {
-            fixture_registry_options(options.as_ptr());
+            registry_native::host::set_options(Some(options));
             let mut registry = registry::LinuxRegistry::open(&parent, sys.reference().unwrap())
                 .unwrap_or_else(|_| panic!("registry"));
             let result = wpr_policy::CpuShadowPolicy::read(&mut registry, &parent);
@@ -403,7 +402,7 @@ fn actual_named_registry_zero_is_required_for_cpu_shadow_policy() {
             assert_eq!(registry.last_base_status(), None);
             registry.close().unwrap();
         }
-        fixture_registry_options(core::ptr::null());
+        registry_native::host::set_options(None);
         parent.close().unwrap();
         sys.close().unwrap();
         architectures.close().unwrap();
