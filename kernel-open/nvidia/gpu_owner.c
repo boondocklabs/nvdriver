@@ -168,6 +168,11 @@ module_param(gp100_pwr_cap, uint, 0400);
 MODULE_PARM_DESC(gp100_pwr_cap, "Tesla P100 with the card's built-in clock plan and gp100_pmgr's power reading only: 1 = keep the power limit nvidia-smi -pl sets (when below the 250 W default) on the host, through the application clock limit's own checked moves: the mean of the last 5 one-second readings above the limit lowers the highest clock point one point at a time (at most once per 5 s after the card arrived), never below 797 MHz (held there with one warning if the limit cannot be met) and never above the point -ac or the plan allows; 10 W below the limit for 20 s (120 s back into the point last left for being over) raises it one point; no reading for 3 s holds the point (never raised, one warning); -pl back to 250 W releases it. No register, voltage or power limit is written for it. 0 = the limit is stored and reported only (default: 0)");
 unsigned int nv_rs_gp100_pwr_cap(void) { return gp100_pwr_cap; }
 
+static unsigned int gp100_util;
+module_param(gp100_util, uint, 0400);
+MODULE_PARM_DESC(gp100_util, "Tesla P100 with the card's built-in clock plan only, and not with the perfmon INIT (gp100_pmu_step bit 256): 1 = utilization.gpu from the PMU's hardware idle counters, read by the host once a second (GR and copy engine busy counts over NVIDIA's reference counter), after the 15 counter writes NVIDIA's driver makes at every start; also answers nvidia-smi's GPUMON utilization samples. utilization.memory is unchanged. 0 = as before (default: 0)");
+unsigned int nv_rs_gp100_util(void) { return gp100_util; }
+
 static unsigned int gp100_pmu_margin;
 module_param(gp100_pmu_margin, uint, 0400);
 MODULE_PARM_DESC(gp100_pmu_margin, "With gp100_pmu_step=15 only, steps of 6.25 mV added to both voltage targets of every rung (0..3, default 0; more is refused). The guard window (gp100_pmu_pwm_cap, gp100_pmu_vid_floor) still bounds every target.");

@@ -50,6 +50,7 @@ use nv_rs_core::gpu::{
     gp100_pmgr::Pmgr,
     gp100_power_cap,
     gp100_replay,
+    gp100_util,
     gp100_rtos::{self, Framing, Pwm, PWM},
     gp107_acr::AcrFirmware,
     gp107_pmu_init::{SURFACE_BYTES, SURFACE_VA},
@@ -87,6 +88,7 @@ unsafe extern "C" {
     fn nv_rs_gp100_pmu_hold_s() -> u32;
     fn nv_rs_gp100_pmu_idle_s() -> u32;
     fn nv_rs_gp100_pwr_cap() -> u32;
+    fn nv_rs_gp100_util() -> u32;
     fn nv_rs_gp100_cap_log(pci: *mut c_void, kind: u32, a: u32, b: u32, c: u32);
     fn nv_rs_gp100_pmu_margin() -> u32;
     fn nv_rs_gp100_pmu_perf() -> u32;
@@ -220,6 +222,12 @@ pub(crate) mod note {
     /// window (mW; 0 when not known), the cap (mW; 0 cleared), the rung from (held, or
     /// `0xffffffff`), the rung to (the new ceiling; `0xffffffff` released or none).
     pub const POWER_CAP: u32 = 0x4c47_0455;
+    /// `gp100_util`: 9 values, the first 10 seconds and then once a minute: utilization.gpu
+    /// (percent; 0xffffffff when the reference did not count), then the second's deltas of
+    /// the PMU idle counters 0, 1, 3, 4, 5, 6, 7 (`gp100_util::COUNTERS`), then the seconds read.
+    /// Once with the value 0xfffffffe: the 15 counter writes (`PMU_IDLE`), then how many went
+    /// through.
+    pub const UTIL: u32 = 0x4c47_0456;
     /// In the halt dump: the same port words, read by the guard before its trip.
     pub const HALT_PORT: u32 = 0x4c47_0453;
     /// `gp100_pmu_step` bit 9 (`EXTRA_IDLE`): the moment (1 right before #15, 2 right after
@@ -1180,6 +1188,10 @@ pub(crate) struct Rtos {
     /// ceiling the limit moves use (`follow_limit`).
     cap_on: bool,
     governor: gp100_power_cap::Governor,
+    /// `gp100_util`: on (plan held, perfmon #15 not sent: its task would reset the counters),
+    /// and the idle counter reader (`gp100_util::Reader`).
+    util_on: bool,
+    util: gp100_util::Reader,
     /// `gp100_pmgr` (`pmgr`): where the PMGR sequence is, the status GET's region header (from
     /// SET #8's record), the readings logged (`pmgr::NOTED_*`) and the last reading.
     pmgr: Pmgr,
@@ -1338,6 +1350,10 @@ impl RtosStorage {
             (&raw mut (*rtos).up_failures).write(gp100_app_clock::UpFailures::NONE);
             (&raw mut (*rtos).cap_on).write(plan.is_some() && nv_rs_gp100_pwr_cap() != 0);
             (&raw mut (*rtos).governor).write(gp100_power_cap::Governor::NEW);
+            let perfmon = gp100_replay::steps(settings.step)
+                .is_none_or(|steps| steps.extra & gp100_replay::EXTRA_PERFMON != 0);
+            (&raw mut (*rtos).util_on).write(plan.is_some() && !perfmon && nv_rs_gp100_util() != 0);
+            (&raw mut (*rtos).util).write(gp100_util::Reader::NEW);
             // Field by field: `Pending` is larger than 64 bytes.
             (&raw mut (*rtos).pending.target).write(point::Point::default());
             (&raw mut (*rtos).pending.order).write(point::Order::VoltageFirst);
@@ -3954,6 +3970,44 @@ impl Rtos {
         if let Some((event, clock)) = line {
             unsafe { nv_rs_gp100_cap_log(self.pci, event, cap, mean, clock) };
         }
+    }
+
+    /// `gp100_util`: utilization.gpu from the PMU idle counters, once a second while the plan
+    /// holds, under the register lock (`Gp100Hold::utilization`). The first call programs the
+    /// counters with stock's 15 writes (`gp100_replay::PMU_IDLE`, PMU registers only); every call
+    /// reads counters 0, 1, 3..7 (reads only). None while off, before the second read, after a
+    /// failed read, or when the reference counter did not count.
+    pub(crate) fn util_tick(&mut self, guard: &mut LockedGpuRegisters) -> Option<u32> {
+        if !self.util_on || !self.holding || self.tripped() {
+            return None;
+        }
+        if !self.util.programmed {
+            self.util.programmed = true;
+            let written = gp100_replay::PMU_IDLE
+                .iter()
+                .filter(|&&(register, value)| guard.write(register, value).is_ok())
+                .count();
+            note(self.pci, note::UTIL, 0xffff_fffe);
+            note(self.pci, note::UTIL, written as u32);
+        }
+        let mut counts = [0u32; 7];
+        let mut ok = true;
+        for (slot, &counter) in counts.iter_mut().zip(&gp100_util::COUNTERS) {
+            match guard.read(gp100_util::count_register(counter)) {
+                Ok(value) if !gp100_idle::not_a_value(value) => *slot = value,
+                _ => ok = false,
+            }
+        }
+        let deltas = self.util.read(ok.then_some(counts))?;
+        let pct = gp100_util::gpu_pct(&deltas);
+        if self.util.noted() {
+            note(self.pci, note::UTIL, pct.unwrap_or(u32::MAX));
+            for delta in deltas {
+                note(self.pci, note::UTIL, delta);
+            }
+            note(self.pci, note::UTIL, self.util.seconds);
+        }
+        pct
     }
 
     /// Idle clocks off for this hold (`IDLE_OFF`, once).
