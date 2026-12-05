@@ -1,3 +1,5 @@
+#[path = "system_memory_header.rs"]
+mod header;
 // Actual production GpuLease + SystemMemory FFI + native DMA adapter.
 // KernelGpu currently reports unready; no positive GPU allocation is invented.
 #[path = "../../src/nvidia/kernel/dma.rs"]
@@ -20,10 +22,9 @@ static LOCK: Mutex<()> = Mutex::new(());
 unsafe extern "C" {
     fn fixture_pci_create() -> *mut c_void;
     fn fixture_pci_close(pci: *mut c_void) -> i32;
-    fn fixture_alloc_calls() -> u32;
+    fn fixture_dma_alloc_calls() -> u32;
     fn fixture_live_dma() -> u32;
-    fn fixture_remove_pci(pci: *mut c_void);
-    fn fixture_sysmem_exports(pci: *mut c_void, gpu: *mut c_void, ready: u32) -> u32;
+    fn fixture_pci_remove(pci: *mut c_void);
 }
 struct Cleanup {
     gpu: *mut MaybeUninit<gpu::KernelGpu>,
@@ -127,17 +128,17 @@ unsafe fn memory(pci: *mut c_void, gpu: *mut gpu::KernelGpu) -> Memory {
     }
 }
 #[test]
-fn actual_lease_runs_c_export_contract_and_prepared_gpu_allocates_nothing() {
+fn actual_lease_runs_header_contract_and_prepared_gpu_allocates_nothing() {
     let _lock = LOCK.lock().unwrap();
     let destroyed = AtomicU32::new(0);
     let (pci, gpu) = unsafe { prepare(&destroyed) };
-    let before = unsafe { fixture_alloc_calls() };
-    assert_eq!(unsafe { fixture_sysmem_exports(pci, gpu.cast(), 0) }, 16);
-    assert_eq!(unsafe { fixture_alloc_calls() }, before);
+    let before = unsafe { fixture_dma_alloc_calls() };
+    assert_eq!(unsafe { header::exercise(pci, gpu.cast(), false) }, 16);
+    assert_eq!(unsafe { fixture_dma_alloc_calls() }, before);
     assert_eq!(unsafe { fixture_live_dma() }, 0);
     unsafe {
         gpu::nv_rs_gpu_mark_removed(gpu);
-        fixture_remove_pci(pci);
+        fixture_pci_remove(pci);
         gpu::nv_rs_gpu_release_driver(gpu);
     }
     assert_eq!(destroyed.load(Ordering::Acquire), 1);
@@ -167,7 +168,7 @@ fn mismatched_pci_is_rejected_before_any_context_is_acquired() {
     assert_eq!(unsafe { fixture_pci_close(other) }, 0);
     unsafe {
         gpu::nv_rs_gpu_mark_removed(gpu);
-        fixture_remove_pci(pci);
+        fixture_pci_remove(pci);
         gpu::nv_rs_gpu_release_driver(gpu);
     }
     assert_eq!(
@@ -185,7 +186,7 @@ fn owner_blocks_base_close_and_last_owner_close_finishes_removed_gpu() {
     assert_eq!(unsafe { gpu::nv_rs_gpu_close(gpu) }, -16);
     unsafe {
         gpu::nv_rs_gpu_mark_removed(gpu);
-        fixture_remove_pci(pci);
+        fixture_pci_remove(pci);
         gpu::nv_rs_gpu_release_driver(gpu);
     }
     assert_eq!(destroyed.load(Ordering::Acquire), 0);

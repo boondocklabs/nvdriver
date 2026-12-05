@@ -15,6 +15,9 @@ use kernel::{
     types::Opaque,
 };
 
+mod file_cleanup;
+use file_cleanup::{Attempt, Cleanup};
+
 const EINVAL: i32 = -(bindings::EINVAL as i32);
 const ENOMEM: i32 = -(bindings::ENOMEM as i32);
 const EFAULT: i32 = -(bindings::EFAULT as i32);
@@ -230,6 +233,45 @@ unsafe fn requeue(ctx: *mut FileContext) {
     }
 }
 
+struct PendingFile(*mut FileContext);
+
+struct DiagnosticCleanup;
+
+impl Cleanup for DiagnosticCleanup {
+    type File = PendingFile;
+
+    fn close(&self, file: &mut PendingFile) -> i32 {
+        // Both entry points pass the unique, live cleanup owner.
+        unsafe { close_context(file.0) }
+    }
+
+    fn destroy(&self, file: PendingFile) {
+        unsafe { destroy_context(file.0) };
+    }
+
+    fn pin(&self) {
+        // The VFS owns a pin until release returns.
+        unsafe { bindings::__module_get(&raw mut bindings::__this_module) };
+    }
+
+    fn unpin(&self) {
+        unsafe { bindings::module_put(&raw mut bindings::__this_module) };
+    }
+
+    fn requeue(&self, file: PendingFile, attempt: Attempt, error: i32) {
+        unsafe {
+            if attempt == Attempt::Retry {
+                warn(
+                    c"\x014nvidia_rs: retaining RM file for failed-close retry (%d)\n"
+                        .as_ptr().cast(),
+                    error,
+                );
+            }
+            requeue(file.0);
+        }
+    }
+}
+
 unsafe extern "C" fn close_worker(work: *mut bindings::work_struct) {
     // The embedded work and timer stay alive with the deferred close owner.
     let ctx = unsafe {
@@ -237,23 +279,7 @@ unsafe extern "C" fn close_worker(work: *mut bindings::work_struct) {
             .sub(offset_of!(FileContext, retry) + offset_of!(bindings::delayed_work, work))
             .cast::<FileContext>()
     };
-    let rc = unsafe { close_context(ctx) };
-    if rc != 0 {
-        unsafe {
-            warn(
-                c"\x014nvidia_rs: retaining RM file for failed-close retry (%d)\n"
-                    .as_ptr()
-                    .cast(),
-                rc,
-            );
-            requeue(ctx);
-        }
-        return;
-    }
-    unsafe {
-        destroy_context(ctx);
-        bindings::module_put(&raw mut bindings::__this_module);
-    }
+    file_cleanup::close(&DiagnosticCleanup, PendingFile(ctx), Attempt::Retry);
 }
 
 unsafe extern "C" fn open(inode: *mut bindings::inode, file: *mut bindings::file) -> i32 {
@@ -305,18 +331,7 @@ unsafe extern "C" fn release(_: *mut bindings::inode, file: *mut bindings::file)
     if ctx.is_null() {
         return 0;
     }
-    let rc = unsafe { close_context(ctx) };
-    unsafe {
-        if rc == 0 {
-            destroy_context(ctx);
-        } else {
-            // The VFS owns a pin until release returns. The work carries a
-            // separate pin across every failed retry and drops it at completion.
-            bindings::__module_get(&raw mut bindings::__this_module);
-            requeue(ctx);
-        }
-    }
-    rc
+    file_cleanup::close(&DiagnosticCleanup, PendingFile(ctx), Attempt::Release)
 }
 
 #[repr(C)]

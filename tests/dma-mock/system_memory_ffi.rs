@@ -16,11 +16,11 @@ unsafe extern "C" {
     fn fixture_pci_create() -> *mut c_void;
     fn fixture_pci_close(pci: *mut c_void) -> i32;
     fn fixture_live_dma() -> u32;
-    fn fixture_alloc_calls() -> u32;
-    fn fixture_device_syncs() -> u32;
-    fn fixture_cpu_syncs() -> u32;
-    fn fixture_fail_allocate(fail: u32);
-    fn fixture_remove_pci(pci: *mut c_void);
+    fn fixture_dma_alloc_calls() -> u32;
+    fn fixture_dma_releases() -> u32;
+    fn fixture_dma_acquires() -> u32;
+    fn fixture_dma_fail_allocate(fail: bool);
+    fn fixture_pci_remove(pci: *mut c_void);
 }
 // Only adapter fixtures claim a ready test source. Production requires the
 // atomic KernelGpu lifetime lease and cannot use this constructor/type.
@@ -126,12 +126,12 @@ fn linux_dma_adapter_allocate_sync_pin_close_and_namespace() {
     assert_eq!(d.size, 8192);
     assert_eq!(d.limit, 8191);
     assert_eq!(unsafe { fixture_live_dma() }, 1);
-    let device_sync = unsafe { fixture_device_syncs() };
-    let cpu_sync = unsafe { fixture_cpu_syncs() };
+    let device_sync = unsafe { fixture_dma_releases() };
+    let cpu_sync = unsafe { fixture_dma_acquires() };
     owner.sync_for_device(0, 8192).unwrap();
     owner.sync_for_cpu(4096, 4096).unwrap();
-    assert!(unsafe { fixture_device_syncs() } > device_sync);
-    assert!(unsafe { fixture_cpu_syncs() } > cpu_sync);
+    assert!(unsafe { fixture_dma_releases() } > device_sync);
+    assert!(unsafe { fixture_dma_acquires() } > cpu_sync);
     let mapping = owner.pin(PinKind::GpuMapping).unwrap();
     let flight = owner.pin(PinKind::InFlight).unwrap();
     assert_eq!(owner.close(), Err(NvStatus::STATE_IN_USE));
@@ -151,12 +151,12 @@ fn prepared_gpu_never_uses_c_allocation_even_when_policy_claims_ready() {
     let pci = unsafe { fixture_pci_create() };
     let state = Rc::new(RefCell::new(State::default()));
     let mut owner = unsafe { owner(pci, state.clone()) };
-    let calls = unsafe { fixture_alloc_calls() };
+    let calls = unsafe { fixture_dma_alloc_calls() };
     let mut p = params();
     let before = p;
     assert_eq!(owner.allocate(&mut request(), &mut p), NvStatus(0x40));
     assert_eq!(p, before);
-    assert_eq!(unsafe { fixture_alloc_calls() }, calls);
+    assert_eq!(unsafe { fixture_dma_alloc_calls() }, calls);
     assert!(owner.descriptor().is_none());
     owner.close().unwrap();
     assert_eq!(state.borrow().leases, 0);
@@ -173,14 +173,14 @@ fn allocation_error_and_gpu_lease_close_error_preserve_cleanup_owner() {
     }));
     let mut owner = unsafe { owner(pci, state.clone()) };
     unsafe {
-        fixture_fail_allocate(1);
+        fixture_dma_fail_allocate(true);
     }
     assert_eq!(
         owner.allocate(&mut request(), &mut params()),
         NvStatus(0x51)
     );
     unsafe {
-        fixture_fail_allocate(0);
+        fixture_dma_fail_allocate(false);
     }
     assert_eq!(owner.close(), Err(NvStatus(0x40)));
     assert_eq!(state.borrow().leases, 1);
@@ -199,7 +199,7 @@ fn removed_pci_does_not_publish_descriptor_and_prepare_failure_retains_gpu_lease
     }));
     let mut memory = unsafe { owner(pci, state.clone()) };
     unsafe {
-        fixture_remove_pci(pci);
+        fixture_pci_remove(pci);
     }
     assert_ne!(memory.allocate(&mut request(), &mut params()), NvStatus::OK);
     assert!(memory.descriptor().is_none());

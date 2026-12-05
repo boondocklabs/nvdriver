@@ -1,3 +1,5 @@
+#[path = "system_memory_header.rs"]
+mod header;
 // C ABI/adapter fixture only. This test lease is not the pending production GPU
 // lifetime/removal implementation, and proves no actual GPU readiness/parity.
 #[allow(dead_code)]
@@ -50,10 +52,9 @@ unsafe extern "C" {
     fn fixture_pci_create() -> *mut c_void;
     fn fixture_pci_close(pci: *mut c_void) -> i32;
     fn fixture_live_dma() -> u32;
-    fn fixture_sysmem_exports(pci: *mut c_void, gpu: *mut c_void, ready: u32) -> u32;
 }
 #[test]
-fn c_header_calls_rust_owner_and_native_dma_adapter() {
+fn header_bindings_exercise_rust_owner_and_native_dma_adapter() {
     let pci = unsafe { fixture_pci_create() };
     let mut gpu = gpu::KernelGpu {
         pci,
@@ -61,13 +62,13 @@ fn c_header_calls_rust_owner_and_native_dma_adapter() {
         references: AtomicUsize::new(0),
     };
     assert_eq!(
-        unsafe { fixture_sysmem_exports(pci, (&mut gpu as *mut gpu::KernelGpu).cast(), 0) },
+        unsafe { header::exercise(pci, (&mut gpu as *mut gpu::KernelGpu).cast(), false) },
         16
     );
     assert_eq!(gpu.references.load(Ordering::SeqCst), 0);
     gpu.ready.store(true, Ordering::SeqCst);
     assert_eq!(
-        unsafe { fixture_sysmem_exports(pci, (&mut gpu as *mut gpu::KernelGpu).cast(), 1) },
+        unsafe { header::exercise(pci, (&mut gpu as *mut gpu::KernelGpu).cast(), true) },
         27
     );
     assert_eq!(gpu.references.load(Ordering::SeqCst), 0);

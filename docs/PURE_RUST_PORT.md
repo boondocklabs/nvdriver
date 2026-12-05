@@ -103,6 +103,13 @@ removed. Rust fixtures in `tests/dma-mock/registers.rs` and
 and MMIO faults. `tests/dma-mock/rom_host.rs` supplies ROM images and fault
 injection to the native Rust ROM buffer adapter.
 
+The host system-memory ABI tests generate their Rust callers from
+`kernel-open/nvidia/system_memory_bridge.h`. They exercise the wire buffers,
+ready and unready allocations, pin lifetimes, failed closes, and cleanup
+through both simulated and production GPU leases. The file cleanup fixture
+exercises the diagnostic driver's Rust retry policy, including the retained
+module reference and the queue's join of the finishing worker.
+
 On Acer, the main, DRM, modeset, and peermem modules have Rust
 implementations for all 29 of their original C build inputs.
 
