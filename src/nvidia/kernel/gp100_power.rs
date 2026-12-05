@@ -18,6 +18,7 @@ use nv_rs_core::gpu::registers::RegisterIo;
 
 unsafe extern "C" {
     fn nv_rs_gp100_pwr_sensor() -> u32;
+    fn nv_rs_gp100_pmgr() -> u32;
     fn nv_rs_gp100_pwr_log(
         pci: *mut c_void,
         kind: u32,
@@ -115,9 +116,11 @@ pub(crate) unsafe fn prepare(pci: *mut c_void, rtos: u32, step: u32) -> Option<G
     if ids != 0x10de_15f8 {
         return refuse(pci, STAGE_BOARD, [ids, 0, 0, 0, 0]);
     }
-    // PMGR SETs give NVIDIA's firmware the sensors and their port; mode 3 asks PMGR for copy-outs.
-    if rtos == 3 || (rtos == 4 && step & STEP_PMGR != 0) {
-        return refuse(pci, STAGE_PMU, [rtos, step, 0, 0, 0]);
+    // PMGR SETs give NVIDIA's firmware the sensors and their port; mode 3 asks PMGR for copy-outs;
+    // `gp100_pmgr` sends the SETs and PMGR_LOAD with the plan.
+    let pmgr = unsafe { nv_rs_gp100_pmgr() };
+    if rtos == 3 || (rtos == 4 && (step & STEP_PMGR != 0 || pmgr != 0)) {
+        return refuse(pci, STAGE_PMU, [rtos, step, pmgr, 0, 0]);
     }
     let mut bar0 = Bar0(pci);
     let mut rom = |off: u32| -> Option<u8> {

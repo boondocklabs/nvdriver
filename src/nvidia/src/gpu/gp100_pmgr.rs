@@ -1,0 +1,258 @@
+//! GP100 board power through NVIDIA's PMU firmware (module parameter `gp100_pmgr`, report 37):
+//! the PMGR part of the stock sequence on top of the clock plan.
+//!
+//! Stock sends the five PMGR SETs (#5..#9, `gp100_replay::PLAN`, classes 0x2a, 0x26, 0x27,
+//! 0x28, 0x29) after the PERF SETs, PMGR_LOAD (#137) once its first clock point is set, a GET
+//! of class 0x28 for every power reading (#153), and the PMGR unload (#168) after its last
+//! point. The members come from the card's private image only; nothing recorded is here.
+//! [`Pmgr`] keeps that order and stops at the first answer that is not status 0.
+
+use super::gp100_replay::{Request, Source, HEADER_BYTES, MAX_REQUEST};
+
+/// The parameter: 0 off, 1 the SETs, PMGR_LOAD and the reading.
+pub const PARAM_ON: u32 = 1;
+
+/// Stock indices of the PMGR SETs, in stock order (the plan's #5..#9).
+pub const FIRST_SET: u8 = 5;
+pub const LAST_SET: u8 = 9;
+
+/// PMGR_LOAD: unit 0x18 function 2, 4 zero body bytes.
+pub const LOAD: Request = built(137, 0x02, 0x14, 0, Source::Built, &[]);
+/// The power monitor status GET (class 0x28): its region holds the header of SET #8.
+pub const STATUS: Request = built(
+    153,
+    0x00,
+    0x14,
+    96,
+    Source::Get {
+        set: 8,
+        offset: 0x3_8690,
+        size: 0xe20,
+    },
+    &[(0x10, 0x28), (0x11, 1)],
+);
+/// The PMGR unload: unit 0x18 function 3, no body.
+pub const UNLOAD: Request = built(168, 0x03, 0x10, 0, Source::Built, &[]);
+
+/// The GET region: the object mask at +8, channel k's status at +0x10 + 0x60 k: type byte at
+/// +0, power (mW) at +0x0c.
+pub const STATUS_MASK_AT: u32 = 8;
+pub const CHANNEL_AT: u32 = 0x10;
+pub const CHANNEL_POWER_AT: u32 = 0x0c;
+/// The bytes of an E32 group header the GET copies from SET #8 (type, 0xff, class, count, mask).
+pub const STATUS_HEAD_BYTES: usize = 12;
+
+/// The sanity window of a reading (mW); outside it power.draw is N/A.
+pub const MAX_BOARD_MW: u32 = 300_000;
+
+const fn built(
+    stock: u8,
+    function: u8,
+    bytes: u16,
+    scratch: u16,
+    source: Source,
+    pokes: &'static [(u8, u8)],
+) -> Request {
+    Request {
+        stock,
+        step: 3,
+        pmgr: true,
+        unit: 0x18,
+        function,
+        bytes,
+        scratch,
+        source,
+        pokes,
+        extra: 0,
+        flags: 0,
+        high: false,
+        expect: 0,
+    }
+}
+
+/// The request bytes of `LOAD`, `STATUS` or `UNLOAD` (nothing from the image: no body).
+pub fn build<'o>(request: &Request, out: &'o mut [u8; MAX_REQUEST]) -> &'o mut [u8] {
+    for byte in out.iter_mut() {
+        *byte = core::hint::black_box(0);
+    }
+    out[0] = request.flags;
+    out[1] = request.unit;
+    out[2] = request.function;
+    for &(offset, value) in request.pokes {
+        out[usize::from(offset)] = value;
+    }
+    let bytes = usize::from(request.bytes).clamp(HEADER_BYTES, MAX_REQUEST);
+    &mut out[..bytes]
+}
+
+/// Channel 0 (the board total) of a status GET: the mask word, the channel's first word (type in
+/// the low byte) and its power. None when the firmware did not fill channel 0 or the value is
+/// outside 0..=`MAX_BOARD_MW`.
+pub fn board_mw(mask: u32, first: u32, power_mw: u32) -> Option<u32> {
+    (mask & 1 != 0 && first & 0xff != 0 && power_mw <= MAX_BOARD_MW).then_some(power_mw)
+}
+
+/// Where the PMGR sequence is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pmgr {
+    /// Not asked for, or unloaded.
+    Off,
+    /// The SETs: the stock index of the next one.
+    Setting(u8),
+    /// Every SET answered 0: PMGR_LOAD next.
+    Set,
+    /// PMGR_LOAD answered 0: readings, then the unload.
+    Loaded,
+    /// An answer that was not status 0: nothing more.
+    Stopped,
+}
+
+impl Pmgr {
+    pub fn start(on: bool) -> Self {
+        if on {
+            Self::Setting(FIRST_SET)
+        } else {
+            Self::Off
+        }
+    }
+
+    /// Whether the request with stock index `stock` goes out now.
+    pub fn wants(self, stock: u8) -> bool {
+        match self {
+            Self::Setting(next) => stock == next,
+            Self::Set => stock == LOAD.stock,
+            Self::Loaded => stock == STATUS.stock || stock == UNLOAD.stock,
+            Self::Off | Self::Stopped => false,
+        }
+    }
+
+    /// After request `stock` (which `wants` allowed) was answered with `status` (0 OK; a refusal,
+    /// a timeout or no answer is anything else).
+    pub fn answered(self, stock: u8, status: u32) -> Self {
+        if !self.wants(stock) || status != 0 {
+            return Self::Stopped;
+        }
+        match self {
+            Self::Setting(LAST_SET) => Self::Set,
+            Self::Setting(next) => Self::Setting(next + 1),
+            Self::Set => Self::Loaded,
+            Self::Loaded if stock == UNLOAD.stock => Self::Off,
+            other => other,
+        }
+    }
+
+    pub fn loaded(self) -> bool {
+        self == Self::Loaded
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::gp100_replay::PLAN;
+    use super::*;
+
+    #[test]
+    fn sets_are_the_plans_pmgr_requests_in_stock_order() {
+        let sets: [(u8, u8); 5] = [(5, 0x2a), (6, 0x26), (7, 0x27), (8, 0x28), (9, 0x29)];
+        let found = PLAN.iter().filter(|request| request.pmgr);
+        let mut count = 0;
+        for (request, (stock, class)) in found.zip(sets) {
+            assert_eq!((request.stock, request.unit), (stock, 0x18));
+            assert_eq!(request.source, Source::Set);
+            assert_eq!(request.pokes, &[(0x10, class)]);
+            count += 1;
+        }
+        assert_eq!(count, 5);
+        // The GET's region header comes from SET #8 (class 0x28).
+        assert!(matches!(STATUS.source, Source::Get { set: 8, .. }));
+        assert_eq!(STATUS.pokes[0], (0x10, 0x28));
+        // LOAD after every plan request (stock's place: after its first point).
+        assert!(PLAN.iter().all(|request| request.stock < LOAD.stock));
+        const { assert!(LOAD.stock < STATUS.stock && STATUS.stock < UNLOAD.stock) };
+    }
+
+    #[test]
+    fn order_is_the_five_sets_then_load_then_readings_and_unload() {
+        let mut pmgr = Pmgr::start(true);
+        assert!(!pmgr.wants(LOAD.stock) && !pmgr.wants(STATUS.stock));
+        for stock in FIRST_SET..=LAST_SET {
+            for other in [FIRST_SET, 7, LAST_SET, LOAD.stock] {
+                assert_eq!(pmgr.wants(other), other == stock);
+            }
+            pmgr = pmgr.answered(stock, 0);
+        }
+        assert_eq!(pmgr, Pmgr::Set);
+        assert!(pmgr.wants(LOAD.stock) && !pmgr.wants(STATUS.stock));
+        pmgr = pmgr.answered(LOAD.stock, 0);
+        assert!(pmgr.loaded());
+        for _ in 0..3 {
+            pmgr = pmgr.answered(STATUS.stock, 0);
+            assert!(pmgr.loaded());
+        }
+        assert!(!pmgr.wants(LOAD.stock) && !pmgr.wants(FIRST_SET));
+        pmgr = pmgr.answered(UNLOAD.stock, 0);
+        assert_eq!(pmgr, Pmgr::Off);
+        assert!(!pmgr.wants(STATUS.stock) && !pmgr.wants(UNLOAD.stock));
+        let off = Pmgr::start(false);
+        assert!((0..=u8::MAX).all(|stock| !off.wants(stock)));
+    }
+
+    #[test]
+    fn any_answer_but_0_stops_for_good() {
+        // A refusal (status 1), a timeout and a transport refusal (0x1_0000 | status).
+        for status in [1, 0x65, 0x1_0003] {
+            let states = [
+                Pmgr::Setting(FIRST_SET),
+                Pmgr::Setting(8),
+                Pmgr::Set,
+                Pmgr::Loaded,
+            ];
+            for state in states {
+                let stock = match state {
+                    Pmgr::Setting(next) => next,
+                    Pmgr::Set => LOAD.stock,
+                    _ => STATUS.stock,
+                };
+                let stopped = state.answered(stock, status);
+                assert_eq!(stopped, Pmgr::Stopped);
+                assert!((0..=u8::MAX).all(|stock| !stopped.wants(stock)));
+                assert_eq!(stopped.answered(stock, 0), Pmgr::Stopped);
+            }
+        }
+        // A request out of order is never taken as answered.
+        assert_eq!(Pmgr::Setting(6).answered(7, 0), Pmgr::Stopped);
+        let early = Pmgr::Setting(LAST_SET).answered(STATUS.stock, 0);
+        assert_eq!(early, Pmgr::Stopped);
+    }
+
+    #[test]
+    fn requests_are_built_as_recorded() {
+        let mut out = [0xa5u8; MAX_REQUEST];
+        let load = build(&LOAD, &mut out);
+        assert_eq!(load.len(), 0x14);
+        assert_eq!(&load[..4], &[0x00, 0x18, 0x02, 0x00]);
+        assert!(load[4..].iter().all(|&byte| byte == 0));
+        let unload = build(&UNLOAD, &mut out);
+        assert_eq!(unload.len(), 0x10);
+        assert_eq!(&unload[..4], &[0x00, 0x18, 0x03, 0x00]);
+        let status = build(&STATUS, &mut out);
+        assert_eq!(status.len(), 0x14);
+        assert_eq!(&status[..3], &[0x00, 0x18, 0x00]);
+        assert_eq!(&status[0x10..], &[0x28, 0x01, 0x00, 0x00]);
+        assert_eq!(STATUS.scratch, 96);
+    }
+
+    #[test]
+    fn reading_decodes_channel_0_in_the_window() {
+        // As read at stock's GET: mask 0xcff, type 1, 140148 mW (nvidia-smi: 140.15 W).
+        assert_eq!(board_mw(0xcff, 1, 140_148), Some(140_148));
+        assert_eq!(board_mw(0xcff, 0x0100_0001, 0), Some(0));
+        assert_eq!(board_mw(1, 1, MAX_BOARD_MW), Some(MAX_BOARD_MW));
+        assert_eq!(board_mw(0xcff, 1, MAX_BOARD_MW + 1), None);
+        assert_eq!(board_mw(0xcff, 1, u32::MAX), None);
+        // Channel 0 not in the mask, or its status not filled (the region is zeroed first).
+        assert_eq!(board_mw(0xcfe, 1, 140_148), None);
+        assert_eq!(board_mw(0xcff, 0x100, 140_148), None);
+        assert_eq!(board_mw(0, 0, 0), None);
+    }
+}
