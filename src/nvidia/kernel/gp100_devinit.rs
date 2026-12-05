@@ -143,7 +143,7 @@ pub(crate) fn post_if_cold(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
     match cold::post_if_cold(&mut io, rom, &mut latch) {
         Ok(Outcome::Warm) => Ok(()),
         Ok(Outcome::Posted { .. }) => {
-            // Opt-in (gp100_cold_fb, default 0): the FBPA words NVIDIA's driver sets at every
+            // gp100_cold_fb (default 7, 0 = off): the FBPA words NVIDIA's driver sets at every
             // start, on a card we POSTed ourselves only. Its result is in notes 0x4c47_0440..;
             // a refusal leaves the card as POSTed and the start goes on.
             let _ = cold_fb::apply(&mut io, unsafe { nv_rs_gp100_cold_fb() });

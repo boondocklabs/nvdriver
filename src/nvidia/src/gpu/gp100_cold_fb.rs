@@ -1,8 +1,13 @@
 //! Tesla P100 (GP100, `10de:15f8`) after our own cold POST: the memory-controller (FBPA) words
-//! NVIDIA's driver sets at every start and that nothing in this driver sets (report 36). Opt-in by
-//! the module parameter `gp100_cold_fb` (a bit mask, default 0), and only reached when
-//! `gp100_cold_post` POSTed the card in this load; a card NVIDIA's driver had first already holds
-//! these values.
+//! NVIDIA's driver sets at every start and that nothing else in this driver sets (report 36).
+//! Module parameter `gp100_cold_fb` (a bit mask, default 7 = all three groups, 0 = off), and only
+//! reached when `gp100_cold_post` POSTed the card in this load; a card NVIDIA's driver had first
+//! already holds these values.
+//!
+//! **Measured (both cards, one boot per value, 2026-12-05).** Group 2 (`0x9a0450 &= ~6`) alone
+//! takes the memory benchmark from 477.1 to 536.6 GB/s; groups 1 and 4 alone do not change it;
+//! all three give 536.6 GB/s. The 90 % memory pattern test was clean in every case. The default
+//! writes all three because that is the state NVIDIA's driver puts the card in.
 //!
 //! **Why.** A card we cold-start reads 477.1 GB/s in the memory benchmark; the same card after
 //! NVIDIA's driver had it reads 536.6 GB/s at the same clocks. NVIDIA's host makes these writes at
