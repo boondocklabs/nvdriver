@@ -214,6 +214,9 @@ pub(crate) mod note {
     pub const PMGR_PORT: u32 = 0x4c47_0452;
     /// In the halt dump: the same port words, read by the guard before its trip.
     pub const HALT_PORT: u32 = 0x4c47_0453;
+    /// `gp100_pmu_step` bit 9 (`EXTRA_IDLE`): the moment (1 right before #15, 2 right after
+    /// its answer), then how many of the 15 idle counter writes (`PMU_IDLE`) the lock took.
+    pub const PMU_IDLE: u32 = 0x4c47_0454;
     /// Mode 3 (stage 2), `Rtos::query_board`. Per VOLT_RAIL_GET_VOLTAGE (rail 0, then rail 1):
     /// the rail, the status (firmware status; 0x1_0000 | status when the transport refused),
     /// then reply words +0x10 (microvolts) and +0x14.
@@ -641,6 +644,17 @@ const IRQ_SWGEN0: u32 = 0x40;
 
 fn note(pci: *mut c_void, code: u32, value: u32) {
     unsafe { nv_rs_bringup_note(pci, code, value) };
+}
+
+/// `gp100_pmu_step` bit 9: stock's PMU idle counter writes (`gp100_replay::PMU_IDLE`), noted
+/// (`note::PMU_IDLE`: the moment, then how many the lock took).
+fn idle_counters(pci: *mut c_void, guard: &mut LockedGpuRegisters, moment: u32) {
+    let written = gp100_replay::PMU_IDLE
+        .iter()
+        .filter(|&&(register, value)| guard.write(register, value).is_ok())
+        .count();
+    note(pci, note::PMU_IDLE, moment);
+    note(pci, note::PMU_IDLE, written as u32);
 }
 
 /// The PMU instance block for the ACR and the RTOS: the ACR code at `CODE_VA` and the surface at
@@ -1151,8 +1165,8 @@ pub(crate) struct Rtos {
     /// `gp100_pmgr` (`pmgr`): where the PMGR sequence is, the status GET's region header (from
     /// SET #8's record), the readings logged (`pmgr::NOTED_*`) and the last reading.
     pmgr: Pmgr,
-    /// `gp100_pmgr` bit 1 (`PARAM_THERM`): THERM function 2 around PMGR.
-    pmgr_therm_on: bool,
+    /// `gp100_pmgr` bits 1..4: THERM function 2 around PMGR, the SETs left out.
+    pmgr_options: nv_rs_core::gpu::gp100_pmgr::Options,
     pmgr_head: [u8; nv_rs_core::gpu::gp100_pmgr::STATUS_HEAD_BYTES],
     pmgr_noted: u8,
     pmgr_last_mw: Option<u32>,
@@ -1317,9 +1331,9 @@ impl RtosStorage {
                 idle: false,
             });
             (&raw mut (*rtos).watch_started_ns).write(0);
-            let (pmgr, therm) = pmgr::start(pci, mode, settings.step, plan.is_some());
+            let (pmgr, options) = pmgr::start(pci, mode, settings.step, plan.is_some());
             (&raw mut (*rtos).pmgr).write(pmgr);
-            (&raw mut (*rtos).pmgr_therm_on).write(therm);
+            (&raw mut (*rtos).pmgr_options).write(options);
             // `pmgr_head` stays all zero until the first SET (`pmgr_status_head`).
             (&raw mut (*rtos).pmgr_noted).write(0);
             (&raw mut (*rtos).pmgr_last_mw).write(None);
@@ -2452,6 +2466,11 @@ impl Rtos {
             if request.stock == 40 {
                 mask = Some(word_at(built, gp100_replay::HEADER_BYTES));
             }
+            let idle = steps.extra & gp100_replay::EXTRA_IDLE != 0
+                && request.stock == gp100_replay::PERFMON_INIT;
+            if idle {
+                idle_counters(pci, aperture.guard, 1);
+            }
             let posting = Posting {
                 queue: if request.high {
                     pmu_fbq::Queue::High
@@ -2479,6 +2498,9 @@ impl Rtos {
             }
             if status != posting.expect || summary.stopped {
                 break;
+            }
+            if idle {
+                idle_counters(pci, aperture.guard, 2);
             }
             match request.stock {
                 21 | 22 => {

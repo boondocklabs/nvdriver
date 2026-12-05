@@ -11,7 +11,8 @@
 //! once a PMGR request went out (`pmgr_halted`), so the bring-up's retry comes up without PMGR.
 //!
 //! After PMGR_LOAD the card stays at rung 0 for `LOAD_SETTLE_MS` with nothing sent. Bit 1 of
-//! the parameter (`PARAM_THERM`) adds stock's THERM function 2 around PMGR. The power monitors'
+//! the parameter (`PARAM_THERM`) adds stock's THERM function 2 around PMGR; bits 2..4 leave
+//! out the last SETs (`PARAM_NO_POLICIES` and on, the bisect of report 37 addendum B). The power monitors'
 //! I2C port words are noted (reads only) before the SETs, before PMGR_LOAD and after a halt.
 
 use core::{
@@ -42,7 +43,7 @@ mod log {
     /// earlier in this module's life, 3 not the plan's settings, 4 no plan for this card), the
     /// parameter, `gp100_pmu_step`.
     pub(super) const OFF: u32 = 1;
-    /// The five SETs answered 0.
+    /// The SETs answered 0: the SETs left out (`Options::leave`).
     pub(super) const SETS: u32 = 2;
     /// PMGR_LOAD answered 0.
     pub(super) const LOADED: u32 = 3;
@@ -82,8 +83,13 @@ fn log(pci: *mut c_void, kind: u32, a: u32, b: u32, c: u32) {
 /// plan's settings (mode 4, step 15 without `STEP_PMGR`) and the card's built-in plan
 /// (`has_plan`: the ladder board at an address with a plan), and no stop earlier in this
 /// module's life.
-pub(super) fn start(pci: *mut c_void, mode: u32, step: u32, has_plan: bool) -> (Pmgr, bool) {
-    let off = (Pmgr::Off, false);
+pub(super) fn start(
+    pci: *mut c_void,
+    mode: u32,
+    step: u32,
+    has_plan: bool,
+) -> (Pmgr, pg::Options) {
+    let off = (Pmgr::Off, pg::Options::default());
     let parameter = unsafe { nv_rs_gp100_pmgr() };
     let options = match pg::options(parameter) {
         Ok(None) => return off,
@@ -106,7 +112,7 @@ pub(super) fn start(pci: *mut c_void, mode: u32, step: u32, has_plan: bool) -> (
         0
     };
     match options {
-        Some(options) if why == 0 => (Pmgr::start(true), options.therm),
+        Some(options) if why == 0 => (Pmgr::start(true), options),
         _ => {
             log(pci, log::OFF, why, parameter, step);
             off
@@ -212,7 +218,8 @@ impl Rtos {
     }
 
     /// A PMGR SET of the plan (`Pmgr::wants`), member and request from the image. Before the
-    /// first, the status GET's header is taken from SET #8's record.
+    /// first, the status GET's header is taken from SET #8's record. A SET the bisect leaves
+    /// out moves the sequence on with nothing sent (`note::PMGR` status 0x4_0000).
     pub(super) fn pmgr_set(
         &mut self,
         aperture: &mut Aperture<'_>,
@@ -227,6 +234,12 @@ impl Rtos {
                 self.pmgr_answered(request, 0x3_0000 | code);
                 return Ok(());
             }
+        }
+        if !self.pmgr_options.sends(request.stock) {
+            note(self.pci, note::PMGR, u32::from(request.stock) << 24 | 0x4_0000);
+            self.pmgr = self.pmgr.answered(request.stock, 0);
+            self.pmgr_sets_done();
+            return Ok(());
         }
         let member = match gp100_replay::member_of(request, image) {
             Ok(Some(member)) => member,
@@ -246,10 +259,17 @@ impl Rtos {
                 return Ok(());
             }
         };
-        if self.pmgr_query(aperture, transport, request, built)? && self.pmgr == Pmgr::Set {
-            log(self.pci, log::SETS, 0, 0, 0);
+        if self.pmgr_query(aperture, transport, request, built)? {
+            self.pmgr_sets_done();
         }
         Ok(())
+    }
+
+    /// The SETs line, once every SET was answered or left out.
+    fn pmgr_sets_done(&mut self) {
+        if self.pmgr == Pmgr::Set {
+            log(self.pci, log::SETS, u32::from(self.pmgr_options.leave), 0, 0);
+        }
     }
 
     /// The status GET's region header: the E32 group header of SET #8 (`gp100_pmgr::STATUS`).
@@ -284,7 +304,7 @@ impl Rtos {
             return Ok(());
         }
         log(self.pci, log::LOADED, 0, 0, 0);
-        if self.pmgr_therm_on {
+        if self.pmgr_options.therm {
             self.pmgr_therm(aperture, transport, &pg::THERM_ON, buffer)?;
         }
         self.dwell(aperture, pg::LOAD_SETTLE_MS)
@@ -301,7 +321,7 @@ impl Rtos {
         if !self.pmgr.loaded() || !transport.is_ready() || transport.has_failed() {
             return Ok(());
         }
-        if self.pmgr_therm_on {
+        if self.pmgr_options.therm {
             // Stock's #167 (THERM function 2, body 0) comes right before its PMGR unload.
             self.pmgr_therm(aperture, transport, &pg::THERM_OFF, buffer)?;
             if !self.pmgr.loaded() {
@@ -315,12 +335,15 @@ impl Rtos {
         Ok(())
     }
 
-    /// Board power (mW) from a status GET, while the plan holds with PMGR loaded (None
-    /// otherwise, or for a reading outside 0..=300 W). A limit move in its watch keeps the
+    /// Board power (mW) from a status GET, while the plan holds with PMGR loaded and SET #8
+    /// sent (None otherwise, or for a reading outside 0..=300 W). A limit move in its watch keeps the
     /// last reading and sends nothing. Called from `Gp100Hold::power` under the register lock
     /// and the PRAMIN window.
     pub(crate) fn pmgr_power(&mut self, aperture: &mut Aperture<'_>) -> Option<u32> {
-        if !self.holding || !self.pmgr.loaded() || self.transport.is_null() || self.tripped() {
+        if !self.holding || !self.pmgr.loaded() || !self.pmgr_options.reads() {
+            return None;
+        }
+        if self.transport.is_null() || self.tripped() {
             return None;
         }
         if self.watching() {

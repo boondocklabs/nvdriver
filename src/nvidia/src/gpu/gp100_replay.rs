@@ -40,6 +40,9 @@
 //!
 //! The groups also combine with any step 1..9 through `STEP_EXTRA_SHIFT`: bit 5 #16, bit 6
 //! unit 0x0c, bit 7 unit 0x06, bit 8 perfmon (`EXTRA_*` << 5). For example 3 | 0x20 is step 9.
+//! Bit 9 (`EXTRA_IDLE`, report 37 addendum B) is no request: stock's host writes of the PMU
+//! idle counters (`PMU_IDLE`) right before #15 and again right after its answer, only when #15
+//! goes out.
 //!
 //! Never sent: #14 (unit 0x04), whose body is the PMU address of a 0x19d0-byte system-memory
 //! buffer the stock driver maps at 0x4208000 and we do not map.
@@ -185,6 +188,35 @@ pub const EXTRA_0C: u8 = 2;
 pub const EXTRA_PG: u8 = 4;
 pub const EXTRA_PERFMON: u8 = 8;
 pub const EXTRA_ALL: u8 = EXTRA_GPIO | EXTRA_0C | EXTRA_PG | EXTRA_PERFMON;
+/// Not a request group: the PMU idle counter writes around #15 (`PMU_IDLE`).
+pub const EXTRA_IDLE: u8 = 16;
+
+/// Stock's host writes of the PMU idle counters, in its order: nvgpu `pwr_pmu_idle_mask_r(i)`
+/// (0x10a504 + 16 i) and `pwr_pmu_idle_ctrl_r(i)` (0x10a50c + 16 i, 2 = busy) for counters 0,
+/// 1, 3..7, and `pwr_pmu_idle_mask_1_r(3)` (0x10aa4c), the kind of setup nvgpu's
+/// `gk20a_pmu_init_perfmon_counter` does before its perfmon INIT. Recorded (work3 bar0, every
+/// start, both cards, the same 15 values each time) 6 ms after the RTOS INIT message, about
+/// 107 ms before #15, and again right after #15's perfmon event. PMU registers only: no clock,
+/// voltage or regulator register.
+pub const PMU_IDLE: [(u32, u32); 15] = [
+    (0x10_a504, 0x20),
+    (0x10_a50c, 2),
+    (0x10_a514, 0x42_8020),
+    (0x10_a51c, 2),
+    (0x10_a534, 0x38_0001),
+    (0x10_aa4c, 0x70_0000),
+    (0x10_a53c, 2),
+    (0x10_a544, 0x80),
+    (0x10_a54c, 2),
+    (0x10_a554, 0x40_0000),
+    (0x10_a55c, 2),
+    (0x10_a564, 0x2_0000),
+    (0x10_a56c, 2),
+    (0x10_a574, 0x8000),
+    (0x10_a57c, 2),
+];
+/// The perfmon INIT the idle writes go around.
+pub const PERFMON_INIT: u8 = 15;
 
 /// #16's GPIO pin table: (line, kind, function, line register low byte), the lines not listed
 /// are all zero. Body: byte 0 the line count (32, Pascal's GPIO lines 0..31), then three bytes
@@ -518,7 +550,7 @@ pub const STEP_PMGR: u32 = 0x10;
 pub const LADDER_POINT: u8 = 6;
 /// The `EXTRA_*` groups as parameter bits 5..8, added to the step's own groups.
 pub const STEP_EXTRA_SHIFT: u32 = 5;
-const STEP_EXTRA_MASK: u32 = (EXTRA_ALL as u32) << STEP_EXTRA_SHIFT;
+const STEP_EXTRA_MASK: u32 = ((EXTRA_ALL | EXTRA_IDLE) as u32) << STEP_EXTRA_SHIFT;
 
 /// The steps of a `gp100_pmu_step` value; None (nothing sent) for anything but steps 0..15 with
 /// or without `STEP_PMGR` and the group bits (`STEP_EXTRA_SHIFT`; not with step 0).
@@ -1158,7 +1190,21 @@ mod tests {
             steps(9).map(|steps| steps.count())
         );
         assert_eq!(steps(0x20), None);
-        assert_eq!(steps(0x200 | 3), None);
+        assert_eq!(steps(0x400 | 3), None);
+        // Bit 9 (the idle counter writes around #15) is no request: it sends nothing more.
+        let idle = steps(271 | 0x200).unwrap();
+        assert_eq!(idle.extra, EXTRA_GPIO | EXTRA_PERFMON | EXTRA_IDLE);
+        assert_eq!(Some(idle.count()), steps(271).map(|steps| steps.count()));
+        assert_eq!(steps(0x200), None);
+        let perfmon = PLAN
+            .iter()
+            .find(|request| request.stock == PERFMON_INIT)
+            .unwrap();
+        assert_eq!((perfmon.unit, perfmon.extra), (0x11, EXTRA_PERFMON));
+        // PMU registers only.
+        for &(register, _) in &PMU_IDLE {
+            assert!((0x10_a500..0x10_a580).contains(&register) || register == 0x10_aa4c);
+        }
         // Steps 4..8: step 3.2 plus one group (8: all), PMGR still optional.
         let sent = |parameter: u32| -> Vec<u8> {
             let steps = steps(parameter).unwrap();

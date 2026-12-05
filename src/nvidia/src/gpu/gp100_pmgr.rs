@@ -15,15 +15,40 @@ pub const PARAM_ON: u32 = 1;
 /// Bit 1: THERM function 2 with body 1 right after PMGR_LOAD (stock #138, 1.4..2.0 ms after
 /// #137 in every recorded start), and with body 0 before the PMGR unload (stock #167).
 pub const PARAM_THERM: u32 = 2;
+/// Bits 2..4, the SET bisect (report 37 addendum B): leave out SET #9 (class 0x29, the power
+/// policies), also #8 (0x28, the monitor and channels; no reading then), also #7 (0x27, the
+/// power devices). Each later class refers to the earlier ones (policies to channels, channels
+/// to devices), so a class is only left out together with every later one: 5, 13 and 29. The
+/// classes left out move the sequence on as if answered 0, nothing sent; PMGR_LOAD follows the
+/// SETs that were sent (nvgpu's `pmgr_send_pmgr_tables_to_pmu` skips an empty device, monitor
+/// or policy group and still sends its PMGR load).
+pub const PARAM_NO_POLICIES: u32 = 4;
+pub const PARAM_NO_MONITOR: u32 = 8;
+pub const PARAM_NO_DEVICES: u32 = 16;
 /// Every bit the parameter knows.
-pub const PARAM_KNOWN: u32 = PARAM_ON | PARAM_THERM;
+pub const PARAM_KNOWN: u32 =
+    PARAM_ON | PARAM_THERM | PARAM_NO_POLICIES | PARAM_NO_MONITOR | PARAM_NO_DEVICES;
 
-/// What the parameter asks for: None when off, or for a value with an unknown bit or without
-/// bit 0 (refused).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What the parameter asks for: None when off, or for a value with an unknown bit, without
+/// bit 0, or leaving out a class but not every later one (refused).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
     /// THERM function 2 around PMGR (`PARAM_THERM`).
     pub therm: bool,
+    /// The SETs left out: bit `stock - FIRST_SET` (bits 2..4 for #7..#9).
+    pub leave: u8,
+}
+
+impl Options {
+    /// Whether SET `stock` goes out (every other request: true).
+    pub fn sends(self, stock: u8) -> bool {
+        !(FIRST_SET..=LAST_SET).contains(&stock) || self.leave & 1 << (stock - FIRST_SET) == 0
+    }
+
+    /// Whether the status GET can be sent: its region header is SET #8's, so only with #8 sent.
+    pub fn reads(self) -> bool {
+        self.sends(STATUS_SET)
+    }
 }
 
 pub fn options(parameter: u32) -> Result<Option<Options>, u32> {
@@ -33,8 +58,24 @@ pub fn options(parameter: u32) -> Result<Option<Options>, u32> {
     if parameter & PARAM_ON == 0 || parameter & !PARAM_KNOWN != 0 {
         return Err(parameter);
     }
+    let monitor = parameter & PARAM_NO_MONITOR != 0;
+    let policies = parameter & PARAM_NO_POLICIES != 0;
+    if parameter & PARAM_NO_DEVICES != 0 && !monitor || monitor && !policies {
+        return Err(parameter);
+    }
+    let mut leave = 0;
+    for (bit, stock) in [
+        (PARAM_NO_DEVICES, 7),
+        (PARAM_NO_MONITOR, 8),
+        (PARAM_NO_POLICIES, 9),
+    ] {
+        if parameter & bit != 0 {
+            leave |= 1 << (stock - FIRST_SET);
+        }
+    }
     Ok(Some(Options {
         therm: parameter & PARAM_THERM != 0,
+        leave,
     }))
 }
 
@@ -46,6 +87,8 @@ pub const LOAD_SETTLE_MS: u32 = 250;
 /// Stock indices of the PMGR SETs, in stock order (the plan's #5..#9).
 pub const FIRST_SET: u8 = 5;
 pub const LAST_SET: u8 = 9;
+/// The SET whose group header the status GET's region holds (class 0x28).
+pub const STATUS_SET: u8 = 8;
 
 /// PMGR_LOAD: unit 0x18 function 2, 4 zero body bytes.
 pub const LOAD: Request = built(137, 0x02, 0x14, 0, Source::Built, &[]);
@@ -56,7 +99,7 @@ pub const STATUS: Request = built(
     0x14,
     96,
     Source::Get {
-        set: 8,
+        set: STATUS_SET,
         offset: 0x3_8690,
         size: 0xe20,
     },
@@ -281,12 +324,57 @@ mod tests {
     #[test]
     fn parameter_bits() {
         assert_eq!(options(0), Ok(None));
-        assert_eq!(options(1), Ok(Some(Options { therm: false })));
-        assert_eq!(options(3), Ok(Some(Options { therm: true })));
+        let plain = Options::default();
+        assert_eq!(options(1), Ok(Some(plain)));
+        assert_eq!(
+            options(3),
+            Ok(Some(Options {
+                therm: true,
+                ..plain
+            }))
+        );
         // An experiment bit without bit 0, or a bit nobody knows: refused.
-        for refused in [2, 4, 5, 0x8000_0001] {
+        for refused in [2, 4, 0x8000_0001, 0x21] {
             assert_eq!(options(refused), Err(refused));
         }
+        // A class left out without every later one: refused.
+        for refused in [9, 17, 21, 25, 11] {
+            assert_eq!(options(refused), Err(refused));
+        }
+    }
+
+    #[test]
+    fn the_bisect_leaves_out_the_last_classes() {
+        let sent = |parameter| {
+            let options = options(parameter).unwrap().unwrap();
+            let sets = (FIRST_SET..=LAST_SET).filter(|&stock| options.sends(stock));
+            let mut out = [0u8; 5];
+            let count = sets
+                .zip(out.iter_mut())
+                .map(|(stock, slot)| *slot = stock)
+                .count();
+            (out, count, options.reads())
+        };
+        assert_eq!(sent(1), ([5, 6, 7, 8, 9], 5, true));
+        assert_eq!(sent(5), ([5, 6, 7, 8, 0], 4, true));
+        assert_eq!(sent(7), ([5, 6, 7, 8, 0], 4, true));
+        assert_eq!(sent(13), ([5, 6, 7, 0, 0], 3, false));
+        assert_eq!(sent(29), ([5, 6, 0, 0, 0], 2, false));
+        assert_eq!(sent(31), ([5, 6, 0, 0, 0], 2, false));
+        // The requests outside the SETs are never left out.
+        let least = options(29).unwrap().unwrap();
+        for stock in [
+            LOAD.stock,
+            STATUS.stock,
+            UNLOAD.stock,
+            THERM_ON.stock,
+            4,
+            10,
+        ] {
+            assert!(least.sends(stock));
+        }
+        // The first SET always goes out, so a halt after a bisect start still drops PMGR.
+        assert!(least.sends(FIRST_SET) && Pmgr::start(true).answered(FIRST_SET, 0).sent());
     }
 
     #[test]
