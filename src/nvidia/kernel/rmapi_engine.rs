@@ -5237,7 +5237,16 @@ impl Engine for LiveEngine {
         _group: u32,
         buffers: &mut [ContextBuffer; CONTEXT_BUFFERS],
     ) -> Result<usize, NvStatus> {
-        if self.has_gp107_graphics() {
+        if let Some(resources) = self.gp107_graphics.as_ref() {
+            if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp100) {
+                // MAIN per TSG plus the golden global buffers, as bind_channel maps them.
+                let globals = resources.global_mappings();
+                return Ok(nv_rs_core::rmapi::channel_image::gp100_context_buffers(
+                    self.gr_ctx_sizes[0].size,
+                    [globals[0].2, globals[1].2, globals[2].2],
+                    buffers,
+                ));
+            }
             return Ok(nv_rs_core::rmapi::channel_image::gp107_context_buffers(
                 self.gr_ctx_sizes[0].size,
                 buffers,
