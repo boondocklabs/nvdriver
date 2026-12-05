@@ -312,6 +312,8 @@ static int probe(struct pci_dev*pdev,const struct pci_device_id*id)
  struct nv_rs_modeset_dma_buf kms_dma;
  struct nv_rs_p2p_page_table *p2p_table;
  struct dma_buf *bar1_buf;
+ struct dma_buf_attachment *bar1_attachment;
+ struct sg_table *bar1_sgt;
  struct resource bar1_saved;
  void *rust_storage; size_t rust_size; int rust_checks;
  struct nv_rs_vm_fw_result fw;struct nv_rs_vm_fw_pending fw_pending;
@@ -345,6 +347,18 @@ static int probe(struct pci_dev*pdev,const struct pci_device_id*id)
  bar1_buf=nv_rs_dmabuf_export_bar1(pdev,0x10000,0x20000);
  CHECK(!IS_ERR_OR_NULL(bar1_buf));
  CHECK(bar1_buf->size==0x20000);
+ dma_buf_put(bar1_buf);
+ pdev->resource[1].start=pdev->resource[0].start;
+ pdev->resource[1].end=pdev->resource[1].start+0xfffff;
+ bar1_buf=nv_rs_dmabuf_export_bar1(pdev,0,0x1000);
+ CHECK(!IS_ERR_OR_NULL(bar1_buf));
+ bar1_attachment=dma_buf_attach(bar1_buf,&pdev->dev);
+ CHECK(!IS_ERR_OR_NULL(bar1_attachment));
+ bar1_sgt=dma_buf_map_attachment(bar1_attachment,DMA_BIDIRECTIONAL);
+ CHECK(!IS_ERR_OR_NULL(bar1_sgt));
+ CHECK(bar1_sgt->nents==1&&bar1_sgt->sgl&&sg_dma_len(bar1_sgt->sgl)==0x1000);
+ dma_buf_unmap_attachment(bar1_attachment,bar1_sgt,DMA_BIDIRECTIONAL);
+ dma_buf_detach(bar1_buf,bar1_attachment);
  dma_buf_put(bar1_buf);
  pdev->resource[1]=bar1_saved;
  CHECK(!kms_dma.cpu_va&&!kms_dma.os_handle&&!kms_dma.dma_addr&&!kms_dma.size);
