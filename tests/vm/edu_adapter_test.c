@@ -601,74 +601,16 @@ static struct pci_driver driver={.name="nvidia_rs",.id_table=ids,.probe=probe,.r
  * have passed and removed before the driver goes away. */
 static struct pci_dev *rmapi_gpu;
 extern int vm_rmapi_read32(void *cookie, u64 offset, u32 *value);
-/* System memory of the RM API (rmapi_node.c) DMA-mapped for the listed GPU: an allocation of more than one page is
- * mapped in one scatterlist, as the original does (nv_dma_map_scatterlist), so behind a translating IOMMU its pages
- * get one IOVA range, in order; without one each page's DMA address is its own physical address. An allocation that
- * is not cached (cache type 1 or 2) has an uncached (UC-) kernel mapping until it is freed (nv_set_memory_type). */
+extern int vm_rmapi_sysmem_check(struct device *dev, u32 gpu_id, u32 cache);
+extern int vm_rmapi_anonymous_pin_check(void);
+extern bool vm_rmapi_pte_cache_is(unsigned long address, enum page_cache_mode mode);
+extern bool vm_rmapi_page_cache_is(u64 phys, bool uncached);
 u32 nv_rs_rmapi_os_alloc_pages(u64 count,u64 page,bool contiguous,u32 cache,u64 *token);
 void nv_rs_rmapi_os_free_pages(u64 token);
 u32 nv_rs_rmapi_os_page_phys(u64 token,u64 page_index,u64 *phys);
-u32 nv_rs_rmapi_os_page_dma(u32 gpu_id,u64 token,u64 page_index,u64 *dma_out);
 u32 nv_rs_rmapi_os_kernel_write(u64 token,u64 offset,const u8 *bytes,size_t length);
-/* The cache mode of the kernel page-table entry of `address` (the linear map or a vmap), read as rom_fw_adapter.c
- * verify_pages does. */
-static bool rmapi_pte_cache_is(unsigned long address,enum page_cache_mode mode)
-{
- unsigned int level;pteval_t value;unsigned long expected=cachemode2protval(mode)&_PAGE_CACHE_MASK;
- pte_t *entry=lookup_address(address,&level);
- if(!entry)return false;
- value=pte_val(*entry);
- if(level>PG_LEVEL_4K)value=protval_large_2_4k(value);
- return (value&_PAGE_CACHE_MASK)==expected;
-}
-/* The cache mode of the kernel's linear mapping of the page at `phys`. */
-static bool rmapi_page_cache_is(u64 phys,bool uncached)
-{
- return rmapi_pte_cache_is((unsigned long)page_address(pfn_to_page(phys>>PAGE_SHIFT)),uncached?_PAGE_CACHE_MODE_UC_MINUS:_PAGE_CACHE_MODE_WB);
-}
-static int rmapi_sysmem_check(struct pci_dev *pdev,u32 cache)
-{
- struct iommu_domain *domain=iommu_get_domain_for_dev(&pdev->dev);
- bool translated=domain&&(domain->type==IOMMU_DOMAIN_DMA||domain->type==IOMMU_DOMAIN_DMA_FQ);
- u32 gpu_id=((u32)(pci_domain_nr(pdev->bus)&0xffff)<<16)|((u32)pdev->bus->number<<8)|PCI_SLOT(pdev->devfn);
- u64 token=0,first=0,dma=0,phys[16]={0};unsigned int i;int e=0;u8 byte=0x5a;
- if(nv_rs_rmapi_os_alloc_pages(16,PAGE_SIZE,false,cache,&token))e=-ENOMEM;
- /* the kernel mapping of the whole allocation (vmap; PAGE_KERNEL_NOCACHE when it is not cached) */
- if(!e&&nv_rs_rmapi_os_kernel_write(token,15*PAGE_SIZE+7,&byte,1))e=-EIO;
- for(i=0;i<16&&!e;i++){
-  if(nv_rs_rmapi_os_page_dma(gpu_id,token,i,&dma)||nv_rs_rmapi_os_page_phys(token,i,&phys[i]))e=-EIO;
-  else if(!i)first=dma;
-  if(!e&&(translated?dma!=first+(u64)i*PAGE_SIZE:dma!=phys[i]))e=-ERANGE;
-  if(!e&&!rmapi_page_cache_is(phys[i],cache!=0))e=-EPROTO;
- }
- if(token)nv_rs_rmapi_os_free_pages(token);
- /* freed pages are write-back again (only the direct map's entry is read) */
- for(i=0;i<16&&!e;i++)if(!rmapi_page_cache_is(phys[i],false))e=-EPROTO;
- if(e)pr_err("NV_RS_VM_FAIL rmapi system memory (cache type %u): %d\n",cache,e);
- return e;
-}
-/* Pinned user pages (class 0x71) of anonymous memory, pinned under the mmap lock as os_lock_user_pages does: the
- * kernel mapping of the pinned range writes the process's own pages; a range that is not mapped is refused with
- * NV_ERR_INVALID_ADDRESS (0x1e). Module init runs in the insmod process, whose address space this borrows. */
 u32 nv_rs_rmapi_os_lock_user_pages(u64 address,u64 count,bool writable,u64 *token);
 void nv_rs_rmapi_os_unlock_user_pages(u64 token);
-static int rmapi_user_pages_check(void)
-{
- unsigned long user=vm_mmap(NULL,0,16*PAGE_SIZE,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,0);
- u64 token=0;u8 byte=0x3c;int e=0;
- if(IS_ERR_VALUE(user)){pr_err("NV_RS_VM_FAIL rmapi pinned user pages: %ld\n",(long)user);return (int)(long)user;}
- if(nv_rs_rmapi_os_lock_user_pages(user,16,true,&token))e=-ENOMEM;
- if(!e&&nv_rs_rmapi_os_kernel_write(token,9*PAGE_SIZE+1,&byte,1))e=-EIO;
- byte=0;
- if(!e&&(copy_from_user(&byte,(const void __user *)(user+9*PAGE_SIZE+1),1)||byte!=0x3c))e=-EPROTO;
- if(token)nv_rs_rmapi_os_unlock_user_pages(token);
- token=0;
- vm_munmap(user,16*PAGE_SIZE);
- if(!e&&nv_rs_rmapi_os_lock_user_pages(user,16,true,&token)!=0x1e)e=-EFAULT;
- if(token)nv_rs_rmapi_os_unlock_user_pages(token);
- if(e)pr_err("NV_RS_VM_FAIL rmapi pinned user pages: %d\n",e);
- return e;
-}
 /* Pinned user pages through user mappings of this node's system memory, for a source allocation of cache type `cache`
  * (1 uncached, 2 write-combined). The source is mapped from the control node into the insmod process, as a client
  * maps one (mapping context, then mmap), over pages 16-31 of a 48-page anonymous mapping, and an allocation of the
@@ -703,7 +645,7 @@ static bool rmapi_user_cache_is(unsigned long address,enum page_cache_mode mode)
 static bool rmapi_kernel_map_cache_is(u64 token,enum page_cache_mode mode)
 {
  unsigned long kernel=(unsigned long)nv_rs_rmapi_os_kernel_address(token);unsigned int i;
- for(i=0;i<16;i++)if(!kernel||!rmapi_pte_cache_is(kernel+i*PAGE_SIZE,mode))return false;
+ for(i=0;i<16;i++)if(!kernel||!vm_rmapi_pte_cache_is(kernel+i*PAGE_SIZE,mode))return false;
  return true;
 }
 /* A file of the control node and a descriptor of it in the insmod process, which holds a reference of its own. */
@@ -729,7 +671,7 @@ static int rmapi_user_pages_memtype_check(u32 cache)
  int e=0;unsigned int i;u8 byte=0xa5;
  for(i=0;i<3&&!e;i++)e=rmapi_ctl_open(&node[i],&fd[i]);
  if(!e&&(nv_rs_rmapi_os_alloc_pages(16,PAGE_SIZE,false,cache,&source)||nv_rs_rmapi_os_alloc_pages(16,PAGE_SIZE,false,other_cache,&other)))e=-ENOMEM;
- for(i=0;i<16&&!e;i++)if(nv_rs_rmapi_os_page_phys(source,i,&phys[i])||nv_rs_rmapi_os_page_phys(other,i,&other_phys[i])||!rmapi_page_cache_is(phys[i],true)||!rmapi_page_cache_is(other_phys[i],true))e=-EPROTO;
+ for(i=0;i<16&&!e;i++)if(nv_rs_rmapi_os_page_phys(source,i,&phys[i])||nv_rs_rmapi_os_page_phys(other,i,&other_phys[i])||!vm_rmapi_page_cache_is(phys[i],true)||!vm_rmapi_page_cache_is(other_phys[i],true))e=-EPROTO;
  if(!e&&nv_rs_rmapi_os_kernel_map(source,16*PAGE_SIZE))e=-ENOMEM;
  if(!e&&!rmapi_kernel_map_cache_is(source,_PAGE_CACHE_MODE_UC))e=-EBADMSG;
  /* read-write contexts of the whole allocations (as RmMapMemory hands them to the control file) */
@@ -767,11 +709,11 @@ static int rmapi_user_pages_memtype_check(u32 cache)
  for(i=0;i<3;i++)if(fd[i]>=0)close_fd(fd[i]);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
  for(i=0;i<3;i++)if(node[i])__fput_sync(node[i]);
- for(i=0;i<16&&!e;i++)if(!rmapi_page_cache_is(other_phys[i],false))e=-EUCLEAN;
- for(i=0;i<16&&!e;i++)if(!rmapi_page_cache_is(phys[i],true))e=-ESTALE;
+ for(i=0;i<16&&!e;i++)if(!vm_rmapi_page_cache_is(other_phys[i],false))e=-EUCLEAN;
+ for(i=0;i<16&&!e;i++)if(!vm_rmapi_page_cache_is(phys[i],true))e=-ESTALE;
  if(!e&&nv_rs_rmapi_os_kernel_write(pin,15*PAGE_SIZE,&byte,1))e=-EIO;
  if(pin)nv_rs_rmapi_os_unlock_user_pages(pin);
- for(i=0;i<16&&!e;i++)if(!rmapi_page_cache_is(phys[i],false))e=-EPROTO;
+ for(i=0;i<16&&!e;i++)if(!vm_rmapi_page_cache_is(phys[i],false))e=-EPROTO;
 #else
  /* Before 6.6, __fput_sync() BUG()s outside a kthread, and fput() from insmod defers the final release to the return
   * to user space, after this check. Only the half before the release runs there. */
@@ -858,9 +800,9 @@ static int rmapi_user_pages_split_check(void)
  for(i=0;i<4;i++)if(fd[i]>=0)close_fd(fd[i]);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
  for(i=0;i<4;i++)if(node[i])__fput_sync(node[i]);
- for(i=0;i<16&&!e;i++)if(!rmapi_page_cache_is(phys[i],true))e=-ESTALE;
+ for(i=0;i<16&&!e;i++)if(!vm_rmapi_page_cache_is(phys[i],true))e=-ESTALE;
  if(pin[0])nv_rs_rmapi_os_unlock_user_pages(pin[0]);
- for(i=0;i<16&&!e;i++)if(!rmapi_page_cache_is(phys[i],false))e=-EUCLEAN;
+ for(i=0;i<16&&!e;i++)if(!vm_rmapi_page_cache_is(phys[i],false))e=-EUCLEAN;
 #else
  /* as in rmapi_user_pages_memtype_check: the files' last release comes after this check before 6.6 */
  for(i=0;i<4;i++)if(node[i])fput(node[i]);
@@ -896,86 +838,7 @@ static void clock_store_native_check(void)
  CHECK(nv_rs_clock_store_free(NULL)==-EWOULDBLOCK);
  local_irq_restore(flags);
 }
-static int uvm_dma_ledger_page(struct pci_dev *pdev, void *cpu, struct page *head)
-{
- u32 gpu_id = ((u32)pci_domain_nr(pdev->bus) << 16) |
-              ((u32)pdev->bus->number << 8) | PCI_SLOT(pdev->devfn);
- u64 first, cached, remapped;
- struct page *exact;
- int rc = -EIO;
-
- exact = nv_rs_uvm_dma_page_get(cpu);
- if (exact != virt_to_page(cpu) || page_ref_count(head) != 2) {
-     nv_rs_uvm_dma_page_put(exact);
-     return -EIO;
- }
- nv_rs_uvm_dma_page_put(exact);
- if (page_ref_count(head) != 1)
-     return -EIO;
-
- first = nv_rs_uvm_cpu_to_dma(gpu_id, cpu);
- cached = nv_rs_uvm_cpu_to_dma(gpu_id, cpu);
- if (!first || first != cached || page_ref_count(head) != 2)
-     goto out;
-
- nv_rs_uvm_unmap_gpu_dev(&pdev->dev);
- if (page_ref_count(head) != 1)
-     goto out;
-
- remapped = nv_rs_uvm_cpu_to_dma(gpu_id, cpu);
- if (!remapped || page_ref_count(head) != 2)
-     goto out;
-
- nv_rs_uvm_unmap_cpu_dma(cpu);
- if (page_ref_count(head) == 1)
-     rc = 0;
-out:
- nv_rs_uvm_unmap_cpu_dma(cpu);
- return rc;
-}
-
-static int uvm_dma_ledger_check(struct pci_dev *pdev)
-{
- void *cpu;
- u8 *bytes;
- u64 phys;
- struct page *compound;
- int rc;
-
- rc = nv_rs_uvm_alloc_pt_page(&phys, &cpu);
- if (rc)
-     return rc;
- bytes = cpu;
- if (phys != page_to_phys(virt_to_page(cpu)) ||
-     phys != nv_rs_uvm_cpu_to_phys(bytes + 1) || memchr_inv(cpu, 0, PAGE_SIZE)) {
-     nv_rs_uvm_free_pt_page(cpu);
-     return -EIO;
- }
- nv_rs_uvm_write32(cpu, 1, 0x01234567);
- nv_rs_uvm_write64(cpu, PAGE_SIZE - sizeof(u64), 0xfedcba9876543210ULL);
- nv_rs_uvm_write32(cpu, PAGE_SIZE - 1, 0);
- if (get_unaligned_le32(bytes + 1) != 0x01234567 ||
-     get_unaligned_le64(bytes + PAGE_SIZE - sizeof(u64)) != 0xfedcba9876543210ULL) {
-     nv_rs_uvm_free_pt_page(cpu);
-     return -EIO;
- }
- rc = uvm_dma_ledger_page(pdev, cpu, virt_to_page(cpu));
- nv_rs_uvm_free_pt_page(cpu);
- if (rc)
-     return rc;
-
- /* Map the tail while proving that references stay on the compound head. */
- compound = alloc_pages(GFP_KERNEL | __GFP_COMP, 1);
- if (!compound)
-     return -ENOMEM;
- rc = uvm_dma_ledger_page(pdev, page_address(compound + 1), compound);
- __free_pages(compound, 1);
- if (!rc)
-     pr_info("NV_RS_VM_UVM_DMA_LEDGER_OK\n");
- else
-     pr_err("NV_RS_VM_FAIL UVM DMA ledger references\n");
- return rc;
-}
+extern int vm_uvm_dma_ledger_check(struct device *dev, u32 gpu_id);
 
 extern int vm_hwmon_start(struct device *dev, u32 gpu_id);
 
@@ -994,11 +857,13 @@ static int rmapi_start(void)
  if(!rmapi_gpu){nv_rs_rmapi_node_exit();return -ENODEV;}
  e=nv_rs_rmapi_node_gpu_add(rmapi_gpu,0x140000a1);
  if(e!=0){pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();return e<0?e:-EINVAL;}
- e=uvm_dma_ledger_check(rmapi_gpu);
+ u32 gpu_id=((u32)(pci_domain_nr(rmapi_gpu->bus)&0xffff)<<16) |
+             ((u32)rmapi_gpu->bus->number<<8) | PCI_SLOT(rmapi_gpu->devfn);
+ e=vm_uvm_dma_ledger_check(&rmapi_gpu->dev,gpu_id);
  if(!e)e=nv_rs_rmapi_node_gpu_reader(rmapi_gpu,vm_rmapi_read32,NULL,NULL);
- if(!e)e=rmapi_sysmem_check(rmapi_gpu,0);
- if(!e)e=rmapi_sysmem_check(rmapi_gpu,2);
- if(!e)e=rmapi_user_pages_check();
+ if(!e)e=vm_rmapi_sysmem_check(&rmapi_gpu->dev,gpu_id,0);
+ if(!e)e=vm_rmapi_sysmem_check(&rmapi_gpu->dev,gpu_id,2);
+ if(!e)e=vm_rmapi_anonymous_pin_check();
  if(!e)e=rmapi_user_pages_memtype_check(1);
  if(!e)e=rmapi_user_pages_memtype_check(2);
  if(!e)e=rmapi_user_pages_split_check();
