@@ -11,7 +11,8 @@ ifeq ($(CONFIG_RUST),y)
 ifeq ($(filter-out $(CONFIG_GENDWARFKSYMS),$(CONFIG_MODVERSIONS)),)
 nvidia_rs_uvm_bridge-y := uvm_bridge_native.o
 
-RUSTFLAGS_uvm_bridge_native.o += --check-cfg='cfg(CONFIG_DEBUG_VIRTUAL, CONFIG_PER_VMA_LOCK, MODULE, nv_rs_bridge_classic_exports, nv_rs_uvm_leaf_standalone)'
+RUSTFLAGS_uvm_bridge_native.o += $(if $(CONFIG_PRINTK),,--cfg nv_rs_uvm_no_printk)
+RUSTFLAGS_uvm_bridge_native.o += --check-cfg='cfg(CONFIG_DEBUG_VIRTUAL, CONFIG_PER_VMA_LOCK, MODULE, nv_rs_bridge_classic_exports, nv_rs_uvm_leaf_standalone, nv_rs_uvm_no_printk)'
 ifeq ($(CONFIG_GENDWARFKSYMS),y)
 NV_RS_BRIDGE_HEADER := uvm_bridge_exports.h
 NV_RS_BRIDGE_OBJECT := uvm_bridge_native
@@ -29,8 +30,10 @@ nvidia_rs_uvm_bridge-y := uvm_bridge.o uvm_bridge_leaf.o
 CFLAGS_uvm_bridge.o += -DNV_RS_UVM_RUST_LEAF
 NV_RS_BRIDGE_OBJECT := uvm_bridge_leaf
 NV_RS_BRIDGE_HEADER := uvm_bridge_exports.h
-NV_RS_BRIDGE_FLAGS := --cfg nv_rs_uvm_leaf_standalone
-NV_RS_BRIDGE_IMPORTS := __x86_return_thunk|memset|memcpy|nv_rs_uvm_iface_[a-z0-9_]+
+NV_RS_BRIDGE_FLAGS := --cfg nv_rs_uvm_leaf_standalone $(if $(CONFIG_PRINTK),,--cfg nv_rs_uvm_no_printk)
+# Keep compiler-generated memory helpers as direct x86 module calls.
+NV_RS_BRIDGE_FLAGS += $(if $(CONFIG_X86_64),-Zplt=yes)
+NV_RS_BRIDGE_IMPORTS := _printk|__x86_return_thunk|memset|memcpy|nv_rs_uvm_iface_[a-z0-9_]+
 include $(src)/../bridge_freestanding.mk
 endif
 endif

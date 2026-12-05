@@ -101,10 +101,10 @@ unsafe extern "C" {
 }
 
 uvm_abi! {
-    fn nvUvmInterfaceSetPageDirectory(space: uvmGpuAddressSpaceHandle, physical: NvU64, entries: kernel::ffi::c_uint, vidmem: NvBool, pasid: NvU32, dma: *mut NvU64) -> NV_STATUS {
+    fn nvUvmInterfaceSetPageDirectory(space: uvmGpuAddressSpaceHandle, physical: NvU64, entries: core::ffi::c_uint, vidmem: NvBool, pasid: NvU32, dma: *mut NvU64) -> NV_STATUS {
         let space = handle(space);
         let status = unsafe { nv_rs_uvm_iface_set_page_directory(space, physical, entries, vidmem != 0, pasid, dma) };
-        trace!("SetPageDirectory(vas={:#x}, phys={:#x}, n={}, vid={}) -> st={:#x}", space, physical, entries, vidmem, status);
+        trace_mapping!("SetPageDirectory(vas=0x%llx, phys=0x%llx, n=%u, vid=%u) -> st=0x%x", space, physical, entries, u32::from(vidmem), status);
         status
     }
 }
@@ -141,9 +141,9 @@ uvm_abi! {
                 (*info).uuid.uuid = uuid;
             }
         }
-        trace!("DupMemory(dev={:#x}, cli={:#x}, mem={:#x}) -> st={:#x} dup={:#x} sys={} sz={:#x} phys={:#x}",
-            device, client, memory, status, if status == NV_OK { unsafe { duplicate.read() } } else { 0 },
-            sysmem, size, physical);
+        let duplicate_value = if status == NV_OK { unsafe { duplicate.read() } } else { 0 };
+        trace_mapping!("DupMemory(dev=0x%llx, cli=0x%x, mem=0x%x) -> st=0x%x dup=0x%x sys=%u sz=0x%llx phys=0x%llx",
+            device, client, memory, status, duplicate_value, u32::from(sysmem), size, physical);
         status
     }
 }
@@ -270,7 +270,7 @@ uvm_abi! {
         if status == NV_OK {
             unsafe { report_ptes(info, written, remaining) };
         }
-        trace!("GetExternalAllocPtes(vas={:#x}, dup={:#x}, off={:#x}, sz={:#x}) -> st={:#x} w={} r={}", space, duplicate, offset, size, status, written, remaining);
+        trace_mapping!("GetExternalAllocPtes(vas=0x%llx, dup=0x%x, off=0x%llx, sz=0x%llx) -> st=0x%x w=%llu r=%llu", space, duplicate, offset, size, status, written, remaining);
         status
     }
 }
@@ -308,7 +308,7 @@ uvm_abi! {
         if status == NV_OK {
             unsafe { report_ptes(info, written, remaining) };
         }
-        trace!("GetChannelResourcePtes(vas={:#x}, desc={:#x}, off={:#x}, sz={:#x}) -> st={:#x} w={} r={}", space, descriptor, offset, size, status, written, remaining);
+        trace_mapping!("GetChannelResourcePtes(vas=0x%llx, desc=0x%llx, off=0x%llx, sz=0x%llx) -> st=0x%x w=%llu r=%llu", space, descriptor, offset, size, status, written, remaining);
         status
     }
 }
@@ -355,7 +355,7 @@ uvm_abi! {
                 }
             }
         }
-        trace!("RetainChannel(vas={:#x}, cli={:#x}, ch={:#x}) -> st={:#x} h={:#x} inst={:#x} rl={} chid={} ctx={:#x}/{:#x}",
+        trace_mapping!("RetainChannel(vas=0x%llx, cli=0x%x, ch=0x%x) -> st=0x%x h=0x%llx inst=0x%llx rl=%u chid=%u ctx=0x%llx/0x%llx",
             space, client, channel, status, id, base, runlist, chid, context, context_size);
         status
     }
@@ -370,7 +370,7 @@ uvm_abi! {
         };
         let retained = handle(retained);
         let status = unsafe { nv_rs_uvm_iface_bind_channel_resources(retained, &id, &address, count) };
-        trace!("BindChannelResources(ch={:#x}, cnt={}, id={}, va={:#x}) -> st={:#x}", retained, count, id, address, status);
+        trace_mapping!("BindChannelResources(ch=0x%llx, cnt=%u, id=%u, va=0x%llx) -> st=0x%x", retained, count, id, address, status);
         status
     }
 }

@@ -89,3 +89,20 @@ pub(super) fn handle<T>(pointer: *const T) -> u64 {
 pub(super) fn pointer<T>(handle: u64) -> *mut T {
     core::ptr::with_exposed_provenance_mut(handle as usize)
 }
+
+unsafe extern "C" {
+    pub(super) fn _printk(format: *const core::ffi::c_char, ...) -> i32;
+}
+
+macro_rules! trace_mapping {
+    ($format:literal $(, $arg:expr)* $(,)?) => {
+        if !cfg!(nv_rs_uvm_no_printk) && crate::tracing() {
+            unsafe {
+                crate::uvm_exports::_printk(
+                    concat!("\x016uvm_bridge: ", $format, "\n\0").as_ptr().cast()
+                    $(, $arg)*
+                );
+            }
+        }
+    };
+}

@@ -102,9 +102,13 @@ extern u32 nv_rs_uvm_iface_access_bits_buf_dump(u64 device, u64 handle, u32 *cou
 extern u32 nv_rs_uvm_iface_register_uvm_events(size_t cookie);
 extern void nv_rs_uvm_iface_deregister_uvm_events(void);
 
-static bool debug_trace;
-module_param(debug_trace, bool, 0644);
-#define UVM_TRACE(fmt, ...) do { if (debug_trace) pr_info("uvm_bridge: " fmt "\n", ##__VA_ARGS__); } while (0)
+#ifdef NV_RS_UVM_RUST_LEAF
+extern bool nv_rs_uvm_debug_trace;
+#else
+static bool nv_rs_uvm_debug_trace;
+#endif
+module_param_named(debug_trace, nv_rs_uvm_debug_trace, bool, 0644);
+#define UVM_TRACE(fmt, ...) do { if (READ_ONCE(nv_rs_uvm_debug_trace)) pr_info("uvm_bridge: " fmt "\n", ##__VA_ARGS__); } while (0)
 
 #define MAX_BRIDGE_GPUS             32
 #define NV_RS_BRIDGE_MAX_DEVS       64
@@ -296,7 +300,7 @@ static void bridge_pbdma_poll_fn(struct work_struct *w)
 							writel(pm0 & ~0x80000000u, b + 0x400c0 + i * 0x2000);
 							writel(0x00800000u, b + 0x40108 + i * 0x2000);
 						}
-					} else if (pi0 && debug_trace) {
+					} else if (pi0 && READ_ONCE(nv_rs_uvm_debug_trace)) {
 						if (pi0 != READ_ONCE(g_bridge_gpus[g_pbdma_poll_active_gpus[k].idx].last_pi0[i])) {
 							WRITE_ONCE(g_bridge_gpus[g_pbdma_poll_active_gpus[k].idx].last_pi0[i], pi0);
 							pr_info("uvm_bridge: GPU[%d] PBDMA[%u] intr0=0x%x fifo_intr=0x%x m0=0x%x d0=0x%x\n",
@@ -851,58 +855,6 @@ void nvUvmInterfaceChannelDestroy(uvmGpuChannelHandle channel)
 }
 EXPORT_SYMBOL(nvUvmInterfaceChannelDestroy);
 
-NV_STATUS nvUvmInterfaceSetPageDirectory(uvmGpuAddressSpaceHandle vaSpace,
-					 NvU64 physAddress,
-					 unsigned numEntries,
-					 NvBool bVidMemAperture,
-					 NvU32 pasid,
-					 NvU64 *dmaAddress)
-{
-	NV_STATUS st = nv_rs_uvm_iface_set_page_directory(h2u(vaSpace), physAddress, numEntries,
-							  !!bVidMemAperture, pasid, dmaAddress);
-
-	UVM_TRACE("SetPageDirectory(vas=0x%llx, phys=0x%llx, n=%u, vid=%u) -> st=0x%x",
-		  h2u(vaSpace), physAddress, numEntries, (unsigned)bVidMemAperture, st);
-	return st;
-}
-EXPORT_SYMBOL(nvUvmInterfaceSetPageDirectory);
-
-NV_STATUS nvUvmInterfaceDupMemory(uvmGpuDeviceHandle device,
-				  NvHandle hClient,
-				  NvHandle hPhysMemory,
-				  NvHandle *hDupMemory,
-				  UvmGpuMemoryInfo *pGpuMemoryInfo)
-{
-	NV_STATUS st;
-	u32 kind = 0;
-	u8 sysmem = 0, dev_desc = 1, contig = 0;
-	u64 page_size = 4096, phys_addr = 0, size = 0;
-	u8 uuid[16] = { 0 };
-
-	if (!hDupMemory)
-		return NV_ERR_INVALID_ARGUMENT;
-	st = nv_rs_uvm_iface_dup_memory(h2u(device), hClient, hPhysMemory, hDupMemory,
-					&kind, &sysmem, &dev_desc, &contig,
-					&page_size, &phys_addr, &size, uuid);
-	if (st == NV_OK && pGpuMemoryInfo) {
-		memset(pGpuMemoryInfo, 0, sizeof(*pGpuMemoryInfo));
-		pGpuMemoryInfo->kind = kind;
-		pGpuMemoryInfo->sysmem = sysmem;
-		pGpuMemoryInfo->egm = 0;
-		pGpuMemoryInfo->deviceDescendant = dev_desc;
-		pGpuMemoryInfo->pageSize = page_size;
-		pGpuMemoryInfo->contig = contig;
-		pGpuMemoryInfo->physAddr = phys_addr;
-		pGpuMemoryInfo->size = size;
-		memcpy(pGpuMemoryInfo->uuid.uuid, uuid, 16);
-	}
-	UVM_TRACE("DupMemory(dev=0x%llx, cli=0x%x, mem=0x%x) -> st=0x%x dup=0x%x sys=%u sz=0x%llx phys=0x%llx",
-		  h2u(device), hClient, hPhysMemory, st, st == NV_OK ? *hDupMemory : 0U,
-		  (unsigned)sysmem, size, phys_addr);
-	return st;
-}
-EXPORT_SYMBOL(nvUvmInterfaceDupMemory);
-
 NV_STATUS nvUvmInterfaceInitFaultInfo(uvmGpuDeviceHandle device, UvmGpuFaultInfo *pFaultInfo)
 {
 	u32 rep_sz = 0, non_rep_sz = 0, handle = 0;
@@ -942,81 +894,6 @@ NV_STATUS nvUvmInterfaceInitFaultInfo(uvmGpuDeviceHandle device, UvmGpuFaultInfo
 }
 EXPORT_SYMBOL(nvUvmInterfaceInitFaultInfo);
 
-NV_STATUS nvUvmInterfaceEnableAccessCntr(uvmGpuDeviceHandle device,
-					 UvmGpuAccessCntrInfo *pAccessCntrInfo,
-					 const UvmGpuAccessCntrConfig *pAccessCntrConfig)
-{
-	if (!pAccessCntrInfo || !pAccessCntrConfig)
-		return NV_ERR_INVALID_ARGUMENT;
-	return nv_rs_uvm_iface_enable_access_cntr(h2u(device),
-						  pAccessCntrInfo->accessCntrBufferHandle,
-						  pAccessCntrConfig);
-}
-EXPORT_SYMBOL(nvUvmInterfaceEnableAccessCntr);
-
-NV_STATUS nvUvmInterfaceHasPendingNonReplayableFaults(UvmGpuFaultInfo *pFaultInfo,
-						      NvBool *hasPendingFaults)
-{
-	bool pending = false;
-	NV_STATUS st;
-
-	if (!pFaultInfo || !hasPendingFaults)
-		return NV_ERR_INVALID_ARGUMENT;
-	st = nv_rs_uvm_iface_has_pending_non_replayable_faults(h2u(pFaultInfo->pDevice), &pending);
-	if (st == NV_OK)
-		*hasPendingFaults = pending ? 1 : 0;
-	return st;
-}
-EXPORT_SYMBOL(nvUvmInterfaceHasPendingNonReplayableFaults);
-
-NV_STATUS nvUvmInterfaceGetNonReplayableFaults(UvmGpuFaultInfo *pFaultInfo,
-					       void *pFaultBuffer,
-					       NvU32 *numFaults)
-{
-	(void)pFaultBuffer;
-	if (!pFaultInfo || !numFaults)
-		return NV_ERR_INVALID_ARGUMENT;
-	return nv_rs_uvm_iface_get_non_replayable_faults(h2u(pFaultInfo->pDevice), numFaults);
-}
-EXPORT_SYMBOL(nvUvmInterfaceGetNonReplayableFaults);
-
-NV_STATUS nvUvmInterfaceFlushReplayableFaultBuffer(UvmGpuFaultInfo *pFaultInfo, NvBool bCopyAndFlush)
-{
-	(void)bCopyAndFlush;
-	if (!pFaultInfo)
-		return NV_ERR_INVALID_ARGUMENT;
-	return nv_rs_uvm_iface_flush_replayable_fault_buffer(h2u(pFaultInfo->pDevice));
-}
-EXPORT_SYMBOL(nvUvmInterfaceFlushReplayableFaultBuffer);
-
-NV_STATUS nvUvmInterfaceTogglePrefetchFaults(UvmGpuFaultInfo *pFaultInfo, NvBool bEnable)
-{
-	if (!pFaultInfo)
-		return NV_ERR_INVALID_ARGUMENT;
-	return nv_rs_uvm_iface_toggle_prefetch_faults(h2u(pFaultInfo->pDevice), !!bEnable);
-}
-EXPORT_SYMBOL(nvUvmInterfaceTogglePrefetchFaults);
-
-NV_STATUS nvUvmInterfaceDestroyAccessCntrInfo(uvmGpuDeviceHandle device,
-					      UvmGpuAccessCntrInfo *pAccessCntrInfo)
-{
-	if (!pAccessCntrInfo)
-		return NV_ERR_INVALID_ARGUMENT;
-	return nv_rs_uvm_iface_destroy_access_cntr_info(h2u(device),
-							pAccessCntrInfo->accessCntrBufferHandle);
-}
-EXPORT_SYMBOL(nvUvmInterfaceDestroyAccessCntrInfo);
-
-NV_STATUS nvUvmInterfaceDisableAccessCntr(uvmGpuDeviceHandle device,
-					  UvmGpuAccessCntrInfo *pAccessCntrInfo)
-{
-	if (!pAccessCntrInfo)
-		return NV_ERR_INVALID_ARGUMENT;
-	return nv_rs_uvm_iface_disable_access_cntr(h2u(device),
-						   pAccessCntrInfo->accessCntrBufferHandle);
-}
-EXPORT_SYMBOL(nvUvmInterfaceDisableAccessCntr);
-
 /*
  * Access-bits buffer interface (new in 620.73.04). Stock forwards to
  * rm_gpu_ops_access_bits_buffer_alloc/free/dump (seen: nv_uvm_interface.c).
@@ -1024,34 +901,6 @@ EXPORT_SYMBOL(nvUvmInterfaceDisableAccessCntr);
  * newer GPUs than GV100 (inferred), so report NV_ERR_NOT_SUPPORTED. Argument
  * validation order of the closed rm_gpu_ops_* is unverified (inferred).
  */
-NV_STATUS nvUvmInterfaceAccessBitsBufAlloc(uvmGpuDeviceHandle device,
-					   UvmGpuAccessBitsBufferAlloc *pAccessBitsInfo)
-{
-	if (!device || !pAccessBitsInfo)
-		return NV_ERR_INVALID_ARGUMENT;
-	return NV_ERR_NOT_SUPPORTED;
-}
-EXPORT_SYMBOL(nvUvmInterfaceAccessBitsBufAlloc);
-
-NV_STATUS nvUvmInterfaceAccessBitsBufFree(uvmGpuDeviceHandle device,
-					  UvmGpuAccessBitsBufferAlloc *pAccessBitsInfo)
-{
-	if (!device || !pAccessBitsInfo)
-		return NV_ERR_INVALID_ARGUMENT;
-	return NV_ERR_NOT_SUPPORTED;
-}
-EXPORT_SYMBOL(nvUvmInterfaceAccessBitsBufFree);
-
-NV_STATUS nvUvmInterfaceAccessBitsDump(uvmGpuDeviceHandle device,
-				       UvmGpuAccessBitsBufferAlloc *pAccessBitsInfo,
-				       UVM_ACCESS_BITS_DUMP_MODE mode)
-{
-	if (!device || !pAccessBitsInfo || (unsigned int)mode > UVM_ACCESS_BITS_DUMP_MODE_CURRENT)
-		return NV_ERR_INVALID_ARGUMENT;
-	return NV_ERR_NOT_SUPPORTED;
-}
-EXPORT_SYMBOL(nvUvmInterfaceAccessBitsDump);
-
 /*
  * 620 event registration. Stock (seen): NULL -> NV_ERR_INVALID_ARGUMENT; a
  * second registration -> NV_ERR_IN_USE; otherwise store the pointer. Here the
@@ -1095,181 +944,6 @@ void nvUvmInterfaceDeRegisterUvmEvents(void)
 	mutex_unlock(&g_uvm_events_lock);
 }
 EXPORT_SYMBOL(nvUvmInterfaceDeRegisterUvmEvents);
-
-NV_STATUS nvUvmInterfaceGetExternalAllocPtes(uvmGpuAddressSpaceHandle vaSpace,
-					     NvHandle hDupedMemory,
-					     NvU64 offset,
-					     NvU64 size,
-					     UvmGpuExternalMappingInfo *gpuExternalMappingInfo)
-{
-	u64 num_written = 0, num_remaining = 0;
-	NV_STATUS st;
-
-	if (!gpuExternalMappingInfo)
-		return NV_ERR_INVALID_ARGUMENT;
-	st = nv_rs_uvm_iface_get_external_alloc_ptes(h2u(vaSpace), hDupedMemory, offset, size,
-						     (u32)gpuExternalMappingInfo->cachingType,
-						     (u32)gpuExternalMappingInfo->mappingType,
-						     (u32)gpuExternalMappingInfo->formatType,
-						     gpuExternalMappingInfo->mappingPageSize,
-						     gpuExternalMappingInfo->pteBuffer,
-						     gpuExternalMappingInfo->pteBufferSize,
-						     &num_written, &num_remaining);
-	if (st == NV_OK) {
-		gpuExternalMappingInfo->numWrittenPtes = num_written;
-		gpuExternalMappingInfo->numRemainingPtes = num_remaining;
-		gpuExternalMappingInfo->pteSize = sizeof(NvU64);
-		gpuExternalMappingInfo->bNeedL2InvalidateAtUnmap = 0;
-	}
-	UVM_TRACE("GetExternalAllocPtes(vas=0x%llx, dup=0x%x, off=0x%llx, sz=0x%llx) -> st=0x%x w=%llu r=%llu",
-		  h2u(vaSpace), hDupedMemory, offset, size, st, num_written, num_remaining);
-	return st;
-}
-EXPORT_SYMBOL(nvUvmInterfaceGetExternalAllocPtes);
-
-NV_STATUS nvUvmInterfaceGetExternalAllocPhysAddrs(uvmGpuAddressSpaceHandle vaSpace,
-						  NvHandle hDupedMemory,
-						  NvU64 offset,
-						  NvU64 size,
-						  UvmGpuExternalPhysAddrInfo *gpuExternalPhysAddrInfo)
-{
-	u64 num_written = 0, num_remaining = 0;
-	NV_STATUS st;
-
-	if (!gpuExternalPhysAddrInfo)
-		return NV_ERR_INVALID_ARGUMENT;
-	st = nv_rs_uvm_iface_get_external_alloc_phys_addrs(h2u(vaSpace), hDupedMemory, offset, size,
-							   gpuExternalPhysAddrInfo->mappingPageSize,
-							   gpuExternalPhysAddrInfo->physAddrBuffer,
-							   gpuExternalPhysAddrInfo->physAddrBufferSize,
-							   &num_written, &num_remaining);
-	if (st == NV_OK) {
-		gpuExternalPhysAddrInfo->numWrittenPhysAddrs = num_written;
-		gpuExternalPhysAddrInfo->numRemainingPhysAddrs = num_remaining;
-	}
-	return st;
-}
-EXPORT_SYMBOL(nvUvmInterfaceGetExternalAllocPhysAddrs);
-
-NV_STATUS nvUvmInterfaceRetainChannel(uvmGpuAddressSpaceHandle vaSpace,
-				      NvHandle hClient,
-				      NvHandle hChannel,
-				      void **retainedChannel,
-				      UvmGpuChannelInstanceInfo *channelInstanceInfo)
-{
-	u64 h = 0, inst_base = 0, ctx_vram = 0, ctx_size = 0;
-	u32 runlist = 0, chid = 0, tsg_id = 0, engine_type = 1;
-	u8 uuid[16] = { 0 };
-	NV_STATUS st;
-
-	if (!retainedChannel || !channelInstanceInfo)
-		return NV_ERR_INVALID_ARGUMENT;
-	st = nv_rs_uvm_iface_retain_channel(h2u(vaSpace), hClient, hChannel, &h,
-					    &inst_base, &runlist, &chid, &tsg_id,
-					    &engine_type, &ctx_vram, &ctx_size, uuid);
-	if (st == NV_OK) {
-		*retainedChannel = u2h(h);
-		memset(channelInstanceInfo, 0, sizeof(*channelInstanceInfo));
-		channelInstanceInfo->base = inst_base;
-		channelInstanceInfo->sysmem = 0;
-		channelInstanceInfo->runlistId = runlist;
-		channelInstanceInfo->chId = chid;
-		channelInstanceInfo->bInSubctx = 0;
-		channelInstanceInfo->subctxId = 0;
-		channelInstanceInfo->bTsgChannel = 1;
-		channelInstanceInfo->tsgId = tsg_id;
-		channelInstanceInfo->tsgMaxSubctxCount = 64;
-		channelInstanceInfo->channelEngineType = engine_type;
-		if (ctx_vram != 0 && ctx_size != 0) {
-			UvmGpuChannelResourceInfo *r = &channelInstanceInfo->resourceInfo[0];
-
-			r->resourceDescriptor = (NvP64)(uintptr_t)ctx_vram;
-			r->resourceId = 0;
-			r->alignment = 4096;
-			r->resourceInfo.kind = 0;
-			r->resourceInfo.sysmem = 0;
-			r->resourceInfo.egm = 0;
-			r->resourceInfo.deviceDescendant = 1;
-			r->resourceInfo.pageSize = 4096;
-			r->resourceInfo.contig = 1;
-			r->resourceInfo.physAddr = ctx_vram;
-			r->resourceInfo.size = ctx_size;
-			memcpy(r->resourceInfo.uuid.uuid, uuid, 16);
-			channelInstanceInfo->resourceCount = 1;
-		}
-	}
-	UVM_TRACE("RetainChannel(vas=0x%llx, cli=0x%x, ch=0x%x) -> st=0x%x h=0x%llx inst=0x%llx rl=%u chid=%u ctx=0x%llx/0x%llx",
-		  h2u(vaSpace), hClient, hChannel, st, h, inst_base, runlist, chid, ctx_vram, ctx_size);
-	return st;
-}
-EXPORT_SYMBOL(nvUvmInterfaceRetainChannel);
-
-NV_STATUS nvUvmInterfaceBindChannelResources(void *retainedChannel,
-					     UvmGpuChannelResourceBindParams *channelResourceBindParams)
-{
-	u32 res_id = 0, count = 0;
-	u64 res_va = 0;
-	NV_STATUS st;
-
-	if (!ZERO_OR_NULL_PTR(channelResourceBindParams)) {
-		res_id = channelResourceBindParams[0].resourceId;
-		res_va = channelResourceBindParams[0].resourceVa;
-		count = 1;
-	}
-	st = nv_rs_uvm_iface_bind_channel_resources(h2u(retainedChannel), &res_id, &res_va, count);
-	UVM_TRACE("BindChannelResources(ch=0x%llx, cnt=%u, id=%u, va=0x%llx) -> st=0x%x",
-		  h2u(retainedChannel), count, res_id, res_va, st);
-	return st;
-}
-EXPORT_SYMBOL(nvUvmInterfaceBindChannelResources);
-
-NV_STATUS nvUvmInterfaceGetChannelResourcePtes(uvmGpuAddressSpaceHandle vaSpace,
-					       NvP64 resourceDescriptor,
-					       NvU64 offset,
-					       NvU64 size,
-					       UvmGpuExternalMappingInfo *externalMappingInfo)
-{
-	u64 num_written = 0, num_remaining = 0;
-	NV_STATUS st;
-
-	if (!externalMappingInfo)
-		return NV_ERR_INVALID_ARGUMENT;
-	st = nv_rs_uvm_iface_get_channel_resource_ptes(h2u(vaSpace), h2u(resourceDescriptor),
-						       offset, size,
-						       externalMappingInfo->mappingPageSize,
-						       externalMappingInfo->pteBuffer,
-						       externalMappingInfo->pteBufferSize,
-						       &num_written, &num_remaining);
-	if (st == NV_OK) {
-		externalMappingInfo->numWrittenPtes = num_written;
-		externalMappingInfo->numRemainingPtes = num_remaining;
-		externalMappingInfo->pteSize = sizeof(NvU64);
-		externalMappingInfo->bNeedL2InvalidateAtUnmap = 0;
-	}
-	UVM_TRACE("GetChannelResourcePtes(vas=0x%llx, desc=0x%llx, off=0x%llx, sz=0x%llx) -> st=0x%x w=%llu r=%llu",
-		  h2u(vaSpace), h2u(resourceDescriptor), offset, size, st, num_written, num_remaining);
-	return st;
-}
-EXPORT_SYMBOL(nvUvmInterfaceGetChannelResourcePtes);
-
-NV_STATUS nvUvmInterfacePagingChannelAllocate(uvmGpuDeviceHandle device,
-					      const UvmGpuPagingChannelAllocParams *allocParams,
-					      UvmGpuPagingChannelHandle *channel,
-					      UvmGpuPagingChannelInfo *channelInfo)
-{
-	u64 h = 0;
-	NV_STATUS st;
-
-	if (!allocParams || !channel || !channelInfo)
-		return NV_ERR_INVALID_ARGUMENT;
-	st = nv_rs_uvm_iface_paging_channel_allocate(h2u(device), allocParams, &h);
-	if (st == NV_OK) {
-		*channel = (UvmGpuPagingChannelHandle)u2h(h);
-		memset(channelInfo, 0, sizeof(*channelInfo));
-	}
-	return st;
-}
-EXPORT_SYMBOL(nvUvmInterfacePagingChannelAllocate);
 
 #ifndef NV_RS_UVM_RUST_LEAF
 /* Forwarders for kernels that require C compiler instrumentation. */
@@ -1701,6 +1375,336 @@ NV_STATUS nvUvmInterfaceCslLogEncryption(UvmCslContext *uvmCslContext,
 	return nv_rs_uvm_iface_csl_log_encryption(h2u(uvmCslContext->ctx), bufferSize);
 }
 EXPORT_SYMBOL(nvUvmInterfaceCslLogEncryption);
+
+NV_STATUS nvUvmInterfaceSetPageDirectory(uvmGpuAddressSpaceHandle vaSpace,
+					 NvU64 physAddress,
+					 unsigned numEntries,
+					 NvBool bVidMemAperture,
+					 NvU32 pasid,
+					 NvU64 *dmaAddress)
+{
+	NV_STATUS st = nv_rs_uvm_iface_set_page_directory(h2u(vaSpace), physAddress, numEntries,
+							  !!bVidMemAperture, pasid, dmaAddress);
+
+	UVM_TRACE("SetPageDirectory(vas=0x%llx, phys=0x%llx, n=%u, vid=%u) -> st=0x%x",
+		  h2u(vaSpace), physAddress, numEntries, (unsigned)bVidMemAperture, st);
+	return st;
+}
+EXPORT_SYMBOL(nvUvmInterfaceSetPageDirectory);
+
+NV_STATUS nvUvmInterfaceDupMemory(uvmGpuDeviceHandle device,
+				  NvHandle hClient,
+				  NvHandle hPhysMemory,
+				  NvHandle *hDupMemory,
+				  UvmGpuMemoryInfo *pGpuMemoryInfo)
+{
+	NV_STATUS st;
+	u32 kind = 0;
+	u8 sysmem = 0, dev_desc = 1, contig = 0;
+	u64 page_size = 4096, phys_addr = 0, size = 0;
+	u8 uuid[16] = { 0 };
+
+	if (!hDupMemory)
+		return NV_ERR_INVALID_ARGUMENT;
+	st = nv_rs_uvm_iface_dup_memory(h2u(device), hClient, hPhysMemory, hDupMemory,
+					&kind, &sysmem, &dev_desc, &contig,
+					&page_size, &phys_addr, &size, uuid);
+	if (st == NV_OK && pGpuMemoryInfo) {
+		memset(pGpuMemoryInfo, 0, sizeof(*pGpuMemoryInfo));
+		pGpuMemoryInfo->kind = kind;
+		pGpuMemoryInfo->sysmem = sysmem;
+		pGpuMemoryInfo->egm = 0;
+		pGpuMemoryInfo->deviceDescendant = dev_desc;
+		pGpuMemoryInfo->pageSize = page_size;
+		pGpuMemoryInfo->contig = contig;
+		pGpuMemoryInfo->physAddr = phys_addr;
+		pGpuMemoryInfo->size = size;
+		memcpy(pGpuMemoryInfo->uuid.uuid, uuid, 16);
+	}
+	UVM_TRACE("DupMemory(dev=0x%llx, cli=0x%x, mem=0x%x) -> st=0x%x dup=0x%x sys=%u sz=0x%llx phys=0x%llx",
+		  h2u(device), hClient, hPhysMemory, st, st == NV_OK ? *hDupMemory : 0U,
+		  (unsigned)sysmem, size, phys_addr);
+	return st;
+}
+EXPORT_SYMBOL(nvUvmInterfaceDupMemory);
+
+NV_STATUS nvUvmInterfaceEnableAccessCntr(uvmGpuDeviceHandle device,
+					 UvmGpuAccessCntrInfo *pAccessCntrInfo,
+					 const UvmGpuAccessCntrConfig *pAccessCntrConfig)
+{
+	if (!pAccessCntrInfo || !pAccessCntrConfig)
+		return NV_ERR_INVALID_ARGUMENT;
+	return nv_rs_uvm_iface_enable_access_cntr(h2u(device),
+						  pAccessCntrInfo->accessCntrBufferHandle,
+						  pAccessCntrConfig);
+}
+EXPORT_SYMBOL(nvUvmInterfaceEnableAccessCntr);
+
+NV_STATUS nvUvmInterfaceHasPendingNonReplayableFaults(UvmGpuFaultInfo *pFaultInfo,
+						      NvBool *hasPendingFaults)
+{
+	bool pending = false;
+	NV_STATUS st;
+
+	if (!pFaultInfo || !hasPendingFaults)
+		return NV_ERR_INVALID_ARGUMENT;
+	st = nv_rs_uvm_iface_has_pending_non_replayable_faults(h2u(pFaultInfo->pDevice), &pending);
+	if (st == NV_OK)
+		*hasPendingFaults = pending ? 1 : 0;
+	return st;
+}
+EXPORT_SYMBOL(nvUvmInterfaceHasPendingNonReplayableFaults);
+
+NV_STATUS nvUvmInterfaceGetNonReplayableFaults(UvmGpuFaultInfo *pFaultInfo,
+					       void *pFaultBuffer,
+					       NvU32 *numFaults)
+{
+	(void)pFaultBuffer;
+	if (!pFaultInfo || !numFaults)
+		return NV_ERR_INVALID_ARGUMENT;
+	return nv_rs_uvm_iface_get_non_replayable_faults(h2u(pFaultInfo->pDevice), numFaults);
+}
+EXPORT_SYMBOL(nvUvmInterfaceGetNonReplayableFaults);
+
+NV_STATUS nvUvmInterfaceFlushReplayableFaultBuffer(UvmGpuFaultInfo *pFaultInfo, NvBool bCopyAndFlush)
+{
+	(void)bCopyAndFlush;
+	if (!pFaultInfo)
+		return NV_ERR_INVALID_ARGUMENT;
+	return nv_rs_uvm_iface_flush_replayable_fault_buffer(h2u(pFaultInfo->pDevice));
+}
+EXPORT_SYMBOL(nvUvmInterfaceFlushReplayableFaultBuffer);
+
+NV_STATUS nvUvmInterfaceTogglePrefetchFaults(UvmGpuFaultInfo *pFaultInfo, NvBool bEnable)
+{
+	if (!pFaultInfo)
+		return NV_ERR_INVALID_ARGUMENT;
+	return nv_rs_uvm_iface_toggle_prefetch_faults(h2u(pFaultInfo->pDevice), !!bEnable);
+}
+EXPORT_SYMBOL(nvUvmInterfaceTogglePrefetchFaults);
+
+NV_STATUS nvUvmInterfaceDestroyAccessCntrInfo(uvmGpuDeviceHandle device,
+					      UvmGpuAccessCntrInfo *pAccessCntrInfo)
+{
+	if (!pAccessCntrInfo)
+		return NV_ERR_INVALID_ARGUMENT;
+	return nv_rs_uvm_iface_destroy_access_cntr_info(h2u(device),
+							pAccessCntrInfo->accessCntrBufferHandle);
+}
+EXPORT_SYMBOL(nvUvmInterfaceDestroyAccessCntrInfo);
+
+NV_STATUS nvUvmInterfaceDisableAccessCntr(uvmGpuDeviceHandle device,
+					  UvmGpuAccessCntrInfo *pAccessCntrInfo)
+{
+	if (!pAccessCntrInfo)
+		return NV_ERR_INVALID_ARGUMENT;
+	return nv_rs_uvm_iface_disable_access_cntr(h2u(device),
+						   pAccessCntrInfo->accessCntrBufferHandle);
+}
+EXPORT_SYMBOL(nvUvmInterfaceDisableAccessCntr);
+
+NV_STATUS nvUvmInterfaceAccessBitsBufAlloc(uvmGpuDeviceHandle device,
+					   UvmGpuAccessBitsBufferAlloc *pAccessBitsInfo)
+{
+	if (!device || !pAccessBitsInfo)
+		return NV_ERR_INVALID_ARGUMENT;
+	return NV_ERR_NOT_SUPPORTED;
+}
+EXPORT_SYMBOL(nvUvmInterfaceAccessBitsBufAlloc);
+
+NV_STATUS nvUvmInterfaceAccessBitsBufFree(uvmGpuDeviceHandle device,
+					  UvmGpuAccessBitsBufferAlloc *pAccessBitsInfo)
+{
+	if (!device || !pAccessBitsInfo)
+		return NV_ERR_INVALID_ARGUMENT;
+	return NV_ERR_NOT_SUPPORTED;
+}
+EXPORT_SYMBOL(nvUvmInterfaceAccessBitsBufFree);
+
+NV_STATUS nvUvmInterfaceAccessBitsDump(uvmGpuDeviceHandle device,
+				       UvmGpuAccessBitsBufferAlloc *pAccessBitsInfo,
+				       UVM_ACCESS_BITS_DUMP_MODE mode)
+{
+	if (!device || !pAccessBitsInfo || (unsigned int)mode > UVM_ACCESS_BITS_DUMP_MODE_CURRENT)
+		return NV_ERR_INVALID_ARGUMENT;
+	return NV_ERR_NOT_SUPPORTED;
+}
+EXPORT_SYMBOL(nvUvmInterfaceAccessBitsDump);
+
+NV_STATUS nvUvmInterfaceGetExternalAllocPtes(uvmGpuAddressSpaceHandle vaSpace,
+					     NvHandle hDupedMemory,
+					     NvU64 offset,
+					     NvU64 size,
+					     UvmGpuExternalMappingInfo *gpuExternalMappingInfo)
+{
+	u64 num_written = 0, num_remaining = 0;
+	NV_STATUS st;
+
+	if (!gpuExternalMappingInfo)
+		return NV_ERR_INVALID_ARGUMENT;
+	st = nv_rs_uvm_iface_get_external_alloc_ptes(h2u(vaSpace), hDupedMemory, offset, size,
+						     (u32)gpuExternalMappingInfo->cachingType,
+						     (u32)gpuExternalMappingInfo->mappingType,
+						     (u32)gpuExternalMappingInfo->formatType,
+						     gpuExternalMappingInfo->mappingPageSize,
+						     gpuExternalMappingInfo->pteBuffer,
+						     gpuExternalMappingInfo->pteBufferSize,
+						     &num_written, &num_remaining);
+	if (st == NV_OK) {
+		gpuExternalMappingInfo->numWrittenPtes = num_written;
+		gpuExternalMappingInfo->numRemainingPtes = num_remaining;
+		gpuExternalMappingInfo->pteSize = sizeof(NvU64);
+		gpuExternalMappingInfo->bNeedL2InvalidateAtUnmap = 0;
+	}
+	UVM_TRACE("GetExternalAllocPtes(vas=0x%llx, dup=0x%x, off=0x%llx, sz=0x%llx) -> st=0x%x w=%llu r=%llu",
+		  h2u(vaSpace), hDupedMemory, offset, size, st, num_written, num_remaining);
+	return st;
+}
+EXPORT_SYMBOL(nvUvmInterfaceGetExternalAllocPtes);
+
+NV_STATUS nvUvmInterfaceGetExternalAllocPhysAddrs(uvmGpuAddressSpaceHandle vaSpace,
+						  NvHandle hDupedMemory,
+						  NvU64 offset,
+						  NvU64 size,
+						  UvmGpuExternalPhysAddrInfo *gpuExternalPhysAddrInfo)
+{
+	u64 num_written = 0, num_remaining = 0;
+	NV_STATUS st;
+
+	if (!gpuExternalPhysAddrInfo)
+		return NV_ERR_INVALID_ARGUMENT;
+	st = nv_rs_uvm_iface_get_external_alloc_phys_addrs(h2u(vaSpace), hDupedMemory, offset, size,
+							   gpuExternalPhysAddrInfo->mappingPageSize,
+							   gpuExternalPhysAddrInfo->physAddrBuffer,
+							   gpuExternalPhysAddrInfo->physAddrBufferSize,
+							   &num_written, &num_remaining);
+	if (st == NV_OK) {
+		gpuExternalPhysAddrInfo->numWrittenPhysAddrs = num_written;
+		gpuExternalPhysAddrInfo->numRemainingPhysAddrs = num_remaining;
+	}
+	return st;
+}
+EXPORT_SYMBOL(nvUvmInterfaceGetExternalAllocPhysAddrs);
+
+NV_STATUS nvUvmInterfaceRetainChannel(uvmGpuAddressSpaceHandle vaSpace,
+				      NvHandle hClient,
+				      NvHandle hChannel,
+				      void **retainedChannel,
+				      UvmGpuChannelInstanceInfo *channelInstanceInfo)
+{
+	u64 h = 0, inst_base = 0, ctx_vram = 0, ctx_size = 0;
+	u32 runlist = 0, chid = 0, tsg_id = 0, engine_type = 1;
+	u8 uuid[16] = { 0 };
+	NV_STATUS st;
+
+	if (!retainedChannel || !channelInstanceInfo)
+		return NV_ERR_INVALID_ARGUMENT;
+	st = nv_rs_uvm_iface_retain_channel(h2u(vaSpace), hClient, hChannel, &h,
+					    &inst_base, &runlist, &chid, &tsg_id,
+					    &engine_type, &ctx_vram, &ctx_size, uuid);
+	if (st == NV_OK) {
+		*retainedChannel = u2h(h);
+		memset(channelInstanceInfo, 0, sizeof(*channelInstanceInfo));
+		channelInstanceInfo->base = inst_base;
+		channelInstanceInfo->sysmem = 0;
+		channelInstanceInfo->runlistId = runlist;
+		channelInstanceInfo->chId = chid;
+		channelInstanceInfo->bInSubctx = 0;
+		channelInstanceInfo->subctxId = 0;
+		channelInstanceInfo->bTsgChannel = 1;
+		channelInstanceInfo->tsgId = tsg_id;
+		channelInstanceInfo->tsgMaxSubctxCount = 64;
+		channelInstanceInfo->channelEngineType = engine_type;
+		if (ctx_vram != 0 && ctx_size != 0) {
+			UvmGpuChannelResourceInfo *r = &channelInstanceInfo->resourceInfo[0];
+
+			r->resourceDescriptor = (NvP64)(uintptr_t)ctx_vram;
+			r->resourceId = 0;
+			r->alignment = 4096;
+			r->resourceInfo.kind = 0;
+			r->resourceInfo.sysmem = 0;
+			r->resourceInfo.egm = 0;
+			r->resourceInfo.deviceDescendant = 1;
+			r->resourceInfo.pageSize = 4096;
+			r->resourceInfo.contig = 1;
+			r->resourceInfo.physAddr = ctx_vram;
+			r->resourceInfo.size = ctx_size;
+			memcpy(r->resourceInfo.uuid.uuid, uuid, 16);
+			channelInstanceInfo->resourceCount = 1;
+		}
+	}
+	UVM_TRACE("RetainChannel(vas=0x%llx, cli=0x%x, ch=0x%x) -> st=0x%x h=0x%llx inst=0x%llx rl=%u chid=%u ctx=0x%llx/0x%llx",
+		  h2u(vaSpace), hClient, hChannel, st, h, inst_base, runlist, chid, ctx_vram, ctx_size);
+	return st;
+}
+EXPORT_SYMBOL(nvUvmInterfaceRetainChannel);
+
+NV_STATUS nvUvmInterfaceBindChannelResources(void *retainedChannel,
+					     UvmGpuChannelResourceBindParams *channelResourceBindParams)
+{
+	u32 res_id = 0, count = 0;
+	u64 res_va = 0;
+	NV_STATUS st;
+
+	if (!ZERO_OR_NULL_PTR(channelResourceBindParams)) {
+		res_id = channelResourceBindParams[0].resourceId;
+		res_va = channelResourceBindParams[0].resourceVa;
+		count = 1;
+	}
+	st = nv_rs_uvm_iface_bind_channel_resources(h2u(retainedChannel), &res_id, &res_va, count);
+	UVM_TRACE("BindChannelResources(ch=0x%llx, cnt=%u, id=%u, va=0x%llx) -> st=0x%x",
+		  h2u(retainedChannel), count, res_id, res_va, st);
+	return st;
+}
+EXPORT_SYMBOL(nvUvmInterfaceBindChannelResources);
+
+NV_STATUS nvUvmInterfaceGetChannelResourcePtes(uvmGpuAddressSpaceHandle vaSpace,
+					       NvP64 resourceDescriptor,
+					       NvU64 offset,
+					       NvU64 size,
+					       UvmGpuExternalMappingInfo *externalMappingInfo)
+{
+	u64 num_written = 0, num_remaining = 0;
+	NV_STATUS st;
+
+	if (!externalMappingInfo)
+		return NV_ERR_INVALID_ARGUMENT;
+	st = nv_rs_uvm_iface_get_channel_resource_ptes(h2u(vaSpace), h2u(resourceDescriptor),
+						       offset, size,
+						       externalMappingInfo->mappingPageSize,
+						       externalMappingInfo->pteBuffer,
+						       externalMappingInfo->pteBufferSize,
+						       &num_written, &num_remaining);
+	if (st == NV_OK) {
+		externalMappingInfo->numWrittenPtes = num_written;
+		externalMappingInfo->numRemainingPtes = num_remaining;
+		externalMappingInfo->pteSize = sizeof(NvU64);
+		externalMappingInfo->bNeedL2InvalidateAtUnmap = 0;
+	}
+	UVM_TRACE("GetChannelResourcePtes(vas=0x%llx, desc=0x%llx, off=0x%llx, sz=0x%llx) -> st=0x%x w=%llu r=%llu",
+		  h2u(vaSpace), h2u(resourceDescriptor), offset, size, st, num_written, num_remaining);
+	return st;
+}
+EXPORT_SYMBOL(nvUvmInterfaceGetChannelResourcePtes);
+
+NV_STATUS nvUvmInterfacePagingChannelAllocate(uvmGpuDeviceHandle device,
+					      const UvmGpuPagingChannelAllocParams *allocParams,
+					      UvmGpuPagingChannelHandle *channel,
+					      UvmGpuPagingChannelInfo *channelInfo)
+{
+	u64 h = 0;
+	NV_STATUS st;
+
+	if (!allocParams || !channel || !channelInfo)
+		return NV_ERR_INVALID_ARGUMENT;
+	st = nv_rs_uvm_iface_paging_channel_allocate(h2u(device), allocParams, &h);
+	if (st == NV_OK) {
+		*channel = (UvmGpuPagingChannelHandle)u2h(h);
+		memset(channelInfo, 0, sizeof(*channelInfo));
+	}
+	return st;
+}
+EXPORT_SYMBOL(nvUvmInterfacePagingChannelAllocate);
 #endif
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
