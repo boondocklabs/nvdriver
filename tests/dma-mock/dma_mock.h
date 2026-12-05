@@ -43,6 +43,10 @@ void fixture_pci_remove(void *p);
 bool fixture_pci_is_removed(const struct nv_rs_pci *p);
 unsigned fixture_dma_ref_count(const struct nv_rs_pci *p);
 void fixture_dma_remove_current_pci(void);
+unsigned fixture_dma_alloc_calls(void);
+unsigned fixture_dma_acquires(void);
+unsigned fixture_dma_releases(void);
+void fixture_dma_fail_allocate(bool fail);
 extern void fixture_dma_wmb(void);
 #define dma_wmb() fixture_dma_wmb()
 #endif

@@ -2,6 +2,8 @@
 #define NV_RS_ROM_ACPI_MOCK_H
 #include "../dma-mock/dma_mock.h"
 #undef kfree
+void fixture_rom_valid_image(void);
+void fixture_rom_copy_image(u32 offset,u32 length,unsigned char *output);
 typedef void *acpi_handle;
 typedef unsigned acpi_status;
 #define ACPI_ALLOCATE_BUFFER (~(size_t)0)
@@ -22,11 +24,11 @@ static acpi_status acpi_evaluate_object(acpi_handle handle,const char *name,stru
     assert(handle==(void*)1&&!strcmp(name,"_ROM"));assert(input->count==2);
     assert(input->pointer[0].type==ACPI_TYPE_INTEGER&&input->pointer[1].type==ACPI_TYPE_INTEGER);
     offset=input->pointer[0].integer.value;length=input->pointer[1].integer.value;
-    assert(length<=4096&&offset+length<=sizeof(image));acpi_calls++;
+    assert(length<=4096&&offset<=0x80000&&length<=0x80000-offset);acpi_calls++;
     object=malloc(sizeof(*object)+length);assert(object);acpi_live++;
     object->type=acpi_mode==2?ACPI_TYPE_INTEGER:ACPI_TYPE_BUFFER;
     object->buffer.length=acpi_mode==3&&length?length-1:length;
-    object->buffer.pointer=(unsigned char*)(object+1);memcpy(object->buffer.pointer,image+offset,length);
+    object->buffer.pointer=(unsigned char*)(object+1);fixture_rom_copy_image(offset,length,object->buffer.pointer);
     output->pointer=object;
     if(acpi_mode==4){free(object);acpi_live--;output->pointer=NULL;}
     if(acpi_mode==5)fixture_dma_remove_current_pci();

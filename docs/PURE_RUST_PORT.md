@@ -98,7 +98,10 @@ Rust DMA implementation in `kernel-open/nvidia/dma_native.rs`. Their simulator
 implements PCI references and mask negotiation in `tests/dma-mock/pci.rs` and
 coherent memory, barriers, injected failures and device writes in
 `tests/dma-mock/coherent.rs`. The former C DMA adapter and direct test were
-removed. Some host suites still use C register and firmware fixtures.
+removed. Rust fixtures in `tests/dma-mock/registers.rs` and
+`tests/dma-mock/vram_model.rs` model register order, BAR2 and VRAM windows,
+and MMIO faults. `tests/dma-mock/rom_host.rs` supplies ROM images and fault
+injection to the native Rust ROM buffer adapter.
 
 On Acer, the main, DRM, modeset, and peermem modules have Rust
 implementations for all 29 of their original C build inputs.
@@ -147,7 +150,7 @@ The peermem companion now builds as a native Rust kernel module on the Rust 1.10
 
 The main module now links a native Rust clock adapter in place of the C clock object. The C source remains only as an offline comparison fixture; the QEMU guest module now links the native Rust clock object. The three exported clock functions keep the same ABI, including jiffy tick resolution and wall-clock truncation.
 
-ROM source and cache storage now use the kernel Rust KVmalloc allocator with zero initialization and the prior u32 size limit. The QEMU guest links this Rust allocator and exercises ROM paths; its former C source remains only for host comparison fixtures.
+ROM source and cache storage use the kernel Rust KVmalloc allocator with zero initialization and the prior u32 size limit. The Acer guest and host ROM suites exercise the same Rust allocation boundary. The host suite injects allocation failures and serves scripted ROM images.
 
 The UVM interface export shim has been removed. A Rust object now emits the Linux export records for all 81 existing Rust-core UVM functions; the exported name set matches the former C object exactly.
 
@@ -155,15 +158,15 @@ The main module modeset export adapter is now Rust. It preserves all 55 exported
 
 GPUDirect BAR1 P2P page-table metadata is now owned by a native Rust kernel object. The three exported page-table symbols are preserved. The mainline dma-buf exporter and callbacks now use a native Rust object, and the former GPUDirect C source is removed. QEMU verifies BAR1 range checks, page metadata, dma-buf export and release against a controlled PCI resource with and without IOMMU. QEMU also exercises importer attach, map, unmap, and detach on the emulated PCI resource; a live GPU and peer device remain unverified.
 
-The software manager mutex and owner tracking now live in a native kernel Rust object. Module initialization pins the global mutex before manager access, and the QEMU guest links the same object for its software manager tests. The C adapter remains solely as a host test fixture.
+The software manager mutex and owner tracking now live in a native kernel Rust object. Module initialization pins the global mutex before manager access, and the QEMU guest links the same object for its software manager tests. The software-manager host tests use a Rust mutex fixture.
 
-Clock-store CPU buffers now use a native Rust KVmalloc owner with zero initialization and the same process-context requirement. The QEMU guest links that Rust object; the C source remains as an offline comparison fixture.
+Clock-store CPU buffers now use a native Rust KVmalloc owner with zero initialization and the same process-context requirement. The QEMU guest links that Rust object. The host clock tests inject allocation and release failures from Rust.
 
 The current-thread snapshot and CPU count adapter now use kernel Rust task and CPU APIs. Process snapshots pin CPU migration across the PID and CPU read; interrupt snapshots use thread ID zero. The QEMU guest uses this Rust object in its interrupt test.
 
 The first migrated boundary is `nv_rs_copy_owned`: the Rust owner transfer
 copies `MaybeUninit<u8>` bytewise, and `nvidia/memory_copy.o` is no longer
-linked into `nvidia_rs.ko`. The C fixture remains for its separate host test.
+linked into `nvidia_rs.ko`. The host owner-transfer tests use the Rust copy.
 
 Thread registry storage, IRQ state preservation, and task references now use a native Rust object. The QEMU guest exercises the same registry adapter as the production module.
 
@@ -174,8 +177,8 @@ The ordered event workqueue now has a native Rust owner and one message per enqu
 Registry snapshots, typed values, and option parsing now use native Rust. The
 driver preserves both global parameter names, per-device MSI options, and
 read-only sysfs permissions. QEMU exercises both global names, numeric
-truncation, duplicate and malformed keys, and raw string reads. The prior C
-implementation remains an offline host fixture.
+truncation, duplicate and malformed keys, and raw string reads. The host
+fixtures exercise the same registry implementation.
 
 The GSP Linux services now use Rust for module options, logging, clocks, PCI
 configuration and system information, and ACPI result decoding. QEMU exercises

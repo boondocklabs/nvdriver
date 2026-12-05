@@ -32,6 +32,7 @@ RUSTFLAGS_nvidia/uvm_page_native.o += $(NV_RS_PAGE_LAYOUT_RUST_FLAGS) --check-cf
 RUSTFLAGS_nvidia/dma_native.o += --check-cfg='cfg(nv_rs_dma_guest, nv_rs_dma_host)'
 RUSTFLAGS_irq_native.o += --check-cfg='cfg(nv_rs_irq_guest)'
 RUSTFLAGS_nvidia/irq_native.o += --check-cfg='cfg(nv_rs_irq_guest)'
+RUSTFLAGS_nvidia/rom_native.o += --check-cfg='cfg(nv_rs_rom_host)'
 RUSTFLAGS_rom_fw_native.o += --check-cfg='cfg(nv_rs_rom_fw_vm_fixture)'
 RUSTFLAGS_nvidia/dmabuf_native.o += --check-cfg='cfg(nv_rs_dmabuf_guest)'
 # Record Kbuild command metadata for modpost, as with shipped binary objects.

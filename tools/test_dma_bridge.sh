@@ -13,9 +13,8 @@ if [ -z "${RUSTC:-}" ]; then
         RUSTC="$HOME/.cargo/bin/rustc"
     fi
 fi
-cc -fPIC -std=c11 -Wall -Wextra -Werror -pthread -Itests/dma-mock -c tests/dma-mock/ffi.c -o "$TASK_OUT/c-adapter.o"
 "$RUSTC" --edition=2024 --cfg nv_rs_dma_host --test kernel-open/nvidia/dma_native.rs \
-    -C link-arg="$TASK_OUT/c-adapter.o" -o "$TASK_OUT/native-adapter-test"
+    -o "$TASK_OUT/native-adapter-test"
 "$TASK_OUT/native-adapter-test"
 
 "$RUSTC" --edition=2024 --cfg nv_rs_dma_host --crate-type=lib --emit=obj -C opt-level=2 \
@@ -27,5 +26,5 @@ python3 tools/generate_page_table_oracle.py tests/dma-mock/page_table_oracle_nat
 NV_RS_PAGE_TABLE_ORACLE_FIELDS="$TASK_OUT/page-table-fields.rs" \
     "$RUSTC" --edition=2024 --crate-type=lib --emit=obj -O -C panic=abort -C relocation-model=pic \
     tests/dma-mock/page_table_oracle_native.rs -o "$TASK_OUT/table-oracle.o"
-"$RUSTC" --edition=2024 --test --crate-name nv_dma_bridge tests/dma-mock/ffi.rs --extern nv_rs_abi="$TASK_OUT/libnv_rs_abi.rlib" --extern nv_rs_core="$TASK_OUT/libnv_rs_core.rlib" -L dependency="$TASK_OUT" -C link-arg="$TASK_OUT/native-dma.o" -C link-arg="$TASK_OUT/c-adapter.o" -C link-arg="$TASK_OUT/table-oracle.o" -C link-arg=-lpthread -o "$TASK_OUT/rust-fixture"
+"$RUSTC" --edition=2024 --test --crate-name nv_dma_bridge tests/dma-mock/ffi.rs --extern nv_rs_abi="$TASK_OUT/libnv_rs_abi.rlib" --extern nv_rs_core="$TASK_OUT/libnv_rs_core.rlib" -L dependency="$TASK_OUT" -C link-arg="$TASK_OUT/native-dma.o" -C link-arg="$TASK_OUT/table-oracle.o" -o "$TASK_OUT/rust-fixture"
 "$TASK_OUT/rust-fixture"

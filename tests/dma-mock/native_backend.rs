@@ -4,8 +4,12 @@
 
 #[path = "coherent.rs"]
 mod coherent;
+#[path = "cpu_storage.rs"]
+mod cpu_storage;
 #[path = "pci.rs"]
 mod pci;
+#[path = "registers.rs"]
+mod registers;
 
 use core::{
     cell::RefCell,

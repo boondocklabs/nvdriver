@@ -1,4 +1,4 @@
-#include "ffi.c"
+#include "dma_mock.h"
 unsigned fixture_alloc_calls(void) { return fixture_dma_alloc_calls(); }
 unsigned fixture_device_syncs(void) { return fixture_dma_releases(); }
 unsigned fixture_cpu_syncs(void) { return fixture_dma_acquires(); }

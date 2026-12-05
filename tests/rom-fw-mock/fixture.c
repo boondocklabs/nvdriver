@@ -1,16 +1,7 @@
 /* This specialized fixture owns faultable CPU storage hooks. Generic DMA
  * fixture storage remains unchanged for its other integration tests. */
-#define nv_rs_clock_store_alloc fifo_base_cpu_alloc
-#define nv_rs_clock_store_free fifo_base_cpu_free
-#define nv_rs_clock_store_process_context fifo_base_cpu_process
-#define NV_RS_ROM_SOURCE_HOST_FIXTURE
-#define NV_RS_FIFO_INIT_HOST_FIXTURE
-#define nv_rs_pci_write32 fifo_base_write32
-#include "../dma-mock/rom_capture.c"
-#undef nv_rs_pci_write32
-#undef nv_rs_clock_store_alloc
-#undef nv_rs_clock_store_free
-#undef nv_rs_clock_store_process_context
+#include "../dma-mock/dma_mock.h"
+extern int fixture_base_pci_write32(struct nv_rs_pci *, u64, u32);
 static bool fifo_cpu_process=true;static unsigned fifo_cpu_calls,fifo_cpu_fail,fifo_cpu_live;
 bool nv_rs_clock_store_process_context(void){return fifo_cpu_process;}
 void *nv_rs_clock_store_alloc(size_t bytes){void *p;assert(fifo_cpu_process);fifo_cpu_calls++;if(fifo_cpu_calls==fifo_cpu_fail)return NULL;p=calloc(1,bytes);if(p)fifo_cpu_live++;return p;}
@@ -38,7 +29,7 @@ int fixture_fifo_read(void *raw,u64 offset,u32 *value)
 }
 int nv_rs_pci_write32(struct nv_rs_pci *pci,u64 offset,u32 value)
 {
-    if(!fifo_init_mode)return fifo_base_write32(pci,offset,value);
+    if(!fifo_init_mode)return fixture_base_pci_write32(pci,offset,value);
     if(nv_rs_pci_is_removed(pci))return -ENODEV;
     fifo_init_calls++;if(fifo_init_calls==fifo_init_fail)return -EIO;
     return 0;
@@ -129,7 +120,8 @@ unsigned fixture_acpi_checks(void)
     fixture_acpi_mode(6);assert(!nv_rs_rom_acpi_read(pci,0,16,out,&status)&&status==0x56&&!acpi_calls);checks++;
     for(mode=2;mode<=4;mode++){fixture_acpi_mode(mode);assert(!nv_rs_rom_acpi_read(pci,0,16,out,&status)&&status==0xffff&&!acpi_live);checks++;}
     fixture_acpi_mode(7);assert(!nv_rs_rom_acpi_read(pci,0,16,out,&status)&&status==0xffff&&!acpi_live);checks++;
-    fixture_acpi_mode(1);assert(!nv_rs_rom_acpi_read(pci,0,16,out,&status)&&!status&&!memcmp(out,image,16)&&!acpi_live);checks++;
+    unsigned char expected[16];fixture_rom_copy_image(0,sizeof(expected),expected);
+    fixture_acpi_mode(1);assert(!nv_rs_rom_acpi_read(pci,0,16,out,&status)&&!status&&!memcmp(out,expected,16)&&!acpi_live);checks++;
     memset(out,0x6d,sizeof(out));fixture_acpi_mode(5);assert(nv_rs_rom_acpi_read(pci,0,16,out,&status)==-ENODEV&&!acpi_live&&out[0]==0x6d);checks++;
     assert(fixture_dma_ref_count(pci)==refs);checks++;assert(!fixture_pci_close(pci));checks++;
     fixture_acpi_mode(0);return checks;

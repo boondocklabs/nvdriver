@@ -13,10 +13,11 @@ if [ -z "${RUSTC:-}" ]; then
         RUSTC="$HOME/.cargo/bin/rustc"
     fi
 fi
-cc -fPIC -std=c11 -Wall -Wextra -Werror -pthread -Itests/dma-mock -c tests/dma-mock/rom_capture.c -o "$TASK_OUT/c-adapter.o"
-"$RUSTC" --edition=2024 --cfg nv_rs_dma_host --crate-type=lib --emit=obj -C opt-level=2 \
+"$RUSTC" --edition=2024 --cfg nv_rs_dma_host --cfg nv_rs_mock_read_override --crate-type=lib --emit=obj -C opt-level=2 \
     kernel-open/nvidia/dma_native.rs -o "$TASK_OUT/native-dma.o"
+"$RUSTC" --edition=2024 --cfg nv_rs_rom_host --crate-type=lib --emit=obj -C opt-level=2 \
+    kernel-open/nvidia/rom_native.rs -o "$TASK_OUT/native-rom.o"
 "$RUSTC" --edition=2024 --crate-name nv_rs_abi --crate-type=rlib src/common/abi/src/lib.rs -o "$TASK_OUT/libnv_rs_abi.rlib"
 "$RUSTC" --edition=2024 --crate-name nv_rs_core --crate-type=rlib src/nvidia/src/lib.rs --extern nv_rs_abi="$TASK_OUT/libnv_rs_abi.rlib" -o "$TASK_OUT/libnv_rs_core.rlib"
-"$RUSTC" --edition=2024 --test --crate-name nv_rom_capture -C opt-level=2 tests/dma-mock/rom_capture.rs --extern nv_rs_abi="$TASK_OUT/libnv_rs_abi.rlib" --extern nv_rs_core="$TASK_OUT/libnv_rs_core.rlib" -L dependency="$TASK_OUT" -C link-arg="$TASK_OUT/native-dma.o" -C link-arg="$TASK_OUT/c-adapter.o" -C link-arg=-lpthread -o "$TASK_OUT/rust-fixture"
+"$RUSTC" --edition=2024 --test --crate-name nv_rom_capture -C opt-level=2 tests/dma-mock/rom_capture.rs --extern nv_rs_abi="$TASK_OUT/libnv_rs_abi.rlib" --extern nv_rs_core="$TASK_OUT/libnv_rs_core.rlib" -L dependency="$TASK_OUT" -C link-arg="$TASK_OUT/native-dma.o" -C link-arg="$TASK_OUT/native-rom.o" -o "$TASK_OUT/rust-fixture"
 "$TASK_OUT/rust-fixture"
