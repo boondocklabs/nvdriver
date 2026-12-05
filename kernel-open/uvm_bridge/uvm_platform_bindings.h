@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 /* Bindgen input for the freestanding bridge's kernel imports. */
 #include <linux/dma-mapping.h>
+#ifdef CONFIG_TRACE_MMIO_ACCESS
+#include <linux/tracepoint-defs.h>
+#endif
 #include <linux/io.h>
 #include <linux/mm.h>
 #include <linux/moduleparam.h>

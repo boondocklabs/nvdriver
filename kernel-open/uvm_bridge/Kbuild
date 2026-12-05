@@ -50,7 +50,7 @@ include $(src)/uvm_platform.mk
 # Generic iomap is exported on x86. On arm64 the Rust port implements the
 # ordered inline accessors, including the CPU alternatives for device loads.
 ifeq ($(CONFIG_HAS_DMA),y)
-ifneq ($(filter y,$(CONFIG_GENERIC_IOMAP))$(if $(filter y,$(CONFIG_TRACE_MMIO_ACCESS)),,$(CONFIG_ARM64)),)
+ifneq ($(filter y,$(CONFIG_GENERIC_IOMAP))$(CONFIG_ARM64),)
 CFLAGS_uvm_bridge.o += -DNV_RS_UVM_RUST_GPU
 NV_RS_BRIDGE_FLAGS += --cfg nv_rs_uvm_gpu_standalone
 # Preserve the separate compatibility export starting with Linux 6.4.

@@ -327,6 +327,11 @@ KVM guests exercised the C and Rust bridges on both RT kernels and on
 7.3 RT with lockdep. The builds matched all 82 exports, and both bridges
 passed the VMA, deferred polling, and module unload checks.
 
+On ARM64, the freestanding UVM bridge emits the existing Linux pre- and
+post-MMIO trace events around each ordered access. An ARM64 QEMU guest
+with MMIO tracing enabled checked all four events, their register addresses,
+32-bit widths, and values through the C and Rust polling paths.
+
 ## RTX 2060 passthrough baseline
 
 Acer passed an RTX 2060 (TU106, 10de:1f08) through to a QEMU/KVM guest running

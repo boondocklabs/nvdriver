@@ -23,6 +23,9 @@ pub(super) mod bindings {
     include!(env!("NV_RS_UVM_PLATFORM_BINDINGS"));
 }
 
+#[cfg(all(nv_rs_uvm_gpu_standalone, nv_rs_uvm_trace_mmio))]
+mod uvm_mmio_trace;
+
 pub(super) const PAGE_SHIFT: usize = bindings::NV_RS_PAGE_SHIFT as usize;
 
 pub(super) fn allocate(size: usize, zeroed: bool) -> Option<NonNull<u8>> {
@@ -305,7 +308,14 @@ pub(super) unsafe fn write_mmio(address: *mut c_void, value: u32) {
     target_arch = "aarch64",
     not(CONFIG_GENERIC_IOMAP)
 ))]
+#[cfg_attr(nv_rs_uvm_trace_mmio, inline(never))]
 pub(super) unsafe fn read_mmio(address: *const c_void) -> u32 {
+    #[cfg(nv_rs_uvm_trace_mmio)]
+    let trace = uvm_mmio_trace::TraceSite::capture();
+    #[cfg(nv_rs_uvm_trace_mmio)]
+    unsafe {
+        trace.before_read(address);
+    };
     let value: u32;
     // Match readl(): the alternative records let Linux patch the device-load
     // errata, followed by dma_rmb() and a control dependency on the read.
@@ -343,6 +353,10 @@ pub(super) unsafe fn read_mmio(address: *const c_void) -> u32 {
             options(nostack, preserves_flags),
         );
     }
+    #[cfg(nv_rs_uvm_trace_mmio)]
+    unsafe {
+        trace.after_read(address, value);
+    };
     value
 }
 
@@ -351,7 +365,14 @@ pub(super) unsafe fn read_mmio(address: *const c_void) -> u32 {
     target_arch = "aarch64",
     not(CONFIG_GENERIC_IOMAP)
 ))]
+#[cfg_attr(nv_rs_uvm_trace_mmio, inline(never))]
 pub(super) unsafe fn write_mmio(address: *mut c_void, value: u32) {
+    #[cfg(nv_rs_uvm_trace_mmio)]
+    let trace = uvm_mmio_trace::TraceSite::capture();
+    #[cfg(nv_rs_uvm_trace_mmio)]
+    unsafe {
+        trace.before_write(address, value);
+    };
     // Match writel()'s dma_wmb() before the device write.
     unsafe {
         core::arch::asm!(
@@ -362,4 +383,8 @@ pub(super) unsafe fn write_mmio(address: *mut c_void, value: u32) {
             options(nostack, preserves_flags),
         );
     }
+    #[cfg(nv_rs_uvm_trace_mmio)]
+    unsafe {
+        trace.after_write(address, value);
+    };
 }
