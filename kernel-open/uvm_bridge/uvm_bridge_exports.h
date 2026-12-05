@@ -87,4 +87,8 @@ NV_STATUS nvUvmInterfaceCslQueryMessagePool(UvmCslContext *uvmCslContext, UvmCsl
 NV_STATUS nvUvmInterfaceCslIncrementIv(UvmCslContext *uvmCslContext, UvmCslOperation operation, NvU64 increment, UvmCslIv *iv);
 NV_STATUS nvUvmInterfaceCslLogEncryption(UvmCslContext *uvmCslContext, UvmCslOperation operation, NvU32 bufferSize);
 
+#ifndef NV_RS_UVM_BINDGEN
+void nv_vma_start_write(struct vm_area_struct *vma);
+#endif
+
 #endif /* NV_RS_UVM_BRIDGE_EXPORTS_H */

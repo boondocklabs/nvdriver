@@ -39,3 +39,5 @@ __pycache__/
 
 /kernel-open/nvidia-drm/drm_bindings.rs
 /kernel-open/uvm_bridge/uvm_bindings.rs
+/kernel-open/modeset_bridge/nv_bridge_abi_types.c
+/kernel-open/uvm_bridge/nv_bridge_abi_types.c
