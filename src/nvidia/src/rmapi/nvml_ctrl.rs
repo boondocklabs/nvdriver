@@ -1665,6 +1665,75 @@ pub fn perf_pstates_status_with_mclk(mclk_khz: Option<u32>, params: &mut [u8]) -
     st
 }
 
+/// GPC max words of the P0 entry in [`perf_pstates_info`] (1530 MHz in the GV100 table).
+pub const PSTATES_INFO_GPC_MAX_WORDS: [usize; 2] = [0x5a8, 0x5ac];
+/// Video (NVDCLK) max words of the P0 entry in [`perf_pstates_info`] (1372 MHz, GV100).
+pub const PSTATES_INFO_VIDEO_MAX_WORDS: [usize; 2] = [0x634, 0x638];
+/// GPC max words of the P0 entry in [`perf_pstates_status`].
+pub const PSTATES_STATUS_GPC_MAX_WORDS: [usize; 2] = [0x758, 0x75c];
+/// Video max words of the P0 entry in [`perf_pstates_status`].
+pub const PSTATES_STATUS_VIDEO_MAX_WORDS: [usize; 2] = [0x7e4, 0x7e8];
+
+/// The GP100 P0 maxima from the VBIOS P-state table, in kHz; `None` while unread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Gp100MaxClocks {
+    /// Domain [`GP100_GPC_DOMAIN`]: "Max Clocks" Graphics and SM.
+    pub gpc_khz: Option<u32>,
+    /// Domain [`GP100_VIDEO_DOMAIN`]: "Max Clocks" Video.
+    pub video_khz: Option<u32>,
+}
+
+/// GP100 P-state words over the GV100 table: the live memory clock (see
+/// [`perf_pstates_info_with_mclk`]) and the GPC and video maxima from the VBIOS
+/// ([`Gp100MaxClocks`]). A maximum that could not be read is 0, never GV100's 1530/1372 MHz.
+fn gp100_pstate_words(
+    params: &mut [u8],
+    max: Gp100MaxClocks,
+    gpc_words: [usize; 2],
+    video_words: [usize; 2],
+) {
+    for off in gpc_words {
+        put(params, off, max.gpc_khz.unwrap_or(0));
+    }
+    for off in video_words {
+        put(params, off, max.video_khz.unwrap_or(0));
+    }
+}
+
+/// `0x2080a0a7` on GP100 (see [`gp100_pstate_words`]).
+#[inline(never)]
+pub fn perf_pstates_info_gp100(mclk_khz: u32, max: Gp100MaxClocks, params: &mut [u8]) -> NvStatus {
+    let st = perf_pstates_info_with_mclk(Some(mclk_khz), params);
+    if st == status::OK {
+        gp100_pstate_words(
+            params,
+            max,
+            PSTATES_INFO_GPC_MAX_WORDS,
+            PSTATES_INFO_VIDEO_MAX_WORDS,
+        );
+    }
+    st
+}
+
+/// `0x2080a0a8` on GP100 (see [`gp100_pstate_words`]).
+#[inline(never)]
+pub fn perf_pstates_status_gp100(
+    mclk_khz: u32,
+    max: Gp100MaxClocks,
+    params: &mut [u8],
+) -> NvStatus {
+    let st = perf_pstates_status_with_mclk(Some(mclk_khz), params);
+    if st == status::OK {
+        gp100_pstate_words(
+            params,
+            max,
+            PSTATES_STATUS_GPC_MAX_WORDS,
+            PSTATES_STATUS_VIDEO_MAX_WORDS,
+        );
+    }
+    st
+}
+
 /// 0x20809019 `_nv057530rm` (`NV2080_CTRL_CMD_CLK_CLK_DOMAINS_GET_INFO`, 10800 bytes).
 #[inline(never)]
 pub fn clk_domains_info(params: &mut [u8]) -> NvStatus {
