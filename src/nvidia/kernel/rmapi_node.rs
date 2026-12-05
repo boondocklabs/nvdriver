@@ -4258,6 +4258,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
                 if cmd == 0x2080_1702 {
                     (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).service_all_interrupts();
+                    // a GP100 GR stall bit left masked goes on again (report 34)
+                    crate::gp100_events::kick_parked();
                 } else if let Some(target_gpu) =
                     (&*node).escape_target_gpu_id(escape, top, params_slice)
                 {

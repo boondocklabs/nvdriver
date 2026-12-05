@@ -17,6 +17,12 @@
 //!   with `NV01_EVENT_NONSTALL_INTR` for GR0 `0x0c` or CE0..2 `0x17..0x19` on the GPU's subdevice
 //!   is posted, and its poll returns readable).
 //!
+//! The stall bit is enabled again only when it is not pending (`gp100_nonstall::service_and_rearm`:
+//! a trap that arrives between the service and the enable is serviced too). One that is still
+//! left masked (busy lock, round limit) is enabled again by the next `MC_SERVICE_INTERRUPTS`
+//! ([`kick_parked`]). Before that, one such race turned the stall service off until unload and
+//! every later CUDA start on the GPU waited 8 x 1 s (report 34).
+//!
 //! At stop every enable this module set is cleared again and the vector is freed before the
 //! runtime is deactivated and the ACR restore runs. A storm guard turns everything off for the
 //! session (one error line) above `STORM_LIMIT` interrupts per `STORM_WINDOW_NS`.
@@ -103,6 +109,15 @@ struct Entry {
     irqs: AtomicU64,
     posts: AtomicU64,
     stall_serviced: AtomicU64,
+    /// A stall interrupt pending again right after a service or the enable, serviced again.
+    stall_races: AtomicU64,
+    /// The stall bit left masked (round limit or busy lock).
+    stall_parks: AtomicU64,
+    /// `MC_SERVICE_INTERRUPTS` enabled a masked stall bit again.
+    stall_kicks: AtomicU64,
+    race_logged: AtomicBool,
+    park_noted: AtomicBool,
+    kick_logged: AtomicBool,
 }
 
 struct Table([UnsafeCell<Entry>; MAX_GP100]);
@@ -137,6 +152,12 @@ const EMPTY: UnsafeCell<Entry> = UnsafeCell::new(Entry {
     irqs: AtomicU64::new(0),
     posts: AtomicU64::new(0),
     stall_serviced: AtomicU64::new(0),
+    stall_races: AtomicU64::new(0),
+    stall_parks: AtomicU64::new(0),
+    stall_kicks: AtomicU64::new(0),
+    race_logged: AtomicBool::new(false),
+    park_noted: AtomicBool::new(false),
+    kick_logged: AtomicBool::new(false),
 });
 static GP100: Table = Table([EMPTY; MAX_GP100]);
 
@@ -158,10 +179,11 @@ impl Entry {
         }
     }
 
-    /// Thread: GR's stall interrupt fired and is masked. The RM API node lock is only tried; the
-    /// service is the one `MC_SERVICE_INTERRUPTS` runs. The bit goes on again only when the
-    /// service cleared it; otherwise it stays parked (masked) until a later thread run finds it
-    /// clear, and libcuda's `MC_SERVICE_INTERRUPTS` keeps working as before.
+    /// Thread: GR's stall interrupt fired and is masked. The RM API node lock is only tried. With
+    /// it held, [`Entry::service_and_rearm_locked`] runs the service `MC_SERVICE_INTERRUPTS` runs
+    /// and enables the bit again, servicing again a trap that arrived meanwhile. A bit that stays
+    /// masked (busy lock, round limit) is parked; libcuda's `MC_SERVICE_INTERRUPTS` services it
+    /// and [`kick_parked`] enables it again there.
     fn service_stall(&self) {
         let gpu = self.gpu.load(Ordering::Acquire);
         if self.stall_off.load(Ordering::Acquire) {
@@ -197,42 +219,92 @@ impl Entry {
             }
             if unsafe { nv_rs_rmapi_node_trylock() } != 0 {
                 unsafe {
-                    crate::rmapi_node::service_gpu_interrupts(gpu);
+                    self.service_and_rearm_locked(gpu);
                     nv_rs_rmapi_node_unlock();
                 }
-                self.stall_serviced.fetch_add(1, Ordering::Relaxed);
-                break;
+                return;
             }
             tries += 1;
             if tries > LOCK_TRIES {
-                self.flags.fetch_or(flags::STALL_LOCK_BUSY, Ordering::Relaxed);
-                self.stall_parked.store(true, Ordering::Release);
+                self.park(true);
                 return;
             }
             ga10x_gsp::sleep_us(75);
         }
-        self.stall_parked.store(true, Ordering::Release);
-        self.rearm_stall();
     }
 
-    /// Thread: a parked stall bit goes on again once its interrupt is no longer pending.
-    fn rearm_stall(&self) {
-        if !self.stall_parked.load(Ordering::Acquire)
-            || self.stall_off.load(Ordering::Acquire)
-            || !self.on.load(Ordering::Acquire)
-            || self.tripped.load(Ordering::Acquire)
-            || self.owned_stall == 0
-        {
-            return;
+    /// The stall bit stays masked and pending: counted, flagged, the first one noted.
+    fn park(&self, lock_busy: bool) {
+        self.stall_parked.store(true, Ordering::Release);
+        self.stall_parks.fetch_add(1, Ordering::Relaxed);
+        self.flags.fetch_or(
+            if lock_busy {
+                flags::STALL_LOCK_BUSY
+            } else {
+                flags::STALL_PARKED
+            },
+            Ordering::Relaxed,
+        );
+        if !self.park_noted.swap(true, Ordering::AcqRel) {
+            unsafe {
+                nv_rs_bringup_note(
+                    self.pci(),
+                    note::FIRST_PARK,
+                    ns::pack_first_park(self.stall_serviced.load(Ordering::Relaxed), lock_busy),
+                )
+            };
+        }
+    }
+
+    /// Services GR's stall interrupt and enables our stall bit again (`ns::service_and_rearm`).
+    /// Returns whether the bit is enabled. With the storm guard tripped, the stall service off or
+    /// the entry stopping, it only services and leaves the bit as it is.
+    ///
+    /// # Safety
+    /// Caller holds the RM API node lock (`nv_rs_rmapi_lock`).
+    unsafe fn service_and_rearm_locked(&self, gpu: u32) -> bool {
+        let blocked = || {
+            !self.on.load(Ordering::Acquire)
+                || self.tripped.load(Ordering::Acquire)
+                || self.stall_off.load(Ordering::Acquire)
+        };
+        if self.owned_stall == 0 || blocked() {
+            unsafe { crate::rmapi_node::service_gpu_interrupts(gpu) };
+            self.stall_serviced.fetch_add(1, Ordering::Relaxed);
+            return false;
         }
         let mut io = Io(self.pci());
-        let pending = io.rd(ns::PMC_INTR_STALL);
-        if pending == u32::MAX || pending & self.owned_stall != 0 {
-            self.flags.fetch_or(flags::STALL_PARKED, Ordering::Relaxed);
-            return;
+        let r = ns::service_and_rearm(
+            &mut io,
+            self.owned_stall,
+            ns::STALL_REARM_ROUNDS,
+            |_| unsafe { crate::rmapi_node::service_gpu_interrupts(gpu) },
+        );
+        self.stall_serviced.fetch_add(u64::from(r.services), Ordering::Relaxed);
+        if r.races != 0 {
+            self.stall_races.fetch_add(u64::from(r.races), Ordering::Relaxed);
+            if !self.race_logged.swap(true, Ordering::AcqRel) {
+                ga10x_gsp::note(
+                    self.pci(),
+                    b"gp100 events: stall raced re-enable (GPU, races, services, interrupts)\0",
+                    u64::from(gpu),
+                    u64::from(r.races),
+                    self.stall_serviced.load(Ordering::Relaxed),
+                    self.irqs.load(Ordering::Relaxed),
+                );
+            }
         }
-        self.stall_parked.store(false, Ordering::Release);
-        io.wr(ns::PMC_INTR_EN_SET_STALL, self.owned_stall);
+        if blocked() {
+            // the storm guard or the stop ran meanwhile: their masking wins
+            self.clear_owned(&mut io);
+            return false;
+        }
+        if r.enabled {
+            self.stall_parked.store(false, Ordering::Release);
+        } else {
+            self.park(false);
+        }
+        r.enabled
     }
 
     /// Thread: posts the pending slots; the node lock is only tried (as `ga10x_events.rs` `post`),
@@ -379,13 +451,15 @@ unsafe extern "C" fn gp100_thread(ctx: *mut c_void, _vector: u32) {
             }
             return;
         }
-        if e.stall_pending.swap(false, Ordering::AcqRel) {
+        // a parked bit is retried on any thread run
+        if e.stall_pending.swap(false, Ordering::AcqRel)
+            | e.stall_parked.load(Ordering::Acquire)
+        {
             e.service_stall();
         }
         if e.on.load(Ordering::Acquire) {
             e.post();
         }
-        e.rearm_stall();
     }
 }
 
@@ -449,6 +523,12 @@ fn reset(e: &mut Entry) {
     e.irqs.store(0, Ordering::Relaxed);
     e.posts.store(0, Ordering::Relaxed);
     e.stall_serviced.store(0, Ordering::Relaxed);
+    e.stall_races.store(0, Ordering::Relaxed);
+    e.stall_parks.store(0, Ordering::Relaxed);
+    e.stall_kicks.store(0, Ordering::Relaxed);
+    e.race_logged.store(false, Ordering::Relaxed);
+    e.park_noted.store(false, Ordering::Relaxed);
+    e.kick_logged.store(false, Ordering::Relaxed);
 }
 
 fn release(e: &mut Entry) {
@@ -586,6 +666,9 @@ pub(crate) fn stop(pci: *mut c_void) {
             sat(e.stall_serviced.load(Ordering::Relaxed)),
         );
         nv_rs_bringup_note(pci, note::FLAGS, fl);
+        nv_rs_bringup_note(pci, note::STALL_RACES, sat(e.stall_races.load(Ordering::Relaxed)));
+        nv_rs_bringup_note(pci, note::STALL_PARKS, sat(e.stall_parks.load(Ordering::Relaxed)));
+        nv_rs_bringup_note(pci, note::STALL_KICKS, sat(e.stall_kicks.load(Ordering::Relaxed)));
         nv_rs_bringup_note(pci, note::STUCK, e.stuck.load(Ordering::Relaxed));
         nv_rs_bringup_note(pci, note::FOREIGN, e.foreign.load(Ordering::Relaxed));
         nv_rs_bringup_note(pci, note::EN_NONSTALL_AFTER, io.rd(ns::PMC_INTR_EN_NONSTALL));
@@ -603,6 +686,42 @@ pub(crate) fn stop(pci: *mut c_void) {
         release(e);
     }
     // a failed close keeps the entry claimed: the handlers may still point at it
+}
+
+/// `MC_SERVICE_INTERRUPTS` (`rmapi_node.rs`), right after its service, with the RM API node lock
+/// held: a GP100 stall bit that was left masked (busy lock, round limit) is serviced and enabled
+/// again. Without this, a parked bit stayed masked until the module was unloaded, and every later
+/// software-method trap on that GPU waited for libcuda's 1 s timeout (report 34).
+///
+/// # Safety
+/// Caller holds the RM API node lock (`nv_rs_rmapi_lock`).
+pub(crate) unsafe fn kick_parked() {
+    for cell in GP100.0.iter() {
+        let e = unsafe { &*cell.get() };
+        if e.pci().is_null()
+            || e.owned_stall == 0
+            || !e.stall_parked.load(Ordering::Acquire)
+            || !e.on.load(Ordering::Acquire)
+            || e.tripped.load(Ordering::Acquire)
+            || e.stall_off.load(Ordering::Acquire)
+        {
+            continue;
+        }
+        let gpu = e.gpu.load(Ordering::Acquire);
+        if unsafe { e.service_and_rearm_locked(gpu) } {
+            e.stall_kicks.fetch_add(1, Ordering::Relaxed);
+            if !e.kick_logged.swap(true, Ordering::AcqRel) {
+                ga10x_gsp::note(
+                    e.pci(),
+                    b"gp100 events: stall bit re-enabled by MC_SERVICE (GPU, parks, services, irqs)\0",
+                    u64::from(gpu),
+                    e.stall_parks.load(Ordering::Relaxed),
+                    e.stall_serviced.load(Ordering::Relaxed),
+                    e.irqs.load(Ordering::Relaxed),
+                );
+            }
+        }
+    }
 }
 
 /// The deferred retry (`ga10x_events::retry`, under the RM API node's lock): slots the IRQ thread
