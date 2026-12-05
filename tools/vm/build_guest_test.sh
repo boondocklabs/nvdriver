@@ -102,7 +102,7 @@ ifneq ($(shell test "$(VERSION)" -gt 6 || { test "$(VERSION)" -eq 6 && test "$(P
 RUSTFLAGS_edu_rmapi_memory.o += --cfg nv_rs_vm_sync_fput
 endif
 RUSTFLAGS_hwmon_native.o += $(NV_RS_HWMON_RUST_FLAGS) --cfg nv_rs_hwmon_guest --check-cfg='cfg(nv_rs_hwmon_guest)'
-RUSTFLAGS_edu_scheduling.o += --check-cfg='cfg(CONFIG_TRACE_IRQFLAGS, CONFIG_PREEMPT_RT, CONFIG_PREEMPT_COUNT, CONFIG_SMP, CONFIG_DEBUG_SPINLOCK)'
+RUSTFLAGS_edu_scheduling.o += --check-cfg='cfg(CONFIG_TRACE_IRQFLAGS, CONFIG_TRACE_PREEMPT_TOGGLE, CONFIG_DEBUG_PREEMPT, CONFIG_PREEMPT_RT, CONFIG_PREEMPT_COUNT, CONFIG_SMP, CONFIG_DEBUG_SPINLOCK)'
 RUSTFLAGS_scheduling_native.o += --check-cfg='cfg(CONFIG_HAS_SEPARATE_PREEMPT_RESCHED_BITS, CONFIG_SMP, CONFIG_XEN_PV, CONFIG_MITIGATION_RETPOLINE, CONFIG_PREEMPT_RT)'
 RUSTFLAGS_dma_native.o += --cfg nv_rs_dma_guest --check-cfg='cfg(nv_rs_dma_guest)'
 RUSTFLAGS_dmabuf_native.o += --cfg nv_rs_dmabuf_guest --check-cfg='cfg(nv_rs_dmabuf_guest)'

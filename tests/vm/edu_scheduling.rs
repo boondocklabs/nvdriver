@@ -42,6 +42,12 @@ unsafe extern "C" {
     #[cfg(any(CONFIG_PREEMPT_RT, CONFIG_TRACE_IRQFLAGS))]
     fn __local_bh_disable_ip(ip: usize, count: u32);
 
+    #[cfg(all(
+        not(any(CONFIG_PREEMPT_RT, CONFIG_TRACE_IRQFLAGS)),
+        any(CONFIG_DEBUG_PREEMPT, CONFIG_TRACE_PREEMPT_TOGGLE)
+    ))]
+    fn preempt_count_add(count: i32);
+
     #[cfg(all(CONFIG_PREEMPT_RT, CONFIG_DEBUG_SPINLOCK))]
     fn __raw_spin_lock_init(
         lock: *mut b::raw_spinlock_t,
@@ -109,7 +115,17 @@ fn while_bottom_halves_disabled() -> u32 {
     unsafe {
         #[cfg(any(CONFIG_PREEMPT_RT, CONFIG_TRACE_IRQFLAGS))]
         __local_bh_disable_ip(ip, SOFTIRQ_DISABLE_OFFSET);
-        #[cfg(not(any(CONFIG_PREEMPT_RT, CONFIG_TRACE_IRQFLAGS)))]
+        #[cfg(all(
+            not(any(CONFIG_PREEMPT_RT, CONFIG_TRACE_IRQFLAGS)),
+            any(CONFIG_DEBUG_PREEMPT, CONFIG_TRACE_PREEMPT_TOGGLE)
+        ))]
+        preempt_count_add(SOFTIRQ_DISABLE_OFFSET as i32);
+        #[cfg(not(any(
+            CONFIG_PREEMPT_RT,
+            CONFIG_TRACE_IRQFLAGS,
+            CONFIG_DEBUG_PREEMPT,
+            CONFIG_TRACE_PREEMPT_TOGGLE
+        )))]
         {
             #[cfg(CONFIG_SMP)]
             asm!(
