@@ -264,3 +264,14 @@ the procfs metadata, ran CUDA and managed memory, and unloaded cleanly.
 The full offline gate and the virtual DRM/NVKMS smoke test passed. The
 tested production module SHA-256 was
 `09546c8c6859bca72921ad9cf627463643ad8b8fb91ad581e626fe60a7942800`.
+
+The standalone modeset module now uses kernel Rust for both NVKMS device
+nodes, native and compat ioctls, per-open device and swap group ownership,
+DMA-BUF surface backing and cross-file surface grants. The Display RM
+allocation, control, duplicate, and free command packets are also assembled
+in Rust. The virtual desktop guest passed the full DRM/NVKMS smoke test,
+including a surface grant, import, release, and clean unload. The RTX 2060
+VFIO guest opened both NVKMS device names, allocated and freed an NVKMS
+device, rejected a short request, and completed CUDA and managed memory.
+The tested modeset module SHA-256 was
+`d509bd441732adb1712ec3069c19a8631f7663ee788d83d3204478588984cf5d`.

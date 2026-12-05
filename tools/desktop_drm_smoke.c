@@ -831,6 +831,71 @@ static int check_unique_id(int fd, const char *drm_path, struct smoke_result *r)
 	return (p2.id != 0 && p2.id != p1a.id);
 }
 
+static int allocate_modeset_device(int fd, uint32_t gpu_id, uint32_t *device)
+{
+	uint8_t payload[1512] = { 0 };
+	struct nv_rs_nvkms_ioctl_params req = {
+		.cmd = 0, .size = sizeof(payload), .address = (uint64_t)(uintptr_t)payload
+	};
+	uint32_t status = UINT32_MAX;
+
+	memcpy(payload, "580.178.04", sizeof("580.178.04"));
+	memcpy(payload + 32, &gpu_id, sizeof(gpu_id));
+	memcpy(payload + 624, &status, sizeof(status));
+	if (ioctl(fd, NVKMS_IOCTL_IOWR, &req) != 0)
+		return 0;
+	memcpy(&status, payload + 624, sizeof(status));
+	memcpy(device, payload + 628, sizeof(*device));
+	return status == 0 && *device != 0;
+}
+
+static int check_surface_grant(int owner_fd, const char *path, uint32_t gpu_id,
+			       uint32_t device, uint32_t surface)
+{
+	uint32_t grant[4] = { device, surface, 0, 0 };
+	uint32_t acquire[3] = { 0 };
+	uint32_t release[3] = { 0 };
+	uint32_t peer_device = 0;
+	struct nv_rs_nvkms_ioctl_params req;
+	int grant_fd = -1, peer_fd = -1, ok = 0;
+
+	grant_fd = open(path, O_RDWR | O_CLOEXEC);
+	if (grant_fd < 0)
+		goto out;
+	peer_fd = open(path, O_RDWR | O_CLOEXEC);
+	if (peer_fd < 0 || !allocate_modeset_device(peer_fd, gpu_id, &peer_device))
+		goto out;
+
+	grant[2] = (uint32_t)grant_fd;
+	req = (struct nv_rs_nvkms_ioctl_params){
+		.cmd = 19, .size = sizeof(grant), .address = (uint64_t)(uintptr_t)grant
+	};
+	if (ioctl(owner_fd, NVKMS_IOCTL_IOWR, &req) != 0 ||
+	    ioctl(grant_fd, NVKMS_IOCTL_IOWR, &req) != -1 || errno != EINVAL)
+		goto out;
+
+	acquire[0] = (uint32_t)grant_fd;
+	req = (struct nv_rs_nvkms_ioctl_params){
+		.cmd = 20, .size = sizeof(acquire), .address = (uint64_t)(uintptr_t)acquire
+	};
+	if (ioctl(peer_fd, NVKMS_IOCTL_IOWR, &req) != 0 ||
+	    acquire[1] != peer_device || acquire[2] == 0)
+		goto out;
+
+	release[0] = acquire[1];
+	release[1] = acquire[2];
+	req = (struct nv_rs_nvkms_ioctl_params){
+		.cmd = 21, .size = sizeof(release), .address = (uint64_t)(uintptr_t)release
+	};
+	ok = ioctl(peer_fd, NVKMS_IOCTL_IOWR, &req) == 0;
+out:
+	if (peer_fd >= 0)
+		close(peer_fd);
+	if (grant_fd >= 0)
+		close(grant_fd);
+	return ok;
+}
+
 static int check_modeset_ioctl(int drm_fd, const char *override_path,
                                uint32_t gpu_id, struct smoke_result *r)
 {
@@ -838,14 +903,14 @@ static int check_modeset_ioctl(int drm_fd, const char *override_path,
 	struct drm_nvidia_gem_alloc_nvkms_memory_params alloc = { 0 };
 	struct drm_prime_handle prime = { .fd = -1, .flags = DRM_CLOEXEC | DRM_RDWR };
 	struct nv_rs_nvkms_ioctl_params req = { 0 };
-	uint8_t alloc_dev[1512] = { 0 };
+	uint8_t short_alloc[64] = { 0 };
 	uint8_t reg_surf[152] = { 0 };
 	uint32_t unreg_surf[4] = { 0 };
 	uint32_t free_dev[2] = { 0 };
 	const uint32_t width = 64, height = 64, pitch = 256;
 	const uint32_t pitch_layout = 1, argb8888 = 4;
 	const uint64_t size = (uint64_t)pitch * height;
-	uint32_t status = UINT32_MAX, device = 0, surface = 0;
+	uint32_t device = 0, surface = 0;
 	int ms_fd = -1, ok = 0;
 	size_t count = 2;
 
@@ -863,18 +928,7 @@ static int check_modeset_ioctl(int drm_fd, const char *override_path,
 	if (ms_fd < 0)
 		return 0;
 
-	/* Allocate a device using its 32-byte version field and full reply. */
-	memcpy(alloc_dev, "580.178.04", sizeof("580.178.04"));
-	memcpy(alloc_dev + 32, &gpu_id, sizeof(gpu_id));
-	memcpy(alloc_dev + 624, &status, sizeof(status));
-	req.cmd = 0;
-	req.size = sizeof(alloc_dev);
-	req.address = (uint64_t)(uintptr_t)alloc_dev;
-	if (ioctl(ms_fd, NVKMS_IOCTL_IOWR, &req) != 0)
-		goto out;
-	memcpy(&status, alloc_dev + 624, sizeof(status));
-	memcpy(&device, alloc_dev + 628, sizeof(device));
-	if (status != 0 || device == 0)
+	if (!allocate_modeset_device(ms_fd, gpu_id, &device))
 		goto out;
 
 	alloc.memory_size = size;
@@ -900,7 +954,7 @@ static int check_modeset_ioctl(int drm_fd, const char *override_path,
 	if (ioctl(ms_fd, NVKMS_IOCTL_IOWR, &req) != 0)
 		goto out;
 	memcpy(&surface, reg_surf + 144, sizeof(surface));
-	if (surface == 0)
+	if (surface == 0 || !check_surface_grant(ms_fd, r->modeset_path, gpu_id, device, surface))
 		goto out;
 
 	unreg_surf[0] = device;
@@ -919,8 +973,8 @@ static int check_modeset_ioctl(int drm_fd, const char *override_path,
 		goto out;
 
 	req.cmd = 0;
-	req.size = 64;
-	req.address = (uint64_t)(uintptr_t)alloc_dev;
+	req.size = sizeof(short_alloc);
+	req.address = (uint64_t)(uintptr_t)short_alloc;
 	ok = ioctl(ms_fd, NVKMS_IOCTL_IOWR, &req) == -1 && errno == EINVAL;
 
 out:

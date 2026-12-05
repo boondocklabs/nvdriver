@@ -1,0 +1,566 @@
+// SPDX-License-Identifier: MIT
+
+//! The standalone NVKMS character devices and their per-open state.
+
+use core::{
+    cell::UnsafeCell,
+    mem::{size_of, MaybeUninit},
+    ptr,
+    sync::atomic::{AtomicI32, Ordering},
+};
+use kernel::{
+    bindings,
+    ffi::{c_long, c_ulong},
+    static_lock_class,
+    transmute::FromBytes,
+    types::Opaque,
+    uaccess::{UserPtr, UserSlice, UserSliceWriter},
+};
+
+#[path = "nvkms_surface_native.rs"]
+mod surface;
+
+type Status<T = ()> = Result<T, i32>;
+
+const EINVAL: i32 = -(bindings::EINVAL as i32);
+const ENOMEM: i32 = -(bindings::ENOMEM as i32);
+const ENOSPC: i32 = -(bindings::ENOSPC as i32);
+const EBADF: i32 = -(bindings::EBADF as i32);
+const EPERM: i32 = -(bindings::EPERM as i32);
+const ENOTTY: i32 = -(bindings::ENOTTY as i32);
+const EOPNOTSUPP: i32 = -(bindings::EOPNOTSUPP as i32);
+const POLLERR: u32 = 0x0008;
+const FRESH: i32 = 0;
+const CLIENT: i32 = 1;
+const GRANT: i32 = 2;
+const IOCTL: u32 = kernel::ioctl::_IOWR::<Request>(b'm' as u32, 0);
+const DEVICE_REPLY: usize = 624;
+const MAX_REQUEST: usize = 65_536;
+
+unsafe extern "C" {
+    fn nv_rs_nvkms_param_size_580(cmd: u32) -> u32;
+    fn nv_rs_nvkms_validate_alloc_device(address: u64, size: u32, gpu: u32, mig: u32) -> i32;
+    fn nv_rs_nvkms_validate_free_device(address: u64, size: u32, device: u32) -> i32;
+    fn nv_rs_nvkms_validate_query_disp(
+        address: u64,
+        size: u32,
+        device_exists: u8,
+        display: u32,
+        displays: u32,
+    ) -> i32;
+    fn nv_rs_nvkms_validate_query_framelock(
+        address: u64,
+        size: u32,
+        handle: u32,
+        boards: u32,
+    ) -> i32;
+    fn nv_rs_nvkms_validate_get_next_event(address: u64, size: u32) -> i32;
+    fn nv_rs_nvkms_validate_event_interest(address: u64, size: u32, mask: u32) -> i32;
+    fn nv_rs_nvkms_validate_fbcon_disabled_userspace(address: u64, size: u32, exists: u8) -> i32;
+    fn nv_rs_nvkms_validate_alloc_swap_group(address: u64, size: u32, masks: *const u32) -> i32;
+    fn nv_rs_nvkms_validate_free_swap_group(
+        address: u64,
+        size: u32,
+        device: u32,
+        group: u32,
+    ) -> i32;
+    fn nv_rs_nvkms_ownership_grab(gpu: u32, file: u64, device: u32) -> i32;
+    fn nv_rs_nvkms_ownership_release(gpu: u32, file: u64, device: u32) -> i32;
+    fn nv_rs_nvkms_ownership_is_owner(gpu: u32, file: u64, device: u32) -> u8;
+    fn nv_rs_nvkms_ownership_release_device(file: u64, device: u32);
+    fn nv_rs_nvkms_ownership_release_file(file: u64);
+    fn nv_rs_nvkms_surface_release_device(file: u64, device: u32);
+    fn nv_rs_nvkms_surface_release_file(file: u64);
+}
+
+struct Lock(*mut bindings::mutex);
+
+impl Lock {
+    fn acquire(lock: *mut bindings::mutex) -> Self {
+        unsafe { bindings::mutex_lock(lock) };
+        Self(lock)
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        unsafe { bindings::mutex_unlock(self.0) };
+    }
+}
+
+static mut OWNER_LOCK: Opaque<bindings::mutex> = Opaque::uninit();
+
+fn owner_lock() -> Lock {
+    Lock::acquire(Opaque::cast_into(&raw const OWNER_LOCK))
+}
+
+#[derive(Clone, Copy)]
+struct Device {
+    handle: u32,
+    gpu: u32,
+}
+
+#[derive(Clone, Copy)]
+struct SwapGroup {
+    handle: u32,
+    device: u32,
+}
+
+struct State {
+    next_device: u32,
+    next_group: u32,
+    devices: [Device; 16],
+    groups: [SwapGroup; 16],
+}
+
+fn next_handle(next: &mut u32) -> u32 {
+    let handle = *next;
+    *next = handle.wrapping_add(1).max(1);
+    handle
+}
+
+impl State {
+    fn device(&self, handle: u32) -> Option<Device> {
+        self.devices
+            .iter()
+            .copied()
+            .find(|dev| dev.handle == handle && handle != 0)
+    }
+
+    fn clear_groups(&mut self, device: u32) {
+        for group in &mut self.groups {
+            if group.device == device {
+                group.handle = 0;
+            }
+        }
+    }
+}
+
+struct File {
+    lock: Opaque<bindings::mutex>,
+    role: AtomicI32,
+    state: UnsafeCell<State>,
+}
+
+impl File {
+    fn id(&self) -> u64 {
+        ptr::from_ref(self) as u64
+    }
+
+    fn with_state<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
+        let _lock = Lock::acquire(self.lock.get());
+        // The file mutex covers every access to State.
+        f(unsafe { &mut *self.state.get() })
+    }
+
+    fn release_device(&self, handle: u32) -> Status {
+        let _owner = owner_lock();
+        self.with_state(|state| {
+            let dev = state
+                .devices
+                .iter_mut()
+                .find(|dev| dev.handle == handle && handle != 0)
+                .ok_or(EINVAL)?;
+            dev.handle = 0;
+            state.clear_groups(handle);
+            unsafe {
+                nv_rs_nvkms_ownership_release_device(self.id(), handle);
+                nv_rs_nvkms_surface_release_device(self.id(), handle);
+            }
+            surface::drain();
+            Ok(())
+        })
+    }
+}
+
+#[repr(C)]
+struct Request {
+    command: u32,
+    size: u32,
+    address: u64,
+}
+
+// SAFETY: All fields are integer scalars or arrays; every bit pattern is valid.
+unsafe impl FromBytes for Request {}
+
+const _: () = assert!(size_of::<Request>() == 16);
+
+impl Request {
+    fn read<T: FromBytes>(&self) -> Status<T> {
+        let size = size_of::<T>();
+        if self.address == 0 || (self.size as usize) < size {
+            return Err(EINVAL);
+        }
+        read_user(self.address as usize, size)
+    }
+
+    fn exact(&self, size: u32) -> Status {
+        if self.size != size || self.address == 0 {
+            Err(EINVAL)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn writer(&self, offset: usize, size: usize) -> UserSliceWriter {
+        let ptr = UserPtr::from_addr(self.address as usize).wrapping_byte_add(offset);
+        UserSlice::new(ptr, size).writer()
+    }
+
+    fn write<T: kernel::transmute::AsBytes>(&self, offset: usize, value: &T) -> Status {
+        self.writer(offset, size_of::<T>())
+            .write(value)
+            .map_err(|err| err.to_errno())
+    }
+}
+
+fn read_user<T: FromBytes>(address: usize, size: usize) -> Status<T> {
+    UserSlice::new(UserPtr::from_addr(address), size)
+        .reader()
+        .read::<T>()
+        .map_err(|err| err.to_errno())
+}
+
+fn check(rc: i32) -> Status {
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(rc)
+    }
+}
+
+fn allocate_device(file: &File, request: &Request) -> Status {
+    let size = request.size as usize;
+    if size < DEVICE_REPLY + size_of::<[u32; 13]>()
+        || size > MAX_REQUEST
+        || request
+            .address
+            .checked_add(u64::from(request.size))
+            .is_none()
+    {
+        return Err(EINVAL);
+    }
+    let data = request.read::<[u32; 10]>()?;
+    let gpu = data[8];
+    check(unsafe {
+        nv_rs_nvkms_validate_alloc_device(request.address, request.size, gpu, data[9])
+    })?;
+    let handle = file.with_state(|state| {
+        let slot = state
+            .devices
+            .iter_mut()
+            .find(|dev| dev.handle == 0)
+            .ok_or(ENOSPC)?;
+        let handle = next_handle(&mut state.next_device);
+        *slot = Device { handle, gpu };
+        Ok::<u32, i32>(handle)
+    })?;
+    // Emit the fixed header followed by zeros through the entire caller-supplied reply.
+    let mut header = [0u32; 13];
+    header[1] = handle;
+    header[2] = 1;
+    let reply_size = size.wrapping_sub(DEVICE_REPLY);
+    let mut writer = request.writer(DEVICE_REPLY, reply_size);
+    let result = (|| {
+        writer.write(&header)?;
+        let zero = [0u8; 128];
+        while writer.len() >= zero.len() {
+            writer.write(&zero)?;
+        }
+        if let Some(tail) = zero.get(..writer.len()) {
+            writer.write_slice(tail)?;
+        }
+        Ok::<(), kernel::error::Error>(())
+    })();
+    if let Err(error) = result {
+        let _ = file.release_device(handle);
+        return Err(error.to_errno());
+    }
+    Ok(())
+}
+
+fn free_device(file: &File, request: &Request) -> Status {
+    let handle = request.read::<u32>()?;
+    check(unsafe { nv_rs_nvkms_validate_free_device(request.address, request.size, handle) })?;
+    file.release_device(handle)
+}
+
+fn ownership(file: &File, request: &Request, grab: bool) -> Status {
+    request.exact(8)?;
+    let device = request.read::<u32>()?;
+    {
+        let _owner = owner_lock();
+        file.with_state(|state| {
+            let dev = state.device(device).ok_or(EINVAL)?;
+            if grab {
+                check(unsafe { nv_rs_nvkms_ownership_grab(dev.gpu, file.id(), device) })
+            } else {
+                check(unsafe { nv_rs_nvkms_ownership_release(dev.gpu, file.id(), device) })?;
+                state.clear_groups(device);
+                Ok(())
+            }
+        })?;
+    }
+    request.write(4, &0u32)
+}
+
+fn require_owner(state: &State, file: &File, device: u32) -> Status {
+    let dev = state.device(device).ok_or(EINVAL)?;
+    if unsafe { nv_rs_nvkms_ownership_is_owner(dev.gpu, file.id(), device) } == 0 {
+        return Err(EPERM);
+    }
+    Ok(())
+}
+
+fn alloc_group(file: &File, request: &Request) -> Status {
+    request.exact(40)?;
+    let data = request.read::<[u32; 9]>()?;
+    let device = data[0];
+    check(unsafe {
+        nv_rs_nvkms_validate_alloc_swap_group(request.address, request.size, data.as_ptr().add(1))
+    })?;
+    let handle = {
+        let _owner = owner_lock();
+        file.with_state(|state| {
+            require_owner(state, file, device)?;
+            let slot = state
+                .groups
+                .iter_mut()
+                .find(|group| group.handle == 0)
+                .ok_or(ENOSPC)?;
+            let handle = next_handle(&mut state.next_group);
+            *slot = SwapGroup { handle, device };
+            Ok::<u32, i32>(handle)
+        })?
+    };
+    if let Err(error) = request.write(36, &handle) {
+        file.with_state(|state| {
+            if let Some(slot) = state
+                .groups
+                .iter_mut()
+                .find(|group| group.handle == handle && group.device == device)
+            {
+                slot.handle = 0;
+            }
+        });
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn free_group(file: &File, request: &Request) -> Status {
+    request.exact(12)?;
+    let [device, handle] = request.read::<[u32; 2]>()?;
+    check(unsafe {
+        nv_rs_nvkms_validate_free_swap_group(request.address, request.size, device, handle)
+    })?;
+    {
+        let _owner = owner_lock();
+        file.with_state(|state| {
+            require_owner(state, file, device)?;
+            let slot = state
+                .groups
+                .iter_mut()
+                .find(|group| group.handle == handle && group.device == device)
+                .ok_or(EINVAL)?;
+            slot.handle = 0;
+            Ok::<(), i32>(())
+        })?;
+    }
+    request.write(8, &0u32)
+}
+
+fn ioctl_request(file: &File, request: &Request) -> Status {
+    let address = request.address;
+    let size = request.size;
+    match request.command {
+        0 => allocate_device(file, request),
+        1 => free_device(file, request),
+        2 => {
+            request.exact(172)?;
+            let [device, display] = request.read::<[u32; 2]>()?;
+            let exists = file.with_state(|state| state.device(device).is_some());
+            check(unsafe {
+                nv_rs_nvkms_validate_query_disp(address, size, u8::from(exists), display, 0)
+            })
+        }
+        17 => surface::register(file, request),
+        18 => surface::unregister(file, request),
+        19 => surface::grant(file, request),
+        20 => surface::acquire(file, request),
+        21 => surface::release(file, request),
+        28 => {
+            request.exact(20)?;
+            let handle = request.read::<u32>()?;
+            check(unsafe { nv_rs_nvkms_validate_query_framelock(address, size, handle, 0) })
+        }
+        32 => {
+            check(unsafe { nv_rs_nvkms_validate_get_next_event(address, size) })?;
+            request.write(8, &[0u8; 40])
+        }
+        33 => {
+            request.exact(8)?;
+            let mask = request.read::<u32>()?;
+            check(unsafe { nv_rs_nvkms_validate_event_interest(address, size, mask) })?;
+            request.write(4, &0u32)
+        }
+        34 => {
+            request.exact(8)?;
+            let _fd = surface::ModesetFd::get(request.read::<i32>()?)?;
+            // Ordinary modeset descriptors currently have no unicast-event registration.
+            Err(EOPNOTSUPP)
+        }
+        38 => ownership(file, request, true),
+        39 => ownership(file, request, false),
+        46 => alloc_group(file, request),
+        47 => free_group(file, request),
+        65 => {
+            request.exact(8)?;
+            let device = request.read::<u32>()?;
+            let exists = file.with_state(|state| state.device(device).is_some());
+            check(unsafe {
+                nv_rs_nvkms_validate_fbcon_disabled_userspace(address, size, u8::from(exists))
+            })
+        }
+        command => {
+            let expected = unsafe { nv_rs_nvkms_param_size_580(command) };
+            if expected == 0 {
+                return Err(EINVAL);
+            }
+            request.exact(expected)?;
+            let device = request.read::<u32>()?;
+            if !file.with_state(|state| state.device(device).is_some()) {
+                return Err(EINVAL);
+            }
+            Err(EOPNOTSUPP)
+        }
+    }
+}
+
+unsafe extern "C" fn open(_: *mut bindings::inode, file: *mut bindings::file) -> i32 {
+    let raw = unsafe {
+        bindings::__kmalloc_noprof(
+            size_of::<File>(),
+            bindings::GFP_KERNEL | bindings::__GFP_ZERO,
+        )
+    }
+    .cast::<File>();
+    if raw.is_null() {
+        return ENOMEM;
+    }
+    unsafe {
+        (*(*raw).state.get()).next_device = 1;
+        (*(*raw).state.get()).next_group = 1;
+        bindings::__mutex_init(
+            (*raw).lock.get(),
+            c"nv_rs_modeset_file".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
+        (*file).private_data = raw.cast();
+    }
+    0
+}
+
+unsafe extern "C" fn release(_: *mut bindings::inode, file: *mut bindings::file) -> i32 {
+    let raw = unsafe { (*file).private_data }.cast::<File>();
+    if let Some(file) = unsafe { raw.as_ref() } {
+        let _owner = owner_lock();
+        unsafe {
+            nv_rs_nvkms_ownership_release_file(file.id());
+            nv_rs_nvkms_surface_release_file(file.id());
+        }
+        surface::drain();
+        unsafe { bindings::mutex_destroy(file.lock.get()) };
+    }
+    unsafe {
+        (*file).private_data = ptr::null_mut();
+        bindings::kfree(raw.cast());
+    }
+    0
+}
+
+unsafe extern "C" fn ioctl(file: *mut bindings::file, command: u32, arg: c_ulong) -> c_long {
+    let Some(file) = (unsafe { (*file).private_data.cast::<File>().as_ref() }) else {
+        return EINVAL as c_long;
+    };
+    if file
+        .role
+        .compare_exchange(FRESH, CLIENT, Ordering::AcqRel, Ordering::Acquire)
+        == Err(GRANT)
+    {
+        return EINVAL as c_long;
+    }
+    if command != IOCTL {
+        return ENOTTY as c_long;
+    }
+    let result = read_user::<Request>(arg as usize, size_of::<Request>())
+        .and_then(|request| ioctl_request(file, &request));
+    result.err().unwrap_or(0) as c_long
+}
+
+unsafe extern "C" fn poll(file: *mut bindings::file, _: *mut bindings::poll_table_struct) -> u32 {
+    if unsafe { (*file).private_data.is_null() } {
+        POLLERR
+    } else {
+        0
+    }
+}
+
+static mut FOPS: bindings::file_operations = bindings::file_operations {
+    owner: &raw mut bindings::__this_module,
+    open: Some(open),
+    release: Some(release),
+    poll: Some(poll),
+    unlocked_ioctl: Some(ioctl),
+    #[cfg(CONFIG_COMPAT)]
+    compat_ioctl: bindings::compat_ptr_ioctl,
+    ..unsafe { MaybeUninit::zeroed().assume_init() }
+};
+
+static mut PRIMARY: bindings::miscdevice = bindings::miscdevice {
+    minor: bindings::MISC_DYNAMIC_MINOR as i32,
+    name: c"nvidia-rs-modeset".as_ptr().cast(),
+    fops: &raw const FOPS,
+    mode: 0o666,
+    ..unsafe { MaybeUninit::zeroed().assume_init() }
+};
+
+static mut COMPAT: bindings::miscdevice = bindings::miscdevice {
+    name: c"nvidia-modeset".as_ptr().cast(),
+    minor: bindings::MISC_DYNAMIC_MINOR as i32,
+    fops: &raw const FOPS,
+    mode: 0o666,
+    ..unsafe { MaybeUninit::zeroed().assume_init() }
+};
+
+static mut COMPAT_REGISTERED: bool = false;
+
+#[no_mangle]
+extern "C" fn nv_rs_modeset_nodes_init() -> i32 {
+    unsafe {
+        bindings::__mutex_init(
+            Opaque::cast_into(&raw const OWNER_LOCK),
+            c"nv_rs_modeset_owner".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
+        let ret = bindings::misc_register(&raw mut PRIMARY);
+        if ret != 0 {
+            bindings::mutex_destroy(Opaque::cast_into(&raw const OWNER_LOCK));
+            return ret;
+        }
+        COMPAT_REGISTERED = bindings::misc_register(&raw mut COMPAT) == 0;
+        i32::from(COMPAT_REGISTERED)
+    }
+}
+
+#[no_mangle]
+extern "C" fn nv_rs_modeset_nodes_exit() {
+    unsafe {
+        if COMPAT_REGISTERED {
+            bindings::misc_deregister(&raw mut COMPAT);
+            COMPAT_REGISTERED = false;
+        }
+        bindings::misc_deregister(&raw mut PRIMARY);
+        bindings::mutex_destroy(Opaque::cast_into(&raw const OWNER_LOCK));
+    }
+}
