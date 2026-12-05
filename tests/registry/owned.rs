@@ -19,6 +19,9 @@ impl nv_rs_core::gpu::rom_cache::Storage for SuppressionStorage {
     }
     fn free(&mut self, _: Self::Buffer) {}
 }
+#[path = "../pf-software/cpu_fixture.rs"]
+mod cpu_fixture;
+
 use core::num::NonZeroU64;
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{

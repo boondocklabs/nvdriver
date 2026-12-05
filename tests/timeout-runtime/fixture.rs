@@ -15,6 +15,9 @@ mod thread;
 mod thread_state;
 #[path = "../../src/nvidia/kernel/timeout_runtime.rs"]
 mod timeout_runtime;
+#[path = "../pf-software/cpu_fixture.rs"]
+mod cpu_fixture;
+
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
     gpu_arch,

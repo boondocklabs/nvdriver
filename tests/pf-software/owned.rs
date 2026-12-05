@@ -10,6 +10,8 @@ mod system_os;
 #[path = "../../src/nvidia/kernel/wpr_policy.rs"]
 mod wpr_policy;
 static FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+mod cpu_fixture;
+
 use core::num::NonZeroU64;
 use nv_rs_core::gpu::pf_construct::{Identity, PciSelection, Profile};
 unsafe extern "C" {
