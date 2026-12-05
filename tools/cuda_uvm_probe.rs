@@ -65,12 +65,12 @@ impl Library {
 
 macro_rules! entry_points {
     ($name:ident { $($field:ident: fn($($parameter:ty),*) = $symbol:literal;)* }) => {
-        pub struct $name {
-            $(pub $field: unsafe extern "C" fn($($parameter),*) -> Status,)*
+        pub(crate) struct $name {
+            $(pub(crate) $field: unsafe extern "C" fn($($parameter),*) -> Status,)*
         }
 
         impl $name {
-            pub fn load(library: &Library) -> Result<Self, String> {
+            pub(crate) fn load(library: &Library) -> Result<Self, String> {
                 Ok(Self {
                     $($field: {
                         let address = library.symbol($symbol)?;
