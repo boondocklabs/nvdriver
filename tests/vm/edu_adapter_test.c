@@ -108,7 +108,7 @@ int vm_nano_call_irqoff(void *timer,int (*call)(void *))
 }
 extern int vm_host_irq_services(void);
 extern void vm_gpu_fail_closes(unsigned int);
-struct test_device {struct nv_rs_pci *pci;struct completion interrupt;bool producer_enabled;bool irq_thread_context_valid;};
+struct test_device {struct nv_rs_pci *pci;struct completion interrupt;bool producer_enabled;bool fail_mask;bool fail_unmask;bool irq_thread_context_valid;};
 extern int vm_native_memory(void *,struct nv_rs_pci *);
 static unsigned int native_memory_checks,os_event_checks,device_software_checks;
 static unsigned int checks;
@@ -286,13 +286,19 @@ static void gpu_lifetime(struct nv_rs_pci *pci)
 static int mask(void *opaque)
 {
  struct test_device *t=opaque;u32 busy,pending;int e;
+ if (t->fail_mask) return -EIO;
  e=nv_rs_pci_read32(t->pci,0x98,&busy);if(e)return e;
  if(busy&1)return -EBUSY; /* All EDU producers belong to this test thread. */
  WRITE_ONCE(t->producer_enabled,false);
  e=nv_rs_pci_read32(t->pci,0x24,&pending);if(e)return e;
  return nv_rs_pci_write32(t->pci,0x64,pending);
 }
-static int unmask(void *opaque){struct test_device *t=opaque;WRITE_ONCE(t->producer_enabled,true);return 0;}
+static int unmask(void *opaque)
+{
+ struct test_device *t=opaque;
+ WRITE_ONCE(t->producer_enabled,true);
+ return t->fail_unmask ? -EAGAIN : 0;
+}
 static unsigned int top(void *opaque,unsigned int vector)
 {
  struct test_device*t=opaque;u32 pending;struct nv_rs_thread_context context;
@@ -444,12 +450,22 @@ static int probe(struct pci_dev*pdev,const struct pci_device_id*id)
  CHECK(!nv_rs_pci_bus_master(t.pci,true));
  CHECK(!nv_rs_irq_prepare_cold_pci(t.pci, irq_allowed == NV_RS_IRQ_MSI, 0,
                                   irq_allowed == NV_RS_IRQ_MSI, irq_allowed == NV_RS_IRQ_INTX,
-                                  &ops, &t, &irq));CHECK(nv_rs_irq_vectors(irq)==1);mode=nv_rs_irq_mode(irq);CHECK(mode==irq_allowed);CHECK(!nv_rs_irq_arm(irq));
+                                  &ops, &t, &irq));CHECK(nv_rs_irq_vectors(irq)==1);mode=nv_rs_irq_mode(irq);CHECK(mode==irq_allowed);
+ t.fail_unmask = true;
+ t.fail_mask = true;
+ /* An unmask that changed hardware and could not be rolled back leaves
+  * handlers installed. Verify the error order and transfer after failed close. */
+ CHECK(nv_rs_irq_arm(irq) == -EIO);
+ CHECK(nv_rs_irq_close(irq) == -EIO);
+ CHECK(nv_rs_irq_arm(irq) == -EBUSY);
+ t.fail_unmask = false;
+ t.fail_mask = false;
  for(i=0;i<sizeof data;i++)data[i]=(u8)(i^0x5a);
  CHECK(!nv_rs_dma_write(dma,&b,0,data,sizeof data));CHECK(!nv_rs_dma_sync_device(dma,&b,&m,0,sizeof data));
  transfer(&t,m.address,0x40000,sizeof data,1);
  transfer(&t,0x40000,m.address+128,sizeof data,3);
  CHECK(!nv_rs_dma_sync_cpu(dma,&b,&m,128,sizeof result));CHECK(!nv_rs_dma_read(dma,&b,128,result,sizeof result));CHECK(!memcmp(data,result,sizeof data));
+ CHECK(!nv_rs_irq_quiesce(irq));CHECK(!nv_rs_irq_arm(irq));
  CHECK(!nv_rs_irq_close(irq));CHECK(READ_ONCE(t.irq_thread_context_valid));CHECK(!nv_rs_pci_bus_master(t.pci,false));CHECK(!nv_rs_dma_unmap(dma,&b,&m));CHECK(!nv_rs_dma_release(dma,&b));CHECK(!nv_rs_dma_context_close(dma));
  CHECK(!vm_rom_fw_hold(t.pci,&fw_pending,&fw));
  gpu_lifetime(t.pci);

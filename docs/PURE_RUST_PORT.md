@@ -54,6 +54,12 @@ read-only sysfs permissions. QEMU exercises both global names, numeric
 truncation, duplicate and malformed keys, and raw string reads. The prior C
 implementation remains an offline host fixture.
 
+The PCI IRQ adapter now uses Rust for vector admission, handler registration,
+HAL binding, and shutdown. QEMU covers MSI and INTx and verifies that failed
+unmask and mask callbacks retain interrupt delivery until a later clean close.
+The MSI-X timeout warning uses the kernel's shared printk rate limit, and the
+former C adapter remains an offline test fixture.
+
 The nano timer now uses Rust for both high resolution and jiffy timers. Its
 IRQ-safe state lock prevents rearming during synchronous cancellation, and
 destruction joins the callback before releasing its owner. QEMU runs the native
@@ -103,6 +109,8 @@ The nano timer port repeated those checks in `vfio-nano` with module SHA-256
 `b35f49ae4efe6ed83c06e34c79fc4ab0555e248abe5e137f9043569e86594c85`.
 The registry port repeated those checks in `vfio-registry` with module SHA-256
 `74b247f3511500aba2d7fdc5dbb5d5b4336621c4b2504217eb99830a4c1688bd`.
+The IRQ port repeated those checks in `vfio-irq` with module SHA-256
+`0ea28c402755ba681f1150ec23ace8007f632cd8918578afa38f2eb515a3de44`.
 Display, fan operation and sustained load still require separate tests.
 
 ## Migration order
