@@ -478,3 +478,11 @@ IOMMU. The RTX 2060 VFIO guest passed CUDA, 64-page managed memory,
 DRM buffer mappings, and clean unload. The offline gate passed 1,425
 tests. The tested main module SHA-256 was
 `abc829ab6e151f37b383d8e44a07d822544e8c7f15d71588fceb64e808e4a21b`.
+
+Pascal USERD aperture admission and revocation now use Rust. The
+emulated-device probe checked owner sharing, reservation during a zap,
+and the lost-power latch across suspend and resume transitions with and
+without IOMMU. The RTX 2060 VFIO guest passed CUDA, 64-page managed
+memory and clean unload. The offline gate passed 1,425 tests. The
+tested main module SHA-256 was
+`4728111f7ce60bd8e25c661287df52dce4e9adaa62e06230946cb90331c54c56`.

@@ -7,7 +7,7 @@ use kernel::{bindings as b, static_lock_class};
 
 use super::{
     gpu_node, nv_rs_gpu_slot_is_live_gen, nv_rs_rmapi_ioctl, nv_rs_rmapi_poll,
-    nv_rs_rmapi_userd_lock, nv_rs_runtime_engines, FileContext, GpuNode, NodeLock, ENOMEM, MAX_GPUS,
+    nv_rs_runtime_engines, FileContext, GpuNode, NodeLock, ENOMEM, MAX_GPUS,
 };
 #[cfg(CONFIG_COMPAT)]
 use super::nv_rs_rmapi_compat_ioctl;
@@ -31,7 +31,6 @@ pub(super) struct FileMapping {
 unsafe extern "C" {
     static mut nv_rs_rmapi_owner_wq: b::wait_queue_head;
     static mut nv_rs_rmapi_alloc_lock: b::mutex;
-    static mut nv_rs_rmapi_userd_revoke_lock: b::mutex;
     fn nv_rs_rmapi_close(state: *mut c_void, owner: u64) -> i32;
     fn nv_rs_rmapi_gpu_release(state: *mut c_void, minor: u32) -> i32;
     fn nv_rs_rmapi_gpu_open(state: *mut c_void, minor: u32) -> i32;
@@ -216,20 +215,6 @@ extern "C" fn nv_rs_rmapi_kernel_close_gpu(gpu_id: u32) {
     }
 }
 
-unsafe fn unlink_userd(context: *mut FileContext) {
-    unsafe {
-        // A final file reference excludes VMAs, but revocation may be zapping.
-        b::mutex_lock(&raw mut nv_rs_rmapi_userd_revoke_lock);
-        b::mutex_lock(&raw mut nv_rs_rmapi_userd_lock);
-        let link = &raw mut (*context).userd_link;
-        (*(*link).next).prev = (*link).prev;
-        (*(*link).prev).next = (*link).next;
-        b::INIT_LIST_HEAD(link);
-        b::mutex_unlock(&raw mut nv_rs_rmapi_userd_lock);
-        b::mutex_unlock(&raw mut nv_rs_rmapi_userd_revoke_lock);
-    }
-}
-
 unsafe fn take_mapping(owner: u64) -> Option<FileMapping> {
     unsafe {
         let mut mapping = mem::MaybeUninit::<FileMapping>::uninit();
@@ -250,7 +235,11 @@ unsafe extern "C" fn release(_: *mut b::inode, file: *mut b::file) -> i32 {
         if (gpu as usize) < MAX_GPUS && nv_rs_gpu_slot_is_live_gen(gpu, (*context).generation) {
             nv_rs_rmapi_gpu_release(lock.state(), gpu);
         }
-        unlink_userd(context);
+        {
+            let _revoke = super::rmapi_userd::RevokeLock::lock();
+            let guard = super::rmapi_userd::UserdLock::lock();
+            super::rmapi_userd::unlink(&guard, context);
+        }
         if let Some(mapping) = take_mapping(owner) {
             if !mapping.allocation.is_null() {
                 if mapping.is_io {

@@ -4,6 +4,8 @@
 
 use rmapi_file::{nv_rs_rmapi_gpu_operations, nv_rs_rmapi_operations};
 
+use rmapi_userd::UserdLock;
+
 use core::{
     ffi::c_void,
     mem::{self, MaybeUninit},
@@ -19,6 +21,7 @@ mod rmapi_events;
 mod rmapi_nice;
 mod rmapi_file;
 mod rmapi_device_state;
+mod rmapi_userd;
 mod rmapi_mmio;
 #[cfg(all(target_arch = "x86_64", CONFIG_SPARSEMEM_VMEMMAP))]
 mod rmapi_system_view;
@@ -383,21 +386,6 @@ const EPERM: i32 = -(b::EPERM as i32);
 const INVALID_ARGUMENT: u32 = 0x1f;
 const NO_EVENT: u32 = 0x57;
 
-struct UserdLock;
-
-impl UserdLock {
-    fn lock(_node: &NodeLock) -> Self {
-        unsafe { b::mutex_lock(&raw mut nv_rs_rmapi_userd_lock) };
-        Self
-    }
-}
-
-impl Drop for UserdLock {
-    fn drop(&mut self) {
-        unsafe { b::mutex_unlock(&raw mut nv_rs_rmapi_userd_lock) };
-    }
-}
-
 struct FileRef(*mut b::file);
 
 impl Drop for FileRef {
@@ -429,9 +417,9 @@ unsafe fn register(file: *mut b::file, context: *mut FileContext, top: &Buffer) 
         } else {
             ptr::null_mut()
         };
-        let node = NodeLock::uninterruptible();
+        let _node = NodeLock::uninterruptible();
         let status = {
-            let _userd = UserdLock::lock(&node);
+            let _userd = UserdLock::lock();
             nv_rs_rmapi_register_fd(
                 !(*context).control.is_null()
                     || (!(*context).userd_control.is_null() && (*context).userd_control != target.0),

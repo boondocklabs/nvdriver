@@ -2,15 +2,15 @@
 
 //! RMAPI file mappings for I/O apertures, system pages and the USERD fault path.
 
-use core::{ffi::c_void, mem};
+use core::mem;
 use kernel::bindings as b;
 
 use super::{
-    nv_rs_rmapi_userd_lock,
     rmapi_device_state::mapping_lease,
     rmapi_file::FileMapping,
     rmapi_mmio::{ScatterHeader, Segment},
     rmapi_system_view::{page_at, AllocLock, Allocation},
+    rmapi_userd::{nv_rs_rmapi_userd_live_locked, UserdLock},
     FileContext,
 };
 
@@ -24,26 +24,10 @@ const PAGE_SIZE: usize = 1 << b::PAGE_SHIFT;
 const IO_FLAGS: b::vm_flags_t = b::VM_IO | b::VM_PFNMAP | b::VM_DONTEXPAND | b::VM_DONTDUMP;
 
 unsafe extern "C" {
-    fn nv_rs_rmapi_userd_live_locked(context: *mut c_void) -> bool;
     fn nv_rs_file_map_get(owner: u64, out: *mut FileMapping) -> bool;
 }
 
-struct FaultLock;
-
-impl FaultLock {
-    fn lock() -> Self {
-        unsafe { b::mutex_lock(&raw mut nv_rs_rmapi_userd_lock) };
-        Self
-    }
-}
-
-impl Drop for FaultLock {
-    fn drop(&mut self) {
-        unsafe { b::mutex_unlock(&raw mut nv_rs_rmapi_userd_lock) };
-    }
-}
-
-fn lookup(_fault_lock: &FaultLock, owner: u64) -> Option<FileMapping> {
+fn lookup(_fault_lock: &UserdLock, owner: u64) -> Option<FileMapping> {
     let _alloc = AllocLock::lock();
     let mut mapping = mem::MaybeUninit::<FileMapping>::uninit();
     unsafe { nv_rs_file_map_get(owner, mapping.as_mut_ptr()).then(|| mapping.assume_init()) }
@@ -171,7 +155,7 @@ unsafe extern "C" fn nv_rs_rmapi_mmap(file: *mut b::file, vma: *mut b::vm_area_s
         };
         let pages = size >> b::PAGE_SHIFT;
         let context = (*file).private_data.cast::<FileContext>();
-        let guard = FaultLock::lock();
+        let guard = UserdLock::lock();
         if (*context).userd_file {
             if !nv_rs_rmapi_userd_live_locked(context.cast()) {
                 return ENODEV;
@@ -215,7 +199,7 @@ unsafe extern "C" fn userd_fault(fault: *mut b::vm_fault) -> b::vm_fault_t {
         let fault = (*fault).__bindgen_anon_1;
         let vma = fault.vma;
         let context = (*(*vma).vm_file).private_data.cast::<FileContext>();
-        let guard = FaultLock::lock();
+        let guard = UserdLock::lock();
         if fault.pgoff != (*context).userd_pgoff || !nv_rs_rmapi_userd_live_locked(context.cast()) {
             return SIGBUS;
         }

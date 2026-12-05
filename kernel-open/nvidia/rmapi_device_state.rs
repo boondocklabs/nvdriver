@@ -15,13 +15,13 @@ unsafe extern "C" {
     fn nv_rs_pci_put(lease: *mut c_void);
 }
 
-struct DeviceLock {
+pub(super) struct DeviceLock {
     #[cfg(not(CONFIG_PREEMPT_RT))]
     flags: usize,
 }
 
 impl DeviceLock {
-    fn lock() -> Self {
+    pub(super) fn lock() -> Self {
         let lock = &raw mut nv_rs_rmapi_gpu_dev_lock;
         #[cfg(CONFIG_PREEMPT_RT)]
         unsafe {
@@ -34,7 +34,7 @@ impl DeviceLock {
         }
     }
 
-    fn node(&self, gpu_id: u32) -> Option<*mut GpuNode> {
+    pub(super) fn node(&self, gpu_id: u32) -> Option<*mut GpuNode> {
         (0..MAX_GPUS).find_map(|index| unsafe {
             let node = gpu_node(index);
             ((*node).live && (*node).gpu_id == gpu_id).then_some(node)
