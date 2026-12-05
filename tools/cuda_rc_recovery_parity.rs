@@ -2,14 +2,17 @@
 //! CUDA context recovery after an illegal-address error.
 //! Build: rustc --edition=2024 -O tools/cuda_rc_recovery_parity.rs -o target/hardware-hello/cuda-rc-recovery-parity
 
+mod cuda_recovery_probe;
 mod cuda_uvm_probe;
+
+use cuda_recovery_probe::{expected_digest, fnv_words, load, Watchdog};
 
 use cuda_uvm_probe::{
     argument, entry_points, Context, Device, DevicePtr, Function, Library, Module, Status, Stream,
 };
 use std::{
     env,
-    ffi::{c_char, c_int, c_uint, c_void, CStr, OsStr},
+    ffi::{c_char, c_void, CStr, OsStr},
     path::PathBuf,
     process::{Command, ExitCode, Stdio},
     ptr,
@@ -21,16 +24,6 @@ const PHASE1_SEED: u32 = 0x11223344;
 const PHASE3_SEED: u32 = 0x55667788;
 const ILLEGAL_VA: DevicePtr = 0x00deadbe0000;
 const ILLEGAL_ADDRESS: Status = 700;
-const SIGALRM: c_int = 14;
-
-unsafe extern "C" {
-    fn signal(signum: c_int, handler: extern "C" fn(c_int)) -> usize;
-    fn alarm(seconds: c_uint) -> c_uint;
-    fn write(fd: c_int, buf: *const c_void, length: usize) -> isize;
-    fn _exit(status: c_int) -> !;
-    fn dlerror() -> *const c_char;
-}
-
 const PTX: &CStr = c".version 6.0
 .target sm_70
 .address_size 64
@@ -90,66 +83,6 @@ entry_points! {
         launch: fn(Function, u32, u32, u32, u32, u32, u32, u32,
             Stream, *mut *mut c_void, *mut *mut c_void) = c"cuLaunchKernel";
     }
-}
-
-extern "C" fn on_alarm(_: c_int) {
-    const MESSAGE: &[u8] = b"{\"passed\":false,\"error\":\"watchdog_timeout\"}\n";
-    // Use only async-signal-safe calls. CUDA may be blocked with locks held.
-    unsafe {
-        write(1, MESSAGE.as_ptr().cast(), MESSAGE.len());
-        _exit(124);
-    }
-}
-
-struct Watchdog;
-
-impl Watchdog {
-    fn start() -> Self {
-        unsafe { signal(SIGALRM, on_alarm) };
-        Self::arm(30);
-        Self
-    }
-
-    fn arm(seconds: c_uint) {
-        unsafe { alarm(seconds) };
-    }
-}
-
-impl Drop for Watchdog {
-    fn drop(&mut self) {
-        Self::arm(0);
-    }
-}
-
-fn load() -> Result<(Library, Api), String> {
-    let library = Library::open_path(c"libcuda.so.1", false)
-        .map_err(|error| format!("dlopen(libcuda.so.1) failed: {error}"))?;
-    let api = Api::load(&library).map_err(|error| {
-        let Some(name) = error.strip_prefix("missing symbol: ") else {
-            return error;
-        };
-        // Library::symbol does not consume dlerror when lookup fails.
-        let detail = unsafe { dlerror() };
-        if detail.is_null() {
-            error
-        } else {
-            format!(
-                "dlsym({name}) failed: {}",
-                unsafe { CStr::from_ptr(detail) }.to_string_lossy()
-            )
-        }
-    })?;
-    Ok((library, api))
-}
-
-fn fnv_words(words: impl IntoIterator<Item = u32>) -> u32 {
-    words.into_iter().fold(2166136261u32, |hash, word| {
-        (hash ^ word).wrapping_mul(16777619)
-    })
-}
-
-fn expected_digest(seed: u32) -> u32 {
-    fnv_words((0..WORDS as u32).map(|index| index.wrapping_mul(2654435761) ^ seed ^ 0xa5a55a5a))
 }
 
 fn status(rc: Status) -> Result<(), Status> {
@@ -228,7 +161,7 @@ fn run_healthy(api: &Api, mut seed: u32) -> Phase {
             Phase {
                 digest,
                 rc: 0,
-                ok: digest == expected_digest(seed),
+                ok: digest == expected_digest(WORDS as u32, seed),
             }
         }
         Err(rc) => Phase {
@@ -360,7 +293,7 @@ fn execute(api: &Api, mode: Mode, watchdog: Watchdog, program: &OsStr) -> u8 {
     if !phase1_ok {
         eprintln!(
             "Phase 1 failed: rc={rc} digest=0x{phase1_digest:08x} expected=0x{:08x}",
-            expected_digest(PHASE1_SEED)
+            expected_digest(WORDS as u32, PHASE1_SEED)
         );
         unsafe { (api.destroy)(context) };
         return 1;
@@ -436,8 +369,8 @@ fn main() -> ExitCode {
             return 2.into();
         }
     };
-    let watchdog = Watchdog::start();
-    let (_library, api) = match load() {
+    let watchdog = Watchdog::start(30);
+    let (_library, api) = match load(Api::load) {
         Ok(loaded) => loaded,
         Err(error) => {
             eprintln!("{error}");
