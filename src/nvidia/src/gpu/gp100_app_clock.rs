@@ -404,7 +404,8 @@ pub enum AfterUpFailure {
 }
 
 /// The failed moves up of one hold: a lowered ceiling for the limit moves, and a count. Both
-/// last until the application clock limit changes (idle and wake keep them).
+/// last until the application clock limit changes to a different value (`follow`; the same
+/// value sent again, idle and wake keep them).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UpFailures {
     /// The application clock limit when they started.

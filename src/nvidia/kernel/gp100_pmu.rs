@@ -410,7 +410,7 @@ pub(crate) mod note {
     /// the rung, the ms from the clock request's answer to the counter's arrival (u32::MAX: it
     /// did not arrive within `ARRIVAL_MS`, and a voltage request after it is not sent), the
     /// last 0x1000 kHz, the samples, the lowest and the highest sample within 1 % of the rung's
-    /// clock (0, 0: none).
+    /// clock (0, 0: none). `RUNG_WATCH` follows when it did not arrive.
     pub const RUNG_ARRIVAL: u32 = 0x4c47_03c6;
     /// A move refused by the hard limits (`gp100_ladder::Refused::code`), then the rung.
     pub const RUNG_REFUSED: u32 = 0x4c47_03c7;
@@ -534,6 +534,12 @@ pub(crate) mod note {
     /// no idle drop until the application clock limit changes; the value is then the failed
     /// moves up in a row, else 0). A kernel warning says the same (`nv_rs_gp100_limit_log`).
     pub const LIMIT_CEILING: u32 = 0x4c47_03dd;
+    /// Right after `RUNG_ARRIVAL` of a move whose clock did not arrive (only then), 4 values
+    /// (`gp100_move_watch::Watch::watch_notes`): the non-zero samples outside 0.2 % of the
+    /// rung's clock, the lowest non-zero sample (0: none), the gaps over
+    /// `gp100_move_watch::GAP_MAX_MS` between two samples (the node lock was busy), the
+    /// longest gap in ms. Nothing else changes.
+    pub const RUNG_WATCH: u32 = 0x4c47_03de;
 }
 
 /// The halt dump as notes (`note::HALT_*`). Process context.
@@ -3381,6 +3387,11 @@ impl Rtos {
         note(pci, note::RUNG_ARRIVAL, self.pending.rung as u32);
         for value in self.pending.watch.notes() {
             note(pci, note::RUNG_ARRIVAL, value);
+        }
+        if !arrived {
+            for value in self.pending.watch.watch_notes() {
+                note(pci, note::RUNG_WATCH, value);
+            }
         }
         let (target, order) = (self.pending.target, self.pending.order);
         if !arrived {

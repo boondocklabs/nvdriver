@@ -1901,15 +1901,15 @@ void nv_rs_gp100_limit_log(struct nv_rs_pci *pci, u32 event, u32 a, u32 b, u32 c
                  a, b);
         break;
     case 2:
-        dev_warn(device, "GP100 clock plan: after %u MHz failed, clock moves now go to at most %u MHz until the application clock limit changes (nvidia-smi -ac/-rac) or the module is reloaded; holding %u MHz, the next tick moves to the highest point at or below that the limit and idle allow\n",
+        dev_warn(device, "GP100 clock plan: after %u MHz failed, clock moves now go to at most %u MHz until the application clock limit is set to a different value (nvidia-smi -ac with another clock, or -rac; the same value sent again, idle and wake keep it) or the module is reloaded; holding %u MHz, the next tick moves to the highest point at or below that the limit and idle allow\n",
                  a, c, b);
         break;
     case 3:
-        dev_warn(device, "GP100 clock plan: moves up stopped after %u failed in a row (the last to %u MHz; also when the next try would be below the lowest limit point); the card stays at %u MHz, with no move up and no idle drop, until the application clock limit changes (nvidia-smi -ac/-rac) or the module is reloaded\n",
+        dev_warn(device, "GP100 clock plan: moves up stopped after %u failed in a row (the last to %u MHz; also when the next try would be below the lowest limit point); the card stays at %u MHz, with no move up and no idle drop, until the application clock limit is set to a different value (nvidia-smi -ac with another clock, or -rac; the same value sent again, idle and wake keep it) or the module is reloaded\n",
                  c, a, b);
         break;
     case 4:
-        dev_warn(device, "GP100 clock plan: the move down to %u MHz did not settle; the card went back to %u MHz (its voltage had not been lowered yet) and holds it; that point is not tried again until the application clock limit changes (nvidia-smi -ac/-rac)\n",
+        dev_warn(device, "GP100 clock plan: the move down to %u MHz did not settle; the card went back to %u MHz (its voltage had not been lowered yet) and holds it; that point is not tried again until the application clock limit is set to a different value (nvidia-smi -ac with another clock, or -rac; the same value sent again, idle and wake keep it)\n",
                  a, b);
         break;
     case 5:

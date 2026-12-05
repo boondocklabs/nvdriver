@@ -493,6 +493,47 @@ fn two_cards_watch_at_the_same_time() {
 }
 
 #[test]
+fn a_failed_watch_counts_what_kept_it_from_arriving() {
+    let start = 900u64;
+    // Nothing yet.
+    let watch = Watch::new(CLOCK, start);
+    assert_eq!(watch.watch_notes(), [0, 0, 0, 0]);
+    // The 1113 MHz miss as the notes showed it: on target, with windows 0.25 % low, one
+    // reading of 0 (no reading, not counted), and one 800 ms gap of a busy lock.
+    let mut watch = Watch::new(CLOCK, start);
+    let samples = [
+        (3, CLOCK + 495),
+        (110, CLOCK + 495),
+        (220, 2_221_320),
+        (330, 0),
+        (440, CLOCK + 495),
+        (1240, 2_221_320),
+        (1350, CLOCK + 495),
+        (1460, 1_000_000),
+    ];
+    for (now, khz) in samples {
+        assert_eq!(watch.feed(start + now, khz), Step::Wait);
+    }
+    // 2 at 2221320 and the one far below; 800 ms gap from 440 to 1240.
+    assert_eq!(watch.watch_notes(), [3, 1_000_000, 1, 800]);
+    let [_, _, count, low, high] = watch.notes();
+    assert_eq!((count, low, high), (8, 2_221_320, CLOCK + 495));
+    // The edge of 0.2 % is inside; a gap of exactly `GAP_MAX_MS` is not counted.
+    let edge = CLOCK - CLOCK / 500;
+    let mut watch = Watch::new(CLOCK, start);
+    watch.feed(start + GAP_MAX_MS as u64, edge);
+    watch.feed(start + 2 * GAP_MAX_MS as u64 + 1, edge - 1);
+    assert_eq!(watch.watch_notes(), [1, edge - 1, 1, GAP_MAX_MS + 1]);
+    // The never-arriving shape of the one-piece test: every sample off, no gaps.
+    let mut watch = Watch::new(CLOCK, start);
+    let mut now = 3;
+    while watch.feed(start + now, 2_151_000) == Step::Wait {
+        now += 100;
+    }
+    assert_eq!(watch.watch_notes(), [81, 2_151_000, 0, 100]);
+}
+
+#[test]
 fn the_watch_fits_in_64_bytes() {
     assert!(core::mem::size_of::<Watch>() <= 64);
     assert!(core::mem::size_of::<LimitLeg>() <= 64);

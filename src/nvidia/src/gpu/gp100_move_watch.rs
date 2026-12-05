@@ -21,7 +21,9 @@
 //!   ends not arrived after `WATCH_LIMIT_MS` whatever happens.
 
 use super::gp100_app_clock::{after_limit_move, rung_after_failed_back, AfterLimitMove};
-use super::gp100_ladder::{hold_after_fallback, Arrival, Outcome, ARRIVAL_GAP_MS, ARRIVAL_MS};
+use super::gp100_ladder::{
+    hold_after_fallback, within, Arrival, Outcome, ARRIVAL_GAP_MS, ARRIVAL_MS,
+};
 
 /// The longest gap between two samples that keeps the stable stretch (ms): half a counter
 /// update (about 1020 ms apart), five normal passes.
@@ -46,8 +48,8 @@ pub struct Watch {
     /// The rung's GPC clock (kHz, doubled).
     clock: u32,
     started_ms: u64,
-    /// The last sample's time (none while `samples` is 0).
-    last_ms: u64,
+    /// The last sample's time, ms after the start (0 while `samples` is 0).
+    last_ms: u32,
     /// Watched time (ms): gaps up to `GAP_MAX_MS` as they were, longer ones as one pass.
     counted_ms: u32,
     arrival: Arrival,
@@ -58,6 +60,13 @@ pub struct Watch {
     high: u32,
     /// Ms from the start to the arrival (`u32::MAX`: none).
     at: u32,
+    /// For `RUNG_WATCH`: non-zero samples outside 0.2 % of the clock (`gp100_ladder::within`),
+    /// the lowest non-zero sample (`u32::MAX`: none), the gaps over `GAP_MAX_MS` between two
+    /// samples (or the start and the first), and the longest gap (ms).
+    off: u32,
+    lowest: u32,
+    gaps: u32,
+    longest_ms: u32,
 }
 
 impl Watch {
@@ -66,7 +75,7 @@ impl Watch {
         Self {
             clock,
             started_ms: now_ms,
-            last_ms: now_ms,
+            last_ms: 0,
             counted_ms: 0,
             arrival: Arrival::new(),
             samples: 0,
@@ -74,29 +83,41 @@ impl Watch {
             low: u32::MAX,
             high: 0,
             at: u32::MAX,
+            off: 0,
+            lowest: u32::MAX,
+            gaps: 0,
+            longest_ms: 0,
         }
     }
 
     /// A sample is due: none yet, or `ARRIVAL_GAP_MS` since the last.
     pub fn due(&self, now_ms: u64) -> bool {
-        self.samples == 0 || now_ms.saturating_sub(self.last_ms) >= u64::from(ARRIVAL_GAP_MS)
+        let last = self.started_ms + u64::from(self.last_ms);
+        self.samples == 0 || now_ms.saturating_sub(last) >= u64::from(ARRIVAL_GAP_MS)
     }
 
     /// One counter sample (`khz`, 0: no reading) taken at `now_ms`.
     pub fn feed(&mut self, now_ms: u64, khz: u32) -> Step {
-        let since = |from: u64| now_ms.saturating_sub(from).min(u64::from(u32::MAX)) as u32;
-        let elapsed = since(self.started_ms);
-        let gap = since(self.last_ms);
+        let elapsed = now_ms
+            .saturating_sub(self.started_ms)
+            .min(u64::from(u32::MAX)) as u32;
+        let gap = elapsed.saturating_sub(self.last_ms);
+        self.longest_ms = self.longest_ms.max(gap);
         if gap > GAP_MAX_MS {
+            self.gaps += 1;
             self.arrival = Arrival::new();
             self.counted_ms = self.counted_ms.saturating_add(ARRIVAL_GAP_MS);
         } else {
             self.counted_ms = self.counted_ms.saturating_add(gap);
         }
-        self.last_ms = now_ms;
+        self.last_ms = elapsed;
         self.samples += 1;
         self.khz = khz;
         let clock = self.clock;
+        if khz != 0 {
+            self.lowest = self.lowest.min(khz);
+            self.off += u32::from(!within(clock, khz));
+        }
         if khz != 0 && u64::from(khz.abs_diff(clock)) * 100 <= u64::from(clock) {
             self.low = self.low.min(khz);
             self.high = self.high.max(khz);
@@ -117,6 +138,18 @@ impl Watch {
     pub const fn notes(&self) -> [u32; 5] {
         let low = if self.high == 0 { 0 } else { self.low };
         [self.at, self.khz, self.samples, low, self.high]
+    }
+
+    /// `RUNG_WATCH`'s values (noted only for a move that did not arrive): the non-zero samples
+    /// outside 0.2 % of the clock, the lowest non-zero sample (0: none), the gaps over
+    /// `GAP_MAX_MS`, the longest gap (ms).
+    pub const fn watch_notes(&self) -> [u32; 4] {
+        let lowest = if self.lowest == u32::MAX {
+            0
+        } else {
+            self.lowest
+        };
+        [self.off, lowest, self.gaps, self.longest_ms]
     }
 }
 
