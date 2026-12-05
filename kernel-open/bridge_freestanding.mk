@@ -12,6 +12,18 @@ ifneq ($(nv_rs_bridge_flags),)
 # and the undefined-symbol check below excludes calls into the Rust runtime.
 NV_RS_BRIDGE_ABI_MISMATCHES += branch-protection
 endif
+ifneq ($(nv_rs_bridge_scs),)
+NV_RS_BRIDGE_FLAGS += -Zfixed-x18
+NV_RS_BRIDGE_ABI_MISMATCHES += fixed-x18
+ifeq ($(CONFIG_DYNAMIC_SCS),y)
+# The ARM64 module loader finds PAC instructions through asynchronous
+# unwind records and patches them when the CPU needs shadow call stacks.
+NV_RS_BRIDGE_FLAGS += -Cforce-unwind-tables=yes -Zuse-sync-unwind=no
+else
+NV_RS_BRIDGE_FLAGS += -Zsanitizer=shadow-call-stack
+NV_RS_BRIDGE_ABI_MISMATCHES += sanitizer
+endif
+endif
 else
 nv_rs_bridge_target := x86_64-unknown-none
 nv_rs_bridge_flags := -Cno-redzone=yes -Ccode-model=kernel

@@ -28,9 +28,9 @@ endif
 # FineIBT-BHI reads argument arity from the KCFI function prefix.
 nv_rs_bridge_kcfi_arity := $(if $(filter -fsanitize-kcfi-arity,$(CC_FLAGS_CFI)),-Zsanitizer-kcfi-arity)
 
-# Static ARM64 shadow call stacks use x18 and explicit push/pop code.
+# ARM64 shadow call stacks reserve x18 in both modes.
 ifeq ($(CONFIG_ARM64)$(CONFIG_SHADOW_CALL_STACK),yy)
-ifeq ($(filter y,$(CONFIG_DYNAMIC_SCS) $(CONFIG_CFI) $(CONFIG_CFI_CLANG) $(CONFIG_LTO) $(CONFIG_RANDSTRUCT) $(CONFIG_GCC_PLUGIN_RANDSTRUCT) $(CONFIG_CPU_BIG_ENDIAN)),)
+ifeq ($(filter y,$(CONFIG_CFI) $(CONFIG_CFI_CLANG) $(CONFIG_LTO) $(CONFIG_RANDSTRUCT) $(CONFIG_GCC_PLUGIN_RANDSTRUCT) $(CONFIG_CPU_BIG_ENDIAN)),)
 nv_rs_bridge_scs := $(strip $(nv_rs_bridge_modern_exports) $(nv_rs_bridge_classic_exports))
 endif
 endif

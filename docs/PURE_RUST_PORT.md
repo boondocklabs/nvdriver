@@ -366,6 +366,14 @@ when the deferred worker calls a stock event handler. Plain KCFI and
 FineIBT+BHI guests both matched the hashes for all 82 UVM exports and
 passed indirect-call, polling, and unload checks.
 
+With dynamic ARM64 shadow call stacks, the freestanding bridges
+reserve x18 and emit PAC instructions with asynchronous unwind records
+for the Linux module loader. Acer guests checked the loaded entry
+instructions in the C and Rust modules. The kernel patched the
+instructions into shadow-stack pushes with PAC disabled and retained
+PAC instructions with PAC enabled. Modeset callbacks, UVM polling,
+and module unload passed in both modes.
+
 ## RTX 2060 passthrough baseline
 
 Acer passed an RTX 2060 (TU106, 10de:1f08) through to a QEMU/KVM guest running

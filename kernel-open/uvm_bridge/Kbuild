@@ -44,10 +44,6 @@ else
 NV_RS_BRIDGE_FLAGS += --cfg nv_rs_uvm_kcfi_plain
 endif
 endif
-ifneq ($(nv_rs_bridge_scs),)
-NV_RS_BRIDGE_FLAGS += -Zfixed-x18 -Zsanitizer=shadow-call-stack
-NV_RS_BRIDGE_ABI_MISMATCHES += fixed-x18 sanitizer
-endif
 # Keep compiler-generated memory helpers as direct x86 module calls.
 NV_RS_BRIDGE_FLAGS += $(if $(CONFIG_X86_64),-Zplt=yes)
 NV_RS_BRIDGE_IMPORTS := _printk|__x86_return_thunk|memset|memcpy|nv_rs_uvm_iface_[a-z0-9_]+
