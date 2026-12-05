@@ -23,6 +23,6 @@ quiet_cmd_uvm_platform_bindgen = UVMBIND $@
             --allowlist-function '^(mutex_(lock(_nested)?|unlock|init_generic|init_lockdep)|__mutex_init|_*kvmalloc_node(_noprof)?|kvfree|vmalloc_to_pfn|is_vmalloc_addr|alloc_pages_exact(_noprof)?|free_pages_exact|(init_timer|timer_init)_key|__init_work|lockdep_init_map_type|delayed_work_timer_fn|queue_delayed_work_on|cancel_delayed_work_sync|flush_delayed_work|ioread32|iowrite32|dma_set_(coherent_)?mask)$$' \
             --blocklist-type '^(device|module)$$' --raw-line 'type device = core::ffi::c_void; type module = core::ffi::c_void;' \
             --depfile "$(depfile)" -- --target=$(NV_RS_UVM_BINDGEN_TARGET) \
-            $(LINUXINCLUDE) $(KBUILD_CPPFLAGS) -fms-extensions -fno-builtin -D__BINDGEN__ -DMODULE -w -x c
+            $(LINUXINCLUDE) $(KBUILD_CPPFLAGS) $(NV_RS_UVM_PLATFORM_CPPFLAGS) -fms-extensions -fno-builtin -D__BINDGEN__ -DMODULE -w -x c
 $(obj)/uvm_platform_bindings.rs: $(src)/uvm_platform_bindings.h FORCE
 	$(call if_changed_dep,uvm_platform_bindgen)

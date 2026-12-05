@@ -17,6 +17,8 @@ mod uvm_gpu;
 
 #[cfg(nv_rs_uvm_module_standalone)]
 mod uvm_module;
+#[cfg(nv_rs_uvm_vma_standalone)]
+mod uvm_vma;
 
 // The compatibility C object may supply the parameter and module lifetime.
 #[cfg_attr(

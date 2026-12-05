@@ -45,9 +45,14 @@ ifeq ($(CONFIG_HAS_DMA),y)
 ifneq ($(filter y,$(CONFIG_GENERIC_IOMAP))$(if $(filter y,$(CONFIG_TRACE_MMIO_ACCESS)),,$(CONFIG_ARM64)),)
 CFLAGS_uvm_bridge.o += -DNV_RS_UVM_RUST_GPU
 NV_RS_BRIDGE_FLAGS += --cfg nv_rs_uvm_gpu_standalone
-# Linux 6.4 introduced the separate nv_vma_start_write compatibility export.
-nv_rs_uvm_vma_export := $(shell test "$(VERSION)" -gt 6 || { test "$(VERSION)" -eq 6 && test "$(PATCHLEVEL)" -ge 4; }; echo $$?)
-ifneq ($(nv_rs_uvm_vma_export),0)
+# Preserve the separate compatibility export starting with Linux 6.4.
+nv_rs_uvm_vma_export := $(shell if test "$(VERSION)" -gt 6 || { test "$(VERSION)" -eq 6 && test "$(PATCHLEVEL)" -ge 4; }; then printf y; fi)
+ifeq ($(nv_rs_uvm_vma_export),y)
+include $(src)/uvm_vma.mk
+else
+nv_rs_uvm_rust_vma := y
+endif
+ifeq ($(nv_rs_uvm_rust_vma),y)
 nvidia_rs_uvm_bridge-y := uvm_bridge_leaf.o
 NV_RS_BRIDGE_FLAGS += --cfg nv_rs_uvm_module_standalone
 NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|__this_module|param_ops_bool

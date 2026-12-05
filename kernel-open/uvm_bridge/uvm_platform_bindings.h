@@ -51,3 +51,22 @@ enum {
 #endif
 };
 #endif
+
+#if defined(NV_RS_UVM_VMA_BINDGEN) && defined(CONFIG_PER_VMA_LOCK)
+#include <linux/sched.h>
+
+enum {
+    NV_RS_VMA_MM_OFFSET = offsetof(struct vm_area_struct, vm_mm),
+    NV_RS_VMA_LOCK_SEQ_OFFSET = offsetof(struct vm_area_struct, vm_lock_seq),
+#ifdef NV_RS_UVM_VMA_SEQCOUNT
+    NV_RS_MM_LOCK_SEQ_OFFSET = offsetof(struct mm_struct, mm_lock_seq.sequence),
+#else
+    NV_RS_MM_LOCK_SEQ_OFFSET = offsetof(struct mm_struct, mm_lock_seq),
+#endif
+    NV_RS_TASK_UNINTERRUPTIBLE = TASK_UNINTERRUPTIBLE,
+#ifdef NV_RS_UVM_VMA_RWSEM
+    NV_RS_VMA_LOCK_OFFSET = offsetof(struct vm_area_struct, vm_lock),
+    NV_RS_VMA_RWSEM_OFFSET = offsetof(struct vma_lock, lock),
+#endif
+};
+#endif
