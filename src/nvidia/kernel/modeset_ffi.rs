@@ -1280,8 +1280,8 @@ pub unsafe extern "C" fn nv_rs_nvkms_validate_alloc_swap_group(
     }
 }
 
-/// Global NVKMS exclusive display ownership table; caller (`nvidia_rs_modeset.c`)
-/// serializes all mutations under `nv_rs_modeset_owner_lock`.
+/// Global NVKMS exclusive display ownership table; caller (`nvkms_device_native.rs`)
+/// serializes all mutations under the NVKMS ownership mutex.
 static mut NVKMS_OWNERSHIP: nv_rs_core::nvkms::OwnershipTable =
     nv_rs_core::nvkms::OwnershipTable::new();
 

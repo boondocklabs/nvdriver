@@ -553,37 +553,22 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
         65: "NVKMS_IOCTL_FRAMEBUFFER_CONSOLE_DISABLED",
     }
 
-    our_ms = (
-        ROOT / "kernel-open" / "nvidia-modeset" / "nvidia_rs_modeset.c"
-    ).read_text()
-    # Parse #define NV_RS_KMS_CMD_* <num> and switch case arms; exclude handlers returning -EOPNOTSUPP
-    cmd_macros: dict[str, int] = {}
-    for m_def in re.finditer(r"#define\s+(NV_RS_KMS_CMD_[A-Z0-9_]+)\s+(\d+)u?\b", our_ms):
-        cmd_macros[m_def.group(1)] = int(m_def.group(2))
-    our_sizes: dict[int, int] = {}
+    device_path = "kernel-open/nvidia-modeset/nvkms_device_native.rs"
+    surface_path = "kernel-open/nvidia-modeset/nvkms_surface_native.rs"
+    dispatch = (ROOT / device_path).read_text()
+    surface = (ROOT / surface_path).read_text()
     nvkms_rs = ROOT / "src" / "nvidia" / "src" / "nvkms" / "mod.rs"
-    nvkms_rs_text = nvkms_rs.read_text() if nvkms_rs.exists() else ""
+    nvkms_rs_text = nvkms_rs.read_text()
     m_arr = re.search(r"NVKMS_PARAM_SIZES_580:\s*\[u32;\s*66\]\s*=\s*\[([^\]]+)\]", nvkms_rs_text)
-    if m_arr:
-        for idx, tok in enumerate(re.findall(r"\d+", m_arr.group(1))):
-            our_sizes[idx] = int(tok)
-    else:
-        for m_sz in re.finditer(r"\[(\d+)\]\s*=\s*(\d+),", our_ms):
-            our_sizes[int(m_sz.group(1))] = int(m_sz.group(2))
-    ported_idxs: set[int] = set()
-    for m_case in re.finditer(r"case\s+(NV_RS_KMS_CMD_[A-Z0-9_]+)\s*:\s*return\s+(\w+)\(", our_ms):
-        macro, fn_name = m_case.group(1), m_case.group(2)
-        if macro in cmd_macros and fn_name not in (
-            "nv_rs_modeset_clear_unicast_event",
-        ):
-            ported_idxs.add(cmd_macros[macro])
+    our_sizes = {
+        idx: int(tok) for idx, tok in enumerate(re.findall(r"\d+", m_arr.group(1)))
+    } if m_arr else {}
+    match = dispatch.partition("match request.command {")[2]
+    body = _extract_balanced_brace_body("{" + match, 0) or ""
+    implemented = {int(idx) for idx in re.findall(r"^        (\d+) =>", body, re.MULTILINE)}
 
-    # Per-command live FFI + dedicated Rust unit test verification map:
-    # a command is marked PORTED only when its live C handler invokes the named
-    # Rust FFI symbol, can reach a stock-compatible success path, AND the
-    # corresponding dedicated unit test exists in nvkms/mod.rs.
-    # (Commands 2 QUERY_DISP and 28 QUERY_FRAMELOCK remain PARTIAL until live
-    # display/framelock enumeration populates non-zero counts.)
+    # Retain the per-command success-path and unit-test criteria. A dedicated
+    # match arm alone does not establish parity with stock.
     verified_ffi_tests: dict[int, tuple[str, str]] = {
         0: ("nv_rs_nvkms_validate_alloc_device(", "test_alloc_device"),
         1: ("nv_rs_nvkms_validate_free_device(", "test_free_device"),
@@ -606,24 +591,24 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
         cmd = names_580[idx]
         ffi_pair = verified_ffi_tests.get(idx)
         is_verified = (
-            idx in ported_idxs
+            idx in implemented
             and our_sizes.get(idx) == stock_sz
             and ffi_pair is not None
-            and ffi_pair[0] in our_ms
+            and (dispatch.count(ffi_pair[0]) + surface.count(ffi_pair[0])) >= 2
             and f"fn {ffi_pair[1]}()" in nvkms_rs_text
         )
         if is_verified:
             status = "PORTED"
             verif = f"cargo test nvkms::tests::{ffi_pair[1]}"
-            note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz}, live C handler calls {ffi_pair[0][:-1]} verified by {verif}"
+            note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz}, live Rust handler calls {ffi_pair[0][:-1]} verified by {verif}"
         elif our_sizes.get(idx) == stock_sz:
             status = "PARTIAL"
             verif = None
-            note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz} + deviceHandle validated in nvidia_rs_modeset.c (display/surface backend or per-cmd test pending)"
+            note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz} in the Rust dispatcher (display/surface backend or per-command test pending)"
         else:
             status = "MISSING"
             verif = None
-            note = f"cmd={idx} stock_size={stock_sz} mismatch/absent in nvidia_rs_modeset.c (got {our_sizes.get(idx)})"
+            note = f"cmd={idx} stock_size={stock_sz} mismatch/absent from the Rust size table (got {our_sizes.get(idx)})"
         entries.append(
             {
                 "id": f"{idx}:{cmd}",
@@ -631,13 +616,9 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
                 "status": status,
                 "stock_evidence": f"target/stock-580-kmods/nvidia-modeset.ko:.rodata+0x{table_base + idx * 72:x} (paramsSize={stock_sz})",
                 "rust_location": (
-                    "src/nvidia/src/nvkms/mod.rs + kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
+                    "src/nvidia/src/nvkms/mod.rs + " + (surface_path if 17 <= idx <= 21 else device_path)
                     if status == "PORTED"
-                    else (
-                        "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
-                        if status == "PARTIAL"
-                        else None
-                    )
+                    else device_path if status == "PARTIAL" else None
                 ),
                 "verification": verif,
                 "note": note,
@@ -647,26 +628,28 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
 
 
 def audit_procfs_and_caps() -> list[dict]:
-    rmapi_c = (ROOT / "kernel-open" / "nvidia" / "rmapi_node.c").read_text()
+    c_path = "kernel-open/nvidia/rmapi_node.c"
+    rust_path = "kernel-open/nvidia/rmapi_proc_native.rs"
+    source = {path: (ROOT / path).read_text() for path in (c_path, rust_path)}
     required = [
-        ("proc:/proc/driver/nvidia/params", "nv_rs_proc_params_show"),
-        ("proc:/proc/driver/nvidia/version", "nv_rs_proc_version_show"),
-        ("proc:/proc/driver/nvidia/gpus/<bdf>/information", "nv_rs_proc_gpu_info_show"),
-        ("proc:/proc/driver/nvidia/gpus/<bdf>/power", "nv_rs_proc_gpu_power_show"),
-        ("proc:/proc/driver/nvidia/gpus/<bdf>/registry", "nv_rs_proc_gpu_registry_show"),
-        ("proc:/proc/driver/nvidia/capabilities/mig/config", "mig"),
-        ("proc:/proc/driver/nvidia/capabilities/mig/monitor", "monitor"),
-        ("proc:/proc/driver/nvidia/capabilities/fabric-imex-mgmt", "fabric-imex-mgmt"),
-        ("chrdev:/dev/nvidia-caps/nvidia-capN", "nv_rs_caps_chrdev_init"),
+        ("proc:/proc/driver/nvidia/params", rust_path, 'c"params", show_params'),
+        ("proc:/proc/driver/nvidia/version", c_path, "nv_rs_proc_version_show"),
+        ("proc:/proc/driver/nvidia/gpus/<bdf>/information", c_path, "nv_rs_proc_gpu_info_show"),
+        ("proc:/proc/driver/nvidia/gpus/<bdf>/power", c_path, "nv_rs_proc_gpu_power_show"),
+        ("proc:/proc/driver/nvidia/gpus/<bdf>/registry", c_path, "nv_rs_proc_gpu_registry_show"),
+        ("proc:/proc/driver/nvidia/capabilities/mig/config", rust_path, 'c"config", show_capability'),
+        ("proc:/proc/driver/nvidia/capabilities/mig/monitor", rust_path, 'c"monitor", show_capability'),
+        ("proc:/proc/driver/nvidia/capabilities/fabric-imex-mgmt", rust_path, 'c"fabric-imex-mgmt", show_capability'),
+        ("chrdev:/dev/nvidia-caps/nvidia-capN", rust_path, "bindings::cdev_add"),
     ]
     entries = []
-    for item_id, needle in required:
-        if needle in rmapi_c:
+    for item_id, path, needle in required:
+        if needle in source[path]:
             status = "PORTED"
-            note = f"Present in kernel-open/nvidia/rmapi_node.c ({needle})"
+            note = f"Present in {path} ({needle})"
         else:
             status = "MISSING"
-            note = f"Not found in kernel-open/nvidia/rmapi_node.c ({needle})"
+            note = f"Not found in {path} ({needle})"
         entries.append(
             {
                 "id": item_id,

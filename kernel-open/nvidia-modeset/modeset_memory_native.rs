@@ -1,0 +1,550 @@
+// SPDX-License-Identifier: MIT
+
+//! NVKMS framebuffer memory, RM handles, and DMA-backed page lifetime.
+
+use super::session::{kms_display_bind_ctxdma, Display};
+use core::{
+    cell::UnsafeCell,
+    ffi::c_void,
+    mem::size_of,
+    ptr,
+    sync::atomic::{AtomicU32, Ordering},
+};
+use kernel::{
+    alloc::{flags::GFP_KERNEL, KBox, KVVec},
+    bindings,
+};
+
+const EINVAL: i32 = -(bindings::EINVAL as i32);
+const ENOENT: i32 = -(bindings::ENOENT as i32);
+const DEVICE: u32 = 0x0008_0001;
+const SUBDEVICE: u32 = 0x0008_0002;
+const MEMORY_BASE: u32 = 0x0009_0000;
+const CONTEXT_BASE: u32 = 0x000a_0000;
+const RM_VIDMEM: u32 = 0x0040;
+const RM_EXPORT: u32 = 0x0000_3d05;
+const RM_IMPORT: u32 = 0x0000_3d06;
+const PAGE: u64 = bindings::PAGE_SIZE as u64;
+const NO_SCANOUT: u32 = 1;
+
+unsafe extern "C" {
+    fn kms_next_handle() -> u64;
+    fn nv_rs_modeset_max_alloc_mb() -> u32;
+    fn kms_rm_alloc_sized(
+        client: u32,
+        parent: u32,
+        handle: u32,
+        class: u32,
+        params: *mut c_void,
+        size: u32,
+    ) -> u32;
+    fn kms_rm_control(
+        client: u32,
+        parent: u32,
+        command: u32,
+        params: *mut c_void,
+        size: u32,
+    ) -> u32;
+    fn kms_rm_free(client: u32, parent: u32, handle: u32);
+    fn nv_rs_modeset_vram_alloc(
+        gpu: u32,
+        size: u64,
+        alignment: u64,
+        flags: u32,
+        reply: *mut Vram,
+    ) -> i32;
+    fn nv_rs_modeset_vram_free(gpu: u32, token: u64);
+    fn nv_rs_modeset_gsp_register_mem(
+        gpu: u32,
+        client: u32,
+        device: u32,
+        memory: u32,
+        class: u32,
+        address: u64,
+        size: u64,
+        kind: u32,
+        flags: u32,
+    ) -> u32;
+    fn nv_rs_modeset_gsp_alloc_ctxdma(
+        gpu: u32,
+        client: u32,
+        device: u32,
+        subdevice: u32,
+        context: u32,
+        memory: u32,
+        flags: u32,
+        offset: u64,
+        limit: u64,
+    ) -> u32;
+    fn vunmap(address: *const c_void);
+}
+
+#[repr(C)]
+pub(super) struct Memory {
+    handle_id: u64,
+    size: u64,
+    page_count: u32,
+    pub(super) block_linear: u8,
+    compressible: u8,
+    pub(super) is_vidmem: u8,
+    no_scanout: u8,
+    pub(super) vram_offset: u64,
+    vram_token: u64,
+    bar1_phys: u64,
+    rm_mem_handle: u32,
+    pub(super) rm_ctxdma_handle: u32,
+    pages: *mut *mut bindings::page,
+    // DRM caches its vmap here; the final release owns the mapping.
+    kmap_addr: UnsafeCell<*mut c_void>,
+    refcount: AtomicU32,
+}
+
+impl Memory {
+    fn new(handle_id: u64, size: u64, block_linear: u8, compressible: u8) -> Option<Self> {
+        let page_count = u32::try_from(size / PAGE).ok()?;
+        Some(Self {
+            handle_id,
+            size,
+            page_count,
+            block_linear,
+            compressible,
+            is_vidmem: 0,
+            no_scanout: 0,
+            vram_offset: 0,
+            vram_token: 0,
+            bar1_phys: 0,
+            rm_mem_handle: 0,
+            rm_ctxdma_handle: 0,
+            pages: ptr::null_mut(),
+            kmap_addr: UnsafeCell::new(ptr::null_mut()),
+            refcount: AtomicU32::new(1),
+        })
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Vram {
+    offset: u64,
+    bar1: u64,
+    size: u64,
+    token: u64,
+    kind: u8,
+    bar1_mappable: u8,
+    pad: [u8; 6],
+}
+
+#[repr(C)]
+struct RmAlloc {
+    owner: u32,
+    reserved: u32,
+    flags: u32,
+    padding: [u32; 3],
+    attributes: u32,
+    before_size: [u32; 9],
+    size: u64,
+    alignment: u64,
+    offset: u64,
+    tail: [u8; 40],
+}
+
+const _: () = {
+    assert!(size_of::<RmAlloc>() == 128);
+    assert!(core::mem::offset_of!(RmAlloc, size) == 0x40);
+    assert!(core::mem::offset_of!(RmAlloc, offset) == 0x50);
+    assert!(size_of::<Vram>() == 40);
+};
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<Memory>() == 80);
+    assert!(core::mem::offset_of!(Memory, pages) == 56);
+    assert!(core::mem::offset_of!(Memory, kmap_addr) == 64);
+};
+
+struct Pages(KVVec<*mut bindings::page>);
+
+impl Pages {
+    fn allocate(count: usize) -> Option<Self> {
+        let mut allocated = Self(KVVec::with_capacity(count, GFP_KERNEL).ok()?);
+        allocated
+            .0
+            .resize(count, ptr::null_mut(), GFP_KERNEL)
+            .ok()?;
+        for slot in allocated.0.iter_mut() {
+            let page = unsafe {
+                bindings::alloc_pages_noprof(bindings::GFP_KERNEL | bindings::__GFP_ZERO, 0)
+            };
+            if page.is_null() {
+                return None;
+            }
+            *slot = page;
+        }
+        Some(allocated)
+    }
+}
+
+impl Drop for Pages {
+    fn drop(&mut self) {
+        for &page in self.0.iter() {
+            if !page.is_null() {
+                unsafe { bindings::__free_pages(page, 0) };
+            }
+        }
+    }
+}
+
+pub(super) struct Entry {
+    next: *mut Entry,
+    memory: Memory,
+    _pages: Option<Pages>,
+    token: u64,
+}
+
+impl Entry {
+    fn allocate(memory: Memory, pages: Option<Pages>) -> Option<KBox<Self>> {
+        KBox::new(
+            Self {
+                next: ptr::null_mut(),
+                memory,
+                _pages: pages,
+                token: 0,
+            },
+            GFP_KERNEL,
+        )
+        .ok()
+    }
+
+    pub(super) fn destroy(self: KBox<Self>, display: &Display) {
+        let memory = &self.memory;
+        let address = unsafe { *memory.kmap_addr.get() };
+        unsafe {
+            if !address.is_null() {
+                if memory.is_vidmem != 0 {
+                    bindings::iounmap(address);
+                } else {
+                    vunmap(address);
+                }
+            }
+            if display.h_client != 0 {
+                if memory.rm_ctxdma_handle != 0 {
+                    kms_rm_free(display.h_client, DEVICE, memory.rm_ctxdma_handle);
+                }
+                if memory.rm_mem_handle != 0 {
+                    kms_rm_free(display.h_client, DEVICE, memory.rm_mem_handle);
+                }
+            }
+            if memory.vram_token != 0 {
+                nv_rs_modeset_vram_free(display.gpu_id, memory.vram_token);
+            }
+        }
+    }
+}
+
+pub(super) struct Inventory {
+    head: *mut Entry,
+}
+
+impl Inventory {
+    pub(super) const fn new() -> Self {
+        Self {
+            head: ptr::null_mut(),
+        }
+    }
+
+    fn find(&self, mut predicate: impl FnMut(&Entry) -> bool) -> *mut Entry {
+        let mut cursor = self.head;
+        while let Some(entry) = unsafe { cursor.as_ref() } {
+            if predicate(entry) {
+                return cursor;
+            }
+            cursor = entry.next;
+        }
+        ptr::null_mut()
+    }
+
+    pub(super) fn insert(&mut self, mut entry: KBox<Entry>) -> *mut Memory {
+        entry.next = self.head;
+        let raw = KBox::into_raw(entry);
+        self.head = raw;
+        unsafe { &raw mut (*raw).memory }
+    }
+
+    // The KMS mutex covers list mutation and imported handle reference counts.
+    pub(super) fn take_reference(&mut self, memory: *mut Memory) -> Option<KBox<Entry>> {
+        let mut link = &raw mut self.head;
+        loop {
+            let raw = unsafe { link.read() };
+            if raw.is_null() {
+                return None;
+            }
+            let entry = unsafe { &*raw };
+            if ptr::eq(&raw const entry.memory, memory) {
+                let count = entry.memory.refcount.load(Ordering::Relaxed);
+                if count > 1 {
+                    entry
+                        .memory
+                        .refcount
+                        .store(count.wrapping_sub(1), Ordering::Relaxed);
+                    return None;
+                }
+                unsafe {
+                    link.write(entry.next);
+                    return Some(KBox::from_raw(raw));
+                }
+            }
+            link = unsafe { &raw mut (*raw).next };
+        }
+    }
+
+    pub(super) fn close(&mut self, display: &Display) {
+        while let Some(raw) = core::ptr::NonNull::new(self.head) {
+            let entry = unsafe { KBox::from_raw(raw.as_ptr()) };
+            self.head = entry.next;
+            entry.destroy(display);
+        }
+    }
+
+    pub(super) fn import(&self, token: u64) -> *mut Memory {
+        if token == 0 {
+            return ptr::null_mut();
+        }
+        let raw = self.find(|entry| entry.token == token);
+        let Some(entry) = (unsafe { raw.as_ref() }) else {
+            return ptr::null_mut();
+        };
+        let Some(next) = entry.memory.refcount.load(Ordering::Relaxed).checked_add(1) else {
+            return ptr::null_mut();
+        };
+        entry.memory.refcount.store(next, Ordering::Relaxed);
+        unsafe { &raw mut (*raw).memory }
+    }
+
+    pub(super) fn export(&mut self, memory: *mut Memory) -> Result<u64, i32> {
+        let raw = self.find(|entry| ptr::eq(&raw const entry.memory, memory));
+        if raw.is_null() {
+            return Err(ENOENT);
+        }
+        if unsafe { (*raw).token } == 0 {
+            loop {
+                let token = unsafe { bindings::get_random_u64() };
+                if token != 0 && self.find(|entry| entry.token == token).is_null() {
+                    unsafe { (*raw).token = token };
+                    break;
+                }
+            }
+        }
+        Ok(unsafe { (*raw).token })
+    }
+}
+
+fn align_size(size: u64) -> Option<u64> {
+    Some(size.checked_add(PAGE - 1)? & !(PAGE - 1)).filter(|size| *size != 0)
+}
+
+fn control<T>(display: &Display, command: u32, reply: &mut T) -> u32 {
+    unsafe {
+        kms_rm_control(
+            display.h_client,
+            display.h_client,
+            command,
+            ptr::from_mut(reply).cast(),
+            size_of::<T>() as u32,
+        )
+    }
+}
+
+fn aliases(display: &Display, memory: &mut Memory, ptr: u64, kind: u32) {
+    let slot = (memory.handle_id & 0xffff) as u32;
+    let handle = MEMORY_BASE.wrapping_add(slot);
+    let context = CONTEXT_BASE.wrapping_add(slot);
+    let client = display.h_client;
+    let gpu = display.gpu_id;
+    let size = memory.size;
+    if unsafe {
+        nv_rs_modeset_gsp_register_mem(gpu, client, DEVICE, handle, RM_VIDMEM, ptr, size, kind, 0)
+    } == 0
+    {
+        memory.rm_mem_handle = handle;
+        if unsafe {
+            nv_rs_modeset_gsp_alloc_ctxdma(
+                gpu,
+                client,
+                DEVICE,
+                SUBDEVICE,
+                context,
+                handle,
+                0,
+                0,
+                size.wrapping_sub(1),
+            )
+        } == 0
+        {
+            memory.rm_ctxdma_handle = context;
+            unsafe { kms_display_bind_ctxdma(display, context) };
+        }
+    }
+}
+
+fn alloc_rm(display: &Display, size: u64, tiled: u8, compressible: u8) -> Option<Memory> {
+    let handle_id = unsafe { kms_next_handle() };
+    let handle = MEMORY_BASE.wrapping_add((handle_id & 0xffff) as u32);
+    let mut packet = RmAlloc {
+        owner: 0x4b4d_5300,
+        reserved: 0,
+        flags: 0x8000,
+        padding: [0; 3],
+        attributes: (2 << 27) | (2 << 23),
+        before_size: [0; 9],
+        size,
+        alignment: 65536,
+        offset: 0,
+        tail: [0; 40],
+    };
+    let client = display.h_client;
+    if unsafe {
+        kms_rm_alloc_sized(
+            client,
+            DEVICE,
+            handle,
+            RM_VIDMEM,
+            (&raw mut packet).cast(),
+            128,
+        )
+    } != 0
+    {
+        return None;
+    }
+    let result = Memory::new(handle_id, packet.size.max(size), tiled, compressible)
+        .zip(display.caps.bar1_phys.checked_add(packet.offset));
+    let Some((mut memory, bar1)) = result else {
+        unsafe { kms_rm_free(client, DEVICE, handle) };
+        return None;
+    };
+    memory.is_vidmem = 1;
+    memory.vram_offset = packet.offset;
+    memory.bar1_phys = bar1;
+    memory.rm_mem_handle = handle;
+    let kind = if tiled == 0 {
+        0
+    } else {
+        u32::from(display.caps.generic_page_kind)
+    };
+    aliases(display, &mut memory, packet.offset, kind);
+    Some(memory)
+}
+
+fn alloc_vram(display: &Display, size: u64, tiled: u8, compressible: u8) -> Option<Memory> {
+    let mut vram = Vram::default();
+    let flags = if tiled == 0 { 1 } else { 3 };
+    let gpu = display.gpu_id;
+    if unsafe { nv_rs_modeset_vram_alloc(gpu, size, 65536, flags, &mut vram) } != 0 {
+        return None;
+    }
+    let Some(mut memory) =
+        Memory::new(unsafe { kms_next_handle() }, vram.size, tiled, compressible)
+            .filter(|mem| mem.size >= size)
+    else {
+        unsafe { nv_rs_modeset_vram_free(gpu, vram.token) };
+        return None;
+    };
+    memory.is_vidmem = 1;
+    memory.vram_offset = vram.offset;
+    memory.vram_token = vram.token;
+    memory.bar1_phys = vram.bar1;
+    if display.rm_disp_ready && display.h_client != 0 {
+        aliases(display, &mut memory, vram.offset, u32::from(vram.kind));
+    }
+    Some(memory)
+}
+
+pub(super) fn allocate(
+    display: &Display,
+    size: u64,
+    tiled: u8,
+    compressible: u8,
+    flags: u32,
+    publish: impl FnOnce(KBox<Entry>) -> *mut Memory,
+) -> *mut Memory {
+    let Some(size) = align_size(size) else {
+        return ptr::null_mut();
+    };
+    if size > u64::from(unsafe { nv_rs_modeset_max_alloc_mb() }) << 20 {
+        return ptr::null_mut();
+    }
+    let Some(initial) = Memory::new(0, size, tiled, compressible) else {
+        return ptr::null_mut();
+    };
+    let Some(mut entry) = Entry::allocate(initial, None) else {
+        return ptr::null_mut();
+    };
+    if display.caps.bar1_phys != 0 && flags & NO_SCANOUT == 0 {
+        if display.rm_disp_ready && display.h_client != 0 {
+            if let Some(memory) = alloc_rm(display, size, tiled, compressible) {
+                entry.memory = memory;
+                return publish(entry);
+            }
+        }
+        if display.rm_open {
+            if let Some(memory) = alloc_vram(display, size, tiled, compressible) {
+                entry.memory = memory;
+                return publish(entry);
+            }
+        }
+    }
+
+    let Some(mut pages) = Pages::allocate(entry.memory.page_count as usize) else {
+        return ptr::null_mut();
+    };
+    entry.memory.pages = pages.0.as_mut_ptr();
+    entry.memory.handle_id = unsafe { kms_next_handle() };
+    entry.memory.no_scanout = u8::from(flags & NO_SCANOUT != 0);
+    entry._pages = Some(pages);
+    publish(entry)
+}
+
+pub(super) fn import_fd(
+    display: &Display,
+    fd: u32,
+    size: u64,
+    vidmem: u8,
+    publish: impl FnOnce(KBox<Entry>) -> *mut Memory,
+) -> *mut Memory {
+    if display.h_client == 0 {
+        return ptr::null_mut();
+    }
+    let Some(size) = align_size(size) else {
+        return ptr::null_mut();
+    };
+    let id = unsafe { kms_next_handle() };
+    let handle = MEMORY_BASE.wrapping_add((id & 0xffff) as u32);
+    let Some(mut memory) = Memory::new(id, size, 0, 0) else {
+        return ptr::null_mut();
+    };
+    let mut packet = [fd, 1, DEVICE, DEVICE, handle];
+    if control(display, RM_IMPORT, &mut packet) != 0 {
+        return ptr::null_mut();
+    }
+    memory.is_vidmem = u8::from(vidmem != 0);
+    memory.rm_mem_handle = handle;
+    if let Some(entry) = Entry::allocate(memory, None) {
+        publish(entry)
+    } else {
+        unsafe { kms_rm_free(display.h_client, DEVICE, handle) };
+        ptr::null_mut()
+    }
+}
+
+pub(super) fn export_fd(display: &Display, memory: &Memory, fd: u32) -> i32 {
+    if display.h_client == 0 {
+        return 0;
+    }
+    if memory.rm_mem_handle == 0 {
+        return EINVAL;
+    }
+    let mut packet = [1, DEVICE, DEVICE, memory.rm_mem_handle, fd, 0];
+    if control(display, RM_EXPORT, &mut packet) == 0 {
+        0
+    } else {
+        EINVAL
+    }
+}

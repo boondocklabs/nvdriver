@@ -31,13 +31,14 @@ const WIN_CHANNEL_BASE: u32 = 0x0008_0030;
 const CURSOR_CHANNEL_BASE: u32 = 0x0008_0040;
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub(crate) struct GpuCaps {
     pub(crate) gpu_id: u32,
     boot0: u32,
     arch_family: u32,
     pub(crate) display_present: u8,
     is_gsp_rm: u8,
-    max_heads: u8,
+    pub(crate) max_heads: u8,
     pub(crate) max_sors: u8,
     pub(crate) max_windows: u8,
     pub(crate) generic_page_kind: u8,
@@ -52,7 +53,7 @@ pub(crate) struct GpuCaps {
     reserved: u32,
     bar0_phys: u64,
     bar0_size: u64,
-    bar1_phys: u64,
+    pub(crate) bar1_phys: u64,
     bar1_size: u64,
     os_device_ptr: *mut c_void,
 }
@@ -115,11 +116,9 @@ const _: () = {
 const _: () = {
     use core::mem::offset_of;
     assert!(size_of::<GpuCaps>() == 88);
-    assert!(size_of::<Display>() == 312);
-    assert!(offset_of!(Display, caps) == 16);
-    assert!(offset_of!(Display, core_put) == 144);
-    assert!(offset_of!(Display, win_put) == 280);
-    assert!(offset_of!(Display, num_heads) == 304);
+    assert!(size_of::<Dma>() == 32);
+    assert!(offset_of!(GpuCaps, bar0_phys) == 48);
+    assert!(offset_of!(GpuCaps, os_device_ptr) == 80);
 };
 
 unsafe extern "C" {
@@ -352,7 +351,7 @@ impl Display {
 }
 
 #[no_mangle]
-unsafe extern "C" fn kms_display_open(display: *mut Display, gpu: u32) {
+pub(crate) unsafe extern "C" fn kms_display_open(display: *mut Display, gpu: u32) {
     let display = unsafe { &mut *display };
     display.gpu_id = gpu;
     if gpu == 0 || unsafe { nv_rs_modeset_query_gpu_caps(gpu, &mut display.caps) } != 0 {
@@ -381,7 +380,7 @@ unsafe extern "C" fn kms_display_open(display: *mut Display, gpu: u32) {
 }
 
 #[no_mangle]
-unsafe extern "C" fn kms_display_close(display: *mut Display) {
+pub(crate) unsafe extern "C" fn kms_display_close(display: *mut Display) {
     let display = unsafe { &mut *display };
     if !display.bar.is_null() {
         unsafe { bindings::iounmap(display.bar) };
@@ -403,19 +402,14 @@ unsafe extern "C" fn kms_display_close(display: *mut Display) {
 }
 
 #[no_mangle]
-unsafe extern "C" fn kms_display_set_physical(display: *const Display, physical: bool) {
+pub(crate) unsafe extern "C" fn kms_display_set_physical(display: *const Display, physical: bool) {
     unsafe { &*display }
         .has_physical_connectors
         .store(physical, Ordering::Release);
 }
 
 #[no_mangle]
-unsafe extern "C" fn kms_display_has_physical(display: *const Display) -> bool {
-    unsafe { &*display }.has_physical_connectors()
-}
-
-#[no_mangle]
-unsafe extern "C" fn kms_display_bind_ctxdma(display: *const Display, context: u32) {
+pub(crate) unsafe extern "C" fn kms_display_bind_ctxdma(display: *const Display, context: u32) {
     let display = unsafe { &*display };
     if !display.hw_channels_ready {
         return;

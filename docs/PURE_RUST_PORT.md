@@ -13,13 +13,12 @@ core and Linux-facing layer on this one compiler version.
 
 ## Current boundary
 
-The build still links C objects from `kernel-open/` into `nvidia_rs.ko`,
-`nvidia_rs_modeset.ko`, and `nvidia_rs_drm.ko`.
-The three remaining C build inputs on Acer are `rmapi_node.c` and the
-standalone modeset and DRM modules. They implement registration, file
-lifetime, locking, mmap, and hot-unplug behavior.
+On Acer, 27 of the 29 original driver C build inputs have been ported.
+The two remaining C build inputs are `rmapi_node.c` in `nvidia_rs.ko`
+and the standalone `nvidia_rs_drm.c` module. The standalone modeset and
+peermem modules build exclusively from project Rust objects.
 
-The peermem companion now builds as a native Rust kernel module on the Rust 1.100 kernel. Its two exported BAR1 symbols and load-time peer_mem_enable parameter are retained. Linux 7.3 Rust module parameters have permission 0, so the previous read-only sysfs parameter (0444) is not exposed. The other three modules still link C objects.
+The peermem companion now builds as a native Rust kernel module on the Rust 1.100 kernel. Its two exported BAR1 symbols and load-time peer_mem_enable parameter are retained. Linux 7.3 Rust module parameters have permission 0, so the previous read-only sysfs parameter (0444) is not exposed.
 
 The main module now links a native Rust clock adapter in place of the C clock object. The C source remains only as an offline comparison fixture; the QEMU guest module now links the native Rust clock object. The three exported clock functions keep the same ABI, including jiffy tick resolution and wall-clock truncation.
 
@@ -311,3 +310,14 @@ connectors, and 24 modes on one connected display. The same run passed
 CUDA and managed memory and unloaded the DRM, modeset, and main modules.
 The tested modeset module SHA-256 was
 `7a6f0e37a53503184bf80a266b583ac9f7b58f04e5a56f87d6ce86a7d6c350ce`.
+
+The modeset backend now owns its devices, framebuffer pages, VRAM
+and RM handles, import and export tokens, and KAPI table in Rust. Its
+Kbuild manifest contains seven Rust objects and preserves the
+`nv_rs_kms_get_ops` export. The full offline gate passed with 1,425
+tests. The virtual desktop guest passed GEM, PRIME, NVKMS surface sharing,
+fences, vblank, and unload. The RTX 2060 VFIO guest registered the physical
+DRM device, enumerated 24 modes on a connected display, allocated and freed
+an NVKMS GEM object, ran CUDA and managed memory, and unloaded cleanly.
+The tested modeset module SHA-256 was
+`d845ba917449696fc80d1c3d26db6861c24440f6bcb50e794188d9488355fe16`.

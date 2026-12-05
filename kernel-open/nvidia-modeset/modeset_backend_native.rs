@@ -1,0 +1,493 @@
+// SPDX-License-Identifier: MIT
+
+//! Standalone KMS device ownership and the KAPI shared with the DRM module.
+
+use super::{
+    kms_hw_commit_head_native,
+    memory::{self, Inventory, Memory},
+    session::{kms_display_close, kms_display_open, Display, GpuCaps},
+    Commit,
+};
+use core::{cell::UnsafeCell, ffi::c_void, ptr};
+use kernel::{
+    alloc::{flags::GFP_KERNEL, KBox},
+    bindings, static_lock_class,
+    types::Opaque,
+};
+
+const EINVAL: i32 = -(bindings::EINVAL as i32);
+const ENOMEM: i32 = -(bindings::ENOMEM as i32);
+static mut KMS_LOCK: Opaque<bindings::mutex> = Opaque::uninit();
+
+#[no_mangle]
+extern "C" fn kms_init_backend() {
+    unsafe {
+        bindings::__mutex_init(
+            Opaque::cast_into(&raw const KMS_LOCK),
+            c"nv_rs_kms_lock".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
+    };
+}
+
+struct Guard(*mut bindings::mutex);
+
+impl Guard {
+    fn lock() -> Self {
+        let lock = Opaque::cast_into(&raw const KMS_LOCK);
+        unsafe { bindings::mutex_lock(lock) };
+        Self(lock)
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        unsafe { bindings::mutex_unlock(self.0) };
+    }
+}
+
+struct KmsDevice {
+    display: Display,
+    vblank: *mut Vblank,
+    memory: UnsafeCell<Inventory>,
+}
+
+impl KmsDevice {
+    fn with_memory<T>(&self, work: impl FnOnce(&mut Inventory) -> T) -> T {
+        let _guard = Guard::lock();
+        // The backend lock covers the list and all token/reference updates.
+        work(unsafe { &mut *self.memory.get() })
+    }
+}
+
+#[repr(C)]
+struct Vblank {
+    _private: [u8; 0],
+}
+#[repr(C)]
+struct Connector {
+    _private: [u8; 0],
+}
+#[repr(C)]
+struct DrmCallbacks {
+    _private: [u8; 0],
+}
+#[repr(C)]
+struct Semaphore {
+    _private: [u8; 0],
+}
+type SemWaiter = c_void;
+type SemCallback = Option<unsafe extern "C" fn(*mut c_void)>;
+
+unsafe extern "C" {
+    fn kms_enumerate_gpus(output: *mut u32, capacity: u32) -> u32;
+    fn kms_set_drm_callbacks(callbacks: *const DrmCallbacks) -> i32;
+    fn kms_vblank_alloc(gpu: u32) -> *mut Vblank;
+    fn kms_vblank_register_irqs(vblank: *mut Vblank, gpu: u32, count: u32);
+    fn kms_vblank_destroy(vblank: *mut Vblank);
+    fn kms_vblank_enable_native(vblank: *mut Vblank, index: u32) -> i32;
+    fn kms_vblank_disable_native(vblank: *mut Vblank, index: u32);
+    fn kms_vblank_record_flip(
+        vblank: *mut Vblank,
+        index: u32,
+        display: u32,
+        enable: bool,
+        clock: u32,
+        htotal: u32,
+        vtotal: u32,
+    );
+    fn kms_vblank_get_crc_native(
+        vblank: *mut Vblank,
+        index: u32,
+        compositor: *mut u32,
+        raster: *mut u32,
+        output: *mut u32,
+    ) -> i32;
+    fn kms_query_connectors_native(
+        client: u32,
+        heads: u32,
+        sors: u32,
+        ready: bool,
+        physical: *mut bool,
+        output: *mut Connector,
+        capacity: u32,
+        count: *mut u32,
+    ) -> i32;
+    fn kms_get_edid_native(
+        client: u32,
+        physical: bool,
+        id: u32,
+        output: *mut u8,
+        capacity: u32,
+        output_size: *mut u32,
+    ) -> i32;
+    fn kms_semsurf_create(device: *mut c_void, size: u64) -> *mut Semaphore;
+    fn kms_semsurf_import_client(
+        client: u32,
+        source_client: u32,
+        source: u32,
+        size: u64,
+    ) -> *mut Semaphore;
+    fn kms_semsurf_destroy(device: *mut c_void, sem: *mut Semaphore);
+    fn kms_semsurf_read(sem: *mut Semaphore, index: u64) -> u64;
+    fn kms_semsurf_signal(sem: *mut Semaphore, index: u64, value: u64) -> i32;
+    fn kms_semsurf_register_waiter(
+        sem: *mut Semaphore,
+        index: u64,
+        threshold: u64,
+        cb: SemCallback,
+        ctx: *mut c_void,
+        out: *mut *mut SemWaiter,
+    ) -> i32;
+    fn kms_semsurf_cancel_waiter(sem: *mut Semaphore, waiter: *mut SemWaiter) -> bool;
+}
+
+unsafe extern "C" fn open_device(gpu: u32, output: *mut *mut KmsDevice) -> i32 {
+    if output.is_null() {
+        return EINVAL;
+    }
+    let Ok(mut owner) = KBox::<KmsDevice>::new_uninit(GFP_KERNEL) else {
+        return ENOMEM;
+    };
+    let vblank = unsafe { kms_vblank_alloc(gpu) };
+    if vblank.is_null() {
+        return ENOMEM;
+    }
+    unsafe {
+        let raw = owner.as_mut_ptr();
+        // Display has zero-valid fields, including the initial atomic flag.
+        (&raw mut (*raw).display).write_bytes(0, 1);
+        (&raw mut (*raw).vblank).write(vblank);
+        (&raw mut (*raw).memory).write(UnsafeCell::new(Inventory::new()));
+        kms_display_open(&raw mut (*raw).display, gpu);
+        if (*raw).display.rm_open {
+            kms_vblank_register_irqs(vblank, gpu, (*raw).display.num_heads);
+        }
+        output.write(KBox::into_raw(owner.assume_init()));
+    }
+    0
+}
+
+unsafe extern "C" fn close_device(raw: *mut KmsDevice) {
+    if raw.is_null() {
+        return;
+    }
+    // Stop references from callbacks and workers before releasing device state.
+    unsafe { kms_vblank_destroy((*raw).vblank) };
+    let mut device = unsafe { KBox::from_raw(raw) };
+    device.with_memory(|list| list.close(&device.display));
+    unsafe { kms_display_close(&mut device.display) };
+}
+
+unsafe extern "C" fn get_gpu_caps(raw: *mut KmsDevice, output: *mut GpuCaps) -> i32 {
+    let Some(device) = (unsafe { raw.as_ref() }) else {
+        return EINVAL;
+    };
+    if output.is_null() {
+        return EINVAL;
+    }
+    let mut caps = device.display.caps;
+    caps.max_heads = device.display.num_heads as u8;
+    unsafe { output.write(caps) };
+    0
+}
+
+unsafe extern "C" fn query_connectors(
+    raw: *mut KmsDevice,
+    output: *mut Connector,
+    capacity: u32,
+    count: *mut u32,
+) -> i32 {
+    let Some(device) = (unsafe { raw.as_ref() }) else {
+        return EINVAL;
+    };
+    let display = &device.display;
+    let mut physical = false;
+    let rc = unsafe {
+        kms_query_connectors_native(
+            display.h_client,
+            display.num_heads,
+            u32::from(display.caps.max_sors),
+            display.rm_disp_ready,
+            &mut physical,
+            output,
+            capacity,
+            count,
+        )
+    };
+    if rc == 0 {
+        unsafe { super::session::kms_display_set_physical(display, physical) };
+    }
+    rc
+}
+
+unsafe extern "C" fn get_edid(
+    raw: *mut KmsDevice,
+    id: u32,
+    buffer: *mut u8,
+    capacity: u32,
+    length: *mut u32,
+) -> i32 {
+    let Some(device) = (unsafe { raw.as_ref() }) else {
+        return EINVAL;
+    };
+    let display = &device.display;
+    unsafe {
+        kms_get_edid_native(
+            display.h_client,
+            display.rm_disp_ready && display.has_physical_connectors(),
+            id,
+            buffer,
+            capacity,
+            length,
+        )
+    }
+}
+
+unsafe extern "C" fn alloc_memory(
+    raw: *mut KmsDevice,
+    size: u64,
+    tiled: u8,
+    compressible: u8,
+    flags: u32,
+) -> *mut Memory {
+    let Some(device) = (unsafe { raw.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    memory::allocate(&device.display, size, tiled, compressible, flags, |entry| {
+        device.with_memory(|list| list.insert(entry))
+    })
+}
+
+unsafe extern "C" fn import_memory(raw: *mut KmsDevice, handle: u64, _: u64) -> *mut Memory {
+    let Some(device) = (unsafe { raw.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    device.with_memory(|list| list.import(handle))
+}
+
+unsafe extern "C" fn import_memory_fd(
+    raw: *mut KmsDevice,
+    fd: u32,
+    size: u64,
+    vidmem: u8,
+) -> *mut Memory {
+    let Some(device) = (unsafe { raw.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    memory::import_fd(&device.display, fd, size, vidmem, |entry| {
+        device.with_memory(|list| list.insert(entry))
+    })
+}
+
+unsafe extern "C" fn export_memory(
+    raw: *mut KmsDevice,
+    memory: *mut Memory,
+    output: *mut u64,
+) -> i32 {
+    let Some(device) = (unsafe { raw.as_ref() }) else {
+        return EINVAL;
+    };
+    if memory.is_null() || output.is_null() {
+        return EINVAL;
+    }
+    match device.with_memory(|list| list.export(memory)) {
+        Ok(token) => {
+            unsafe { output.write(token) };
+            0
+        }
+        Err(status) => status,
+    }
+}
+
+unsafe extern "C" fn export_memory_fd(raw: *mut KmsDevice, memory: *mut Memory, fd: u32) -> i32 {
+    let (Some(device), Some(memory)) = (unsafe { raw.as_ref() }, unsafe { memory.as_ref() }) else {
+        return EINVAL;
+    };
+    memory::export_fd(&device.display, memory, fd)
+}
+
+unsafe extern "C" fn free_memory(raw: *mut KmsDevice, memory: *mut Memory) {
+    let Some(device) = (unsafe { raw.as_ref() }) else {
+        return;
+    };
+    if !memory.is_null() {
+        if let Some(entry) = device.with_memory(|list| list.take_reference(memory)) {
+            entry.destroy(&device.display);
+        }
+    }
+}
+
+unsafe extern "C" fn commit_head(raw: *mut KmsDevice, commit: *const Commit) -> i32 {
+    let (Some(device), Some(config)) = (unsafe { raw.as_ref() }, unsafe { commit.as_ref() }) else {
+        return EINVAL;
+    };
+    if config.head >= device.display.num_heads {
+        return EINVAL;
+    }
+    let _guard = Guard::lock();
+    unsafe {
+        kms_vblank_record_flip(
+            device.vblank,
+            config.head,
+            config.display,
+            config.enable != 0,
+            config.mode.pixel_clock_khz,
+            config.mode.htotal,
+            config.mode.vtotal,
+        );
+        kms_hw_commit_head_native(&device.display, commit);
+    }
+    0
+}
+
+fn vblank_head(raw: *mut KmsDevice, head: u32) -> Option<*mut Vblank> {
+    let device = unsafe { raw.as_ref() }?;
+    (head < device.display.num_heads).then_some(device.vblank)
+}
+
+unsafe extern "C" fn enable_vblank(raw: *mut KmsDevice, head: u32) -> i32 {
+    vblank_head(raw, head).map_or(EINVAL, |state| unsafe {
+        kms_vblank_enable_native(state, head)
+    })
+}
+
+unsafe extern "C" fn disable_vblank(raw: *mut KmsDevice, head: u32) {
+    if let Some(state) = vblank_head(raw, head) {
+        unsafe { kms_vblank_disable_native(state, head) };
+    }
+}
+
+unsafe extern "C" fn crc(
+    raw: *mut KmsDevice,
+    head: u32,
+    compositor: *mut u32,
+    raster: *mut u32,
+    output: *mut u32,
+) -> i32 {
+    vblank_head(raw, head).map_or(EINVAL, |state| unsafe {
+        kms_vblank_get_crc_native(state, head, compositor, raster, output)
+    })
+}
+
+unsafe extern "C" fn semsurf_create(raw: *mut KmsDevice, size: u64) -> *mut Semaphore {
+    unsafe { kms_semsurf_create(raw.cast(), size) }
+}
+
+unsafe extern "C" fn semsurf_destroy(raw: *mut KmsDevice, semaphore: *mut Semaphore) {
+    unsafe { kms_semsurf_destroy(raw.cast(), semaphore) };
+}
+
+unsafe extern "C" fn semsurf_import(
+    raw: *mut KmsDevice,
+    source_client: u32,
+    source: u32,
+    size: u64,
+) -> *mut Semaphore {
+    let client = unsafe { raw.as_ref() }.map_or(0, |device| device.display.h_client);
+    unsafe { kms_semsurf_import_client(client, source_client, source, size) }
+}
+
+fn permission(kind: u32) -> i32 {
+    if matches!(kind, 2 | 3) {
+        0
+    } else {
+        EINVAL
+    }
+}
+
+unsafe extern "C" fn grant_permissions(_: *mut KmsDevice, _: i32, _: u32, kind: u32) -> i32 {
+    permission(kind)
+}
+
+unsafe extern "C" fn revoke_permissions(_: *mut KmsDevice, _: u32, kind: u32) -> i32 {
+    permission(kind)
+}
+
+#[repr(C)]
+struct Ops {
+    enumerate_gpus: unsafe extern "C" fn(*mut u32, u32) -> u32,
+    set_drm_callbacks: unsafe extern "C" fn(*const DrmCallbacks) -> i32,
+    open_device: unsafe extern "C" fn(u32, *mut *mut KmsDevice) -> i32,
+    close_device: unsafe extern "C" fn(*mut KmsDevice),
+    get_gpu_caps: unsafe extern "C" fn(*mut KmsDevice, *mut GpuCaps) -> i32,
+    query_connectors: unsafe extern "C" fn(*mut KmsDevice, *mut Connector, u32, *mut u32) -> i32,
+    get_edid: unsafe extern "C" fn(*mut KmsDevice, u32, *mut u8, u32, *mut u32) -> i32,
+    alloc_memory: unsafe extern "C" fn(*mut KmsDevice, u64, u8, u8, u32) -> *mut Memory,
+    import_memory: unsafe extern "C" fn(*mut KmsDevice, u64, u64) -> *mut Memory,
+    import_memory_fd: unsafe extern "C" fn(*mut KmsDevice, u32, u64, u8) -> *mut Memory,
+    export_memory: unsafe extern "C" fn(*mut KmsDevice, *mut Memory, *mut u64) -> i32,
+    export_memory_fd: unsafe extern "C" fn(*mut KmsDevice, *mut Memory, u32) -> i32,
+    free_memory: unsafe extern "C" fn(*mut KmsDevice, *mut Memory),
+    commit_head: unsafe extern "C" fn(*mut KmsDevice, *const Commit) -> i32,
+    enable_vblank: unsafe extern "C" fn(*mut KmsDevice, u32) -> i32,
+    disable_vblank: unsafe extern "C" fn(*mut KmsDevice, u32),
+    get_crc32: unsafe extern "C" fn(*mut KmsDevice, u32, *mut u32, *mut u32, *mut u32) -> i32,
+    semsurf_create: unsafe extern "C" fn(*mut KmsDevice, u64) -> *mut Semaphore,
+    semsurf_import: unsafe extern "C" fn(*mut KmsDevice, u32, u32, u64) -> *mut Semaphore,
+    semsurf_destroy: unsafe extern "C" fn(*mut KmsDevice, *mut Semaphore),
+    semsurf_read: unsafe extern "C" fn(*mut Semaphore, u64) -> u64,
+    semsurf_signal: unsafe extern "C" fn(*mut Semaphore, u64, u64) -> i32,
+    semsurf_register_waiter: unsafe extern "C" fn(
+        *mut Semaphore,
+        u64,
+        u64,
+        SemCallback,
+        *mut c_void,
+        *mut *mut SemWaiter,
+    ) -> i32,
+    semsurf_cancel_waiter: unsafe extern "C" fn(*mut Semaphore, *mut SemWaiter) -> bool,
+    grant_permissions: unsafe extern "C" fn(*mut KmsDevice, i32, u32, u32) -> i32,
+    revoke_permissions: unsafe extern "C" fn(*mut KmsDevice, u32, u32) -> i32,
+}
+
+const _: () = assert!(core::mem::size_of::<Ops>() == 26 * core::mem::size_of::<usize>());
+
+#[no_mangle]
+unsafe extern "C" fn nv_rs_kms_get_ops(output: *mut Ops) -> i32 {
+    if output.is_null() {
+        return EINVAL;
+    }
+    unsafe {
+        output.write(Ops {
+            enumerate_gpus: kms_enumerate_gpus,
+            set_drm_callbacks: kms_set_drm_callbacks,
+            open_device,
+            close_device,
+            get_gpu_caps,
+            query_connectors,
+            get_edid,
+            alloc_memory,
+            import_memory,
+            import_memory_fd,
+            export_memory,
+            export_memory_fd,
+            free_memory,
+            commit_head,
+            enable_vblank,
+            disable_vblank,
+            get_crc32: crc,
+            semsurf_create,
+            semsurf_import,
+            semsurf_destroy,
+            semsurf_read: kms_semsurf_read,
+            semsurf_signal: kms_semsurf_signal,
+            semsurf_register_waiter: kms_semsurf_register_waiter,
+            semsurf_cancel_waiter: kms_semsurf_cancel_waiter,
+            grant_permissions,
+            revoke_permissions,
+        });
+    }
+    0
+}
+
+core::arch::global_asm!(
+    ".pushsection .export_symbol,\"a\"",
+    ".balign 8",
+    "__export_symbol_nv_rs_kms_get_ops:",
+    ".asciz \"\"",
+    ".ascii \"\\0\"",
+    ".balign 8",
+    ".quad nv_rs_kms_get_ops",
+    ".popsection",
+);

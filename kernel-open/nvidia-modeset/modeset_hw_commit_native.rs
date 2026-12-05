@@ -10,6 +10,11 @@ mod pushbuffer;
 #[path = "modeset_display_session_native.rs"]
 mod session;
 use pushbuffer::*;
+#[path = "modeset_backend_native.rs"]
+mod backend;
+#[path = "modeset_memory_native.rs"]
+mod memory;
+use memory::Memory;
 use session::{Display, Dma};
 
 const CORE_UPDATE: u32 = 0x0200;
@@ -65,25 +70,6 @@ struct Mode {
     vsync_end: u32,
     vtotal: u32,
     flags: u32,
-}
-
-#[repr(C)]
-struct Memory {
-    handle_id: u64,
-    size: u64,
-    page_count: u32,
-    block_linear: u8,
-    compressible: u8,
-    is_vidmem: u8,
-    no_scanout: u8,
-    vram_offset: u64,
-    vram_token: u64,
-    bar1_phys: u64,
-    rm_mem_handle: u32,
-    rm_ctxdma_handle: u32,
-    pages: *mut *mut bindings::page,
-    kmap_addr: *mut c_void,
-    refcount: u32,
 }
 
 #[repr(C)]
@@ -323,7 +309,7 @@ fn core_channel(display: &Display, commit: &Commit, head_base: u32) {
 }
 
 #[no_mangle]
-unsafe extern "C" fn kms_hw_commit_head_native(display: *mut Display, commit: *const Commit) {
+unsafe extern "C" fn kms_hw_commit_head_native(display: *const Display, commit: *const Commit) {
     let (Some(display), Some(commit)) = (unsafe { display.as_ref() }, unsafe { commit.as_ref() })
     else {
         return;

@@ -4,8 +4,7 @@ obj-m += nvidia_rs.o nvidia_rs_modeset.o nvidia_rs_peermem.o
 ifneq ($(CONFIG_DRM),)
 obj-m += nvidia_rs_drm.o
 endif
-nvidia_rs_modeset-y := nvidia-modeset/nvidia_rs_modeset.o \
-    nvidia-modeset/nvkms_device_native.o nvidia-modeset/modeset_rm_native.o \
+nvidia_rs_modeset-y := nvidia-modeset/nvkms_device_native.o nvidia-modeset/modeset_rm_native.o \
     nvidia-modeset/modeset_semsurf_native.o nvidia-modeset/modeset_module_native.o \
     nvidia-modeset/modeset_connectors_native.o nvidia-modeset/modeset_vblank_native.o \
     nvidia-modeset/modeset_hw_commit_native.o

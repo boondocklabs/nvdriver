@@ -1,5 +1,5 @@
 //! Clean-room `#![no_std]` NVKMS 580.178.04 UAPI validation and device/ownership/swap-group
-//! state machine, wired via FFI into `kernel-open/nvidia-modeset/nvidia_rs_modeset.c`.
+//! state machine, shared with the standalone NVKMS kernel module.
 //!
 //! Reference table verified directly from `target/stock-580-kmods/nvidia-modeset.ko`
 //! (`nvKmsIoctl` `.rodata+0x25ee0`, 66 entries, stride 72, `paramsSize` at `+0x18`).

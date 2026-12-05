@@ -148,6 +148,7 @@ static WORKQUEUE: AtomicPtr<bindings::workqueue_struct> = AtomicPtr::new(ptr::nu
 unsafe extern "C" {
     fn nv_rs_modeset_set_callbacks(callbacks: *const RmCallbacks) -> i32;
     fn nv_rs_modeset_enumerate_gpus(info: *mut GpuInfo) -> u32;
+    fn kms_init_backend();
     fn nv_rs_modeset_nodes_init() -> i32;
     fn nv_rs_modeset_nodes_exit();
 }
@@ -302,6 +303,7 @@ struct Modeset {
 impl kernel::Module for Modeset {
     fn init(_module: &'static ThisModule) -> Result<Self> {
         unsafe {
+            kms_init_backend();
             bindings::__init_rwsem(
                 lifecycle_lock(),
                 c"nv_rs_modeset_lifecycle".as_ptr().cast(),
