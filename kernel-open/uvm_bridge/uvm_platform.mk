@@ -88,7 +88,7 @@ nv_rs_uvm_warn := y
 NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|__warn_printk
 endif
 endif
-NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|(__kvmalloc_node_noprof|kvmalloc_node(_noprof)?|kvfree|__mutex_init|__mutex_rt_init|__mutex_do_init|__rt_mutex_init|rt_mutex_base_init|mutex_(rt_)?init_(generic|lockdep)|_?mutex_(lock(_nested)?|unlock)|__virt_to_phys|__phys_addr|memstart_addr|page_offset_base|is_vmalloc_addr|vmalloc_to_pfn|alloc_pages_exact(_noprof)?|free_pages_exact|nv_rs_uvm_bridge_set_tsg_bar0|ioread32|iowrite32|dma_set_(coherent_)?mask|system_(percpu_)?wq|(init_timer|timer_init)_key|__init_work|lockdep_init_map(_type)?|delayed_work_timer_fn|queue_delayed_work_on|(cancel_delayed_work_sync|flush_delayed_work)|__x86_indirect_thunk_[a-z0-9]+)
+NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|(__kvmalloc_node_noprof|kvmalloc_node(_noprof)?|kvfree|__mutex_init|__mutex_rt_init|__mutex_do_init|__rt_mutex_init|rt_mutex_base_init|mutex_(rt_)?init_(generic|lockdep)|_?mutex_(lock(_nested)?|unlock)|__virt_to_phys|__phys_addr|memstart_addr|page_offset_base|is_vmalloc_addr|vmalloc_to_pfn|alloc_pages_exact(_noprof)?|free_pages_exact|ioread32|iowrite32|dma_set_(coherent_)?mask|system_(percpu_)?wq|(init_timer|timer_init)_key|__init_work|lockdep_init_map(_type)?|delayed_work_timer_fn|queue_delayed_work_on|(cancel_delayed_work_sync|flush_delayed_work)|__x86_indirect_thunk_[a-z0-9]+)
 
 # The compiler emits only the layout markers used to generate Rust constants.
 ifeq ($(CONFIG_GCC_PLUGIN_RANDSTRUCT),y)

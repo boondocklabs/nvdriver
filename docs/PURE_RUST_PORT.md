@@ -638,18 +638,24 @@ deferred UVM polling, and unloaded the modules.
 
 ## Retained C sources
 
-The modeset compatibility module builds exclusively from Rust. The
-historical `kernel-open/modeset_bridge/modeset_bridge.c` is available at
-`f8c5c44a` for comparisons. The remaining driver C source is
-`kernel-open/uvm_bridge/uvm_bridge.c`, which Kbuild selects for UVM
-configurations outside the Rust paths described above.
-When freestanding Rust owns the GPU and resource paths, it also owns
-module initialization, worker cancellation, resource cleanup, and the
-`debug_trace` parameter. If the kernel still needs the C VMA helper,
-`uvm_bridge.o` contributes only `nv_vma_start_write`. An Acer Linux 6.6
-KVM guest forced that mixed build and compared it with the C and all-Rust
-bridges. All three matched 82 export CRCs and passed the parameter,
-VMA locking, deferred polling, and module unload checks.
+The six driver modules build exclusively from Rust on Acer. The UVM
+compatibility module owns resource setup, VMA write locking, deferred
+polling, and module teardown in Rust. The original modeset and UVM C
+bridge implementations are available at `f8c5c44a` for comparisons.
+
+Acer's UVM build audit selected the existing Rust object on 19 kernel
+configurations, including native Rust, Rocky RT, ARM64 legacy CFI,
+KCFI, and per-VMA lock variants. Linux 4.9 supports the Rust modeset
+bridge and lacks the UVM allocator API. The Rust UVM build reports an
+unsupported configuration when a required kernel ABI is unavailable.
+The Linux 6.6 guest matched the C reference export CRCs and verified
+the UVM parameter, per-VMA write lock, deferred polling, and unload.
+
+The RTX 2060 passthrough guest loaded both compatibility bridges at once,
+resolved both stock export sets, and unloaded them before exercising the
+native UVM device and the compiled CUDA kernel. It verified all 64 CUDA
+output words, queried NVML temperature and fan speed, passed DRM atomic
+TEST_ONLY, and unloaded the driver cleanly.
 
 On genksyms kernels, Kbuild feeds the stock ABI declarations and the
 Rust objects' export lists directly to the versioning tool. Acer's Linux
@@ -672,7 +678,9 @@ original functions under `abi/mmu/` and checks the same vectors. The
 tool verifies the original source hashes in both modes. The files
 under `analysis/` preserve Linux source excerpts. The C snapshots
 under `reports/checkpoints/` record pre-migration implementations
-and test fixtures.
+and test fixtures. Older host-time, timeout, and system-time
+validation targets also compile reference harnesses around NVIDIA C
+sources to compare with the Rust driver.
 
 ## RTX 2060 passthrough baseline
 

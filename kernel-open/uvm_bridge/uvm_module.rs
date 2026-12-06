@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Module parameter and lifecycle for the freestanding UVM bridge.
 
-use super::{
-    nv_rs_uvm_bridge_resources_drain, nv_rs_uvm_bridge_resources_init, uvm_platform::bindings as b,
-    DEBUG_TRACE,
-};
+use super::{drain_resources, init_resources, uvm_platform::bindings as b, DEBUG_TRACE};
 
 #[repr(transparent)]
 struct Parameter(b::kernel_param);
@@ -54,14 +51,14 @@ type CInt = i32;
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".init.text")]
 pub(super) extern "C" fn init_module() -> CInt {
-    nv_rs_uvm_bridge_resources_init();
+    init_resources();
     0.into()
 }
 
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".exit.text")]
 pub(super) extern "C" fn cleanup_module() {
-    nv_rs_uvm_bridge_resources_drain();
+    drain_resources();
 }
 
 // Keep the entry points visible to objtool's indirect branch target validation.

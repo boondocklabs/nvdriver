@@ -64,7 +64,7 @@ nv_rs_uvm_platform_supported := $(and $(if $(nv_rs_uvm_inline_dma),$(nv_rs_uvm_i
 # The older modeset ABI also exists on kernels that predate kvmalloc.
 ifneq ($(nv_rs_bridge_word_crc),)
 nv_rs_uvm_alloc_header := $(wildcard $(srctree)/include/linux/mm.h $(srctree)/include/linux/slab.h)
-nv_rs_uvm_platform_supported := $(and $(nv_rs_uvm_platform_supported),$(shell grep -lsF 'void *kvmalloc_node(' $(nv_rs_uvm_alloc_header)))
+nv_rs_uvm_platform_supported := $(and $(nv_rs_uvm_platform_supported),$(shell grep -lsF 'void *kvmalloc_node' $(nv_rs_uvm_alloc_header)))
 endif
 nv_rs_uvm_vma_export := $(shell if test "$(VERSION)" -gt 6 || { test "$(VERSION)" -eq 6 && test "$(PATCHLEVEL)" -ge 4; }; then printf y; fi)
 # RT kernels expose the split initializer, the rt_mutex_base API, or
@@ -79,22 +79,19 @@ endif
 endif
 nv_rs_uvm_rust_mutex := $(if $(filter y,$(CONFIG_PREEMPT_RT)),$(nv_rs_uvm_mutex_rt_split)$(nv_rs_uvm_mutex_rt_base)$(nv_rs_uvm_mutex_rt_legacy),y)
 
-# Enable legacy CFI only with the standalone Rust resource and GPU paths.
-# This ABI predates the separate VMA export introduced in Linux 6.4.
-ifeq ($(CONFIG_HAS_DMA),y)
+# The legacy CFI ABI predates the separate VMA export.
 ifeq ($(nv_rs_uvm_vma_export),)
-ifneq ($(nv_rs_uvm_rust_mutex),)
 nv_rs_uvm_legacy_cfi := $(nv_rs_bridge_legacy_cfi)
 endif
-endif
-endif
-ifneq ($(and $(nv_rs_uvm_platform_supported),$(strip $(nv_rs_bridge_freestanding) $(nv_rs_uvm_kcfi) $(nv_rs_bridge_scs) $(nv_rs_uvm_legacy_cfi))),)
-nv_rs_uvm_freestanding := y
-nvidia_rs_uvm_bridge-y := uvm_bridge.o uvm_bridge_leaf.o
-CFLAGS_uvm_bridge.o += -DNV_RS_UVM_RUST_LEAF
+
+nv_rs_uvm_instrumentation := $(strip $(nv_rs_bridge_freestanding) $(nv_rs_uvm_kcfi) $(nv_rs_bridge_scs) $(nv_rs_uvm_legacy_cfi))
+# x86 exports generic iomap. ARM64 uses Rust ordered MMIO accessors.
+nv_rs_uvm_iomap := $(filter y,$(CONFIG_GENERIC_IOMAP) $(CONFIG_ARM64))
+ifneq ($(and $(nv_rs_uvm_platform_supported),$(nv_rs_uvm_rust_mutex),$(nv_rs_uvm_instrumentation),$(filter y,$(CONFIG_HAS_DMA)),$(nv_rs_uvm_iomap)),)
 NV_RS_BRIDGE_OBJECT := uvm_bridge_leaf
 NV_RS_BRIDGE_HEADER := uvm_bridge_exports.h
-NV_RS_BRIDGE_FLAGS := --cfg nv_rs_uvm_leaf_standalone $(if $(CONFIG_PRINTK),,--cfg nv_rs_uvm_no_printk)
+NV_RS_BRIDGE_FLAGS := --cfg nv_rs_uvm_leaf_standalone --cfg nv_rs_uvm_resources_standalone \
+    --cfg nv_rs_uvm_gpu_standalone $(if $(CONFIG_PRINTK),,--cfg nv_rs_uvm_no_printk)
 ifneq ($(nv_rs_uvm_kcfi),)
 NV_RS_BRIDGE_FLAGS += --cfg nv_rs_uvm_kcfi -Zmerge-functions=disabled $(PADDING_RUSTFLAGS) $(nv_rs_bridge_kcfi_arity)
 NV_RS_BRIDGE_SANITIZERS += kcfi
@@ -107,38 +104,22 @@ endif
 endif
 # Keep compiler-generated memory helpers as direct x86 module calls.
 NV_RS_BRIDGE_FLAGS += $(if $(CONFIG_X86_64),-Zplt=yes)
-NV_RS_BRIDGE_IMPORTS := _printk|__x86_return_thunk|memset|memcpy|nv_rs_uvm_iface_[a-z0-9_]+
-ifneq ($(nv_rs_uvm_rust_mutex),)
-CFLAGS_uvm_bridge.o += -DNV_RS_UVM_RUST_RESOURCES
-NV_RS_BRIDGE_FLAGS += --cfg nv_rs_uvm_resources_standalone
-include $(src)/uvm_platform.mk
-# Generic iomap is exported on x86. On arm64 the Rust port implements the
-# ordered inline accessors, including the CPU alternatives for device loads.
-ifeq ($(CONFIG_HAS_DMA),y)
-ifneq ($(filter y,$(CONFIG_GENERIC_IOMAP))$(CONFIG_ARM64),)
-CFLAGS_uvm_bridge.o += -DNV_RS_UVM_RUST_GPU
-NV_RS_BRIDGE_FLAGS += --cfg nv_rs_uvm_gpu_standalone
+NV_RS_BRIDGE_IMPORTS := _printk|__x86_return_thunk|memset|memcpy|nv_rs_uvm_iface_[a-z0-9_]+|__this_module|param_ops_bool
 # Preserve the separate compatibility export starting with Linux 6.4.
 ifeq ($(nv_rs_uvm_vma_export),y)
 include $(src)/uvm_vma.mk
 else
 nv_rs_uvm_rust_vma := y
 endif
-# Rust owns the module lifecycle whenever it owns the GPU and resources.
-# The C VMA helper, when needed, only supplies its compatibility export.
-CFLAGS_uvm_bridge.o += -DNV_RS_UVM_RUST_MODULE
-NV_RS_BRIDGE_FLAGS += --cfg nv_rs_uvm_module_rust
-NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|__this_module|param_ops_bool
+
 ifeq ($(nv_rs_uvm_rust_vma),y)
+nv_rs_uvm_freestanding := y
 nvidia_rs_uvm_bridge-y := uvm_bridge_leaf.o
-endif
+include $(src)/uvm_platform.mk
 # The freestanding object has no calls into rustup's uninstrumented core.
 ifneq ($(filter yy,$(CONFIG_X86_64)$(filter y,$(CONFIG_RETPOLINE) $(CONFIG_MITIGATION_RETPOLINE))),)
 NV_RS_BRIDGE_FLAGS += -Zretpoline-external-thunk=yes
 NV_RS_BRIDGE_ABI_MISMATCHES += retpoline retpoline-external-thunk
-endif
-endif
-endif
 endif
 include $(src)/uvm_warn.mk
 ifneq ($(nv_rs_uvm_legacy_cfi),)
@@ -149,7 +130,7 @@ endif
 include $(src)/../bridge_freestanding.mk
 endif
 endif
-nvidia_rs_uvm_bridge-y ?= uvm_bridge.o
+endif
 
 ifneq ($(filter uvm_bridge_native.o uvm_bridge_leaf.o,$(nvidia_rs_uvm_bridge-y)),)
 BINDGEN ?= bindgen
@@ -176,4 +157,10 @@ $(obj)/uvm_bridge_native.o $(obj)/uvm_bridge_leaf.o: $(obj)/uvm_bindings.rs
 ifneq ($(filter uvm_platform_bindings.rs,$(targets)),)
 $(obj)/uvm_bridge_leaf.o: $(obj)/uvm_platform_bindings.rs
 endif
+endif
+
+ifndef nvidia_rs_uvm_bridge-y
+nvidia_rs_uvm_bridge-y := uvm_bridge_leaf.o
+$(obj)/uvm_bridge_leaf.o: FORCE
+	$(error The Rust UVM bridge requires supported kernel exports, instrumentation, and kernel APIs)
 endif

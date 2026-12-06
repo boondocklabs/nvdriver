@@ -8,7 +8,6 @@ use super::{
 };
 use core::{cell::UnsafeCell, ffi::c_void, ptr::NonNull};
 
-#[cfg(any(nv_rs_uvm_gpu_standalone, not(nv_rs_uvm_resources_standalone)))]
 use super::uvm_gpu;
 #[cfg(not(nv_rs_uvm_resources_standalone))]
 use super::uvm_memory::direct_phys;
@@ -189,14 +188,6 @@ uvm_abi! {
             (*info).workSubmissionToken = hardware_channel;
         }
         drop(channels);
-        #[cfg(all(nv_rs_uvm_resources_standalone, not(nv_rs_uvm_gpu_standalone)))]
-        if bar0 != 0 {
-            unsafe extern "C" {
-                fn nv_rs_uvm_bridge_set_tsg_bar0(tsg: u64, bar0: u64);
-            }
-            unsafe { nv_rs_uvm_bridge_set_tsg_bar0(tsg, bar0) };
-        }
-        #[cfg(any(nv_rs_uvm_gpu_standalone, not(nv_rs_uvm_resources_standalone)))]
         uvm_gpu::set_tsg_bar0(tsg, bar0);
         trace_abi!("ChannelAllocate(tsg=0x%llx, ch=0x%llx, rl=%u, chid=%u) -> st=0x%x", tsg, id, runlist, hardware_channel, status);
         status
