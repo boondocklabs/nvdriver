@@ -644,13 +644,16 @@ Neither metadata object is linked into the bridge. Acer's GCC 14
 versioned guest loaded both bridges with all 83 original CRCs.
 Clang 22 also reproduced its earlier CRCs for all 83 exports.
 
-The pinned C under `abi/mmu/` supplies the independent encoder oracle.
-`tools/check_mmu_oracle.py` verifies the source hashes, then links the
-extracted reference functions into the Rust MMU oracle harness. The
-harness reproduces all 1,366 PTE vectors and 16 Volta PDE vectors.
-The files under `analysis/` preserve Linux source excerpts. The C
-snapshots under `reports/checkpoints/` record pre-migration
-implementations and test fixtures.
+The MMU oracle in `tools/mmu_oracle_encoder.rs` is a standalone Rust
+translation of the pinned NVIDIA reference functions. It shares no
+driver encoder code. The offline gate checks that it reproduces all
+1,366 PTE vectors and 16 Volta PDE vectors from the original C.
+`python3 tools/check_mmu_oracle.py --reference-c` also recompiles the
+original functions under `abi/mmu/` and checks the same vectors. The
+tool verifies the original source hashes in both modes. The files
+under `analysis/` preserve Linux source excerpts. The C snapshots
+under `reports/checkpoints/` record pre-migration implementations
+and test fixtures.
 
 ## RTX 2060 passthrough baseline
 

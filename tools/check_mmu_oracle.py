@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Generate differential vectors from pinned C encoders with a Rust harness."""
+"""Check the MMU oracle against the pinned NVIDIA C vectors."""
+import argparse
 import hashlib
 import json
 import os
@@ -103,58 +104,43 @@ def encoder_source(arch):
     return PREFIX + f'\n#include "{D}/{arch}_dev_mmu.h"\n' + "\n".join(helpers) + "\n"
 
 
-def read_vectors():
+def check_encoder(work, label, extra_flags=()):
     rustc = os.environ.get("RUSTC") or shutil.which("rustc") or Path.home() / ".cargo/bin/rustc"
-    with tempfile.TemporaryDirectory() as tmp:
-        work = Path(tmp)
-        objects = []
-        for arch in ("maxwell", "pascal", "volta", "turing", "hopper"):
-            source = work / f"{arch}.c"
-            source.write_text(encoder_source(arch))
-            obj = source.with_suffix(".o")
-            subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-O2", "-c", source, "-o", obj], check=True)
-            objects.extend(["-C", f"link-arg={obj}"])
-        exe = work / "oracle"
-        subprocess.run(
-            [rustc, "--edition=2024", R / "tools/mmu_oracle_harness.rs", *objects, "-o", exe],
-            cwd=R,
-            check=True,
-        )
-        tables = []
-        for kind in ("pte", "pde"):
-            out = subprocess.check_output([exe, kind], text=True)
-            tables.append([tuple(map(int, line.split())) for line in out.splitlines()])
-        return tables
+    exe = work / f"oracle-{label}"
+    subprocess.run(
+        [rustc, "--edition=2024", R / "tools/mmu_oracle_harness.rs", *extra_flags, "-o", exe],
+        cwd=R,
+        check=True,
+    )
+    print(f"Checking {label} encoder against pinned C vectors", flush=True)
+    subprocess.run([exe, "check"], check=True)
+
+
+def c_reference_flags(work):
+    flags = ["--cfg", "mmu_oracle_c"]
+    for arch in ("maxwell", "pascal", "volta", "turing", "hopper"):
+        source = work / f"{arch}.c"
+        source.write_text(encoder_source(arch))
+        obj = source.with_suffix(".o")
+        subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-O2", "-c", source, "-o", obj], check=True)
+        flags.extend(["-C", f"link-arg={obj}"])
+    return flags
 
 
 def main():
-    verify_provenance(D)
-    vectors, pdes = read_vectors()
-
-    lines = [
-        "// Actual shipped C encoder outputs; tools/check_mmu_oracle.py",
-        "pub const VECTORS:&[(u8,u8,u8,u8,u64,u64)]=&[",
-    ] + [str(v).replace(" ", "") + "," for v in vectors] + ["];"]
-    (R / "src/nvidia/src/mmu/oracle_vectors.rs").write_text("\n".join(lines) + "\n")
-    (R / "src/nvidia/src/mmu/pde_oracle_vectors.rs").write_text(
-        "// Actual shipped Volta C PDE helpers\npub const PDE_VECTORS:&[(u8,u8,u8,u8,u64)]=&[\n"
-        + "\n".join(str(v).replace(" ", "") + "," for v in pdes)
-        + "\n];\n"
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--reference-c",
+        action="store_true",
+        help="also compile the original C encoders and cross-check the pinned vectors",
     )
-
-    report_path = R / "reports/mmu-oracle.json"
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    report = {
-        "passed": True,
-        "actual_C_vectors": len(vectors),
-        "source_hashes_verified": True,
-        "compiler": "cc -std=c11 -Wall -Werror -O2 -c",
-        "execution": "Rust harness invoking the extracted C encoders; no target driver code executed",
-        "actual_C_PDE_vectors": len(pdes),
-    }
-    report_path.write_text(json.dumps(report, indent=2) + "\n")
-    print(len(vectors), "actual C vectors")
-    print(len(pdes), "actual C PDE vectors")
+    args = parser.parse_args()
+    verify_provenance(D)
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        check_encoder(work, "Rust")
+        if args.reference_c:
+            check_encoder(work, "original C", c_reference_flags(work))
 
 
 if __name__ == "__main__":

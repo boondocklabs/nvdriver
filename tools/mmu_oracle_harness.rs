@@ -1,67 +1,23 @@
 // SPDX-License-Identifier: MIT
 
-use core::ffi::c_int;
+#[cfg(mmu_oracle_c)]
+#[path = "mmu_oracle_c.rs"]
+mod encoder;
+#[cfg(not(mmu_oracle_c))]
+#[path = "mmu_oracle_encoder.rs"]
+mod encoder;
 
-type MakePte = unsafe extern "C" fn(c_int, u64, c_int, u64) -> u64;
-type UnmappedPte = unsafe extern "C" fn(u64) -> u64;
-
-#[repr(C)]
-struct PageAddress {
-    address: u64,
-    aperture: c_int,
+mod golden {
+    include!("../src/nvidia/src/mmu/oracle_vectors.rs");
+    include!("../src/nvidia/src/mmu/pde_oracle_vectors.rs");
 }
 
-#[repr(C)]
-struct PageTableAlloc {
-    addr: PageAddress,
-}
+type PteVector = (u8, u8, u8, u8, u64, u64);
+type PdeVector = (u8, u8, u8, u8, u64);
 
-#[repr(C)]
-struct AtsState {
-    enabled: bool,
-}
-
-#[repr(C)]
-struct GlobalState {
-    ats: AtsState,
-}
-
-// The original Volta PDE encoder reads this single field. The harness runs
-// one case at a time and changes it before calling the reference encoder.
-#[unsafe(no_mangle)]
-static mut g_uvm_global: GlobalState = GlobalState {
-    ats: AtsState { enabled: false },
-};
-
-unsafe extern "C" {
-    fn make_pte_maxwell(aperture: c_int, address: u64, prot: c_int, flags: u64) -> u64;
-    fn make_pte_pascal(aperture: c_int, address: u64, prot: c_int, flags: u64) -> u64;
-    fn make_pte_volta(aperture: c_int, address: u64, prot: c_int, flags: u64) -> u64;
-    fn make_pte_turing(aperture: c_int, address: u64, prot: c_int, flags: u64) -> u64;
-    fn make_pte_hopper(aperture: c_int, address: u64, prot: c_int, flags: u64) -> u64;
-
-    fn oracle_unmapped_maxwell(page_size: u64) -> u64;
-    fn oracle_unmapped_pascal(page_size: u64) -> u64;
-    fn oracle_unmapped_volta(page_size: u64) -> u64;
-    fn oracle_unmapped_turing(page_size: u64) -> u64;
-    fn oracle_unmapped_hopper(page_size: u64) -> u64;
-
-    fn single_pde_volta(alloc: *mut PageTableAlloc, depth: u32) -> u64;
-    fn big_half_pde_volta(alloc: *mut PageTableAlloc) -> u64;
-    fn small_half_pde_volta(alloc: *mut PageTableAlloc) -> u64;
-}
-
-fn pte_vectors() {
+fn pte_vectors(mut emit: impl FnMut(PteVector)) {
     const ADDRESSES: [u64; 4] = [0, 0x1234_5000, 0x1b_ad00_0000, 0x4000_0000_0000];
-    const ENCODERS: [(MakePte, UnmappedPte); 5] = [
-        (make_pte_maxwell, oracle_unmapped_maxwell),
-        (make_pte_pascal, oracle_unmapped_pascal),
-        (make_pte_volta, oracle_unmapped_volta),
-        (make_pte_turing, oracle_unmapped_turing),
-        (make_pte_hopper, oracle_unmapped_hopper),
-    ];
-
-    for (arch, (make_pte, unmapped_pte)) in ENCODERS.into_iter().enumerate() {
+    for arch in 0..5 {
         let hopper = arch == 4;
         let apertures = if hopper { 11 } else { 10 };
         let flags_count = if hopper { 4 } else { 2 };
@@ -78,55 +34,80 @@ fn pte_vectors() {
                         if hopper && ap == 0 && index == 3 {
                             continue;
                         }
-                        let bits = unsafe { make_pte(ap, address, prot, flags) };
-                        println!("{arch} {ap} {prot} {flags} {address} {bits}");
+                        let bits = encoder::pte(arch, ap, address, prot, flags);
+                        emit((arch, ap, prot, flags, address, bits));
                     }
                 }
             }
         }
 
         for page_size in [4096, 65536] {
-            let bits = unsafe { unmapped_pte(page_size) };
-            println!("{arch} 255 0 0 {page_size} {bits}");
+            let bits = encoder::unmapped(arch, page_size);
+            emit((arch, 255, 0, 0, page_size, bits));
         }
     }
 }
 
-fn page_table_alloc(aperture: c_int) -> PageTableAlloc {
-    PageTableAlloc {
-        addr: PageAddress {
-            address: 0x1234_5000,
-            aperture,
-        },
-    }
-}
-
-fn pde_vectors() {
-    for ap in 0..2 {
+fn pde_vectors(mut emit: impl FnMut(PdeVector)) {
+    const ADDRESS: u64 = 0x1234_5000;
+    for aperture in 0..2 {
         for depth in 0..3 {
             for ats in [false, true] {
-                let mut alloc = page_table_alloc(ap);
-                let bits = unsafe {
-                    g_uvm_global.ats.enabled = ats;
-                    single_pde_volta(&mut alloc, depth)
-                };
-                println!("0 {ap} {depth} {} {bits}", u8::from(ats));
+                emit((
+                    0,
+                    aperture,
+                    depth,
+                    u8::from(ats),
+                    encoder::pde(0, aperture, ADDRESS, depth, ats),
+                ));
             }
         }
     }
-    for ap in 0..2 {
-        let mut alloc = page_table_alloc(ap);
-        let big = unsafe { big_half_pde_volta(&mut alloc) };
-        let small = unsafe { small_half_pde_volta(&mut alloc) };
-        println!("1 {ap} 0 0 {big}");
-        println!("2 {ap} 0 0 {small}");
+    for aperture in 0..2 {
+        for kind in [1, 2] {
+            emit((
+                kind,
+                aperture,
+                0,
+                0,
+                encoder::pde(kind, aperture, ADDRESS, 0, false),
+            ));
+        }
     }
+}
+
+fn check_vectors() {
+    let mut ptes = Vec::new();
+    let mut pdes = Vec::new();
+    pte_vectors(|row| ptes.push(row));
+    pde_vectors(|row| pdes.push(row));
+    check_table("PTE", &ptes, golden::VECTORS);
+    check_table("PDE", &pdes, golden::PDE_VECTORS);
+
+    // The Turing COMPTAGLINE field is two bits wider than Volta's.
+    for (address, wide_bits) in [(1 << 55, 1 << 54), (1 << 56, 1 << 55)] {
+        assert_eq!(encoder::pte(2, 0, address, 3, 1), 1);
+        assert_eq!(encoder::pte(3, 0, address, 3, 1), (6 << 56) | wide_bits | 1);
+    }
+}
+
+fn check_table<T: std::fmt::Debug + PartialEq>(name: &str, actual: &[T], expected: &[T]) {
+    assert_eq!(actual.len(), expected.len(), "{name} vector count");
+    for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+        assert_eq!(actual, expected, "{name} vector {index}");
+    }
+    println!("{name}: {} vectors matched", expected.len());
 }
 
 fn main() {
     match std::env::args().nth(1).as_deref() {
-        Some("pte") => pte_vectors(),
-        Some("pde") => pde_vectors(),
-        _ => panic!("expected pte or pde"),
+        None | Some("check") => check_vectors(),
+        Some("pte") => pte_vectors(|(arch, ap, prot, flags, address, bits)| {
+            println!("{arch} {ap} {prot} {flags} {address} {bits}");
+        }),
+        Some("pde") => pde_vectors(|(kind, ap, depth, ats, bits)| {
+            println!("{kind} {ap} {depth} {ats} {bits}");
+        }),
+        _ => panic!("expected check, pte, or pde"),
     }
 }
