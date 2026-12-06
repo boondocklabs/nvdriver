@@ -61,6 +61,7 @@ struct Report {
     nvkms_modes: bool,
     nvkms_display_controls: bool,
     nvkms_attributes: bool,
+    nvkms_groups: bool,
     drm_permissions: bool,
     driver_name: Vec<u8>,
     modeset_path: Vec<u8>,
@@ -77,7 +78,7 @@ struct Report {
 }
 
 impl Report {
-    fn checks(&self) -> [(&'static str, bool); 23] {
+    fn checks(&self) -> [(&'static str, bool); 24] {
         [
             ("open_drm", self.open_drm),
             ("version", self.version),
@@ -101,6 +102,7 @@ impl Report {
             ("nvkms_modes", self.nvkms_modes),
             ("nvkms_display_controls", self.nvkms_display_controls),
             ("nvkms_attributes", self.nvkms_attributes),
+            ("nvkms_groups", self.nvkms_groups),
             ("drm_permissions", self.drm_permissions),
         ]
     }
@@ -963,6 +965,106 @@ fn nvkms_flip(fd: RawFd, device: u32, count: u32, have_heads: bool) -> io::Resul
     nvkms(fd, 15, &mut payload)
 }
 
+fn check_nvkms_groups(
+    owner: RawFd,
+    path: &Path,
+    gpu: u32,
+    device: &ModesetDevice,
+    surface: u32,
+) -> Option<()> {
+    const EPERM: i32 = 1;
+    const EBADF: i32 = 9;
+    const EFAULT: i32 = 14;
+    const ENOSPC: i32 = 28;
+    const EOPNOTSUPP: i32 = 95;
+
+    fn expect(result: io::Result<()>, errno: i32) -> Option<()> {
+        require(result.err()?.raw_os_error() == Some(errno))
+    }
+
+    let handle = device.handle;
+    let mut fifo = [handle, surface, u32::MAX];
+    expect(nvkms(owner, 44, &mut fifo), EOPNOTSUPP)?;
+    require(fifo[2] == u32::MAX)?;
+    expect(nvkms(owner, 44, &mut [handle, u32::MAX, 0]), EINVAL as i32)?;
+    expect(nvkms(owner, 45, &mut [handle, 1, 0]), EINVAL as i32)?;
+
+    let mut allocation = [0_u32; 10];
+    allocation[0] = handle;
+    allocation[1] = u32::from(device.heads != 0);
+    expect(nvkms(owner, 46, &mut allocation), EPERM)?;
+    nvkms(owner, 38, &mut [handle, 0]).ok()?;
+    allocation[2] = 1; // A mask for a display outside the advertised set.
+    expect(nvkms(owner, 46, &mut allocation), EINVAL as i32)?;
+    allocation[2] = 0;
+    expect(readonly_nvkms_ioctl(owner, 46, &allocation)?, EFAULT)?;
+
+    // Fill the registry to prove the failed reply returned its slot.
+    let mut groups = [0_u32; 32];
+    for group in &mut groups {
+        nvkms(owner, 46, &mut allocation).ok()?;
+        *group = allocation[9];
+        require(*group != 0)?;
+    }
+    expect(nvkms(owner, 46, &mut allocation), ENOSPC)?;
+    let group = groups[0];
+    for &extra in &groups[1..] {
+        nvkms(owner, 47, &mut [handle, extra, u32::MAX]).ok()?;
+    }
+
+    let mut join = [0_u32; 642];
+    let mut leave = [0_u32; 258];
+    expect(nvkms(owner, 48, &mut join), EINVAL as i32)?;
+    join[0] = 1;
+    leave[0] = 64;
+    expect(nvkms(owner, 48, &mut join), EOPNOTSUPP)?;
+    expect(nvkms(owner, 49, &mut leave), EOPNOTSUPP)?;
+    leave[0] += 1;
+    expect(nvkms(owner, 49, &mut leave), EINVAL as i32)?;
+    expect(
+        nvkms(owner, 50, &mut [handle, group, 0, 0, 0, 0, 0, 0]),
+        EOPNOTSUPP,
+    )?;
+
+    let peer_file = open_device(path)?;
+    let peer = peer_file.as_raw_fd();
+    let peer_handle = allocate_modeset_device(peer, gpu)?.handle;
+    let grant_file = open_device(path)?;
+    let grant_fd = grant_file.as_raw_fd() as u32;
+    let mut grant = [handle, group, grant_fd, u32::MAX];
+    let mut acquire = [grant_fd, u32::MAX, u32::MAX];
+    expect(nvkms(peer, 52, &mut [u32::MAX, 0, 0]), EBADF)?;
+    expect(readonly_nvkms_ioctl(owner, 51, &grant)?, EFAULT)?;
+    expect(nvkms(peer, 52, &mut acquire), EINVAL as i32)?;
+    nvkms(owner, 51, &mut grant).ok()?;
+    require(grant[3] == 0)?;
+    expect(nvkms(peer, 41, &mut [grant_fd, 0, 0]), EINVAL as i32)?;
+    expect(readonly_nvkms_ioctl(peer, 52, &acquire)?, EFAULT)?;
+    nvkms(peer, 52, &mut acquire).ok()?;
+    require(acquire[1] == peer_handle && acquire[2] != 0 && acquire[2] != group)?;
+    let acquired = acquire[2];
+    expect(nvkms(peer, 52, &mut acquire), EINVAL as i32)?;
+    expect(nvkms(owner, 53, &mut [handle, acquired, 0]), EINVAL as i32)?;
+    let mut release = [peer_handle, acquired, u32::MAX];
+    nvkms(peer, 53, &mut release).ok()?;
+    require(release[2] == 0)?;
+    expect(nvkms(peer, 53, &mut release), EINVAL as i32)?;
+
+    // Owner release tears down both the allocation and any unconsumed grant.
+    let pending = open_device(path)?;
+    let pending_fd = pending.as_raw_fd() as u32;
+    nvkms(owner, 51, &mut [handle, group, pending_fd, u32::MAX]).ok()?;
+    nvkms(owner, 39, &mut [handle, 0]).ok()?;
+    expect(nvkms(peer, 52, &mut [pending_fd, 0, 0]), EINVAL as i32)?;
+    nvkms(owner, 38, &mut [handle, 0]).ok()?;
+    expect(nvkms(owner, 47, &mut [handle, group, 0]), EINVAL as i32)?;
+    nvkms(owner, 46, &mut allocation).ok()?;
+    let mut free = [handle, allocation[9], u32::MAX];
+    nvkms(owner, 47, &mut free).ok()?;
+    require(free[2] == 0)?;
+    nvkms(owner, 39, &mut [handle, 0]).ok()
+}
+
 fn check_nvkms_display_controls(fd: RawFd, device: &ModesetDevice, surface: u32) -> Option<()> {
     const EPERM: i32 = 1;
     const EBUSY: i32 = 16;
@@ -1493,6 +1595,8 @@ fn check_modeset_ioctl(
         require(surface != 0)?;
         report.nvkms_display_controls =
             check_nvkms_display_controls(fd, &allocation, surface).is_some();
+        report.nvkms_groups =
+            check_nvkms_groups(fd, modeset_path, report.gpu_id, &allocation, surface).is_some();
         check_surface_grant(fd, modeset_path, report.gpu_id, device, surface)?;
         report.nvkms_permissions =
             check_nvkms_permissions(fd, modeset_path, report.gpu_id, device).is_some();

@@ -75,6 +75,19 @@ and display or head handles before returning `EOPNOTSUPP`. The RTX 2060
 passthrough guest reported DigitalSignal as TMDS for two connectors and
 DisplayPort for six. The display modules unloaded cleanly.
 
+Standalone NVKMS commands 44 through 53 now use the Rust FIFO and
+swap-group registries through
+`kernel-open/nvidia-modeset/nvkms_groups_native.rs`. Failed allocation
+replies release the group slot. Failed grant publication leaves the
+descriptor fresh, and failed acquisition replies restore the one-shot
+grant for retry. Ownership release invalidates the device's groups and
+grants. The virtual desktop guest fills all 32 group slots after a copy
+fault and verifies grant retry, consumption, and cleanup. Deferred FIFO
+registration, group membership synchronization, and clip enforcement
+return upstream's unsupported status after validation. Acer's RTX 2060
+passthrough guest allocated a group on head 3, acquired it on a second
+file, released both handles, and unloaded the driver cleanly.
+
 The remaining Stage 2 port includes NVKMS mode commits, flips and other
 control handlers in `kernel-open/nvidia-modeset/`, the DRM modifier, dma-buf,
 CRC and atomic changes in `kernel-open/nvidia-drm/`, and extended

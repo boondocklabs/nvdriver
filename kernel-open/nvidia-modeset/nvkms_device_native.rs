@@ -29,6 +29,8 @@ mod queries;
 mod display_controls;
 #[path = "nvkms_events_native.rs"]
 mod events;
+#[path = "nvkms_groups_native.rs"]
+mod groups;
 #[path = "nvkms_permissions_native.rs"]
 mod permissions;
 #[path = "nvkms_surface_native.rs"]
@@ -50,6 +52,7 @@ const GRANT: i32 = 2;
 const RESERVING: i32 = 3;
 const PERMISSION_GRANT: i32 = 4;
 const UNICAST_EVENT: i32 = 5;
+const SWAP_GROUP_GRANT: i32 = 6;
 const IOCTL: u32 = kernel::ioctl::_IOWR::<Request>(b'm' as u32, 0);
 const DEVICE_REPLY: usize = 624;
 const MAX_REQUEST: usize = 65_536;
@@ -73,13 +76,6 @@ unsafe extern "C" {
     fn nv_rs_nvkms_validate_get_next_event(address: u64, size: u32) -> i32;
     fn nv_rs_nvkms_event_interest_ok(address: u64, size: u32, mask: u32) -> i32;
     fn nv_rs_nvkms_validate_fbcon_disabled_userspace(address: u64, size: u32, exists: u8) -> i32;
-    fn nv_rs_nvkms_validate_alloc_swap_group(address: u64, size: u32, masks: *const u32) -> i32;
-    fn nv_rs_nvkms_validate_free_swap_group(
-        address: u64,
-        size: u32,
-        device: u32,
-        group: u32,
-    ) -> i32;
     fn nv_rs_nvkms_ownership_grab(gpu: u32, file: u64, device: u32) -> i32;
     fn nv_rs_nvkms_ownership_release(gpu: u32, file: u64, device: u32) -> i32;
     fn nv_rs_nvkms_ownership_is_owner(gpu: u32, file: u64, device: u32) -> u8;
@@ -120,17 +116,9 @@ struct Device {
     heads: u32,
 }
 
-#[derive(Clone, Copy)]
-struct SwapGroup {
-    handle: u32,
-    device: u32,
-}
-
 struct State {
     next_device: u32,
-    next_group: u32,
     devices: [Device; 16],
-    groups: [SwapGroup; 16],
 }
 
 fn next_handle(next: &mut u32) -> u32 {
@@ -147,13 +135,6 @@ impl State {
             .find(|dev| dev.handle == handle && handle != 0)
     }
 
-    fn clear_groups(&mut self, device: u32) {
-        for group in &mut self.groups {
-            if group.device == device {
-                group.handle = 0;
-            }
-        }
-    }
 }
 
 struct File {
@@ -186,7 +167,6 @@ impl File {
                     .ok_or(EINVAL)?;
                 let display = mem::replace(&mut dev.display, ptr::null_mut());
                 dev.handle = 0;
-                state.clear_groups(handle);
                 unsafe {
                     nv_rs_nvkms_ownership_release_device(self.id(), handle);
                     nv_rs_nvkms_surface_release_device(self.id(), handle);
@@ -341,7 +321,7 @@ fn ownership(file: &File, request: &Request, grab: bool) -> Status {
                 check(unsafe { nv_rs_nvkms_ownership_grab(dev.gpu, file.id(), device) })
             } else {
                 check(unsafe { nv_rs_nvkms_ownership_release(dev.gpu, file.id(), device) })?;
-                state.clear_groups(device);
+                unsafe { nv_rs_nvkms_state_rel_dev(file.id(), device) };
                 Ok(())
             }
         })?;
@@ -355,64 +335,6 @@ fn require_owner(state: &State, file: &File, device: u32) -> Status {
         return Err(EPERM);
     }
     Ok(())
-}
-
-fn alloc_group(file: &File, request: &Request) -> Status {
-    request.exact(40)?;
-    let data = request.read::<[u32; 9]>()?;
-    let device = data[0];
-    check(unsafe {
-        nv_rs_nvkms_validate_alloc_swap_group(request.address, request.size, data.as_ptr().add(1))
-    })?;
-    let handle = {
-        let _owner = owner_lock();
-        file.with_state(|state| {
-            require_owner(state, file, device)?;
-            let slot = state
-                .groups
-                .iter_mut()
-                .find(|group| group.handle == 0)
-                .ok_or(ENOSPC)?;
-            let handle = next_handle(&mut state.next_group);
-            *slot = SwapGroup { handle, device };
-            Ok::<u32, i32>(handle)
-        })?
-    };
-    if let Err(error) = request.write(36, &handle) {
-        file.with_state(|state| {
-            if let Some(slot) = state
-                .groups
-                .iter_mut()
-                .find(|group| group.handle == handle && group.device == device)
-            {
-                slot.handle = 0;
-            }
-        });
-        return Err(error);
-    }
-    Ok(())
-}
-
-fn free_group(file: &File, request: &Request) -> Status {
-    request.exact(12)?;
-    let [device, handle] = request.read::<[u32; 2]>()?;
-    check(unsafe {
-        nv_rs_nvkms_validate_free_swap_group(request.address, request.size, device, handle)
-    })?;
-    {
-        let _owner = owner_lock();
-        file.with_state(|state| {
-            require_owner(state, file, device)?;
-            let slot = state
-                .groups
-                .iter_mut()
-                .find(|group| group.handle == handle && group.device == device)
-                .ok_or(EINVAL)?;
-            slot.handle = 0;
-            Ok::<(), i32>(())
-        })?;
-    }
-    request.write(8, &0u32)
 }
 
 fn ioctl_request(file: &File, request: &Request) -> Status {
@@ -455,8 +377,7 @@ fn ioctl_request(file: &File, request: &Request) -> Status {
         40 => permissions::grant(file, request),
         41 => permissions::acquire(file, request),
         42 => permissions::revoke(file, request),
-        46 => alloc_group(file, request),
-        47 => free_group(file, request),
+        44..=53 => groups::ioctl(file, request),
         58 => events::notify(file, request),
         65 => {
             request.exact(8)?;
@@ -483,7 +404,6 @@ unsafe extern "C" fn open(_: *mut bindings::inode, file: *mut bindings::file) ->
     }
     unsafe {
         (*(*raw).state.get()).next_device = 1;
-        (*(*raw).state.get()).next_group = 1;
         bindings::__mutex_init(
             (*raw).lock.get(),
             c"nv_rs_modeset_file".as_ptr().cast(),

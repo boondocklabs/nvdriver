@@ -2,7 +2,7 @@
 
 //! Remaining standalone NVKMS control validation and device commands.
 
-use super::{bindings, check, owner_lock, queries, File, Request, Status, EBADF, EINVAL, EOPNOTSUPP};
+use super::{check, owner_lock, queries, File, Request, Status, EINVAL, EOPNOTSUPP};
 
 unsafe extern "C" {
     fn nv_rs_nvkms_validate_set_framelock_attribute(
@@ -38,56 +38,6 @@ unsafe extern "C" {
         device_handle: u32,
         disp_handle: u32,
         head: u32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_register_deferred_request_fifo(
-        address: u64,
-        size: u32,
-        device_handle: u32,
-        surface_handle: u32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_unregister_deferred_request_fifo(
-        address: u64,
-        size: u32,
-        device_handle: u32,
-        fifo_handle: u32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_join_swap_group(
-        address: u64,
-        size: u32,
-        device_handle: u32,
-        swap_group_handle: u32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_leave_swap_group(
-        address: u64,
-        size: u32,
-        device_handle: u32,
-        swap_group_handle: u32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_set_swap_group_clip_list(
-        address: u64,
-        size: u32,
-        device_handle: u32,
-        swap_group_handle: u32,
-        n_clip_rects: u32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_grant_swap_group(
-        address: u64,
-        size: u32,
-        device_handle: u32,
-        swap_group_handle: u32,
-        fd: i32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_acquire_swap_group(
-        address: u64,
-        size: u32,
-        device_handle: u32,
-        fd: i32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_release_swap_group(
-        address: u64,
-        size: u32,
-        device_handle: u32,
-        swap_group_handle: u32,
     ) -> i32;
     fn nv_rs_nvkms_validate_switch_mux(
         address: u64,
@@ -173,31 +123,6 @@ fn mark_device_slot(file: &File, request: &Request) -> Status {
     request.write(8, &0_u32)
 }
 
-fn require_group(file: &File, device: u32, group: u32) -> Status {
-    file.with_state(|state| {
-        if state.device(device).is_some()
-            && state
-                .groups
-                .iter()
-                .any(|entry| entry.device == device && entry.handle == group)
-        {
-            Ok(())
-        } else {
-            Err(EINVAL)
-        }
-    })
-}
-
-fn require_fd(fd: i32) -> Status {
-    // These commands accept any live file descriptor before checking backend support.
-    let file = unsafe { bindings::fget(fd as u32) };
-    if file.is_null() {
-        return Err(EBADF);
-    }
-    unsafe { bindings::fput(file) };
-    Ok(())
-}
-
 fn read_words<const N: usize>(request: &Request) -> Status<[u32; N]> {
     request.read()
 }
@@ -251,59 +176,6 @@ pub(super) fn ioctl(file: &File, request: &Request) -> Status {
             [device_handle, disp_handle, head, _position],
             nv_rs_nvkms_validate_set_layer_position(device_handle, disp_handle, head),
             require_head(file, device_handle, disp_handle, head)
-        ),
-        44 => validate!(
-            12,
-            [device_handle, surface_handle],
-            nv_rs_nvkms_validate_register_deferred_request_fifo(device_handle, surface_handle),
-            require_device(file, device_handle)
-        ),
-        45 => validate!(
-            12,
-            [device_handle, fifo_handle],
-            nv_rs_nvkms_validate_unregister_deferred_request_fifo(device_handle, fifo_handle),
-            require_device(file, device_handle)
-        ),
-        48 => validate!(
-            2568,
-            [device_handle, swap_group_handle],
-            nv_rs_nvkms_validate_join_swap_group(device_handle, swap_group_handle),
-            require_group(file, device_handle, swap_group_handle)
-        ),
-        49 => validate!(
-            1032,
-            [device_handle, swap_group_handle],
-            nv_rs_nvkms_validate_leave_swap_group(device_handle, swap_group_handle),
-            require_group(file, device_handle, swap_group_handle)
-        ),
-        50 => validate!(
-            32,
-            [device_handle, swap_group_handle, n_clip_rects],
-            nv_rs_nvkms_validate_set_swap_group_clip_list(
-                device_handle,
-                swap_group_handle,
-                n_clip_rects
-            ),
-            require_group(file, device_handle, swap_group_handle)
-        ),
-        51 => validate!(
-            16,
-            [device_handle, swap_group_handle, fd],
-            nv_rs_nvkms_validate_grant_swap_group(device_handle, swap_group_handle, fd as i32),
-            require_group(file, device_handle, swap_group_handle)
-                .and_then(|()| require_fd(fd as i32))
-        ),
-        52 => validate!(
-            12,
-            [device_handle, fd],
-            nv_rs_nvkms_validate_acquire_swap_group(device_handle, fd as i32),
-            require_device(file, device_handle).and_then(|()| require_fd(fd as i32))
-        ),
-        53 => validate!(
-            12,
-            [device_handle, swap_group_handle],
-            nv_rs_nvkms_validate_release_swap_group(device_handle, swap_group_handle),
-            require_device(file, device_handle)
         ),
         54 => validate!(
             24,
