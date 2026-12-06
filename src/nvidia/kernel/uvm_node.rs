@@ -12,8 +12,7 @@ use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPa
 use nv_rs_core::uvm::status;
 use nv_rs_core::uvm::va_space::{
     map_external_host_pages, Backend, ChannelInfo, ChannelResource, ChannelStop, Environment,
-    GpuProperties, KernelFile, Protection, RmUserObject, TreeHold, Vma, FILE_CHANNELS,
-    FILE_RANGES,
+    GpuProperties, KernelFile, Protection, RmUserObject, TreeHold, Vma, FILE_CHANNELS, FILE_RANGES,
 };
 use nv_rs_core::uvm::{mmu_v2, mmu_v3};
 
@@ -64,6 +63,8 @@ const EOPNOTSUPP: i32 = -95;
 struct PtPage {
     phys: u64,
     cpu: *mut c_void,
+    /// VRAM-backed tables use BAR1/BAR0 access instead of a CPU pointer.
+    video: bool,
     /// For a directory (levels 0-3): the index in `pages` of the table under each of its
     /// [`SysmemPageTree::child_slots`] slots, 0 for none (index 0 is the root, never a child).
     /// Stock's `uvm_page_directory_t::entries[]` (580.178.04 uvm_mmu.h:166-169), allocated
@@ -80,8 +81,10 @@ fn free_children(children: *mut u32) {
     }
 }
 
-/// Dynamically scaled 5-level GV100 sysmem GPU page-table tree (PDE3 -> PDE2 -> PDE1 -> PDE0 -> 4K PTE). In MMU format
-/// version 3 (`v3`) a PDE4 page is the root.
+/// Dynamically scaled GPU page-table tree (PDE3 -> PDE2 -> PDE1 -> PDE0 -> 4K PTE).
+/// Turing prefers VRAM tables, as stock UVM does; other GPUs and VRAM allocation
+/// failures use coherent system memory. In MMU format version 3 (`v3`) a PDE4
+/// page is the root.
 struct SysmemPageTree {
     active: bool,
     v3: bool,
@@ -134,19 +137,47 @@ impl SysmemPageTree {
             }
             children
         };
-        let mut phys = 0u64;
-        let mut cpu: *mut c_void = ptr::null_mut();
-        if unsafe { nv_rs_uvm_alloc_pt_page_for_dev(self.dev, &mut phys, &mut cpu) } != 0 {
-            free_children(children);
-            return None;
-        }
+        #[cfg(not(nv_rs_edu_guest))]
+        let video_phys = if level == 3 {
+            // Huge-page PDEs are updated on CUDA VRAM alloc/free. Coherent
+            // sysmem avoids a BAR1 FB publication per update while VRAM
+            // 4 KiB PTE leaves retain the fast GPU copy page walk.
+            None
+        } else {
+            crate::gsp_route::turing_gpu(self.gpu_id).and_then(|g| {
+                let phys = g.mem.alloc(PAGE_4K, PAGE_4K)?;
+                g.mem.uvm_pt_dirty = true;
+                Some(phys)
+            })
+        };
+        #[cfg(nv_rs_edu_guest)]
+        let video_phys: Option<u64> = None;
+        let (phys, cpu, video) = if let Some(phys) = video_phys {
+            (phys, ptr::null_mut(), true)
+        } else {
+            let mut phys = 0u64;
+            let mut cpu: *mut c_void = ptr::null_mut();
+            if unsafe { nv_rs_uvm_alloc_pt_page_for_dev(self.dev, &mut phys, &mut cpu) } != 0 {
+                free_children(children);
+                return None;
+            }
+            (phys, cpu, false)
+        };
         let Some(idx) = self.pages.push(PtPage {
             phys,
             cpu,
+            video,
             children,
             level,
         }) else {
-            unsafe { nv_rs_uvm_free_pt_page_for_dev(self.dev, cpu, phys) };
+            if video {
+                #[cfg(not(nv_rs_edu_guest))]
+                if let Some(g) = crate::gsp_route::turing_gpu(self.gpu_id) {
+                    g.mem.free(phys, PAGE_4K);
+                }
+            } else {
+                unsafe { nv_rs_uvm_free_pt_page_for_dev(self.dev, cpu, phys) };
+            }
             free_children(children);
             return None;
         };
@@ -159,6 +190,7 @@ impl SysmemPageTree {
         }
         self.dev = unsafe { nv_rs_uvm_dev_get(gpu_id) };
         self.v3 = v3_tables(gpu_id);
+        self.gpu_id = gpu_id;
         if let Some(root) = self.alloc_page(0) {
             self.token = token;
             self.owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
@@ -167,6 +199,7 @@ impl SysmemPageTree {
             self.active = true;
             true
         } else {
+            self.gpu_id = 0;
             if !self.dev.is_null() {
                 unsafe { nv_rs_uvm_dev_put(self.dev) };
                 self.dev = ptr::null_mut();
@@ -208,18 +241,57 @@ impl SysmemPageTree {
         (if self.v3 { i3 } else { i3 & 3 }, i2, i1, i0, ip)
     }
 
-    fn pde(&self, phys: u64) -> u64 {
+    fn pde(&self, phys: u64, video: bool) -> u64 {
         if self.v3 {
-            mmu_v3::make_single_pde(Some((phys, false)), false)
+            mmu_v3::make_single_pde(Some((phys, video)), false)
         } else {
-            mmu_v2::make_single_pde(phys, false)
+            mmu_v2::make_single_pde(phys, video)
+        }
+    }
+
+    /// Table accesses are serialized by the UVM/RM lock. The VRAM case uses
+    /// the same BAR1 WC/BAR0 writer as the RM's own VRAM page tables.
+    fn write_page64(&self, page: usize, offset: u32, value: u64) {
+        let p = &self.pages.as_slice()[page];
+        if p.video {
+            #[cfg(not(nv_rs_edu_guest))]
+            if let Some(g) = crate::gsp_route::turing_gpu(self.gpu_id) {
+                g.mem.wr64(p.phys + u64::from(offset), value);
+                g.mem.uvm_pt_dirty = true;
+            }
+        } else {
+            unsafe { nv_rs_uvm_write64(p.cpu, offset, value) };
+        }
+    }
+
+    fn read_page64(&self, page: usize, offset: u32) -> u64 {
+        let p = &self.pages.as_slice()[page];
+        if p.video {
+            #[cfg(not(nv_rs_edu_guest))]
+            if let Some(g) = crate::gsp_route::turing_gpu(self.gpu_id) {
+                return g.mem.rd64(p.phys + u64::from(offset));
+            }
+            0
+        } else {
+            unsafe {
+                p.cpu
+                    .cast::<u8>()
+                    .add(offset as usize)
+                    .cast::<u64>()
+                    .read_volatile()
+            }
         }
     }
 
     fn destroy(&mut self) {
         let dev = self.dev;
         for page in self.pages.iter() {
-            if !page.cpu.is_null() {
+            if page.video {
+                #[cfg(not(nv_rs_edu_guest))]
+                if let Some(g) = crate::gsp_route::turing_gpu(self.gpu_id) {
+                    g.mem.free(page.phys, PAGE_4K);
+                }
+            } else if !page.cpu.is_null() {
                 unsafe { nv_rs_uvm_free_pt_page_for_dev(dev, page.cpu, page.phys) };
             }
             free_children(page.children);
@@ -285,20 +357,18 @@ impl SysmemPageTree {
         }
         let slice = self.pages.as_slice();
         let child_phys = slice[child].phys;
-        let parent_cpu = slice[parent].cpu;
+        let child_video = slice[child].video;
         if level == 4 {
             // PDE0 entries are 16 bytes: low 8 B has IS_PDE (bit 0 = 0 for PDE),
             // upper 8 B points to the 4K PTE table. Clear low 8 B in case a 2M PTE
             // previously lived in this slot.
-            let pde = self.pde(child_phys); // the small half is laid out as a single PDE
+            let pde = self.pde(child_phys, child_video); // the small half is laid out as a single PDE
             let slot_off = u32::from(slot) * 16;
-            unsafe {
-                nv_rs_uvm_write64(parent_cpu, slot_off, 0);
-                nv_rs_uvm_write64(parent_cpu, slot_off + 8, pde);
-            }
+            self.write_page64(parent, slot_off, 0);
+            self.write_page64(parent, slot_off + 8, pde);
         } else {
-            let pde = self.pde(child_phys);
-            unsafe { nv_rs_uvm_write64(parent_cpu, u32::from(slot) * 8, pde) };
+            let pde = self.pde(child_phys, child_video);
+            self.write_page64(parent, u32::from(slot) * 8, pde);
         }
         Some(child)
     }
@@ -327,13 +397,10 @@ impl SysmemPageTree {
             return HugeMapResult::HasSubtable;
         }
         let slot_off = u32::from(i0) * 16;
-        let p0_cpu = self.pages.as_slice()[p0].cpu;
         #[cfg(not(nv_rs_edu_guest))]
         let pte = crate::gsp_route::ga10x_kind(self.gpu_id, pte);
-        unsafe {
-            nv_rs_uvm_write64(p0_cpu, slot_off, pte);
-            nv_rs_uvm_write64(p0_cpu, slot_off + 8, 0);
-        }
+        self.write_page64(p0, slot_off, pte);
+        self.write_page64(p0, slot_off + 8, 0);
         HugeMapResult::Mapped
     }
 
@@ -357,10 +424,9 @@ impl SysmemPageTree {
         let Some(pt) = self.find_or_alloc_child(p0, i0, 4) else {
             return false;
         };
-        let pt_cpu = self.pages.as_slice()[pt].cpu;
         #[cfg(not(nv_rs_edu_guest))]
         let pte = crate::gsp_route::ga10x_kind(self.gpu_id, pte);
-        unsafe { nv_rs_uvm_write64(pt_cpu, u32::from(ip) * 8, pte) };
+        self.write_page64(pt, u32::from(ip) * 8, pte);
         true
     }
 
@@ -412,17 +478,8 @@ impl SysmemPageTree {
         if self.find_child(p0, i0).is_some() {
             return true;
         }
-        let parent_cpu = self.pages.as_slice()[p0].cpu;
         let slot = usize::from(i0) * 16;
-        // SAFETY: the parent is a live coherent page, and its dual-PDE slot
-        // is aligned. The RM/UVM mutex excludes concurrent CPU writers.
-        let entry = unsafe {
-            parent_cpu
-                .cast::<u8>()
-                .add(slot)
-                .cast::<u64>()
-                .read_volatile()
-        };
+        let entry = self.read_page64(p0, slot as u32);
         entry & mmu_v2::PTE_VALID_TRUE == 0
     }
 
@@ -435,8 +492,7 @@ impl SysmemPageTree {
             if let Some(p1) = self.find_child(p2, i2) {
                 if let Some(p0) = self.find_child(p1, i1) {
                     if let Some(pt) = self.find_child(p0, i0) {
-                        let pt_cpu = self.pages.as_slice()[pt].cpu;
-                        unsafe { nv_rs_uvm_write64(pt_cpu, u32::from(ip) * 8, 0) };
+                        self.write_page64(pt, u32::from(ip) * 8, 0);
                     }
                 }
             }
@@ -447,7 +503,6 @@ impl SysmemPageTree {
         if !self.active {
             return;
         }
-        let slice = self.pages.as_slice();
         let mut cur = 0u64;
         while cur < length {
             let va = base + cur;
@@ -457,17 +512,13 @@ impl SysmemPageTree {
                     if let Some(p1) = self.find_child(p2, i2) {
                         if let Some(p0) = self.find_child(p1, i1) {
                             if let Some(pt) = self.find_child(p0, i0) {
-                                let pt_cpu = slice[pt].cpu;
                                 for ip in 0..512u32 {
-                                    unsafe { nv_rs_uvm_write64(pt_cpu, ip * 8, 0) };
+                                    self.write_page64(pt, ip * 8, 0);
                                 }
                             } else {
                                 let slot_off = u32::from(i0) * 16;
-                                let p0_cpu = slice[p0].cpu;
-                                unsafe {
-                                    nv_rs_uvm_write64(p0_cpu, slot_off, 0);
-                                    nv_rs_uvm_write64(p0_cpu, slot_off + 8, 0);
-                                }
+                                self.write_page64(p0, slot_off, 0);
+                                self.write_page64(p0, slot_off + 8, 0);
                             }
                         }
                     }
@@ -507,7 +558,8 @@ fn flush_external_tlb(gpu: u32, root: u64) -> Result<(), Unavailable> {
     if let Some(owner) = crate::gsp_route::turing_gpu(gpu) {
         return owner
             .mem
-            .tlb_invalidate_system()
+            .publish_uvm_pt()
+            .and_then(|()| owner.mem.tlb_invalidate_system())
             .map_err(|_| Unavailable("external TLB invalidate timed out"));
     }
     unsafe { rmapi_node::flush_gpu_tlb(gpu, root) };
@@ -916,15 +968,35 @@ impl Backend for KernelUvmBackend {
         if tree.root_phys == 0 {
             return Ok(status::INVALID_STATE);
         }
+        let root_video = tree.pages.as_slice()[0].video;
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(g) = crate::gsp_route::turing_gpu(tree.gpu_id) {
+            if g.mem.publish_uvm_pt().is_err() {
+                return Ok(status::INVALID_STATE);
+            }
+        }
         let client = (gpu_va_space >> 32) as u32;
         let handle = gpu_va_space as u32;
-        Ok(unsafe { rmapi_node::set_vaspace_page_directory(client, handle, Some(tree.root_phys)) })
+        Ok(unsafe {
+            rmapi_node::set_vaspace_page_directory_full(
+                client,
+                handle,
+                Some(tree.root_phys),
+                512,
+                !root_video,
+            )
+        })
     }
 
     fn destroy_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
         let client = (gpu_va_space >> 32) as u32;
         let handle = gpu_va_space as u32;
-        let st = unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None) };
+        let root_video = find_tree(gpu_va_space)
+            .and_then(|tree| tree.pages.as_slice().first())
+            .is_some_and(|root| root.video);
+        let st = unsafe {
+            rmapi_node::set_vaspace_page_directory_full(client, handle, None, 512, !root_video)
+        };
         // When UNSET fails on any build (not only GA10x), GPU channels or deferred
         // `vma_closed` drains may still rely on this tree to flush pending translations
         // before freeing host backing pages — keep the tree (leak, never UAF/reuse).

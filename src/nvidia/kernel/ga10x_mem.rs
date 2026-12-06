@@ -146,6 +146,9 @@ pub(crate) struct Ga10xMem {
     pub bar1_mapped: u64,
     /// True when `[int_floor, int_top)` is write-combining mapped through BAR1 (`nv_rs_pci_bar1_wc_*`).
     pt_wc: bool,
+    /// UVM has written VRAM page tables since their last FB publication.
+    /// Keep RM's unrelated TLB invalidates free of an extra FB flush.
+    pub uvm_pt_dirty: bool,
     /// Where the doorbell page is in BAR1 (MMU format version 3), 0 = nowhere.
     pub bar1_doorbell: u64,
     /// A TU10x / TU11x or a GB20x GPU: its engines are exposed by NVIDIA's rule (`gsp_split_turing`), not by the RTX 3090's
@@ -296,6 +299,17 @@ impl Ga10xMem {
             }
         }
         Err(ETIMEDOUT)
+    }
+
+    /// Publish CPU BAR1/BAR0 writes to UVM's VRAM page tables before an MMU
+    /// invalidate or the initial page-directory bind. A successful earlier
+    /// publication remains valid even if the following invalidate times out.
+    pub fn publish_uvm_pt(&mut self) -> Result<(), i32> {
+        if self.uvm_pt_dirty {
+            self.fb_flush()?;
+            self.uvm_pt_dirty = false;
+        }
+        Ok(())
     }
 
     /// Turing's system-memory eviction writes back dirty lines before invalidating

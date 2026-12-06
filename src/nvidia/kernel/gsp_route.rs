@@ -5882,7 +5882,13 @@ pub(crate) fn turing_gpu(gpu: u32) -> Option<&'static mut ga10x::Ga10xGpu> {
 /// TLB invalidate of a GA10x GPU (all PDBs). `None`: not one; `Some(false)`: the invalidate timed out.
 pub(crate) fn ga10x_flush(gpu: u32) -> Option<bool> {
     let g = ga10x::get(gpu)?;
-    let ok = g.mem.tlb_invalidate(0).is_ok();
+    // Drain UVM's BAR1 WC table writes only when they occurred since the last
+    // publication; RM's unrelated TLB invalidates need no extra FB flush.
+    let ok = g
+        .mem
+        .publish_uvm_pt()
+        .and_then(|()| g.mem.tlb_invalidate(0))
+        .is_ok();
     if !ok {
         crate::ga10x_gsp::error(g.pci, b"TLB invalidate timed out\0", 0, 0, 0, 0);
     }
@@ -5893,7 +5899,11 @@ pub(crate) fn ga10x_flush(gpu: u32) -> Option<bool> {
 /// pure GSP-RM or mixed Pre-GSP + GSP-RM hosts, #127).
 pub(crate) fn ga10x_flush_all() {
     ga10x::each_active(|g| {
-        if g.mem.tlb_invalidate(0).is_err() {
+        if g.mem
+            .publish_uvm_pt()
+            .and_then(|()| g.mem.tlb_invalidate(0))
+            .is_err()
+        {
             crate::ga10x_gsp::error(g.pci, b"TLB invalidate timed out\0", 0, 0, 0, 0);
         }
     });
