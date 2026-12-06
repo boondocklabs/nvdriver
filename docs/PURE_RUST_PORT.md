@@ -261,8 +261,7 @@ supported x86-64 and ARM64 kernels.
 On Rust kernels with DWARF-based module versioning, both bridges use their
 Rust implementations and derive export CRCs from the stock C ABI headers.
 An x86-64 QEMU guest loaded both bridges and two consumer modules built
-against the original bridge CRCs, covering all 83 exports. The original C
-bridge implementations remain available for legacy kernel toolchains.
+against the original bridge CRCs, covering all 83 exports.
 
 The peermem companion now builds as a native Rust kernel module on the Rust 1.100 kernel. Its two exported BAR1 symbols and load-time peer_mem_enable parameter are retained. Linux 7.3 Rust module parameters have permission 0, so the previous read-only sysfs parameter (0444) is not exposed.
 
@@ -403,8 +402,8 @@ active. Rust and Clang emitted matching type IDs for the
 ARM64 build. An ARM64 QEMU guest with static shadow call stacks also
 loaded the Rust bridge, exercised all seven callbacks, and unloaded it.
 Kbuild derives the stock `nvidia_get_rm_ops` CRC from the ABI
-declarations with genksyms or gendwarfksyms. Configurations outside the
-native and freestanding Rust build paths still select the C bridge.
+declarations with genksyms or gendwarfksyms. The modeset build requires
+a recognized kernel export format and instrumentation configuration.
 
 On big-endian ARM64, the freestanding modeset and UVM bridges use
 `aarch64_be-unknown-none-softfloat`. Kbuild compiles `core` and
@@ -639,9 +638,11 @@ deferred UVM polling, and unloaded the modules.
 
 ## Retained C sources
 
-The remaining driver C sources are `kernel-open/modeset_bridge/modeset_bridge.c`
-and `kernel-open/uvm_bridge/uvm_bridge.c`. Kbuild selects them for
-compatibility configurations outside the Rust paths described above.
+The modeset compatibility module builds exclusively from Rust. The
+historical `kernel-open/modeset_bridge/modeset_bridge.c` is available at
+`f8c5c44a` for comparisons. The remaining driver C source is
+`kernel-open/uvm_bridge/uvm_bridge.c`, which Kbuild selects for UVM
+configurations outside the Rust paths described above.
 When freestanding Rust owns the GPU and resource paths, it also owns
 module initialization, worker cancellation, resource cleanup, and the
 `debug_trace` parameter. If the kernel still needs the C VMA helper,

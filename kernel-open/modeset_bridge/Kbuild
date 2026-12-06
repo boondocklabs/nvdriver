@@ -49,4 +49,8 @@ endif
 include $(src)/../bridge_freestanding.mk
 endif
 endif
-nvidia_rs_modeset_bridge-y ?= modeset_bridge.o
+ifndef nvidia_rs_modeset_bridge-y
+nvidia_rs_modeset_bridge-y := modeset_bridge_native.o
+$(obj)/modeset_bridge_native.o: FORCE
+	$(error The Rust modeset bridge requires a supported kernel export format and instrumentation)
+endif
