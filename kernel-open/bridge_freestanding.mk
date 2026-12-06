@@ -92,7 +92,11 @@ NV_RS_BRIDGE_FLAGS += $(if $(filter y,$(CONFIG_ARM64_64K_PAGES)),--cfg nv_rs_bri
 NV_RS_BRIDGE_FLAGS += $(if $(filter y,$(CONFIG_CFI_PERMISSIVE)),--cfg nv_rs_bridge_cfi_permissive)
 NV_RS_BRIDGE_FLAGS += $(if $(filter y,$(CONFIG_ARM64_PTR_AUTH_KERNEL)),--cfg nv_rs_bridge_cfi_pac)
 NV_RS_BRIDGE_FLAGS += $(if $(filter y,$(CONFIG_ARM64_BTI_KERNEL)),--cfg nv_rs_bridge_cfi_bti)
+ifeq ($(CONFIG_DYNAMIC_SCS),y)
+NV_RS_BRIDGE_FLAGS += --cfg nv_rs_bridge_cfi_dynamic_scs
+else
 NV_RS_BRIDGE_FLAGS += $(if $(filter y,$(CONFIG_SHADOW_CALL_STACK)),--cfg nv_rs_bridge_cfi_scs)
+endif
 NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|__ubsan_handle_cfi_check_fail$(if $(filter y,$(CONFIG_CFI_PERMISSIVE)),,_abort)
 # The module has no compiler-instrumented outgoing calls. The UVM
 # trampoline is the sole indirect branch, after the kernel type check.

@@ -441,8 +441,17 @@ identification and static shadow call stacks enabled together. Both
 bridges unloaded cleanly, and separate guest runs rejected wrong
 incoming types and wrong outgoing ISR signatures. The UVM trampoline
 preserves the signed return address and the shadow stack around the
-kernel's check and ISR call. Other legacy CFI configurations, including
-dynamic shadow call stacks, still select C.
+kernel's check and ISR call.
+
+Android 5.15 ARM64 can use cross-DSO CFI with dynamic shadow call stacks.
+The Rust UVM trampoline describes its return-address signing and
+authentication in unwind records so the module loader can patch both
+instructions into shadow-stack operations. Acer guests built from
+`android14-5.15.189_r00` checked the loaded trampoline in PAC and
+shadow-stack modes, exercised the seven modeset callbacks and 81 UVM
+export types, and unloaded both bridges. With module versioning enabled,
+both bridges matched all 82 C export CRCs. The enforcing guest rejected
+an incoming UVM type mismatch and a wrong ISR signature in separate boots.
 
 The freestanding UVM bridge initializes Linux RT mutexes using the split
 API on 7.3 and the base mutex plus lock-class initializer on 6.12. Acer

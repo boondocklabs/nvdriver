@@ -65,9 +65,16 @@ global_asm!(
     ".global nv_rs_uvm_legacy_call_isr",
     ".type nv_rs_uvm_legacy_call_isr,%function",
     "nv_rs_uvm_legacy_call_isr:",
+    ".if {dynamic_scs}",
+    ".cfi_startproc",
+    ".endif",
     // PACIASP also supplies a BTI call landing pad when PAC is enabled.
     ".if {pac}",
     "hint #25", // paciasp
+    // The dynamic patcher replaces the instruction before this DWARF row.
+    ".if {dynamic_scs}",
+    ".cfi_negate_ra_state",
+    ".endif",
     ".elseif {bti}",
     "hint #34", // bti c
     ".endif",
@@ -75,8 +82,17 @@ global_asm!(
     "str x30, [x18], #8",
     ".endif",
     "stp x29, x30, [sp, #-32]!",
+    ".if {dynamic_scs}",
+    ".cfi_def_cfa_offset 32",
+    ".cfi_offset x29, -32",
+    ".cfi_offset x30, -24",
+    ".endif",
     "mov x29, sp",
     "stp x19, x20, [sp, #16]",
+    ".if {dynamic_scs}",
+    ".cfi_offset x19, -16",
+    ".cfi_offset x20, -8",
+    ".endif",
     "mov x19, x0",
     "mov x20, x1",
     "movz x0, #({type_id} & 0xffff)",
@@ -90,7 +106,16 @@ global_asm!(
     "mov x0, x20",
     "blr x19",
     "ldp x19, x20, [sp, #16]",
+    ".if {dynamic_scs}",
+    ".cfi_restore x19",
+    ".cfi_restore x20",
+    ".endif",
     "ldp x29, x30, [sp], #32",
+    ".if {dynamic_scs}",
+    ".cfi_def_cfa_offset 0",
+    ".cfi_restore x29",
+    ".cfi_restore x30",
+    ".endif",
     // Restore the shadow copy of LR, then authenticate it using the
     // restored SP. This matches Clang's combined PAC and static SCS.
     ".if {scs}",
@@ -98,8 +123,14 @@ global_asm!(
     ".endif",
     ".if {pac}",
     "hint #29", // autiasp
+    ".if {dynamic_scs}",
+    ".cfi_negate_ra_state",
+    ".endif",
     ".endif",
     "ret",
+    ".if {dynamic_scs}",
+    ".cfi_endproc",
+    ".endif",
     ".size nv_rs_uvm_legacy_call_isr, . - nv_rs_uvm_legacy_call_isr",
     ".popsection",
     type_id = const ISR_TYPE_ID,
@@ -107,6 +138,7 @@ global_asm!(
     pac = const (cfg!(nv_rs_bridge_cfi_pac) as u8),
     bti = const (cfg!(nv_rs_bridge_cfi_bti) as u8),
     scs = const (cfg!(nv_rs_bridge_cfi_scs) as u8),
+    dynamic_scs = const (cfg!(nv_rs_bridge_cfi_dynamic_scs) as u8),
 );
 
 unsafe extern "C" {
