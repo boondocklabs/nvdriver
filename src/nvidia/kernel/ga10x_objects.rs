@@ -2093,7 +2093,7 @@ pub(crate) fn bind_channel(
 
 /// Controls whose answer NVIDIA's kernel side shapes from GSP-RM's: `NV2080_CTRL_CMD_GPU_GET_ENGINES_V2`
 /// (0x20800170: only the engines it exposes) and `NV2080_CTRL_CMD_CE_GET_ALL_CAPS` (0x20802a0a: the exposed CEs
-/// present, the first two non-GR CEs given SYSMEM_READ and SYSMEM_WRITE).
+/// present; except TU106, the first two non-GR CEs gain SYSMEM_READ and SYSMEM_WRITE).
 #[inline(never)]
 pub(crate) fn kernel_view(g: &mut Ga10xGpu, cmd: u32, p: &mut [u8]) {
     if g.mem.info.engine_caps[0] == 0 {
@@ -2133,11 +2133,19 @@ pub(crate) fn kernel_view(g: &mut Ga10xGpu, cmd: u32, p: &mut [u8]) {
                 }
             }
         }
-        if let Some(i) = rd {
-            p[2 * i] |= 0x04; // SYSMEM_READ
-        }
-        if let Some(i) = wr {
-            p[2 * i] |= 0x08; // SYSMEM_WRITE
+        // The stock 580.178.04 TU106 control reply leaves CE2/CE3 at 0x03e0.
+        // GSP-RM already supplied their caps; assigning read/write roles here
+        // changes the capability answer observed by CUDA.
+        if !(g.boot_id().arch_family()
+            == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing)
+            && g.boot_id().implementation == 6)
+        {
+            if let Some(i) = rd {
+                p[2 * i] |= 0x04; // SYSMEM_READ
+            }
+            if let Some(i) = wr {
+                p[2 * i] |= 0x08; // SYSMEM_WRITE
+            }
         }
         let _ = fw::wr64(p, 0x80, present);
     }

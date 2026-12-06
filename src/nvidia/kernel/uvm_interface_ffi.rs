@@ -69,7 +69,7 @@ unsafe fn iface_mut() -> &'static mut UvmInterfaceRegistry {
     unsafe { &mut *ptr::addr_of_mut!(UVM_IFACE) }
 }
 
-/// Registers a live GV100 Tesla V100 GPU UUID (16 GiB or 32 GiB) in the RM↔UVM interface table.
+/// Registers a live GPU UUID and hardware architecture in the RM↔UVM interface table.
 ///
 /// The platform info's `dma_addressable_limit` follows the GPU's recorded DMA width
 /// (`nv_rs_rmapi_gpu_dma_bits`), not a fixed 47 bits.
@@ -85,6 +85,7 @@ pub(crate) unsafe fn register_live_gv100(
     uuid: [u8; 16],
     pci_device_id: u32,
     fb_size_bytes: u64,
+    arch: [u32; 3],
     pci_dev_cookie: usize,
     bar0_vaddr: usize,
     fault_ring_cpu: usize,
@@ -92,6 +93,11 @@ pub(crate) unsafe fn register_live_gv100(
 ) {
     unsafe {
         let mut desc = UvmGpuDescriptor::tesla_v100(uuid, pci_device_id, fb_size_bytes);
+        if let Some(family) = nv_rs_core::gpu::chip_arch::ArchFamily::from_boot42_arch(arch[0] >> 4) {
+            desc.family = family;
+            desc.gpu_arch = arch[0];
+            desc.gpu_implementation = arch[1];
+        }
         desc.gpu_id = gpu_id;
         desc.pci_dev_cookie = pci_dev_cookie;
         desc.bar0_vaddr = bar0_vaddr;

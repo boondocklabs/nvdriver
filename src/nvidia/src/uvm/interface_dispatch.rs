@@ -1100,14 +1100,20 @@ impl UvmInterfaceRegistry {
             | ArchFamily::Blackwell2
             | ArchFamily::Rubin => 10,
         };
+        // Stock 580.178.04 TU106 reports shared GR CEs 0/1, no dedicated
+        // fast-sysmem role, and PCE masks [1, 1, 4, 8, 2] in UVM procfs.
+        let tu106 = g.family == ArchFamily::Turing && g.gpu_implementation == 6;
         let mut idx = 0usize;
         while idx < caps.copy_engine_caps.len() {
             if idx < num_ces {
                 let mut flags = ce_cap_bits::SUPPORTED | ce_cap_bits::SYSMEM | ce_cap_bits::P2P;
                 if idx < 2 {
                     flags |= ce_cap_bits::GRCE;
+                    if tu106 {
+                        flags |= ce_cap_bits::SHARED;
+                    }
                 }
-                if idx == 2 {
+                if idx == 2 && !tu106 {
                     flags |= ce_cap_bits::SYSMEM_READ | ce_cap_bits::SYSMEM_WRITE;
                 }
                 if idx >= 3
@@ -1126,7 +1132,11 @@ impl UvmInterfaceRegistry {
                 }
                 caps.copy_engine_caps[idx] = UvmGpuCopyEngineCaps {
                     flags,
-                    ce_pce_mask: 1u32 << (idx & 31),
+                    ce_pce_mask: if tu106 {
+                        [1, 1, 4, 8, 2][idx]
+                    } else {
+                        1u32 << (idx & 31)
+                    },
                 };
             } else {
                 caps.copy_engine_caps[idx] = UvmGpuCopyEngineCaps {
@@ -2621,6 +2631,33 @@ mod tests {
         assert_eq!(reg.query_caps(d0), Err(NV_ERR_INVALID_OBJECT_HANDLE));
         reg.deregister_uvm_ops();
         assert!(!reg.uvm_callbacks_registered());
+    }
+
+    #[test]
+    fn tu106_copy_engine_caps_match_stock_580_procfs() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x6au8; 16];
+        let mut desc = UvmGpuDescriptor::tesla_v100_32gb(uuid);
+        desc.family = ArchFamily::Turing;
+        desc.gpu_arch = 0x160;
+        desc.gpu_implementation = 6;
+        reg.add_probed_gpu(desc).unwrap();
+        let (session, _) = reg.session_create().unwrap();
+        let device = reg.device_create(session, &uuid).unwrap();
+        let caps = reg.query_copy_engines_caps(device).unwrap();
+        let common = ce_cap_bits::SUPPORTED | ce_cap_bits::SYSMEM | ce_cap_bits::P2P;
+        for (i, &mask) in [1, 1, 4, 8, 2].iter().enumerate() {
+            let flags = common
+                | if i < 2 {
+                    ce_cap_bits::GRCE | ce_cap_bits::SHARED
+                } else {
+                    0
+                };
+            assert_eq!(caps.copy_engine_caps[i].flags, flags);
+            assert_eq!(caps.copy_engine_caps[i].ce_pce_mask, mask);
+        }
+        assert_eq!(caps.copy_engine_caps[5].flags, 0);
+        assert_eq!(caps.copy_engine_caps[5].ce_pce_mask, 0);
     }
 
     #[test]

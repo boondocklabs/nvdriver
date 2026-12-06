@@ -1955,6 +1955,7 @@ pub(crate) unsafe fn activate_runtime(
                 uuid,
                 f.pci_device_id,
                 clamped_vram,
+                f.arch(),
                 nv_rs_pci_pdev(pci) as usize,
                 bar0_mapped as usize,
                 fault_ring_cpu,
@@ -2155,6 +2156,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
         let mut legacy_uuid = [0u8; 16];
         let mut legacy_pci_dev_id = 0u32;
+        let mut legacy_arch = [0u32; 3];
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
             let rd = |off: u64| -> u32 {
                 let mut v = 0u32;
@@ -2192,6 +2194,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             populate_live_inforom(pci, &mut facts.props);
             legacy_uuid = facts.uuid;
             legacy_pci_dev_id = facts.pci_device_id;
+            legacy_arch = facts.arch();
         }
         if let Some(instance) = node.gpus.instance_of(gpu_id) {
             node.cache.flush(instance as u8);
@@ -2201,6 +2204,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             legacy_uuid,
             legacy_pci_dev_id,
             total_vram,
+            legacy_arch,
             0,
             0,
             0,
