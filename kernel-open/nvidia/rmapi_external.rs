@@ -37,6 +37,7 @@ unsafe extern "C" {
     fn nv_rs_alloc_reg_can_admit(
         count: u64,
         pinned: bool,
+        pool_reuse: bool,
         pool: u64,
         total: u64,
         scoped: u64,
@@ -44,6 +45,8 @@ unsafe extern "C" {
     fn nv_rs_alloc_reg_insert(
         alloc: *mut Allocation,
         count: u64,
+        charge: u64,
+        map_charge: u64,
         pinned: bool,
         token: *mut u64,
     ) -> bool;
@@ -186,6 +189,7 @@ unsafe extern "C" fn nv_rs_rmapi_register_external_sgt(
             nv_rs_alloc_reg_can_admit(
                 count,
                 true,
+                false,
                 pool,
                 nv_rs_rmapi_total_max_pages(),
                 nv_rs_rmapi_memory_max_pages(),
@@ -234,7 +238,7 @@ unsafe extern "C" fn nv_rs_rmapi_register_external_sgt(
         let mut token = 0;
         {
             let _lock = AllocLock::lock();
-            if !nv_rs_alloc_reg_insert(alloc, count, true, &mut token) {
+            if !nv_rs_alloc_reg_insert(alloc, count, count, 0, true, &mut token) {
                 b::kvfree(alloc.cast());
                 b::kvfree(external.cast());
                 return ENOMEM;

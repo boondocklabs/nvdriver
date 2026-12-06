@@ -50,7 +50,7 @@ unsafe extern "C" {
     #[cfg(CONFIG_PROC_FS)]
     fn nv_rs_proc_exit();
     fn nv_rs_alloc_reg_total_pages() -> u64;
-    fn nv_rs_alloc_reg_pop_any() -> *mut Allocation;
+    fn nv_rs_alloc_reg_pop_any(charge: *mut u64) -> *mut Allocation;
     fn nv_rs_alloc_reg_release_storage();
     fn nv_rs_rmapi_pool_exit();
     fn nv_rs_rmapi_kvalloc_count() -> i64;
@@ -225,11 +225,12 @@ unsafe fn drain_allocations() {
             b::_printk(c"\x013nvidia_rs: rmapi memory: %llu pages still allocated at node exit\n".as_ptr().cast(), leaked);
         }
         loop {
-            let allocation = nv_rs_alloc_reg_pop_any();
+            let mut charge = 0;
+            let allocation = nv_rs_alloc_reg_pop_any(&mut charge);
             if allocation.is_null() {
                 break;
             }
-            nv_rs_rmapi_alloc_destroy(allocation);
+            nv_rs_rmapi_alloc_destroy(allocation, charge);
         }
         nv_rs_alloc_reg_release_storage();
     }

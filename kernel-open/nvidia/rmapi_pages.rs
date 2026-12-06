@@ -25,9 +25,9 @@ unsafe extern "C" {
     fn nv_rs_sysmem_pool_release_storage();
     fn nv_rs_rmapi_total_max_pages() -> u64;
     fn nv_rs_rmapi_memory_max_pages() -> u64;
-    fn nv_rs_alloc_reg_can_admit(count: u64, pinned: bool, pool: u64, total: u64, scoped: u64) -> bool;
-    fn nv_rs_alloc_reg_insert(allocation: *mut Allocation, count: u64, pinned: bool, token: *mut u64) -> bool;
-    fn nv_rs_alloc_reg_mark_freed_and_put(token: u64, allocation: *mut *mut Allocation) -> bool;
+    fn nv_rs_alloc_reg_can_admit(count: u64, pinned: bool, pool_reuse: bool, pool: u64, total: u64, scoped: u64) -> bool;
+    fn nv_rs_alloc_reg_insert(allocation: *mut Allocation, count: u64, charge: u64, map_charge: u64, pinned: bool, token: *mut u64) -> bool;
+    fn nv_rs_alloc_reg_mark_freed_and_put(token: u64, allocation: *mut *mut Allocation, charge: *mut u64) -> bool;
     fn nv_rs_sysmem_make_uncached(pages: *mut *mut b::page, count: u64) -> i32;
     fn nv_rs_sysmem_may_release(pages: *mut *mut b::page, count: u64, uncached: bool) -> bool;
     #[cfg(target_arch = "x86_64")]
@@ -267,7 +267,7 @@ unsafe extern "C" fn nv_rs_rmapi_os_alloc_pages(
         {
             let _lock = AllocLock::lock();
             if !nv_rs_alloc_reg_can_admit(
-                count, false, pool, nv_rs_rmapi_total_max_pages(), nv_rs_rmapi_memory_max_pages(),
+                count, false, true, pool, nv_rs_rmapi_total_max_pages(), nv_rs_rmapi_memory_max_pages(),
             ) {
                 return Err(NO_MEMORY);
             }
@@ -292,7 +292,7 @@ unsafe extern "C" fn nv_rs_rmapi_os_alloc_pages(
         let mut token = 0;
         let inserted = {
             let _lock = AllocLock::lock();
-            nv_rs_alloc_reg_insert(raw, count, false, &mut token)
+            nv_rs_alloc_reg_insert(raw, count, count, 0, false, &mut token)
         };
         if !inserted {
             if !nv_rs_sysmem_may_release(allocation.pages(), count, (*raw).kernel_uc) {
@@ -311,9 +311,10 @@ unsafe extern "C" fn nv_rs_rmapi_os_alloc_pages(
 #[no_mangle]
 extern "C" fn nv_rs_rmapi_os_free_pages(token: u64) {
     let mut allocation = ptr::null_mut();
+    let mut charge = 0;
     let destroy = {
         let _lock = AllocLock::lock();
-        unsafe { nv_rs_alloc_reg_mark_freed_and_put(token, &mut allocation) }
+        unsafe { nv_rs_alloc_reg_mark_freed_and_put(token, &mut allocation, &mut charge) }
     };
     if allocation.is_null() {
         return;
@@ -321,7 +322,7 @@ extern "C" fn nv_rs_rmapi_os_free_pages(token: u64) {
     unsafe {
         nv_rs_rmapi_alloc_unmap(allocation);
         if destroy {
-            nv_rs_rmapi_alloc_destroy(allocation);
+            nv_rs_rmapi_alloc_destroy(allocation, charge);
         }
     }
 }

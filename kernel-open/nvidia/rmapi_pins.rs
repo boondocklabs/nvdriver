@@ -25,10 +25,11 @@ unsafe extern "C" {
     fn nv_rs_sysmem_pool_len() -> u64;
     fn nv_rs_rmapi_total_max_pages() -> u64;
     fn nv_rs_rmapi_memory_max_pages() -> u64;
-    fn nv_rs_alloc_reg_can_admit(count: u64, pinned: bool, pool: u64, total: u64, scoped: u64) -> bool;
-    fn nv_rs_alloc_reg_insert(allocation: *mut Allocation, count: u64, pinned: bool, token: *mut u64) -> bool;
-    fn nv_rs_alloc_reg_mark_freed_and_put(token: u64, allocation: *mut *mut Allocation) -> bool;
-    fn nv_rs_alloc_reg_put_ptr(allocation: *mut c_void) -> bool;
+    fn nv_rs_alloc_reg_can_admit(count: u64, pinned: bool, pool_reuse: bool, pool: u64, total: u64, scoped: u64) -> bool;
+    fn nv_rs_alloc_reg_insert(allocation: *mut Allocation, count: u64, charge: u64, map_charge: u64, pinned: bool, token: *mut u64) -> bool;
+    fn nv_rs_alloc_reg_mark_freed_and_put(token: u64, allocation: *mut *mut Allocation, charge: *mut u64) -> bool;
+    fn nv_rs_alloc_reg_put_ptr(allocation: *mut c_void, charge: *mut u64) -> bool;
+    fn nv_rs_alloc_reg_release_charge(charge: u64, pinned: bool);
     fn nv_rs_alloc_reg_retain_ptr(allocation: *mut c_void) -> bool;
     fn nv_rs_sysmem_may_release(pages: *mut *mut b::page, count: u64, uncached: bool) -> bool;
     fn nv_rs_pinned_area_bytes(start: u64, end: u64, vma_start: u64, vma_end: u64) -> u64;
@@ -230,12 +231,15 @@ unsafe fn put_sources(allocation: *mut Allocation) {
 }
 
 #[no_mangle]
-pub(super) unsafe extern "C" fn nv_rs_rmapi_alloc_destroy(allocation: *mut Allocation) {
+pub(super) unsafe extern "C" fn nv_rs_rmapi_alloc_destroy(allocation: *mut Allocation, charge: u64) {
     unsafe {
+        let user_pinned = (*allocation).user_pinned;
         let external = (*allocation).external;
         if !external.is_null() {
             b::kvfree(allocation.cast());
             super::rmapi_external::destroy(external);
+            let _lock = AllocLock::lock();
+            nv_rs_alloc_reg_release_charge(charge, user_pinned);
             return;
         }
         nv_rs_rmapi_alloc_unmap_dma(allocation.cast());
@@ -260,29 +264,33 @@ pub(super) unsafe extern "C" fn nv_rs_rmapi_alloc_destroy(allocation: *mut Alloc
             log_uncached_leak(count);
         }
         b::kvfree(allocation.cast());
+        let _lock = AllocLock::lock();
+        nv_rs_alloc_reg_release_charge(charge, user_pinned);
     }
 }
 
 #[no_mangle]
 unsafe extern "C" fn nv_rs_rmapi_alloc_put(allocation: *mut c_void) {
+    let mut charge = 0;
     let destroy = {
         let _lock = AllocLock::lock();
-        unsafe { nv_rs_alloc_reg_put_ptr(allocation) }
+        unsafe { nv_rs_alloc_reg_put_ptr(allocation, &mut charge) }
     };
     if destroy {
-        unsafe { nv_rs_rmapi_alloc_destroy(allocation.cast()) };
+        unsafe { nv_rs_rmapi_alloc_destroy(allocation.cast(), charge) };
     }
 }
 
 #[no_mangle]
 extern "C" fn nv_rs_rmapi_os_unlock_user_pages(token: u64) {
     let mut allocation = ptr::null_mut();
+    let mut charge = 0;
     let destroy = {
         let _lock = AllocLock::lock();
-        unsafe { nv_rs_alloc_reg_mark_freed_and_put(token, &mut allocation) }
+        unsafe { nv_rs_alloc_reg_mark_freed_and_put(token, &mut allocation, &mut charge) }
     };
     if destroy && !allocation.is_null() {
-        unsafe { nv_rs_rmapi_alloc_destroy(allocation) };
+        unsafe { nv_rs_rmapi_alloc_destroy(allocation, charge) };
     }
 }
 
@@ -300,7 +308,7 @@ unsafe extern "C" fn nv_rs_rmapi_os_lock_user_pages(
         {
             let _lock = AllocLock::lock();
             if !nv_rs_alloc_reg_can_admit(
-                count, true, pool, nv_rs_rmapi_total_max_pages(), nv_rs_rmapi_memory_max_pages(),
+                count, true, false, pool, nv_rs_rmapi_total_max_pages(), nv_rs_rmapi_memory_max_pages(),
             ) {
                 return Err(NO_MEMORY);
             }
@@ -334,7 +342,7 @@ unsafe extern "C" fn nv_rs_rmapi_os_lock_user_pages(
         let mut token = 0;
         let inserted = {
             let _lock = AllocLock::lock();
-            nv_rs_alloc_reg_insert(allocation, count, true, &mut token)
+            nv_rs_alloc_reg_insert(allocation, count, count, 0, true, &mut token)
         };
         if !inserted {
             return Err(NO_MEMORY);

@@ -159,6 +159,21 @@ scalar!(
     "Log a read-only register inventory at first open"
 );
 
+static mut OPEN_TRACE: bool = false;
+parameter!(
+    "open_trace",
+    0o644,
+    &raw const bindings::param_ops_bool,
+    (&raw mut OPEN_TRACE).cast(),
+    "Print first-open path trace notes for bring-up diagnostics (default: 0)",
+    "bool"
+);
+
+#[no_mangle]
+extern "C" fn nv_rs_open_trace_enabled() -> i32 {
+    i32::from(unsafe { ptr::read_volatile(&raw const OPEN_TRACE) })
+}
+
 scalar!(BRINGUP, nv_rs_bringup_level, "bringup", u32, "uint", param_ops_uint, 0, 0o400, "Faithful first-open stage bring-up bound (stage::pre_init -> stage::init -> stage::load): 0 software-only gate (no register writes), 1 MC engine enable, 2 adds timer init, 3 pre-stage engine reset first, 4 adds BAR2 setup, 5 adds NVDEC HS Falcon run + reset, 6 adds PFIFO host load + unload, 7 adds Graphics InitLocked/StateLoad/StateUnload with BAR2 bound, 8 adds OBJACR Load/Unload on SEC2/PMU, 9 adds LS PMU/SEC2/FECS/GPCCS + golden GR context + reverse-order unload");
 
 scalar!(BRINGUP_BAR1, nv_rs_bringup_bar1, "bringup_bar1", bool, "bool", param_ops_bool, false, 0o400, "With bringup >= 4: during first-open stage::load while BAR2 is bound, run BAR1 KernelBus PostLoad setup, proof mapping, and unbind (notes 4231xxxx). Off: levels 1 to 9 make no BAR1 access");

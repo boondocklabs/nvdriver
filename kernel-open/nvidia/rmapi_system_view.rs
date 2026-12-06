@@ -293,7 +293,6 @@ unsafe extern "C" fn nv_rs_rmapi_os_add_context(
     }
 }
 
-#[cfg(nv_rs_rmapi_edu)]
 #[no_mangle]
 extern "C" fn nv_rs_rmapi_os_kernel_address(token: u64) -> *mut c_void {
     let lock = AllocLock::lock();

@@ -144,3 +144,10 @@ ccflags-y += -DNV_RS_HAVE_GET_FILE_ACTIVE
 endif
 
 NV_RS_PAGE_LAYOUT_RUST_FLAGS := --check-cfg='cfg(CONFIG_KASAN_SW_TAGS, CONFIG_KASAN_HW_TAGS, CONFIG_ARCH_DEFER_KASAN)'
+NV_RS_FTRACE_HEADERS := $(srctree)/include/linux/ftrace.h $(srctree)/arch/$(SRCARCH)/include/asm/ftrace.h
+ifeq ($(shell grep -qs 'ftrace_regs_set_instruction_pointer' $(NV_RS_FTRACE_HEADERS) && echo y),y)
+ccflags-y += -DNV_RS_HAVE_FTRACE_REGS_SET_IP
+endif
+ifeq ($(shell grep -qs 'ftrace_regs_has_args' $(srctree)/include/linux/ftrace.h 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_FTRACE_REGS_HAS_ARGS
+endif

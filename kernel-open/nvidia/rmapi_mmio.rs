@@ -372,6 +372,11 @@ unsafe extern "C" fn nv_rs_rmapi_os_kernel_video_phys(
 }
 
 #[no_mangle]
+unsafe extern "C" fn nv_rs_rmapi_os_kernel_unmap_video(address: u64) {
+    unsafe { nv_rs_rmapi_os_kernel_unmap_io(address) };
+}
+
+#[no_mangle]
 unsafe extern "C" fn nv_rs_rmapi_os_kernel_unmap_io(address: u64) {
     if address != 0 {
         unsafe { b::iounmap(ptr::with_exposed_provenance_mut(address as usize)) };
