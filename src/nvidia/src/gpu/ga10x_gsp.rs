@@ -205,18 +205,6 @@ impl VbiosFwsec {
             a
         }
     }
-
-    fn rd8(&self, rom: &[u8], a: u32) -> Result<u8> {
-        rd8(rom, self.translate(a) as usize)
-    }
-
-    fn rd16(&self, rom: &[u8], a: u32) -> Result<u16> {
-        Ok(u16::from(self.rd8(rom, a)?) | u16::from(self.rd8(rom, a.wrapping_add(1))?) << 8)
-    }
-
-    fn rd32(&self, rom: &[u8], a: u32) -> Result<u32> {
-        Ok(u32::from(self.rd16(rom, a)?) | u32::from(self.rd16(rom, a.wrapping_add(2))?) << 16)
-    }
 }
 
 const ROM_SIG: u16 = 0xaa55;
@@ -255,24 +243,33 @@ fn pci_image(
     Ok((p, size, kind, last))
 }
 
+/// Read a byte, word or dword from a PROM that only accepts aligned dword reads.
+pub fn pci_rom_field(
+    mut rd32: impl FnMut(usize) -> u32,
+    len: usize,
+    offset: usize,
+    width: usize,
+) -> Result<u32> {
+    if !matches!(width, 1 | 2 | 4) {
+        return Err(Error::Unsupported);
+    }
+    let end = offset.checked_add(width).ok_or(Error::Truncated)?;
+    if end > (len & !3) {
+        return Err(Error::Truncated);
+    }
+    let base = offset & !3;
+    let shift = (offset & 3) * 8;
+    let mut value = rd32(base) >> shift;
+    if end - base > 4 {
+        value |= rd32(base + 4) << (32 - shift);
+    }
+    Ok(value & (u32::MAX >> (32 - width * 8)))
+}
+
 /// Size of a complete PCI ROM image chain, including NVIDIA image extensions.
 /// A malformed chain leaves the caller's existing full-window read available.
 pub fn pci_rom_extent(mut rd32: impl FnMut(usize) -> u32, len: usize) -> Option<usize> {
-    let len = len & !3;
-    let mut read = |offset: usize, width: usize| -> Result<u32> {
-        let end = offset.checked_add(width).ok_or(Error::Truncated)?;
-        if end > len {
-            return Err(Error::Truncated);
-        }
-        let base = offset & !3;
-        let shift = (offset & 3) * 8;
-        let mut value = rd32(base) >> shift;
-        if end - base > 4 {
-            value |= rd32(base + 4) << (32 - shift);
-        }
-        let mask = u32::MAX >> (32 - width * 8);
-        Ok(value & mask)
-    };
+    let mut read = |offset, width| pci_rom_field(&mut rd32, len, offset, width);
     let mut base = 0;
     for _ in 0..16 {
         if ![u32::from(ROM_SIG), 0xbb77, 0x4e56].contains(&read(base, 2).ok()?) {
@@ -330,80 +327,106 @@ pub fn find_fwsec_for_family(
     find_fwsec_for_arch(rom, false).map(|v| (v, false))
 }
 
+const BIT_SIGNATURE: [u8; 5] = [0xff, 0xb8, b'B', b'I', b'T'];
+
+pub fn find_bit(rom: &[u8]) -> Option<usize> {
+    rom.windows(BIT_SIGNATURE.len())
+        .position(|w| w == BIT_SIGNATURE)
+}
+
 fn find_fwsec_inner(rom: &[u8], want_v2: Option<bool>) -> Result<VbiosFwsec> {
     if rd16(rom, 0)? != ROM_SIG {
         return Err(Error::BadMagic);
     }
+    let bit = find_bit(rom).ok_or(Error::NotFound)?;
+    find_fwsec_from_bit(rom.len(), bit, want_v2, |offset, width| match width {
+        1 => rd8(rom, offset).map(u32::from),
+        2 => rd16(rom, offset).map(u32::from),
+        _ => rd32(rom, offset),
+    })
+}
+
+/// Resolve the FWSEC descriptor from a known BIT entry with bounded PROM reads.
+pub fn find_fwsec_from_bit(
+    rom_len: usize,
+    bit: usize,
+    want_v2: Option<bool>,
+    mut read: impl FnMut(usize, usize) -> Result<u32>,
+) -> Result<VbiosFwsec> {
+    if read(0, 2)? != u32::from(ROM_SIG) {
+        return Err(Error::BadMagic);
+    }
     let mut v = VbiosFwsec::default();
-    let mut b = 0usize;
+    let mut base = 0usize;
     for i in 0..16 {
-        let Ok(sig) = rd16(rom, b) else { break };
-        if sig != 0xaa55 && sig != 0xbb77 && sig != 0x4e56 {
+        let Ok(sig) = read(base, 2) else { break };
+        if ![0xaa55, 0xbb77, 0x4e56].contains(&sig) {
             break;
         }
-        let Ok((_, size, kind, last)) = pci_image(b, |offset, width| match width {
-            1 => rd8(rom, offset).map(u32::from),
-            2 => rd16(rom, offset).map(u32::from),
-            _ => rd32(rom, offset),
-        }) else {
+        let Ok((_, size, kind, last)) = pci_image(base, &mut read) else {
             break;
         };
         if i == 0 {
             v.image0_size = size;
         } else if kind == 0xe0 && v.imaged_addr == 0 {
-            v.imaged_addr = b as u32;
+            v.imaged_addr = base as u32;
         }
         if last || size == 0 {
             break;
         }
-        b = match b.checked_add(size as usize) {
-            Some(n) if n < rom.len() => n,
+        base = match base.checked_add(size as usize) {
+            Some(next) if next < rom_len => next,
             _ => break,
         };
     }
-    // BIT: 0xff 0xb8 "BIT"
-    let bit = rom
-        .windows(5)
-        .position(|w| w[0] == 0xff && w[1] == 0xb8 && w[2] == b'B' && w[3] == b'I' && w[4] == b'T')
-        .ok_or(Error::NotFound)?;
-    let entry_len = usize::from(rd8(rom, bit.checked_add(9).ok_or(Error::Truncated)?)?);
-    let entries = usize::from(rd8(rom, bit.checked_add(10).ok_or(Error::Truncated)?)?);
+    let entry_len = read(bit.checked_add(9).ok_or(Error::Truncated)?, 1)? as usize;
+    let entries = read(bit.checked_add(10).ok_or(Error::Truncated)?, 1)? as usize;
     if entry_len < 6 {
         return Err(Error::Unsupported);
     }
-    let mut table = 0u32;
+    let translated = |read: &mut dyn FnMut(usize, usize) -> Result<u32>,
+                      address: u32,
+                      width: usize|
+     -> Result<u32> {
+        let mut value = 0;
+        for i in 0..width {
+            let offset = v.translate(address.wrapping_add(i as u32)) as usize;
+            value |= read(offset, 1)? << (i * 8);
+        }
+        Ok(value)
+    };
+    let mut table = 0;
     for i in 0..entries {
-        let e = i
+        let entry = i
             .checked_mul(entry_len)
-            .and_then(|d| bit.checked_add(12)?.checked_add(d))
+            .and_then(|offset| bit.checked_add(12)?.checked_add(offset))
+            .filter(|entry| entry.checked_add(6).is_some_and(|end| end <= rom_len))
             .ok_or(Error::Truncated)?;
-        let ent = span(rom, e, 6)?;
-        if ent[0] == b'p' && ent[1] == 2 && rd16(ent, 2)? >= 4 {
-            table = v.rd32(rom, u32::from(rd16(ent, 4)?))?;
+        if read(entry, 2)? == u32::from(u16::from_le_bytes([b'p', 2])) && read(entry + 2, 2)? >= 4 {
+            let pointer = read(entry + 4, 2)?;
+            table = translated(&mut read, pointer, 4)?;
         }
     }
     if table == 0 {
         return Err(Error::NotFound);
     }
-    let header = u32::from(v.rd8(rom, table.checked_add(1).ok_or(Error::Truncated)?)?);
-    let len = u32::from(v.rd8(rom, table.checked_add(2).ok_or(Error::Truncated)?)?);
-    let count = u32::from(v.rd8(rom, table.checked_add(3).ok_or(Error::Truncated)?)?);
+    let header = translated(&mut read, table.checked_add(1).ok_or(Error::Truncated)?, 1)?;
+    let len = translated(&mut read, table.checked_add(2).ok_or(Error::Truncated)?, 1)?;
+    let count = translated(&mut read, table.checked_add(3).ok_or(Error::Truncated)?, 1)?;
     if len < 6 {
         return Err(Error::Unsupported);
     }
     for i in 0..count {
-        let e = i
+        let entry = i
             .checked_mul(len)
-            .and_then(|d| table.checked_add(header)?.checked_add(d))
+            .and_then(|offset| table.checked_add(header)?.checked_add(offset))
             .ok_or(Error::Truncated)?;
-        if !FALCON_APP_FWSEC.contains(&v.rd8(rom, e)?) {
+        if !FALCON_APP_FWSEC.contains(&(translated(&mut read, entry, 1)? as u8)) {
             continue;
         }
-        // s_vbiosParseFwsecUcodeDescFromBit: an entry whose fixed descriptor is unreadable, unversioned, or not a V2
-        // of at least 60 bytes or a V3 of at least 44 is skipped
-        let data = v.rd32(rom, e.checked_add(2).ok_or(Error::Truncated)?)?;
+        let data = translated(&mut read, entry.checked_add(2).ok_or(Error::Truncated)?, 4)?;
         let desc = v.translate(data);
-        let Ok(hdr) = rd32(rom, desc as usize) else {
+        let Ok(hdr) = read(desc as usize, 4) else {
             continue;
         };
         let fixed = match ((hdr >> 8) & 0xff, hdr >> 16, want_v2) {
@@ -411,7 +434,11 @@ fn find_fwsec_inner(rom: &[u8], want_v2: Option<bool>) -> Result<VbiosFwsec> {
             (3, 44.., None | Some(false)) => 44,
             _ => continue,
         };
-        if hdr & 1 != 0 && span(rom, desc as usize, fixed).is_ok() {
+        if hdr & 1 != 0
+            && (desc as usize)
+                .checked_add(fixed)
+                .is_some_and(|end| end <= rom_len)
+        {
             v.desc = desc;
             return Ok(v);
         }
@@ -2092,6 +2119,19 @@ mod tests {
         let v = find_fwsec(&rom).unwrap();
         assert_eq!(v.desc, 0x400);
         assert_eq!(parse_fwsec_v2(&rom, &v).unwrap().rom_data, 0x73c);
+        let bit = find_bit(&rom).unwrap();
+        let prom_read = |offset, width| {
+            pci_rom_field(
+                |aligned| rd32(&rom, aligned).unwrap(),
+                rom.len(),
+                offset,
+                width,
+            )
+        };
+        assert_eq!(
+            find_fwsec_from_bit(rom.len(), bit, Some(true), prom_read).unwrap(),
+            v
+        );
         rom[0x304] = 0x45;
         assert!(find_fwsec(&rom).is_err());
         // a 0x05 entry with a V1 descriptor first: skipped for the 0x85 entry after it

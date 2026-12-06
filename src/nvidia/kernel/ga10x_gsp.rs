@@ -959,6 +959,33 @@ impl Ga10xGsp {
         self.hs_run(b, which, mbox0, mbox1)
     }
 
+    /// Fetch only the BIT prefix, FWSEC descriptor, and the validated V2
+    /// payload when the declared ROM chain is usable.
+    #[inline(never)]
+    fn read_turing_fwsec(
+        rom: &mut [u8],
+        read32: impl Fn(usize) -> u32,
+        read_into: impl Fn(usize, &mut [u8]),
+    ) -> Option<fw::VbiosFwsec> {
+        let prefix = rom.len().min(0x4000);
+        read_into(0, &mut rom[..prefix]);
+        let bit = fw::find_bit(&rom[..prefix])?;
+        let desc = fw::find_fwsec_from_bit(rom.len(), bit, Some(true), |offset, width| {
+            fw::pci_rom_field(&read32, rom.len(), offset, width)
+        }).ok()?;
+        let read_section = |rom: &mut [u8], start: usize, len: usize| {
+            let aligned = start & !3;
+            let end = start.checked_add(len)?.checked_add(3)? & !3;
+            read_into(aligned, rom.get_mut(aligned..end)?);
+            Some(())
+        };
+        read_section(rom, desc.desc as usize, 60)?;
+        let fw = fw::parse_fwsec_v2(rom, &desc).ok()?;
+        read_section(rom, fw.rom_code as usize, fw.imem_size as usize)?;
+        read_section(rom, fw.rom_data as usize, fw.dmem_size as usize)?;
+        Some(desc)
+    }
+
     // ---- VBIOS and FWSEC ----
     #[inline(never)]
     fn vbios_load(&mut self) -> Result<(), i32> {
@@ -990,29 +1017,36 @@ impl Ga10xGsp {
             .turing()
             .then(|| fw::pci_rom_extent(|offset| read_prom(base + offset), full_len))
             .flatten();
-        let mut filled = 0;
-        let mut len = VBIOS_BYTES;
-        if let Some(end) = extent {
-            read(0, &mut storage[..end]);
-            filled = end;
-            if fw::find_fwsec_for_family(&storage[..end], self.fw_family)
-                .and_then(|(desc, _)| fw::parse_fwsec_v2(&storage[..end], &desc))
-                .is_ok()
-            {
-                len = end;
-            }
-        }
-        if len == VBIOS_BYTES {
-            read(filled, &mut storage[filled..full_len]);
-            // NVGI-wrapped PROMs used to expose a zero-filled tail.
+        let loaded = extent.and_then(|end| {
+            let rom = &mut storage[..end];
+            let found = Self::read_turing_fwsec(rom, |offset| read_prom(base + offset), read)
+                .or_else(|| {
+                    read(0, rom);
+                    let desc = fw::find_fwsec_for_family(rom, self.fw_family).ok()?.0;
+                    fw::parse_fwsec_v2(rom, &desc).ok()?;
+                    Some(desc)
+                });
+            found.map(|desc| (end, desc))
+        });
+        let len = if let Some((len, _)) = loaded {
+            len
+        } else {
+            read(0, &mut storage[..full_len]);
+            // NVGI-wrapped PROMs expose a zero-filled tail.
             fw::zero(&mut storage[full_len..]);
-        }
+            VBIOS_BYTES
+        };
         let rom = &storage[..len];
         if c50 & 1 != 0 {
             unsafe { nv_rs_ga10x_cfg_write32(self.pci, 0x50, c50) };
         }
         self.vbios_len = len;
-        let (vb, is_v2) = fw::find_fwsec_for_family(rom, self.fw_family).map_err(|e| {
+        let found = if let Some((_, desc)) = loaded {
+            Ok((desc, true))
+        } else {
+            fw::find_fwsec_for_family(rom, self.fw_family)
+        };
+        let (vb, is_v2) = found.map_err(|e| {
             self.error(
                 b"VBIOS: no FWSEC (error)\0",
                 e as u64,
