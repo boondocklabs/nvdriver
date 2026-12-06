@@ -1090,7 +1090,7 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
         return Ok(());
     }
     let ctx = g.ctx_sizes();
-    let main = g.mem.alloc(ctx[0], 0x1000);
+    let main = g.alloc_gr_video(ctx[0], 0x1000);
     let patch = g.mem.alloc(ctx[2], 0x1000);
     let inst = g.mem.alloc(0x1000, 0x1000);
     let userd = g.mem.alloc(0x1000, 0x1000);
@@ -1489,7 +1489,7 @@ pub(crate) fn gr_object_alloc(
         let ctx = g.ctx_sizes();
         let mut pa = [0u64; 3];
         for k in 0..3 {
-            let Some(a) = g.mem.alloc(ctx[k], 0x1000) else {
+            let Some(a) = g.alloc_gr_video(ctx[k], 0x1000) else {
                 for (a, sz) in pa.into_iter().zip(ctx) {
                     if a != 0 {
                         g.mem.free(a, sz);

@@ -471,6 +471,18 @@ impl Ga10xMem {
     /// `size` bytes at an address aligned to `align` (a power of two), zeroed; `None` when the area is full.
     #[inline(never)]
     pub fn alloc(&mut self, size: u64, align: u64) -> Option<u64> {
+        let pa = self.reserve(size, align)?;
+        if self.fill(pa, 0, fw::align_up(size, 0x1000)).is_err() {
+            self.free(pa, size);
+            return None;
+        }
+        Some(pa)
+    }
+
+    /// Reserve private pages without publishing them. The caller must clear them
+    /// before handing them to firmware or another engine.
+    #[inline(never)]
+    pub fn reserve(&mut self, size: u64, align: u64) -> Option<u64> {
         if self.map.is_null() || size == 0 {
             return None;
         }
@@ -493,12 +505,7 @@ impl Ga10xMem {
                     self.set_bits(i, n, true);
                     self.int_used += (n as u64) << 12;
                     self.int_peak = self.int_peak.max(self.int_used);
-                    let pa = self.int_floor + ((i as u64) << 12);
-                    if self.fill(pa, 0, (n as u64) << 12).is_err() {
-                        self.free(pa, size);
-                        return None;
-                    }
-                    return Some(pa);
+                    return Some(self.int_floor + ((i as u64) << 12));
                 }
                 Some(used) => {
                     // the first aligned index past the used page
@@ -766,16 +773,23 @@ impl Ga10xMem {
         Ok(())
     }
 
-    /// Zeroes newly allocated video memory (4 KiB granular): it may hold what another process left there, and programs
-    /// rely on it being zero. Only what the 1:1 window shows: the BAR0 window is too slow for the rest of a large block.
+    /// Clear the entire allocation before publication. BAR1 covers only the
+    /// low part of VRAM on GPUs with a small PCI aperture.
     #[inline(never)]
     pub fn zero(&self, phys: u64, bytes: u64) -> Result<(), i32> {
         let (mut at, end) = (phys, phys.checked_add(bytes).ok_or(EINVAL)?);
+        if (phys | bytes) & 3 != 0 || end > self.info.fb_length {
+            return Err(EINVAL);
+        }
         while let Some(len) = fw::bar1_zero_len(at, end, self.bar1_mapped) {
             if unsafe { nv_rs_pci_bar1_zero(self.regs.0, at, len) } != 0 {
                 self.fill(at, 0, len)?;
             }
             at += len;
+        }
+        if at < end {
+            self.fill(at, 0, end - at)?;
+            self.fb_flush()?;
         }
         Ok(())
     }

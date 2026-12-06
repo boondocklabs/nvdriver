@@ -932,6 +932,36 @@ impl Ga10xGpu {
         Ok(s)
     }
 
+    /// Clear large private graphics buffers with the Turing copy engine.
+    #[inline(never)]
+    pub fn alloc_gr_video(&mut self, bytes: u64, align: u64) -> Option<u64> {
+        use crate::ga10x_objects::scrub;
+        use nv_rs_core::gpu::chip_arch::ArchFamily;
+
+        if bytes < 0x4_0000 || self.boot_id().arch_family() != Some(ArchFamily::Turing) {
+            return self.mem.alloc(bytes, align);
+        }
+        if !scrub::recover(self) {
+            return None;
+        }
+        let pa = self.mem.reserve(bytes, align)?;
+        let len = fw::align_up(bytes, 0x1000);
+        match scrub::zero(self, pa, len) {
+            Ok(true) => Some(pa),
+            Ok(false) => {
+                if self.mem.fill(pa, 0, len).is_ok() {
+                    Some(pa)
+                } else {
+                    self.mem.free(pa, bytes);
+                    None
+                }
+            }
+            // The copy engine may still be writing. Keep these pages reserved
+            // until this GPU session is torn down.
+            Err(_) => None,
+        }
+    }
+
     /// `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO` (0x20800a32): `engineContextBuffersInfo[8][0x1a]`
     /// of { size, alignment }; GR0's kept. Also queries `0x20800a2a` (`max_subctx` at `+0x164`) and
     /// `0x20800a48` (`bPerSubctxHeaderSupported`) as in `kgraphicsLoadStaticInfo_KERNEL`. Then the global buffers.
@@ -978,7 +1008,7 @@ impl Ga10xGpu {
             self.gr_global_size[IDS[i]] = sz;
             if sz != 0 {
                 let align = u64::from(self.gr_align[ENG[i]]).max(0x1000);
-                self.gr_global_pa[IDS[i]] = self.mem.alloc(sz, align).ok_or(ENOMEM)?;
+                self.gr_global_pa[IDS[i]] = self.alloc_gr_video(sz, align).ok_or(ENOMEM)?;
             }
         }
         let fecs = fw::align_up(u64::from(self.gr_size[0x17]), 0x1000);
@@ -1091,8 +1121,8 @@ impl Ga10xGpu {
         );
         self.mem.bar1_identity()?;
         self.sys.open(self.pci)?;
-        self.gr_buffer_info()?;
         self.device_info()?;
+        self.gr_buffer_info()?;
         // Allocate 64 KiB Display Instance Memory in VRAM (`instmemGetSize_v03_00`) and register
         // with GSP-RM via `NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM` (`0x2080_0a49`, 24 B).
         if let Some(pa) = self.mem.alloc(0x1_0000, 0x1_0000) {

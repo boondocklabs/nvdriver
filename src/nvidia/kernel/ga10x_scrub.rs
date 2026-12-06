@@ -267,7 +267,6 @@ pub(crate) fn zero(gpu: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<bool, i3
     if gpu.scrubber.disabled
         || gpu.boot_id().arch_family() != Some(ArchFamily::Turing)
         || bytes < 0x1_0000
-        || bytes > ce::MAX_PUSH_BYTES
         || (phys | bytes) & (PAGE - 1) != 0
         || phys
             .checked_add(bytes)
@@ -292,9 +291,12 @@ pub(crate) fn zero(gpu: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<bool, i3
             return Ok(false);
         }
     }
-    match submit(gpu, phys, bytes) {
-        Ok(()) => Ok(true),
-        Err(error) => {
+    let mut at = phys;
+    let mut left = bytes;
+    while left != 0 {
+        // Keep each wait bounded even on a card running at idle clocks.
+        let chunk = left.min(ce::MAX_CHUNK_BYTES);
+        if let Err(error) = submit(gpu, at, chunk) {
             ga10x_gsp::error(
                 gpu.pci,
                 b"scrub: private copy failed\0",
@@ -304,11 +306,14 @@ pub(crate) fn zero(gpu: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<bool, i3
                 0,
             );
             let pending = gpu.scrubber.pending;
-            if retire(gpu) || !pending {
+            return if retire(gpu) || !pending {
                 Ok(false)
             } else {
                 Err(error)
-            }
+            };
         }
+        at += chunk;
+        left -= chunk;
     }
+    Ok(true)
 }
