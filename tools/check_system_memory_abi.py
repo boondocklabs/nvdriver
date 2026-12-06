@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Compile exact shipped NV_MEMORY_ALLOCATION_PARAMS ABI assertions."""
+"""Verify NV_MEMORY_ALLOCATION_PARAMS layouts in Rust on x86-64 and i386."""
 import json
 import os
 from pathlib import Path
 import re
-import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+from rust_abi_probe import build_probe  # noqa: E402
 EXPECTED_RELEASE = '580.178.04'
 DEFAULT_ANALYSIS_ROOT = Path.home() / 'nvidia-driver/analysis-580.178.04'
 FIELDS = {'owner': 0, 'type': 4, 'flags': 8, 'width': 12, 'height': 16,
@@ -64,22 +66,26 @@ def find_sdk_include_dir() -> Path:
 
 def main() -> None:
     inc = find_sdk_include_dir()
-    source = '#include <stddef.h>\n#include "nvos.h"\n'
-    source += '_Static_assert(sizeof(NV_MEMORY_ALLOCATION_PARAMS)==128,"size");\n'
-    source += ''.join(
-        f'_Static_assert(offsetof(NV_MEMORY_ALLOCATION_PARAMS,{field})=={offset},"{field}");\n'
-        for field, offset in FIELDS.items()
-    )
+    structure = 'NV_MEMORY_ALLOCATION_PARAMS'
+    assertions = [
+        f'const _: () = assert!(std::mem::size_of::<{structure}>() == 128, "size");',
+    ]
+    for field, offset in FIELDS.items():
+        member = 'type_' if field == 'type' else field
+        assertions.append(
+            f'const _: () = assert!(std::mem::offset_of!({structure}, {member}) == {offset}, "{field}");'
+        )
     results = []
     with tempfile.TemporaryDirectory(prefix='nv-rs-sysmem-abi-') as directory:
-        cfile = Path(directory) / 'layout.c'
-        cfile.write_text(source, encoding='utf-8')
-        for abi, flag in [('x86_64', '-m64'), ('i386', '-m32')]:
-            command = [
-                'cc', flag, '-std=c11', '-Wall', '-Wextra', '-Werror',
-                '-I', str(inc), '-c', str(cfile), '-o', str(Path(directory) / (abi + '.o')),
-            ]
-            subprocess.run(command, check=True, capture_output=True, text=True)
+        for abi, target in [('x86_64', 'x86_64-unknown-linux-gnu'), ('i386', 'i686-unknown-linux-gnu')]:
+            work = Path(directory) / abi
+            work.mkdir()
+            build_probe(
+                work, headers=[inc / 'nvos.h'], includes=[inc], types=[structure],
+                body="\n".join([*assertions, 'fn main() {}', '']),
+                clang_args=[f'--target={target}'],
+                rustc_args=['--target', target, '--emit=metadata'],
+            )
             results.append({'abi': abi, 'status': 'passed'})
     report = {'header': str(inc / 'nvos.h'), 'size': 128, 'offsets': FIELDS, 'compiler_checks': results}
     out = ROOT / 'reports/system-memory-abi.json'

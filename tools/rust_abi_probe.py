@@ -10,7 +10,7 @@ from pathlib import Path
 
 
 def build_probe(work, *, headers, includes, types, body, constants=(),
-                preamble="", clang_args=()):
+                preamble="", clang_args=(), rustc_args=()):
     bindgen = os.environ.get("BINDGEN") or shutil.which("bindgen") or Path.home() / ".local/bin/bindgen"
     rustc = os.environ.get("RUSTC") or shutil.which("rustc") or Path.home() / ".cargo/bin/rustc"
     header = work / "probe.h"
@@ -40,7 +40,7 @@ def build_probe(work, *, headers, includes, types, body, constants=(),
         'include!("bindings.rs");\n'
         + body
     )
-    subprocess.run([rustc, "--edition=2024", source, "-o", binary], check=True)
+    subprocess.run([rustc, "--edition=2024", *rustc_args, source, "-o", binary], check=True)
     return binary
 
 
