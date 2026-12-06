@@ -251,7 +251,7 @@ pub const fn peer_protection(prot: Protection, has_nvlink: bool) -> Protection {
 pub const fn decode_external_attrs(
     mapping_type: u32,
     caching_type: u32,
-    is_video: bool,
+    default_cached: bool,
 ) -> (Protection, bool) {
     let prot = match mapping_type {
         3 => Protection::ReadOnly,
@@ -262,8 +262,7 @@ pub const fn decode_external_attrs(
     let cached = match caching_type {
         1 => false, // ForceUncached
         2 => true,  // ForceCached
-        // 0 = Default: vidmem is cached in L2, sysmem is uncached (volatile)
-        _ => is_video,
+        _ => default_cached,
     };
     (prot, cached)
 }

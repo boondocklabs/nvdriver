@@ -247,9 +247,22 @@ impl OsMemory for KernelOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::OK
     }
-    /// Counts the request and touches nothing. The original writes 1 to BAR0 0x70000,
-    /// 0x70010 and 0x70004 and polls each; that needs the GPU's register mapping.
-    fn flush_gpu_cache(&mut self, _gpu: u32) {
+    /// Write back cacheable sysmem before its last RM reference releases the pages.
+    fn flush_gpu_cache(&mut self, gpu: u32) {
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(owner) = crate::gsp_route::turing_gpu(gpu) {
+            if let Err(error) = owner.mem.evict_turing_sysmem_l2() {
+                crate::ga10x_gsp::error(
+                    owner.pci,
+                    b"sysmem L2 eviction failed on release\0",
+                    error as u64,
+                    0,
+                    0,
+                    0,
+                );
+            }
+        }
+        let _ = gpu;
         // SAFETY: no arguments; node mutex held.
         unsafe { nv_rs_rmapi_os_flush_gpu_cache() }
     }

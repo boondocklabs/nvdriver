@@ -1029,13 +1029,14 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_dup_memory(
         #[cfg(not(nv_rs_edu_guest))]
         let mem_lookup = crate::rmapi_node::lookup_memory(user_client, user_memory);
         #[cfg(nv_rs_edu_guest)]
-        let mem_lookup: Option<(bool, u32, u64, u64, u8)> = None;
+        let mem_lookup: Option<(bool, u32, u64, u64, u8, bool)> = None;
 
         match iface.dup_memory(device, user_client, user_memory) {
             Ok(h) => {
                 *duped_handle_out = h;
                 let (kind, sysmem, dev_desc, contig, page_size, phys_addr, size, uuid) =
-                    if let Some((is_video, mem_gpu_id, token_or_vram, sz, pte_kind)) = mem_lookup {
+                    if let Some((is_video, mem_gpu_id, token_or_vram, sz, pte_kind, _)) = mem_lookup
+                    {
                         let uuid = iface
                             .gpu_uuid_by_id(mem_gpu_id)
                             .or_else(|| iface.device_uuid(device))
@@ -1508,8 +1509,14 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
             use nv_rs_core::uvm::mmu_v2;
             let vas_gpu_id = iface.vas_hw_info(va_space).map_or(0, |(gid, _, _, _)| gid);
             if let Some((_dev, user_client, user_obj)) = iface.duped_handle_info(duped_handle) {
-                if let Some((is_video, mem_gpu_id, token_or_vram, total_sz, obj_kind)) =
-                    crate::rmapi_node::lookup_memory(user_client, user_obj)
+                if let Some((
+                    is_video,
+                    mem_gpu_id,
+                    token_or_vram,
+                    total_sz,
+                    obj_kind,
+                    gpu_cacheable,
+                )) = crate::rmapi_node::lookup_memory(user_client, user_obj)
                 {
                     if total_sz > 0 {
                         let Some(req_end) = offset.checked_add(size) else {
@@ -1531,11 +1538,19 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                     } else {
                         0
                     };
-                    let (mut prot, mut cached) = mmu_v2::decode_external_attrs(
-                        mapping_type,
-                        caching_type,
-                        is_video && !is_peer_vram,
-                    );
+                    let turing = crate::gsp_route::turing_gpu(vas_gpu_id);
+                    let default_cached =
+                        (is_video && !is_peer_vram) || (turing.is_some() && gpu_cacheable);
+                    let (mut prot, mut cached) =
+                        mmu_v2::decode_external_attrs(mapping_type, caching_type, default_cached);
+                    if !is_video
+                        && cached
+                        && let Some(gpu) = turing
+                    {
+                        if gpu.mem.evict_turing_sysmem_l2().is_err() {
+                            return NvStatus(0x65).0; // NV_ERR_TIMEOUT
+                        }
+                    }
                     if is_peer_vram {
                         // Peer VRAM (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`): uncached in local L2 (`VOL=1`).
                         // Preserve `ReadWriteAtomic` (`ATOMIC_DISABLE=0`) over NVLink 2.0 peers (`uvm_volta_mmu.c:178-251`),
@@ -1681,7 +1696,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_phys_addrs(
         if to_write > 0 {
             let vas_gpu_id = iface.vas_hw_info(va_space).map_or(0, |(gid, _, _, _)| gid);
             if let Some((_dev, user_client, user_obj)) = iface.duped_handle_info(duped_handle) {
-                if let Some((is_video, _mem_gpu_id, token_or_vram, total_sz, _kind)) =
+                if let Some((is_video, _mem_gpu_id, token_or_vram, total_sz, _, _)) =
                     crate::rmapi_node::lookup_memory(user_client, user_obj)
                 {
                     if total_sz > 0 {

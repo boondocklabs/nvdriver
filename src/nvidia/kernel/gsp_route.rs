@@ -5858,6 +5858,12 @@ pub(crate) fn recover_video_scrub(gpu: u32) -> bool {
     ga10x::get(gpu).is_none_or(objs::scrub::recover)
 }
 
+pub(crate) fn turing_gpu(gpu: u32) -> Option<&'static mut ga10x::Ga10xGpu> {
+    ga10x::get(gpu).filter(|g| {
+        g.boot_id().arch_family() == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing)
+    })
+}
+
 /// TLB invalidate of a GA10x GPU (all PDBs). `None`: not one; `Some(false)`: the invalidate timed out.
 pub(crate) fn ga10x_flush(gpu: u32) -> Option<bool> {
     let g = ga10x::get(gpu)?;

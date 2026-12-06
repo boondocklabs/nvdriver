@@ -82,6 +82,8 @@ const VF_DOORBELL_PAGE: u64 = 0x3_0000;
 const BAR1_DOORBELL_BYTES: u64 = 0x1_0000;
 /// What the doorbell takes from the end of the BAR1 window: one PD0 entry.
 const BAR1_DOORBELL_SLOT: u64 = 2 << 20;
+const L2_FLUSH_DIRTY: u32 = 0x7_0010;
+const VF_L2_SYSMEM_INVALIDATE: u32 = 0xb8_0000 + 0x0f00;
 const VF_MMU_INVALIDATE_PDB: u32 = 0xb8_0000 + 0x30a0;
 const VF_MMU_INVALIDATE_UPDB: u32 = 0xb8_0000 + 0x30a4;
 const VF_MMU_INVALIDATE: u32 = 0xb8_0000 + 0x30b0;
@@ -294,6 +296,20 @@ impl Ga10xMem {
             }
         }
         Err(ETIMEDOUT)
+    }
+
+    /// Turing's system-memory eviction writes back dirty lines before invalidating
+    /// clean lines. The system invalidate is in the virtual register aperture.
+    #[inline(never)]
+    pub fn evict_turing_sysmem_l2(&self) -> Result<(), i32> {
+        self.fb_flush()?;
+        for register in [L2_FLUSH_DIRTY, VF_L2_SYSMEM_INVALIDATE] {
+            self.regs.wr(register, 1);
+            if !crate::ga10x_gsp::poll_busy(200_000, || self.regs.rd(register) & 3 == 0) {
+                return Err(ETIMEDOUT);
+            }
+        }
+        Ok(())
     }
 
     pub fn rd64(&self, fb: u64) -> u64 {

@@ -930,7 +930,7 @@ impl Backend for KernelUvmBackend {
         if st != status::OK {
             return Ok(st);
         }
-        let Some((is_video, mem_gpu_id, token_or_vram, size, obj_pte_kind)) =
+        let Some((is_video, mem_gpu_id, token_or_vram, size, obj_pte_kind, gpu_cacheable)) =
             (unsafe { rmapi_node::lookup_memory(memory.client, memory.object) })
         else {
             return Ok(status::INVALID_ARGUMENT);
@@ -942,11 +942,12 @@ impl Backend for KernelUvmBackend {
             return Ok(status::INVALID_STATE);
         };
         let is_peer_vram = is_video && tree.gpu_id != 0 && mem_gpu_id != tree.gpu_id;
-        let pte_is_video = is_video && !is_peer_vram;
+        let turing = crate::gsp_route::turing_gpu(tree.gpu_id);
+        let default_cached = (is_video && !is_peer_vram) || (turing.is_some() && gpu_cacheable);
         let (mut prot, mut cached) = mmu_v2::decode_external_attrs(
             attributes.mapping_type,
             attributes.caching_type,
-            pte_is_video,
+            default_cached,
         );
         if is_peer_vram {
             // Peer VRAM (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`): uncached in local L2 (`VOL=1`).
@@ -1109,6 +1110,13 @@ impl Backend for KernelUvmBackend {
             || (length & (PAGE_4K - 1)) != 0
         {
             return Ok(status::INVALID_ARGUMENT);
+        }
+        // Cached sysmem mappings follow the RM descriptor and evict stale L2
+        // lines before the new GPU translations become visible.
+        if cached && let Some(gpu) = turing {
+            if gpu.mem.evict_turing_sysmem_l2().is_err() {
+                return Ok(NvStatus(0x65)); // NV_ERR_TIMEOUT
+            }
         }
         let start_page = offset / PAGE_4K;
         let gpu_id = tree.gpu_id;
