@@ -85,13 +85,17 @@ class ArchiveBuildTests(unittest.TestCase):
         self.assertEqual(self.output.read_bytes(), b"previous archive")
 
     def test_dynamic_busybox_and_guest_elf_stage_loader_and_libraries(self):
-        cc = shutil.which("cc")
-        if not cc:
-            self.skipTest("cc not available")
-        src = self.root / "prog.c"
-        src.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+        rustc = shutil.which(os.environ.get("RUSTC", "rustc"))
+        if not rustc:
+            self.skipTest("rustc not available")
+        src = self.root / "prog.rs"
+        src.write_text("fn main() {}\n", encoding="utf-8")
         busybox_elf = self.root / "busybox"
-        subprocess.run([cc, str(src), "-o", str(busybox_elf)], check=True)
+        subprocess.run(
+            [rustc, "--edition=2024", "-C", "target-feature=-crt-static",
+             str(src), "-o", str(busybox_elf)],
+            check=True,
+        )
         # Keep rmapi_user_test as a plain non-dynamic fixture so this also proves
         # busybox itself triggers staging of its dynamic loader and libraries.
         ldd_out = subprocess.run(

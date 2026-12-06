@@ -163,77 +163,81 @@ class IoctlCaptureTests(unittest.TestCase):
             root = Path(td)
             so_path = root / "nv_ioctl_capture.so"
             next_so = root / "next_ioctl.so"
-            next_c = root / "next_ioctl.c"
-            probe_c = root / "probe.c"
+            next_rs = root / "next_ioctl.rs"
+            probe_rs = root / "probe.rs"
             probe_bin = root / "probe"
+            rustc = [os.environ.get("RUSTC", "rustc"), "--edition=2024", "-O", "-D", "warnings"]
 
             subprocess.run(
-                [
-                    os.environ.get("RUSTC", "rustc"),
-                    "--edition=2024",
-                    "--crate-type=cdylib",
-                    "-O",
-                    "-D",
-                    "warnings",
-                    "-o",
-                    str(so_path),
-                    str(ROOT / "tools" / "ioctl_capture" / "nv_ioctl_capture.rs"),
-                ],
+                [*rustc, "--crate-type=cdylib", "-o", str(so_path),
+                 str(ROOT / "tools" / "ioctl_capture" / "nv_ioctl_capture.rs")],
                 check=True,
             )
 
-            # Second LD_PRELOAD shim standing in for libc ioctl(): verifies incoming errno
-            # was restored after readlink("/proc/self/fd/-1") failed with ENOENT, and returns
-            # 0 without modifying errno so a missing restore after real_ioctl() would fail too.
-            next_c.write_text(
+            # The second interposer simulates libc. The successful request must
+            # see the original errno after the capture shim's failed readlink.
+            next_rs.write_text(
                 """
-#include <errno.h>
-#include <stdio.h>
+use std::ffi::{c_int, c_ulong};
 
-int ioctl(int fd, unsigned long req, ...) {
-    (void)fd;
-    if (req == 0x1234UL) {
-        if (errno != EACCES) {
-            fprintf(stderr, "incoming errno clobbered before real_ioctl: got %d expected %d\\n", errno, EACCES);
-            errno = EIO;
+const EIO: c_int = 5;
+const EACCES: c_int = 13;
+const ENOTTY: c_int = 25;
+
+unsafe extern "C" {
+    fn __errno_location() -> *mut c_int;
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ioctl(_fd: c_int, req: c_ulong, _args: ...) -> c_int {
+    let errno = unsafe { __errno_location() };
+    if req == 0x1234 {
+        let incoming = unsafe { errno.read() };
+        if incoming != EACCES {
+            eprintln!("incoming errno clobbered before real_ioctl: got {incoming}, expected {EACCES}");
+            unsafe { errno.write(EIO) };
             return -1;
         }
         return 0;
     }
-    errno = ENOTTY;
-    return -1;
+    unsafe { errno.write(ENOTTY) };
+    -1
 }
 """
             )
             subprocess.run(
-                ["gcc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror", "-o", str(next_so), str(next_c)],
-                check=True,
+                [*rustc, "--crate-type=cdylib", "-o", str(next_so), str(next_rs)], check=True
             )
 
-            probe_c.write_text(
+            probe_rs.write_text(
                 """
-#include <errno.h>
-#include <stdio.h>
-#include <sys/ioctl.h>
+use std::ffi::{c_int, c_ulong, c_void};
+use std::ptr;
 
-int main(void) {
-    errno = EACCES;
-    int rc = ioctl(-1, 0x1234UL, (void *)0);
-    if (rc != 0 || errno != EACCES) {
-        fprintf(stderr, "sentinel errno not preserved: rc=%d errno=%d\\n", rc, errno);
-        return 1;
-    }
-    errno = 0;
-    rc = ioctl(-1, 0x5678UL, (void *)0);
-    if (rc != -1 || errno != ENOTTY) {
-        fprintf(stderr, "real_ioctl errno not preserved: rc=%d errno=%d\\n", rc, errno);
-        return 2;
-    }
-    return 0;
+const EACCES: c_int = 13;
+const ENOTTY: c_int = 25;
+
+unsafe extern "C" {
+    fn __errno_location() -> *mut c_int;
+    fn ioctl(fd: c_int, req: c_ulong, ...) -> c_int;
+}
+
+fn check(req: c_ulong, start_errno: c_int, expected: (c_int, c_int)) {
+    // Keep errno as a raw pointer because the interposers may write to it.
+    let errno = unsafe { __errno_location() };
+    unsafe { errno.write(start_errno) };
+    let rc = unsafe { ioctl(-1, req, ptr::null_mut::<c_void>()) };
+    let actual = (rc, unsafe { errno.read() });
+    assert_eq!(actual, expected, "ioctl {req:#x} returned the wrong result or errno");
+}
+
+fn main() {
+    check(0x1234, EACCES, (0, EACCES));
+    check(0x5678, 0, (-1, ENOTTY));
 }
 """
             )
-            subprocess.run(["gcc", "-O2", "-o", str(probe_bin), str(probe_c)], check=True)
+            subprocess.run([*rustc, "-o", str(probe_bin), str(probe_rs)], check=True)
             env = dict(
                 os.environ,
                 LD_PRELOAD=f"{so_path}:{next_so}",
