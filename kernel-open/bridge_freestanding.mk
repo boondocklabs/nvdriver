@@ -111,7 +111,11 @@ ifeq ($(nv_rs_bridge_namespaces)$(nv_rs_bridge_asm_entries),)
 nv_rs_legacy_objtool = $(OBJCOPY) $@ &&
 endif
 # Old Kbuild appends its own shell separator to objtool.
-nv_rs_objtool = $(if $(nv_rs_bridge_elf_crcs),$(if $(strip $(cmd_objtool)),; $(nv_rs_legacy_objtool) $(patsubst %;,%,$(strip $(cmd_objtool)))),$(cmd_objtool))
+nv_rs_classic_objtool = $(patsubst %;,%,$(strip $(cmd_objtool)))
+# With ELF CRCs, run objtool after the relocatable link has resolved those
+# CRCs and provided the section table and symbols expected by older objtool.
+nv_rs_objtool = $(if $(nv_rs_bridge_elf_crcs),$(if $(and $(nv_rs_classic_objtool),$(if $(NV_RS_BRIDGE_ELF_CRC),,y)),; $(nv_rs_legacy_objtool) $(nv_rs_classic_objtool)),$(cmd_objtool))
+nv_rs_elf_objtool = $(if $(nv_rs_classic_objtool),$(nv_rs_classic_objtool) &&)
 ifneq ($(nv_rs_bridge_legacy_cfi),)
 NV_RS_BRIDGE_FLAGS += $(if $(filter y,$(CONFIG_ARM64_16K_PAGES)),--cfg nv_rs_bridge_cfi_16k)
 NV_RS_BRIDGE_FLAGS += $(if $(filter y,$(CONFIG_ARM64_64K_PAGES)),--cfg nv_rs_bridge_cfi_64k)

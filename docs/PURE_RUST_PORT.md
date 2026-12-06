@@ -627,6 +627,16 @@ Rust bridges loaded and unloaded on Acer's CentOS Stream 9
 and deferred UVM polling. Their one modeset and 81 UVM export CRCs
 matched the C bridges built against the same kernel package.
 
+Rocky Linux 8.10's packaged objtool crashes on the Rust objects before
+the classic CRC link. The freestanding build resolves those CRCs before
+running objtool and records the invocation in Kbuild's incremental
+command.
+Acer booted Rocky's x86-64 stock 4.18.0-553.193.1 and RT
+4.18.0-553.190.1.rt7.531 packages with both Rust bridges and their ORC
+metadata. Both guests matched all 82 stock export CRCs against C,
+exercised modeset callbacks, validated vmalloc page translation, ran
+deferred UVM polling, and unloaded the modules.
+
 ## Retained C sources
 
 The remaining driver C sources are `kernel-open/modeset_bridge/modeset_bridge.c`

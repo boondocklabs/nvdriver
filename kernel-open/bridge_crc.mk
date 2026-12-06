@@ -45,11 +45,11 @@ endif
 
 ifneq ($(NV_RS_BRIDGE_ELF_CRC),)
 nv_rs_crc_record := __crc_.* =
-nv_rs_apply_bridge_crc = $(LD) $(KBUILD_LDFLAGS) -r -o $@.symvers.o $@ -T $@.symvers.tmp && \
-    mv -f $@.symvers.o $@ && rm -f $@.symvers.tmp && { $(nv_rs_check_imports); }
+nv_rs_link_bridge_crc = $(LD) $(KBUILD_LDFLAGS) -r -o $@.symvers.o $@ -T $@.symvers.tmp && \
+    mv -f $@.symvers.o $@ && rm -f $@.symvers.tmp && $(nv_rs_elf_objtool) { $(nv_rs_check_imports); }
 else
 nv_rs_crc_record := ^\#SYMVER
-nv_rs_apply_bridge_crc = cat $@.symvers.tmp >> $(dot-target).cmd && rm -f $@.symvers.tmp
+nv_rs_append_bridge_crc = cat $@.symvers.tmp >> $(dot-target).cmd && rm -f $@.symvers.tmp
 endif
 
 nv_rs_write_bridge_crc = \
@@ -85,16 +85,17 @@ nv_rs_add_bridge_common_refs = $(LD) $(KBUILD_LDFLAGS) -r -o $@.refs.tmp $@ $(nv
 endif
 
 quiet_cmd_nv_rs_versioned = $(quiet_cmd_rustc_o_rs)
-      cmd_nv_rs_versioned = $(NV_RS_BRIDGE_COMPILE); $(nv_rs_add_bridge_common_refs) $(nv_rs_write_bridge_crc)
+      cmd_nv_rs_versioned = $(NV_RS_BRIDGE_COMPILE); $(nv_rs_add_bridge_common_refs) \
+            $(nv_rs_write_bridge_crc) $(if $(nv_rs_link_bridge_crc),; $(nv_rs_link_bridge_crc))
 
 define rule_nv_rs_versioned
 	$(call cmd_and_fixdep,nv_rs_versioned)
 	$(nv_rs_bridge_gen_ksymdeps)
 	$(call cmd,gen_objtooldep)
-	$(Q)$(nv_rs_apply_bridge_crc)
+	$(Q)$(nv_rs_append_bridge_crc)
 endef
 
 $(obj)/$(NV_RS_BRIDGE_OBJECT).o: $(src)/$(NV_RS_BRIDGE_OBJECT).rs $(nv_rs_bridge_abi) \
 			       $(src)/../bridge_crc.mk $(nv_rs_crc_tool) $(nv_rs_bridge_common_refs) \
-			       $(nv_rs_bridge_rust_deps) FORCE
+			       $(nv_rs_bridge_rust_deps) $(objtool_dep) FORCE
 	+$(call if_changed_rule,nv_rs_versioned)
