@@ -8,7 +8,8 @@ clean-files += $(NV_RS_BRIDGE_OBJECT).o.symvers.tmp $(NV_RS_BRIDGE_OBJECT).o.sym
 NV_RS_BRIDGE_COMPILE ?= $(cmd_rustc_o_rs)
 
 ifeq ($(CONFIG_GENDWARFKSYMS),y)
-# Definitions preserve parameter names in GCC's DWARF type hashes.
+# Keep definition-form DWARF for name-bearing parameter types.
+# GCC can emit that metadata from an extern inline definition without code.
 targets += nv_bridge_abi_types.c nv_bridge_abi_types.o
 CFLAGS_nv_bridge_abi_types.o += -I$(src)
 

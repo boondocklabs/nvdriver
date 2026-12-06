@@ -24,9 +24,19 @@ lines = [
     "#include <linux/mm.h>",
     "#include <linux/pci.h>",
     f'#include "{args.header.name}"',
+    "#include <linux/export.h>",
+    "",
+    "#if defined(__GNUC__) && !defined(__clang__)",
+    "#define NV_RS_ABI_DEF extern inline __attribute__((gnu_inline))",
+    "#define NV_RS_ABI_REF(symbol) __GENDWARFKSYMS_EXPORT(symbol)",
+    "#else",
+    "#define NV_RS_ABI_DEF",
+    "#define NV_RS_ABI_REF(symbol)",
+    "#endif",
     "",
 ]
 for declaration in declarations:
     body = "" if declaration["ret"] == "void" else " return 0; "
-    lines.append(f"{declaration[0].removesuffix(';')} {{{body}}}")
+    lines.append(f"NV_RS_ABI_DEF {declaration[0].removesuffix(';')} {{{body}}}")
+    lines.append(f"NV_RS_ABI_REF({declaration['name']})")
 args.output.write_text("\n".join(lines) + "\n")

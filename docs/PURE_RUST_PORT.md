@@ -590,7 +590,11 @@ Rust objects' export lists directly to the versioning tool. Acer's Linux
 the earlier CRCs. A nested ABI header change also triggered an
 incremental rebuild. On gendwarfksyms kernels, the generated
 `nv_bridge_abi_types.c` supplies name-bearing DWARF parameter types.
-Its object supplies metadata and stays outside the linked modules.
+GCC emits those types from external inline definitions without machine
+code. Clang uses ordinary definitions to retain parameter names.
+Neither metadata object is linked into the bridge. Acer's GCC 14
+versioned guest loaded both bridges with all 83 original CRCs.
+Clang 22 also reproduced its earlier CRCs for all 83 exports.
 
 The pinned C under `abi/mmu/` supplies the independent encoder oracle
 used by `tools/check_mmu_oracle.py`. The files under `analysis/` preserve
