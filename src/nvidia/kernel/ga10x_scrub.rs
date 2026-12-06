@@ -37,6 +37,8 @@ pub(crate) struct Scrubber {
     chid: u32,
     put: u32,
     sequence: u32,
+    clean_start: u64,
+    clean_end: u64,
     client: bool,
     ready: bool,
     disabled: bool,
@@ -259,10 +261,43 @@ pub(crate) fn recover(gpu: &mut Ga10xGpu) -> bool {
     !gpu.scrubber.pending || retire(gpu)
 }
 
+/// Clear an initial segment of the client heap before exposing it, as PMA does
+/// during region initialization. The remainder is scrubbed on demand.
+pub(crate) fn prepare_client_heap(gpu: &mut Ga10xGpu) -> Result<(), i32> {
+    if gpu.boot_id().arch_family() != Some(ArchFamily::Turing) {
+        return Ok(());
+    }
+    let start = gpu.mem.info.heap_base.next_multiple_of(PAGE);
+    let end = (gpu.mem.client_last + 1) & !(PAGE - 1);
+    let bytes = end.saturating_sub(start).min(2 * ce::MAX_CHUNK_BYTES);
+    if zero(gpu, start, bytes)? {
+        gpu.scrubber.clean_start = start;
+        gpu.scrubber.clean_end = start + bytes;
+    }
+    Ok(())
+}
+
+/// Retire the touched part of the known-clean prefix before publishing an allocation.
+pub(crate) fn consume_initial_clear(gpu: &mut Ga10xGpu, start: u64, bytes: u64) -> bool {
+    let Some(end) = start.checked_add(bytes) else {
+        return false;
+    };
+    let scrub = &mut gpu.scrubber;
+    if end <= scrub.clean_start || start >= scrub.clean_end {
+        return false;
+    }
+    let was_clean = start >= scrub.clean_start && end <= scrub.clean_end;
+    scrub.clean_start = end.min(scrub.clean_end);
+    was_clean
+}
+
 /// Returns false when the existing CPU fallback is safe.
 pub(crate) fn zero(gpu: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<bool, i32> {
     if !recover(gpu) {
         return Err(ga10x_gsp::ETIMEDOUT);
+    }
+    if consume_initial_clear(gpu, phys, bytes) {
+        return Ok(true);
     }
     if gpu.scrubber.disabled
         || gpu.boot_id().arch_family() != Some(ArchFamily::Turing)

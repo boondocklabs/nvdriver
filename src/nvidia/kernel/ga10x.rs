@@ -1186,6 +1186,7 @@ impl Ga10xGpu {
                 u64::from(self.mem.ce_stubbed),
             );
         }
+        crate::ga10x_objects::scrub::prepare_client_heap(self)?;
         // events are an optimization (libcuda falls back to its own timeouts): a failure only turns them off
         if let Err(e) = crate::ga10x_events::setup(self) {
             ga10x_gsp::error(self.pci, b"events off (error)\0", e as u64, 0, 0, 0);

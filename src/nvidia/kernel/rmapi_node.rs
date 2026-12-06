@@ -683,6 +683,7 @@ pub(crate) unsafe fn register_modeset_video_mem(
         if RMAPI_NODE_PTR.is_null() {
             return 0x56;
         }
+        crate::gsp_route::consume_initial_video_clear(gpu_id, offset, bytes);
         (&mut *RMAPI_NODE_PTR)
             .register_external_video_memory(client, device, handle, gpu_id, offset, bytes, pte_kind)
             .0
@@ -3348,6 +3349,9 @@ pub(crate) unsafe fn modeset_vram_alloc(
             Err(st) if st == nv_rs_core::rmapi::status::INVALID_ARGUMENT => return EINVAL,
             Err(_) => return -12, // -ENOMEM
         };
+
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::gsp_route::consume_initial_video_clear(gpu_id, granted.offset, granted.size);
 
         let mut handle = 0u32;
         for _ in 0..64 {
