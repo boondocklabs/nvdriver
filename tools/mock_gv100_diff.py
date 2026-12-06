@@ -701,14 +701,21 @@ def check_nv_uvm_export_symbol_parity() -> dict:
     c_src = (common.parents[1] / "nvidia/nv_uvm_interface.c").read_text()
     rs_src = (ROOT / "src/nvidia/src/uvm/interface_dispatch.rs").read_text()
     ffi_src = (ROOT / "src/nvidia/kernel/uvm_interface_ffi.rs").read_text()
-    exports = sorted(set(re.findall(r"EXPORT_SYMBOL\((nvUvmInterface\w+)\)", c_src)))
-    missing = [sym for sym in exports if sym not in rs_src]
+    exports = set(re.findall(r"EXPORT_SYMBOL\((nvUvmInterface\w+)\)", c_src))
+    implemented = {sym for sym in exports if re.search(rf"\b{sym}\b", rs_src)}
+    bridge_exports = {
+        symbol
+        for path in (ROOT / "kernel-open/uvm_bridge").glob("*.rs")
+        for symbol in re.findall(r"(?:uvm_abi|uvm_export)!\s*\{\s*fn\s+(nvUvmInterface\w+)\b",
+                                 path.read_text(encoding="utf-8"))
+    }
     ffi_count = len(re.findall(r'pub unsafe extern "C" fn nv_rs_uvm_iface_\w+', ffi_src))
+    missing = sorted(exports - (implemented & bridge_exports))
     return {
         "name": "nv_uvm_export_symbol_parity",
-        "passed": len(missing) == 0 and len(exports) == 76 and ffi_count == 76,
+        "passed": not missing and len(exports) == 76 and ffi_count == len(bridge_exports),
         "exported_symbols_580": len(exports),
-        "implemented_in_rust": len(exports) - len(missing),
+        "implemented_in_rust": len(implemented),
         "kernel_ffi_exports": ffi_count,
         "diffs": missing,
     }
@@ -741,6 +748,7 @@ def check_rm_implemented_controls_vs_580_table() -> dict:
         "src/nvidia/src/rmapi/ctrl_ext8.rs",
         "src/nvidia/src/rmapi/ctrl_ext9.rs",
         "src/nvidia/src/rmapi/ctrl_ext10.rs",
+        "src/nvidia/src/rmapi/pid_info.rs",
     ):
         mod_name = Path(rel).stem
         mod_src = (ROOT / rel).read_text()
@@ -753,10 +761,11 @@ def check_rm_implemented_controls_vs_580_table() -> dict:
     seen = set()
     diffs = []
     for tok in entries:
-        if tok not in const_map:
+        symbol = tok.removeprefix("crate::rmapi::")
+        if symbol not in const_map:
             diffs.append({"symbol": tok, "error": "unresolved_const"})
             continue
-        cid = const_map[tok]
+        cid = const_map[symbol]
         if cid in seen:
             diffs.append({"symbol": tok, "id": hex(cid), "error": "duplicate_in_IMPLEMENTED"})
         seen.add(cid)
