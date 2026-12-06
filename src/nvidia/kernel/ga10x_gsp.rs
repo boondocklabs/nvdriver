@@ -2878,6 +2878,11 @@ impl Ga10xGsp {
                 sig,
                 sig_len,
             );
+            // kgspPopulateWprMeta_TU102 asks Booter Load to use the firmware's
+            // boot clocks by default on Turing.
+            if self.turing() {
+                self.wpr.flags |= nv_rs_core::gpu::gsp_boot::GSP_FW_WPR_META_FLAG_BOOST_CLOCKS;
+            }
         }
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
         let bytes = &mut elem[..256];
