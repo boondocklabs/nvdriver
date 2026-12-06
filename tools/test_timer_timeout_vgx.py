@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""CPU-only original conftest/C vs Rust/config differential; no driver calls."""
+"""Compare NVIDIA VGX conftest with the Rust provider and Make configuration."""
+import argparse
 import ctypes
 import hashlib
 import importlib.util
@@ -49,13 +50,33 @@ NAMES = ('VGX_BUILD', 'VGX_KVM_BUILD', 'VGX_DEVICE_VM_BUILD')
 CASES = ('dom0_kernel_present', 'nvidia_vgpu_kvm_build', 'device_vm_build')
 DEFINES = ('NV_DOM0_KERNEL_PRESENT', 'NV_VGPU_KVM_BUILD', 'NV_DEVICE_VM_BUILD')
 CFG = ('nv_rs_vgx_dom0', 'nv_rs_vgx_kvm', 'nv_rs_vgx_device_vm')
+REFERENCE_SHA256 = '21f6adf6052e40e4c3dece3190488a440e2a77670a6852b6640080fe2cecd420'
 
 
 def run(argv, **kwargs):
     return subprocess.check_output(argv, text=True, **kwargs).strip()
 
 
-def main():
+def c_profiles(out, conditional, os_function):
+    libraries = []
+    for mask in range(8):
+        prefix = ''.join('#define '+define+'\n' for bit,define in enumerate(DEFINES) if mask & (1<<bit))
+        cpath = out/f'original-{mask}.c'
+        cpath.write_text('typedef unsigned char NvBool;\n#define NV_TRUE 1\n#define NV_FALSE 0\n#define NV_API_CALL\n'+prefix+conditional+os_function+'\n')
+        libpath = out/f'original-{mask}.so'
+        run(['cc','-shared','-fPIC','-Wall','-Wextra','-Werror',str(cpath),'-o',str(libpath)])
+        library = ctypes.CDLL(str(libpath))
+        library.os_is_vgx_hyper.restype = ctypes.c_ubyte
+        assert library.os_is_vgx_hyper() == int(mask != 0)
+        libraries.append(library)
+    return libraries
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--reference-c', action='store_true',
+                        help='also compile the original NVIDIA VGX predicate for all eight profiles')
+    options = parser.parse_args(argv)
     spec = importlib.util.spec_from_file_location('product', ROOT/'tools/timer-timeout-build-product.py')
     product = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(product)
@@ -67,7 +88,13 @@ def main():
     shell += ''.join(case+')\n'+body+'\n;;\n' for case, body in zip(CASES, branches))
     shell += 'esac; }; for probe_case in '+ ' '.join(CASES)+'; do probe "$probe_case"; done'
     os_function = re.search(r'NvBool NV_API_CALL os_is_vgx_hyper\(void\)\n\{.*?\n\}', os_source, re.S).group()
-    conditional = re.search(r'#if defined\(NV_DOM0_KERNEL_PRESENT\) \|\|.*?\n#define NV_VGX_HYPER', header).group()+'\n#endif\n'
+    conditional = re.search(
+        r'#if defined\(NV_DOM0_KERNEL_PRESENT\) \|\|.*?\n#define NV_VGX_HYPER', header
+    ).group()
+    reference = conditional + '\n' + os_function
+    if hashlib.sha256(reference.encode()).hexdigest() != REFERENCE_SHA256:
+        raise SystemExit('NVIDIA VGX predicate differs from the reference truth table')
+    conditional += '\n#endif\n'
     values = (None, '', '0', '1', ' ', '\t', "';$(touch NEVER_EXECUTE_VGX);#", 'line1\nline2')
     cfg_cases = 0
     with tempfile.TemporaryDirectory(prefix='nv-vgx-test-') as temp:
@@ -100,17 +127,7 @@ def main():
             run(args)
             run([str(binary),str(mask)])
             executables.append(binary)
-        libraries = []
-        for mask in range(8):
-            prefix = ''.join('#define '+define+'\n' for bit,define in enumerate(DEFINES) if mask & (1<<bit))
-            cpath = out/f'original-{mask}.c'
-            cpath.write_text('typedef unsigned char NvBool;\n#define NV_TRUE 1\n#define NV_FALSE 0\n#define NV_API_CALL\n'+prefix+conditional+os_function+'\n')
-            libpath = out/f'original-{mask}.so'
-            run(['cc','-shared','-fPIC','-Wall','-Wextra','-Werror',str(cpath),'-o',str(libpath)])
-            library = ctypes.CDLL(str(libpath))
-            library.os_is_vgx_hyper.restype = ctypes.c_ubyte
-            assert library.os_is_vgx_hyper() == int(mask != 0)
-            libraries.append(library)
+        libraries = c_profiles(out, conditional, os_function) if options.reference_c else []
         # Injected metacharacters remain environment data, even through Make.
         makefile = out/'Makefile'
         makefile.write_text('ROOT := '+str(ROOT)+'\nRUST_BUILD_PRODUCT_RECEIPT := '+str(out/'make-receipt.json')+'\ninclude $(ROOT)/utils.mk\n.PHONY: show\nshow:\n\t@echo $(RUST_BUILD_PRODUCT_FLAGS)\n')
@@ -131,7 +148,8 @@ def main():
             for bit,cfg in enumerate(CFG):
                 assert ('--cfg='+cfg in flags) == bool(expected & (1<<bit))
             run([str(executables[expected]),str(expected)])
-            assert libraries[expected].os_is_vgx_hyper() == int(expected != 0)
+            if options.reference_c:
+                assert libraries[expected].os_is_vgx_hyper() == int(expected != 0)
             cfg_cases += 1
         # Command-line Make values override opposite inherited values.
         for combination in itertools.product(values[1:], repeat=3):
@@ -171,9 +189,9 @@ def main():
         env[NAMES[0]] = '0'
         run(command,env=env,cwd=out)
         assert target.stat().st_mtime_ns != first_time
-    report = {'scope':'CPU-only exact extracted closed580 shell/C vs actual Rust provider and Make parser; no GPU activity',
+    report = {'scope':'NVIDIA conftest and VGX predicate parity with the Rust provider and Make parser',
               'original_shell_environment_cases':cfg_cases,'make_command_line_cases':len(values[1:])**3,
-              'compiled_original_c_profiles':8,'compiled_rust_profiles':9,'unresolved_receipt_rejected':True,
+              'compiled_original_c_profiles':8 if options.reference_c else 0,'compiled_rust_profiles':9,'unresolved_receipt_rejected':True,
               'sources':[{'path':str(p),'sha256':hashlib.sha256(p.read_bytes()).hexdigest()} for p in source_paths]}
     (ROOT/'reports/timer-timeout-vgx-validation.json').write_text(json.dumps(report,indent=2)+'\n')
     print(json.dumps(report,indent=2))

@@ -723,6 +723,11 @@ tools also run in Rust by default. Acer compared all 1,362 vectors with
 the original NVIDIA routines in its KVM guest. Each tool can recompile
 the pinned routines for an independent comparison with `--reference-c`.
 
+The VGX configuration test compares NVIDIA's conftest output with the
+Rust timer provider and Make configuration across 512 environment cases
+and 343 command-line cases. The normal check builds nine Rust profiles.
+The explicit `--reference-c` mode also compiles all eight original C profiles.
+
 ## RTX 2060 passthrough baseline
 
 Acer passed an RTX 2060 (TU106, 10de:1f08) through to a QEMU/KVM guest running
