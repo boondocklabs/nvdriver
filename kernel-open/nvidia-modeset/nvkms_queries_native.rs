@@ -2,7 +2,7 @@
 
 //! Standalone NVKMS connector and display metadata queries.
 
-use super::{check, events::Display, File, Request, State, Status, EINVAL, ENOMEM};
+use super::{check, events::Display, Device, File, Request, State, Status, EINVAL, ENOMEM};
 use core::{ffi::c_void, mem::MaybeUninit};
 use kernel::{
     alloc::{flags::GFP_KERNEL, KBox, KVBox},
@@ -68,12 +68,24 @@ unsafe extern "C" {
     fn nv_rs_nvkms_edid_name(edid: *const u8, len: u32, output: *mut u8, capacity: u32) -> u32;
 }
 
-pub(super) fn display_slot(state: &State, device: u32, display: u32) -> Status<*mut Display> {
-    let device = state.device(device).ok_or(EINVAL)?;
+fn display_device(state: &State, handle: u32, display: u32) -> Status<Device> {
+    let device = state.device(handle).ok_or(EINVAL)?;
     if display != 1 || device.display.is_null() {
         return Err(EINVAL);
     }
-    Ok(device.display)
+    Ok(device)
+}
+
+pub(super) fn display_slot(state: &State, handle: u32, display: u32) -> Status<*mut Display> {
+    Ok(display_device(state, handle, display)?.display)
+}
+
+pub(super) fn display_head(state: &State, handle: u32, display: u32, head: u32) -> Status<Device> {
+    let device = display_device(state, handle, display)?;
+    if head >= device.heads {
+        return Err(EINVAL);
+    }
+    Ok(device)
 }
 
 fn lookup(

@@ -119,6 +119,7 @@ struct HeadState {
 }
 
 const EBUSY: i32 = -(bindings::EBUSY as i32);
+const EOPNOTSUPP: i32 = -(bindings::EOPNOTSUPP as i32);
 const EIO: i32 = -(bindings::EIO as i32);
 
 struct Stream<'a> {
@@ -366,6 +367,25 @@ fn core_cursor(display: &Display, commit: &Commit, head_base: u32, stream: &mut 
     }
 }
 
+fn move_cursor_imm(display: &Display, head: usize, x: i32, y: i32) -> Result<(), i32> {
+    if display.bar.is_null()
+        || !display.cursor_ready.get(head).copied().unwrap_or(false)
+        || display.caps.cursor_channel_class == 0
+    {
+        return Err(EOPNOTSUPP);
+    }
+    let channel = display.bar.cast::<u8>().wrapping_add(0x58000 + head * CHANNEL_STRIDE);
+    let position = (u32::from(y as u16) << 16) | u32::from(x as u16);
+    unsafe {
+        if bindings::readl(channel.wrapping_add(8).cast()) < 2 {
+            return Err(EBUSY);
+        }
+        bindings::writel(position, channel.wrapping_add(0x208).cast());
+        bindings::writel(0, channel.wrapping_add(0x200).cast());
+    }
+    Ok(())
+}
+
 fn kms_hw_commit_head_native(
     display: &Display,
     commit: &Commit,
@@ -464,22 +484,8 @@ fn kms_hw_commit_head_native(
         window(display, commit, &mut stream);
     }
 
-    if !commit.cursor_mem.is_null()
-        && display.cursor_ready.get(index).copied().unwrap_or(false)
-        && display.caps.cursor_channel_class != 0
-    {
-        let cursor = display
-            .bar
-            .cast::<u8>()
-            .wrapping_add(0x58000 + index * CHANNEL_STRIDE);
-        let position =
-            (((commit.cursor_y as u32) & 0xffff) << 16) | ((commit.cursor_x as u32) & 0xffff);
-        unsafe {
-            if bindings::readl(cursor.wrapping_add(8).cast()) >= 2 {
-                bindings::writel(position, cursor.wrapping_add(0x208).cast());
-                bindings::writel(0, cursor.wrapping_add(0x200).cast());
-            }
-        }
+    if !commit.cursor_mem.is_null() {
+        let _ = move_cursor_imm(display, index, commit.cursor_x, commit.cursor_y);
     }
     Ok(())
 }

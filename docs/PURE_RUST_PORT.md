@@ -50,6 +50,19 @@ and reply faults. SET_MODE checks owner
 and delegated permissions before returning `EOPNOTSUPP` for an authorized
 request, matching the C handler's current behavior.
 
+Standalone NVKMS commands 10 through 16 and 43 now use
+`kernel-open/nvidia-modeset/nvkms_display_controls_native.rs`. Cursor
+movement requires exclusive ownership and shares the DRM CursorImm
+register sequence. FLIP checks the 580 request and delegated permissions
+before returning `EOPNOTSUPP`. CRC replies mark all hardware sources
+unsupported, as the C handler did. The virtual desktop guest covers
+cursor ownership, flipping-only grants, display interest, CRC replies
+and unsupported LUT and cursor-image requests. A mocked MMIO comparison
+matched the C CursorImm status and register sequence across 512 cases.
+The Acer RTX 2060 passthrough guest reported four heads and eight
+connectors, rejected a cursor move from a non-owner, accepted the
+owner's CursorImm move, and unloaded the driver cleanly.
+
 The remaining Stage 2 port includes NVKMS mode commits, flips and other
 control handlers in `kernel-open/nvidia-modeset/`, the DRM modifier, dma-buf,
 CRC and atomic changes in `kernel-open/nvidia-drm/`, and extended

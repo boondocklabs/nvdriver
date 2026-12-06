@@ -5,54 +5,6 @@
 use super::{bindings, check, File, Request, Status, EBADF, EINVAL, EOPNOTSUPP};
 
 unsafe extern "C" {
-    fn nv_rs_nvkms_validate_set_cursor_image(
-        address: u64,
-        size: u32,
-        device_handle: u32,
-        disp_handle: u32,
-        head: u32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_move_cursor(
-        address: u64,
-        size: u32,
-        device_handle: u32,
-        disp_handle: u32,
-        head: u32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_set_lut(
-        address: u64,
-        size: u32,
-        device_handle: u32,
-        disp_handle: u32,
-        head: u32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_check_lut_notifier(
-        address: u64,
-        size: u32,
-        device_handle: u32,
-        disp_handle: u32,
-        head: u32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_idle_base_channel(
-        address: u64,
-        size: u32,
-        device_handle: u32,
-        disp_handle: u32,
-        head_mask: u32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_flip(
-        address: u64,
-        size: u32,
-        device_handle: u32,
-        disp_handle: u32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_declare_dynamic_dpy_interest(
-        address: u64,
-        size: u32,
-        device_handle: u32,
-        disp_handle: u32,
-        dpy_id: u32,
-    ) -> i32;
     fn nv_rs_nvkms_validate_set_dpy_attribute(
         address: u64,
         size: u32,
@@ -120,13 +72,6 @@ unsafe extern "C" {
         disp_handle: u32,
     ) -> i32;
     fn nv_rs_nvkms_validate_set_layer_position(
-        address: u64,
-        size: u32,
-        device_handle: u32,
-        disp_handle: u32,
-        head: u32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_query_dpy_crc32(
         address: u64,
         size: u32,
         device_handle: u32,
@@ -288,48 +233,6 @@ pub(super) fn ioctl(file: &File, request: &Request) -> Status {
         }};
     }
     match request.command {
-        10 => validate!(
-            52,
-            [device_handle, disp_handle, head],
-            nv_rs_nvkms_validate_set_cursor_image(device_handle, disp_handle, head),
-            Err(EINVAL)
-        ),
-        11 => validate!(
-            20,
-            [device_handle, disp_handle, head],
-            nv_rs_nvkms_validate_move_cursor(device_handle, disp_handle, head),
-            Err(EINVAL)
-        ),
-        12 => validate!(
-            72,
-            [device_handle, disp_handle, head],
-            nv_rs_nvkms_validate_set_lut(device_handle, disp_handle, head),
-            Err(EINVAL)
-        ),
-        13 => validate!(
-            20,
-            [device_handle, disp_handle, head],
-            nv_rs_nvkms_validate_check_lut_notifier(device_handle, disp_handle, head),
-            Err(EINVAL)
-        ),
-        14 => validate!(
-            36,
-            [device_handle, disp_handle, head_mask],
-            nv_rs_nvkms_validate_idle_base_channel(device_handle, disp_handle, head_mask),
-            Err(EINVAL)
-        ),
-        15 => validate!(
-            3112,
-            [device_handle, disp_handle],
-            nv_rs_nvkms_validate_flip(device_handle, disp_handle),
-            require_device(file, device_handle)
-        ),
-        16 => validate!(
-            20,
-            [device_handle, disp_handle, dpy_id, _interest],
-            nv_rs_nvkms_validate_declare_dynamic_dpy_interest(device_handle, disp_handle, dpy_id),
-            Err(EINVAL)
-        ),
         22 => validate!(
             32,
             [device_handle, disp_handle, dpy_id],
@@ -400,12 +303,6 @@ pub(super) fn ioctl(file: &File, request: &Request) -> Status {
             1196,
             [device_handle, disp_handle, head],
             nv_rs_nvkms_validate_set_layer_position(device_handle, disp_handle, head),
-            Err(EINVAL)
-        ),
-        43 => validate!(
-            36,
-            [device_handle, disp_handle, head],
-            nv_rs_nvkms_validate_query_dpy_crc32(device_handle, disp_handle, head),
             Err(EINVAL)
         ),
         44 => validate!(

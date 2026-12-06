@@ -4,6 +4,7 @@
 
 use super::*;
 
+const FLIPPING: u32 = 1;
 const MODESET: u32 = 2;
 const SUB_OWNER: u32 = 3;
 
@@ -67,6 +68,14 @@ fn granting_device(state: &State, file: &File, handle: u32, kind: u32) -> Status
 }
 
 pub(super) fn require_modeset(file: &File, handle: u32) -> Status {
+    require_display_permission(file, handle, false)
+}
+
+pub(super) fn require_flip(file: &File, handle: u32) -> Status {
+    require_display_permission(file, handle, true)
+}
+
+fn require_display_permission(file: &File, handle: u32, allow_flipping: bool) -> Status {
     let _owner = owner_lock();
     file.with_state(|state| {
         let device = state.device(handle).ok_or(EINVAL)?;
@@ -75,6 +84,7 @@ pub(super) fn require_modeset(file: &File, handle: u32) -> Status {
             nv_rs_nvkms_ownership_is_owner(device.gpu, id, handle) != 0
                 || nv_rs_nvkms_perm_has(id, device.gpu, MODESET) != 0
                 || nv_rs_nvkms_perm_has(id, device.gpu, SUB_OWNER) != 0
+                || (allow_flipping && nv_rs_nvkms_perm_has(id, device.gpu, FLIPPING) != 0)
         };
         if allowed {
             Ok(())

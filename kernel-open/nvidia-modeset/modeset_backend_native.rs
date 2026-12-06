@@ -3,7 +3,7 @@
 //! Standalone KMS device ownership and the KAPI shared with the DRM module.
 
 use super::{
-    kms_hw_commit_head_native,
+    kms_hw_commit_head_native, move_cursor_imm,
     memory::{self, Inventory, Memory},
     session::{kms_display_close, kms_display_open, Display, GpuCaps},
     Commit, HeadState,
@@ -411,6 +411,19 @@ unsafe extern "C" fn kms_standalone_get_edid(
     raw: *mut KmsDevice, id: u32, buffer: *mut u8, capacity: u32, length: *mut u32,
 ) -> i32 {
     unsafe { get_edid(raw, id, buffer, capacity, length) }
+}
+
+#[no_mangle]
+unsafe extern "C" fn kms_standalone_move_cursor(
+    raw: *const StandaloneDisplay, head: u32, x: i16, y: i16,
+) -> i32 {
+    let device = unsafe { &*(*raw).device };
+    if head >= device.display.num_heads {
+        return EINVAL;
+    }
+    let _guard = Guard::lock(Opaque::cast_into(&raw const KMS_LOCK));
+    move_cursor_imm(&device.display, head as usize, i32::from(x), i32::from(y))
+        .map_or_else(|error| error, |()| 0)
 }
 
 #[no_mangle]

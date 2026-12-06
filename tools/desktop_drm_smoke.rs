@@ -59,6 +59,7 @@ struct Report {
     nvkms_events: bool,
     nvkms_connector_queries: bool,
     nvkms_modes: bool,
+    nvkms_display_controls: bool,
     drm_permissions: bool,
     driver_name: Vec<u8>,
     modeset_path: Vec<u8>,
@@ -75,7 +76,7 @@ struct Report {
 }
 
 impl Report {
-    fn checks(&self) -> [(&'static str, bool); 21] {
+    fn checks(&self) -> [(&'static str, bool); 22] {
         [
             ("open_drm", self.open_drm),
             ("version", self.version),
@@ -97,6 +98,7 @@ impl Report {
             ("nvkms_events", self.nvkms_events),
             ("nvkms_connector_queries", self.nvkms_connector_queries),
             ("nvkms_modes", self.nvkms_modes),
+            ("nvkms_display_controls", self.nvkms_display_controls),
             ("drm_permissions", self.drm_permissions),
         ]
     }
@@ -842,6 +844,7 @@ fn check_nvkms_permissions(owner: RawFd, path: &Path, gpu: u32, device: u32) -> 
     const EPERM: i32 = 1;
     const EFAULT: i32 = 14;
     const EOPNOTSUPP: i32 = 95;
+    const FLIPPING: u32 = 1;
     const MODESET: u32 = 2;
     const SUB_OWNER: u32 = 3;
     fn denied(result: io::Result<()>, errno: i32) -> Option<()> {
@@ -883,9 +886,23 @@ fn check_nvkms_permissions(owner: RawFd, path: &Path, gpu: u32, device: u32) -> 
     let mut payload = grant_payload(grant, peer_device, SUB_OWNER);
     denied(nvkms(peer, 40, &mut payload), EPERM)?;
     check_set_mode(peer, peer_device, 0, EPERM)?;
+    denied(nvkms_flip(peer, peer_device, 1, true), EPERM)?;
     nvkms(owner, 38, &mut [device, 0]).ok()?;
     check_set_mode(owner, device, 0, EOPNOTSUPP)?;
     check_set_mode(owner, device, 1, EOPNOTSUPP)?;
+    denied(nvkms_flip(owner, device, 1, true), EOPNOTSUPP)?;
+    denied(nvkms_flip(owner, device, 1, false), EINVAL as i32)?;
+    denied(nvkms_flip(owner, device, 0, true), EINVAL as i32)?;
+
+    let flip_grant = open_device(path)?;
+    let recipient = open_device(path)?;
+    let flipper = recipient.as_raw_fd();
+    let flip_device = allocate_modeset_device(flipper, gpu)?.handle;
+    let mut flip_permission = grant_payload(flip_grant.as_raw_fd(), device, FLIPPING);
+    nvkms(owner, 40, &mut flip_permission).ok()?;
+    nvkms(flipper, 41, &mut acquire_payload(flip_grant.as_raw_fd())).ok()?;
+    denied(nvkms_flip(flipper, flip_device, 1, true), EOPNOTSUPP)?;
+    check_set_mode(flipper, flip_device, 1, EPERM)?;
 
     payload[1] = device;
     denied(readonly_nvkms_ioctl(owner, 40, &payload)?, EFAULT)?;
@@ -900,6 +917,7 @@ fn check_nvkms_permissions(owner: RawFd, path: &Path, gpu: u32, device: u32) -> 
     require(acquisition[3] == payload[3] && acquisition[4..].iter().all(|word| *word == 0))?;
     denied(nvkms(peer, 41, &mut acquisition), EINVAL as i32)?;
     check_set_mode(peer, peer_device, 1, EOPNOTSUPP)?;
+    denied(nvkms_flip(peer, peer_device, 1, true), EOPNOTSUPP)?;
 
     let delegate_file = open_device(path)?;
     let delegate = delegate_file.as_raw_fd();
@@ -916,6 +934,7 @@ fn check_nvkms_permissions(owner: RawFd, path: &Path, gpu: u32, device: u32) -> 
     nvkms(owner, 42, &mut revoke).ok()?;
     require(revoke[35] == 0)?;
     check_set_mode(peer, peer_device, 1, EPERM)?;
+    denied(nvkms_flip(peer, peer_device, 1, true), EPERM)?;
     let next_file = open_device(path)?;
     let next = next_file.as_raw_fd();
     denied(
@@ -929,6 +948,83 @@ fn check_nvkms_permissions(owner: RawFd, path: &Path, gpu: u32, device: u32) -> 
         EINVAL as i32,
     )?;
     nvkms(owner, 39, &mut [device, 0]).ok()
+}
+
+fn nvkms_flip(fd: RawFd, device: u32, count: u32, have_heads: bool) -> io::Result<()> {
+    let heads = [0_u64; 2];
+    let mut payload = [0_u8; 3112];
+    payload[..4].copy_from_slice(&device.to_ne_bytes());
+    if have_heads {
+        payload[8..16].copy_from_slice(&(heads.as_ptr() as u64).to_ne_bytes());
+    }
+    payload[16..20].copy_from_slice(&count.to_ne_bytes());
+    nvkms(fd, 15, &mut payload)
+}
+
+fn check_nvkms_display_controls(fd: RawFd, device: &ModesetDevice, surface: u32) -> Option<()> {
+    const EPERM: i32 = 1;
+    const EBUSY: i32 = 16;
+    const EFAULT: i32 = 14;
+    const EOPNOTSUPP: i32 = 95;
+    fn expect(result: io::Result<()>, errno: i32) -> Option<()> {
+        require(result.err()?.raw_os_error() == Some(errno))
+    }
+    let handles = [device.handle, device.display];
+    let mut cursor = [0_u32; 13];
+    cursor[..2].copy_from_slice(&handles);
+    cursor[3] = surface;
+    expect(nvkms(fd, 10, &mut cursor), EOPNOTSUPP)?;
+    cursor[3] = u32::MAX;
+    expect(nvkms(fd, 10, &mut cursor), EINVAL as i32)?;
+    cursor[3] = 0;
+    expect(nvkms(fd, 10, &mut cursor), EOPNOTSUPP)?;
+    cursor[2] = device.heads;
+    expect(nvkms(fd, 10, &mut cursor), EINVAL as i32)?;
+
+    let [x0, x1] = (-5_i16).to_ne_bytes();
+    let [y0, y1] = 17_i16.to_ne_bytes();
+    let position = u32::from_ne_bytes([x0, x1, y0, y1]);
+    let mut point = [handles[0], handles[1], 0, position, u32::MAX];
+    expect(nvkms(fd, 11, &mut point), EPERM)?;
+    nvkms(fd, 38, &mut [device.handle, 0]).ok()?;
+    let cursor_result = nvkms(fd, 11, &mut point);
+    // A physical cursor channel can accept the move or be temporarily busy.
+    // The virtual guest returns EOPNOTSUPP without modifying the reply.
+    match cursor_result {
+        Ok(()) => require(point[4] == 0)?,
+        Err(error) => require(
+            matches!(error.raw_os_error(), Some(EBUSY | EOPNOTSUPP)) && point[4] == u32::MAX,
+        )?,
+    }
+    nvkms(fd, 39, &mut [device.handle, 0]).ok()?;
+
+    let mut lut = [0_u32; 18];
+    lut[..2].copy_from_slice(&handles);
+    expect(nvkms(fd, 12, &mut lut), EOPNOTSUPP)?;
+    expect(
+        nvkms(fd, 13, &mut [handles[0], handles[1], 0, 0, 0]),
+        EOPNOTSUPP,
+    )?;
+    let mut idle = [0_u32; 9];
+    idle[..3].copy_from_slice(&[handles[0], handles[1], 1]);
+    expect(nvkms(fd, 14, &mut idle), EOPNOTSUPP)?;
+    idle[2] = 0;
+    expect(nvkms(fd, 14, &mut idle), EINVAL as i32)?;
+
+    let mut interest = [handles[0], handles[1], 1, 0, u32::MAX];
+    expect(readonly_nvkms_ioctl(fd, 16, &interest)?, EFAULT)?;
+    nvkms(fd, 16, &mut interest).ok()?;
+    require(interest[4] == 0)?;
+    interest[3] = 1;
+    expect(nvkms(fd, 16, &mut interest), EOPNOTSUPP)?;
+
+    let mut crc = [u32::MAX; 9];
+    crc[..3].copy_from_slice(&[handles[0], handles[1], 0]);
+    expect(readonly_nvkms_ioctl(fd, 43, &crc)?, EFAULT)?;
+    nvkms(fd, 43, &mut crc).ok()?;
+    require(crc[3..].iter().all(|&value| value == 0))?;
+    crc[2] = device.heads;
+    expect(nvkms(fd, 43, &mut crc), EINVAL as i32)
 }
 
 fn check_nvkms_connector_queries(fd: RawFd, device: &ModesetDevice) -> Option<()> {
@@ -1259,6 +1355,8 @@ fn check_modeset_ioctl(
         nvkms(fd, 17, &mut payload).ok()?;
         let surface = read_u32(&payload, 144);
         require(surface != 0)?;
+        report.nvkms_display_controls =
+            check_nvkms_display_controls(fd, &allocation, surface).is_some();
         check_surface_grant(fd, modeset_path, report.gpu_id, device, surface)?;
         report.nvkms_permissions =
             check_nvkms_permissions(fd, modeset_path, report.gpu_id, device).is_some();

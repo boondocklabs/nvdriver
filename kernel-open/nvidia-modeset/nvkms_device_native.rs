@@ -23,6 +23,8 @@ mod controls;
 mod modes;
 #[path = "nvkms_queries_native.rs"]
 mod queries;
+#[path = "nvkms_display_controls_native.rs"]
+mod display_controls;
 #[path = "nvkms_events_native.rs"]
 mod events;
 #[path = "nvkms_permissions_native.rs"]
@@ -420,6 +422,7 @@ fn ioctl_request(file: &File, request: &Request) -> Status {
         2 => events::query_display(file, request),
         3..=6 => queries::ioctl(file, request),
         7..=9 => modes::ioctl(file, request),
+        10..=16 | 43 => display_controls::ioctl(file, request),
         17 => surface::register(file, request),
         18 => surface::unregister(file, request),
         19 => surface::grant(file, request),
