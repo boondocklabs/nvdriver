@@ -700,6 +700,11 @@ The detailed DRM/NVKMS verifier measures all 24 DRM ioctl numbers and
 fields. The full JSON report matched the original C-based verifier, and
 its Rust probes reproduced those measurements inside the Acer guest.
 
+The GSP 620 verifier measures 106 firmware constants, offsets, and
+MCTP/NVDM framing values from NVIDIA's headers. Its Rust results matched
+the original C probes on 620.70.06 and 620.73.04, with the 620.73.04
+probe also verified inside the Acer guest.
+
 ## RTX 2060 passthrough baseline
 
 Acer passed an RTX 2060 (TU106, 10de:1f08) through to a QEMU/KVM guest running

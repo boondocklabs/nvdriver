@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 
 
@@ -18,7 +19,12 @@ def build_probe(work, *, headers, includes, types, body, constants=(),
     binary = work / "probe"
     declarations = [preamble, *(f"#include {json.dumps(str(name))}\n" for name in headers)]
     # Bindgen skips macros that call other macros. Clang expands them in enum initializers.
-    declarations.extend(f"enum {{ NV_RS_ABI_{name} = {name} }};\n" for name in constants)
+    if isinstance(constants, Mapping):
+        expressions = constants.items()
+    else:
+        expressions = ((name, name) for name in constants)
+    declarations.extend(f"enum {{ NV_RS_ABI_{name} = {expression} }};\n"
+                        for name, expression in expressions)
     header.write_text("".join(declarations))
     flags = ["--allowlist-type", "^(" + "|".join(types) + ")$"]
     if constants:

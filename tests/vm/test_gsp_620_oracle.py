@@ -1,4 +1,4 @@
-"""Check C-header evidence handling with local synthetic trees."""
+"""Check GSP header evidence handling with local synthetic trees."""
 
 import contextlib
 import hashlib
@@ -6,7 +6,6 @@ import importlib.util
 import io
 import json
 from pathlib import Path
-import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -42,12 +41,11 @@ class GspOracleTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-    def run_oracle(self, c_values=None):
+    def run_oracle(self, values=None):
         output = io.StringIO()
         with (
             patch.object(oracle, "OPEN_GPU_ROOT", str(self.root)),
-            patch.object(oracle.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)),
-            patch.object(oracle.subprocess, "check_output", return_value=json.dumps(c_values)),
+            patch.object(oracle, "measure_headers", return_value=values),
             contextlib.redirect_stdout(output),
         ):
             rc = oracle.main()
@@ -90,6 +88,16 @@ class GspOracleTests(unittest.TestCase):
             self.assertEqual(rc, 0, result)
             self.assertEqual(result["status"], "passed")
             self.assertEqual(result["source_version"], version)
+
+    def test_mctp_translation_rejects_unsupported_operator(self):
+        source = """
+static NvU32 build(NvU8 seq)
+{
+    return REF_NUM(MCTP_HEADER_SEQ, seq) ^ REF_DEF(MCTP_MSG_HEADER_TYPE, _VENDOR_PCI);
+}
+"""
+        with self.assertRaisesRegex(ValueError, "Unsupported bit-field operation"):
+            oracle.inline_header_expr(source, "build", ("1",), {})
 
     def test_unsupported_release_is_skipped(self):
         self.write_tree()
