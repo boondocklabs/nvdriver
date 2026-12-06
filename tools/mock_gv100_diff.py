@@ -2,7 +2,7 @@
 """Side-by-side Mock GV100 Card Comparator.
 
 Builds a Mock GV100 Card responder directly from the real recorded 0000:b3:00.0
-BAR0 handshake (target/trace/b3-bar0.txt) and compares what the original 580.178.04
+BAR0 handshake and compares what the original 580.178.04
 driver emits (real nv-kernel.o_binary in Unicorn + real b3-bar0.txt traces +
 installed 580.178.04 uvm_pascal_mmu.c / dev_mmu.h) against what our Rust driver
 emits, flagging ANY bit-level divergence before touching physical hardware.
@@ -14,17 +14,54 @@ import re
 import struct
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 TRACE_BAR0 = ROOT / "target/trace/b3-bar0.txt"
-UVM_SRC = Path("/usr/src/nvidia-srv-580.178.04/nvidia-uvm")
+if not TRACE_BAR0.is_file():
+    TRACE_BAR0 = ROOT / "reports/original-mmiotrace-b3-first/b3-bar0.txt"
 REPORT_OUT = ROOT / "reports/mock-gv100-diff.json"
 
 sys.path.insert(0, str(ROOT / "tools"))
 from check_uvm_ioctl_layout import layout as uvm_ioctl_layout, resolve_source_trees  # noqa: E402
-from rmapi_binary_emulator import Emulator  # noqa: E402
+from rmapi_binary_emulator import Emulator, ORIGINAL  # noqa: E402
+from rust_abi_probe import run_probe  # noqa: E402
+
+
+def nvidia_header_dirs():
+    trees = resolve_source_trees()
+    if not trees:
+        raise FileNotFoundError("Cannot locate NVIDIA 580.178.04 headers. Set NV_RS_KERNEL_SRC.")
+    _, tree = trees[0]
+    return tree / "common/inc", tree / "nvidia-uvm"
+
+
+def header_measurements(headers, values, *, constants=(), types=(), formats=None):
+    formats = formats or {}
+    body = ["fn main() {"]
+    for name, expression in values.items():
+        style = formats.get(name, "")
+        body.append(f'    println!("{name}={{{style}}}", {expression});')
+    body.append("}")
+    output = run_probe(
+        headers=headers, includes=nvidia_header_dirs(), types=types,
+        constants=constants, body="\n".join(body) + "\n",
+    )
+    return dict(line.split("=", 1) for line in output.splitlines())
+
+
+def header_sizes(headers, types):
+    return header_measurements(headers, {ty: f"std::mem::size_of::<{ty}>()" for ty in types}, types=types)
+
+
+def mmu_vectors(version, hardware_header):
+    source = (ROOT / "tools/gv100" / f"mmu_v{version}.rs").read_text(encoding="utf-8")
+    constants = sorted(set(re.findall(r"\bNV_MMU_[A-Z0-9_]+\b", source)))
+    aliases = "".join(f"const {name}: u64 = NV_RS_ABI_{name} as u64;\n" for name in constants)
+    return run_probe(
+        headers=[hardware_header], includes=nvidia_header_dirs(), types=[],
+        constants=constants, body=aliases + source,
+    )
 
 
 class MockGv100Card:
@@ -143,66 +180,8 @@ def check_sw_method_handlers_unicorn(seed_card: MockGv100Card) -> dict:
 
 
 def check_uvm_mmu_v2_bit_parity() -> dict:
-    """Compile a C reference using the REAL installed 580.178.04 dev_mmu.h headers
-    and compare every single 64-bit PDE/PTE bit-for-bit against Rust mmu_v2.rs."""
-    c_src = r"""
-#include <stdio.h>
-#include <stdint.h>
-#include "/usr/src/nvidia-srv-580.178.04/nvidia-uvm/hwref/pascal/gp100/dev_mmu.h"
-
-static uint64_t make_single_pde(uint64_t phys, int is_video) {
-    uint64_t addr = phys >> NV_MMU_VER2_PDE_ADDRESS_SHIFT;
-    uint64_t pde = ((uint64_t)NV_MMU_VER2_PDE_IS_PDE_TRUE << 0) |
-                   ((uint64_t)NV_MMU_VER2_PDE_VOL_TRUE << 3);
-    if (is_video) {
-        pde |= ((uint64_t)NV_MMU_VER2_PDE_APERTURE_VIDEO_MEMORY << 1);
-        pde |= (addr & 0x01ffffffULL) << 8;
-    } else {
-        pde |= ((uint64_t)NV_MMU_VER2_PDE_APERTURE_SYSTEM_COHERENT_MEMORY << 1);
-        pde |= (addr & 0x003fffffffffffffULL) << 8;
-    }
-    return pde;
-}
-
-static uint64_t make_pte_pascal(uint64_t phys, int is_video, int prot, int cached) {
-    // prot: 0=RO, 1=RW, 2=RWA
-    uint64_t pte = ((uint64_t)NV_MMU_VER2_PTE_VALID_TRUE << 0);
-    pte |= ((uint64_t)(is_video ? NV_MMU_VER2_PTE_APERTURE_VIDEO_MEMORY
-                                : NV_MMU_VER2_PTE_APERTURE_SYSTEM_COHERENT_MEMORY) << 1);
-    pte |= ((uint64_t)(cached ? NV_MMU_VER2_PTE_VOL_FALSE : NV_MMU_VER2_PTE_VOL_TRUE) << 3);
-    pte |= ((uint64_t)(prot == 0 ? NV_MMU_VER2_PTE_READ_ONLY_TRUE : NV_MMU_VER2_PTE_READ_ONLY_FALSE) << 6);
-    pte |= ((uint64_t)(prot == 2 ? NV_MMU_VER2_PTE_ATOMIC_DISABLE_FALSE : NV_MMU_VER2_PTE_ATOMIC_DISABLE_TRUE) << 7);
-    uint64_t addr = phys >> NV_MMU_VER2_PTE_ADDRESS_SHIFT;
-    if (is_video)
-        pte |= (addr & 0x01ffffffULL) << 8;
-    else
-        pte |= (addr & 0x003fffffffffffffULL) << 8;
-    pte |= ((uint64_t)NV_MMU_PTE_KIND_PITCH << 56);
-    return pte;
-}
-
-static uint64_t make_sked_reflected(void) {
-    return ((uint64_t)NV_MMU_VER2_PTE_VALID_TRUE << 0) |
-           ((uint64_t)NV_MMU_PTE_KIND_SMSKED_MESSAGE << 56);
-}
-
-int main(void) {
-    printf("sked 0x%016llx\n", (unsigned long long)make_sked_reflected());
-    printf("pde_sys 0x%016llx\n", (unsigned long long)make_single_pde(0x200001000ULL, 0));
-    printf("pde_vid 0x%016llx\n", (unsigned long long)make_single_pde(0x7ffe0000ULL, 1));
-    printf("pte_sys_rwa_uc 0x%016llx\n", (unsigned long long)make_pte_pascal(0x123456000ULL, 0, 2, 0));
-    printf("pte_sys_rw_c 0x%016llx\n", (unsigned long long)make_pte_pascal(0x123456000ULL, 0, 1, 1));
-    printf("pte_vid_ro_c 0x%016llx\n", (unsigned long long)make_pte_pascal(0x7fdf0000ULL, 1, 0, 1));
-    printf("pte_vid_rwa_c 0x%016llx\n", (unsigned long long)make_pte_pascal(0x7fdf0000ULL, 1, 2, 1));
-    return 0;
-}
-"""
-    with tempfile.TemporaryDirectory() as td:
-        c_file = Path(td) / "ref.c"
-        bin_file = Path(td) / "ref"
-        c_file.write_text(c_src)
-        subprocess.run(["cc", "-O2", str(c_file), "-o", str(bin_file)], check=True)
-        out = subprocess.check_output([str(bin_file)], text=True)
+    """Check Pascal and Volta MMU vectors using the NVIDIA hardware header."""
+    out = mmu_vectors(2, "hwref/pascal/gp100/dev_mmu.h")
 
     c_vals = {}
     for line in out.strip().splitlines():
@@ -235,73 +214,8 @@ int main(void) {
 
 
 def check_uvm_mmu_v1_bit_parity() -> dict:
-    """Compile a C reference using 580.178.04 gm107/dev_mmu.h (Maxwell MMU V1)
-    and compare every 64-bit PDE/PTE bit-for-bit against Rust mmu_v1.rs."""
-    c_src = r"""
-#include <stdio.h>
-#include <stdint.h>
-#include "/usr/src/nvidia-srv-580.178.04/nvidia-uvm/hwref/maxwell/gm107/dev_mmu.h"
-
-static uint64_t make_pde_v1(int has_big, uint64_t big_phys, int big_vid,
-                            int has_small, uint64_t small_phys, int small_vid) {
-    uint64_t pde = 0;
-    if (has_big) {
-        uint64_t s = big_phys >> NV_MMU_PDE_ADDRESS_SHIFT;
-        pde |= ((uint64_t)NV_MMU_PDE_VOL_BIG_TRUE << 35);
-        if (big_vid)
-            pde |= ((uint64_t)NV_MMU_PDE_APERTURE_BIG_VIDEO_MEMORY << 0) | ((s & 0x01ffffffULL) << 4);
-        else
-            pde |= ((uint64_t)NV_MMU_PDE_APERTURE_BIG_SYSTEM_COHERENT_MEMORY << 0) | ((s & 0x0fffffffULL) << 4);
-    }
-    if (has_small) {
-        uint64_t s = small_phys >> NV_MMU_PDE_ADDRESS_SHIFT;
-        pde |= ((uint64_t)NV_MMU_PDE_VOL_SMALL_TRUE << 34);
-        if (small_vid)
-            pde |= ((uint64_t)NV_MMU_PDE_APERTURE_SMALL_VIDEO_MEMORY << 32) | ((s & 0x01ffffffULL) << 36);
-        else
-            pde |= ((uint64_t)NV_MMU_PDE_APERTURE_SMALL_SYSTEM_COHERENT_MEMORY << 32) | ((s & 0x0fffffffULL) << 36);
-    }
-    return pde;
-}
-
-static uint64_t make_pte_v1(int ap, uint64_t phys, int peer_id, int ro, int cached) {
-    // ap: 0=VID, 1=PEER, 2=SYS_COH
-    uint64_t pte = ((uint64_t)NV_MMU_PTE_VALID_TRUE << 0);
-    if (ro) {
-        pte |= ((uint64_t)NV_MMU_PTE_READ_ONLY_TRUE << 2) |
-               ((uint64_t)NV_MMU_PTE_WRITE_DISABLE_TRUE << 63);
-    }
-    uint64_t s = phys >> NV_MMU_PTE_ADDRESS_SHIFT;
-    if (ap == 2)
-        pte |= ((s & 0x0fffffffULL) << 4) | ((uint64_t)NV_MMU_PTE_APERTURE_SYSTEM_COHERENT_MEMORY << 33);
-    else if (ap == 0)
-        pte |= ((s & 0x01ffffffULL) << 4) | ((uint64_t)NV_MMU_PTE_APERTURE_VIDEO_MEMORY << 33);
-    else
-        pte |= ((s & 0x01ffffffULL) << 4) | (((uint64_t)peer_id & 7ULL) << 29) | ((uint64_t)NV_MMU_PTE_APERTURE_PEER_MEMORY << 33);
-    if (!cached)
-        pte |= ((uint64_t)NV_MMU_PTE_VOL_TRUE << 32);
-    pte |= ((uint64_t)NV_MMU_PTE_KIND_PITCH << 36);
-    return pte;
-}
-
-int main(void) {
-    uint64_t sked = ((uint64_t)NV_MMU_PTE_VALID_TRUE << 0) | ((uint64_t)0xcaULL << 36);
-    uint64_t poison = make_pte_v1(0, 0x1bad000000ULL, 0, 1, 0) | ((uint64_t)NV_MMU_PTE_PRIVILEGE_TRUE << 1);
-    printf("sked 0x%016llx\n", (unsigned long long)sked);
-    printf("poison 0x%016llx\n", (unsigned long long)poison);
-    printf("sys_rwa_uc 0x%016llx\n", (unsigned long long)make_pte_v1(2, 0x123456000ULL, 0, 0, 0));
-    printf("vid_ro_c 0x%016llx\n", (unsigned long long)make_pte_v1(0, 0x7fdf0000ULL, 0, 1, 1));
-    printf("peer3_rw_c 0x%016llx\n", (unsigned long long)make_pte_v1(1, 0x80001000ULL, 3, 0, 1));
-    printf("pde_dual 0x%016llx\n", (unsigned long long)make_pde_v1(1, 0x7ffe0000ULL, 1, 1, 0x100001000ULL, 0));
-    return 0;
-}
-"""
-    with tempfile.TemporaryDirectory() as td:
-        c_file = Path(td) / "ref_v1.c"
-        bin_file = Path(td) / "ref_v1"
-        c_file.write_text(c_src)
-        subprocess.run(["cc", "-O2", str(c_file), "-o", str(bin_file)], check=True)
-        out = subprocess.check_output([str(bin_file)], text=True)
+    """Check Maxwell MMU vectors using the NVIDIA hardware header."""
+    out = mmu_vectors(1, "hwref/maxwell/gm107/dev_mmu.h")
 
     c_vals = {k: int(v, 16) for k, v in (line.split() for line in out.strip().splitlines())}
     rust_vals = {
@@ -327,69 +241,8 @@ int main(void) {
 
 
 def check_uvm_mmu_v3_bit_parity() -> dict:
-    """Compile a C reference using 580.178.04 gh100/dev_mmu.h (Hopper/Blackwell MMU V3)
-    and compare every 64-bit PDE/PTE bit-for-bit against Rust mmu_v3.rs."""
-    c_src = r"""
-#include <stdio.h>
-#include <stdint.h>
-#include "/usr/src/nvidia-srv-580.178.04/nvidia-uvm/hwref/hopper/gh100/dev_mmu.h"
-
-static uint64_t make_pte_v3(int ap, uint64_t phys, int peer_id, uint64_t pcf) {
-    uint64_t addr = (ap == 0) ? (((phys >> NV_MMU_VER3_PTE_ADDRESS_SHIFT) & 0x0fffffffULL) << 12)
-                              : (((phys >> NV_MMU_VER3_PTE_ADDRESS_SHIFT) & 0x00ffffffffffULL) << 12);
-    uint64_t peer = (ap == 1) ? (((uint64_t)peer_id & 7ULL) << 61) : 0ULL;
-    return ((uint64_t)NV_MMU_VER3_PTE_VALID_TRUE << 0) |
-           ((uint64_t)ap << 1) |
-           (pcf << 3) |
-           ((uint64_t)NV_MMU_PTE_KIND_GENERIC_MEMORY << 8) |
-           addr | peer;
-}
-
-int main(void) {
-    uint64_t sked = ((uint64_t)NV_MMU_VER3_PTE_VALID_TRUE << 0) |
-                    ((uint64_t)NV_MMU_VER3_PTE_APERTURE_SYSTEM_NON_COHERENT_MEMORY << 1) |
-                    ((uint64_t)NV_MMU_VER3_PTE_PCF_REGULAR_RW_ATOMIC_UNCACHED_ACE << 3) |
-                    ((uint64_t)NV_MMU_PTE_KIND_SMSKED_MESSAGE << 8);
-    uint64_t sparse = ((uint64_t)NV_MMU_VER3_PTE_PCF_SPARSE << 3);
-    uint64_t unmapped_64k = ((uint64_t)NV_MMU_VER3_PTE_PCF_NO_VALID_4KB_PAGE << 3);
-    uint64_t poison = ((uint64_t)NV_MMU_VER3_PTE_VALID_TRUE << 0) |
-                      ((uint64_t)NV_MMU_VER3_PTE_PCF_PRIVILEGE_RO_NO_ATOMIC_UNCACHED_ACD << 3) |
-                      ((uint64_t)NV_MMU_PTE_KIND_GENERIC_MEMORY << 8) |
-                      (((0x2bad000000ULL >> NV_MMU_VER3_PTE_ADDRESS_SHIFT) & 0x0fffffffULL) << 12);
-    uint64_t pte_sys = make_pte_v3(NV_MMU_VER3_PTE_APERTURE_SYSTEM_COHERENT_MEMORY, 0x123456000ULL, 0,
-                                   NV_MMU_VER3_PTE_PCF_REGULAR_RW_ATOMIC_UNCACHED_ACE);
-    uint64_t pte_peer5 = make_pte_v3(NV_MMU_VER3_PTE_APERTURE_PEER_MEMORY, 0x80001000ULL, 5,
-                                     NV_MMU_VER3_PTE_PCF_REGULAR_RW_NO_ATOMIC_CACHED_ACD);
-    uint64_t pte_vid_ro = make_pte_v3(NV_MMU_VER3_PTE_APERTURE_VIDEO_MEMORY, 0x7fdf0000ULL, 0,
-                                      NV_MMU_VER3_PTE_PCF_REGULAR_RO_NO_ATOMIC_CACHED_ACE);
-    uint64_t pde_vid = ((uint64_t)NV_MMU_VER3_PDE_APERTURE_VIDEO_MEMORY << 1) |
-                       ((uint64_t)NV_MMU_VER3_PDE_PCF_VALID_UNCACHED_ATS_ALLOWED << 3) |
-                       (((0x7ffe0000ULL >> NV_MMU_VER3_PDE_ADDRESS_SHIFT) & 0x00ffffffffffULL) << 12);
-    uint64_t dual_big = ((uint64_t)NV_MMU_VER3_DUAL_PDE_APERTURE_BIG_SYSTEM_COHERENT_MEMORY << 1) |
-                        ((uint64_t)NV_MMU_VER3_DUAL_PDE_PCF_BIG_VALID_UNCACHED_ATS_ALLOWED << 3) |
-                        (((0x100000100ULL >> NV_MMU_VER3_DUAL_PDE_ADDRESS_BIG_SHIFT) & 0x0fffffffffffULL) << 8);
-    uint64_t dual_small = ((uint64_t)NV_MMU_VER3_DUAL_PDE_APERTURE_SMALL_VIDEO_MEMORY << 1) |
-                          ((uint64_t)NV_MMU_VER3_DUAL_PDE_PCF_SMALL_VALID_UNCACHED_ATS_ALLOWED << 3) |
-                          (((0x7ffe1000ULL >> NV_MMU_VER3_DUAL_PDE_ADDRESS_SHIFT) & 0x00ffffffffffULL) << 12);
-    printf("sked 0x%016llx\n", (unsigned long long)sked);
-    printf("sparse 0x%016llx\n", (unsigned long long)sparse);
-    printf("unmapped_64k 0x%016llx\n", (unsigned long long)unmapped_64k);
-    printf("poison 0x%016llx\n", (unsigned long long)poison);
-    printf("pte_sys 0x%016llx\n", (unsigned long long)pte_sys);
-    printf("pte_peer5 0x%016llx\n", (unsigned long long)pte_peer5);
-    printf("pte_vid_ro 0x%016llx\n", (unsigned long long)pte_vid_ro);
-    printf("pde_vid 0x%016llx\n", (unsigned long long)pde_vid);
-    printf("dual_big 0x%016llx\n", (unsigned long long)dual_big);
-    printf("dual_small 0x%016llx\n", (unsigned long long)dual_small);
-    return 0;
-}
-"""
-    with tempfile.TemporaryDirectory() as td:
-        c_file = Path(td) / "ref_v3.c"
-        bin_file = Path(td) / "ref_v3"
-        c_file.write_text(c_src)
-        subprocess.run(["cc", "-O2", str(c_file), "-o", str(bin_file)], check=True)
-        out = subprocess.check_output([str(bin_file)], text=True)
+    """Check Hopper and Blackwell MMU vectors using the NVIDIA hardware header."""
+    out = mmu_vectors(3, "hwref/hopper/gh100/dev_mmu.h")
 
     c_vals = {k: int(v, 16) for k, v in (line.split() for line in out.strip().splitlines())}
     rust_vals = {
@@ -444,7 +297,7 @@ def check_gr_global_cb_writes_vs_b3_trace() -> dict:
 
 
 def check_uvm_interface_abi_c_parity() -> dict:
-    """Compile 580.178.04 nv_uvm_types.h and verify all 18 UVM RM interface struct sizes."""
+    """Verify all 18 UVM RM interface struct sizes against the NVIDIA headers."""
     expected = {
         "UvmPlatformInfo": 2,
         "UvmGpuClientInfo": 8,
@@ -465,32 +318,11 @@ def check_uvm_interface_abi_c_parity() -> dict:
         "UvmGpuAccessCntrConfig": 8,
         "UvmGpuAccessCntrInfo": 72,
     }
-    lines = [
-        "#include <stdio.h>",
-        '#include "nv_uvm_types.h"',
-        "int main(void) {",
+    measured = header_sizes(["nv_uvm_types.h"], list(expected))
+    diffs = [
+        {"struct": name, "c_580": int(measured[name]), "rust": value}
+        for name, value in expected.items() if int(measured[name]) != value
     ]
-    for name in expected:
-        lines.append(f'  printf("{name}=%zu\\n", sizeof({name}));')
-    lines.append("  return 0;\n}")
-    with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
-        f.write("\n".join(lines))
-        src = f.name
-    exe = src + ".bin"
-    subprocess.run(
-        ["cc", "-I/usr/src/nvidia-srv-580.178.04/common/inc", "-I/usr/src/nvidia-srv-580.178.04/nvidia-uvm", src, "-o", exe],
-        check=True,
-    )
-    out = subprocess.check_output([exe], text=True)
-    Path(src).unlink(missing_ok=True)
-    Path(exe).unlink(missing_ok=True)
-    actual = {}
-    diffs = []
-    for line in out.strip().splitlines():
-        k, v = line.split("=", 1)
-        actual[k] = int(v)
-        if expected[k] != actual[k]:
-            diffs.append({"struct": k, "c_580": actual[k], "rust": expected[k]})
     return {
         "name": "uvm_interface_abi_c_parity",
         "passed": len(diffs) == 0,
@@ -500,84 +332,90 @@ def check_uvm_interface_abi_c_parity() -> dict:
 
 
 def check_uvm_fault_and_access_counter_c_parity() -> dict:
-    """Compile a C reference using 580.178.04 clc369.h & clc365.h and compare every
-    decoded field of NVC369_BUF_ENTRY and NVC365_NOTIFY_BUF_ENTRY against Rust."""
-    c_src = r"""
-#include <stdio.h>
-#include <stdint.h>
-#define MW_HI(x) (1 ? x)
-#define MW_LO(x) (0 ? x)
-#define MW(x) x
-#define READ_MW(arr, drf) ({ \
-    unsigned hi = MW_HI(drf), lo = MW_LO(drf); \
-    unsigned w = lo / 32, b = lo % 32, width = hi - lo + 1; \
-    uint32_t mask = (width == 32) ? 0xffffffffU : ((1U << width) - 1U); \
-    ((arr)[w] >> b) & mask; \
-})
-#include "/usr/src/nvidia-srv-580.178.04/nvidia-uvm/clc369.h"
-#include "/usr/src/nvidia-srv-580.178.04/nvidia-uvm/clc365.h"
+    """Decode the 26 NVIDIA fault and access-counter fields using the upstream bit ranges."""
+    fields = {
+        "f_inst_ap": "NVC369_BUF_ENTRY_INST_APERTURE",
+        "f_eng": "NVC369_BUF_ENTRY_ENGINE_ID",
+        "f_type": "NVC369_BUF_ENTRY_FAULT_TYPE",
+        "f_replay": "NVC369_BUF_ENTRY_REPLAYABLE_FAULT",
+        "f_client": "NVC369_BUF_ENTRY_CLIENT",
+        "f_access": "NVC369_BUF_ENTRY_ACCESS_TYPE",
+        "f_ctype": "NVC369_BUF_ENTRY_MMU_CLIENT_TYPE",
+        "f_gpc": "NVC369_BUF_ENTRY_GPC_ID",
+        "f_rpen": "NVC369_BUF_ENTRY_REPLAYABLE_FAULT_EN",
+        "f_valid": "NVC369_BUF_ENTRY_VALID",
+        "a_type": "NVC365_NOTIFY_BUF_ENTRY_TYPE",
+        "a_atype": "NVC365_NOTIFY_BUF_ENTRY_ADDR_TYPE",
+        "a_bank": "NVC365_NOTIFY_BUF_ENTRY_BANK",
+        "a_ap": "NVC365_NOTIFY_BUF_ENTRY_APERTURE",
+        "a_inst_ap": "NVC365_NOTIFY_BUF_ENTRY_INST_APERTURE",
+        "a_subg": "NVC365_NOTIFY_BUF_ENTRY_SUB_GRANULARITY",
+        "a_tag": "NVC365_NOTIFY_BUF_ENTRY_NOTIFY_TAG",
+        "a_cnt": "NVC365_NOTIFY_BUF_ENTRY_COUNTER_VAL",
+        "a_peer": "NVC365_NOTIFY_BUF_ENTRY_PEER_ID",
+        "a_eng": "NVC365_NOTIFY_BUF_ENTRY_MMU_ENGINE_ID",
+        "a_valid": "NVC365_NOTIFY_BUF_ENTRY_VALID",
+    }
+    combined = {
+        "f_inst": ("NVC369_BUF_ENTRY_INST_HI", "NVC369_BUF_ENTRY_INST_LO", 12),
+        "f_addr": ("NVC369_BUF_ENTRY_ADDR_HI", "NVC369_BUF_ENTRY_ADDR_LO", 12),
+        "f_ts": ("NVC369_BUF_ENTRY_TIMESTAMP_HI", "NVC369_BUF_ENTRY_TIMESTAMP_LO", 0),
+        "a_inst": ("NVC365_NOTIFY_BUF_ENTRY_INST_HI", "NVC365_NOTIFY_BUF_ENTRY_INST_LO", 12),
+        "a_addr": ("NVC365_NOTIFY_BUF_ENTRY_ADDR_HI", "NVC365_NOTIFY_BUF_ENTRY_ADDR_LO", 0),
+    }
+    symbols = set(fields.values())
+    for high, low, _ in combined.values():
+        symbols.update((high, low))
+    constants = {}
+    for symbol in sorted(symbols):
+        constants[f"{symbol}_HIGH_BIT"] = f"(1 ? {symbol})"
+        constants[f"{symbol}_LOW_BIT"] = f"(0 ? {symbol})"
 
-int main(void) {
-    uint32_t f[8] = {
-        0xfdf01000U, 0x00000007U,
-        0xfac02000U, 0x00007f8dU,
-        0x3456789aU, 0x00000012U,
-        389U,
-        2U | (1U << 7) | (0x03U << 8) | (1U << 16) | (4U << 24) | (1U << 30) | (1U << 31)
-    };
-    uint64_t f_inst = ((uint64_t)READ_MW(f, NVC369_BUF_ENTRY_INST_HI) << 32) |
-                      ((uint64_t)READ_MW(f, NVC369_BUF_ENTRY_INST_LO) << 12);
-    uint64_t f_addr = ((uint64_t)READ_MW(f, NVC369_BUF_ENTRY_ADDR_HI) << 32) |
-                      ((uint64_t)READ_MW(f, NVC369_BUF_ENTRY_ADDR_LO) << 12);
-    uint64_t f_ts   = ((uint64_t)READ_MW(f, NVC369_BUF_ENTRY_TIMESTAMP_HI) << 32) |
-                      (uint64_t)READ_MW(f, NVC369_BUF_ENTRY_TIMESTAMP_LO);
-    printf("f_inst_ap=%u\n", READ_MW(f, NVC369_BUF_ENTRY_INST_APERTURE));
-    printf("f_inst=0x%016llx\n", (unsigned long long)f_inst);
-    printf("f_addr=0x%016llx\n", (unsigned long long)f_addr);
-    printf("f_ts=0x%016llx\n", (unsigned long long)f_ts);
-    printf("f_eng=%u\n", READ_MW(f, NVC369_BUF_ENTRY_ENGINE_ID));
-    printf("f_type=%u\n", READ_MW(f, NVC369_BUF_ENTRY_FAULT_TYPE));
-    printf("f_replay=%u\n", READ_MW(f, NVC369_BUF_ENTRY_REPLAYABLE_FAULT));
-    printf("f_client=%u\n", READ_MW(f, NVC369_BUF_ENTRY_CLIENT));
-    printf("f_access=%u\n", READ_MW(f, NVC369_BUF_ENTRY_ACCESS_TYPE));
-    printf("f_ctype=%u\n", READ_MW(f, NVC369_BUF_ENTRY_MMU_CLIENT_TYPE));
-    printf("f_gpc=%u\n", READ_MW(f, NVC369_BUF_ENTRY_GPC_ID));
-    printf("f_rpen=%u\n", READ_MW(f, NVC369_BUF_ENTRY_REPLAYABLE_FAULT_EN));
-    printf("f_valid=%u\n", READ_MW(f, NVC369_BUF_ENTRY_VALID));
+    def read(value, symbol):
+        return (f"field(&{value}, NV_RS_ABI_{symbol}_HIGH_BIT, "
+                f"NV_RS_ABI_{symbol}_LOW_BIT)")
 
-    uint32_t a[8] = {
-        1U | (1U << 1) | (7U << 2) | (1U << 8) | 0xfdf02000U, 0x00000007U,
-        0x00200000U, 0x00000001U,
-        0x0000ffffU, 0x00054321U,
-        256U,
-        3U | (43U << 20) | (1U << 31)
-    };
-    uint64_t a_inst = ((uint64_t)READ_MW(a, NVC365_NOTIFY_BUF_ENTRY_INST_HI) << 32) |
-                      ((uint64_t)READ_MW(a, NVC365_NOTIFY_BUF_ENTRY_INST_LO) << 12);
-    uint64_t a_addr = ((uint64_t)READ_MW(a, NVC365_NOTIFY_BUF_ENTRY_ADDR_HI) << 32) |
-                      (uint64_t)READ_MW(a, NVC365_NOTIFY_BUF_ENTRY_ADDR_LO);
-    printf("a_type=%u\n", READ_MW(a, NVC365_NOTIFY_BUF_ENTRY_TYPE));
-    printf("a_atype=%u\n", READ_MW(a, NVC365_NOTIFY_BUF_ENTRY_ADDR_TYPE));
-    printf("a_bank=%u\n", READ_MW(a, NVC365_NOTIFY_BUF_ENTRY_BANK));
-    printf("a_ap=%u\n", READ_MW(a, NVC365_NOTIFY_BUF_ENTRY_APERTURE));
-    printf("a_inst_ap=%u\n", READ_MW(a, NVC365_NOTIFY_BUF_ENTRY_INST_APERTURE));
-    printf("a_inst=0x%016llx\n", (unsigned long long)a_inst);
-    printf("a_addr=0x%016llx\n", (unsigned long long)a_addr);
-    printf("a_subg=0x%x\n", READ_MW(a, NVC365_NOTIFY_BUF_ENTRY_SUB_GRANULARITY));
-    printf("a_tag=0x%x\n", READ_MW(a, NVC365_NOTIFY_BUF_ENTRY_NOTIFY_TAG));
-    printf("a_cnt=%u\n", READ_MW(a, NVC365_NOTIFY_BUF_ENTRY_COUNTER_VAL));
-    printf("a_peer=%u\n", READ_MW(a, NVC365_NOTIFY_BUF_ENTRY_PEER_ID));
-    printf("a_eng=%u\n", READ_MW(a, NVC365_NOTIFY_BUF_ENTRY_MMU_ENGINE_ID));
-    printf("a_valid=%u\n", READ_MW(a, NVC365_NOTIFY_BUF_ENTRY_VALID));
-    return 0;
+    body = r"""
+fn field(words: &[u32; 8], high: u32, low: u32) -> u64 {
+    let width = high - low + 1;
+    let mask = u32::MAX >> (32 - width);
+    u64::from((words[(low / 32) as usize] >> (low % 32)) & mask)
 }
+
+fn main() {
+    let f = [
+        0xfdf01000, 0x00000007, 0xfac02000, 0x00007f8d,
+        0x3456789a, 0x00000012, 389,
+        2 | (1 << 7) | (0x03 << 8) | (1 << 16) | (4 << 24) | (1 << 30) | (1 << 31),
+    ];
+    let a = [
+        1 | (1 << 1) | (7 << 2) | (1 << 8) | 0xfdf02000, 0x00000007,
+        0x00200000, 0x00000001, 0x0000ffff, 0x00054321, 256,
+        3 | (43 << 20) | (1 << 31),
+    ];
 """
-    with tempfile.TemporaryDirectory() as td:
-        c_file = Path(td) / "pkt.c"
-        bin_file = Path(td) / "pkt"
-        c_file.write_text(c_src)
-        subprocess.run(["cc", "-O2", str(c_file), "-o", str(bin_file)], check=True)
-        out = subprocess.check_output([str(bin_file)], text=True)
+    order = (
+        "f_inst_ap", "f_inst", "f_addr", "f_ts", "f_eng", "f_type",
+        "f_replay", "f_client", "f_access", "f_ctype", "f_gpc", "f_rpen",
+        "f_valid", "a_type", "a_atype", "a_bank", "a_ap", "a_inst_ap",
+        "a_inst", "a_addr", "a_subg", "a_tag", "a_cnt", "a_peer",
+        "a_eng", "a_valid",
+    )
+    for name in order:
+        packet = name[0]
+        if name in combined:
+            high, low, shift = combined[name]
+            expr = f"({read(packet, high)} << 32) | ({read(packet, low)} << {shift})"
+            style = ":#018x"
+        else:
+            expr = read(packet, fields[name])
+            style = ":#x" if name in {"a_subg", "a_tag"} else ""
+        body += f'    println!("{name}={{{style}}}", {expr});\n'
+    body += "}\n"
+    out = run_probe(
+        headers=["clc369.h", "clc365.h"], includes=nvidia_header_dirs(),
+        types=[], constants=constants, preamble="#define MW(x) x\n", body=body,
+    )
 
     c_vals = dict(line.split("=", 1) for line in out.strip().splitlines())
     rust_vals = {
@@ -622,61 +460,73 @@ int main(void) {
 
 
 def check_uvm_pushbuffer_and_ce_method_c_parity() -> dict:
-    """Compile 580.178.04 cla06fsubch.h/clb06f.h/clc3b5.h/clc46f.h and verify pushbuffer/CE/host encodings."""
-    code = r"""
-#include <stdio.h>
-#include "nvtypes.h"
-#include "nvmisc.h"
-#include "cla06fsubch.h"
-#include "clb06f.h"
-#include "clc3b5.h"
-#include "clc46f.h"
-
-int main(void) {
-  printf("subch_ce=%u\n", NVA06F_SUBCHANNEL_COPY_ENGINE);
-  printf("subch_compute=%u\n", NVA06F_SUBCHANNEL_COMPUTE);
-  printf("inc_hdr_ce_launch=0x%08x\n",
-         DRF_DEF(B06F, _DMA, _SEC_OP, _INC_METHOD) |
-         DRF_NUM(B06F, _DMA, _INCR_ADDRESS, NVC3B5_LAUNCH_DMA >> 2) |
-         DRF_NUM(B06F, _DMA, _INCR_SUBCHANNEL, NVA06F_SUBCHANNEL_COPY_ENGINE) |
-         DRF_NUM(B06F, _DMA, _INCR_COUNT, 1));
-  printf("noninc_hdr_host_sem=0x%08x\n",
-         DRF_DEF(B06F, _DMA, _SEC_OP, _NON_INC_METHOD) |
-         DRF_NUM(B06F, _DMA, _NONINCR_ADDRESS, NVC46F_SEM_ADDR_LO >> 2) |
-         DRF_NUM(B06F, _DMA, _NONINCR_SUBCHANNEL, 0) |
-         DRF_NUM(B06F, _DMA, _NONINCR_COUNT, 4));
-  printf("ce_launch_memcopy=0x%08x\n",
-         DRF_DEF(C3B5, _LAUNCH_DMA, _DATA_TRANSFER_TYPE, _PIPELINED) |
-         DRF_DEF(C3B5, _LAUNCH_DMA, _FLUSH_ENABLE, _TRUE) |
-         DRF_DEF(C3B5, _LAUNCH_DMA, _SRC_MEMORY_LAYOUT, _PITCH) |
-         DRF_DEF(C3B5, _LAUNCH_DMA, _DST_MEMORY_LAYOUT, _PITCH) |
-         DRF_DEF(C3B5, _LAUNCH_DMA, _MULTI_LINE_ENABLE, _FALSE));
-  printf("ce_launch_memset=0x%08x\n",
-         DRF_DEF(C3B5, _LAUNCH_DMA, _DATA_TRANSFER_TYPE, _PIPELINED) |
-         DRF_DEF(C3B5, _LAUNCH_DMA, _FLUSH_ENABLE, _TRUE) |
-         DRF_DEF(C3B5, _LAUNCH_DMA, _SRC_MEMORY_LAYOUT, _PITCH) |
-         DRF_DEF(C3B5, _LAUNCH_DMA, _DST_MEMORY_LAYOUT, _PITCH) |
-         DRF_DEF(C3B5, _LAUNCH_DMA, _REMAP_ENABLE, _TRUE));
-  printf("host_sem_release64=0x%08x\n",
-         DRF_DEF(C46F, _SEM_EXECUTE, _OPERATION, _RELEASE) |
-         DRF_DEF(C46F, _SEM_EXECUTE, _RELEASE_WFI, _EN) |
-         DRF_DEF(C46F, _SEM_EXECUTE, _PAYLOAD_SIZE, _64BIT) |
-         DRF_DEF(C46F, _SEM_EXECUTE, _RELEASE_TIMESTAMP, _DIS));
-  return 0;
-}
-"""
-    with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
-        f.write(code)
-        src = f.name
-    exe = src + ".bin"
-    subprocess.run(
-        ["cc", "-I/usr/src/nvidia-srv-580.178.04/common/inc", "-I/usr/src/nvidia-srv-580.178.04/nvidia-uvm", src, "-o", exe],
-        check=True,
+    """Verify the pushbuffer, copy engine, and host method encodings from NVIDIA's headers."""
+    constants = {
+        "NVA06F_SUBCHANNEL_COPY_ENGINE": "NVA06F_SUBCHANNEL_COPY_ENGINE",
+        "NVA06F_SUBCHANNEL_COMPUTE": "NVA06F_SUBCHANNEL_COMPUTE",
+        "INC_HDR_CE_LAUNCH_0": "DRF_DEF(B06F, _DMA, _SEC_OP, _INC_METHOD)",
+        "INC_HDR_CE_LAUNCH_1": "DRF_NUM(B06F, _DMA, _INCR_ADDRESS, NVC3B5_LAUNCH_DMA >> 2)",
+        "INC_HDR_CE_LAUNCH_2": "DRF_NUM(B06F, _DMA, _INCR_SUBCHANNEL, NVA06F_SUBCHANNEL_COPY_ENGINE)",
+        "INC_HDR_CE_LAUNCH_3": "DRF_NUM(B06F, _DMA, _INCR_COUNT, 1)",
+        "NONINC_HDR_HOST_SEM_0": "DRF_DEF(B06F, _DMA, _SEC_OP, _NON_INC_METHOD)",
+        "NONINC_HDR_HOST_SEM_1": "DRF_NUM(B06F, _DMA, _NONINCR_ADDRESS, NVC46F_SEM_ADDR_LO >> 2)",
+        "NONINC_HDR_HOST_SEM_2": "DRF_NUM(B06F, _DMA, _NONINCR_SUBCHANNEL, 0)",
+        "NONINC_HDR_HOST_SEM_3": "DRF_NUM(B06F, _DMA, _NONINCR_COUNT, 4)",
+        "CE_LAUNCH_MEMCOPY_0": "DRF_DEF(C3B5, _LAUNCH_DMA, _DATA_TRANSFER_TYPE, _PIPELINED)",
+        "CE_LAUNCH_MEMCOPY_1": "DRF_DEF(C3B5, _LAUNCH_DMA, _FLUSH_ENABLE, _TRUE)",
+        "CE_LAUNCH_MEMCOPY_2": "DRF_DEF(C3B5, _LAUNCH_DMA, _SRC_MEMORY_LAYOUT, _PITCH)",
+        "CE_LAUNCH_MEMCOPY_3": "DRF_DEF(C3B5, _LAUNCH_DMA, _DST_MEMORY_LAYOUT, _PITCH)",
+        "CE_LAUNCH_MEMCOPY_4": "DRF_DEF(C3B5, _LAUNCH_DMA, _MULTI_LINE_ENABLE, _FALSE)",
+        "CE_LAUNCH_MEMSET_0": "DRF_DEF(C3B5, _LAUNCH_DMA, _DATA_TRANSFER_TYPE, _PIPELINED)",
+        "CE_LAUNCH_MEMSET_1": "DRF_DEF(C3B5, _LAUNCH_DMA, _FLUSH_ENABLE, _TRUE)",
+        "CE_LAUNCH_MEMSET_2": "DRF_DEF(C3B5, _LAUNCH_DMA, _SRC_MEMORY_LAYOUT, _PITCH)",
+        "CE_LAUNCH_MEMSET_3": "DRF_DEF(C3B5, _LAUNCH_DMA, _DST_MEMORY_LAYOUT, _PITCH)",
+        "CE_LAUNCH_MEMSET_4": "DRF_DEF(C3B5, _LAUNCH_DMA, _REMAP_ENABLE, _TRUE)",
+        "HOST_SEM_RELEASE64_0": "DRF_DEF(C46F, _SEM_EXECUTE, _OPERATION, _RELEASE)",
+        "HOST_SEM_RELEASE64_1": "DRF_DEF(C46F, _SEM_EXECUTE, _RELEASE_WFI, _EN)",
+        "HOST_SEM_RELEASE64_2": "DRF_DEF(C46F, _SEM_EXECUTE, _PAYLOAD_SIZE, _64BIT)",
+        "HOST_SEM_RELEASE64_3": "DRF_DEF(C46F, _SEM_EXECUTE, _RELEASE_TIMESTAMP, _DIS)",
+    }
+    values = {
+        "subch_ce": "NV_RS_ABI_NVA06F_SUBCHANNEL_COPY_ENGINE",
+        "subch_compute": "NV_RS_ABI_NVA06F_SUBCHANNEL_COMPUTE",
+        "inc_hdr_ce_launch": " | ".join([
+            "NV_RS_ABI_INC_HDR_CE_LAUNCH_0",
+            "NV_RS_ABI_INC_HDR_CE_LAUNCH_1",
+            "NV_RS_ABI_INC_HDR_CE_LAUNCH_2",
+            "NV_RS_ABI_INC_HDR_CE_LAUNCH_3",
+        ]),
+        "noninc_hdr_host_sem": " | ".join([
+            "NV_RS_ABI_NONINC_HDR_HOST_SEM_0",
+            "NV_RS_ABI_NONINC_HDR_HOST_SEM_1",
+            "NV_RS_ABI_NONINC_HDR_HOST_SEM_2",
+            "NV_RS_ABI_NONINC_HDR_HOST_SEM_3",
+        ]),
+        "ce_launch_memcopy": " | ".join([
+            "NV_RS_ABI_CE_LAUNCH_MEMCOPY_0",
+            "NV_RS_ABI_CE_LAUNCH_MEMCOPY_1",
+            "NV_RS_ABI_CE_LAUNCH_MEMCOPY_2",
+            "NV_RS_ABI_CE_LAUNCH_MEMCOPY_3",
+            "NV_RS_ABI_CE_LAUNCH_MEMCOPY_4",
+        ]),
+        "ce_launch_memset": " | ".join([
+            "NV_RS_ABI_CE_LAUNCH_MEMSET_0",
+            "NV_RS_ABI_CE_LAUNCH_MEMSET_1",
+            "NV_RS_ABI_CE_LAUNCH_MEMSET_2",
+            "NV_RS_ABI_CE_LAUNCH_MEMSET_3",
+            "NV_RS_ABI_CE_LAUNCH_MEMSET_4",
+        ]),
+        "host_sem_release64": " | ".join([
+            "NV_RS_ABI_HOST_SEM_RELEASE64_0",
+            "NV_RS_ABI_HOST_SEM_RELEASE64_1",
+            "NV_RS_ABI_HOST_SEM_RELEASE64_2",
+            "NV_RS_ABI_HOST_SEM_RELEASE64_3",
+        ]),
+    }
+    c_vals = header_measurements(
+        ["nvtypes.h", "nvmisc.h", "cla06fsubch.h", "clb06f.h", "clc3b5.h", "clc46f.h"], values, constants=constants,
+        formats=dict.fromkeys(values.keys() - {"subch_ce", "subch_compute"}, ":#010x"),
     )
-    out = subprocess.check_output([exe], text=True)
-    Path(src).unlink(missing_ok=True)
-    Path(exe).unlink(missing_ok=True)
-    c_vals = dict(line.split("=", 1) for line in out.strip().splitlines())
     rust_vals = {
         "subch_ce": "4",
         "subch_compute": "1",
@@ -734,7 +584,7 @@ def check_uvm_ioctl_abi_c_parity() -> dict:
 
 
 def check_nv_rm_status_and_ioctl_c_parity() -> dict:
-    """Compile 580.178.04 nvstatuscodes.h + nv-ioctl-numbers.h and verify all RM NvStatus & escape codes."""
+    """Compare all RM NvStatus and escape codes with NVIDIA's headers."""
     import re
     status_rs = (ROOT / "src/nvidia/src/rmapi/status.rs").read_text()
     rust_statuses = re.findall(r"pub const ([A-Z0-9_]+): NvStatus = NvStatus\((0x[0-9a-fA-F]+|\d+)\);", status_rs)
@@ -752,28 +602,16 @@ def check_nv_rm_status_and_ioctl_c_parity() -> dict:
         ("NV_ESC_SYS_PARAMS", 0xd6),
         ("NV_ESC_EXPORT_TO_DMABUF_FD", 0xd9),
     ]
-    lines = [
-        "#include <stdio.h>",
-        '#include "nvtypes.h"',
-        '#include "nvstatus.h"',
-        '#include "nv-ioctl-numbers.h"',
-        "int main(void) {",
-    ]
-    for name, _val in rust_statuses:
-        c_name = "NV_OK" if name == "OK" else f"NV_ERR_{name}"
-        lines.append(f'  printf("ST:{name}=0x%x\\n", (unsigned){c_name});')
-    for esc, _val in escapes:
-        lines.append(f'  printf("ESC:{esc}=0x%x\\n", (unsigned){esc});')
-    lines.append("  return 0;\n}")
-    with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
-        f.write("\n".join(lines))
-        src = f.name
-    exe = src + ".bin"
-    subprocess.run(["cc", "-I/usr/src/nvidia-srv-580.178.04/common/inc", src, "-o", exe], check=True)
-    out = subprocess.check_output([exe], text=True)
-    Path(src).unlink(missing_ok=True)
-    Path(exe).unlink(missing_ok=True)
-    c_vals = dict(line.split("=", 1) for line in out.strip().splitlines())
+    symbols = {
+        f"ST:{name}": "NV_OK" if name == "OK" else f"NV_ERR_{name}"
+        for name, _ in rust_statuses
+    }
+    symbols.update((f"ESC:{name}", name) for name, _ in escapes)
+    c_vals = header_measurements(
+        ["nvtypes.h", "nvstatus.h", "nv-ioctl-numbers.h"],
+        {key: f"NV_RS_ABI_{name} as u32" for key, name in symbols.items()},
+        constants=list(symbols.values()), formats=dict.fromkeys(symbols, ":#x"),
+    )
     diffs = []
     for name, val in rust_statuses:
         if c_vals.get(f"ST:{name}") != hex(val):
@@ -790,7 +628,7 @@ def check_nv_rm_status_and_ioctl_c_parity() -> dict:
 
 
 def check_nv_rm_ioctl_struct_abi_c_parity() -> dict:
-    """Compile 580.178.04 nv-ioctl.h and verify sizeof() of all 11 nv_ioctl_* structs."""
+    """Measure the sizes of all 11 RM ioctl structs declared in nv-ioctl.h."""
     expected = [
         ("nv_pci_info_t", 12),
         ("nv_ioctl_xfer_t", 16),
@@ -804,23 +642,7 @@ def check_nv_rm_ioctl_struct_abi_c_parity() -> dict:
         ("nv_ioctl_register_fd_t", 4),
         ("nv_ioctl_wait_open_complete_t", 8),
     ]
-    lines = [
-        "#include <stdio.h>",
-        '#include "nv-ioctl.h"',
-        "int main(void) {",
-    ]
-    for name, _sz in expected:
-        lines.append(f'  printf("{name}=%zu\\n", sizeof({name}));')
-    lines.append("  return 0;\n}")
-    with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
-        f.write("\n".join(lines))
-        src = f.name
-    exe = src + ".bin"
-    subprocess.run(["cc", "-I/usr/src/nvidia-srv-580.178.04/common/inc", src, "-o", exe], check=True)
-    out = subprocess.check_output([exe], text=True)
-    Path(src).unlink(missing_ok=True)
-    Path(exe).unlink(missing_ok=True)
-    c_vals = dict(line.split("=", 1) for line in out.strip().splitlines())
+    c_vals = header_sizes(["nv-ioctl.h"], [name for name, _ in expected])
     diffs = []
     for name, sz in expected:
         if c_vals.get(name) != str(sz):
@@ -856,22 +678,11 @@ def check_multi_arch_class_and_gpfifo_c_parity() -> dict:
         ("clcab5.h", "BLACKWELL_DMA_COPY_B", 0xcab5),
     ]
     includes = sorted({h for h, _, _ in checks})
-    lines = ["#include <stdio.h>"] + [f'#include "{h}"' for h in includes] + ["int main(void) {"]
-    for _h, sym, _val in checks:
-        lines.append(f'  printf("{sym}=0x%x\\n", (unsigned){sym});')
-    lines.append("  return 0;\n}")
-    with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
-        f.write("\n".join(lines))
-        src = f.name
-    exe = src + ".bin"
-    subprocess.run(
-        ["cc", "-I/usr/src/nvidia-srv-580.178.04/common/inc", "-I/usr/src/nvidia-srv-580.178.04/nvidia-uvm", src, "-o", exe],
-        check=True,
+    symbols = [symbol for _, symbol, _ in checks]
+    c_vals = header_measurements(
+        includes, {symbol: f"NV_RS_ABI_{symbol} as u32" for symbol in symbols},
+        constants=symbols, formats=dict.fromkeys(symbols, ":#x"),
     )
-    out = subprocess.check_output([exe], text=True)
-    Path(src).unlink(missing_ok=True)
-    Path(exe).unlink(missing_ok=True)
-    c_vals = dict(line.split("=", 1) for line in out.strip().splitlines())
     diffs = []
     for _h, sym, val in checks:
         if c_vals.get(sym) != hex(val):
@@ -886,7 +697,8 @@ def check_multi_arch_class_and_gpfifo_c_parity() -> dict:
 
 def check_nv_uvm_export_symbol_parity() -> dict:
     """Verify every EXPORT_SYMBOL(nvUvmInterface*) in 580.178.04 nv_uvm_interface.c is implemented in Rust core + kernel FFI."""
-    c_src = Path("/usr/src/nvidia-srv-580.178.04/nvidia/nv_uvm_interface.c").read_text()
+    common, _ = nvidia_header_dirs()
+    c_src = (common.parents[1] / "nvidia/nv_uvm_interface.c").read_text()
     rs_src = (ROOT / "src/nvidia/src/uvm/interface_dispatch.rs").read_text()
     ffi_src = (ROOT / "src/nvidia/kernel/uvm_interface_ffi.rs").read_text()
     exports = sorted(set(re.findall(r"EXPORT_SYMBOL\((nvUvmInterface\w+)\)", c_src)))
@@ -986,35 +798,22 @@ def check_rm_implemented_controls_vs_580_table() -> dict:
 
 
 def check_nv_modeset_and_gpu_info_c_parity() -> dict:
-    """Compile 580.178.04 nv-gpu-info.h & nv-modeset-interface.h and verify ABI constants/sizes/offsets."""
-    c_src = r"""
-#include <stdio.h>
-#include <stddef.h>
-#include "nvtypes.h"
-#include "nvstatus.h"
-#include "nv-gpu-info.h"
-#include "nv-modeset-interface.h"
-int main(void) {
-    printf("NV_MAX_GPUS=%d\n", NV_MAX_GPUS);
-    printf("sizeof_nv_gpu_info_t=%zu\n", sizeof(nv_gpu_info_t));
-    printf("off_gpu_id=%zu\n", offsetof(nv_gpu_info_t, gpu_id));
-    printf("off_pci_domain=%zu\n", offsetof(nv_gpu_info_t, pci_info.domain));
-    printf("off_needs_numa=%zu\n", offsetof(nv_gpu_info_t, needs_numa_setup));
-    printf("off_os_dev=%zu\n", offsetof(nv_gpu_info_t, os_device_ptr));
-    printf("sizeof_callbacks=%zu\n", sizeof(nvidia_modeset_callbacks_t));
-    printf("sizeof_rm_ops=%zu\n", sizeof(nvidia_modeset_rm_ops_t));
-    return 0;
-}
-"""
-    with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
-        f.write(c_src)
-        src = f.name
-    exe = src + ".bin"
-    subprocess.run(["cc", "-I/usr/src/nvidia-srv-580.178.04/common/inc", src, "-o", exe], check=True)
-    out = subprocess.check_output([exe], text=True)
-    Path(src).unlink(missing_ok=True)
-    Path(exe).unlink(missing_ok=True)
-    got = dict(line.split("=", 1) for line in out.strip().splitlines())
+    """Verify NVIDIA modeset ABI constants, sizes, and offsets."""
+    got = header_measurements(
+        ["nvtypes.h", "nvstatus.h", "nv-gpu-info.h", "nv-modeset-interface.h"],
+        {
+            "NV_MAX_GPUS": "NV_RS_ABI_NV_MAX_GPUS",
+            "sizeof_nv_gpu_info_t": "std::mem::size_of::<nv_gpu_info_t>()",
+            "off_gpu_id": "std::mem::offset_of!(nv_gpu_info_t, gpu_id)",
+            "off_pci_domain": "std::mem::offset_of!(nv_gpu_info_t, pci_info.domain)",
+            "off_needs_numa": "std::mem::offset_of!(nv_gpu_info_t, needs_numa_setup)",
+            "off_os_dev": "std::mem::offset_of!(nv_gpu_info_t, os_device_ptr)",
+            "sizeof_callbacks": "std::mem::size_of::<nvidia_modeset_callbacks_t>()",
+            "sizeof_rm_ops": "std::mem::size_of::<nvidia_modeset_rm_ops_t>()",
+        },
+        types=["nv_gpu_info_t", "nvidia_modeset_callbacks_t", "nvidia_modeset_rm_ops_t"],
+        constants=["NV_MAX_GPUS"],
+    )
     expected = {
         "NV_MAX_GPUS": "32",
         "sizeof_nv_gpu_info_t": "24",
@@ -2785,42 +2584,53 @@ def check_rm_controls_unicorn_oracle() -> dict:
     }
 
 
+def firmware_switch_values(header, switch_name):
+    """Read the case labels and string returns from one upstream firmware switch."""
+    match = re.search(switch_name + r"\s*\{\s*switch\s*\(fw_chip_family\)\s*\{([^{}]*)\}", header)
+    if match is None:
+        raise ValueError(f"Missing NVIDIA firmware switch matching {switch_name}")
+    symbol = r"NV_FIRMWARE_CHIP_FAMILY_\w+"
+    case = rf"case\s+{symbol}\s*:"
+    group = rf"((?:{case}\s*)+)return\s+(?:NV_FIRMWARE_FOR_NAME\(\"([^\"]*)\"\)|\"([^\"]*)\")\s*;\s*"
+    blocks = match.group(1).strip()
+    if re.sub(group, "", blocks).strip():
+        raise ValueError(f"Unsupported case in NVIDIA firmware switch matching {switch_name}")
+    values = {}
+    for cases, firmware, literal in re.findall(group, blocks):
+        values.update((family, firmware or literal) for family in re.findall(symbol, cases))
+    return values
+
+
 def check_gsp_firmware_family_c_parity() -> dict:
-    """Compile 580.178.04 nv-firmware.h and verify all 11 chip family IDs, names, and GSP firmware bindings."""
-    c_src = r"""
-#include <stdio.h>
-#define NV_FIRMWARE_FOR_NAME(name) name
-#include "nv-firmware.h"
-int main(void) {
-    nv_firmware_chip_family_t fams[] = {
-        NV_FIRMWARE_CHIP_FAMILY_NULL,
-        NV_FIRMWARE_CHIP_FAMILY_TU10X,
-        NV_FIRMWARE_CHIP_FAMILY_TU11X,
-        NV_FIRMWARE_CHIP_FAMILY_GA100,
-        NV_FIRMWARE_CHIP_FAMILY_GA10X,
-        NV_FIRMWARE_CHIP_FAMILY_AD10X,
-        NV_FIRMWARE_CHIP_FAMILY_GH100,
-        NV_FIRMWARE_CHIP_FAMILY_GB10X,
-        NV_FIRMWARE_CHIP_FAMILY_GB20X,
-        NV_FIRMWARE_CHIP_FAMILY_GB10Y,
-        NV_FIRMWARE_CHIP_FAMILY_GB20Y,
-    };
-    for (size_t i = 0; i < sizeof(fams)/sizeof(fams[0]); i++) {
-        printf("%d=%s:%s\n", (int)fams[i],
-               nv_firmware_chip_family_to_string(fams[i]),
-               nv_firmware_for_chip_family(NV_FIRMWARE_TYPE_GSP, fams[i]));
-    }
-    return 0;
-}
-"""
-    with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
-        f.write(c_src)
-        src = f.name
-    exe = src + ".bin"
-    subprocess.run(["cc", "-I/usr/src/nvidia-srv-580.178.04/common/inc", src, "-o", exe], check=True)
-    out = subprocess.check_output([exe], text=True)
-    Path(src).unlink(missing_ok=True)
-    Path(exe).unlink(missing_ok=True)
+    """Verify NVIDIA chipset IDs, names, and GSP firmware families from the header."""
+    common, _ = nvidia_header_dirs()
+    path = common / "nv-firmware.h"
+    source = re.sub(r"/\*.*?\*/|//[^\n]*", "", path.read_text(encoding="utf-8"), flags=re.DOTALL)
+    names = firmware_switch_values(source, r"nv_firmware_chip_family_to_string\s*\([^()]*\)")
+    firmware = firmware_switch_values(source, r"if\s*\(fw_type == NV_FIRMWARE_TYPE_GSP\)")
+    families = (
+        "NV_FIRMWARE_CHIP_FAMILY_NULL",
+        "NV_FIRMWARE_CHIP_FAMILY_TU10X",
+        "NV_FIRMWARE_CHIP_FAMILY_TU11X",
+        "NV_FIRMWARE_CHIP_FAMILY_GA100",
+        "NV_FIRMWARE_CHIP_FAMILY_GA10X",
+        "NV_FIRMWARE_CHIP_FAMILY_AD10X",
+        "NV_FIRMWARE_CHIP_FAMILY_GH100",
+        "NV_FIRMWARE_CHIP_FAMILY_GB10X",
+        "NV_FIRMWARE_CHIP_FAMILY_GB20X",
+        "NV_FIRMWARE_CHIP_FAMILY_GB10Y",
+        "NV_FIRMWARE_CHIP_FAMILY_GB20Y",
+    )
+    body = ["fn main() {"]
+    for family in families:
+        name = json.dumps(names[family])
+        image = json.dumps(firmware[family])
+        body.append(f'    println!("{{}}={{}}:{{}}", NV_RS_ABI_{family}, {name}, {image});')
+    body.append("}")
+    out = run_probe(
+        headers=[path], includes=[common], types=[], constants=families,
+        body="\n".join(body) + "\n",
+    )
     got = dict(line.split("=", 1) for line in out.strip().splitlines())
     expected = {
         "0": ":",
@@ -2848,38 +2658,37 @@ int main(void) {
 
 
 def check_nv_hypervisor_and_chardev_c_parity() -> dict:
-    """Compile 580.178.04 nv-hypervisor.h & nv-chardev-numbers.h and verify all enums/sizes/constants."""
-    c_src = r"""
-#include <stdio.h>
-#include <stddef.h>
-#include "nvtypes.h"
-#include "nv-hypervisor.h"
-#include "nv-chardev-numbers.h"
-int main(void) {
-    printf("XEN=%d\n", OS_HYPERVISOR_XEN);
-    printf("VMWARE=%d\n", OS_HYPERVISOR_VMWARE);
-    printf("HYPERV=%d\n", OS_HYPERVISOR_HYPERV);
-    printf("KVM=%d\n", OS_HYPERVISOR_KVM);
-    printf("UNKNOWN=%d\n", OS_HYPERVISOR_UNKNOWN);
-    printf("MAX_VF=%d\n", MAX_VF_COUNT_PER_GPU);
-    printf("sizeof_vfio=%zu\n", sizeof(vgpu_vfio_info));
-    printf("sizeof_vf_pci=%zu\n", sizeof(vgpu_vf_pci_info));
-    printf("MAJOR=%d\n", NV_MAJOR_DEVICE_NUMBER);
-    printf("MINOR_REG_MAX=%d\n", NV_MINOR_DEVICE_NUMBER_REGULAR_MAX);
-    printf("MINOR_MODESET=%d\n", NV_MINOR_DEVICE_NUMBER_MODESET_DEVICE);
-    printf("MINOR_CTL=%d\n", NV_MINOR_DEVICE_NUMBER_CONTROL_DEVICE);
-    return 0;
-}
-"""
-    with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
-        f.write(c_src)
-        src = f.name
-    exe = src + ".bin"
-    subprocess.run(["cc", "-I/usr/src/nvidia-srv-580.178.04/common/inc", src, "-o", exe], check=True)
-    out = subprocess.check_output([exe], text=True)
-    Path(src).unlink(missing_ok=True)
-    Path(exe).unlink(missing_ok=True)
-    got = dict(line.split("=", 1) for line in out.strip().splitlines())
+    """Verify NVIDIA hypervisor and character device ABI values."""
+    got = header_measurements(
+        ["nvtypes.h", "nv-hypervisor.h", "nv-chardev-numbers.h"],
+        {
+            "XEN": "NV_RS_ABI_OS_HYPERVISOR_XEN",
+            "VMWARE": "NV_RS_ABI_OS_HYPERVISOR_VMWARE",
+            "HYPERV": "NV_RS_ABI_OS_HYPERVISOR_HYPERV",
+            "KVM": "NV_RS_ABI_OS_HYPERVISOR_KVM",
+            "UNKNOWN": "NV_RS_ABI_OS_HYPERVISOR_UNKNOWN",
+            "MAX_VF": "NV_RS_ABI_MAX_VF_COUNT_PER_GPU",
+            "sizeof_vfio": "std::mem::size_of::<vgpu_vfio_info>()",
+            "sizeof_vf_pci": "std::mem::size_of::<vgpu_vf_pci_info>()",
+            "MAJOR": "NV_RS_ABI_NV_MAJOR_DEVICE_NUMBER",
+            "MINOR_REG_MAX": "NV_RS_ABI_NV_MINOR_DEVICE_NUMBER_REGULAR_MAX",
+            "MINOR_MODESET": "NV_RS_ABI_NV_MINOR_DEVICE_NUMBER_MODESET_DEVICE",
+            "MINOR_CTL": "NV_RS_ABI_NV_MINOR_DEVICE_NUMBER_CONTROL_DEVICE",
+        },
+        types=["vgpu_vfio_info", "vgpu_vf_pci_info"],
+        constants=[
+            "OS_HYPERVISOR_XEN",
+            "OS_HYPERVISOR_VMWARE",
+            "OS_HYPERVISOR_HYPERV",
+            "OS_HYPERVISOR_KVM",
+            "OS_HYPERVISOR_UNKNOWN",
+            "MAX_VF_COUNT_PER_GPU",
+            "NV_MAJOR_DEVICE_NUMBER",
+            "NV_MINOR_DEVICE_NUMBER_REGULAR_MAX",
+            "NV_MINOR_DEVICE_NUMBER_MODESET_DEVICE",
+            "NV_MINOR_DEVICE_NUMBER_CONTROL_DEVICE",
+        ],
+    )
     expected = {
         "XEN": "0",
         "VMWARE": "1",
@@ -2907,32 +2716,28 @@ int main(void) {
 
 
 def check_nv_limits_and_mig_c_parity() -> dict:
-    """Compile 580.178.04 nvlimits.h & nv_mig_types.h and verify system limits match Rust constants."""
-    c_src = r"""
-#include <stdio.h>
-#include "nvtypes.h"
-#include "nvlimits.h"
-#include "nv_mig_types.h"
-int main(void) {
-    printf("NV_MAX_DEVICES=%d\n", NV_MAX_DEVICES);
-    printf("NV_MAX_SUBDEVICES=%d\n", NV_MAX_SUBDEVICES);
-    printf("NV_PROC_NAME_MAX_LENGTH=%u\n", NV_PROC_NAME_MAX_LENGTH);
-    printf("NV_MAX_HEADS=%d\n", NV_MAX_HEADS);
-    printf("NV_MIG_DEVICE_UUID_STR_LENGTH=%u\n", NV_MIG_DEVICE_UUID_STR_LENGTH);
-    printf("sizeof_MIGDeviceId=%zu\n", sizeof(MIGDeviceId));
-    printf("NO_MIG_DEVICE=%ld\n", NO_MIG_DEVICE);
-    return 0;
-}
-"""
-    with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
-        f.write(c_src)
-        src = f.name
-    exe = src + ".bin"
-    subprocess.run(["cc", "-I/usr/src/nvidia-srv-580.178.04/common/inc", src, "-o", exe], check=True)
-    out = subprocess.check_output([exe], text=True)
-    Path(src).unlink(missing_ok=True)
-    Path(exe).unlink(missing_ok=True)
-    got = dict(line.split("=", 1) for line in out.strip().splitlines())
+    """Verify NVIDIA system limits and MIG ABI values."""
+    got = header_measurements(
+        ["nvtypes.h", "nvlimits.h", "nv_mig_types.h"],
+        {
+            "NV_MAX_DEVICES": "NV_RS_ABI_NV_MAX_DEVICES",
+            "NV_MAX_SUBDEVICES": "NV_RS_ABI_NV_MAX_SUBDEVICES",
+            "NV_PROC_NAME_MAX_LENGTH": "NV_RS_ABI_NV_PROC_NAME_MAX_LENGTH",
+            "NV_MAX_HEADS": "NV_RS_ABI_NV_MAX_HEADS",
+            "NV_MIG_DEVICE_UUID_STR_LENGTH": "NV_RS_ABI_NV_MIG_DEVICE_UUID_STR_LENGTH",
+            "sizeof_MIGDeviceId": "std::mem::size_of::<MIGDeviceId>()",
+            "NO_MIG_DEVICE": "NV_RS_ABI_NO_MIG_DEVICE",
+        },
+        types=["MIGDeviceId"],
+        constants=[
+            "NV_MAX_DEVICES",
+            "NV_MAX_SUBDEVICES",
+            "NV_PROC_NAME_MAX_LENGTH",
+            "NV_MAX_HEADS",
+            "NV_MIG_DEVICE_UUID_STR_LENGTH",
+            "NO_MIG_DEVICE",
+        ],
+    )
     gpu_rs = (ROOT / "src/nvidia/src/rmapi/gpu.rs").read_text()
     disp_rs = (ROOT / "src/nvidia/src/gpu/display.rs").read_text()
     m_sub = re.search(r"pub const MAX_SUBDEVICES:\s*u32\s*=\s*(\d+);", gpu_rs)
@@ -3355,32 +3160,22 @@ def check_gsp_wpr_meta_tu102_unicorn_oracle() -> dict:
 
 
 def check_nv_numa_and_uuid_c_parity() -> dict:
-    """Compile 580.178.04 nv-ioctl-numa.h & nvCpuUuid.h and verify NUMA escape/struct ABI and UUID size."""
-    c_src = r"""
-#include <stdio.h>
-#include "nvtypes.h"
-#include "nv-ioctl-numa.h"
-#include "nvCpuUuid.h"
-int main(void) {
-    printf("NV_ESC_NUMA_INFO=0x%x\n", NV_ESC_NUMA_INFO);
-    printf("NV_ESC_SET_NUMA_STATUS=0x%x\n", NV_ESC_SET_NUMA_STATUS);
-    printf("sizeof_offline=%zu\n", sizeof(nv_offline_addresses_t));
-    printf("sizeof_numa_info=%zu\n", sizeof(nv_ioctl_numa_info_t));
-    printf("sizeof_set_numa=%zu\n", sizeof(nv_ioctl_set_numa_status_t));
-    printf("NV_UUID_LEN=%d\n", NV_UUID_LEN);
-    printf("sizeof_NvUuid=%zu\n", sizeof(NvUuid));
-    return 0;
-}
-"""
-    with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
-        f.write(c_src)
-        src = f.name
-    exe = src + ".bin"
-    subprocess.run(["cc", "-I/usr/src/nvidia-srv-580.178.04/common/inc", src, "-o", exe], check=True)
-    out = subprocess.check_output([exe], text=True)
-    Path(src).unlink(missing_ok=True)
-    Path(exe).unlink(missing_ok=True)
-    got = dict(line.split("=", 1) for line in out.strip().splitlines())
+    """Verify the NVIDIA NUMA ioctl ABI and UUID size."""
+    got = header_measurements(
+        ["nvtypes.h", "nv-ioctl-numa.h", "nvCpuUuid.h"],
+        {
+            "NV_ESC_NUMA_INFO": "NV_RS_ABI_NV_ESC_NUMA_INFO",
+            "NV_ESC_SET_NUMA_STATUS": "NV_RS_ABI_NV_ESC_SET_NUMA_STATUS",
+            "sizeof_offline": "std::mem::size_of::<nv_offline_addresses_t>()",
+            "sizeof_numa_info": "std::mem::size_of::<nv_ioctl_numa_info_t>()",
+            "sizeof_set_numa": "std::mem::size_of::<nv_ioctl_set_numa_status_t>()",
+            "NV_UUID_LEN": "NV_RS_ABI_NV_UUID_LEN",
+            "sizeof_NvUuid": "std::mem::size_of::<NvUuid>()",
+        },
+        types=["nv_offline_addresses_t", "nv_ioctl_numa_info_t", "nv_ioctl_set_numa_status_t", "NvUuid"],
+        constants=["NV_ESC_NUMA_INFO", "NV_ESC_SET_NUMA_STATUS", "NV_UUID_LEN"],
+        formats={"NV_ESC_NUMA_INFO": ":#x", "NV_ESC_SET_NUMA_STATUS": ":#x"},
+    )
     expected = {
         "NV_ESC_NUMA_INFO": "0xd7",
         "NV_ESC_SET_NUMA_STATUS": "0xd8",
@@ -3798,7 +3593,7 @@ def check_display_fuse_and_class_db_unicorn_oracle() -> dict:
 
     # Cross-check display.rs classes against real 580.178.04 .rodata (cls, ENGINE_KERNEL_DISPLAY=0x55952e00) pairs
     from elftools.elf.elffile import ELFFile
-    with open("/usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary", "rb") as f:
+    with ORIGINAL.open("rb") as f:
         rodata = ELFFile(f).get_section_by_name(".rodata").data()
     expected_arch_tuples = [
         ("Maxwell1", (0x9470, 0x947d, 0x927c, 0x917a)),
@@ -4071,7 +3866,7 @@ def check_media_engine_and_display_heads_unicorn_oracle() -> dict:
 
     # 3. Cross-check all 12 Maxwell-Blackwell MediaEngineProfile class tuples against real 580.178.04 .rodata
     from elftools.elf.elffile import ELFFile
-    with open("/usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary", "rb") as f:
+    with ORIGINAL.open("rb") as f:
         rodata = ELFFile(f).get_section_by_name(".rodata").data()
     media_profiles = [
         ("Maxwell1_GM10x", 0xb0b0, 0xc0b7, None, None),

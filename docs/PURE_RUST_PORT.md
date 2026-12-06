@@ -705,6 +705,12 @@ MCTP/NVDM framing values from NVIDIA's headers. Its Rust results matched
 the original C probes on 620.70.06 and 620.73.04, with the 620.73.04
 probe also verified inside the Acer guest.
 
+The GV100 comparator builds its 14 header-based probes in Rust. The
+layout, firmware mapping, MMU, fault and access-counter, and command
+encoding probes reproduced their original C outputs byte for byte in
+the Acer guest. The comparator also reuses the Rust probe for the 45
+public UVM routes.
+
 ## RTX 2060 passthrough baseline
 
 Acer passed an RTX 2060 (TU106, 10de:1f08) through to a QEMU/KVM guest running
