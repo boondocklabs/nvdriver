@@ -11,13 +11,12 @@ from __future__ import annotations
 
 import json
 import struct
-import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
+from check_display_abi import check_display_abi  # noqa: E402
 from rmapi_binary_emulator import Emulator, ORIGINAL, read_elf64_section  # noqa: E402
 
 
@@ -661,67 +660,6 @@ def check_rm_kernel_rmapi_op_dispatch_unicorn(emu: Emulator) -> dict:
     }
 
 
-def check_modeset_and_drm_gem_c_abi() -> dict:
-    """Compile a C probe against installed 580.178.04 headers to verify exact struct sizes."""
-    c_src = r"""
-#include <stdio.h>
-#include <stddef.h>
-#include <stdint.h>
-#include "kernel-open/modeset_bridge/nv_modeset_abi.h"
-#include "/usr/src/nvidia-srv-580.178.04/nvidia-drm/nvidia-drm-ioctl.h"
-
-int main(void) {
-    printf("nv_gpu_info_t=%zu:%zu,%zu,%zu\n",
-           sizeof(nv_gpu_info_t),
-           offsetof(nv_gpu_info_t, pci_info),
-           offsetof(nv_gpu_info_t, needs_numa_setup),
-           offsetof(nv_gpu_info_t, os_device_ptr));
-    printf("nvidia_modeset_callbacks_t=%zu\n", sizeof(nvidia_modeset_callbacks_t));
-    printf("nvidia_modeset_rm_ops_t=%zu\n", sizeof(nvidia_modeset_rm_ops_t));
-    printf("import_nvkms=%zu\n", sizeof(struct drm_nvidia_gem_import_nvkms_memory_params));
-    printf("export_nvkms=%zu\n", sizeof(struct drm_nvidia_gem_export_nvkms_memory_params));
-    printf("alloc_nvkms=%zu\n", sizeof(struct drm_nvidia_gem_alloc_nvkms_memory_params));
-    printf("export_dmabuf=%zu\n", sizeof(struct drm_nvidia_gem_export_dmabuf_memory_params));
-    printf("identify=%zu\n", sizeof(struct drm_nvidia_gem_identify_object_params));
-    printf("get_dev_info=%zu\n", sizeof(struct drm_nvidia_get_dev_info_params));
-    printf("prime_fence_ctx=%zu\n", sizeof(struct drm_nvidia_prime_fence_context_create_params));
-    return 0;
-}
-"""
-    expected = {
-        "nv_gpu_info_t": "24:4,12,16",
-        "nvidia_modeset_callbacks_t": "32",
-        "nvidia_modeset_rm_ops_t": "72",
-        "import_nvkms": "32",
-        "export_nvkms": "24",
-        "alloc_nvkms": "24",
-        "export_dmabuf": "24",
-        "identify": "8",
-        "get_dev_info": "36",
-        "prime_fence_ctx": "48",
-    }
-    diffs = []
-    with tempfile.TemporaryDirectory() as td:
-        src = Path(td) / "probe.c"
-        exe = Path(td) / "probe"
-        src.write_text(c_src)
-        subprocess.check_call(
-            ["gcc", "-O2", "-I", str(ROOT), "-I", "/usr/include/libdrm", str(src), "-o", str(exe)]
-        )
-        out = subprocess.check_output([str(exe)], text=True)
-    got = dict(line.split("=", 1) for line in out.strip().splitlines())
-    for k, v in expected.items():
-        if got.get(k) != v:
-            diffs.append({"struct": k, "c_header": got.get(k), "rust": v})
-
-    return {
-        "name": "modeset_and_drm_gem_c_abi_parity",
-        "passed": len(diffs) == 0,
-        "cases": len(expected),
-        "diffs": diffs,
-    }
-
-
 def run_checks() -> list[dict]:
     emu = Emulator()
     _install_os_mem_helpers(emu)
@@ -734,7 +672,7 @@ def run_checks() -> list[dict]:
         check_sor_head_ihub_regs_unicorn(emu),
         check_rm_kernel_rmapi_op_dispatch_unicorn(emu),
         check_rodata_class_db_and_nv0073_table(),
-        check_modeset_and_drm_gem_c_abi(),
+        check_display_abi(),
     ]
 
 

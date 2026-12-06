@@ -689,6 +689,12 @@ truncation. The timing scripts accept `--reference-c` to recheck against
 the original NVIDIA sources. Acer verified the Rust checks in a
 Linux 7.3.4 KVM guest.
 
+The UVM and display ABI probes generate Rust bindings from the NVIDIA
+580.178.04 headers and measure layouts with Rust's size and offset
+primitives. Both NVIDIA source trees agreed on 45 UVM ioctl routes and
+122 parameter fields. Acer compared the complete UVM and display probe
+output to the original C measurements inside its Linux 7.3.4 KVM guest.
+
 ## RTX 2060 passthrough baseline
 
 Acer passed an RTX 2060 (TU106, 10de:1f08) through to a QEMU/KVM guest running

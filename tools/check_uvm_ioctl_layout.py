@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Structure layouts of the /dev/nvidia-uvm ioctl interface, computed by the C compiler
+"""Structure layouts of the /dev/nvidia-uvm ioctl interface, measured in Rust using bindings
 from the open-source nvidia-uvm headers of 580.178.04 (evidence class [S]).
 
 Reads the routing table of uvm.c (UVM_ROUTE_CMD_* lines of uvm_ioctl), compiles a
@@ -7,7 +7,7 @@ program that prints the size of every parameter structure, the offset of its rmS
 and, for the commands the libcuda workload issues, the offset and size of every field.
 Writes target/uvm/ioctl-layout.txt, which `uvm::ioctl` is tested against.
 
-Two source trees are compiled and must agree: the reference tree of the analysis and, when
+Available source trees must agree, including the reference tree of the analysis and, when
 present, the tree the loaded module was built from (/usr/src/nvidia-srv-580.178.04).
 """
 import argparse
@@ -16,11 +16,12 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
-import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+from rust_abi_probe import run_probe  # noqa: E402
+
 REFERENCE = Path("/home/geodd/nvidia-driver/analysis-580.178.04/reference/"
                  "open-gpu-kernel-modules-580.178.04/kernel-open")
 INSTALLED = Path("/usr/src/nvidia-srv-580.178.04")
@@ -109,37 +110,51 @@ def routes(uvm_c):
     return [(name, check == "INIT", storage == "ALLOC") for storage, check, name in found]
 
 
-def layout(uvm, include):
+def field_line(label, structure, field):
+    return (
+        f'    println!("{label} {{:x}} {{:x}}", offset_of!({structure}, {field}), '
+        f'field_size(|p: *const {structure}| unsafe {{ addr_of!((*p).{field}) }}));'
+    )
+
+
+def layout_probe(uvm, include):
     table = routes((uvm / "uvm.c").read_text())
     if len(table) != 45:
         raise RuntimeError(f"expected 45 UVM ioctl routes in {uvm / 'uvm.c'}, found {len(table)}")
-    program = ['#include <stdio.h>', '#include <stddef.h>', '#include "uvm_linux_ioctl.h"',
-               'int main(void) {']
+    program = [
+        "use std::{mem::{offset_of, size_of}, ptr::addr_of};",
+        "",
+        "// The closure names the field type and is never called.",
+        "fn field_size<S, F>(_: fn(*const S) -> *const F) -> usize { size_of::<F>() }",
+        "",
+        "fn main() {",
+    ]
     for name, check, heap in table:
+        structure = name + "_PARAMS"
         program.append(
-            f'printf("ioctl %x {name} %zx %zx {int(check)} {int(heap)}\\n", (unsigned){name}, '
-            f'sizeof({name}_PARAMS), offsetof({name}_PARAMS, rmStatus));')
+            f'    println!("ioctl {{:x}} {name} {{:x}} {{:x}} {int(check)} {int(heap)}", '
+            f'NV_RS_ABI_{name} as u32, size_of::<{structure}>(), offset_of!({structure}, rmStatus));'
+        )
         for field in FIELDS.get(name, ()):
-            program.append(
-                f'printf("field {name} {field} %zx %zx\\n", offsetof({name}_PARAMS, {field}), '
-                f'sizeof((({name}_PARAMS *)0)->{field}));')
-    program.append('printf("attributes %zx\\n", sizeof(UvmGpuMappingAttributes));')
+            program.append(field_line(f"field {name} {field}", structure, field))
+    program.append('    println!("attributes {:x}", size_of::<UvmGpuMappingAttributes>());')
     for field in ATTRIBUTES:
-        program.append(
-            f'printf("attribute {field} %zx %zx\\n", offsetof(UvmGpuMappingAttributes, {field}), '
-            f'sizeof(((UvmGpuMappingAttributes *)0)->{field}));')
-    program += ['printf("constant UVM_DEINITIALIZE %x\\n", (unsigned)UVM_DEINITIALIZE);',
-                'printf("constant UVM_MAX_GPUS %x\\n", (unsigned)UVM_MAX_GPUS);',
-                'printf("constant UVM_INIT_FLAGS_MASK %llx\\n", '
-                '(unsigned long long)UVM_INIT_FLAGS_MASK);',
-                'return 0; }']
-    with tempfile.TemporaryDirectory() as directory:
-        source = Path(directory) / "layout.c"
-        source.write_text("\n".join(program))
-        binary = Path(directory) / "layout"
-        subprocess.run(["gcc", f"-I{uvm}", f"-I{include}", str(source), "-o", str(binary)],
-                       check=True)
-        return subprocess.run([str(binary)], check=True, capture_output=True, text=True).stdout
+        program.append(field_line(f"attribute {field}", "UvmGpuMappingAttributes", field))
+    constants = [("UVM_DEINITIALIZE", "u32"), ("UVM_MAX_GPUS", "u32"), ("UVM_INIT_FLAGS_MASK", "u64")]
+    for name, ty in constants:
+        program.append(f'    println!("constant {name} {{:x}}", NV_RS_ABI_{name} as {ty});')
+    program.append("}")
+    return dict(
+        headers=[uvm / "uvm_linux_ioctl.h"],
+        includes=[uvm, include],
+        types=[name + "_PARAMS" for name, _, _ in table] + ["UvmGpuMappingAttributes"],
+        constants=[name for name, _, _ in table] + [name for name, _ in constants],
+        body="\n".join(program) + "\n",
+    )
+
+
+def layout(uvm, include):
+    return run_probe(**layout_probe(uvm, include))
 
 
 def main(argv=None):

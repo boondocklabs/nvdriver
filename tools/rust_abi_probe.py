@@ -1,0 +1,43 @@
+"""Generate native Rust bindings and compile a userspace ABI layout probe."""
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+
+def build_probe(work, *, headers, includes, types, body, constants=()):
+    bindgen = os.environ.get("BINDGEN") or shutil.which("bindgen") or Path.home() / ".local/bin/bindgen"
+    rustc = os.environ.get("RUSTC") or shutil.which("rustc") or Path.home() / ".cargo/bin/rustc"
+    header = work / "probe.h"
+    bindings = work / "bindings.rs"
+    source = work / "probe.rs"
+    binary = work / "probe"
+    declarations = [f"#include {json.dumps(str(name))}\n" for name in headers]
+    # Bindgen skips macros that call other macros. Clang expands them in enum initializers.
+    declarations.extend(f"enum {{ NV_RS_ABI_{name} = {name} }};\n" for name in constants)
+    header.write_text("".join(declarations))
+    flags = ["--allowlist-type", "^(" + "|".join(types) + ")$"]
+    if constants:
+        flags += ["--allowlist-var", r"^NV_RS_ABI_.*$"]
+    subprocess.run(
+        [bindgen, header, "--no-layout-tests", "--no-doc-comments", "--no-rustfmt-bindings",
+         "--rust-target", "1.85", "--rust-edition", "2024", "--wrap-unsafe-ops", "-o", bindings, *flags,
+         "--", "-x", "c", *(f"-I{directory}" for directory in includes)],
+        check=True,
+    )
+    source.write_text(
+        "#![allow(dead_code, non_camel_case_types, non_snake_case, non_upper_case_globals)]\n"
+        'include!("bindings.rs");\n'
+        + body
+    )
+    subprocess.run([rustc, "--edition=2024", source, "-o", binary], check=True)
+    return binary
+
+
+def run_probe(**kwargs):
+    with tempfile.TemporaryDirectory(prefix="nv-rs-abi-") as directory:
+        binary = build_probe(Path(directory), **kwargs)
+        return subprocess.check_output([binary], text=True)
