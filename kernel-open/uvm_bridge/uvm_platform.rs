@@ -123,7 +123,12 @@ pub(super) unsafe fn free_exact(page: NonNull<c_void>, size: usize) {
 }
 
 pub(super) unsafe fn page_phys(page: *const u8) -> u64 {
-    if unsafe { bindings::is_vmalloc_addr(page.cast()) } {
+    #[cfg(nv_rs_uvm_inline_vmalloc)]
+    let vmalloc = (bindings::NV_RS_VMALLOC_START as usize..bindings::NV_RS_VMALLOC_END as usize)
+        .contains(&page.addr());
+    #[cfg(not(nv_rs_uvm_inline_vmalloc))]
+    let vmalloc = unsafe { bindings::is_vmalloc_addr(page.cast()) };
+    if vmalloc {
         (unsafe { bindings::vmalloc_to_pfn(page.cast()) } as u64) << PAGE_SHIFT
     } else {
         direct_phys(page.addr())
@@ -373,9 +378,53 @@ pub(super) fn schedule_poll_work() {
 pub(super) unsafe fn set_pci_dma_mask(pci: *mut c_void, limit: u64) {
     unsafe {
         let device = pci.byte_add(bindings::NV_RS_PCI_DEVICE_OFFSET as usize);
+        #[cfg(nv_rs_uvm_inline_dma)]
+        {
+            use self::bindings::{NV_RS_COHERENT_DMA_MASK_OFFSET, NV_RS_DMA_MASK_OFFSET};
+
+            let mask = device
+                .byte_add(NV_RS_DMA_MASK_OFFSET as usize)
+                .cast::<*mut u64>()
+                .read();
+            if !mask.is_null() && legacy_dma_supported(device, limit) {
+                mask.write(limit);
+                if legacy_dma_supported(device, limit) {
+                    device
+                        .byte_add(NV_RS_COHERENT_DMA_MASK_OFFSET as usize)
+                        .cast::<u64>()
+                        .write(limit);
+                }
+            }
+        }
+        #[cfg(not(nv_rs_uvm_inline_dma))]
         if bindings::dma_set_mask(device, limit) == 0 {
             bindings::dma_set_coherent_mask(device, limit);
         }
+    }
+}
+
+#[cfg(all(nv_rs_uvm_gpu_standalone, nv_rs_uvm_inline_dma))]
+unsafe fn legacy_dma_supported(device: *mut c_void, limit: u64) -> bool {
+    type DmaSupported = unsafe extern "C" fn(*mut c_void, u64) -> core::ffi::c_int;
+    unsafe extern "C" {
+        static dummy_dma_ops: [u8; bindings::NV_RS_DMA_OPS_SIZE as usize];
+    }
+
+    unsafe {
+        let ops = device
+            .byte_add(bindings::NV_RS_DMA_OPS_OFFSET as usize)
+            .cast::<*const u8>()
+            .read();
+        let ops = if ops.is_null() {
+            (&raw const dummy_dma_ops).cast()
+        } else {
+            ops
+        };
+        let supported = ops
+            .add(bindings::NV_RS_DMA_SUPPORTED_OFFSET as usize)
+            .cast::<Option<DmaSupported>>()
+            .read();
+        supported.is_none_or(|supported| supported(device, limit) != 0)
     }
 }
 

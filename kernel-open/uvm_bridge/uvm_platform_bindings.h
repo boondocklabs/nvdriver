@@ -72,6 +72,23 @@ enum {
 #endif
 };
 
+#ifdef NV_RS_UVM_INLINE_VMALLOC
+enum {
+    NV_RS_VMALLOC_START = VMALLOC_START,
+    NV_RS_VMALLOC_END = VMALLOC_END,
+};
+#endif
+
+#if defined(NV_RS_UVM_INLINE_DMA) && !defined(NV_RS_UVM_GCC_LAYOUT_BINDGEN)
+enum {
+    NV_RS_DMA_OPS_OFFSET = offsetof(struct device, dma_ops),
+    NV_RS_DMA_OPS_SIZE = sizeof(struct dma_map_ops),
+    NV_RS_DMA_MASK_OFFSET = offsetof(struct device, dma_mask),
+    NV_RS_COHERENT_DMA_MASK_OFFSET = offsetof(struct device, coherent_dma_mask),
+    NV_RS_DMA_SUPPORTED_OFFSET = offsetof(struct dma_map_ops, dma_supported),
+};
+#endif
+
 #ifdef CONFIG_ARM64
 enum {
     NV_RS_ARM64_DEVICE_LOAD_ACQUIRE = ARM64_WORKAROUND_DEVICE_LOAD_ACQUIRE,

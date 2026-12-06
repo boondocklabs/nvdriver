@@ -30,13 +30,13 @@ nv_rs_crc_tool := $(objtree)/scripts/genksyms/genksyms
 nv_rs_bridge_abi := $(src)/$(NV_RS_BRIDGE_HEADER) $(srctree)/include/linux/mm.h
 CFLAGS_$(NV_RS_BRIDGE_OBJECT).o += -I$(src)
 clean-files += .$(NV_RS_BRIDGE_OBJECT).o.d.abi
-nv_rs_bridge_abi_deps = cat $(depfile).abi >> $(depfile) && rm -f $(depfile).abi;
+nv_rs_bridge_abi_deps = cat $(depfile).abi >> $(depfile) && rm -f $(depfile).abi || exit 1;
 # genksyms only needs the declarations and the actual exports from Rust.
 nv_rs_bridge_versions = { \
 	printf '%s\n' '\#include <linux/mm.h>' '\#include <linux/pci.h>' \
 	    '\#include "$(NV_RS_BRIDGE_HEADER)"' '\#include <linux/export.h>'; \
 	for sym in $$exports; do printf 'EXPORT_SYMBOL(%s);\n' "$$sym"; done; \
-	} | $(CPP) -D__GENKSYMS__ $(filter-out -Wp$(comma)-MMD$(comma)%,$(c_flags)) \
+	} | $(CPP) -D__GENKSYMS__ $(filter-out -Wp$(comma)-MD$(comma)% -Wp$(comma)-MMD$(comma)%,$(c_flags)) \
 	    -MMD -MF $(depfile).abi -MT $@ -xc - | $(nv_rs_crc_tool) \
 	$(if $(KBUILD_SYMTYPES),-T $(@:.o=.symtypes)) $(if $(KBUILD_PRESERVE),-p) \
 	$(if $(NV_RS_BRIDGE_ELF_CRC),$(patsubst y,-R,$(CONFIG_MODULE_REL_CRCS))) \

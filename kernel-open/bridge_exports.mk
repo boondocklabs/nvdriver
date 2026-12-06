@@ -2,14 +2,18 @@
 
 nv_rs_bridge_export_header := $(srctree)/include/linux/export.h
 nv_rs_bridge_modern_exports := $(shell grep -ls '__EXPORT_SYMBOL_REF' $(nv_rs_bridge_export_header))
-# Classic exports contain a value, name and namespace. On 64-bit kernels
-# without PREL32 these are three absolute pointers.
+# Classic records contain a value and name. Kernels with symbol
+# namespaces add a third field to the record.
+nv_rs_bridge_namespaces := $(shell grep -lsE 'namespace_offset;|const char[[:space:]]*[*][[:space:]]*namespace;' $(nv_rs_bridge_export_header))
 ifneq ($(CONFIG_HAVE_ARCH_PREL32_RELOCATIONS),y)
-nv_rs_bridge_absolute_exports := $(shell grep -ls '^[[:space:]]*const char[[:space:]]*[*][[:space:]]*namespace;' $(nv_rs_bridge_export_header))
+nv_rs_bridge_absolute_exports := $(shell grep -ls 'unsigned long value;' $(nv_rs_bridge_export_header))
 endif
 ifneq ($(filter y,$(CONFIG_HAVE_ARCH_PREL32_RELOCATIONS))$(nv_rs_bridge_absolute_exports),)
+# Older pointer-width CRC records predate __KSYMTAB_ENTRY.
+ifneq ($(nv_rs_bridge_namespaces)$(shell grep -ls __KSYMTAB_ENTRY $(nv_rs_bridge_export_header)),)
 nv_rs_bridge_classic_exports := $(shell grep -lsE '^(gen_symversions|cmd_modversions_c) *=' $(srctree)/scripts/Makefile.build)
 nv_rs_bridge_elf_crcs := $(shell grep -ls '^cmd_modversions_c *=' $(srctree)/scripts/Makefile.build)
+endif
 endif
 # FineIBT-BHI reads argument arity from the KCFI function prefix.
 nv_rs_bridge_kcfi_arity := $(if $(filter -fsanitize-kcfi-arity,$(CC_FLAGS_CFI)),-Zsanitizer-kcfi-arity)

@@ -48,7 +48,9 @@
 #include <linux/vgaarb.h>
 #include <linux/pagemap.h>
 #include <linux/dma-mapping.h>
+#if __has_include(<linux/dma-map-ops.h>)
 #include <linux/dma-map-ops.h>
+#endif
 #include <linux/scatterlist.h>
 #include <linux/completion.h>
 #include <linux/highmem.h>
@@ -75,7 +77,9 @@
 #endif
 #include <linux/of_device.h>
 #include <linux/of_platform.h>
+#if __has_include(<linux/interconnect.h>)
 #include <linux/interconnect.h>
+#endif
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
 

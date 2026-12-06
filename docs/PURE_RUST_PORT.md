@@ -571,6 +571,16 @@ exercised modeset callbacks and UVM deferred polling, and both bridges
 unloaded. The ARM64 enforcing CFI guest rejected both deliberate
 signature mismatches.
 
+Before Linux symbol namespaces, classic records contained only a value
+and a name. Both Rust bridges preserve that layout on ARM64
+Linux 4.19.325-cip128. The UVM bridge also implements the older inline
+VMALLOC range check and DMA-mask updates on this ARM64 kernel. The
+C and Rust builds matched all 82 export CRCs. The Acer guest exercised
+modeset callbacks, accepted and rejected DMA masks, translated a
+16 MiB vmalloc-backed allocation, polled UVM, and unloaded both bridges.
+A separate build verified that old fixdep tracks the selected exports
+and that the final modules follow an empty export selection.
+
 Classic PREL32 kernels can trim the Rust bridges' unused exports.
 Both bridges follow Kbuild's autoksyms selection and emit the dependency
 markers that trigger a rebuild when it changes. For older kernels such as

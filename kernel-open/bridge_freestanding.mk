@@ -51,6 +51,7 @@ endif
 
 ifeq ($(nv_rs_bridge_modern_exports),)
 nv_rs_bridge_flags += --cfg nv_rs_bridge_classic_exports
+nv_rs_bridge_flags += $(if $(nv_rs_bridge_namespaces),--cfg nv_rs_bridge_classic_namespaces)
 nv_rs_bridge_flags += $(if $(nv_rs_bridge_absolute_exports),--cfg nv_rs_bridge_absolute_exports)
 ifeq ($(CONFIG_TRIM_UNUSED_KSYMS),y)
 nv_rs_bridge_trim_exports := y
@@ -68,7 +69,12 @@ $(obj)/nv_bridge_selected_exports.rs: $(objtree)/include/generated/autoksyms.h F
 	$(call if_changed,nv_rs_select_exports)
 
 $(obj)/$(NV_RS_BRIDGE_OBJECT).o: $(obj)/nv_bridge_selected_exports.rs
+ifneq ($(value ksym_dep_filter),)
+# Older fixdep reads export dependencies from stdin.
+$(obj)/$(NV_RS_BRIDGE_OBJECT).o: private ksym_dep_filter = $(NM) $@ | sed -n 's/.* __ksym_marker_/_/p'
+else
 nv_rs_bridge_gen_ksymdeps = $(call cmd,gen_ksymdeps)
+endif
 endif
 endif
 

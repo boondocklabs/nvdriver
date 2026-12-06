@@ -29,6 +29,23 @@ endif
 
 ifndef nvidia_rs_uvm_bridge-y
 nv_rs_uvm_kcfi := $(nv_rs_bridge_kcfi)
+nv_rs_uvm_dma_header := $(srctree)/include/linux/dma-mapping.h
+nv_rs_uvm_mm_header := $(srctree)/include/linux/mm.h
+ifeq ($(shell grep -lsE '^(extern )?int dma_set_mask[^_A-Za-z0-9]' $(nv_rs_uvm_dma_header)),)
+nv_rs_uvm_inline_dma := $(shell grep -lsF 'static inline int dma_supported' $(nv_rs_uvm_dma_header))
+endif
+ifeq ($(shell grep -ls '^extern bool is_vmalloc_addr' $(nv_rs_uvm_mm_header)),)
+nv_rs_uvm_inline_vmalloc := $(shell grep -lsF 'static inline bool is_vmalloc_addr' $(nv_rs_uvm_mm_header))
+endif
+# The older DMA callback uses ARM64's default dummy ops and an indirect
+# call. Kernels with other inline implementations need their own adapter.
+nv_rs_uvm_platform_supported := y
+ifneq ($(strip $(nv_rs_uvm_inline_dma) $(nv_rs_uvm_inline_vmalloc)),)
+nv_rs_uvm_platform_supported := $(if $(filter y,$(CONFIG_CFI) $(CONFIG_CFI_CLANG) $(CONFIG_ARCH_HAS_DMA_SET_COHERENT_MASK)),,$(CONFIG_ARM64))
+ifneq ($(nv_rs_uvm_inline_dma),)
+nv_rs_uvm_platform_supported := $(and $(nv_rs_uvm_platform_supported),$(shell grep -lsF 'return &dummy_dma_ops;' $(srctree)/arch/arm64/include/asm/dma-mapping.h))
+endif
+endif
 nv_rs_uvm_vma_export := $(shell if test "$(VERSION)" -gt 6 || { test "$(VERSION)" -eq 6 && test "$(PATCHLEVEL)" -ge 4; }; then printf y; fi)
 # RT kernels expose the split initializer, the rt_mutex_base API, or
 # the older mutex_rt.h locks backed by struct rt_mutex.
@@ -51,7 +68,7 @@ nv_rs_uvm_legacy_cfi := $(nv_rs_bridge_legacy_cfi)
 endif
 endif
 endif
-ifneq ($(strip $(nv_rs_bridge_freestanding) $(nv_rs_uvm_kcfi) $(nv_rs_bridge_scs) $(nv_rs_uvm_legacy_cfi)),)
+ifneq ($(and $(nv_rs_uvm_platform_supported),$(strip $(nv_rs_bridge_freestanding) $(nv_rs_uvm_kcfi) $(nv_rs_bridge_scs) $(nv_rs_uvm_legacy_cfi))),)
 nv_rs_uvm_freestanding := y
 nvidia_rs_uvm_bridge-y := uvm_bridge.o uvm_bridge_leaf.o
 CFLAGS_uvm_bridge.o += -DNV_RS_UVM_RUST_LEAF
@@ -131,6 +148,10 @@ quiet_cmd_nv_uvm_bindgen = UVMBIND $@
             -x c --target=$(NV_RS_UVM_BINDGEN_TARGET) $(if $(filter y,$(CONFIG_CPU_BIG_ENDIAN)),-mbig-endian) -DNV_RS_UVM_BINDGEN $(nv_rs_bridge_randstruct_cflags)
 $(obj)/uvm_bindings.rs: $(src)/uvm_bridge_exports.h $(src)/nv_uvm_abi.h $(nv_rs_bridge_randstruct_seed) FORCE
 	$(call if_changed_dep,nv_uvm_bindgen)
+ifneq ($(value ksym_dep_filter),)
+# Generated bindings carry declarations, so fixdep has no export markers to scan.
+$(obj)/uvm_bindings.rs $(obj)/uvm_platform_bindings.rs $(obj)/uvm_gcc_layout.rs: private ksym_dep_filter = :
+endif
 $(obj)/uvm_bridge_native.o $(obj)/uvm_bridge_leaf.o: $(obj)/uvm_bindings.rs
 ifneq ($(filter uvm_platform_bindings.rs,$(targets)),)
 $(obj)/uvm_bridge_leaf.o: $(obj)/uvm_platform_bindings.rs

@@ -1,5 +1,15 @@
 # SPDX-License-Identifier: MIT
 
+ifneq ($(nv_rs_uvm_inline_dma),)
+NV_RS_BRIDGE_FLAGS += --cfg nv_rs_uvm_inline_dma
+NV_RS_UVM_PLATFORM_CPPFLAGS += -DNV_RS_UVM_INLINE_DMA
+NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|dummy_dma_ops
+endif
+ifneq ($(nv_rs_uvm_inline_vmalloc),)
+NV_RS_BRIDGE_FLAGS += --cfg nv_rs_uvm_inline_vmalloc
+NV_RS_UVM_PLATFORM_CPPFLAGS += -DNV_RS_UVM_INLINE_VMALLOC
+endif
+
 # Allocation entry points changed with allocation profiling, slab buckets and alignment.
 nv_rs_uvm_slab_headers := $(srctree)/include/linux/mm.h $(srctree)/include/linux/slab.h
 NV_RS_BRIDGE_FLAGS += $(if $(filter y,$(CONFIG_KMALLOC_PARTITION_RANDOM)),--cfg nv_rs_uvm_partition_random)
