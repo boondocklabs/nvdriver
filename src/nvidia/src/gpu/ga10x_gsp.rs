@@ -238,6 +238,63 @@ pub fn pci_rom_offset(rd32: impl Fn(usize) -> u32, len: usize) -> usize {
         .unwrap_or(0)
 }
 
+fn pci_image(
+    base: usize,
+    mut read: impl FnMut(usize, usize) -> Result<u32>,
+) -> Result<(usize, u32, u8, bool)> {
+    let field = |base: usize, offset: usize| base.checked_add(offset).ok_or(Error::Truncated);
+    let p = field(base, read(field(base, 0x18)?, 2)? as usize)?;
+    let mut size = read(field(p, 0x10)?, 2)? * 512;
+    let kind = read(field(p, 0x14)?, 1)? as u8;
+    let mut last = read(field(p, 0x15)?, 1)? & 0x80 != 0;
+    let n = field(p, read(field(p, 0xa)?, 2)? as usize).and_then(|v| field(v, 0xf))? & !0xf;
+    if kind != 0x70 && read(n, 4).ok() == Some(NPDE) {
+        size = read(field(n, 8)?, 2)? * 512;
+        last = read(field(n, 0xa)?, 1)? & 0x80 != 0;
+    }
+    Ok((p, size, kind, last))
+}
+
+/// Size of a complete PCI ROM image chain, including NVIDIA image extensions.
+/// A malformed chain leaves the caller's existing full-window read available.
+pub fn pci_rom_extent(mut rd32: impl FnMut(usize) -> u32, len: usize) -> Option<usize> {
+    let len = len & !3;
+    let mut read = |offset: usize, width: usize| -> Result<u32> {
+        let end = offset.checked_add(width).ok_or(Error::Truncated)?;
+        if end > len {
+            return Err(Error::Truncated);
+        }
+        let base = offset & !3;
+        let shift = (offset & 3) * 8;
+        let mut value = rd32(base) >> shift;
+        if end - base > 4 {
+            value |= rd32(base + 4) << (32 - shift);
+        }
+        let mask = u32::MAX >> (32 - width * 8);
+        Ok(value & mask)
+    };
+    let mut base = 0;
+    for _ in 0..16 {
+        if ![u32::from(ROM_SIG), 0xbb77, 0x4e56].contains(&read(base, 2).ok()?) {
+            return None;
+        }
+        let (p, size, _, last) = pci_image(base, &mut read).ok()?;
+        // PCIR, NPDS, RGIS, respectively.
+        if ![0x5249_4350, 0x5344_504e, 0x5349_4752].contains(&read(p, 4).ok()?) {
+            return None;
+        }
+        let end = base.checked_add(size as usize)?;
+        if end > len || p.checked_add(0x16)? > end {
+            return None;
+        }
+        if last {
+            return Some(end);
+        }
+        base = end;
+    }
+    None
+}
+
 /// Walks the PCI images, finds the BIT table, its falcon-ucode table (`'p'` version 2) and FWSEC's descriptor in
 /// it. A truncated image record ends the image walk; the BIT entries and the falcon table entries are each checked
 /// to fit before they are read.
@@ -284,32 +341,13 @@ fn find_fwsec_inner(rom: &[u8], want_v2: Option<bool>) -> Result<VbiosFwsec> {
         if sig != 0xaa55 && sig != 0xbb77 && sig != 0x4e56 {
             break;
         }
-        let image = (|| -> Result<(u32, u8, bool)> {
-            let p = b
-                .checked_add(usize::from(rd16(
-                    rom,
-                    b.checked_add(0x18).ok_or(Error::Truncated)?,
-                )?))
-                .ok_or(Error::Truncated)?;
-            let mut size =
-                u32::from(rd16(rom, p.checked_add(0x10).ok_or(Error::Truncated)?)?) * 512;
-            let kind = rd8(rom, p.checked_add(0x14).ok_or(Error::Truncated)?)?;
-            let mut last = rd8(rom, p.checked_add(0x15).ok_or(Error::Truncated)?)? & 0x80 != 0;
-            let n = p
-                .checked_add(usize::from(rd16(
-                    rom,
-                    p.checked_add(0xa).ok_or(Error::Truncated)?,
-                )?))
-                .and_then(|v| v.checked_add(0xf))
-                .ok_or(Error::Truncated)?
-                & !0xf;
-            if kind != 0x70 && rd32(rom, n).ok() == Some(NPDE) {
-                size = u32::from(rd16(rom, n.checked_add(8).ok_or(Error::Truncated)?)?) * 512;
-                last = rd8(rom, n.checked_add(0xa).ok_or(Error::Truncated)?)? & 0x80 != 0;
-            }
-            Ok((size, kind, last))
-        })();
-        let Ok((size, kind, last)) = image else { break };
+        let Ok((_, size, kind, last)) = pci_image(b, |offset, width| match width {
+            1 => rd8(rom, offset).map(u32::from),
+            2 => rd16(rom, offset).map(u32::from),
+            _ => rd32(rom, offset),
+        }) else {
+            break;
+        };
         if i == 0 {
             v.image0_size = size;
         } else if kind == 0xe0 && v.imaged_addr == 0 {
@@ -1989,6 +2027,31 @@ mod tests {
         0,
         0,
     ];
+
+    #[test]
+    fn prom_extent_follows_npde_and_rejects_unbounded_chains() {
+        let mut rom = [0; 2048];
+        for base in [0, 1024] {
+            wr16(&mut rom, base, ROM_SIG).unwrap();
+            // Put the header at an unaligned address to exercise split MMIO reads.
+            wr16(&mut rom, base + 0x18, 0x43).unwrap();
+            wr32(&mut rom, base + 0x43, 0x5249_4350).unwrap();
+            wr16(&mut rom, base + 0x4d, 0x17).unwrap();
+            wr16(&mut rom, base + 0x53, 1).unwrap();
+        }
+        wr32(&mut rom, 0x60, NPDE).unwrap();
+        wr16(&mut rom, 0x68, 2).unwrap();
+        rom[1024 + 0x58] = 0x80;
+
+        let extent =
+            |bytes: &[u8]| pci_rom_extent(|offset| rd32(bytes, offset).unwrap(), bytes.len());
+        assert_eq!(extent(&rom), Some(1536));
+        assert_eq!(extent(&rom[..1280]), None);
+        rom[1024 + 0x58] = 0;
+        assert_eq!(extent(&rom), None);
+        wr16(&mut rom, 0x68, 0).unwrap();
+        assert_eq!(extent(&rom), None);
+    }
 
     #[test]
     fn fwsec_v2_layout_follows_the_descriptor() {

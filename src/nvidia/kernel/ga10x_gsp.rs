@@ -415,11 +415,11 @@ const HS_NAMES: [&[u8]; 4] = [
 ];
 
 /// The VBIOS copy as a slice (not tied to a borrow of the state, so DMA writes can follow while it is in use).
-fn rom_slice(p: *mut u8) -> &'static [u8] {
+fn rom_slice(p: *mut u8, len: usize) -> &'static [u8] {
     if p.is_null() {
         return &[];
     }
-    unsafe { core::slice::from_raw_parts(p, VBIOS_BYTES) }
+    unsafe { core::slice::from_raw_parts(p, len) }
 }
 
 /// Decoded `NV_VGPU_MSG_EVENT_POST_EVENT` (`0x1003`, `rpc_post_event_v17_00`) payload
@@ -462,6 +462,7 @@ pub(crate) struct Ga10xGsp {
     vb: fw::VbiosFwsec,
     fwsec: fw::Fwsec,
     vbios: *mut u8,
+    vbios_len: usize,
     booter_load: Hs,
     booter_unload: Hs,
     fwsec_sb: Hs,
@@ -828,7 +829,7 @@ impl Ga10xGsp {
         let at = sigs_off as usize + idx as usize * size;
         let booters = booters_for(self.fw_family, self.release);
         let src: &[u8] = match (sig_src, booters) {
-            (1, _) => rom_slice(self.vbios),
+            (1, _) => rom_slice(self.vbios, self.vbios_len),
             (2, Some((load, _))) => load,
             (3, Some((_, unload))) => unload,
             _ => return Err(EINVAL),
@@ -958,26 +959,46 @@ impl Ga10xGsp {
         if c50 & 1 != 0 {
             unsafe { nv_rs_ga10x_cfg_write32(self.pci, 0x50, c50 & !1) }; // PROM readable (ROM shadow off)
         }
-        let rom = unsafe { core::slice::from_raw_parts_mut(p, VBIOS_BYTES) };
-        // An "NVGI"-wrapped PROM (A100 PCIe) has its PCI ROM image later: copy from there, zero the tail, and never
-        // read past the PROM window.
-        let base = fw::pci_rom_offset(|o| self.rd(0x30_0000 + o as u32), VBIOS_BYTES);
-        for b in &mut rom[VBIOS_BYTES - base..] {
-            unsafe { ptr::write_volatile(b, 0) }; // volatile: no memset call in the module
+        // An NVGI-wrapped PROM can put the first PCI image later in its window.
+        let read_prom = |offset| self.rd(0x30_0000 + offset as u32);
+        let base = fw::pci_rom_offset(read_prom, VBIOS_BYTES);
+        let full_len = VBIOS_BYTES - base;
+        let storage = unsafe { core::slice::from_raw_parts_mut(p, VBIOS_BYTES) };
+        let read = |start: usize, out: &mut [u8]| {
+            for (i, word) in out.chunks_exact_mut(4).enumerate() {
+                let bytes = read_prom(base + start + i * 4).to_le_bytes();
+                word[0] = bytes[0];
+                word[1] = bytes[1];
+                word[2] = bytes[2];
+                word[3] = bytes[3];
+            }
+        };
+        let extent = self
+            .turing()
+            .then(|| fw::pci_rom_extent(|offset| read_prom(base + offset), full_len))
+            .flatten();
+        let mut filled = 0;
+        let mut len = VBIOS_BYTES;
+        if let Some(end) = extent {
+            read(0, &mut storage[..end]);
+            filled = end;
+            if fw::find_fwsec_for_family(&storage[..end], self.fw_family)
+                .and_then(|(desc, _)| fw::parse_fwsec_v2(&storage[..end], &desc))
+                .is_ok()
+            {
+                len = end;
+            }
         }
-        let mut i = 0usize;
-        while i < VBIOS_BYTES - base {
-            let v = self.rd(0x30_0000 + (base + i) as u32).to_le_bytes();
-            rom[i] = v[0];
-            rom[i + 1] = v[1];
-            rom[i + 2] = v[2];
-            rom[i + 3] = v[3];
-            i += 4;
+        if len == VBIOS_BYTES {
+            read(filled, &mut storage[filled..full_len]);
+            // NVGI-wrapped PROMs used to expose a zero-filled tail.
+            fw::zero(&mut storage[full_len..]);
         }
+        let rom = &storage[..len];
         if c50 & 1 != 0 {
             unsafe { nv_rs_ga10x_cfg_write32(self.pci, 0x50, c50) };
         }
-        let rom: &[u8] = rom;
+        self.vbios_len = len;
         let (vb, is_v2) = fw::find_fwsec_for_family(rom, self.fw_family).map_err(|e| {
             self.error(
                 b"VBIOS: no FWSEC (error)\0",
@@ -1050,7 +1071,7 @@ impl Ga10xGsp {
             h.buf.alloc_into(dma, u64::from(u.image_len))?;
         }
         let r = (|| -> Result<(), i32> {
-            let rom = rom_slice(self.vbios);
+            let rom = rom_slice(self.vbios, self.vbios_len);
             let image =
                 fw::span(rom, rom_image as usize, rom_image_len as usize).map_err(fw_errno)?;
             let dmem_len = (rom_image_len - u.imem_size) as usize;
@@ -1107,7 +1128,7 @@ impl Ga10xGsp {
             h.buf.alloc_into(dma, (code_len + data_len) as u64)?;
         }
         let r = (|| -> Result<(), i32> {
-            let rom = rom_slice(self.vbios);
+            let rom = rom_slice(self.vbios, self.vbios_len);
             let code =
                 fw::span(rom, f.rom_code as usize, f.imem_size as usize).map_err(fw_errno)?;
             let data =
