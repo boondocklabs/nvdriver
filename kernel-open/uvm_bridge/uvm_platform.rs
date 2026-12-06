@@ -143,14 +143,14 @@ fn vmalloc_range() -> core::ops::Range<usize> {
 fn vmalloc_range() -> core::ops::Range<usize> {
     unsafe extern "C" {
         static vmalloc_base: usize;
-        #[cfg(CONFIG_X86_5LEVEL)]
+        #[cfg(nv_rs_uvm_vmalloc_runtime_depth)]
         static pgdir_shift: u32;
     }
 
     let start = unsafe { vmalloc_base };
-    let size = bindings::NV_RS_VMALLOC_SIZE_L4 as usize;
+    let size = bindings::NV_RS_VMALLOC_SIZE as usize;
     // Linux 4.19 sets pgdir_shift to 48 when it enables five-level paging.
-    #[cfg(CONFIG_X86_5LEVEL)]
+    #[cfg(nv_rs_uvm_vmalloc_runtime_depth)]
     let size = if unsafe { pgdir_shift } == 48 {
         bindings::NV_RS_VMALLOC_SIZE_L5 as usize
     } else {
@@ -353,7 +353,14 @@ pub(super) unsafe fn init_poll_work(callback: unsafe extern "C" fn(*mut bindings
         (*entry).next = entry;
         (*entry).prev = entry;
         (*work).func = Some(callback);
-        #[cfg(CONFIG_LOCKDEP)]
+        #[cfg(all(CONFIG_LOCKDEP, nv_rs_work_lockdep_legacy))]
+        bindings::lockdep_init_map(
+            &raw mut (*work).lockdep_map,
+            c"(work_completion)uvm_poll".as_ptr(),
+            (&raw mut WORK_KEY).cast(),
+            0,
+        );
+        #[cfg(all(CONFIG_LOCKDEP, not(nv_rs_work_lockdep_legacy)))]
         bindings::lockdep_init_map_type(
             &raw mut (*work).lockdep_map,
             c"(work_completion)uvm_poll".as_ptr(),
@@ -372,8 +379,21 @@ pub(super) unsafe fn init_poll_work(callback: unsafe extern "C" fn(*mut bindings
         let timer_callback = legacy_poll_timer;
         #[cfg(not(nv_rs_uvm_legacy_cfi))]
         let timer_callback = bindings::delayed_work_timer_fn;
+        let timer = &raw mut (*delayed).timer;
+        #[cfg(nv_rs_timer_legacy)]
+        {
+            init_timer(
+                timer,
+                bindings::NV_RS_TIMER_IRQSAFE,
+                c"uvm_poll_timer".as_ptr(),
+                (&raw mut TIMER_KEY).cast(),
+            );
+            (*timer).function = Some(timer_callback);
+            (*timer).data = delayed.addr() as _;
+        }
+        #[cfg(not(nv_rs_timer_legacy))]
         init_timer(
-            &raw mut (*delayed).timer,
+            timer,
             Some(timer_callback),
             bindings::NV_RS_TIMER_IRQSAFE,
             c"uvm_poll_timer".as_ptr(),
@@ -470,13 +490,21 @@ unsafe fn legacy_dma_supported(device: *mut c_void, limit: u64) -> bool {
 unsafe fn legacy_dma_check_sme(device: *mut c_void, limit: u64) {
     unsafe extern "C" {
         static sme_me_mask: u64;
+        #[cfg(not(nv_rs_uvm_legacy_sme_inline))]
         fn sme_active() -> bool;
-        fn _dev_warn(device: *mut c_void, format: *const core::ffi::c_char, ...);
+        #[cfg_attr(nv_rs_uvm_legacy_dev_warn, link_name = "dev_warn")]
+        #[cfg_attr(not(nv_rs_uvm_legacy_dev_warn), link_name = "_dev_warn")]
+        fn warn_device(device: *mut c_void, format: *const core::ffi::c_char, ...);
     }
 
-    if unsafe { sme_active() && limit < ((sme_me_mask << 1) - 1) } {
+    let mask = unsafe { sme_me_mask };
+    #[cfg(nv_rs_uvm_legacy_sme_inline)]
+    let active = mask != 0;
+    #[cfg(not(nv_rs_uvm_legacy_sme_inline))]
+    let active = unsafe { sme_active() };
+    if active && limit < ((mask << 1) - 1) {
         unsafe {
-            _dev_warn(
+            warn_device(
                 device,
                 c"SME is active, device will require DMA bounce buffers\n".as_ptr(),
             );

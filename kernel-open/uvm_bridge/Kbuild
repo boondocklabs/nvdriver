@@ -51,8 +51,14 @@ endif
 
 # The old x86 vmalloc range uses the running kernel's paging depth and base.
 nv_rs_uvm_inline_vmalloc_arch := $(filter y,$(CONFIG_ARM64) $(CONFIG_X86_64))
-ifeq ($(CONFIG_X86_64)$(CONFIG_DYNAMIC_MEMORY_LAYOUT),yy)
-nv_rs_uvm_inline_vmalloc_arch := $(and $(shell grep -ls 'define VMALLOC_START[[:space:]]*vmalloc_base' $(srctree)/arch/x86/include/asm/pgtable_64_types.h),$(shell grep -ls 'VMALLOC_SIZE_TB_L4' $(srctree)/arch/x86/include/asm/pgtable_64_types.h),$(if $(filter y,$(CONFIG_X86_5LEVEL)),$(shell grep -ls 'extern unsigned int pgdir_shift;' $(srctree)/arch/x86/include/asm/pgtable_64_types.h),y))
+nv_rs_uvm_vmalloc_dynamic := $(and $(filter y,$(CONFIG_X86_64)),$(filter y,$(CONFIG_DYNAMIC_MEMORY_LAYOUT) $(CONFIG_RANDOMIZE_MEMORY)))
+ifneq ($(nv_rs_uvm_vmalloc_dynamic),)
+nv_rs_uvm_vmalloc_header := $(srctree)/arch/x86/include/asm/pgtable_64_types.h
+nv_rs_uvm_variable_depth := $(shell grep -ls 'VMALLOC_SIZE_TB_L4' $(nv_rs_uvm_vmalloc_header))
+nv_rs_uvm_inline_vmalloc_arch := $(shell grep -ls 'define VMALLOC_START[[:space:]]*vmalloc_base' $(nv_rs_uvm_vmalloc_header))
+ifneq ($(and $(nv_rs_uvm_variable_depth),$(filter y,$(CONFIG_X86_5LEVEL))),)
+nv_rs_uvm_inline_vmalloc_arch := $(and $(nv_rs_uvm_inline_vmalloc_arch),$(shell grep -ls 'extern unsigned int pgdir_shift;' $(nv_rs_uvm_vmalloc_header)))
+endif
 endif
 nv_rs_uvm_platform_supported := $(and $(if $(nv_rs_uvm_inline_dma),$(nv_rs_uvm_inline_dma_arch),y),$(if $(nv_rs_uvm_inline_vmalloc),$(nv_rs_uvm_inline_vmalloc_arch),y))
 nv_rs_uvm_vma_export := $(shell if test "$(VERSION)" -gt 6 || { test "$(VERSION)" -eq 6 && test "$(PATCHLEVEL)" -ge 4; }; then printf y; fi)

@@ -571,6 +571,18 @@ exercised modeset callbacks and UVM deferred polling, and both bridges
 unloaded. The ARM64 enforcing CFI guest rejected both deliberate
 signature mismatches.
 
+Linux 4.14 uses two absolute pointers per export and 32-bit CRCs. Its
+UVM bridge initializes the older delayed-work timer, including the
+work pointer carried in the timer's data field, and uses the matching
+workqueue lockdep API. On x86-64, objtool receives a separate section-name
+table and generates the kernel's ORC unwind metadata for both Rust objects.
+Versioned consumers on Acer's ARM64 and x86-64 Linux 4.14.336 guests
+exercised the modeset callbacks, UVM DMA masks, vmalloc page translation,
+deferred polling, and clean unload with both bridge implementations.
+A second ARM64 guest repeated the checks with lockdep and workqueue
+debug objects enabled. The Rust and C bridges matched all 82 export CRCs. The
+x86-64 guest had no active SME.
+
 Before Linux symbol namespaces, classic records contained only a value
 and a name. Both Rust bridges preserve that layout on ARM64
 Linux 4.19.325-cip128. The UVM bridge also implements the older inline

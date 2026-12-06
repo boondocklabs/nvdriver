@@ -104,8 +104,12 @@ ifneq ($(nv_rs_bridge_elf_crcs),)
 # Kbuild's C recipe uses a temporary object before adding CRCs.
 $(obj)/$(NV_RS_BRIDGE_OBJECT).o: private objtool_o = $@
 endif
+# Older objtool looks for a separate .shstrtab when it emits ORC tables.
+ifeq ($(nv_rs_bridge_namespaces)$(nv_rs_bridge_asm_entries),)
+nv_rs_legacy_objtool = $(OBJCOPY) $@ &&
+endif
 # Old Kbuild appends its own shell separator to objtool.
-nv_rs_objtool = $(if $(nv_rs_bridge_elf_crcs),$(if $(strip $(cmd_objtool)),; $(patsubst %;,%,$(strip $(cmd_objtool)))),$(cmd_objtool))
+nv_rs_objtool = $(if $(nv_rs_bridge_elf_crcs),$(if $(strip $(cmd_objtool)),; $(nv_rs_legacy_objtool) $(patsubst %;,%,$(strip $(cmd_objtool)))),$(cmd_objtool))
 ifneq ($(nv_rs_bridge_legacy_cfi),)
 NV_RS_BRIDGE_FLAGS += $(if $(filter y,$(CONFIG_ARM64_16K_PAGES)),--cfg nv_rs_bridge_cfi_16k)
 NV_RS_BRIDGE_FLAGS += $(if $(filter y,$(CONFIG_ARM64_64K_PAGES)),--cfg nv_rs_bridge_cfi_64k)

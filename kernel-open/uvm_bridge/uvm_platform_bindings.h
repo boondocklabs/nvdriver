@@ -51,12 +51,10 @@ enum {
 #endif
 #ifdef CONFIG_X86_64
     NV_RS_X86_STATIC_PAGE_OFFSET = __builtin_constant_p(PAGE_OFFSET),
+    NV_RS_X86_PAGE_OFFSET =
+        __builtin_choose_expr(__builtin_constant_p(PAGE_OFFSET), PAGE_OFFSET, 0UL),
 #endif
 };
-
-#ifdef CONFIG_X86_64
-enum { NV_RS_X86_PAGE_OFFSET = __PAGE_OFFSET_BASE_L4 };
-#endif
 
 /* WORK_STRUCT_NO_POOL can exceed the default enum width. */
 enum { NV_RS_WORK_NO_POOL = WORK_STRUCT_NO_POOL };
@@ -66,7 +64,7 @@ enum {
 #ifndef NV_RS_UVM_GCC_LAYOUT_BINDGEN
     NV_RS_PCI_DEVICE_OFFSET = offsetof(struct pci_dev, dev),
 #endif
-#ifdef CONFIG_LOCKDEP
+#if defined(CONFIG_LOCKDEP) && !defined(NV_RS_WORK_LOCKDEP_LEGACY)
     NV_RS_LOCK_WAIT_INV = LD_WAIT_INV,
     NV_RS_LOCK_NORMAL = LD_LOCK_NORMAL,
 #endif
@@ -74,10 +72,12 @@ enum {
 
 #ifdef NV_RS_UVM_INLINE_VMALLOC
 enum {
-#if defined(CONFIG_X86_64) && defined(CONFIG_DYNAMIC_MEMORY_LAYOUT)
-    NV_RS_VMALLOC_SIZE_L4 = VMALLOC_SIZE_TB_L4 << 40,
-#ifdef CONFIG_X86_5LEVEL
+#ifdef NV_RS_UVM_VMALLOC_DYNAMIC
+#ifdef NV_RS_UVM_VMALLOC_RUNTIME_DEPTH
+    NV_RS_VMALLOC_SIZE = VMALLOC_SIZE_TB_L4 << 40,
     NV_RS_VMALLOC_SIZE_L5 = VMALLOC_SIZE_TB_L5 << 40,
+#else
+    NV_RS_VMALLOC_SIZE = VMALLOC_SIZE_TB << 40,
 #endif
 #else
     NV_RS_VMALLOC_START = VMALLOC_START,
