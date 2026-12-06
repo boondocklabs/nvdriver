@@ -60,6 +60,7 @@ struct Report {
     nvkms_connector_queries: bool,
     nvkms_modes: bool,
     nvkms_display_controls: bool,
+    nvkms_attributes: bool,
     drm_permissions: bool,
     driver_name: Vec<u8>,
     modeset_path: Vec<u8>,
@@ -76,7 +77,7 @@ struct Report {
 }
 
 impl Report {
-    fn checks(&self) -> [(&'static str, bool); 22] {
+    fn checks(&self) -> [(&'static str, bool); 23] {
         [
             ("open_drm", self.open_drm),
             ("version", self.version),
@@ -99,6 +100,7 @@ impl Report {
             ("nvkms_connector_queries", self.nvkms_connector_queries),
             ("nvkms_modes", self.nvkms_modes),
             ("nvkms_display_controls", self.nvkms_display_controls),
+            ("nvkms_attributes", self.nvkms_attributes),
             ("drm_permissions", self.drm_permissions),
         ]
     }
@@ -1113,6 +1115,139 @@ fn check_nvkms_connector_queries(fd: RawFd, device: &ModesetDevice) -> Option<()
     require(nvkms(fd, 5, &mut static_data).err()?.raw_os_error() == Some(EINVAL as i32))
 }
 
+fn check_nvkms_attributes(fd: RawFd, device: &ModesetDevice) -> Option<()> {
+    const EPERM: i32 = 1;
+    const EFAULT: i32 = 14;
+    const EOPNOTSUPP: i32 = 95;
+    fn expect(result: io::Result<()>, errno: i32) -> Option<()> {
+        require(result.err()?.raw_os_error() == Some(errno))
+    }
+    fn int64(words: &[u32]) -> i64 {
+        let [a, b, c, d] = words[0].to_ne_bytes();
+        let [e, f, g, h] = words[1].to_ne_bytes();
+        i64::from_ne_bytes([a, b, c, d, e, f, g, h])
+    }
+    fn set_words(prefix: [u32; 4], value: i64) -> [u32; 8] {
+        let [a, b, c, d, e, f, g, h] = value.to_ne_bytes();
+        [
+            prefix[0],
+            prefix[1],
+            prefix[2],
+            prefix[3],
+            u32::from_ne_bytes([a, b, c, d]),
+            u32::from_ne_bytes([e, f, g, h]),
+            u32::MAX,
+            u32::MAX,
+        ]
+    }
+    let (handle, display) = (device.handle, device.display);
+    let mut query = [0_u32; 43];
+    query[..2].copy_from_slice(&[handle, display]);
+    nvkms(fd, 2, &mut query).ok()?;
+    require(query[6] != 0)?;
+    let mut connector = [0_u32; 11];
+    connector[..3].copy_from_slice(&[handle, display, query[7]]);
+    nvkms(fd, 3, &mut connector).ok()?;
+    let dpy = connector[3];
+    let signal = match connector[6] {
+        6 | 3 => 1,
+        1 => 0,
+        _ => 2,
+    };
+    let mut get = [handle, display, dpy, 19, u32::MAX, u32::MAX];
+    nvkms(fd, 23, &mut get).ok()?;
+    require(int64(&get[4..]) == signal)?;
+    expect(readonly_nvkms_ioctl(fd, 23, &get)?, EFAULT)?;
+    expect(
+        nvkms(fd, 22, &mut set_words([handle, display, dpy, 19], signal)),
+        EPERM,
+    )?;
+
+    let mut valid = [u32::MAX; 10];
+    valid[..4].copy_from_slice(&[handle, display, dpy, 10]);
+    nvkms(fd, 24, &mut valid).ok()?;
+    require(valid[4].to_ne_bytes() == [1, 1, 0, 0] && valid[5] == 3)?;
+    require(int64(&valid[6..8]) == -1024 && int64(&valid[8..10]) == 1023)?;
+    expect(
+        nvkms(fd, 22, &mut set_words([handle, display, dpy, 10], -1025)),
+        EINVAL as i32,
+    )?;
+    expect(
+        nvkms(fd, 22, &mut set_words([handle, display, dpy, 10], -1024)),
+        EOPNOTSUPP,
+    )?;
+    get[3] = 10;
+    nvkms(fd, 23, &mut get).ok()?;
+    require(int64(&get[4..]) == 0)?;
+    get[2] = 0;
+    expect(nvkms(fd, 23, &mut get), EINVAL as i32)?;
+
+    let mut values = [u32::MAX; 10];
+    values[..3].copy_from_slice(&[handle, display, 0]);
+    nvkms(fd, 27, &mut values).ok()?;
+    require(
+        values[4].to_ne_bytes() == [1, 0, 0, 0]
+            && values[5] == 1
+            && values[6..].iter().all(|&word| word == 0),
+    )?;
+    expect(
+        nvkms(fd, 25, &mut set_words([handle, display, 0, 0], 0)),
+        EPERM,
+    )?;
+    values[2] = 1;
+    nvkms(fd, 27, &mut values).ok()?;
+    require(
+        values[4].to_ne_bytes() == [1, 1, 0, 0] && values[5] == 3 && int64(&values[8..]) == 255,
+    )?;
+    expect(readonly_nvkms_ioctl(fd, 27, &values)?, EFAULT)?;
+    expect(
+        nvkms(fd, 25, &mut set_words([handle, display, 1, 0], 256)),
+        EINVAL as i32,
+    )?;
+    expect(
+        nvkms(fd, 25, &mut set_words([handle, display, 1, 0], 255)),
+        EOPNOTSUPP,
+    )?;
+    let mut get_display = [handle, display, 1, u32::MAX, u32::MAX, u32::MAX];
+    nvkms(fd, 26, &mut get_display).ok()?;
+    require(get_display[3] == u32::MAX && int64(&get_display[4..]) == 0)?;
+    get_display[2] = u32::MAX;
+    expect(nvkms(fd, 26, &mut get_display), EINVAL as i32)?;
+
+    for (command, size) in [
+        (35, 32),
+        (36, 24),
+        (37, 1196),
+        (54, 24),
+        (55, 16),
+        (56, 12),
+        (57, 20),
+        (59, 20),
+        (60, 328),
+        (61, 32),
+        (62, 16),
+        (63, 16),
+    ] {
+        let mut payload = vec![0_u32; size / 4];
+        payload[0] = handle;
+        payload[1] = display;
+        expect(
+            nvkms_raw(fd, command, payload.as_mut_ptr().cast(), size),
+            EOPNOTSUPP,
+        )?;
+        payload[0] = 0;
+        expect(
+            nvkms_raw(fd, command, payload.as_mut_ptr().cast(), size),
+            EINVAL as i32,
+        )?;
+    }
+    let mut mark = [handle, 255, u32::MAX];
+    nvkms(fd, 64, &mut mark).ok()?;
+    require(mark == [handle, 255, 0])?;
+    nvkms(fd, 64, &mut mark).ok()?;
+    expect(readonly_nvkms_ioctl(fd, 64, &mark)?, EFAULT)
+}
+
 fn check_nvkms_modes(fd: RawFd, device: &ModesetDevice) -> Option<()> {
     const INDEX_REPLY: usize = 208;
     const MODE_REPLY: usize = 288;
@@ -1331,6 +1466,7 @@ fn check_modeset_ioctl(
     let device = allocation.handle;
     report.nvkms_connector_queries = check_nvkms_connector_queries(fd, &allocation).is_some();
     report.nvkms_modes = check_nvkms_modes(fd, &allocation).is_some();
+    report.nvkms_attributes = check_nvkms_attributes(fd, &allocation).is_some();
     report.nvkms_events =
         check_nvkms_events(fd, modeset_path, report.gpu_id, &allocation).is_some();
 

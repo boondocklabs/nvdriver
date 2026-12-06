@@ -63,6 +63,18 @@ The Acer RTX 2060 passthrough guest reported four heads and eight
 connectors, rejected a cursor move from a non-owner, accepted the
 owner's CursorImm move, and unloaded the driver cleanly.
 
+Standalone NVKMS commands 22 through 27 now use
+`kernel-open/nvidia-modeset/nvkms_attributes_native.rs`. They return 580
+attribute values and valid-value replies, derive DigitalSignal from the
+connector snapshot, and preserve upstream's read-only and unsupported
+write statuses. A standalone comparison matched 2,560 valid-value
+replies against C. The virtual guest checks signed ranges, Boolean
+metadata, denied writes, reply faults, and command 64's acknowledgement.
+The remaining unsupported display controls validate their request prefixes
+and display or head handles before returning `EOPNOTSUPP`. The RTX 2060
+passthrough guest reported DigitalSignal as TMDS for two connectors and
+DisplayPort for six. The display modules unloaded cleanly.
+
 The remaining Stage 2 port includes NVKMS mode commits, flips and other
 control handlers in `kernel-open/nvidia-modeset/`, the DRM modifier, dma-buf,
 CRC and atomic changes in `kernel-open/nvidia-drm/`, and extended

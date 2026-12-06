@@ -17,6 +17,8 @@ use kernel::{
     uaccess::{UserPtr, UserSlice, UserSliceWriter},
 };
 
+#[path = "nvkms_attributes_native.rs"]
+mod attributes;
 #[path = "nvkms_controls_native.rs"]
 mod controls;
 #[path = "nvkms_modes_native.rs"]
@@ -428,6 +430,7 @@ fn ioctl_request(file: &File, request: &Request) -> Status {
         19 => surface::grant(file, request),
         20 => surface::acquire(file, request),
         21 => surface::release(file, request),
+        22..=27 => attributes::ioctl(file, request),
         28 => {
             request.exact(20)?;
             let handle = request.read::<u32>()?;

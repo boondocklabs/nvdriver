@@ -68,7 +68,7 @@ unsafe extern "C" {
     fn nv_rs_nvkms_edid_name(edid: *const u8, len: u32, output: *mut u8, capacity: u32) -> u32;
 }
 
-fn display_device(state: &State, handle: u32, display: u32) -> Status<Device> {
+pub(super) fn display_device(state: &State, handle: u32, display: u32) -> Status<Device> {
     let device = state.device(handle).ok_or(EINVAL)?;
     if display != 1 || device.display.is_null() {
         return Err(EINVAL);
@@ -92,15 +92,32 @@ fn lookup(
     state: &State,
     [device, display, selector]: [u32; 3],
     by_dpy: bool,
-) -> Status<(*mut Display, u32, Connector)> {
-    let display = display_slot(state, device, display)?;
+) -> Status<(Device, u32, Connector)> {
+    let device = display_device(state, device, display)?;
     let mut info = MaybeUninit::uninit();
     // The file lock pins the standalone display and serializes snapshot updates.
-    let index = unsafe { kms_standalone_connector(display, selector, by_dpy, info.as_mut_ptr()) };
+    let index =
+        unsafe { kms_standalone_connector(device.display, selector, by_dpy, info.as_mut_ptr()) };
     if index == 0 {
         return Err(EINVAL);
     }
-    Ok((display, index, unsafe { info.assume_init() }))
+    Ok((device, index, unsafe { info.assume_init() }))
+}
+
+pub(super) fn connector_digital_signal(
+    state: &State,
+    device: u32,
+    display: u32,
+    dpy: u32,
+) -> Status<(Device, i64)> {
+    let (device, _, connector) = lookup(state, [device, display, dpy], true)?;
+    // 580 NvKmsDpyAttributeDigitalSignalValue.
+    let signal = match connector.connector_type {
+        HDMI | DVI => 1, // TMDS
+        VGA => 0,
+        _ => 2, // DisplayPort
+    };
+    Ok((device, signal))
 }
 
 fn validate(
@@ -223,10 +240,10 @@ fn dpy_dynamic(file: &File, request: &Request) -> Status {
         return Err(EINVAL);
     }
     let (connected, device) = file.with_state(|state| {
-        let (display, _, info) = lookup(state, selector, true)?;
+        let (slot, _, info) = lookup(state, selector, true)?;
         let connected = !force_disconnect && (force_connect || info.connected != 0);
         let device = if connected && !ignore_edid && !override_edid {
-            unsafe { EdidDevice::retain(display) }
+            unsafe { EdidDevice::retain(slot.display) }
         } else {
             None
         };
