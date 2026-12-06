@@ -3,7 +3,7 @@
 
 #![no_std]
 #![cfg_attr(nv_rs_uvm_kcfi, feature(cfi_encoding))]
-#![cfg_attr(nv_rs_uvm_module_standalone, feature(used_with_arg))]
+#![cfg_attr(nv_rs_uvm_module_rust, feature(used_with_arg))]
 
 #[macro_use]
 mod uvm_exports;
@@ -19,14 +19,14 @@ mod uvm_mapping;
 #[cfg(nv_rs_uvm_gpu_standalone)]
 mod uvm_gpu;
 
-#[cfg(nv_rs_uvm_module_standalone)]
+#[cfg(nv_rs_uvm_module_rust)]
 mod uvm_module;
 #[cfg(nv_rs_uvm_vma_standalone)]
 mod uvm_vma;
 
 // The compatibility C object may supply the parameter and module lifetime.
 #[cfg_attr(
-    not(nv_rs_uvm_module_standalone),
+    not(nv_rs_uvm_module_rust),
     unsafe(export_name = "nv_rs_uvm_debug_trace")
 )]
 static mut DEBUG_TRACE: bool = false;
@@ -43,7 +43,7 @@ mod uvm_memory;
 mod uvm_platform;
 
 #[cfg(nv_rs_uvm_resources_standalone)]
-#[cfg_attr(not(nv_rs_uvm_module_standalone), unsafe(no_mangle))]
+#[cfg_attr(not(nv_rs_uvm_module_rust), unsafe(no_mangle))]
 extern "C" fn nv_rs_uvm_bridge_resources_init() {
     uvm_memory::init();
     #[cfg(nv_rs_uvm_gpu_standalone)]
@@ -52,7 +52,7 @@ extern "C" fn nv_rs_uvm_bridge_resources_init() {
 }
 
 #[cfg(nv_rs_uvm_resources_standalone)]
-#[cfg_attr(not(nv_rs_uvm_module_standalone), unsafe(no_mangle))]
+#[cfg_attr(not(nv_rs_uvm_module_rust), unsafe(no_mangle))]
 extern "C" fn nv_rs_uvm_bridge_resources_drain() {
     #[cfg(nv_rs_uvm_gpu_standalone)]
     uvm_gpu::stop();

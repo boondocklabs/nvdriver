@@ -102,6 +102,7 @@ extern u32 nv_rs_uvm_iface_access_bits_buf_dump(u64 device, u64 handle, u32 *cou
 extern u32 nv_rs_uvm_iface_register_uvm_events(size_t cookie);
 extern void nv_rs_uvm_iface_deregister_uvm_events(void);
 
+#ifndef NV_RS_UVM_RUST_MODULE
 #ifdef NV_RS_UVM_RUST_LEAF
 extern bool nv_rs_uvm_debug_trace;
 #else
@@ -109,6 +110,7 @@ static bool nv_rs_uvm_debug_trace;
 #endif
 module_param_named(debug_trace, nv_rs_uvm_debug_trace, bool, 0644);
 #define UVM_TRACE(fmt, ...) do { if (READ_ONCE(nv_rs_uvm_debug_trace)) pr_info("uvm_bridge: " fmt "\n", ##__VA_ARGS__); } while (0)
+#endif
 
 #define MAX_BRIDGE_GPUS             32
 #define NV_RS_BRIDGE_MAX_DEVS       64
@@ -778,7 +780,7 @@ NV_STATUS nvUvmInterfaceMemoryCpuMap(uvmGpuAddressSpaceHandle vaSpace,
 	return st;
 }
 EXPORT_SYMBOL(nvUvmInterfaceMemoryCpuMap);
-#else
+#elif !defined(NV_RS_UVM_RUST_MODULE)
 extern void nv_rs_uvm_bridge_resources_init(void);
 extern void nv_rs_uvm_bridge_resources_drain(void);
 #endif
@@ -1764,6 +1766,7 @@ void nv_vma_start_write(struct vm_area_struct *vma)
 EXPORT_SYMBOL(nv_vma_start_write);
 #endif
 
+#ifndef NV_RS_UVM_RUST_MODULE
 static void __exit nv_rs_uvm_bridge_exit(void)
 {
 #ifndef NV_RS_UVM_RUST_RESOURCES
@@ -1826,3 +1829,4 @@ module_exit(nv_rs_uvm_bridge_exit);
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("nvidia-driver-rs");
 MODULE_DESCRIPTION("RM<->UVM nvUvmInterface* 580.178.04 symbol bridge for nvidia_rs.ko");
+#endif

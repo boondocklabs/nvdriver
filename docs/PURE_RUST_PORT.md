@@ -563,6 +563,14 @@ matched the C bridges built against the same kernel package.
 The remaining driver C sources are `kernel-open/modeset_bridge/modeset_bridge.c`
 and `kernel-open/uvm_bridge/uvm_bridge.c`. Kbuild selects them for
 compatibility configurations outside the Rust paths described above.
+When freestanding Rust owns the GPU and resource paths, it also owns
+module initialization, worker cancellation, resource cleanup, and the
+`debug_trace` parameter. If the kernel still needs the C VMA helper,
+`uvm_bridge.o` contributes only `nv_vma_start_write`. An Acer Linux 6.6
+KVM guest forced that mixed build and compared it with the C and all-Rust
+bridges. All three matched 82 export CRCs and passed the parameter,
+VMA locking, deferred polling, and module unload checks.
+
 The generated `nv_bridge_abi_types.c` supplies C ABI types to the
 kernel's symbol-versioning tools.
 

@@ -80,10 +80,13 @@ include $(src)/uvm_vma.mk
 else
 nv_rs_uvm_rust_vma := y
 endif
+# Rust owns the module lifecycle whenever it owns the GPU and resources.
+# The C VMA helper, when needed, only supplies its compatibility export.
+CFLAGS_uvm_bridge.o += -DNV_RS_UVM_RUST_MODULE
+NV_RS_BRIDGE_FLAGS += --cfg nv_rs_uvm_module_rust
+NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|__this_module|param_ops_bool
 ifeq ($(nv_rs_uvm_rust_vma),y)
 nvidia_rs_uvm_bridge-y := uvm_bridge_leaf.o
-NV_RS_BRIDGE_FLAGS += --cfg nv_rs_uvm_module_standalone
-NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|__this_module|param_ops_bool
 endif
 # The freestanding object has no calls into rustup's uninstrumented core.
 ifneq ($(filter yy,$(CONFIG_X86_64)$(filter y,$(CONFIG_RETPOLINE) $(CONFIG_MITIGATION_RETPOLINE))),)
