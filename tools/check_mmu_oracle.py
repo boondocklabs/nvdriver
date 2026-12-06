@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Compile the actual shipped C encoders against shipped hwref headers; emit differential vectors."""
+"""Generate differential vectors from pinned C encoders with a Rust harness."""
 import hashlib
 import json
+import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -19,7 +21,7 @@ def verify_provenance(mmu_dir=D):
             )
 
 
-def function(text, name):
+def function(text, name, exported_as=None):
     start = text.rfind("static ", 0, text.index(name + "("))
     pos = text.index("{", start)
     level = 1
@@ -27,12 +29,15 @@ def function(text, name):
     while level:
         level += (text[end] == "{") - (text[end] == "}")
         end += 1
-    return text[start:end]
+    definition = text[start:end]
+    if exported_as is not None:
+        return definition.removeprefix("static ").replace(f"{name}(", f"{exported_as}(", 1)
+    return definition
 
 
 PREFIX = r'''
 #include <stdint.h>
-#include <stdio.h>
+#include <stddef.h>
 #include <stdbool.h>
 #include <assert.h>
 typedef uint64_t NvU64;typedef uint8_t NvU8;typedef int uvm_aperture_t;typedef int uvm_prot_t;
@@ -65,103 +70,91 @@ typedef uint64_t NvU64;typedef uint8_t NvU8;typedef int uvm_aperture_t;typedef i
 '''
 
 
+# The Volta reference functions only access these members. Keep their C
+# declarations in sync with the Rust harness's repr(C) fixtures.
+PDE_TYPES = r'''typedef uint32_t NvU32;
+typedef struct {
+    struct { uint64_t address; int aperture; } addr;
+} uvm_mmu_page_table_alloc_t;
+extern struct { struct { bool enabled; } ats; } g_uvm_global;
+'''
+
+
+def encoder_source(arch):
+    source = (D / f"{arch}_mmu.c").read_text()
+    pte = f"make_pte_{arch}"
+    unmapped_arch = "pascal" if arch in ("volta", "turing") else arch
+    unmapped_source = (D / f"{unmapped_arch}_mmu.c").read_text()
+    helpers = [
+        function(source, pte, pte),
+        # The same original helper can produce arch-specific results through
+        # the current translation unit's hardware reference header.
+        function(unmapped_source, f"unmapped_pte_{unmapped_arch}", f"oracle_unmapped_{arch}"),
+    ]
+    if arch == "hopper":
+        helpers[:0] = [
+            "\n".join(line for line in source.splitlines() if line.startswith("#define NV_MMU_VER3_PTE_ADDRESS_")),
+            function(source, "pte_pcf"),
+        ]
+    if arch == "volta":
+        helpers.append(PDE_TYPES)
+        for name in ("single_pde_volta", "big_half_pde_volta", "small_half_pde_volta"):
+            helpers.append(function(source, name, name))
+    return PREFIX + f'\n#include "{D}/{arch}_dev_mmu.h"\n' + "\n".join(helpers) + "\n"
+
+
+def read_vectors():
+    rustc = os.environ.get("RUSTC") or shutil.which("rustc") or Path.home() / ".cargo/bin/rustc"
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        objects = []
+        for arch in ("maxwell", "pascal", "volta", "turing", "hopper"):
+            source = work / f"{arch}.c"
+            source.write_text(encoder_source(arch))
+            obj = source.with_suffix(".o")
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-O2", "-c", source, "-o", obj], check=True)
+            objects.extend(["-C", f"link-arg={obj}"])
+        exe = work / "oracle"
+        subprocess.run(
+            [rustc, "--edition=2024", R / "tools/mmu_oracle_harness.rs", *objects, "-o", exe],
+            cwd=R,
+            check=True,
+        )
+        tables = []
+        for kind in ("pte", "pde"):
+            out = subprocess.check_output([exe, kind], text=True)
+            tables.append([tuple(map(int, line.split())) for line in out.splitlines()])
+        return tables
+
+
 def main():
     verify_provenance(D)
-    vectors = []
-    for idx, arch in enumerate(["maxwell", "pascal", "volta", "turing", "hopper"]):
-        source = (D / f"{arch}_mmu.c").read_text()
-        body = function(source, "make_pte_" + arch)
-        unmapped_arch = "pascal" if arch in ("volta", "turing") else arch
-        unmapped_source = (D / f"{unmapped_arch}_mmu.c").read_text()
-        body += "\n" + function(unmapped_source, "unmapped_pte_" + unmapped_arch)
-        if arch == "hopper":
-            body = (
-                "\n".join(line for line in source.splitlines() if line.startswith("#define NV_MMU_VER3_PTE_ADDRESS_"))
-                + "\n"
-                + function(source, "pte_pcf")
-                + "\n"
-                + body
-            )
-        main_src = (
-            'int main(void){uint64_t addrs[]={0,0x12345000ULL,0x1bad000000ULL,0x400000000000ULL};'
-            'for(int a=0;a<%d;a++)for(int p=1;p<=3;p++)for(int flags=0;flags<%d;flags++)'
-            'for(int n=0;n<3;n++)printf("%%d %%d %%d %%llu %%llu\\n",a,p,flags,'
-            '(unsigned long long)addrs[n],(unsigned long long)make_pte_%s(a,addrs[n],p,flags));}'
-            % (11 if arch == "hopper" else 10, 4 if arch == "hopper" else 2, arch)
-        )
-        if arch in ("volta", "turing", "hopper"):
-            main_src = main_src.replace("n<3", "n<4")
-            if arch == "hopper":
-                main_src = main_src.replace("printf(", "if(!(a==0 && n==3))printf(", 1)
-        main_src = (
-            main_src[:-1]
-            + f'for(int n=0;n<2;n++)printf("255 0 0 %llu %llu\\n",n?65536ULL:4096ULL,'
-            + f'(unsigned long long)unmapped_pte_{unmapped_arch}(n?65536:4096));}}'
-        )
-        with tempfile.TemporaryDirectory() as tmp:
-            p = Path(tmp)
-            (p / "oracle.c").write_text(PREFIX + f'\n#include "{D}/{arch}_dev_mmu.h"\n' + body + "\n" + main_src)
-            subprocess.run(
-                ["cc", "-std=c11", "-Wall", "-Werror", "-O2", str(p / "oracle.c"), "-o", str(p / "oracle")],
-                check=True,
-            )
-            out = subprocess.check_output([str(p / "oracle")], text=True)
-        for line in out.splitlines():
-            ap, prot, flags, addr, bits = map(int, line.split())
-            vectors.append((idx, ap, prot, flags, addr, bits))
+    vectors, pdes = read_vectors()
 
     lines = [
         "// Actual shipped C encoder outputs; tools/check_mmu_oracle.py",
         "pub const VECTORS:&[(u8,u8,u8,u8,u64,u64)]=&[",
     ] + [str(v).replace(" ", "") + "," for v in vectors] + ["];"]
     (R / "src/nvidia/src/mmu/oracle_vectors.rs").write_text("\n".join(lines) + "\n")
+    (R / "src/nvidia/src/mmu/pde_oracle_vectors.rs").write_text(
+        "// Actual shipped Volta C PDE helpers\npub const PDE_VECTORS:&[(u8,u8,u8,u8,u64)]=&[\n"
+        + "\n".join(str(v).replace(" ", "") + "," for v in pdes)
+        + "\n];\n"
+    )
+
     report_path = R / "reports/mmu-oracle.json"
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report = {
         "passed": True,
         "actual_C_vectors": len(vectors),
         "source_hashes_verified": True,
-        "compiler": "cc -std=c11 -Wall -Werror -O2",
-        "execution": "Own extracted pure C encoder functions only; no target driver code executed",
+        "compiler": "cc -std=c11 -Wall -Werror -O2 -c",
+        "execution": "Rust harness invoking the extracted C encoders; no target driver code executed",
+        "actual_C_PDE_vectors": len(pdes),
     }
     report_path.write_text(json.dumps(report, indent=2) + "\n")
     print(len(vectors), "actual C vectors")
-
-    # Compile actual Volta PDE helpers as well, including the depth2 ATS condition.
-    source = (D / "volta_mmu.c").read_text()
-    body = "\n".join(
-        function(source, n) for n in ["single_pde_volta", "big_half_pde_volta", "small_half_pde_volta"]
-    )
-    pde_prefix = (
-        "\ntypedef uint32_t NvU32;"
-        "typedef struct {struct{uint64_t address;int aperture;} addr;} uvm_mmu_page_table_alloc_t;"
-        "static struct {struct{bool enabled;} ats;} g_uvm_global;\n"
-    )
-    pde_main = (
-        'int main(void){for(int a=0;a<2;a++)for(int d=0;d<3;d++)for(int ats=0;ats<2;ats++)'
-        '{uvm_mmu_page_table_alloc_t alloc={{0x12345000,a}};g_uvm_global.ats.enabled=ats;'
-        'printf("0 %d %d %d %llu\\n",a,d,ats,(unsigned long long)single_pde_volta(&alloc,d));}'
-        'for(int a=0;a<2;a++){uvm_mmu_page_table_alloc_t alloc={{0x12345000,a}};'
-        'printf("1 %d 0 0 %llu\\n",a,(unsigned long long)big_half_pde_volta(&alloc));'
-        'printf("2 %d 0 0 %llu\\n",a,(unsigned long long)small_half_pde_volta(&alloc));}}'
-    )
-    with tempfile.TemporaryDirectory() as tmp:
-        p = Path(tmp)
-        (p / "pde.c").write_text(PREFIX + f'\n#include "{D}/volta_dev_mmu.h"\n' + pde_prefix + body + pde_main)
-        subprocess.run(
-            ["cc", "-std=c11", "-Wall", "-Werror", "-O2", str(p / "pde.c"), "-o", str(p / "pde")],
-            check=True,
-        )
-        out = subprocess.check_output([str(p / "pde")], text=True)
-    pdes = [tuple(map(int, line.split())) for line in out.splitlines()]
-    (R / "src/nvidia/src/mmu/pde_oracle_vectors.rs").write_text(
-        "// Actual shipped Volta C PDE helpers\npub const PDE_VECTORS:&[(u8,u8,u8,u8,u64)]=&[\n"
-        + "\n".join(str(v).replace(" ", "") + "," for v in pdes)
-        + "\n];\n"
-    )
     print(len(pdes), "actual C PDE vectors")
-    report["actual_C_PDE_vectors"] = len(pdes)
-    report_path.write_text(json.dumps(report, indent=2) + "\n")
 
 
 if __name__ == "__main__":
