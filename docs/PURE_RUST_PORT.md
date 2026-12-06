@@ -457,7 +457,11 @@ The freestanding UVM bridge initializes Linux RT mutexes using the split
 API on 7.3 and the base mutex plus lock-class initializer on 6.12. Acer
 KVM guests exercised the C and Rust bridges on both RT kernels and on
 7.3 RT with lockdep. The builds matched all 82 exports, and both bridges
-passed the VMA, deferred polling, and module unload checks.
+passed the VMA, deferred polling, and module unload checks. An ARM64
+Linux 5.15.222-rt104 guest combined the older RT mutex API with
+cross-DSO CFI, lockdep, and module versioning. The Rust UVM bridge
+matched the 81 C export CRCs, exercised deferred polling and teardown,
+and rejected both an incoming type mismatch and an ISR signature mismatch.
 
 On ARM64, the freestanding UVM bridge emits the existing Linux pre- and
 post-MMIO trace events around each ordered access. An ARM64 QEMU guest
