@@ -584,8 +584,13 @@ KVM guest forced that mixed build and compared it with the C and all-Rust
 bridges. All three matched 82 export CRCs and passed the parameter,
 VMA locking, deferred polling, and module unload checks.
 
-The generated `nv_bridge_abi_types.c` supplies C ABI types to the
-kernel's symbol-versioning tools.
+On genksyms kernels, Kbuild feeds the stock ABI declarations and the
+Rust objects' export lists directly to the versioning tool. Acer's Linux
+5.15 RT and 7.3 guests loaded both bridges with consumers built against
+the earlier CRCs. A nested ABI header change also triggered an
+incremental rebuild. On gendwarfksyms kernels, the generated
+`nv_bridge_abi_types.c` supplies name-bearing DWARF parameter types.
+Its object supplies metadata and stays outside the linked modules.
 
 The pinned C under `abi/mmu/` supplies the independent encoder oracle
 used by `tools/check_mmu_oracle.py`. The files under `analysis/` preserve

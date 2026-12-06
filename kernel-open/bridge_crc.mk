@@ -4,8 +4,12 @@
 # Older genksyms produces a linker script containing the CRCs instead.
 # The module links the Rust object.
 
-targets += nv_bridge_abi_types.c nv_bridge_abi_types.o
 clean-files += $(NV_RS_BRIDGE_OBJECT).o.symvers.tmp $(NV_RS_BRIDGE_OBJECT).o.symvers.o
+NV_RS_BRIDGE_COMPILE ?= $(cmd_rustc_o_rs)
+
+ifeq ($(CONFIG_GENDWARFKSYMS),y)
+# Definitions preserve parameter names in GCC's DWARF type hashes.
+targets += nv_bridge_abi_types.c nv_bridge_abi_types.o
 CFLAGS_nv_bridge_abi_types.o += -I$(src)
 
 quiet_cmd_nv_rs_abi_source = BRIDGEABI $@
@@ -14,9 +18,6 @@ quiet_cmd_nv_rs_abi_source = BRIDGEABI $@
 $(obj)/nv_bridge_abi_types.c: $(src)/$(NV_RS_BRIDGE_HEADER) $(src)/../generate_bridge_abi_types.py FORCE
 	$(call if_changed,nv_rs_abi_source)
 
-NV_RS_BRIDGE_COMPILE ?= $(cmd_rustc_o_rs)
-
-ifeq ($(CONFIG_GENDWARFKSYMS),y)
 nv_rs_crc_tool := $(objtree)/scripts/gendwarfksyms/gendwarfksyms
 nv_rs_bridge_abi := $(obj)/nv_bridge_abi_types.o
 nv_rs_bridge_versions = printf '%s\n' "$$exports" | $(nv_rs_crc_tool) \
@@ -24,12 +25,18 @@ nv_rs_bridge_versions = printf '%s\n' "$$exports" | $(nv_rs_crc_tool) \
 	$(if $(KBUILD_GENDWARFKSYMS_STABLE),--stable) $(nv_rs_bridge_abi)
 else
 nv_rs_crc_tool := $(objtree)/scripts/genksyms/genksyms
-nv_rs_bridge_abi := $(obj)/nv_bridge_abi_types.c
+# fixdep skips the first input of the appended stdin dependency record.
+nv_rs_bridge_abi := $(src)/$(NV_RS_BRIDGE_HEADER) $(srctree)/include/linux/mm.h
 CFLAGS_$(NV_RS_BRIDGE_OBJECT).o += -I$(src)
-nv_rs_bridge_versions = { cat $(nv_rs_bridge_abi); \
-	printf '%s\n' '\#include <linux/export.h>'; \
+clean-files += .$(NV_RS_BRIDGE_OBJECT).o.d.abi
+nv_rs_bridge_abi_deps = cat $(depfile).abi >> $(depfile) && rm -f $(depfile).abi;
+# genksyms only needs the declarations and the actual exports from Rust.
+nv_rs_bridge_versions = { \
+	printf '%s\n' '\#include <linux/mm.h>' '\#include <linux/pci.h>' \
+	    '\#include "$(NV_RS_BRIDGE_HEADER)"' '\#include <linux/export.h>'; \
 	for sym in $$exports; do printf 'EXPORT_SYMBOL(%s);\n' "$$sym"; done; \
-	} | $(CPP) -D__GENKSYMS__ $(filter-out -Wp$(comma)-MMD$(comma)%,$(c_flags)) -xc - | $(nv_rs_crc_tool) \
+	} | $(CPP) -D__GENKSYMS__ $(filter-out -Wp$(comma)-MMD$(comma)%,$(c_flags)) \
+	    -MMD -MF $(depfile).abi -MT $@ -xc - | $(nv_rs_crc_tool) \
 	$(if $(KBUILD_SYMTYPES),-T $(@:.o=.symtypes)) $(if $(KBUILD_PRESERVE),-p) \
 	$(if $(NV_RS_BRIDGE_ELF_CRC),$(patsubst y,-R,$(CONFIG_MODULE_REL_CRCS))) \
 	$(addprefix -r ,$(wildcard $(@:.o=.symref)))
@@ -48,6 +55,7 @@ nv_rs_write_bridge_crc = \
 	exports=$$($(NM) $@ | sed -n 's/.* __export_symbol_//p; s/.* __ksymtab_//p'); \
 	if [ -n "$$exports" ]; then \
 		versions=$$($(nv_rs_bridge_versions)); \
+		$(nv_rs_bridge_abi_deps) \
 		test "$$(printf '%s\n' "$$exports" | wc -l)" = \
 			"$$(printf '%s\n' "$$versions" | grep -c '$(nv_rs_crc_record)')"; \
 		printf '%s\n' "$$versions" > $@.symvers.tmp; \
