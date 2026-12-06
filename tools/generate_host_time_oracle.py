@@ -95,17 +95,17 @@ def main(argv=None) -> int:
         "--source",
         type=Path,
         default=None,
-        help="Path to 580.178.04 extracted/installed kernel source tree",
+        help="Select an original C reference from 580.178.04 extracted/installed kernel source tree",
     )
     parser.add_argument(
         "--check", action="store_true",
-        help="verify the pinned vectors with Rust unless a C reference source is requested",
+        help="verify the pinned vectors without regenerating the original C evidence",
     )
     parser.add_argument("--reference-c", action="store_true",
-                        help="check the original NVIDIA C source instead of the standalone Rust oracle")
+                        help="compile the original NVIDIA C source to check or regenerate the reference vectors")
     options = parser.parse_args(argv)
 
-    if options.check and not options.reference_c and options.source is None:
+    if not options.reference_c and options.source is None:
         return subprocess.run(
             [sys.executable, ROOT / "tools/check_timing_oracles.py", "host"],
             cwd=ROOT,

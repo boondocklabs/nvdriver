@@ -686,8 +686,11 @@ thread timeout vectors recorded from NVIDIA 580.178.04. The system-time
 fixture checks the native Rust adapter against the reference conversion
 in 35 cases, including wrapped seconds and fractional-microsecond
 truncation. The timing scripts accept `--reference-c` to recheck against
-the original NVIDIA sources. Acer verified the Rust checks in a
-Linux 7.3.4 KVM guest.
+the original NVIDIA sources. Running the timing tools without a source
+or reference option verifies the pinned vectors in Rust. Regeneration
+uses an explicit reference source or reference mode, so the pinned
+vectors retain independent C provenance. Acer verified the Rust checks
+in a Linux 7.3.4 KVM guest.
 
 The UVM and display ABI probes generate Rust bindings from the NVIDIA
 580.178.04 headers and measure layouts with Rust's size and offset

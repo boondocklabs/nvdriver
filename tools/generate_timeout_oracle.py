@@ -84,17 +84,17 @@ def main(argv=None) -> int:
         "--source",
         type=Path,
         default=None,
-        help="Path to open-gpu-kernel-modules-580.178.04 root or gpu_timeout.c",
+        help="Select an original C reference from open-gpu-kernel-modules-580.178.04 root or gpu_timeout.c",
     )
     parser.add_argument(
         "--check", action="store_true",
-        help="verify the pinned vectors with Rust unless a C reference source is requested",
+        help="verify the pinned vectors without regenerating the original C evidence",
     )
     parser.add_argument("--reference-c", action="store_true",
-                        help="check the original NVIDIA C source instead of the standalone Rust oracle")
+                        help="compile the original NVIDIA C source to check or regenerate the reference vectors")
     args = parser.parse_args(argv)
 
-    if args.check and not args.reference_c and args.source is None:
+    if not args.reference_c and args.source is None:
         return subprocess.run(
             [sys.executable, ROOT / "tools/check_timing_oracles.py", "gpu"],
             cwd=ROOT,
