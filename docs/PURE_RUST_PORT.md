@@ -718,6 +718,11 @@ independently measured Volta class fields. It reproduced the 50 pinned
 vectors in the Acer guest and supports an explicit `--reference-c` check
 against the original implementation.
 
+The standalone TLB, shared-root copy and fill, and RAMIN page-directory
+tools also run in Rust by default. Acer compared all 1,362 vectors with
+the original NVIDIA routines in its KVM guest. Each tool can recompile
+the pinned routines for an independent comparison with `--reference-c`.
+
 ## RTX 2060 passthrough baseline
 
 Acer passed an RTX 2060 (TU106, 10de:1f08) through to a QEMU/KVM guest running

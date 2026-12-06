@@ -1,14 +1,22 @@
 #!/usr/bin/env python3
-"""Execute exact580 shared-root clipping callbacks with memory-only callback mocks."""
+"""Check shared-root clipping against the NVIDIA 580.178.04 callback vectors."""
+import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
-R = Path(__file__).resolve().parents[1]
+TOOLS = Path(__file__).resolve().parent
+R = TOOLS.parent
+sys.path.insert(0, str(TOOLS))
+from rust_abi_probe import run_rust_probe  # noqa: E402
+
+CALLBACKS_SHA256 = 'c9b95928cbc997205c7a1de35be7faa003a5e80b5513cd8d995e93ac0caaa017'
+
 EXPECTED_RELEASE = '580.178.04'
 DEFAULT_ANALYSIS_ROOT = Path.home() / 'nvidia-driver/analysis-580.178.04'
 VASPACE_REL = 'nvidia/src/kernel/mem_mgr/gpu_vaspace.c'
@@ -89,15 +97,12 @@ int main(void){for(unsigned old=1;old<=4;old++)for(unsigned new=1;new<=4;new++)f
 '''
 
 
-def main() -> None:
-    source_path = find_gpu_vaspace_source()
-    s = source_path.read_text(encoding='utf-8')
+def c_rows(source):
     with tempfile.TemporaryDirectory() as t:
         p = Path(t)
         (p / 'oracle.c').write_text(
             PREFIX
-            + function(s, '_gmmuWalkCBFillEntries_SkipExternal')
-            + function(s, '_gmmuWalkCBCopyEntries_SkipExternal')
+            + source
             + MAIN_C,
             encoding='utf-8',
         )
@@ -105,7 +110,26 @@ def main() -> None:
             ['cc', '-std=c11', '-UNDEBUG', '-Wall', '-Werror', '-O2', str(p / 'oracle.c'), '-o', str(p / 'oracle')],
             check=True,
         )
-        rows = subprocess.check_output([str(p / 'oracle')], text=True).splitlines()
+        return subprocess.check_output([str(p / 'oracle')], text=True)
+
+
+def main(argv=None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--reference-c', action='store_true',
+                        help='also compile the unmodified original NVIDIA callbacks')
+    args = parser.parse_args(argv)
+    source_path = find_gpu_vaspace_source()
+    source = source_path.read_text(encoding='utf-8')
+    callbacks = ''.join(
+        function(source, name)
+        for name in ('_gmmuWalkCBFillEntries_SkipExternal', '_gmmuWalkCBCopyEntries_SkipExternal')
+    )
+    if hashlib.sha256(callbacks.encode()).hexdigest() != CALLBACKS_SHA256:
+        raise SystemExit('NVIDIA shared-root callbacks differ from the Rust translation source')
+    output = run_rust_probe(TOOLS / 'mmu_reference/root_migration.rs')
+    if args.reference_c and output != c_rows(callbacks):
+        raise SystemExit('Rust shared-root vectors differ from the original C callbacks')
+    rows = output.splitlines()
     lines = [
         '// Exact580 original shared-root callback clipping with memory-only normal callbacks.',
         'pub type Vector = (u32,u32,u32,u32,&\'static [u64]);',
@@ -126,14 +150,14 @@ def main() -> None:
                 'vectors': len(rows),
                 'source': str(source_path),
                 'sha256': hashlib.sha256(source_path.read_bytes()).hexdigest(),
-                'executed': 'Original two SkipExternal callbacks with normal memory-only copy/fill callback mocks; no driver/GPU execution',
+                'executed': 'Rust translation of the pinned SkipExternal callbacks with memory-only copy and fill mocks',
             },
             indent=2,
         )
         + '\n',
         encoding='utf-8',
     )
-    print(len(rows), 'actual C root-copy vectors')
+    print(len(rows), 'shared-root copy and fill vectors')
 
 
 if __name__ == '__main__':

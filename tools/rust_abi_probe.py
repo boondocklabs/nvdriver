@@ -12,7 +12,6 @@ from pathlib import Path
 def build_probe(work, *, headers, includes, types, body, constants=(),
                 preamble="", clang_args=(), rustc_args=()):
     bindgen = os.environ.get("BINDGEN") or shutil.which("bindgen") or Path.home() / ".local/bin/bindgen"
-    rustc = os.environ.get("RUSTC") or shutil.which("rustc") or Path.home() / ".cargo/bin/rustc"
     header = work / "probe.h"
     bindings = work / "bindings.rs"
     source = work / "probe.rs"
@@ -40,8 +39,20 @@ def build_probe(work, *, headers, includes, types, body, constants=(),
         'include!("bindings.rs");\n'
         + body
     )
-    subprocess.run([rustc, "--edition=2024", *rustc_args, source, "-o", binary], check=True)
+    compile_rust_probe(source, binary, rustc_args)
     return binary
+
+
+def compile_rust_probe(source, binary, rustc_args=()):
+    rustc = os.environ.get("RUSTC") or shutil.which("rustc") or Path.home() / ".cargo/bin/rustc"
+    subprocess.run([rustc, "--edition=2024", *rustc_args, source, "-o", binary], check=True)
+
+
+def run_rust_probe(source):
+    with tempfile.TemporaryDirectory(prefix="nv-rs-probe-") as directory:
+        binary = Path(directory) / "probe"
+        compile_rust_probe(source, binary)
+        return subprocess.check_output([binary], text=True)
 
 
 def run_probe(**kwargs):

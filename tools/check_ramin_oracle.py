@@ -1,14 +1,22 @@
 #!/usr/bin/env python3
-"""Compile exact GP100/GV100 PDB HAL functions against their published RAMIN headers."""
+"""Verify the NVIDIA 580.178.04 GP100/GV100 page directory layout from Rust."""
+import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
-R = Path(__file__).resolve().parents[1]
+TOOLS = Path(__file__).resolve().parent
+R = TOOLS.parent
+sys.path.insert(0, str(TOOLS))
+from rust_abi_probe import run_probe  # noqa: E402
+
+PDB_METHODS_SHA256 = '648804dcd907ca6b6378114c8773ad5badc3fec400b82d54655ebbcff1a3064c'
+
 EXPECTED_RELEASE = '580.178.04'
 DEFAULT_ANALYSIS_ROOT = Path.home() / 'nvidia-driver/analysis-580.178.04'
 
@@ -123,19 +131,80 @@ int main(void){NvU64 addresses[]={0,0x12345000ULL,0x12345678000ULL,0xfffffffffff
 '''
 
 
-def main() -> None:
-    src = find_open_gpu_src()
-    gp = src / REQUIRED_REL[0]
-    gv = src / REQUIRED_REL[1]
-    hp = src / REQUIRED_REL[2]
-    hv = src / REQUIRED_REL[3]
+def rust_layout(name, prefix, index, constants):
+    suffix = '' if index is None else f'({index})'
+    entry = f'{prefix}_PAGE_DIR_BASE'
+    fields = {
+        'target': f'{entry}_TARGET',
+        'volatile': f'{entry}_VOL',
+        'address_low': f'{entry}_LO',
+        'address_high': f'{entry}_HI',
+    }
+    lines = [f'const {name}: Layout = Layout {{']
+    for label, field in fields.items():
+        mask, shift = f'{name}_{label.upper()}_MASK', f'{name}_{label.upper()}_SHIFT'
+        constants[mask] = f'RAMIN_MASK({field}{suffix})'
+        constants[shift] = f'RAMIN_SHIFT({field}{suffix})'
+        lines.append(f'    {label}: Field {{ mask: NV_RS_ABI_{mask} as u32, shift: NV_RS_ABI_{shift} as u32 }},')
+    for label, field in [('low_offset', fields['address_low']), ('high_offset', fields['address_high'])]:
+        constant = f'{name}_{label.upper()}'
+        constants[constant] = f'RAMIN_OFFSET({field}{suffix})'
+        lines.append(f'    {label}: NV_RS_ABI_{constant} as u32,')
+    for label, values in [
+        ('replay', [
+            [(f'{entry}_FAULT_REPLAY_TEX', 'DISABLED'), (f'{entry}_FAULT_REPLAY_GCC', 'DISABLED')],
+            [(f'{entry}_FAULT_REPLAY_TEX', 'ENABLED'), (f'{entry}_FAULT_REPLAY_GCC', 'ENABLED')],
+        ]),
+        ('format', [[(f'{prefix}_USE_NEW_PT_FORMAT', value)] for value in ('FALSE', 'TRUE')]
+         if index is None else [[], [('NV_RAMIN_SC_USE_VER2_PT_FORMAT', 'TRUE')]]),
+        ('page_size', [[(f'{prefix}_BIG_PAGE_SIZE', value)] for value in ('128KB', '64KB')]
+         if index is None else [[], [('NV_RAMIN_SC_BIG_PAGE_SIZE', '64KB')]]),
+    ]:
+        rust_values = []
+        for state, flags in enumerate(values):
+            if not flags:
+                rust_values.append('0')
+                continue
+            constant = f'{name}_{label.upper()}_{state}'
+            constants[constant] = ' | '.join(
+                f'RAMIN_PACK({field}{suffix}, {field}_{value})' for field, value in flags
+            )
+            rust_values.append(f'NV_RS_ABI_{constant} as u32')
+        lines.append(f'    {label}: [{", ".join(rust_values)}],')
+    lines.append('};')
+    return "\n".join(lines) + "\n"
+
+
+def rust_rows(hp, hv):
+    constants = {'RAMIN_BASE_SHIFT': 'NV_RAMIN_BASE_SHIFT'}
+    definitions = ''.join(
+        rust_layout(name, prefix, index, constants)
+        for name, prefix, index in (
+            ('BASE', 'NV_RAMIN', None),
+            ('FIRST_SUBCONTEXT', 'NV_RAMIN_SC', 0),
+            ('LAST_SUBCONTEXT', 'NV_RAMIN_SC', 63),
+        )
+    )
+    preamble = """\
+#define RAMIN_LOW(field) (0 ? field)
+#define RAMIN_SHIFT(field) (RAMIN_LOW(field) % 32)
+#define RAMIN_MASK(field) ((1ULL << ((1 ? field) - RAMIN_LOW(field) + 1)) - 1)
+#define RAMIN_OFFSET(field) ((RAMIN_LOW(field) / 32) * 4)
+#define RAMIN_PACK(field, value) (((value) & RAMIN_MASK(field)) << RAMIN_SHIFT(field))
+"""
+    return run_probe(
+        headers=[hp, hv], includes=[], types=[], constants=constants, preamble=preamble,
+        body=definitions + (TOOLS / 'mmu_reference/ramin.rs').read_text(encoding='utf-8'),
+    )
+
+
+def c_rows(hp, hv, methods):
     prefix = PREFIX_TEMPLATE.replace('GPHEADER', str(hp)).replace('GVHEADER', str(hv))
     with tempfile.TemporaryDirectory() as t:
         p = Path(t)
         (p / 'oracle.c').write_text(
             prefix
-            + function(gp, 'kgmmuInstBlkPageDirBaseGet_GP100')
-            + function(gv, 'kgmmuInstBlkPageDirBaseGet_GV100')
+            + methods
             + MAIN_C,
             encoding='utf-8',
         )
@@ -143,7 +212,27 @@ def main() -> None:
             ['cc', '-std=c11', '-UNDEBUG', '-Wall', '-Werror', '-O2', str(p / 'oracle.c'), '-o', str(p / 'oracle')],
             check=True,
         )
-        rows = subprocess.check_output([str(p / 'oracle')], text=True).splitlines()
+        return subprocess.check_output([str(p / 'oracle')], text=True)
+
+
+def main(argv=None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--reference-c', action='store_true',
+                        help='also compile the original NVIDIA RAMIN HAL functions')
+    args = parser.parse_args(argv)
+    src = find_open_gpu_src()
+    gp = src / REQUIRED_REL[0]
+    gv = src / REQUIRED_REL[1]
+    hp = src / REQUIRED_REL[2]
+    hv = src / REQUIRED_REL[3]
+    methods = (function(gp, 'kgmmuInstBlkPageDirBaseGet_GP100')
+               + function(gv, 'kgmmuInstBlkPageDirBaseGet_GV100'))
+    if hashlib.sha256(methods.encode()).hexdigest() != PDB_METHODS_SHA256:
+        raise SystemExit('NVIDIA RAMIN methods differ from the Rust translation source')
+    output = rust_rows(hp, hv)
+    if args.reference_c and output != c_rows(hp, hv, methods):
+        raise SystemExit('Rust RAMIN vectors differ from the original C HAL functions')
+    rows = output.splitlines()
     lines = [
         '// Original exact580 GP100 base + GV100 subcontext HAL outputs.',
         'pub type Vector = (u64,u8,bool,bool,bool,bool,u32,u32,u32,u32,u32);',
@@ -166,14 +255,14 @@ def main() -> None:
                 'passed': True,
                 'vectors': len(rows),
                 'source_hashes': {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in [gp, gv, hp, hv]},
-                'executed': 'Original PDB HAL functions with descriptor/property lookup mocks; no driver/GPU execution',
+                'executed': 'Rust translation of the pinned PDB HAL functions with descriptor properties from the vector inputs',
             },
             indent=2,
         )
         + '\n',
         encoding='utf-8',
     )
-    print(len(rows), 'original C RAMIN vectors')
+    print(len(rows), 'RAMIN page directory vectors')
 
 
 if __name__ == '__main__':
