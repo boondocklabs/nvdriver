@@ -18,7 +18,7 @@
     "/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia-uvm/cla16f.h": "bad829681de7efa2b0b5a899cd0df4eed2a8e337098932fcfdfc61e4375dbe12",
     "/home/geodd/nvidia-driver/analysis-580.178.04/extracted/kernel/nvidia-uvm/uvm_channel.c": "64fcdb55ecba388c8ed6c656ca72b60f2b6f4b8bc0ebaffd794ed1e78068a248"
   },
-  "scope": "Actual shipped580 C setter body compiled unchanged with lifecycle/assert adapters and its HWVALUE/HWCONST macros; C36F class independently checks resulting word. Exact ordinary kernel-owned privileged UVM/acceptance-channel policy, not user CUDA channels or GPU execution.",
+  "scope": "Rust translation of the pinned shipped580 GPFIFO setter and its field macros. The independently measured C36F class checks each resulting word. Scope covers ordinary privileged UVM and acceptance channels.",
   "ramfc_requirement": "Configure actual kernel channel privilege (selected027974 sets RAMFC HCE_CTRL0xe4 bit5).",
   "rust_format": "HostFormat::MaxwellKernel"
 }

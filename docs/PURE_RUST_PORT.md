@@ -711,6 +711,13 @@ encoding probes reproduced their original C outputs byte for byte in
 the Acer guest. The comparator also reuses the Rust probe for the 45
 public UVM routes.
 
+The system-memory ABI verifier checks the 128-byte NVIDIA allocation
+structure and its field offsets on x86-64 and i386. The maintainer GPFIFO
+check runs a Rust translation of the pinned NVIDIA setter against the
+independently measured Volta class fields. It reproduced the 50 pinned
+vectors in the Acer guest and supports an explicit `--reference-c` check
+against the original implementation.
+
 ## RTX 2060 passthrough baseline
 
 Acer passed an RTX 2060 (TU106, 10de:1f08) through to a QEMU/KVM guest running

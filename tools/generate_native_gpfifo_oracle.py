@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
-"""Compile actual shipped580 inherited Volta kernel GPFIFO setter in an isolated C harness."""
+"""Verify the inherited Volta kernel GPFIFO setter using NVIDIA 580.178.04 headers."""
 import argparse
 import hashlib
 import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+from rust_abi_probe import run_probe  # noqa: E402
+
+SETTER_SHA256 = "2d484eb4a772de2606a2acb026c9578b4cf11623ef157902e1bd44e2054799b7"
+MACROS_SHA256 = "d77f060f96c589ebeeb62e73c59f8f27bd91390881c66eec596648d5d0529710"
 
 
 def _discover_kernel_source(explicit=None) -> Path:
@@ -37,6 +43,77 @@ def _discover_kernel_source(explicit=None) -> Path:
     return candidates[0].resolve()
 
 
+def rust_rows(src_root, uvm_dir):
+    constants = {}
+    for channel in ("A16F", "C36F"):
+        for reg, field in (("GP_ENTRY0", "GET"), ("GP_ENTRY1", "GET_HI"), ("GP_ENTRY1", "LENGTH")):
+            name = f"NV{channel}_{reg}_{field}"
+            constants[f"{channel}_{field}_MASK"] = f"DRF_MASK({name})"
+            constants[f"{channel}_{field}_SHIFT"] = f"DRF_SHIFT({name})"
+        constants[f"{channel}_KERNEL"] = f"DRF_DEF({channel}, _GP_ENTRY1, _PRIV, _KERNEL)"
+    constants.update({
+        "A16F_WAIT": "DRF_DEF(A16F, _GP_ENTRY1, _SYNC, _WAIT)",
+        "A16F_PROCEED": "DRF_DEF(A16F, _GP_ENTRY1, _SYNC, _PROCEED)",
+        "C36F_SYNC_MASK": "DRF_MASK(NVC36F_GP_ENTRY1_SYNC)",
+        "C36F_SYNC_SHIFT": "DRF_SHIFT(NVC36F_GP_ENTRY1_SYNC)",
+    })
+    return run_probe(
+        headers=["nvtypes.h", "nvmisc.h", "cla16f.h", "clc36f.h"],
+        includes=[src_root / "common/inc", uvm_dir], types=[], constants=constants,
+        body=(ROOT / "tools/gpfifo_reference.rs").read_text(encoding="utf-8"),
+    )
+
+
+def c_rows(src_root, uvm_dir, function, macro_text):
+    c_src = (
+        """#include <stdio.h>
+#include <stdbool.h>
+#include <assert.h>
+#include "nvtypes.h"
+#include "nvmisc.h"
+#include "cla16f.h"
+#include "clc36f.h"
+#define UVM_ASSERT(x) assert(x)
+#define UVM_ASSERT_MSG(x,...) assert(x)
+#define HWMASK(d,r,f) DRF_MASK(NV ## d ## _ ## r ## _ ## f)
+typedef enum {UVM_GPFIFO_SYNC_PROCEED=0,UVM_GPFIFO_SYNC_WAIT=1} uvm_gpfifo_sync_t;
+static bool uvm_global_is_suspended(void){return false;}
+_Static_assert(DRF_DEF(C36F,_GP_ENTRY1,_PRIV,_KERNEL)==(1u<<8),"Volta PRIV_KERNEL bit");
+"""
+        + macro_text
+        + "\n"
+        + function
+        + """
+int main(void){NvU64 addresses[]={0,4,0x105000,0x1234567800ULL,0xffff000000ULL};NvU32 lengths[]={4,8,48,4096,65536};
+for(unsigned a=0;a<5;a++)for(unsigned n=0;n<5;n++)for(unsigned w=0;w<2;w++){
+NvU64 result;uvm_hal_maxwell_host_set_gpfifo_entry(&result,addresses[a],lengths[n],w?UVM_GPFIFO_SYNC_WAIT:UVM_GPFIFO_SYNC_PROCEED);
+NvU32 lo=DRF_NUM(C36F,_GP_ENTRY0,_GET,NvU64_LO32(addresses[a])>>2);NvU32 hi=DRF_NUM(C36F,_GP_ENTRY1,_GET_HI,NvU64_HI32(addresses[a]))|DRF_NUM(C36F,_GP_ENTRY1,_LENGTH,lengths[n]>>2)|DRF_DEF(C36F,_GP_ENTRY1,_PRIV,_KERNEL)|DRF_NUM(C36F,_GP_ENTRY1,_SYNC,w);
+if(result!=(lo|((NvU64)hi<<32))){fprintf(stderr,"C36F mismatch\\n");return 1;}printf("(%llu,%u,%s,%llu),\\n",(unsigned long long)addresses[a],lengths[n],w?"true":"false",(unsigned long long)result);
+}return 0;}
+"""
+    )
+    with tempfile.TemporaryDirectory(prefix="nv-rs-native-gpfifo-") as tmp:
+        path = Path(tmp)
+        (path / "oracle.c").write_text(c_src)
+        subprocess.run(
+            [
+                "cc",
+                "-std=gnu11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-UNDEBUG",
+                f"-I{src_root / 'common/inc'}",
+                f"-I{uvm_dir}",
+                str(path / "oracle.c"),
+                "-o",
+                str(path / "oracle"),
+            ],
+            check=True,
+        )
+        return subprocess.check_output([str(path / "oracle")], text=True)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description="Generate or verify Volta inherited kernel GPFIFO C-oracle vectors."
@@ -48,6 +125,10 @@ def main(argv=None) -> int:
         help="Path to 580.178.04 extracted/installed kernel source tree",
     )
     parser.add_argument("--check", action="store_true")
+    parser.add_argument(
+        "--reference-c", action="store_true",
+        help="also compile and compare the original NVIDIA C setter",
+    )
     args = parser.parse_args(argv)
 
     src_root = _discover_kernel_source(args.source)
@@ -120,53 +201,14 @@ def main(argv=None) -> int:
     if "PRIV,   KERNEL" not in function:
         raise SystemExit("Expected PRIV, KERNEL in uvm_hal_maxwell_host_set_gpfifo_entry")
 
-    c_src = (
-        """#include <stdio.h>
-#include <stdbool.h>
-#include <assert.h>
-#include "nvtypes.h"
-#include "nvmisc.h"
-#include "cla16f.h"
-#include "clc36f.h"
-#define UVM_ASSERT(x) assert(x)
-#define UVM_ASSERT_MSG(x,...) assert(x)
-#define HWMASK(d,r,f) DRF_MASK(NV ## d ## _ ## r ## _ ## f)
-typedef enum {UVM_GPFIFO_SYNC_PROCEED=0,UVM_GPFIFO_SYNC_WAIT=1} uvm_gpfifo_sync_t;
-static bool uvm_global_is_suspended(void){return false;}
-_Static_assert(DRF_DEF(C36F,_GP_ENTRY1,_PRIV,_KERNEL)==(1u<<8),"Volta PRIV_KERNEL bit");
-"""
-        + macro_text
-        + "\n"
-        + function
-        + """
-int main(void){NvU64 addresses[]={0,4,0x105000,0x1234567800ULL,0xffff000000ULL};NvU32 lengths[]={4,8,48,4096,65536};
-for(unsigned a=0;a<5;a++)for(unsigned n=0;n<5;n++)for(unsigned w=0;w<2;w++){
-NvU64 result;uvm_hal_maxwell_host_set_gpfifo_entry(&result,addresses[a],lengths[n],w?UVM_GPFIFO_SYNC_WAIT:UVM_GPFIFO_SYNC_PROCEED);
-NvU32 lo=DRF_NUM(C36F,_GP_ENTRY0,_GET,NvU64_LO32(addresses[a])>>2);NvU32 hi=DRF_NUM(C36F,_GP_ENTRY1,_GET_HI,NvU64_HI32(addresses[a]))|DRF_NUM(C36F,_GP_ENTRY1,_LENGTH,lengths[n]>>2)|DRF_DEF(C36F,_GP_ENTRY1,_PRIV,_KERNEL)|DRF_NUM(C36F,_GP_ENTRY1,_SYNC,w);
-if(result!=(lo|((NvU64)hi<<32))){fprintf(stderr,"C36F mismatch\\n");return 1;}printf("(%llu,%u,%s,%llu),\\n",(unsigned long long)addresses[a],lengths[n],w?"true":"false",(unsigned long long)result);
-}return 0;}
-"""
-    )
-    with tempfile.TemporaryDirectory(prefix="nv-rs-native-gpfifo-") as tmp:
-        path = Path(tmp)
-        (path / "oracle.c").write_text(c_src)
-        subprocess.run(
-            [
-                "cc",
-                "-std=gnu11",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-UNDEBUG",
-                f"-I{src_root / 'common/inc'}",
-                f"-I{uvm_dir}",
-                str(path / "oracle.c"),
-                "-o",
-                str(path / "oracle"),
-            ],
-            check=True,
-        )
-        rows = subprocess.check_output([str(path / "oracle")], text=True)
+    if hashlib.sha256(function.encode()).hexdigest() != SETTER_SHA256:
+        raise SystemExit("NVIDIA GPFIFO setter differs from the Rust translation's source")
+    if hashlib.sha256(macro_text.encode()).hexdigest() != MACROS_SHA256:
+        raise SystemExit("NVIDIA GPFIFO field macros differ from the Rust translation's source")
+
+    rows = rust_rows(src_root, uvm_dir)
+    if args.reference_c and rows != c_rows(src_root, uvm_dir, function, macro_text):
+        raise SystemExit("Native Volta GPFIFO Rust output differs from the original C setter")
 
     generated = (
         "// Actual shipped580 Volta inherited kernel setter and C36F class macros.\n"
@@ -194,7 +236,7 @@ if(result!=(lo|((NvU64)hi<<32))){fprintf(stderr,"C36F mismatch\\n");return 1;}pr
         kernel_privilege_bit=8,
         cases=50,
         files={str(f): hashlib.sha256(f.read_bytes()).hexdigest() for f in files},
-        scope="Actual shipped580 C setter body compiled unchanged with lifecycle/assert adapters and its HWVALUE/HWCONST macros; C36F class independently checks resulting word. Exact ordinary kernel-owned privileged UVM/acceptance-channel policy, not user CUDA channels or GPU execution.",
+        scope="Rust translation of the pinned shipped580 GPFIFO setter and its field macros. The independently measured C36F class checks each resulting word. Scope covers ordinary privileged UVM and acceptance channels.",
         ramfc_requirement="Configure actual kernel channel privilege (selected027974 sets RAMFC HCE_CTRL0xe4 bit5).",
         rust_format="HostFormat::MaxwellKernel",
     )
