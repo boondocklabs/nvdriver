@@ -3,11 +3,23 @@
 ifneq ($(nv_rs_uvm_inline_dma),)
 NV_RS_BRIDGE_FLAGS += --cfg nv_rs_uvm_inline_dma
 NV_RS_UVM_PLATFORM_CPPFLAGS += -DNV_RS_UVM_INLINE_DMA
+ifeq ($(CONFIG_ARM64),y)
 NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|dummy_dma_ops
+else
+NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|dma_ops
+ifeq ($(CONFIG_AMD_MEM_ENCRYPT)$(CONFIG_PRINTK),yy)
+NV_RS_BRIDGE_FLAGS += --cfg nv_rs_uvm_legacy_sme_warn
+NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|sme_active|sme_me_mask|_dev_warn
+endif
+endif
 endif
 ifneq ($(nv_rs_uvm_inline_vmalloc),)
 NV_RS_BRIDGE_FLAGS += --cfg nv_rs_uvm_inline_vmalloc
 NV_RS_UVM_PLATFORM_CPPFLAGS += -DNV_RS_UVM_INLINE_VMALLOC
+ifeq ($(CONFIG_X86_64)$(CONFIG_DYNAMIC_MEMORY_LAYOUT),yy)
+NV_RS_BRIDGE_FLAGS += --cfg nv_rs_uvm_dynamic_vmalloc $(if $(filter y,$(CONFIG_X86_5LEVEL)),--cfg CONFIG_X86_5LEVEL)
+NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|vmalloc_base|pgdir_shift
+endif
 endif
 
 # Allocation entry points changed with allocation profiling, slab buckets and alignment.

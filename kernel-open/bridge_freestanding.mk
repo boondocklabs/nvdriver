@@ -100,7 +100,12 @@ nv_rs_check_imports = \
 # Kbuild already tracks each generated input named by these rustc comments.
 nv_rs_rust_depfile = sed -i '/^\# env-dep:/d' $(depfile);
 
-nv_rs_objtool = $(if $(nv_rs_bridge_elf_crcs),$(if $(strip $(cmd_objtool)),; $(cmd_objtool)),$(cmd_objtool))
+ifneq ($(nv_rs_bridge_elf_crcs),)
+# Kbuild's C recipe uses a temporary object before adding CRCs.
+$(obj)/$(NV_RS_BRIDGE_OBJECT).o: private objtool_o = $@
+endif
+# Old Kbuild appends its own shell separator to objtool.
+nv_rs_objtool = $(if $(nv_rs_bridge_elf_crcs),$(if $(strip $(cmd_objtool)),; $(patsubst %;,%,$(strip $(cmd_objtool)))),$(cmd_objtool))
 ifneq ($(nv_rs_bridge_legacy_cfi),)
 NV_RS_BRIDGE_FLAGS += $(if $(filter y,$(CONFIG_ARM64_16K_PAGES)),--cfg nv_rs_bridge_cfi_16k)
 NV_RS_BRIDGE_FLAGS += $(if $(filter y,$(CONFIG_ARM64_64K_PAGES)),--cfg nv_rs_bridge_cfi_64k)

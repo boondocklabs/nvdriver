@@ -581,6 +581,16 @@ modeset callbacks, accepted and rejected DMA masks, translated a
 A separate build verified that old fixdep tracks the selected exports
 and that the final modules follow an empty export selection.
 
+On x86-64 Linux 4.19.325-cip128, the Rust UVM bridge uses the device's
+DMA ops or the x86 defaults, preserves the SME warning check, and reads
+the running kernel's vmalloc base and paging depth. The modeset and UVM
+Rust objects pass the kernel's objtool stage and match all 82 stock
+export CRCs. Acer booted the kernel with four-level paging under KVM
+and five-level paging under QEMU TCG. Both guests compared the C and
+Rust DMA-mask outcomes, checked every page in a 16 MiB vmalloc-backed
+allocation, exercised the modeset callbacks and UVM polling, and
+unloaded both bridges. The guests had no active SME.
+
 Classic PREL32 kernels can trim the Rust bridges' unused exports.
 Both bridges follow Kbuild's autoksyms selection and emit the dependency
 markers that trigger a rebuild when it changes. For older kernels such as

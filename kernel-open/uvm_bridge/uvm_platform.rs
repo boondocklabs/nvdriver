@@ -124,8 +124,7 @@ pub(super) unsafe fn free_exact(page: NonNull<c_void>, size: usize) {
 
 pub(super) unsafe fn page_phys(page: *const u8) -> u64 {
     #[cfg(nv_rs_uvm_inline_vmalloc)]
-    let vmalloc = (bindings::NV_RS_VMALLOC_START as usize..bindings::NV_RS_VMALLOC_END as usize)
-        .contains(&page.addr());
+    let vmalloc = vmalloc_range().contains(&page.addr());
     #[cfg(not(nv_rs_uvm_inline_vmalloc))]
     let vmalloc = unsafe { bindings::is_vmalloc_addr(page.cast()) };
     if vmalloc {
@@ -133,6 +132,31 @@ pub(super) unsafe fn page_phys(page: *const u8) -> u64 {
     } else {
         direct_phys(page.addr())
     }
+}
+
+#[cfg(all(nv_rs_uvm_inline_vmalloc, not(nv_rs_uvm_dynamic_vmalloc)))]
+fn vmalloc_range() -> core::ops::Range<usize> {
+    bindings::NV_RS_VMALLOC_START as usize..bindings::NV_RS_VMALLOC_END as usize
+}
+
+#[cfg(nv_rs_uvm_dynamic_vmalloc)]
+fn vmalloc_range() -> core::ops::Range<usize> {
+    unsafe extern "C" {
+        static vmalloc_base: usize;
+        #[cfg(CONFIG_X86_5LEVEL)]
+        static pgdir_shift: u32;
+    }
+
+    let start = unsafe { vmalloc_base };
+    let size = bindings::NV_RS_VMALLOC_SIZE_L4 as usize;
+    // Linux 4.19 sets pgdir_shift to 48 when it enables five-level paging.
+    #[cfg(CONFIG_X86_5LEVEL)]
+    let size = if unsafe { pgdir_shift } == 48 {
+        bindings::NV_RS_VMALLOC_SIZE_L5 as usize
+    } else {
+        size
+    };
+    start..start + size - 1
 }
 
 #[cfg(all(target_arch = "x86_64", CONFIG_DEBUG_VIRTUAL))]
@@ -387,8 +411,12 @@ pub(super) unsafe fn set_pci_dma_mask(pci: *mut c_void, limit: u64) {
                 .cast::<*mut u64>()
                 .read();
             if !mask.is_null() && legacy_dma_supported(device, limit) {
+                #[cfg(nv_rs_uvm_legacy_sme_warn)]
+                legacy_dma_check_sme(device, limit);
                 mask.write(limit);
                 if legacy_dma_supported(device, limit) {
+                    #[cfg(nv_rs_uvm_legacy_sme_warn)]
+                    legacy_dma_check_sme(device, limit);
                     device
                         .byte_add(NV_RS_COHERENT_DMA_MASK_OFFSET as usize)
                         .cast::<u64>()
@@ -407,7 +435,10 @@ pub(super) unsafe fn set_pci_dma_mask(pci: *mut c_void, limit: u64) {
 unsafe fn legacy_dma_supported(device: *mut c_void, limit: u64) -> bool {
     type DmaSupported = unsafe extern "C" fn(*mut c_void, u64) -> core::ffi::c_int;
     unsafe extern "C" {
+        #[cfg(target_arch = "aarch64")]
         static dummy_dma_ops: [u8; bindings::NV_RS_DMA_OPS_SIZE as usize];
+        #[cfg(target_arch = "x86_64")]
+        static dma_ops: *const u8;
     }
 
     unsafe {
@@ -416,10 +447,17 @@ unsafe fn legacy_dma_supported(device: *mut c_void, limit: u64) -> bool {
             .cast::<*const u8>()
             .read();
         let ops = if ops.is_null() {
-            (&raw const dummy_dma_ops).cast()
+            #[cfg(target_arch = "aarch64")]
+            let default = (&raw const dummy_dma_ops).cast();
+            #[cfg(target_arch = "x86_64")]
+            let default = dma_ops;
+            default
         } else {
             ops
         };
+        if ops.is_null() {
+            return false;
+        }
         let supported = ops
             .add(bindings::NV_RS_DMA_SUPPORTED_OFFSET as usize)
             .cast::<Option<DmaSupported>>()
@@ -428,9 +466,27 @@ unsafe fn legacy_dma_supported(device: *mut c_void, limit: u64) -> bool {
     }
 }
 
+#[cfg(all(nv_rs_uvm_gpu_standalone, nv_rs_uvm_legacy_sme_warn))]
+unsafe fn legacy_dma_check_sme(device: *mut c_void, limit: u64) {
+    unsafe extern "C" {
+        static sme_me_mask: u64;
+        fn sme_active() -> bool;
+        fn _dev_warn(device: *mut c_void, format: *const core::ffi::c_char, ...);
+    }
+
+    if unsafe { sme_active() && limit < ((sme_me_mask << 1) - 1) } {
+        unsafe {
+            _dev_warn(
+                device,
+                c"SME is active, device will require DMA bounce buffers\n".as_ptr(),
+            );
+        }
+    }
+}
+
 #[cfg(all(nv_rs_uvm_gpu_standalone, CONFIG_GENERIC_IOMAP))]
 pub(super) unsafe fn read_mmio(address: *const c_void) -> u32 {
-    unsafe { bindings::ioread32(address) }
+    unsafe { bindings::ioread32(address.cast_mut()) }
 }
 
 #[cfg(all(nv_rs_uvm_gpu_standalone, CONFIG_GENERIC_IOMAP))]
