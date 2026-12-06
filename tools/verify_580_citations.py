@@ -212,17 +212,24 @@ def run_self_check() -> int:
 
     # 4. Verify a noncanonical ELF defining every cited symbol is still rejected and
     #    --paths with a missing file exits nonzero.
-    cc = shutil.which("cc")
+    rustc = shutil.which(os.environ.get("RUSTC", "rustc"))
     nm = shutil.which("nm")
-    if cc and nm:
+    if rustc and nm:
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             src_rs = td_path / "sample.rs"
             src_rs.write_text("// _nv041332rm\n", encoding="utf-8")
-            src_c = td_path / "fake.c"
-            src_c.write_text("void _nv041332rm(void) {}\n", encoding="utf-8")
+            fixture = td_path / "fake.rs"
+            fixture.write_text(
+                '#[unsafe(no_mangle)]\npub extern "C" fn _nv041332rm() {}\n',
+                encoding="utf-8",
+            )
             obj = td_path / "fake.o"
-            subprocess.run([cc, "-c", str(src_c), "-o", str(obj)], check=True)
+            subprocess.run(
+                [rustc, "--edition=2024", "--crate-type=lib", "--emit=obj",
+                 str(fixture), "-o", str(obj)],
+                check=True,
+            )
             proc = subprocess.run(
                 [sys.executable, str(Path(__file__)), "--binary", str(obj), "--paths", str(src_rs), "--json"],
                 capture_output=True,
