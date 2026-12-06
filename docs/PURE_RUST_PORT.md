@@ -571,6 +571,14 @@ exercised modeset callbacks and UVM deferred polling, and both bridges
 unloaded. The ARM64 enforcing CFI guest rejected both deliberate
 signature mismatches.
 
+Linux 4.9 also uses two absolute pointers per export, with a pointer-sized
+CRC record. The freestanding Rust modeset bridge matches the C export CRC
+and the eight-byte relocation on x86-64 and ARM64. Acer's Linux 4.9.337
+guests used a versioned consumer to exercise all seven callbacks and
+unloaded both bridge implementations. With export trimming enabled, the
+Rust object retains the Linux 4.9 fixdep dependency stamp and emits the
+export only when selected. Linux 4.9 predates the UVM bridge's kvmalloc API.
+
 Linux 4.14 uses two absolute pointers per export and 32-bit CRCs. Its
 UVM bridge initializes the older delayed-work timer, including the
 work pointer carried in the timer's data field, and uses the matching

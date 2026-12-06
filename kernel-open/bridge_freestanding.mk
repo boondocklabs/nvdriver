@@ -70,8 +70,10 @@ $(obj)/nv_bridge_selected_exports.rs: $(objtree)/include/generated/autoksyms.h F
 
 $(obj)/$(NV_RS_BRIDGE_OBJECT).o: $(obj)/nv_bridge_selected_exports.rs
 ifneq ($(value ksym_dep_filter),)
-# Older fixdep reads export dependencies from stdin.
-$(obj)/$(NV_RS_BRIDGE_OBJECT).o: private ksym_dep_filter = $(NM) $@ | sed -n 's/.* __ksym_marker_/_/p'
+# Older fixdep reads export dependencies from stdin. The earliest
+# version uses KSYM_ stamps under include/config rather than include/ksym.
+nv_rs_bridge_fixdep_prefix := $(if $(findstring /KSYM_,$(value ksym_dep_filter)),KSYM_,_)
+$(obj)/$(NV_RS_BRIDGE_OBJECT).o: private ksym_dep_filter = $(NM) $@ | sed -n 's/.* __ksym_marker_/$(nv_rs_bridge_fixdep_prefix)/p'
 else
 nv_rs_bridge_gen_ksymdeps = $(call cmd,gen_ksymdeps)
 endif
@@ -96,9 +98,9 @@ nv_rs_check_imports = \
 		exit 1; \
 	fi
 
-# Some kernels backport modern exports without a comment-aware fixdep.
-# Kbuild already tracks each generated input named by these rustc comments.
-nv_rs_rust_depfile = sed -i '/^\# env-dep:/d' $(depfile);
+# Old fixdep does not handle rustc's comments or trailing blank lines.
+# Kbuild already tracks each generated input named by these comments.
+nv_rs_rust_depfile = sed -i '/^\# env-dep:/d; /^[[:space:]]*$$/d' $(depfile);
 
 ifneq ($(nv_rs_bridge_elf_crcs),)
 # Kbuild's C recipe uses a temporary object before adding CRCs.
@@ -150,6 +152,7 @@ NV_RS_BRIDGE_COMPILE = $(cmd_nv_rs_freestanding)
 NV_RS_BRIDGE_ELF_CRC := $(if $(nv_rs_bridge_modern_exports),,$(nv_rs_bridge_elf_crcs))
 ifneq ($(NV_RS_BRIDGE_ELF_CRC),)
 nv_rs_bridge_flags += --cfg nv_rs_bridge_elf_crc_table
+nv_rs_bridge_flags += $(if $(nv_rs_bridge_word_crc),--cfg nv_rs_bridge_word_crcs)
 nv_rs_bridge_flags += $(if $(filter y,$(CONFIG_MODULE_REL_CRCS)),--cfg nv_rs_bridge_relative_crcs)
 endif
 include $(src)/../bridge_crc.mk

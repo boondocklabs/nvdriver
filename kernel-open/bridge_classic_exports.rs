@@ -94,12 +94,16 @@ macro_rules! export_classic_symbol {
                     ".weak __crc_", stringify!($name), "\n",
                     ".if {relative}\n",
                     ".long __crc_", stringify!($name), " - .\n",
+                    ".elseif {word}\n",
+                    ".balign 8\n",
+                    ".quad __crc_", stringify!($name), "\n",
                     ".else\n",
                     ".long __crc_", stringify!($name), "\n",
                     ".endif\n",
                     ".popsection\n",
                 ),
                 relative = const cfg!(nv_rs_bridge_relative_crcs) as u8,
+                word = const cfg!(nv_rs_bridge_word_crcs) as u8,
             );
         );
     };

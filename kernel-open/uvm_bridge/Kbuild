@@ -61,6 +61,11 @@ nv_rs_uvm_inline_vmalloc_arch := $(and $(nv_rs_uvm_inline_vmalloc_arch),$(shell 
 endif
 endif
 nv_rs_uvm_platform_supported := $(and $(if $(nv_rs_uvm_inline_dma),$(nv_rs_uvm_inline_dma_arch),y),$(if $(nv_rs_uvm_inline_vmalloc),$(nv_rs_uvm_inline_vmalloc_arch),y))
+# The older modeset ABI also exists on kernels that predate kvmalloc.
+ifneq ($(nv_rs_bridge_word_crc),)
+nv_rs_uvm_alloc_header := $(wildcard $(srctree)/include/linux/mm.h $(srctree)/include/linux/slab.h)
+nv_rs_uvm_platform_supported := $(and $(nv_rs_uvm_platform_supported),$(shell grep -lsF 'void *kvmalloc_node(' $(nv_rs_uvm_alloc_header)))
+endif
 nv_rs_uvm_vma_export := $(shell if test "$(VERSION)" -gt 6 || { test "$(VERSION)" -eq 6 && test "$(PATCHLEVEL)" -ge 4; }; then printf y; fi)
 # RT kernels expose the split initializer, the rt_mutex_base API, or
 # the older mutex_rt.h locks backed by struct rt_mutex.

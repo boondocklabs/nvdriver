@@ -13,7 +13,9 @@ ifneq ($(filter y,$(CONFIG_HAVE_ARCH_PREL32_RELOCATIONS))$(nv_rs_bridge_absolute
 # Some kernels use absolute symbol pointers with no __KSYMTAB_ENTRY macro.
 nv_rs_bridge_32bit_crc := $(shell grep -lsE '\.long.*__crc_' $(nv_rs_bridge_export_header))
 nv_rs_bridge_asm_entries := $(shell grep -ls __KSYMTAB_ENTRY $(nv_rs_bridge_export_header))
-ifneq ($(nv_rs_bridge_namespaces)$(nv_rs_bridge_32bit_crc)$(nv_rs_bridge_asm_entries),)
+# Before 32-bit CRC records, Kbuild stored the CRC in an unsigned long.
+nv_rs_bridge_word_crc := $(shell grep -lsE 'static const unsigned long[[:space:]]+__kcrctab_' $(nv_rs_bridge_export_header))
+ifneq ($(nv_rs_bridge_namespaces)$(nv_rs_bridge_32bit_crc)$(nv_rs_bridge_asm_entries)$(nv_rs_bridge_word_crc),)
 nv_rs_bridge_classic_exports := $(shell grep -lsE '^(gen_symversions|cmd_modversions_c) *=' $(srctree)/scripts/Makefile.build)
 nv_rs_bridge_elf_crcs := $(shell grep -ls '^cmd_modversions_c *=' $(srctree)/scripts/Makefile.build)
 endif
