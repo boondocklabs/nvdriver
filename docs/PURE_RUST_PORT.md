@@ -695,6 +695,11 @@ primitives. Both NVIDIA source trees agreed on 45 UVM ioctl routes and
 122 parameter fields. Acer compared the complete UVM and display probe
 output to the original C measurements inside its Linux 7.3.4 KVM guest.
 
+The detailed DRM/NVKMS verifier measures all 24 DRM ioctl numbers and
+90 DRM fields, the NVKMS ioctl and its three fields, and 23 GPU capability
+fields. The full JSON report matched the original C-based verifier, and
+its Rust probes reproduced those measurements inside the Acer guest.
+
 ## RTX 2060 passthrough baseline
 
 Acer passed an RTX 2060 (TU106, 10de:1f08) through to a QEMU/KVM guest running

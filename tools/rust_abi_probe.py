@@ -8,14 +8,15 @@ import tempfile
 from pathlib import Path
 
 
-def build_probe(work, *, headers, includes, types, body, constants=()):
+def build_probe(work, *, headers, includes, types, body, constants=(),
+                preamble="", clang_args=()):
     bindgen = os.environ.get("BINDGEN") or shutil.which("bindgen") or Path.home() / ".local/bin/bindgen"
     rustc = os.environ.get("RUSTC") or shutil.which("rustc") or Path.home() / ".cargo/bin/rustc"
     header = work / "probe.h"
     bindings = work / "bindings.rs"
     source = work / "probe.rs"
     binary = work / "probe"
-    declarations = [f"#include {json.dumps(str(name))}\n" for name in headers]
+    declarations = [preamble, *(f"#include {json.dumps(str(name))}\n" for name in headers)]
     # Bindgen skips macros that call other macros. Clang expands them in enum initializers.
     declarations.extend(f"enum {{ NV_RS_ABI_{name} = {name} }};\n" for name in constants)
     header.write_text("".join(declarations))
@@ -25,7 +26,7 @@ def build_probe(work, *, headers, includes, types, body, constants=()):
     subprocess.run(
         [bindgen, header, "--no-layout-tests", "--no-doc-comments", "--no-rustfmt-bindings",
          "--rust-target", "1.85", "--rust-edition", "2024", "--wrap-unsafe-ops", "-o", bindings, *flags,
-         "--", "-x", "c", *(f"-I{directory}" for directory in includes)],
+         "--", "-x", "c", *(f"-I{directory}" for directory in includes), *clang_args],
         check=True,
     )
     source.write_text(

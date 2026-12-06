@@ -1,31 +1,10 @@
 #!/usr/bin/env python3
-"""Compiler-exact C/Rust ABI conformance verifier for NVIDIA DRM & NVKMS ioctls.
+"""Check all NVIDIA 580.178.04 DRM and NVKMS ioctl layouts.
 
-Verifies 100% binary ABI parity across three boundaries:
-1. `tests/drm/nvidia_ioctl_abi.h` vs stock
-   `/usr/src/nvidia-580.178.04/nvidia-drm/nvidia-drm-ioctl.h`:
-   - Compiles two independent C probes with `gcc` against kernel UAPI `<drm/drm.h>`:
-     one including stock `nvidia-drm-ioctl.h` (`-DNV_LINUX`) and one compiling
-     the project ABI fixture in `tests/drm/nvidia_ioctl_abi.h`.
-   - Verifies all 24 `DRM_IOCTL_NVIDIA_*` ioctls (command indices `0x00`..`0x18`,
-     encoded `unsigned long` `_IO`/`_IOW`/`_IOWR` ioctl numbers, `sizeof`,
-     `_Alignof`, and `offsetof` + field `sizeof` for every field of every struct,
-     including nested helper structs and shared constants/enums), plus completeness
-     against stock headers and the native DRM ioctl descriptor table.
-2. `kernel-open/nvidia-modeset/nv_rs_kms_abi.h` vs stock
-   `/usr/src/nvidia-580.178.04/nvidia-modeset/nvkms-ioctl.h`:
-   - Verifies `NV_RS_NVKMS_IOCTL_MAGIC == NVKMS_IOCTL_MAGIC`,
-     `NV_RS_NVKMS_IOCTL_CMD == NVKMS_IOCTL_CMD`,
-     `NV_RS_NVKMS_IOCTL_IOWR == NVKMS_IOCTL_IOWR`,
-     `sizeof(struct nv_rs_nvkms_ioctl_params) == sizeof(struct NvKmsIoctlParams)`,
-     `_Alignof`, and `offsetof` + `sizeof` for `cmd`, `size`, and `address`.
-3. `kernel-open/nvidia-modeset/nv_rs_kms_abi.h` `struct nv_rs_kms_gpu_caps` vs
-   `src/nvidia/kernel/modeset_ffi.rs` `#[repr(C)] pub struct NvRsKmsGpuCaps`:
-   - Compiles both a C probe (`gcc`) including `nv_rs_kms_abi.h` and a Rust probe
-     (`rustc`) embedding the exact `NvRsKmsGpuCaps` definition extracted from
-     `src/nvidia/kernel/modeset_ffi.rs`.
-   - Verifies identical field list/order, `sizeof`, `alignof`, and every field's
-     exact `offsetof` and `sizeof`.
+Rust probes measure ioctl numbers, constants, sizes, alignment and field
+layouts using bindings generated independently from NVIDIA and nvdriver ABI
+headers. The report also checks the native DRM descriptor table and the
+actual Rust NvRsKmsGpuCaps definition against their ABI references.
 """
 from __future__ import annotations
 
@@ -38,6 +17,8 @@ import re
 import subprocess
 import sys
 import tempfile
+
+from rust_abi_probe import run_probe
 
 ROOT = Path(__file__).resolve().parents[1]
 STOCK_NVIDIA_SRC = Path(os.environ.get("STOCK_NVIDIA_SRC", "/usr/src/nvidia-580.178.04"))
@@ -236,6 +217,20 @@ DRM_CONSTANTS: tuple[str, ...] = (
 
 NVKMS_IOCTL_FIELDS: tuple[str, ...] = ("cmd", "size", "address")
 
+FIXTURE_PREAMBLE = """\
+#include <stdint.h>
+#include <stdbool.h>
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int32_t s32;
+#ifndef __aligned
+#define __aligned(x) __attribute__((__aligned__(x)))
+#endif
+struct page;
+"""
+
 
 def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -307,97 +302,112 @@ def extract_rust_struct_block(source_text: str, struct_name: str) -> tuple[str, 
     return m.group(0), fields
 
 
-def build_drm_probe_body() -> str:
-    """Emit C main() printing JSON for all 24 DRM ioctls, helper structs, and constants."""
-    lines = [
-        "int main(void) {",
-        '    printf("{\\n");',
-        '    printf("  \\"ioctls\\": {\\n");',
-    ]
-    for i, (suffix, _idx, struct_name, fields) in enumerate(DRM_IOCTL_SPECS):
-        comma = "," if i + 1 < len(DRM_IOCTL_SPECS) else ""
-        cmd_macro = f"DRM_NVIDIA_{suffix}"
-        ioctl_macro = f"DRM_IOCTL_NVIDIA_{suffix}"
-        lines.append(f'    printf("    \\"{suffix}\\": {{\\n");')
-        lines.append(
-            f'    printf("      \\"cmd_index\\": %lu,\\n", (unsigned long)({cmd_macro}));'
-        )
-        lines.append(
-            f'    printf("      \\"ioctl_nr\\": %lu,\\n", (unsigned long)({ioctl_macro}));'
-        )
-        if struct_name is None:
-            lines.append('    printf("      \\"struct_name\\": null,\\n");')
-            lines.append('    printf("      \\"struct_size\\": 0,\\n");')
-            lines.append('    printf("      \\"struct_align\\": 0,\\n");')
-            lines.append('    printf("      \\"fields\\": {}\\n");')
+def struct_measurements(structure, fields):
+    measurements = {}
+    for field in fields:
+        # Bindgen adds a suffix to C identifiers that are Rust keywords.
+        member = "type_" if field == "type" else field
+        measurements[field] = {
+            "offset": f"offset_of!({structure}, {member})",
+            "size": (f"field_size(|p: *const {structure}| "
+                     f"unsafe {{ addr_of!((*p).{member}) }})"),
+        }
+    return {
+        "struct_size": f"size_of::<{structure}>()",
+        "struct_align": f"align_of::<{structure}>()",
+        "fields": measurements,
+    }
+
+
+def expressions(measurements):
+    for value in measurements.values():
+        if isinstance(value, dict):
+            yield from expressions(value)
         else:
-            lines.append(f'    printf("      \\"struct_name\\": \\"{struct_name}\\",\\n");')
-            lines.append(
-                f'    printf("      \\"struct_size\\": %zu,\\n", sizeof(struct {struct_name}));'
-            )
-            lines.append(
-                f'    printf("      \\"struct_align\\": %zu,\\n", _Alignof(struct {struct_name}));'
-            )
-            lines.append('    printf("      \\"fields\\": {\\n");')
-            for j, field in enumerate(fields):
-                fcomma = "," if j + 1 < len(fields) else ""
-                lines.append(
-                    f'    printf("        \\"{field}\\": {{\\"offset\\": %zu, \\"size\\": %zu}}{fcomma}\\n", '
-                    f"offsetof(struct {struct_name}, {field}), "
-                    f"sizeof(((struct {struct_name} *)0)->{field}));"
-                )
-            lines.append('    printf("      }\\n");')
-        lines.append(f'    printf("    }}{comma}\\n");')
-
-    lines.append('    printf("  },\\n");')
-    lines.append('    printf("  \\"helper_structs\\": {\\n");')
-    for i, (struct_name, fields) in enumerate(DRM_HELPER_STRUCTS):
-        comma = "," if i + 1 < len(DRM_HELPER_STRUCTS) else ""
-        lines.append(f'    printf("    \\"{struct_name}\\": {{\\n");')
-        lines.append(
-            f'    printf("      \\"struct_size\\": %zu,\\n", sizeof(struct {struct_name}));'
-        )
-        lines.append(
-            f'    printf("      \\"struct_align\\": %zu,\\n", _Alignof(struct {struct_name}));'
-        )
-        lines.append('    printf("      \\"fields\\": {\\n");')
-        for j, field in enumerate(fields):
-            fcomma = "," if j + 1 < len(fields) else ""
-            lines.append(
-                f'    printf("        \\"{field}\\": {{\\"offset\\": %zu, \\"size\\": %zu}}{fcomma}\\n", '
-                f"offsetof(struct {struct_name}, {field}), "
-                f"sizeof(((struct {struct_name} *)0)->{field}));"
-            )
-        lines.append('    printf("      }\\n");')
-        lines.append(f'    printf("    }}{comma}\\n");')
-
-    lines.append('    printf("  },\\n");')
-    lines.append('    printf("  \\"constants\\": {\\n");')
-    for i, const in enumerate(DRM_CONSTANTS):
-        comma = "," if i + 1 < len(DRM_CONSTANTS) else ""
-        lines.append(
-            f'    printf("    \\"{const}\\": %lu{comma}\\n", (unsigned long)({const}));'
-        )
-    lines.append('    printf("  }\\n");')
-    lines.append('    printf("}\\n");')
-    lines.append("    return 0;")
-    lines.append("}")
-    return "\n".join(lines) + "\n"
+            yield value
 
 
-def compile_and_run_c(source: str, extra_args: list[str], label: str) -> dict:
-    with tempfile.TemporaryDirectory(prefix=f"nvrs-abi-{label}-") as td:
-        src_path = Path(td) / f"{label}.c"
-        exe_path = Path(td) / label
-        src_path.write_text(source, encoding="utf-8")
-        cmd = ["gcc", "-O2", "-Wall", "-Wextra", *extra_args, str(src_path), "-o", str(exe_path)]
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode != 0:
-            raise RuntimeError(
-                f"C probe '{label}' failed to compile:\nCMD: {' '.join(cmd)}\nSTDERR:\n{res.stderr}"
-            )
-        out = subprocess.check_output([str(exe_path)], text=True)
-        return json.loads(out)
+def read_measurements(measurements, values):
+    return {
+        key: read_measurements(value, values) if isinstance(value, dict) else int(next(values))
+        for key, value in measurements.items()
+    }
+
+
+def measurements_probe(measurements, *, headers, types, includes=(), constants=(),
+                       preamble="", clang_args=()):
+    program = [
+        "use std::{mem::{align_of, offset_of, size_of}, ptr::addr_of};",
+        "",
+        "fn field_size<S, F>(_: fn(*const S) -> *const F) -> usize { size_of::<F>() }",
+        "",
+        "fn main() {",
+    ]
+    program.extend(f'    println!("{{}}", {value});' for value in expressions(measurements))
+    program.append("}")
+    return dict(
+        headers=headers, types=types, includes=includes, constants=constants,
+        preamble=preamble, clang_args=clang_args, body="\n".join(program) + "\n",
+    )
+
+
+def measure(measurements, **kwargs):
+    out = run_probe(**measurements_probe(measurements, **kwargs))
+    values = iter(out.splitlines())
+    result = read_measurements(measurements, values)
+    if next(values, None) is not None:
+        raise ValueError("ABI probe returned extra measurements")
+    return result
+
+
+def drm_probe(header, *, stock):
+    constants = list(DRM_CONSTANTS)
+    structures = [structure for structure, _ in DRM_HELPER_STRUCTS]
+    ioctls = {}
+    for suffix, _, structure, fields in DRM_IOCTL_SPECS:
+        cmd, ioctl_nr = f"DRM_NVIDIA_{suffix}", f"DRM_IOCTL_NVIDIA_{suffix}"
+        constants.extend([cmd, ioctl_nr])
+        entry = {"cmd_index": f"NV_RS_ABI_{cmd} as u64", "ioctl_nr": f"NV_RS_ABI_{ioctl_nr} as u64"}
+        if structure is None:
+            entry.update(struct_size=0, struct_align=0, fields={})
+        else:
+            structures.append(structure)
+            entry.update(struct_measurements(structure, fields))
+        ioctls[suffix] = entry
+    measurements = {
+        "ioctls": ioctls,
+        "helper_structs": {
+            structure: struct_measurements(structure, fields)
+            for structure, fields in DRM_HELPER_STRUCTS
+        },
+        "constants": {name: f"NV_RS_ABI_{name} as u64" for name in DRM_CONSTANTS},
+    }
+    return measurements, dict(
+        headers=["stdint.h", header] if stock else ["drm/drm.h", header],
+        types=structures,
+        constants=constants,
+        preamble="" if stock else FIXTURE_PREAMBLE,
+        clang_args=["-DNV_LINUX"] if stock else [],
+    )
+
+
+def nvkms_probe(header, *, stock):
+    if stock:
+        structure = "NvKmsIoctlParams"
+        prefix = "NVKMS_IOCTL_"
+    else:
+        structure = "nv_rs_nvkms_ioctl_params"
+        prefix = "NV_RS_NVKMS_IOCTL_"
+    constants = dict(magic=prefix + "MAGIC", cmd=prefix + "CMD", ioctl_iowr=prefix + "IOWR")
+    measurements = {key: f"NV_RS_ABI_{name} as u64" for key, name in constants.items()}
+    measurements.update(struct_measurements(structure, NVKMS_IOCTL_FIELDS))
+    return measurements, dict(
+        headers=["stdint.h", "linux/ioctl.h", header] if stock else [header],
+        includes=[STOCK_COMMON_INC] if stock else [],
+        types=[structure],
+        constants=constants.values(),
+        preamble="" if stock else FIXTURE_PREAMBLE,
+    )
 
 
 def compile_and_run_rust(source: str, label: str) -> dict:
@@ -508,35 +518,10 @@ def verify_drm_ioctl_abi() -> dict:
                 }
             )
 
-    probe_body = build_drm_probe_body()
-    stock_probe_src = (
-        "#include <stdio.h>\n"
-        "#include <stdint.h>\n"
-        "#include <stddef.h>\n"
-        '#include "nvidia-drm-ioctl.h"\n\n'
-        + probe_body
-    )
-    rs_probe_src = (
-        "#include <stdio.h>\n"
-        "#include <stdint.h>\n"
-        "#include <stddef.h>\n"
-        "#include <drm/drm.h>\n\n"
-        "typedef uint8_t  u8;\n"
-        "typedef uint16_t u16;\n"
-        "typedef uint32_t u32;\n"
-        "typedef uint64_t u64;\n"
-        "typedef int32_t  s32;\n\n"
-        + rs_uapi_snippet
-        + "\n"
-        + probe_body
-    )
-
-    stock_data = compile_and_run_c(
-        stock_probe_src,
-        ["-DNV_LINUX", f"-I{STOCK_DRM_IOCTL_H.parent}"],
-        "stock_drm_ioctl",
-    )
-    rs_data = compile_and_run_c(rs_probe_src, [], "rs_drm_ioctl")
+    stock_measurements, stock_args = drm_probe(STOCK_DRM_IOCTL_H, stock=True)
+    fixture_measurements, fixture_args = drm_probe(RS_DRM_ABI_H, stock=False)
+    stock_data = measure(stock_measurements, **stock_args)
+    rs_data = measure(fixture_measurements, **fixture_args)
 
     diffs: list[dict] = list(completeness_diffs)
     ioctl_results: list[dict] = []
@@ -697,78 +682,10 @@ def verify_nvkms_ioctl_abi() -> dict:
             }
         )
 
-    stock_probe_src = """
-#include <stdio.h>
-#include <stdint.h>
-#include <stddef.h>
-#include <linux/ioctl.h>
-#include "nvkms-ioctl.h"
-
-int main(void) {
-    printf("{\\n");
-    printf("  \\"magic\\": %lu,\\n", (unsigned long)(NVKMS_IOCTL_MAGIC));
-    printf("  \\"cmd\\": %lu,\\n", (unsigned long)(NVKMS_IOCTL_CMD));
-    printf("  \\"ioctl_iowr\\": %lu,\\n", (unsigned long)(NVKMS_IOCTL_IOWR));
-    printf("  \\"struct_size\\": %zu,\\n", sizeof(struct NvKmsIoctlParams));
-    printf("  \\"struct_align\\": %zu,\\n", _Alignof(struct NvKmsIoctlParams));
-    printf("  \\"fields\\": {\\n");
-    printf("    \\"cmd\\": {\\"offset\\": %zu, \\"size\\": %zu},\\n",
-           offsetof(struct NvKmsIoctlParams, cmd), sizeof(((struct NvKmsIoctlParams *)0)->cmd));
-    printf("    \\"size\\": {\\"offset\\": %zu, \\"size\\": %zu},\\n",
-           offsetof(struct NvKmsIoctlParams, size), sizeof(((struct NvKmsIoctlParams *)0)->size));
-    printf("    \\"address\\": {\\"offset\\": %zu, \\"size\\": %zu}\\n",
-           offsetof(struct NvKmsIoctlParams, address), sizeof(((struct NvKmsIoctlParams *)0)->address));
-    printf("  }\\n");
-    printf("}\\n");
-    return 0;
-}
-"""
-    rs_probe_src = """
-#include <stdio.h>
-#include <stdint.h>
-#include <stddef.h>
-
-typedef uint8_t  u8;
-typedef uint16_t u16;
-typedef uint32_t u32;
-typedef uint64_t u64;
-typedef int32_t  s32;
-#ifndef __aligned
-#define __aligned(x) __attribute__((__aligned__(x)))
-#endif
-struct page;
-
-#include "nv_rs_kms_abi.h"
-
-int main(void) {
-    printf("{\\n");
-    printf("  \\"magic\\": %lu,\\n", (unsigned long)(NV_RS_NVKMS_IOCTL_MAGIC));
-    printf("  \\"cmd\\": %lu,\\n", (unsigned long)(NV_RS_NVKMS_IOCTL_CMD));
-    printf("  \\"ioctl_iowr\\": %lu,\\n", (unsigned long)(NV_RS_NVKMS_IOCTL_IOWR));
-    printf("  \\"struct_size\\": %zu,\\n", sizeof(struct nv_rs_nvkms_ioctl_params));
-    printf("  \\"struct_align\\": %zu,\\n", _Alignof(struct nv_rs_nvkms_ioctl_params));
-    printf("  \\"fields\\": {\\n");
-    printf("    \\"cmd\\": {\\"offset\\": %zu, \\"size\\": %zu},\\n",
-           offsetof(struct nv_rs_nvkms_ioctl_params, cmd), sizeof(((struct nv_rs_nvkms_ioctl_params *)0)->cmd));
-    printf("    \\"size\\": {\\"offset\\": %zu, \\"size\\": %zu},\\n",
-           offsetof(struct nv_rs_nvkms_ioctl_params, size), sizeof(((struct nv_rs_nvkms_ioctl_params *)0)->size));
-    printf("    \\"address\\": {\\"offset\\": %zu, \\"size\\": %zu}\\n",
-           offsetof(struct nv_rs_nvkms_ioctl_params, address), sizeof(((struct nv_rs_nvkms_ioctl_params *)0)->address));
-    printf("  }\\n");
-    printf("}\\n");
-    return 0;
-}
-"""
-    stock_data = compile_and_run_c(
-        stock_probe_src,
-        [f"-I{STOCK_NVKMS_IOCTL_H.parent}", f"-I{STOCK_COMMON_INC}"],
-        "stock_nvkms_ioctl",
-    )
-    rs_data = compile_and_run_c(
-        rs_probe_src,
-        [f"-I{RS_KMS_ABI_H.parent}"],
-        "rs_nvkms_ioctl",
-    )
+    stock_measurements, stock_args = nvkms_probe(STOCK_NVKMS_IOCTL_H, stock=True)
+    fixture_measurements, fixture_args = nvkms_probe(RS_KMS_ABI_H, stock=False)
+    stock_data = measure(stock_measurements, **stock_args)
+    rs_data = measure(fixture_measurements, **fixture_args)
 
     for key in ("magic", "cmd", "ioctl_iowr", "struct_size", "struct_align"):
         if stock_data[key] != rs_data[key]:
@@ -810,36 +727,10 @@ def verify_kms_gpu_caps_abi() -> dict:
             }
         )
 
-    # Build C probe against kernel-open/nvidia-modeset/nv_rs_kms_abi.h
-    c_lines = [
-        "#include <stdio.h>",
-        "#include <stdint.h>",
-        "#include <stddef.h>",
-        "typedef uint8_t  u8;",
-        "typedef uint16_t u16;",
-        "typedef uint32_t u32;",
-        "typedef uint64_t u64;",
-        "typedef int32_t  s32;",
-        "#ifndef __aligned",
-        "#define __aligned(x) __attribute__((__aligned__(x)))",
-        "#endif",
-        "struct page;",
-        '#include "nv_rs_kms_abi.h"',
-        "int main(void) {",
-        '    printf("{\\n");',
-        '    printf("  \\"struct_size\\": %zu,\\n", sizeof(struct nv_rs_kms_gpu_caps));',
-        '    printf("  \\"struct_align\\": %zu,\\n", _Alignof(struct nv_rs_kms_gpu_caps));',
-        '    printf("  \\"fields\\": {\\n");',
-    ]
-    for i, field in enumerate(c_fields):
-        comma = "," if i + 1 < len(c_fields) else ""
-        c_lines.append(
-            f'    printf("    \\"{field}\\": {{\\"offset\\": %zu, \\"size\\": %zu}}{comma}\\n", '
-            f"offsetof(struct nv_rs_kms_gpu_caps, {field}), "
-            f"sizeof(((struct nv_rs_kms_gpu_caps *)0)->{field}));"
-        )
-    c_lines.extend(['    printf("  }\\n");', '    printf("}\\n");', "    return 0;", "}"])
-    c_data = compile_and_run_c("\n".join(c_lines) + "\n", [f"-I{RS_KMS_ABI_H.parent}"], "c_gpu_caps")
+    c_data = measure(
+        struct_measurements("nv_rs_kms_gpu_caps", c_fields),
+        headers=[RS_KMS_ABI_H], types=["nv_rs_kms_gpu_caps"], preamble=FIXTURE_PREAMBLE,
+    )
 
     # Build Rust probe embedding the exact struct extracted from src/nvidia/kernel/modeset_ffi.rs
     r_lines = [
