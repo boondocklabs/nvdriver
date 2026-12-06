@@ -328,9 +328,9 @@ unsafe extern "C" fn nv_rs_pci_bar1_zero(raw: *mut c_void, offset: u64, bytes: u
         let mapped = unsafe { map_wc(pci.pdev, offset, bytes) }.cast::<u8>();
         if mapped.is_null() { return Err(ENOMEM); }
         unsafe {
-            for at in (0..bytes as usize).step_by(8) {
-                bindings::writeq(0, mapped.add(at).cast());
-            }
+            // Clear the write-combined window in bulk, as the kernel I/O API
+            // can choose the appropriate store sequence for the guest.
+            bindings::memset_io(mapped.cast(), 0, bytes as _);
             nv_rs_pci_context_wc_flush();
             bindings::readl(mapped.add((bytes as usize).wrapping_sub(4)).cast());
             bindings::iounmap(mapped.cast());

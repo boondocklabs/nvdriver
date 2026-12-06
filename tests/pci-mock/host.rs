@@ -438,6 +438,9 @@ pub(crate) mod bindings {
     pub unsafe fn pci_iomap_wc_range(_: *mut pci_dev, _: i32, _: u64, _: u64) -> Raw {
         unreachable!()
     }
+    pub unsafe fn memset_io(_: Raw, _: core::ffi::c_int, _: usize) {
+        unreachable!("the host fixture does not map BAR1 as write-combined memory")
+    }
     pub unsafe fn iounmap(_: Raw) {
         unreachable!()
     }
