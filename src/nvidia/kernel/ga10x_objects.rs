@@ -28,6 +28,9 @@ const MAX_CHAN: usize = 512;
 const MAX_SHARE: usize = 256;
 const MAX_VAS: usize = 256;
 const CHIDS: usize = 2048;
+#[path = "ga10x_scrub.rs"]
+pub(crate) mod scrub;
+
 const CHID_MIN: usize = 8;
 
 /// GR context buffers a channel group gets at its first GR object (PROMOTE_CTX MAIN, PM, PATCH).
@@ -2312,7 +2315,8 @@ pub(crate) fn release_all(g: &mut Ga10xGpu) {
         }
     }
     for i in 0..MAX_VAS {
-        if g.objs.vas[i].handle != 0 {
+        let vas = &g.objs.vas[i];
+        if vas.handle != 0 && !scrub::retains_vas(g, vas.client, vas.handle) {
             vas_release(g, i);
         }
     }

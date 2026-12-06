@@ -106,6 +106,7 @@ pub(crate) struct Ga10xGpu {
     pub golden_done: bool,
     /// A golden attempt whose client free failed: its temporaries, kept until a later free of that client succeeds.
     pub golden_held: GoldenTemps,
+    pub scrubber: crate::ga10x_objects::scrub::Scrubber,
     /// Runlist of each RM engine type (`NV2080_ENGINE_TYPE`: GR0 1, COPY0.. 9..), from GSP-RM's device info.
     pub runlist: [u8; 0x40],
     pub runlist_valid: [bool; 0x40],
@@ -1344,6 +1345,7 @@ impl Ga10xGpu {
     #[inline(never)]
     fn teardown(&mut self) -> (bool, u32) {
         crate::ga10x_events::stop(self);
+        let _ = crate::ga10x_objects::scrub::retire(self);
         crate::ga10x_objects::release_all(self);
         for i in [3usize, 4, 5, 6, 10, 11] {
             let (pa, sz) = (self.gr_global_pa[i], self.gr_global_size[i]);

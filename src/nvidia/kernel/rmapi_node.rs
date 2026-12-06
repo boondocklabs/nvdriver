@@ -3292,6 +3292,10 @@ pub(crate) unsafe fn modeset_vram_alloc(
             return -19; // -ENODEV
         }
         let node = &mut *node_ptr;
+        #[cfg(not(nv_rs_edu_guest))]
+        if !crate::gsp_route::recover_video_scrub(gpu_id) {
+            return -110; // -ETIMEDOUT
+        }
         let Some((heap_base, client_last, bar1_phys_base, bar1_mapped, is_turing_plus)) =
             modeset_vram_window(node, gpu_id)
         else {
