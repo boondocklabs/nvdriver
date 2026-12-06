@@ -634,17 +634,23 @@ class Executor:
         os.execvp(argv[0], argv)
 
 
-def run_real(config: Config) -> None:
+def run_real(config: Config, *, verbose: bool = False) -> None:
     if os.path.exists(config.workdir):
         if os.listdir(config.workdir):
             raise LauncherError("--workdir %s is not empty" % config.workdir)
     else:
         os.mkdir(config.workdir, 0o700)
     plan = build_plan(config, gather_host_facts(config))
-    sys.stderr.write(render_text(plan, dry_run=False))
-    if plan.problems:
-        raise LauncherError("refusing to run: " + "; ".join(plan.problems))
-    Executor(plan).run()
+    if verbose:
+        sys.stderr.write(render_text(plan, dry_run=False))
+    try:
+        if plan.problems:
+            raise LauncherError("refusing to run: " + "; ".join(plan.problems))
+        Executor(plan).run()
+    except (LauncherError, OSError):
+        if not verbose:
+            sys.stderr.write(render_text(plan, dry_run=False))
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -730,6 +736,8 @@ def build_parser() -> argparse.ArgumentParser:
                              "be openable by it")
     parser.add_argument("--strace-out", metavar="FILE",
                         help="wrap the command in strace -f (node-related syscalls) writing FILE")
+    parser.add_argument("-v", "--verbose", action="store_true",
+                        help="print the mount plan before executing the command")
     parser.add_argument("--dry-run", action="store_true",
                         help="print the plan and change nothing")
     parser.add_argument("--json", action="store_true", help="with --dry-run: print JSON")
@@ -753,7 +761,7 @@ def main(argv: Sequence[str]) -> int:
                                 "--dry-run to see the plan")
         config = make_config(args)
         if not args.dry_run:
-            run_real(config)
+            run_real(config, verbose=args.verbose)
             return 1  # not reached: the plan ends in exec
         plan = build_plan(config, gather_host_facts(config))
     except LauncherError as error:
