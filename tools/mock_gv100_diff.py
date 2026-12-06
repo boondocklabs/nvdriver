@@ -23,6 +23,7 @@ UVM_SRC = Path("/usr/src/nvidia-srv-580.178.04/nvidia-uvm")
 REPORT_OUT = ROOT / "reports/mock-gv100-diff.json"
 
 sys.path.insert(0, str(ROOT / "tools"))
+from check_uvm_ioctl_layout import layout as uvm_ioctl_layout, resolve_source_trees  # noqa: E402
 from rmapi_binary_emulator import Emulator  # noqa: E402
 
 
@@ -699,40 +700,26 @@ int main(void) {
 
 
 def check_uvm_ioctl_abi_c_parity() -> dict:
-    """Compile 580.178.04 uvm_ioctl.h and verify all 45 ROUTES (cmd, sizeof, offsetof(rmStatus)) against uvm/ioctl.rs."""
-    import re
+    """Check the public UVM route table against the NVIDIA 580.178.04 headers."""
     ioctl_rs = (ROOT / "src/nvidia/src/uvm/ioctl.rs").read_text()
+    public_table = re.search(r"pub const ROUTES: \[Route; 45\] = \[(.*?)\n\];", ioctl_rs, re.S)
+    if public_table is None:
+        raise ValueError("Could not find the public UVM route table")
     routes = re.findall(
         r'route\(\s*(0x[0-9a-fA-F]+),\s*"(UVM_[A-Z0-9_]+)",\s*(0x[0-9a-fA-F]+),\s*(0x[0-9a-fA-F]+),',
-        ioctl_rs,
+        public_table.group(1),
     )
     assert len(routes) == 45, f"expected 45 UVM routes, found {len(routes)}"
-    lines = [
-        "#include <stdio.h>",
-        "#include <stddef.h>",
-        '#include "nvtypes.h"',
-        '#include "uvm_linux_ioctl.h"',
-        '#include "uvm_ioctl.h"',
-        "int main(void) {",
-    ]
-    for _cmd, name, _sz, _off in routes:
-        params = f"{name}_PARAMS"
-        lines.append(
-            f'  printf("{name}=0x%x,%zu,%zu\\n", (unsigned){name}, sizeof({params}), offsetof({params}, rmStatus));'
-        )
-    lines.append("  return 0;\n}")
-    with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as f:
-        f.write("\n".join(lines))
-        src = f.name
-    exe = src + ".bin"
-    subprocess.run(
-        ["cc", "-I/usr/src/nvidia-srv-580.178.04/common/inc", "-I/usr/src/nvidia-srv-580.178.04/nvidia-uvm", src, "-o", exe],
-        check=True,
-    )
-    out = subprocess.check_output([exe], text=True)
-    Path(src).unlink(missing_ok=True)
-    Path(exe).unlink(missing_ok=True)
-    c_vals = dict(line.split("=", 1) for line in out.strip().splitlines())
+    trees = resolve_source_trees()
+    if not trees:
+        raise FileNotFoundError("Cannot locate NVIDIA 580.178.04 UVM sources. Set NV_RS_KERNEL_SRC.")
+    _, tree = trees[0]
+    measured = uvm_ioctl_layout(tree / "nvidia-uvm", tree / "common/inc")
+    c_vals = {}
+    for line in measured.splitlines():
+        if line.startswith("ioctl "):
+            _, cmd, name, size, status_offset, _, _ = line.split()
+            c_vals[name] = f"0x{cmd},{int(size, 16)},{int(status_offset, 16)}"
     diffs = []
     for cmd_s, name, sz_s, off_s in routes:
         rust_v = f"0x{int(cmd_s, 16):x},{int(sz_s, 16)},{int(off_s, 16)}"
