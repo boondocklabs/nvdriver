@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Compare unchanged shipped OS time conversion with the Linux adapter body."""
+"""Check the Linux adapter against the NVIDIA system-time conversion."""
+import argparse
 import hashlib
 import json
 import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 R = Path(__file__).resolve().parents[1]
@@ -62,52 +64,58 @@ SETUP = '''void fixture_set_time(int64_t seconds, long nanoseconds) {
 '''
 
 
-def main():
-    original = resolve_original_os_interface()
-    out = R / "target/system-time-source"
-    out.mkdir(parents=True, exist_ok=True)
-    c = out / "original.c"
-    obj = out / "original.o"
-    exe = out / "comparison"
-    c.write_text(
+def compile_reference(work, original):
+    source = work / "original.c"
+    obj = work / "original.o"
+    source.write_text(
         PROLOGUE
         + body(original.read_text(), "NV_STATUS NV_API_CALL os_get_system_time(")
         + "\n"
         + SETUP
     )
     subprocess.run(
-        ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-c", str(c), "-o", str(obj)],
+        ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-c", source, "-o", obj],
         check=True,
     )
+    return ["--cfg", "nv_rs_clock_reference_c", "-C", f"link-arg={obj}"]
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--reference-c", action="store_true", help="also run the original C conversion")
+    parser.add_argument("--report", type=Path, help="write a result and the source hashes to this path")
+    args = parser.parse_args(argv)
+    original = resolve_original_os_interface() if args.reference_c else None
     rustc = os.environ.get("RUSTC") or shutil.which("rustc") or Path.home() / ".cargo/bin/rustc"
-    subprocess.run(
-        [
-            str(rustc), "--edition=2024", "-D", "warnings",
-            "--check-cfg=cfg(nv_rs_clock_host)", "--cfg", "nv_rs_clock_host",
-            str(FIXTURE), "-C", f"link-arg={obj}", "-o", str(exe),
-        ],
-        check=True,
-        cwd=R,
-    )
-    cases = int(subprocess.check_output([str(exe)], text=True))
+    with tempfile.TemporaryDirectory(prefix="nv-rs-system-time-") as tmp:
+        work = Path(tmp)
+        exe = work / "comparison"
+        reference_flags = compile_reference(work, original) if original is not None else []
+        subprocess.run(
+            [
+                rustc, "--edition=2024", "-Dwarnings",
+                "--check-cfg=cfg(nv_rs_clock_host,nv_rs_clock_reference_c)", "--cfg", "nv_rs_clock_host",
+                *reference_flags, FIXTURE, "-o", exe,
+            ],
+            check=True,
+            cwd=R,
+        )
+        cases = int(subprocess.check_output([exe], text=True))
     if cases != 35:
         raise SystemExit(f"expected 35 system-time comparison cases, got {cases}")
-    report = {
-        "passed": True,
-        "cases": cases,
-        "source_sha256": {
-            str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in [original, REPLACEMENT]
-        },
-        "scope": (
-            "Unchanged original and native Rust adapter use the same scripted "
-            "ktime_get_real_ts64. Includes negative/wrapping seconds and microsecond truncation. "
-            "Does not compare simultaneous live wall-clock samples."
-        ),
-    }
-    report_path = R / "reports/system-time-source.json"
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(json.dumps(report, indent=2) + "\n")
-    print(cases, "original/adapter system-time conversion cases")
+    if args.report is not None:
+        sources = [REPLACEMENT, FIXTURE]
+        if original is not None:
+            sources.append(original)
+        report = {
+            "passed": True,
+            "cases": cases,
+            "original_c_checked": original is not None,
+            "source_sha256": {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in sources},
+        }
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(json.dumps(report, indent=2) + "\n")
+    print(cases, "system-time conversion cases")
 
 
 if __name__ == "__main__":

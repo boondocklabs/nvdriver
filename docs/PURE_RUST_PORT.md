@@ -678,9 +678,16 @@ original functions under `abi/mmu/` and checks the same vectors. The
 tool verifies the original source hashes in both modes. The files
 under `analysis/` preserve Linux source excerpts. The C snapshots
 under `reports/checkpoints/` record pre-migration implementations
-and test fixtures. Older host-time, timeout, and system-time
-validation targets also compile reference harnesses around NVIDIA C
-sources to compare with the Rust driver.
+and test fixtures.
+
+The offline gate also runs standalone Rust timing models against 400
+host delay and scheduling vectors, 2,304 GPU timeout vectors, and 512
+thread timeout vectors recorded from NVIDIA 580.178.04. The system-time
+fixture checks the native Rust adapter against the reference conversion
+in 35 cases, including wrapped seconds and fractional-microsecond
+truncation. The timing scripts accept `--reference-c` to recheck against
+the original NVIDIA sources. Acer verified the Rust checks in a
+Linux 7.3.4 KVM guest.
 
 ## RTX 2060 passthrough baseline
 

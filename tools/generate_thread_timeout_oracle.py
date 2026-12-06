@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Run unchanged exact-version public thread timeout policy against mocked services."""
+"""Verify pinned thread timeout vectors or regenerate them from NVIDIA C."""
 import argparse
 import hashlib
 import json
 import os
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -96,8 +97,19 @@ def main(argv=None) -> int:
         default=None,
         help="Path to open-gpu-kernel-modules-580.178.04 root or thread_state.c",
     )
-    parser.add_argument("--check", action="store_true")
+    parser.add_argument(
+        "--check", action="store_true",
+        help="verify the pinned vectors with Rust unless a C reference source is requested",
+    )
+    parser.add_argument("--reference-c", action="store_true",
+                        help="check the original NVIDIA C source instead of the standalone Rust oracle")
     args = parser.parse_args(argv)
+
+    if args.check and not args.reference_c and args.source is None:
+        return subprocess.run(
+            [sys.executable, ROOT / "tools/check_timing_oracles.py", "thread"],
+            cwd=ROOT,
+        ).returncode
 
     source = _discover_thread_state_source(args.source)
     if not source.is_file():

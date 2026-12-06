@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Compile unchanged exact installer Linux delay/schedule source with recorder primitives."""
+"""Verify pinned host delay and scheduling vectors or regenerate them from NVIDIA C."""
 import argparse
 import hashlib
 import json
 import os
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -96,8 +97,19 @@ def main(argv=None) -> int:
         default=None,
         help="Path to 580.178.04 extracted/installed kernel source tree",
     )
-    parser.add_argument("--check", action="store_true")
+    parser.add_argument(
+        "--check", action="store_true",
+        help="verify the pinned vectors with Rust unless a C reference source is requested",
+    )
+    parser.add_argument("--reference-c", action="store_true",
+                        help="check the original NVIDIA C source instead of the standalone Rust oracle")
     options = parser.parse_args(argv)
+
+    if options.check and not options.reference_c and options.source is None:
+        return subprocess.run(
+            [sys.executable, ROOT / "tools/check_timing_oracles.py", "host"],
+            cwd=ROOT,
+        ).returncode
 
     base = _discover_kernel_source(options.source)
     header = base / "common/inc/nv-time.h"

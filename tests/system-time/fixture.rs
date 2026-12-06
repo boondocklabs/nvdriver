@@ -5,6 +5,7 @@ mod clock;
 
 use core::ptr;
 
+#[cfg(nv_rs_clock_reference_c)]
 unsafe extern "C" {
     fn os_get_system_time(seconds: *mut u32, microseconds: *mut u32) -> u32;
     fn fixture_set_time(seconds: i64, nanoseconds: isize);
@@ -52,13 +53,20 @@ fn main() {
     for tv_sec in seconds {
         for tv_nsec in nanoseconds {
             bindings::NOW.set(bindings::timespec64 { tv_sec, tv_nsec });
-            let (mut stock_secs, mut stock_usecs, mut secs, mut usecs) = (0, 0, 0, 0);
-            unsafe {
-                fixture_set_time(tv_sec, tv_nsec);
-                assert_eq!(os_get_system_time(&mut stock_secs, &mut stock_usecs), 0);
-                clock::nv_rs_clock_system_time(&mut secs, &mut usecs);
+            // NVIDIA's reference narrows seconds to u32 and truncates fractional microseconds.
+            let expected = (tv_sec as u32, (tv_nsec / 1000) as u32);
+            #[cfg(nv_rs_clock_reference_c)]
+            {
+                let (mut stock_secs, mut stock_usecs) = (0, 0);
+                unsafe {
+                    fixture_set_time(tv_sec, tv_nsec);
+                    assert_eq!(os_get_system_time(&mut stock_secs, &mut stock_usecs), 0);
+                }
+                assert_eq!((stock_secs, stock_usecs), expected);
             }
-            assert_eq!((secs, usecs), (stock_secs, stock_usecs));
+            let (mut secs, mut usecs) = (0, 0);
+            unsafe { clock::nv_rs_clock_system_time(&mut secs, &mut usecs) };
+            assert_eq!((secs, usecs), expected);
             cases += 1;
         }
     }
