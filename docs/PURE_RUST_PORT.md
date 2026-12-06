@@ -555,6 +555,14 @@ preserves those checks and emits the raw trap used by the kernel. Linux
 behavior and all 82 export CRCs with `CONFIG_BUG=n`. The x86-64
 `CONFIG_BUG=y` regression also matched C.
 
+The freestanding bridges support classic export records that store
+absolute pointers on 64-bit kernels. Acer's Linux 5.15 test kernels
+used this layout on x86-64 and ARM64. The Rust modules matched the C
+modules' 82 export CRCs on each architecture. Versioned consumers
+exercised modeset callbacks and UVM deferred polling, and both bridges
+unloaded. The ARM64 enforcing CFI guest rejected both deliberate
+signature mismatches.
+
 Classic PREL32 kernels can trim the Rust bridges' unused exports.
 Both bridges follow Kbuild's autoksyms selection and emit the dependency
 markers that trigger a rebuild when it changes. For older kernels such as

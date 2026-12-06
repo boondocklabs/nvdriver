@@ -43,6 +43,7 @@ endif
 
 ifeq ($(nv_rs_bridge_modern_exports),)
 nv_rs_bridge_flags += --cfg nv_rs_bridge_classic_exports
+nv_rs_bridge_flags += $(if $(nv_rs_bridge_absolute_exports),--cfg nv_rs_bridge_absolute_exports)
 ifeq ($(CONFIG_TRIM_UNUSED_KSYMS),y)
 nv_rs_bridge_trim_exports := y
 nv_rs_bridge_flags += --cfg nv_rs_bridge_trim_exports

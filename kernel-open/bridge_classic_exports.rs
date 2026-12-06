@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Classic PREL32 ksymtab records shared by the compatibility bridges.
+//! Classic ksymtab records shared by the compatibility bridges.
 
 #[cfg(nv_rs_bridge_trim_exports)]
 include!(env!("NV_RS_BRIDGE_SELECTED_EXPORTS"));
@@ -41,10 +41,25 @@ macro_rules! export_classic_symbol {
                 ".pushsection \"___ksymtab+",
                 stringify!($name),
                 "\",\"a\"\n",
+                ".if {absolute}\n",
+                ".balign 8\n",
+                ".else\n",
                 ".balign 4\n",
+                ".endif\n",
                 "__ksymtab_",
                 stringify!($name),
                 ":\n",
+                ".if {absolute}\n",
+                ".quad ",
+                stringify!($name),
+                "\n",
+                ".quad __kstrtab_",
+                stringify!($name),
+                "\n",
+                ".quad __kstrtabns_",
+                stringify!($name),
+                "\n",
+                ".else\n",
                 ".long ",
                 stringify!($name),
                 " - .\n",
@@ -54,8 +69,11 @@ macro_rules! export_classic_symbol {
                 ".long __kstrtabns_",
                 stringify!($name),
                 " - .\n",
+                ".endif\n",
                 ".popsection\n",
-            ));
+            ),
+            absolute = const cfg!(nv_rs_bridge_absolute_exports) as u8,
+            );
         );
 
         // Older module loaders read the sorted CRC table emitted beside ksymtab.
