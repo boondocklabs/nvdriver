@@ -709,6 +709,11 @@ impl Ga10xGsp {
     /// The end of `kgspExecuteHsFalcon_TU102`: the mailboxes if given, `kflcnStartCpu_TU102`, then wait for HALTED.
     #[inline(never)]
     fn tu_start(&self, b: u32, which: u8, mbox: Option<(u32, u32)>) -> Result<(u32, u32), i32> {
+        self.tu_kick(b, mbox);
+        self.tu_wait(b, which, 2_000_000)
+    }
+
+    fn tu_kick(&self, b: u32, mbox: Option<(u32, u32)>) {
         if let Some((m0, m1)) = mbox {
             self.fwr(b, 0x040, m0);
             self.fwr(b, 0x044, m1);
@@ -718,7 +723,10 @@ impl Ga10xGsp {
         } else {
             self.fwr(b, 0x100, 2);
         }
-        let halted = poll_sleep(2_000_000, || self.frd(b, 0x100) & 0x10 != 0);
+    }
+
+    fn tu_wait(&self, b: u32, which: u8, timeout_us: u64) -> Result<(u32, u32), i32> {
+        let halted = poll_sleep(timeout_us, || self.frd(b, 0x100) & 0x10 != 0);
         let (m0, m1) = (self.frd(b, 0x040), self.frd(b, 0x044));
         self.note(
             HS_NAMES[usize::from(which.min(3))],
@@ -780,6 +788,11 @@ impl Ga10xGsp {
     /// system memory, the bootloader's code at the top of IMEM, BOOTVEC at its start tag; no mailboxes.
     #[inline(never)]
     fn tu_fwsec(&mut self, which: u8) -> Result<(u32, u32), i32> {
+        self.tu_prepare_fwsec(which)?;
+        self.tu_start(GSP, which, None)
+    }
+
+    fn tu_prepare_fwsec(&mut self, which: u8) -> Result<(), i32> {
         let f = self.fwsec2;
         let code = self.hs(which).buf.addr();
         let mut desc = [0u8; fw::BL_DMEM_DESC_BYTES];
@@ -799,7 +812,7 @@ impl Ga10xGsp {
         let bl = &FALCON_BL_TU102[..FALCON_BL_CODE_SIZE as usize];
         self.pio_imem(GSP, dst, bl, false, tag)?;
         self.fwr(GSP, 0x104, tag);
-        self.tu_start(GSP, which, None)
+        Ok(())
     }
 
     /// Picks the signature for this card's fuses and writes it into the image (once).
@@ -2246,6 +2259,26 @@ impl Ga10xGsp {
             // `_nv041327rm`: GA100 has no VBIOS FRTS carveout (`frts_size == 0`).
             return Ok(());
         }
+        self.prepare_frts()?;
+        let r = (|| -> Result<(), i32> {
+            let (m0, m1) = self.run(3, GSP, 0, None)?;
+            // the Turing FWSEC gets and returns no mailbox (kgspExecuteFwsec_TU102)
+            if !self.turing() && m0 != 0 {
+                self.error(
+                    b"fwsec-frts: mailbox (mbox0, mbox1)\0",
+                    u64::from(m0),
+                    u64::from(m1),
+                    0,
+                    0,
+                );
+                return Err(EIO);
+            }
+            Ok(())
+        })();
+        self.finish_frts(r)
+    }
+
+    fn prepare_frts(&mut self) -> Result<(), i32> {
         if (self.rd(0x1f_a828) >> 4) != 0 {
             self.error(
                 b"WPR2 already up: not running FWSEC-FRTS (lo, hi)\0",
@@ -2266,21 +2299,10 @@ impl Ga10xGsp {
             self.bus_master = true;
         }
         self.frts_started = true;
-        let r = (|| -> Result<(), i32> {
-            let (m0, m1) = self.run(3, GSP, 0, None)?;
-            // the Turing FWSEC gets and returns no mailbox (kgspExecuteFwsec_TU102)
-            if !self.turing() && m0 != 0 {
-                self.error(
-                    b"fwsec-frts: mailbox (mbox0, mbox1)\0",
-                    u64::from(m0),
-                    u64::from(m1),
-                    0,
-                    0,
-                );
-                return Err(EIO);
-            }
-            Ok(())
-        })();
+        Ok(())
+    }
+
+    fn finish_frts(&mut self, r: Result<(), i32>) -> Result<(), i32> {
         // a falcon that did not halt may still read the image: on failure it goes in free_all, after the reset
         if r.is_ok() {
             let (h, dma) = self.hs_and_dma(3);
@@ -2719,12 +2741,36 @@ impl Ga10xGsp {
         );
     }
 
+    /// Turing FRTS only depends on the VBIOS and the reserved FB range.
+    /// Prepare the GSP ELF and LibOS buffers while the Falcon runs FRTS.
+    #[inline(never)]
+    fn turing_load_with_frts(&mut self) -> Result<(), i32> {
+        self.prepare_frts()?;
+        self.tu_prepare_fwsec(3)?;
+        let deadline = now_ns() + 2_000_000_000;
+        self.tu_kick(GSP, None);
+        let host_result = self.gsprm_load().and_then(|()| self.libos_init());
+        // Always wait even when host preparation failed. Teardown may still
+        // need to undo the WPR state, and FRTS still owns its DMA buffer.
+        let left_us = deadline.saturating_sub(now_ns()) / 1000;
+        let falcon = self.tu_wait(GSP, 3, left_us).map(|_| ());
+        let frts_result = self.finish_frts(falcon);
+        host_result.and(frts_result)
+    }
+
     #[inline(never)]
     fn boot(&mut self) -> Result<(), i32> {
         self.program_sysmem_flush()?;
         self.bootloader_load()?;
-        self.gsprm_load()?;
-        self.libos_init()?;
+        let overlap_frts = self.turing()
+            && !unsafe { nv_rs_unlock_ada_tensor() }
+            && crate::adapter_start::effective_force_pcie_gen(self.pci) == 0;
+        if overlap_frts {
+            self.turing_load_with_frts()?;
+        } else {
+            self.gsprm_load()?;
+            self.libos_init()?;
+        }
         self.system_info()?;
         let boot_len = self.boot.backing.bytes;
         self.layout
@@ -2931,7 +2977,9 @@ impl Ga10xGsp {
             self.fwr(GSP, 0x080, 0);
         } else {
             self.run_ad10x_scrubber_if_needed()?;
-            self.fwsec_frts()?;
+            if !overlap_frts {
+                self.fwsec_frts()?;
+            }
             self.reset_riscv().map_err(|e| {
                 self.error(b"GSP reset into RISC-V\0", e as u64, 0, 0, 0);
                 e
