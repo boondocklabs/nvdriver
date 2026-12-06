@@ -35,6 +35,16 @@ unsafe extern "C" {
 static mut UVM_IFACE: UvmInterfaceRegistry = UvmInterfaceRegistry::new(false, false);
 static mut UVM_RUNLIST_SCRATCH: [(u16, u16, u64, u64); 32] = [(0, 0, 0, 0); 32];
 
+/// External UVM bridge handles do not retain the RM backing in this adapter.
+#[cfg(not(nv_rs_edu_guest))]
+static BRIDGE_USES_VRAM: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn bridge_uses_vram() -> bool {
+    BRIDGE_USES_VRAM.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 struct LockGuard;
 
 impl LockGuard {
@@ -1037,6 +1047,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_dup_memory(
                 let (kind, sysmem, dev_desc, contig, page_size, phys_addr, size, uuid) =
                     if let Some((is_video, mem_gpu_id, token_or_vram, sz, pte_kind, _)) = mem_lookup
                     {
+                        #[cfg(not(nv_rs_edu_guest))]
+                        if is_video {
+                            BRIDGE_USES_VRAM.store(true, core::sync::atomic::Ordering::Relaxed);
+                        }
                         let uuid = iface
                             .gpu_uuid_by_id(mem_gpu_id)
                             .or_else(|| iface.device_uuid(device))

@@ -6078,6 +6078,11 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn clear_released_video(&mut self, gpu: u32, offset: u64, bytes: u64) {
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::gsp_route::clear_released_video(gpu, offset, bytes);
+    }
+
     fn p2p_mailbox_setup(
         &mut self,
         gpu_a: u32,

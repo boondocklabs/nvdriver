@@ -91,6 +91,69 @@ pub const MAX_PUSH_BYTES: u64 = 4 * MAX_CHUNK_BYTES;
 /// Maximum dwords needed for any single push encoded by this module (<= 256 dwords = 1 KiB).
 pub const MAX_PUSH_DWORDS: usize = 256;
 
+/// Tracks ranges that finished clearing but have not been handed to a client.
+pub struct CleanVideoRanges {
+    ranges: [(u64, u64); 16],
+}
+
+impl CleanVideoRanges {
+    pub const fn new() -> Self {
+        Self {
+            ranges: [(0, 0); 16],
+        }
+    }
+
+    pub fn insert(&mut self, mut start: u64, mut end: u64) {
+        for range in &mut self.ranges {
+            if range.0 < range.1 && start <= range.1 && end >= range.0 {
+                start = start.min(range.0);
+                end = end.max(range.1);
+                *range = (0, 0);
+            }
+        }
+        self.insert_separate(start, end);
+    }
+
+    fn insert_separate(&mut self, start: u64, end: u64) {
+        if let Some(slot) = self.ranges.iter_mut().find(|r| r.0 == r.1) {
+            *slot = (start, end);
+        }
+    }
+
+    /// Remove every overlapping byte, returning whether the whole range was clear.
+    pub fn consume(&mut self, start: u64, end: u64) -> bool {
+        let mut covered = false;
+        let mut suffix = None;
+        for range in &mut self.ranges {
+            let (lo, hi) = *range;
+            if lo == hi || start >= hi || end <= lo {
+                continue;
+            }
+            covered |= lo <= start && end <= hi;
+            *range = if lo < start {
+                if end < hi {
+                    suffix = Some((end, hi));
+                }
+                (lo, start)
+            } else if end < hi {
+                (end, hi)
+            } else {
+                (0, 0)
+            };
+        }
+        if let Some((lo, hi)) = suffix {
+            self.insert_separate(lo, hi);
+        }
+        covered
+    }
+}
+
+impl Default for CleanVideoRanges {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Encodes a Type-1 incrementing method header (`UVM_METHOD_INC`, `uvm_push_macros.h:129-133`, `clb06f.h:193-208`).
 #[inline]
 pub const fn method_inc(subch: u32, method_byte_addr: u32, count: u32) -> u32 {
@@ -329,6 +392,19 @@ pub fn encode_memcopy_push(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clean_video_ranges_only_cover_released_bytes() {
+        let mut clean = super::CleanVideoRanges::new();
+        clean.insert(0x1000, 0x4000);
+        clean.insert(0x4000, 0x8000);
+        assert!(clean.consume(0x3000, 0x6000));
+        assert!(!clean.consume(0x2000, 0x4000));
+        assert!(clean.consume(0x1000, 0x2000));
+        assert!(clean.consume(0x6000, 0x7000));
+        assert!(!clean.consume(0x6000, 0x8000));
+        assert!(!clean.consume(0x7000, 0x8000));
+    }
+
     use super::*;
 
     #[test]

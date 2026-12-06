@@ -5847,6 +5847,21 @@ pub(crate) fn zero_video(gpu: u32, phys: u64, bytes: u64) -> Option<bool> {
     })
 }
 
+pub(crate) fn clear_released_video(gpu: u32, offset: u64, bytes: u64) {
+    if crate::uvm_interface_ffi::bridge_uses_vram() {
+        return;
+    }
+    if let Some(g) = ga10x::get(gpu) {
+        objs::scrub::clear_released(g, offset, bytes);
+    }
+}
+
+pub(crate) fn consume_clear_video(gpu: u32, offset: u64, bytes: u64) {
+    if let Some(g) = ga10x::get(gpu) {
+        let _ = objs::scrub::consume_clear(g, offset, bytes);
+    }
+}
+
 /// Modeset publishes its VRAM allocation without traversing the RM scrub path.
 pub(crate) fn consume_initial_video_clear(gpu: u32, offset: u64, bytes: u64) {
     if let Some(g) = ga10x::get(gpu) {

@@ -590,7 +590,17 @@ impl Ga10xMem {
     /// TLB invalidate of `pdb` (0 = every PDB).
     #[inline(never)]
     pub fn tlb_invalidate(&self, pdb: u64) -> Result<(), i32> {
-        let mut v = (1u32 << 31) | 1; // TRIGGER, ALL_VA
+        self.tlb_invalidate_with(pdb, 0)
+    }
+
+    /// Order GPU accesses to unmapped pages before releasing their backing.
+    pub fn tlb_invalidate_system(&self) -> Result<(), i32> {
+        self.tlb_invalidate_with(0, (1 << 6) | (1 << 7)) // SYS_MEMBAR, ACK_GLOBALLY
+    }
+
+    #[inline(never)]
+    fn tlb_invalidate_with(&self, pdb: u64, flags: u32) -> Result<(), i32> {
+        let mut v = (1u32 << 31) | 1 | flags; // TRIGGER, ALL_VA
         self.invalidate_wait()?;
         if pdb != 0 {
             // PDB ADDR 31:4 = address >> 12, aperture 1:1 = video memory; upper bits 19:0

@@ -7215,6 +7215,24 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         // A video memory object that still holds the USERD of a live channel: the frames
         // Freeing a USERD memory object immediately returns its frames to the allocator
         // (verified against the executed original in chan-channel-free line 38818).
+        let may_clear = self
+            .classes
+            .memory
+            .find(object.client, object.handle)
+            .is_some_and(|m| {
+                matches!(
+                    m.backing,
+                    Backing::Video {
+                        scatter_id: 0,
+                        bytes: 0x1_0000..=0x200_0000,
+                        ..
+                    }
+                ) && !m.duped
+                    && !self
+                        .classes
+                        .memory
+                        .has_dma_mapping(object.client, object.handle)
+            });
         let held_by_channel = self
             .classes
             .channels
@@ -7222,9 +7240,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         if let Some(memory) = self.classes.memory.remove(object.client, object.handle) {
             // The object's CPU mappings end with it, in the order they were made.
             let os = &mut *self.os;
+            let mut had_cpu_mapping = false;
             self.classes
                 .memory
                 .drop_mappings(object.client, object.handle, |mapping| {
+                    had_cpu_mapping = true;
                     match memory.backing {
                         Backing::System { pages, .. } => os.user_unmap(pages, mapping.address),
                         Backing::Video { .. } => {
@@ -7258,6 +7278,24 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     orphan.client = 0;
                     orphan.handle = 0;
                     let _ = self.classes.memory.insert(orphan);
+                }
+            }
+            if let Backing::Video {
+                offset,
+                bytes,
+                scatter_id: 0,
+                ..
+            } = memory.backing
+            {
+                if may_clear
+                    && !held_by_channel
+                    && !had_cpu_mapping
+                    && self
+                        .classes
+                        .memory
+                        .video_range_unoccupied(memory.gpu, offset, bytes)
+                {
+                    self.engine.clear_released_video(memory.gpu, offset, bytes);
                 }
             }
             let needs_release = !matches!(

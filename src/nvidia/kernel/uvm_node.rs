@@ -394,6 +394,38 @@ impl SysmemPageTree {
         self.write_pte_4k(va, mmu_v2::make_sked_reflected_pte())
     }
 
+    /// Turing's external unmap may only split at a boundary of the active
+    /// page size. Inspect the dual PDE when the boundary is not 2 MiB aligned.
+    fn external_unmap_boundary_valid(&self, boundary: u64) -> bool {
+        if boundary & (PAGE_2M - 1) == 0 {
+            return true;
+        }
+        let (i3, i2, i1, i0, _) = self.indices(boundary);
+        let p0 = self
+            .pde3(boundary)
+            .and_then(|p3| self.find_child(p3, i3))
+            .and_then(|p2| self.find_child(p2, i2))
+            .and_then(|p1| self.find_child(p1, i1));
+        let Some(p0) = p0 else {
+            return true;
+        };
+        if self.find_child(p0, i0).is_some() {
+            return true;
+        }
+        let parent_cpu = self.pages.as_slice()[p0].cpu;
+        let slot = usize::from(i0) * 16;
+        // SAFETY: the parent is a live coherent page, and its dual-PDE slot
+        // is aligned. The RM/UVM mutex excludes concurrent CPU writers.
+        let entry = unsafe {
+            parent_cpu
+                .cast::<u8>()
+                .add(slot)
+                .cast::<u64>()
+                .read_volatile()
+        };
+        entry & mmu_v2::PTE_VALID_TRUE == 0
+    }
+
     fn unmap_page_4k(&self, va: u64) {
         if !self.active {
             return;
@@ -459,6 +491,28 @@ fn v3_tables(_gpu_id: u32) -> bool {
 }
 
 static mut PAGE_TREES: KernelVec<SysmemPageTree> = KernelVec::new();
+
+#[cfg(not(nv_rs_edu_guest))]
+struct ExternalVideoPin {
+    backing: rmapi_node::DmabufPin,
+    fragments: usize,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+static mut EXTERNAL_VIDEO_PINS: KernelVec<Option<ExternalVideoPin>> = KernelVec::new();
+
+/// A failed invalidate can leave the GPU able to reach an unmapped backing.
+fn flush_external_tlb(gpu: u32, root: u64) -> Result<(), Unavailable> {
+    #[cfg(not(nv_rs_edu_guest))]
+    if let Some(owner) = crate::gsp_route::turing_gpu(gpu) {
+        return owner
+            .mem
+            .tlb_invalidate_system()
+            .map_err(|_| Unavailable("external TLB invalidate timed out"));
+    }
+    unsafe { rmapi_node::flush_gpu_tlb(gpu, root) };
+    Ok(())
+}
 
 /// Owner of a kept page tree or semaphore pool once its file is gone (`nv_rs_uvm_file_release`): no file has this
 /// address, so nothing a later file does finds or reuses them.
@@ -915,6 +969,59 @@ impl Backend for KernelUvmBackend {
         };
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    fn pin_external_video(&mut self, memory: &RmUserObject) -> Result<u32, NvStatus> {
+        let access = unsafe {
+            rmapi_node::uvm_may_use_rm_object(memory.control_fd, memory.client, memory.object)
+        };
+        if access != status::OK {
+            return Err(access);
+        }
+        let pins = unsafe { &mut *ptr::addr_of_mut!(EXTERNAL_VIDEO_PINS) };
+        let reusable = pins.iter().position(Option::is_none);
+        let index = reusable.unwrap_or(pins.len());
+        let handle = u32::try_from(index)
+            .ok()
+            .and_then(|v| v.checked_add(1))
+            .ok_or(status::NO_MEMORY)?;
+        let Some(backing) = (unsafe { rmapi_node::uvm_pin_video(memory.client, memory.object)? })
+        else {
+            return Ok(0);
+        };
+        if reusable.is_none() && pins.push(None).is_none() {
+            unsafe { rmapi_node::uvm_unpin_video(&backing) };
+            return Err(status::NO_MEMORY);
+        }
+        pins.as_mut_slice()[index] = Some(ExternalVideoPin {
+            backing,
+            fragments: 1,
+        });
+        Ok(handle)
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn retain_external_video_pin(&mut self, pin: u32) {
+        let pins = unsafe { &mut *ptr::addr_of_mut!(EXTERNAL_VIDEO_PINS) };
+        if let Some(Some(pin)) = pins.as_mut_slice().get_mut(pin.wrapping_sub(1) as usize) {
+            pin.fragments += 1;
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn release_external_video_pin(&mut self, pin: u32) {
+        let pins = unsafe { &mut *ptr::addr_of_mut!(EXTERNAL_VIDEO_PINS) };
+        let Some(slot) = pins.as_mut_slice().get_mut(pin.wrapping_sub(1) as usize) else {
+            return;
+        };
+        if let Some(pin) = slot {
+            pin.fragments -= 1;
+            if pin.fragments == 0 {
+                unsafe { rmapi_node::uvm_unpin_video(&pin.backing) };
+                *slot = None;
+            }
+        }
+    }
+
     fn map_external(
         &mut self,
         gpu_va_space: u64,
@@ -1096,7 +1203,7 @@ impl Backend for KernelUvmBackend {
             if let Err(st) = map_res {
                 if mapped_bytes > 0 {
                     tree.unmap_range(base, mapped_bytes);
-                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                    flush_external_tlb(tree.gpu_id, tree.root_phys)?;
                 }
                 return Ok(st);
             }
@@ -1148,6 +1255,13 @@ impl Backend for KernelUvmBackend {
         Ok(status::OK)
     }
 
+    fn external_unmap_boundary_valid(&mut self, gpu_va_space: u64, boundary: u64) -> bool {
+        find_tree(gpu_va_space).is_none_or(|tree| {
+            crate::gsp_route::turing_gpu(tree.gpu_id).is_none()
+                || tree.external_unmap_boundary_valid(boundary)
+        })
+    }
+
     fn unmap_external(
         &mut self,
         gpu_va_space: u64,
@@ -1156,7 +1270,7 @@ impl Backend for KernelUvmBackend {
     ) -> Result<(), Unavailable> {
         if let Some(tree) = find_tree(gpu_va_space) {
             tree.unmap_range(base, length);
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            flush_external_tlb(tree.gpu_id, tree.root_phys)?;
         }
         Ok(())
     }
@@ -2245,5 +2359,13 @@ pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
             }
         }
         trees.clear_and_free();
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let pins = &mut *ptr::addr_of_mut!(EXTERNAL_VIDEO_PINS);
+            for pin in pins.iter_mut().filter_map(Option::take) {
+                rmapi_node::uvm_unpin_video(&pin.backing);
+            }
+            pins.clear_and_free();
+        }
     }
 }

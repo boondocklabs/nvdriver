@@ -657,6 +657,52 @@ pub(crate) unsafe fn lookup_memory(
     }
 }
 
+/// Retain the video backing of a Turing UVM external allocation.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_pin_video(
+    client: u32,
+    handle: u32,
+) -> Result<Option<DmabufPin>, nv_rs_abi::NvStatus> {
+    use nv_rs_core::gpu::chip_arch::ArchFamily;
+    use nv_rs_core::rmapi::{memory::Backing, status};
+    unsafe {
+        let node = RMAPI_NODE_PTR.as_mut().ok_or(status::INVALID_STATE)?;
+        let object = node
+            .classes
+            .memory
+            .find(client, handle)
+            .ok_or(status::INVALID_ARGUMENT)?;
+        let Backing::Video {
+            offset,
+            bytes,
+            scatter_id,
+            ..
+        } = object.backing
+        else {
+            return Ok(None);
+        };
+        if crate::ga10x::get(object.gpu)
+            .is_none_or(|gpu| gpu.boot_id().arch_family() != Some(ArchFamily::Turing))
+        {
+            return Ok(None);
+        }
+        if !node.classes.memory.pin_export(object.gpu, object.backing) {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        Ok(Some(DmabufPin {
+            gpu: object.gpu,
+            scatter_id,
+            offset,
+            bytes,
+        }))
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_unpin_video(pin: &DmabufPin) {
+    unsafe { nv_rs_rmapi_dmabuf_unpin(RMAPI_NODE_PTR, pin) };
+}
+
 /// Returns `Entry::instance` for `(client, handle)` from `RMAPI_NODE_PTR` (e.g. display
 /// channel instance for `nvidia_rs_modeset.ko` `modeset_gsp_bind_ctxdma`).
 #[cfg(not(nv_rs_edu_guest))]
@@ -690,7 +736,11 @@ pub(crate) unsafe fn register_modeset_video_mem(
         if RMAPI_NODE_PTR.is_null() {
             return 0x56;
         }
+        if !crate::gsp_route::recover_video_scrub(gpu_id) {
+            return 0x65; // NV_ERR_TIMEOUT
+        }
         crate::gsp_route::consume_initial_video_clear(gpu_id, offset, bytes);
+        crate::gsp_route::consume_clear_video(gpu_id, offset, bytes);
         (&mut *RMAPI_NODE_PTR)
             .register_external_video_memory(client, device, handle, gpu_id, offset, bytes, pte_kind)
             .0
@@ -3359,6 +3409,9 @@ pub(crate) unsafe fn modeset_vram_alloc(
 
         #[cfg(not(nv_rs_edu_guest))]
         crate::gsp_route::consume_initial_video_clear(gpu_id, granted.offset, granted.size);
+
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::gsp_route::consume_clear_video(gpu_id, granted.offset, granted.size);
 
         let mut handle = 0u32;
         for _ in 0..64 {

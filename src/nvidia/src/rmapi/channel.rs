@@ -589,6 +589,9 @@ pub trait Engine {
         status::OK
     }
 
+    /// Allow a fully released contiguous range to be cleared before reuse.
+    fn clear_released_video(&mut self, _gpu: u32, _offset: u64, _bytes: u64) {}
+
     /// Programs the GV100 hardware PCIe P2P Mailbox (`NV50_P2P` `_nv049876rm` ->
     /// `kbusCreateP2PMappingForMailbox` `_nv039348rm` -> `_nv039581rm` ->
     /// `_nv018646rm` / `_nv018649rm` / `_nv039666rm`) between `gpu_a` and `gpu_b`.

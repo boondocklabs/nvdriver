@@ -2586,6 +2586,35 @@ impl<A: RmAlloc> Table<A> {
         self.video_cache_valid = true;
         Ok(())
     }
+    /// Check the current allocator view, including aliases and external pins.
+    pub fn video_range_unoccupied(&mut self, gpu: u32, offset: u64, bytes: u64) -> bool {
+        let Some(end) = offset.checked_add(bytes) else {
+            return false;
+        };
+        if bytes == 0 || self.ensure_video_cache(gpu).is_err() {
+            return false;
+        }
+        let occupied = &self.video_cache.as_slice()[..self.video_cache_len];
+        let next = occupied.partition_point(|e| e.last < offset);
+        occupied.get(next).is_none_or(|e| e.base >= end)
+    }
+
+    /// Whether the GPU still has a native DMA mapping of the object.
+    pub fn has_dma_mapping(&self, client: u32, handle: u32) -> bool {
+        if !self.dma_refs_disabled {
+            if let Some(count) = self
+                .obj_slot(client, handle)
+                .and_then(|slot| self.dma_refs.as_slice().get(slot))
+            {
+                return *count != 0;
+            }
+        }
+        self.dma_mappings
+            .iter()
+            .flatten()
+            .any(|map| map.client == client && (map.memory == handle || map.dma == handle))
+    }
+
     /// Allocates a video-memory extent (or scatter chain for non-contiguous requests) using
     /// the cached sorted merged occupied extents for `gpu`.
     pub fn video_alloc(

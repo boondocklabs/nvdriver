@@ -5,6 +5,16 @@
 use super::{fw, ga10x_gsp, put_memdesc, vas_kernel_side, vas_release, Ga10xGpu, CHID_MIN};
 use nv_rs_core::gpu::{chip_arch::ArchFamily, gv100_ce_scrub as ce};
 
+unsafe extern "C" {
+    fn nv_rs_ga10x_route_trace() -> bool;
+}
+
+fn trace(gpu: &Ga10xGpu, stage: &'static [u8], phys: u64, bytes: u64) {
+    if unsafe { nv_rs_ga10x_route_trace() } {
+        ga10x_gsp::note(gpu.pci, stage, phys, bytes, 0, 0);
+    }
+}
+
 const CLIENT: u32 = 0xc1e0_f002;
 const DEVICE: u32 = 0xcaf1_0000;
 const VAS: u32 = 0xcaf1_0001;
@@ -43,6 +53,8 @@ pub(crate) struct Scrubber {
     ready: bool,
     disabled: bool,
     pending: bool,
+    ahead: (u64, u64),
+    clean: ce::CleanVideoRanges,
 }
 
 fn check(gpu: &Ga10xGpu, stage: &'static [u8], status: u32) -> Result<(), i32> {
@@ -168,6 +180,12 @@ fn prepare(gpu: &mut Ga10xGpu) -> Result<(), i32> {
 
 #[inline(never)]
 fn submit(gpu: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i32> {
+    kick(gpu, phys, bytes)?;
+    wait(gpu)
+}
+
+#[inline(never)]
+fn kick(gpu: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i32> {
     let engine = super::nv2080_to_rm_engine_type(COPY_ENGINE).ok_or(ga10x_gsp::EINVAL)?;
     let scrub = &mut gpu.scrubber;
     let seq = scrub.sequence.wrapping_add(1);
@@ -210,10 +228,18 @@ fn submit(gpu: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i32> {
         DOORBELL,
         (u32::from(gpu.runlist[engine]) << 16) | scrub.chid,
     );
-    if !ga10x_gsp::poll_sleep(20_000, || gpu.mem.rd32(sem) == seq) {
+    Ok(())
+}
+
+fn completed(gpu: &Ga10xGpu) -> bool {
+    gpu.mem.rd32(gpu.scrubber.vid.wrapping_add(SEMAPHORE)) == gpu.scrubber.sequence
+}
+
+fn wait(gpu: &mut Ga10xGpu) -> Result<(), i32> {
+    if !ga10x_gsp::poll_sleep(20_000, || completed(gpu)) {
         return Err(ga10x_gsp::ETIMEDOUT);
     }
-    scrub.pending = false;
+    gpu.scrubber.pending = false;
     Ok(())
 }
 
@@ -222,6 +248,7 @@ fn submit(gpu: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i32> {
 pub(crate) fn retire(gpu: &mut Ga10xGpu) -> bool {
     gpu.scrubber.ready = false;
     gpu.scrubber.disabled = true;
+    gpu.scrubber.ahead = (0, 0);
     if gpu.scrubber.client {
         if gpu.rm_free(CLIENT, 0, CLIENT) != Ok(0) {
             return false;
@@ -258,7 +285,56 @@ pub(super) fn retains_vas(gpu: &Ga10xGpu, client: u32, handle: u32) -> bool {
 
 /// Allocation may publish VRAM only after an unresolved scrub is retired.
 pub(crate) fn recover(gpu: &mut Ga10xGpu) -> bool {
-    !gpu.scrubber.pending || retire(gpu)
+    if !gpu.scrubber.pending {
+        return true;
+    }
+    if gpu.scrubber.ahead.0 != gpu.scrubber.ahead.1 && wait(gpu).is_ok() {
+        finish_ahead(gpu);
+        return true;
+    }
+    retire(gpu)
+}
+
+fn finish_ahead(gpu: &mut Ga10xGpu) {
+    let (start, end) = gpu.scrubber.ahead;
+    gpu.scrubber.ahead = (0, 0);
+    gpu.scrubber.pending = false;
+    gpu.scrubber.clean.insert(start, end);
+}
+
+/// Preclear a fully released allocation if the private channel is available.
+/// Background clearing never starts a new private channel or waits in free.
+pub(crate) fn clear_released(gpu: &mut Ga10xGpu, phys: u64, bytes: u64) {
+    if !gpu.scrubber.ready
+        || !(0x1_0000..=0x200_0000).contains(&bytes)
+        || (phys | bytes) & (PAGE - 1) != 0
+    {
+        return;
+    }
+    let Some(end) = phys
+        .checked_add(bytes)
+        .filter(|&end| phys >= gpu.mem.info.heap_base && end - 1 <= gpu.mem.client_last)
+    else {
+        return;
+    };
+    if gpu.scrubber.pending {
+        if gpu.scrubber.ahead.0 == gpu.scrubber.ahead.1 || !completed(gpu) {
+            return;
+        }
+        finish_ahead(gpu);
+    }
+    if kick(gpu, phys, bytes).is_ok() {
+        gpu.scrubber.ahead = (phys, end);
+        trace(gpu, b"scrub: clearing released VRAM\0", phys, bytes);
+    }
+}
+
+/// Invalidate clean-cache entries before a VRAM allocation is published.
+pub(crate) fn consume_clear(gpu: &mut Ga10xGpu, phys: u64, bytes: u64) -> bool {
+    let Some(end) = phys.checked_add(bytes) else {
+        return false;
+    };
+    gpu.scrubber.ready && bytes != 0 && gpu.scrubber.clean.consume(phys, end)
 }
 
 /// Clear an initial segment of the client heap before exposing it, as PMA does
@@ -296,7 +372,12 @@ pub(crate) fn zero(gpu: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<bool, i3
     if !recover(gpu) {
         return Err(ga10x_gsp::ETIMEDOUT);
     }
-    if consume_initial_clear(gpu, phys, bytes) {
+    let initially_clean = consume_initial_clear(gpu, phys, bytes);
+    if consume_clear(gpu, phys, bytes) {
+        trace(gpu, b"scrub: reusing cleared VRAM\0", phys, bytes);
+        return Ok(true);
+    }
+    if initially_clean {
         return Ok(true);
     }
     if gpu.scrubber.disabled

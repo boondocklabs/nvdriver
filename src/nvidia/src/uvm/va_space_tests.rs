@@ -48,6 +48,8 @@ struct Mock {
     /// destroyed with the GPU VA space unless kept, with what unconfirmed stops made of it and
     /// the VA ranges mapped in it (external mappings and managed memory only).
     trees: Vec<MockTree>,
+    pin_video: bool,
+    video_pins: usize,
 }
 
 struct MockTree {
@@ -159,6 +161,19 @@ impl Backend for Mock {
     fn external_map_table_full(&mut self, gpu: u8) {
         self.log.push(format!("external map table full gpu={gpu}"));
     }
+    fn pin_external_video(&mut self, _: &RmUserObject) -> Result<u32, NvStatus> {
+        self.video_pins += usize::from(self.pin_video);
+        Ok(u32::from(self.pin_video))
+    }
+
+    fn retain_external_video_pin(&mut self, pin: u32) {
+        self.video_pins += usize::from(pin != 0);
+    }
+
+    fn release_external_video_pin(&mut self, pin: u32) {
+        self.video_pins -= usize::from(pin != 0);
+    }
+
     fn map_external(
         &mut self,
         token: u64,
@@ -4177,6 +4192,7 @@ fn external_object_finds_the_rm_memory_of_a_mapped_range() {
 #[test]
 fn external_object_follows_a_split_mapping() {
     let (mut file, mut mock) = ready();
+    mock.pin_video = true;
     let default = attributes(&UUID_A, [1, 0, 0, 0, 0]);
     let one = core::slice::from_ref(&default);
     assert_eq!(
@@ -4193,6 +4209,7 @@ fn external_object_follows_a_split_mapping() {
         map(&mut file, &mut mock, 0x2_0000_0000, 0x40_0000, one, 1),
         0
     );
+    assert_eq!(mock.video_pins, 1);
     // punch [+1 MiB, +2 MiB) out of the middle
     assert_eq!(
         call(
@@ -4222,6 +4239,25 @@ fn external_object_follows_a_split_mapping() {
         file.external_object(0x2_0030_0000, 0x1000),
         Some((0xc1d0_0001, 0x5c00_0052, 0x30_0000))
     );
+
+    assert_eq!(mock.video_pins, 2);
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNMAP_EXTERNAL,
+            &[
+                (0, &0x2_0000_0000u64.to_le_bytes()),
+                (8, &0x10_0000u64.to_le_bytes()),
+                (0x10, &UUID_A),
+            ],
+        )
+        .0,
+        0
+    );
+    assert_eq!(mock.video_pins, 1);
+    file.release(&mut mock).unwrap();
+    assert_eq!(mock.video_pins, 0);
 }
 
 /// The external mappings of `file`, checked: stored by `(gpu, start)` and disjoint on each GPU

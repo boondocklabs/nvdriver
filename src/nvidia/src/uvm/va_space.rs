@@ -279,8 +279,19 @@ pub trait Backend {
     /// memory a mapping in it reaches is not freed while the mapping is there. Not in stock
     /// (see `channel_stop`).
     fn keep_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable>;
+    /// Retain an external video's backing until its final mapping fragment is gone.
+    fn pin_external_video(&mut self, _memory: &RmUserObject) -> Result<u32, NvStatus> {
+        Ok(0)
+    }
+    fn retain_external_video_pin(&mut self, _pin: u32) {}
+    fn release_external_video_pin(&mut self, _pin: u32) {}
+
     /// The external map request needs a free bookkeeping slot on this GPU.
     fn external_map_table_full(&mut self, _gpu: u8) {}
+    /// Check that an external mapping can be split at the requested boundary.
+    fn external_unmap_boundary_valid(&mut self, _gpu_va_space: u64, _boundary: u64) -> bool {
+        true
+    }
     /// `uvm_map_external_allocation_on_gpu` after its two address checks and the removal
     /// of overlapping mappings: `DupMemory`, placement and size checks,
     /// `GetExternalAllocPtes`, page-table writes and the TLB invalidate.
@@ -531,6 +542,7 @@ pub struct Range {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ExternalMap {
     gpu: u8,
+    pin: u32,
     start: u64,
     end: u64,
     /// nvidia_rs: the RM memory object mapped here (`hClient`, `hMemory`) and the offset in it of `start`,
@@ -542,6 +554,7 @@ struct ExternalMap {
 
 const NO_MAP: ExternalMap = ExternalMap {
     gpu: 0,
+    pin: 0,
     start: 0,
     end: 0,
     client: 0,
@@ -757,6 +770,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     self.remove_maps(first, index);
                     return Err(error);
                 }
+                backend.release_external_video_pin(map.pin);
             }
         }
         self.remove_maps(first, last);
@@ -1483,8 +1497,17 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 result = status::NO_MEMORY;
                 break;
             }
+            let pin = match backend.pin_external_video(&memory) {
+                Ok(pin) => pin,
+                Err(error) => {
+                    result = error;
+                    break;
+                }
+            };
+            // An unavailable backend may have outstanding GPU work. Its pin stays held.
             result = backend.map_external(token, &memory, base, length, offset, &attributes)?;
             if result != status::OK {
+                backend.release_external_video_pin(pin);
                 break;
             }
             // `[base, end]` of this GPU is free now, so this keeps the order.
@@ -1498,6 +1521,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     client: memory.client,
                     object: memory.object,
                     offset,
+                    pin,
                 },
             );
             mapped |= 1 << gpu.id;
@@ -1575,12 +1599,19 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             return Ok(status::OK);
         }
         let head = self.maps[first];
+        let tail = self.maps[last - 1];
+        if (head.start < base && !backend.external_unmap_boundary_valid(token, base))
+            || (tail.end > end && !backend.external_unmap_boundary_valid(token, end + 1))
+        {
+            return Ok(status::INVALID_ADDRESS);
+        }
         if head.start < base && head.end > end {
             // Hole punched in the middle: keep [head.start, base - 1] and [end + 1, head.end].
             if self.map_count == R {
                 return Ok(status::NO_MEMORY);
             }
             backend.unmap_external(token, base, end - base + 1)?;
+            backend.retain_external_video_pin(head.pin);
             self.maps[first].end = base - 1;
             self.insert_map(
                 first + 1,
@@ -1601,7 +1632,6 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             whole += 1;
         }
         // Mappings fully covered by [base, end], then a tail that runs past `end`.
-        let tail = self.maps[last - 1];
         let trim_tail = tail.end > end && last > whole;
         self.unmap_maps_within(backend, gpu_id, Some(token), base, end)?;
         if trim_tail {
