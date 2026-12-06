@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: MIT
+
+//! Standalone NVKMS indexed and explicit mode validation for the 580 ABI.
+
+use super::{check, permissions, queries, File, Request, Status, EINVAL, ENOMEM, EOPNOTSUPP};
+use core::{
+    fmt::{self, Write},
+    mem::{offset_of, size_of},
+};
+use kernel::{
+    alloc::{flags::GFP_KERNEL, KBox},
+    transmute::{AsBytes, FromBytes},
+};
+
+#[path = "../../src/nvidia/src/nvkms/mode_timing.rs"]
+mod timing;
+use timing::{
+    NvkmsModeTiming, MAX_DISPLAY_HEIGHT, MAX_DISPLAY_WIDTH, MAX_PIXEL_CLOCK_KHZ,
+    MODE_FLAG_INTERLACE, MODE_FLAG_NHSYNC, MODE_FLAG_NVSYNC, MODE_FLAG_PHSYNC, MODE_FLAG_PVSYNC,
+};
+
+unsafe extern "C" {
+    fn nv_rs_nvkms_validate_set_mode(address: u64, size: u32, device: u32, displays: u32) -> i32;
+    fn nv_rs_nvkms_validate_mode_index(
+        address: u64,
+        size: u32,
+        device: u32,
+        display: u32,
+        dpy: u32,
+    ) -> i32;
+    fn nv_rs_nvkms_validate_mode(
+        address: u64,
+        size: u32,
+        device: u32,
+        display: u32,
+        dpy: u32,
+    ) -> i32;
+    fn nv_rs_nvkms_mode_from_edid(
+        edid: *const u8,
+        len: u32,
+        index: u32,
+        timing: *mut NvkmsModeTiming,
+    ) -> i32;
+    fn nv_rs_nvkms_mode_validate(
+        timing: *const NvkmsModeTiming,
+        width: u32,
+        height: u32,
+        clock: u32,
+    ) -> i32;
+}
+
+#[repr(C)]
+struct SyncRanges {
+    _flags: u32,
+    count: u32,
+    bounds: [[u32; 2]; 8],
+}
+
+impl SyncRanges {
+    fn allows(&self, frequency: u64) -> bool {
+        let Some(bounds) = self.bounds.get(..self.count as usize) else {
+            return false;
+        };
+        bounds.is_empty()
+            || bounds
+                .iter()
+                .any(|&[high, low]| frequency >= u64::from(low) && frequency <= u64::from(high))
+    }
+}
+
+#[repr(C)]
+struct Validation {
+    _flags: u32,
+    stereo: u32,
+    _reserved: u32,
+    _ignore_edid: u32,
+    horizontal: SyncRanges,
+    vertical: SyncRanges,
+    dsc: u32,
+    dsc_bpp_x16: u32,
+    _tail: [u32; 2],
+}
+
+impl Validation {
+    fn accepts(&self, mode: &NvkmsModeTiming) -> bool {
+        if self.stereo != 0
+            || self.dsc > 2
+            || (self.dsc_bpp_x16 != 0 && !(128..=512).contains(&self.dsc_bpp_x16))
+            || unsafe {
+                nv_rs_nvkms_mode_validate(
+                    mode,
+                    MAX_DISPLAY_WIDTH,
+                    MAX_DISPLAY_HEIGHT,
+                    MAX_PIXEL_CLOCK_KHZ,
+                )
+            } != 0
+        {
+            return false;
+        }
+        // Timing validation above established ordered, nonzero totals.
+        let clock_hz = u64::from(mode.pixel_clock_khz) * 1000;
+        let htotal = u64::from(mode.htotal);
+        let pixels = htotal * u64::from(mode.vtotal);
+        let fields = if mode.flags & MODE_FLAG_INTERLACE == 0 {
+            1
+        } else {
+            2
+        };
+        let (Some(horizontal_hz), Some(vertical_mhz)) = (
+            clock_hz.checked_div(htotal),
+            (clock_hz * 1000 * fields + pixels / 2).checked_div(pixels),
+        ) else {
+            return false;
+        };
+        self.horizontal.allows(horizontal_hz) && self.vertical.allows(vertical_mhz)
+    }
+}
+
+// NvModeTimings stores native-endian pixel Hz and 16-bit raster fields.
+// Both raster axes have a fifth field that the C handler ignores.
+#[repr(C)]
+#[derive(Default)]
+struct StockTiming {
+    clock_hz: u64,
+    refresh_mhz: u32,
+    horizontal: [u16; 5],
+    vertical: [u16; 5],
+    properties: [u8; 16],
+}
+
+// SAFETY: All bytes are covered by integer scalars or arrays.
+unsafe impl AsBytes for StockTiming {}
+
+const FLAGS: [(usize, u32); 5] = [
+    (2, MODE_FLAG_INTERLACE),
+    (4, MODE_FLAG_PHSYNC),
+    (5, MODE_FLAG_NHSYNC),
+    (6, MODE_FLAG_PVSYNC),
+    (7, MODE_FLAG_NVSYNC),
+];
+
+impl StockTiming {
+    fn encode(mode: &NvkmsModeTiming) -> Self {
+        let mut wire = Self {
+            clock_hz: u64::from(mode.pixel_clock_khz) * 1000,
+            refresh_mhz: mode.refresh_mhz,
+            horizontal: [
+                mode.hdisplay as u16,
+                mode.hsync_start as u16,
+                mode.hsync_end as u16,
+                mode.htotal as u16,
+                0,
+            ],
+            vertical: [
+                mode.vdisplay as u16,
+                mode.vsync_start as u16,
+                mode.vsync_end as u16,
+                mode.vtotal as u16,
+                0,
+            ],
+            ..Self::default()
+        };
+        for (index, flag) in FLAGS {
+            wire.properties[index] = u8::from(mode.flags & flag != 0);
+        }
+        wire
+    }
+
+    fn decode(&self) -> NvkmsModeTiming {
+        let clock = self.clock_hz / 1000;
+        let pixel_clock_khz = if clock <= u64::from(MAX_PIXEL_CLOCK_KHZ) {
+            clock as u32
+        } else {
+            0
+        };
+        let [hdisplay, hsync_start, hsync_end, htotal, _] = self.horizontal.map(u32::from);
+        let [vdisplay, vsync_start, vsync_end, vtotal, _] = self.vertical.map(u32::from);
+        let flags = FLAGS.iter().fold(0, |flags, &(index, bit)| {
+            if self.properties[index] != 0 {
+                flags | bit
+            } else {
+                flags
+            }
+        });
+        NvkmsModeTiming {
+            pixel_clock_khz,
+            hdisplay,
+            hsync_start,
+            hsync_end,
+            htotal,
+            vdisplay,
+            vsync_start,
+            vsync_end,
+            vtotal,
+            flags,
+            refresh_mhz: self.refresh_mhz,
+            ..NvkmsModeTiming::default()
+        }
+    }
+}
+
+#[repr(C)]
+struct IndexRequest {
+    ids: [u32; 3],
+    validation: Validation,
+    index: u32,
+    _tail: [u32; 4],
+}
+
+// SAFETY: Every field consists of integers with no invalid bit patterns.
+unsafe impl FromBytes for IndexRequest {}
+
+#[repr(C)]
+struct TimingRequest {
+    ids: [u32; 3],
+    validation: Validation,
+    _padding: u32,
+    timing: StockTiming,
+    _name: [u8; 32],
+    _tail: [u8; 16],
+}
+
+// SAFETY: Every field consists of integers with no invalid bit patterns.
+unsafe impl FromBytes for TimingRequest {}
+
+const _: () = {
+    assert!(size_of::<SyncRanges>() == 72);
+    assert!(size_of::<Validation>() == 176);
+    assert!(offset_of!(Validation, horizontal) == 16);
+    assert!(offset_of!(Validation, vertical) == 88);
+    assert!(offset_of!(Validation, dsc) == 160);
+    assert!(size_of::<StockTiming>() == 48);
+    assert!(offset_of!(StockTiming, vertical) == 22);
+    assert!(offset_of!(StockTiming, properties) == 32);
+    assert!(size_of::<IndexRequest>() == 208);
+    assert!(offset_of!(IndexRequest, index) == 188);
+    assert!(size_of::<TimingRequest>() == 288);
+    assert!(offset_of!(TimingRequest, timing) == 192);
+};
+
+struct CText<'a>(&'a mut [u8]);
+
+impl Write for CText<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        // The reply is zeroed. Reserve the last byte for the C terminator.
+        if text.len() >= self.0.len() {
+            return Err(fmt::Error);
+        }
+        let (dst, rest) = core::mem::take(&mut self.0).split_at_mut(text.len());
+        dst.copy_from_slice(text.as_bytes());
+        self.0 = rest;
+        Ok(())
+    }
+}
+
+fn index(file: &File, request: &Request) -> Status {
+    const REPLY_SIZE: usize = 512;
+    request.exact((size_of::<IndexRequest>() + REPLY_SIZE) as u32)?;
+    let data = request.read::<IndexRequest>()?;
+    let [device, display, dpy] = data.ids;
+    check(unsafe {
+        nv_rs_nvkms_validate_mode_index(request.address, request.size, device, display, dpy)
+    })?;
+    let pin = file.with_state(|state| {
+        let display = queries::display_slot(state, device, display)?;
+        Ok::<_, i32>(unsafe { queries::EdidDevice::retain(display) })
+    })?;
+
+    let mut edid = KBox::<[u8; queries::EDID_CAPACITY]>::zeroed(GFP_KERNEL).map_err(|_| ENOMEM)?;
+    let mut reply = KBox::<[u8; REPLY_SIZE]>::zeroed(GFP_KERNEL).map_err(|_| ENOMEM)?;
+    let len = pin.map_or(0, |device| device.read(dpy, &mut edid[..]));
+    let mut mode = NvkmsModeTiming::default();
+    if unsafe { nv_rs_nvkms_mode_from_edid(edid.as_ptr(), len, data.index, &mut mode) } != 0 {
+        reply[0] = 1; // End of the list.
+    } else if data.validation.accepts(&mode) {
+        reply[1] = 1;
+        reply[8..56].copy_from_slice(StockTiming::encode(&mode).as_bytes());
+        let _ = write!(
+            CText(&mut reply[56..88]),
+            "{}x{}",
+            mode.hdisplay,
+            mode.vdisplay
+        );
+        reply[236] = u8::from(mode.preferred != 0);
+        let _ = write!(
+            CText(&mut reply[237..301]),
+            "{}x{}@{}.{:03}Hz",
+            mode.hdisplay,
+            mode.vdisplay,
+            mode.refresh_mhz / 1000,
+            mode.refresh_mhz % 1000,
+        );
+        reply[304..308].copy_from_slice(&1_u32.to_ne_bytes()); // EDID source.
+    }
+    request.write(size_of::<IndexRequest>(), &*reply)
+}
+
+fn explicit(file: &File, request: &Request) -> Status {
+    const REPLY_SIZE: usize = 352;
+    request.exact((size_of::<TimingRequest>() + REPLY_SIZE) as u32)?;
+    let data = request.read::<TimingRequest>()?;
+    let [device, display, dpy] = data.ids;
+    check(unsafe {
+        nv_rs_nvkms_validate_mode(request.address, request.size, device, display, dpy)
+    })?;
+    file.with_state(|state| queries::display_slot(state, device, display))?;
+    let mut reply = KBox::<[u8; REPLY_SIZE]>::zeroed(GFP_KERNEL).map_err(|_| ENOMEM)?;
+    reply[0] = u8::from(data.validation.accepts(&data.timing.decode()));
+    request.write(size_of::<TimingRequest>(), &*reply)
+}
+
+fn set_mode(file: &File, request: &Request) -> Status {
+    request.exact(171_936)?;
+    let [device, _commit, displays] = request.read::<[u32; 3]>()?;
+    check(unsafe {
+        nv_rs_nvkms_validate_set_mode(request.address, request.size, device, displays)
+    })?;
+    permissions::require_modeset(file, device)?;
+    // The per-display mode request ABI still needs a commit implementation.
+    Err(EOPNOTSUPP)
+}
+
+pub(super) fn ioctl(file: &File, request: &Request) -> Status {
+    match request.command {
+        7 => index(file, request),
+        8 => explicit(file, request),
+        9 => set_mode(file, request),
+        _ => Err(EINVAL),
+    }
+}

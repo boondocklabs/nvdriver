@@ -40,7 +40,17 @@ EDID overrides, invalid EDIDs, and disconnected replies. The original
 handlers are in `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` at
 `c777e5cc`.
 
-The remaining Stage 2 port includes NVKMS mode validation, modeset and
+Standalone NVKMS commands 7 and 8 now enumerate EDID timings and validate
+explicit timings through `kernel-open/nvidia-modeset/nvkms_modes_native.rs`.
+They apply the 580 sync, stereo and DSC constraints and return native 580
+timing replies. A standalone comparison matched the upstream C constraint
+checks and timing bytes across 8,192 synthetic modes. The desktop guest
+checks indexed and explicit validation, rejected constraints, end-of-list
+and reply faults. SET_MODE checks owner
+and delegated permissions before returning `EOPNOTSUPP` for an authorized
+request, matching the C handler's current behavior.
+
+The remaining Stage 2 port includes NVKMS mode commits, flips and other
 control handlers in `kernel-open/nvidia-modeset/`, the DRM modifier, dma-buf,
 CRC and atomic changes in `kernel-open/nvidia-drm/`, and extended
 coverage in `tools/desktop_drm_smoke.rs`. The corresponding C changes are

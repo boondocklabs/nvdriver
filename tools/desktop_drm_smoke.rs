@@ -58,6 +58,7 @@ struct Report {
     nvkms_permissions: bool,
     nvkms_events: bool,
     nvkms_connector_queries: bool,
+    nvkms_modes: bool,
     drm_permissions: bool,
     driver_name: Vec<u8>,
     modeset_path: Vec<u8>,
@@ -74,7 +75,7 @@ struct Report {
 }
 
 impl Report {
-    fn checks(&self) -> [(&'static str, bool); 20] {
+    fn checks(&self) -> [(&'static str, bool); 21] {
         [
             ("open_drm", self.open_drm),
             ("version", self.version),
@@ -95,6 +96,7 @@ impl Report {
             ("nvkms_permissions", self.nvkms_permissions),
             ("nvkms_events", self.nvkms_events),
             ("nvkms_connector_queries", self.nvkms_connector_queries),
+            ("nvkms_modes", self.nvkms_modes),
             ("drm_permissions", self.drm_permissions),
         ]
     }
@@ -839,6 +841,7 @@ fn readonly_nvkms_ioctl(fd: RawFd, cmd: u32, payload: &[u32]) -> Option<io::Resu
 fn check_nvkms_permissions(owner: RawFd, path: &Path, gpu: u32, device: u32) -> Option<()> {
     const EPERM: i32 = 1;
     const EFAULT: i32 = 14;
+    const EOPNOTSUPP: i32 = 95;
     const MODESET: u32 = 2;
     const SUB_OWNER: u32 = 3;
     fn denied(result: io::Result<()>, errno: i32) -> Option<()> {
@@ -857,6 +860,21 @@ fn check_nvkms_permissions(owner: RawFd, path: &Path, gpu: u32, device: u32) -> 
         payload
     }
 
+    let mut set_mode = vec![0_u32; 171_936 / 4];
+    set_mode[2] = 1;
+    let mut check_set_mode = |fd, device, commit, expected| {
+        set_mode[0] = device;
+        set_mode[1] = commit;
+        denied(
+            nvkms_raw(
+                fd,
+                9,
+                set_mode.as_mut_ptr().cast(),
+                size_of_val(&set_mode[..]),
+            ),
+            expected,
+        )
+    };
     let peer_file = open_device(path)?;
     let peer = peer_file.as_raw_fd();
     let peer_device = allocate_modeset_device(peer, gpu)?.handle;
@@ -864,7 +882,10 @@ fn check_nvkms_permissions(owner: RawFd, path: &Path, gpu: u32, device: u32) -> 
     let grant = grant_file.as_raw_fd();
     let mut payload = grant_payload(grant, peer_device, SUB_OWNER);
     denied(nvkms(peer, 40, &mut payload), EPERM)?;
+    check_set_mode(peer, peer_device, 0, EPERM)?;
     nvkms(owner, 38, &mut [device, 0]).ok()?;
+    check_set_mode(owner, device, 0, EOPNOTSUPP)?;
+    check_set_mode(owner, device, 1, EOPNOTSUPP)?;
 
     payload[1] = device;
     denied(readonly_nvkms_ioctl(owner, 40, &payload)?, EFAULT)?;
@@ -878,6 +899,7 @@ fn check_nvkms_permissions(owner: RawFd, path: &Path, gpu: u32, device: u32) -> 
     require(acquisition[1] == peer_device && acquisition[2] == SUB_OWNER)?;
     require(acquisition[3] == payload[3] && acquisition[4..].iter().all(|word| *word == 0))?;
     denied(nvkms(peer, 41, &mut acquisition), EINVAL as i32)?;
+    check_set_mode(peer, peer_device, 1, EOPNOTSUPP)?;
 
     let delegate_file = open_device(path)?;
     let delegate = delegate_file.as_raw_fd();
@@ -893,6 +915,7 @@ fn check_nvkms_permissions(owner: RawFd, path: &Path, gpu: u32, device: u32) -> 
     revoke[35] = u32::MAX;
     nvkms(owner, 42, &mut revoke).ok()?;
     require(revoke[35] == 0)?;
+    check_set_mode(peer, peer_device, 1, EPERM)?;
     let next_file = open_device(path)?;
     let next = next_file.as_raw_fd();
     denied(
@@ -994,6 +1017,124 @@ fn check_nvkms_connector_queries(fd: RawFd, device: &ModesetDevice) -> Option<()
     require(nvkms(fd, 5, &mut static_data).err()?.raw_os_error() == Some(EINVAL as i32))
 }
 
+fn check_nvkms_modes(fd: RawFd, device: &ModesetDevice) -> Option<()> {
+    const INDEX_REPLY: usize = 208;
+    const MODE_REPLY: usize = 288;
+    const TIMING: usize = 192;
+    const EFAULT: i32 = 14;
+    fn put_u32(buf: &mut [u8], at: usize, value: u32) {
+        buf[at..at + 4].copy_from_slice(&value.to_ne_bytes());
+    }
+    fn read_u16(buf: &[u8], at: usize) -> u16 {
+        u16::from_ne_bytes(buf[at..at + 2].try_into().expect("u16 field"))
+    }
+    fn read_u64(buf: &[u8], at: usize) -> u64 {
+        u64::from_ne_bytes(buf[at..at + 8].try_into().expect("u64 field"))
+    }
+    fn check_explicit(fd: RawFd, request: &mut [u8; 640], valid: u8) -> Option<()> {
+        request[MODE_REPLY..].fill(0xff);
+        nvkms(fd, 8, request).ok()?;
+        require(request[MODE_REPLY] == valid && request[MODE_REPLY + 1..].iter().all(|&b| b == 0))
+    }
+
+    let mut display = [0_u32; 43];
+    display[..2].copy_from_slice(&[device.handle, device.display]);
+    nvkms(fd, 2, &mut display).ok()?;
+    let dpy = 1_u32.checked_shl(display[2].trailing_zeros())?;
+    let ids = [device.handle, device.display, dpy];
+
+    let mut index = [0_u8; 720];
+    let mut request = [0_u8; 640];
+    for (slot, value) in ids.into_iter().enumerate() {
+        put_u32(&mut index, slot * 4, value);
+        put_u32(&mut request, slot * 4, value);
+    }
+    nvkms(fd, 7, &mut index).ok()?;
+    require(index[INDEX_REPLY..INDEX_REPLY + 2] == [0, 1])?;
+    let reply = &index[INDEX_REPLY..];
+    let mode = &reply[8..56];
+    let clock_hz = read_u64(mode, 0);
+    let htotal = u64::from(read_u16(mode, 18));
+    let vtotal = u64::from(read_u16(mode, 28));
+    let width = read_u16(mode, 12);
+    let height = read_u16(mode, 22);
+    let refresh = read_u32(mode, 8);
+    require(clock_hz != 0 && htotal != 0 && vtotal != 0 && read_u32(reply, 304) == 1)?;
+    let name = format!("{width}x{height}");
+    let description = format!(
+        "{width}x{height}@{}.{:03}Hz",
+        refresh / 1000,
+        refresh % 1000
+    );
+    require(
+        reply[56..88]
+            .strip_prefix(name.as_bytes())?
+            .iter()
+            .all(|&b| b == 0),
+    )?;
+    require(
+        reply[237..301]
+            .strip_prefix(description.as_bytes())?
+            .iter()
+            .all(|&b| b == 0),
+    )?;
+    request[TIMING..TIMING + 48].copy_from_slice(mode);
+    check_explicit(fd, &mut request, 1)?;
+
+    let horizontal = (clock_hz / htotal) as u32;
+    let pixels = htotal * vtotal;
+    let nominal = if mode[34] == 0 {
+        clock_hz
+    } else {
+        clock_hz * 2
+    };
+    let vertical = ((nominal * 1000 + pixels / 2) / pixels) as u32;
+    // Inclusive singleton ranges pass. A missed range rejects an existing
+    // candidate, while an out-of-range index sets the end-of-list bit.
+    for (offset, hz) in [(28, horizontal), (100, vertical)] {
+        put_u32(&mut request, offset + 4, 1);
+        put_u32(&mut request, offset + 8, hz);
+        put_u32(&mut request, offset + 12, hz);
+        put_u32(&mut index, offset + 4, 1);
+        put_u32(&mut index, offset + 8, hz);
+        put_u32(&mut index, offset + 12, hz);
+    }
+    check_explicit(fd, &mut request, 1)?;
+    nvkms(fd, 7, &mut index).ok()?;
+    require(index[INDEX_REPLY..INDEX_REPLY + 2] == [0, 1])?;
+    put_u32(&mut index, 108, vertical + 1);
+    put_u32(&mut index, 112, vertical + 1);
+    nvkms(fd, 7, &mut index).ok()?;
+    require(index[INDEX_REPLY..].iter().all(|&b| b == 0))?;
+    put_u32(&mut index, 104, 9);
+    nvkms(fd, 7, &mut index).ok()?;
+    require(index[INDEX_REPLY..].iter().all(|&b| b == 0))?;
+    put_u32(&mut index, 188, u32::MAX);
+    nvkms(fd, 7, &mut index).ok()?;
+    require(index[INDEX_REPLY] == 1 && index[INDEX_REPLY + 1..].iter().all(|&b| b == 0))?;
+
+    put_u32(&mut request, 172, 2);
+    put_u32(&mut request, 176, 512);
+    check_explicit(fd, &mut request, 1)?;
+    put_u32(&mut request, 176, 513);
+    check_explicit(fd, &mut request, 0)?;
+    put_u32(&mut request, 176, 512);
+
+    // Copy-to-user faults remain an errno and invalid device/display headers
+    // never look up or validate timings.
+    let mut readonly = [0_u32; 160];
+    for (word, bytes) in readonly.iter_mut().zip(request.chunks_exact(4)) {
+        *word = u32::from_ne_bytes(bytes.try_into().ok()?);
+    }
+    let error = readonly_nvkms_ioctl(fd, 8, &readonly)?
+        .err()?
+        .raw_os_error()?;
+    require(error == EFAULT)?;
+    put_u32(&mut request, 4, 2);
+    require(nvkms(fd, 8, &mut request).err()?.raw_os_error() == Some(EINVAL as i32))?;
+    require(nvkms(fd, 7, &mut [0_u8; 719]).err()?.raw_os_error() == Some(EINVAL as i32))
+}
+
 fn check_nvkms_events(owner: RawFd, path: &Path, gpu: u32, device: &ModesetDevice) -> Option<()> {
     const EFAULT: i32 = 14;
     const EOPNOTSUPP: i32 = 95;
@@ -1093,6 +1234,7 @@ fn check_modeset_ioctl(
     let allocation = allocate_modeset_device(fd, report.gpu_id)?;
     let device = allocation.handle;
     report.nvkms_connector_queries = check_nvkms_connector_queries(fd, &allocation).is_some();
+    report.nvkms_modes = check_nvkms_modes(fd, &allocation).is_some();
     report.nvkms_events =
         check_nvkms_events(fd, modeset_path, report.gpu_id, &allocation).is_some();
 

@@ -14,7 +14,7 @@ mod connector;
 use connector::{Connector, DP, DVI, EDP, HDMI, VGA};
 
 const HEADER_SIZE: usize = 12;
-const EDID_CAPACITY: usize = 2048;
+pub(super) const EDID_CAPACITY: usize = 2048;
 const EDID_OVERRIDE: usize = 22;
 const DYNAMIC_REPLY: usize = 0x818;
 const DYNAMIC_SIZE: usize = 0x8910;
@@ -68,23 +68,27 @@ unsafe extern "C" {
     fn nv_rs_nvkms_edid_name(edid: *const u8, len: u32, output: *mut u8, capacity: u32) -> u32;
 }
 
+pub(super) fn display_slot(state: &State, device: u32, display: u32) -> Status<*mut Display> {
+    let device = state.device(device).ok_or(EINVAL)?;
+    if display != 1 || device.display.is_null() {
+        return Err(EINVAL);
+    }
+    Ok(device.display)
+}
+
 fn lookup(
     state: &State,
     [device, display, selector]: [u32; 3],
     by_dpy: bool,
 ) -> Status<(*mut Display, u32, Connector)> {
-    let device = state.device(device).ok_or(EINVAL)?;
-    if display != 1 || device.display.is_null() {
-        return Err(EINVAL);
-    }
+    let display = display_slot(state, device, display)?;
     let mut info = MaybeUninit::uninit();
     // The file lock pins the standalone display and serializes snapshot updates.
-    let index =
-        unsafe { kms_standalone_connector(device.display, selector, by_dpy, info.as_mut_ptr()) };
+    let index = unsafe { kms_standalone_connector(display, selector, by_dpy, info.as_mut_ptr()) };
     if index == 0 {
         return Err(EINVAL);
     }
-    Ok((device.display, index, unsafe { info.assume_init() }))
+    Ok((display, index, unsafe { info.assume_init() }))
 }
 
 fn validate(
@@ -151,7 +155,29 @@ fn dpy_static(file: &File, request: &Request) -> Status {
     request.write(HEADER_SIZE, &reply)
 }
 
-struct EdidDevice(*mut c_void);
+pub(super) struct EdidDevice(*mut c_void);
+
+impl EdidDevice {
+    // The caller holds the file mutex and the display slot is live.
+    pub(super) unsafe fn retain(display: *const Display) -> Option<Self> {
+        let pin = unsafe { kms_standalone_retain_device(display) };
+        (!pin.is_null()).then(|| Self(pin))
+    }
+
+    pub(super) fn read(&self, dpy: u32, buffer: &mut [u8]) -> u32 {
+        let mut len = 0;
+        unsafe {
+            kms_standalone_get_edid(
+                self.0,
+                dpy,
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                &mut len,
+            )
+        };
+        len
+    }
+}
 
 impl Drop for EdidDevice {
     fn drop(&mut self) {
@@ -187,13 +213,11 @@ fn dpy_dynamic(file: &File, request: &Request) -> Status {
     let (connected, device) = file.with_state(|state| {
         let (display, _, info) = lookup(state, selector, true)?;
         let connected = !force_disconnect && (force_connect || info.connected != 0);
-        let mut device = None;
-        if connected && !ignore_edid && !override_edid {
-            let pin = unsafe { kms_standalone_retain_device(display) };
-            if !pin.is_null() {
-                device = Some(EdidDevice(pin));
-            }
-        }
+        let device = if connected && !ignore_edid && !override_edid {
+            unsafe { EdidDevice::retain(display) }
+        } else {
+            None
+        };
         Ok::<_, i32>((connected, device))
     })?;
 
@@ -208,15 +232,7 @@ fn dpy_dynamic(file: &File, request: &Request) -> Status {
             .map_err(|error| error.to_errno())?;
         len = override_len as u32;
     } else if let Some(device) = device {
-        unsafe {
-            kms_standalone_get_edid(
-                device.0,
-                selector[2],
-                edid.as_mut_ptr(),
-                EDID_CAPACITY as u32,
-                &mut len,
-            )
-        };
+        len = device.read(selector[2], &mut edid[..]);
     }
     // 580 NvKmsQueryDpyDynamicDataReply, with an optional EDID at +0xd1.
     let mut name_len = 0;

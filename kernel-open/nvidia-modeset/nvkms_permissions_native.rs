@@ -4,6 +4,7 @@
 
 use super::*;
 
+const MODESET: u32 = 2;
 const SUB_OWNER: u32 = 3;
 
 unsafe extern "C" {
@@ -63,6 +64,24 @@ fn granting_device(state: &State, file: &File, handle: u32, kind: u32) -> Status
     } else {
         Err(EPERM)
     }
+}
+
+pub(super) fn require_modeset(file: &File, handle: u32) -> Status {
+    let _owner = owner_lock();
+    file.with_state(|state| {
+        let device = state.device(handle).ok_or(EINVAL)?;
+        let id = file.id();
+        let allowed = unsafe {
+            nv_rs_nvkms_ownership_is_owner(device.gpu, id, handle) != 0
+                || nv_rs_nvkms_perm_has(id, device.gpu, MODESET) != 0
+                || nv_rs_nvkms_perm_has(id, device.gpu, SUB_OWNER) != 0
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(EPERM)
+        }
+    })
 }
 
 pub(super) fn grant(file: &File, request: &Request) -> Status {

@@ -19,6 +19,8 @@ use kernel::{
 
 #[path = "nvkms_controls_native.rs"]
 mod controls;
+#[path = "nvkms_modes_native.rs"]
+mod modes;
 #[path = "nvkms_queries_native.rs"]
 mod queries;
 #[path = "nvkms_events_native.rs"]
@@ -417,6 +419,7 @@ fn ioctl_request(file: &File, request: &Request) -> Status {
         1 => free_device(file, request),
         2 => events::query_display(file, request),
         3..=6 => queries::ioctl(file, request),
+        7..=9 => modes::ioctl(file, request),
         17 => surface::register(file, request),
         18 => surface::unregister(file, request),
         19 => surface::grant(file, request),
