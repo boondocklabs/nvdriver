@@ -128,6 +128,7 @@ pub(super) fn pointer<T>(handle: u64) -> *mut T {
 }
 
 unsafe extern "C" {
+    #[cfg_attr(nv_rs_bridge_printk_plain, link_name = "printk")]
     pub(super) fn _printk(format: *const core::ffi::c_char, ...) -> i32;
 }
 

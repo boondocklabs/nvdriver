@@ -15,7 +15,7 @@ nvidia_rs_uvm_bridge-y := uvm_bridge_native.o
 RUSTFLAGS_uvm_bridge_native.o += $(nv_rs_bridge_kcfi_arity)
 
 RUSTFLAGS_uvm_bridge_native.o += $(if $(CONFIG_PRINTK),,--cfg nv_rs_uvm_no_printk)
-RUSTFLAGS_uvm_bridge_native.o += --check-cfg='cfg(CONFIG_CFI, CONFIG_DEBUG_VIRTUAL, CONFIG_PER_VMA_LOCK, MODULE, nv_rs_uvm_kcfi, nv_rs_uvm_kcfi_plain, nv_rs_uvm_legacy_cfi, nv_rs_bridge_classic_exports, nv_rs_uvm_leaf_standalone, nv_rs_uvm_no_printk, nv_rs_uvm_resources_standalone, nv_rs_uvm_gpu_standalone, nv_rs_uvm_gcc_randstruct)'
+RUSTFLAGS_uvm_bridge_native.o += --check-cfg='cfg(CONFIG_CFI, CONFIG_DEBUG_VIRTUAL, CONFIG_PER_VMA_LOCK, MODULE, nv_rs_uvm_kcfi, nv_rs_uvm_kcfi_plain, nv_rs_uvm_legacy_cfi, nv_rs_bridge_printk_plain, nv_rs_bridge_classic_exports, nv_rs_uvm_leaf_standalone, nv_rs_uvm_no_printk, nv_rs_uvm_resources_standalone, nv_rs_uvm_gpu_standalone, nv_rs_uvm_gcc_randstruct)'
 ifeq ($(CONFIG_GENDWARFKSYMS),y)
 NV_RS_BRIDGE_HEADER := uvm_bridge_exports.h
 NV_RS_BRIDGE_OBJECT := uvm_bridge_native
@@ -30,14 +30,17 @@ endif
 ifndef nvidia_rs_uvm_bridge-y
 nv_rs_uvm_kcfi := $(nv_rs_bridge_kcfi)
 nv_rs_uvm_vma_export := $(shell if test "$(VERSION)" -gt 6 || { test "$(VERSION)" -eq 6 && test "$(PATCHLEVEL)" -ge 4; }; then printf y; fi)
-# Rust can initialize the RT mutex using the split API or the prior
-# rt_mutex_base_init plus __mutex_rt_init sequence.
+# RT kernels expose the split initializer, the rt_mutex_base API, or
+# the older mutex_rt.h locks backed by struct rt_mutex.
 nv_rs_uvm_mutex_header := $(srctree)/include/linux/mutex.h
 ifeq ($(CONFIG_PREEMPT_RT),y)
 nv_rs_uvm_mutex_rt_split := $(shell grep -lsF 'void mutex_rt_init_generic' $(nv_rs_uvm_mutex_header))
 nv_rs_uvm_mutex_rt_base := $(shell grep -lsF 'void __mutex_rt_init' $(nv_rs_uvm_mutex_header))
+ifeq ($(strip $(nv_rs_uvm_mutex_rt_split) $(nv_rs_uvm_mutex_rt_base)),)
+nv_rs_uvm_mutex_rt_legacy := $(shell grep -lsF 'void __mutex_do_init' $(srctree)/include/linux/mutex_rt.h)
 endif
-nv_rs_uvm_rust_mutex := $(if $(filter y,$(CONFIG_PREEMPT_RT)),$(nv_rs_uvm_mutex_rt_split)$(nv_rs_uvm_mutex_rt_base),y)
+endif
+nv_rs_uvm_rust_mutex := $(if $(filter y,$(CONFIG_PREEMPT_RT)),$(nv_rs_uvm_mutex_rt_split)$(nv_rs_uvm_mutex_rt_base)$(nv_rs_uvm_mutex_rt_legacy),y)
 
 # Enable legacy CFI only with the standalone Rust resource and GPU paths.
 # This ABI predates the separate VMA export introduced in Linux 6.4.

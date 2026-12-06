@@ -463,6 +463,14 @@ cross-DSO CFI, lockdep, and module versioning. The Rust UVM bridge
 matched the 81 C export CRCs, exercised deferred polling and teardown,
 and rejected both an incoming type mismatch and an ISR signature mismatch.
 
+On Linux 5.10 RT, Rust initializes the inner `rt_mutex` and the outer
+mutex with separate lockdep keys. The freestanding bridges also use the
+older `printk` export on that kernel. Acer booted upstream
+Linux 5.10.216-rt108 ARM64 guests with and without lockdep. The C,
+mixed, and Rust UVM bridges matched all 81 export CRCs and passed
+deferred polling and unload. The Linux 6.12 and 7.3 RT guest regressions
+also passed.
+
 On ARM64, the freestanding UVM bridge emits the existing Linux pre- and
 post-MMIO trace events around each ordered access. An ARM64 QEMU guest
 with MMIO tracing enabled checked all four events, their register addresses,

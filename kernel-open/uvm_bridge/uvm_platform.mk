@@ -14,6 +14,7 @@ NV_RS_BRIDGE_FLAGS += $(if $(shell grep -lsF 'void *alloc_pages_exact_noprof' $(
 ifeq ($(CONFIG_PREEMPT_RT),y)
 NV_RS_BRIDGE_FLAGS += --cfg CONFIG_PREEMPT_RT
 NV_RS_BRIDGE_FLAGS += $(if $(nv_rs_uvm_mutex_rt_split),--cfg nv_rs_mutex_split)
+NV_RS_BRIDGE_FLAGS += $(if $(nv_rs_uvm_mutex_rt_legacy),--cfg nv_rs_mutex_rt_legacy)
 else
 NV_RS_BRIDGE_FLAGS += $(if $(shell grep -lsF 'void mutex_init_generic' $(nv_rs_uvm_mutex_header)),--cfg nv_rs_mutex_split)
 endif
@@ -46,7 +47,7 @@ nv_rs_uvm_warn := y
 NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|__warn_printk
 endif
 endif
-NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|(__kvmalloc_node_noprof|kvmalloc_node(_noprof)?|kvfree|__mutex_init|__mutex_rt_init|rt_mutex_base_init|mutex_(rt_)?init_(generic|lockdep)|mutex_(lock(_nested)?|unlock)|__virt_to_phys|__phys_addr|memstart_addr|page_offset_base|is_vmalloc_addr|vmalloc_to_pfn|alloc_pages_exact(_noprof)?|free_pages_exact|nv_rs_uvm_bridge_set_tsg_bar0|ioread32|iowrite32|dma_set_(coherent_)?mask|system_(percpu_)?wq|(init_timer|timer_init)_key|__init_work|lockdep_init_map_type|delayed_work_timer_fn|queue_delayed_work_on|(cancel_delayed_work_sync|flush_delayed_work)|__x86_indirect_thunk_[a-z0-9]+)
+NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|(__kvmalloc_node_noprof|kvmalloc_node(_noprof)?|kvfree|__mutex_init|__mutex_rt_init|__mutex_do_init|__rt_mutex_init|rt_mutex_base_init|mutex_(rt_)?init_(generic|lockdep)|_?mutex_(lock(_nested)?|unlock)|__virt_to_phys|__phys_addr|memstart_addr|page_offset_base|is_vmalloc_addr|vmalloc_to_pfn|alloc_pages_exact(_noprof)?|free_pages_exact|nv_rs_uvm_bridge_set_tsg_bar0|ioread32|iowrite32|dma_set_(coherent_)?mask|system_(percpu_)?wq|(init_timer|timer_init)_key|__init_work|lockdep_init_map_type|delayed_work_timer_fn|queue_delayed_work_on|(cancel_delayed_work_sync|flush_delayed_work)|__x86_indirect_thunk_[a-z0-9]+)
 
 # The compiler emits only the layout markers used to generate Rust constants.
 ifeq ($(CONFIG_GCC_PLUGIN_RANDSTRUCT),y)
@@ -72,7 +73,7 @@ quiet_cmd_uvm_platform_bindgen = UVMBIND $@
             --no-layout-tests --no-doc-comments --no-rustfmt-bindings --use-core \
             --ctypes-prefix core::ffi --rust-target 1.85 --rust-edition 2024 --wrap-unsafe-ops \
             --allowlist-type '^(mutex|lock_class_key|delayed_work|workqueue_struct|kernel_param|tracepoint|alloc_tag|static_key)$$' --allowlist-var '^(NV_RS_.*|system_(percpu_)?wq|param_ops_bool)$$' \
-            --allowlist-function '^(mutex_(lock(_nested)?|unlock|(rt_)?init_(generic|lockdep))|__mutex_init|__mutex_rt_init|rt_mutex_base_init|_*kvmalloc_node(_noprof)?|kvfree|vmalloc_to_pfn|is_vmalloc_addr|alloc_pages_exact(_noprof)?|free_pages_exact|(init_timer|timer_init)_key|__init_work|lockdep_init_map_type|delayed_work_timer_fn|queue_delayed_work_on|cancel_delayed_work_sync|flush_delayed_work|ioread32|iowrite32|dma_set_(coherent_)?mask)$$' \
+            --allowlist-function '^(_?mutex_(lock(_nested)?|unlock)|mutex_(rt_)?init_(generic|lockdep)|__mutex_init|__mutex_rt_init|__mutex_do_init|__rt_mutex_init|rt_mutex_base_init|_*kvmalloc_node(_noprof)?|kvfree|vmalloc_to_pfn|is_vmalloc_addr|alloc_pages_exact(_noprof)?|free_pages_exact|(init_timer|timer_init)_key|__init_work|lockdep_init_map_type|delayed_work_timer_fn|queue_delayed_work_on|cancel_delayed_work_sync|flush_delayed_work|ioread32|iowrite32|dma_set_(coherent_)?mask)$$' \
             --blocklist-type '^(device|module)$$' --raw-line 'type device = core::ffi::c_void; type module = core::ffi::c_void;' \
             --depfile "$(depfile)" -- --target=$(NV_RS_UVM_BINDGEN_TARGET) \
             $(LINUXINCLUDE) $(KBUILD_CPPFLAGS) $(NV_RS_UVM_PLATFORM_CPPFLAGS) $(nv_rs_bridge_randstruct_cflags) $(nv_rs_uvm_layout_bindgen) -fms-extensions -fno-builtin -D__BINDGEN__ -DMODULE -w -x c

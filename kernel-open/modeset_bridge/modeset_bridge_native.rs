@@ -15,6 +15,7 @@ use core::{
 use kernel::{bindings as b, module_param::KernelParam, prelude::*};
 
 unsafe extern "C" {
+    #[cfg_attr(nv_rs_bridge_printk_plain, link_name = "printk")]
     fn _printk(format: *const c_char, ...) -> i32;
 }
 

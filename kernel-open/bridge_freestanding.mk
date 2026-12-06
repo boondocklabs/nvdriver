@@ -4,6 +4,14 @@
 # provide the Rust kernel crate. Rust's core comes from the pinned rustup target.
 RUSTC ?= rustc
 
+# Older kernels export printk directly rather than the internal _printk.
+ifeq ($(CONFIG_PRINTK),y)
+ifneq ($(shell grep -ls '^int printk[^A-Za-z0-9_]' $(srctree)/include/linux/printk.h),)
+NV_RS_BRIDGE_FLAGS += --cfg nv_rs_bridge_printk_plain
+NV_RS_BRIDGE_IMPORTS := $(NV_RS_BRIDGE_IMPORTS)|printk
+endif
+endif
+
 ifeq ($(CONFIG_ARM64),y)
 ifeq ($(CONFIG_CPU_BIG_ENDIAN),y)
 nv_rs_bridge_target := aarch64_be-unknown-none-softfloat

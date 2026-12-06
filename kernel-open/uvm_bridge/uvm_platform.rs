@@ -4,7 +4,7 @@
 use super::uvm_memory::BufferKind;
 use core::{
     cell::UnsafeCell,
-    ffi::{CStr, c_void},
+    ffi::{c_void, CStr},
     marker::PhantomData,
     mem::MaybeUninit,
     ops::{Deref, DerefMut},
@@ -36,10 +36,10 @@ mod uvm_alloc_profile;
 mod uvm_warn;
 #[cfg(nv_rs_vma_legacy_bug_table)]
 pub(super) use uvm_warn::bug_trap;
-#[cfg(any(nv_rs_uvm_warn, nv_rs_vma_legacy_bug_table))]
-pub(super) use uvm_warn::{concat_warn_asm, emit_trap, trap_at_caller, warn_asm};
 #[cfg(nv_rs_uvm_warn)]
 pub(super) use uvm_warn::warn_trap;
+#[cfg(any(nv_rs_uvm_warn, nv_rs_vma_legacy_bug_table))]
+pub(super) use uvm_warn::{concat_warn_asm, emit_trap, trap_at_caller, warn_asm};
 
 pub(super) const PAGE_SHIFT: usize = bindings::NV_RS_PAGE_SHIFT as usize;
 
@@ -174,6 +174,8 @@ pub(super) struct GlobalMutex<T> {
     lock: UnsafeCell<MaybeUninit<bindings::mutex>>,
     #[cfg(any(not(nv_rs_mutex_split), CONFIG_DEBUG_LOCK_ALLOC))]
     key: UnsafeCell<MaybeUninit<bindings::lock_class_key>>,
+    #[cfg(nv_rs_mutex_rt_legacy)]
+    rt_key: UnsafeCell<MaybeUninit<bindings::lock_class_key>>,
     value: UnsafeCell<T>,
 }
 
@@ -186,6 +188,8 @@ impl<T> GlobalMutex<T> {
             lock: UnsafeCell::new(MaybeUninit::uninit()),
             #[cfg(any(not(nv_rs_mutex_split), CONFIG_DEBUG_LOCK_ALLOC))]
             key: UnsafeCell::new(MaybeUninit::zeroed()),
+            #[cfg(nv_rs_mutex_rt_legacy)]
+            rt_key: UnsafeCell::new(MaybeUninit::zeroed()),
             value: UnsafeCell::new(value),
         }
     }
@@ -200,7 +204,18 @@ impl<T> GlobalMutex<T> {
         unsafe {
             bindings::__mutex_init(self.raw(), name.as_ptr(), self.key.get().cast());
         }
-        #[cfg(all(not(nv_rs_mutex_split), CONFIG_PREEMPT_RT))]
+        #[cfg(nv_rs_mutex_rt_legacy)]
+        unsafe {
+            // Linux initializes the inner RT lock and the outer mutex
+            // with separate lockdep classes.
+            bindings::__rt_mutex_init(
+                &raw mut (*self.raw()).lock,
+                name.as_ptr(),
+                self.rt_key.get().cast(),
+            );
+            bindings::__mutex_do_init(self.raw(), name.as_ptr(), self.key.get().cast());
+        }
+        #[cfg(all(not(nv_rs_mutex_split), CONFIG_PREEMPT_RT, not(nv_rs_mutex_rt_legacy)))]
         unsafe {
             bindings::rt_mutex_base_init(&raw mut (*self.raw()).rtmutex);
             bindings::__mutex_rt_init(self.raw(), name.as_ptr(), self.key.get().cast());
@@ -227,12 +242,20 @@ impl<T> GlobalMutex<T> {
     pub(super) fn lock(&'static self) -> Guard<'static, T> {
         #[cfg(CONFIG_DEBUG_LOCK_ALLOC)]
         unsafe {
-            bindings::mutex_lock_nested(self.raw(), 0)
-        };
+            #[cfg(nv_rs_mutex_rt_legacy)]
+            use bindings::_mutex_lock_nested as lock;
+            #[cfg(not(nv_rs_mutex_rt_legacy))]
+            use bindings::mutex_lock_nested as lock;
+            lock(self.raw(), 0);
+        }
         #[cfg(not(CONFIG_DEBUG_LOCK_ALLOC))]
         unsafe {
-            bindings::mutex_lock(self.raw())
-        };
+            #[cfg(nv_rs_mutex_rt_legacy)]
+            use bindings::_mutex_lock as lock;
+            #[cfg(not(nv_rs_mutex_rt_legacy))]
+            use bindings::mutex_lock as lock;
+            lock(self.raw());
+        }
         Guard {
             mutex: self,
             not_send: PhantomData,
@@ -261,7 +284,11 @@ impl<T> DerefMut for Guard<'_, T> {
 
 impl<T> Drop for Guard<'_, T> {
     fn drop(&mut self) {
-        unsafe { bindings::mutex_unlock(self.mutex.raw()) };
+        #[cfg(nv_rs_mutex_rt_legacy)]
+        use bindings::_mutex_unlock as unlock;
+        #[cfg(not(nv_rs_mutex_rt_legacy))]
+        use bindings::mutex_unlock as unlock;
+        unsafe { unlock(self.mutex.raw()) };
     }
 }
 
