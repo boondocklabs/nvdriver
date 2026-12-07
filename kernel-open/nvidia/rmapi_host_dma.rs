@@ -4,6 +4,8 @@
 
 use core::{ffi::c_void, mem, ptr};
 use kernel::bindings as b;
+#[cfg(nv_rs_unified)]
+use crate::rmapi_node::memory_os::nv_rs_dma_reg_for_each_alloc;
 
 use super::{
     rmapi_device_state::{
@@ -36,6 +38,8 @@ unsafe extern "C" {
     ) -> bool;
     fn nv_rs_dma_reg_pop_for_alloc(allocation: *mut c_void) -> *mut c_void;
     fn nv_rs_dma_reg_pop_for_dev(device: *mut c_void) -> *mut c_void;
+    #[cfg(not(nv_rs_unified))]
+    fn nv_rs_dma_reg_for_each_alloc(allocation: *mut c_void, cb: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>, ctx: *mut c_void);
 }
 
 struct DeviceRef(*mut b::device);
@@ -262,6 +266,81 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_page_dma_batch(
     gpu_id: u32, token: u64, start: u64, count: u64, out: *mut u64,
 ) -> u32 {
     unsafe { map_pages(gpu_id, token, start, count, out, false) }
+}
+
+struct SyncContext {
+    gpu_id: u32,
+    offset: u64,
+    length: u64,
+    for_device: bool,
+}
+
+unsafe extern "C" fn sync_mapping(raw: *mut c_void, ctx: *mut c_void) {
+    unsafe {
+        let mapping = raw.cast::<Mapping>();
+        let ctx = &*ctx.cast::<SyncContext>();
+        if (*mapping).gpu_id != ctx.gpu_id || ctx.length == 0 {
+            return;
+        }
+        let Some(end) = ctx.offset.checked_add(ctx.length) else { return };
+        let sync = |address: u64, length: usize| {
+            if ctx.for_device {
+                b::__dma_sync_single_for_device((*mapping).device, address, length, BIDIRECTIONAL);
+            } else {
+                b::__dma_sync_single_for_cpu((*mapping).device, address, length, BIDIRECTIONAL);
+            }
+        };
+        if (*mapping).sg_mapped {
+            let mut sg = (*mapping).sg_table.sgl;
+            let mut segment_start = 0u64;
+            for _ in 0..(*mapping).sg_table.nents {
+                #[cfg(CONFIG_NEED_SG_DMA_LENGTH)]
+                let segment_len = (*sg).dma_length as u64;
+                #[cfg(not(CONFIG_NEED_SG_DMA_LENGTH))]
+                let segment_len = (*sg).length as u64;
+                let segment_end = segment_start.saturating_add(segment_len);
+                let start = ctx.offset.max(segment_start);
+                let stop = end.min(segment_end);
+                if start < stop {
+                    let mut at = start;
+                    while at < stop {
+                        let piece = (stop - at).min(PAGE_SIZE as u64 - (at & (PAGE_SIZE as u64 - 1)));
+                        sync((*sg).dma_address + at - segment_start, piece as usize);
+                        at += piece;
+                    }
+                }
+                if segment_end >= end { break; }
+                segment_start = segment_end;
+                sg = b::sg_next(sg);
+            }
+            return;
+        }
+        if (*mapping).contiguous {
+            let encoded = entry(mapping, 0).read();
+            let stop = end.min((*mapping).count.saturating_mul(PAGE_SIZE as u64));
+            if encoded != 0 && ctx.offset < stop {
+                sync(encoded - 1 + ctx.offset, (stop - ctx.offset) as usize);
+            }
+            return;
+        }
+        let last = ((end - 1) >> b::PAGE_SHIFT).min((*mapping).count.saturating_sub(1));
+        let first = ctx.offset >> b::PAGE_SHIFT;
+        if first > last { return; }
+        for page in first..=last {
+            let encoded = entry(mapping, page).read();
+            if encoded == 0 { continue; }
+            let base = page << b::PAGE_SHIFT;
+            let start = ctx.offset.max(base);
+            let stop = end.min(base + PAGE_SIZE as u64);
+            sync(encoded - 1 + start - base, (stop - start) as usize);
+        }
+    }
+}
+
+pub(super) unsafe fn sync_range(allocation: *mut Allocation, gpu_id: u32, offset: u64, length: usize, for_device: bool) {
+    if length == 0 { return; }
+    let mut ctx = SyncContext { gpu_id, offset, length: length as u64, for_device };
+    unsafe { nv_rs_dma_reg_for_each_alloc(allocation.cast(), Some(sync_mapping), (&raw mut ctx).cast()) };
 }
 
 fn unmap_all(mut pop: impl FnMut() -> *mut Mapping) {

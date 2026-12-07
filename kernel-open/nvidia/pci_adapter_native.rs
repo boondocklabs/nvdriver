@@ -682,9 +682,37 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_bus_master(raw: *mut c_void, enable: b
         locked.alive()?;
         unsafe {
             if enable {
-                bindings::pci_set_master(pci.pdev)
+                bindings::pci_set_master(pci.pdev);
             } else {
-                bindings::pci_clear_master(pci.pdev)
+                bindings::pci_clear_master(pci.pdev);
+                #[cfg(not(nv_rs_pci_host))]
+                {
+                    let mut command = 0u16;
+                    if bindings::pci_read_config_word(
+                        pci.pdev, bindings::PCI_COMMAND as i32, &mut command,
+                    ) != 0 || command & bindings::PCI_COMMAND_MASTER as u16 != 0 {
+                        return Err(EIO);
+                    }
+                    if (*pci.pdev).pcie_cap != 0 {
+                        let mut devsta = 0u16;
+                        for _ in 0..500 {
+                            if bindings::pcie_capability_read_word(
+                                pci.pdev, bindings::PCI_EXP_DEVSTA as i32, &mut devsta,
+                            ) != 0 || devsta & bindings::PCI_EXP_DEVSTA_TRPND as u16 == 0 {
+                                break;
+                            }
+                            bindings::__udelay(100);
+                        }
+                        if bindings::pcie_capability_read_word(
+                            pci.pdev, bindings::PCI_EXP_DEVSTA as i32, &mut devsta,
+                        ) != 0 {
+                            return Err(EIO);
+                        }
+                        if devsta & bindings::PCI_EXP_DEVSTA_TRPND as u16 != 0 {
+                            return Err(EBUSY);
+                        }
+                    }
+                }
             }
         }
         Ok(())

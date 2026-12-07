@@ -326,9 +326,31 @@ pub(crate) extern "C" fn nv_rs_rmapi_os_free_pages(token: u64) {
     }
 }
 
+#[no_mangle]
+pub(crate) extern "C" fn nv_rs_rmapi_os_retain_pages(token: u64) -> u32 {
+    let retained = {
+        let _lock = AllocLock::lock();
+        unsafe { nv_rs_alloc_reg_retain(token) }
+    };
+    if retained.is_null() { INVALID_ARGUMENT } else { 0 }
+}
+
+#[no_mangle]
+pub(crate) extern "C" fn nv_rs_rmapi_os_release_retained(token: u64) {
+    let mut allocation: *mut Allocation = ptr::null_mut();
+    let mut charge = 0;
+    let destroy = {
+        let _lock = AllocLock::lock();
+        unsafe { nv_rs_alloc_reg_put_token(token, (&mut allocation as *mut *mut Allocation).cast(), &mut charge) }
+    };
+    if destroy && !allocation.is_null() {
+        unsafe { nv_rs_rmapi_alloc_destroy(allocation, charge) };
+    }
+}
+
 // Internal allocation registry calls use the Rust definition in this crate.
 #[cfg(nv_rs_unified)]
-use crate::rmapi_node::memory_os::{nv_rs_alloc_reg_insert, nv_rs_alloc_reg_mark_freed_and_put};
+use crate::rmapi_node::memory_os::{nv_rs_alloc_reg_insert, nv_rs_alloc_reg_mark_freed_and_put, nv_rs_alloc_reg_put_token, nv_rs_alloc_reg_retain};
 
 // Standalone FFI declarations for individually compiled oracle and guest modules.
 #[cfg(not(nv_rs_unified))]
@@ -336,4 +358,6 @@ unsafe extern "C" {
     fn nv_rs_alloc_reg_can_admit(count: u64, pinned: bool, pool_reuse: bool, pool: u64, total: u64, scoped: u64) -> bool;
     fn nv_rs_alloc_reg_insert(allocation: *mut Allocation, count: u64, charge: u64, map_charge: u64, pinned: bool, token: *mut u64) -> bool;
     fn nv_rs_alloc_reg_mark_freed_and_put(token: u64, allocation: *mut *mut Allocation, charge: *mut u64) -> bool;
+    fn nv_rs_alloc_reg_retain(token: u64) -> *mut Allocation;
+    fn nv_rs_alloc_reg_put_token(token: u64, allocation: *mut *mut Allocation, charge: *mut u64) -> bool;
 }

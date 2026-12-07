@@ -120,7 +120,7 @@ fn prepare(gpu: &mut Ga10xGpu) -> Result<(), i32> {
             status,
         )?;
     }
-    let (status, root) = vas_kernel_side(gpu, CLIENT, VAS)?;
+    let (status, root) = vas_kernel_side(gpu, CLIENT, VAS, 0)?;
     check(gpu, b"scrub: private page tables rejected\0", status)?;
     let vid = gpu.scrubber.vid;
     for (va, offset) in [(RING_VA, RING), (PUSH_VA, PUSH), (SEMAPHORE_VA, SEMAPHORE)] {

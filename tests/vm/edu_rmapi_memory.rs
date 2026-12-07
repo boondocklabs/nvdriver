@@ -37,7 +37,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_free_pages(token: u64);
     fn nv_rs_rmapi_os_page_phys(token: u64, index: u64, phys: *mut u64) -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, index: u64, dma: *mut u64) -> u32;
-    fn nv_rs_rmapi_os_kernel_write(token: u64, offset: u64, data: *const u8, len: usize) -> u32;
+    fn nv_rs_rmapi_os_kernel_write(gpu_id: u32, token: u64, offset: u64, data: *const u8, len: usize) -> u32;
     fn nv_rs_rmapi_os_lock_user_pages(
         address: u64,
         count: u64,
@@ -92,7 +92,7 @@ unsafe fn sysmem_check(device: *mut b::device, gpu_id: u32, cache: u32) -> i32 {
                 return Err(ENOMEM);
             }
             // Force the kernel vmap before reading the DMA and PTE state.
-            if nv_rs_rmapi_os_kernel_write(token, (15 * PAGE_SIZE + 7) as u64, &0x5a, 1) != 0 {
+            if nv_rs_rmapi_os_kernel_write(gpu_id, token, (15 * PAGE_SIZE + 7) as u64, &0x5a, 1) != 0 {
                 return Err(EIO);
             }
             for (index, phys) in phys.iter_mut().enumerate() {
@@ -166,7 +166,7 @@ unsafe fn anonymous_pin_check() -> i32 {
                 return Err(ENOMEM);
             }
             let offset = 9 * PAGE_SIZE + 1;
-            if nv_rs_rmapi_os_kernel_write(token, offset as u64, &0x3c, 1) != 0 {
+            if nv_rs_rmapi_os_kernel_write(0, token, offset as u64, &0x3c, 1) != 0 {
                 return Err(EIO);
             }
             let mut reader = UserSlice::new(UserPtr::from_addr(user + offset), 1).reader();
@@ -461,7 +461,7 @@ fn direct_cache_is(pages: &[u64; PAGES], uncached: bool) -> bool {
 
 fn write_byte(token: u64, offset: usize, byte: u8) -> Check {
     expect(
-        unsafe { nv_rs_rmapi_os_kernel_write(token, offset as u64, &byte, 1) } == 0,
+        unsafe { nv_rs_rmapi_os_kernel_write(0, token, offset as u64, &byte, 1) } == 0,
         EIO,
     )
 }

@@ -185,28 +185,58 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_kernel_read_u64(token: u64, offse
 }
 
 #[no_mangle]
-pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_kernel_write(token: u64, offset: u64, bytes: *const u8, len: usize) -> u32 {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_kernel_write(
+    gpu_id: u32, token: u64, offset: u64, bytes: *const u8, len: usize,
+) -> u32 {
     if bytes.is_null() {
         return INVALID_ARGUMENT;
     }
     unsafe {
-        region(token, offset, len as u64, |address| match len {
-            4 if offset & 3 == 0 => {
-                let value = bytes.cast::<u32>().read_unaligned();
-                b::smp_wmb();
-                address.cast::<u32>().write_volatile(value);
+        region(token, offset, len as u64, |address| {
+            super::rmapi_host_dma::sync_range(
+                nv_rs_alloc_reg_find(token).cast(), gpu_id, offset, len, false,
+            );
+            match len {
+                4 if offset & 3 == 0 => {
+                    let value = bytes.cast::<u32>().read_unaligned();
+                    b::smp_wmb();
+                    address.cast::<u32>().write_volatile(value);
+                }
+                8 if offset & 7 == 0 => {
+                    let value = bytes.cast::<u64>().read_unaligned();
+                    b::smp_wmb();
+                    address.cast::<u64>().write_volatile(value);
+                }
+                _ => {
+                    #[cfg(nv_rs_unified)]
+                    crate::mem_ops_native::copy_bytes(address, bytes, len);
+                    #[cfg(not(nv_rs_unified))]
+                    ptr::copy_nonoverlapping(bytes, address, len);
+                }
             }
-            8 if offset & 7 == 0 => {
-                let value = bytes.cast::<u64>().read_unaligned();
-                b::smp_wmb();
-                address.cast::<u64>().write_volatile(value);
-            }
-            _ => {
-                #[cfg(nv_rs_unified)]
-                crate::mem_ops_native::copy_bytes(address, bytes, len);
-                #[cfg(not(nv_rs_unified))]
-                ptr::copy_nonoverlapping(bytes, address, len);
-            },
+            super::rmapi_host_dma::sync_range(
+                nv_rs_alloc_reg_find(token).cast(), gpu_id, offset, len, true,
+            );
+        })
+    }
+}
+
+#[no_mangle]
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_kernel_read(
+    gpu_id: u32, token: u64, offset: u64, bytes: *mut u8, len: usize,
+) -> u32 {
+    if bytes.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    unsafe {
+        region(token, offset, len as u64, |address| {
+            super::rmapi_host_dma::sync_range(
+                nv_rs_alloc_reg_find(token).cast(), gpu_id, offset, len, false,
+            );
+            #[cfg(nv_rs_unified)]
+            crate::mem_ops_native::copy_bytes(bytes, address, len);
+            #[cfg(not(nv_rs_unified))]
+            ptr::copy_nonoverlapping(address, bytes, len);
         })
     }
 }

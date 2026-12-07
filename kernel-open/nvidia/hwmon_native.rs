@@ -254,6 +254,8 @@ struct Slot {
     sample: UnsafeCell<Snapshot>,
     // Accessed only under REGISTRY_LOCK.
     registration: UnsafeCell<Registration>,
+    // Set before hwmon registration; unregister drains sysfs readers before reuse.
+    label: UnsafeCell<*const c_char>,
 }
 
 impl Slot {
@@ -264,6 +266,7 @@ impl Slot {
             key: AtomicU64::new(0),
             sample: UnsafeCell::new(Snapshot::EMPTY),
             registration: UnsafeCell::new(Registration::Free),
+            label: UnsafeCell::new(c"nvdriver live TSENSE".as_ptr().cast()),
         }
     }
 
@@ -406,6 +409,7 @@ const POWER: u32 = 4;
 const TEMP_INPUT: u32 = 1;
 const TEMP_MAX: u32 = 7;
 const TEMP_CRIT: u32 = 9;
+const TEMP_LABEL: u32 = 21;
 const POWER_AVERAGE: u32 = 1;
 const POWER_CAP: u32 = 14;
 const VOLTAGE_INPUT: u32 = 1;
@@ -451,12 +455,12 @@ static mut OPS: Ops = Ops {
     visible: 0,
     is_visible,
     read,
-    read_string: None,
+    read_string: Some(read_string),
     write: None,
 };
 static mut TEMP_CHANNEL: Channel = Channel {
     kind: TEMPERATURE,
-    config: [1 << TEMP_INPUT | 1 << TEMP_MAX | 1 << TEMP_CRIT, 0].as_ptr(),
+    config: [1 << TEMP_INPUT | 1 << TEMP_MAX | 1 << TEMP_CRIT | 1 << TEMP_LABEL, 0].as_ptr(),
 };
 static mut VOLT_CHANNEL: Channel = Channel {
     kind: VOLTAGE,
@@ -483,11 +487,40 @@ unsafe extern "C" fn is_visible(
     attr: u32,
     channel: i32,
 ) -> bindings::umode_t {
-    if channel == 0 && metric(kind, attr).is_some() {
+    if channel == 0 && (metric(kind, attr).is_some() || (kind == TEMPERATURE && attr == TEMP_LABEL)) {
         0o444
     } else {
         0
     }
+}
+
+unsafe extern "C" fn read_string(
+    dev: *mut bindings::device,
+    kind: u32,
+    attr: u32,
+    channel: i32,
+    out: *mut *const c_char,
+) -> i32 {
+    let slot = unsafe { bindings::dev_get_drvdata(dev).cast::<Slot>().as_ref() };
+    let Some(slot) = slot else { return EINVAL };
+    if channel != 0 || kind != TEMPERATURE || attr != TEMP_LABEL || out.is_null() {
+        return EOPNOTSUPP;
+    }
+    unsafe { out.write(slot.label.get().read()) };
+    0
+}
+
+fn temperature_label(parent: *mut bindings::device) -> *const c_char {
+    unsafe {
+        if bindings::dev_is_pci(parent) {
+            let pci = parent.cast::<u8>().sub(core::mem::offset_of!(bindings::pci_dev, dev))
+                .cast::<bindings::pci_dev>();
+            if (*pci).vendor == 0x10de && (*pci).device == 0x15f8 {
+                return c"PH400 live TSENSE".as_ptr().cast();
+            }
+        }
+    }
+    c"nvdriver live TSENSE".as_ptr().cast()
 }
 
 unsafe extern "C" fn read(
@@ -609,6 +642,7 @@ pub(crate) extern "C" fn nv_rs_hwmon_register_dev(parent: *mut c_void, gpu_id: u
         *locked.get() = Snapshot::EMPTY;
         slot.key.store(key(gpu_id), Ordering::Release);
     }
+    unsafe { slot.label.get().write(temperature_label(parent)) };
     let hwmon = unsafe {
         hwmon_device_register_with_info(
             parent.cast(),
