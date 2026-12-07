@@ -2,7 +2,7 @@
 
 //! Kernel views and physical addresses of RMAPI system-memory allocations.
 
-use core::{ffi::c_void, ptr};
+use core::{ffi::c_void, ptr, sync::atomic::{AtomicU32, AtomicU64, Ordering}};
 use kernel::bindings as b;
 
 use super::rmapi_file::nv_rs_rmapi_alloc_put;
@@ -11,6 +11,70 @@ const INVALID_ARGUMENT: u32 = 0x1f;
 const NO_MEMORY: u32 = 0x51;
 const OBJECT_NOT_FOUND: u32 = 0x57;
 const PAGE_SIZE: u64 = 1 << b::PAGE_SHIFT;
+const NOT_SUPPORTED: u32 = 0x56;
+static mut TOTAL_ATOMIC_PINS: u64 = 0;
+
+struct PinAliasScan {
+    allocation: *mut Allocation,
+    start: u64,
+    count: u64,
+    budget: usize,
+    found: bool,
+    exhausted: bool,
+}
+
+unsafe extern "C" fn scan_pinned_allocation(raw: *mut c_void, context: *mut c_void) {
+    unsafe {
+        let scan = &mut *context.cast::<PinAliasScan>();
+        let other = raw.cast::<Allocation>();
+        if scan.found || scan.exhausted || other == scan.allocation ||
+            (*other).atomic_pin_count == 0 || !(*other).external.is_null() { return; }
+        for page in scan.start..scan.start + scan.count {
+            let candidate = physical(page_at(scan.allocation, page));
+            for other_page in 0..(*other).count {
+                if scan.budget == 0 { scan.exhausted = true; return; }
+                scan.budget -= 1;
+                if candidate == physical(page_at(other, other_page)) {
+                    scan.found = true;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// The caller holds the allocation mutex while admitting a DMA mapping.
+pub(super) unsafe fn pinned_alias(allocation: *mut Allocation, start: u64, count: u64) -> Result<bool, u32> {
+    unsafe {
+        if TOTAL_ATOMIC_PINS == 0 { return Ok(false); }
+        if (*allocation).atomic_pin_count != 0 { return Ok(true); }
+        let mut scan = PinAliasScan { allocation, start, count, budget: 1_000_000,
+            found: false, exhausted: false };
+        nv_rs_alloc_reg_for_each(Some(scan_pinned_allocation), (&raw mut scan).cast());
+        if scan.exhausted { Err(NO_MEMORY) } else { Ok(scan.found) }
+    }
+}
+
+pub(super) unsafe fn clear_atomic_pins(allocation: *mut Allocation) {
+    let _lock = AllocLock::lock();
+    unsafe {
+        TOTAL_ATOMIC_PINS = TOTAL_ATOMIC_PINS.saturating_sub((*allocation).atomic_pin_count);
+        (*allocation).atomic_pin_count = 0;
+    }
+}
+
+#[no_mangle]
+pub(crate) extern "C" fn nv_rs_rmapi_os_sleep_us(us: u32) {
+    unsafe {
+        if us < 10 {
+            b::udelay(us as _);
+        } else if us <= 20_000 {
+            b::usleep_range_state(us as _, (us + us / 4) as _, b::TASK_UNINTERRUPTIBLE);
+        } else {
+            b::msleep((us + 999) / 1000);
+        }
+    }
+}
 
 #[repr(C)]
 pub(super) struct Allocation {
@@ -28,6 +92,7 @@ pub(super) struct Allocation {
     pub(super) coherent_dma: b::dma_addr_t,
     pub(super) coherent_dev: *mut b::device,
     pub(super) coherent_bytes: usize,
+    pub(super) atomic_pin_count: u64,
     pub(super) external: *mut super::rmapi_external::External,
     pub(super) pages: [*mut b::page; 0],
 }
@@ -137,6 +202,104 @@ unsafe fn ensure_mapped(allocation: *mut Allocation) -> Result<*mut u8, u32> {
     }
 }
 
+unsafe fn atomic_range(token: u64, offset: u64, length: u64) -> Result<*mut Allocation, u32> {
+    unsafe {
+        if length == 0 { return Err(INVALID_ARGUMENT); }
+        let allocation = nv_rs_alloc_reg_find(token).cast::<Allocation>();
+        if allocation.is_null() || !(*allocation).external.is_null() || !(*allocation).writable {
+            return Err(INVALID_ARGUMENT);
+        }
+        let total = (*allocation).count.checked_mul(PAGE_SIZE).ok_or(INVALID_ARGUMENT)?;
+        if offset > total || length > total - offset { return Err(INVALID_ARGUMENT); }
+        if super::rmapi_host_dma::bounced_alias(allocation, offset, length)? {
+            return Err(NOT_SUPPORTED);
+        }
+        Ok(allocation)
+    }
+}
+
+#[no_mangle]
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_mem_check_atomic(
+    _gpu_id: u32, token: u64, offset: u64, length: u64,
+) -> u32 {
+    let _lock = AllocLock::lock();
+    unsafe { atomic_range(token, offset, length).err().unwrap_or(0) }
+}
+
+#[no_mangle]
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_mem_pin_atomic(
+    _gpu_id: u32, token: u64, offset: u64, length: u64,
+) -> u32 {
+    let _lock = AllocLock::lock();
+    unsafe {
+        match atomic_range(token, offset, length) {
+            Err(status) => status,
+            Ok(allocation) => {
+                if (*allocation).atomic_pin_count == u64::MAX || TOTAL_ATOMIC_PINS == u64::MAX {
+                    NO_MEMORY
+                } else {
+                    (*allocation).atomic_pin_count += 1;
+                    TOTAL_ATOMIC_PINS += 1;
+                    0
+                }
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_mem_unpin_atomic(token: u64) {
+    let mut charge = 0;
+    let (allocation, destroy) = {
+        let _lock = AllocLock::lock();
+        unsafe {
+            let allocation = nv_rs_alloc_reg_retain_any(token).cast::<Allocation>();
+            if allocation.is_null() { return; }
+            if (*allocation).atomic_pin_count > 0 {
+                (*allocation).atomic_pin_count -= 1;
+                TOTAL_ATOMIC_PINS = TOTAL_ATOMIC_PINS.saturating_sub(1);
+            }
+            let destroy = nv_rs_alloc_reg_put_ptr(allocation.cast(), &mut charge);
+            (allocation, destroy)
+        }
+    };
+    if destroy {
+        unsafe { super::rmapi_pins::nv_rs_rmapi_alloc_destroy(allocation, charge) };
+    }
+}
+
+unsafe fn compare_exchange<T>(token: u64, offset: u64, width: u64, expected: T, desired: T,
+    out: *mut T, operation: impl FnOnce(*mut u8, T, T) -> T) -> u32 {
+    if out.is_null() || offset & (width - 1) != 0 { return INVALID_ARGUMENT; }
+    let _lock = AllocLock::lock();
+    status((|| unsafe {
+        let allocation = atomic_range(token, offset, width)?;
+        let address = ensure_mapped(allocation)?.add(offset as usize);
+        out.write(operation(address, expected, desired));
+        Ok(())
+    })())
+}
+
+#[no_mangle]
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_kernel_cmpxchg_u64(
+    _gpu_id: u32, token: u64, offset: u64, expected: u64, desired: u64, out: *mut u64,
+) -> u32 {
+    unsafe { compare_exchange(token, offset, 8, expected, desired, out, |address, old, new| {
+        let atomic = &*address.cast::<AtomicU64>();
+        atomic.compare_exchange(old, new, Ordering::SeqCst, Ordering::SeqCst).unwrap_or_else(|seen| seen)
+    }) }
+}
+
+#[no_mangle]
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_kernel_cmpxchg_u32(
+    _gpu_id: u32, token: u64, offset: u64, expected: u32, desired: u32, out: *mut u32,
+) -> u32 {
+    unsafe { compare_exchange(token, offset, 4, expected, desired, out, |address, old, new| {
+        let atomic = &*address.cast::<AtomicU32>();
+        atomic.compare_exchange(old, new, Ordering::SeqCst, Ordering::SeqCst).unwrap_or_else(|seen| seen)
+    }) }
+}
+
 unsafe fn region(token: u64, offset: u64, length: u64, action: impl FnOnce(*mut u8)) -> u32 {
     status((|| unsafe {
         let lock = AllocLock::lock();
@@ -187,10 +350,50 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_kernel_map_va(token: u64, offset:
 
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_kernel_read_u64(token: u64, offset: u64, out: *mut u64) -> u32 {
-    if out.is_null() || offset & 7 != 0 {
+    unsafe { nv_rs_rmapi_os_kernel_read_u64_status(0, token, offset, out) }
+}
+
+unsafe fn read_status(gpu_id: u32, token: u64, offset: u64, width: u64, out: *mut u8) -> u32 {
+    if out.is_null() || offset & (width - 1) != 0 {
         return INVALID_ARGUMENT;
     }
-    unsafe { region(token, offset, 8, |address| out.write(address.cast::<u64>().read_volatile())) }
+    status((|| unsafe {
+        let _lock = AllocLock::lock();
+        let allocation = nv_rs_alloc_reg_find(token).cast::<Allocation>();
+        if allocation.is_null() {
+            return Err(OBJECT_NOT_FOUND);
+        }
+        if !(*allocation).external.is_null() {
+            return Err(INVALID_ARGUMENT);
+        }
+        let size = (*allocation).count.checked_mul(PAGE_SIZE).ok_or(INVALID_ARGUMENT)?;
+        if offset > size || width > size - offset {
+            return Err(INVALID_ARGUMENT);
+        }
+        let address = ensure_mapped(allocation)?.add(offset as usize);
+        super::rmapi_host_dma::sync_range(allocation, gpu_id, offset, width as usize, false);
+        super::rmapi_host_dma::sync_bounced_alias(allocation, offset, width as usize, false);
+        if width == 8 {
+            out.cast::<u64>().write(address.cast::<u64>().read_volatile());
+        } else {
+            out.cast::<u32>().write(address.cast::<u32>().read_volatile());
+        }
+        Ok(())
+    })())
+}
+
+#[no_mangle]
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_kernel_read_u64_status(
+    gpu_id: u32, token: u64, offset: u64, out: *mut u64,
+) -> u32 {
+    unsafe { read_status(gpu_id, token, offset, 8, out.cast()) }
+}
+
+#[no_mangle]
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_kernel_read_u32_status(
+    gpu_id: u32, token: u64, offset: u64, out: *mut u32,
+) -> u32 {
+    unsafe { read_status(gpu_id, token, offset, 4, out.cast()) }
 }
 
 #[no_mangle]
@@ -204,6 +407,9 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_kernel_write(
         region(token, offset, len as u64, |address| {
             super::rmapi_host_dma::sync_range(
                 nv_rs_alloc_reg_find(token).cast(), gpu_id, offset, len, false,
+            );
+            super::rmapi_host_dma::sync_bounced_alias(
+                nv_rs_alloc_reg_find(token).cast(), offset, len, false,
             );
             match len {
                 4 if offset & 3 == 0 => {
@@ -226,6 +432,9 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_kernel_write(
             super::rmapi_host_dma::sync_range(
                 nv_rs_alloc_reg_find(token).cast(), gpu_id, offset, len, true,
             );
+            super::rmapi_host_dma::sync_bounced_alias(
+                nv_rs_alloc_reg_find(token).cast(), offset, len, true,
+            );
         })
     }
 }
@@ -241,6 +450,9 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_kernel_read(
         region(token, offset, len as u64, |address| {
             super::rmapi_host_dma::sync_range(
                 nv_rs_alloc_reg_find(token).cast(), gpu_id, offset, len, false,
+            );
+            super::rmapi_host_dma::sync_bounced_alias(
+                nv_rs_alloc_reg_find(token).cast(), offset, len, false,
             );
             #[cfg(nv_rs_unified)]
             crate::mem_ops_native::copy_bytes(bytes, address, len);
@@ -367,11 +579,16 @@ unsafe extern "C" fn nv_rs_rmapi_os_pinned_sources(token: u64, source: u64, out:
 
 // Internal allocation registry calls use the Rust definition in this crate.
 #[cfg(nv_rs_unified)]
-use crate::rmapi_node::memory_os::{nv_rs_alloc_reg_find, nv_rs_alloc_reg_retain};
+use crate::rmapi_node::memory_os::{nv_rs_alloc_reg_find, nv_rs_alloc_reg_retain,
+    nv_rs_alloc_reg_retain_any, nv_rs_alloc_reg_put_ptr, nv_rs_alloc_reg_for_each};
 
 // Standalone FFI declarations for individually compiled oracle and guest modules.
 #[cfg(not(nv_rs_unified))]
 unsafe extern "C" {
     fn nv_rs_alloc_reg_find(token: u64) -> *mut Allocation;
     fn nv_rs_alloc_reg_retain(token: u64) -> *mut Allocation;
+    fn nv_rs_alloc_reg_retain_any(token: u64) -> *mut Allocation;
+    fn nv_rs_alloc_reg_put_ptr(allocation: *mut c_void, charge: *mut u64) -> bool;
+    fn nv_rs_alloc_reg_for_each(callback: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
+        context: *mut c_void);
 }

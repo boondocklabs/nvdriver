@@ -11,11 +11,12 @@ use super::{
     rmapi_device_state::{
         nv_rs_rmapi_gpu_device_get, nv_rs_rmapi_gpu_device_live, nv_rs_rmapi_gpu_dma_bits, nv_rs_rmapi_gpu_negotiate_dma,
     },
-    rmapi_system_view::{page_at, physical, AllocLock, Allocation},
+    rmapi_system_view::{page_at, physical, pinned_alias, AllocLock, Allocation},
 };
 
 const INVALID_ARGUMENT: u32 = 0x1f;
 const NO_MEMORY: u32 = 0x51;
+const NOT_SUPPORTED: u32 = 0x56;
 const PAGE_SIZE: usize = 1 << b::PAGE_SHIFT;
 const MAX_SEGMENT: u32 = 0x80000000;
 const BIDIRECTIONAL: b::dma_data_direction = b::dma_data_direction::DMA_BIDIRECTIONAL;
@@ -26,6 +27,7 @@ struct Mapping {
     gpu_id: u32,
     contiguous: bool,
     coherent: bool,
+    needs_sync: bool,
     count: u64,
     sg_table: b::sg_table,
     sg_mapped: bool,
@@ -36,11 +38,109 @@ unsafe extern "C" {
     fn nv_rs_dma_reg_find(allocation: *mut c_void, gpu_id: u32, device: *mut c_void) -> *mut c_void;
     fn nv_rs_dma_reg_insert(
         allocation: *mut c_void, gpu_id: u32, device: *mut c_void, mapping: *mut c_void,
-    ) -> bool;
+        needs_sync: bool,
+    ) -> u32;
+    fn nv_rs_dma_reg_has_any_needs_sync() -> bool;
+    fn nv_rs_dma_reg_slot_len() -> usize;
+    fn nv_rs_dma_reg_entry_at(index: usize, allocation: *mut *mut c_void, device: *mut *mut c_void,
+        mapping: *mut *mut c_void, needs_sync: *mut bool) -> bool;
+    fn nv_rs_dma_reg_mark_needs_sync(allocation: *mut c_void, gpu_id: u32, device: *mut c_void) -> bool;
+    fn nv_rs_dma_reg_can_admit(allocation: *mut c_void, exclude: *mut c_void, needs_sync: bool) -> bool;
     fn nv_rs_dma_reg_pop_for_alloc(allocation: *mut c_void) -> *mut c_void;
     fn nv_rs_dma_reg_pop_for_dev(device: *mut c_void) -> *mut c_void;
     #[cfg(not(nv_rs_unified))]
     fn nv_rs_dma_reg_for_each_alloc(allocation: *mut c_void, cb: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>, ctx: *mut c_void);
+}
+
+unsafe fn address_needs_sync(device: *mut b::device, address: u64, page: *mut b::page) -> bool {
+    unsafe {
+        if device.is_null() || page.is_null() { return true; }
+        #[cfg(any(CONFIG_ARCH_HAS_SYNC_DMA_FOR_DEVICE, CONFIG_ARCH_HAS_SYNC_DMA_FOR_CPU,
+                  CONFIG_ARCH_HAS_SYNC_DMA_FOR_CPU_ALL))]
+        if (*device).flags[0] & (1 << b::struct_device_flags_DEV_FLAG_DMA_COHERENT) == 0 {
+            return true;
+        }
+        #[cfg(CONFIG_IOMMU_API)]
+        {
+            let domain = b::iommu_get_domain_for_dev(device);
+            if !domain.is_null() && (*domain).type_ != b::IOMMU_DOMAIN_IDENTITY {
+                let mapped = b::iommu_iova_to_phys(domain, address & !((PAGE_SIZE as u64) - 1));
+                return mapped == 0 || mapped != physical(page);
+            }
+        }
+        b::__dma_need_sync(device, address)
+    }
+}
+
+/// Admission is serialized by the allocation mutex. A conflicting mapping can
+/// alias through a different allocation token, so the registry key alone is insufficient.
+unsafe fn admit_range(allocation: *mut Allocation, start: u64, count: u64,
+    candidate_sync: bool, exclude: *mut Mapping) -> Result<(), u32> {
+    unsafe {
+        if candidate_sync && pinned_alias(allocation, start, count)? {
+            return Err(NOT_SUPPORTED);
+        }
+        if !nv_rs_dma_reg_can_admit(allocation.cast(), exclude.cast(), candidate_sync) {
+            return Err(NOT_SUPPORTED);
+        }
+        if !candidate_sync && !nv_rs_dma_reg_has_any_needs_sync() { return Ok(()); }
+        let mut budget = 1_000_000usize;
+        for slot in 0..nv_rs_dma_reg_slot_len() {
+            let mut raw_allocation: *mut c_void = ptr::null_mut();
+            let mut raw_mapping: *mut c_void = ptr::null_mut();
+            let mut peer_sync = false;
+            if !nv_rs_dma_reg_entry_at(slot, &mut raw_allocation, ptr::null_mut(),
+                    &mut raw_mapping, &mut peer_sync) { continue; }
+            let peer = raw_mapping.cast::<Mapping>();
+            if peer == exclude || (!candidate_sync && !peer_sync) { continue; }
+            let other = raw_allocation.cast::<Allocation>();
+            for page in start..start + count {
+                let candidate = physical(page_at(allocation, page));
+                for mapped_page in 0..(*peer).count {
+                    if budget == 0 { return Err(NO_MEMORY); }
+                    budget -= 1;
+                    if entry(peer, mapped_page).read() != 0 &&
+                        candidate == physical(page_at(other, mapped_page)) {
+                        return Err(NOT_SUPPORTED);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Called with the allocation mutex held. A nonzero result means a bounced mapping
+/// shares a physical page with this byte range; the scan limit fails closed.
+pub(super) unsafe fn bounced_alias(allocation: *mut Allocation, offset: u64, length: u64) -> Result<bool, u32> {
+    unsafe {
+        if length == 0 || !nv_rs_dma_reg_has_any_needs_sync() { return Ok(false); }
+        let end = offset.checked_add(length).ok_or(INVALID_ARGUMENT)?;
+        let first = offset >> b::PAGE_SHIFT;
+        let last = (end - 1) >> b::PAGE_SHIFT;
+        let mut budget = 1_000_000usize;
+        for slot in 0..nv_rs_dma_reg_slot_len() {
+            let mut other_allocation: *mut c_void = ptr::null_mut();
+            let mut raw: *mut c_void = ptr::null_mut();
+            let mut needs_sync = false;
+            if !nv_rs_dma_reg_entry_at(slot, &mut other_allocation, ptr::null_mut(), &mut raw, &mut needs_sync)
+                || !needs_sync { continue; }
+            let other = other_allocation.cast::<Allocation>();
+            let mapping = raw.cast::<Mapping>();
+            for page in first..=last {
+                let target_phys = physical(page_at(allocation, page));
+                for mapped_page in 0..(*mapping).count {
+                    if budget == 0 { return Err(NO_MEMORY); }
+                    budget -= 1;
+                    if entry(mapping, mapped_page).read() != 0
+                        && target_phys == physical(page_at(other, mapped_page)) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
 }
 
 struct DeviceRef(*mut b::device);
@@ -146,6 +246,12 @@ unsafe fn map_whole(mapping: *mut Mapping, allocation: *mut Allocation) {
             return;
         }
         (*mapping).sg_mapped = true;
+        for page in 0..count {
+            if address_needs_sync(device, entry(mapping, page).read() - 1, page_at(allocation, page)) {
+                (*mapping).needs_sync = true;
+                break;
+            }
+        }
     }
 }
 
@@ -186,6 +292,24 @@ unsafe fn map_addresses(
         if (*allocation).contiguous && entry(mapping, start).read() == 0 {
             let bytes = ((*allocation).count as usize) << b::PAGE_SHIFT;
             let address = dma_map(device, page_at(allocation, 0), bytes)?;
+            let mut needs_sync = (*mapping).needs_sync;
+            for page in 0..(*allocation).count {
+                if address_needs_sync(device, address + (page << b::PAGE_SHIFT), page_at(allocation, page)) {
+                    needs_sync = true;
+                    break;
+                }
+            }
+            if let Err(status) = admit_range(allocation, 0, (*allocation).count, needs_sync, mapping) {
+                b::dma_unmap_page_attrs(device, address, bytes, BIDIRECTIONAL, 0);
+                return Err(status);
+            }
+            if needs_sync && !(*mapping).needs_sync {
+                if !nv_rs_dma_reg_mark_needs_sync(allocation.cast(), (*mapping).gpu_id, device.cast()) {
+                    b::dma_unmap_page_attrs(device, address, bytes, BIDIRECTIONAL, 0);
+                    return Err(NOT_SUPPORTED);
+                }
+                (*mapping).needs_sync = true;
+            }
             (*mapping).contiguous = true;
             for index in 0..(*allocation).count {
                 let encoded = address.wrapping_add(index << b::PAGE_SHIFT).wrapping_add(1);
@@ -197,7 +321,20 @@ unsafe fn map_addresses(
             let slot = entry(mapping, index);
             let mut encoded = slot.read();
             if encoded == 0 {
-                encoded = dma_map(device, page_at(allocation, index), PAGE_SIZE)?.wrapping_add(1);
+                let address = dma_map(device, page_at(allocation, index), PAGE_SIZE)?;
+                let sync = address_needs_sync(device, address, page_at(allocation, index));
+                if let Err(status) = admit_range(allocation, index, 1, (*mapping).needs_sync || sync, mapping) {
+                    b::dma_unmap_page_attrs(device, address, PAGE_SIZE, BIDIRECTIONAL, 0);
+                    return Err(status);
+                }
+                if sync && !(*mapping).needs_sync {
+                    if !nv_rs_dma_reg_mark_needs_sync(allocation.cast(), (*mapping).gpu_id, device.cast()) {
+                        b::dma_unmap_page_attrs(device, address, PAGE_SIZE, BIDIRECTIONAL, 0);
+                        return Err(NOT_SUPPORTED);
+                    }
+                    (*mapping).needs_sync = true;
+                }
+                encoded = address.wrapping_add(1);
                 slot.write(encoded);
             }
             out.add(offset as usize).write(encoded.wrapping_sub(1));
@@ -254,10 +391,18 @@ unsafe fn map_pages(
             if prefer_scatter {
                 map_whole(mapping, allocation);
             }
-            if !nv_rs_dma_reg_insert(allocation.cast(), gpu_id, device.cast(), mapping.cast()) {
-                drop(lock);
+            if (*mapping).sg_mapped {
+                if let Err(status) = admit_range(allocation, 0, (*mapping).count,
+                    (*mapping).needs_sync, ptr::null_mut()) {
+                    destroy(mapping);
+                    return Err(status);
+                }
+            }
+            let inserted = nv_rs_dma_reg_insert(allocation.cast(), gpu_id, device.cast(),
+                mapping.cast(), (*mapping).needs_sync);
+            if inserted != 0 {
                 destroy(mapping);
-                return Err(NO_MEMORY);
+                return Err(inserted);
             }
         }
         map_addresses(mapping, allocation, start, count, out)
@@ -288,7 +433,7 @@ unsafe extern "C" fn sync_mapping(raw: *mut c_void, ctx: *mut c_void) {
     unsafe {
         let mapping = raw.cast::<Mapping>();
         let ctx = &*ctx.cast::<SyncContext>();
-        if (*mapping).gpu_id != ctx.gpu_id || ctx.length == 0 || (*mapping).coherent {
+        if (ctx.gpu_id != 0 && (*mapping).gpu_id != ctx.gpu_id) || ctx.length == 0 || (*mapping).coherent {
             return;
         }
         let Some(end) = ctx.offset.checked_add(ctx.length) else { return };
@@ -352,12 +497,50 @@ pub(super) unsafe fn sync_range(allocation: *mut Allocation, gpu_id: u32, offset
     unsafe { nv_rs_dma_reg_for_each_alloc(allocation.cast(), Some(sync_mapping), (&raw mut ctx).cast()) };
 }
 
+/// Synchronize a bounced mapping reached through another allocation or through
+/// a repeated page in a pinned user allocation. The caller holds AllocLock.
+pub(super) unsafe fn sync_bounced_alias(allocation: *mut Allocation, offset: u64,
+    length: usize, for_device: bool) {
+    unsafe {
+        if length == 0 || !nv_rs_dma_reg_has_any_needs_sync() { return; }
+        let Some(end) = offset.checked_add(length as u64) else { return; };
+        let mut at = offset;
+        while at < end {
+            let page = at >> b::PAGE_SHIFT;
+            let in_page = at & (PAGE_SIZE as u64 - 1);
+            let chunk = (end - at).min(PAGE_SIZE as u64 - in_page);
+            let target = physical(page_at(allocation, page));
+            for slot in 0..nv_rs_dma_reg_slot_len() {
+                let mut raw_allocation: *mut c_void = ptr::null_mut();
+                let mut raw_mapping: *mut c_void = ptr::null_mut();
+                let mut needs_sync = false;
+                if !nv_rs_dma_reg_entry_at(slot, &mut raw_allocation, ptr::null_mut(),
+                    &mut raw_mapping, &mut needs_sync) || !needs_sync { continue; }
+                let other = raw_allocation.cast::<Allocation>();
+                let mapping = raw_mapping.cast::<Mapping>();
+                for mapped_page in 0..(*mapping).count {
+                    let encoded = entry(mapping, mapped_page).read();
+                    if encoded == 0 || target != physical(page_at(other, mapped_page)) { continue; }
+                    let address = encoded - 1 + in_page;
+                    if for_device {
+                        b::__dma_sync_single_for_device((*mapping).device, address,
+                            chunk as usize, BIDIRECTIONAL);
+                    } else {
+                        b::__dma_sync_single_for_cpu((*mapping).device, address,
+                            chunk as usize, BIDIRECTIONAL);
+                    }
+                    break;
+                }
+            }
+            at += chunk;
+        }
+    }
+}
+
 fn unmap_all(mut pop: impl FnMut() -> *mut Mapping) {
     loop {
-        let mapping = {
-            let _lock = AllocLock::lock();
-            pop()
-        };
+        let _lock = AllocLock::lock();
+        let mapping = pop();
         if mapping.is_null() {
             return;
         }
@@ -386,7 +569,7 @@ pub(super) unsafe fn insert_coherent(
     unsafe {
         (*mapping).coherent = true;
         entry(mapping, 0).write(dma.wrapping_add(1));
-        if !nv_rs_dma_reg_insert(allocation.cast(), gpu_id, device.cast(), mapping.cast()) {
+        if nv_rs_dma_reg_insert(allocation.cast(), gpu_id, device.cast(), mapping.cast(), false) != 0 {
             destroy(mapping);
             return Err(NO_MEMORY);
         }

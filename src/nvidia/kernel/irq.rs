@@ -67,7 +67,7 @@ unsafe extern "C" {
     #[cfg(nv_rs_edu_guest)]
     fn nv_rs_irq_close(irq: *mut c_void) -> i32;
     #[cfg(not(nv_rs_edu_guest))]
-    fn nv_rs_irq_close_notify(irq: *mut c_void, retire: extern "C" fn(*mut c_void)) -> i32;
+    fn nv_rs_irq_close_notify(irq: *mut c_void, retire: Option<extern "C" fn(*mut c_void)>) -> i32;
     fn nv_rs_irq_vectors(irq: *const c_void) -> u32;
     fn nv_rs_irq_mode(irq: *const c_void) -> u32;
 }
@@ -337,7 +337,7 @@ impl LinuxIrq {
             crate::ga10x_events::gv100_owner_closed(owner);
         }
         #[cfg(not(nv_rs_edu_guest))]
-        let status = unsafe { nv_rs_irq_close_notify(raw.as_ptr(), retire) };
+        let status = unsafe { nv_rs_irq_close_notify(raw.as_ptr(), Some(retire)) };
         #[cfg(nv_rs_edu_guest)]
         let status = unsafe { nv_rs_irq_close(raw.as_ptr()) };
         if status == 0 {
