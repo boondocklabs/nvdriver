@@ -8656,6 +8656,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 .user_shared_data_backing(d.gpu_id)
                 .map(|t| (d.gpu_id, t))
         });
+        let gpu_id = self.device_above(object).map(|device| device.gpu_id);
+        let turing_legacy = gpu_id
+            .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
+            .is_some_and(|facts| facts.arch()[0] == 0x160);
         let st = if let Some((gpu_id, shared_tok)) = shared_rusd {
             if !self.classes.memory.has_room() {
                 status::INSUFFICIENT_RESOURCES
@@ -8695,11 +8699,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     rc
                 }
             }
-        } else if self.engine.has_engine() {
-            // Live hardware/GSP engines must attach the real GSP RUSD telemetry
-            // backing rather than fabricating private synthetic pages.
+        } else if self.engine.has_engine() && !turing_legacy {
+            // Other live engines still require a real RUSD backing.
             status::NOT_SUPPORTED
         } else {
+            // Turing used this system-memory backing before GSP RUSD telemetry
+            // was added. Keep that working path when no shared backing exists.
             let mut synth = [0u8; memory::PARAMS];
             put(&mut synth, 0, 0x4e56_5253);
             put(&mut synth, 24, 0x2a00_0000);

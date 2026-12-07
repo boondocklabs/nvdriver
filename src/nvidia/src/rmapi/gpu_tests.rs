@@ -12509,6 +12509,37 @@ mod pr10_tests {
     }
 
     #[test]
+    fn turing_rusd_preserves_system_memory_fallback_without_live_backing() {
+        let mut node = Box::new(Node::new());
+        node.gpus.add(tu116(0)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(0, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        let client = root(&mut node, &who);
+        let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+        assert_eq!(st, 0);
+        let (st, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+        let mut params = [0u8; 8];
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                client,
+                subdevice,
+                0xde10,
+                memory::CLASS_USER_SHARED_DATA,
+                &mut params,
+            ),
+            status::OK.0
+        );
+        assert!(node.classes.memory.find(client, 0xde10).is_some());
+    }
+
+    #[test]
     fn r2_compr_any_fallback_rusd_fail_closed_and_oversized_unmap_clamp() {
         let mut node = Box::new(Node::new());
         let gpu_id = 0x1082u32;
