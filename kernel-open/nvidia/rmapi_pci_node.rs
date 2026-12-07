@@ -21,6 +21,22 @@ const COMPAT_MAJOR: u32 = 195;
 type Reader = unsafe extern "C" fn(*mut c_void, u64, *mut u32) -> i32;
 type Release = unsafe extern "C" fn(*mut c_void);
 
+/// Read GP104's copy-engine configuration while the RMAPI caller holds its node lock.
+/// # Safety
+/// `value` must point to a writable word, and the caller must hold the RMAPI lock.
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_gp104_ce_config(gpu_id: u32, value: *mut u32) -> bool {
+    for index in 0..MAX_GPUS {
+        let node = unsafe { &*super::gpu_node(index) };
+        if node.live && node.gpu_id == gpu_id {
+            if let Some(read32) = node.read32 {
+                return unsafe { read32(node.cookie, 0x104034, value) == 0 };
+            }
+        }
+    }
+    false
+}
+
 #[cfg(nv_rs_unified)]
 type Gpu = crate::rmapi_node::RmapiGpu;
 #[cfg(not(nv_rs_unified))]
