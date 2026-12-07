@@ -192,6 +192,8 @@ scalar!(
     "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)"
 );
 
+scalar!(GP100_COLD_POST, nv_rs_gp100_cold_post, "gp100_cold_post", bool, "bool", param_ops_bool, false, 0o400, "Opt-in cold GP100 VBIOS DEVINIT before VRAM discovery (default off; one attempt per device)");
+
 scalar!(P100_HBM_NDIV, nv_rs_p100_hbm_ndiv, "p100_hbm_ndiv", u32, "uint", param_ops_uint, 0, 0o644, "Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 PLL NDIV target (default 0=stock 715.5MHz; range 45..66 at 13.5MHz/step; restored on teardown, #1 #170)");
 
 scalar!(GA100_HBM_NDIV, nv_rs_ga100_hbm_ndiv, "ga100_hbm_ndiv", u32, "uint", param_ops_uint, 0, 0o644, "Opt-in GA100 (A100 / CMP 170HX) HBM2e PLL NDIV target (default 0=leave the device clock unchanged; requires unlocked PLM WRITE_L0; range 30..80 at 27MHz/step; restored on teardown, #170)");
