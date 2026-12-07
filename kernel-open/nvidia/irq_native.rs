@@ -135,6 +135,13 @@ impl Drop for Pending {
 }
 
 unsafe fn release_owner(owner: *mut Owner) {
+    unsafe { release_owner_notify(owner, None) };
+}
+
+unsafe fn release_owner_notify(
+    owner: *mut Owner,
+    retire: Option<extern "C" fn(*mut c_void)>,
+) {
     // Join the registered handlers while they may still share this reference.
     let shared = unsafe { &*owner };
     for i in 0..shared.installed.get() {
@@ -143,6 +150,9 @@ unsafe fn release_owner(owner: *mut Owner) {
             bindings::synchronize_irq((*vector).irq);
             bindings::free_irq((*vector).irq, vector.cast());
         }
+    }
+    if let Some(retire) = retire {
+        retire(owner.cast());
     }
     // The PCI vectors and lease are freed only after the last handler returns.
     #[cfg(not(nv_rs_irq_host))]
@@ -662,6 +672,18 @@ pub unsafe extern "C" fn nv_rs_irq_quiesce(owner: *mut c_void) -> i32 {
 /// The caller must own and serialize final teardown.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_irq_close(owner: *mut c_void) -> i32 {
+    unsafe { nv_rs_irq_close_notify(owner, None) }
+}
+
+/// Close an IRQ owner and retire its callback context after handlers are drained.
+/// # Safety
+/// The caller must own and serialize final teardown; `retire` must remain callable
+/// until this function returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_irq_close_notify(
+    owner: *mut c_void,
+    retire: Option<extern "C" fn(*mut c_void)>,
+) -> i32 {
     let owner = owner.cast::<Owner>();
     if owner.is_null() {
         return -(bindings::EINVAL as i32);
@@ -696,7 +718,7 @@ pub unsafe extern "C" fn nv_rs_irq_close(owner: *mut c_void) -> i32 {
     }
 
     let pinned = unsafe { (*owner).pinned.get() };
-    unsafe { release_owner(owner) };
+    unsafe { release_owner_notify(owner, retire) };
     if pinned {
         drop(ModulePin);
     }

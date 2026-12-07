@@ -4,6 +4,7 @@
 
 use super::*;
 use host::{configure, handler, inspect, reset, Pci, Route};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 const IO: i32 = -5;
 const BUSY: i32 = -16;
@@ -14,6 +15,14 @@ const NOT_SUPPORTED: i32 = -95;
 const NO_IRQ: u32 = bindings::irqreturn::IRQ_NONE;
 const HANDLED: u32 = bindings::irqreturn::IRQ_HANDLED;
 const WAKE_THREAD: u32 = bindings::irqreturn::IRQ_WAKE_THREAD;
+
+static RETIRED: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn retire_after_handlers(owner: *mut c_void) {
+    assert_eq!(inspect(|state| state.requested()), 0);
+    assert_ne!(unsafe { nv_rs_irq_vectors(owner) }, 0);
+    RETIRED.fetch_add(1, Ordering::Relaxed);
+}
 
 #[derive(Default)]
 struct Callbacks {
@@ -375,6 +384,14 @@ case!(late_binding_retries_a_failed_mask_and_binds_only_once, f, {
 case!(unbound_registration_failure_joins_installed_handlers, f, {
     configure(|s| s.fail_request = Some(1));
     assert_eq!(f.register(), BUSY);
+});
+
+case!(close_notification_runs_after_handlers_drain, f, {
+    assert_eq!(f.register(), 0);
+    let before = RETIRED.load(Ordering::Relaxed);
+    assert_eq!(unsafe { nv_rs_irq_close_notify(f.owner, Some(retire_after_handlers)) }, 0);
+    f.owner = ptr::null_mut();
+    assert_eq!(RETIRED.load(Ordering::Relaxed), before + 1);
 });
 
 case!(runtime_failed_close_acquires_one_pin_until_retry, f, {

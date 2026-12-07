@@ -9,4 +9,4 @@ if [ -z "${RUSTC:-}" ]; then
 fi
 "$RUSTC" --edition=2024 --cfg nv_rs_irq_host --test -D warnings kernel-open/nvidia/irq_native.rs -o "$OUT/test"
 "$OUT/test" --quiet
-printf '%s\n' '{"irq_adapter_mock_cases_passed":23,"hardware_exercised":false}'
+printf '%s\n' '{"irq_adapter_mock_cases_passed":24,"hardware_exercised":false}'
