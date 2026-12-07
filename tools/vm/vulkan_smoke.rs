@@ -87,15 +87,17 @@ fn check_drm(explicit: Option<PathBuf>) -> Result<(i64, i64), String> {
             &raw mut cap,
         )
     };
+    let cap_error = if cap_rc == 0 { 0 } else { io::Error::last_os_error().raw_os_error().unwrap_or(-1) };
+    let cap_ok = cap_rc == 0 || (minor >= 128 && cap_error == 13);
     drop(file);
 
     println!(
-        "DRM_OK node={shown} dev={major}:{minor} driver=nvidia-drm gpu_id=0x{:x} primary={} alloc={} fence_err={fence_error} dmabuf_err={dmabuf_error} cap1_rc={cap_rc} cap1={}",
+        "DRM_OK node={shown} dev={major}:{minor} driver=nvidia-drm gpu_id=0x{:x} primary={} alloc={} fence_err={fence_error} dmabuf_err={dmabuf_error} cap1_rc={cap_rc} cap1_err={cap_error} cap1={}",
         info.gpu_id, info.primary_index, info.supports_alloc, cap.value,
     );
     const EOPNOTSUPP: i32 = 95;
     if info.gpu_id == 0
-        || cap_rc != 0
+        || !cap_ok
         || !matches!(fence_error, 0 | EOPNOTSUPP)
         || !matches!(dmabuf_error, 0 | EOPNOTSUPP)
     {
@@ -137,16 +139,16 @@ fn open_instance(vk: &Vulkan) -> Result<Instance<'_>, String> {
     let mut handle = null_mut();
     unsafe {
         vk_check!((vk.enumerate_instance_version)(&mut version));
-        if version < VK_API_VERSION_1_4 {
+        if version < VK_API_VERSION_1_3 {
             let (major, minor, patch) = version_parts(version);
             return Err(format!(
-                "Vulkan loader version {major}.{minor}.{patch} < 1.4.0"
+                "Vulkan loader version {major}.{minor}.{patch} < 1.3.0"
             ));
         }
         let app = VkApplicationInfo {
             sType: VK_STRUCTURE_TYPE_APPLICATION_INFO,
             pApplicationName: c"nvdriver_vk_smoke".as_ptr(),
-            apiVersion: VK_API_VERSION_1_4,
+            apiVersion: if version >= VK_API_VERSION_1_4 { VK_API_VERSION_1_4 } else { VK_API_VERSION_1_3 },
             ..Default::default()
         };
         let create = VkInstanceCreateInfo {

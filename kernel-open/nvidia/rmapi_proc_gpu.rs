@@ -237,7 +237,9 @@ unsafe extern "C" fn version_show(file: *mut b::seq_file, _: *mut c_void) -> i32
         }
     };
     unsafe {
+        let selected = &raw const super::rmapi_kernel_init::PROFILE_VERSION;
         let shown = if len == 0 || version[0] == 0 {
+            if (*selected)[0] != 0 { selected.cast::<u8>().cast() } else
             if ptr::read_volatile(&raw const nv_rs_rmapi_gsp_abi) == 580 {
                 text(c"580.178.04")
             } else {

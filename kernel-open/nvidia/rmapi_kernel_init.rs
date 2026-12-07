@@ -53,6 +53,8 @@ unsafe extern "C" {
     fn nv_rs_rmapi_kvalloc_count() -> i64;
 }
 
+pub(super) static mut PROFILE_VERSION: [u8; 32] = [0; 32];
+
 static mut CONTROL: b::miscdevice = b::miscdevice {
     minor: b::MISC_DYNAMIC_MINOR as i32,
     name: c"nvidia-rs-rmapi-ctl".as_ptr().cast(),
@@ -163,6 +165,25 @@ unsafe fn configure(state: *mut c_void) {
                 c"\x014nvidia_rs: gsp_abi=%u is not 580 or 620, keeping the default GSP-RM ABI\n".as_ptr().cast(),
                 abi,
             );
+        }
+        #[cfg(not(nv_rs_rmapi_edu))]
+        {
+            let want = crate::gsp_native::nv_rs_ga10x_gsp_rm();
+            let want = CStr::from_ptr(want.cast());
+            let mut open_items = 0;
+            let selected = crate::rmapi_node::nv_rs_profile_select(
+                want.as_ptr().cast(), want.to_bytes().len(),
+                (&raw mut PROFILE_VERSION).cast(), 32, &mut open_items,
+            );
+            if selected == 1 || selected == 2 {
+                b::_printk(c"\x016nvidia_rs: ga10x_gsp_rm=%s: driver profile %s\n".as_ptr().cast(), want.as_ptr(), (&raw const PROFILE_VERSION).cast::<c_char>());
+            }
+            if selected == 2 {
+                b::_printk(c"\x014nvidia_rs: selected driver profile firmware is not installed\n".as_ptr().cast());
+            }
+            if (selected == 1 || selected == 2) && open_items != 0 {
+                b::_printk(c"\x014nvidia_rs: driver profile has %u open items\n".as_ptr().cast(), open_items);
+            }
         }
         nv_rs_rmapi_set_strict_version_check(ptr::read(&raw const nv_rs_rmapi_strict_version));
         let version = ptr::read(&raw const nv_rs_rmapi_driver_version);

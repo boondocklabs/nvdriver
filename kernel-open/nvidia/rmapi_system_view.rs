@@ -24,6 +24,10 @@ pub(super) struct Allocation {
     pub(super) sources: *mut *mut Allocation,
     pub(super) source_count: u64,
     pub(super) kernel: *mut c_void,
+    pub(super) coherent_cpu: *mut c_void,
+    pub(super) coherent_dma: b::dma_addr_t,
+    pub(super) coherent_dev: *mut b::device,
+    pub(super) coherent_bytes: usize,
     pub(super) external: *mut super::rmapi_external::External,
     pub(super) pages: [*mut b::page; 0],
 }
@@ -105,13 +109,16 @@ unsafe fn protection(_: *mut Allocation) -> b::pgprot_t {
 }
 
 unsafe fn uses_vmap(allocation: *mut Allocation) -> bool {
-    unsafe { (*allocation).count > 1 || (*allocation).user_pinned }
+    unsafe { ((*allocation).count > 1 || (*allocation).user_pinned) && (*allocation).coherent_cpu.is_null() }
 }
 
 unsafe fn ensure_mapped(allocation: *mut Allocation) -> Result<*mut u8, u32> {
     unsafe {
         if !(*allocation).external.is_null() {
             return Err(INVALID_ARGUMENT);
+        }
+        if (*allocation).kernel.is_null() && !(*allocation).coherent_cpu.is_null() {
+            (*allocation).kernel = (*allocation).coherent_cpu;
         }
         if (*allocation).kernel.is_null() {
             const VM_MAP: usize = 0x4;
@@ -151,7 +158,9 @@ pub(super) unsafe extern "C" fn nv_rs_rmapi_alloc_unmap(allocation: *mut Allocat
         if !address.is_null() && uses_vmap(allocation) {
             vunmap(address);
         }
-        (*allocation).kernel = ptr::null_mut();
+        if (*allocation).coherent_cpu.is_null() {
+            (*allocation).kernel = ptr::null_mut();
+        }
     }
 }
 

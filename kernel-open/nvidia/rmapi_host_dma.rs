@@ -25,6 +25,7 @@ struct Mapping {
     device: *mut b::device,
     gpu_id: u32,
     contiguous: bool,
+    coherent: bool,
     count: u64,
     sg_table: b::sg_table,
     sg_mapped: bool,
@@ -82,7 +83,9 @@ unsafe fn dma_unmap(device: *mut b::device, encoded: u64, bytes: usize) {
 unsafe fn destroy(mapping: *mut Mapping) {
     unsafe {
         let device = (*mapping).device;
-        if (*mapping).sg_mapped {
+        if (*mapping).coherent {
+            // The coherent allocation owns the DMA mapping.
+        } else if (*mapping).sg_mapped {
             let table = &raw mut (*mapping).sg_table;
             b::dma_unmap_sgtable(device, table, BIDIRECTIONAL, 0);
             b::sg_free_table(table);
@@ -174,6 +177,12 @@ unsafe fn map_addresses(
 ) -> Result<(), u32> {
     unsafe {
         let device = (*mapping).device;
+        if (*mapping).coherent {
+            for offset in 0..count {
+                out.add(offset as usize).write((*allocation).coherent_dma + ((start + offset) << b::PAGE_SHIFT));
+            }
+            return Ok(());
+        }
         if (*allocation).contiguous && entry(mapping, start).read() == 0 {
             let bytes = ((*allocation).count as usize) << b::PAGE_SHIFT;
             let address = dma_map(device, page_at(allocation, 0), bytes)?;
@@ -279,7 +288,7 @@ unsafe extern "C" fn sync_mapping(raw: *mut c_void, ctx: *mut c_void) {
     unsafe {
         let mapping = raw.cast::<Mapping>();
         let ctx = &*ctx.cast::<SyncContext>();
-        if (*mapping).gpu_id != ctx.gpu_id || ctx.length == 0 {
+        if (*mapping).gpu_id != ctx.gpu_id || ctx.length == 0 || (*mapping).coherent {
             return;
         }
         let Some(end) = ctx.offset.checked_add(ctx.length) else { return };
@@ -366,4 +375,30 @@ pub(crate) extern "C" fn nv_rs_rmapi_allocs_unmap_dev(device: *mut b::device) {
     if !device.is_null() {
         unmap_all(|| unsafe { nv_rs_dma_reg_pop_for_dev(device.cast()).cast() });
     }
+}
+
+/// Attach the initial device reference and DMA address of a coherent allocation.
+pub(super) unsafe fn insert_coherent(
+    allocation: *mut Allocation, gpu_id: u32, device: *mut b::device, dma: b::dma_addr_t,
+) -> Result<(), u32> {
+    let mut reference = DeviceRef(unsafe { b::get_device(device) });
+    let mapping = unsafe { mapping_new(&mut reference, gpu_id, 1)? };
+    unsafe {
+        (*mapping).coherent = true;
+        entry(mapping, 0).write(dma.wrapping_add(1));
+        if !nv_rs_dma_reg_insert(allocation.cast(), gpu_id, device.cast(), mapping.cast()) {
+            destroy(mapping);
+            return Err(NO_MEMORY);
+        }
+    }
+    Ok(())
+}
+
+/// Remove DMA registry entries without unmapping GPU-visible memory after a failed teardown.
+pub(super) unsafe fn abandon_maps(allocation: *mut Allocation) -> u64 {
+    let mut count = 0;
+    while !unsafe { nv_rs_dma_reg_pop_for_alloc(allocation.cast()) }.is_null() {
+        count += 1;
+    }
+    count
 }

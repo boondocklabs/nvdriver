@@ -97,3 +97,13 @@ fn restore_tag(address: usize, page: *mut bindings::page) -> usize {
     };
     (address & ((1usize << TAG_SHIFT) - 1)) | (usize::from(tag) << TAG_SHIFT)
 }
+
+/// Inverse of the linear map for a live, direct-mapped kernel address.
+pub(super) fn page_for_direct(address: *const c_void) -> *mut bindings::page {
+    #[cfg(target_arch = "aarch64")]
+    let address = address.addr() | (0xffusize << 56); // Strip the KASAN top-byte tag.
+    #[cfg(target_arch = "x86_64")]
+    let address = address.addr();
+    let offset = (address.wrapping_sub(direct_map_base()) >> PAGE_SHIFT).wrapping_mul(size_of::<bindings::page>());
+    ptr::with_exposed_provenance_mut(vmemmap_base().wrapping_add(offset))
+}

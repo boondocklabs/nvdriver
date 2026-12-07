@@ -8,7 +8,7 @@ use core::{
     ffi::c_void,
     mem::size_of,
     ptr,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 #[cfg(not(nv_rs_dma_host))]
 use kernel::{
@@ -148,6 +148,7 @@ impl Drop for Lease {
 struct Context {
     device: *mut bindings::device,
     pci: *mut c_void,
+    pci_abandoned: AtomicBool,
     lock: Lock,
     mask: u64,
     slots: UnsafeCell<[Slot; SLOTS]>,
@@ -193,7 +194,8 @@ impl Context {
     }
 
     fn removed(&self) -> bool {
-        !self.pci.is_null() && unsafe { nv_rs_pci_is_removed(self.pci) }
+        self.pci_abandoned.load(Ordering::Acquire)
+            || (!self.pci.is_null() && unsafe { nv_rs_pci_is_removed(self.pci) })
     }
 }
 
@@ -204,6 +206,7 @@ fn err(code: u32) -> i32 {
 
 unsafe fn destroy(ctx: *mut Context) {
     // Close is serialized against every operation and has emptied the ledger.
+    let abandoned = unsafe { (*ctx).pci_abandoned.load(Ordering::Acquire) };
     let lease = Lease {
         device: unsafe { (*ctx).device },
         pci: unsafe { (*ctx).pci },
@@ -214,7 +217,7 @@ unsafe fn destroy(ctx: *mut Context) {
         bindings::mutex_destroy((*ctx).lock.get());
         #[cfg(nv_rs_dma_host)]
         ptr::drop_in_place(&raw mut (*ctx).lock);
-        drop(lease);
+        if abandoned { core::mem::forget(lease); } else { drop(lease); }
         #[cfg(not(nv_rs_dma_host))]
         bindings::kfree(ctx.cast());
         #[cfg(nv_rs_dma_host)]
@@ -309,6 +312,7 @@ unsafe fn create_context(lease: Lease, bits: u32, out: *mut *mut c_void) -> i32 
     unsafe {
         (*ctx).device = dev;
         (*ctx).pci = pci;
+        (&raw mut (*ctx).pci_abandoned).write(AtomicBool::new(false));
         (*ctx).mask = mask;
         #[cfg(not(nv_rs_dma_host))]
         bindings::__mutex_init(
@@ -321,6 +325,37 @@ unsafe fn create_context(lease: Lease, bits: u32, out: *mut *mut c_void) -> i32 
         out.write(ctx.cast());
     }
     core::mem::forget(lease);
+    0
+}
+
+/// Quarantine a PCI-owned context with retained DMA pages. Quiesce the GPU before
+/// releasing the PCI lease, so BAR0 can pass to a new owner without freeing
+/// memory the old GPU may still address. A failed quiesce retains the lease.
+/// # Safety
+/// The caller owns the context and serializes teardown against its other APIs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_dma_context_abandon_pci(raw: *mut c_void) -> i32 {
+    let Some(ctx) = (unsafe { raw.cast::<Context>().as_ref() }) else {
+        return err(bindings::EINVAL);
+    };
+    let mut locked = ctx.lock();
+    if ctx.pci_abandoned.load(Ordering::Acquire) || ctx.pci.is_null() {
+        return 0;
+    }
+    let live = locked.slots().iter().filter(|slot| slot.live()).count() as u32;
+    let quiesce = unsafe { nv_rs_pci_quiesce_dma(ctx.pci) };
+    if quiesce != 0 && quiesce != err(bindings::ENODEV) {
+        #[cfg(not(nv_rs_dma_host))]
+        unsafe { bindings::_dev_warn(ctx.device,
+            c"nvidia_rs: quarantined DMA context retaining %u allocations; PCIe DMA quiesce failed, keeping PCI lease\n".as_ptr().cast(), live) };
+        return quiesce;
+    }
+    ctx.pci_abandoned.store(true, Ordering::Release);
+    drop(locked);
+    #[cfg(not(nv_rs_dma_host))]
+    unsafe { bindings::_dev_warn(ctx.device,
+        c"nvidia_rs: quarantined DMA context retaining %u allocations; DMA quiesced, releasing PCI lease\n".as_ptr().cast(), live) };
+    unsafe { nv_rs_pci_dma_release(ctx.pci); nv_rs_pci_put(ctx.pci) };
     0
 }
 
@@ -353,6 +388,7 @@ pub unsafe extern "C" fn nv_rs_dma_context_force_close(ctx: *mut c_void, freed: 
     let mut count = 0u32;
     {
         let mut locked = ctx.lock();
+        if ctx.pci_abandoned.load(Ordering::Acquire) { return err(bindings::ENODEV); }
         for slot in locked.slots().iter_mut().filter(|slot| slot.live()) {
             slot.free(ctx.device);
             count = count.wrapping_add(1);
@@ -385,6 +421,7 @@ pub unsafe extern "C" fn nv_rs_dma_context_live(ctx: *mut c_void) -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_context_leaked(ctx: *mut c_void) {
     if let Some(context) = unsafe { ctx.cast::<Context>().as_ref() } {
+        if context.pci_abandoned.load(Ordering::Acquire) { return; }
         #[cfg(not(nv_rs_dma_host))]
         unsafe {
             bindings::_dev_warn(context.device,
@@ -589,6 +626,7 @@ pub unsafe extern "C" fn nv_rs_dma_unmap(
         return err(bindings::EINVAL);
     };
     let mut locked = ctx.lock();
+    if ctx.pci_abandoned.load(Ordering::Acquire) { return err(bindings::ENODEV); }
     let Some(slot) = locked.lookup(unsafe { b.as_ref() }) else {
         return err(bindings::EINVAL);
     };
@@ -608,6 +646,7 @@ pub unsafe extern "C" fn nv_rs_dma_release(ctx: *mut c_void, b: *const Backing) 
         return err(bindings::EINVAL);
     };
     let mut locked = ctx.lock();
+    if ctx.pci_abandoned.load(Ordering::Acquire) { return err(bindings::ENODEV); }
     let Some(slot) = locked.lookup(unsafe { b.as_ref() }) else {
         return err(bindings::EINVAL);
     };
@@ -832,6 +871,8 @@ use crate::pci_adapter_native::nv_rs_pci_device;
 use crate::pci_adapter_native::nv_rs_pci_dma_acquire;
 #[cfg(nv_rs_unified)]
 use crate::pci_adapter_native::nv_rs_pci_put;
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_quiesce_dma;
 
 // Standalone FFI declarations for individually compiled oracle and guest modules.
 #[cfg(not(nv_rs_unified))]
@@ -842,4 +883,5 @@ unsafe extern "C" {
     fn nv_rs_pci_device(pci: *mut c_void) -> *mut c_void;
     fn nv_rs_pci_dma_acquire(pci: *mut c_void, bits: u32) -> i32;
     fn nv_rs_pci_put(pci: *mut c_void);
+    fn nv_rs_pci_quiesce_dma(pci: *mut c_void) -> i32;
 }

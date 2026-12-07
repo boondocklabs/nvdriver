@@ -4,10 +4,12 @@
 
 use core::{ffi::c_void, mem, ptr, sync::atomic::{AtomicI64, Ordering}};
 #[cfg(nv_rs_unified)]
-use crate::rmapi_node::memory_os::nv_rs_alloc_reg_can_admit;
+use crate::rmapi_node::memory_os::{nv_rs_alloc_reg_can_admit, nv_rs_alloc_reg_reserve, nv_rs_alloc_reg_unreserve, nv_rs_alloc_reg_abandon, nv_rs_alloc_reg_release_charge, nv_rs_alloc_reg_pool_trim_target};
 use kernel::bindings as b;
 
 use super::rmapi_pins::nv_rs_rmapi_alloc_destroy;
+use super::rmapi_device_state::{nv_rs_rmapi_gpu_device_get, nv_rs_rmapi_gpu_device_live, nv_rs_rmapi_gpu_negotiate_dma};
+use super::rmapi_host_dma::{abandon_maps, insert_coherent};
 use super::rmapi_system_view::{direct_address, nv_rs_rmapi_alloc_unmap, AllocLock, Allocation};
 
 const INVALID_ARGUMENT: u32 = 0x1f;
@@ -352,9 +354,128 @@ pub(crate) extern "C" fn nv_rs_rmapi_os_release_retained(token: u64) {
 #[cfg(nv_rs_unified)]
 use crate::rmapi_node::memory_os::{nv_rs_alloc_reg_insert, nv_rs_alloc_reg_mark_freed_and_put, nv_rs_alloc_reg_put_token, nv_rs_alloc_reg_retain};
 
+
+/// RUSD telemetry storage stays DMA coherent for its entire visible lifetime.
+#[no_mangle]
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_alloc_rusd(
+    gpu_id: u32, count: u64, token_out: *mut u64, dma_out: *mut u64,
+) -> u32 {
+    if token_out.is_null() || dma_out.is_null() || count == 0 || count > 16 {
+        return INVALID_ARGUMENT;
+    }
+    unsafe { token_out.write(0); dma_out.write(0) };
+    let device = nv_rs_rmapi_gpu_device_get(gpu_id);
+    if device.is_null() { return INVALID_ARGUMENT; }
+    nv_rs_rmapi_gpu_negotiate_dma(gpu_id, 47);
+    let result = (|| unsafe {
+        for attempt in 0..2 {
+            let admitted = {
+                let _lock = AllocLock::lock();
+                nv_rs_alloc_reg_reserve(count, false, false, nv_rs_sysmem_pool_len(),
+                    nv_rs_rmapi_total_max_pages(), nv_rs_rmapi_memory_max_pages())
+            };
+            if admitted { break; }
+            let pool = nv_rs_sysmem_pool_len();
+            let mut target = 0;
+            let fit = {
+                let _lock = AllocLock::lock();
+                nv_rs_alloc_reg_pool_trim_target(count, 0, pool,
+                    nv_rs_rmapi_total_max_pages(), nv_rs_rmapi_memory_max_pages(), &mut target)
+            };
+            if attempt != 0 || !fit || pool <= target { return Err(NO_MEMORY); }
+            trim(target);
+        }
+        let bytes = (count as usize) << b::PAGE_SHIFT;
+        let mut dma: b::dma_addr_t = 0;
+        let cpu = b::dma_alloc_attrs(device, bytes, &mut dma, ALLOC_FLAGS, 0);
+        if cpu.is_null() {
+            let _lock = AllocLock::lock();
+            nv_rs_alloc_reg_unreserve(count, false);
+            return Err(NO_MEMORY);
+        }
+        let mut allocation = NewAllocation::new(count as usize);
+        if let Ok(ref mut a) = allocation {
+            for index in 0..count as usize {
+                let at = cpu.cast::<u8>().add(index << b::PAGE_SHIFT);
+                let page = if b::is_vmalloc_addr(at.cast()) {
+                    b::vmalloc_to_page(at.cast())
+                } else {
+                    super::page_layout::page_for_direct(at.cast())
+                };
+                a.push(page);
+            }
+            (*a.raw).count = count;
+            (*a.raw).kernel = cpu;
+            (*a.raw).coherent_cpu = cpu;
+            (*a.raw).coherent_dma = dma;
+            (*a.raw).coherent_dev = b::get_device(device);
+            (*a.raw).coherent_bytes = bytes;
+            let mut token = 0u64;
+            let mut charge = 0u64;
+            let inserted = {
+                let _lock = AllocLock::lock();
+                if !nv_rs_rmapi_gpu_device_live(gpu_id, device) {
+                    false
+                } else {
+                    let ok = nv_rs_alloc_reg_insert(a.raw.cast(), count, count, 0, false, &mut token);
+                    if ok && insert_coherent(a.raw, gpu_id, device, dma).is_err() {
+                        let mut out: *mut Allocation = ptr::null_mut();
+                        nv_rs_alloc_reg_mark_freed_and_put(token, (&mut out as *mut *mut Allocation).cast(), &mut charge);
+                        false
+                    } else { ok }
+                }
+            };
+            if inserted {
+                (*a.raw).token = token;
+                token_out.write(token);
+                dma_out.write(dma);
+                a.leak_pages();
+                mem::forget(allocation);
+                return Ok(());
+            }
+            b::put_device((*a.raw).coherent_dev);
+            a.leak_pages();
+            if charge != 0 {
+                let _lock = AllocLock::lock();
+                nv_rs_alloc_reg_release_charge(charge, false);
+            } else {
+                let _lock = AllocLock::lock();
+                nv_rs_alloc_reg_unreserve(count, false);
+            }
+        } else {
+            let _lock = AllocLock::lock();
+            nv_rs_alloc_reg_unreserve(count, false);
+        }
+        b::dma_free_attrs(device, bytes, cpu, dma, 0);
+        Err(NO_MEMORY)
+    })();
+    unsafe { b::put_device(device) };
+    result.err().unwrap_or(0)
+}
+
+#[no_mangle]
+pub(crate) extern "C" fn nv_rs_rmapi_os_abandon_pages(token: u64) {
+    let (allocation, maps) = {
+        let _lock = AllocLock::lock();
+        let allocation = unsafe { nv_rs_alloc_reg_abandon(token) }.cast::<Allocation>();
+        let maps = if allocation.is_null() { 0 } else { unsafe { abandon_maps(allocation) } };
+        (allocation, maps)
+    };
+    if !allocation.is_null() {
+        unsafe {
+            b::_printk(c"\x014nvidia_rs: pages a GPU may still write are left allocated and mapped until reboot (token %llx, %llu DMA maps)\n".as_ptr().cast(), token, maps);
+        }
+    }
+}
+
 // Standalone FFI declarations for individually compiled oracle and guest modules.
 #[cfg(not(nv_rs_unified))]
 unsafe extern "C" {
+    fn nv_rs_alloc_reg_pool_trim_target(count: u64, map_pages: u64, pool: u64, total: u64, scoped: u64, target: *mut u64) -> bool;
+    fn nv_rs_alloc_reg_reserve(count: u64, pinned: bool, pool_reuse: bool, pool: u64, total: u64, scoped: u64) -> bool;
+    fn nv_rs_alloc_reg_unreserve(count: u64, pinned: bool);
+    fn nv_rs_alloc_reg_abandon(token: u64) -> *mut c_void;
+    fn nv_rs_alloc_reg_release_charge(charge: u64, pinned: bool);
     fn nv_rs_alloc_reg_can_admit(count: u64, pinned: bool, pool_reuse: bool, pool: u64, total: u64, scoped: u64) -> bool;
     fn nv_rs_alloc_reg_insert(allocation: *mut Allocation, count: u64, charge: u64, map_charge: u64, pinned: bool, token: *mut u64) -> bool;
     fn nv_rs_alloc_reg_mark_freed_and_put(token: u64, allocation: *mut *mut Allocation, charge: *mut u64) -> bool;

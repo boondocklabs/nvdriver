@@ -188,6 +188,14 @@ unsafe extern "C" fn nv_rs_pci_dma_release(pci: *mut c_void) {
 static DMA_PENDING: AtomicBool = AtomicBool::new(false);
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn nv_rs_pci_quiesce_dma(pci: *mut c_void) -> i32 {
+    if pci.is_null() { return -22; }
+    if unsafe { fixture_pci_is_removed(pci) } { return -19; }
+    if DMA_PENDING.load(Ordering::Relaxed) { -110 } else { 0 }
+}
+
+
+#[unsafe(no_mangle)]
 extern "C" fn fixture_set_dma_pending(pending: bool) {
     DMA_PENDING.store(pending, Ordering::Relaxed);
 }

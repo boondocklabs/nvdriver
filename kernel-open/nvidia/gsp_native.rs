@@ -40,6 +40,8 @@ unsafe extern "C" {
 }
 
 static mut GSP: bool = true;
+static GSP_RM_580: &[u8] = b"580\0";
+static mut GSP_RM: *const c_char = GSP_RM_580.as_ptr().cast();
 static mut EVENTS: bool = true;
 static mut PASSTHRU: i32 = -1;
 static mut PRIMARY: i32 = -1;
@@ -117,6 +119,9 @@ param!(
     ptr::null_mut(),
     0o644
 );
+param!(PARAM_GSP_RM, "ga10x_gsp_rm", &raw const bindings::param_ops_charp, (&raw mut GSP_RM).cast(), 0o444);
+metadata!(TYPE_GSP_RM, "parmtype=ga10x_gsp_rm:charp");
+metadata!(DESC_GSP_RM, "parm=ga10x_gsp_rm:GSP-RM profile release or auto (default: 580)");
 param!(PARAM_PASSTHRU, "gsp_passthru", &raw const bindings::param_ops_int, (&raw mut PASSTHRU).cast(), 0o444);
 param!(PARAM_PRIMARY, "gsp_primary", &raw const bindings::param_ops_int, (&raw mut PRIMARY).cast(), 0o444);
 metadata!(TYPE_PASSTHRU, "parmtype=gsp_passthru:int");
@@ -570,6 +575,53 @@ use crate::pci_adapter_native::nv_rs_pci_gsp_is_primary;
 use crate::pci_adapter_native::nv_rs_pci_gsp_task_size;
 #[cfg(nv_rs_unified)]
 use crate::pci_adapter_native::nv_rs_pci_pdev;
+
+
+#[no_mangle]
+pub extern "C" fn nv_rs_ga10x_gsp_rm() -> *const c_char {
+    unsafe { if GSP { GSP_RM } else { GSP_RM_580.as_ptr().cast() } }
+}
+
+/// Probe through the firmware loader, including its configured compressed-file paths.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_firmware_installed(name: *const u8) -> bool {
+    if name.is_null() || unsafe { name.read() } == 0 { return false; }
+    let mut firmware: *const bindings::firmware = ptr::null();
+    let found = unsafe {
+        bindings::request_firmware_direct(&mut firmware, name.cast(), ptr::null_mut()) == 0
+    };
+    if !firmware.is_null() {
+        unsafe { bindings::release_firmware(firmware) };
+    }
+    found
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_ga10x_link_caps(
+    pci: *mut c_void, gpu: *mut u32, root: *mut u32,
+) {
+    unsafe {
+        if !gpu.is_null() { gpu.write(0); }
+        if !root.is_null() { root.write(0); }
+        let dev = pdev(pci);
+        if dev.is_null() || nv_rs_pci_is_removed(pci) { return; }
+        if !gpu.is_null() {
+            bindings::pcie_capability_read_dword(dev, bindings::PCI_EXP_LNKCAP as i32, gpu);
+        }
+        if root.is_null() { return; }
+        let mut bus = (*dev).bus;
+        while !bus.is_null() && !(*bus).parent.is_null() {
+            let up = (*bus).self_;
+            if up.is_null() { break; }
+            let kind = (u32::from((*up).pcie_flags_reg) & bindings::PCI_EXP_FLAGS_TYPE) >> 4;
+            if (*up).pcie_cap != 0 && kind == bindings::PCI_EXP_TYPE_ROOT_PORT {
+                bindings::pcie_capability_read_dword(up, bindings::PCI_EXP_LNKCAP as i32, root);
+                return;
+            }
+            bus = (*up).bus;
+        }
+    }
+}
 
 // Standalone FFI declarations for individually compiled oracle and guest modules.
 #[cfg(not(nv_rs_unified))]

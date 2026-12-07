@@ -159,6 +159,13 @@ unsafe fn map_ram(vma: *mut b::vm_area_struct, mapping: FileMapping, start: usiz
         };
         apply_protection(vma, mapping.protection, cache);
         update_flags(vma, 0, b::VM_DONTEXPAND | b::VM_DONTDUMP);
+        if !(*allocation).coherent_cpu.is_null() {
+            (*vma).vm_pgoff = mapping.page_index as usize;
+            return b::dma_mmap_attrs(
+                (*allocation).coherent_dev, vma, (*allocation).coherent_cpu,
+                (*allocation).coherent_dma, (*allocation).coherent_bytes, 0,
+            );
+        }
         (*vma).vm_ops = &raw const nv_rs_rmapi_vm_operations;
         (*vma).vm_private_data = allocation.cast();
         for (index, page) in (mapping.page_index..end).enumerate() {

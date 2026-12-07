@@ -788,6 +788,19 @@ unsafe fn independent_cuda_process(bdf: *const c_char) -> bool {
     waitpid(pid, &mut status, 0) == pid && status & 0xff7f == 0
 }
 
+
+/// Retarget the PTX header for pre-Volta hardware. The instruction body stays byte-identical.
+fn ptx_for_device(source: &CStr, major: c_int, minor: c_int) -> CString {
+    let mut bytes = source.to_bytes().to_vec();
+    if (1..7).contains(&major) && (0..=9).contains(&minor) {
+        if let Some(at) = bytes.windows(b".target sm_70\n".len()).position(|w| w == b".target sm_70\n") {
+            bytes[at + b".target sm_".len()] = b'0' + major as u8;
+            bytes[at + b".target sm_".len() + 1] = b'0' + minor as u8;
+        }
+    }
+    CString::new(bytes).expect("PTX contains no NUL")
+}
+
 unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
     let cubin_path = cubin_path.as_ptr();
     let bdf = bdf.as_ptr();
@@ -1123,6 +1136,14 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
         select_cuda_device(lib, ptr::addr_of_mut!(dev), bdf),
         c"select_cuda_device(lib, &dev, bdf)".as_ptr()
     );
+    let mut cc_major: c_int = 0;
+    let mut cc_minor: c_int = 0;
+    check!(cuDeviceGetAttribute(&mut cc_major, 75, dev), c"compute major".as_ptr());
+    check!(cuDeviceGetAttribute(&mut cc_minor, 76, dev), c"compute minor".as_ptr());
+    let ptx_shmem_atomic = ptx_for_device(PTX_SHMEM_ATOMIC, cc_major, cc_minor);
+    let ptx_fp64_3d_dynshmem = ptx_for_device(PTX_FP64_3D_DYNSHMEM, cc_major, cc_minor);
+    let ptx_global_and_tex = ptx_for_device(PTX_GLOBAL_AND_TEX, cc_major, cc_minor);
+    let wmma_skipped = cc_major < 7;
     let mut is_integrated: c_int = 0;
     let mut concurrent_managed: c_int = 1;
     {
@@ -1264,6 +1285,9 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
             i += 1;
         }
     }
+    let coop_skipped = attrs.iter().enumerate()
+        .find(|(_, attr)| attr.attr == 95)
+        .is_none_or(|(index, _)| attr_vals[index] == 0);
     // Test 1: Context create/destroy cycle #1 + HtoD/DtoH + memset + pinned host + stream/event
     let mut ctx: CUcontext = ptr::null_mut();
     check!(
@@ -1728,7 +1752,7 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
     check!(
         cuModuleLoadData(
             ptr::addr_of_mut!(ptx_mod),
-            PTX_SHMEM_ATOMIC.as_ptr() as *const c_void
+            ptx_shmem_atomic.as_ptr() as *const c_void
         ),
         c"cuModuleLoadData(&ptx_mod, PTX_SHMEM_ATOMIC)".as_ptr()
     );
@@ -1814,7 +1838,7 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
     check!(
         cuModuleLoadData(
             ptr::addr_of_mut!(fp64_mod),
-            PTX_FP64_3D_DYNSHMEM.as_ptr() as *const c_void
+            ptx_fp64_3d_dynshmem.as_ptr() as *const c_void
         ),
         c"cuModuleLoadData(&fp64_mod, PTX_FP64_3D_DYNSHMEM)".as_ptr()
     );
@@ -2094,7 +2118,9 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
     );
     check!(cuGraphDestroy(graph), c"cuGraphDestroy(graph)".as_ptr());
     check!(cuMemFree(d_graph), c"cuMemFree(d_graph)".as_ptr());
-    // 1n: Cooperative kernel launch (cuLaunchCooperativeKernel)
+    // 1n: Cooperative launch requires the device capability, not a compute-version guess.
+    let mut coop_digest: u32 = 2166136261;
+    if !coop_skipped {
     let mut d_coop: CUdeviceptr = 0;
     check!(
         cuMemAlloc(ptr::addr_of_mut!(d_coop), 64 * mem::size_of::<u32>()),
@@ -2134,7 +2160,7 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
         ),
         c"cuMemcpyDtoH(coop_out, d_coop, sizeof(coop_out))".as_ptr()
     );
-    let mut coop_digest: u32 = 2166136261;
+
     {
         let mut i: c_int = 0;
         while i < 64 {
@@ -2144,7 +2170,10 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
         }
     }
     check!(cuMemFree(d_coop), c"cuMemFree(d_coop)".as_ptr());
+    }
     // 1o: Volta SM70 Tensor Core WMMA (16x16x16 FP16->FP32) + Warp Shuffle (shfl.sync.bfly)
+    let mut wmma_shfl_ok: c_int = 1;
+    if !wmma_skipped {
     let mut wmma_mod: CUmodule = ptr::null_mut();
     let mut wmma_fn: CUfunction = ptr::null_mut();
     check!(
@@ -2230,7 +2259,7 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
         ),
         c"cuMemcpyDtoH(shfl_out, d_shfl, sizeof(shfl_out))".as_ptr()
     );
-    let mut wmma_shfl_ok: c_int = 1;
+
     {
         let mut i: c_int = 0;
         while i < 256 {
@@ -2255,6 +2284,7 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
         cuModuleUnload(wmma_mod),
         c"cuModuleUnload(wmma_mod)".as_ptr()
     );
+    }
     // 1p: CUDA Stream Capture -> Graph Instantiate -> Launch
     let mut d_cap: CUdeviceptr = 0;
     check!(
@@ -3459,7 +3489,7 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
             check!(
                 cuModuleLoadData(
                     ptr::addr_of_mut!(mod_uvm),
-                    PTX_SHMEM_ATOMIC.as_ptr() as *const c_void
+                    ptx_shmem_atomic.as_ptr() as *const c_void
                 ),
                 c"cuModuleLoadData(&mod_uvm, PTX_SHMEM_ATOMIC)".as_ptr()
             );
@@ -3556,7 +3586,7 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
         check!(
             cuModuleLoadData(
                 ptr::addr_of_mut!(mod_gt),
-                PTX_GLOBAL_AND_TEX.as_ptr() as *const c_void
+                ptx_global_and_tex.as_ptr() as *const c_void
             ),
             c"cuModuleLoadData(&mod_gt, PTX_GLOBAL_AND_TEX)".as_ptr()
         );
@@ -4374,6 +4404,8 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
         let mut prog: nvrtcProgram = ptr::null_mut();
         let cuda_arch: *const c_char = (getenv(c"NV_RS_CUDA_ARCH".as_ptr())) as *const c_char;
         let mut arch_opt: [c_char; 64] = [0; 64];
+        let mut device_arch: [c_char; 24] = [0; 24];
+        snprintf(device_arch.as_mut_ptr(), device_arch.len(), c"compute_%d%d".as_ptr(), cc_major, cc_minor);
         snprintf(
             ptr::addr_of_mut!(arch_opt) as *mut c_char,
             mem::size_of::<[c_char; 64]>(),
@@ -4381,7 +4413,7 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
             if (!cuda_arch.is_null()) && ((*(cuda_arch)) as c_int != 0) {
                 cuda_arch
             } else {
-                c"compute_70".as_ptr()
+                device_arch.as_ptr()
             },
         );
         let mut opts: [*const c_char; 1] =
@@ -5127,6 +5159,12 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
         }
     }
     printf(c"},\"memset_ok\":%s,\"h2d_d2h_ok\":%s,\"d2d_16m_ok\":%s,\"zerocopy_ok\":%s,\"meminfo_64m_ok\":%s,\"memcpy2d_ok\":%s,\"shmem_atomic_ok\":%s,\"pitch_async_ok\":%s,\"wmma_shfl_ok\":%s,\"cublas_ok\":%s,\"cufft_ok\":%s,\"curand_ok\":%s,\"cublaslt_ok\":%s,\"mp_ok\":%s,\"ptr_attr_ok\":%s,\"event_query_ok\":%s,\"host_func_ok\":%s,\"host_reg_ok\":%s,\"addr_range_ok\":%s,\"ctx_func_attr_ok\":%s,\"uvm_managed_ok\":%s,\"global_sym_ok\":%s,\"tex2d_ok\":%s,\"surf3d_ok\":%s,\"stream_memop_ok\":%s,\"graph_mem_ok\":%s,\"mp_ipc_ok\":%s,\"ipc_event_ok\":%s,\"cufft2d_ok\":%s,\"graph_child_ok\":%s,\"multi_ctx_ok\":%s,\"nvrtc_ok\":%s,\"cusparse_ok\":%s,\"cusolver_ok\":%s,\"ctx_stack_ok\":%s,\"ctx2_ok\":%s,\"primary_ctx_ok\":%s,\"shmem_atomic_total\":%u,\"fp64_3d_digest\":\"0x%016llx\",\"multistream_digest\":\"0x%08x\",\"graph_digest\":\"0x%08x\",\"coop_digest\":\"0x%08x\",\"capture_digest\":\"0x%08x\",\"vmm_granularity\":%zu,\"vmm_digest\":\"0x%08x\",\"async_pool_digest\":\"0x%08x\",\"cublas_sgemm_digest\":\"0x%08x\",\"cublas_tensor_digest\":\"0x%08x\",\"cublas_batched_digest\":\"0x%08x\",\"cufft_digest\":\"0x%08x\",\"cufft2d_digest\":\"0x%08x\",\"curand_digest\":\"0x%08x\",\"cublaslt_digest\":\"0x%08x\",\"uvm_managed_digest\":\"0x%08x\",\"global_sym_digest\":\"0x%08x\",\"tex2d_digest\":\"0x%08x\",\"surf3d_digest\":\"0x%08x\",\"graph_mem_digest\":\"0x%08x\",\"graph_child_digest\":\"0x%08x\",\"multi_ctx_digest\":\"0x%08x\",\"nvrtc_digest\":\"0x%08x\",\"cusparse_digest\":\"0x%08x\",\"cusolver_digest\":\"0x%08x\",\"fn_max_threads\":%d,\"fn_num_regs\":%d,\"prio_lo\":%d,\"prio_hi\":%d,\"occ_blocks\":%d,\"err_oom\":%d,\"err_inv_attr\":%d,\"err_free0\":%d,\"concurrent_managed_access\":%d,\"uvm_advise_prefetch_skipped\":%s,\"ipc_unsupported\":%s,".as_ptr(), if memset_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if h2d_d2h_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if d2d_16m_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if zerocopy_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if meminfo_64m_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if memcpy2d_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if shmem_atomic_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if pitch_async_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if wmma_shfl_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if cublas_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if cufft_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if curand_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if cublaslt_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if mp_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if ptr_attr_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if event_query_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if host_func_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if host_reg_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if addr_range_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if ctx_func_attr_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if uvm_managed_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if global_sym_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if tex2d_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if surf3d_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if stream_memop_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if graph_mem_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if mp_ipc_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if ipc_event_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if cufft2d_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if graph_child_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if multi_ctx_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if nvrtc_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if cusparse_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if cusolver_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if ctx_stack_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if ctx2_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, if primary_ctx_ok != 0 { c"true".as_ptr() } else { c"false".as_ptr() }, (sum_out[0]) as u32, (fp64_digest) as u64, (multistream_digest) as u32, (graph_digest) as u32, (coop_digest) as u32, (cap_digest) as u32, (vmm_gran) as usize, (vmm_digest) as u32, (async_pool_digest) as u32, (cublas_sgemm_digest) as u32, (cublas_tensor_digest) as u32, (cublas_batched_digest) as u32, (cufft_digest) as u32, (cufft2d_digest) as u32, (curand_digest) as u32, (cublaslt_digest) as u32, (uvm_managed_digest) as u32, (global_sym_digest) as u32, (tex2d_digest) as u32, (surf3d_digest) as u32, (graph_mem_digest) as u32, (graph_child_digest) as u32, (multi_ctx_digest) as u32, (nvrtc_digest) as u32, (cusparse_digest) as u32, (cusolver_digest) as u32, (fn_max_threads) as c_int, (fn_num_regs) as c_int, (prio_lo) as c_int, (prio_hi) as c_int, (occ_blocks) as c_int, (err_oom) as c_int, (err_inv_attr) as c_int, (err_free0) as c_int, (concurrent_managed) as c_int, if concurrent_managed != 0 { c"false".as_ptr() } else { c"true".as_ptr() }, if ipc_unsupported != 0 { c"true".as_ptr() } else { c"false".as_ptr() });
+    if coop_skipped {
+        printf(c"\"coop_skipped\":true,".as_ptr());
+    }
+    if wmma_skipped {
+        printf(c"\"wmma_shfl_skipped\":true,".as_ptr());
+    }
     printf(
         c"\"kernel_digests\":[\"0x%08x\",\"0x%08x\",\"0x%08x\",\"0x%08x\"]}\n".as_ptr(),
         (digests[0]) as u32,
@@ -5135,4 +5173,24 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
         (digests[3]) as u32,
     );
     return if all_ok != 0 { 0 } else { 1 };
+}
+
+#[cfg(test)]
+mod ptx_target_tests {
+    use super::*;
+    #[test]
+    fn ptx_target() {
+        for source in [PTX_SHMEM_ATOMIC, PTX_FP64_3D_DYNSHMEM, PTX_GLOBAL_AND_TEX, PTX_WMMA_SHFL] {
+            assert_eq!(ptx_for_device(source, 7, 0).as_bytes(), source.to_bytes());
+            assert_eq!(ptx_for_device(source, 8, 6).as_bytes(), source.to_bytes());
+            for (major, minor) in [(6, 1), (6, 0), (5, 2)] {
+                let got = ptx_for_device(source, major, minor);
+                let mut want = source.to_bytes().to_vec();
+                let at = want.windows(14).position(|w| w == b".target sm_70\n").unwrap();
+                want[at + 11] = b'0' + major as u8;
+                want[at + 12] = b'0' + minor as u8;
+                assert_eq!(got.as_bytes(), want);
+            }
+        }
+    }
 }

@@ -240,6 +240,17 @@ pub(super) unsafe extern "C" fn nv_rs_rmapi_alloc_destroy(allocation: *mut Alloc
         }
         nv_rs_rmapi_alloc_unmap_dma(allocation.cast());
         nv_rs_rmapi_alloc_unmap(allocation);
+        if !(*allocation).coherent_cpu.is_null() {
+            b::dma_free_attrs(
+                (*allocation).coherent_dev, (*allocation).coherent_bytes,
+                (*allocation).coherent_cpu, (*allocation).coherent_dma, 0,
+            );
+            b::put_device((*allocation).coherent_dev);
+            b::kvfree(allocation.cast());
+            let _lock = AllocLock::lock();
+            nv_rs_alloc_reg_release_charge(charge, false);
+            return;
+        }
         let pages = pages(allocation);
         let count = (*allocation).count;
         if (*allocation).user_pinned {

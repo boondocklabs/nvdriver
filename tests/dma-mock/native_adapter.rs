@@ -25,6 +25,7 @@ unsafe extern "C" {
     fn fixture_dma_set_removed(pci: *mut c_void, removed: bool);
     fn fixture_dma_ref_count(pci: *mut c_void) -> u32;
     fn fixture_dma_user_count(pci: *mut c_void) -> u32;
+    fn fixture_set_dma_pending(pending: bool);
     fn fixture_dma_leak_reports() -> u32;
     fn fixture_dma_leak_count() -> u32;
     fn fixture_dma_alloc_calls() -> u32;
@@ -442,6 +443,31 @@ unsafe fn capacity_and_generation(pci: *mut c_void) {
     }
 }
 
+unsafe fn abandon_pci_on_quarantine(pci: *mut c_void) {
+    let ctx = unsafe { open_context(pci) };
+    let backing = unsafe { allocate_page(ctx) };
+    let mut mapping = core::mem::MaybeUninit::uninit();
+    assert_eq!(unsafe { nv_rs_dma_map(ctx, &backing, mapping.as_mut_ptr()) }, 0);
+    let mapping = unsafe { mapping.assume_init() };
+    assert_eq!(unsafe { fixture_dma_ref_count(pci) }, 2);
+    assert_eq!(unsafe { fixture_dma_user_count(pci) }, 1);
+    unsafe { fixture_set_dma_pending(true) };
+    assert_eq!(unsafe { nv_rs_dma_context_abandon_pci(ctx) }, -110);
+    assert_eq!(unsafe { fixture_dma_ref_count(pci) }, 2);
+    assert_eq!(unsafe { fixture_dma_user_count(pci) }, 1);
+    unsafe { fixture_set_dma_pending(false) };
+    assert_eq!(unsafe { nv_rs_dma_context_abandon_pci(ctx) }, 0);
+    assert_eq!(unsafe { nv_rs_dma_context_abandon_pci(ctx) }, 0);
+    assert_eq!(unsafe { fixture_dma_ref_count(pci) }, 1);
+    assert_eq!(unsafe { fixture_dma_user_count(pci) }, 0);
+    let mut out = core::mem::MaybeUninit::uninit();
+    assert_eq!(unsafe { nv_rs_dma_allocate(ctx, PAGE, PAGE, out.as_mut_ptr()) }, ENODEV);
+    assert_eq!(unsafe { nv_rs_dma_unmap(ctx, &backing, &mapping) }, ENODEV);
+    assert_eq!(unsafe { nv_rs_dma_release(ctx, &backing) }, ENODEV);
+    assert_eq!(unsafe { nv_rs_dma_context_force_close(ctx, ptr::null_mut()) }, ENODEV);
+    assert_eq!(unsafe { nv_rs_dma_context_close(ctx) }, EBUSY);
+}
+
 #[test]
 fn native_adapter_exercises_allocation_tokens_copies_barriers_and_teardown() {
     // The simulator has a single fault-injection state. Keep all cases on the
@@ -467,5 +493,10 @@ fn native_adapter_exercises_allocation_tokens_copies_barriers_and_teardown() {
         );
         assert_eq!(fixture_dma_alloc_calls(), fixture_dma_free_calls() + 1);
         assert_eq!(fixture_pci_close(pci), 0);
+        let quarantined = fixture_pci_create();
+        abandon_pci_on_quarantine(quarantined);
+        assert_eq!(fixture_dma_ref_count(quarantined), 1);
+        assert_eq!(fixture_dma_user_count(quarantined), 0);
+        assert_eq!(fixture_live_dma(), 1);
     }
 }

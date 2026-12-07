@@ -52,7 +52,7 @@ def direct_native_symbols(root: Path) -> dict[str, str]:
     for filename, module in entries:
         if filename in {"hwmon_native.rs", "hwmon_stub.rs", "platform_driver_native.rs", "rmapi_proc_native.rs"}:
             continue
-        source = root / "kernel-open/nvidia" / filename
+        source = root / "kernel-open/nvidia" / Path(filename).name
         if not source.exists():
             continue
         for name in re.findall(
