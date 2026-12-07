@@ -4,6 +4,7 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 OUT="$ROOT/target/vm-module"
 mkdir -p "$OUT"
 cp "$ROOT/kernel-open/nvidia/gpu_owner.h" "$ROOT/kernel-open/nvidia/gpu_owner_native.rs" "$ROOT/kernel-open/nvidia/gpu_owner_params.rs" "$ROOT/kernel-open/nvidia/gpu_owner_log.rs" "$ROOT/kernel-open/nvidia/gpu_runtime_native.rs" "$OUT/"
+cp "$ROOT/kernel-open/nvidia/firmware_store_native.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/pci_adapter.h" "$ROOT/kernel-open/nvidia/pci_adapter_native.rs" "$ROOT/kernel-open/nvidia/pci_bar_native.rs" "$ROOT/kernel-open/nvidia/pci_rebar_native.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/hwmon_adapter.h" "$ROOT/kernel-open/nvidia/hwmon_native.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/scheduling_adapter.h" "$ROOT/kernel-open/nvidia/scheduling_native.rs" "$OUT/"

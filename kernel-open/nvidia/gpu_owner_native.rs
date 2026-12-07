@@ -22,6 +22,8 @@ pub(crate) mod log;
 pub(crate) mod params;
 #[path = "gpu_runtime_native.rs"]
 pub(crate) mod runtime;
+#[path = "firmware_store_native.rs"]
+mod firmware_store_native;
 #[cfg(nv_rs_owner_edu)]
 mod edu_gpu_lifetime;
 
@@ -829,8 +831,19 @@ pub(crate) unsafe extern "C" fn nv_rs_firmware_request(
         return EINVAL;
     }
     let mut firmware = ptr::null();
-    let rc =
-        unsafe { bindings::request_firmware(&mut firmware, name, nv_rs_pci_device(pci).cast()) };
+    let device = unsafe { nv_rs_pci_device(pci) }.cast();
+    let mut rc = unsafe { bindings::request_firmware(&mut firmware, name, device) };
+    if rc == -(bindings::ENOENT as i32) {
+        let mut private_name = [0u8; 256];
+        let stock_name = unsafe { core::ffi::CStr::from_ptr(name.cast()) };
+        match firmware_store_native::retained_name(stock_name, &mut private_name) {
+            Ok(Some(fallback)) => {
+                rc = unsafe { bindings::request_firmware_direct(&mut firmware, fallback.as_ptr().cast(), device) };
+            }
+            Ok(None) => {}
+            Err(()) => return -(bindings::ENAMETOOLONG as i32),
+        }
+    }
     if rc != 0 {
         return rc;
     }
