@@ -174,26 +174,26 @@ unsafe fn dma_map(
     }
 }
 
-unsafe fn dma_unmap(device: *mut b::device, encoded: u64, bytes: usize) {
+unsafe fn dma_unmap(device: *mut b::device, encoded: u64, bytes: usize, attrs: usize) {
     if encoded != 0 {
-        unsafe { b::dma_unmap_page_attrs(device, encoded.wrapping_sub(1), bytes, BIDIRECTIONAL, 0) };
+        unsafe { b::dma_unmap_page_attrs(device, encoded.wrapping_sub(1), bytes, BIDIRECTIONAL, attrs) };
     }
 }
 
-unsafe fn destroy(mapping: *mut Mapping) {
+unsafe fn destroy(mapping: *mut Mapping, attrs: usize) {
     unsafe {
         let device = (*mapping).device;
         if (*mapping).coherent {
             // The coherent allocation owns the DMA mapping.
         } else if (*mapping).sg_mapped {
             let table = &raw mut (*mapping).sg_table;
-            b::dma_unmap_sgtable(device, table, BIDIRECTIONAL, 0);
+            b::dma_unmap_sgtable(device, table, BIDIRECTIONAL, attrs);
             b::sg_free_table(table);
         } else if (*mapping).contiguous {
-            dma_unmap(device, entry(mapping, 0).read(), ((*mapping).count as usize) << b::PAGE_SHIFT);
+            dma_unmap(device, entry(mapping, 0).read(), ((*mapping).count as usize) << b::PAGE_SHIFT, attrs);
         } else {
             for index in 0..(*mapping).count {
-                dma_unmap(device, entry(mapping, index).read(), PAGE_SIZE);
+                dma_unmap(device, entry(mapping, index).read(), PAGE_SIZE, attrs);
             }
         }
         b::put_device(device);
@@ -237,7 +237,7 @@ unsafe fn map_whole(mapping: *mut Mapping, allocation: *mut Allocation) {
             sg = b::sg_next(sg);
         }
         if index != count {
-            b::dma_unmap_sgtable(device, table, BIDIRECTIONAL, 0);
+            b::dma_unmap_sgtable(device, table, BIDIRECTIONAL, b::DMA_ATTR_SKIP_CPU_SYNC as usize);
             b::sg_free_table(table);
             #[cfg(nv_rs_unified)]
             crate::mem_ops_native::fill_bytes(entry(mapping, 0).cast(), 0, count as usize * core::mem::size_of::<u64>());
@@ -300,12 +300,12 @@ unsafe fn map_addresses(
                 }
             }
             if let Err(status) = admit_range(allocation, 0, (*allocation).count, needs_sync, mapping) {
-                b::dma_unmap_page_attrs(device, address, bytes, BIDIRECTIONAL, 0);
+                b::dma_unmap_page_attrs(device, address, bytes, BIDIRECTIONAL, b::DMA_ATTR_SKIP_CPU_SYNC as usize);
                 return Err(status);
             }
             if needs_sync && !(*mapping).needs_sync {
                 if !nv_rs_dma_reg_mark_needs_sync(allocation.cast(), (*mapping).gpu_id, device.cast()) {
-                    b::dma_unmap_page_attrs(device, address, bytes, BIDIRECTIONAL, 0);
+                    b::dma_unmap_page_attrs(device, address, bytes, BIDIRECTIONAL, b::DMA_ATTR_SKIP_CPU_SYNC as usize);
                     return Err(NOT_SUPPORTED);
                 }
                 (*mapping).needs_sync = true;
@@ -324,12 +324,12 @@ unsafe fn map_addresses(
                 let address = dma_map(device, page_at(allocation, index), PAGE_SIZE)?;
                 let sync = address_needs_sync(device, address, page_at(allocation, index));
                 if let Err(status) = admit_range(allocation, index, 1, (*mapping).needs_sync || sync, mapping) {
-                    b::dma_unmap_page_attrs(device, address, PAGE_SIZE, BIDIRECTIONAL, 0);
+                    b::dma_unmap_page_attrs(device, address, PAGE_SIZE, BIDIRECTIONAL, b::DMA_ATTR_SKIP_CPU_SYNC as usize);
                     return Err(status);
                 }
                 if sync && !(*mapping).needs_sync {
                     if !nv_rs_dma_reg_mark_needs_sync(allocation.cast(), (*mapping).gpu_id, device.cast()) {
-                        b::dma_unmap_page_attrs(device, address, PAGE_SIZE, BIDIRECTIONAL, 0);
+                        b::dma_unmap_page_attrs(device, address, PAGE_SIZE, BIDIRECTIONAL, b::DMA_ATTR_SKIP_CPU_SYNC as usize);
                         return Err(NOT_SUPPORTED);
                     }
                     (*mapping).needs_sync = true;
@@ -394,14 +394,14 @@ unsafe fn map_pages(
             if (*mapping).sg_mapped {
                 if let Err(status) = admit_range(allocation, 0, (*mapping).count,
                     (*mapping).needs_sync, ptr::null_mut()) {
-                    destroy(mapping);
+                    destroy(mapping, b::DMA_ATTR_SKIP_CPU_SYNC as usize);
                     return Err(status);
                 }
             }
             let inserted = nv_rs_dma_reg_insert(allocation.cast(), gpu_id, device.cast(),
                 mapping.cast(), (*mapping).needs_sync);
             if inserted != 0 {
-                destroy(mapping);
+                destroy(mapping, b::DMA_ATTR_SKIP_CPU_SYNC as usize);
                 return Err(inserted);
             }
         }
@@ -544,7 +544,7 @@ fn unmap_all(mut pop: impl FnMut() -> *mut Mapping) {
         if mapping.is_null() {
             return;
         }
-        unsafe { destroy(mapping) };
+        unsafe { destroy(mapping, 0) };
     }
 }
 
@@ -570,7 +570,7 @@ pub(super) unsafe fn insert_coherent(
         (*mapping).coherent = true;
         entry(mapping, 0).write(dma.wrapping_add(1));
         if nv_rs_dma_reg_insert(allocation.cast(), gpu_id, device.cast(), mapping.cast(), false) != 0 {
-            destroy(mapping);
+            destroy(mapping, 0);
             return Err(NO_MEMORY);
         }
     }
