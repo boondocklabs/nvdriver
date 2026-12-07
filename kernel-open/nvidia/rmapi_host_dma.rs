@@ -77,14 +77,34 @@ unsafe fn address_needs_sync(device: *mut b::device, address: u64, page: *mut b:
 unsafe fn admit_range(allocation: *mut Allocation, start: u64, count: u64,
     candidate_sync: bool, exclude: *mut Mapping) -> Result<(), u32> {
     unsafe {
+        let mut budget = 1_000_000usize;
         if candidate_sync && pinned_alias(allocation, start, count)? {
             return Err(NOT_SUPPORTED);
+        }
+        if candidate_sync {
+            // A single streaming map must never own two bounce buffers for the
+            // same physical page, including aliases inside one allocation.
+            for page in start..start + count {
+                let candidate = physical(page_at(allocation, page));
+                for other_page in 0..(*allocation).count {
+                    if other_page == page { continue; }
+                    let in_candidate = other_page >= start && other_page < start + count;
+                    if in_candidate && other_page < page { continue; }
+                    if !in_candidate && (exclude.is_null() || entry(exclude, other_page).read() == 0) {
+                        continue;
+                    }
+                    if budget == 0 { return Err(NO_MEMORY); }
+                    budget -= 1;
+                    if candidate == physical(page_at(allocation, other_page)) {
+                        return Err(NOT_SUPPORTED);
+                    }
+                }
+            }
         }
         if !nv_rs_dma_reg_can_admit(allocation.cast(), exclude.cast(), candidate_sync) {
             return Err(NOT_SUPPORTED);
         }
         if !candidate_sync && !nv_rs_dma_reg_has_any_needs_sync() { return Ok(()); }
-        let mut budget = 1_000_000usize;
         for slot in 0..nv_rs_dma_reg_slot_len() {
             let mut raw_allocation: *mut c_void = ptr::null_mut();
             let mut raw_mapping: *mut c_void = ptr::null_mut();
