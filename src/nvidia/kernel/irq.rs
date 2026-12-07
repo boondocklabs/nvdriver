@@ -134,7 +134,7 @@ impl ColdRegistration {
                 Ok(raw) => raw,
                 Err(error) => return Err((error, self)),
             };
-            let status = nv_rs_irq_bind(raw.as_ptr(), ops, context.as_ptr());
+            let status = nv_rs_irq_bind(raw.as_ptr(), (ops as *const IrqCallbacks).cast(), context.as_ptr());
             if status != 0 {
                 return Err((status, self));
             }
@@ -179,12 +179,12 @@ impl ColdPciPolicy {
         let global = if global.is_null() {
             &[]
         } else {
-            unsafe { CStr::from_ptr(global).to_bytes() }
+            unsafe { CStr::from_ptr(global.cast()).to_bytes() }
         };
         let per_device = if per_device.is_null() {
             &[]
         } else {
-            unsafe { CStr::from_ptr(per_device).to_bytes() }
+            unsafe { CStr::from_ptr(per_device.cast()).to_bytes() }
         };
         let msi_config = msix::startup_msi(
             parameter,
@@ -259,7 +259,7 @@ impl LinuxIrq {
                 pci.lease_pointer(),
                 allowed,
                 max,
-                ops,
+                (ops as *const IrqCallbacks).cast(),
                 context.as_ptr(),
                 &mut raw,
             );
@@ -289,7 +289,7 @@ impl LinuxIrq {
                 policy.admitted_msix_vectors,
                 policy.msi_capable,
                 policy.legacy_irq_present,
-                ops,
+                (ops as *const IrqCallbacks).cast(),
                 context.as_ptr(),
                 &mut raw,
             );

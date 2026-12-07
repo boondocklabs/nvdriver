@@ -37,15 +37,18 @@ const EOPNOTSUPP: i32 = -(bindings::EOPNOTSUPP as i32);
 const ERANGE: i32 = -(bindings::ERANGE as i32);
 
 unsafe extern "C" {
-    fn nv_rs_pci_get(pci: *mut c_void) -> bool;
-    fn nv_rs_pci_put(pci: *mut c_void);
-    fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
-    fn nv_rs_pci_dma_acquire(pci: *mut c_void, bits: u32) -> i32;
-    fn nv_rs_pci_dma_release(pci: *mut c_void);
-    fn nv_rs_pci_device(pci: *mut c_void) -> *mut c_void;
-    fn nv_rs_uvm_cpu_to_phys(cpu: *mut c_void) -> u64;
-    fn nv_rs_uvm_dma_page_get(cpu: *mut c_void) -> *mut c_void;
-    fn nv_rs_uvm_dma_page_put(page: *mut c_void);
+
+
+
+
+
+
+
+
+
+
+
+
 }
 
 #[cfg(all(CONFIG_X86, nv_rs_rom_fw_host))]
@@ -61,27 +64,28 @@ unsafe extern "C" {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Spec {
-    bytes: u64,
-    alignment: u64,
-    address_space: u32,
-    cpu_cache: u32,
-    physically_contiguous: u32,
-    reserved: u32,
-    flags: u64,
+pub(crate) struct Spec {
+    pub(crate) bytes: u64,
+    pub(crate) alignment: u64,
+    pub(crate) address_space: u32,
+    pub(crate) cpu_cache: u32,
+    pub(crate) physically_contiguous: u32,
+    pub(crate) reserved: u32,
+    pub(crate) flags: u64,
 }
 
 #[repr(C)]
-struct Info {
-    bytes: u64,
-    allocated_bytes: u64,
-    dma_address: u64,
-    cpu_cache: u32,
-    address_space: u32,
-    physically_contiguous: u32,
-    tag: u32,
-    copied: u32,
-    reserved: u32,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Info {
+    pub(crate) bytes: u64,
+    pub(crate) allocated_bytes: u64,
+    pub(crate) dma_address: u64,
+    pub(crate) cpu_cache: u32,
+    pub(crate) address_space: u32,
+    pub(crate) physically_contiguous: u32,
+    pub(crate) tag: u32,
+    pub(crate) copied: u32,
+    pub(crate) reserved: u32,
 }
 
 const _: () = assert!(core::mem::size_of::<Spec>() == 40 && core::mem::size_of::<Info>() == 48);
@@ -260,7 +264,7 @@ unsafe fn context<'a>(raw: *mut c_void) -> RomResult<&'a Context> {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_rom_fw_create(
+pub(crate) unsafe extern "C" fn nv_rs_rom_fw_create(
     pci: *mut c_void,
     bits: u32,
     alignment: u64,
@@ -329,7 +333,7 @@ unsafe extern "C" fn nv_rs_rom_fw_create(
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_rom_fw_close(raw: *mut c_void) -> i32 {
+pub(crate) unsafe extern "C" fn nv_rs_rom_fw_close(raw: *mut c_void) -> i32 {
     status((|| {
         let ctx = unsafe { context(raw) }?;
         if ctx.lock_descriptor().is_some() {
@@ -342,7 +346,7 @@ unsafe extern "C" fn nv_rs_rom_fw_close(raw: *mut c_void) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_rom_fw_desc_create(
+pub(crate) unsafe extern "C" fn nv_rs_rom_fw_desc_create(
     raw: *mut c_void,
     spec: *const Spec,
     token: *mut u64,
@@ -390,7 +394,7 @@ unsafe extern "C" fn nv_rs_rom_fw_desc_create(
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_rom_fw_tag(raw: *mut c_void, token: u64, tag: u32) -> i32 {
+pub(crate) unsafe extern "C" fn nv_rs_rom_fw_tag(raw: *mut c_void, token: u64, tag: u32) -> i32 {
     status((|| {
         let ctx = unsafe { context(raw) }?;
         let mut slot = ctx.lock_descriptor();
@@ -400,7 +404,7 @@ unsafe extern "C" fn nv_rs_rom_fw_tag(raw: *mut c_void, token: u64, tag: u32) ->
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_rom_fw_allocate(raw: *mut c_void, token: u64) -> i32 {
+pub(crate) unsafe extern "C" fn nv_rs_rom_fw_allocate(raw: *mut c_void, token: u64) -> i32 {
     status((|| {
         let ctx = unsafe { context(raw) }?;
         let mut slot = ctx.lock_descriptor();
@@ -502,7 +506,7 @@ fn sync_dma(_dev: *mut bindings::device, _dma: bindings::dma_addr_t, _len: usize
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_rom_fw_map(
+pub(crate) unsafe extern "C" fn nv_rs_rom_fw_map(
     raw: *mut c_void,
     token: u64,
     offset: u64,
@@ -541,7 +545,7 @@ unsafe extern "C" fn nv_rs_rom_fw_map(
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_rom_fw_copy(
+pub(crate) unsafe extern "C" fn nv_rs_rom_fw_copy(
     raw: *mut c_void,
     token: u64,
     cookie: u64,
@@ -579,7 +583,7 @@ unsafe extern "C" fn nv_rs_rom_fw_copy(
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_rom_fw_unmap(raw: *mut c_void, token: u64, cookie: u64) -> i32 {
+pub(crate) unsafe extern "C" fn nv_rs_rom_fw_unmap(raw: *mut c_void, token: u64, cookie: u64) -> i32 {
     status((|| {
         let ctx = unsafe { context(raw) }?;
         let mut slot = ctx.lock_descriptor();
@@ -595,7 +599,7 @@ unsafe extern "C" fn nv_rs_rom_fw_unmap(raw: *mut c_void, token: u64, cookie: u6
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_rom_fw_free(raw: *mut c_void, token: u64) -> i32 {
+pub(crate) unsafe extern "C" fn nv_rs_rom_fw_free(raw: *mut c_void, token: u64) -> i32 {
     status((|| {
         let ctx = unsafe { context(raw) }?;
         let mut slot = ctx.lock_descriptor();
@@ -632,7 +636,7 @@ unsafe extern "C" fn nv_rs_rom_fw_free(raw: *mut c_void, token: u64) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_rom_fw_destroy(raw: *mut c_void, token: u64) -> i32 {
+pub(crate) unsafe extern "C" fn nv_rs_rom_fw_destroy(raw: *mut c_void, token: u64) -> i32 {
     status((|| {
         let ctx = unsafe { context(raw) }?;
         let mut slot = ctx.lock_descriptor();
@@ -649,7 +653,7 @@ unsafe extern "C" fn nv_rs_rom_fw_destroy(raw: *mut c_void, token: u64) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_rom_fw_info(raw: *mut c_void, token: u64, out: *mut Info) -> i32 {
+pub(crate) unsafe extern "C" fn nv_rs_rom_fw_info(raw: *mut c_void, token: u64, out: *mut Info) -> i32 {
     status((|| {
         let ctx = unsafe { context(raw) }?;
         if out.is_null() {
@@ -791,3 +795,39 @@ mod firmware_contract;
 
 #[cfg(nv_rs_rom_fw_host)]
 pub(crate) use firmware_contract::check as check_contract;
+
+// Direct same-crate calls to native Rust modules.
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_dma_release;
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_get;
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_is_removed;
+#[cfg(nv_rs_unified)]
+use crate::uvm_page_native::nv_rs_uvm_cpu_to_phys;
+#[cfg(nv_rs_unified)]
+use crate::uvm_page_native::nv_rs_uvm_dma_page_put;
+
+// Direct same-crate calls to native Rust modules.
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_device;
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_dma_acquire;
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_put;
+#[cfg(nv_rs_unified)]
+use crate::uvm_page_native::nv_rs_uvm_dma_page_get;
+
+// Standalone FFI declarations for individually compiled oracle and guest modules.
+#[cfg(not(nv_rs_unified))]
+unsafe extern "C" {
+    fn nv_rs_pci_dma_release(pci: *mut c_void);
+    fn nv_rs_pci_get(pci: *mut c_void) -> bool;
+    fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
+    fn nv_rs_uvm_cpu_to_phys(cpu: *mut c_void) -> u64;
+    fn nv_rs_uvm_dma_page_put(page: *mut c_void);
+    fn nv_rs_pci_device(pci: *mut c_void) -> *mut c_void;
+    fn nv_rs_pci_dma_acquire(pci: *mut c_void, bits: u32) -> i32;
+    fn nv_rs_pci_put(pci: *mut c_void);
+    fn nv_rs_uvm_dma_page_get(cpu: *mut c_void) -> *mut c_void;
+}

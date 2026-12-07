@@ -2,6 +2,9 @@
 
 //! Revocable BAR1 exports that retain the backing RM memory objects.
 
+#[cfg(nv_rs_unified)]
+use crate::dmabuf_vram_abi as abi;
+#[cfg(not(nv_rs_unified))]
 #[path = "dmabuf_vram_abi.rs"]
 mod abi;
 
@@ -85,7 +88,7 @@ fn work() -> *mut b::work_struct {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_vram_export_init() {
+pub(crate) extern "C" fn nv_rs_vram_export_init() {
     unsafe {
         REGISTRY.init();
         b::init_work_with_key(
@@ -99,7 +102,7 @@ extern "C" fn nv_rs_vram_export_init() {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_vram_export_flush() {
+pub(crate) extern "C" fn nv_rs_vram_export_flush() {
     unsafe { b::flush_work(work()) };
 }
 
@@ -127,7 +130,7 @@ unsafe fn drop_pins(pins: Table<MemoryPin>) {
         let state = nv_rs_rmapi_state;
         if !state.is_null() {
             for pin in pins.iter() {
-                nv_rs_rmapi_dmabuf_unpin(state, pin);
+                nv_rs_rmapi_dmabuf_unpin(state.cast(), pin);
             }
         }
         nv_rs_rmapi_node_unlock();
@@ -445,7 +448,7 @@ fn batch_size(extents: &[Extent], available: u64) -> Option<u64> {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_vram_export_create(batch: *const Batch) -> *mut b::dma_buf {
+pub(crate) unsafe extern "C" fn nv_rs_vram_export_create(batch: *const Batch) -> *mut b::dma_buf {
     let batch = unsafe { &*batch };
     let total_objects = batch.total_objects as usize;
     if batch.device.is_null()
@@ -520,7 +523,7 @@ unsafe extern "C" fn nv_rs_vram_export_create(batch: *const Batch) -> *mut b::dm
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_vram_export_append(fd: i32, index: u32, batch: *const Batch) -> i32 {
+pub(crate) unsafe extern "C" fn nv_rs_vram_export_append(fd: i32, index: u32, batch: *const Batch) -> i32 {
     let batch = unsafe { &*batch };
     let dmabuf = unsafe { b::dma_buf_get(fd) };
     if is_err(dmabuf) {
@@ -572,7 +575,7 @@ unsafe extern "C" fn nv_rs_vram_export_append(fd: i32, index: u32, batch: *const
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_vram_export_remove(device: *mut b::pci_dev, removal: *mut Removal) {
+pub(crate) unsafe extern "C" fn nv_rs_vram_export_remove(device: *mut b::pci_dev, removal: *mut Removal) {
     let mut revoking = ptr::null_mut();
     {
         let mut registry = REGISTRY.lock();
@@ -671,7 +674,7 @@ unsafe extern "C" fn nv_rs_vram_export_remove(device: *mut b::pci_dev, removal: 
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_vram_export_remove_done(removal: *mut Removal) {
+pub(crate) unsafe extern "C" fn nv_rs_vram_export_remove_done(removal: *mut Removal) {
     let mut registry = REGISTRY.lock();
     let mut link = &raw mut registry.removing;
     unsafe {

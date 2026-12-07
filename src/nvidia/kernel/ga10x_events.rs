@@ -841,7 +841,7 @@ pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
     }
     let mut irq = core::ptr::null_mut();
     let ctx = (e as *mut Events).cast::<c_void>();
-    let rc = unsafe { nv_rs_irq_prepare(g.pci, MSI, 1, &GA10X_OPS, ctx, &mut irq) };
+    let rc = unsafe { nv_rs_irq_prepare(g.pci, MSI, 1, (&GA10X_OPS as *const IrqCallbacks).cast(), ctx, &mut irq) };
     if rc != 0 {
         return Err(rc);
     }
@@ -1422,7 +1422,7 @@ pub(crate) fn gv100_owner_closed(owner: *mut c_void) {
     }
 }
 
-/// `LiveEngine::arm_pgraph_irq` with `live_pci_irq` on, in place of its `nv_rs_irq_bind(owner, inner, inner_ctx)`:
+/// `LiveEngine::arm_pgraph_irq` with `live_pci_irq` on, in place of its `nv_rs_irq_bind(owner, (inner as *const IrqCallbacks).cast(), inner_ctx)`:
 /// binds our callbacks around nvdriver's. Returns what `nv_rs_irq_bind` returns; the caller arms. Without events
 /// nvdriver's callbacks are bound alone.
 #[inline(never)]
@@ -1435,15 +1435,15 @@ pub(crate) unsafe fn gv100_chain(
 ) -> i32 {
     unsafe {
         if !nv_rs_ga10x_events_enabled() || pci.is_null() || owner.is_null() {
-            return nv_rs_irq_bind(owner, inner, inner_ctx);
+            return nv_rs_irq_bind(owner, (inner as *const IrqCallbacks).cast(), inner_ctx);
         }
         let Some(e) = gv100_entry(pci, gpu) else {
-            return nv_rs_irq_bind(owner, inner, inner_ctx);
+            return nv_rs_irq_bind(owner, (inner as *const IrqCallbacks).cast(), inner_ctx);
         };
         e.owner = owner;
         e.inner = Some(*inner);
         e.inner_ctx = inner_ctx;
-        let rc = nv_rs_irq_bind(owner, &CHAIN_OPS, (e as *mut Gv100).cast());
+        let rc = nv_rs_irq_bind(owner, (&CHAIN_OPS as *const IrqCallbacks).cast(), (e as *mut Gv100).cast());
         ga10x_gsp::note(
             pci,
             b"gv100 events: with nvdriver's interrupt service (rc, GPU, non-stall mask)\0",
@@ -1469,7 +1469,7 @@ pub(crate) unsafe fn gv100_alone(owner: *mut c_void, pci: *mut c_void, gpu: u32)
         e.owner = owner;
         e.inner = None;
         e.inner_ctx = core::ptr::null_mut();
-        let mut rc = nv_rs_irq_bind(owner, &GV100_OPS, (e as *mut Gv100).cast());
+        let mut rc = nv_rs_irq_bind(owner, (&GV100_OPS as *const IrqCallbacks).cast(), (e as *mut Gv100).cast());
         if rc == 0 || rc == -16 {
             rc = nv_rs_irq_arm(owner);
         }

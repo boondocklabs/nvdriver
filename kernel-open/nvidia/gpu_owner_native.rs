@@ -17,11 +17,11 @@ use kernel::{
 };
 
 #[path = "gpu_owner_log.rs"]
-mod log;
+pub(crate) mod log;
 #[path = "gpu_owner_params.rs"]
-mod params;
+pub(crate) mod params;
 #[path = "gpu_runtime_native.rs"]
-mod runtime;
+pub(crate) mod runtime;
 #[cfg(nv_rs_owner_edu)]
 mod edu_gpu_lifetime;
 
@@ -31,17 +31,23 @@ const ENOMEM: i32 = -(bindings::ENOMEM as i32);
 const EBUSY: i32 = -(bindings::EBUSY as i32);
 const EIO: i32 = -(bindings::EIO as i32);
 
+#[cfg(nv_rs_unified)]
+pub(crate) type ProbeInfo = crate::gpu::ProbeInfo;
+#[cfg(not(nv_rs_unified))]
 #[repr(C)]
-struct ProbeInfo {
-    vendor: u16,
-    device: u16,
-    subvendor: u16,
-    subdevice: u16,
-    boot0: u32,
-    boot1: u32,
-    boot42: u32,
+pub(crate) struct ProbeInfo {
+    pub(crate) vendor: u16,
+    pub(crate) device: u16,
+    pub(crate) subvendor: u16,
+    pub(crate) subdevice: u16,
+    pub(crate) boot0: u32,
+    pub(crate) boot1: u32,
+    pub(crate) boot42: u32,
 }
 
+#[cfg(nv_rs_unified)]
+type Key = crate::gpu_registry::Key;
+#[cfg(not(nv_rs_unified))]
 #[repr(C)]
 struct Key {
     index: u32,
@@ -49,16 +55,18 @@ struct Key {
     generation: u64,
 }
 
-type OwnerCallback = unsafe extern "C" fn(*mut c_void);
-type OwnerLock = unsafe extern "C" fn(*mut c_void) -> i32;
+type OwnerCallback = Option<unsafe extern "C" fn(*mut c_void)>;
+type OwnerLock = Option<unsafe extern "C" fn(*mut c_void) -> i32>;
 
 unsafe extern "C" {
-    fn nv_rs_pci_device(pci: *mut c_void) -> *mut c_void;
-    fn nv_rs_pci_pdev(pci: *mut c_void) -> *mut c_void;
-    fn nv_rs_pci_gsp_domain(pci: *mut c_void) -> u32;
-    fn nv_rs_pci_get(pci: *mut c_void) -> bool;
-    fn nv_rs_pci_put(pci: *mut c_void);
-    fn nv_rs_pci_mark_removed(pci: *mut c_void);
+
+
+
+
+
+
+
+
     fn nv_rs_gpu_state_size() -> usize;
     fn nv_rs_gpu_state_align() -> usize;
     fn nv_rs_gpu_prepare_owned(
@@ -86,13 +94,15 @@ unsafe extern "C" {
     fn nv_rs_gpu_release_driver(gpu: *mut c_void);
     fn nv_rs_gpu_retry_cleanup(gpu: *mut c_void);
     fn nv_rs_gpu_retry_gp100_hbm_restore(gpu: *mut c_void) -> i32;
-    fn nv_rs_os_context() -> u32;
-    fn nv_rs_thread_lock(lock: *mut c_void) -> c_ulong;
-    fn nv_rs_thread_unlock(lock: *mut c_void, flags: c_ulong);
+
+
+
+
+
 }
 
 #[repr(C)]
-struct Owner {
+pub(crate) struct Owner {
     pci: *mut c_void,
     gpu: *mut c_void,
     retry: Opaque<bindings::delayed_work>,
@@ -179,7 +189,7 @@ static PENDING: AtomicU32 = AtomicU32::new(0);
 static RETRIES: AtomicU32 = AtomicU32::new(0);
 
 #[no_mangle]
-extern "C" fn nv_rs_gpu_owner_init_globals() {
+pub(crate) extern "C" fn nv_rs_gpu_owner_init_globals() {
     // The production entry point and the EDU test entry point each initialize
     // their own static locks once, before the registry or any worker is used.
     unsafe {
@@ -202,32 +212,32 @@ extern "C" fn nv_rs_gpu_owner_init_globals() {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_rm_api_lock() {
+pub(crate) extern "C" fn nv_rs_rm_api_lock() {
     unsafe { bindings::mutex_lock(Opaque::cast_into(&raw const RM_API)) };
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_rm_api_unlock() {
+pub(crate) extern "C" fn nv_rs_rm_api_unlock() {
     unsafe { bindings::mutex_unlock(Opaque::cast_into(&raw const RM_API)) };
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_gpu_registry_lock() -> c_ulong {
+pub(crate) extern "C" fn nv_rs_gpu_registry_lock() -> c_ulong {
     unsafe { nv_rs_thread_lock(Opaque::cast_into(&raw const REGISTRY_LOCK).cast()) }
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_gpu_registry_unlock(flags: c_ulong) {
+pub(crate) extern "C" fn nv_rs_gpu_registry_unlock(flags: c_ulong) {
     unsafe { nv_rs_thread_unlock(Opaque::cast_into(&raw const REGISTRY_LOCK).cast(), flags) };
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_gpu_module_get() -> bool {
+pub(crate) extern "C" fn nv_rs_gpu_module_get() -> bool {
     unsafe { bindings::try_module_get(&raw mut bindings::__this_module) }
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_gpu_module_put() {
+pub(crate) extern "C" fn nv_rs_gpu_module_put() {
     unsafe { bindings::module_put(&raw mut bindings::__this_module) };
 }
 
@@ -312,11 +322,11 @@ unsafe extern "C" fn retry_worker(work: *mut bindings::work_struct) {
             .cast::<Owner>()
     };
     // This can destroy both owner and work; no access after handoff.
-    unsafe { nv_rs_gpu_retry_cleanup((*owner).gpu) };
+    unsafe { nv_rs_gpu_retry_cleanup((*owner).gpu.cast()) };
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_gpu_owner_queue_init() -> i32 {
+pub(crate) extern "C" fn nv_rs_gpu_owner_queue_init() -> i32 {
     let queue = unsafe {
         bindings::alloc_workqueue_noprof(
             c"nvidia_rs_cleanup".as_ptr().cast(),
@@ -334,7 +344,7 @@ extern "C" fn nv_rs_gpu_owner_queue_init() -> i32 {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_gpu_owner_queue_destroy() {
+pub(crate) extern "C" fn nv_rs_gpu_owner_queue_destroy() {
     let queue = CLEANUP_QUEUE.load(Ordering::Acquire);
     if !queue.is_null() {
         // PCI unregister has stopped creates. A delayed timer may still
@@ -382,7 +392,7 @@ unsafe fn init_owner(owner: &Owner) {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_gpu_owner_create(
+pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_create(
     pci: *mut c_void,
     info: *const ProbeInfo,
     out: *mut *mut Owner,
@@ -418,12 +428,12 @@ unsafe extern "C" fn nv_rs_gpu_owner_create(
         nv_rs_gpu_prepare_owned(
             pci,
             info,
-            gpu,
+            gpu.cast(),
             raw.cast(),
-            destroy_owner,
-            schedule_retry,
-            lock_operation,
-            unlock_operation,
+            Some(destroy_owner),
+            Some(schedule_retry),
+            Some(lock_operation),
+            Some(unlock_operation),
         )
     };
     if rc != 0 {
@@ -443,7 +453,7 @@ unsafe extern "C" fn nv_rs_gpu_owner_create(
         let devfn = unsafe { (*pdev).devfn };
         rc = unsafe {
             nv_rs_gpu_set_probe_identity(
-                gpu,
+                gpu.cast(),
                 nv_rs_pci_gsp_domain(pci),
                 u32::from((*(*pdev).bus).number),
                 (devfn >> 3) & 31,
@@ -453,12 +463,12 @@ unsafe extern "C" fn nv_rs_gpu_owner_create(
         };
     }
     if rc == 0 {
-        rc = unsafe { nv_rs_gpu_registry_publish(gpu, pci, owner.key.get()) };
+        rc = unsafe { nv_rs_gpu_registry_publish(gpu.cast(), pci, owner.key.get()) };
     }
     if rc != 0 {
         // Failed probe leaves the incoming PCI reference with the caller.
         // Core teardown may already destroy the owner during this call.
-        unsafe { nv_rs_gpu_release_driver(gpu) };
+        unsafe { nv_rs_gpu_release_driver(gpu.cast()) };
         return rc;
     }
 
@@ -481,12 +491,12 @@ unsafe fn vf_flag(pdev: *mut bindings::pci_dev) -> u32 {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_gpu_owner_state(raw: *mut Owner) -> *mut c_void {
+pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_state(raw: *mut Owner) -> *mut c_void {
     unsafe { raw.as_ref() }.map_or(ptr::null_mut(), |owner| owner.gpu)
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_gpu_owner_pci_get(raw: *mut Owner) -> *mut c_void {
+pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_pci_get(raw: *mut Owner) -> *mut c_void {
     let Some(owner) = (unsafe { raw.as_ref() }) else {
         return ptr::null_mut();
     };
@@ -532,7 +542,7 @@ static mut GPU_OPEN_OPS: bindings::file_operations = bindings::file_operations {
 };
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_gpu_owner_register_open(raw: *mut Owner) -> i32 {
+pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_register_open(raw: *mut Owner) -> i32 {
     let Some(owner) = (unsafe { raw.as_ref() }) else {
         return EINVAL;
     };
@@ -577,7 +587,7 @@ unsafe extern "C" fn nv_rs_gpu_owner_register_open(raw: *mut Owner) -> i32 {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_gpu_owner_remove(raw: *mut Owner) {
+pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_remove(raw: *mut Owner) {
     let Some(owner) = (unsafe { raw.as_ref() }) else {
         return;
     };
@@ -585,9 +595,9 @@ unsafe extern "C" fn nv_rs_gpu_owner_remove(raw: *mut Owner) {
         unsafe { bindings::misc_deregister(owner.open_device.get()) };
     }
     runtime::drain_before_remove(owner);
-    unsafe { nv_rs_gpu_mark_removed(owner.gpu) };
+    unsafe { nv_rs_gpu_mark_removed(owner.gpu.cast()) };
     if owner.registered.load(Ordering::Relaxed) {
-        let rc = unsafe { nv_rs_gpu_registry_retire(owner.gpu, owner.key.get()) };
+        let rc = unsafe { nv_rs_gpu_registry_retire(owner.gpu.cast(), owner.key.get()) };
         if rc != 0 {
             unsafe {
                 bindings::_printk(
@@ -606,19 +616,19 @@ unsafe extern "C" fn nv_rs_gpu_owner_remove(raw: *mut Owner) {
     // caller holds no lock that a GPU operation needs while draining.
     wait_operation(owner);
     unsafe {
-        let rc = nv_rs_gpu_retry_gp100_hbm_restore(owner.gpu);
+        let rc = nv_rs_gpu_retry_gp100_hbm_restore(owner.gpu.cast());
         if rc != 0 {
             bindings::_printk(c"\x013nvidia_rs: GP100 HBM baseline restore failed (%d) during removal; retaining stock baseline\n"
                 .as_ptr().cast(), rc);
         }
         nv_rs_pci_mark_removed(owner.pci);
         unlock_operation(raw.cast());
-        nv_rs_gpu_release_driver(owner.gpu);
+        nv_rs_gpu_release_driver(owner.gpu.cast());
     }
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32 {
+pub(crate) unsafe extern "C" fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32 {
     let pdev = unsafe { nv_rs_pci_pdev(pci).cast::<bindings::pci_dev>().as_ref() };
     pdev.map_or(u32::MAX, |dev| unsafe {
         ((nv_rs_pci_gsp_domain(pci) & 0xffff) << 16)
@@ -628,7 +638,7 @@ unsafe extern "C" fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32 {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_pci_bdf(
+pub(crate) unsafe extern "C" fn nv_rs_pci_bdf(
     pci: *mut c_void,
     domain: *mut u16,
     bus: *mut u8,
@@ -651,7 +661,7 @@ unsafe extern "C" fn nv_rs_pci_bdf(
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_pci_dsn(pci: *mut c_void) -> u64 {
+pub(crate) unsafe extern "C" fn nv_rs_pci_dsn(pci: *mut c_void) -> u64 {
     let dev = unsafe { nv_rs_pci_pdev(pci) }.cast::<bindings::pci_dev>();
     if dev.is_null() {
         0
@@ -690,7 +700,7 @@ fn link_ctl(bridge: *mut bindings::pci_dev) -> Option<u16> {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_pci_upstream_max_gen(pci: *mut c_void) -> u32 {
+pub(crate) unsafe extern "C" fn nv_rs_pci_upstream_max_gen(pci: *mut c_void) -> u32 {
     let dev = unsafe { nv_rs_pci_pdev(pci) }.cast::<bindings::pci_dev>();
     if dev.is_null() {
         return 0;
@@ -704,7 +714,7 @@ unsafe extern "C" fn nv_rs_pci_upstream_max_gen(pci: *mut c_void) -> u32 {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_pci_upstream_get_target_gen(pci: *mut c_void) -> u32 {
+pub(crate) unsafe extern "C" fn nv_rs_pci_upstream_get_target_gen(pci: *mut c_void) -> u32 {
     let dev = unsafe { nv_rs_pci_pdev(pci) }.cast::<bindings::pci_dev>();
     if dev.is_null() {
         return 0;
@@ -718,7 +728,7 @@ unsafe extern "C" fn nv_rs_pci_upstream_get_target_gen(pci: *mut c_void) -> u32 
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_pci_upstream_set_target_gen(pci: *mut c_void, target: u32) -> i32 {
+pub(crate) unsafe extern "C" fn nv_rs_pci_upstream_set_target_gen(pci: *mut c_void, target: u32) -> i32 {
     let dev = unsafe { nv_rs_pci_pdev(pci) }.cast::<bindings::pci_dev>();
     if dev.is_null() || !(1..=5).contains(&target) {
         return EINVAL;
@@ -747,7 +757,7 @@ unsafe extern "C" fn nv_rs_pci_upstream_set_target_gen(pci: *mut c_void, target:
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32) {
+pub(crate) unsafe extern "C" fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32) {
     if !pci.is_null() {
         unsafe {
             bindings::_dev_info(
@@ -761,7 +771,7 @@ unsafe extern "C" fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32)
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_hardware_inventory_log(pci: *mut c_void, offset: u32, value: u32) {
+pub(crate) unsafe extern "C" fn nv_rs_hardware_inventory_log(pci: *mut c_void, offset: u32, value: u32) {
     if !pci.is_null() {
         unsafe {
             bindings::_dev_info(
@@ -775,7 +785,7 @@ unsafe extern "C" fn nv_rs_hardware_inventory_log(pci: *mut c_void, offset: u32,
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_hardware_inventory_firmware(
+pub(crate) unsafe extern "C" fn nv_rs_hardware_inventory_firmware(
     pci: *mut c_void,
     error: i32,
     records: u32,
@@ -808,7 +818,7 @@ unsafe extern "C" fn nv_rs_hardware_inventory_firmware(
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_firmware_request(
+pub(crate) unsafe extern "C" fn nv_rs_firmware_request(
     pci: *mut c_void,
     name: *const c_char,
     data: *mut *const u8,
@@ -834,19 +844,19 @@ unsafe extern "C" fn nv_rs_firmware_request(
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_firmware_release(handle: *mut c_void) {
+pub(crate) unsafe extern "C" fn nv_rs_firmware_release(handle: *mut c_void) {
     unsafe { bindings::release_firmware(handle.cast()) };
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_p0_gpc_clamp_log(gpu_id: u32, req_ndiv: u32, req_khz: u32, applied_ndiv: u32, applied_khz: u32) {
+pub(crate) extern "C" fn nv_rs_p0_gpc_clamp_log(gpu_id: u32, req_ndiv: u32, req_khz: u32, applied_ndiv: u32, applied_khz: u32) {
     unsafe { bindings::_printk(c"\x016nvidia_rs: GV100 P0 GPC NDIV request capped gpu=0x%08x: requested %u (%u.%u MHz), applied %u (%u.%u MHz); boot-voltage cap active (LOGIC rail raise not confirmed)\n".as_ptr().cast(), gpu_id,
             req_ndiv, req_khz / 1000, (req_khz % 1000) / 100,
             applied_ndiv, applied_khz / 1000, (applied_khz % 1000) / 100); }
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_hbm_clock_outcome_log(outcome: u32, requested_ndiv: u32, current_khz: u32, fault_kind: u32, fault_fbpa: u32, fault_value: u32) {
+pub(crate) extern "C" fn nv_rs_hbm_clock_outcome_log(outcome: u32, requested_ndiv: u32, current_khz: u32, fault_kind: u32, fault_fbpa: u32, fault_value: u32) {
     let mut fault = [0 as kernel::ffi::c_char; 80];
     let mhz = current_khz / 1000;
     let mhz_tenth = (current_khz % 1000) / 100;
@@ -873,4 +883,40 @@ extern "C" fn nv_rs_hbm_clock_outcome_log(outcome: u32, requested_ndiv: u32, cur
         9 => unsafe { bindings::_printk(c"\x014nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=%u not applied (%s); left at %u.%u MHz\n".as_ptr().cast(), requested_ndiv, fault.as_ptr(), mhz, mhz_tenth); },
         _ => unsafe { bindings::_printk(c"\x014nvidia_rs: GV100 HBM2 clock: unexpected outcome %u (v100_hbm_ndiv=%u)\n".as_ptr().cast(), outcome, requested_ndiv); },
     }
+}
+
+// Direct same-crate calls to native Rust modules.
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_device;
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_gsp_domain;
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_put;
+#[cfg(nv_rs_unified)]
+use crate::thread_state_native::nv_rs_thread_lock;
+
+// Direct same-crate calls to native Rust modules.
+#[cfg(nv_rs_unified)]
+use crate::scheduling_native::nv_rs_os_context;
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_get;
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_mark_removed;
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_pdev;
+#[cfg(nv_rs_unified)]
+use crate::thread_state_native::nv_rs_thread_unlock;
+
+// Standalone FFI declarations for individually compiled oracle and guest modules.
+#[cfg(not(nv_rs_unified))]
+unsafe extern "C" {
+    fn nv_rs_pci_device(pci: *mut c_void) -> *mut c_void;
+    fn nv_rs_pci_gsp_domain(pci: *mut c_void) -> u32;
+    fn nv_rs_pci_put(pci: *mut c_void);
+    fn nv_rs_thread_lock(lock: *mut c_void) -> c_ulong;
+    fn nv_rs_os_context() -> u32;
+    fn nv_rs_pci_get(pci: *mut c_void) -> bool;
+    fn nv_rs_pci_mark_removed(pci: *mut c_void);
+    fn nv_rs_pci_pdev(pci: *mut c_void) -> *mut c_void;
+    fn nv_rs_thread_unlock(lock: *mut c_void, flags: c_ulong);
 }

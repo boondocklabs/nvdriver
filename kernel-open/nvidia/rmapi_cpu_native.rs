@@ -5,6 +5,9 @@
 use core::{ffi::c_void, ptr};
 use kernel::bindings as b;
 
+#[cfg(nv_rs_unified)]
+type CpuInfo = crate::nv_rs_core::rmapi::client::HostCpuInfo;
+#[cfg(not(nv_rs_unified))]
 #[repr(C)]
 struct CpuInfo {
     cpu_type: u32,
@@ -100,8 +103,8 @@ unsafe extern "C" fn nv_rs_rmapi_probe_cpu_info_x86(state: *mut c_void) {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_probe_cpu_info(state: *mut c_void) {
-    unsafe { nv_rs_rmapi_set_cpu_info(state, &cpu_info()) };
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_probe_cpu_info(state: *mut c_void) {
+    unsafe { nv_rs_rmapi_set_cpu_info(state.cast(), &cpu_info()) };
 }
 
 #[cfg(target_arch = "x86_64")]

@@ -7,6 +7,9 @@ use crate::{
 use core::{ffi::c_void, mem::ManuallyDrop, ptr::NonNull};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::rom_fw::{Backend, CopyOwner, Create, Map, Outcome};
+#[cfg(nv_rs_unified)]
+type RawSpec = crate::rom_fw_native::Spec;
+#[cfg(not(nv_rs_unified))]
 #[repr(C)]
 struct RawSpec {
     bytes: u64,
@@ -17,6 +20,9 @@ struct RawSpec {
     reserved: u32,
     flags: u64,
 }
+#[cfg(nv_rs_unified)]
+pub type Info = crate::rom_fw_native::Info;
+#[cfg(not(nv_rs_unified))]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Info {

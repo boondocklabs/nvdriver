@@ -1,5 +1,8 @@
 //! Linux current-context snapshot for original RM lookup. CPU is captured while
 //! preemption is disabled. This does not acquire a task or own an RM node.
+#[cfg(nv_rs_unified)]
+pub use crate::thread_native::ThreadContext as Context;
+#[cfg(not(nv_rs_unified))]
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Context {

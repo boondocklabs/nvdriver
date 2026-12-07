@@ -72,7 +72,7 @@ fn work() -> *mut b::delayed_work {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_gpu_nice_init() {
+pub(crate) unsafe extern "C" fn nv_rs_gpu_nice_init() {
     unsafe {
         SCHEDULE.init();
         b::init_work_with_key(
@@ -94,13 +94,13 @@ unsafe extern "C" fn nv_rs_gpu_nice_init() {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_gpu_nice_stop_scheduling() {
+pub(crate) extern "C" fn nv_rs_gpu_nice_stop_scheduling() {
     let _schedule = SCHEDULE.lock();
     STOPPING.store(true, Ordering::Release);
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_gpu_nice_join() {
+pub(crate) unsafe extern "C" fn nv_rs_gpu_nice_join() {
     unsafe { b::cancel_delayed_work_sync(work()) };
 }
 
@@ -129,7 +129,7 @@ unsafe fn state_locked() -> *mut c_void {
 unsafe fn apply(state: *mut c_void, drain: bool) {
     unsafe {
         nv_rs_gpu_nice_set_policy(
-            state,
+            state.cast(),
             i32::from(ptr::read_volatile(&raw const nv_rs_rmapi_nice_auto) != 0),
             i32::from(ptr::read_volatile(&raw const nv_rs_rmapi_desktop_boost) != 0),
             -1,
@@ -147,7 +147,7 @@ pub(super) unsafe extern "C" fn nv_rs_gpu_nice_apply_params_locked(drain: bool) 
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_apply_gpu_nice_parameter(slot: *mut i32, value: i32) -> i32 {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_apply_gpu_nice_parameter(slot: *mut i32, value: i32) -> i32 {
     // Parameters can also be parsed before the node is initialized.
     if STOPPING.load(Ordering::Acquire) {
         unsafe { slot.write_volatile(value) };
@@ -162,7 +162,7 @@ unsafe extern "C" fn nv_rs_rmapi_apply_gpu_nice_parameter(slot: *mut i32, value:
     let running = !state.is_null() && !STOPPING.load(Ordering::Acquire);
     let tracked = running && unsafe {
         apply(state, true);
-        nv_rs_gpu_nice_has_tracked(state)
+        nv_rs_gpu_nice_has_tracked(state.cast())
     };
     drop(guard);
     nv_rs_gpu_nice_schedule_if_active(tracked);
@@ -178,7 +178,7 @@ pub(super) unsafe extern "C" fn nv_rs_gpu_nice_reap_dead_locked() {
         return;
     }
     let mut pids = [0; PID_CAP];
-    let count = unsafe { nv_rs_gpu_nice_list_pids(state, pids.as_mut_ptr(), PID_CAP as u32) };
+    let count = unsafe { nv_rs_gpu_nice_list_pids(state.cast(), pids.as_mut_ptr(), PID_CAP as u32) };
     for pid in pids.into_iter().take(count as usize) {
         let mut start = 0;
         unsafe {
@@ -193,10 +193,10 @@ pub(super) unsafe extern "C" fn nv_rs_gpu_nice_reap_dead_locked() {
                 ptr::null_mut(),
             ) != 0
             {
-                nv_rs_gpu_nice_sync_pid(state, pid, 0, 0, 0, ptr::null(), 0, -1, false, false);
+                nv_rs_gpu_nice_sync_pid(state.cast(), pid, 0, 0, 0, ptr::null(), 0, -1, false, false);
             } else {
                 nv_rs_gpu_nice_query_pid(
-                    state,
+                    state.cast(),
                     pid,
                     start,
                     ptr::null_mut(),
@@ -212,7 +212,7 @@ pub(super) unsafe extern "C" fn nv_rs_gpu_nice_reap_dead_locked() {
 unsafe fn sync_all(state: *mut c_void, backoff: bool) {
     let mut pids = [0; PID_CAP];
     unsafe { apply(state, false) };
-    let count = unsafe { nv_rs_gpu_nice_list_pids(state, pids.as_mut_ptr(), PID_CAP as u32) };
+    let count = unsafe { nv_rs_gpu_nice_list_pids(state.cast(), pids.as_mut_ptr(), PID_CAP as u32) };
     for pid in pids.into_iter().take(count as usize) {
         let (mut start, mut nice, mut uid, mut trusted) = (0, 0, 0, false);
         let mut comm = [0; 16];
@@ -237,11 +237,11 @@ unsafe fn sync_all(state: *mut c_void, backoff: bool) {
                 (ptr::null(), 0, -1)
             };
             nv_rs_gpu_nice_sync_pid(
-                state, pid, start, uid, nice, comm, length, desktop_cap, alive, false,
+                state.cast(), pid, start, uid, nice, comm, length, desktop_cap, alive, false,
             );
         }
     }
-    unsafe { nv_rs_gpu_nice_drain(state, backoff) };
+    unsafe { nv_rs_gpu_nice_drain(state.cast(), backoff) };
 }
 
 #[no_mangle]
@@ -261,7 +261,7 @@ unsafe extern "C" fn run(_: *mut b::work_struct) {
     let running = !state.is_null() && !STOPPING.load(Ordering::Acquire);
     let tracked = running && unsafe {
         sync_all(state, true);
-        nv_rs_gpu_nice_has_tracked(state)
+        nv_rs_gpu_nice_has_tracked(state.cast())
     };
     drop(lock);
     nv_rs_gpu_nice_schedule_if_active(tracked);

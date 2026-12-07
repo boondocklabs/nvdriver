@@ -108,7 +108,7 @@ fn unregister_owner(owner: *mut Owner) {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_is_runtime_kthread() -> bool {
+pub(crate) extern "C" fn nv_rs_is_runtime_kthread() -> bool {
     let current = kernel::task::Task::current_raw();
     let _lock = MutexGuard::lock(OWNERS.lock.get());
     unsafe { &*OWNERS.slots.get() }.iter().any(|raw| unsafe {
@@ -162,7 +162,7 @@ fn timeout(ms: u32) -> c_ulong {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_runtime_park_wait(pci: *mut c_void) -> i32 {
+pub(crate) unsafe extern "C" fn nv_rs_runtime_park_wait(pci: *mut c_void) -> i32 {
     let Some(owner) = (unsafe { find_owner(pci).as_ref() }) else {
         return 0;
     };
@@ -194,7 +194,7 @@ unsafe extern "C" fn nv_rs_runtime_park_wait(pci: *mut c_void) -> i32 {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_runtime_park(pci: *mut c_void) {
+pub(crate) unsafe extern "C" fn nv_rs_runtime_park(pci: *mut c_void) {
     loop {
         match unsafe { nv_rs_runtime_park_wait(pci) } {
             0 => return,
@@ -206,7 +206,7 @@ unsafe extern "C" fn nv_rs_runtime_park(pci: *mut c_void) {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_runtime_hshub_get_args(pci: *mut c_void, out: *mut u32) {
+pub(crate) unsafe extern "C" fn nv_rs_runtime_hshub_get_args(pci: *mut c_void, out: *mut u32) {
     let Some(owner) = (unsafe { find_owner(pci).as_ref() }) else {
         return;
     };
@@ -239,7 +239,7 @@ fn request(
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_runtime_request_hshub_update(
+pub(crate) unsafe extern "C" fn nv_rs_runtime_request_hshub_update(
     pci: *mut c_void,
     cfg0: u32,
     cfg1: u32,
@@ -264,7 +264,7 @@ unsafe extern "C" fn nv_rs_runtime_request_hshub_update(
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_runtime_request_gr_reset(pci: *mut c_void) -> i32 {
+pub(crate) unsafe extern "C" fn nv_rs_runtime_request_gr_reset(pci: *mut c_void) -> i32 {
     let Some(owner) = (unsafe { find_owner(pci).as_ref() }) else {
         return ENODEV;
     };
@@ -279,7 +279,7 @@ unsafe extern "C" fn nv_rs_runtime_request_gr_reset(pci: *mut c_void) -> i32 {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_runtime_hshub_complete(pci: *mut c_void, rc: i32) {
+pub(crate) unsafe extern "C" fn nv_rs_runtime_hshub_complete(pci: *mut c_void, rc: i32) {
     if let Some(owner) = unsafe { find_owner(pci).as_ref() } {
         owner.runtime.hshub_rc.store(rc, Ordering::Relaxed);
         unsafe { bindings::complete(owner.runtime.hshub_done.get()) };
@@ -287,7 +287,7 @@ unsafe extern "C" fn nv_rs_runtime_hshub_complete(pci: *mut c_void, rc: i32) {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_runtime_gr_reset_complete(pci: *mut c_void, rc: i32) {
+pub(crate) unsafe extern "C" fn nv_rs_runtime_gr_reset_complete(pci: *mut c_void, rc: i32) {
     if let Some(owner) = unsafe { find_owner(pci).as_ref() } {
         owner.runtime.gr_rc.store(rc, Ordering::Relaxed);
         unsafe { bindings::complete(owner.runtime.gr_done.get()) };
@@ -344,7 +344,7 @@ fn start(raw: *mut Owner, runtime: &Runtime) -> i32 {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_gpu_owner_runtime_start(raw: *mut Owner) -> i32 {
+pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_runtime_start(raw: *mut Owner) -> i32 {
     let Some(owner) = (unsafe { raw.as_ref() }) else {
         return 0;
     };
@@ -380,7 +380,7 @@ unsafe extern "C" fn nv_rs_gpu_owner_runtime_start(raw: *mut Owner) -> i32 {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_gpu_owner_runtime_active(raw: *mut Owner) -> bool {
+pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_runtime_active(raw: *mut Owner) -> bool {
     let Some(owner) = (unsafe { raw.as_ref() }) else {
         return false;
     };
@@ -423,14 +423,14 @@ pub(super) fn drain_before_remove(owner: &Owner) {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_gpu_owner_runtime_join(raw: *mut Owner) {
+pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_runtime_join(raw: *mut Owner) {
     if let Some(owner) = unsafe { raw.as_ref() } {
         drain_before_remove(owner);
     }
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_gpu_owner_runtime_stop(raw: *mut Owner) {
+pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_runtime_stop(raw: *mut Owner) {
     if let Some(owner) = unsafe { raw.as_ref() } {
         let _lock = MutexGuard::lock(owner.runtime.lock.get());
         stop_locked(&owner.runtime);
@@ -438,7 +438,7 @@ unsafe extern "C" fn nv_rs_gpu_owner_runtime_stop(raw: *mut Owner) {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_gpu_owner_runtime_stop_bounded(raw: *mut Owner, timeout_ms: u32) -> bool {
+pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_runtime_stop_bounded(raw: *mut Owner, timeout_ms: u32) -> bool {
     let Some(owner) = (unsafe { raw.as_ref() }) else { return true; };
     let runtime = &owner.runtime;
     let _lock = MutexGuard::lock(runtime.lock.get());
@@ -458,7 +458,7 @@ unsafe extern "C" fn nv_rs_gpu_owner_runtime_stop_bounded(raw: *mut Owner, timeo
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_gpu_owner_set_aer_recovering(raw: *mut Owner, recovering: bool) {
+pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_set_aer_recovering(raw: *mut Owner, recovering: bool) {
     if let Some(owner) = unsafe { raw.as_ref() } {
         owner.runtime.aer.store(recovering, Ordering::Release);
     }

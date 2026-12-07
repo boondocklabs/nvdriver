@@ -17,7 +17,7 @@ use kernel::{
 };
 
 #[path = "uvm_workers.rs"]
-mod workers;
+pub(crate) mod workers;
 
 #[repr(C)]
 struct ExternalMapDiagnostic {
@@ -32,6 +32,9 @@ const SHARED_RW: bindings::vm_flags_t = flags::SHARED | flags::READ | flags::WRI
 
 const EXPORT_VRAM: u32 = 0x4e52_0001;
 
+#[cfg(nv_rs_unified)]
+type VramReply = crate::rmapi_ioctl_native::rmapi_dmabuf::Pending;
+#[cfg(not(nv_rs_unified))]
 #[repr(C)]
 struct VramReply {
     buffer: *mut bindings::dma_buf,
@@ -54,7 +57,8 @@ unsafe extern "C" {
     fn nv_rs_rmapi_export_vram_object(fd: i32, client: u32, object: u32, offset: u64, size: u64,
         allow_mmap: bool, status: *mut u32, reply: *mut VramReply) -> i32;
     fn nv_rs_vram_export_reply(reply: *mut VramReply, delivered: bool);
-    fn nv_rs_uvm_dma_lock_init();
+
+
     fn nv_rs_uvm_file_size() -> usize;
     fn nv_rs_uvm_file_align() -> usize;
     fn nv_rs_uvm_file_init(state: *mut c_void) -> i32;
@@ -80,9 +84,10 @@ unsafe extern "C" {
         same_mm: bool,
     ) -> i32;
     fn nv_rs_uvm_file_vma_closed(state: *mut c_void, start: u64);
-    fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
-    fn nv_rs_uvm_kvfree(buffer: *mut c_void);
-    fn nv_rs_rmapi_node_lock();
+
+
+
+fn nv_rs_rmapi_node_lock();
     fn nv_rs_rmapi_node_trylock() -> i32;
     fn nv_rs_rmapi_node_unlock();
     fn nv_rs_runtime_engines() -> bool;
@@ -207,7 +212,7 @@ unsafe extern "C" fn open(_: *mut bindings::inode, file: *mut bindings::file) ->
         return -(bindings::ENOMEM as i32);
     };
     // SAFETY: The buffer matches the required size and alignment.
-    let error = unsafe { nv_rs_uvm_file_init(handle.0) };
+    let error = unsafe { nv_rs_uvm_file_init(handle.0.cast()) };
     if error != 0 {
         return error;
     }
@@ -223,7 +228,7 @@ unsafe extern "C" fn release(_: *mut bindings::inode, file: *mut bindings::file)
         let handle = unsafe { KBox::from_raw(handle) };
         let _rmapi = RmapiGuard::lock();
         let _uvm = UvmGuard::lock();
-        unsafe { nv_rs_uvm_file_release(handle.0) };
+        unsafe { nv_rs_uvm_file_release(handle.0.cast()) };
     }
     0
 }
@@ -246,7 +251,7 @@ fn export_vram(handle: *mut Handle, arg: c_ulong) -> c_long {
                 Err(error) => return error as c_long,
             };
             unsafe {
-                nv_rs_uvm_file_external_object((*handle).0, request.va, request.size,
+                nv_rs_uvm_file_external_object((*handle).0.cast(), request.va, request.size,
                     &mut client, &mut object, &mut offset)
             }
         };
@@ -332,13 +337,13 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
         };
         let result = unsafe {
             nv_rs_uvm_file_ioctl(
-                (*handle).0,
+                (*handle).0.cast(),
                 command,
                 data.cast(),
                 size,
                 mm_same,
-                mm_other,
-                &mut diagnostic,
+                mm_other.cast(),
+                (&mut diagnostic as *mut ExternalMapDiagnostic).cast(),
             )
         };
         unsafe { log_ioctl(command, result, data, size, &diagnostic) };
@@ -434,7 +439,7 @@ unsafe extern "C" fn vma_close(vma: *mut bindings::vm_area_struct) {
         // SAFETY: The VMA close callback retains the file under mmap teardown.
         let start = unsafe { (*vma).__bindgen_anon_1.__bindgen_anon_1.vm_start };
         let _guard = UvmGuard::lock();
-        unsafe { nv_rs_uvm_file_vma_closed((*handle).0, start as u64) };
+        unsafe { nv_rs_uvm_file_vma_closed((*handle).0.cast(), start as u64) };
     }
 }
 
@@ -457,7 +462,7 @@ unsafe extern "C" fn mmap(file: *mut bindings::file, vma: *mut bindings::vm_area
             Ok(guard) => guard,
             Err(error) => return error,
         };
-        unsafe { nv_rs_uvm_file_mmap((*handle).0, vma.cast(), start, end, offset, shared_rw, true) }
+        unsafe { nv_rs_uvm_file_mmap((*handle).0.cast(), vma.cast(), start, end, offset, shared_rw, true) }
     };
     if result != 0 && unsafe { nv_rs_runtime_engines() } {
         unsafe {
@@ -521,4 +526,22 @@ pub unsafe extern "C" fn nv_rs_uvm_node_init() -> i32 {
 /// Module teardown must call this once after successful registration.
 unsafe fn unregister() {
     unsafe { bindings::misc_deregister(&raw mut DEVICE) };
+}
+
+// Direct same-crate calls to native Rust modules.
+#[cfg(nv_rs_unified)]
+use crate::uvm_memory_native::nv_rs_uvm_kvfree;
+
+// Direct same-crate calls to native Rust modules.
+#[cfg(nv_rs_unified)]
+use crate::uvm_dma_native::nv_rs_uvm_dma_lock_init;
+#[cfg(nv_rs_unified)]
+use crate::uvm_memory_native::nv_rs_uvm_kvzalloc;
+
+// Standalone FFI declarations for individually compiled oracle and guest modules.
+#[cfg(not(nv_rs_unified))]
+unsafe extern "C" {
+    fn nv_rs_uvm_kvfree(buffer: *mut c_void);
+    fn nv_rs_uvm_dma_lock_init();
+    fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
 }

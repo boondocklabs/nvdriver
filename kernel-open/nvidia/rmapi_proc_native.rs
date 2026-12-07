@@ -159,7 +159,7 @@ fn add_file(parent: *mut ProcDir, name: &core::ffi::CStr, show: Show, minor: u32
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_caps_init(parent: *mut ProcDir) -> *mut ProcDir {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_caps_init(parent: *mut ProcDir) -> *mut ProcDir {
     let mut existing = MaybeUninit::<bindings::path>::uninit();
     if unsafe {
         kern_path(
@@ -201,7 +201,7 @@ unsafe extern "C" fn nv_rs_rmapi_caps_init(parent: *mut ProcDir) -> *mut ProcDir
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_caps_exit() {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_caps_exit() {
     let minors = unsafe { MINORS_DIR };
     if !minors.is_null() {
         unsafe { proc_remove(minors) };
@@ -297,7 +297,7 @@ unsafe extern "C" fn show_registry(seq: *mut SeqFile, _: *mut c_void) -> i32 {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_proc_info_init(parent: *mut ProcDir) {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_proc_info_init(parent: *mut ProcDir) {
     add_file(parent, c"params", show_params, 0);
     add_file(parent, c"registry", show_registry, 0);
 }

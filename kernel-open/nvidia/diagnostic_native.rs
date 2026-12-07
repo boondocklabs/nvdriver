@@ -69,20 +69,23 @@ unsafe extern "C" {
         bytes: *mut u8,
         length: usize,
     ) -> i32;
-    fn nv_rs_event_workqueue_init() -> i32;
-    fn nv_rs_event_workqueue_destroy();
-    fn nv_rs_software_manager_lock_init();
+
+
+
+
+
     fn nv_rs_software_manager_init() -> i32;
     fn nv_rs_software_manager_shutdown() -> i32;
     fn nv_rs_vram_export_init();
     fn nv_rs_vram_export_flush();
     fn nv_rs_rmapi_node_init() -> i32;
     fn nv_rs_rmapi_node_exit();
-    fn nv_rs_uvm_node_init() -> i32;
-    fn nv_rs_uvm_node_exit();
+
+fn nv_rs_uvm_node_exit();
     fn nv_rs_hwmon_init();
-    fn nv_rs_pci_driver_register() -> i32;
-    fn nv_rs_pci_driver_unregister();
+
+
+
 }
 
 static mut PROTOCOL_VERSION: u32 = 0;
@@ -205,7 +208,7 @@ fn status(code: i32) -> Status {
 unsafe fn close_context(ctx: *mut FileContext) -> i32 {
     let _file = unsafe { Lock::acquire(&raw mut (*ctx).lock) };
     let _device = unsafe { Lock::acquire(Opaque::cast_into(&raw const DEVICE_LOCK)) };
-    unsafe { nv_rs_file_close(DEVICE_STATE, (*ctx).state) }
+    unsafe { nv_rs_file_close(DEVICE_STATE.cast(), (*ctx).state.cast()) }
 }
 
 unsafe fn destroy_context(ctx: *mut FileContext) {
@@ -289,7 +292,7 @@ unsafe extern "C" fn open(inode: *mut bindings::inode, file: *mut bindings::file
         let ctx = context.0.cast::<FileContext>();
         let rc = {
             let _device = unsafe { Lock::acquire(Opaque::cast_into(&raw const DEVICE_LOCK)) };
-            unsafe { nv_rs_file_open(DEVICE_STATE, state.0) }
+            unsafe { nv_rs_file_open(DEVICE_STATE.cast(), state.0.cast()) }
         };
         status(rc)?;
         unsafe {
@@ -385,7 +388,7 @@ impl Call {
         // Preflight preserves invalid-client and metadata errors before any
         // nested copy. The dispatch rechecks the state after dropping locks.
         let preflight = self.execute(|dev, file, cmd, data, size| unsafe {
-            nv_rs_rm_preflight(dev, file, cmd, data, size)
+            nv_rs_rm_preflight(dev.cast(), file.cast(), cmd, data, size)
         })?;
         if preflight < 0 {
             return Err(preflight);
@@ -426,7 +429,7 @@ impl Call {
         };
         let data = nested.as_ref().map_or(ptr::null_mut(), Buffer::bytes);
         let rc = self.execute(|dev, file, cmd, outer, size| unsafe {
-            nv_rs_rm_ioctl(dev, file, cmd, outer, size, data, nested_size)
+            nv_rs_rm_ioctl(dev.cast(), file.cast(), cmd, outer, size, data, nested_size)
         })?;
         if nested_size != 0
             && unsafe { bindings::copy_to_user(user_ptr(nested_ptr), data.cast(), nested_size) }
@@ -457,7 +460,7 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: u32, argument: c_
             call.rm_ioctl()?
         } else {
             call.execute(|dev, file, cmd, bytes, length| unsafe {
-                nv_rs_ioctl(dev, file, cmd, bytes, length)
+                nv_rs_ioctl(dev.cast(), file.cast(), cmd, bytes, length)
             })?
         };
         // Version mismatches return a reply even when the ioctl returns EINVAL.
@@ -568,8 +571,7 @@ impl Startup {
 
 unsafe fn start() -> Status {
     unsafe extern "C" {
-        fn nv_rs_gpu_owner_init_globals();
-    }
+}
     unsafe { nv_rs_gpu_owner_init_globals() };
     let version = unsafe { nv_rs_protocol_version() };
     unsafe { PROTOCOL_VERSION = version };
@@ -586,7 +588,7 @@ unsafe fn start() -> Status {
     }
 
     let state = Buffer::new(state_size, true)?;
-    status(unsafe { nv_rs_device_init(state.0) })?;
+    status(unsafe { nv_rs_device_init(state.0.cast()) })?;
     let queue = unsafe {
         bindings::alloc_workqueue_noprof(
             c"nvidia_rs_file_cleanup".as_ptr().cast(),
@@ -701,3 +703,33 @@ static INIT_ENTRY: unsafe extern "C" fn() -> i32 = init_module;
 #[used(compiler)]
 #[link_section = ".exit.data"]
 static EXIT_ENTRY: unsafe extern "C" fn() = cleanup_module;
+
+// Direct same-crate calls to native Rust modules.
+#[cfg(nv_rs_unified)]
+use crate::event_work_native::nv_rs_event_workqueue_destroy;
+#[cfg(nv_rs_unified)]
+use crate::gpu_owner_native::nv_rs_gpu_owner_init_globals;
+#[cfg(nv_rs_unified)]
+use crate::pci_driver_native::nv_rs_pci_driver_unregister;
+#[cfg(nv_rs_unified)]
+use crate::uvm_device_native::nv_rs_uvm_node_init;
+
+// Direct same-crate calls to native Rust modules.
+#[cfg(nv_rs_unified)]
+use crate::event_work_native::nv_rs_event_workqueue_init;
+#[cfg(nv_rs_unified)]
+use crate::pci_driver_native::nv_rs_pci_driver_register;
+#[cfg(nv_rs_unified)]
+use crate::software_manager_native::nv_rs_software_manager_lock_init;
+
+// Standalone FFI declarations for individually compiled oracle and guest modules.
+#[cfg(not(nv_rs_unified))]
+unsafe extern "C" {
+    fn nv_rs_event_workqueue_destroy();
+    fn nv_rs_gpu_owner_init_globals();
+    fn nv_rs_pci_driver_unregister();
+    fn nv_rs_uvm_node_init() -> i32;
+    fn nv_rs_event_workqueue_init() -> i32;
+    fn nv_rs_pci_driver_register() -> i32;
+    fn nv_rs_software_manager_lock_init();
+}

@@ -7,6 +7,8 @@ use core::{
     mem, ptr,
     sync::atomic::{AtomicPtr, Ordering},
 };
+#[cfg(nv_rs_unified)]
+use crate::rmapi_node::memory_os::nv_rs_alloc_reg_can_admit;
 use kernel::{bindings as b, static_lock_class};
 
 use super::{
@@ -34,22 +36,6 @@ static QUEUE: AtomicPtr<b::workqueue_struct> = AtomicPtr::new(ptr::null_mut());
 
 #[allow(improper_ctypes)]
 unsafe extern "C" {
-    fn nv_rs_alloc_reg_can_admit(
-        count: u64,
-        pinned: bool,
-        pool_reuse: bool,
-        pool: u64,
-        total: u64,
-        scoped: u64,
-    ) -> bool;
-    fn nv_rs_alloc_reg_insert(
-        alloc: *mut Allocation,
-        count: u64,
-        charge: u64,
-        map_charge: u64,
-        pinned: bool,
-        token: *mut u64,
-    ) -> bool;
     fn nv_rs_sysmem_pool_len() -> u64;
     fn nv_rs_rmapi_total_max_pages() -> u64;
     fn nv_rs_rmapi_memory_max_pages() -> u64;
@@ -238,7 +224,7 @@ unsafe extern "C" fn nv_rs_rmapi_register_external_sgt(
         let mut token = 0;
         {
             let _lock = AllocLock::lock();
-            if !nv_rs_alloc_reg_insert(alloc, count, count, 0, true, &mut token) {
+            if !nv_rs_alloc_reg_insert(alloc.cast(), count, count, 0, true, &mut token) {
                 b::kvfree(alloc.cast());
                 b::kvfree(external.cast());
                 return ENOMEM;
@@ -273,3 +259,21 @@ core::arch::global_asm!(
     ".quad nv_rs_rmapi_register_external_sgt",
     ".popsection",
 );
+
+// Internal allocation registry calls use the Rust definition in this crate.
+#[cfg(nv_rs_unified)]
+use crate::rmapi_node::memory_os::{nv_rs_alloc_reg_insert};
+
+// Standalone FFI declarations for individually compiled oracle and guest modules.
+#[cfg(not(nv_rs_unified))]
+unsafe extern "C" {
+    fn nv_rs_alloc_reg_can_admit(
+            count: u64,
+            pinned: bool,
+            pool_reuse: bool,
+            pool: u64,
+            total: u64,
+            scoped: u64,
+        ) -> bool;
+    fn nv_rs_alloc_reg_insert(alloc: *mut Allocation, count: u64, charge: u64, map_charge: u64, pinned: bool, token: *mut u64) -> bool;
+}

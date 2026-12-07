@@ -4131,10 +4131,10 @@ impl<A: RmAlloc> Table<A> {
         }
         // `_nv028129rm`: the release check.
         engine.channel_status(gpu, id);
-        if (flag_3b0 || removal_confirmed)
-            && let Some(channel) = self.channels[index].as_mut()
-        {
-            channel.physical = 0;
+        if flag_3b0 || removal_confirmed {
+            if let Some(channel) = self.channels[index].as_mut() {
+                channel.physical = 0;
+            }
         }
     }
 

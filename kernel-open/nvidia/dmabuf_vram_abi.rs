@@ -4,19 +4,22 @@
 
 use kernel::bindings as b;
 
-pub(super) const MAX_OBJECTS: usize = 65536;
-pub(super) const MAX_EXTENTS: usize = 1 << 20;
+pub(crate) const MAX_OBJECTS: usize = 65536;
+pub(crate) const MAX_EXTENTS: usize = 1 << 20;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub(super) struct Extent {
+pub(crate) struct Extent {
     pub physical: u64,
     pub size: u64,
 }
 
+#[cfg(nv_rs_unified)]
+pub(crate) type Pin = crate::rmapi_node::DmabufPin;
+#[cfg(not(nv_rs_unified))]
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub(super) struct Pin {
+pub(crate) struct Pin {
     pub gpu: u32,
     pub scatter_id: u32,
     pub offset: u64,
@@ -24,7 +27,7 @@ pub(super) struct Pin {
 }
 
 #[repr(C)]
-pub(super) struct Batch {
+pub(crate) struct Batch {
     pub(crate) device: *mut b::pci_dev,
     pub(crate) owner: u64,
     pub(crate) client: u32,
@@ -39,7 +42,7 @@ pub(super) struct Batch {
 }
 
 #[repr(C)]
-pub(super) struct Removal {
+pub(crate) struct Removal {
     pub(crate) device: *mut b::pci_dev,
     pub(crate) next: *mut Removal,
 }
@@ -47,7 +50,7 @@ pub(super) struct Removal {
 // The kernel KVVec implementation emits out-of-line Rust overflow handlers
 // with Acer's module toolchain. This bounded table uses checked allocation
 // arithmetic and Kbuild's accounted kernel memory allocator.
-pub(super) struct Table<T: Copy> {
+pub(crate) struct Table<T: Copy> {
     data: core::ptr::NonNull<T>,
     len: usize,
     capacity: usize,
@@ -60,36 +63,36 @@ impl<T: Copy> Default for Table<T> {
 }
 
 impl<T: Copy> Table<T> {
-    pub(super) const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             data: core::ptr::NonNull::dangling(),
             len: 0,
             capacity: 0,
         }
     }
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.len
     }
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.len == 0
     }
-    pub(super) fn capacity(&self) -> usize {
+    pub(crate) fn capacity(&self) -> usize {
         self.capacity
     }
-    pub(super) fn as_ptr(&self) -> *const T {
+    pub(crate) fn as_ptr(&self) -> *const T {
         self.data.as_ptr()
     }
-    pub(super) fn as_mut_ptr(&mut self) -> *mut T {
+    pub(crate) fn as_mut_ptr(&mut self) -> *mut T {
         self.data.as_ptr()
     }
-    pub(super) fn as_slice(&self) -> &[T] {
+    pub(crate) fn as_slice(&self) -> &[T] {
         unsafe { core::slice::from_raw_parts(self.as_ptr(), self.len) }
     }
-    pub(super) fn iter(&self) -> core::slice::Iter<'_, T> {
+    pub(crate) fn iter(&self) -> core::slice::Iter<'_, T> {
         self.as_slice().iter()
     }
 
-    pub(super) fn reserve(&mut self, additional: usize) -> Result<(), ()> {
+    pub(crate) fn reserve(&mut self, additional: usize) -> Result<(), ()> {
         let required = self.len.checked_add(additional).ok_or(())?;
         if required <= self.capacity {
             return Ok(());
@@ -115,6 +118,13 @@ impl<T: Copy> Table<T> {
         )
         .ok_or(())?;
         unsafe {
+            #[cfg(nv_rs_unified)]
+            crate::mem_ops_native::copy_bytes(
+                data.as_ptr().cast(),
+                self.as_ptr().cast(),
+                self.len * core::mem::size_of::<T>(),
+            );
+            #[cfg(not(nv_rs_unified))]
             core::ptr::copy_nonoverlapping(self.as_ptr(), data.as_ptr(), self.len);
             if self.capacity != 0 {
                 b::kvfree(self.as_ptr().cast());
@@ -125,20 +135,27 @@ impl<T: Copy> Table<T> {
         Ok(())
     }
 
-    pub(super) fn extend_from_slice(&mut self, items: &[T]) -> Result<(), ()> {
+    pub(crate) fn extend_from_slice(&mut self, items: &[T]) -> Result<(), ()> {
         self.reserve(items.len())?;
         unsafe {
+            #[cfg(nv_rs_unified)]
+            crate::mem_ops_native::copy_bytes(
+                self.as_mut_ptr().add(self.len).cast(),
+                items.as_ptr().cast(),
+                items.len() * core::mem::size_of::<T>(),
+            );
+            #[cfg(not(nv_rs_unified))]
             core::ptr::copy_nonoverlapping(
                 items.as_ptr(),
                 self.as_mut_ptr().add(self.len),
                 items.len(),
-            )
+            );
         };
         self.len = self.len.wrapping_add(items.len());
         Ok(())
     }
 
-    pub(super) fn push_within_capacity(&mut self, value: T) -> Result<(), ()> {
+    pub(crate) fn push_within_capacity(&mut self, value: T) -> Result<(), ()> {
         if self.len == self.capacity {
             return Err(());
         }

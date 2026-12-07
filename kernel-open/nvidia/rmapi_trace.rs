@@ -53,7 +53,7 @@ unsafe fn qword(data: *const u8, offset: usize) -> u64 {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_ioctl_trace(
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_ioctl_trace(
     command: u32,
     data: *const u8,
     size: usize,

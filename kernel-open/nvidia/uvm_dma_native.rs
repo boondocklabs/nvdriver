@@ -20,12 +20,13 @@ struct Record {
 }
 
 unsafe extern "C" {
-    fn nv_rs_uvm_dev_get(gpu_id: u32) -> *mut c_void;
-    fn nv_rs_uvm_dev_put(dev: *mut c_void);
-    fn nv_rs_uvm_cpu_to_phys(cpu: *mut c_void) -> u64;
-    fn nv_rs_uvm_dma_page_get(cpu: *mut c_void) -> *mut c_void;
-    fn nv_rs_uvm_dma_page_put(page: *mut c_void);
-    fn nv_rs_uvm_dma_find(cpu: *mut c_void, gpu_id: u32, dma: *mut u64) -> bool;
+
+
+
+
+
+
+fn nv_rs_uvm_dma_find(cpu: *mut c_void, gpu_id: u32, dma: *mut u64) -> bool;
     fn nv_rs_uvm_dma_insert(
         cpu: *mut c_void,
         page: *mut c_void,
@@ -170,7 +171,7 @@ fn release_record(record: Record) {
 #[no_mangle]
 pub extern "C" fn nv_rs_uvm_unmap_cpu_dma(cpu: *mut c_void) {
     if !cpu.is_null() {
-        drain(|record| unsafe { nv_rs_uvm_dma_pop_cpu(cpu, record) });
+        drain(|record| unsafe { nv_rs_uvm_dma_pop_cpu(cpu, record.cast()) });
     }
 }
 
@@ -186,7 +187,7 @@ pub unsafe extern "C" fn nv_rs_uvm_unmap_gpu_dev(dev: *mut c_void) {
         let _guard = LedgerGuard::lock();
         unsafe { nv_rs_uvm_dma_detach_dev(dev) }
     };
-    drain(|record| head != 0 && unsafe { nv_rs_uvm_dma_pop_detached(&mut head, record) });
+    drain(|record| head != 0 && unsafe { nv_rs_uvm_dma_pop_detached(&mut head, record.cast()) });
 }
 
 /// Drain the ledger after UVM users have stopped.
@@ -198,7 +199,7 @@ pub unsafe extern "C" fn nv_rs_uvm_drain_cpu_dma_ht() {
     loop {
         let count = {
             let _guard = LedgerGuard::lock();
-            unsafe { nv_rs_uvm_dma_pop_batch(records.as_mut_ptr(), records.len() as u32) }
+            unsafe { nv_rs_uvm_dma_pop_batch(records.as_mut_ptr().cast(), records.len() as u32) }
         };
         if count == 0 {
             break;
@@ -210,4 +211,31 @@ pub unsafe extern "C" fn nv_rs_uvm_drain_cpu_dma_ht() {
     }
     let _guard = LedgerGuard::lock();
     unsafe { nv_rs_uvm_dma_release_storage() };
+}
+
+// Direct same-crate calls to native Rust modules.
+#[cfg(nv_rs_unified)]
+use crate::uvm_page_native::nv_rs_uvm_cpu_to_phys;
+#[cfg(nv_rs_unified)]
+use crate::uvm_memory_native::nv_rs_uvm_dev_get;
+#[cfg(nv_rs_unified)]
+use crate::uvm_page_native::nv_rs_uvm_dma_page_put;
+
+// Direct same-crate calls to native Rust modules.
+#[cfg(nv_rs_unified)]
+use crate::uvm_memory_native::nv_rs_uvm_dev_put;
+#[cfg(nv_rs_unified)]
+use crate::uvm_page_native::nv_rs_uvm_dma_page_get;
+
+#[cfg(nv_rs_unified)]
+const _: () = assert!(core::mem::size_of::<Record>() == core::mem::size_of::<crate::nv_rs_core::rmapi::alloc_registry::UvmCpuDmaRecord>() && core::mem::align_of::<Record>() == core::mem::align_of::<crate::nv_rs_core::rmapi::alloc_registry::UvmCpuDmaRecord>());
+
+// Standalone FFI declarations for individually compiled oracle and guest modules.
+#[cfg(not(nv_rs_unified))]
+unsafe extern "C" {
+    fn nv_rs_uvm_cpu_to_phys(cpu: *mut c_void) -> u64;
+    fn nv_rs_uvm_dev_get(gpu_id: u32) -> *mut c_void;
+    fn nv_rs_uvm_dma_page_put(page: *mut c_void);
+    fn nv_rs_uvm_dev_put(dev: *mut c_void);
+    fn nv_rs_uvm_dma_page_get(cpu: *mut c_void) -> *mut c_void;
 }

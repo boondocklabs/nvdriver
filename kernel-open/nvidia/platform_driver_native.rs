@@ -82,16 +82,6 @@ unsafe extern "C" {
     ) -> *mut c_void;
     fn reset_control_assert(reset: *mut c_void) -> i32;
     fn reset_control_deassert(reset: *mut c_void) -> i32;
-    fn nv_rs_rmapi_platform_add(
-        dev: *mut b::device,
-        boot0: u32,
-        chip: u16,
-        irq: u32,
-        dma_bits: u8,
-        bars: *const [u64; 4],
-        read32: Reader,
-        cookie: *mut c_void,
-    ) -> i32;
     fn nv_rs_rmapi_platform_remove(dev: *mut b::device);
 }
 
@@ -384,7 +374,7 @@ static mut DRIVER: b::platform_driver = b::platform_driver {
 };
 
 #[unsafe(no_mangle)]
-extern "C" fn nv_rs_platform_driver_register() -> i32 {
+pub(crate) extern "C" fn nv_rs_platform_driver_register() -> i32 {
     if !unsafe { ptr::read(&raw const ENABLED) } {
         return 0;
     }
@@ -400,7 +390,7 @@ extern "C" fn nv_rs_platform_driver_register() -> i32 {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn nv_rs_platform_driver_unregister() {
+pub(crate) extern "C" fn nv_rs_platform_driver_unregister() {
     unsafe {
         if REGISTERED {
             b::platform_driver_unregister(&raw mut DRIVER);
@@ -412,3 +402,23 @@ extern "C" fn nv_rs_platform_driver_unregister() {
 #[cfg(nv_rs_platform_host)]
 #[path = "../../tests/platform-mock/probe.rs"]
 mod host_probe;
+
+// Direct same-crate Tegra RMAPI call.
+#[cfg(nv_rs_unified)]
+use crate::rmapi_ioctl_native::rmapi_pci_node::nv_rs_rmapi_platform_add;
+
+// Standalone FFI declarations for individually compiled oracle and guest modules.
+#[cfg(not(nv_rs_unified))]
+#[allow(improper_ctypes)]
+unsafe extern "C" {
+    fn nv_rs_rmapi_platform_add(
+        dev: *mut b::device,
+        boot0: u32,
+        chip: u16,
+        irq: u32,
+        dma_bits: u8,
+        bars: *const [u64; 4],
+        read32: Reader,
+        cookie: *mut c_void,
+    ) -> i32;
+}

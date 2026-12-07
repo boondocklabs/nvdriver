@@ -72,6 +72,9 @@ macro_rules! modinfo {
 modinfo!(POLL_TYPE, "parmtype=hwmon_poll_ms:uint");
 modinfo!(POLL_DESC, "parm=hwmon_poll_ms:Minimum interval (ms) between active GSP-RM hwmon polls on sysfs read (default 500, 0 = passive mirror only)");
 
+#[cfg(nv_rs_unified)]
+pub(crate) type Sample = crate::nv_rs_core::gpu::hwmon_telemetry::HwmonSample;
+#[cfg(not(nv_rs_unified))]
 #[repr(C)]
 #[derive(Default)]
 struct Sample {
@@ -363,7 +366,7 @@ fn jiffies() -> c_ulong {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_hwmon_init() {
+pub(crate) extern "C" fn nv_rs_hwmon_init() {
     // Called once before the PCI driver or any guest fixture publishes slots.
     unsafe {
         bindings::__mutex_init(
@@ -577,7 +580,7 @@ static mut EXTRA_GROUP: bindings::attribute_group = bindings::attribute_group {
 static mut GROUPS: [*const bindings::attribute_group; 2] = [&raw const EXTRA_GROUP, ptr::null()];
 
 #[no_mangle]
-extern "C" fn nv_rs_hwmon_register_dev(parent: *mut c_void, gpu_id: u32) -> i32 {
+pub(crate) extern "C" fn nv_rs_hwmon_register_dev(parent: *mut c_void, gpu_id: u32) -> i32 {
     if parent.is_null() {
         return EINVAL;
     }
@@ -631,7 +634,7 @@ extern "C" fn nv_rs_hwmon_register_dev(parent: *mut c_void, gpu_id: u32) -> i32 
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_hwmon_unregister_dev(parent: *mut c_void) {
+pub(crate) extern "C" fn nv_rs_hwmon_unregister_dev(parent: *mut c_void) {
     if parent.is_null() {
         return;
     }
@@ -682,19 +685,19 @@ fn with_gpu(gpu_id: u32, mut update: impl FnMut(&mut Snapshot)) {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_hwmon_update_sample(gpu_id: u32, sample: *const Sample) {
+pub(crate) unsafe extern "C" fn nv_rs_hwmon_update_sample(gpu_id: u32, sample: *const Sample) {
     if let Some(sample) = unsafe { sample.as_ref() }.filter(|sample| sample.valid_mask != 0) {
         with_gpu(gpu_id, |current| current.publish(sample, jiffies()));
     }
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_hwmon_mark_polled(gpu_id: u32) {
+pub(crate) extern "C" fn nv_rs_hwmon_mark_polled(gpu_id: u32) {
     with_gpu(gpu_id, |current| current.last_poll = Some(jiffies()));
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_hwmon_update(
+pub(crate) extern "C" fn nv_rs_hwmon_update(
     gpu_id: u32,
     temp_c: u32,
     power_mw: u32,
@@ -734,7 +737,7 @@ extern "C" fn nv_rs_hwmon_update(
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_hwmon_set_limits(gpu_id: u32, power_cap_mw: u32, max_c: u32, crit_c: u32) {
+pub(crate) extern "C" fn nv_rs_hwmon_set_limits(gpu_id: u32, power_cap_mw: u32, max_c: u32, crit_c: u32) {
     let mut sample = Sample::default();
     if power_cap_mw != 0 {
         sample.power_cap_uw = u64::from(power_cap_mw) * 1000;

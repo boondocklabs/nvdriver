@@ -56,7 +56,7 @@ macro_rules! scalar {
         );
 
         #[no_mangle]
-        pub(super) extern "C" fn $get() -> $ty {
+        pub(crate) extern "C" fn $get() -> $ty {
             unsafe { ptr::read_volatile(&raw const $storage) }
         }
     };
@@ -97,7 +97,7 @@ macro_rules! map {
         );
 
         #[no_mangle]
-        unsafe extern "C" fn $get(out: *mut u8, cap: usize) -> usize {
+        pub(crate) unsafe extern "C" fn $get(out: *mut u8, cap: usize) -> usize {
             unsafe { copy_map((&raw const $storage).cast(), out, cap, $mode & 0o200 != 0) }
         }
     };
@@ -138,12 +138,12 @@ static HBM_MAP_OPS: bindings::kernel_param_ops = bindings::kernel_param_ops {
 };
 
 #[no_mangle]
-extern "C" fn nv_rs_v100_hbm_ndiv_gen() -> u32 {
+pub(crate) extern "C" fn nv_rs_v100_hbm_ndiv_gen() -> u32 {
     HBM_GENERATION.load(Ordering::Acquire)
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_v100_hbm_ndiv_map_gen() -> u32 {
+pub(crate) extern "C" fn nv_rs_v100_hbm_ndiv_map_gen() -> u32 {
     HBM_MAP_GENERATION.load(Ordering::Acquire)
 }
 
@@ -170,7 +170,7 @@ parameter!(
 );
 
 #[no_mangle]
-extern "C" fn nv_rs_open_trace_enabled() -> i32 {
+pub(crate) extern "C" fn nv_rs_open_trace_enabled() -> i32 {
     i32::from(unsafe { ptr::read_volatile(&raw const OPEN_TRACE) })
 }
 
@@ -202,7 +202,7 @@ static mut V100_P0_VOLT_UV: u32 = 0;
 parameter!("v100_p0_volt_uv", 0o444, &raw const bindings::param_ops_uint,
     (&raw mut V100_P0_VOLT_UV).cast(), "Live GV100/V100 PMU VOLT LOGIC rail target voltage in uV (0=auto V/F curve, clamped to [800000, 1050000] uV)", "uint");
 #[no_mangle]
-extern "C" fn nv_rs_v100_p0_volt_uv() -> u32 {
+pub(crate) extern "C" fn nv_rs_v100_p0_volt_uv() -> u32 {
     let raw = unsafe { ptr::read_volatile(&raw const V100_P0_VOLT_UV) };
     if raw == 0 {
         0
@@ -262,7 +262,7 @@ static mut V100_HBM_NDIV: u32 = 0;
 parameter!("v100_hbm_ndiv", 0o644, &raw const HBM_OPS,
     (&raw mut V100_HBM_NDIV).cast(), "Live GV100/V100 HBM2 PLL NDIV target (runtime-writable via sysfs; default 0=stock 877.5MHz safe across all silicon bins; opt-in 82=1107MHz V100S +26%, 80=1080MHz +23%, 78=1053MHz +20%, 67=905MHz)");
 #[no_mangle]
-extern "C" fn nv_rs_v100_hbm_ndiv() -> u32 {
+pub(crate) extern "C" fn nv_rs_v100_hbm_ndiv() -> u32 {
     unsafe { ptr::read_volatile(&raw const V100_HBM_NDIV) }
 }
 

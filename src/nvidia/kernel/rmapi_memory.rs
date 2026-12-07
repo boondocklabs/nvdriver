@@ -40,7 +40,7 @@ unsafe extern "C" {
     ) -> u32;
     fn nv_rs_rmapi_os_unlock_user_pages(token: u64);
     fn nv_rs_rmapi_os_kernel_map(token: u64, size: u64) -> u32;
-    fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
+    fn nv_rs_rmapi_os_kernel_address(token: u64) -> *mut c_void;
     fn nv_rs_rmapi_os_kernel_unmap(token: u64);
     fn nv_rs_rmapi_os_user_map(
         token: u64,
@@ -212,9 +212,11 @@ impl OsMemory for KernelOs {
     /// the C side; `page_address` for one page, the `vmap` address for more).
     fn kernel_address(&mut self, pages: OsToken) -> Result<u64, NvStatus> {
         // SAFETY: as for `free_pages`.
-        match unsafe { nv_rs_rmapi_os_kernel_address(pages) } {
-            0 => Err(status::INVALID_STATE),
-            address => Ok(address),
+        let address = unsafe { nv_rs_rmapi_os_kernel_address(pages) };
+        if address.is_null() {
+            Err(status::INVALID_STATE)
+        } else {
+            Ok(address as u64)
         }
     }
     /// As the original's open layer: the physical address of the page plus the offset.
@@ -1319,11 +1321,11 @@ struct OsPages {
 impl SysmemPageAttrs for OsPages {
     fn set_uncached(&mut self) -> bool {
         // SAFETY: `pages` is the caller's array of `count` pages, which it owns for the call.
-        unsafe { nv_rs_rmapi_os_pages_uc(self.pages, self.count) }
+        unsafe { nv_rs_rmapi_os_pages_uc(self.pages.cast(), self.count) }
     }
     fn set_write_back(&mut self) -> bool {
         // SAFETY: as in `set_uncached`.
-        unsafe { nv_rs_rmapi_os_pages_wb(self.pages, self.count) }
+        unsafe { nv_rs_rmapi_os_pages_wb(self.pages.cast(), self.count) }
     }
 }
 

@@ -84,7 +84,7 @@ impl Snapshot {
         let real_uuid = {
             let lock = NodeLock::uninterruptible();
             !lock.state().is_null() && unsafe {
-                nv_rs_rmapi_gpu_uuid(lock.state(), self.gpu_id, bytes.as_mut_ptr()) == 1
+                nv_rs_rmapi_gpu_uuid(lock.state().cast(), self.gpu_id, bytes.as_mut_ptr()) == 1
             }
         };
         if !real_uuid {
@@ -258,7 +258,7 @@ unsafe extern "C" fn version_show(file: *mut b::seq_file, _: *mut c_void) -> i32
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_proc_init() {
+pub(crate) unsafe extern "C" fn nv_rs_proc_init() {
     unsafe {
         if !nv_rs_runtime_engines() {
             return;
@@ -284,7 +284,7 @@ unsafe extern "C" fn nv_rs_proc_init() {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_proc_exit() {
+pub(crate) unsafe extern "C" fn nv_rs_proc_exit() {
     unsafe {
         let root = ptr::replace(&raw mut ROOT, ptr::null_mut());
         if !root.is_null() {

@@ -16,7 +16,6 @@ use kernel::{
 };
 
 unsafe extern "C" {
-    fn nv_rs_clock_store_process_context() -> bool;
 }
 
 /// Check whether the caller can use sleeping thread registry services.
@@ -149,4 +148,14 @@ pub unsafe extern "C" fn nv_rs_thread_task_put(task: *mut c_void) {
 #[no_mangle]
 pub extern "C" fn nv_rs_thread_task_current(task: *mut c_void) -> bool {
     task == Task::current_raw().cast()
+}
+
+// Direct same-crate calls to native Rust modules.
+#[cfg(nv_rs_unified)]
+use crate::clock_store_native::nv_rs_clock_store_process_context;
+
+// Standalone FFI declarations for individually compiled oracle and guest modules.
+#[cfg(not(nv_rs_unified))]
+unsafe extern "C" {
+    fn nv_rs_clock_store_process_context() -> bool;
 }

@@ -23,7 +23,7 @@ static NEXT_SOURCE: AtomicU64 = AtomicU64::new(1);
 unsafe extern "C" {
     fn nv_rs_clock_store_process_context() -> bool;
     fn nv_rs_event_work_create(
-        callback: unsafe extern "C" fn(*mut c_void),
+        callback: Option<unsafe extern "C" fn(*mut c_void)>,
         payload: *mut c_void,
         out: *mut *mut c_void,
     ) -> i32;
@@ -153,7 +153,7 @@ impl Source {
             let mut raw = ptr::null_mut();
             let code = unsafe {
                 nv_rs_event_work_create(
-                    deferred::<C>,
+                    Some(deferred::<C>),
                     (state as *const CallbackState<C>).cast_mut().cast(),
                     &mut raw,
                 )

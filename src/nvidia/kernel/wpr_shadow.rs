@@ -82,7 +82,7 @@ impl NativeCpuPolicy {
         let code = unsafe {
             nv_rs_registry_read(
                 context,
-                c"RMAcrUseCeForShadowCopy".as_ptr(),
+                c"RMAcrUseCeForShadowCopy".as_ptr().cast(),
                 &mut status,
                 &mut value,
             )

@@ -929,6 +929,50 @@ def run_self_check() -> int:
     return 0
 
 
+
+def default_cuda_command(bdfs: Sequence[str]) -> str:
+    cubins = {}
+    for path in (ROOT / "target/hardware-hello").glob("native_hello.sm*.cubin"):
+        match = re.fullmatch(r"native_hello\.sm(\d+)\.cubin", path.name)
+        if match:
+            cubins[int(match.group(1))] = path
+    if not cubins:
+        raise RuntimeError("No native_hello.sm*.cubin available for the default CUDA workload")
+    first_device = Path("/sys/bus/pci/devices") / bdfs[0] / "device"
+    device_id = int(first_device.read_text().strip(), 16) if first_device.is_file() else None
+    if device_id == 0x1F08 and 75 in cubins:
+        sm = 75  # RTX 2060; CUDA 13 NVRTC does not accept compute_70.
+    elif 70 in cubins:
+        sm = 70
+    elif len(cubins) == 1:
+        sm = next(iter(cubins))
+    else:
+        raise RuntimeError(f"Cannot select a CUDA cubin for {bdfs[0]} from {sorted(cubins)}")
+    return (
+        f'NV_RS_CUDA_ARCH=compute_{sm} '
+        f'/repo/target/hardware-hello/cuda-parity-suite '
+        f'/repo/target/hardware-hello/native_hello.sm{sm}.cubin "$GPU_BDF"'
+    )
+
+
+def host_libcuda_version() -> str | None:
+    library = Path("/usr/lib/x86_64-linux-gnu/libcuda.so.1")
+    if not library.exists():
+        return None
+    match = re.fullmatch(r"libcuda\.so\.(\d+\.\d+\.\d+)", library.resolve().name)
+    return match.group(1) if match else None
+
+
+def default_rust_modparams() -> str:
+    version = host_libcuda_version()
+    if version is None:
+        return ""
+    major = version.split(".", 1)[0]
+    parts = [f"driver_version={version}", "strict_version_check=1"]
+    if major in {"580", "620"}:
+        parts.append(f"gsp_abi={major}")
+    return " ".join(parts)
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run nvidia_rs.ko or stock nvidia.ko on one or more VFIO-passed GPUs inside a disposable QEMU/KVM VM")
     ap.add_argument("--self-check", action="store_true", help="Run offline unit tests without touching any GPU")
@@ -968,9 +1012,14 @@ def main() -> int:
     args = ap.parse_args()
     if args.self_check:
         return run_self_check()
+    bdfs = args.bdf if args.bdf else ["0000:b3:00.0"]
     if args.cmd == DEFAULT_GUEST_CMD:
         subprocess.run([sys.executable, str(ROOT / "tools/build_cuda_parity_suite.py")], check=True)
-    bdfs = args.bdf if args.bdf else ["0000:b3:00.0"]
+        args.cmd = default_cuda_command(bdfs)
+        if args.driver == "rust" and not args.modparams:
+            args.modparams = default_rust_modparams()
+        if args.home_mount is None and Path("/usr/local/cuda/lib64").is_dir():
+            args.home_mount = "/usr/local"
 
     tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs) + f"-{args.driver}"
     out_dir = OUT / tag

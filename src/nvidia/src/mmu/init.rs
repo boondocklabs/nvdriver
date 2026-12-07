@@ -12,6 +12,16 @@ pub enum Key {
     ForceFullNonReplayable,
 }
 impl Key {
+    pub const fn c_name(self) -> &'static core::ffi::CStr {
+        match self {
+            Self::DisablePerAddressSpaceBigPage => c"RmDisableBigPagePerAddressSpace",
+            Self::FermiBigPageSize => c"RMFermiBigPageSize",
+            Self::DisableInvalidate => c"RmDisableMmuInvalidate",
+            Self::DisableFaultBuffer => c"RmDisableHwFaultBuffer",
+            Self::ForceFullNonReplayable => c"RmForceFullSizeNRFaultBuffer",
+        }
+    }
+
     pub const fn name(self) -> &'static str {
         match self {
             Self::DisablePerAddressSpaceBigPage => "RmDisableBigPagePerAddressSpace",

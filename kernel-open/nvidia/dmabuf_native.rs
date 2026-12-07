@@ -9,7 +9,7 @@ use kernel::bindings;
 #[cfg(not(nv_rs_dmabuf_guest))]
 #[path = "dmabuf_vram_native.rs"]
 #[cfg(not(nv_rs_dmabuf_guest))]
-mod vram;
+pub(crate) mod vram;
 
 #[used(compiler)]
 #[link_section = ".modinfo"]

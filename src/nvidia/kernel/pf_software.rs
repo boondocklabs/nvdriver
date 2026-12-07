@@ -593,6 +593,9 @@ impl Io for Backend<'_> {
             .find(|b| b.logical == address && b.bytes == bytes as usize)
             .ok_or(NvStatus(0x40))?;
         let pointer = buffer.pointer.ok_or(NvStatus(0x40))?;
+        #[cfg(nv_rs_unified)]
+        unsafe { crate::mem_ops_native::fill_bytes(pointer.as_ptr(), 0, buffer.bytes) };
+        #[cfg(not(nv_rs_unified))]
         unsafe { core::ptr::write_bytes(pointer.as_ptr(), 0, buffer.bytes) };
         Ok(())
     }

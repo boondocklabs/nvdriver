@@ -70,11 +70,11 @@ impl State {
     /// Restore the saved DMA-index interrupt mask. A failed write leaves the
     /// saved value available for another attempt.
     pub fn restore_irq<I: control::Io>(&mut self, io: &mut I) -> Result<(), Error> {
-        if let Some(saved) = self.saved_irq
-            && !self.irq_restored
-        {
-            io.write32(boot::BASE + 4, saved)?;
-            self.irq_restored = true;
+        if !self.irq_restored {
+            if let Some(saved) = self.saved_irq {
+                io.write32(boot::BASE + 4, saved)?;
+                self.irq_restored = true;
+            }
         }
         Ok(())
     }

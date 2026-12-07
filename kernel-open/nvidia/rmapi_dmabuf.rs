@@ -2,6 +2,9 @@
 
 //! Stock RM handle and UVM address exports of pinned VRAM.
 
+#[cfg(nv_rs_unified)]
+use crate::dmabuf_vram_abi as abi;
+#[cfg(not(nv_rs_unified))]
 #[path = "dmabuf_vram_abi.rs"]
 mod abi;
 use self::abi::{Batch, Extent, Pin, Table, MAX_EXTENTS, MAX_OBJECTS};
@@ -41,10 +44,19 @@ struct Range {
     size: u64,
 }
 
+#[cfg(nv_rs_unified)]
+const _: () = {
+    use crate::rmapi_node::{DmabufRange, DmabufResolved};
+    assert!(core::mem::size_of::<Resolution>() == core::mem::size_of::<DmabufResolved>());
+    assert!(core::mem::align_of::<Resolution>() == core::mem::align_of::<DmabufResolved>());
+    assert!(core::mem::size_of::<Range>() == core::mem::size_of::<DmabufRange>());
+    assert!(core::mem::align_of::<Range>() == core::mem::align_of::<DmabufRange>());
+};
+
 #[repr(C)]
-pub(super) struct Pending {
-    buffer: *mut b::dma_buf,
-    fd: i32,
+pub(crate) struct Pending {
+    pub(crate) buffer: *mut b::dma_buf,
+    pub(crate) fd: i32,
 }
 
 impl Pending {
@@ -191,7 +203,7 @@ impl<'lock> ResolvedBatch<'lock> {
             let capacity = self.scratch.capacity().min(MAX_EXTENTS);
             let rc = unsafe {
                 nv_rs_rmapi_resolve_dmabuf_object(
-                    self.lock.state(),
+                    self.lock.state().cast(),
                     caller.owner,
                     caller.control,
                     caller.admin,
@@ -199,8 +211,8 @@ impl<'lock> ResolvedBatch<'lock> {
                     object.handle,
                     object.offset,
                     object.size,
-                    output.as_mut_ptr(),
-                    self.scratch.as_mut_ptr(),
+                    output.as_mut_ptr().cast(),
+                    self.scratch.as_mut_ptr().cast(),
                     capacity as u32,
                     pin.as_mut_ptr(),
                 )
@@ -219,7 +231,7 @@ impl<'lock> ResolvedBatch<'lock> {
         };
         let pin = unsafe { pin.assume_init() };
         if self.pins.push_within_capacity(pin).is_err() {
-            unsafe { nv_rs_rmapi_dmabuf_unpin(self.lock.state(), &pin) };
+            unsafe { nv_rs_rmapi_dmabuf_unpin(self.lock.state().cast(), &pin) };
             return Err(NO_MEMORY);
         }
 
@@ -319,7 +331,7 @@ impl Drop for ResolvedBatch<'_> {
     fn drop(&mut self) {
         if !self.transferred {
             for pin in self.pins.iter() {
-                unsafe { nv_rs_rmapi_dmabuf_unpin(self.lock.state(), pin) };
+                unsafe { nv_rs_rmapi_dmabuf_unpin(self.lock.state().cast(), pin) };
             }
         }
     }
@@ -427,7 +439,7 @@ impl Drop for FileRef {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_export_vram_object(
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_export_vram_object(
     fd: i32,
     client: u32,
     handle: u32,
@@ -483,7 +495,7 @@ unsafe extern "C" fn nv_rs_rmapi_export_vram_object(
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_vram_export_reply(pending: *mut Pending, delivered: bool) {
+pub(crate) unsafe extern "C" fn nv_rs_vram_export_reply(pending: *mut Pending, delivered: bool) {
     if delivered {
         unsafe { (*pending).publish() };
     } else {

@@ -128,13 +128,7 @@ impl LinuxRegistry {
     /// nonzero executed status requires real NBSI fallback at the outer call.
     pub fn read_base(&mut self, parent: &PfSoftware, key: Key) -> Result<RegistryRead, Error> {
         self.validate_parent(parent)?;
-        let name = key.name().as_bytes();
-        let mut buffer = [0u8; 64];
-        if name.len() >= buffer.len() {
-            return Err(Error::Key);
-        }
-        buffer[..name.len()].copy_from_slice(name);
-        let name = CStr::from_bytes_until_nul(&buffer).map_err(|_| Error::Key)?;
+        let name = key.c_name();
         let result = self.read_dword_base(parent, name)?;
         self.last = Some((key, result.status));
         Ok(result)
@@ -152,7 +146,7 @@ impl LinuxRegistry {
         let mut status = 0x40;
         let mut value = 0;
         let code =
-            unsafe { nv_rs_registry_read(context.as_ptr(), key.as_ptr(), &mut status, &mut value) };
+            unsafe { nv_rs_registry_read(context.as_ptr(), key.as_ptr().cast(), &mut status, &mut value) };
         if code != 0 {
             return Err(Error::Backend(code));
         }
@@ -177,7 +171,7 @@ impl LinuxRegistry {
             nv_rs_registry_write(
                 context.as_ptr(),
                 local,
-                key.as_ptr(),
+                key.as_ptr().cast(),
                 3,
                 bytes.as_ptr().cast(),
                 bytes.len(),
@@ -207,7 +201,7 @@ impl LinuxRegistry {
         let code = unsafe {
             nv_rs_registry_read_string(
                 context.as_ptr(),
-                key.as_ptr(),
+                key.as_ptr().cast(),
                 &mut status,
                 buffer.as_mut_ptr().cast(),
                 bytes,

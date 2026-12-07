@@ -87,7 +87,7 @@ unsafe fn read_attach_registers(state: *mut c_void, node: *mut GpuNode, minor: u
     unsafe {
         let Some(read32) = (*node).read32 else { return };
         let count = nv_rs_rmapi_attach_register_count() as usize;
-        if count > REGISTERS || !nv_rs_rmapi_gpu_needs_registers(state, minor) {
+        if count > REGISTERS || !nv_rs_rmapi_gpu_needs_registers(state.cast(), minor) {
             return;
         }
         let mut values = [0; REGISTERS];
@@ -98,7 +98,7 @@ unsafe fn read_attach_registers(state: *mut c_void, node: *mut GpuNode, minor: u
                 return;
             }
         }
-        nv_rs_rmapi_gpu_attach_registers(state, minor, values.as_ptr(), count as u32);
+        nv_rs_rmapi_gpu_attach_registers(state.cast(), minor, values.as_ptr(), count as u32);
     }
 }
 
@@ -113,7 +113,7 @@ unsafe fn finish_attach(
         if !(*node).live || (*node).generation != generation {
             return Err(ENODEV);
         }
-        let status = nv_rs_rmapi_gpu_open(lock.state(), minor);
+        let status = nv_rs_rmapi_gpu_open(lock.state().cast(), minor);
         if status != 0 {
             return Err(status);
         }
@@ -138,7 +138,7 @@ unsafe fn attach_gpu(minor: u32, lock: NodeLock) -> Result<u32, i32> {
         (*node).runtime_start_users.fetch_add(1, Ordering::Relaxed);
         drop(lock);
         let status = if nv_rs_runtime_engines() {
-            nv_rs_gpu_owner_runtime_start(owner)
+            nv_rs_gpu_owner_runtime_start(owner.cast())
         } else {
             0
         };
@@ -189,7 +189,7 @@ fn lookup_gpu(lock: &NodeLock, gpu_id: u32) -> Result<u32, i32> {
         return Err(ENODEV);
     }
     let minor = unsafe {
-        nv_rs_rmapi_gpu_minor(state, gpu_id >> 16, (gpu_id >> 8) as u8, gpu_id as u8)
+        nv_rs_rmapi_gpu_minor(state.cast(), gpu_id >> 16, (gpu_id >> 8) as u8, gpu_id as u8)
     } as u32;
     if (minor as usize) >= MAX_GPUS {
         return Err(ENODEV);
@@ -198,7 +198,7 @@ fn lookup_gpu(lock: &NodeLock, gpu_id: u32) -> Result<u32, i32> {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_kernel_open_gpu(gpu_id: u32) -> i32 {
+pub(crate) extern "C" fn nv_rs_rmapi_kernel_open_gpu(gpu_id: u32) -> i32 {
     let result = (|| {
         let lock = NodeLock::uninterruptible();
         let minor = lookup_gpu(&lock, gpu_id)?;
@@ -208,10 +208,10 @@ extern "C" fn nv_rs_rmapi_kernel_open_gpu(gpu_id: u32) -> i32 {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_kernel_close_gpu(gpu_id: u32) {
+pub(crate) extern "C" fn nv_rs_rmapi_kernel_close_gpu(gpu_id: u32) {
     let lock = NodeLock::uninterruptible();
     if let Ok(minor) = lookup_gpu(&lock, gpu_id) {
-        unsafe { nv_rs_rmapi_gpu_release(lock.state(), minor) };
+        unsafe { nv_rs_rmapi_gpu_release(lock.state().cast(), minor) };
     }
 }
 
@@ -219,7 +219,7 @@ unsafe fn take_mapping(owner: u64) -> Option<FileMapping> {
     unsafe {
         let mut mapping = mem::MaybeUninit::<FileMapping>::uninit();
         b::mutex_lock(&raw mut nv_rs_rmapi_alloc_lock);
-        let present = nv_rs_file_map_take(owner, mapping.as_mut_ptr());
+        let present = nv_rs_file_map_take(owner, mapping.as_mut_ptr().cast());
         b::mutex_unlock(&raw mut nv_rs_rmapi_alloc_lock);
         present.then(|| mapping.assume_init())
     }
@@ -231,10 +231,10 @@ unsafe extern "C" fn release(_: *mut b::inode, file: *mut b::file) -> i32 {
         let context = (*file).private_data.cast::<FileContext>();
         let lock = NodeLock::uninterruptible();
         let owner = (*context).owner;
-        nv_rs_rmapi_close(lock.state(), owner);
+        nv_rs_rmapi_close(lock.state().cast(), owner);
         let gpu = (*context).gpu as u32;
         if (gpu as usize) < MAX_GPUS && nv_rs_gpu_slot_is_live_gen(gpu, (*context).generation) {
-            nv_rs_rmapi_gpu_release(lock.state(), gpu);
+            nv_rs_rmapi_gpu_release(lock.state().cast(), gpu);
         }
         {
             let _revoke = super::rmapi_userd::RevokeLock::lock();
@@ -304,7 +304,7 @@ pub(super) fn control_reference(descriptor: i32) -> Option<(super::FileRef, *mut
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64 {
+pub(crate) extern "C" fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64 {
     let Some((_reference, context)) = control_reference(descriptor) else {
         return 0;
     };
@@ -314,6 +314,9 @@ extern "C" fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64 {
 static CACHE_FLUSHES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_os_flush_gpu_cache() {
+pub(crate) extern "C" fn nv_rs_rmapi_os_flush_gpu_cache() {
     CACHE_FLUSHES.fetch_add(1, Ordering::Relaxed);
 }
+
+#[cfg(nv_rs_unified)]
+const _: () = assert!(core::mem::size_of::<FileMapping>() == core::mem::size_of::<crate::nv_rs_core::rmapi::alloc_registry::FileMappingRecord>() && core::mem::align_of::<FileMapping>() == core::mem::align_of::<crate::nv_rs_core::rmapi::alloc_registry::FileMappingRecord>());

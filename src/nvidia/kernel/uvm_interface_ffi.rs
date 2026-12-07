@@ -1587,12 +1587,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                         (is_video && !is_peer_vram) || (turing.is_some() && gpu_cacheable);
                     let (mut prot, mut cached) =
                         mmu_v2::decode_external_attrs(mapping_type, caching_type, default_cached);
-                    if !is_video
-                        && cached
-                        && let Some(gpu) = turing
-                    {
-                        if gpu.mem.evict_turing_sysmem_l2().is_err() {
-                            return NvStatus(0x65).0; // NV_ERR_TIMEOUT
+                    if !is_video && cached {
+                        if let Some(gpu) = turing {
+                            if gpu.mem.evict_turing_sysmem_l2().is_err() {
+                                return NvStatus(0x65).0; // NV_ERR_TIMEOUT
+                            }
                         }
                     }
                     if is_peer_vram {

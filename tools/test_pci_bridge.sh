@@ -30,7 +30,7 @@ for resize_abi in legacy exclude; do
         "$TASK_OUT/rebar-fixture-$resize_abi-$video"
     done
 done
-"$RUSTC" --edition=2024 --test -D warnings --check-cfg='cfg(test, nv_rs_platform_host)' \
+"$RUSTC" --edition=2024 --test -D warnings --check-cfg='cfg(test, nv_rs_platform_host, nv_rs_unified)' \
     --cfg nv_rs_platform_host tests/platform-mock/fixture.rs -o "$TASK_OUT/platform-fixture"
 "$TASK_OUT/platform-fixture"
 "$RUSTC" --edition=2024 --crate-name nv_rs_abi --crate-type=rlib src/common/abi/src/lib.rs -o "$TASK_OUT/libnv_rs_abi.rlib"

@@ -11,12 +11,12 @@ unsafe extern "C" {
     fn nv_rs_nano_payload_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_nano_payload_free(payload: *mut c_void);
     fn nv_rs_nano_create(
-        callback: unsafe extern "C" fn(*mut c_void),
+        callback: Option<unsafe extern "C" fn(*mut c_void)>,
         payload: *mut c_void,
         out: *mut *mut c_void,
     ) -> i32;
     fn nv_rs_nano_create_jiffy(
-        callback: unsafe extern "C" fn(*mut c_void),
+        callback: Option<unsafe extern "C" fn(*mut c_void)>,
         payload: *mut c_void,
         out: *mut *mut c_void,
     ) -> i32;
@@ -82,7 +82,7 @@ impl<C: Callback> NanoTimer<C> {
         gpu: GpuLease,
         callback: C,
         create: unsafe extern "C" fn(
-            unsafe extern "C" fn(*mut c_void),
+            Option<unsafe extern "C" fn(*mut c_void)>,
             *mut c_void,
             *mut *mut c_void,
         ) -> i32,
@@ -114,7 +114,7 @@ impl<C: Callback> NanoTimer<C> {
             }
             ptr::write(payload.as_ptr(), Payload { callback, gpu });
             let mut timer = ptr::null_mut();
-            let error = create(fire::<C>, raw, &mut timer);
+            let error = create(Some(fire::<C>), raw, &mut timer);
             if error != 0 || timer.is_null() {
                 let Payload { callback, gpu } = ptr::read(payload.as_ptr());
                 nv_rs_nano_payload_free(raw);

@@ -32,7 +32,7 @@ unsafe extern "C" {
 fn lookup(_fault_lock: &UserdLock, owner: u64) -> Option<FileMapping> {
     let _alloc = AllocLock::lock();
     let mut mapping = mem::MaybeUninit::<FileMapping>::uninit();
-    unsafe { nv_rs_file_map_get(owner, mapping.as_mut_ptr()).then(|| mapping.assume_init()) }
+    unsafe { nv_rs_file_map_get(owner, mapping.as_mut_ptr().cast()).then(|| mapping.assume_init()) }
 }
 
 unsafe fn update_flags(
@@ -173,7 +173,7 @@ unsafe fn map_ram(vma: *mut b::vm_area_struct, mapping: FileMapping, start: usiz
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_mmap(file: *mut b::file, vma: *mut b::vm_area_struct) -> i32 {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_mmap(file: *mut b::file, vma: *mut b::vm_area_struct) -> i32 {
     unsafe {
         if (*vma).vm_pgoff != 0 || (*vma).__bindgen_anon_2.vm_flags & b::VM_SHARED == 0 {
             return EINVAL;

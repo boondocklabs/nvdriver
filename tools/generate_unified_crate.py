@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""Prepare one Kbuild Rust crate from the ABI, safe core, and driver sources."""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import re
+import shutil
+
+
+def write_if_changed(path: Path, data: bytes) -> bool:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() and path.read_bytes() == data:
+        return False
+    path.write_bytes(data)
+    return True
+
+
+NESTED_NATIVE_PATHS = {
+    "pci_bar_native.rs": "pci_adapter_native::bars",
+    "gpu_owner_log.rs": "gpu_owner_native::log",
+    "gpu_runtime_native.rs": "gpu_owner_native::runtime",
+    "gpu_owner_params.rs": "gpu_owner_native::params",
+    "rmapi_globals.rs": "rmapi_ioctl_native::rmapi_globals",
+    "rmapi_system_view.rs": "rmapi_ioctl_native::rmapi_system_view",
+    "rmapi_events.rs": "rmapi_ioctl_native::rmapi_events",
+    "rmapi_pages.rs": "rmapi_ioctl_native::rmapi_pages",
+    "rmapi_mmio.rs": "rmapi_ioctl_native::rmapi_mmio",
+    "rmapi_host_dma.rs": "rmapi_ioctl_native::rmapi_host_dma",
+    "rmapi_device_state.rs": "rmapi_ioctl_native::rmapi_device_state",
+    "rmapi_file.rs": "rmapi_ioctl_native::rmapi_file",
+    "rmapi_userd.rs": "rmapi_ioctl_native::rmapi_userd",
+    "rmapi_pins.rs": "rmapi_ioctl_native::rmapi_pins",
+    "uvm_workers.rs": "uvm_device_native::workers",
+    "registry_params.rs": "registry_native::params",
+    "rmapi_nice.rs": "rmapi_ioctl_native::rmapi_nice",
+    "rmapi_pci_node.rs": "rmapi_ioctl_native::rmapi_pci_node",
+    "rmapi_proc_gpu.rs": "rmapi_ioctl_native::rmapi_proc_gpu",
+    "rmapi_dmabuf.rs": "rmapi_ioctl_native::rmapi_dmabuf",
+    "rmapi_kernel_init.rs": "rmapi_ioctl_native::rmapi_kernel_init",
+    "rmapi_trace.rs": "rmapi_ioctl_native::rmapi_trace",
+    "rmapi_mmap.rs": "rmapi_ioctl_native::rmapi_mmap",
+    "dmabuf_vram_native.rs": "dmabuf_native::vram",
+}
+
+
+def direct_native_symbols(root: Path) -> dict[str, str]:
+    """Map native definitions included by driver_native to their module paths."""
+    driver = (root / "kernel-open/nvidia/driver_native.rs").read_text()
+    entries = re.findall(r'\[path = "([^"]+)"\]\s*mod (\w+);', driver)
+    found: dict[str, set[str]] = {}
+    for filename, module in entries:
+        if filename in {"hwmon_native.rs", "hwmon_stub.rs", "platform_driver_native.rs", "rmapi_proc_native.rs"}:
+            continue
+        source = root / "kernel-open/nvidia" / filename
+        if not source.exists():
+            continue
+        for name in re.findall(
+            r'(?m)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?extern\s+"C"\s+fn\s+(nv_rs_\w+)\s*\(',
+            source.read_text(),
+        ):
+            found.setdefault(name, set()).add(module)
+    for filename, module in NESTED_NATIVE_PATHS.items():
+        source = root / "kernel-open/nvidia" / filename
+        content = source.read_text()
+        for name in re.findall(
+            r'(?m)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?extern\s+"C"\s+fn\s+(nv_rs_\w+)\s*\(',
+            content,
+        ):
+            found.setdefault(name, set()).add(module)
+        if filename == "gpu_owner_params.rs":
+            for name in re.findall(r'\b(?:scalar|map)!\(\s*\w+\s*,\s*(?:\w+\s*,\s*)?(nv_rs_\w+)', content):
+                found.setdefault(name, set()).add(module)
+        if filename == "pci_bar_native.rs":
+            for invocation in re.findall(r'\baperture!\(\s*\w+\s*,\s*(nv_rs_\w+)\s*,\s*(nv_rs_\w+)\s*,\s*(nv_rs_\w+)', content):
+                for name in invocation:
+                    found.setdefault(name, set()).add(module)
+            for invocation in re.findall(r'\bptes!\(\s*\w+\s*,\s*(nv_rs_\w+)\s*,\s*(nv_rs_\w+)', content):
+                for name in invocation:
+                    found.setdefault(name, set()).add(module)
+            for invocation in re.findall(r'\birq_lock!\(\s*(nv_rs_\w+)\s*,\s*(nv_rs_\w+)', content):
+                for name in invocation:
+                    found.setdefault(name, set()).add(module)
+    return {name: next(iter(modules)) for name, modules in found.items() if len(modules) == 1}
+
+
+def direct_driver_symbols(root: Path) -> dict[str, str]:
+    """Map freestanding definitions included by driver_root to Rust module paths."""
+    modules = {
+        "lib.rs": "",
+        "rmapi_node.rs": "rmapi_node",
+        "rmapi_memory.rs": "rmapi_node::memory_os",
+        "gpu.rs": "gpu",
+        "uvm_node.rs": "uvm_node",
+        "gsp_route.rs": "gsp_route",
+        "modeset_ffi.rs": "modeset_ffi",
+        "adapter_start.rs": "adapter_start",
+        "gpu_registry.rs": "gpu_registry",
+    }
+    found: dict[str, set[str]] = {}
+    for filename, module in modules.items():
+        content = (root / "src/nvidia/kernel" / filename).read_text()
+        for name in re.findall(
+            r'(?m)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?extern\s+"C"\s+fn\s+(nv_rs_\w+)\s*\(',
+            content,
+        ):
+            found.setdefault(name, set()).add(module)
+    unique = {name: next(iter(paths)) for name, paths in found.items() if len(paths) == 1}
+    unique["nv_rs_modeset_register_gpu"] = "modeset_ffi"
+    unique["nv_rs_modeset_unregister_gpu"] = "modeset_ffi"
+    return unique
+
+
+def direct_import(text: str, symbol: str, path: str) -> str:
+    """Move a Rust-to-Rust declaration and its cfg onto a direct import."""
+    if f"fn {symbol}(" not in text:
+        return text
+    pattern = rf"(?m)(?<!\]\n)(?P<cfg>^[ \t]*#\[cfg\([^\n]*\)\]\n)?^[ \t]*fn {symbol}\([^;]*?\)(?:\s*->\s*[^;]+)?;"
+    imports: list[str] = []
+
+    def remove(match: re.Match[str]) -> str:
+        imports.append((match.group("cfg") or "").lstrip() + f"use crate::{path};\n")
+        return ""
+
+    text = re.sub(pattern, remove, text)
+    return text + ("\n" + "".join(dict.fromkeys(imports)) if imports else "")
+
+
+def rewrite(source: Path, group: str, root: Path, native: dict[str, str], driver: dict[str, str]) -> str:
+    text = source.read_text()
+    if group == "native":
+        text = text.split("\n// Standalone FFI declarations for individually compiled oracle and guest modules.", 1)[0] + "\n"
+    if group == "core":
+        if source == root / "src/nvidia/src/lib.rs":
+            text = text.replace("#![no_std]\n", "", 1)
+        text = text.replace("crate::", "crate::nv_rs_core::")
+    if group == "native":
+        native_module = NESTED_NATIVE_PATHS.get(source.name, source.stem)
+        for symbol, module in native.items():
+            if module != native_module:
+                text = direct_import(text, symbol, f"{module}::{symbol}")
+        for symbol, module in driver.items():
+            path = f"{module}::{symbol}" if module else symbol
+            text = direct_import(text, symbol, path)
+    if group == "driver":
+        text = text.replace('#[path = "../src/', '#[path = "../core/')
+        driver_module = source.stem if source.name != "lib.rs" else ""
+        for symbol, module in driver.items():
+            if module != driver_module and module:
+                text = direct_import(text, symbol, f"{module}::{symbol}")
+        for symbol, module in native.items():
+            text = direct_import(text, symbol, f"{module}::{symbol}")
+        if source.name == "rmapi_memory.rs":
+            text = re.sub(r'(?m)^#\[unsafe\(no_mangle\)\]\n(?=pub unsafe extern "C" fn nv_rs_alloc_reg_)', "", text)
+            text = text.replace('pub unsafe extern "C" fn nv_rs_alloc_reg_', 'pub unsafe fn nv_rs_alloc_reg_')
+    if group in {"native", "driver"}:
+        for symbol in (
+            "nv_rs_hwmon_init", "nv_rs_hwmon_register_dev", "nv_rs_hwmon_unregister_dev",
+            "nv_rs_hwmon_update_sample", "nv_rs_hwmon_mark_polled",
+            "nv_rs_hwmon_update", "nv_rs_hwmon_set_limits",
+        ):
+            text = direct_import(text, symbol, f"hwmon_impl::{symbol}")
+    for name in ("nv_rs_core", "nv_rs_abi"):
+        text = re.sub(rf"(?<!crate::)\b{name}::", f"crate::{name}::", text)
+    if re.search(r"(?m)^[ \t]*fn nv_rs_\w+\s*\(", text):
+        raise ValueError(f"unresolved Rust-to-Rust FFI declaration in {source}")
+    return text
+
+
+def driver_root(root: Path) -> str:
+    text = (root / "src/nvidia/kernel/lib.rs").read_text()
+    text = text.replace("#![cfg_attr(not(feature = \"host\"), no_std)]\n", "", 1)
+    text = text.replace("//! Copied-buffer FFI for the isolated nvidia-rsctl control device.", "// Freestanding driver implementation.", 1)
+    text = re.sub(
+        r"^(mod (\w+);)$",
+        lambda match: f'#[path = "driver/{match.group(2)}.rs"]\n{match.group(1)}',
+        text,
+        flags=re.M,
+    )
+    start = text.index('#[cfg(not(feature = "host"))]\n#[panic_handler]')
+    brace = text.index("{", start)
+    depth = 0
+    end = None
+    for index in range(brace, len(text)):
+        if text[index] == "{":
+            depth += 1
+        elif text[index] == "}":
+            depth -= 1
+            if depth == 0:
+                end = index + 1
+                break
+    assert end is not None
+    text = text[:start] + text[end:]
+    for name in ("nv_rs_core", "nv_rs_abi"):
+        text = re.sub(rf"(?<!crate::)\b{name}::", f"crate::{name}::", text)
+    return text
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument("--out", type=Path)
+    args = parser.parse_args()
+    root = args.root.resolve()
+    out = (args.out or root / "target/unified-crate").resolve()
+    changed = False
+    native = direct_native_symbols(root)
+    driver = direct_driver_symbols(root)
+    for group, source in (
+        ("core", root / "src/nvidia/src"),
+        ("driver", root / "src/nvidia/kernel"),
+        ("native", root / "kernel-open/nvidia"),
+    ):
+        for path in source.rglob("*"):
+            if not path.is_file() or (group == "native" and path.suffix != ".rs"):
+                continue
+            target = out / group / path.relative_to(source)
+            data = rewrite(path, group, root, native, driver).encode() if path.suffix == ".rs" else path.read_bytes()
+            changed |= write_if_changed(target, data)
+    abi = (root / "src/common/abi/src/lib.rs").read_text().replace("#![no_std]\n", "", 1)
+    # The 2.6 KiB wire codec is used by user space, never by the kernel crate.
+    # Its by-value decode would allocate several kilobytes on the kernel stack.
+    start = abi.index("impl Wire for ExportDmaBuf {")
+    brace = abi.index("{", start)
+    depth = 0
+    end = None
+    for index in range(brace, len(abi)):
+        if abi[index] == "{":
+            depth += 1
+        elif abi[index] == "}":
+            depth -= 1
+            if depth == 0:
+                end = index + 1
+                break
+    assert end is not None
+    abi = abi[:start] + abi[end:]
+    changed |= write_if_changed(out / "abi.rs", abi.encode())
+    changed |= write_if_changed(out / "driver_root.rs", driver_root(root).encode())
+    stamp = out / "stamp"
+    if changed or not stamp.exists():
+        stamp.write_text("single-crate source generated\n")
+
+
+if __name__ == "__main__":
+    main()

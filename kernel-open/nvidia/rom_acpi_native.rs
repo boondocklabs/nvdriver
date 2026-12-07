@@ -9,10 +9,10 @@ use core::ffi::c_void;
 use kernel::bindings;
 
 unsafe extern "C" {
-    fn nv_rs_pci_get(pci: *mut c_void) -> bool;
-    fn nv_rs_pci_put(pci: *mut c_void);
-    fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
-    #[cfg(CONFIG_ACPI)]
+
+
+
+#[cfg(CONFIG_ACPI)]
     fn nv_rs_pci_device(pci: *mut c_void) -> *mut c_void;
     #[cfg(CONFIG_ACPI)]
     fn nv_rs_clock_store_process_context() -> bool;
@@ -176,4 +176,22 @@ unsafe fn evaluate(
         }
     }
     Ok(0)
+}
+
+// Direct same-crate calls to native Rust modules.
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_get;
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_is_removed;
+
+// Direct same-crate calls to native Rust modules.
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_put;
+
+// Standalone FFI declarations for individually compiled oracle and guest modules.
+#[cfg(not(nv_rs_unified))]
+unsafe extern "C" {
+    fn nv_rs_pci_get(pci: *mut c_void) -> bool;
+    fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
+    fn nv_rs_pci_put(pci: *mut c_void);
 }

@@ -9,6 +9,9 @@ use super::{NodeLock, MAX_GPUS};
 
 const CPU_UNBOUND: i32 = b::wq_misc_consts_WORK_CPU_UNBOUND as i32;
 
+#[cfg(nv_rs_unified)]
+type PendingModeset = crate::ga10x_events::PendingModeset;
+#[cfg(not(nv_rs_unified))]
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
 struct PendingModeset {
@@ -32,7 +35,7 @@ fn work_ptr() -> *mut b::delayed_work {
 
 /// Called before publishing the RMAPI node and registering GPU interrupts.
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_events_init() {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_events_init() {
     let work = work_ptr();
     unsafe {
         b::init_work_with_key(
@@ -54,13 +57,13 @@ unsafe extern "C" fn nv_rs_rmapi_events_init() {
 
 /// Called after GPU teardown, once IRQ threads can no longer enqueue this work.
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_events_stop() {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_events_stop() {
     unsafe { b::cancel_delayed_work_sync(work_ptr()) };
 }
 
 /// IRQ threads must not wait on RMAPI while GPU teardown holds its mutex.
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_engine_events(gpu: u32, mask: u32) -> i32 {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_engine_events(gpu: u32, mask: u32) -> i32 {
     let Some(lock) = NodeLock::try_lock() else {
         return -(b::EBUSY as i32);
     };
@@ -92,7 +95,7 @@ unsafe extern "C" fn retry(_: *mut b::work_struct) {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_engine_events_later() {
+pub(crate) extern "C" fn nv_rs_rmapi_engine_events_later() {
     unsafe {
         b::queue_delayed_work_on(
             CPU_UNBOUND,
@@ -104,6 +107,6 @@ extern "C" fn nv_rs_rmapi_engine_events_later() {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_engine_events_now() {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_engine_events_now() {
     unsafe { b::mod_delayed_work_on(CPU_UNBOUND, b::system_wq, work_ptr(), 0) };
 }

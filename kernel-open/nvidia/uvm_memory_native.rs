@@ -21,8 +21,8 @@ unsafe extern "C" {
     fn nv_rs_rmapi_gpu_device_get(gpu_id: u32) -> *mut c_void;
     fn nv_rs_rmapi_gpu_dma_bits(gpu_id: u32) -> u32;
     fn nv_rs_rmapi_gpu_negotiate_dma(gpu_id: u32, bits: u32);
-    fn nv_rs_uvm_alloc_phys_pages(order: u32, phys_out: *mut u64, cpu_out: *mut *mut c_void)
-        -> i32;
+
+
 }
 
 /// Look up a GPU and negotiate its DMA mask while holding a device reference.
@@ -33,7 +33,7 @@ pub extern "C" fn nv_rs_uvm_dev_get(gpu_id: u32) -> *mut c_void {
     if !dev.is_null() {
         unsafe { nv_rs_rmapi_gpu_negotiate_dma(gpu_id, nv_rs_rmapi_gpu_dma_bits(gpu_id)) };
     }
-    dev
+    dev.cast()
 }
 
 /// Release the device reference returned by nv_rs_uvm_dev_get.
@@ -183,4 +183,15 @@ pub extern "C" fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void {
 #[no_mangle]
 pub unsafe extern "C" fn nv_rs_uvm_kvfree(cpu: *mut c_void) {
     unsafe { bindings::kvfree(cpu.cast_const()) };
+}
+
+// Direct same-crate calls to native Rust modules.
+#[cfg(nv_rs_unified)]
+use crate::uvm_page_native::nv_rs_uvm_alloc_phys_pages;
+
+// Standalone FFI declarations for individually compiled oracle and guest modules.
+#[cfg(not(nv_rs_unified))]
+unsafe extern "C" {
+    fn nv_rs_uvm_alloc_phys_pages(order: u32, phys_out: *mut u64, cpu_out: *mut *mut c_void)
+            -> i32;
 }

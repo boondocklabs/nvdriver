@@ -3,6 +3,8 @@
 //! RMAPI-owned system pages and the retained page pool.
 
 use core::{ffi::c_void, mem, ptr, sync::atomic::{AtomicI64, Ordering}};
+#[cfg(nv_rs_unified)]
+use crate::rmapi_node::memory_os::nv_rs_alloc_reg_can_admit;
 use kernel::bindings as b;
 
 use super::rmapi_pins::nv_rs_rmapi_alloc_destroy;
@@ -25,9 +27,6 @@ unsafe extern "C" {
     fn nv_rs_sysmem_pool_release_storage();
     fn nv_rs_rmapi_total_max_pages() -> u64;
     fn nv_rs_rmapi_memory_max_pages() -> u64;
-    fn nv_rs_alloc_reg_can_admit(count: u64, pinned: bool, pool_reuse: bool, pool: u64, total: u64, scoped: u64) -> bool;
-    fn nv_rs_alloc_reg_insert(allocation: *mut Allocation, count: u64, charge: u64, map_charge: u64, pinned: bool, token: *mut u64) -> bool;
-    fn nv_rs_alloc_reg_mark_freed_and_put(token: u64, allocation: *mut *mut Allocation, charge: *mut u64) -> bool;
     fn nv_rs_sysmem_make_uncached(pages: *mut *mut b::page, count: u64) -> i32;
     fn nv_rs_sysmem_may_release(pages: *mut *mut b::page, count: u64, uncached: bool) -> bool;
     #[cfg(target_arch = "x86_64")]
@@ -58,7 +57,7 @@ pub(super) fn allocate_zeroed(size: usize, align: usize) -> *mut c_void {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_kvzalloc(size: usize) -> *mut c_void {
+pub(crate) extern "C" fn nv_rs_rmapi_kvzalloc(size: usize) -> *mut c_void {
     let allocation = allocate_zeroed(size, 1);
     if !allocation.is_null() {
         KV_ALLOCS.fetch_add(1, Ordering::Relaxed);
@@ -67,7 +66,7 @@ extern "C" fn nv_rs_rmapi_kvzalloc(size: usize) -> *mut c_void {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_kvfree(allocation: *mut c_void) {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_kvfree(allocation: *mut c_void) {
     if !allocation.is_null() {
         KV_ALLOCS.fetch_sub(1, Ordering::Relaxed);
         unsafe { b::kvfree(allocation) };
@@ -77,7 +76,7 @@ unsafe extern "C" fn nv_rs_rmapi_kvfree(allocation: *mut c_void) {
 unsafe fn pop_pooled_pages(pages: *mut *mut b::page, limit: u32) -> usize {
     let count = {
         let _pool = PoolLock::lock();
-        unsafe { nv_rs_sysmem_pool_pop_batch(pages, limit) as usize }
+        unsafe { nv_rs_sysmem_pool_pop_batch(pages.cast(), limit) as usize }
     };
     // Pool admission only accepts pages whose direct mapping is write-back.
     for index in 0..count {
@@ -91,7 +90,7 @@ unsafe fn pop_pooled_pages(pages: *mut *mut b::page, limit: u32) -> usize {
 pub(super) unsafe extern "C" fn nv_rs_sysmem_pool_push_page(page: *mut b::page) {
     let pooled = {
         let _pool = PoolLock::lock();
-        unsafe { nv_rs_sysmem_pool_push(page) }
+        unsafe { nv_rs_sysmem_pool_push(page.cast()) }
     };
     if !pooled {
         unsafe { b::__free_pages(page, 0) };
@@ -102,7 +101,7 @@ fn trim(retain: u64) {
     loop {
         let page = {
             let _pool = PoolLock::lock();
-            unsafe { nv_rs_sysmem_pool_pop_for_trim(retain) }
+            unsafe { nv_rs_sysmem_pool_pop_for_trim(retain).cast::<b::page>() }
         };
         if page.is_null() {
             break;
@@ -112,7 +111,7 @@ fn trim(retain: u64) {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_trim_page_pools_on_client_close() {
+pub(crate) extern "C" fn nv_rs_rmapi_trim_page_pools_on_client_close() {
     let retain_mb = unsafe { ptr::read_volatile(&raw const nv_rs_rmapi_pool_retain) };
     if retain_mb >= 0 {
         trim(((retain_mb as u64) << 20) >> b::PAGE_SHIFT);
@@ -120,38 +119,38 @@ extern "C" fn nv_rs_rmapi_trim_page_pools_on_client_close() {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_pool_exit() {
+pub(crate) extern "C" fn nv_rs_rmapi_pool_exit() {
     trim(0);
     let _pool = PoolLock::lock();
     unsafe { nv_rs_sysmem_pool_release_storage() };
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_kvalloc_count() -> i64 {
+pub(crate) extern "C" fn nv_rs_rmapi_kvalloc_count() -> i64 {
     KV_ALLOCS.load(Ordering::Relaxed)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_os_pages_uc(pages: *mut *mut b::page, count: u64) -> bool {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_pages_uc(pages: *mut *mut b::page, count: u64) -> bool {
     i32::try_from(count).is_ok_and(|count| unsafe { set_pages_array_uc(pages, count) == 0 })
 }
 
 #[cfg(target_arch = "x86_64")]
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_os_pages_wb(pages: *mut *mut b::page, count: u64) -> bool {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_pages_wb(pages: *mut *mut b::page, count: u64) -> bool {
     i32::try_from(count).map_or(true, |count| unsafe { set_pages_array_wb(pages, count) == 0 })
 }
 
 #[cfg(target_arch = "aarch64")]
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_os_pages_uc(_: *mut *mut b::page, _: u64) -> bool {
+pub(crate) extern "C" fn nv_rs_rmapi_os_pages_uc(_: *mut *mut b::page, _: u64) -> bool {
     false
 }
 
 #[cfg(target_arch = "aarch64")]
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_os_pages_wb(_: *mut *mut b::page, _: u64) -> bool {
+pub(crate) extern "C" fn nv_rs_rmapi_os_pages_wb(_: *mut *mut b::page, _: u64) -> bool {
     true
 }
 
@@ -253,7 +252,7 @@ pub(super) fn log_uncached_leak(count: u64) {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_os_alloc_pages(
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_alloc_pages(
     count: u64, page: u64, contiguous: bool, cache: u32, out: *mut u64,
 ) -> u32 {
     let result = (|| unsafe {
@@ -281,7 +280,7 @@ unsafe extern "C" fn nv_rs_rmapi_os_alloc_pages(
         (*raw).cache = cache;
         (*raw).contiguous = contiguous;
         if cache != 0 {
-            let status = nv_rs_sysmem_make_uncached(allocation.pages(), count);
+            let status = nv_rs_sysmem_make_uncached(allocation.pages().cast(), count);
             if status < 0 {
                 log_uncached_leak(count);
                 allocation.leak_pages();
@@ -292,10 +291,10 @@ unsafe extern "C" fn nv_rs_rmapi_os_alloc_pages(
         let mut token = 0;
         let inserted = {
             let _lock = AllocLock::lock();
-            nv_rs_alloc_reg_insert(raw, count, count, 0, false, &mut token)
+            nv_rs_alloc_reg_insert(raw.cast(), count, count, 0, false, &mut token)
         };
         if !inserted {
-            if !nv_rs_sysmem_may_release(allocation.pages(), count, (*raw).kernel_uc) {
+            if !nv_rs_sysmem_may_release(allocation.pages().cast(), count, (*raw).kernel_uc) {
                 allocation.leak_pages();
             }
             return Err(NO_MEMORY);
@@ -309,12 +308,12 @@ unsafe extern "C" fn nv_rs_rmapi_os_alloc_pages(
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_os_free_pages(token: u64) {
-    let mut allocation = ptr::null_mut();
+pub(crate) extern "C" fn nv_rs_rmapi_os_free_pages(token: u64) {
+    let mut allocation: *mut Allocation = ptr::null_mut();
     let mut charge = 0;
     let destroy = {
         let _lock = AllocLock::lock();
-        unsafe { nv_rs_alloc_reg_mark_freed_and_put(token, &mut allocation, &mut charge) }
+        unsafe { nv_rs_alloc_reg_mark_freed_and_put(token, (&mut allocation as *mut *mut Allocation).cast(), &mut charge) }
     };
     if allocation.is_null() {
         return;
@@ -325,4 +324,16 @@ extern "C" fn nv_rs_rmapi_os_free_pages(token: u64) {
             nv_rs_rmapi_alloc_destroy(allocation, charge);
         }
     }
+}
+
+// Internal allocation registry calls use the Rust definition in this crate.
+#[cfg(nv_rs_unified)]
+use crate::rmapi_node::memory_os::{nv_rs_alloc_reg_insert, nv_rs_alloc_reg_mark_freed_and_put};
+
+// Standalone FFI declarations for individually compiled oracle and guest modules.
+#[cfg(not(nv_rs_unified))]
+unsafe extern "C" {
+    fn nv_rs_alloc_reg_can_admit(count: u64, pinned: bool, pool_reuse: bool, pool: u64, total: u64, scoped: u64) -> bool;
+    fn nv_rs_alloc_reg_insert(allocation: *mut Allocation, count: u64, charge: u64, map_charge: u64, pinned: bool, token: *mut u64) -> bool;
+    fn nv_rs_alloc_reg_mark_freed_and_put(token: u64, allocation: *mut *mut Allocation, charge: *mut u64) -> bool;
 }

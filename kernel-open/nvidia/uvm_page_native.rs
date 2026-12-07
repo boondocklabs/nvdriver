@@ -16,8 +16,7 @@ const PAGE_SIZE: usize = bindings::PAGE_SIZE;
 const PAGE_SHIFT: u32 = bindings::PAGE_SHIFT;
 
 unsafe extern "C" {
-    fn nv_rs_uvm_unmap_cpu_dma(cpu: *mut c_void);
-    #[cfg(all(target_arch = "x86_64", CONFIG_DEBUG_VIRTUAL))]
+#[cfg(all(target_arch = "x86_64", CONFIG_DEBUG_VIRTUAL))]
     fn __phys_addr(address: usize) -> usize;
     #[cfg(all(target_arch = "aarch64", CONFIG_DEBUG_VIRTUAL))]
     fn __virt_to_phys(address: usize) -> usize;
@@ -109,7 +108,7 @@ unsafe fn bad_page_ref(page: *mut bindings::page) -> ! {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_uvm_dma_page_get(cpu: *mut c_void) -> *mut c_void {
+pub(crate) unsafe extern "C" fn nv_rs_uvm_dma_page_get(cpu: *mut c_void) -> *mut c_void {
     let page = direct_page(cpu);
     let head = unsafe { compound_head(page) };
     if let Some(refcount) = unsafe { folio_refcount(head) } {
@@ -134,7 +133,7 @@ unsafe extern "C" fn nv_rs_uvm_dma_page_get(cpu: *mut c_void) -> *mut c_void {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_uvm_dma_page_put(page: *mut c_void) {
+pub(crate) unsafe extern "C" fn nv_rs_uvm_dma_page_put(page: *mut c_void) {
     let head = unsafe { compound_head(page.cast()) };
     if let Some(refcount) = unsafe { folio_refcount(head) } {
         #[cfg(CONFIG_DEBUG_VM)]
@@ -160,7 +159,7 @@ unsafe extern "C" fn nv_rs_uvm_dma_page_put(page: *mut c_void) {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_uvm_cpu_to_phys(cpu: *mut c_void) -> u64 {
+pub(crate) extern "C" fn nv_rs_uvm_cpu_to_phys(cpu: *mut c_void) -> u64 {
     if cpu.is_null() {
         return 0;
     }
@@ -168,7 +167,7 @@ extern "C" fn nv_rs_uvm_cpu_to_phys(cpu: *mut c_void) -> u64 {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_uvm_alloc_phys_pages(
+pub(crate) unsafe extern "C" fn nv_rs_uvm_alloc_phys_pages(
     order: u32,
     phys_out: *mut u64,
     cpu_out: *mut *mut c_void,
@@ -189,12 +188,12 @@ unsafe extern "C" fn nv_rs_uvm_alloc_phys_pages(
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_uvm_alloc_pt_page(phys_out: *mut u64, cpu_out: *mut *mut c_void) -> i32 {
+pub(crate) unsafe extern "C" fn nv_rs_uvm_alloc_pt_page(phys_out: *mut u64, cpu_out: *mut *mut c_void) -> i32 {
     unsafe { nv_rs_uvm_alloc_phys_pages(0, phys_out, cpu_out) }
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_uvm_free_pt_page(cpu: *mut c_void) {
+pub(crate) unsafe extern "C" fn nv_rs_uvm_free_pt_page(cpu: *mut c_void) {
     if !cpu.is_null() {
         // Retire streaming mappings before releasing the allocator's reference.
         unsafe {
@@ -205,7 +204,7 @@ unsafe extern "C" fn nv_rs_uvm_free_pt_page(cpu: *mut c_void) {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_uvm_insert_page(vma: *mut c_void, addr: u64, cpu: *mut c_void) -> i32 {
+pub(crate) unsafe extern "C" fn nv_rs_uvm_insert_page(vma: *mut c_void, addr: u64, cpu: *mut c_void) -> i32 {
     if vma.is_null() || cpu.is_null() {
         return -(bindings::EINVAL as i32);
     }
@@ -213,7 +212,7 @@ unsafe extern "C" fn nv_rs_uvm_insert_page(vma: *mut c_void, addr: u64, cpu: *mu
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_uvm_write32(cpu: *mut c_void, offset: u32, value: u32) {
+pub(crate) unsafe extern "C" fn nv_rs_uvm_write32(cpu: *mut c_void, offset: u32, value: u32) {
     let offset = offset as usize;
     if !cpu.is_null() && offset <= PAGE_SIZE - size_of::<u32>() {
         // Use a single WRITE_ONCE-equivalent store without a Rust alignment promise.
@@ -231,7 +230,7 @@ unsafe extern "C" fn nv_rs_uvm_write32(cpu: *mut c_void, offset: u32, value: u32
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_uvm_write64(cpu: *mut c_void, offset: u32, value: u64) {
+pub(crate) unsafe extern "C" fn nv_rs_uvm_write64(cpu: *mut c_void, offset: u32, value: u64) {
     let offset = offset as usize;
     if !cpu.is_null() && offset <= PAGE_SIZE - size_of::<u64>() {
         unsafe {
@@ -245,4 +244,14 @@ unsafe extern "C" fn nv_rs_uvm_write64(cpu: *mut c_void, offset: u32, value: u64
                 value = in(reg) value, options(nostack, preserves_flags));
         }
     }
+}
+
+// Direct same-crate calls to native Rust modules.
+#[cfg(nv_rs_unified)]
+use crate::uvm_dma_native::nv_rs_uvm_unmap_cpu_dma;
+
+// Standalone FFI declarations for individually compiled oracle and guest modules.
+#[cfg(not(nv_rs_unified))]
+unsafe extern "C" {
+    fn nv_rs_uvm_unmap_cpu_dma(cpu: *mut c_void);
 }

@@ -13,12 +13,14 @@ use kernel::{bindings, ffi::c_char, module_param::KernelParam, task::Task};
 mod edu_gsp_services;
 
 unsafe extern "C" {
-    fn nv_rs_pci_device(pci: *mut c_void) -> *mut c_void;
-    fn nv_rs_pci_pdev(pci: *mut c_void) -> *mut c_void;
-    fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
-    fn nv_rs_pci_gsp_task_size() -> u64;
-    fn nv_rs_pci_gsp_domain(pci: *mut c_void) -> u32;
-    fn nv_rs_pci_gsp_is_primary(pci: *mut c_void) -> bool;
+
+
+
+
+
+
+
+
     fn nv_rs_pci_bar0_fill32(pci: *mut c_void, offset: u64, value: u32, count: u32) -> i32;
     fn nv_rs_pci_bar0_write_vram_ptes(
         pci: *mut c_void,
@@ -299,25 +301,36 @@ pub extern "C" fn nv_rs_os_sleep_us(us: u32) {
 
 /// Linux PCI facts used by the GSP system-info image.
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
 pub struct PciInfo {
-    bar: [u64; 6],
-    bar_len: [u64; 6],
-    io_bars: u32,
-    vendor: u16,
-    device: u16,
-    subsystem_vendor: u16,
-    subsystem_device: u16,
-    revision: u8,
-    flr_supported: u8,
-    bar0_64b: u8,
-    behind_bridge: u8,
-    dev_id: u32,
-    max_user_va: u64,
-    page_size: u64,
-    domain: u32,
-    link_cap: u32,
-    is_passthru: u8,
-    pad: [u8; 7],
+    pub(crate) bar: [u64; 6],
+    pub(crate) bar_len: [u64; 6],
+    pub(crate) io_bars: u32,
+    pub(crate) vendor: u16,
+    pub(crate) device: u16,
+    pub(crate) subsystem_vendor: u16,
+    pub(crate) subsystem_device: u16,
+    pub(crate) revision: u8,
+    pub(crate) flr_supported: u8,
+    pub(crate) bar0_64b: u8,
+    pub(crate) behind_bridge: u8,
+    pub(crate) dev_id: u32,
+    pub(crate) max_user_va: u64,
+    pub(crate) page_size: u64,
+    pub(crate) domain: u32,
+    pub(crate) link_cap: u32,
+    pub(crate) hypervisor_type: u32,
+    pub(crate) is_passthru: u8,
+    pub(crate) oor_arch: u8,
+    pub(crate) upstream_l0s_unsupported: u8,
+    pub(crate) upstream_l1_unsupported: u8,
+    pub(crate) upstream_address_valid: u8,
+    pub(crate) fhb_revision_id: u8,
+    pub(crate) fhb_device_id: u16,
+    pub(crate) fhb_vendor_id: u16,
+    pub(crate) fhb_subdevice_id: u16,
+    pub(crate) fhb_subvendor_id: u16,
+    pub(crate) pad2: [u8; 6],
 }
 
 #[cfg(CONFIG_X86)]
@@ -540,4 +553,31 @@ pub extern "C" fn nv_rs_os_cpu_clock(which: u32) -> u64 {
         3 => unsafe { bindings::ktime_get_raw() as u64 },
         _ => 0,
     }
+}
+
+// Direct same-crate calls to native Rust modules.
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_device;
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_gsp_domain;
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_is_removed;
+
+// Direct same-crate calls to native Rust modules.
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_gsp_is_primary;
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_gsp_task_size;
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_pdev;
+
+// Standalone FFI declarations for individually compiled oracle and guest modules.
+#[cfg(not(nv_rs_unified))]
+unsafe extern "C" {
+    fn nv_rs_pci_device(pci: *mut c_void) -> *mut c_void;
+    fn nv_rs_pci_gsp_domain(pci: *mut c_void) -> u32;
+    fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
+    fn nv_rs_pci_gsp_is_primary(pci: *mut c_void) -> bool;
+    fn nv_rs_pci_gsp_task_size() -> u64;
+    fn nv_rs_pci_pdev(pci: *mut c_void) -> *mut c_void;
 }

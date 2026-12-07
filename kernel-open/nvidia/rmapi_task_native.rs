@@ -34,7 +34,7 @@ unsafe fn rcu_pointer<T>(pointer: *const *mut T) -> *mut T {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_live_tg_thread(leader: *mut b::task_struct) -> *mut b::task_struct {
+pub(crate) unsafe extern "C" fn nv_rs_live_tg_thread(leader: *mut b::task_struct) -> *mut b::task_struct {
     // The caller holds rcu_read_lock().
     unsafe {
         if leader.is_null() || ptr::read_volatile(&raw const (*leader).thread_pid).is_null() {
@@ -99,6 +99,9 @@ unsafe fn command(task: *mut b::task_struct, output: *mut u8, len: usize) {
         let count = (len - 1).min(b::TASK_COMM_LEN as usize - 1);
         let lock = &raw mut (*task).alloc_lock;
         b::spin_lock(lock);
+        #[cfg(nv_rs_unified)]
+        crate::mem_ops_native::copy_bytes(output, (&raw const (*task).comm).cast(), count);
+        #[cfg(not(nv_rs_unified))]
         ptr::copy_nonoverlapping((&raw const (*task).comm).cast::<u8>(), output, count);
         b::spin_unlock(lock);
         output.add(count).write(0);
@@ -106,7 +109,7 @@ unsafe fn command(task: *mut b::task_struct, output: *mut u8, len: usize) {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_sample_tg_meta_rcu(
+pub(crate) unsafe extern "C" fn nv_rs_sample_tg_meta_rcu(
     leader: *mut b::task_struct,
     start: *mut u64,
     nice_out: *mut i32,
@@ -143,7 +146,7 @@ unsafe extern "C" fn nv_rs_sample_tg_meta_rcu(
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_pid_info(
+pub(crate) unsafe extern "C" fn nv_rs_pid_info(
     pid: u32,
     start: *mut u64,
     nice: *mut i32,
@@ -189,48 +192,51 @@ fn sample_current<T>(sample: impl FnOnce(*mut b::task_struct) -> T) -> T {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_current_tgid() -> u32 {
+pub(crate) extern "C" fn nv_rs_current_tgid() -> u32 {
     unsafe { (*Task::current_raw()).tgid as u32 }
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_current_start_time() -> u64 {
+pub(crate) extern "C" fn nv_rs_current_start_time() -> u64 {
     let _rcu = Rcu::new();
     unsafe { (*current_leader(Task::current_raw())).start_boottime }
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_os_capable_nice() -> bool {
+pub(crate) extern "C" fn nv_rs_os_capable_nice() -> bool {
     unsafe { b::capable(b::CAP_SYS_NICE as i32) }
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_current_has_desktop_cap() -> bool {
+pub(crate) extern "C" fn nv_rs_current_has_desktop_cap() -> bool {
     sample_current(|live| unsafe { is_desktop_capable(credentials(live)) })
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_current_nice() -> i32 {
+pub(crate) extern "C" fn nv_rs_current_nice() -> i32 {
     sample_current(|live| unsafe { nice(live) })
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_current_uid() -> u32 {
+pub(crate) extern "C" fn nv_rs_current_uid() -> u32 {
     sample_current(|live| unsafe { uid(credentials(live), false) })
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_current_comm(output: *mut u8, len: usize) {
+pub(crate) unsafe extern "C" fn nv_rs_current_comm(output: *mut u8, len: usize) {
     if output.is_null() || len == 0 {
         return;
     }
+    #[cfg(nv_rs_unified)]
+    unsafe { crate::mem_ops_native::fill_bytes(output, 0, len) };
+    #[cfg(not(nv_rs_unified))]
     unsafe { output.write_bytes(0, len) };
     sample_current(|live| unsafe { command(live, output, len) });
 }
 
 // The caller holds RCU and has resolved a TID without a TGID entry.
 #[no_mangle]
-unsafe extern "C" fn nv_rs_sample_tid_meta_rcu(
+pub(crate) unsafe extern "C" fn nv_rs_sample_tid_meta_rcu(
     task: *mut b::task_struct,
     pid: *mut u32,
     start: *mut u64,

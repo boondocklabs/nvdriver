@@ -89,28 +89,28 @@ pub(super) unsafe fn init() {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_node_lock() {
+pub(crate) extern "C" fn nv_rs_rmapi_node_lock() {
     unsafe { b::mutex_lock(&raw mut nv_rs_rmapi_lock) };
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_node_trylock() -> i32 {
+pub(crate) extern "C" fn nv_rs_rmapi_node_trylock() -> i32 {
     unsafe { b::mutex_trylock(&raw mut nv_rs_rmapi_lock) }
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_node_unlock() {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_node_unlock() {
     unsafe { b::mutex_unlock(&raw mut nv_rs_rmapi_lock) };
 }
 
 // Leaf mutex serializing the shared driver version, including PREEMPT_RT.
 #[no_mangle]
-extern "C" fn nv_rs_version_lock() {
+pub(crate) extern "C" fn nv_rs_version_lock() {
     unsafe { b::mutex_lock(&raw mut VERSION_LOCK) };
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_version_unlock() {
+pub(crate) unsafe extern "C" fn nv_rs_version_unlock() {
     unsafe { b::mutex_unlock(&raw mut VERSION_LOCK) };
 }
 
@@ -120,7 +120,7 @@ fn ram_pages() -> u64 {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_memory_max_pages() -> u64 {
+pub(crate) extern "C" fn nv_rs_rmapi_memory_max_pages() -> u64 {
     // The caller holds RMAPI while looking through the published slots.
     let mut live = 0u64;
     for minor in 0..MAX_GPUS {
@@ -136,7 +136,7 @@ extern "C" fn nv_rs_rmapi_memory_max_pages() -> u64 {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_total_max_pages() -> u64 {
+pub(crate) extern "C" fn nv_rs_rmapi_total_max_pages() -> u64 {
     let total = ram_pages();
     total.wrapping_sub(total / 8)
 }

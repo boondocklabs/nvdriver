@@ -188,7 +188,7 @@ pub(super) unsafe fn init() {
 
 /// Schedule the shared UVM deferred-free worker.
 #[no_mangle]
-pub(super) extern "C" fn nv_rs_uvm_schedule_deferred_drain() {
+pub(crate) extern "C" fn nv_rs_uvm_schedule_deferred_drain() {
     unsafe {
         bindings::queue_work_on(
             CPU_UNBOUND,
@@ -200,14 +200,14 @@ pub(super) extern "C" fn nv_rs_uvm_schedule_deferred_drain() {
 
 /// Begin polling for replayable faults.
 #[no_mangle]
-pub(super) extern "C" fn nv_rs_uvm_fault_poll_start() {
+pub(crate) extern "C" fn nv_rs_uvm_fault_poll_start() {
     POLLING.store(true, Ordering::Release);
     queue_fault_poll();
 }
 
 /// Disable polling and wait for the last invocation.
 #[no_mangle]
-pub(super) extern "C" fn nv_rs_uvm_fault_poll_stop() {
+pub(crate) extern "C" fn nv_rs_uvm_fault_poll_stop() {
     POLLING.store(false, Ordering::Release);
     unsafe { bindings::cancel_delayed_work_sync(Opaque::cast_into(&raw const FAULT_WORK)) };
 }
@@ -218,7 +218,7 @@ pub(super) extern "C" fn nv_rs_uvm_fault_poll_stop() {
 /// Called once during module shutdown, after successful node registration and
 /// after PCI users are disconnected. No new fault polling may start.
 #[no_mangle]
-pub(super) unsafe extern "C" fn nv_rs_uvm_node_exit() {
+pub(crate) unsafe extern "C" fn nv_rs_uvm_node_exit() {
     nv_rs_uvm_fault_poll_stop();
     unsafe { super::unregister() };
     let deferred = Opaque::cast_into(&raw const DRAIN_WORK);

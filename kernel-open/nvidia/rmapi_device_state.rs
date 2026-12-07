@@ -78,7 +78,7 @@ pub(super) fn mapping_lease(minor: usize, generation: u32) -> Option<MappingLeas
         }
         let owner = (*node).owner;
         if !owner.is_null() {
-            let lease = nv_rs_gpu_owner_pci_get(owner);
+            let lease = nv_rs_gpu_owner_pci_get(owner.cast());
             return (!lease.is_null()).then_some(MappingLease::Owner { lease });
         }
         let device = (*node).pdev;
@@ -102,7 +102,7 @@ pub(super) fn pci_device(gpu_id: u32) -> Option<PciRef> {
 }
 
 #[no_mangle]
-pub(super) extern "C" fn nv_rs_rmapi_gpu_device_get(gpu_id: u32) -> *mut b::device {
+pub(crate) extern "C" fn nv_rs_rmapi_gpu_device_get(gpu_id: u32) -> *mut b::device {
     let guard = DeviceLock::lock();
     let Some(node) = guard.node(gpu_id) else {
         return ptr::null_mut();
@@ -117,7 +117,7 @@ pub(super) extern "C" fn nv_rs_rmapi_gpu_device_live(gpu_id: u32, device: *mut b
 }
 
 #[no_mangle]
-pub(super) extern "C" fn nv_rs_rmapi_gpu_dma_bits(gpu_id: u32) -> u32 {
+pub(crate) extern "C" fn nv_rs_rmapi_gpu_dma_bits(gpu_id: u32) -> u32 {
     let guard = DeviceLock::lock();
     guard.node(gpu_id).map_or(47, |node| unsafe {
         let bits = (*node).dma_bits;
@@ -126,7 +126,7 @@ pub(super) extern "C" fn nv_rs_rmapi_gpu_dma_bits(gpu_id: u32) -> u32 {
 }
 
 #[no_mangle]
-pub(super) extern "C" fn nv_rs_rmapi_gpu_negotiate_dma(gpu_id: u32, bits: u32) {
+pub(crate) extern "C" fn nv_rs_rmapi_gpu_negotiate_dma(gpu_id: u32, bits: u32) {
     let lease = {
         let guard = DeviceLock::lock();
         let Some(node) = guard.node(gpu_id) else {
@@ -137,7 +137,7 @@ pub(super) extern "C" fn nv_rs_rmapi_gpu_negotiate_dma(gpu_id: u32, bits: u32) {
             if owner.is_null() {
                 return;
             }
-            nv_rs_gpu_owner_pci_get(owner)
+            nv_rs_gpu_owner_pci_get(owner.cast())
         }
     };
     if !lease.is_null() {
@@ -150,7 +150,7 @@ pub(super) extern "C" fn nv_rs_rmapi_gpu_negotiate_dma(gpu_id: u32, bits: u32) {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_update_power_telemetry(
+pub(crate) extern "C" fn nv_rs_rmapi_update_power_telemetry(
     gpu_id: u32,
     idle_mode: u8,
     transitions: u64,
@@ -169,7 +169,7 @@ extern "C" fn nv_rs_rmapi_update_power_telemetry(
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32) {
+pub(crate) extern "C" fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32) {
     let guard = DeviceLock::lock();
     if let Some(node) = guard.node(gpu_id) {
         unsafe { (*node).power_cap_mw.store(i64::from(power_cap_mw), Ordering::Relaxed) };
@@ -177,7 +177,7 @@ extern "C" fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32) {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_set_tensor_fp32_rate(gpu_id: u32, rate: u8) {
+pub(crate) extern "C" fn nv_rs_rmapi_set_tensor_fp32_rate(gpu_id: u32, rate: u8) {
     let guard = DeviceLock::lock();
     if let Some(node) = guard.node(gpu_id) {
         let value = if rate <= 2 { i32::from(rate) } else { 0 };

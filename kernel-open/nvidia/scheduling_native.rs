@@ -120,7 +120,7 @@ fn irqs_disabled() -> bool {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_os_context() -> u32 {
+pub(crate) extern "C" fn nv_rs_os_context() -> u32 {
     let count = preempt_count();
     let hardirq = count & HARDIRQ_MASK != 0;
     #[cfg(not(CONFIG_PREEMPT_RT))]
@@ -142,7 +142,7 @@ extern "C" fn nv_rs_os_context() -> u32 {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_os_busy_ms(ms: u32) {
+pub(crate) extern "C" fn nv_rs_os_busy_ms(ms: u32) {
     // mdelay() with a runtime argument performs separate millisecond delays.
     for _ in 0..ms {
         unsafe { bindings::__udelay(1000) };
@@ -150,19 +150,19 @@ extern "C" fn nv_rs_os_busy_ms(ms: u32) {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_os_busy_us(us: u32) {
+pub(crate) extern "C" fn nv_rs_os_busy_us(us: u32) {
     unsafe { bindings::__udelay(us as _) };
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_os_schedule_tick() {
+pub(crate) extern "C" fn nv_rs_os_schedule_tick() {
     // The caller verified process context. There is no wait condition paired
     // with setting the task state, so use the kernel's one-tick sleep API.
     unsafe { bindings::schedule_timeout_interruptible(1) };
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_os_illegal_yield() {
+pub(crate) extern "C" fn nv_rs_os_illegal_yield() {
     unsafe {
         bindings::_printk(
             c"\x013nvidia_rs: attempted CPU yield in atomic or interrupt context\n"

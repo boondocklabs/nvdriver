@@ -3,6 +3,8 @@
 //! RMAPI long-term user pins and the system-memory allocation lifetime.
 
 use core::{ffi::c_void, mem, ptr};
+#[cfg(nv_rs_unified)]
+use crate::rmapi_node::memory_os::nv_rs_alloc_reg_can_admit;
 use kernel::{bindings as b, task::Task};
 
 use super::{
@@ -25,12 +27,6 @@ unsafe extern "C" {
     fn nv_rs_sysmem_pool_len() -> u64;
     fn nv_rs_rmapi_total_max_pages() -> u64;
     fn nv_rs_rmapi_memory_max_pages() -> u64;
-    fn nv_rs_alloc_reg_can_admit(count: u64, pinned: bool, pool_reuse: bool, pool: u64, total: u64, scoped: u64) -> bool;
-    fn nv_rs_alloc_reg_insert(allocation: *mut Allocation, count: u64, charge: u64, map_charge: u64, pinned: bool, token: *mut u64) -> bool;
-    fn nv_rs_alloc_reg_mark_freed_and_put(token: u64, allocation: *mut *mut Allocation, charge: *mut u64) -> bool;
-    fn nv_rs_alloc_reg_put_ptr(allocation: *mut c_void, charge: *mut u64) -> bool;
-    fn nv_rs_alloc_reg_release_charge(charge: u64, pinned: bool);
-    fn nv_rs_alloc_reg_retain_ptr(allocation: *mut c_void) -> bool;
     fn nv_rs_sysmem_may_release(pages: *mut *mut b::page, count: u64, uncached: bool) -> bool;
     fn nv_rs_pinned_area_bytes(start: u64, end: u64, vma_start: u64, vma_end: u64) -> u64;
     fn nv_rs_pinned_range_cache(bytes: u64, uncached: u64, write_combined: u64) -> u32;
@@ -250,7 +246,7 @@ pub(super) unsafe extern "C" fn nv_rs_rmapi_alloc_destroy(allocation: *mut Alloc
             b::unpin_user_pages_dirty_lock(pages, count as usize, (*allocation).writable);
             // Only then may owners of pages pinned through their VMAs restore write-back.
             put_sources(allocation);
-        } else if nv_rs_sysmem_may_release(pages, count, (*allocation).kernel_uc) {
+        } else if nv_rs_sysmem_may_release(pages.cast(), count, (*allocation).kernel_uc) {
             let retain = ptr::read_volatile(&raw const nv_rs_rmapi_pool_retain);
             for index in 0..count as usize {
                 let page = pages.add(index).read();
@@ -282,12 +278,12 @@ unsafe extern "C" fn nv_rs_rmapi_alloc_put(allocation: *mut c_void) {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_os_unlock_user_pages(token: u64) {
-    let mut allocation = ptr::null_mut();
+pub(crate) extern "C" fn nv_rs_rmapi_os_unlock_user_pages(token: u64) {
+    let mut allocation: *mut Allocation = ptr::null_mut();
     let mut charge = 0;
     let destroy = {
         let _lock = AllocLock::lock();
-        unsafe { nv_rs_alloc_reg_mark_freed_and_put(token, &mut allocation, &mut charge) }
+        unsafe { nv_rs_alloc_reg_mark_freed_and_put(token, (&mut allocation as *mut *mut Allocation).cast(), &mut charge) }
     };
     if destroy && !allocation.is_null() {
         unsafe { nv_rs_rmapi_alloc_destroy(allocation, charge) };
@@ -295,7 +291,7 @@ extern "C" fn nv_rs_rmapi_os_unlock_user_pages(token: u64) {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_os_lock_user_pages(
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_lock_user_pages(
     address: u64, count: u64, writable: bool, out: *mut u64,
 ) -> u32 {
     let result = (|| unsafe {
@@ -342,7 +338,7 @@ unsafe extern "C" fn nv_rs_rmapi_os_lock_user_pages(
         let mut token = 0;
         let inserted = {
             let _lock = AllocLock::lock();
-            nv_rs_alloc_reg_insert(allocation, count, count, 0, true, &mut token)
+            nv_rs_alloc_reg_insert(allocation.cast(), count, count, 0, true, &mut token)
         };
         if !inserted {
             return Err(NO_MEMORY);
@@ -353,4 +349,19 @@ unsafe extern "C" fn nv_rs_rmapi_os_lock_user_pages(
         Ok(())
     })();
     result.err().unwrap_or(0)
+}
+
+// Internal allocation registry calls use the Rust definition in this crate.
+#[cfg(nv_rs_unified)]
+use crate::rmapi_node::memory_os::{nv_rs_alloc_reg_insert, nv_rs_alloc_reg_mark_freed_and_put, nv_rs_alloc_reg_put_ptr, nv_rs_alloc_reg_release_charge, nv_rs_alloc_reg_retain_ptr};
+
+// Standalone FFI declarations for individually compiled oracle and guest modules.
+#[cfg(not(nv_rs_unified))]
+unsafe extern "C" {
+    fn nv_rs_alloc_reg_can_admit(count: u64, pinned: bool, pool_reuse: bool, pool: u64, total: u64, scoped: u64) -> bool;
+    fn nv_rs_alloc_reg_insert(allocation: *mut Allocation, count: u64, charge: u64, map_charge: u64, pinned: bool, token: *mut u64) -> bool;
+    fn nv_rs_alloc_reg_mark_freed_and_put(token: u64, allocation: *mut *mut Allocation, charge: *mut u64) -> bool;
+    fn nv_rs_alloc_reg_put_ptr(allocation: *mut c_void, charge: *mut u64) -> bool;
+    fn nv_rs_alloc_reg_release_charge(charge: u64, pinned: bool);
+    fn nv_rs_alloc_reg_retain_ptr(allocation: *mut c_void) -> bool;
 }

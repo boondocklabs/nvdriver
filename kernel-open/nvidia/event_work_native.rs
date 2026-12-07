@@ -22,11 +22,12 @@ use kernel::{
 };
 
 unsafe extern "C" {
-    fn nv_rs_clock_store_process_context() -> bool;
-    fn nv_rs_thread_lock_create() -> *mut c_void;
-    fn nv_rs_thread_lock_destroy(lock: *mut c_void);
-    fn nv_rs_thread_lock(lock: *mut c_void) -> c_ulong;
-    fn nv_rs_thread_unlock(lock: *mut c_void, flags: c_ulong);
+
+
+
+
+
+
 }
 
 type Callback = unsafe extern "C" fn(*mut c_void);
@@ -314,4 +315,28 @@ pub unsafe extern "C" fn nv_rs_event_work_close(owner: *mut c_void) -> i32 {
         unsafe { bindings::complete(domain.drained.get()) };
     }
     0
+}
+
+// Direct same-crate calls to native Rust modules.
+#[cfg(nv_rs_unified)]
+use crate::clock_store_native::nv_rs_clock_store_process_context;
+#[cfg(nv_rs_unified)]
+use crate::thread_state_native::nv_rs_thread_lock_destroy;
+#[cfg(nv_rs_unified)]
+use crate::thread_state_native::nv_rs_thread_unlock;
+
+// Direct same-crate calls to native Rust modules.
+#[cfg(nv_rs_unified)]
+use crate::thread_state_native::nv_rs_thread_lock;
+#[cfg(nv_rs_unified)]
+use crate::thread_state_native::nv_rs_thread_lock_create;
+
+// Standalone FFI declarations for individually compiled oracle and guest modules.
+#[cfg(not(nv_rs_unified))]
+unsafe extern "C" {
+    fn nv_rs_clock_store_process_context() -> bool;
+    fn nv_rs_thread_lock_destroy(lock: *mut c_void);
+    fn nv_rs_thread_unlock(lock: *mut c_void, flags: c_ulong);
+    fn nv_rs_thread_lock(lock: *mut c_void) -> c_ulong;
+    fn nv_rs_thread_lock_create() -> *mut c_void;
 }

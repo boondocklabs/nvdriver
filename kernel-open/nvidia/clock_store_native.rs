@@ -10,7 +10,6 @@ use kernel::alloc::{Allocator, NumaNode};
 use kernel::bindings;
 
 unsafe extern "C" {
-    fn nv_rs_os_context() -> u32;
 }
 
 /// Return true only when sleeping allocation and release are permitted.
@@ -48,4 +47,14 @@ pub unsafe extern "C" fn nv_rs_clock_store_free(buffer: *mut c_void) -> i32 {
     // SAFETY: The caller supplies a live KVmalloc allocation or null.
     unsafe { bindings::kvfree(buffer.cast_const()) };
     0
+}
+
+// Direct same-crate calls to native Rust modules.
+#[cfg(nv_rs_unified)]
+use crate::scheduling_native::nv_rs_os_context;
+
+// Standalone FFI declarations for individually compiled oracle and guest modules.
+#[cfg(not(nv_rs_unified))]
+unsafe extern "C" {
+    fn nv_rs_os_context() -> u32;
 }

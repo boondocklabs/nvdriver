@@ -9,14 +9,14 @@ use kernel::task::Task;
 
 #[repr(C)]
 /// The stable C ABI snapshot consumed by the Rust core.
+#[derive(Clone, Copy, Default)]
 pub struct ThreadContext {
-    thread_id: u64,
-    cpu: u32,
-    in_interrupt: u32,
+    pub thread_id: u64,
+    pub cpu: u32,
+    pub in_interrupt: u32,
 }
 
 unsafe extern "C" {
-    fn nv_rs_os_context() -> u32;
 }
 
 /// Snapshot the current task and CPU without retaining either one.
@@ -65,4 +65,14 @@ pub unsafe extern "C" fn nv_rs_thread_current(out: *mut ThreadContext) -> i32 {
 #[no_mangle]
 pub extern "C" fn nv_rs_thread_cpu_id_limit() -> u32 {
     cpu::nr_cpu_ids()
+}
+
+// Direct same-crate calls to native Rust modules.
+#[cfg(nv_rs_unified)]
+use crate::scheduling_native::nv_rs_os_context;
+
+// Standalone FFI declarations for individually compiled oracle and guest modules.
+#[cfg(not(nv_rs_unified))]
+unsafe extern "C" {
+    fn nv_rs_os_context() -> u32;
 }

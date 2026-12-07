@@ -35,10 +35,6 @@
       440
     ],
     [
-      "<nv_rs_core::mmu::engine_cache::EngineCache<22>>::discover::<nv_rs_codegen_audit::gpu::LockedGpuRegisters>",
-      376
-    ],
-    [
       "<nv_rs_codegen_audit::vram::VramOwner>::discover",
       344
     ],
@@ -67,6 +63,10 @@
       264
     ],
     [
+      "<nv_rs_core::mmu::engine_cache::EngineCache<22>>::discover::<nv_rs_codegen_audit::gpu::LockedGpuRegisters>",
+      264
+    ],
+    [
       "<nv_rs_core::mmu::arena_tables::Tree<nv_rs_codegen_audit::bar2_tables::LinuxPool>>::allocate_node",
       264
     ],
@@ -91,7 +91,7 @@
       216
     ]
   ],
-  "object_sha256": "ae7db4d8c535d425253ccf4b9e8201b365f4719a54bc22e6516b94d71025ce0e",
+  "object_sha256": "ee5223e30a56ceb8b9015f7d8f23c0e9154cf66c2821518c181db8b32ff18649",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",

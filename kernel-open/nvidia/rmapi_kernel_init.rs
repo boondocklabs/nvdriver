@@ -49,9 +49,6 @@ unsafe extern "C" {
     fn nv_rs_proc_init();
     #[cfg(CONFIG_PROC_FS)]
     fn nv_rs_proc_exit();
-    fn nv_rs_alloc_reg_total_pages() -> u64;
-    fn nv_rs_alloc_reg_pop_any(charge: *mut u64) -> *mut Allocation;
-    fn nv_rs_alloc_reg_release_storage();
     fn nv_rs_rmapi_pool_exit();
     fn nv_rs_rmapi_kvalloc_count() -> i64;
 }
@@ -147,7 +144,7 @@ unsafe fn configure(state: *mut c_void) {
     unsafe {
         nv_rs_gpu_nice_init();
         nv_rs_gpu_nice_set_policy(
-            state,
+            state.cast(),
             i32::from(ptr::read_volatile(&raw const nv_rs_rmapi_nice_auto) != 0),
             i32::from(ptr::read_volatile(&raw const nv_rs_rmapi_desktop_boost) != 0),
             1,
@@ -155,11 +152,11 @@ unsafe fn configure(state: *mut c_void) {
         );
         let bridge = b::pci_get_class(b::PCI_CLASS_BRIDGE_HOST << 8, ptr::null_mut());
         if !bridge.is_null() {
-            nv_rs_rmapi_set_host_bridge(state, (*bridge).vendor, (*bridge).device);
+            nv_rs_rmapi_set_host_bridge(state.cast(), (*bridge).vendor, (*bridge).device);
             b::pci_dev_put(bridge);
         }
         nv_rs_rmapi_probe_cpu_info(state);
-        nv_rs_rmapi_set_force_p2p(state, ptr::read(&raw const nv_rs_rmapi_force_p2p));
+        nv_rs_rmapi_set_force_p2p(state.cast(), ptr::read(&raw const nv_rs_rmapi_force_p2p));
         let abi = ptr::read(&raw const nv_rs_rmapi_gsp_abi);
         if !nv_rs_rmapi_set_gsp_abi(abi) {
             b::_printk(
@@ -175,7 +172,7 @@ unsafe fn configure(state: *mut c_void) {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_node_init() -> i32 {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_node_init() -> i32 {
     super::rmapi_platform_mmap::nv_rs_rmapi_platform_mappings_init();
     unsafe {
         let size = nv_rs_rmapi_state_size();
@@ -187,7 +184,7 @@ unsafe extern "C" fn nv_rs_rmapi_node_init() -> i32 {
         if state.is_null() {
             return ENOMEM;
         }
-        let status = nv_rs_rmapi_init(state);
+        let status = nv_rs_rmapi_init(state.cast());
         if status != 0 {
             b::kvfree(state);
             return status;
@@ -230,14 +227,14 @@ unsafe fn drain_allocations() {
             if allocation.is_null() {
                 break;
             }
-            nv_rs_rmapi_alloc_destroy(allocation, charge);
+            nv_rs_rmapi_alloc_destroy(allocation.cast(), charge);
         }
         nv_rs_alloc_reg_release_storage();
     }
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_node_exit() {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_node_exit() {
     unsafe {
         let state = ptr::read(&raw const nv_rs_rmapi_state);
         if state.is_null() {
@@ -253,7 +250,7 @@ unsafe extern "C" fn nv_rs_rmapi_node_exit() {
         b::misc_deregister(&raw mut CONTROL);
         nv_rs_gpu_nice_join();
         drain_allocations();
-        nv_rs_rmapi_close(state, u64::MAX);
+        nv_rs_rmapi_close(state.cast(), u64::MAX);
         super::rmapi_external::drain();
         nv_rs_rmapi_pool_exit();
         b::kvfree(state);
@@ -263,4 +260,16 @@ unsafe extern "C" fn nv_rs_rmapi_node_exit() {
             b::_printk(c"\x013nvidia_rs: rmapi slab: %lld dynamic allocations still live at node exit\n".as_ptr().cast(), leaked);
         }
     }
+}
+
+// Internal allocation registry calls use the Rust definition in this crate.
+#[cfg(nv_rs_unified)]
+use crate::rmapi_node::memory_os::{nv_rs_alloc_reg_pop_any, nv_rs_alloc_reg_release_storage, nv_rs_alloc_reg_total_pages};
+
+// Standalone FFI declarations for individually compiled oracle and guest modules.
+#[cfg(not(nv_rs_unified))]
+unsafe extern "C" {
+    fn nv_rs_alloc_reg_total_pages() -> u64;
+    fn nv_rs_alloc_reg_pop_any(charge: *mut u64) -> *mut Allocation;
+    fn nv_rs_alloc_reg_release_storage();
 }

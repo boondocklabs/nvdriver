@@ -15,6 +15,9 @@ const ESRCH: i32 = -(b::ESRCH as i32);
 const EPERM: i32 = -(b::EPERM as i32);
 const EACCES: i32 = -(b::EACCES as i32);
 
+#[cfg(nv_rs_unified)]
+type Row = crate::rmapi_node::GpuNiceRow;
+#[cfg(not(nv_rs_unified))]
 #[repr(C)]
 struct Row {
     pid: u32,
@@ -248,6 +251,11 @@ fn escape_command(command: &[u8; 16]) -> [u8; 64] {
             break;
         }
         // Both bounds were validated above and the destination retains its NUL.
+        #[cfg(nv_rs_unified)]
+        unsafe {
+            crate::mem_ops_native::copy_bytes(output.as_mut_ptr().add(index), escaped.as_ptr(), length)
+        };
+        #[cfg(not(nv_rs_unified))]
         unsafe {
             ptr::copy_nonoverlapping(escaped.as_ptr(), output.as_mut_ptr().add(index), length)
         };
@@ -313,16 +321,16 @@ unsafe extern "C" fn show(file: *mut b::seq_file, _: *mut c_void) -> i32 {
         }
         let (mut auto, mut desktop, mut preempt, mut pids, mut tsgs) = (1, 1, 1, 0, 0);
         let mut custom = [0u8; 280];
-        nv_rs_gpu_nice_refresh_fallbacks(state);
+        nv_rs_gpu_nice_refresh_fallbacks(state.cast());
         nv_rs_gpu_nice_get_policy(
-            state,
+            state.cast(),
             &mut auto,
             &mut desktop,
             &mut preempt,
             &mut pids,
             &mut tsgs,
         );
-        nv_rs_gpu_nice_copy_custom_comms(state, custom.as_mut_ptr(), custom.len());
+        nv_rs_gpu_nice_copy_custom_comms(state.cast(), custom.as_mut_ptr(), custom.len());
         b::seq_printf(
             file,
             text(c"# policy: auto=%u desktop_boost=%u preempt=%u tracked_pids=%u active_tsgs=%u\n"),
@@ -341,7 +349,7 @@ unsafe extern "C" fn show(file: *mut b::seq_file, _: *mut c_void) -> i32 {
         let initial = initial_pid_namespace();
         let mut index: u32 = 0;
         let mut row = mem::MaybeUninit::<Row>::uninit();
-        while nv_rs_gpu_nice_get_row(state, index, row.as_mut_ptr()) == 1 {
+        while nv_rs_gpu_nice_get_row(state.cast(), index, row.as_mut_ptr()) == 1 {
             let row = &*row.as_ptr();
             if let Some((number, live)) = visible_pid(row, initial) {
                 print_row(file, row, number, live);
@@ -462,7 +470,7 @@ fn privileged() -> bool {
 }
 
 fn finish(lock: NodeLock, result: i32) -> Result<(), i32> {
-    let tracked = unsafe { nv_rs_gpu_nice_has_tracked(lock.state()) };
+    let tracked = unsafe { nv_rs_gpu_nice_has_tracked(lock.state().cast()) };
     drop(lock);
     rmapi_nice::nv_rs_gpu_nice_schedule_if_active(tracked);
     if result == 0 {
@@ -486,7 +494,7 @@ fn change_pid(pid: u32, change: Override) -> Result<(), i32> {
     let (mut tracked_uid, mut tracked_nice) = (0, 0);
     let tracked = unsafe {
         nv_rs_gpu_nice_query_pid(
-            state,
+            state.cast(),
             process.pid,
             process.start,
             &mut tracked_uid,
@@ -515,7 +523,7 @@ fn change_pid(pid: u32, change: Override) -> Result<(), i32> {
         let linux = if live { process.nice } else { tracked_nice };
         let preview = |ignore| unsafe {
             nv_rs_gpu_nice_preview_nice(
-                state,
+                state.cast(),
                 process.pid,
                 process.start,
                 linux,
@@ -537,7 +545,7 @@ fn change_pid(pid: u32, change: Override) -> Result<(), i32> {
 
     let set = || unsafe {
         nv_rs_gpu_nice_set_pid(
-            state,
+            state.cast(),
             process.pid,
             process.start,
             target,
@@ -653,7 +661,7 @@ fn run_command(bytes: &[u8]) -> Result<(), i32> {
                 _ => (-1, -1, value),
             };
             let result = unsafe {
-                nv_rs_gpu_nice_set_policy(lock.state(), policy.0, policy.1, policy.2, true)
+                nv_rs_gpu_nice_set_policy(lock.state().cast(), policy.0, policy.1, policy.2, true)
             };
             finish(lock, result)
         }
@@ -669,7 +677,7 @@ fn run_command(bytes: &[u8]) -> Result<(), i32> {
             }
             let lock = NodeLock::lock()?;
             let result = unsafe {
-                nv_rs_gpu_nice_desktop_comm(lock.state(), add, name.as_ptr(), name.len())
+                nv_rs_gpu_nice_desktop_comm(lock.state().cast(), add, name.as_ptr(), name.len())
             };
             finish(lock, result)
         }

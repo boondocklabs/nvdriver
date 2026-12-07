@@ -2523,7 +2523,7 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
             i += 1;
         }
     }
-    // 1s & 1t: Real unmodified libcublas.so.11 SGEMM (256x256x256 FP32) +
+    // 1s & 1t: Real unmodified cuBLAS SGEMM (256x256x256 FP32) +
     // FP16->FP32 Tensor Core cublasGemmEx (128x128x128) +
     // Strided Batched SGEMM (8x 64x64x64)
     let mut cublas_sgemm_digest: u32 = 0;
@@ -2533,6 +2533,9 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
     let mut cublas: *mut c_void = dlopen(c"libcublas.so.11".as_ptr(), RTLD_NOW);
     if cublas.is_null() {
         cublas = dlopen(c"libcublas.so.12".as_ptr(), RTLD_NOW);
+    }
+    if cublas.is_null() {
+        cublas = dlopen(c"libcublas.so.13".as_ptr(), RTLD_NOW);
     }
     if !cublas.is_null() {
         let cublasCreate: unsafe extern "C" fn(*mut cublasHandle_t) -> c_int =
@@ -2837,7 +2840,7 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
         cublas_ok = (((sgemm_ok != 0) && (tensor_ok != 0)) && (batched_ok != 0)) as c_int;
         check!(cublasDestroy(bh), c"cublasDestroy(bh)".as_ptr());
     }
-    // 1u: Real unmodified libcufft.so.10 (1024-pt 1D + 64x64 2D C2C forward + inverse round-trip)
+    // 1u: Real unmodified cuFFT (1024-pt 1D + 64x64 2D C2C forward + inverse round-trip)
     let mut cufft_digest: u32 = 0;
     let mut cufft2d_digest: u32 = 0;
     let mut cufft_ok: c_int = 0;
@@ -2845,6 +2848,9 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
     let mut cufft: *mut c_void = dlopen(c"libcufft.so.10".as_ptr(), RTLD_NOW);
     if cufft.is_null() {
         cufft = dlopen(c"libcufft.so.11".as_ptr(), RTLD_NOW);
+    }
+    if cufft.is_null() {
+        cufft = dlopen(c"libcufft.so.12".as_ptr(), RTLD_NOW);
     }
     if !cufft.is_null() {
         let cufftPlan1d: unsafe extern "C" fn(*mut cufftHandle, c_int, c_int, c_int) -> c_int =
@@ -3130,6 +3136,9 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
     let mut cublaslt: *mut c_void = dlopen(c"libcublasLt.so.11".as_ptr(), RTLD_NOW);
     if cublaslt.is_null() {
         cublaslt = dlopen(c"libcublasLt.so.12".as_ptr(), RTLD_NOW);
+    }
+    if cublaslt.is_null() {
+        cublaslt = dlopen(c"libcublasLt.so.13".as_ptr(), RTLD_NOW);
     }
     if !cublaslt.is_null() {
         let ltCreate: unsafe extern "C" fn(*mut cublasLtHandle_t) -> c_int =
@@ -4331,12 +4340,15 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
         multi_ctx_ok = ((wa == 2863272209) && (wb == 3149603362)) as c_int;
         multi_ctx_digest = wa ^ wb * 16777619;
     }
-    // 1af (v19): Real unmodified libnvrtc.so.11.2 (runtime CUDA C++ -> PTX -> SM70 execution)
+    // 1af (v19): Real unmodified NVRTC (runtime CUDA C++ -> PTX -> active SM execution)
     let mut nvrtc_ok: c_int = 0;
     let mut nvrtc_digest: u32 = 0;
     let mut nvrtc: *mut c_void = dlopen(c"libnvrtc.so.11.2".as_ptr(), RTLD_NOW);
     if nvrtc.is_null() {
         nvrtc = dlopen(c"libnvrtc.so.12".as_ptr(), RTLD_NOW);
+    }
+    if nvrtc.is_null() {
+        nvrtc = dlopen(c"libnvrtc.so.13".as_ptr(), RTLD_NOW);
     }
     if !nvrtc.is_null() {
         let nvrtcCreateProgram: unsafe extern "C" fn(
@@ -4786,10 +4798,13 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
         check!(cuMemFree(d_col), c"cuMemFree(d_col)".as_ptr());
         check!(cuMemFree(d_row), c"cuMemFree(d_row)".as_ptr());
     }
-    // 1ah (v19): Real unmodified libcusolver.so.11 (32x32 LU factorization + linear solve)
+    // 1ah (v19): Real unmodified cuSOLVER (32x32 LU factorization + linear solve)
     let mut cusolver_ok: c_int = 0;
     let mut cusolver_digest: u32 = 0;
-    let cusolver: *mut c_void = dlopen(c"libcusolver.so.11".as_ptr(), RTLD_NOW);
+    let mut cusolver: *mut c_void = dlopen(c"libcusolver.so.11".as_ptr(), RTLD_NOW);
+    if cusolver.is_null() {
+        cusolver = dlopen(c"libcusolver.so.12".as_ptr(), RTLD_NOW);
+    }
     if !cusolver.is_null() {
         let cusolverDnCreate: unsafe extern "C" fn(*mut cusolverDnHandle_t) -> c_int =
             load_symbol(cusolver, c"cusolverDnCreate".as_ptr());

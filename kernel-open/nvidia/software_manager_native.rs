@@ -24,7 +24,6 @@ static OWNER: AtomicPtr<bindings::task_struct> = AtomicPtr::new(ptr::null_mut())
 static mut GUARD: MaybeUninit<GlobalGuard<MANAGER>> = MaybeUninit::uninit();
 
 unsafe extern "C" {
-    fn nv_rs_clock_store_process_context() -> bool;
 }
 
 /// Initialize the pinned global kernel mutex before any manager access.
@@ -66,4 +65,14 @@ pub extern "C" fn nv_rs_software_manager_unlock() {
     // SAFETY: This task previously wrote the guard after locking MANAGER.
     // Dropping it releases the kernel mutex, after which another task may write.
     unsafe { (*ptr::addr_of_mut!(GUARD)).assume_init_drop() };
+}
+
+// Direct same-crate calls to native Rust modules.
+#[cfg(nv_rs_unified)]
+use crate::clock_store_native::nv_rs_clock_store_process_context;
+
+// Standalone FFI declarations for individually compiled oracle and guest modules.
+#[cfg(not(nv_rs_unified))]
+unsafe extern "C" {
+    fn nv_rs_clock_store_process_context() -> bool;
 }

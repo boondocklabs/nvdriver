@@ -4,6 +4,9 @@
 //! address.
 use core::{ffi::c_void, ptr::NonNull};
 use nv_rs_core::dma::{Backend, BackendError, Backing, DeviceMapping};
+#[cfg(nv_rs_unified)]
+type RawBacking = crate::dma_native::Backing;
+#[cfg(not(nv_rs_unified))]
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct RawBacking {
@@ -14,6 +17,9 @@ struct RawBacking {
     coherent: u32,
     reserved: u32,
 }
+#[cfg(nv_rs_unified)]
+type RawMapping = crate::dma_native::Mapping;
+#[cfg(not(nv_rs_unified))]
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct RawMapping {
@@ -167,7 +173,7 @@ impl LinuxDma {
                 return Err(BackendError(ENODEV));
             }
             let mut raw = core::ptr::null_mut();
-            status(nv_rs_dma_context_create_dev(dev, bits, &mut raw))?;
+            status(nv_rs_dma_context_create_dev(dev.cast(), bits, &mut raw))?;
             Self::from_raw(raw)
         }
     }
@@ -191,7 +197,7 @@ impl LinuxDma {
                 self.context()?,
                 &backing(b),
                 offset,
-                destination.as_mut_ptr(),
+                destination.as_mut_ptr().cast(),
                 destination.len() as u64,
             ))
         }
@@ -211,7 +217,7 @@ impl LinuxDma {
                 self.context()?,
                 &backing(b),
                 offset,
-                source.as_ptr(),
+                source.as_ptr().cast(),
                 source.len() as u64,
             ))
         }

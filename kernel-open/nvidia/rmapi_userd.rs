@@ -122,7 +122,7 @@ fn block_available(guard: &UserdLock, gpu_id: u32, block: u32, owner: u64) -> bo
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_userd_block_available(gpu_id: u32, block: u32, owner: u64) -> bool {
+pub(crate) extern "C" fn nv_rs_rmapi_userd_block_available(gpu_id: u32, block: u32, owner: u64) -> bool {
     block_available(&UserdLock::lock(), gpu_id, block, owner)
 }
 
@@ -243,7 +243,7 @@ unsafe fn reserve_page(
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_os_map_pascal_userd(
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_map_pascal_userd(
     gpu_id: u32,
     offset: u64,
     length: u64,
@@ -306,7 +306,7 @@ unsafe fn revoke(
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_os_unmap_pascal_userd(cookie: u64) {
+pub(crate) extern "C" fn nv_rs_rmapi_os_unmap_pascal_userd(cookie: u64) {
     let revoker = RevokeLock::lock();
     let guard = UserdLock::lock();
     let mut contexts = guard.contexts();
@@ -340,7 +340,7 @@ fn revoke_where(
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_revoke_gpu_userd(minor: i32, generation: u32) {
+pub(crate) extern "C" fn nv_rs_rmapi_revoke_gpu_userd(minor: i32, generation: u32) {
     let revoker = RevokeLock::lock();
     revoke_where(&revoker, UserdLock::lock(), |context| unsafe {
         (*context).gpu == minor && (*context).generation == generation
@@ -348,7 +348,7 @@ extern "C" fn nv_rs_rmapi_revoke_gpu_userd(minor: i32, generation: u32) {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_revoke_runtime_userd(gpu_id: u32, pm_lost: bool) {
+pub(crate) extern "C" fn nv_rs_rmapi_revoke_runtime_userd(gpu_id: u32, pm_lost: bool) {
     let revoker = RevokeLock::lock();
     let guard = UserdLock::lock();
     {
@@ -364,7 +364,7 @@ extern "C" fn nv_rs_rmapi_revoke_runtime_userd(gpu_id: u32, pm_lost: bool) {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_runtime_userd_ready(gpu_id: u32, verified_pm_resume: bool) {
+pub(crate) extern "C" fn nv_rs_rmapi_runtime_userd_ready(gpu_id: u32, verified_pm_resume: bool) {
     let _revoker = RevokeLock::lock();
     let _guard = UserdLock::lock();
     let device = DeviceLock::lock();

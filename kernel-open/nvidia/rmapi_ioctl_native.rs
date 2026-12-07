@@ -18,30 +18,30 @@ use kernel::{bindings as b, task::Task};
 use rmapi_nice::{nv_rs_gpu_nice_apply_params_locked, nv_rs_gpu_nice_schedule_if_active};
 
 #[cfg(not(nv_rs_rmapi_edu))]
-mod rmapi_events;
-mod rmapi_nice;
-mod rmapi_file;
-mod rmapi_device_state;
-mod rmapi_pci_node;
+pub(crate) mod rmapi_events;
+pub(crate) mod rmapi_nice;
+pub(crate) mod rmapi_file;
+pub(crate) mod rmapi_device_state;
+pub(crate) mod rmapi_pci_node;
 mod rmapi_platform_mmap;
 #[cfg(CONFIG_PROC_FS)]
 mod rmapi_proc_gpu;
 #[cfg(CONFIG_PROC_FS)]
 mod rmapi_proc_prio;
-mod rmapi_userd;
-mod rmapi_mmio;
+pub(crate) mod rmapi_userd;
+pub(crate) mod rmapi_mmio;
 #[cfg(not(nv_rs_rmapi_edu))]
-mod rmapi_dmabuf;
+pub(crate) mod rmapi_dmabuf;
 #[cfg(target_arch = "aarch64")]
 mod arm64_page_protection;
 mod page_layout;
-mod rmapi_system_view;
+pub(crate) mod rmapi_system_view;
 mod rmapi_external;
-mod rmapi_pages;
-mod rmapi_host_dma;
-mod rmapi_pins;
-mod rmapi_kernel_init;
-mod rmapi_globals;
+pub(crate) mod rmapi_pages;
+pub(crate) mod rmapi_host_dma;
+pub(crate) mod rmapi_pins;
+pub(crate) mod rmapi_kernel_init;
+pub(crate) mod rmapi_globals;
 mod rmapi_trace;
 mod rmapi_mmap;
 mod ioctl_envelope;
@@ -64,6 +64,9 @@ const EXPORT_DMABUF: u32 = 0xd9;
 const INLINE_IOCTL_WORDS: usize = 8;
 const MAX_GPUS: usize = 32;
 
+#[cfg(nv_rs_unified)]
+type Write = crate::rmapi_node::RmapiWrite;
+#[cfg(not(nv_rs_unified))]
 #[repr(C)]
 struct Write {
     address: u64,
@@ -142,7 +145,8 @@ unsafe extern "C" {
     ) -> u32;
     fn nv_rs_runtime_engines() -> bool;
     fn nv_rs_gpu_slot_set_numa(gpu: u32, status: i32) -> bool;
-    fn nv_rs_dmabuf_export_bar1_fd(device: *mut b::pci_dev, offset: u64, size: u64) -> i32;
+
+
     fn nv_rs_rmapi_ioctl_trace(command: u32, top: *const u8, len: usize, result: i32);
     fn nv_rs_unpriv_profiling() -> bool;
     fn nv_rs_gpu_nice_has_tracked(node: *mut c_void) -> bool;
@@ -541,7 +545,7 @@ fn export_dmabuf(gpu: i32, top: &Buffer<'_>) -> i32 {
 
 // The caller holds the RMAPI mutex and keeps the context alive during wakeup.
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_file_post(owner: u64) {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_file_post(owner: u64) {
     if owner == 0 {
         return;
     }
@@ -623,7 +627,7 @@ fn transport(file: *mut b::file, req: &Request, top: &Buffer<'_>) -> Result<i32,
                 owner = (*(*registered).private_data.cast::<FileContext>()).owner;
             }
             nv_rs_rmapi_prepare(
-                lock.state(),
+                lock.state().cast(),
                 owner,
                 file_owner,
                 admin,
@@ -707,7 +711,7 @@ fn transport(file: *mut b::file, req: &Request, top: &Buffer<'_>) -> Result<i32,
                 nv_rs_gpu_nice_apply_params_locked(false);
             }
             result = nv_rs_rmapi_execute(
-                lock.state(),
+                lock.state().cast(),
                 owner,
                 file_owner,
                 admin,
@@ -723,7 +727,7 @@ fn transport(file: *mut b::file, req: &Request, top: &Buffer<'_>) -> Result<i32,
                 writes.as_mut_ptr(),
                 &mut write_count,
             );
-            scheduling && nv_rs_gpu_nice_has_tracked(lock.state())
+            scheduling && nv_rs_gpu_nice_has_tracked(lock.state().cast())
         };
         #[cfg(not(nv_rs_rmapi_edu))]
         nv_rs_gpu_dispatch_pending_kcbs();
@@ -792,4 +796,14 @@ unsafe extern "C" fn nv_rs_rmapi_compat_ioctl(
     #[cfg(target_arch = "s390x")]
     let arg = arg & 0x7fff_ffff;
     unsafe { nv_rs_rmapi_ioctl(file, command, arg as u32 as usize) }
+}
+
+// Direct same-crate calls to native Rust modules.
+#[cfg(nv_rs_unified)]
+use crate::dmabuf_native::nv_rs_dmabuf_export_bar1_fd;
+
+// Standalone FFI declarations for individually compiled oracle and guest modules.
+#[cfg(not(nv_rs_unified))]
+unsafe extern "C" {
+    fn nv_rs_dmabuf_export_bar1_fd(device: *mut b::pci_dev, offset: u64, size: u64) -> i32;
 }

@@ -21,6 +21,9 @@ const COMPAT_MAJOR: u32 = 195;
 type Reader = unsafe extern "C" fn(*mut c_void, u64, *mut u32) -> i32;
 type Release = unsafe extern "C" fn(*mut c_void);
 
+#[cfg(nv_rs_unified)]
+type Gpu = crate::rmapi_node::RmapiGpu;
+#[cfg(not(nv_rs_unified))]
 #[repr(C)]
 struct Gpu {
     domain: u32,
@@ -110,11 +113,11 @@ impl Address {
     }
 
     fn minor(&self, lock: &NodeLock) -> u32 {
-        unsafe { nv_rs_rmapi_gpu_minor(lock.state(), self.domain, self.bus, self.slot) as u32 }
+        unsafe { nv_rs_rmapi_gpu_minor(lock.state().cast(), self.domain, self.bus, self.slot) as u32 }
     }
 
     fn remove(&self, lock: &NodeLock) {
-        unsafe { nv_rs_rmapi_gpu_remove(lock.state(), self.domain, self.bus, self.slot) };
+        unsafe { nv_rs_rmapi_gpu_remove(lock.state().cast(), self.domain, self.bus, self.slot) };
     }
 }
 
@@ -199,7 +202,7 @@ unsafe fn add_gpu(address: &Address, gpu: &Gpu, registration: &Registration) -> 
         if (address.minor(&lock) as usize) < MAX_GPUS {
             return EEXIST;
         }
-        let minor = nv_rs_rmapi_gpu_add(lock.state(), gpu);
+        let minor = nv_rs_rmapi_gpu_add(lock.state().cast(), gpu);
         if minor < 0 {
             return minor;
         }
@@ -251,7 +254,7 @@ unsafe fn add_gpu(address: &Address, gpu: &Gpu, registration: &Registration) -> 
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_node_gpu_add(pdev: *mut b::pci_dev, boot0: u32) -> i32 {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_node_gpu_add(pdev: *mut b::pci_dev, boot0: u32) -> i32 {
     unsafe {
         let address = Address::from_device(pdev);
         let gpu = Gpu::from_device(pdev, &address, boot0);
@@ -263,7 +266,7 @@ unsafe extern "C" fn nv_rs_rmapi_node_gpu_add(pdev: *mut b::pci_dev, boot0: u32)
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_platform_add(
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_platform_add(
     device: *mut b::device, boot0: u32, chip: u16, irq: u32, dma_bits: u8,
     bars: *const [u64; 4], reader: Reader, cookie: *mut c_void,
 ) -> i32 {
@@ -295,7 +298,7 @@ fn live_node(lock: &NodeLock, address: &Address) -> Result<*mut GpuNode, i32> {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_node_gpu_reader(
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_node_gpu_reader(
     device: *mut b::pci_dev, read32: Option<Reader>, release: Option<Release>, cookie: *mut c_void,
 ) -> i32 {
     let lock = NodeLock::uninterruptible();
@@ -314,7 +317,7 @@ unsafe extern "C" fn nv_rs_rmapi_node_gpu_reader(
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_node_gpu_runtime(device: *mut b::pci_dev, owner: *mut c_void) -> i32 {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_node_gpu_runtime(device: *mut b::pci_dev, owner: *mut c_void) -> i32 {
     let lock = NodeLock::uninterruptible();
     let result = live_node(&lock, &unsafe { Address::from_device(device) });
     match result {
@@ -386,7 +389,7 @@ impl Retiring {
             }
             b::finish_wait(queue, entry.as_mut_ptr());
             if !self.owner.is_null() {
-                nv_rs_gpu_owner_runtime_join(self.owner);
+                nv_rs_gpu_owner_runtime_join(self.owner.cast());
             }
         }
     }
@@ -429,7 +432,7 @@ unsafe fn remove_gpu(address: &Address, device: *mut b::device) {
             retiring.join_runtime();
         }
         nv_rs_rmapi_allocs_unmap_dev(device);
-        nv_rs_uvm_unmap_gpu_dev(device);
+        nv_rs_uvm_unmap_gpu_dev(device.cast());
         if let Some(retiring) = retiring {
             retiring.deregister();
         }
@@ -437,12 +440,12 @@ unsafe fn remove_gpu(address: &Address, device: *mut b::device) {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_node_gpu_remove(pdev: *mut b::pci_dev) {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_node_gpu_remove(pdev: *mut b::pci_dev) {
     unsafe { remove_gpu(&Address::from_device(pdev), &raw mut (*pdev).dev) };
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_platform_remove(device: *mut b::device) {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_platform_remove(device: *mut b::device) {
     unsafe { remove_gpu(&PLATFORM_ADDRESS, device) };
 }
 

@@ -132,6 +132,9 @@ unsafe fn map_whole(mapping: *mut Mapping, allocation: *mut Allocation) {
         if index != count {
             b::dma_unmap_sgtable(device, table, BIDIRECTIONAL, 0);
             b::sg_free_table(table);
+            #[cfg(nv_rs_unified)]
+            crate::mem_ops_native::fill_bytes(entry(mapping, 0).cast(), 0, count as usize * core::mem::size_of::<u64>());
+            #[cfg(not(nv_rs_unified))]
             ptr::write_bytes(entry(mapping, 0), 0, count as usize);
             return;
         }
@@ -250,12 +253,12 @@ unsafe fn map_pages(
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page: u64, out: *mut u64) -> u32 {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page: u64, out: *mut u64) -> u32 {
     unsafe { map_pages(gpu_id, token, page, 1, out, true) }
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_os_page_dma_batch(
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_page_dma_batch(
     gpu_id: u32, token: u64, start: u64, count: u64, out: *mut u64,
 ) -> u32 {
     unsafe { map_pages(gpu_id, token, start, count, out, false) }
@@ -280,7 +283,7 @@ pub(super) extern "C" fn nv_rs_rmapi_alloc_unmap_dma(allocation: *mut c_void) {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_allocs_unmap_dev(device: *mut b::device) {
+pub(crate) extern "C" fn nv_rs_rmapi_allocs_unmap_dev(device: *mut b::device) {
     if !device.is_null() {
         unmap_all(|| unsafe { nv_rs_dma_reg_pop_for_dev(device.cast()).cast() });
     }

@@ -51,31 +51,35 @@ const MAX_BYTES: u64 = 64 * 1024 * 1024;
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 unsafe extern "C" {
-    fn nv_rs_pci_get(pci: *mut c_void) -> bool;
-    fn nv_rs_pci_put(pci: *mut c_void);
-    fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
-    fn nv_rs_pci_dma_acquire(pci: *mut c_void, bits: u32) -> i32;
-    fn nv_rs_pci_dma_release(pci: *mut c_void);
-    fn nv_rs_pci_device(pci: *mut c_void) -> *mut c_void;
+
+
+
+
+
+
+
+
 }
 
 #[repr(C)]
 /// Stable token describing the allocation and its CPU-side limits.
+#[derive(Clone, Copy, Default)]
 pub struct Backing {
-    token: u64,
-    cpu_token: u64,
-    bytes: u64,
-    alignment: u64,
-    coherent: u32,
-    reserved: u32,
+    pub(crate) token: u64,
+    pub(crate) cpu_token: u64,
+    pub(crate) bytes: u64,
+    pub(crate) alignment: u64,
+    pub(crate) coherent: u32,
+    pub(crate) reserved: u32,
 }
 
 #[repr(C)]
 /// Stable token describing one live logical DMA mapping.
+#[derive(Clone, Copy, Default)]
 pub struct Mapping {
-    token: u64,
-    address: u64,
-    bytes: u64,
+    pub(crate) token: u64,
+    pub(crate) address: u64,
+    pub(crate) bytes: u64,
 }
 
 const _: () = assert!(size_of::<Backing>() == 40 && size_of::<Mapping>() == 24);
@@ -459,6 +463,9 @@ pub unsafe extern "C" fn nv_rs_dma_allocate(
         return err(bindings::ERANGE);
     }
     unsafe {
+        #[cfg(nv_rs_unified)]
+        crate::mem_ops_native::fill_bytes(cpu.cast(), 0, allocated);
+        #[cfg(not(nv_rs_unified))]
         ptr::write_bytes(cpu.cast::<u8>(), 0, allocated);
         out.write(Backing {
             token,
@@ -639,10 +646,16 @@ unsafe fn transfer(
         let dma_buffer = unsafe { slot.cpu.cast::<u8>().add(offset as usize) };
         unsafe {
             if write {
+                #[cfg(nv_rs_unified)]
+                crate::mem_ops_native::copy_bytes(dma_buffer, buffer.cast(), size as usize);
+                #[cfg(not(nv_rs_unified))]
                 ptr::copy_nonoverlapping(buffer.cast::<u8>(), dma_buffer, size as usize);
                 bindings::dma_wmb();
             } else {
                 bindings::dma_rmb();
+                #[cfg(nv_rs_unified)]
+                crate::mem_ops_native::copy_bytes(buffer.cast(), dma_buffer, size as usize);
+                #[cfg(not(nv_rs_unified))]
                 ptr::copy_nonoverlapping(dma_buffer, buffer.cast::<u8>(), size as usize);
             }
         }
@@ -802,4 +815,31 @@ pub unsafe extern "C" fn nv_rs_dma_flush_sysmem(ctx: *mut c_void, b: *const Back
     }
     unsafe { bindings::mb() };
     0
+}
+
+// Direct same-crate calls to native Rust modules.
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_dma_release;
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_get;
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_is_removed;
+
+// Direct same-crate calls to native Rust modules.
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_device;
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_dma_acquire;
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_put;
+
+// Standalone FFI declarations for individually compiled oracle and guest modules.
+#[cfg(not(nv_rs_unified))]
+unsafe extern "C" {
+    fn nv_rs_pci_dma_release(pci: *mut c_void);
+    fn nv_rs_pci_get(pci: *mut c_void) -> bool;
+    fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
+    fn nv_rs_pci_device(pci: *mut c_void) -> *mut c_void;
+    fn nv_rs_pci_dma_acquire(pci: *mut c_void, bits: u32) -> i32;
+    fn nv_rs_pci_put(pci: *mut c_void);
 }

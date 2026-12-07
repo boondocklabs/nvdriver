@@ -11,6 +11,9 @@ use kernel::{bindings, ffi::c_char, module_param::KernelParam};
 
 const ENODEV: i32 = -(bindings::ENODEV as i32);
 
+#[cfg(nv_rs_unified)]
+use crate::gpu_owner_native::ProbeInfo;
+#[cfg(not(nv_rs_unified))]
 #[repr(C)]
 struct ProbeInfo {
     vendor: u16,
@@ -26,6 +29,9 @@ const _: () = assert!(size_of::<ProbeInfo>() == 20);
 type RegisterRead = unsafe extern "C" fn(*mut c_void, u64, *mut u32) -> i32;
 type Release = unsafe extern "C" fn(*mut c_void);
 
+#[cfg(nv_rs_unified)]
+type VramRemoval = crate::dmabuf_vram_abi::Removal;
+#[cfg(not(nv_rs_unified))]
 #[repr(C)]
 struct VramRemoval {
     device: *mut bindings::pci_dev,
@@ -45,24 +51,26 @@ unsafe extern "C" {
     ) -> bool;
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fn nv_rs_pci_init_retained();
-    fn nv_rs_pci_open(pdev: *mut c_void, out: *mut *mut c_void) -> i32;
+
+
     fn nv_rs_pci_read32(lease: *mut c_void, offset: u64, value: *mut u32) -> i32;
-    fn nv_rs_pci_get(lease: *mut c_void) -> bool;
-    fn nv_rs_pci_put(lease: *mut c_void);
-    fn nv_rs_pci_mark_removed(lease: *mut c_void);
-    fn nv_rs_pci_gpu_id(lease: *mut c_void) -> u32;
-    fn nv_rs_gpu_owner_create(
-        lease: *mut c_void,
-        info: *const ProbeInfo,
-        out: *mut *mut c_void,
-    ) -> i32;
-    fn nv_rs_gpu_owner_register_open(owner: *mut c_void) -> i32;
-    fn nv_rs_gpu_owner_remove(owner: *mut c_void);
+
+
+
+
+
+
+
+
+
+
+
     fn nv_rs_gpu_owner_runtime_stop(owner: *mut c_void);
     fn nv_rs_gpu_owner_runtime_stop_bounded(owner: *mut c_void, timeout_ms: u32) -> bool;
     fn nv_rs_gpu_owner_set_aer_recovering(owner: *mut c_void, recovering: bool);
-    fn nv_rs_gpu_owner_queue_init() -> i32;
-    fn nv_rs_gpu_owner_queue_destroy();
+
+
+
     fn nv_rs_rmapi_node_gpu_add(dev: *mut c_void, boot0: u32) -> i32;
     fn nv_rs_rmapi_node_gpu_reader(
         dev: *mut c_void,
@@ -175,7 +183,7 @@ impl ProbeLease {
         status(unsafe { nv_rs_gpu_owner_create(self.0, info, &mut owner) })?;
         let lease = self.0;
         core::mem::forget(self);
-        Ok((owner, lease))
+        Ok((owner.cast(), lease))
     }
 }
 
@@ -240,9 +248,9 @@ fn probe_device(dev: &Device) -> Result<(), i32> {
         return Err(ENODEV);
     }
     let (owner, lease) = lease.create_owner(&info)?;
-    let error = unsafe { nv_rs_gpu_owner_register_open(owner) };
+    let error = unsafe { nv_rs_gpu_owner_register_open(owner.cast()) };
     if error != 0 {
-        unsafe { nv_rs_gpu_owner_remove(owner) };
+        unsafe { nv_rs_gpu_owner_remove(owner.cast()) };
         return Err(error);
     }
 
@@ -260,7 +268,7 @@ fn probe_device(dev: &Device) -> Result<(), i32> {
         } else {
             // On success the RMAPI node owns its own PCI reference.
             if nv_rs_pci_get(lease)
-                && nv_rs_rmapi_node_gpu_reader(dev.0.cast(), rmapi_read, rmapi_put, lease) != 0
+                && nv_rs_rmapi_node_gpu_reader(dev.0.cast(), Some(rmapi_read), Some(rmapi_put), lease) != 0
             {
                 nv_rs_pci_put(lease);
             }
@@ -300,7 +308,7 @@ unsafe extern "C" fn remove(pdev: *mut bindings::pci_dev) {
         nv_rs_hwmon_unregister_dev(dev.dev().cast());
         nv_rs_rmapi_node_gpu_remove(pdev.cast());
         bindings::dev_set_drvdata(dev.dev(), ptr::null_mut());
-        nv_rs_gpu_owner_remove(owner);
+        nv_rs_gpu_owner_remove(owner.cast());
         nv_rs_vram_export_remove_done(removal.as_mut_ptr());
     }
 }
@@ -320,14 +328,14 @@ mod power {
     const PCI_D3HOT: bindings::pci_power_t = 3;
 
     unsafe extern "C" {
-        fn nv_rs_gpu_owner_state(owner: *mut c_void) -> *mut c_void;
-        fn nv_rs_gpu_owner_runtime_active(owner: *mut c_void) -> bool;
-        fn nv_rs_gpu_owner_pci_get(owner: *mut c_void) -> *mut c_void;
-        fn nv_rs_runtime_engines() -> bool;
+fn nv_rs_gpu_owner_runtime_active(owner: *mut c_void) -> bool;
+
+fn nv_rs_runtime_engines() -> bool;
         fn nv_rs_gpu_owner_runtime_start(owner: *mut c_void) -> i32;
-        fn nv_rs_pci_pm_resume_enter(lease: *mut c_void);
-        fn nv_rs_pci_pm_resume_leave(lease: *mut c_void);
-        fn nv_rs_gpu_pm_suspend_begin(
+
+
+
+fn nv_rs_gpu_pm_suspend_begin(
             gpu: *mut c_void,
             action: u32,
             runtime_active: bool,
@@ -365,12 +373,12 @@ mod power {
             if owner.is_null() {
                 return None;
             }
-            let state = unsafe { nv_rs_gpu_owner_state(owner) };
+            let state = unsafe { nv_rs_gpu_owner_state(owner.cast()) };
             Some(Self { pci, owner, state })
         }
 
         fn runtime_active(&self) -> bool {
-            unsafe { nv_rs_gpu_owner_runtime_active(self.owner) }
+            unsafe { nv_rs_gpu_owner_runtime_active(self.owner.cast()) }
         }
 
         fn power_down(&self) {
@@ -387,7 +395,7 @@ mod power {
                 bindings::pci_restore_state(self.pci.0);
                 status(bindings::pci_enable_device_mem(self.pci.0)).map_err(ResumeError::Enable)?;
                 bindings::pci_set_master(self.pci.0);
-                status(nv_rs_gpu_pm_verify_alive(self.state)).map_err(ResumeError::Presence)
+                status(nv_rs_gpu_pm_verify_alive(self.state.cast())).map_err(ResumeError::Presence)
             }
         }
 
@@ -396,11 +404,11 @@ mod power {
                 return Ok(());
             }
             let rc = unsafe {
-                let lease = nv_rs_gpu_owner_pci_get(self.owner);
+                let lease = nv_rs_gpu_owner_pci_get(self.owner.cast());
                 if !lease.is_null() {
                     nv_rs_pci_pm_resume_enter(lease);
                 }
-                let rc = nv_rs_gpu_owner_runtime_start(self.owner);
+                let rc = nv_rs_gpu_owner_runtime_start(self.owner.cast());
                 if !lease.is_null() {
                     nv_rs_pci_pm_resume_leave(lease);
                     nv_rs_pci_put(lease);
@@ -436,7 +444,7 @@ mod power {
     fn prepare_system_suspend(gpu: &BoundGpu, action: u32) -> Result<(), i32> {
         let mut gpu_id = 0;
         let decision = unsafe {
-            nv_rs_gpu_pm_suspend_begin(gpu.state, action, gpu.runtime_active(), &mut gpu_id)
+            nv_rs_gpu_pm_suspend_begin(gpu.state.cast(), action, gpu.runtime_active(), &mut gpu_id)
         };
         if decision < 0 {
             return Err(EIO);
@@ -452,7 +460,7 @@ mod power {
         // quiescing engines. Avoid MMIO engine teardown on a lost GPU.
         unsafe {
             nv_rs_modeset_notify_suspend(gpu_id);
-            let lost = nv_rs_gpu_pm_verify_alive(gpu.state) != 0;
+            let lost = nv_rs_gpu_pm_verify_alive(gpu.state.cast()) != 0;
             nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
             if lost {
                 bindings::_dev_warn(
@@ -462,7 +470,7 @@ mod power {
                         .cast(),
                 );
             } else {
-                nv_rs_gpu_owner_runtime_stop(gpu.owner);
+                nv_rs_gpu_owner_runtime_stop(gpu.owner.cast());
             }
         }
         gpu.power_down();
@@ -474,7 +482,7 @@ mod power {
             return 0;
         };
         if prepare_system_suspend(&gpu, action).is_err() {
-            unsafe { nv_rs_gpu_pm_suspend_rollback(gpu.state) };
+            unsafe { nv_rs_gpu_pm_suspend_rollback(gpu.state.cast()) };
             resume_system(&gpu);
             return EIO;
         }
@@ -484,7 +492,7 @@ mod power {
     fn resume_system(gpu: &BoundGpu) -> i32 {
         let mut gpu_id = 0;
         let mut flags = 0;
-        let decision = unsafe { nv_rs_gpu_pm_resume_begin(gpu.state, &mut flags, &mut gpu_id) };
+        let decision = unsafe { nv_rs_gpu_pm_resume_begin(gpu.state.cast(), &mut flags, &mut gpu_id) };
         if decision < 0 {
             return EIO;
         }
@@ -498,11 +506,11 @@ mod power {
         });
         if let Err(error) = result {
             error.log(gpu.pci.dev());
-            unsafe { nv_rs_gpu_pm_resume_finish(gpu.state) };
+            unsafe { nv_rs_gpu_pm_resume_finish(gpu.state.cast()) };
             return EIO;
         }
         unsafe {
-            nv_rs_gpu_pm_resume_finish(gpu.state);
+            nv_rs_gpu_pm_resume_finish(gpu.state.cast());
             nv_rs_modeset_notify_resume(gpu_id);
         }
         0
@@ -530,12 +538,12 @@ mod power {
         let Some(gpu) = (unsafe { BoundGpu::from_device(dev) }) else {
             return 0;
         };
-        let decision = unsafe { nv_rs_gpu_pm_runtime_suspend(gpu.state, gpu.runtime_active()) };
+        let decision = unsafe { nv_rs_gpu_pm_runtime_suspend(gpu.state.cast(), gpu.runtime_active()) };
         match decision {
             EAGAIN => EAGAIN,
             ..=-1 => EIO,
             1 => {
-                unsafe { nv_rs_gpu_owner_runtime_stop(gpu.owner) };
+                unsafe { nv_rs_gpu_owner_runtime_stop(gpu.owner.cast()) };
                 gpu.power_down();
                 0
             }
@@ -548,7 +556,7 @@ mod power {
             return 0;
         };
         let mut flags = 0;
-        let decision = unsafe { nv_rs_gpu_pm_runtime_resume(gpu.state, &mut flags) };
+        let decision = unsafe { nv_rs_gpu_pm_runtime_resume(gpu.state.cast(), &mut flags) };
         if decision < 0 {
             return EIO;
         }
@@ -580,7 +588,7 @@ unsafe extern "C" fn shutdown(pdev: *mut bindings::pci_dev) {
     let owner = Device(pdev).owner();
     unsafe {
         if !owner.is_null() {
-            nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
+            nv_rs_gpu_owner_runtime_stop_bounded(owner.cast(), 10000);
         }
         // Quiesce DMA before kexec or reboot can hand off the PCI device.
         bindings::pci_clear_master(pdev);
@@ -605,8 +613,8 @@ unsafe extern "C" fn aer_error_detected(
         );
         bindings::pci_clear_master(pdev);
         if !owner.is_null() {
-            nv_rs_gpu_owner_set_aer_recovering(owner, true);
-            worker_stopped = nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
+            nv_rs_gpu_owner_set_aer_recovering(owner.cast(), true);
+            worker_stopped = nv_rs_gpu_owner_runtime_stop_bounded(owner.cast(), 10000);
         }
         bindings::pci_clear_master(pdev);
     }
@@ -630,8 +638,8 @@ unsafe extern "C" fn aer_resume(pdev: *mut bindings::pci_dev) {
     let owner = dev.owner();
     unsafe {
         if !owner.is_null() {
-            nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
-            nv_rs_gpu_owner_set_aer_recovering(owner, false);
+            nv_rs_gpu_owner_runtime_stop_bounded(owner.cast(), 10000);
+            nv_rs_gpu_owner_set_aer_recovering(owner.cast(), false);
         }
         bindings::_dev_info(
             dev.dev(),
@@ -683,7 +691,7 @@ unsafe extern "C" {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_pci_driver_register() -> i32 {
+pub(crate) extern "C" fn nv_rs_pci_driver_register() -> i32 {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     unsafe { nv_rs_pci_init_retained() };
     let rc = unsafe { nv_rs_gpu_owner_queue_init() };
@@ -715,7 +723,7 @@ extern "C" fn nv_rs_pci_driver_register() -> i32 {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_pci_driver_unregister() {
+pub(crate) extern "C" fn nv_rs_pci_driver_unregister() {
     unsafe {
         #[cfg(all(CONFIG_COMMON_CLK, CONFIG_RESET_CONTROLLER, CONFIG_PM))]
         nv_rs_platform_driver_unregister();
@@ -723,4 +731,59 @@ extern "C" fn nv_rs_pci_driver_unregister() {
         // Retained teardown owners can still have pending timers after unbind.
         nv_rs_gpu_owner_queue_destroy();
     }
+}
+
+// Direct same-crate calls to native Rust modules.
+#[cfg(nv_rs_unified)]
+use crate::gpu_owner_native::nv_rs_gpu_owner_pci_get;
+#[cfg(nv_rs_unified)]
+use crate::gpu_owner_native::nv_rs_gpu_owner_queue_destroy;
+#[cfg(nv_rs_unified)]
+use crate::gpu_owner_native::nv_rs_gpu_owner_register_open;
+#[cfg(nv_rs_unified)]
+use crate::gpu_owner_native::nv_rs_gpu_owner_state;
+#[cfg(nv_rs_unified)]
+use crate::gpu_owner_native::nv_rs_pci_gpu_id;
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_pm_resume_leave;
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_put;
+
+// Direct same-crate calls to native Rust modules.
+#[cfg(nv_rs_unified)]
+use crate::gpu_owner_native::nv_rs_gpu_owner_create;
+#[cfg(nv_rs_unified)]
+use crate::gpu_owner_native::nv_rs_gpu_owner_queue_init;
+#[cfg(nv_rs_unified)]
+use crate::gpu_owner_native::nv_rs_gpu_owner_remove;
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_get;
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_mark_removed;
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_open;
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_pm_resume_enter;
+
+// Standalone FFI declarations for individually compiled oracle and guest modules.
+#[cfg(not(nv_rs_unified))]
+unsafe extern "C" {
+    fn nv_rs_gpu_owner_pci_get(owner: *mut c_void) -> *mut c_void;
+    fn nv_rs_gpu_owner_queue_destroy();
+    fn nv_rs_gpu_owner_register_open(owner: *mut c_void) -> i32;
+    fn nv_rs_gpu_owner_state(owner: *mut c_void) -> *mut c_void;
+    fn nv_rs_pci_gpu_id(lease: *mut c_void) -> u32;
+    fn nv_rs_pci_pm_resume_leave(lease: *mut c_void);
+    fn nv_rs_pci_put(lease: *mut c_void);
+    fn nv_rs_gpu_owner_create(
+            lease: *mut c_void,
+            info: *const ProbeInfo,
+            out: *mut *mut c_void,
+        ) -> i32;
+    fn nv_rs_gpu_owner_queue_init() -> i32;
+    fn nv_rs_gpu_owner_remove(owner: *mut c_void);
+    fn nv_rs_pci_get(lease: *mut c_void) -> bool;
+    fn nv_rs_pci_mark_removed(lease: *mut c_void);
+    fn nv_rs_pci_open(pdev: *mut c_void, out: *mut *mut c_void) -> i32;
+    fn nv_rs_pci_pm_resume_enter(lease: *mut c_void);
 }

@@ -5,7 +5,7 @@
 use kernel::bindings;
 
 #[no_mangle]
-extern "C" fn nv_rs_hbm_clock_log(
+pub(crate) extern "C" fn nv_rs_hbm_clock_log(
     from_khz: u32,
     to_khz: u32,
     from_ndiv: u32,
@@ -20,7 +20,7 @@ extern "C" fn nv_rs_hbm_clock_log(
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_hbm_clock_arch_log(
+pub(crate) extern "C" fn nv_rs_hbm_clock_arch_log(
     arch_id: u32,
     from_khz: u32,
     to_khz: u32,
@@ -42,7 +42,7 @@ extern "C" fn nv_rs_hbm_clock_arch_log(
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_pmu_power_log(gpu_id: u32, stage: u32, a: u32, b: u32, c: u32) {
+pub(crate) extern "C" fn nv_rs_pmu_power_log(gpu_id: u32, stage: u32, a: u32, b: u32, c: u32) {
     unsafe {
         bindings::_printk(
             c"\x016nvidia_rs: GV100 PMU power gpu=0x%08x stage=%u a=0x%x b=0x%x c=0x%x\n"
@@ -58,7 +58,7 @@ extern "C" fn nv_rs_pmu_power_log(gpu_id: u32, stage: u32, a: u32, b: u32, c: u3
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_gddr5x_timing_log(
+pub(crate) extern "C" fn nv_rs_gddr5x_timing_log(
     profile: u32,
     from_t0: u32,
     to_t0: u32,
@@ -71,7 +71,7 @@ extern "C" fn nv_rs_gddr5x_timing_log(
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_p0_boost_log(gpc_from_khz: u32, gpc_to_khz: u32, xbar_to_khz: u32) {
+pub(crate) extern "C" fn nv_rs_p0_boost_log(gpc_from_khz: u32, gpc_to_khz: u32, xbar_to_khz: u32) {
     unsafe {
         bindings::_printk(
             c"\x016nvidia_rs: GV100 P0 boost active: GPC %u.%u -> %u.%u MHz, XBAR %u.%u MHz\n"
@@ -88,7 +88,7 @@ extern "C" fn nv_rs_p0_boost_log(gpc_from_khz: u32, gpc_to_khz: u32, xbar_to_khz
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_volt_scale_log(
+pub(crate) extern "C" fn nv_rs_volt_scale_log(
     gpu_id: u32,
     load_st: u32,
     get_st: u32,
@@ -104,7 +104,7 @@ extern "C" fn nv_rs_volt_scale_log(
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_pmgr_power_log(
+pub(crate) extern "C" fn nv_rs_pmgr_power_log(
     gpu_id: u32,
     load_st: u32,
     poll_st: u32,
@@ -126,14 +126,14 @@ extern "C" fn nv_rs_pmgr_power_log(
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_ada_tensor_unlock_log(gpu_id: u32, status: u8, plm: u32, ss0: u32, ss1: u32) {
+pub(crate) extern "C" fn nv_rs_ada_tensor_unlock_log(gpu_id: u32, status: u8, plm: u32, ss0: u32, ss1: u32) {
     unsafe {
         bindings::_printk(c"\x016nvidia_rs: Tensor FP32-acc speed-select gpu=0x%08x status=%u plm=0x%08x ss0=0x%08x ss1=0x%08x\n".as_ptr().cast(), gpu_id, u32::from(status), plm, ss0, ss1)
     };
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_nvlink_boot_log(
+pub(crate) extern "C" fn nv_rs_nvlink_boot_log(
     gpu_id: u32,
     booted: bool,
     status: u32,
@@ -148,7 +148,7 @@ extern "C" fn nv_rs_nvlink_boot_log(
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_nvlink_link_log(
+pub(crate) extern "C" fn nv_rs_nvlink_link_log(
     gpu_a: u32,
     link_a: u32,
     gpu_b: u32,
@@ -162,7 +162,7 @@ extern "C" fn nv_rs_nvlink_link_log(
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_nvlink_hshub_log(
+pub(crate) extern "C" fn nv_rs_nvlink_hshub_log(
     gpu_id: u32,
     peer_id: u32,
     link_mask: u32,
@@ -176,7 +176,7 @@ extern "C" fn nv_rs_nvlink_hshub_log(
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_hbm_clock_backoff_log(
+pub(crate) extern "C" fn nv_rs_hbm_clock_backoff_log(
     from_khz: u32,
     to_khz: u32,
     from_ndiv: u32,

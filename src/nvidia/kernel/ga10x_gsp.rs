@@ -141,6 +141,9 @@ fn fw_errno(e: fw::Error) -> i32 {
 }
 
 /// The facts `GSP_SET_SYSTEM_INFO` and the kernel side need from Linux's PCI device.
+#[cfg(nv_rs_unified)]
+pub(crate) type PciInfo = crate::gsp_native::PciInfo;
+#[cfg(not(nv_rs_unified))]
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PciInfo {

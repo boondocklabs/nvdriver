@@ -773,10 +773,10 @@ impl LiveEngine {
                     }
                     #[cfg(nv_rs_edu_guest)]
                     {
-                        unsafe { nv_rs_irq_bind(raw, &LIVE_IRQ_OPS, (self as *mut Self).cast()) }
+                        unsafe { nv_rs_irq_bind(raw, (&LIVE_IRQ_OPS as *const IrqCallbacks).cast(), (self as *mut Self).cast()) }
                     }
                 } else {
-                    unsafe { nv_rs_irq_bind(raw, &LIVE_IRQ_OPS, (self as *mut Self).cast()) }
+                    unsafe { nv_rs_irq_bind(raw, (&LIVE_IRQ_OPS as *const IrqCallbacks).cast(), (self as *mut Self).cast()) }
                 };
                 if err == 0 {
                     self.bound_irq_handle = raw;

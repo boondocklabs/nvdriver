@@ -1298,9 +1298,11 @@ impl Backend for KernelUvmBackend {
         }
         // Cached sysmem mappings follow the RM descriptor and evict stale L2
         // lines before the new GPU translations become visible.
-        if cached && let Some(gpu) = turing {
-            if gpu.mem.evict_turing_sysmem_l2().is_err() {
-                return Ok(NvStatus(0x65)); // NV_ERR_TIMEOUT
+        if cached {
+            if let Some(gpu) = turing {
+                if gpu.mem.evict_turing_sysmem_l2().is_err() {
+                    return Ok(NvStatus(0x65)); // NV_ERR_TIMEOUT
+                }
             }
         }
         let start_page = offset / PAGE_4K;

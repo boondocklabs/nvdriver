@@ -70,10 +70,12 @@ impl Bound {
 unsafe extern "C" {
     #[cfg(not(nv_rs_irq_guest))]
     fn nv_rs_is_runtime_kthread() -> bool;
-    fn nv_rs_pci_get(pci: *mut c_void) -> bool;
-    fn nv_rs_pci_put(pci: *mut c_void);
-    fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
-    fn nv_rs_pci_device(pci: *mut c_void) -> *mut c_void;
+
+
+
+
+
+
 }
 
 struct PciLease(*mut c_void);
@@ -715,4 +717,25 @@ pub unsafe extern "C" fn nv_rs_irq_vectors(owner: *const c_void) -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_irq_mode(owner: *const c_void) -> u32 {
     unsafe { owner.cast::<Owner>().as_ref() }.map_or(0, |owner| owner.mode)
+}
+
+// Direct same-crate calls to native Rust modules.
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_device;
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_put;
+
+// Direct same-crate calls to native Rust modules.
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_get;
+#[cfg(nv_rs_unified)]
+use crate::pci_adapter_native::nv_rs_pci_is_removed;
+
+// Standalone FFI declarations for individually compiled oracle and guest modules.
+#[cfg(not(nv_rs_unified))]
+unsafe extern "C" {
+    fn nv_rs_pci_device(pci: *mut c_void) -> *mut c_void;
+    fn nv_rs_pci_put(pci: *mut c_void);
+    fn nv_rs_pci_get(pci: *mut c_void) -> bool;
+    fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
 }

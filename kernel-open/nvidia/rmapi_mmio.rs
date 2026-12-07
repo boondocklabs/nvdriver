@@ -17,6 +17,9 @@ const OBJECT_NOT_FOUND: u32 = 0x57;
 const STATE_IN_USE: u32 = 0x63;
 const PAGE_MASK: u64 = (1 << b::PAGE_SHIFT) - 1;
 
+#[cfg(nv_rs_unified)]
+pub(crate) type Extent = crate::nv_rs_core::rmapi::memory::Extent;
+#[cfg(not(nv_rs_unified))]
 #[repr(C)]
 struct Extent {
     base: u64,
@@ -164,7 +167,7 @@ unsafe fn map_uncached(
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_os_map_register(
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_map_register(
     gpu_id: u32,
     offset: u64,
     length: u64,
@@ -176,7 +179,7 @@ unsafe extern "C" fn nv_rs_rmapi_os_map_register(
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_os_map_doorbell(
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_map_doorbell(
     gpu_id: u32,
     offset: u64,
     length: u64,
@@ -199,7 +202,7 @@ fn page_window(offset: u64, length: u64) -> Result<(u64, u64), u32> {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_os_map_video(
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_map_video(
     gpu_id: u32,
     offset: u64,
     length: u64,
@@ -252,7 +255,7 @@ impl Drop for Scatter {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_os_map_video_scatter(
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_map_video_scatter(
     gpu_id: u32,
     bar1_base: u64,
     extents: *const Extent,
@@ -335,7 +338,7 @@ unsafe fn map_kernel(gpu_id: u32, bar: Bar, offset: u64, length: u64, out: *mut 
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_os_kernel_map_register(
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_kernel_map_register(
     gpu_id: u32,
     offset: u64,
     length: u64,
@@ -345,7 +348,7 @@ unsafe extern "C" fn nv_rs_rmapi_os_kernel_map_register(
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_os_kernel_map_video(
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_kernel_map_video(
     gpu_id: u32,
     offset: u64,
     length: u64,
@@ -355,7 +358,7 @@ unsafe extern "C" fn nv_rs_rmapi_os_kernel_map_video(
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_os_kernel_video_phys(
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_kernel_video_phys(
     gpu_id: u32,
     offset: u64,
     length: u64,
@@ -372,12 +375,12 @@ unsafe extern "C" fn nv_rs_rmapi_os_kernel_video_phys(
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_os_kernel_unmap_video(address: u64) {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_kernel_unmap_video(address: u64) {
     unsafe { nv_rs_rmapi_os_kernel_unmap_io(address) };
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_os_kernel_unmap_io(address: u64) {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_kernel_unmap_io(address: u64) {
     if address != 0 {
         unsafe { b::iounmap(ptr::with_exposed_provenance_mut(address as usize)) };
     }

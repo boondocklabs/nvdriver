@@ -860,10 +860,10 @@ pub fn probed_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
         }
     }
     for index in listed..MAX_GPUS {
-        put(params, 4 * index, INVALID_ID);
+        put(params, 4 * index, core::hint::black_box(INVALID_ID));
     }
     for index in excluded..MAX_GPUS {
-        put(params, 0x80 + 4 * index, INVALID_ID);
+        put(params, 0x80 + 4 * index, core::hint::black_box(INVALID_ID));
     }
     status::OK
 }
@@ -997,7 +997,7 @@ pub fn attached_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
         count += 1;
     }
     for index in count..MAX_GPUS {
-        put(params, 4 * index, INVALID_ID);
+        put(params, 4 * index, core::hint::black_box(INVALID_ID));
     }
     status::OK
 }

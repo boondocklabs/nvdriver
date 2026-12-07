@@ -31,8 +31,6 @@ pub(super) struct Allocation {
 #[allow(improper_ctypes)]
 unsafe extern "C" {
     static mut nv_rs_rmapi_alloc_lock: b::mutex;
-    fn nv_rs_alloc_reg_find(token: u64) -> *mut Allocation;
-    fn nv_rs_alloc_reg_retain(token: u64) -> *mut Allocation;
     fn nv_rs_file_map_insert_alloc(
         owner: u64, allocation: *mut Allocation, page: u64, protection: u32, caching: u32,
     ) -> i32;
@@ -49,7 +47,7 @@ impl AllocLock {
     }
 
     pub(super) fn find(&self, token: u64) -> Result<*mut Allocation, u32> {
-        let allocation = unsafe { nv_rs_alloc_reg_find(token) };
+        let allocation = unsafe { nv_rs_alloc_reg_find(token).cast::<Allocation>() };
         if allocation.is_null() { Err(INVALID_ARGUMENT) } else { Ok(allocation) }
     }
 }
@@ -158,7 +156,7 @@ pub(super) unsafe extern "C" fn nv_rs_rmapi_alloc_unmap(allocation: *mut Allocat
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_os_kernel_unmap(token: u64) {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_kernel_unmap(token: u64) {
     let lock = AllocLock::lock();
     if let Ok(allocation) = lock.find(token) {
         unsafe { nv_rs_rmapi_alloc_unmap(allocation) };
@@ -166,12 +164,12 @@ unsafe extern "C" fn nv_rs_rmapi_os_kernel_unmap(token: u64) {
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_os_kernel_map(token: u64, size: u64) -> u32 {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_kernel_map(token: u64, size: u64) -> u32 {
     unsafe { region(token, 0, size, |_| {}) }
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_os_kernel_map_va(token: u64, offset: u64, size: u64, out: *mut u64) -> u32 {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_kernel_map_va(token: u64, offset: u64, size: u64, out: *mut u64) -> u32 {
     if out.is_null() || size == 0 {
         return INVALID_ARGUMENT;
     }
@@ -179,7 +177,7 @@ unsafe extern "C" fn nv_rs_rmapi_os_kernel_map_va(token: u64, offset: u64, size:
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_os_kernel_read_u64(token: u64, offset: u64, out: *mut u64) -> u32 {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_kernel_read_u64(token: u64, offset: u64, out: *mut u64) -> u32 {
     if out.is_null() || offset & 7 != 0 {
         return INVALID_ARGUMENT;
     }
@@ -187,7 +185,7 @@ unsafe extern "C" fn nv_rs_rmapi_os_kernel_read_u64(token: u64, offset: u64, out
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_os_kernel_write(token: u64, offset: u64, bytes: *const u8, len: usize) -> u32 {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_kernel_write(token: u64, offset: u64, bytes: *const u8, len: usize) -> u32 {
     if bytes.is_null() {
         return INVALID_ARGUMENT;
     }
@@ -203,7 +201,12 @@ unsafe extern "C" fn nv_rs_rmapi_os_kernel_write(token: u64, offset: u64, bytes:
                 b::smp_wmb();
                 address.cast::<u64>().write_volatile(value);
             }
-            _ => ptr::copy_nonoverlapping(bytes, address, len),
+            _ => {
+                #[cfg(nv_rs_unified)]
+                crate::mem_ops_native::copy_bytes(address, bytes, len);
+                #[cfg(not(nv_rs_unified))]
+                ptr::copy_nonoverlapping(bytes, address, len);
+            },
         })
     }
 }
@@ -227,7 +230,7 @@ unsafe extern "C" fn nv_rs_rmapi_os_page_phys(token: u64, page: u64, out: *mut u
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_os_user_map(token: u64, page: u64, offset: u32, out: *mut u64) -> u32 {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_user_map(token: u64, page: u64, offset: u32, out: *mut u64) -> u32 {
     status((|| unsafe {
         let lock = AllocLock::lock();
         let allocation = lock.find(token)?;
@@ -240,7 +243,7 @@ unsafe extern "C" fn nv_rs_rmapi_os_user_map(token: u64, page: u64, offset: u32,
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_os_match_offset(token: u64, address: u64, out: *mut u64) -> u32 {
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_match_offset(token: u64, address: u64, out: *mut u64) -> u32 {
     status((|| unsafe {
         if out.is_null() {
             return Err(OBJECT_NOT_FOUND);
@@ -259,7 +262,7 @@ unsafe extern "C" fn nv_rs_rmapi_os_match_offset(token: u64, address: u64, out: 
 }
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_os_add_context(
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_add_context(
     descriptor: i32, protection: u32, token: u64, page: u64, caching: u32,
 ) -> u32 {
     const STATE_IN_USE: u32 = 0x63;
@@ -274,11 +277,11 @@ unsafe extern "C" fn nv_rs_rmapi_os_add_context(
         if !(*allocation).external.is_null() || page >= (*allocation).count {
             return INVALID_ARGUMENT;
         }
-        let retained = nv_rs_alloc_reg_retain(token);
+        let retained = nv_rs_alloc_reg_retain(token).cast::<Allocation>();
         if retained.is_null() {
             return INVALID_ARGUMENT;
         }
-        (nv_rs_file_map_insert_alloc((*context).owner, retained, page, protection, caching), retained)
+        (nv_rs_file_map_insert_alloc((*context).owner, retained.cast(), page, protection, caching), retained)
     };
     match status {
         1 => {
@@ -294,7 +297,7 @@ unsafe extern "C" fn nv_rs_rmapi_os_add_context(
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_rmapi_os_kernel_address(token: u64) -> *mut c_void {
+pub(crate) extern "C" fn nv_rs_rmapi_os_kernel_address(token: u64) -> *mut c_void {
     let lock = AllocLock::lock();
     lock.find(token).map_or(ptr::null_mut(), |allocation| unsafe { (*allocation).kernel })
 }
@@ -321,4 +324,15 @@ unsafe extern "C" fn nv_rs_rmapi_os_pinned_sources(token: u64, source: u64, out:
         }
         count
     }
+}
+
+// Internal allocation registry calls use the Rust definition in this crate.
+#[cfg(nv_rs_unified)]
+use crate::rmapi_node::memory_os::{nv_rs_alloc_reg_find, nv_rs_alloc_reg_retain};
+
+// Standalone FFI declarations for individually compiled oracle and guest modules.
+#[cfg(not(nv_rs_unified))]
+unsafe extern "C" {
+    fn nv_rs_alloc_reg_find(token: u64) -> *mut Allocation;
+    fn nv_rs_alloc_reg_retain(token: u64) -> *mut Allocation;
 }

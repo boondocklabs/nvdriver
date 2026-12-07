@@ -77,6 +77,8 @@ fn is_build_version_escape(escape: u32, top: &[u8]) -> bool {
 }
 
 mod kernel_alloc {
+    #[cfg(nv_rs_unified)]
+    use super::{nv_rs_rmapi_kvfree, nv_rs_rmapi_kvzalloc};
     use core::ffi::c_void;
     use core::mem::{self, MaybeUninit};
     use core::{ptr, slice};
@@ -2212,8 +2214,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     let acpi_bver = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(|addr| {
                         acpi_cache.read32(addr, acpi_fetch)
                     });
-                    if !acpi_cache.take_read_failure()
-                        && let Some((bver, oem)) = acpi_bver
+                    if let (true, Some((bver, oem))) =
+                        (!acpi_cache.take_read_failure(), acpi_bver)
                     {
                         facts.bios_version = bver;
                         facts.bios_oem_version = oem;
@@ -5347,6 +5349,7 @@ pub struct DmabufRange {
 ///
 /// [`Table::pin_export`]: nv_rs_core::rmapi::memory::Table::pin_export
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct DmabufPin {
     pub gpu: u32,
     pub scatter_id: u32,

@@ -29,7 +29,7 @@ macro_rules! static_lock_class {
 mod lifetime;
 
 #[path = "pci_bar_native.rs"]
-mod bars;
+pub(crate) mod bars;
 use bars::{Mapping, Windows};
 
 #[path = "pci_rebar_native.rs"]
@@ -68,7 +68,7 @@ static mut RETAINED_LOCK: Opaque<bindings::mutex> = Opaque::uninit();
 static mut RETAINED: *mut Lease = ptr::null_mut();
 
 #[unsafe(no_mangle)]
-extern "C" fn nv_rs_pci_init_retained() {
+pub(crate) extern "C" fn nv_rs_pci_init_retained() {
     unsafe {
         bindings::__mutex_init(
             Opaque::cast_into(&raw const RETAINED_LOCK),
@@ -280,7 +280,7 @@ impl Drop for Opening {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_pci_open(pdev: *mut c_void, out: *mut *mut c_void) -> i32 {
+pub(crate) unsafe extern "C" fn nv_rs_pci_open(pdev: *mut c_void, out: *mut *mut c_void) -> i32 {
     errno((|| {
         if out.is_null() {
             return Err(EINVAL);
@@ -397,7 +397,7 @@ unsafe extern "C" fn nv_rs_pci_open(pdev: *mut c_void, out: *mut *mut c_void) ->
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_pci_get(raw: *mut c_void) -> bool {
+pub(crate) unsafe extern "C" fn nv_rs_pci_get(raw: *mut c_void) -> bool {
     let Ok(pci) = (unsafe { lease(raw) }) else {
         return false;
     };
@@ -419,7 +419,7 @@ unsafe extern "C" fn nv_rs_pci_get(raw: *mut c_void) -> bool {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_pci_put(raw: *mut c_void) {
+pub(crate) unsafe extern "C" fn nv_rs_pci_put(raw: *mut c_void) {
     let Ok(pci) = (unsafe { lease(raw) }) else {
         return;
     };
@@ -447,22 +447,22 @@ unsafe extern "C" fn nv_rs_pci_put(raw: *mut c_void) {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_pci_device(raw: *mut c_void) -> *mut c_void {
+pub(crate) unsafe extern "C" fn nv_rs_pci_device(raw: *mut c_void) -> *mut c_void {
     unsafe { lease(raw) }.map_or(ptr::null_mut(), |pci| pci.dev().cast())
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_pci_pdev(raw: *mut c_void) -> *mut c_void {
+pub(crate) unsafe extern "C" fn nv_rs_pci_pdev(raw: *mut c_void) -> *mut c_void {
     unsafe { lease(raw) }.map_or(ptr::null_mut(), |pci| pci.pdev.cast())
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_pci_is_removed(raw: *mut c_void) -> bool {
+pub(crate) unsafe extern "C" fn nv_rs_pci_is_removed(raw: *mut c_void) -> bool {
     unsafe { lease(raw) }.map_or(true, Lease::removed)
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_pci_mark_removed(raw: *mut c_void) {
+pub(crate) unsafe extern "C" fn nv_rs_pci_mark_removed(raw: *mut c_void) {
     if let Ok(pci) = unsafe { lease(raw) } {
         let _locked = pci.lock();
         pci.removed.store(true, Ordering::Release);
@@ -473,14 +473,14 @@ unsafe extern "C" fn nv_rs_pci_mark_removed(raw: *mut c_void) {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_pci_pm_resume_enter(raw: *mut c_void) {
+pub(crate) unsafe extern "C" fn nv_rs_pci_pm_resume_enter(raw: *mut c_void) {
     if let Ok(pci) = unsafe { lease(raw) } {
         pci.pm_resuming.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_pci_pm_resume_leave(raw: *mut c_void) {
+pub(crate) unsafe extern "C" fn nv_rs_pci_pm_resume_leave(raw: *mut c_void) {
     if let Ok(pci) = unsafe { lease(raw) } {
         pci.pm_resuming.fetch_sub(1, Ordering::Relaxed);
     }
@@ -500,7 +500,7 @@ fn put_noidle(pci: &Lease) {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_pci_power_get(raw: *mut c_void) -> i32 {
+pub(crate) unsafe extern "C" fn nv_rs_pci_power_get(raw: *mut c_void) -> i32 {
     errno((|| {
         let pci = unsafe { lease(raw) }.map_err(|_| ENODEV)?;
         if pci.removed() {
@@ -547,7 +547,7 @@ unsafe extern "C" fn nv_rs_pci_power_get(raw: *mut c_void) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_pci_power_put(raw: *mut c_void) {
+pub(crate) unsafe extern "C" fn nv_rs_pci_power_put(raw: *mut c_void) {
     #[cfg(CONFIG_PM)]
     if let Ok(pci) = unsafe { lease(raw) } {
         // The lifecycle owner controls idle scheduling. Do not invoke an
@@ -571,7 +571,7 @@ fn dma_width(bits: u32) -> Status {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_pci_negotiate_dma(raw: *mut c_void, bits: u32) -> i32 {
+pub(crate) unsafe extern "C" fn nv_rs_pci_negotiate_dma(raw: *mut c_void, bits: u32) -> i32 {
     errno((|| {
         let pci = unsafe { lease(raw) }?;
         dma_width(bits)?;
@@ -588,7 +588,7 @@ unsafe extern "C" fn nv_rs_pci_negotiate_dma(raw: *mut c_void, bits: u32) -> i32
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_pci_dma_acquire(raw: *mut c_void, bits: u32) -> i32 {
+pub(crate) unsafe extern "C" fn nv_rs_pci_dma_acquire(raw: *mut c_void, bits: u32) -> i32 {
     errno((|| {
         let pci = unsafe { lease(raw) }?;
         dma_width(bits)?;
@@ -612,7 +612,7 @@ unsafe extern "C" fn nv_rs_pci_dma_acquire(raw: *mut c_void, bits: u32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_pci_dma_release(raw: *mut c_void) {
+pub(crate) unsafe extern "C" fn nv_rs_pci_dma_release(raw: *mut c_void) {
     if let Ok(pci) = unsafe { lease(raw) } {
         let mut locked = pci.lock();
         let state = locked.state();
@@ -632,7 +632,7 @@ unsafe extern "C" fn nv_rs_pci_dma_release(raw: *mut c_void) {
 static DMA_RELEASE_WARNED: AtomicBool = AtomicBool::new(false);
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_pci_widen_dma(raw: *mut c_void, bits: u32) -> i32 {
+pub(crate) unsafe extern "C" fn nv_rs_pci_widen_dma(raw: *mut c_void, bits: u32) -> i32 {
     errno((|| {
         let pci = unsafe { lease(raw) }?;
         dma_width(bits)?;
@@ -675,7 +675,7 @@ unsafe extern "C" fn nv_rs_pci_widen_dma(raw: *mut c_void, bits: u32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_pci_bus_master(raw: *mut c_void, enable: bool) -> i32 {
+pub(crate) unsafe extern "C" fn nv_rs_pci_bus_master(raw: *mut c_void, enable: bool) -> i32 {
     errno((|| {
         let pci = unsafe { lease(raw) }?;
         let locked = pci.lock();
@@ -692,7 +692,7 @@ unsafe extern "C" fn nv_rs_pci_bus_master(raw: *mut c_void, enable: bool) -> i32
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_pci_quiesce_dma(raw: *mut c_void) -> i32 {
+pub(crate) unsafe extern "C" fn nv_rs_pci_quiesce_dma(raw: *mut c_void) -> i32 {
     errno((|| {
         let pci = unsafe { lease(raw) }?;
         let locked = pci.lock();
@@ -730,7 +730,7 @@ fn drain_retained_locked(pci: &Lease) -> Status {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_pci_retain_devinit_dma(raw: *mut c_void) {
+pub(crate) unsafe extern "C" fn nv_rs_pci_retain_devinit_dma(raw: *mut c_void) {
     let Ok(pci) = (unsafe { lease(raw) }) else { return };
     let _guard = RetainedGuard::lock();
     if pci.retained.load(Ordering::Relaxed) { return; }
@@ -743,7 +743,7 @@ unsafe extern "C" fn nv_rs_pci_retain_devinit_dma(raw: *mut c_void) {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_pci_drain_removed_dma(raw: *mut c_void) -> i32 {
+pub(crate) unsafe extern "C" fn nv_rs_pci_drain_removed_dma(raw: *mut c_void) -> i32 {
     errno((|| {
         let pci = unsafe { lease(raw) }?;
         if !pci.removed.load(Ordering::Acquire) { return Err(EBUSY); }
@@ -787,7 +787,7 @@ fn bdf(domain: u32, bus: u32, slot: u32, function: u32) -> Status<(i32, u8, u32)
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_pci_function_present(
+pub(crate) unsafe extern "C" fn nv_rs_pci_function_present(
     raw: *mut c_void,
     domain: u32,
     bus: u32,
@@ -812,7 +812,7 @@ unsafe extern "C" fn nv_rs_pci_function_present(
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_pci_read_config32(
+pub(crate) unsafe extern "C" fn nv_rs_pci_read_config32(
     raw: *mut c_void,
     domain: u32,
     bus: u32,
@@ -851,7 +851,7 @@ unsafe extern "C" fn nv_rs_pci_read_config32(
 
 #[cfg(all(target_arch = "x86_64", not(nv_rs_pci_host)))]
 #[unsafe(no_mangle)]
-extern "C" fn nv_rs_pci_gsp_task_size() -> u64 {
+pub(crate) extern "C" fn nv_rs_pci_gsp_task_size() -> u64 {
     let task = kernel::task::Task::current_raw();
     unsafe {
         let thread = &raw const (*task).thread_info;
@@ -876,7 +876,7 @@ extern "C" fn nv_rs_pci_gsp_task_size() -> u64 {
 
 #[cfg(all(target_arch = "aarch64", not(nv_rs_pci_host)))]
 #[unsafe(no_mangle)]
-extern "C" fn nv_rs_pci_gsp_task_size() -> u64 {
+pub(crate) extern "C" fn nv_rs_pci_gsp_task_size() -> u64 {
     #[cfg(CONFIG_COMPAT)]
     unsafe {
         let task = kernel::task::Task::current_raw();
@@ -903,7 +903,7 @@ extern "C" fn nv_rs_pci_gsp_task_size() -> u64 {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_pci_gsp_domain(raw: *mut c_void) -> u32 {
+pub(crate) unsafe extern "C" fn nv_rs_pci_gsp_domain(raw: *mut c_void) -> u32 {
     let Ok(pci) = (unsafe { lease(raw) }) else {
         return 0;
     };
@@ -924,7 +924,7 @@ unsafe extern "C" fn nv_rs_pci_gsp_domain(raw: *mut c_void) -> u32 {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn nv_rs_pci_gsp_is_primary(raw: *mut c_void) -> bool {
+pub(crate) unsafe extern "C" fn nv_rs_pci_gsp_is_primary(raw: *mut c_void) -> bool {
     unsafe { lease(raw) }.is_ok_and(|pci| rebar::is_primary(pci.pdev))
 }
 

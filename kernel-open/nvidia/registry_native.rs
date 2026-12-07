@@ -11,7 +11,7 @@ use kernel::ffi::c_char;
 
 #[cfg(not(nv_rs_registry_host))]
 #[path = "registry_params.rs"]
-mod params;
+pub(crate) mod params;
 
 #[cfg(not(nv_rs_registry_host))]
 pub use params::nv_rs_registry_msi_options;
@@ -56,12 +56,11 @@ mod backend {
     }
 
     pub(super) fn process_context() -> bool {
-        unsafe { nv_rs_clock_store_process_context() }
+        unsafe { super::nv_rs_clock_store_process_context() }
     }
 
     unsafe extern "C" {
-        fn nv_rs_clock_store_process_context() -> bool;
-    }
+}
 }
 
 use backend::{process_context, EINVAL, ENOMEM, EWOULDBLOCK};
@@ -100,7 +99,12 @@ impl Buffer {
         let layout = Layout::from_size_align(size, 1).ok()?;
         let dst = backend::alloc(layout)?.as_ptr();
         // The caller guarantees readable input for size bytes.
-        unsafe { ptr::copy_nonoverlapping(data.cast(), dst, size) };
+        unsafe { {
+            #[cfg(nv_rs_unified)]
+            crate::mem_ops_native::copy_bytes(dst, data.cast(), size);
+            #[cfg(not(nv_rs_unified))]
+            ptr::copy_nonoverlapping(data.cast(), dst, size);
+        } };
         Some(Self(dst))
     }
 
@@ -304,6 +308,9 @@ pub unsafe extern "C" fn nv_rs_registry_read_string(
         Some(entry) if available < entry.size => unsafe { status.write(BUFFER_TOO_SMALL) },
         Some(entry) => unsafe {
             if entry.size != 0 {
+                #[cfg(nv_rs_unified)]
+                crate::mem_ops_native::copy_bytes(buffer.cast(), entry.data.0, entry.size);
+                #[cfg(not(nv_rs_unified))]
                 ptr::copy_nonoverlapping(entry.data.0, buffer.cast(), entry.size);
             }
             bytes.write(entry.size as u32);
@@ -437,4 +444,14 @@ pub unsafe extern "C" fn nv_rs_registry_open(out: *mut *mut c_void) -> i32 {
     }
     unsafe { out.write(registry.cast()) };
     0
+}
+
+// Direct same-crate calls to native Rust modules.
+#[cfg(nv_rs_unified)]
+use crate::clock_store_native::nv_rs_clock_store_process_context;
+
+// Standalone FFI declarations for individually compiled oracle and guest modules.
+#[cfg(not(nv_rs_unified))]
+unsafe extern "C" {
+    fn nv_rs_clock_store_process_context() -> bool;
 }

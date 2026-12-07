@@ -383,12 +383,6 @@ pub struct UvmInterfaceRegistry {
     next_gpu_va: u64,
 }
 
-impl Default for UvmInterfaceRegistry {
-    fn default() -> Self {
-        Self::new(false, false)
-    }
-}
-
 impl UvmInterfaceRegistry {
     pub const fn new(ats_supported: bool, conf_computing_enabled: bool) -> Self {
         Self {
