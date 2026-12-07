@@ -1,3 +1,25 @@
+# Pure Rust nvdriver fork
+
+This fork of [nvdriver](https://github.com/nvdriver/nvdriver) replaces the main driver's C shim with a unified, kernel-built Rust module (`nvidia_rs.ko`). The Rust driver core and its kernel adapters compile together, so internal calls can use Rust types and direct calls instead of an `extern "C"` boundary between them. This reduces glue code, simplifies ownership and error handling across the former boundary, and makes the main module easier to build, review, and optimize. Compatibility interfaces required by the Linux kernel and NVIDIA userspace remain.
+
+### Initial RTX 2060 CUDA comparison
+
+The same CUDA microbenchmark binaries ran on one RTX 2060 (TU106) in disposable Debian 13 VFIO guests using kernel `7.3.4+deb13-amd64-rust100`. Each column shows the two guest results, in run order; lower is better for every metric. The middle column is the original nvdriver C-shim build, while the first is NVIDIA's proprietary `580.178.04` driver.
+
+| Metric | NVIDIA 580.178.04 | nvdriver C shim | Pure Rust fork |
+|---|---:|---:|---:|
+| Cold init + first context (ms) | 1367.8 / 1317.7 | 1881.6 / 1864.6 | 1138.0 / 1122.9 |
+| Repeated context cycle (ms) | 147.0 / 144.7 | 142.7 / 141.7 | 144.5 / 145.0 |
+| Fresh allocation (µs) | 73.8 / 64.2 | 806.9 / 808.8 | 33.1 / 42.4 |
+| Fresh free (µs) | 52.1 / 45.1 | 44.9 / 38.2 | 45.9 / 30.8 |
+| Cached allocation/free cycle (µs) | 67.10 / 67.11 | 296.26 / 296.36 | 67.94 / 67.80 |
+| Launch + synchronize (µs) | 5.21 / 5.22 | 5.21 / 5.23 | 5.25 / 5.40 |
+| Batched launch per operation (µs) | 1.268 / 1.267 | 2.529 / 2.568 | 1.252 / 1.275 |
+
+These are initial, two-guest measurements, not a broad performance claim. The pure Rust build removes the C-shim allocation and batched-launch gaps in this workload; individual launch times are similar across all three. Runs were ordered stock, C shim, pure Rust, pure Rust, C shim, stock; raw logs are retained on Acer under `target/bench-threeway/`.
+
+---
+
 # nvdriver
 
 <img width="2172" height="724" alt="image" src="https://github.com/user-attachments/assets/a8c2c70c-a365-4ad2-a738-7e89e749555e" />
