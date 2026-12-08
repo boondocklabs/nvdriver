@@ -7,9 +7,25 @@ use core::{
     mem::{size_of, MaybeUninit},
     ptr,
 };
-use kernel::{bindings, ffi::c_char, module_param::KernelParam};
+use kernel::{bindings, ffi::c_char, module_param::KernelParam, static_lock_class, types::Opaque};
 
 const ENODEV: i32 = -(bindings::ENODEV as i32);
+
+struct SharedWait(Opaque<bindings::wait_queue_head>);
+unsafe impl Sync for SharedWait {}
+static AER_BOOT_WAIT: SharedWait = SharedWait(Opaque::uninit());
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn nv_rs_pci_notify_boot_ended() {
+    unsafe {
+        bindings::__wake_up(
+            AER_BOOT_WAIT.0.get(),
+            bindings::TASK_INTERRUPTIBLE | bindings::TASK_UNINTERRUPTIBLE,
+            0,
+            ptr::null_mut(),
+        );
+    }
+}
 
 #[cfg(nv_rs_unified)]
 use crate::gpu_owner_native::ProbeInfo;
@@ -68,6 +84,18 @@ unsafe extern "C" {
     fn nv_rs_gpu_owner_runtime_stop(owner: *mut c_void);
     fn nv_rs_gpu_owner_runtime_stop_bounded(owner: *mut c_void, timeout_ms: u32) -> bool;
     fn nv_rs_gpu_owner_set_aer_recovering(owner: *mut c_void, recovering: bool);
+    fn nv_rs_gpu_owner_trylock_diagnostic_open(owner: *mut c_void) -> bool;
+    fn nv_rs_gpu_owner_unlock_diagnostic_open(owner: *mut c_void);
+    fn nv_rs_gpu_owner_wait_diagnostic_open(owner: *mut c_void, timeout_ms: u32) -> bool;
+    fn nv_rs_gpu_pm_quarantine_state(gpu_id: u32) -> u32;
+    fn nv_rs_gpu_pm_retry_retained_cleanup(gpu_id: u32) -> i32;
+    fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32);
+    fn nv_rs_gpu_pm_verify_alive(gpu: *mut c_void) -> i32;
+    fn nv_rs_pci_revoke_bus_master_for_suspend(lease: *mut c_void);
+    fn nv_rs_pci_is_suspend_dma_revoked(lease: *mut c_void) -> bool;
+    fn nv_rs_pci_clear_suspend_dma_revoked(lease: *mut c_void) -> bool;
+    fn nv_rs_pci_bus_master(lease: *mut c_void, enable: bool) -> i32;
+    fn nv_rs_rmapi_engine_events_later();
 
 
 
@@ -121,6 +149,16 @@ impl Device {
 
     fn owner(&self) -> *mut c_void {
         unsafe { bindings::dev_get_drvdata(self.dev()) }
+    }
+
+    fn gpu_id(&self) -> u32 {
+        let owner = self.owner();
+        if owner.is_null() { return 0; }
+        let lease = unsafe { nv_rs_gpu_owner_pci_get(owner.cast()) };
+        if lease.is_null() { return 0; }
+        let id = unsafe { nv_rs_pci_gpu_id(lease) };
+        unsafe { nv_rs_pci_put(lease) };
+        id
     }
 
     fn targeted(&self) -> bool {
@@ -248,6 +286,8 @@ fn probe_device(dev: &Device) -> Result<(), i32> {
         return Err(ENODEV);
     }
     let (owner, lease) = lease.create_owner(&info)?;
+    #[cfg(CONFIG_PM)]
+    unsafe { (*dev.dev()).power.driver_flags |= 1 << 1 };
     if unsafe { crate::acpi_power_native::register(dev.0, nv_rs_pci_gpu_id(lease)) } < 0 {
         unsafe { bindings::_dev_warn(dev.dev(), c"failed to register ACPI power notifier\n".as_ptr().cast()) };
     }
@@ -325,9 +365,14 @@ mod power {
 
     const EIO: i32 = -(bindings::EIO as i32);
     const EAGAIN: i32 = -(bindings::EAGAIN as i32);
+    const EBUSY: i32 = -(bindings::EBUSY as i32);
     const HIBERNATE: u32 = 0;
     const STANDBY: u32 = 1;
     const RESTART_RUNTIME: u32 = 1 << 1;
+    const FROM_SYSTEM: u32 = 1 << 2;
+    const QUARANTINE_NONE: u32 = 0;
+    const QUARANTINE_BOOT_IN_PROGRESS: u32 = 3;
+    const QUARANTINE_PERMANENT: u32 = 2;
     // Cast macros in linux/pci.h, which are not emitted by bindgen.
     const PCI_D0: bindings::pci_power_t = 0;
     const PCI_D3HOT: bindings::pci_power_t = 3;
@@ -353,6 +398,32 @@ fn nv_rs_gpu_pm_suspend_begin(
             out_gpu_id: *mut u32,
         ) -> i32;
         fn nv_rs_gpu_pm_resume_finish(gpu: *mut c_void);
+        fn nv_rs_gpu_pm_resume_fail(gpu: *mut c_void);
+        fn nv_rs_gpu_pm_runtime_resume_begin(gpu: *mut c_void, flags: *mut u32) -> i32;
+        fn nv_rs_gpu_pm_runtime_resume_finish(gpu: *mut c_void);
+        fn nv_rs_gpu_pm_quarantine_state(gpu_id: u32) -> u32;
+        fn nv_rs_gpu_pm_retry_retained_cleanup(gpu_id: u32) -> i32;
+        fn nv_rs_gpu_pm_suspend_cleanup(gpu_id: u32, removing: bool) -> i32;
+        fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32);
+        fn nv_rs_gpu_pm_has_resume_failed(gpu: *mut c_void) -> bool;
+        fn nv_rs_gpu_pm_is_suspended(gpu: *mut c_void) -> bool;
+        fn nv_rs_gpu_pm_is_runtime_suspended(gpu: *mut c_void) -> bool;
+        fn nv_rs_rmapi_engine_events_later();
+        fn nv_rs_gpu_owner_trylock_diagnostic_open(owner: *mut c_void) -> bool;
+        fn nv_rs_gpu_owner_unlock_diagnostic_open(owner: *mut c_void);
+        fn nv_rs_gpu_owner_pci_get(owner: *mut c_void) -> *mut c_void;
+        fn nv_rs_pci_gpu_id(lease: *mut c_void) -> u32;
+        fn nv_rs_pci_advance_suspend_dma_gen(lease: *mut c_void);
+        fn nv_rs_pci_revoke_bus_master_for_suspend(lease: *mut c_void);
+        fn nv_rs_pci_clear_suspend_dma_revoked(lease: *mut c_void) -> bool;
+        fn nv_rs_pci_is_suspend_dma_revoked(lease: *mut c_void) -> bool;
+        fn nv_rs_pci_bus_master(lease: *mut c_void, enable: bool) -> i32;
+        fn nv_rs_pci_save_state_master_disabled(pdev: *mut bindings::pci_dev) -> i32;
+        fn nv_rs_pci_pm_runtime_err_schedule(
+            lease: *mut c_void,
+            can_retry: Option<unsafe extern "C" fn(*mut bindings::pci_dev) -> bool>,
+        );
+        fn nv_rs_pci_pm_runtime_err_flush(lease: *mut c_void);
         fn nv_rs_gpu_pm_runtime_suspend(gpu: *mut c_void, runtime_active: bool) -> i32;
         fn nv_rs_gpu_pm_runtime_resume(gpu: *mut c_void, flags: *mut u32) -> i32;
         fn nv_rs_gpu_pm_verify_alive(gpu: *mut c_void) -> i32;
@@ -386,25 +457,90 @@ fn nv_rs_gpu_pm_suspend_begin(
             unsafe { nv_rs_gpu_owner_runtime_active(self.owner.cast()) }
         }
 
-        fn power_down(&self) {
+        fn gpu_id(&self) -> u32 {
+            let lease = unsafe { nv_rs_gpu_owner_pci_get(self.owner.cast()) };
+            if lease.is_null() { return 0; }
+            let id = unsafe { nv_rs_pci_gpu_id(lease) };
+            unsafe { nv_rs_pci_put(lease) };
+            id
+        }
+
+        fn power_down(&self) -> i32 {
             unsafe {
-                bindings::pci_save_state(self.pci.0);
+                bindings::pci_clear_master(self.pci.0);
+                let error = nv_rs_pci_save_state_master_disabled(self.pci.0);
                 bindings::pci_disable_device(self.pci.0);
-                bindings::pci_set_power_state(self.pci.0, PCI_D3HOT);
+                let power_error = bindings::pci_set_power_state(self.pci.0, PCI_D3HOT);
+                if error != 0 { error } else { power_error }
             }
         }
 
-        fn restore_pci(&self) -> Result<(), ResumeError> {
+        fn rollback_power(&self, disable_device: bool) {
+            unsafe {
+                bindings::pci_clear_master(self.pci.0);
+                let _ = nv_rs_pci_save_state_master_disabled(self.pci.0);
+                if disable_device { bindings::pci_disable_device(self.pci.0) };
+                let _ = bindings::pci_set_power_state(self.pci.0, PCI_D3HOT);
+            }
+        }
+
+        fn restore_pci(&self, gpu_id: u32) -> Result<bool, ResumeError> {
+            let quarantine = unsafe { nv_rs_gpu_pm_quarantine_state(gpu_id) };
+            if quarantine == QUARANTINE_PERMANENT {
+                unsafe { nv_rs_gpu_pm_retry_retained_cleanup(gpu_id) };
+                self.rollback_power(false);
+                return Err(ResumeError::Quarantine);
+            }
+            if quarantine == QUARANTINE_BOOT_IN_PROGRESS {
+                self.rollback_power(false);
+                return Err(ResumeError::Quarantine);
+            }
             unsafe {
                 bindings::pci_set_power_state(self.pci.0, PCI_D0);
                 bindings::pci_restore_state(self.pci.0);
-                status(bindings::pci_enable_device_mem(self.pci.0)).map_err(ResumeError::Enable)?;
-                bindings::pci_set_master(self.pci.0);
-                status(nv_rs_gpu_pm_verify_alive(self.state.cast())).map_err(ResumeError::Presence)
+                if let Err(error) = status(bindings::pci_enable_device_mem(self.pci.0)) {
+                    self.rollback_power(false);
+                    return Err(ResumeError::Enable(error));
+                }
+                bindings::pci_clear_master(self.pci.0);
+                if let Err(error) = status(nv_rs_gpu_pm_verify_alive(self.state.cast())) {
+                    self.rollback_power(true);
+                    return Err(ResumeError::Presence(error));
+                }
+                if nv_rs_gpu_pm_quarantine_state(gpu_id) != QUARANTINE_NONE {
+                    self.rollback_power(true);
+                    return Err(ResumeError::Quarantine);
+                }
+                let lease = nv_rs_gpu_owner_pci_get(self.owner.cast());
+                if lease.is_null() {
+                    self.rollback_power(true);
+                    return Err(ResumeError::Lease);
+                }
+                if nv_rs_pci_is_suspend_dma_revoked(lease)
+                    && !nv_rs_gpu_owner_runtime_stop_bounded(self.owner.cast(), 0) {
+                    nv_rs_pci_put(lease);
+                    self.rollback_power(true);
+                    return Err(ResumeError::Worker);
+                }
+                if nv_rs_gpu_pm_quarantine_state(gpu_id) != QUARANTINE_NONE {
+                    nv_rs_pci_put(lease);
+                    self.rollback_power(true);
+                    return Err(ResumeError::Quarantine);
+                }
+                let was_revoked = nv_rs_pci_clear_suspend_dma_revoked(lease);
+                let error = nv_rs_pci_bus_master(lease, true);
+                if error != 0 {
+                    if was_revoked { nv_rs_pci_revoke_bus_master_for_suspend(lease) };
+                    nv_rs_pci_put(lease);
+                    self.rollback_power(true);
+                    return Err(ResumeError::BusMaster(error));
+                }
+                nv_rs_pci_put(lease);
+                Ok(was_revoked)
             }
         }
 
-        fn restart_runtime(&self, flags: u32) -> Result<(), ResumeError> {
+        fn restart_runtime(&self, flags: u32, was_revoked: bool) -> Result<(), ResumeError> {
             if flags & RESTART_RUNTIME == 0 || !unsafe { nv_rs_runtime_engines() } {
                 return Ok(());
             }
@@ -415,6 +551,7 @@ fn nv_rs_gpu_pm_suspend_begin(
                 }
                 let rc = nv_rs_gpu_owner_runtime_start(self.owner.cast());
                 if !lease.is_null() {
+                    if rc != 0 && was_revoked { nv_rs_pci_revoke_bus_master_for_suspend(lease) };
                     nv_rs_pci_pm_resume_leave(lease);
                     nv_rs_pci_put(lease);
                 }
@@ -428,6 +565,10 @@ fn nv_rs_gpu_pm_suspend_begin(
         Enable(i32),
         Presence(i32),
         Runtime(i32),
+        Quarantine,
+        Lease,
+        Worker,
+        BusMaster(i32),
     }
 
     impl ResumeError {
@@ -440,9 +581,45 @@ fn nv_rs_gpu_pm_suspend_begin(
                 ),
                 Self::Runtime(error) => {
                     (c"runtime engine bring-up failed on PM resume (%d)\n", error)
-                }
+                },
+                Self::Quarantine => (c"PM resume refused DMA-quarantined GPU (%d)\n", EIO),
+                Self::Lease => (c"PM resume missing PCI lease (%d)\n", EIO),
+                Self::Worker => (c"PM resume has active runtime worker (%d)\n", EBUSY),
+                Self::BusMaster(error) => (c"PM resume could not restore Bus Master (%d)\n", error),
             };
             unsafe { bindings::_dev_err(dev, message.as_ptr().cast(), error) };
+        }
+    }
+
+    unsafe extern "C" fn runtime_can_retry(pdev: *mut bindings::pci_dev) -> bool {
+        if pdev.is_null() { return false; }
+        let dev = Device(pdev);
+        if unsafe { nv_rs_gpu_pm_quarantine_state(dev.gpu_id()) } == QUARANTINE_PERMANENT { return false; }
+        let Some(gpu) = (unsafe { BoundGpu::from_device(dev.dev()) }) else { return false; };
+        unsafe { nv_rs_gpu_pm_is_runtime_suspended(gpu.state.cast()) || nv_rs_gpu_pm_is_suspended(gpu.state.cast()) }
+    }
+
+    fn flush_runtime_error(gpu: &BoundGpu) {
+        let lease = unsafe { nv_rs_gpu_owner_pci_get(gpu.owner.cast()) };
+        if !lease.is_null() {
+            unsafe { nv_rs_pci_pm_runtime_err_flush(lease); nv_rs_pci_put(lease) };
+        }
+    }
+
+    fn schedule_runtime_error(gpu: &BoundGpu, gpu_id: u32) {
+        if unsafe { nv_rs_gpu_pm_quarantine_state(gpu_id) } == QUARANTINE_PERMANENT { return; }
+        let lease = unsafe { nv_rs_gpu_owner_pci_get(gpu.owner.cast()) };
+        if !lease.is_null() {
+            unsafe { nv_rs_pci_pm_runtime_err_schedule(lease, Some(runtime_can_retry)); nv_rs_pci_put(lease) };
+        }
+    }
+
+    fn reconcile_runtime_status(dev: *mut bindings::device, suspended: bool) {
+        unsafe {
+            bindings::__pm_runtime_disable(dev, true);
+            let status = if suspended { bindings::rpm_status_RPM_SUSPENDED } else { bindings::rpm_status_RPM_ACTIVE };
+            let _ = bindings::__pm_runtime_set_status(dev, status as u32);
+            bindings::pm_runtime_enable(dev);
         }
     }
 
@@ -456,16 +633,19 @@ fn nv_rs_gpu_pm_suspend_begin(
         }
         if decision == 0 {
             if action == STANDBY {
-                unsafe { bindings::pci_save_state(gpu.pci.0) };
+                if unsafe { nv_rs_pci_save_state_master_disabled(gpu.pci.0) } != 0 { return Err(EIO) }
             }
             return Ok(());
         }
 
-        // Notify modeset first, then revoke userspace doorbells before
-        // quiescing engines. Avoid MMIO engine teardown on a lost GPU.
+        let diagnostic_locked = unsafe { nv_rs_gpu_owner_trylock_diagnostic_open(gpu.owner.cast()) };
+        if !diagnostic_locked && unsafe { nv_rs_gpu_pm_verify_alive(gpu.state.cast()) } == 0 {
+            unsafe { nv_rs_gpu_pm_suspend_rollback(gpu.state.cast()) };
+            return Err(EBUSY);
+        }
         unsafe {
             nv_rs_modeset_notify_suspend(gpu_id);
-            let lost = nv_rs_gpu_pm_verify_alive(gpu.state.cast()) != 0;
+            let lost = !diagnostic_locked || nv_rs_gpu_pm_verify_alive(gpu.state.cast()) != 0;
             nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
             if lost {
                 bindings::_dev_warn(
@@ -474,27 +654,43 @@ fn nv_rs_gpu_pm_suspend_begin(
                         .as_ptr()
                         .cast(),
                 );
+                let lease = nv_rs_gpu_owner_pci_get(gpu.owner.cast());
+                if !lease.is_null() {
+                    nv_rs_pci_revoke_bus_master_for_suspend(lease);
+                    nv_rs_pci_put(lease);
+                }
+                nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id);
+                if !nv_rs_gpu_owner_runtime_stop_bounded(gpu.owner.cast(), 10000) {
+                    bindings::_dev_warn(gpu.pci.dev(), c"runtime worker did not retire during lost-GPU PM suspend\n".as_ptr().cast());
+                }
             } else {
                 nv_rs_gpu_owner_runtime_stop(gpu.owner.cast());
+                let _ = nv_rs_gpu_pm_suspend_cleanup(gpu_id, false);
+                let lease = nv_rs_gpu_owner_pci_get(gpu.owner.cast());
+                if !lease.is_null() {
+                    nv_rs_pci_advance_suspend_dma_gen(lease);
+                    nv_rs_pci_put(lease);
+                }
             }
+            if diagnostic_locked { nv_rs_gpu_owner_unlock_diagnostic_open(gpu.owner.cast()) };
         }
-        gpu.power_down();
-        Ok(())
+        status(gpu.power_down())
     }
 
     fn suspend_system(dev: *mut bindings::device, action: u32) -> i32 {
         let Some(gpu) = (unsafe { BoundGpu::from_device(dev) }) else {
             return 0;
         };
-        if prepare_system_suspend(&gpu, action).is_err() {
-            unsafe { nv_rs_gpu_pm_suspend_rollback(gpu.state.cast()) };
-            resume_system(&gpu);
-            return EIO;
+        flush_runtime_error(&gpu);
+        if let Err(error) = prepare_system_suspend(&gpu, action) {
+            if error != EBUSY { resume_system(&gpu); }
+            return error;
         }
         0
     }
 
     fn resume_system(gpu: &BoundGpu) -> i32 {
+        flush_runtime_error(gpu);
         let mut gpu_id = 0;
         let mut flags = 0;
         let decision = unsafe { nv_rs_gpu_pm_resume_begin(gpu.state.cast(), &mut flags, &mut gpu_id) };
@@ -505,17 +701,25 @@ fn nv_rs_gpu_pm_suspend_begin(
             return 0;
         }
 
-        let result = gpu.restore_pci().and_then(|()| {
+        let result = gpu.restore_pci(gpu_id).and_then(|was_revoked| {
             unsafe { nv_rs_rmapi_runtime_userd_ready(gpu_id, true) };
-            gpu.restart_runtime(flags)
+            gpu.restart_runtime(flags, was_revoked)?;
+            if was_revoked { unsafe { nv_rs_rmapi_engine_events_later() } };
+            Ok(())
         });
         if let Err(error) = result {
+            let runtime_error = matches!(error, ResumeError::Runtime(_));
             error.log(gpu.pci.dev());
-            unsafe { nv_rs_gpu_pm_resume_finish(gpu.state.cast()) };
+            if runtime_error { gpu.rollback_power(true) };
+            unsafe { nv_rs_gpu_pm_resume_fail(gpu.state.cast()) };
+            if unsafe { nv_rs_gpu_pm_quarantine_state(gpu_id) } != QUARANTINE_PERMANENT {
+                reconcile_runtime_status(gpu.pci.dev(), true);
+            }
             return EIO;
         }
         unsafe {
             nv_rs_gpu_pm_resume_finish(gpu.state.cast());
+            reconcile_runtime_status(gpu.pci.dev(), false);
             nv_rs_modeset_notify_resume(gpu_id);
         }
         0
@@ -543,17 +747,37 @@ fn nv_rs_gpu_pm_suspend_begin(
         let Some(gpu) = (unsafe { BoundGpu::from_device(dev) }) else {
             return 0;
         };
+        if !unsafe { nv_rs_gpu_owner_trylock_diagnostic_open(gpu.owner.cast()) } { return EBUSY; }
         let decision = unsafe { nv_rs_gpu_pm_runtime_suspend(gpu.state.cast(), gpu.runtime_active()) };
-        match decision {
+        let result = match decision {
             EAGAIN => EAGAIN,
             ..=-1 => EIO,
             1 => {
-                unsafe { nv_rs_gpu_owner_runtime_stop(gpu.owner.cast()) };
-                gpu.power_down();
-                0
+                let gpu_id = gpu.gpu_id();
+                let lost = unsafe { nv_rs_gpu_pm_verify_alive(gpu.state.cast()) } != 0;
+                unsafe {
+                    if lost {
+                        nv_rs_rmapi_revoke_runtime_userd(gpu_id, true);
+                        let lease = nv_rs_gpu_owner_pci_get(gpu.owner.cast());
+                        if !lease.is_null() { nv_rs_pci_revoke_bus_master_for_suspend(lease); nv_rs_pci_put(lease) };
+                        nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id);
+                        let _ = nv_rs_gpu_owner_runtime_stop_bounded(gpu.owner.cast(), 10000);
+                    } else {
+                        nv_rs_gpu_owner_runtime_stop(gpu.owner.cast());
+                        let _ = nv_rs_gpu_pm_suspend_cleanup(gpu_id, false);
+                        let lease = nv_rs_gpu_owner_pci_get(gpu.owner.cast());
+                        if !lease.is_null() { nv_rs_pci_advance_suspend_dma_gen(lease); nv_rs_pci_put(lease) };
+                    }
+                }
+                gpu.power_down()
             }
             _ => 0,
+        };
+        unsafe { nv_rs_gpu_owner_unlock_diagnostic_open(gpu.owner.cast()) };
+        if decision == 1 && result != 0 {
+            return if unsafe { runtime_resume(dev) } == 0 { EBUSY } else { EIO };
         }
+        result
     }
 
     unsafe extern "C" fn runtime_resume(dev: *mut bindings::device) -> i32 {
@@ -561,22 +785,45 @@ fn nv_rs_gpu_pm_suspend_begin(
             return 0;
         };
         let mut flags = 0;
-        let decision = unsafe { nv_rs_gpu_pm_runtime_resume(gpu.state.cast(), &mut flags) };
+        let gpu_id = gpu.gpu_id();
+        if unsafe { nv_rs_gpu_pm_quarantine_state(gpu_id) } == QUARANTINE_PERMANENT {
+            unsafe { nv_rs_gpu_pm_retry_retained_cleanup(gpu_id) };
+            gpu.rollback_power(false);
+            return EIO;
+        }
+        let decision = unsafe { nv_rs_gpu_pm_runtime_resume_begin(gpu.state.cast(), &mut flags) };
         if decision < 0 {
             return EIO;
         }
-        if decision == 1
-            && gpu
-                .restore_pci()
-                .and_then(|()| gpu.restart_runtime(flags))
-                .is_err()
-        {
-            return EIO;
+        if decision == 1 {
+            let result = gpu.restore_pci(gpu_id).and_then(|was_revoked| {
+                if was_revoked || flags & FROM_SYSTEM != 0 {
+                    unsafe { nv_rs_rmapi_runtime_userd_ready(gpu_id, true) };
+                }
+                gpu.restart_runtime(flags, was_revoked)?;
+                if was_revoked { unsafe { nv_rs_rmapi_engine_events_later() } };
+                Ok(())
+            });
+            if let Err(error) = result {
+                let runtime_error = matches!(error, ResumeError::Runtime(_));
+                error.log(gpu.pci.dev());
+                if runtime_error { gpu.rollback_power(true) };
+                schedule_runtime_error(&gpu, gpu_id);
+                return EIO;
+            }
+            unsafe { nv_rs_gpu_pm_runtime_resume_finish(gpu.state.cast()) };
+            if flags & FROM_SYSTEM != 0 { unsafe { nv_rs_modeset_notify_resume(gpu_id) } };
         }
         0
     }
 
+    unsafe extern "C" fn prepare(dev: *mut bindings::device) -> i32 {
+        let Some(gpu) = (unsafe { BoundGpu::from_device(dev) }) else { return 1; };
+        if unsafe { nv_rs_gpu_pm_has_resume_failed(gpu.state.cast()) || nv_rs_gpu_pm_is_suspended(gpu.state.cast()) } { 0 } else { 1 }
+    }
+
     pub(super) static PM_OPS: bindings::dev_pm_ops = bindings::dev_pm_ops {
+        prepare: Some(prepare),
         suspend: Some(suspend),
         resume: Some(resume),
         freeze: Some(freeze),
@@ -619,6 +866,16 @@ unsafe extern "C" fn aer_error_detected(
         bindings::pci_clear_master(pdev);
         if !owner.is_null() {
             nv_rs_gpu_owner_set_aer_recovering(owner.cast(), true);
+            if nv_rs_gpu_owner_trylock_diagnostic_open(owner.cast()) {
+                nv_rs_gpu_owner_unlock_diagnostic_open(owner.cast());
+            } else {
+                let lease = nv_rs_gpu_owner_pci_get(owner.cast());
+                if !lease.is_null() {
+                    nv_rs_pci_revoke_bus_master_for_suspend(lease);
+                    nv_rs_pci_put(lease);
+                }
+                nv_rs_gpu_pm_mark_suspend_teardown_skipped(dev.gpu_id());
+            }
             worker_stopped = nv_rs_gpu_owner_runtime_stop_bounded(owner.cast(), 10000);
         }
         bindings::pci_clear_master(pdev);
@@ -630,11 +887,86 @@ unsafe extern "C" fn aer_error_detected(
     }
 }
 
-unsafe extern "C" fn aer_slot_reset(pdev: *mut bindings::pci_dev) -> bindings::pci_ers_result_t {
-    if unsafe { bindings::pci_enable_device_mem(pdev) } != 0 {
-        return bindings::pci_ers_result_PCI_ERS_RESULT_DISCONNECT;
+fn wait_aer_boot(gpu_id: u32) -> bool {
+    let queue = AER_BOOT_WAIT.0.get();
+    let mut entry = MaybeUninit::<bindings::wait_queue_entry>::uninit();
+    let entry = entry.as_mut_ptr();
+    let mut remaining = unsafe { bindings::__msecs_to_jiffies(10000) } as kernel::ffi::c_long;
+    unsafe {
+        bindings::init_wait_entry(entry, 0);
+        loop {
+            bindings::prepare_to_wait_event(queue, entry, bindings::TASK_UNINTERRUPTIBLE as i32);
+            if nv_rs_gpu_pm_quarantine_state(gpu_id) != 3 || remaining == 0 { break; }
+            remaining = bindings::schedule_timeout(remaining);
+        }
+        bindings::finish_wait(queue, entry);
+        nv_rs_gpu_pm_quarantine_state(gpu_id) != 3
     }
-    unsafe { bindings::pci_set_master(pdev) };
+}
+
+unsafe extern "C" fn aer_slot_reset(pdev: *mut bindings::pci_dev) -> bindings::pci_ers_result_t {
+    let dev = Device(pdev);
+    let owner = dev.owner();
+    let disconnect = bindings::pci_ers_result_PCI_ERS_RESULT_DISCONNECT;
+    if owner.is_null() || !unsafe { nv_rs_gpu_owner_wait_diagnostic_open(owner.cast(), 10000) } {
+        unsafe { bindings::pci_clear_master(pdev) };
+        return disconnect;
+    }
+    let gpu_id = dev.gpu_id();
+    let mut quarantine = unsafe { nv_rs_gpu_pm_quarantine_state(gpu_id) };
+    if quarantine == 3 {
+        unsafe { bindings::pci_clear_master(pdev) };
+        if !wait_aer_boot(gpu_id) { return disconnect; }
+        quarantine = unsafe { nv_rs_gpu_pm_quarantine_state(gpu_id) };
+    }
+    if quarantine == 2 {
+        unsafe { bindings::pci_clear_master(pdev) };
+        let mut command = 0u16;
+        if unsafe { bindings::pci_read_config_word(pdev, bindings::PCI_COMMAND as i32, &mut command) } != 0
+            || command == u16::MAX || command & bindings::PCI_COMMAND_MASTER as u16 != 0 {
+            return disconnect;
+        }
+        unsafe { nv_rs_gpu_pm_retry_retained_cleanup(gpu_id) };
+        return disconnect;
+    }
+    if unsafe { bindings::pci_enable_device_mem(pdev) } != 0 {
+        unsafe { bindings::pci_clear_master(pdev) };
+        return disconnect;
+    }
+    unsafe { bindings::pci_clear_master(pdev) };
+    if unsafe { nv_rs_gpu_pm_quarantine_state(gpu_id) } != 0 {
+        unsafe { bindings::pci_disable_device(pdev) };
+        return disconnect;
+    }
+    let gpu = unsafe { nv_rs_gpu_owner_state(owner.cast()) };
+    if unsafe { nv_rs_gpu_pm_verify_alive(gpu.cast()) } != 0 {
+        unsafe { bindings::pci_clear_master(pdev); bindings::pci_disable_device(pdev) };
+        return disconnect;
+    }
+    let lease = unsafe { nv_rs_gpu_owner_pci_get(owner.cast()) };
+    if lease.is_null() {
+        unsafe { bindings::pci_clear_master(pdev); bindings::pci_disable_device(pdev) };
+        return disconnect;
+    }
+    let revoked = unsafe { nv_rs_pci_is_suspend_dma_revoked(lease) };
+    if revoked && (!unsafe { nv_rs_gpu_owner_runtime_stop_bounded(owner.cast(), 0) }
+        || unsafe { nv_rs_gpu_pm_quarantine_state(gpu_id) } != 0) {
+        unsafe { nv_rs_pci_put(lease); bindings::pci_clear_master(pdev); bindings::pci_disable_device(pdev) };
+        return disconnect;
+    }
+    let was_revoked = if revoked { unsafe { nv_rs_pci_clear_suspend_dma_revoked(lease) } } else { false };
+    let error = unsafe { nv_rs_pci_bus_master(lease, true) };
+    if error != 0 {
+        unsafe {
+            if was_revoked { nv_rs_pci_revoke_bus_master_for_suspend(lease) };
+            nv_rs_pci_put(lease);
+            bindings::pci_clear_master(pdev);
+            bindings::pci_disable_device(pdev);
+        }
+        return disconnect;
+    }
+    unsafe { nv_rs_pci_put(lease) };
+    if was_revoked { unsafe { nv_rs_rmapi_engine_events_later() } };
     bindings::pci_ers_result_PCI_ERS_RESULT_RECOVERED
 }
 
@@ -697,6 +1029,13 @@ unsafe extern "C" {
 
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_pci_driver_register() -> i32 {
+    unsafe {
+        bindings::__init_waitqueue_head(
+            AER_BOOT_WAIT.0.get(),
+            c"nv_rs_aer_boot_wait".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
+    }
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     unsafe { nv_rs_pci_init_retained() };
     let rc = unsafe { nv_rs_gpu_owner_queue_init() };
@@ -781,7 +1120,6 @@ unsafe extern "C" {
     fn nv_rs_gpu_owner_queue_destroy();
     fn nv_rs_gpu_owner_register_open(owner: *mut c_void) -> i32;
     fn nv_rs_gpu_owner_state(owner: *mut c_void) -> *mut c_void;
-    fn nv_rs_pci_gpu_id(lease: *mut c_void) -> u32;
     fn nv_rs_pci_pm_resume_leave(lease: *mut c_void);
     fn nv_rs_pci_put(lease: *mut c_void);
     fn nv_rs_gpu_owner_create(

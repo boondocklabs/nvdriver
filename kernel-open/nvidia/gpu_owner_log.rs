@@ -2,7 +2,26 @@
 
 //! GPU owner telemetry messages.
 
+use core::ffi::c_void;
 use kernel::bindings;
+
+unsafe extern "C" {
+    fn nv_rs_pci_device(pci: *mut c_void) -> *mut c_void;
+}
+
+#[no_mangle]
+pub(crate) extern "C" fn nv_rs_gsp_falcon_stop_error(pci: *mut c_void, status: u32) {
+    let dev = unsafe { nv_rs_pci_device(pci) };
+    if !dev.is_null() {
+        unsafe {
+            bindings::_dev_err(
+                dev.cast(),
+                c"GSP Falcon stop failed (NvStatus 0x%08x)\n".as_ptr().cast(),
+                status,
+            );
+        }
+    }
+}
 
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_hbm_clock_log(

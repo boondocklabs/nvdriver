@@ -93,6 +93,7 @@ def direct_driver_symbols(root: Path) -> dict[str, str]:
         "gpu.rs": "gpu",
         "uvm_node.rs": "uvm_node",
         "gsp_route.rs": "gsp_route",
+        "gsp_bringup.rs": "gsp_bringup",
         "modeset_ffi.rs": "modeset_ffi",
         "adapter_start.rs": "adapter_start",
         "gpu_registry.rs": "gpu_registry",
@@ -162,6 +163,19 @@ def rewrite(source: Path, group: str, root: Path, native: dict[str, str], driver
             text = direct_import(text, symbol, f"hwmon_impl::{symbol}")
     for name in ("nv_rs_core", "nv_rs_abi"):
         text = re.sub(rf"(?<!crate::)\b{name}::", f"crate::{name}::", text)
+    # A symbol declared in both the native ABI block and the standalone FFI
+    # section can be discovered twice while rewriting a unified module.
+    seen_imports: set[str] = set()
+    lines: list[str] = []
+    for line in text.splitlines(keepends=True):
+        if line.startswith("use crate::"):
+            if line in seen_imports:
+                if lines and lines[-1].lstrip().startswith("#[cfg("):
+                    lines.pop()
+                continue
+            seen_imports.add(line)
+        lines.append(line)
+    text = "".join(lines)
     if re.search(r"(?m)^[ \t]*fn nv_rs_\w+\s*\(", text):
         raise ValueError(f"unresolved Rust-to-Rust FFI declaration in {source}")
     return text

@@ -138,6 +138,7 @@ pub(crate) mod bindings {
     pub const EPERM: u32 = 1;
     pub const ENOENT: u32 = 2;
     pub const EIO: u32 = 5;
+    pub const EACCES: u32 = 13;
     pub const ENXIO: u32 = 6;
     pub const EAGAIN: u32 = 11;
     pub const ENOMEM: u32 = 12;
@@ -228,6 +229,9 @@ pub(crate) mod bindings {
         pub region: bool,
         pub mappings: u32,
         pub master: bool,
+        pub master_clears: u32,
+        pub saved_config_space: [u32; 16],
+        pub state_saved: bool,
         pub pending: bool,
         pub command_error: i32,
         pub status_error: i32,
@@ -235,6 +239,10 @@ pub(crate) mod bindings {
     }
 
     impl pci_dev {
+        pub fn set_state_saved(&mut self, value: u32) {
+            self.state_saved = value != 0;
+        }
+
         pub fn new() -> Box<Self> {
             let mut p = Box::new(Self {
                 driver: &OWN,
@@ -255,6 +263,9 @@ pub(crate) mod bindings {
                 region: false,
                 mappings: 0,
                 master: false,
+                master_clears: 0,
+                saved_config_space: [0; 16],
+                state_saved: false,
                 pending: false,
                 command_error: 0,
                 status_error: 0,
@@ -469,7 +480,16 @@ pub(crate) mod bindings {
         unsafe { (*p).master = true };
     }
     pub unsafe fn pci_clear_master(p: *mut pci_dev) {
-        unsafe { (*p).master = false };
+        unsafe { (*p).master = false; (*p).master_clears += 1 };
+    }
+    pub unsafe fn __udelay(_: u64) {}
+    pub unsafe fn pci_save_state(p: *mut pci_dev) -> i32 {
+        unsafe {
+            (*p).saved_config_space[PCI_COMMAND as usize / 4] =
+                if (*p).master { PCI_COMMAND_MASTER } else { 0 };
+            (*p).state_saved = true;
+        }
+        0
     }
     pub unsafe fn pci_read_config_word(p: *mut pci_dev, reg: i32, out: *mut u16) -> i32 {
         assert_eq!(reg, PCI_COMMAND as i32);
@@ -596,6 +616,12 @@ inspect!(nv_rs_fixture_no_access, bool, s =>
     s.reads == 0 && s.writes == 0 && s.target.clean() && !s.target.master &&
         ptr::eq(s.target.driver, &bindings::OTHER));
 inspect!(nv_rs_fixture_config_reads, u32, s => s.config_reads);
+inspect!(nv_rs_fixture_bus_master_enabled, bool, s => s.owner.master);
+inspect!(nv_rs_fixture_bus_master_clears, u32, s => s.owner.master_clears);
+
+pub(crate) unsafe fn nv_rs_fixture_command_read_error(error: i32) {
+    model(|s| s.owner.command_error = error);
+}
 inspect!(nv_rs_fixture_pending, u32, s => s.mmio[0x9100 / 4]);
 inspect!(nv_rs_fixture_alarm, u32, s => s.mmio[0x9420 / 4]);
 inspect!(nv_rs_fixture_countdown, u32, s => s.mmio[0x9428 / 4]);

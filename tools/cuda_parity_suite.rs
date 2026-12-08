@@ -4373,12 +4373,14 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
     // 1af (v19): Real unmodified NVRTC (runtime CUDA C++ -> PTX -> active SM execution)
     let mut nvrtc_ok: c_int = 0;
     let mut nvrtc_digest: u32 = 0;
+    let mut nvrtc_from_so13 = false;
     let mut nvrtc: *mut c_void = dlopen(c"libnvrtc.so.11.2".as_ptr(), RTLD_NOW);
     if nvrtc.is_null() {
         nvrtc = dlopen(c"libnvrtc.so.12".as_ptr(), RTLD_NOW);
     }
     if nvrtc.is_null() {
         nvrtc = dlopen(c"libnvrtc.so.13".as_ptr(), RTLD_NOW);
+        nvrtc_from_so13 = !nvrtc.is_null();
     }
     if !nvrtc.is_null() {
         let nvrtcCreateProgram: unsafe extern "C" fn(
@@ -4405,7 +4407,11 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
         let cuda_arch: *const c_char = (getenv(c"NV_RS_CUDA_ARCH".as_ptr())) as *const c_char;
         let mut arch_opt: [c_char; 64] = [0; 64];
         let mut device_arch: [c_char; 24] = [0; 24];
-        snprintf(device_arch.as_mut_ptr(), device_arch.len(), c"compute_%d%d".as_ptr(), cc_major, cc_minor);
+        if cc_major < 7 {
+            snprintf(device_arch.as_mut_ptr(), device_arch.len(), c"compute_%d%d".as_ptr(), cc_major, cc_minor);
+        } else {
+            device_arch[..11].copy_from_slice(if nvrtc_from_so13 { b"compute_75\0" } else { b"compute_70\0" }.map(|byte| byte as c_char).as_slice());
+        }
         snprintf(
             ptr::addr_of_mut!(arch_opt) as *mut c_char,
             mem::size_of::<[c_char; 64]>(),
@@ -4418,44 +4424,41 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
         );
         let mut opts: [*const c_char; 1] =
             [ptr::addr_of_mut!(arch_opt) as *mut c_char as *const c_char];
-        check!(
-            nvrtcCreateProgram(
+        let mut ptx: *mut c_char = ptr::null_mut();
+        let mut nmod: CUmodule = ptr::null_mut();
+        let mut nfn: CUfunction = ptr::null_mut();
+        'nvrtc_setup: {
+        let mut nr = nvrtcCreateProgram(
                 ptr::addr_of_mut!(prog),
                 src,
                 c"saxpy.cu".as_ptr(),
                 0,
                 ptr::null(),
                 ptr::null()
-            ),
-            c"nvrtcCreateProgram(&prog, src, \"saxpy.cu\", 0, NULL, NULL)".as_ptr()
-        );
-        check!(
-            nvrtcCompileProgram(
+            );
+        if nr != 0 { fprintf(stderr, c"FAIL nvrtcCreateProgram: status=%d\n".as_ptr(), nr); break 'nvrtc_setup; }
+        nr = nvrtcCompileProgram(
                 prog,
                 1,
                 ptr::addr_of_mut!(opts) as *mut *const c_char as *const *const c_char
-            ),
-            c"nvrtcCompileProgram(prog, 1, opts)".as_ptr()
-        );
+            );
+        if nr != 0 { fprintf(stderr, c"FAIL nvrtcCompileProgram: status=%d\n".as_ptr(), nr); break 'nvrtc_setup; }
         let mut ptx_sz: usize = 0;
-        check!(
-            nvrtcGetPTXSize(prog, ptr::addr_of_mut!(ptx_sz)),
-            c"nvrtcGetPTXSize(prog, &ptx_sz)".as_ptr()
-        );
-        let ptx: *mut c_char = (must_malloc(ptx_sz + 1)) as *mut c_char;
-        check!(nvrtcGetPTX(prog, ptx), c"nvrtcGetPTX(prog, ptx)".as_ptr());
+        nr = nvrtcGetPTXSize(prog, ptr::addr_of_mut!(ptx_sz));
+        if nr != 0 { fprintf(stderr, c"FAIL nvrtcGetPTXSize: status=%d\n".as_ptr(), nr); break 'nvrtc_setup; }
+        ptx = must_malloc(ptx_sz + 1).cast();
+        nr = nvrtcGetPTX(prog, ptx);
+        if nr != 0 { fprintf(stderr, c"FAIL nvrtcGetPTX: status=%d\n".as_ptr(), nr); break 'nvrtc_setup; }
         *(ptx).add(ptx_sz) = 0 as c_char;
         check!(
             nvrtcDestroyProgram(ptr::addr_of_mut!(prog)),
             c"nvrtcDestroyProgram(&prog)".as_ptr()
         );
-        let mut nmod: CUmodule = ptr::null_mut();
-        let mut nfn: CUfunction = ptr::null_mut();
-        check!(
-            cuModuleLoadData(ptr::addr_of_mut!(nmod), ptx as *const c_void),
-            c"cuModuleLoadData(&nmod, ptx)".as_ptr()
-        );
+        prog = ptr::null_mut();
+        nr = cuModuleLoadData(ptr::addr_of_mut!(nmod), ptx as *const c_void);
+        if nr != 0 { fprintf(stderr, c"FAIL cuModuleLoadData: status=%d\n".as_ptr(), nr); break 'nvrtc_setup; }
         free(ptx as *mut c_void);
+        ptx = ptr::null_mut();
         check!(
             cuModuleGetFunction(ptr::addr_of_mut!(nfn), nmod, c"saxpy_k".as_ptr()),
             c"cuModuleGetFunction(&nfn, nmod, \"saxpy_k\")".as_ptr()
@@ -4556,6 +4559,9 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
         check!(cuMemFree(dy), c"cuMemFree(dy)".as_ptr());
         check!(cuMemFree(dx), c"cuMemFree(dx)".as_ptr());
         check!(cuModuleUnload(nmod), c"cuModuleUnload(nmod)".as_ptr());
+        }
+        if !prog.is_null() { let _ = nvrtcDestroyProgram(ptr::addr_of_mut!(prog)); }
+        free(ptx.cast());
     }
     // 1ag (v19): Real unmodified libcusparse.so.11 (64x64 CSR tridiagonal SpMV)
     let mut cusparse_ok: c_int = 0;

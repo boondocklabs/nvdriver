@@ -396,6 +396,45 @@ fn retains_removed_dma_until_drained_and_preserves_replacement_driver_state() {
 }
 
 #[test]
+fn retained_quiesce_failure_blocks_rebind_until_dma_drain() {
+    let _fixture = host::start();
+    let mut p = pci_dev::new();
+    p.pcie_cap = 1;
+    let raw = open(&mut p).unwrap();
+    unsafe {
+        assert!(nv_rs_pci_get(raw)); // The quarantined DMA context keeps this lease.
+        p.pending = true;
+        assert_eq!(nv_rs_pci_quiesce_retained_dma(raw), -(bindings::ETIMEDOUT as i32));
+        assert_eq!(model(|s| s.module_refs), 1);
+        nv_rs_pci_mark_removed(raw);
+        nv_rs_pci_put(raw); // The driver releases its reference on unbind.
+        assert_eq!(open(&mut p), Err(-(bindings::ETIMEDOUT as i32)));
+        p.driver = ptr::null();
+        assert_eq!(nv_rs_pci_quiesce_retained_dma(raw), -(bindings::ETIMEDOUT as i32));
+        p.pending = false;
+        assert_eq!(nv_rs_pci_quiesce_retained_dma(raw), 0);
+        nv_rs_pci_put(raw);
+    }
+    assert_clean(&p);
+}
+
+#[test]
+fn saved_pci_state_never_contains_bus_master() {
+    let _fixture = host::start();
+    let mut p = pci_dev::new();
+    unsafe {
+        bindings::pci_set_master(p.raw().cast());
+        assert_eq!(nv_rs_pci_save_state_master_disabled(p.raw().cast()), EIO);
+        assert!(!p.state_saved);
+        bindings::pci_clear_master(p.raw().cast());
+        assert_eq!(nv_rs_pci_save_state_master_disabled(p.raw().cast()), 0);
+        assert!(p.state_saved);
+        assert_eq!(p.saved_config_space[bindings::PCI_COMMAND as usize / 4] & bindings::PCI_COMMAND_MASTER, 0);
+    }
+    assert_clean(&p);
+}
+
+#[test]
 fn rebinding_probe_drains_under_its_device_lock_without_claiming_old_bars() {
     let _fixture = host::start();
     let mut p = pci_dev::new();

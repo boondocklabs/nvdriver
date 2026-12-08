@@ -198,9 +198,9 @@ impl Owner {
         }
     }
 
-    fn quiesce(&self) -> i32 {
+    fn quiesce(&self, hardware_live: bool) -> i32 {
         let guard = self.lock();
-        if self.armed.load(Ordering::Relaxed) && !self.removed() {
+        if hardware_live && self.armed.load(Ordering::Relaxed) && !self.removed() {
             // An armed owner was bound under the transition lock.
             let callback = unsafe { (*self.bound.get()).unwrap_unchecked() };
             let error = unsafe { (callback.mask)(callback.context) };
@@ -664,7 +664,7 @@ pub unsafe extern "C" fn nv_rs_irq_arm(owner: *mut c_void) -> i32 {
 /// A non-null owner must be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_irq_quiesce(owner: *mut c_void) -> i32 {
-    unsafe { owner.cast::<Owner>().as_ref() }.map_or(-(bindings::EINVAL as i32), Owner::quiesce)
+    unsafe { owner.cast::<Owner>().as_ref() }.map_or(-(bindings::EINVAL as i32), |owner| owner.quiesce(true))
 }
 
 /// Close a quiesced owner, or retain it if masking failed.
@@ -684,11 +684,25 @@ pub unsafe extern "C" fn nv_rs_irq_close_notify(
     owner: *mut c_void,
     retire: Option<extern "C" fn(*mut c_void)>,
 ) -> i32 {
+    unsafe { close_with_mode(owner, true, retire) }
+}
+
+/// Retire a lost device without MMIO masking, after synchronizing its IRQ handlers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_irq_close_lost(owner: *mut c_void) -> i32 {
+    unsafe { close_with_mode(owner, false, None) }
+}
+
+unsafe fn close_with_mode(
+    owner: *mut c_void,
+    hardware_live: bool,
+    retire: Option<extern "C" fn(*mut c_void)>,
+) -> i32 {
     let owner = owner.cast::<Owner>();
     if owner.is_null() {
         return -(bindings::EINVAL as i32);
     }
-    let result = unsafe { nv_rs_irq_quiesce(owner.cast()) };
+    let result = unsafe { (*owner).quiesce(hardware_live) };
     if result != 0 {
         // Failed masking can leave callbacks live. A runtime worker does
         // not pin the module for itself, so acquire a pin for the retained

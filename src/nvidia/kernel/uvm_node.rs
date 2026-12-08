@@ -24,14 +24,27 @@ unsafe extern "C" {
         dev_ptr: *mut c_void,
         dma_out: *mut u64,
         cpu_out: *mut *mut c_void,
+        coherent_out: *mut bool,
     ) -> i32;
-    fn nv_rs_uvm_free_pt_page_for_dev(dev_ptr: *mut c_void, cpu_ptr: *mut c_void, dma_addr: u64);
+    fn nv_rs_uvm_free_pt_page_for_dev(
+        dev_ptr: *mut c_void,
+        cpu_ptr: *mut c_void,
+        dma_addr: u64,
+        coherent: bool,
+    );
     fn nv_rs_uvm_alloc_pt_page(phys_out: *mut u64, cpu_out: *mut *mut c_void) -> i32;
     fn nv_rs_uvm_free_pt_page(cpu_ptr: *mut c_void);
     fn nv_rs_uvm_cpu_to_dma(gpu_id: u32, cpu_ptr: *mut c_void) -> u64;
     fn nv_rs_uvm_fault_poll_start();
     fn nv_rs_uvm_schedule_deferred_drain();
-    fn nv_rs_uvm_write64(cpu_ptr: *mut c_void, offset: u32, val: u64);
+    fn nv_rs_uvm_write64_for_dev(
+        dev_ptr: *mut c_void,
+        cpu_ptr: *mut c_void,
+        dma_addr: u64,
+        coherent: bool,
+        offset: u32,
+        val: u64,
+    );
     fn nv_rs_uvm_write32(cpu_ptr: *mut c_void, offset: u32, val: u32);
     fn nv_rs_uvm_insert_page(vma: *mut c_void, addr: u64, cpu_ptr: *mut c_void) -> i32;
     fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
@@ -79,6 +92,7 @@ struct PtPage {
     /// page table (level 4): stock keeps no `entries[]` at the PTE depth either (:528-529).
     children: *mut u32,
     level: u8,
+    coherent: bool,
 }
 
 /// Frees a directory's child array ([`PtPage::children`]); null is a no-op.
@@ -159,16 +173,17 @@ impl SysmemPageTree {
         };
         #[cfg(nv_rs_edu_guest)]
         let video_phys: Option<u64> = None;
-        let (phys, cpu, video) = if let Some(phys) = video_phys {
-            (phys, ptr::null_mut(), true)
+        let (phys, cpu, video, coherent) = if let Some(phys) = video_phys {
+            (phys, ptr::null_mut(), true, false)
         } else {
             let mut phys = 0u64;
             let mut cpu: *mut c_void = ptr::null_mut();
-            if unsafe { nv_rs_uvm_alloc_pt_page_for_dev(self.dev, &mut phys, &mut cpu) } != 0 {
+            let mut coherent = false;
+            if unsafe { nv_rs_uvm_alloc_pt_page_for_dev(self.dev, &mut phys, &mut cpu, &mut coherent) } != 0 {
                 free_children(children);
                 return None;
             }
-            (phys, cpu, false)
+            (phys, cpu, false, coherent)
         };
         let Some(idx) = self.pages.push(PtPage {
             phys,
@@ -176,6 +191,7 @@ impl SysmemPageTree {
             video,
             children,
             level,
+            coherent,
         }) else {
             if video {
                 #[cfg(not(nv_rs_edu_guest))]
@@ -183,7 +199,7 @@ impl SysmemPageTree {
                     g.mem.free(phys, PAGE_4K);
                 }
             } else {
-                unsafe { nv_rs_uvm_free_pt_page_for_dev(self.dev, cpu, phys) };
+                unsafe { nv_rs_uvm_free_pt_page_for_dev(self.dev, cpu, phys, coherent) };
             }
             free_children(children);
             return None;
@@ -267,7 +283,7 @@ impl SysmemPageTree {
                 g.mem.uvm_pt_dirty = true;
             }
         } else {
-            unsafe { nv_rs_uvm_write64(p.cpu, offset, value) };
+            unsafe { nv_rs_uvm_write64_for_dev(self.dev, p.cpu, p.phys, p.coherent, offset, value) };
         }
     }
 
@@ -299,7 +315,7 @@ impl SysmemPageTree {
                     g.mem.free(page.phys, PAGE_4K);
                 }
             } else if !page.cpu.is_null() {
-                unsafe { nv_rs_uvm_free_pt_page_for_dev(dev, page.cpu, page.phys) };
+                unsafe { nv_rs_uvm_free_pt_page_for_dev(dev, page.cpu, page.phys, page.coherent) };
             }
             free_children(page.children);
         }
@@ -2203,7 +2219,8 @@ pub extern "C" fn nv_rs_uvm_file_align() -> usize {
 }
 
 /// # Safety
-/// `file` is exclusive writable storage of `nv_rs_uvm_file_size()` bytes.
+/// `file` is exclusive writable storage of `nv_rs_uvm_file_size()` bytes; caller holds
+/// `nv_rs_rmapi_node_lock()` so the process's negotiated RM version can be latched once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_file_init(file: *mut UvmFile) -> i32 {
     unsafe {
@@ -2215,7 +2232,71 @@ pub unsafe extern "C" fn nv_rs_uvm_file_init(file: *mut UvmFile) -> i32 {
         for i in 0..mem::size_of::<UvmFile>() {
             ptr::write_volatile(dst.add(i), ptr::read_volatile(src.add(i)));
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        let pid = {
+            unsafe extern "C" {
+                fn nv_rs_os_tgid() -> u32;
+            }
+            nv_rs_os_tgid()
+        };
+        #[cfg(nv_rs_edu_guest)]
+        let pid = 0u32;
+        if crate::rmapi_node::negotiated_major_for_pid(pid).is_some_and(|m| m >= 615) {
+            (*file).set_r615_uvm_free(true);
+        }
         0
+    }
+}
+
+/// Per-file [`nv_rs_uvm_route_size`] honoring the file's latched `UVM_FREE` layout (#849).
+///
+/// # Safety
+/// `file` was initialized by `nv_rs_uvm_file_init`; `size` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_file_route_size(
+    file: *const UvmFile,
+    command: u32,
+    size: *mut usize,
+) -> i32 {
+    unsafe {
+        if file.is_null() || size.is_null() {
+            return EINVAL;
+        }
+        if command == ioctl::UVM_DEINITIALIZE {
+            ptr::write(size, 0);
+            return 1;
+        }
+        match ioctl::route_for_file((*file).r615_uvm_free(), command) {
+            Some(route) => {
+                ptr::write(size, route.size);
+                0
+            }
+            None => ENOSYS,
+        }
+    }
+}
+
+/// Per-file [`nv_rs_uvm_route_status_offset`] honoring the file's latched `UVM_FREE` layout (#849).
+///
+/// # Safety
+/// `file` was initialized by `nv_rs_uvm_file_init`; `offset` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_file_route_status_offset(
+    file: *const UvmFile,
+    command: u32,
+    offset: *mut usize,
+) -> i32 {
+    unsafe {
+        if file.is_null() || offset.is_null() {
+            return EINVAL;
+        }
+        match ioctl::route_for_file((*file).r615_uvm_free(), command) {
+            Some(route) => {
+                ptr::write(offset, route.status);
+                0
+            }
+            None => ENOSYS,
+        }
     }
 }
 

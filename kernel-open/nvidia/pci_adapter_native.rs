@@ -7,8 +7,10 @@ use core::{
     ffi::c_void,
     mem::size_of,
     ptr,
-    sync::atomic::{AtomicBool, AtomicI32, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering},
 };
+#[cfg(CONFIG_PM)]
+use core::mem::offset_of;
 #[cfg(nv_rs_pci_host)]
 use core::ffi::c_ulong;
 #[cfg(not(nv_rs_pci_host))]
@@ -43,6 +45,7 @@ const ENODEV: i32 = -(bindings::ENODEV as i32);
 const EBUSY: i32 = -(bindings::EBUSY as i32);
 const ENXIO: i32 = -(bindings::ENXIO as i32);
 const EIO: i32 = -(bindings::EIO as i32);
+const EACCES: i32 = -(bindings::EACCES as i32);
 type Status<T = ()> = Result<T, i32>;
 
 struct Lease {
@@ -57,10 +60,24 @@ struct Lease {
     pmu_dmem_irq: Opaque<bindings::raw_spinlock_t>,
     refs: Opaque<bindings::refcount_t>,
     removed: AtomicBool,
+    suspend_dma_revoked: AtomicBool,
     retained: AtomicBool,
     drained: AtomicBool,
     retained_next: UnsafeCell<*mut Lease>,
-    pm_resuming: AtomicI32,
+    pm_resume_task: AtomicPtr<c_void>,
+    pm_resume_rt_task: AtomicPtr<c_void>,
+    #[cfg(CONFIG_PM)]
+    pm_err_work: Opaque<bindings::work_struct>,
+    #[cfg(CONFIG_PM)]
+    pm_err_lock: Opaque<bindings::mutex>,
+    #[cfg(CONFIG_PM)]
+    pm_err_stopping: AtomicBool,
+    #[cfg(CONFIG_PM)]
+    pm_err_seq: AtomicU32,
+    #[cfg(CONFIG_PM)]
+    pm_err_done_seq: AtomicU32,
+    #[cfg(CONFIG_PM)]
+    pm_err_can_retry: UnsafeCell<Option<unsafe extern "C" fn(*mut bindings::pci_dev) -> bool>>,
     state: UnsafeCell<State>,
 }
 
@@ -137,6 +154,7 @@ struct State {
     dma_bits: u32,
     dma_users: u32,
     dma_widen_warned: bool,
+    suspend_dma_gen: u64,
 }
 
 struct Locked<'a>(&'a Lease);
@@ -360,6 +378,12 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_open(pdev: *mut c_void, out: *mut *mut
                 c"nv_rs_pci_access".as_ptr().cast(),
                 static_lock_class!().as_ptr(),
             );
+            #[cfg(CONFIG_PM)]
+            {
+                bindings::__mutex_init(pci.pm_err_lock.get(), c"nv_rs_pci_pm_err".as_ptr().cast(), static_lock_class!().as_ptr());
+                bindings::init_work_with_key(pci.pm_err_work.get(), Some(pm_err_worker), false,
+                    c"nv_rs_pci_pm_err_work".as_ptr().cast(), static_lock_class!().as_ptr());
+            }
             #[cfg(CONFIG_DEBUG_SPINLOCK)]
             {
                 init_raw_lock(
@@ -424,6 +448,8 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_put(raw: *mut c_void) {
         return;
     };
     if unsafe { bindings::refcount_dec_and_test(pci.refs.get()) } {
+        #[cfg(CONFIG_PM)]
+        stop_pm_err_work(pci);
         let retained = pci.retained.load(Ordering::Relaxed);
         unsafe {
             if !retained {
@@ -438,6 +464,8 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_put(raw: *mut c_void) {
             }
             bindings::pci_dev_put(pci.pdev);
             bindings::mutex_destroy(pci.access.get());
+            #[cfg(CONFIG_PM)]
+            bindings::mutex_destroy(pci.pm_err_lock.get());
             bindings::kfree(raw);
             if retained {
                 bindings::module_put(&raw mut bindings::__this_module);
@@ -462,27 +490,168 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_is_removed(raw: *mut c_void) -> bool {
 }
 
 #[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn nv_rs_pci_is_suspended(raw: *mut c_void) -> bool {
+    let Ok(pci) = (unsafe { lease(raw) }) else { return true };
+    if pci.removed() || unsafe { ptr::read_volatile(&raw const (*pci.pdev).current_state) } != 0 { return true; }
+    #[cfg(nv_rs_pci_host)]
+    { unsafe { (*pci.pdev).enables == 0 } }
+    #[cfg(not(nv_rs_pci_host))]
+    { unsafe { AtomicI32::from_ptr(&raw mut (*pci.pdev).enable_cnt.counter).load(Ordering::Acquire) == 0 } }
+}
+
+#[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn nv_rs_pci_mark_removed(raw: *mut c_void) {
     if let Ok(pci) = unsafe { lease(raw) } {
-        let _locked = pci.lock();
-        pci.removed.store(true, Ordering::Release);
-        if pci.retained.load(Ordering::Acquire) {
-            let _ = drain_retained_locked(pci);
+        {
+            let _locked = pci.lock();
+            pci.removed.store(true, Ordering::Release);
+            if pci.retained.load(Ordering::Acquire) {
+                let _ = drain_retained_locked(pci);
+            }
+        }
+        #[cfg(CONFIG_PM)]
+        stop_pm_err_work(pci);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn nv_rs_pci_advance_suspend_dma_gen(raw: *mut c_void) {
+    if let Ok(pci) = unsafe { lease(raw) } {
+        let mut locked = pci.lock();
+        let state = locked.state();
+        state.suspend_dma_gen = state.suspend_dma_gen.wrapping_add(1);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn nv_rs_pci_revoke_bus_master_for_suspend(raw: *mut c_void) {
+    if let Ok(pci) = unsafe { lease(raw) } {
+        let mut locked = pci.lock();
+        let state = locked.state();
+        state.suspend_dma_gen = state.suspend_dma_gen.wrapping_add(1);
+        pci.suspend_dma_revoked.store(true, Ordering::Release);
+        if !pci.removed.load(Ordering::Relaxed) {
+            unsafe { bindings::pci_clear_master(pci.pdev) };
         }
     }
 }
 
 #[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn nv_rs_pci_clear_suspend_dma_revoked(raw: *mut c_void) -> bool {
+    let Ok(pci) = (unsafe { lease(raw) }) else { return false };
+    let mut locked = pci.lock();
+    let was_revoked = pci.suspend_dma_revoked.load(Ordering::Relaxed);
+    let state = locked.state();
+    state.suspend_dma_gen = state.suspend_dma_gen.wrapping_add(1);
+    pci.suspend_dma_revoked.store(false, Ordering::Release);
+    was_revoked
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn nv_rs_pci_is_suspend_dma_revoked(raw: *mut c_void) -> bool {
+    unsafe { lease(raw) }.is_ok_and(|pci| pci.suspend_dma_revoked.load(Ordering::Acquire))
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn nv_rs_pci_suspend_dma_gen(raw: *mut c_void) -> u64 {
+    let Ok(pci) = (unsafe { lease(raw) }) else { return 0 };
+    let mut locked = pci.lock();
+    locked.state().suspend_dma_gen
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn nv_rs_pci_store_u32_release_for_gen(
+    raw: *mut c_void,
+    dst: *mut u32,
+    value: u32,
+    generation: u64,
+) -> i32 {
+    errno((|| {
+        let pci = unsafe { lease(raw) }?;
+        if dst.is_null() { return Err(EINVAL) }
+        let mut locked = pci.lock();
+        locked.alive()?;
+        if pci.suspend_dma_revoked.load(Ordering::Relaxed) { return Err(EIO) }
+        if locked.state().suspend_dma_gen != generation { return Err(-116) }
+        unsafe { AtomicU32::from_ptr(dst).store(value, Ordering::Release) };
+        Ok(())
+    })())
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn nv_rs_pci_store_u32_release_unless_suspend_revoked(
+    raw: *mut c_void,
+    dst: *mut u32,
+    value: u32,
+) -> i32 {
+    errno((|| {
+        let pci = unsafe { lease(raw) }?;
+        if dst.is_null() { return Err(EINVAL) }
+        let locked = pci.lock();
+        locked.alive()?;
+        if pci.suspend_dma_revoked.load(Ordering::Relaxed) { return Err(EIO) }
+        unsafe { AtomicU32::from_ptr(dst).store(value, Ordering::Release) };
+        Ok(())
+    })())
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn nv_rs_pci_call_unless_suspend_revoked(
+    raw: *mut c_void,
+    callback: Option<unsafe extern "C" fn(*mut c_void)>,
+    context: *mut c_void,
+) -> i32 {
+    errno((|| {
+        let pci = unsafe { lease(raw) }?;
+        let locked = pci.lock();
+        locked.alive()?;
+        if pci.suspend_dma_revoked.load(Ordering::Relaxed) { return Err(EIO) }
+        if let Some(callback) = callback { unsafe { callback(context) } }
+        Ok(())
+    })())
+}
+
+#[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn nv_rs_pci_pm_resume_enter(raw: *mut c_void) {
     if let Ok(pci) = unsafe { lease(raw) } {
-        pci.pm_resuming.fetch_add(1, Ordering::Relaxed);
+        pci.pm_resume_rt_task.store(ptr::null_mut(), Ordering::Release);
+        pci.pm_resume_task.store(current_pm_task(), Ordering::Release);
     }
 }
 
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn nv_rs_pci_pm_resume_leave(raw: *mut c_void) {
     if let Ok(pci) = unsafe { lease(raw) } {
-        pci.pm_resuming.fetch_sub(1, Ordering::Relaxed);
+        pci.pm_resume_rt_task.store(ptr::null_mut(), Ordering::Release);
+        pci.pm_resume_task.store(ptr::null_mut(), Ordering::Release);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn nv_rs_pci_is_pm_resume_caller(raw: *mut c_void) -> bool {
+    let Ok(pci) = (unsafe { lease(raw) }) else { return false };
+    let current = current_pm_task();
+    pci.pm_resume_task.load(Ordering::Acquire) == current
+        || pci.pm_resume_rt_task.load(Ordering::Acquire) == current
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn nv_rs_pci_is_pm_resuming_current(raw: *mut c_void) -> bool {
+    let Ok(pci) = (unsafe { lease(raw) }) else { return false };
+    pci.pm_resume_task.load(Ordering::Acquire) == current_pm_task()
+}
+
+fn current_pm_task() -> *mut c_void {
+    #[cfg(nv_rs_pci_host)]
+    { ptr::without_provenance_mut(1) }
+    #[cfg(not(nv_rs_pci_host))]
+    { kernel::task::Task::current_raw().cast() }
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn nv_rs_pci_pm_resume_set_rt_task(raw: *mut c_void, task: *mut c_void) {
+    if let Ok(pci) = unsafe { lease(raw) } {
+        pci.pm_resume_rt_task.store(task, Ordering::Release);
     }
 }
 
@@ -499,6 +668,80 @@ fn put_noidle(pci: &Lease) {
     });
 }
 
+#[cfg(CONFIG_PM)]
+fn pm_err_pending(pci: &Lease) -> bool {
+    !pci.pm_err_stopping.load(Ordering::Acquire)
+        && pci.pm_err_seq.load(Ordering::Acquire) != pci.pm_err_done_seq.load(Ordering::Acquire)
+}
+
+#[cfg(CONFIG_PM)]
+unsafe extern "C" fn pm_err_worker(work: *mut bindings::work_struct) {
+    let pci = unsafe { &*work.cast::<u8>().sub(offset_of!(Lease, pm_err_work)).cast::<Lease>() };
+    let dev = pci.dev();
+    unsafe { bindings::mutex_lock(pci.pm_err_lock.get()) };
+    while !pci.pm_err_stopping.load(Ordering::Acquire) && !pci.removed() {
+        let target = pci.pm_err_seq.load(Ordering::Acquire);
+        if target == pci.pm_err_done_seq.load(Ordering::Acquire) { break; }
+        unsafe {
+            bindings::__pm_runtime_disable(dev, true);
+            let can_retry = *pci.pm_err_can_retry.get();
+            if !pci.pm_err_stopping.load(Ordering::Acquire) && !pci.removed()
+                && can_retry.is_none_or(|callback| callback(pci.pdev)) {
+                let _ = bindings::__pm_runtime_set_status(dev, bindings::rpm_status_RPM_SUSPENDED as u32);
+            }
+            bindings::pm_runtime_enable(dev);
+        }
+        pci.pm_err_done_seq.store(target, Ordering::Release);
+    }
+    unsafe { bindings::mutex_unlock(pci.pm_err_lock.get()) };
+}
+
+#[cfg(CONFIG_PM)]
+fn stop_pm_err_work(pci: &Lease) {
+    unsafe { bindings::mutex_lock(pci.pm_err_lock.get()) };
+    pci.pm_err_stopping.store(true, Ordering::Release);
+    unsafe { bindings::mutex_unlock(pci.pm_err_lock.get()) };
+    unsafe { bindings::cancel_work_sync(pci.pm_err_work.get()) };
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn nv_rs_pci_pm_runtime_err_schedule(
+    raw: *mut c_void,
+    can_retry: Option<unsafe extern "C" fn(*mut bindings::pci_dev) -> bool>,
+) {
+    #[cfg(CONFIG_PM)]
+    if let Ok(pci) = unsafe { lease(raw) } {
+        if pci.pm_err_stopping.load(Ordering::Acquire) || pci.removed() { return; }
+        unsafe { bindings::mutex_lock(pci.pm_err_lock.get()); *pci.pm_err_can_retry.get() = can_retry };
+        pci.pm_err_seq.fetch_add(1, Ordering::AcqRel);
+        unsafe { bindings::mutex_unlock(pci.pm_err_lock.get()) };
+        if !pci.pm_err_stopping.load(Ordering::Acquire) && !pci.removed() {
+            unsafe { bindings::queue_work_on(bindings::wq_misc_consts_WORK_CPU_UNBOUND as i32,
+                bindings::system_wq, pci.pm_err_work.get()) };
+        }
+    }
+    #[cfg(not(CONFIG_PM))]
+    let _ = (raw, can_retry);
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn nv_rs_pci_pm_runtime_err_flush(raw: *mut c_void) {
+    #[cfg(CONFIG_PM)]
+    if let Ok(pci) = unsafe { lease(raw) } {
+        unsafe { bindings::flush_work(pci.pm_err_work.get()) };
+    }
+    #[cfg(not(CONFIG_PM))]
+    let _ = raw;
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn nv_rs_pci_pm_runtime_err_stop(raw: *mut c_void) {
+    #[cfg(CONFIG_PM)]
+    if let Ok(pci) = unsafe { lease(raw) } { stop_pm_err_work(pci); }
+    #[cfg(not(CONFIG_PM))]
+    let _ = raw;
+}
+
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn nv_rs_pci_power_get(raw: *mut c_void) -> i32 {
     errno((|| {
@@ -508,21 +751,43 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_power_get(raw: *mut c_void) -> i32 {
         }
         #[cfg(CONFIG_PM)]
         {
-            let enabled = unsafe {
-                bindings::dev_pm_info::disable_depth_raw(&raw const (*pci.dev()).power) == 0
-            };
-            if enabled && pci.pm_resuming.load(Ordering::Relaxed) == 0 {
-                // pm_runtime_resume_and_get may sleep. Do this outside access.
-                let rc = unsafe {
-                    bindings::__pm_runtime_resume(pci.dev(), bindings::RPM_GET_PUT as i32)
-                };
-                if rc < 0 {
-                    put_noidle(pci);
-                    return Err(rc);
+            if !unsafe { nv_rs_pci_is_pm_resume_caller(raw) } {
+                let mut retried = false;
+                loop {
+                    let seq = pci.pm_err_seq.load(Ordering::Acquire);
+                    if pm_err_pending(pci) {
+                        unsafe { bindings::flush_work(pci.pm_err_work.get()) };
+                    }
+                    let done = pci.pm_err_done_seq.load(Ordering::Acquire);
+                    let enabled = unsafe {
+                        bindings::dev_pm_info::disable_depth_raw(&raw const (*pci.dev()).power) == 0
+                    };
+                    if enabled {
+                        let rc = unsafe { bindings::__pm_runtime_resume(pci.dev(), bindings::RPM_GET_PUT as i32) };
+                        if rc < 0 {
+                            put_noidle(pci);
+                            if !retried && (rc == EACCES || rc == EINVAL)
+                                && (pm_err_pending(pci) || pci.pm_err_seq.load(Ordering::Acquire) != seq) {
+                                retried = true;
+                                continue;
+                            }
+                            return Err(rc);
+                        }
+                    } else {
+                        let recovery = pm_err_pending(pci)
+                            || pci.pm_err_seq.load(Ordering::Acquire) != seq
+                            || pci.pm_err_done_seq.load(Ordering::Acquire) != done;
+                        if recovery {
+                            if retried { return Err(-(bindings::EAGAIN as i32)); }
+                            retried = true;
+                            continue;
+                        }
+                        if pci.pm_err_stopping.load(Ordering::Acquire) { return Err(ENODEV); }
+                        usage_count(pci).fetch_add(1, Ordering::Relaxed);
+                    }
+                    break;
                 }
             } else {
-                // A resume callback already owns the transition. Waiting on
-                // its RPM_RESUMING state from its worker would deadlock.
                 usage_count(pci).fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -674,18 +939,19 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_widen_dma(raw: *mut c_void, bits: u32)
     })())
 }
 
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn nv_rs_pci_bus_master(raw: *mut c_void, enable: bool) -> i32 {
-    errno((|| {
-        let pci = unsafe { lease(raw) }?;
-        let locked = pci.lock();
-        locked.alive()?;
-        unsafe {
+fn bus_master_locked(pci: &Lease, enable: bool) -> Status {
+    if pci.removed() { return Err(ENODEV) }
+    if enable && pci.suspend_dma_revoked.load(Ordering::Relaxed) { return Err(EACCES) }
+    unsafe {
             if enable {
                 bindings::pci_set_master(pci.pdev);
+                let mut command = 0u16;
+                if bindings::pci_read_config_word(pci.pdev, bindings::PCI_COMMAND as i32, &mut command) != 0
+                    || command == u16::MAX || command & bindings::PCI_COMMAND_MASTER as u16 == 0 {
+                    return Err(EIO);
+                }
             } else {
                 bindings::pci_clear_master(pci.pdev);
-                #[cfg(not(nv_rs_pci_host))]
                 {
                     let mut command = 0u16;
                     if bindings::pci_read_config_word(
@@ -714,9 +980,45 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_bus_master(raw: *mut c_void, enable: b
                     }
                 }
             }
-        }
-        Ok(())
+    }
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn nv_rs_pci_bus_master(raw: *mut c_void, enable: bool) -> i32 {
+    errno((|| {
+        let pci = unsafe { lease(raw) }?;
+        let _locked = pci.lock();
+        bus_master_locked(pci, enable)
     })())
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn nv_rs_pci_bus_master_disable_for_gen(raw: *mut c_void, expected_gen: u64) -> i32 {
+    errno((|| {
+        let pci = unsafe { lease(raw) }?;
+        let mut locked = pci.lock();
+        if locked.state().suspend_dma_gen != expected_gen { return Err(-116) }
+        bus_master_locked(pci, false)
+    })())
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn nv_rs_pci_save_state_master_disabled(pdev: *mut bindings::pci_dev) -> i32 {
+    if pdev.is_null() { return EINVAL; }
+    let mut command = 0u16;
+    if unsafe { bindings::pci_read_config_word(pdev, bindings::PCI_COMMAND as i32, &mut command) } != 0
+        || command == u16::MAX || command & bindings::PCI_COMMAND_MASTER as u16 != 0 {
+        return EIO;
+    }
+    let result = unsafe { bindings::pci_save_state(pdev) };
+    if result != 0 { return result; }
+    let saved = unsafe { (*pdev).saved_config_space[bindings::PCI_COMMAND as usize / 4] };
+    if saved & bindings::PCI_COMMAND_MASTER as u32 != 0 {
+        unsafe { (*pdev).set_state_saved(0) };
+        return EIO;
+    }
+    0
 }
 
 #[unsafe(no_mangle)]
@@ -727,6 +1029,23 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_quiesce_dma(raw: *mut c_void) -> i32 {
         locked.alive()?;
         quiesce_dma_locked(pci)
     })())
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn nv_rs_pci_quiesce_retained_dma(raw: *mut c_void) -> i32 {
+    let Ok(pci) = (unsafe { lease(raw) }) else { return EINVAL };
+    let locked = pci.lock();
+    if disconnected(pci.pdev) { return 0; }
+    if pci.removed.load(Ordering::Acquire) {
+        drop(locked);
+        return unsafe { nv_rs_pci_drain_removed_dma(raw) };
+    }
+    let result = quiesce_dma_locked(pci);
+    drop(locked);
+    if result.is_err() {
+        unsafe { nv_rs_pci_retain_devinit_dma(raw) };
+    }
+    errno(result)
 }
 
 fn quiesce_dma_locked(pci: &Lease) -> Status {

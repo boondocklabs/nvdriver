@@ -13,6 +13,7 @@ unsafe extern "C" {
     fn nv_rs_gpu_owner_pci_get(owner: *mut c_void) -> *mut c_void;
     fn nv_rs_pci_widen_dma(lease: *mut c_void, bits: u32) -> i32;
     fn nv_rs_pci_put(lease: *mut c_void);
+    fn nv_rs_pci_is_suspend_dma_revoked(lease: *mut c_void) -> bool;
     fn nv_rs_uvm_dma_bits_for_boot0(boot0: u32) -> u8;
 }
 
@@ -147,6 +148,21 @@ pub(crate) extern "C" fn nv_rs_rmapi_gpu_negotiate_dma(gpu_id: u32, bits: u32) {
             nv_rs_pci_put(lease);
         }
     }
+}
+
+#[no_mangle]
+pub(crate) extern "C" fn nv_rs_rmapi_gpu_is_suspend_dma_revoked(gpu_id: u32) -> bool {
+    let lease = {
+        let guard = DeviceLock::lock();
+        let Some(node) = guard.node(gpu_id) else { return false };
+        let owner = unsafe { (*node).owner };
+        if owner.is_null() { return false }
+        unsafe { nv_rs_gpu_owner_pci_get(owner.cast()) }
+    };
+    if lease.is_null() { return false }
+    let revoked = unsafe { nv_rs_pci_is_suspend_dma_revoked(lease) };
+    unsafe { nv_rs_pci_put(lease) };
+    revoked
 }
 
 #[no_mangle]

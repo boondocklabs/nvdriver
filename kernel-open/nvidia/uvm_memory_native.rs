@@ -16,6 +16,7 @@ const PAGE_SIZE: usize = bindings::PAGE_SIZE as usize;
 const RING_ORDER: u32 = 2;
 const RING_BYTES: usize = PAGE_SIZE << RING_ORDER;
 const RING_ENTRY_BYTES: usize = 32;
+const TO_DEVICE: bindings::dma_data_direction = bindings::dma_data_direction::DMA_TO_DEVICE;
 
 unsafe extern "C" {
     fn nv_rs_rmapi_gpu_device_get(gpu_id: u32) -> *mut c_void;
@@ -83,12 +84,39 @@ pub unsafe extern "C" fn nv_rs_uvm_alloc_pt_page_for_dev(
     dev: *mut c_void,
     dma_out: *mut u64,
     cpu_out: *mut *mut c_void,
+    coherent_out: *mut bool,
 ) -> i32 {
-    if dma_out.is_null() || cpu_out.is_null() {
+    if dma_out.is_null() || cpu_out.is_null() || coherent_out.is_null() {
         return -(bindings::EINVAL as i32);
     }
+    unsafe { coherent_out.write(false) };
     if dev.is_null() {
         return unsafe { nv_rs_uvm_alloc_phys_pages(0, dma_out, cpu_out) };
+    }
+    let device = dev.cast::<bindings::device>();
+    let mask = unsafe { (*device).dma_mask.as_ref().copied().unwrap_or(0) };
+    let bus_limit = unsafe { (*device).bus_dma_limit };
+    let limit = if bus_limit == 0 { mask } else { mask.min(bus_limit) };
+    // A non-null pool may force bounce copies; never stream GPU PTEs through it.
+    if unsafe { (*device).dma_io_tlb_mem.is_null() } && limit > u32::MAX as u64 {
+        let mut phys = 0u64;
+        let mut cpu = ptr::null_mut();
+        let rc = unsafe { nv_rs_uvm_alloc_phys_pages(0, &mut phys, &mut cpu) };
+        if rc != 0 { return rc }
+        if phys.checked_add(PAGE_SIZE as u64 - 1).is_some_and(|end| end <= limit) {
+            let page = crate::uvm_page_native::direct_page(cpu);
+            let dma = unsafe { bindings::dma_map_page_attrs(device, page, 0, PAGE_SIZE, TO_DEVICE, 0) };
+            #[cfg(CONFIG_DMA_API_DEBUG)]
+            unsafe { bindings::debug_dma_mapping_error(device, dma) };
+            if dma != bindings::dma_addr_t::MAX {
+                unsafe {
+                    dma_out.write(dma as u64);
+                    cpu_out.write(cpu);
+                }
+                return 0;
+            }
+        }
+        unsafe { bindings::free_pages(cpu as _, 0) };
     }
     let Some((cpu, dma)) = (unsafe { alloc_coherent(dev, PAGE_SIZE) }) else {
         return -(bindings::ENOMEM as i32);
@@ -96,6 +124,7 @@ pub unsafe extern "C" fn nv_rs_uvm_alloc_pt_page_for_dev(
     unsafe {
         dma_out.write(dma);
         cpu_out.write(cpu);
+        coherent_out.write(true);
     }
     0
 }
@@ -108,8 +137,37 @@ pub unsafe extern "C" fn nv_rs_uvm_free_pt_page_for_dev(
     dev: *mut c_void,
     cpu: *mut c_void,
     dma: u64,
+    coherent: bool,
 ) {
-    unsafe { free_backing(dev, cpu, dma, 0) };
+    if cpu.is_null() { return }
+    if !dev.is_null() && !coherent {
+        unsafe {
+            bindings::dma_unmap_page_attrs(dev.cast(), dma, PAGE_SIZE, TO_DEVICE, 0);
+            bindings::free_pages(cpu as _, 0);
+        }
+    } else {
+        unsafe { free_backing(dev, cpu, dma, 0) };
+    }
+}
+
+/// Publish one GPU page-table word through its coherent or streaming DMA mapping.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_uvm_write64_for_dev(
+    dev: *mut c_void,
+    cpu: *mut c_void,
+    dma: u64,
+    coherent: bool,
+    offset: u32,
+    value: u64,
+) {
+    if cpu.is_null() || offset as usize > PAGE_SIZE - core::mem::size_of::<u64>() { return }
+    if !dev.is_null() && !coherent {
+        unsafe { bindings::__dma_sync_single_for_cpu(dev.cast(), dma + offset as u64, 8, TO_DEVICE) };
+    }
+    unsafe { crate::uvm_page_native::nv_rs_uvm_write64(cpu, offset, value) };
+    if !dev.is_null() && !coherent {
+        unsafe { bindings::__dma_sync_single_for_device(dev.cast(), dma + offset as u64, 8, TO_DEVICE) };
+    }
 }
 
 /// Allocate a zeroed fault ring and transfer its optional device reference.

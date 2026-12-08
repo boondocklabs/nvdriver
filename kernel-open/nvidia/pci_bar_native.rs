@@ -224,6 +224,23 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_write32(raw: *mut c_void, offset: u64,
 }
 
 #[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn nv_rs_pci_write32_unless_suspend_revoked(
+    raw: *mut c_void,
+    offset: u64,
+    value: u32,
+) -> i32 {
+    errno((|| {
+        let pci = unsafe { lease(raw) }?;
+        let access = Access32::Write(value);
+        access.validate(offset)?;
+        let locked = pci.lock();
+        locked.alive()?;
+        if pci.suspend_dma_revoked.load(Ordering::Relaxed) { return Err(EIO) }
+        access.run(pci.bar0, offset)
+    })())
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_pci_flush32(raw: *mut c_void, offset: u64, out: *mut u32) -> i32 {
     // The caller chooses a readback register with safe hardware semantics.
     unsafe { nv_rs_pci_read32(raw, offset, out) }

@@ -76,7 +76,7 @@ unsafe extern "C" {
     fn nv_rs_modeset_register_gpu(gpu: u32, domain: u32, bus: u8, slot: u8, function: u8, dev: *mut c_void) -> bool;
     fn nv_rs_modeset_unregister_gpu(gpu: u32) -> bool;
     fn nv_rs_rmapi_revoke_gpu_userd(minor: i32, generation: u32);
-    fn nv_rs_gpu_owner_runtime_join(owner: *mut c_void);
+    fn nv_rs_gpu_owner_runtime_join(owner: *mut c_void) -> i32;
     fn nv_rs_rmapi_allocs_unmap_dev(device: *mut b::device);
     fn nv_rs_uvm_unmap_gpu_dev(device: *mut b::device);
     fn nv_rs_rmapi_rc_recover_fault(gpu: u32, instance: u64, xid: u32, channel: *mut u32, tsg: *mut u32, diag: *mut u32) -> u32;
@@ -389,7 +389,7 @@ impl Retiring {
         }
     }
 
-    unsafe fn join_runtime(&self) {
+    unsafe fn join_runtime(&self, device: *mut b::device) {
         super::rmapi_platform_mmap::revoke(self.minor, self.generation);
         unsafe {
             nv_rs_rmapi_revoke_gpu_userd(self.minor as i32, self.generation);
@@ -405,7 +405,10 @@ impl Retiring {
             }
             b::finish_wait(queue, entry.as_mut_ptr());
             if !self.owner.is_null() {
-                nv_rs_gpu_owner_runtime_join(self.owner.cast());
+                let error = nv_rs_gpu_owner_runtime_join(self.owner.cast());
+                if error != 0 && !device.is_null() {
+                    b::_dev_warn(device, c"runtime worker teardown reported error during remove (%d)\n".as_ptr().cast(), error);
+                }
             }
         }
     }
@@ -445,7 +448,7 @@ unsafe fn remove_gpu(address: &Address, device: *mut b::device) {
             Retiring::take(minor, &lock)
         };
         if let Some(retiring) = &retiring {
-            retiring.join_runtime();
+            retiring.join_runtime(device);
         }
         nv_rs_rmapi_allocs_unmap_dev(device);
         nv_rs_uvm_unmap_gpu_dev(device.cast());
@@ -497,7 +500,7 @@ pub(super) unsafe fn retire_remaining() {
         };
         drop(lock);
         unsafe {
-            retiring.join_runtime();
+            retiring.join_runtime(ptr::null_mut());
             retiring.deregister();
         }
     }

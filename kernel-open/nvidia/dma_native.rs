@@ -343,8 +343,8 @@ pub unsafe extern "C" fn nv_rs_dma_context_abandon_pci(raw: *mut c_void) -> i32 
         return 0;
     }
     let live = locked.slots().iter().filter(|slot| slot.live()).count() as u32;
-    let quiesce = unsafe { nv_rs_pci_quiesce_dma(ctx.pci) };
-    if quiesce != 0 && quiesce != err(bindings::ENODEV) {
+    let quiesce = unsafe { nv_rs_pci_quiesce_retained_dma(ctx.pci) };
+    if quiesce != 0 {
         #[cfg(not(nv_rs_dma_host))]
         unsafe { bindings::_dev_warn(ctx.device,
             c"nvidia_rs: quarantined DMA context retaining %u allocations; PCIe DMA quiesce failed, keeping PCI lease\n".as_ptr().cast(), live) };
@@ -872,7 +872,7 @@ use crate::pci_adapter_native::nv_rs_pci_dma_acquire;
 #[cfg(nv_rs_unified)]
 use crate::pci_adapter_native::nv_rs_pci_put;
 #[cfg(nv_rs_unified)]
-use crate::pci_adapter_native::nv_rs_pci_quiesce_dma;
+use crate::pci_adapter_native::nv_rs_pci_quiesce_retained_dma;
 
 // Standalone FFI declarations for individually compiled oracle and guest modules.
 #[cfg(not(nv_rs_unified))]
@@ -883,5 +883,5 @@ unsafe extern "C" {
     fn nv_rs_pci_device(pci: *mut c_void) -> *mut c_void;
     fn nv_rs_pci_dma_acquire(pci: *mut c_void, bits: u32) -> i32;
     fn nv_rs_pci_put(pci: *mut c_void);
-    fn nv_rs_pci_quiesce_dma(pci: *mut c_void) -> i32;
+    fn nv_rs_pci_quiesce_retained_dma(pci: *mut c_void) -> i32;
 }

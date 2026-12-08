@@ -109,10 +109,13 @@ pub(crate) struct Owner {
     gpu: *mut c_void,
     retry: Opaque<bindings::delayed_work>,
     operation: Opaque<bindings::mutex>,
+    diagnostic_open: Opaque<bindings::mutex>,
+    diagnostic_wait: WaitQueue,
     waiters: AtomicU32,
     key: UnsafeCell<Key>,
     open_device: UnsafeCell<bindings::miscdevice>,
     open_registered: AtomicBool,
+    open_removing: AtomicBool,
     registered: AtomicBool,
     owns_pci: AtomicBool,
     runtime: runtime::Runtime,
@@ -124,6 +127,10 @@ impl MutexGuard {
     fn lock(lock: *mut bindings::mutex) -> Self {
         unsafe { bindings::mutex_lock(lock) };
         Self(lock)
+    }
+
+    fn try_lock(lock: *mut bindings::mutex) -> Option<Self> {
+        (unsafe { bindings::mutex_trylock(lock) } != 0).then_some(Self(lock))
     }
 }
 
@@ -188,6 +195,17 @@ static mut RM_API: Opaque<bindings::mutex> = Opaque::uninit();
 static OWNER_WAIT: WaitQueue = WaitQueue::new();
 static CLEANUP_QUEUE: AtomicPtr<bindings::workqueue_struct> = AtomicPtr::new(ptr::null_mut());
 static PENDING: AtomicU32 = AtomicU32::new(0);
+static MODULE_INIT_COMMITTED: AtomicBool = AtomicBool::new(false);
+
+#[no_mangle]
+pub(crate) extern "C" fn nv_rs_gpu_module_init_commit() {
+    MODULE_INIT_COMMITTED.store(true, Ordering::Release);
+}
+
+#[no_mangle]
+pub(crate) extern "C" fn nv_rs_gpu_module_init_committed() -> bool {
+    MODULE_INIT_COMMITTED.load(Ordering::Acquire)
+}
 static RETRIES: AtomicU32 = AtomicU32::new(0);
 
 #[no_mangle]
@@ -288,6 +306,7 @@ unsafe extern "C" fn destroy_owner(raw: *mut c_void) {
             nv_rs_pci_put(owner.pci);
         }
         bindings::mutex_destroy(owner.operation.get());
+        bindings::mutex_destroy(owner.diagnostic_open.get());
         bindings::mutex_destroy(owner.runtime.lock.get());
         bindings::kfree(raw);
     }
@@ -371,6 +390,12 @@ unsafe fn init_owner(owner: &Owner) {
             static_lock_class!().as_ptr(),
         );
         bindings::__mutex_init(
+            owner.diagnostic_open.get(),
+            c"nv_rs_gpu_diagnostic_open".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
+        owner.diagnostic_wait.init(c"nv_rs_gpu_diagnostic_wait".as_ptr().cast(), static_lock_class!().as_ptr());
+        bindings::__mutex_init(
             owner.runtime.lock.get(),
             c"nv_rs_gpu_runtime".as_ptr().cast(),
             static_lock_class!().as_ptr(),
@@ -441,6 +466,7 @@ pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_create(
     if rc != 0 {
         unsafe {
             bindings::mutex_destroy(owner.operation.get());
+            bindings::mutex_destroy(owner.diagnostic_open.get());
             bindings::mutex_destroy(owner.runtime.lock.get());
             bindings::kfree(gpu);
             bindings::kfree(raw.cast());
@@ -509,6 +535,38 @@ pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_pci_get(raw: *mut Owner) -> *mut
     }
 }
 
+#[no_mangle]
+pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_trylock_diagnostic_open(raw: *mut Owner) -> bool {
+    unsafe { raw.as_ref() }.is_some_and(|owner| unsafe { bindings::mutex_trylock(owner.diagnostic_open.get()) != 0 })
+}
+
+#[no_mangle]
+pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_unlock_diagnostic_open(raw: *mut Owner) {
+    if let Some(owner) = unsafe { raw.as_ref() } {
+        unsafe { bindings::mutex_unlock(owner.diagnostic_open.get()) };
+        owner.diagnostic_wait.wake(0);
+    }
+}
+
+#[no_mangle]
+pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_wait_diagnostic_open(raw: *mut Owner, timeout_ms: u32) -> bool {
+    let Some(owner) = (unsafe { raw.as_ref() }) else { return false };
+    let acquired = AtomicBool::new(false);
+    owner.diagnostic_wait.wait(
+        unsafe { bindings::__msecs_to_jiffies(timeout_ms) } as kernel::ffi::c_long,
+        bindings::TASK_UNINTERRUPTIBLE,
+        || {
+            let locked = unsafe { bindings::mutex_trylock(owner.diagnostic_open.get()) != 0 };
+            acquired.store(locked, Ordering::Relaxed);
+            locked
+        },
+    );
+    if acquired.load(Ordering::Relaxed) {
+        unsafe { nv_rs_gpu_owner_unlock_diagnostic_open(raw) };
+    }
+    acquired.load(Ordering::Relaxed)
+}
+
 unsafe extern "C" fn open_gpu(_: *mut bindings::inode, file: *mut bindings::file) -> i32 {
     let dev = unsafe { (*file).private_data }.cast::<bindings::miscdevice>();
     if dev.is_null() {
@@ -521,6 +579,16 @@ unsafe extern "C" fn open_gpu(_: *mut bindings::inode, file: *mut bindings::file
             .sub(offset_of!(Owner, open_device))
             .cast::<Owner>()
     };
+    if !unsafe { nv_rs_gpu_owner_trylock_diagnostic_open(owner as *const Owner as *mut Owner) } {
+        return EBUSY;
+    }
+    let result = open_gpu_locked(owner);
+    unsafe { nv_rs_gpu_owner_unlock_diagnostic_open(owner as *const Owner as *mut Owner) };
+    result
+}
+
+fn open_gpu_locked(owner: &Owner) -> i32 {
+    if owner.open_removing.load(Ordering::Acquire) { return ENODEV; }
     if owner.runtime.blocks_open() {
         return EBUSY;
     }
@@ -593,10 +661,11 @@ pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_remove(raw: *mut Owner) {
     let Some(owner) = (unsafe { raw.as_ref() }) else {
         return;
     };
+    owner.open_removing.store(true, Ordering::Release);
     if owner.open_registered.swap(false, Ordering::Relaxed) {
         unsafe { bindings::misc_deregister(owner.open_device.get()) };
     }
-    runtime::drain_before_remove(owner);
+    let _ = runtime::drain_before_remove(owner);
     unsafe { nv_rs_gpu_mark_removed(owner.gpu.cast()) };
     if owner.registered.load(Ordering::Relaxed) {
         let rc = unsafe { nv_rs_gpu_registry_retire(owner.gpu.cast(), owner.key.get()) };

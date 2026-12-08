@@ -47,7 +47,7 @@ fn direct_page_phys(cpu: *mut c_void) -> usize {
     physical & !(PAGE_SIZE - 1)
 }
 
-fn direct_page(cpu: *mut c_void) -> *mut bindings::page {
+pub(crate) fn direct_page(cpu: *mut c_void) -> *mut bindings::page {
     let index = direct_page_phys(cpu).wrapping_sub(direct_map_phys_base()) >> PAGE_SHIFT;
     // SPARSEMEM_VMEMMAP gives each PFN one fixed-size page descriptor.
     ptr::with_exposed_provenance_mut(

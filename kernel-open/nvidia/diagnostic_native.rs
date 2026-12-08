@@ -28,6 +28,7 @@ const NESTED_MAX: usize = 1024 * 1024;
 type Status<T = ()> = Result<T, i32>;
 
 unsafe extern "C" {
+    fn nv_rs_gpu_module_init_commit();
     fn nv_rs_runtime_engines() -> bool;
     fn nv_rs_protocol_version() -> u32;
     fn nv_rs_gpu_capabilities() -> u64;
@@ -648,6 +649,7 @@ unsafe fn start() -> Status {
             }
             return Err(rc);
         }
+        unsafe { nv_rs_gpu_module_init_commit() };
         Ok(())
     })();
     if result.is_err() {

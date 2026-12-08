@@ -10,6 +10,8 @@ void nv_rs_gpu_owner_init_globals(void);
  * callback code alive through the return after module_put. */
 bool nv_rs_gpu_module_get(void);
 void nv_rs_gpu_module_put(void);
+void nv_rs_gpu_module_init_commit(void);
+bool nv_rs_gpu_module_init_committed(void);
 bool nv_rs_is_runtime_kthread(void);
 int nv_rs_gpu_owner_queue_init(void);
 /* Stop new owner creation first. Waits retained cleanup owners/timers, then
@@ -19,6 +21,11 @@ void nv_rs_gpu_owner_queue_destroy(void);
 int nv_rs_gpu_owner_create(struct nv_rs_pci *, const struct nv_rs_probe_info *, struct nv_rs_gpu_owner **);
 /* Exclusive probe owns a newly published owner through registration. */
 int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *);
+/* Block new diagnostic /dev/nvidia-rs-<bdf> opens and join any in-flight open callback. */
+void nv_rs_gpu_owner_unregister_open(struct nv_rs_gpu_owner *);
+bool nv_rs_gpu_owner_trylock_diagnostic_open(struct nv_rs_gpu_owner *owner);
+void nv_rs_gpu_owner_unlock_diagnostic_open(struct nv_rs_gpu_owner *owner);
+bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
 /* Process context only; retires the prepared registry key, then may sleep
  * waiting for a sequence mutex. Caller holds no lock a sequence needs.
  * No owner access after return. Hardware must already be quiescent. */
@@ -117,7 +124,7 @@ u32 nv_rs_runtime_request_clock(struct nv_rs_pci *pci, u32 client, u32 handle,
                                 u32 flags, u32 duration, bool destroy);
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
-void nv_rs_runtime_park(struct nv_rs_pci *pci);
+int nv_rs_runtime_park(struct nv_rs_pci *pci);
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci);
 void nv_rs_runtime_set_park_ms(struct nv_rs_pci *pci, unsigned int ms);
 void nv_rs_runtime_gr_reset_complete(struct nv_rs_pci *pci, int rc);

@@ -33,6 +33,7 @@ pub mod ctrl_ext9;
 pub mod escape;
 pub mod event;
 pub mod gpu;
+pub mod mem_mapper;
 pub mod memory;
 pub mod node;
 pub mod nvml_ctrl;
@@ -52,6 +53,8 @@ mod channel_oracle_tests;
 mod channel_tests;
 #[cfg(test)]
 mod fuzz_tests;
+#[cfg(test)]
+mod gp100_clock_stock_tests;
 #[cfg(test)]
 mod gpu_tests;
 #[cfg(test)]

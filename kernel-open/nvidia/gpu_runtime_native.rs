@@ -9,6 +9,29 @@ const ENOSPC: i32 = -(bindings::ENOSPC as i32);
 const ENOSYS: i32 = -(bindings::ENOSYS as i32);
 const ETIMEDOUT: i32 = -(bindings::ETIMEDOUT as i32);
 
+unsafe extern "C" {
+    fn nv_rs_pci_is_pm_resuming_current(pci: *mut c_void) -> bool;
+    fn nv_rs_pci_is_pm_resume_caller(pci: *mut c_void) -> bool;
+    fn nv_rs_pci_is_suspended(pci: *mut c_void) -> bool;
+    fn nv_rs_pci_pm_resume_set_rt_task(pci: *mut c_void, task: *mut c_void);
+    fn nv_rs_gpu_pm_is_suspended(gpu: *mut c_void) -> bool;
+    fn nv_rs_gpu_pm_is_runtime_suspended(gpu: *mut c_void) -> bool;
+    fn nv_rs_pci_call_unless_suspend_revoked(
+        pci: *mut c_void,
+        callback: Option<unsafe extern "C" fn(*mut c_void)>,
+        context: *mut c_void,
+    ) -> i32;
+}
+
+unsafe extern "C" fn publish_ready(context: *mut c_void) {
+    let owner = unsafe { &*context.cast::<Owner>() };
+    let runtime = &owner.runtime;
+    if !runtime.parked.swap(true, Ordering::AcqRel) {
+        runtime.error.store(0, Ordering::Relaxed);
+        unsafe { bindings::complete(runtime.ready.get()) };
+    }
+}
+
 pub(super) struct Runtime {
     pub(super) lock: Opaque<bindings::mutex>,
     ready: Opaque<bindings::completion>,
@@ -134,6 +157,7 @@ unsafe extern "C" fn worker(data: *mut c_void) -> i32 {
     let owner = unsafe { &*raw };
     let runtime = &owner.runtime;
     let rc = unsafe { nv_rs_gpu_first_open(owner.key.get()) };
+    runtime.error.store(rc, Ordering::Release);
     if !runtime.parked.load(Ordering::Acquire) {
         runtime
             .error
@@ -163,17 +187,18 @@ fn timeout(ms: u32) -> c_ulong {
 
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_runtime_park_wait(pci: *mut c_void) -> i32 {
-    let Some(owner) = (unsafe { find_owner(pci).as_ref() }) else {
-        return 0;
+    let raw = find_owner(pci);
+    let Some(owner) = (unsafe { raw.as_ref() }) else {
+        return unsafe { nv_rs_pci_call_unless_suspend_revoked(pci, None, ptr::null_mut()) };
     };
     let runtime = &owner.runtime;
     if runtime.task.load(Ordering::Acquire) != kernel::task::Task::current_raw() {
-        return 0;
+        return unsafe { nv_rs_pci_call_unless_suspend_revoked(pci, None, ptr::null_mut()) };
     }
-    if !runtime.parked.swap(true, Ordering::AcqRel) {
-        runtime.error.store(0, Ordering::Relaxed);
+    if !runtime.parked.load(Ordering::Acquire) {
+        let ready = unsafe { nv_rs_pci_call_unless_suspend_revoked(pci, Some(publish_ready), raw.cast()) };
+        if ready != 0 { return ready }
         super::nv_rs_rm_api_unlock();
-        unsafe { bindings::complete(runtime.ready.get()) };
     }
     runtime.wait.wait(timeout(1000) as kernel::ffi::c_long, bindings::TASK_IDLE, || {
         runtime.stop_requested.load(Ordering::Acquire)
@@ -194,10 +219,10 @@ pub(crate) unsafe extern "C" fn nv_rs_runtime_park_wait(pci: *mut c_void) -> i32
 }
 
 #[no_mangle]
-pub(crate) unsafe extern "C" fn nv_rs_runtime_park(pci: *mut c_void) {
+pub(crate) unsafe extern "C" fn nv_rs_runtime_park(pci: *mut c_void) -> i32 {
     loop {
         match unsafe { nv_rs_runtime_park_wait(pci) } {
-            0 => return,
+            event if event <= 0 => return event,
             1 => unsafe { nv_rs_runtime_gr_reset_complete(pci, ENOSYS) },
             3 => unsafe { nv_rs_runtime_hshub_complete(pci, ENOSYS) },
             _ => (),
@@ -330,10 +355,14 @@ fn start(raw: *mut Owner, runtime: &Runtime) -> i32 {
         return encoded as i32;
     }
     runtime.task.store(task, Ordering::Release);
+    let pci = unsafe { (*raw).pci };
+    let pm_resuming = unsafe { nv_rs_pci_is_pm_resuming_current(pci) };
+    if pm_resuming { unsafe { nv_rs_pci_pm_resume_set_rt_task(pci, task.cast()) } };
     unsafe {
         bindings::wake_up_process(task);
         bindings::wait_for_completion(runtime.ready.get());
     }
+    if pm_resuming { unsafe { nv_rs_pci_pm_resume_set_rt_task(pci, ptr::null_mut()) } };
     let rc = runtime.error.load(Ordering::Relaxed);
     if rc != 0 {
         unsafe { bindings::wait_for_completion(runtime.stopped.get()) };
@@ -367,6 +396,9 @@ pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_runtime_start(raw: *mut Owner) -
     if runtime.started() {
         return runtime.error.load(Ordering::Relaxed);
     }
+    let suspended = unsafe { nv_rs_gpu_pm_is_suspended(owner.gpu.cast()) || nv_rs_gpu_pm_is_runtime_suspended(owner.gpu.cast()) };
+    if unsafe { nv_rs_pci_is_suspended(pci) }
+        || (suspended && !unsafe { nv_rs_pci_is_pm_resume_caller(pci) }) { return EIO; }
     if runtime.stopping.load(Ordering::Acquire) {
         if !unsafe { bindings::try_wait_for_completion(runtime.stopped.get()) } {
             return EBUSY;
@@ -388,60 +420,61 @@ pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_runtime_active(raw: *mut Owner) 
     runtime.started() || runtime.starting.load(Ordering::Acquire) != 0
 }
 
-fn stop_locked(runtime: &Runtime) {
-    if !runtime.started() {
-        return;
-    }
-    runtime.stopping.store(true, Ordering::Release);
-    runtime.started.store(false, Ordering::Release);
-    runtime.stop_requested.store(true, Ordering::Release);
-    runtime.wait.wake(1);
-    if unsafe { bindings::wait_for_completion_timeout(runtime.stopped.get(), timeout(10000)) } == 0
-    {
-        unsafe {
-            bindings::_printk(
-                c"\x014nvidia_rs: runtime worker did not stop within 10s\n"
-                    .as_ptr()
-                    .cast(),
-            );
+fn stop_locked(runtime: &Runtime) -> i32 {
+    if runtime.started() || runtime.has_task() || runtime.stopping.load(Ordering::Acquire) {
+        runtime.stopping.store(true, Ordering::Release);
+        runtime.started.store(false, Ordering::Release);
+        runtime.stop_requested.store(true, Ordering::Release);
+        runtime.wait.wake(1);
+        while unsafe { bindings::wait_for_completion_timeout(runtime.stopped.get(), timeout(10000)) } == 0 {
+            unsafe { bindings::_printk(c"\x014nvidia_rs: runtime worker still stopping after 10s\n".as_ptr().cast()) };
         }
-    } else {
         runtime.parked.store(false, Ordering::Release);
         runtime.stopping.store(false, Ordering::Release);
     }
+    runtime.error.load(Ordering::Acquire)
 }
 
-pub(super) fn drain_before_remove(owner: &Owner) {
+pub(super) fn drain_before_remove(owner: &Owner) -> i32 {
     let runtime = &owner.runtime;
     let _lock = MutexGuard::lock(runtime.lock.get());
-    stop_locked(runtime);
+    let error = stop_locked(runtime);
     if runtime.stopping.load(Ordering::Acquire) {
         unsafe { bindings::wait_for_completion(runtime.stopped.get()) };
         runtime.parked.store(false, Ordering::Release);
         runtime.stopping.store(false, Ordering::Release);
     }
+    error
 }
 
 #[no_mangle]
-pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_runtime_join(raw: *mut Owner) {
+pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_runtime_join(raw: *mut Owner) -> i32 {
     if let Some(owner) = unsafe { raw.as_ref() } {
-        drain_before_remove(owner);
+        return drain_before_remove(owner);
     }
+    0
 }
 
 #[no_mangle]
-pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_runtime_stop(raw: *mut Owner) {
+pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_runtime_stop(raw: *mut Owner) -> i32 {
     if let Some(owner) = unsafe { raw.as_ref() } {
         let _lock = MutexGuard::lock(owner.runtime.lock.get());
-        stop_locked(&owner.runtime);
+        return stop_locked(&owner.runtime);
     }
+    0
 }
 
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_runtime_stop_bounded(raw: *mut Owner, timeout_ms: u32) -> bool {
     let Some(owner) = (unsafe { raw.as_ref() }) else { return true; };
     let runtime = &owner.runtime;
-    let _lock = MutexGuard::lock(runtime.lock.get());
+    let mut waited = 0u32;
+    let _lock = loop {
+        if let Some(guard) = MutexGuard::try_lock(runtime.lock.get()) { break guard; }
+        if waited >= timeout_ms { return false; }
+        unsafe { bindings::msleep(10) };
+        waited = waited.saturating_add(10);
+    };
     if runtime.started() {
         runtime.stopping.store(true, Ordering::Release);
         runtime.started.store(false, Ordering::Release);
