@@ -53,10 +53,11 @@ KMODS_ORDER = [
     ("9p", "kernel/fs/9p/9p.ko", True),
 ]
 
-# Stock `nvidia.ko` (580.x) links against the kernel's ECDH helpers for its SPDM/confidential
-# computing code (`crypto_ecdh_shared_secret`, `ecc_*`). Distribution kernels such as Ubuntu's
-# build them as modules, so the stock arm stages them (when not built in) ahead of nvidia.ko.
+# Stock `nvidia.ko` (580.x) links against DRM and the kernel's ECDH helpers for its
+# SPDM/confidential computing code (`crypto_ecdh_shared_secret`, `ecc_*`). Stage
+# these modules, including compressed host modules, before nvidia.ko when needed.
 STOCK_KMODS = [
+    ("drm", "kernel/drivers/gpu/drm/drm.ko"),
     ("ecc", "kernel/crypto/ecc.ko"),
     ("ecdh_generic", "kernel/crypto/ecdh_generic.ko"),
 ]
