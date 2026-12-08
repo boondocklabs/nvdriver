@@ -463,3 +463,22 @@ pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_set_aer_recovering(raw: *mut Own
         owner.runtime.aer.store(recovering, Ordering::Release);
     }
 }
+
+#[no_mangle]
+pub(crate) unsafe extern "C" fn nv_rs_runtime_is_current(pci: *mut c_void) -> bool {
+    let Some(owner) = (unsafe { find_owner(pci).as_ref() }) else { return false; };
+    owner.runtime.task.load(Ordering::Acquire) == kernel::task::Task::current_raw()
+}
+#[no_mangle]
+pub(crate) unsafe extern "C" fn nv_rs_runtime_request_clock(_pci: *mut c_void, _client: u32, _handle: u32, _flags: u32, _duration: u32, _destroy: bool) -> u32 { 0x56 }
+
+#[no_mangle]
+pub(crate) unsafe extern "C" fn nv_rs_runtime_set_clock_available(_pci: *mut c_void, _available: bool) {}
+#[no_mangle]
+pub(crate) unsafe extern "C" fn nv_rs_runtime_clock_tick_due(_pci: *mut c_void) -> bool { true }
+#[no_mangle]
+pub(crate) unsafe extern "C" fn nv_rs_runtime_get_clock_request(_pci: *mut c_void, _args: *mut u32) -> bool { false }
+#[no_mangle]
+pub(crate) unsafe extern "C" fn nv_rs_runtime_complete_clock_request(_pci: *mut c_void, _status: u32) {}
+#[no_mangle]
+pub(crate) unsafe extern "C" fn nv_rs_runtime_set_park_ms(_pci: *mut c_void, _ms: u32) {}

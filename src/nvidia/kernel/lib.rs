@@ -17,6 +17,11 @@ mod device_software;
 mod devinit_bringup;
 #[cfg(not(nv_rs_edu_guest))]
 mod gp100_devinit;
+#[cfg(not(nv_rs_edu_guest))]
+mod gp100_events;
+mod gp100_gate;
+#[cfg(not(nv_rs_edu_guest))]
+mod gp100_power;
 #[allow(dead_code)]
 mod dma;
 #[allow(dead_code)]
@@ -59,6 +64,9 @@ mod ga10x_objects;
 mod gpu;
 #[allow(dead_code)]
 mod gpu_registry;
+mod gp100_gr;
+mod gp107_firmware;
+mod gp107_gr;
 mod gr_bringup;
 mod gsp_bringup;
 #[cfg(not(nv_rs_edu_guest))]

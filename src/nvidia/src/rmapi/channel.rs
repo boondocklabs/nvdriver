@@ -28,6 +28,7 @@
 //! Storage is fixed-size; a full table answers INSUFFICIENT_RESOURCES where the original
 //! would allocate.
 use crate::fifo::{self, RamfcParameters, RamfcServices};
+use crate::gpu::cilp_preempt::ComputePreemptMode;
 use crate::mmu::ramin::Aperture;
 use crate::rmapi::channel_image::{self as image, Op, PdbWords};
 use crate::rmapi::memory::{self, Backing, OsMemory, OsToken};
@@ -69,6 +70,11 @@ pub const fn is_compute_class(class: u32) -> bool {
             | CLASS_COMPUTE_PASCAL_A
             | CLASS_COMPUTE_PASCAL_B
     )
+}
+
+#[inline]
+pub const fn is_pascal_runtime_compute(class: u32) -> bool {
+    matches!(class, CLASS_COMPUTE_PASCAL_A | CLASS_COMPUTE_PASCAL_B)
 }
 
 /// Compute classes from Volta on (`VOLTA_COMPUTE_A` `0xc3c0` .. Blackwell `0xcec0`): the
@@ -271,6 +277,30 @@ pub trait Engine {
     /// GPU-object inputs of the RAMFC image (`_nv027965rm`, `_nv027989rm`,
     /// `_nv028020rm`). No hardware access.
     fn ramfc_policy(&mut self, gpu: u32) -> RamfcPolicy;
+
+    /// GP107's client RAMFC layout uses Pascal CONFIG and no VEID or method buffer.
+    fn uses_gp107_ramfc(&self, _gpu: u32) -> bool {
+        false
+    }
+
+    /// The Pascal CUDA runtime's RAMFC, USERD and compute-preemption handling: GP107, and GP100
+    /// once its signed runtime is up. CUDA boost stays with [`Engine::uses_gp107_ramfc`].
+    fn uses_pascal_runtime_ramfc(&self, gpu: u32) -> bool {
+        self.uses_gp107_ramfc(gpu)
+    }
+
+    /// Route a CUDA boost acquire, clear or subdevice destruction to the live GP107 PMU.
+    fn gp107_cuda_boost(
+        &mut self,
+        _gpu: u32,
+        _client: u32,
+        _handle: u32,
+        _flags: u32,
+        _duration: u32,
+        _destroy: bool,
+    ) -> NvStatus {
+        NvStatus::NOT_SUPPORTED
+    }
 
     /// `tmrGetCurrentTime` for a notification record: R 0x9410 (high word), R 0x9400 (low
     /// word), R 0x9410 again (the high word must not have changed). Returns the two words
@@ -483,6 +513,22 @@ pub trait Engine {
         wait: bool,
         timeout_us: Option<u32>,
     ) -> NvStatus;
+
+    /// Reports whether the signed GP107 graphics owner has allocated this TSG's MAIN.
+    fn gp107_has_gr_main(&self, _gpu: u32, _group: u32) -> Result<bool, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+
+    /// Changes the compute mode of a private GP107 MAIN image after the caller
+    /// has stopped and preempted the resident TSG.
+    fn gp107_write_compute_preemption(
+        &mut self,
+        _gpu: u32,
+        _group: u32,
+        _mode: ComputePreemptMode,
+    ) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
 
     /// Waits for any earlier pending `runlist_submit` on `(gpu, runlist)` to finish parsing so
     /// channel teardown never unbinds a channel still referenced by an in-flight runlist image.
@@ -876,6 +922,10 @@ pub trait Engine {
 /// runlist preserves all RM channels and keeps `on_runlist` / `group.in_use` consistent.
 pub trait RunlistOwner {
     fn submit_runlist(&self, engine: &mut dyn Engine, gpu: u32, runlist: u32) -> NvStatus;
+
+    fn gp107_compute_preemption(&self, _gpu: u32, _group: u32) -> Option<ComputePreemptMode> {
+        None
+    }
 }
 
 /// No FIFO side: what the kernel node passes. Every channel-class constructor answers
@@ -1093,6 +1143,9 @@ pub struct Group {
     /// and class 0x90 (KernelGraphicsContext).
     pub context: u32,
     pub graphics_context: u32,
+    compute_preemption: ComputePreemptMode,
+    compute_preemption_unverified: bool,
+    compute_preemption_restore_pending: bool,
     /// The two context shares `kchangrpapiSetLegacyMode_IMPL` made (SYNC, ASYNC), internal
     /// 0x9067 children of the group; 0 outside legacy mode.
     pub legacy_shares: [u32; 2],
@@ -1249,6 +1302,7 @@ pub struct ChannelInfo {
     pub space: u32,
     pub instance: Instance,
     pub context_bound: bool,
+    pub has_graphics_object: bool,
 }
 
 /// Interleave mode actually submitted for a runlist build.
@@ -1657,6 +1711,9 @@ impl<A: RmAlloc> Table<A> {
             legacy_shares: [0; 2],
             in_use: false,
             schedule_pending: false,
+            compute_preemption: ComputePreemptMode::Wfi,
+            compute_preemption_unverified: false,
+            compute_preemption_restore_pending: false,
         });
         status::OK
     }
@@ -2127,7 +2184,12 @@ impl<A: RmAlloc> Table<A> {
                     scatter_id: 0,
                     ..
                 } => {
-                    let Some(addr) = base.checked_add(userd_offset).filter(|_| in_bounds) else {
+                    let video_offset = if engine.uses_pascal_runtime_ramfc(request.gpu) {
+                        slot_offset
+                    } else {
+                        userd_offset
+                    };
+                    let Some(addr) = base.checked_add(video_offset).filter(|_| in_bounds) else {
                         cleanup_rm_group(self, engine);
                         return status::INVALID_ADDRESS;
                     };
@@ -2326,6 +2388,12 @@ impl<A: RmAlloc> Table<A> {
         let Some(channel) = self.channel(client, handle) else {
             return status::INVALID_STATE;
         };
+        if self
+            .group(client, channel.group)
+            .is_some_and(|group| group.compute_preemption_unverified)
+        {
+            return status::INVALID_STATE;
+        }
         if Self::is_graphics(engine, &channel) != Some(false) {
             // The runlist add `_nv028159rm` refuses a channel for which `_nv040004rm` is
             // false (0x40); that predicate was not read. A graphics channel cannot be
@@ -2427,7 +2495,11 @@ impl<A: RmAlloc> Table<A> {
         }
         let mut result = engine.instance_zero(gpu, instance, 0, image::RAMFC_BYTES);
         if result == status::OK {
-            result = ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op));
+            result = if engine.uses_pascal_runtime_ramfc(gpu) {
+                image::gp107_ramfc(parameters, &mut |op| apply(engine, gpu, instance, op))
+            } else {
+                ramfc(&parameters, &mut |op| apply(engine, gpu, instance, op))
+            };
         }
         engine.instance_end(gpu, instance, Phase::Ramfc);
         if result != status::OK {
@@ -3225,6 +3297,9 @@ impl<A: RmAlloc> Table<A> {
         let Some(group) = self.group(client, handle) else {
             return status::INVALID_OBJECT;
         };
+        if group.compute_preemption_unverified {
+            return status::INVALID_STATE;
+        }
         // kchannelIsSchedulable for every member, before anything else is done: a
         // graphics channel in an externally owned space must be context-bound.
         for channel in self.members(client, handle) {
@@ -3376,7 +3451,8 @@ impl<A: RmAlloc> Table<A> {
         let (st, _, submit_attempted) = self.submit_runlist_internal(engine, group.gpu, runlist);
         if st == status::OK {
             if let Some(group) = self.group_mut(client, handle) {
-                group.schedule_pending = false;
+                group.compute_preemption_restore_pending &= skip_enable;
+                group.schedule_pending = group.compute_preemption_restore_pending;
             }
         } else if !submit_attempted {
             self.rollback_schedule_state(
@@ -3442,6 +3518,133 @@ impl<A: RmAlloc> Table<A> {
             group.in_use = was_in_use;
             group.schedule_pending = was_schedule_pending;
         }
+    }
+
+    /// Pascal `_nv033514rm` applies compute-mode changes to a TSG or the TSG
+    /// containing the supplied channel. The unchanged graphics-mode field is
+    /// independent of this CUDA compute path.
+    #[inline(never)]
+    pub fn set_gp107_compute_preemption(
+        &mut self,
+        engine: &mut dyn Engine,
+        gpu: u32,
+        client: u32,
+        params: &[u8],
+    ) -> NvStatus {
+        if params.len() != 32 {
+            return status::INVALID_PARAM_STRUCT;
+        }
+        let flags = word(params, 0);
+        let handle = word(params, 4);
+        let Some(group) = self.group(client, handle).or_else(|| {
+            let channel = self.channel(client, handle)?;
+            self.group(client, channel.group)
+        }) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        if group.gpu != gpu
+            || !self.objects.iter().flatten().any(|object| {
+                object.client == client
+                    && is_pascal_runtime_compute(object.class)
+                    && self
+                        .channel(client, object.channel)
+                        .is_some_and(|channel| channel.group == group.handle)
+            })
+        {
+            return status::INVALID_OBJECT;
+        }
+        if flags & 2 != 0 {
+            return status::NOT_SUPPORTED;
+        }
+        let mode = if flags & 1 == 0 {
+            group.compute_preemption
+        } else {
+            match word(params, 12) {
+                0 => ComputePreemptMode::Wfi,
+                1 => ComputePreemptMode::Cta,
+                2 => ComputePreemptMode::Cilp,
+                _ => return status::INVALID_ARGUMENT,
+            }
+        };
+
+        let has_main = match engine.gp107_has_gr_main(gpu, group.id) {
+            Ok(has_main) => has_main,
+            Err(status) => return status,
+        };
+        let mut result = status::OK;
+        let mut restore_failed = false;
+        let mut mode_unverified = group.compute_preemption_unverified;
+        let mode_applied = if has_main {
+            let mut disabled = 0;
+            if group.in_use {
+                result = engine.runlist_wait(gpu, group.runlist);
+                if result != status::OK {
+                    return result;
+                }
+                for channel in self.members(client, group.handle).filter(|ch| ch.enabled) {
+                    result = engine.disable(gpu, channel.id);
+                    if result != status::OK {
+                        break;
+                    }
+                    disabled += 1;
+                }
+                if result == status::OK {
+                    result = engine.preempt_group(gpu, group.id, true, None);
+                }
+            }
+            if result == status::OK {
+                result = engine.gp107_write_compute_preemption(gpu, group.id, mode);
+                // The write can reach MAIN before a flush or readback fails.
+                mode_unverified = result != status::OK
+                    && engine.gp107_write_compute_preemption(
+                        gpu,
+                        group.id,
+                        group.compute_preemption,
+                    ) != status::OK;
+            }
+            let mode_applied = result == status::OK;
+            for channel in self
+                .channels
+                .iter_mut()
+                .flatten()
+                .filter(|ch| {
+                    !ch.retire_pending
+                        && ch.client == client
+                        && ch.group == group.handle
+                        && ch.enabled
+                })
+                .take(disabled)
+            {
+                if mode_unverified {
+                    channel.enabled = false;
+                    channel.enable_staged = false;
+                    continue;
+                }
+                let restore = engine.enable(gpu, channel.id);
+                if restore != status::OK {
+                    channel.enabled = false;
+                    channel.enable_staged = false;
+                    restore_failed = true;
+                    if result == status::OK {
+                        result = restore;
+                    }
+                }
+            }
+            mode_applied
+        } else {
+            // Carry the requested mode into this TSG's first private clone.
+            mode_unverified = false;
+            true
+        };
+        if let Some(group) = self.group_mut(client, group.handle) {
+            if mode_applied {
+                group.compute_preemption = mode;
+            }
+            group.compute_preemption_unverified = mode_unverified;
+            group.compute_preemption_restore_pending |= restore_failed || mode_unverified;
+            group.schedule_pending |= group.compute_preemption_restore_pending;
+        }
+        result
     }
 
     /// 0xa06c0103 `NVA06C_CTRL_CMD_SET_TIMESLICE` (8 bytes: timesliceUs).
@@ -3870,6 +4073,7 @@ impl<A: RmAlloc> Table<A> {
         if let Some(group) = self.group_mut(client, group_handle) {
             group.in_use = false;
             group.schedule_pending = false;
+            group.compute_preemption_restore_pending = false;
         }
         let _ = self.submit_runlist(engine, gpu, runlist);
 
@@ -4692,6 +4896,11 @@ impl<A: RmAlloc> Table<A> {
             space: channel.space,
             instance: channel.instance,
             context_bound: channel.context_bound,
+            has_graphics_object: self.objects.iter().flatten().any(|object| {
+                object.client == client
+                    && object.channel == channel.handle
+                    && object.engine == ENGINE_GR0
+            }),
         })
     }
 }
@@ -4757,10 +4966,20 @@ impl<A: RmAlloc> RunlistOwner for Table<A> {
     fn submit_runlist(&self, engine: &mut dyn Engine, gpu: u32, runlist: u32) -> NvStatus {
         Table::submit_runlist(self, engine, gpu, runlist)
     }
+
+    fn gp107_compute_preemption(&self, gpu: u32, group: u32) -> Option<ComputePreemptMode> {
+        self.groups
+            .iter()
+            .flatten()
+            .find(|entry| entry.gpu == gpu && entry.id == group)
+            .map(|entry| entry.compute_preemption)
+    }
 }
 
 #[cfg(test)]
 mod unit_tests {
+    extern crate std;
+
     use super::*;
     use crate::rmapi::memory::NoOs;
 
@@ -4964,6 +5183,9 @@ mod unit_tests {
                 legacy_shares: [0; 2],
                 in_use: false,
                 schedule_pending: false,
+                compute_preemption: ComputePreemptMode::Wfi,
+                compute_preemption_unverified: false,
+                compute_preemption_restore_pending: false,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -5064,8 +5286,22 @@ mod unit_tests {
         );
     }
 
+    #[derive(Debug, PartialEq, Eq)]
+    enum PreemptionOp {
+        Disable(u32),
+        Preempt(u32),
+        Write(u32, ComputePreemptMode),
+        Enable(u32),
+    }
+
     struct ScheduleRetryEngine {
         fail_submit: Option<NvStatus>,
+        fail_disable: Option<u32>,
+        fail_enable: Option<u32>,
+        preemption_owner_available: bool,
+        preemption_mode: Option<ComputePreemptMode>,
+        fail_preemption_writes: u8,
+        preemption_ops: std::vec::Vec<PreemptionOp>,
         binds: u32,
         enables: u32,
         submits: u32,
@@ -5076,6 +5312,12 @@ mod unit_tests {
         fn new(fail_submit: Option<NvStatus>) -> Self {
             Self {
                 fail_submit,
+                fail_disable: None,
+                fail_enable: None,
+                preemption_owner_available: true,
+                preemption_mode: None,
+                fail_preemption_writes: 0,
+                preemption_ops: std::vec::Vec::new(),
                 binds: 0,
                 enables: 0,
                 submits: 0,
@@ -5146,11 +5388,23 @@ mod unit_tests {
             self.binds += 1;
             status::OK
         }
-        fn enable(&mut self, _: u32, _: u32) -> NvStatus {
+        fn enable(&mut self, _: u32, channel: u32) -> NvStatus {
             self.enables += 1;
+            if self.preemption_mode.is_some() {
+                self.preemption_ops.push(PreemptionOp::Enable(channel));
+            }
+            if self.fail_enable == Some(channel) {
+                return status::INVALID_STATE;
+            }
             status::OK
         }
-        fn disable(&mut self, _: u32, _: u32) -> NvStatus {
+        fn disable(&mut self, _: u32, channel: u32) -> NvStatus {
+            if self.preemption_mode.is_some() {
+                self.preemption_ops.push(PreemptionOp::Disable(channel));
+            }
+            if self.fail_disable == Some(channel) {
+                return status::INVALID_CHANNEL;
+            }
             status::OK
         }
         fn channel_idle(&mut self, _: u32, _: u32) {}
@@ -5183,7 +5437,31 @@ mod unit_tests {
         fn set_timeslice(&mut self, _: u32, _: Option<u32>, _: u32, _: u64) -> NvStatus {
             status::OK
         }
-        fn preempt_group(&mut self, _: u32, _: u32, _: bool, _: Option<u32>) -> NvStatus {
+        fn preempt_group(&mut self, _: u32, group: u32, wait: bool, _: Option<u32>) -> NvStatus {
+            if self.preemption_mode.is_some() {
+                assert!(wait);
+                self.preemption_ops.push(PreemptionOp::Preempt(group));
+            }
+            status::OK
+        }
+        fn gp107_has_gr_main(&self, _: u32, _: u32) -> Result<bool, NvStatus> {
+            if !self.preemption_owner_available {
+                return Err(status::NOT_SUPPORTED);
+            }
+            Ok(self.preemption_mode.is_some())
+        }
+        fn gp107_write_compute_preemption(
+            &mut self,
+            _: u32,
+            group: u32,
+            mode: ComputePreemptMode,
+        ) -> NvStatus {
+            self.preemption_ops.push(PreemptionOp::Write(group, mode));
+            self.preemption_mode = Some(mode);
+            if self.fail_preemption_writes > 0 {
+                self.fail_preemption_writes -= 1;
+                return status::INVALID_STATE;
+            }
             status::OK
         }
         fn gr_object_alloc(&mut self, _: u32, _: &GrObject) -> NvStatus {
@@ -5236,6 +5514,9 @@ mod unit_tests {
             legacy_shares: [0; 2],
             in_use: false,
             schedule_pending: false,
+            compute_preemption: ComputePreemptMode::Wfi,
+            compute_preemption_unverified: false,
+            compute_preemption_restore_pending: false,
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
@@ -5680,6 +5961,9 @@ mod unit_tests {
                 legacy_shares: [0; 2],
                 in_use: true,
                 schedule_pending: false,
+                compute_preemption: ComputePreemptMode::Wfi,
+                compute_preemption_unverified: false,
+                compute_preemption_restore_pending: false,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -5923,6 +6207,9 @@ mod unit_tests {
             legacy_shares: [0; 2],
             in_use: true,
             schedule_pending: false,
+            compute_preemption: ComputePreemptMode::Wfi,
+            compute_preemption_unverified: false,
+            compute_preemption_restore_pending: false,
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
@@ -6290,6 +6577,9 @@ mod unit_tests {
             legacy_shares: [0; 2],
             in_use: true,
             schedule_pending: false,
+            compute_preemption: ComputePreemptMode::Wfi,
+            compute_preemption_unverified: false,
+            compute_preemption_restore_pending: false,
         });
 
         // Orphaned sysmem and video USERD records retained by memory::Table (handle == 0).

@@ -224,3 +224,37 @@ pub(crate) extern "C" fn nv_rs_hbm_clock_backoff_log(
         );
     }
 }
+
+#[no_mangle]
+pub(crate) extern "C" fn nv_rs_gp100_plan_default_log(_pci: *mut core::ffi::c_void, reason: u32, a: u32, b: u32) {
+    unsafe { bindings::_printk(c"\x016nvidia_rs: GP100 plan choice reason=%u a=%u b=%u\n".as_ptr().cast(), reason, a, b) };
+}
+#[no_mangle]
+pub(crate) extern "C" fn nv_rs_gp100_runtime_fallback_log(_pci: *mut core::ffi::c_void, reason: u32, a: u32, b: u32, c: u32, _name: *const u8) {
+    unsafe { bindings::_printk(c"\x014nvidia_rs: GP100 runtime fallback reason=%u a=%u b=%u c=%u\n".as_ptr().cast(), reason, a, b, c) };
+}
+#[no_mangle]
+pub(crate) extern "C" fn nv_rs_gp100_pwr_log(_pci: *mut core::ffi::c_void, kind: u32, a: u32, b: u32, c: u32, d: u32, e: u32, f: u32) {
+    unsafe { bindings::_printk(c"\x016nvidia_rs: GP100 power kind=%u %u %u %u %u %u %u\n".as_ptr().cast(), kind, a, b, c, d, e, f) };
+}
+#[no_mangle]
+pub(crate) extern "C" fn nv_rs_gp100_pmgr_log(_pci: *mut core::ffi::c_void, kind: u32, a: u32, b: u32, c: u32) {
+    unsafe { bindings::_printk(c"\x016nvidia_rs: GP100 PMGR kind=%u a=%u b=%u c=%u\n".as_ptr().cast(), kind, a, b, c) };
+}
+#[no_mangle]
+pub(crate) extern "C" fn nv_rs_gp100_cap_log(_pci: *mut core::ffi::c_void, kind: u32, a: u32, b: u32, c: u32) {
+    unsafe { bindings::_printk(c"\x014nvidia_rs: GP100 cap kind=%u a=%u b=%u c=%u\n".as_ptr().cast(), kind, a, b, c) };
+}
+#[no_mangle]
+pub(crate) extern "C" fn nv_rs_gp100_limit_log(_pci: *mut core::ffi::c_void, event: u32, a: u32, b: u32, c: u32) {
+    unsafe { bindings::_printk(c"\x014nvidia_rs: GP100 limit event=%u a=%u b=%u c=%u\n".as_ptr().cast(), event, a, b, c) };
+}
+
+#[no_mangle]
+pub(crate) extern "C" fn nv_rs_vram_arena_full_log(_pci: *mut core::ffi::c_void, used_kib: u32, left_kib: u32, request: u32) {
+    unsafe { bindings::_printk(c"\x014nvidia_rs: VRAM arena full used=%u KiB left=%u KiB request=%u\n".as_ptr().cast(), used_kib, left_kib, request) };
+}
+#[no_mangle]
+pub(crate) extern "C" fn nv_rs_xid_like_log(_pci: *mut core::ffi::c_void, kind: u32, a: u32, b: u32, c: u32, d: u32, e: u32, f: u32) {
+    unsafe { bindings::_printk(c"\x014nvidia_rs: Xid-like kind=%u %x %x %x %x %x %x\n".as_ptr().cast(), kind, a, b, c, d, e, f) };
+}

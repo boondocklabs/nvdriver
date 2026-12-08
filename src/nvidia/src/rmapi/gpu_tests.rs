@@ -179,6 +179,57 @@ fn device_node_open_attaches_and_last_close_frees_devices() {
 }
 
 #[test]
+fn id_info_in_use_follows_the_device_objects_of_the_gpu() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    node.gpu_open(0).unwrap();
+    // gpuFlags (+0x04) of 0x202 and 0x205 for GPU 0xb300.
+    let flags = |node: &mut Node, cmd: u32, size: usize| -> u32 {
+        let mut params = std::vec![0u8; size];
+        params[0..4].copy_from_slice(&0xb300u32.to_le_bytes());
+        let mut req = [0u8; 0x20];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&client.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&(size as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let (rc, top) = escape_call(node, &call, &req, &mut params);
+        assert_eq!((rc, word(&top, 28)), (0, 0));
+        word(&params, 4)
+    };
+    let free = |node: &mut Node, object: u32| {
+        let mut top = [0u8; 0x10];
+        top[0..4].copy_from_slice(&client.to_le_bytes());
+        top[4..8].copy_from_slice(&client.to_le_bytes());
+        top[8..12].copy_from_slice(&object.to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_FREE,
+            control_node: true,
+        };
+        let (rc, top) = escape_call(node, &call, &top, &mut Vec::new());
+        assert_eq!((rc, word(&top, 12)), (0, 0));
+    };
+    // Attached, no device yet: NVIDIA's first 0x202 of the P100 recording answers 0 too.
+    assert_eq!(flags(&mut node, 0x202, 40) & 1, 0);
+    assert_eq!(flags(&mut node, 0x205, 32) & 1, 0);
+    let (result, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(result, 0);
+    assert_eq!(flags(&mut node, 0x202, 40) & 1, 1);
+    assert_eq!(flags(&mut node, 0x205, 32) & 1, 1);
+    free(&mut node, device);
+    assert_eq!(flags(&mut node, 0x202, 40) & 1, 0);
+    assert_eq!(flags(&mut node, 0x205, 32) & 1, 0);
+}
+
+#[test]
 fn every_unavailable_command_is_exported_and_has_no_body() {
     for (command, handler, _) in UNAVAILABLE {
         let method = super::server::control_info(command).expect("exported by its class");
@@ -1688,6 +1739,63 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
 }
 
 #[test]
+fn p2000_mobile_reports_nvidia_copy_capabilities_and_engine_list() {
+    let mut node = Box::new(Node::new());
+    let mut gpu = v100(0);
+    gpu.card.pci_info.device_id = 0x1cba;
+    gpu.facts = Some(GpuFacts::new(0x1370_00a1, 0x1cba_10de, 0x10de, 0xa1));
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    let mut registers = [0xbadf_5040u32; super::node::ATTACH_REGISTERS.len()];
+    registers[0] = 0xa;
+    registers[1] = 1;
+    node.gpu_attach_registers(0, &registers).unwrap();
+    let facts = node.gpus.facts(0xb300).unwrap();
+    let stage = facts.class_stage().unwrap();
+    for engine in [1, 3] {
+        assert!(
+            class_db::records_for_arch(facts.arch(), stage).any(|(class, descriptor)| {
+                class == 0xc0b5 && descriptor == class_db::ENGINE_COPY + engine
+            }),
+            "missing Pascal Copy A on CE{engine}"
+        );
+    }
+
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(rc, 0);
+    let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(rc, 0);
+    let mut control = |cmd: u32, len: usize| {
+        let mut request = [0u8; 32];
+        request[..4].copy_from_slice(&client.to_le_bytes());
+        request[4..8].copy_from_slice(&subdevice.to_le_bytes());
+        request[8..12].copy_from_slice(&cmd.to_le_bytes());
+        request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        request[24..28].copy_from_slice(&(len as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut params = std::vec![0; len];
+        let (rc, reply) = escape_call(&mut node, &call, &request, &mut params);
+        assert_eq!((rc, word(&reply, 28)), (0, 0));
+        params
+    };
+
+    let caps = control(CMD_CE_ALL_CAPS, 136);
+    assert_eq!(word(&caps, 0), 0x03e3_03e3);
+    assert_eq!(word(&caps, 4), 0x03e0_03e0);
+    assert_eq!(word(&caps, 0x80), 0x0f);
+    let engines = control(CMD_ENGINES, kernel_ce::ENGINES_BYTES);
+    assert_eq!(word(&engines, 0), 9);
+    let ids: Vec<_> = (0..9).map(|index| word(&engines, 4 + index * 4)).collect();
+    assert_eq!(ids, [1, 9, 10, 11, 12, 0x13, 0x1b, 0x22, 0x26]);
+}
+
+#[test]
 fn p100_pcie_unreadable_pce_fallback_keeps_caps_and_engine_list_in_sync() {
     const BAD: u32 = 0xbadf_5040;
     const GP100: u32 = 0x1300_00a1;
@@ -1768,8 +1876,25 @@ fn p100_pcie_unreadable_pce_fallback_keeps_caps_and_engine_list_in_sync() {
             CeMapping::from_present_mask(0x01, 0x01),
         ),
         (GP100, P100_PCIE, [BAD; 6], BAD, 3, default),
-        (GP100, 0x15f9_10de, [BAD; 6], BAD, BAD, default),
-        (0x1340_00a1, 0x1b87_10de, [BAD; 6], BAD, BAD, default),
+        // SXM2: as the PCIe card while no NVLink link is active, the default otherwise
+        (
+            GP100,
+            0x15f9_10de,
+            [BAD; 6],
+            BAD,
+            BAD,
+            CeMapping::from_present_mask(0x07, 0),
+        ),
+        (GP100, 0x15f9_10de, [BAD; 6], BAD, 3, default),
+        // GP104 keeps its own default (2 shared GRCEs + 2 async CEs); only GP100 PCIe is 0x07.
+        (
+            0x1340_00a1,
+            0x1b87_10de,
+            [BAD; 6],
+            BAD,
+            BAD,
+            CeMapping::default_for_arch([0x130, 4, 0xa1]).unwrap(),
+        ),
     ];
     for (boot, pci, pce, grce, link, expected) in cases {
         let node = attach(boot, pci, pce, grce, link);
@@ -1845,14 +1970,41 @@ fn ce_all_caps_maxwell_and_pascal_match_stock_580_recordings() {
     assert_eq!(u16::from_le_bytes([params[4], params[5]]), 0x03e4);
     assert_eq!(u16::from_le_bytes([params[6], params[7]]), 0x03e8);
 
-    // GP100 default fallback stubs CE4/CE5: even with active_nvlink_mask != 0,
-    // CE_GET_ALL_CAPS must not advertise unallocatable stubbed engines.
+    // GP100 default fallback is the PCIe board (CE0/CE1 async + GRCE CE2, present 0x07) and stubs
+    // CE3..CE5: even with active_nvlink_mask != 0, CE_GET_ALL_CAPS must not advertise
+    // unallocatable stubbed engines.
     let p100_default = CeMapping::from_registers_for_arch([0x130, 0, 0xa1], &bad).unwrap();
     assert_eq!(
         ce_all_caps_for_arch([0x130, 0, 0xa1], 0x0f, &p100_default, &mut params),
         status::OK
     );
-    assert_eq!(params[0x80], 0x0f);
+    assert_eq!(params[0x80], 0x07);
+    assert_eq!(u16::from_le_bytes([params[6], params[7]]), 0x0000);
+    // Without NVLink the default gives the stock PCIe answer.
+    assert_eq!(
+        ce_all_caps_for_arch([0x130, 0, 0xa1], 0, &p100_default, &mut params),
+        status::OK
+    );
+    assert_eq!(params[0x80], 0x07);
+    assert_eq!(u16::from_le_bytes([params[0], params[1]]), 0x0364);
+    assert_eq!(u16::from_le_bytes([params[2], params[3]]), 0x0368);
+    assert_eq!(u16::from_le_bytes([params[4], params[5]]), 0x0361);
+    assert_eq!(u16::from_le_bytes([params[6], params[7]]), 0x0000);
+    // A PCE word naming LCE 3 does not expose CE3 on a PCIe board.
+    let mut p100_lce3_regs = [0x0fu32; 11];
+    p100_lce3_regs[0] = 0;
+    p100_lce3_regs[1] = 1;
+    p100_lce3_regs[2] = 2;
+    p100_lce3_regs[3] = 3;
+    p100_lce3_regs[9] = 0;
+    p100_lce3_regs[10] = 0;
+    let p100_lce3 = CeMapping::from_registers_for_arch([0x130, 0, 0xa1], &p100_lce3_regs).unwrap();
+    assert_eq!(
+        ce_all_caps_for_arch([0x130, 0, 0xa1], 0, &p100_lce3, &mut params),
+        status::OK
+    );
+    assert_eq!(params[0x80], 0x07);
+    assert_eq!(u16::from_le_bytes([params[6], params[7]]), 0x0000);
     assert_eq!(u16::from_le_bytes([params[8], params[9]]), 0x0000);
     assert_eq!(u16::from_le_bytes([params[10], params[11]]), 0x0000);
 
@@ -2096,6 +2248,13 @@ fn ecc_status_keeps_prior_reply_without_a_clear_vbios_ecc_gate() {
     });
     assert_eq!(st, 0);
     assert_eq!(word(&reply, 0), 0x0001_0101);
+    // Tesla P100 PCIe: the unit records NVIDIA's driver flags on the card (0, 1, 3, 7, 8).
+    for off in [0x00usize, 0x28, 0x78, 0x118, 0x140] {
+        assert_eq!(word(&reply, off), 0x0001_0101, "P100 unit at {off:#x}");
+    }
+    for off in [0x50usize, 0xa0, 0xc8, 0xf0, 0x168] {
+        assert_eq!(word(&reply, off), 0, "P100 unit at {off:#x}");
+    }
     // A virtual GP102 is not answered from the gate: a VF's handler (`_nv057873rm`) never
     // reads it [D]; the reply is this model's prior one.
     let (st, reply) = ecc_status_reply(0x1320_00a1, 0x1b06, |f| {
@@ -2398,7 +2557,7 @@ fn nvml_complete_parity_controls() {
     nested[16..20].copy_from_slice(&0x7u32.to_le_bytes());
     nested[24..28].copy_from_slice(&0x2du32.to_le_bytes());
     assert_eq!(
-        bus_info_v1(0x0000_0100, &bus_params, &mut nested),
+        bus_info_v1(0x0000_0100, None, &bus_params, &mut nested),
         status::OK
     );
     assert_eq!(u32::from_le_bytes(nested[4..8].try_into().unwrap()), 3);
@@ -2419,7 +2578,7 @@ fn nvml_complete_parity_controls() {
     bad_nested[0..4].copy_from_slice(&0x1cu32.to_le_bytes());
     bus_params[0..4].copy_from_slice(&1u32.to_le_bytes());
     assert_eq!(
-        bus_info_v1(0x0000_0100, &bus_params, &mut bad_nested),
+        bus_info_v1(0x0000_0100, None, &bus_params, &mut bad_nested),
         status::NOT_SUPPORTED
     );
 
@@ -5446,9 +5605,11 @@ fn failsafe_unknown_temperature_and_gp100_default_clocks_match_issue_141() {
     //    temp_celsius starts at 0 (unknown) so fan daemons fail safe until live 0x20400 succeeds.
     let gp100 = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1);
     assert_eq!(gp100.temp_celsius, 0);
-    // GP100 (Tesla P100) stock defaults: 715.5 MHz HBM2, 1189.5 MHz base / 1328 MHz boost.
-    assert_eq!(gp100.live_mclk_khz, 715_500);
-    assert_eq!(gp100.live_gpc_khz, 1_189_500);
+    // GP100 (Tesla P100): the HBM2 clock is unknown (N/A) until the telemetry tick reads the
+    // PLL; the nominal 715.5 MHz stays in the arch defaults only.
+    assert_eq!(gp100.live_mclk_khz, 0);
+    // No GP100 GPC clock is measured: N/A, not the 1189.5 MHz base placeholder.
+    assert_eq!(gp100.live_gpc_khz, 0);
     assert_eq!(
         GpuFacts::arch_clock_defaults(0x1300_00a1),
         (1_189_500, 1_328_000, 715_500)

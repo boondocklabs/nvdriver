@@ -920,6 +920,39 @@ use crate::pci_adapter_native::nv_rs_pci_pdev;
 #[cfg(nv_rs_unified)]
 use crate::thread_state_native::nv_rs_thread_unlock;
 
+#[no_mangle]
+pub(crate) unsafe extern "C" fn nv_rs_pci_ids(pci: *mut c_void) -> u32 {
+    let pdev = unsafe { nv_rs_pci_pdev(pci).cast::<bindings::pci_dev>().as_ref() };
+    pdev.map_or(0, |dev| (u32::from(dev.vendor) << 16) | u32::from(dev.device))
+}
+
+#[no_mangle]
+pub(crate) unsafe extern "C" fn nv_rs_copy_owned(destination: *mut c_void, source: *const c_void, bytes: usize) {
+    let dst = destination.cast::<u8>();
+    let src = source.cast::<u8>();
+    for i in 0..bytes {
+        unsafe { dst.add(i).write_volatile(src.add(i).read_volatile()) };
+    }
+}
+
+#[no_mangle]
+pub(crate) unsafe extern "C" fn nv_rs_firmware_request_nowarn(pci: *mut c_void, name: *const c_char, data: *mut *const u8, size: *mut usize, handle: *mut *mut c_void) -> i32 {
+    if pci.is_null() || name.is_null() || data.is_null() || size.is_null() || handle.is_null() { return EINVAL; }
+    let mut firmware = ptr::null();
+    let device = unsafe { nv_rs_pci_device(pci) }.cast();
+    let rc = unsafe { bindings::request_firmware_direct(&mut firmware, name, device) };
+    if rc != 0 { return rc; }
+    unsafe { data.write((*firmware).data); size.write((*firmware).size); handle.write(firmware.cast_mut().cast()); }
+    0
+}
+#[no_mangle]
+pub(crate) unsafe extern "C" fn nv_rs_firmware_probe(pci: *mut c_void, name: *const u8) -> i32 {
+    let mut data = ptr::null(); let mut size = 0; let mut handle = ptr::null_mut();
+    let rc = unsafe { nv_rs_firmware_request_nowarn(pci, name.cast(), &mut data, &mut size, &mut handle) };
+    if rc == 0 { unsafe { nv_rs_firmware_release(handle) }; }
+    rc
+}
+
 // Standalone FFI declarations for individually compiled oracle and guest modules.
 #[cfg(not(nv_rs_unified))]
 unsafe extern "C" {
