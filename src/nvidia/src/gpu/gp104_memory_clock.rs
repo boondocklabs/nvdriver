@@ -1,12 +1,13 @@
 //! Read-only GP104 memory clock source and PLL state.
 //!
-//! The stock GTX 1070 changes `0x1373f4` from `0x11` at firmware boot to
-//! `0x1111` at P0, and to `0x12` under P2 compute load. The low selector
-//! chooses one of two PLLs. The remaining selector fields matter to the
-//! transition and must not be discarded when comparing states. This module
-//! deliberately does not write clock registers or turn a PLL coefficient
-//! into an NVML memory frequency: the GP104 frequency mapping is not yet
-//! established by the captured stock trace.
+//! The Selkirk GTX 1070 reads `0x1373f4 = 0x11` after devinit and under
+//! compute load. The stock driver trace already reads `0x1111` at P0 before
+//! its PMU board-group upload, then `0x12` under P2 compute load. The low
+//! selector chooses one of two PLLs; the other fields must also be preserved
+//! when comparing these states. Uploading the stock P-state groups and
+//! replaying stock CLK_LOAD controller requests did not change Selkirk's
+//! `0x11` selector. This module does not write memory clock registers or
+//! infer an NVML frequency from a single PLL coefficient.
 
 use super::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
