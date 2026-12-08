@@ -83,6 +83,27 @@ pub fn serialize_group(
     domains: &ClockDomains<'_>,
     out: &mut [u8],
 ) -> Result<(), NvStatus> {
+    serialize_group_for_board(rom, domains, 0, u32::MAX, out)
+}
+
+/// GP104's clock table uses 0xff for the unused FLL record byte 8. The
+/// PMU-facing group is otherwise built from the same record fields.
+pub fn serialize_gp104_group(
+    rom: &[u8],
+    domains: &ClockDomains<'_>,
+    active_mask: u32,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
+    serialize_group_for_board(rom, domains, 0xff, active_mask, out)
+}
+
+fn serialize_group_for_board(
+    rom: &[u8],
+    domains: &ClockDomains<'_>,
+    reserved_byte: u8,
+    active_mask: u32,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
     if out.len() != GROUP_BYTES {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
@@ -103,17 +124,23 @@ pub fn serialize_group(
     let mut masters = 0u32;
     let mut dvco_1x = 0u32;
     let mut controller_ids = 0u32;
+    let mut present_mask = 0u32;
+    let mut active_domains = 0u8;
     let mut domain_master = [u8::MAX; 32];
     let mut broadcast = [0u32; 32];
     for (index, record) in records.chunks_exact(stride).enumerate() {
         if record[0] == 0 {
             continue;
         }
+        present_mask |= 1 << index;
+        if active_mask & (1 << index) == 0 {
+            continue;
+        }
         if record[0] != 1
             || record[5] == u8::MAX
             || record[6] == u8::MAX
             || record[7] & 0x1f == 0
-            || record[8] != 0
+            || record[8] != reserved_byte
             || record[11..13] == [0, 0]
         {
             return Err(NvStatus::NOT_SUPPORTED);
@@ -123,6 +150,7 @@ pub fn serialize_group(
         if !matches!(domain_index, 0 | 1 | 3) {
             return Err(NvStatus::NOT_SUPPORTED);
         }
+        active_domains |= 1 << domain_index;
         let domain = domains
             .domains()
             .find(|d| d.index == domain_index)
@@ -159,9 +187,16 @@ pub fn serialize_group(
         row[0x22] = record[10];
         row[0x23] = (record[7] >> 5) & 1;
         row[0x24] = 1;
-        dvco_1x |= u32::from(row[0x23]) << index;
+        // GP104's stock class-04 header excludes GPC controllers from the
+        // DVCO 1x mask even though their individual row flag is set.
+        if reserved_byte == 0 || domain_index != 0 {
+            dvco_1x |= u32::from(row[0x23]) << index;
+        }
     }
-    if mask == 0 {
+    if mask == 0
+        || (reserved_byte == 0xff && active_domains != 0b1011)
+        || (active_mask != u32::MAX && active_mask & !present_mask != 0)
+    {
         return Err(NvStatus::NOT_SUPPORTED);
     }
     for (index, attached) in broadcast.into_iter().enumerate() {

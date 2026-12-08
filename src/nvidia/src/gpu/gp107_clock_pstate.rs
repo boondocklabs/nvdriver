@@ -80,6 +80,16 @@ fn decode_bounds(record: &[u8; PSTATE_BYTES], domain: usize) -> (u16, u16, u16) 
 
 impl<'a> ClockPstates<'a> {
     pub fn from_rom(rom: &'a [u8]) -> Result<Self, NvStatus> {
+        Self::from_rom_with_base_header(rom, BASE_CLOCK_HEADER_BYTES)
+    }
+
+    /// GP104 uses a 16-byte base-clock header; GP107 uses 18 bytes. The
+    /// remaining record layout is shared by the two captured Pascal boards.
+    pub fn from_gp104_rom(rom: &'a [u8]) -> Result<Self, NvStatus> {
+        Self::from_rom_with_base_header(rom, 0x10)
+    }
+
+    fn from_rom_with_base_header(rom: &'a [u8], base_header: usize) -> Result<Self, NvStatus> {
         let bit = rom_bit::locate(rom, 0).map_err(|_| invalid())?;
         if bit.status != NvStatus::OK {
             return Err(bit.status);
@@ -114,12 +124,15 @@ impl<'a> ClockPstates<'a> {
         }
 
         let base = table(rom, power, BASE_CLOCK_POINTER)?;
-        let &[0x20, 0x12, 1, count, 4, 10, boost_index, ..] = base else {
+        if base.get(..3) != Some(&[0x20, base_header as u8, 1]) || base.get(4..6) != Some(&[4, 10])
+        {
             return Err(NvStatus::NOT_SUPPORTED);
-        };
-        let last = BASE_CLOCK_HEADER_BYTES + usize::from(count) * BASE_CLOCK_RECORD_BYTES;
+        }
+        let count = base[3];
+        let boost_index = base[6];
+        let last = base_header + usize::from(count) * BASE_CLOCK_RECORD_BYTES;
         let boost_record = base
-            .get(BASE_CLOCK_HEADER_BYTES..last)
+            .get(base_header..last)
             .ok_or_else(invalid)?
             .as_chunks::<BASE_CLOCK_RECORD_BYTES>()
             .0

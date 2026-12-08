@@ -117,8 +117,12 @@ impl<'a> ClockThermal<'a> {
         out[8] = 1;
         out[DEVICE_HEADER_BYTES] = self.devices[0][0];
         // The stride-three VBIOS entry has no extended GPU device fields.
-        // NVIDIA's parser leaves those fields uninitialized, and the
-        // firmware's type-one constructor consumes only the base object.
+        // The GP107 capture did not establish values for these fields.
+        // GP104's stock driver explicitly writes additional HAL fields at
+        // 0x06, 0x0a, and 0x0e..0x17 in this row. The short VBIOS record
+        // leaves their source in reused RM scratch memory. Two observed words
+        // are an incidental register saved by RM's variadic logger, so the
+        // captured bytes are not board policy. Do not use this for GP104.
         Ok(())
     }
 
@@ -181,8 +185,8 @@ mod tests {
         let stock_devices = std::fs::read(dir.join("group_14_22_03c4b0.bin")).unwrap();
         assert_eq!(devices.len(), stock_devices.len());
         for (offset, (actual, stock)) in devices.into_iter().zip(stock_devices).enumerate() {
-            // The native GPU serializer writes the old ROM's uninitialized
-            // extended fields at 6..9 and 0xa..0x18 in its one device row.
+            // The GP107 capture does not establish the source of these
+            // extended device fields, so compare only known GP107 bytes.
             let row = offset.wrapping_sub(DEVICE_HEADER_BYTES);
             if matches!(row, 6..=8 | 0x0a..=0x17) {
                 assert_eq!(actual, 0, "THERM class 0x22 unused offset {offset:#x}");

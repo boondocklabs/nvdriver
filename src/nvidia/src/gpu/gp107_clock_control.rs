@@ -18,6 +18,25 @@ pub fn serialize_group(
     domains: &ClockDomains<'_>,
     out: &mut [u8],
 ) -> Result<(), NvStatus> {
+    serialize_for_board(rom, domains, 42, u32::MAX, out)
+}
+
+pub fn serialize_gp104_group(
+    rom: &[u8],
+    domains: &ClockDomains<'_>,
+    active_mask: u32,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
+    serialize_for_board(rom, domains, 34, active_mask, out)
+}
+
+fn serialize_for_board(
+    rom: &[u8],
+    domains: &ClockDomains<'_>,
+    record_bytes: usize,
+    active_mask: u32,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
     if out.len() != GROUP_BYTES {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
@@ -26,8 +45,8 @@ pub fn serialize_group(
         return Err(bit.status);
     }
     let clock = gp107_voltage::token_v2(rom, bit.offset, rom_bit::BitTokenId::Clock)?;
-    let (header, records, stride) = gp107_voltage::table_v10(rom, clock, 0x18, 6, 42)?;
-    if header.len() != 6 || stride != 42 {
+    let (header, records, stride) = gp107_voltage::table_v10(rom, clock, 0x18, 6, record_bytes)?;
+    if header.len() != 6 || stride != record_bytes {
         return Err(NvStatus::NOT_SUPPORTED);
     }
     let zero = core::hint::black_box(0);
@@ -36,8 +55,13 @@ pub fn serialize_group(
     }
     let mut mask = 0u32;
     let mut controller_ids = 0u32;
+    let mut present_mask = 0u32;
     for (index, record) in records.chunks_exact(stride).enumerate() {
         if record[0] == 0 {
+            continue;
+        }
+        present_mask |= 1 << index;
+        if active_mask & (1 << index) == 0 {
             continue;
         }
         if record[0] != 1
@@ -72,11 +96,16 @@ pub fn serialize_group(
         row[0xc] = record[0x1a];
         row[0xd] = record[0x1b];
         row[0x39] = record[5];
-        row[0x3a] = record[0x22];
-        row[0x3e] = record[0x26];
+        if record_bytes == 42 {
+            row[0x3a] = record[0x22];
+            row[0x3e] = record[0x26];
+        } else {
+            row[0x3a] = u8::MAX;
+            row[0x3e] = u8::MAX;
+        }
         mask |= 1 << index;
     }
-    if mask == 0 {
+    if mask == 0 || (active_mask != u32::MAX && active_mask & !present_mask != 0) {
         return Err(NvStatus::NOT_SUPPORTED);
     }
     write_boardobjgrp_e32_header(out, 6, (32 - mask.leading_zeros()) as u8, mask);

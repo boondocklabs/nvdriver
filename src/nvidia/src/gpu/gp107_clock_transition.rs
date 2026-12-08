@@ -184,6 +184,25 @@ pub fn boost_operating_point(
     status: &[u8],
 ) -> Result<OperatingPoint, NvStatus> {
     let pstates = ClockPstates::from_rom(rom)?;
+    boost_operating_point_with_pstates(rom, fll, status, &pstates)
+}
+
+/// GP104 has a shorter base-clock header but shares this Pascal curve policy.
+pub fn gp104_boost_operating_point(
+    rom: &[u8],
+    fll: &[u8],
+    status: &[u8],
+) -> Result<OperatingPoint, NvStatus> {
+    let pstates = ClockPstates::from_gp104_rom(rom)?;
+    boost_operating_point_with_pstates(rom, fll, status, &pstates)
+}
+
+fn boost_operating_point_with_pstates(
+    rom: &[u8],
+    fll: &[u8],
+    status: &[u8],
+    pstates: &ClockPstates<'_>,
+) -> Result<OperatingPoint, NvStatus> {
     let boost = pstates.boost_clock(0).ok_or(NvStatus::NOT_SUPPORTED)?;
     let active = pstates
         .state_by_id(boost.pstate_id)

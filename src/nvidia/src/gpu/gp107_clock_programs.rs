@@ -188,6 +188,25 @@ impl<'a> ClockPrograms<'a> {
         fll_point_count: u8,
         out: &mut [u8],
     ) -> Result<(), NvStatus> {
+        self.serialize_for_board(domains, fll_point_count, false, out)
+    }
+
+    pub fn serialize_gp104_group(
+        &self,
+        domains: &ClockDomains<'_>,
+        fll_point_count: u8,
+        out: &mut [u8],
+    ) -> Result<(), NvStatus> {
+        self.serialize_for_board(domains, fll_point_count, true, out)
+    }
+
+    fn serialize_for_board(
+        &self,
+        domains: &ClockDomains<'_>,
+        fll_point_count: u8,
+        gp104: bool,
+        out: &mut [u8],
+    ) -> Result<(), NvStatus> {
         if out.len() != GROUP_BYTES {
             return Err(invalid());
         }
@@ -224,6 +243,14 @@ impl<'a> ClockPrograms<'a> {
             }
             row[0x0d] = record[0] >> 7;
             row[0x0e] = record[ROM_VFE_INDEX_OFFSET];
+            if gp104 && record[0] == 0xa0 {
+                // GP104's memory master-ratio FLL program carries this HAL
+                // block in the class-02 object. The fixed fields are present
+                // in both captured stock initialization cycles.
+                row[0x50..0x54].copy_from_slice(&500_000u32.to_le_bytes());
+                row[0x54..0x58].copy_from_slice(&48u32.to_le_bytes());
+                row[0x58..0x5c].copy_from_slice(&117u32.to_le_bytes());
+            }
             // The firmware consumes a byte-sized VFE index and two aligned
             // 16-bit V/F point indices. Byte 0x0f is alignment padding.
             write_u16(row, 0x10, u16::MAX);
