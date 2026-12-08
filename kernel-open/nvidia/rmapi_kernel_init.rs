@@ -2,7 +2,10 @@
 
 //! RMAPI module state, control device, and optional NVIDIA major-195 aliases.
 
-use core::{ffi::{c_void, CStr}, mem, ptr};
+use core::{
+    ffi::{c_void, CStr},
+    mem, ptr,
+};
 use kernel::{bindings as b, ffi::c_char};
 
 use super::{
@@ -38,7 +41,13 @@ unsafe extern "C" {
     fn nv_rs_rmapi_set_strict_version_check(strict: bool);
     fn nv_rs_rmapi_set_driver_version(version: *const c_char, len: usize);
     fn nv_rs_gpu_nice_init();
-    fn nv_rs_gpu_nice_set_policy(state: *mut c_void, auto: i32, desktop: i32, preempt: i32, drain: bool) -> i32;
+    fn nv_rs_gpu_nice_set_policy(
+        state: *mut c_void,
+        auto: i32,
+        desktop: i32,
+        preempt: i32,
+        drain: bool,
+    ) -> i32;
     fn nv_rs_gpu_nice_stop_scheduling();
     fn nv_rs_gpu_nice_join();
     #[cfg(not(nv_rs_rmapi_edu))]
@@ -66,6 +75,14 @@ static mut COMPAT_CONTROL_CDEV: b::cdev = unsafe { mem::MaybeUninit::zeroed().as
 static mut COMPAT_GPU_CDEV: b::cdev = unsafe { mem::MaybeUninit::zeroed().assume_init() };
 static mut COMPAT_CONTROL_REGISTERED: bool = false;
 
+/// Whether the Rust driver owns the standard NVIDIA control and GPU nodes.
+#[no_mangle]
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_owns_standard_nodes() -> bool {
+    unsafe {
+        COMPAT_CONTROL_REGISTERED && ptr::read_volatile(&raw const nv_rs_compat_gpu_registered)
+    }
+}
+
 fn error_pointer<T>(address: *mut T) -> bool {
     address.addr() >= usize::MAX.wrapping_sub(4094)
 }
@@ -77,7 +94,12 @@ unsafe extern "C" fn compat_devnode(_: *const b::device, mode: *mut b::umode_t) 
     ptr::null_mut()
 }
 
-unsafe fn create_cdev(cdev: *mut b::cdev, ops: *const b::file_operations, dev: b::dev_t, count: u32) -> bool {
+unsafe fn create_cdev(
+    cdev: *mut b::cdev,
+    ops: *const b::file_operations,
+    dev: b::dev_t,
+    count: u32,
+) -> bool {
     unsafe {
         b::cdev_init(cdev, ops);
         (*cdev).owner = &raw mut b::__this_module;
@@ -93,17 +115,35 @@ unsafe fn compat_init() {
     unsafe {
         let class = b::class_create(c"nvidia-rs-compat".as_ptr().cast());
         if error_pointer(class) {
-            b::_printk(c"\x014nvidia_rs: compat class_create failed (%ld)\n".as_ptr().cast(), class.addr() as isize);
+            b::_printk(
+                c"\x014nvidia_rs: compat class_create failed (%ld)\n"
+                    .as_ptr()
+                    .cast(),
+                class.addr() as isize,
+            );
             return;
         }
         (*class).devnode = Some(compat_devnode);
         ptr::write(&raw mut nv_rs_compat_class, class);
 
         if b::register_chrdev_region(COMPAT_CTL, 1, c"nvidia-ctl".as_ptr().cast()) != 0 {
-            b::_printk(c"\x014nvidia_rs: major 195:255 already in use, skipping compat /dev/nvidiactl\n".as_ptr().cast());
-        } else if create_cdev(&raw mut COMPAT_CONTROL_CDEV, &raw const nv_rs_rmapi_operations, COMPAT_CTL, 1) {
+            b::_printk(
+                c"\x014nvidia_rs: major 195:255 already in use, skipping compat /dev/nvidiactl\n"
+                    .as_ptr()
+                    .cast(),
+            );
+        } else if create_cdev(
+            &raw mut COMPAT_CONTROL_CDEV,
+            &raw const nv_rs_rmapi_operations,
+            COMPAT_CTL,
+            1,
+        ) {
             let control = b::device_create(
-                class, ptr::null_mut(), COMPAT_CTL, ptr::null_mut(), c"nvidiactl".as_ptr().cast(),
+                class,
+                ptr::null_mut(),
+                COMPAT_CTL,
+                ptr::null_mut(),
+                c"nvidiactl".as_ptr().cast(),
             );
             if error_pointer(control) {
                 b::cdev_del(&raw mut COMPAT_CONTROL_CDEV);
@@ -113,12 +153,21 @@ unsafe fn compat_init() {
             }
         }
 
-        if b::register_chrdev_region(COMPAT_GPU, MAX_GPUS as u32, c"nvidia-gpu".as_ptr().cast()) != 0 {
+        if b::register_chrdev_region(COMPAT_GPU, MAX_GPUS as u32, c"nvidia-gpu".as_ptr().cast())
+            != 0
+        {
             b::_printk(
-                c"\x014nvidia_rs: major 195:0..%u already in use, skipping compat /dev/nvidia*\n".as_ptr().cast(),
+                c"\x014nvidia_rs: major 195:0..%u already in use, skipping compat /dev/nvidia*\n"
+                    .as_ptr()
+                    .cast(),
                 (MAX_GPUS - 1) as u32,
             );
-        } else if create_cdev(&raw mut COMPAT_GPU_CDEV, &raw const nv_rs_rmapi_gpu_operations, COMPAT_GPU, MAX_GPUS as u32) {
+        } else if create_cdev(
+            &raw mut COMPAT_GPU_CDEV,
+            &raw const nv_rs_rmapi_gpu_operations,
+            COMPAT_GPU,
+            MAX_GPUS as u32,
+        ) {
             ptr::write(&raw mut nv_rs_compat_gpu_registered, true);
         }
     }
@@ -162,7 +211,9 @@ unsafe fn configure(state: *mut c_void) {
         let abi = ptr::read(&raw const nv_rs_rmapi_gsp_abi);
         if !nv_rs_rmapi_set_gsp_abi(abi) {
             b::_printk(
-                c"\x014nvidia_rs: gsp_abi=%u is not 580 or 620, keeping the default GSP-RM ABI\n".as_ptr().cast(),
+                c"\x014nvidia_rs: gsp_abi=%u is not 580 or 620, keeping the default GSP-RM ABI\n"
+                    .as_ptr()
+                    .cast(),
                 abi,
             );
         }
@@ -172,22 +223,44 @@ unsafe fn configure(state: *mut c_void) {
             let want = CStr::from_ptr(want.cast());
             let mut open_items = 0;
             let selected = crate::rmapi_node::nv_rs_profile_select(
-                want.as_ptr().cast(), want.to_bytes().len(),
-                (&raw mut PROFILE_VERSION).cast(), 32, &mut open_items,
+                want.as_ptr().cast(),
+                want.to_bytes().len(),
+                (&raw mut PROFILE_VERSION).cast(),
+                32,
+                &mut open_items,
             );
             if selected == 1 || selected == 2 {
-                b::_printk(c"\x016nvidia_rs: ga10x_gsp_rm=%s: driver profile %s\n".as_ptr().cast(), want.as_ptr(), (&raw const PROFILE_VERSION).cast::<c_char>());
+                b::_printk(
+                    c"\x016nvidia_rs: ga10x_gsp_rm=%s: driver profile %s\n"
+                        .as_ptr()
+                        .cast(),
+                    want.as_ptr(),
+                    (&raw const PROFILE_VERSION).cast::<c_char>(),
+                );
             }
             if selected == 2 {
-                b::_printk(c"\x014nvidia_rs: selected driver profile firmware is not installed\n".as_ptr().cast());
+                b::_printk(
+                    c"\x014nvidia_rs: selected driver profile firmware is not installed\n"
+                        .as_ptr()
+                        .cast(),
+                );
             }
             if (selected == 1 || selected == 2) && open_items != 0 {
-                b::_printk(c"\x014nvidia_rs: driver profile has %u open items\n".as_ptr().cast(), open_items);
+                b::_printk(
+                    c"\x014nvidia_rs: driver profile has %u open items\n"
+                        .as_ptr()
+                        .cast(),
+                    open_items,
+                );
             }
         }
         nv_rs_rmapi_set_strict_version_check(ptr::read(&raw const nv_rs_rmapi_strict_version));
         let version = ptr::read(&raw const nv_rs_rmapi_driver_version);
-        let version = if version.is_null() { c"" } else { CStr::from_ptr(version.cast()) };
+        let version = if version.is_null() {
+            c""
+        } else {
+            CStr::from_ptr(version.cast())
+        };
         nv_rs_rmapi_set_driver_version(version.as_ptr().cast(), version.to_bytes().len());
     }
 }
@@ -240,7 +313,12 @@ unsafe fn drain_allocations() {
     unsafe {
         let leaked = nv_rs_alloc_reg_total_pages();
         if leaked != 0 {
-            b::_printk(c"\x013nvidia_rs: rmapi memory: %llu pages still allocated at node exit\n".as_ptr().cast(), leaked);
+            b::_printk(
+                c"\x013nvidia_rs: rmapi memory: %llu pages still allocated at node exit\n"
+                    .as_ptr()
+                    .cast(),
+                leaked,
+            );
         }
         loop {
             let mut charge = 0;
@@ -278,14 +356,21 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_node_exit() {
         ptr::write(&raw mut nv_rs_rmapi_state, ptr::null_mut());
         let leaked = nv_rs_rmapi_kvalloc_count();
         if leaked != 0 {
-            b::_printk(c"\x013nvidia_rs: rmapi slab: %lld dynamic allocations still live at node exit\n".as_ptr().cast(), leaked);
+            b::_printk(
+                c"\x013nvidia_rs: rmapi slab: %lld dynamic allocations still live at node exit\n"
+                    .as_ptr()
+                    .cast(),
+                leaked,
+            );
         }
     }
 }
 
 // Internal allocation registry calls use the Rust definition in this crate.
 #[cfg(nv_rs_unified)]
-use crate::rmapi_node::memory_os::{nv_rs_alloc_reg_pop_any, nv_rs_alloc_reg_release_storage, nv_rs_alloc_reg_total_pages};
+use crate::rmapi_node::memory_os::{
+    nv_rs_alloc_reg_pop_any, nv_rs_alloc_reg_release_storage, nv_rs_alloc_reg_total_pages,
+};
 
 // Standalone FFI declarations for individually compiled oracle and guest modules.
 #[cfg(not(nv_rs_unified))]

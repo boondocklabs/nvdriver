@@ -3,6 +3,7 @@
 //! RMAPI thread-group identity, priority and credential snapshots.
 
 use core::{
+    ffi::c_void,
     mem::offset_of,
     ptr,
     sync::atomic::{AtomicPtr, Ordering},
@@ -27,6 +28,26 @@ impl Drop for Rcu {
     }
 }
 
+/// Keep a stable thread-group identity while userspace observes a build-version reply.
+#[no_mangle]
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_current_tgid(retain: bool) -> *mut c_void {
+    let task = Task::current_raw();
+    if retain {
+        unsafe { b::get_task_pid(task, b::pid_type_PIDTYPE_TGID).cast() }
+    } else {
+        unsafe { (*current_leader(task)).thread_pid.cast() }
+    }
+}
+
+#[no_mangle]
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_tgid_alive(tgid: *mut c_void) -> bool {
+    if tgid.is_null() {
+        return false;
+    }
+    let _rcu = Rcu::new();
+    unsafe { !b::pid_task(tgid.cast(), b::pid_type_PIDTYPE_TGID).is_null() }
+}
+
 unsafe fn rcu_pointer<T>(pointer: *const *mut T) -> *mut T {
     // These fields are Linux RCU-published pointers. The read-side section
     // prevents reclamation while we sample the referenced task or list node.
@@ -34,7 +55,9 @@ unsafe fn rcu_pointer<T>(pointer: *const *mut T) -> *mut T {
 }
 
 #[no_mangle]
-pub(crate) unsafe extern "C" fn nv_rs_live_tg_thread(leader: *mut b::task_struct) -> *mut b::task_struct {
+pub(crate) unsafe extern "C" fn nv_rs_live_tg_thread(
+    leader: *mut b::task_struct,
+) -> *mut b::task_struct {
     // The caller holds rcu_read_lock().
     unsafe {
         if leader.is_null() || ptr::read_volatile(&raw const (*leader).thread_pid).is_null() {
@@ -228,9 +251,13 @@ pub(crate) unsafe extern "C" fn nv_rs_current_comm(output: *mut u8, len: usize) 
         return;
     }
     #[cfg(nv_rs_unified)]
-    unsafe { crate::mem_ops_native::fill_bytes(output, 0, len) };
+    unsafe {
+        crate::mem_ops_native::fill_bytes(output, 0, len)
+    };
     #[cfg(not(nv_rs_unified))]
-    unsafe { output.write_bytes(0, len) };
+    unsafe {
+        output.write_bytes(0, len)
+    };
     sample_current(|live| unsafe { command(live, output, len) });
 }
 

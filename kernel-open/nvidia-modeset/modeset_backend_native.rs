@@ -3,8 +3,9 @@
 //! Standalone KMS device ownership and the KAPI shared with the DRM module.
 
 use super::{
-    kms_hw_commit_head_native, move_cursor_imm,
+    kms_hw_commit_head_native,
     memory::{self, Inventory, Memory},
+    move_cursor_imm,
     session::{kms_display_close, kms_display_open, Display, GpuCaps},
     Commit, HeadState,
 };
@@ -20,16 +21,16 @@ use kernel::{
 #[allow(dead_code)]
 #[path = "modeset_connector_abi.rs"]
 mod connector;
-#[cfg(not(nv_rs_modeset_unified))]
-use connector::Connector;
 #[cfg(nv_rs_modeset_unified)]
-use crate::modeset_connectors_native::connector::Connector;
+use crate::modeset_connectors_native::connector::{Connector, DP, DVI, EDP, HDMI, VGA};
 #[cfg(nv_rs_modeset_unified)]
 use crate::modeset_semsurf_native::Semaphore;
 #[cfg(nv_rs_modeset_unified)]
 use crate::modeset_vblank_native::Vblank;
 #[cfg(nv_rs_modeset_unified)]
 use crate::DrmCallbacks;
+#[cfg(not(nv_rs_modeset_unified))]
+use connector::{Connector, DP, DVI, EDP, HDMI, VGA};
 
 const EINVAL: i32 = -(bindings::EINVAL as i32);
 const ENOMEM: i32 = -(bindings::ENOMEM as i32);
@@ -113,7 +114,11 @@ unsafe extern "C" {
     fn kms_vblank_enable_native(vblank: *mut Vblank, index: u32) -> i32;
     fn kms_vblank_disable_native(vblank: *mut Vblank, index: u32);
     fn kms_vblank_arm_event(
-        raw: *mut Vblank, head: u32, hardware: bool, owner: *const c_void, event: *mut c_void,
+        raw: *mut Vblank,
+        head: u32,
+        hardware: bool,
+        owner: *const c_void,
+        event: *mut c_void,
     ) -> i32;
     fn kms_vblank_cancel_owner(raw: *mut Vblank, owner: *const c_void);
     fn nv_rs_modeset_virtual_display() -> bool;
@@ -125,6 +130,7 @@ unsafe extern "C" {
         clock: u32,
         htotal: u32,
         vtotal: u32,
+        flags: u32,
     );
     fn kms_vblank_get_crc_native(
         vblank: *mut Vblank,
@@ -301,7 +307,10 @@ impl StandaloneDisplay {
         let mut count = 0;
         let status = unsafe {
             query_connectors(
-                self.device, connectors.as_mut_ptr(), DISPLAY_CONNECTORS as u32, &mut count,
+                self.device,
+                connectors.as_mut_ptr(),
+                DISPLAY_CONNECTORS as u32,
+                &mut count,
             )
         };
         // Keep the last successful snapshot across a transient discovery failure.
@@ -310,7 +319,11 @@ impl StandaloneDisplay {
             self.count = (count as usize).min(DISPLAY_CONNECTORS);
             self.valid = true;
         }
-        if self.valid { 0 } else { status }
+        if self.valid {
+            0
+        } else {
+            status
+        }
     }
 }
 
@@ -363,19 +376,19 @@ unsafe extern "C" fn kms_standalone_close(raw: *mut StandaloneDisplay) {
 }
 
 #[no_mangle]
-unsafe extern "C" fn kms_standalone_query_display(raw: *mut StandaloneDisplay, reply: *mut u32) -> i32 {
+unsafe extern "C" fn kms_standalone_query_display(
+    raw: *mut StandaloneDisplay,
+    reply: *mut u32,
+) -> i32 {
     let display = unsafe { &mut *raw };
     let status = display.refresh_connectors();
     if status != 0 {
         return status;
     }
     let mut valid = 0;
-    let mut boot = 0;
+    let boot = unsafe { (*display.device).display.boot_display_mask };
     for (i, connector) in display.connectors[..display.count].iter().enumerate() {
         valid |= connector.dpy_id;
-        if connector.connected != 0 && boot == 0 {
-            boot = connector.dpy_id;
-        }
         unsafe { reply.add(5 + i).write(i as u32 + 1) };
     }
     // NVKMS QUERY_DISP reply starts with validDpys, bootDpys and numConnectors at word 4.
@@ -389,12 +402,17 @@ unsafe extern "C" fn kms_standalone_query_display(raw: *mut StandaloneDisplay, r
 
 #[no_mangle]
 unsafe extern "C" fn kms_standalone_connector(
-    raw: *const StandaloneDisplay, selector: u32, by_dpy: bool, output: *mut Connector,
+    raw: *const StandaloneDisplay,
+    selector: u32,
+    by_dpy: bool,
+    output: *mut Connector,
 ) -> u32 {
     let display = unsafe { &*raw };
     let connectors = &display.connectors[..display.count];
     let index = if by_dpy {
-        connectors.iter().position(|connector| connector.dpy_id == selector)
+        connectors
+            .iter()
+            .position(|connector| connector.dpy_id == selector)
     } else {
         selector.checked_sub(1).map(|value| value as usize)
     };
@@ -403,6 +421,53 @@ unsafe extern "C" fn kms_standalone_connector(
     };
     unsafe { output.write(*connector) };
     index as u32 + 1
+}
+
+#[no_mangle]
+unsafe extern "C" fn kms_standalone_connector_index(
+    raw: *const StandaloneDisplay,
+    index: u32,
+    legacy: bool,
+) -> u32 {
+    let display = unsafe { &*raw };
+    let connectors = &display.connectors[..display.count];
+    let Some(target) = connectors.get(index as usize) else {
+        return 0;
+    };
+    let group = |kind: u32| {
+        let class = match kind {
+            DP | EDP => 0,
+            VGA => 1,
+            DVI => 3,
+            HDMI => 6,
+            _ => 10,
+        };
+        if legacy {
+            u32::from(class == 1)
+        } else {
+            class
+        }
+    };
+    let target_group = group(target.connector_type);
+    let mut ordinal = 0;
+    for (i, prior) in connectors[..index as usize].iter().enumerate() {
+        if group(prior.connector_type) != target_group {
+            continue;
+        }
+        if prior.physical_index != u32::MAX {
+            if prior.physical_index == target.physical_index {
+                break;
+            }
+            if connectors[..i].iter().any(|earlier| {
+                earlier.physical_index == prior.physical_index
+                    && group(earlier.connector_type) == target_group
+            }) {
+                continue;
+            }
+        }
+        ordinal += 1;
+    }
+    ordinal
 }
 
 #[no_mangle]
@@ -421,14 +486,21 @@ unsafe extern "C" fn kms_standalone_put_device(raw: *mut KmsDevice) {
 
 #[no_mangle]
 unsafe extern "C" fn kms_standalone_get_edid(
-    raw: *mut KmsDevice, id: u32, buffer: *mut u8, capacity: u32, length: *mut u32,
+    raw: *mut KmsDevice,
+    id: u32,
+    buffer: *mut u8,
+    capacity: u32,
+    length: *mut u32,
 ) -> i32 {
     unsafe { get_edid(raw, id, buffer, capacity, length) }
 }
 
 #[no_mangle]
 unsafe extern "C" fn kms_standalone_move_cursor(
-    raw: *const StandaloneDisplay, head: u32, x: i16, y: i16,
+    raw: *const StandaloneDisplay,
+    head: u32,
+    x: i16,
+    y: i16,
 ) -> i32 {
     let device = unsafe { &*(*raw).device };
     if head >= device.display.num_heads {
@@ -448,7 +520,11 @@ unsafe extern "C" fn kms_standalone_arm_vblank(
     let device = unsafe { &*(*raw).device };
     unsafe {
         kms_vblank_arm_event(
-            device.vblank, head, device.display.has_physical_connectors(), raw.cast(), event,
+            device.vblank,
+            head,
+            device.display.has_physical_connectors(),
+            raw.cast(),
+            event,
         )
     }
 }
@@ -540,12 +616,22 @@ unsafe extern "C" fn export_memory_fd(raw: *mut KmsDevice, memory: *mut Memory, 
 }
 
 unsafe extern "C" fn export_dmabuf_sgt_fd(
-    raw: *mut KmsDevice, table: *const bindings::sg_table, size: u64, fd: u32,
-    callback: Option<unsafe extern "C" fn(*mut c_void)>, private: *mut c_void,
+    raw: *mut KmsDevice,
+    table: *const bindings::sg_table,
+    size: u64,
+    fd: u32,
+    callback: Option<unsafe extern "C" fn(*mut c_void)>,
+    private: *mut c_void,
     owner: *mut bindings::module,
 ) -> i32 {
-    let release = memory::ExternalRelease { callback, private, owner };
-    let Some(device) = (unsafe { raw.as_ref() }) else { return EINVAL };
+    let release = memory::ExternalRelease {
+        callback,
+        private,
+        owner,
+    };
+    let Some(device) = (unsafe { raw.as_ref() }) else {
+        return EINVAL;
+    };
     memory::export_external_sgt(&device.display, table, size, fd, release)
 }
 
@@ -581,6 +667,7 @@ unsafe extern "C" fn commit_head(raw: *mut KmsDevice, commit: *const Commit) -> 
             config.mode.pixel_clock_khz,
             config.mode.htotal,
             config.mode.vtotal,
+            config.mode.flags,
         );
     }
     0
@@ -688,8 +775,13 @@ struct Ops {
     export_memory: unsafe extern "C" fn(*mut KmsDevice, *mut Memory, *mut u64) -> i32,
     export_memory_fd: unsafe extern "C" fn(*mut KmsDevice, *mut Memory, u32) -> i32,
     export_dmabuf_sgt_fd: unsafe extern "C" fn(
-        *mut KmsDevice, *const bindings::sg_table, u64, u32,
-        Option<unsafe extern "C" fn(*mut c_void)>, *mut c_void, *mut bindings::module,
+        *mut KmsDevice,
+        *const bindings::sg_table,
+        u64,
+        u32,
+        Option<unsafe extern "C" fn(*mut c_void)>,
+        *mut c_void,
+        *mut bindings::module,
     ) -> i32,
     free_memory: unsafe extern "C" fn(*mut KmsDevice, *mut Memory),
     commit_head: unsafe extern "C" fn(*mut KmsDevice, *const Commit) -> i32,

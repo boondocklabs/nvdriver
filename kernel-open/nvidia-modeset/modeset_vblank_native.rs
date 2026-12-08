@@ -7,7 +7,7 @@ use core::{
     ffi::c_void,
     mem::offset_of,
     ptr,
-    sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 use kernel::{
     alloc::{flags::GFP_KERNEL, KBox},
@@ -68,7 +68,7 @@ struct Head {
     enabled: AtomicBool,
     hardware_seen: AtomicBool,
     irq_slot: AtomicI32,
-    frame_ms: AtomicU32,
+    frame_jiffies: AtomicUsize,
     display: AtomicU32,
     sequence: AtomicU32,
     flips: AtomicU32,
@@ -80,14 +80,18 @@ impl Head {
             ptr::addr_of_mut!((*raw).gpu).write(gpu);
             ptr::addr_of_mut!((*raw).index).write(index);
             (*raw).irq_slot.store(-1, Ordering::Relaxed);
-            (*raw).frame_ms.store(DEFAULT_FRAME_MS, Ordering::Relaxed);
+            (*raw).frame_jiffies.store(
+                bindings::__msecs_to_jiffies(DEFAULT_FRAME_MS).max(1),
+                Ordering::Relaxed,
+            );
             bindings::__mutex_init(
                 (*raw).waiters_lock.get(),
                 c"nv_rs_vblank_waiters".as_ptr().cast(),
                 static_lock_class!().as_ptr(),
             );
             bindings::__mutex_init(
-                (*raw).delivery_lock.get(), c"nv_rs_vblank_delivery".as_ptr().cast(),
+                (*raw).delivery_lock.get(),
+                c"nv_rs_vblank_delivery".as_ptr().cast(),
                 static_lock_class!().as_ptr(),
             );
             let work = (*raw).work.get();
@@ -153,7 +157,7 @@ impl Head {
     }
 
     fn frame_delay(&self) -> usize {
-        unsafe { bindings::__msecs_to_jiffies(self.frame_ms.load(Ordering::Relaxed)) }.max(1)
+        self.frame_jiffies.load(Ordering::Relaxed).max(1)
     }
 
     fn queue_next(&self) {
@@ -392,20 +396,27 @@ unsafe extern "C" fn kms_vblank_record_flip(
     clock_khz: u32,
     htotal: u32,
     vtotal: u32,
+    flags: u32,
 ) {
     let Some(head) = (unsafe { &*raw }).head(index) else {
         return;
     };
     head.display.store(display, Ordering::Relaxed);
     if enable {
-        let pixels = u64::from(htotal).wrapping_mul(u64::from(vtotal));
-        let frame_ms = pixels.checked_div(u64::from(clock_khz)).unwrap_or(0);
-        let delay = if (2..=33).contains(&frame_ms) {
-            frame_ms as u32
+        let delay = if htotal == 0 || vtotal == 0 || clock_khz == 0 {
+            unsafe { bindings::__msecs_to_jiffies(DEFAULT_FRAME_MS) }.max(1)
         } else {
-            DEFAULT_FRAME_MS
+            let mut ticks = u64::from(htotal) * u64::from(vtotal) * u64::from(bindings::HZ);
+            let mut clock_hz = u64::from(clock_khz) * 1000;
+            if flags & (1 << 4) != 0 {
+                clock_hz *= 2;
+            }
+            if flags & (1 << 5) != 0 {
+                ticks *= 2;
+            }
+            ((ticks + clock_hz / 2) / clock_hz).max(1) as usize
         };
-        head.frame_ms.store(delay, Ordering::Relaxed);
+        head.frame_jiffies.store(delay, Ordering::Relaxed);
         head.flips.fetch_add(1, Ordering::Relaxed);
     }
 }

@@ -51,6 +51,7 @@ unsafe extern "C" {
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_vram_arena_full_log(pci: *mut c_void, used_kib: u32, left_kib: u32, request: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
+    fn nv_rs_pascal_tlb_ack() -> u32;
     fn nv_rs_os_schedule_tick();
     fn nv_rs_live_pci_irq() -> bool;
     fn nv_rs_xid_like_log(pci: *mut c_void, kind: u32, a: u32, b: u32, c: u32, d: u32, e: u32, f: u32);
@@ -3469,6 +3470,18 @@ impl LiveEngine {
                         ack_type: 1,
                         cache_level: 0,
                     });
+                if unsafe { nv_rs_pascal_tlb_ack() } != 0 {
+                    // `pascal_tlb_ack`: the same three writes, with the waits nouveau and the
+                    // BAR1 invalidate here use (space before, PRI_FIFO_EMPTY set after); the
+                    // legacy poll below waits for bit 15 clear, which an idle MMU never shows.
+                    self.poll_mmu_ctrl_checked(mmu_v2_pascal::invalidate_space)?;
+                    for op in &ops[..3] {
+                        self.exec_legacy_mmio_checked(*op)?;
+                    }
+                    self.poll_mmu_ctrl_checked(mmu_v2_pascal::invalidate_done)?;
+                    self.flush_bus_checked()?;
+                    return Ok(());
+                }
                 for op in ops {
                     self.exec_legacy_mmio_checked(op)?;
                 }
@@ -3550,6 +3563,26 @@ impl LiveEngine {
                 Err(status::TIMEOUT)
             }
         }
+    }
+
+    /// Reads `NV_PFB_PRI_MMU_CTRL` until `ready` (at most 10 000 reads), propagating PCI
+    /// read errors and `u32::MAX` bus-loss reads as distinct statuses from `TIMEOUT`.
+    fn poll_mmu_ctrl_checked(&self, ready: fn(u32) -> bool) -> Result<(), NvStatus> {
+        for _ in 0..10_000 {
+            let v = self.pci_read32_checked(u64::from(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL))?;
+            if v == u32::MAX {
+                return Err(status::INVALID_STATE);
+            }
+            if ready(v) {
+                return Ok(());
+            }
+        }
+        Err(status::TIMEOUT)
+    }
+
+    /// Reads `NV_PFB_PRI_MMU_CTRL` until `ready` (at most 10 000 reads, as the legacy poll).
+    fn poll_mmu_ctrl(&self, ready: fn(u32) -> bool) -> bool {
+        self.poll_mmu_ctrl_checked(ready).is_ok()
     }
 
     /// Executes one `legacy_hal::MmioOp` against this GPU's BAR0 space.

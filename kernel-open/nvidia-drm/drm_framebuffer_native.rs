@@ -9,6 +9,11 @@ use crate::drm_ext as drm;
 struct Framebuffer {
     base: drm::drm_framebuffer,
     gem: *mut Gem,
+    has_unscannable_import: bool,
+}
+
+pub(crate) unsafe fn unscannable(fb: *mut drm::drm_framebuffer) -> bool {
+    unsafe { (*fb.cast::<Framebuffer>()).has_unscannable_import }
 }
 
 struct FramebufferFuncs(drm::drm_framebuffer_funcs);
@@ -48,24 +53,27 @@ unsafe extern "C" fn create_handle(
     }
 }
 
-unsafe fn check_plane(gem: *mut Gem, required: u64) -> Result<(), i32> {
+unsafe fn check_plane(gem: *mut Gem, required: u64) -> Result<bool, i32> {
     unsafe {
         if required > (*gem).base.size as u64 {
             return Err(EINVAL);
         }
         if (*gem).kind == DMABUF {
-            // The display engine sees one DMA base. Never permit scanout
-            // beyond the first, contiguous scatterlist segment.
+            // A valid multi-segment import can be a framebuffer, but the
+            // current scanout path accepts only one DMA base for each plane.
             let table = (*gem).import_sgt;
-            if table.is_null() || (*table).nents != 1 {
+            if table.is_null() || (*table).nents == 0 {
                 return Err(EINVAL);
             }
             let segment = (*table).sgl;
-            if segment.is_null() || u64::from((*segment).dma_length) < required {
+            if segment.is_null()
+                || ((*table).nents == 1 && u64::from((*segment).dma_length) < required)
+            {
                 return Err(EINVAL);
             }
+            return Ok((*table).nents != 1);
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -79,6 +87,7 @@ unsafe fn framebuffer(
         let info = info.cast::<drm::drm_format_info>().as_ref().ok_or(EINVAL)?;
         let mode = &*mode;
         let mut gems: [Option<GemRef>; 4] = core::array::from_fn(|_| None);
+        let mut has_unscannable_import = false;
         let planes = usize::from(info.num_planes);
         if planes == 0 || planes > gems.len() || mode.width == 0 || mode.height == 0 {
             return Err(EINVAL);
@@ -118,7 +127,7 @@ unsafe fn framebuffer(
                 .and_then(|size| size.checked_add(min_pitch))
                 .and_then(|size| size.checked_add(u64::from(mode.offsets[plane])))
                 .ok_or(EINVAL)?;
-            check_plane(gem.0, minimum)?;
+            has_unscannable_import |= check_plane(gem.0, minimum)?;
             *slot = Some(gem);
         }
 
@@ -132,6 +141,7 @@ unsafe fn framebuffer(
             (*base).obj[plane] = gem.0.cast();
         }
         (*wrapper).gem = (*base).obj[0].cast();
+        (*wrapper).has_unscannable_import = has_unscannable_import;
         drm::drm_helper_mode_fill_fb_struct(dev, base, info, mode);
         let ret = drm::drm_framebuffer_init(dev, base, &raw const FRAMEBUFFER_FUNCS.0);
         if ret != 0 {

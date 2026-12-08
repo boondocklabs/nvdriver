@@ -10,6 +10,7 @@ Exports `run_checks()` returning a list of `{"name": ..., "passed": bool, "diffs
 from __future__ import annotations
 
 import json
+import os
 import struct
 import sys
 from pathlib import Path

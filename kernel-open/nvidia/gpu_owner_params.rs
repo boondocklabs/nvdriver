@@ -55,8 +55,14 @@ macro_rules! scalar {
             $type
         );
 
+        #[cfg(not(nv_rs_unified))]
         #[no_mangle]
         pub(crate) extern "C" fn $get() -> $ty {
+            unsafe { ptr::read_volatile(&raw const $storage) }
+        }
+
+        #[cfg(nv_rs_unified)]
+        pub(crate) fn $get() -> $ty {
             unsafe { ptr::read_volatile(&raw const $storage) }
         }
     };
@@ -192,31 +198,272 @@ scalar!(
     "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)"
 );
 
-scalar!(GP100_COLD_POST, nv_rs_gp100_cold_post, "gp100_cold_post", bool, "bool", param_ops_bool, false, 0o400, "Opt-in cold GP100 VBIOS DEVINIT before VRAM discovery (default off; one attempt per device)");
+scalar!(
+    GP100_COLD_POST,
+    nv_rs_gp100_cold_post,
+    "gp100_cold_post",
+    bool,
+    "bool",
+    param_ops_bool,
+    false,
+    0o400,
+    "Opt-in cold GP100 VBIOS DEVINIT before VRAM discovery (default off; one attempt per device)"
+);
+scalar!(PASCAL_TLB_ACK, nv_rs_pascal_tlb_ack, "pascal_tlb_ack", u32, "uint", param_ops_uint, 1, 0o400, "Pascal MMU TLB invalidate: wait for PRI FIFO room and empty acknowledgement (default 1); 0 uses legacy idle-MMU timeout behavior");
 
-scalar!(GP100_COLD_FB, nv_rs_gp100_cold_fb, "gp100_cold_fb", u32, "uint", param_ops_uint, 7, 0o400, "GP100 runtime parameter");
-scalar!(GP100_GATING, nv_rs_gp100_gating, "gp100_gating", u32, "uint", param_ops_uint, 0, 0o400, "GP100 runtime parameter");
-scalar!(GP100_EVENTS, nv_rs_gp100_events, "gp100_events", u32, "uint", param_ops_uint, 3, 0o400, "GP100 runtime parameter");
-scalar!(GP100_PMU_RTOS, nv_rs_gp100_pmu_rtos, "gp100_pmu_rtos", u32, "uint", param_ops_uint, u32::MAX, 0o400, "GP100 runtime parameter");
-scalar!(GP100_PMU_QUERY, nv_rs_gp100_pmu_query, "gp100_pmu_query", u32, "uint", param_ops_uint, 0, 0o400, "GP100 runtime parameter");
-scalar!(GP100_PMU_STEP, nv_rs_gp100_pmu_step, "gp100_pmu_step", u32, "uint", param_ops_uint, u32::MAX, 0o400, "GP100 runtime parameter");
-scalar!(GP100_PMU_POINT, nv_rs_gp100_pmu_point, "gp100_pmu_point", u32, "uint", param_ops_uint, 0, 0o400, "GP100 runtime parameter");
-scalar!(GP100_PMU_HOLD_S, nv_rs_gp100_pmu_hold_s, "gp100_pmu_hold_s", u32, "uint", param_ops_uint, 90, 0o400, "GP100 runtime parameter");
-scalar!(GP100_PMU_IDLE_S, nv_rs_gp100_pmu_idle_s, "gp100_pmu_idle_s", u32, "uint", param_ops_uint, 0, 0o400, "GP100 runtime parameter");
-scalar!(GP100_PWR_SENSOR, nv_rs_gp100_pwr_sensor, "gp100_pwr_sensor", u32, "uint", param_ops_uint, 0, 0o400, "GP100 runtime parameter");
-scalar!(GP100_PMGR, nv_rs_gp100_pmgr, "gp100_pmgr", u32, "uint", param_ops_uint, 0, 0o400, "GP100 runtime parameter");
-scalar!(GP100_PWR_CAP, nv_rs_gp100_pwr_cap, "gp100_pwr_cap", u32, "uint", param_ops_uint, 0, 0o400, "GP100 runtime parameter");
-scalar!(GP100_UTIL, nv_rs_gp100_util, "gp100_util", u32, "uint", param_ops_uint, 0, 0o400, "GP100 runtime parameter");
-scalar!(GP100_PMU_MARGIN, nv_rs_gp100_pmu_margin, "gp100_pmu_margin", u32, "uint", param_ops_uint, 0, 0o400, "GP100 runtime parameter");
-scalar!(GP100_PMU_PERF, nv_rs_gp100_pmu_perf, "gp100_pmu_perf", u32, "uint", param_ops_uint, u32::MAX, 0o400, "GP100 runtime parameter");
-scalar!(GP100_PMU_PLAN_TOP, nv_rs_gp100_pmu_plan_top, "gp100_pmu_plan_top", u32, "uint", param_ops_uint, 0, 0o400, "GP100 runtime parameter");
-scalar!(GP100_PMU_SAMPLE, nv_rs_gp100_pmu_sample, "gp100_pmu_sample", u32, "uint", param_ops_uint, 1, 0o400, "GP100 runtime parameter");
-scalar!(GP100_PMU_CTRL, nv_rs_gp100_pmu_ctrl, "gp100_pmu_ctrl", u32, "uint", param_ops_uint, 0, 0o400, "GP100 runtime parameter");
-scalar!(GP100_PMU_HUB, nv_rs_gp100_pmu_hub, "gp100_pmu_hub", u32, "uint", param_ops_uint, u32::MAX, 0o400, "GP100 runtime parameter");
-scalar!(GP100_PMU_GUARD_TEST, nv_rs_gp100_pmu_guard_test, "gp100_pmu_guard_test", u32, "uint", param_ops_uint, 0, 0o400, "GP100 runtime parameter");
-scalar!(GP100_PMU_GUARD_TEST_RAIL, nv_rs_gp100_pmu_guard_test_rail, "gp100_pmu_guard_test_rail", u32, "uint", param_ops_uint, 0, 0o400, "GP100 runtime parameter");
-scalar!(GP100_PMU_PWM_CAP, nv_rs_gp100_pmu_pwm_cap, "gp100_pmu_pwm_cap", u32, "uint", param_ops_uint, 0, 0o400, "GP100 runtime parameter");
-scalar!(GP100_PMU_VID_FLOOR, nv_rs_gp100_pmu_vid_floor, "gp100_pmu_vid_floor", u32, "uint", param_ops_uint, 0, 0o400, "GP100 runtime parameter");
+scalar!(
+    GP100_COLD_FB,
+    nv_rs_gp100_cold_fb,
+    "gp100_cold_fb",
+    u32,
+    "uint",
+    param_ops_uint,
+    7,
+    0o400,
+    "GP100 runtime parameter"
+);
+scalar!(
+    GP100_GATING,
+    nv_rs_gp100_gating,
+    "gp100_gating",
+    u32,
+    "uint",
+    param_ops_uint,
+    0,
+    0o400,
+    "GP100 runtime parameter"
+);
+scalar!(
+    GP100_EVENTS,
+    nv_rs_gp100_events,
+    "gp100_events",
+    u32,
+    "uint",
+    param_ops_uint,
+    3,
+    0o400,
+    "GP100 runtime parameter"
+);
+scalar!(
+    GP100_PMU_RTOS,
+    nv_rs_gp100_pmu_rtos,
+    "gp100_pmu_rtos",
+    u32,
+    "uint",
+    param_ops_uint,
+    u32::MAX,
+    0o400,
+    "GP100 runtime parameter"
+);
+scalar!(
+    GP100_PMU_QUERY,
+    nv_rs_gp100_pmu_query,
+    "gp100_pmu_query",
+    u32,
+    "uint",
+    param_ops_uint,
+    0,
+    0o400,
+    "GP100 runtime parameter"
+);
+scalar!(
+    GP100_PMU_STEP,
+    nv_rs_gp100_pmu_step,
+    "gp100_pmu_step",
+    u32,
+    "uint",
+    param_ops_uint,
+    u32::MAX,
+    0o400,
+    "GP100 runtime parameter"
+);
+scalar!(
+    GP100_PMU_POINT,
+    nv_rs_gp100_pmu_point,
+    "gp100_pmu_point",
+    u32,
+    "uint",
+    param_ops_uint,
+    0,
+    0o400,
+    "GP100 runtime parameter"
+);
+scalar!(
+    GP100_PMU_HOLD_S,
+    nv_rs_gp100_pmu_hold_s,
+    "gp100_pmu_hold_s",
+    u32,
+    "uint",
+    param_ops_uint,
+    90,
+    0o400,
+    "GP100 runtime parameter"
+);
+scalar!(
+    GP100_PMU_IDLE_S,
+    nv_rs_gp100_pmu_idle_s,
+    "gp100_pmu_idle_s",
+    u32,
+    "uint",
+    param_ops_uint,
+    0,
+    0o400,
+    "GP100 runtime parameter"
+);
+scalar!(
+    GP100_PWR_SENSOR,
+    nv_rs_gp100_pwr_sensor,
+    "gp100_pwr_sensor",
+    u32,
+    "uint",
+    param_ops_uint,
+    0,
+    0o400,
+    "GP100 runtime parameter"
+);
+scalar!(
+    GP100_PMGR,
+    nv_rs_gp100_pmgr,
+    "gp100_pmgr",
+    u32,
+    "uint",
+    param_ops_uint,
+    0,
+    0o400,
+    "GP100 runtime parameter"
+);
+scalar!(
+    GP100_PWR_CAP,
+    nv_rs_gp100_pwr_cap,
+    "gp100_pwr_cap",
+    u32,
+    "uint",
+    param_ops_uint,
+    0,
+    0o400,
+    "GP100 runtime parameter"
+);
+scalar!(
+    GP100_UTIL,
+    nv_rs_gp100_util,
+    "gp100_util",
+    u32,
+    "uint",
+    param_ops_uint,
+    0,
+    0o400,
+    "GP100 runtime parameter"
+);
+scalar!(
+    GP100_PMU_MARGIN,
+    nv_rs_gp100_pmu_margin,
+    "gp100_pmu_margin",
+    u32,
+    "uint",
+    param_ops_uint,
+    0,
+    0o400,
+    "GP100 runtime parameter"
+);
+scalar!(
+    GP100_PMU_PERF,
+    nv_rs_gp100_pmu_perf,
+    "gp100_pmu_perf",
+    u32,
+    "uint",
+    param_ops_uint,
+    u32::MAX,
+    0o400,
+    "GP100 runtime parameter"
+);
+scalar!(
+    GP100_PMU_PLAN_TOP,
+    nv_rs_gp100_pmu_plan_top,
+    "gp100_pmu_plan_top",
+    u32,
+    "uint",
+    param_ops_uint,
+    0,
+    0o400,
+    "GP100 runtime parameter"
+);
+scalar!(
+    GP100_PMU_SAMPLE,
+    nv_rs_gp100_pmu_sample,
+    "gp100_pmu_sample",
+    u32,
+    "uint",
+    param_ops_uint,
+    1,
+    0o400,
+    "GP100 runtime parameter"
+);
+scalar!(
+    GP100_PMU_CTRL,
+    nv_rs_gp100_pmu_ctrl,
+    "gp100_pmu_ctrl",
+    u32,
+    "uint",
+    param_ops_uint,
+    0,
+    0o400,
+    "GP100 runtime parameter"
+);
+scalar!(
+    GP100_PMU_HUB,
+    nv_rs_gp100_pmu_hub,
+    "gp100_pmu_hub",
+    u32,
+    "uint",
+    param_ops_uint,
+    u32::MAX,
+    0o400,
+    "GP100 runtime parameter"
+);
+scalar!(
+    GP100_PMU_GUARD_TEST,
+    nv_rs_gp100_pmu_guard_test,
+    "gp100_pmu_guard_test",
+    u32,
+    "uint",
+    param_ops_uint,
+    0,
+    0o400,
+    "GP100 runtime parameter"
+);
+scalar!(
+    GP100_PMU_GUARD_TEST_RAIL,
+    nv_rs_gp100_pmu_guard_test_rail,
+    "gp100_pmu_guard_test_rail",
+    u32,
+    "uint",
+    param_ops_uint,
+    0,
+    0o400,
+    "GP100 runtime parameter"
+);
+scalar!(
+    GP100_PMU_PWM_CAP,
+    nv_rs_gp100_pmu_pwm_cap,
+    "gp100_pmu_pwm_cap",
+    u32,
+    "uint",
+    param_ops_uint,
+    0,
+    0o400,
+    "GP100 runtime parameter"
+);
+scalar!(
+    GP100_PMU_VID_FLOOR,
+    nv_rs_gp100_pmu_vid_floor,
+    "gp100_pmu_vid_floor",
+    u32,
+    "uint",
+    param_ops_uint,
+    0,
+    0o400,
+    "GP100 runtime parameter"
+);
 
 scalar!(P100_HBM_NDIV, nv_rs_p100_hbm_ndiv, "p100_hbm_ndiv", u32, "uint", param_ops_uint, 0, 0o644, "Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 PLL NDIV target (default 0=stock 715.5MHz; range 45..66 at 13.5MHz/step; restored on teardown, #1 #170)");
 
@@ -307,6 +554,26 @@ map!(VRAM_LIMIT_MB_MAP, VRAM_LIMIT_MB_MAP_PARAM, nv_rs_vram_limit_mb_map_copy, "
 
 map!(GDDR5X_TIMING_MAP, GDDR5X_TIMING_MAP_PARAM, nv_rs_gddr5x_timing_map_copy, "gddr5x_timing_map", 0o644, &raw const bindings::param_ops_string, "Optional per-PCI-BDF Pascal GDDR5X timing profile overrides, e.g. '0000:01:00.0=1,02:00.0=0' (runtime-writable via sysfs, #171)", "string");
 
-scalar!(UVM_SYSMEM_GPU_CACHE, nv_rs_uvm_sysmem_gpu_cache, "uvm_sysmem_gpu_cache", u32, "uint", param_ops_uint, 1, 0o400, "Pascal UVM system memory GPU cache policy");
+scalar!(
+    UVM_SYSMEM_GPU_CACHE,
+    nv_rs_uvm_sysmem_gpu_cache,
+    "uvm_sysmem_gpu_cache",
+    u32,
+    "uint",
+    param_ops_uint,
+    1,
+    0o400,
+    "Pascal UVM system memory GPU cache policy"
+);
 
-scalar!(GP107_PMU_RUNTIME_CLOCK_CONTROL, nv_rs_gp107_pmu_runtime_clock_control, "gp107_pmu_runtime_clock_control", bool, "bool", param_ops_bool, true, 0o400, "GP107 runtime clock control");
+scalar!(
+    GP107_PMU_RUNTIME_CLOCK_CONTROL,
+    nv_rs_gp107_pmu_runtime_clock_control,
+    "gp107_pmu_runtime_clock_control",
+    bool,
+    "bool",
+    param_ops_bool,
+    true,
+    0o400,
+    "GP107 runtime clock control"
+);

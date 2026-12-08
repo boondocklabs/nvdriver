@@ -12,6 +12,7 @@ use kernel::{
     bindings,
     ffi::{c_int, c_long, c_uint, c_ulong},
     mm::virt::{flags, VmaNew},
+    module_param::KernelParam,
     static_lock_class,
     types::Opaque,
 };
@@ -31,6 +32,34 @@ const INLINE_IOCTL_WORDS: usize = 8;
 const SHARED_RW: bindings::vm_flags_t = flags::SHARED | flags::READ | flags::WRITE;
 
 const EXPORT_VRAM: u32 = 0x4e52_0001;
+
+static mut UVM_SYSFS_COMPAT: bool = false;
+static mut SYSFS_NVIDIA_UVM_LINKED: bool = false;
+#[used(compiler)]
+#[link_section = "__param"]
+static UVM_SYSFS_COMPAT_PARAM: KernelParam = KernelParam::new(bindings::kernel_param {
+    name: c"uvm_sysfs_compat".as_ptr().cast(),
+    mod_: &raw mut bindings::__this_module,
+    ops: &raw const bindings::param_ops_bool,
+    perm: 0o444,
+    level: -1,
+    flags: 0,
+    __bindgen_anon_1: bindings::kernel_param__bindgen_ty_1 {
+        arg: (&raw mut UVM_SYSFS_COMPAT).cast(),
+    },
+});
+#[used(compiler)]
+#[link_section = ".modinfo"]
+static UVM_SYSFS_COMPAT_TYPE: [u8; b"parmtype=uvm_sysfs_compat:bool\0".len()] =
+    *b"parmtype=uvm_sysfs_compat:bool\0";
+#[used(compiler)]
+#[link_section = ".modinfo"]
+static UVM_SYSFS_COMPAT_DESC: [u8; b"parm=uvm_sysfs_compat:Expose /sys/module/nvidia_uvm for built-in UVM when nvidia_rs owns major 195 (default 0)\0".len()] =
+    *b"parm=uvm_sysfs_compat:Expose /sys/module/nvidia_uvm for built-in UVM when nvidia_rs owns major 195 (default 0)\0";
+
+unsafe extern "C" {
+    fn nv_rs_rmapi_owns_standard_nodes() -> bool;
+}
 
 #[cfg(nv_rs_unified)]
 type VramReply = crate::rmapi_ioctl_native::rmapi_dmabuf::Pending;
@@ -52,12 +81,25 @@ struct VramRequest {
 }
 
 unsafe extern "C" {
-    fn nv_rs_uvm_file_external_object(file: *mut c_void, va: u64, size: u64,
-        client: *mut u32, object: *mut u32, offset: *mut u64) -> i32;
-    fn nv_rs_rmapi_export_vram_object(fd: i32, client: u32, object: u32, offset: u64, size: u64,
-        allow_mmap: bool, status: *mut u32, reply: *mut VramReply) -> i32;
+    fn nv_rs_uvm_file_external_object(
+        file: *mut c_void,
+        va: u64,
+        size: u64,
+        client: *mut u32,
+        object: *mut u32,
+        offset: *mut u64,
+    ) -> i32;
+    fn nv_rs_rmapi_export_vram_object(
+        fd: i32,
+        client: u32,
+        object: u32,
+        offset: u64,
+        size: u64,
+        allow_mmap: bool,
+        status: *mut u32,
+        reply: *mut VramReply,
+    ) -> i32;
     fn nv_rs_vram_export_reply(reply: *mut VramReply, delivered: bool);
-
 
     fn nv_rs_uvm_file_size() -> usize;
     fn nv_rs_uvm_file_align() -> usize;
@@ -85,9 +127,7 @@ unsafe extern "C" {
     ) -> i32;
     fn nv_rs_uvm_file_vma_closed(state: *mut c_void, start: u64);
 
-
-
-fn nv_rs_rmapi_node_lock();
+    fn nv_rs_rmapi_node_lock();
     fn nv_rs_rmapi_node_trylock() -> i32;
     fn nv_rs_rmapi_node_unlock();
     fn nv_rs_runtime_engines() -> bool;
@@ -236,11 +276,17 @@ unsafe extern "C" fn release(_: *mut bindings::inode, file: *mut bindings::file)
 fn export_vram(handle: *mut Handle, arg: c_ulong) -> c_long {
     let user = ptr::without_provenance_mut::<c_void>(arg as usize);
     let mut request = MaybeUninit::<VramRequest>::uninit();
-    if unsafe { bindings::copy_from_user(request.as_mut_ptr().cast(), user, size_of::<VramRequest>()) } != 0 {
+    if unsafe {
+        bindings::copy_from_user(request.as_mut_ptr().cast(), user, size_of::<VramRequest>())
+    } != 0
+    {
         return -(bindings::EFAULT as c_long);
     }
     let mut request = unsafe { request.assume_init() };
-    let mut reply = VramReply { buffer: ptr::null_mut(), fd: -1 };
+    let mut reply = VramReply {
+        buffer: ptr::null_mut(),
+        fd: -1,
+    };
     request.fd = -1;
     request.status = 0x1f;
     if request.flags & !1 == 0 {
@@ -251,22 +297,48 @@ fn export_vram(handle: *mut Handle, arg: c_ulong) -> c_long {
                 Err(error) => return error as c_long,
             };
             unsafe {
-                nv_rs_uvm_file_external_object((*handle).0.cast(), request.va, request.size,
-                    &mut client, &mut object, &mut offset)
+                nv_rs_uvm_file_external_object(
+                    (*handle).0.cast(),
+                    request.va,
+                    request.size,
+                    &mut client,
+                    &mut object,
+                    &mut offset,
+                )
             }
         };
         if rc == 0 {
-            let fd = unsafe { nv_rs_rmapi_export_vram_object(request.rm_fd, client, object,
-                offset, request.size, request.flags & 1 != 0, &mut request.status, &mut reply) };
-            if fd == -(bindings::ERESTARTSYS as i32) { return fd as c_long; }
-            if fd >= 0 { request.fd = fd; }
+            let fd = unsafe {
+                nv_rs_rmapi_export_vram_object(
+                    request.rm_fd,
+                    client,
+                    object,
+                    offset,
+                    request.size,
+                    request.flags & 1 != 0,
+                    &mut request.status,
+                    &mut reply,
+                )
+            };
+            if fd == -(bindings::ERESTARTSYS as i32) {
+                return fd as c_long;
+            }
+            if fd >= 0 {
+                request.fd = fd;
+            }
         } else {
             request.status = 0x1e;
         }
     }
-    let copied = unsafe { bindings::copy_to_user(user, (&raw const request).cast(), size_of::<VramRequest>()) } == 0;
+    let copied = unsafe {
+        bindings::copy_to_user(user, (&raw const request).cast(), size_of::<VramRequest>())
+    } == 0;
     unsafe { nv_rs_vram_export_reply(&mut reply, copied) };
-    if copied { 0 } else { -(bindings::EFAULT as c_long) }
+    if copied {
+        0
+    } else {
+        -(bindings::EFAULT as c_long)
+    }
 }
 
 unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ulong) -> c_long {
@@ -275,7 +347,9 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
     if handle.is_null() {
         return -(bindings::EBADFD as c_long);
     }
-    if command == EXPORT_VRAM { return export_vram(handle, arg); }
+    if command == EXPORT_VRAM {
+        return export_vram(handle, arg);
+    }
     let mut size = 0;
     let route = unsafe { nv_rs_uvm_route_size(command, &mut size) };
     if route < 0 {
@@ -361,7 +435,13 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
     result as c_long
 }
 
-unsafe fn log_ioctl(command: u32, result: i32, data: *const c_void, size: usize, diagnostic: &ExternalMapDiagnostic) {
+unsafe fn log_ioctl(
+    command: u32,
+    result: i32,
+    data: *const c_void,
+    size: usize,
+    diagnostic: &ExternalMapDiagnostic,
+) {
     if !unsafe { nv_rs_runtime_engines() } {
         return;
     }
@@ -371,12 +451,7 @@ unsafe fn log_ioctl(command: u32, result: i32, data: *const c_void, size: usize,
         && offset <= size.saturating_sub(4)
         && size >= 4
     {
-        status = unsafe {
-            data.cast::<u8>()
-                .add(offset)
-                .cast::<u32>()
-                .read_unaligned()
-        };
+        status = unsafe { data.cast::<u8>().add(offset).cast::<u32>().read_unaligned() };
     }
     if result != 0 || status != 0 {
         let a0 = if size >= 8 {
@@ -462,7 +537,17 @@ unsafe extern "C" fn mmap(file: *mut bindings::file, vma: *mut bindings::vm_area
             Ok(guard) => guard,
             Err(error) => return error,
         };
-        unsafe { nv_rs_uvm_file_mmap((*handle).0.cast(), vma.cast(), start, end, offset, shared_rw, true) }
+        unsafe {
+            nv_rs_uvm_file_mmap(
+                (*handle).0.cast(),
+                vma.cast(),
+                start,
+                end,
+                offset,
+                shared_rw,
+                true,
+            )
+        }
     };
     if result != 0 && unsafe { nv_rs_runtime_engines() } {
         unsafe {
@@ -517,7 +602,23 @@ pub unsafe extern "C" fn nv_rs_uvm_node_init() -> i32 {
         );
         nv_rs_uvm_dma_lock_init();
         workers::init();
-        bindings::misc_register(&raw mut DEVICE)
+        let status = bindings::misc_register(&raw mut DEVICE);
+        if status != 0 {
+            return status;
+        }
+        let module = &raw mut bindings::__this_module;
+        let kobj = &raw mut (*module).mkobj.kobj;
+        if ptr::read_volatile(&raw const UVM_SYSFS_COMPAT)
+            && nv_rs_rmapi_owns_standard_nodes()
+            && !(*kobj).parent.is_null()
+        {
+            SYSFS_NVIDIA_UVM_LINKED = bindings::sysfs_create_link_nowarn(
+                (*kobj).parent,
+                kobj,
+                c"nvidia_uvm".as_ptr().cast(),
+            ) == 0;
+        }
+        0
     }
 }
 
@@ -525,7 +626,14 @@ pub unsafe extern "C" fn nv_rs_uvm_node_init() -> i32 {
 /// # Safety
 /// Module teardown must call this once after successful registration.
 unsafe fn unregister() {
-    unsafe { bindings::misc_deregister(&raw mut DEVICE) };
+    unsafe {
+        if SYSFS_NVIDIA_UVM_LINKED {
+            let kobj = &raw mut bindings::__this_module.mkobj.kobj;
+            bindings::sysfs_remove_link((*kobj).parent, c"nvidia_uvm".as_ptr().cast());
+            SYSFS_NVIDIA_UVM_LINKED = false;
+        }
+        bindings::misc_deregister(&raw mut DEVICE);
+    }
 }
 
 // Direct same-crate calls to native Rust modules.

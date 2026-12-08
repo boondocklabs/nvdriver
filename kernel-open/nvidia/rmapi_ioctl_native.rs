@@ -17,34 +17,34 @@ use kernel::{bindings as b, task::Task};
 
 use rmapi_nice::{nv_rs_gpu_nice_apply_params_locked, nv_rs_gpu_nice_schedule_if_active};
 
+#[cfg(target_arch = "aarch64")]
+mod arm64_page_protection;
+mod ioctl_envelope;
+mod page_layout;
+pub(crate) mod rmapi_device_state;
+#[cfg(not(nv_rs_rmapi_edu))]
+pub(crate) mod rmapi_dmabuf;
 #[cfg(not(nv_rs_rmapi_edu))]
 pub(crate) mod rmapi_events;
-pub(crate) mod rmapi_nice;
+mod rmapi_external;
 pub(crate) mod rmapi_file;
-pub(crate) mod rmapi_device_state;
+pub(crate) mod rmapi_globals;
+pub(crate) mod rmapi_host_dma;
+pub(crate) mod rmapi_kernel_init;
+mod rmapi_mmap;
+pub(crate) mod rmapi_mmio;
+pub(crate) mod rmapi_nice;
+pub(crate) mod rmapi_pages;
 pub(crate) mod rmapi_pci_node;
+pub(crate) mod rmapi_pins;
 mod rmapi_platform_mmap;
 #[cfg(CONFIG_PROC_FS)]
 mod rmapi_proc_gpu;
 #[cfg(CONFIG_PROC_FS)]
 mod rmapi_proc_prio;
-pub(crate) mod rmapi_userd;
-pub(crate) mod rmapi_mmio;
-#[cfg(not(nv_rs_rmapi_edu))]
-pub(crate) mod rmapi_dmabuf;
-#[cfg(target_arch = "aarch64")]
-mod arm64_page_protection;
-mod page_layout;
 pub(crate) mod rmapi_system_view;
-mod rmapi_external;
-pub(crate) mod rmapi_pages;
-pub(crate) mod rmapi_host_dma;
-pub(crate) mod rmapi_pins;
-pub(crate) mod rmapi_kernel_init;
-pub(crate) mod rmapi_globals;
 mod rmapi_trace;
-mod rmapi_mmap;
-mod ioctl_envelope;
+pub(crate) mod rmapi_userd;
 use ioctl_envelope::Request;
 
 const EINVAL: i32 = -(b::EINVAL as i32);
@@ -146,7 +146,6 @@ unsafe extern "C" {
     fn nv_rs_runtime_engines() -> bool;
     fn nv_rs_gpu_slot_set_numa(gpu: u32, status: i32) -> bool;
 
-
     fn nv_rs_rmapi_ioctl_trace(command: u32, top: *const u8, len: usize, result: i32);
     fn nv_rs_unpriv_profiling() -> bool;
     fn nv_rs_gpu_nice_has_tracked(node: *mut c_void) -> bool;
@@ -198,7 +197,10 @@ unsafe extern "C" {
         nested_len: usize,
         writes: *mut Write,
         write_count: *mut u32,
+        build_major: *mut u32,
     ) -> i32;
+    fn nv_rs_rmapi_reserve_build_version() -> usize;
+    fn nv_rs_rmapi_finish_build_version(reservation: usize, major: u32);
     fn nv_rs_rmapi_copy_fault(command: u32, top: *mut u8, len: usize, output: bool) -> i32;
 }
 
@@ -434,19 +436,19 @@ unsafe fn register(file: *mut b::file, context: *mut FileContext, top: &Buffer<'
     }
     unsafe {
         let mut target = FileRef(b::fget(top.word(0)));
-        let target_context = if !target.0.is_null()
-            && (*target.0).f_op == &raw const nv_rs_rmapi_operations
-        {
-            (*target.0).private_data.cast::<FileContext>()
-        } else {
-            ptr::null_mut()
-        };
+        let target_context =
+            if !target.0.is_null() && (*target.0).f_op == &raw const nv_rs_rmapi_operations {
+                (*target.0).private_data.cast::<FileContext>()
+            } else {
+                ptr::null_mut()
+            };
         let _node = NodeLock::uninterruptible();
         let status = {
             let _userd = UserdLock::lock();
             nv_rs_rmapi_register_fd(
                 !(*context).control.is_null()
-                    || (!(*context).userd_control.is_null() && (*context).userd_control != target.0),
+                    || (!(*context).userd_control.is_null()
+                        && (*context).userd_control != target.0),
                 !target_context.is_null(),
                 !target_context.is_null() && !(*target_context).control.is_null(),
                 target.0 == file,
@@ -500,7 +502,11 @@ fn set_numa(gpu: i32, top: &Buffer<'_>) -> i32 {
 }
 
 unsafe fn gpu_node(index: usize) -> *mut GpuNode {
-    unsafe { (&raw mut nv_rs_rmapi_gpu_nodes).cast::<GpuNode>().add(index) }
+    unsafe {
+        (&raw mut nv_rs_rmapi_gpu_nodes)
+            .cast::<GpuNode>()
+            .add(index)
+    }
 }
 
 fn bar1_device(gpu: i32) -> Option<PciRef> {
@@ -533,7 +539,11 @@ fn export_dmabuf(gpu: i32, top: &Buffer<'_>) -> i32 {
     }
     let offset = top.qword(552);
     let chunk_size = top.qword(1576);
-    let size = if chunk_size != 0 { chunk_size } else { top.qword(24) };
+    let size = if chunk_size != 0 {
+        chunk_size
+    } else {
+        top.qword(24)
+    };
     let fd = match bar1_device(gpu) {
         Some(device) if size > 0 => unsafe { nv_rs_dmabuf_export_bar1_fd(device.0, offset, size) },
         _ => -1,
@@ -552,7 +562,12 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_file_post(owner: u64) {
     let context = ptr::with_exposed_provenance_mut::<FileContext>(owner as usize);
     unsafe {
         (*context).events.fetch_or(1, Ordering::Relaxed);
-        b::__wake_up(&raw mut (*context).wait, b::TASK_INTERRUPTIBLE, 1, ptr::null_mut());
+        b::__wake_up(
+            &raw mut (*context).wait,
+            b::TASK_INTERRUPTIBLE,
+            1,
+            ptr::null_mut(),
+        );
     }
 }
 
@@ -597,7 +612,12 @@ unsafe fn direct(file: *mut b::file, req: &Request, top: &Buffer<'_>) -> Option<
     }
 }
 
-fn transport(file: *mut b::file, req: &Request, top: &Buffer<'_>) -> Result<i32, i32> {
+fn transport(
+    file: *mut b::file,
+    req: &Request,
+    top: &Buffer<'_>,
+    build_reply: &mut Option<(usize, u32, bool)>,
+) -> Result<i32, i32> {
     unsafe {
         if let Some(result) = direct(file, req, top) {
             return result;
@@ -695,6 +715,8 @@ fn transport(file: *mut b::file, req: &Request, top: &Buffer<'_>) -> Result<i32,
 
         let mut writes: [Write; 3] = mem::zeroed();
         let mut write_count = 0;
+        let mut build_major = 0;
+        let mut reservation_failed = false;
         let scheduling = matches!(req.command, CONTROL | ALLOC);
         let has_nice_tsgs = {
             let lock = NodeLock::lock()?;
@@ -726,14 +748,28 @@ fn transport(file: *mut b::file, req: &Request, top: &Buffer<'_>) -> Result<i32,
                 nested.len,
                 writes.as_mut_ptr(),
                 &mut write_count,
+                &mut build_major,
             );
+            if build_major != 0 {
+                let reservation = nv_rs_rmapi_reserve_build_version();
+                if reservation == usize::MAX {
+                    result = ENOMEM;
+                    reservation_failed = true;
+                } else {
+                    *build_reply = Some((reservation, build_major, true));
+                }
+            }
             scheduling && nv_rs_gpu_nice_has_tracked(lock.state().cast())
         };
+        if reservation_failed {
+            return Err(ENOMEM);
+        }
         #[cfg(not(nv_rs_rmapi_edu))]
         nv_rs_gpu_dispatch_pending_kcbs();
         nv_rs_gpu_nice_schedule_if_active(has_nice_tsgs);
         nv_rs_rmapi_ioctl_trace(req.command, top.data, top.len, result);
 
+        let mut reply_copied = true;
         let copy_fault = || {
             nv_rs_rmapi_copy_fault(req.command, top.data, top.len, true);
         };
@@ -746,14 +782,20 @@ fn transport(file: *mut b::file, req: &Request, top: &Buffer<'_>) -> Result<i32,
             };
             if b::copy_to_user(user(write.address), data.cast(), write.length) != 0 {
                 copy_fault();
+                reply_copied = false;
                 break;
             }
         }
         if nested.len != 0 && !nested.write(nested_out) {
             copy_fault();
+            reply_copied = false;
         }
         if params.len != 0 && !params.write(address) {
             copy_fault();
+            reply_copied = false;
+        }
+        if let Some(reply) = build_reply.as_mut() {
+            reply.2 = reply_copied;
         }
         Ok(result)
     }
@@ -775,10 +817,21 @@ unsafe extern "C" fn nv_rs_rmapi_ioctl(file: *mut b::file, command: u32, argumen
             pending.publish();
             return Ok(status);
         }
-        let status = transport(file, &req, &top)?;
+        let mut build_reply = None;
+        let status = transport(file, &req, &top, &mut build_reply)?;
         // Stock copies the top-level block back following dispatch even when
         // the operation returns an error. Transport failures skip this copy.
-        if !top.write(req.pointer) {
+        let top_copied = top.write(req.pointer);
+        if let Some((reservation, major, copied)) = build_reply {
+            let _lock = NodeLock::uninterruptible();
+            unsafe {
+                nv_rs_rmapi_finish_build_version(
+                    reservation,
+                    if copied && top_copied { major } else { 0 },
+                )
+            };
+        }
+        if !top_copied {
             return Err(EFAULT);
         }
         Ok(status)

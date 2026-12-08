@@ -10,7 +10,7 @@ mod arm64_page_protection;
 mod page_ref;
 
 #[path = "drm_framebuffer_native.rs"]
-pub(super) mod framebuffer;
+pub(crate) mod framebuffer;
 
 use core::{
     ffi::c_void,
@@ -245,7 +245,12 @@ fn wc_io_protection(flags: b::vm_flags_t) -> (b::pgprot_t, b::pgprot_t) {
     let prot = unsafe { b::pgprot_writecombine(b::vm_get_page_prot(flags)) };
     // Linux io_remap_pfn_range clears the encryption bit for I/O.
     let encryption = unsafe { ptr::read_volatile(&raw const b::sme_me_mask) as usize };
-    (prot, b::pgprot_t { pgprot: prot.pgprot & !encryption })
+    (
+        prot,
+        b::pgprot_t {
+            pgprot: prot.pgprot & !encryption,
+        },
+    )
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -910,8 +915,14 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_gem_export_dmabuf_memory(
         let device = (*dev).dev_private.cast::<Device>();
         let object = gem.0.cast::<b::drm_gem_object>();
         let size = (*object).size as u64;
-        if size == 0 || size & (b::PAGE_SIZE as u64 - 1) != 0 || (*gem.0).kind != DMABUF || p.params == 0 || p.params_size != 4 ||
-            (*device).kms.is_null() || table.is_null() || (*table).sgl.is_null()
+        if size == 0
+            || size & (b::PAGE_SIZE as u64 - 1) != 0
+            || (*gem.0).kind != DMABUF
+            || p.params == 0
+            || p.params_size != 4
+            || (*device).kms.is_null()
+            || table.is_null()
+            || (*table).sgl.is_null()
         {
             return Err(EINVAL);
         }
@@ -923,7 +934,15 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_gem_export_dmabuf_memory(
         }
         // The backend consumes the GEM reference and module pin on every path.
         core::mem::forget(gem);
-        Ok(export((*device).kms, table, size, fd, Some(release_exported_gem), object.cast(), owner))
+        Ok(export(
+            (*device).kms,
+            table,
+            size,
+            fd,
+            Some(release_exported_gem),
+            object.cast(),
+            owner,
+        ))
     })())
 }
 

@@ -274,6 +274,7 @@ fn core_channel(
             return Err(EIO);
         }
     } else if matches!(commit.connector_type, DP | EDP)
+        && matches!(protocol, 8 | 9)
         && !kms_train_dp_native(
             client,
             commit.display,
@@ -298,10 +299,21 @@ fn core_channel(
     }
     let control =
         (if deep_color { 0x51 } else { 0x41 }) | ((m.flags & (1 << 1)) << 1) | (m.flags & (1 << 3));
+    let is_c67d = display.caps.core_channel_class == 0xc67d;
     stream.emit(&[
         (wb, commit.head & 15),
-        (wb.wrapping_add(CORE_WIN_FMT_BOUNDS_OFF), 0x0003ffff),
-        (wb.wrapping_add(CORE_WIN_USAGE_BOUNDS_OFF), 0x00120000),
+        (
+            wb.wrapping_add(CORE_WIN_FMT_BOUNDS_OFF),
+            if is_c67d { 0x0e } else { 0x0003ffff },
+        ),
+        (
+            wb.wrapping_add(CORE_WIN_USAGE_BOUNDS_OFF),
+            if is_c67d {
+                0x10110000 | ((m.hdisplay + 22) & 0x7fff)
+            } else {
+                0x00120000
+            },
+        ),
         (
             CORE_SOR_SET_CTRL_BASE.wrapping_add(sor.wrapping_mul(0x20)),
             ((protocol & 15) << 8) | 1u32.wrapping_shl(commit.head),
@@ -313,7 +325,7 @@ fn core_channel(
         (hb(HEAD_SET_DISPLAY_ID0), commit.display),
         (hb(HEAD_SET_PCLK_FREQ), pixel_clock),
         (hb(HEAD_SET_PCLK_MAX), pixel_clock),
-        (hb(HEAD_SET_USAGE_BOUNDS), 4),
+        (hb(HEAD_SET_USAGE_BOUNDS), if is_c67d { 0x1014 } else { 4 }),
         (hb(HEAD_SET_RASTER_SIZE), dimensions(m.htotal, m.vtotal)),
         (
             hb(HEAD_SET_RASTER_SYNC),
@@ -363,7 +375,14 @@ fn core_cursor(display: &Display, commit: &Commit, head_base: u32, stream: &mut 
             (hb(HEAD_SET_CTRL_CURSOR), 0x8000_00cf | ((code & 3) << 8)),
         ]);
     } else {
-        stream.emit(&[(hb(HEAD_SET_CTRL_CURSOR), 0)]);
+        stream.emit(&[(
+            hb(HEAD_SET_CTRL_CURSOR),
+            if display.caps.core_channel_class == 0xc67d {
+                0xcf
+            } else {
+                0
+            },
+        )]);
     }
 }
 
@@ -374,7 +393,10 @@ fn move_cursor_imm(display: &Display, head: usize, x: i32, y: i32) -> Result<(),
     {
         return Err(EOPNOTSUPP);
     }
-    let channel = display.bar.cast::<u8>().wrapping_add(0x58000 + head * CHANNEL_STRIDE);
+    let channel = display
+        .bar
+        .cast::<u8>()
+        .wrapping_add(0x58000 + head * CHANNEL_STRIDE);
     let position = (u32::from(y as u16) << 16) | u32::from(x as u16);
     unsafe {
         if bindings::readl(channel.wrapping_add(8).cast()) < 2 {
@@ -421,7 +443,14 @@ fn kms_hw_commit_head_native(
                 CORE_WIN_SET_CTRL_BASE.wrapping_add(commit.head.wrapping_mul(0x80)),
                 0x0f,
             ),
-            (hb.wrapping_add(HEAD_SET_CTRL_CURSOR), 0),
+            (
+                hb.wrapping_add(HEAD_SET_CTRL_CURSOR),
+                if display.caps.core_channel_class == 0xc67d {
+                    0xcf
+                } else {
+                    0
+                },
+            ),
             (hb.wrapping_add(HEAD_SET_DISPLAY_ID0), 0),
             (CORE_UPDATE, 0),
         ]);

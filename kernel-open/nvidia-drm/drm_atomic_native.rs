@@ -73,6 +73,9 @@ unsafe extern "C" fn plane_check(
         if state.is_null() || (*state).crtc.is_null() || (*state).fb.is_null() {
             return 0;
         }
+        if gem::framebuffer::unscannable((*state).fb) {
+            return -(b::EINVAL as i32);
+        }
         let crtc_state = new_crtc_state(commit, (*state).crtc);
         if crtc_state.is_null() {
             return 0;
@@ -383,6 +386,8 @@ unsafe extern "C" fn connector_modes(connector: *mut d::drm_connector) -> i32 {
                         count = d::drm_edid_connector_add_modes(connector);
                         d::drm_edid_free(edid);
                     }
+                } else {
+                    d::drm_edid_connector_update(connector, ptr::null());
                 }
                 b::kfree(bytes.cast());
             }
@@ -431,6 +436,8 @@ unsafe extern "C" fn connector_detect(
                     (*private).info.connected = actual.connected;
                     (*private).info.sor_index = actual.sor_index;
                     (*private).info.type_ = actual.type_;
+                } else if count < MAX_CONNECTORS {
+                    (*private).info.connected = 0;
                 }
             }
         }
@@ -904,7 +911,13 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_grant_permissions(
             Err(ret) => return ret,
         };
         let request = &*data.cast::<Grant>();
-        (ops().grant_permissions)(kms, (*file).driver_priv as u64, request.fd, request.display, request.kind)
+        (ops().grant_permissions)(
+            kms,
+            (*file).driver_priv as u64,
+            request.fd,
+            request.display,
+            request.kind,
+        )
     }
 }
 
@@ -923,6 +936,11 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_revoke_permissions(
             Err(ret) => return ret,
         };
         let request = &*data.cast::<Revoke>();
-        (ops().revoke_permissions)(kms, (*file).driver_priv as u64, request.display, request.kind)
+        (ops().revoke_permissions)(
+            kms,
+            (*file).driver_priv as u64,
+            request.display,
+            request.kind,
+        )
     }
 }

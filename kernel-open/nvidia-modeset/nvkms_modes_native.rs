@@ -62,9 +62,10 @@ impl SyncRanges {
             return false;
         };
         bounds.is_empty()
-            || bounds
-                .iter()
-                .any(|&[high, low]| frequency >= u64::from(low) && frequency <= u64::from(high))
+            || bounds.iter().any(|&[high, low]| {
+                frequency > (u64::from(low) * 99 + 50) / 100
+                    && frequency < (u64::from(high) * 101 + 50) / 100
+            })
     }
 }
 
@@ -100,19 +101,9 @@ impl Validation {
         // Timing validation above established ordered, nonzero totals.
         let clock_hz = u64::from(mode.pixel_clock_khz) * 1000;
         let htotal = u64::from(mode.htotal);
-        let pixels = htotal * u64::from(mode.vtotal);
-        let fields = if mode.flags & MODE_FLAG_INTERLACE == 0 {
-            1
-        } else {
-            2
-        };
-        let (Some(horizontal_hz), Some(vertical_mhz)) = (
-            clock_hz.checked_div(htotal),
-            (clock_hz * 1000 * fields + pixels / 2).checked_div(pixels),
-        ) else {
-            return false;
-        };
-        self.horizontal.allows(horizontal_hz) && self.vertical.allows(vertical_mhz)
+        let horizontal_hz = (clock_hz + htotal / 2) / htotal;
+        (self._reserved & (1 << 2) != 0 || self.horizontal.allows(horizontal_hz))
+            && (self._reserved & (1 << 3) != 0 || self.vertical.allows(u64::from(mode.refresh_mhz)))
     }
 }
 
@@ -272,25 +263,27 @@ fn index(file: &File, request: &Request) -> Status {
     let mut mode = NvkmsModeTiming::default();
     if unsafe { nv_rs_nvkms_mode_from_edid(edid.as_ptr(), len, data.index, &mut mode) } != 0 {
         reply[0] = 1; // End of the list.
-    } else if data.validation.accepts(&mode) {
-        reply[1] = 1;
-        reply[8..56].copy_from_slice(StockTiming::encode(&mode).as_bytes());
-        let _ = write!(
-            CText(&mut reply[56..88]),
-            "{}x{}",
-            mode.hdisplay,
-            mode.vdisplay
-        );
+    } else {
         reply[236] = u8::from(mode.preferred != 0);
-        let _ = write!(
-            CText(&mut reply[237..301]),
-            "{}x{}@{}.{:03}Hz",
-            mode.hdisplay,
-            mode.vdisplay,
-            mode.refresh_mhz / 1000,
-            mode.refresh_mhz % 1000,
-        );
-        reply[304..308].copy_from_slice(&1_u32.to_ne_bytes()); // EDID source.
+        reply[304..308].copy_from_slice(&u32::from(mode.source).to_ne_bytes());
+        if data.validation.accepts(&mode) {
+            reply[1] = 1;
+            reply[8..56].copy_from_slice(StockTiming::encode(&mode).as_bytes());
+            let _ = write!(
+                CText(&mut reply[56..88]),
+                "{}x{}",
+                mode.hdisplay,
+                mode.vdisplay
+            );
+            let _ = write!(
+                CText(&mut reply[237..301]),
+                "{}x{}@{}.{:03}Hz",
+                mode.hdisplay,
+                mode.vdisplay,
+                mode.refresh_mhz / 1000,
+                mode.refresh_mhz % 1000,
+            );
+        }
     }
     request.write(size_of::<IndexRequest>(), &*reply)
 }

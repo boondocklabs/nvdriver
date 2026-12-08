@@ -16,6 +16,7 @@ const CORE_MMIO_OFFSET: u64 = 0x0068_0000;
 const DISPLAY_MMIO_BYTES: u64 = 0x6_0000;
 const PUSHBUFFER_BYTES: u64 = 0x1000;
 const GET_NUM_HEADS: u32 = 0x0073_0102;
+const GET_BOOT_DISPLAYS: u32 = 0x0073_011e;
 
 const DEVICE: u32 = 0x0008_0001;
 const SUBDEVICE: u32 = 0x0008_0002;
@@ -83,6 +84,7 @@ pub(crate) struct Display {
     pub(crate) win_ready: [bool; MAX_HEADS],
     pub(crate) cursor_ready: [bool; MAX_HEADS],
     pub(crate) num_heads: u32,
+    pub(crate) boot_display_mask: u32,
 }
 
 #[repr(C)]
@@ -266,6 +268,19 @@ impl Display {
         };
         if rc == 0 && valid_heads(reply[2]) {
             self.num_heads = reply[2];
+        }
+        let mut boot_displays = [0u32; 2];
+        if unsafe {
+            kms_rm_control(
+                client,
+                DISP_COMMON,
+                GET_BOOT_DISPLAYS,
+                boot_displays.as_mut_ptr().cast(),
+                size_of::<[u32; 2]>() as u32,
+            )
+        } == 0
+        {
+            self.boot_display_mask = boot_displays[1];
         }
         let mut heads = if self.num_heads == 0 {
             u32::from(self.caps.max_heads)

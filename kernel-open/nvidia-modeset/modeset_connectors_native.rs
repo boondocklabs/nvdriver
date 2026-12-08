@@ -47,7 +47,7 @@ impl Connector {
             connected: 1,
             is_dp_mst: 0,
             internal: 0,
-            pad: 0,
+            display_type: 2,
         }
     }
 }
@@ -175,7 +175,7 @@ unsafe extern "C" fn kms_query_connectors_native(
         let id = 1u32 << mask.trailing_zeros();
         mask &= !id;
         let mut panel = [0, id, 0];
-        control(client, GET_TYPE, &mut panel);
+        let type_known = control(client, GET_TYPE, &mut panel) == 0;
         let mut data = ConnectorData {
             display_id: id,
             ..ConnectorData::default()
@@ -184,11 +184,12 @@ unsafe extern "C" fn kms_query_connectors_native(
         let mapping = data.connectors[0];
         let (kind, internal) = connector_type(if has_mapping { mapping.kind } else { 0 }, panel[2]);
         let connector = Connector {
-            physical_index: if has_mapping { mapping.index } else { count },
+            physical_index: if has_mapping { mapping.index } else { u32::MAX },
             sor_index: count % sors,
             connected: u8::from(connected & id != 0),
             connector_type: kind,
             internal,
+            display_type: if type_known { panel[2] as u8 } else { 0 },
             ..Connector::dp(id, possible_heads)
         };
         unsafe { output.add(count as usize).write(connector) };

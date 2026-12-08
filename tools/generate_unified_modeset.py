@@ -21,6 +21,11 @@ DEFINITION = re.compile(
     r'(?m)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?extern\s+"C"\s+fn\s+(\w+)\s*\('
 )
 
+RUST_ABI_INTRA = {
+    "kms_query_connectors_native", "kms_standalone_connector_index",
+    "kms_standalone_query_display", "kms_vblank_record_flip", "kms_display_open",
+}
+
 
 def module_paths(source: Path) -> dict[str, str]:
     paths = {"modeset_module_native.rs": ""}
@@ -93,6 +98,11 @@ def main() -> None:
                         rf'(?m)^([ \t]*)(?!(?:pub\b))((?:unsafe\s+)?extern\s+"C"\s+fn\s+{name}\s*\()',
                         r'\1pub(crate) \2', text,
                     )
+            for name in RUST_ABI_INTRA:
+                text = re.sub(
+                    rf'(?m)^([ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?)extern "C"(\s+fn\s+{name}\s*\()',
+                    r'\1\2', text,
+                )
         if file.name == "modeset_module_native.rs":
             text = text.replace("//! Standalone NVKMS module setup and display callbacks.",
                                 "// Standalone NVKMS module setup and display callbacks.", 1)

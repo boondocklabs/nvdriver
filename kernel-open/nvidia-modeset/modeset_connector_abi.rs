@@ -19,7 +19,7 @@ pub(crate) struct Connector {
     pub(crate) connected: u8,
     pub(crate) is_dp_mst: u8,
     pub(crate) internal: u8,
-    pub(crate) pad: u8,
+    pub(crate) display_type: u8,
 }
 
 const _: () = assert!(core::mem::size_of::<Connector>() == 24);
