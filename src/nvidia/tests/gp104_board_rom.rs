@@ -3,7 +3,8 @@
 
 use nv_rs_core::gpu::{
     gp104_board::{self, Board},
-    gp107_clock_control, gp107_clock_fll, gp107_clock_programs, gp107_voltage, rom_image,
+    gp107_clock_control, gp107_clock_fll, gp107_clock_programs, gp107_voltage, gv100_pmu_tables,
+    rom_bit, rom_image,
 };
 
 #[test]
@@ -17,6 +18,21 @@ fn captured_gp104_board_tables() {
     assert_eq!(layout.uefi_bytes, 0x11000);
     let mut voltage = vec![0; gp107_voltage::GROUP_BYTES];
     let board = Board::from_logical_rom(&rom[..layout.logical_bytes], &mut voltage).unwrap();
+    let bit = rom_bit::locate(&rom[..layout.logical_bytes], 0).unwrap();
+    let vb = gv100_pmu_tables::Vbios::new(&rom[..layout.logical_bytes], bit.offset, 0, 0).unwrap();
+    for (index, variable) in ["GP104_STOCK_PSTATE_GROUP", "GP104_STOCK_VPSTATE_GROUP"]
+        .into_iter()
+        .enumerate()
+    {
+        if let Some(path) = std::env::var_os(variable) {
+            let mut group = vec![0; gv100_pmu_tables::GROUPS[index].region as usize];
+            assert!(gv100_pmu_tables::emit_gp104(&vb, index, &mut |at, byte| {
+                group[at as usize] = byte
+            })
+            .is_some());
+            assert_eq!(group, std::fs::read(path).unwrap(), "{variable}");
+        }
+    }
     if let Some(path) = std::env::var_os("GP104_STOCK_THERMAL_DEVICE_GROUP") {
         let mut devices = vec![0; nv_rs_core::gpu::gp107_clock_thermal::DEVICE_GROUP_BYTES];
         board.thermal.serialize_devices(&mut devices).unwrap();

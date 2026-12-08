@@ -223,14 +223,33 @@ impl<S: FnMut(u32, u8)> Out<'_, S> {
 /// written more than once; the last write is the value. `None`: the VBIOS has a shape
 /// this code does not handle (the region may then be partly written).
 pub fn emit<S: FnMut(u32, u8)>(vb: &Vbios<'_>, index: usize, sink: &mut S) -> Option<()> {
+    emit_variant(vb, index, sink, false)
+}
+
+/// GP104 PERF P-state and virtual P-state group layout. The two groups were
+/// reconstructed from three byte-identical stock 580.178.04 starts on the
+/// captured GTX 1070. Other classes retain the GV100 serializer.
+pub fn emit_gp104<S: FnMut(u32, u8)>(vb: &Vbios<'_>, index: usize, sink: &mut S) -> Option<()> {
+    if index > 1 {
+        return None;
+    }
+    emit_variant(vb, index, sink, true)
+}
+
+fn emit_variant<S: FnMut(u32, u8)>(
+    vb: &Vbios<'_>,
+    index: usize,
+    sink: &mut S,
+    gp104: bool,
+) -> Option<()> {
     let g = GROUPS.get(index)?;
     let mut o = Out {
         sink,
         len: g.region,
     };
     match g.class {
-        0x1c => pstate(vb, &mut o),
-        0x1b => vpstate(vb, &mut o),
+        0x1c => pstate(vb, &mut o, gp104),
+        0x1b => vpstate(vb, &mut o, gp104),
         0x19 => vfe_var(vb, &mut o),
         0x1a => vfe_equ(vb, &mut o),
         0x2a => i2c_dev(vb, &mut o),
@@ -549,7 +568,7 @@ fn vfe_equ<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
 
 // ------------------------------------------------------------------- PERF
 
-fn vpstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
+fn vpstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>, gp104: bool) -> Option<()> {
     let t = vb.table(0x38)?;
     const HDR: usize = 0x40;
     const STRIDE: usize = 0x110;
@@ -563,9 +582,23 @@ fn vpstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
     if ss < 4 || sn > 32 {
         return None;
     }
+    let active = if gp104 {
+        let mut count = 0;
+        while count < n && vb.b(t + hs + count * (es + ss * sn))? != 0xff {
+            count += 1;
+        }
+        for i in count..n {
+            if vb.b(t + hs + i * (es + ss * sn))? != 0xff {
+                return None;
+            }
+        }
+        count
+    } else {
+        n
+    };
     o.u32(0, 0x02 | 0x03 << 8 | 0x1b << 16)?; // E255; byte 1 = 3 here [O]
-    o.u32(4, n as u32)?;
-    o.mask_bits(8, n)?;
+    o.u32(4, active as u32)?;
+    o.mask_bits(8, active)?;
     // [O] AMBIGUOUS named-vpstate array (16 x u8 at +0x28, 0xff = unset), see the tool.
     let mut k = 0;
     while k < 16 {
@@ -574,24 +607,53 @@ fn vpstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
             2 => vb.b(t + 7)?,
             15 => vb.b(t + 9)?,
             1 | 3 | 9 => vb.b(t + 6)?,
+            _ if gp104 => 0x28,
             _ => 0xff,
         };
         o.u8(0x28 + k, v)?;
         k += 1;
     }
-    o.u8(0x38, n as u8)?;
+    o.u8(0x38, if gp104 { sn as u8 } else { n as u8 })?;
+    let pstate_ids = if gp104 {
+        let pt = vb.table(0)?;
+        let (ph, pb, pn, ps, pc) = (
+            usize::from(vb.b(pt + 1)?),
+            usize::from(vb.b(pt + 2)?),
+            usize::from(vb.b(pt + 3)?),
+            usize::from(vb.b(pt + 4)?),
+            usize::from(vb.b(pt + 5)?),
+        );
+        let mut ids = [0xff; 32];
+        if pn > ids.len() {
+            return None;
+        }
+        for (slot, id) in ids.iter_mut().enumerate().take(pn) {
+            *id = vb.b(pt + ph + slot * (pb + ps * pc))?;
+        }
+        ids
+    } else {
+        [0xff; 32]
+    };
     let mut rec = t + hs;
     let mut i = 0;
-    while i < n {
+    while i < active {
         let e = HDR + i * STRIDE;
         o.u32(e, 3)?;
+        if gp104 {
+            let id = vb.b(rec)?;
+            let slot = pstate_ids.iter().position(|&candidate| candidate == id)?;
+            o.u16(e + 6, slot as u16)?;
+        }
         let mut mask = 0u32;
         let mut d = 0;
         while d < sn {
             let sub = vb.u32(rec + es + d * ss)?;
             if sub != 0 {
                 mask |= 1 << d;
-                let (f, lo) = (sub & 0xfff, (sub >> 14) & 0x7ff);
+                let (f, lo) = (
+                    sub & 0xfff,
+                    (sub >> 14) & if gp104 { 0x3fff } else { 0x7ff },
+                );
                 o.u32(e + 0x0c + d * 8, lo << 16 | f)?;
                 o.u32(e + 0x10 + d * 8, f << 16 | f)?;
             }
@@ -604,7 +666,7 @@ fn vpstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
     Some(())
 }
 
-fn pstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
+fn pstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>, gp104: bool) -> Option<()> {
     let t = vb.table(0x00)?;
     const HDR: usize = 0x10;
     const STRIDE: usize = 0x420;
@@ -633,8 +695,23 @@ fn pstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
             let e = HDR + i * STRIDE;
             o.u32(e, 3)?; // [O] type
             o.u32(e + 4, u32::from(vb.b(rec + 2)?))?;
-            o.u32(e + 8, 0x480)?; // [O] constant, unexplained
-            o.u32(e + 0x0c, 1)?; // [O] constant
+            if gp104 {
+                let flags = vb.b(rec + 1)?;
+                if flags & !0x0c != 0 {
+                    return None;
+                }
+                let mode =
+                    if flags & 4 == 0 { 0x80 } else { 0 } | if flags & 8 != 0 { 0x400 } else { 0 };
+                let id = vb.b(rec)?;
+                if id > 15 {
+                    return None;
+                }
+                o.u32(e + 8, mode)?;
+                o.u32(e + 0x0c, 1u32 << (15 - id))?;
+            } else {
+                o.u32(e + 8, 0x480)?; // [O] constant, unexplained
+                o.u32(e + 0x0c, 1)?; // [O] constant
+            }
             let mut d = 0;
             while d < sn {
                 let sb = rec + bs + d * ss;
@@ -655,8 +732,15 @@ fn pstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
     }
     o.u32(8, mask)?;
     o.u8(0x0c, sn as u8)?;
-    o.u8(0x0d, last)?; // [O] index of the (last) valid pstate
-    o.u8(0x0e, count)
+    if gp104 {
+        let initial_id = vb.b(t + 7)?;
+        let initial = (0..n).find(|&i| vb.b(t + hs + i * (bs + ss * sn)) == Some(initial_id))?;
+        o.u8(0x0d, initial as u8)?;
+        o.u8(0x0e, 1)
+    } else {
+        o.u8(0x0d, last)?; // [O] index of the (last) valid pstate
+        o.u8(0x0e, count)
+    }
 }
 
 // ------------------------------------------------------------------- PMGR
