@@ -2287,6 +2287,7 @@ pub(crate) unsafe fn gp100_plan_state(
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn update_live_telemetry(
     pci: *mut core::ffi::c_void,
     mclk_khz: u32,

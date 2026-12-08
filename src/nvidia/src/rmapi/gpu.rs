@@ -8535,7 +8535,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             device: Some(device),
         };
         let owner = (scope.isolation_of)(object.client).unwrap_or(scope.caller.owner);
-        let result = classes.channels.channel_alloc(
+        classes.channels.channel_alloc(
             &mut *self.engine,
             &mut *self.os,
             &view,
@@ -8555,8 +8555,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 params,
                 internal: scope.internal,
             },
-        );
-        result
+        )
     }
 
     fn gpfifo_channel(&mut self, object: &ObjectRef, params: &mut [u8], scope: &Scope) -> NvStatus {
