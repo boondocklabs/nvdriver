@@ -247,11 +247,11 @@ pub(crate) unsafe extern "C" fn nv_rs_uvm_write64(cpu: *mut c_void, offset: u32,
 }
 
 // Direct same-crate calls to native Rust modules.
-#[cfg(nv_rs_unified)]
+#[cfg(any(nv_rs_unified, nv_rs_typed_uvm_guest))]
 use crate::uvm_dma_native::nv_rs_uvm_unmap_cpu_dma;
 
 // Standalone FFI declarations for individually compiled oracle and guest modules.
-#[cfg(not(nv_rs_unified))]
+#[cfg(not(any(nv_rs_unified, nv_rs_typed_uvm_guest)))]
 unsafe extern "C" {
     fn nv_rs_uvm_unmap_cpu_dma(cpu: *mut c_void);
 }

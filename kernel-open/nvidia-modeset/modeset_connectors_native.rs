@@ -22,7 +22,7 @@ const EDID_BLOCK: usize = 128;
 const EDID_CAPACITY: usize = 2048;
 
 #[path = "modeset_connector_abi.rs"]
-mod connector;
+pub(crate) mod connector;
 use connector::{Connector, DP, DVI, EDP, HDMI, VGA};
 
 static VIRTUAL_EDID: [u8; EDID_BLOCK] = [

@@ -140,7 +140,7 @@ struct RmHandles {
     maximum: u32,
 }
 
-struct Semaphore {
+pub(crate) struct Semaphore {
     lock: Opaque<bindings::spinlock_t>,
     state: UnsafeCell<State>,
     rm: RmHandles,

@@ -214,24 +214,24 @@ pub unsafe extern "C" fn nv_rs_uvm_drain_cpu_dma_ht() {
 }
 
 // Direct same-crate calls to native Rust modules.
-#[cfg(nv_rs_unified)]
+#[cfg(any(nv_rs_unified, nv_rs_typed_uvm_guest))]
 use crate::uvm_page_native::nv_rs_uvm_cpu_to_phys;
-#[cfg(nv_rs_unified)]
+#[cfg(any(nv_rs_unified, nv_rs_typed_uvm_guest))]
 use crate::uvm_memory_native::nv_rs_uvm_dev_get;
-#[cfg(nv_rs_unified)]
+#[cfg(any(nv_rs_unified, nv_rs_typed_uvm_guest))]
 use crate::uvm_page_native::nv_rs_uvm_dma_page_put;
 
 // Direct same-crate calls to native Rust modules.
-#[cfg(nv_rs_unified)]
+#[cfg(any(nv_rs_unified, nv_rs_typed_uvm_guest))]
 use crate::uvm_memory_native::nv_rs_uvm_dev_put;
-#[cfg(nv_rs_unified)]
+#[cfg(any(nv_rs_unified, nv_rs_typed_uvm_guest))]
 use crate::uvm_page_native::nv_rs_uvm_dma_page_get;
 
 #[cfg(nv_rs_unified)]
 const _: () = assert!(core::mem::size_of::<Record>() == core::mem::size_of::<crate::nv_rs_core::rmapi::alloc_registry::UvmCpuDmaRecord>() && core::mem::align_of::<Record>() == core::mem::align_of::<crate::nv_rs_core::rmapi::alloc_registry::UvmCpuDmaRecord>());
 
 // Standalone FFI declarations for individually compiled oracle and guest modules.
-#[cfg(not(nv_rs_unified))]
+#[cfg(not(any(nv_rs_unified, nv_rs_typed_uvm_guest)))]
 unsafe extern "C" {
     fn nv_rs_uvm_cpu_to_phys(cpu: *mut c_void) -> u64;
     fn nv_rs_uvm_dev_get(gpu_id: u32) -> *mut c_void;

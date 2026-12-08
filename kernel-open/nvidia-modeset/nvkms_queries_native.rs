@@ -9,9 +9,13 @@ use kernel::{
     uaccess::{UserPtr, UserSlice},
 };
 
+#[cfg(not(nv_rs_modeset_unified))]
 #[path = "modeset_connector_abi.rs"]
 mod connector;
+#[cfg(not(nv_rs_modeset_unified))]
 use connector::{Connector, DP, DVI, EDP, HDMI, VGA};
+#[cfg(nv_rs_modeset_unified)]
+use crate::modeset_connectors_native::connector::{Connector, DP, DVI, EDP, HDMI, VGA};
 
 const HEADER_SIZE: usize = 12;
 pub(super) const EDID_CAPACITY: usize = 2048;
@@ -184,7 +188,10 @@ fn dpy_static(file: &File, request: &Request) -> Status {
     request.write(HEADER_SIZE, &reply)
 }
 
+#[cfg(not(nv_rs_modeset_unified))]
 pub(super) struct EdidDevice(*mut c_void);
+#[cfg(nv_rs_modeset_unified)]
+pub(super) struct EdidDevice(*mut crate::modeset_hw_commit_native::backend::KmsDevice);
 
 impl EdidDevice {
     // The caller holds the file mutex and the display slot is live.

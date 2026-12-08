@@ -167,7 +167,7 @@ impl Head {
     }
 }
 
-struct Vblank {
+pub(crate) struct Vblank {
     hotplug_irq: AtomicI32,
     heads: [Head; HEADS],
 }

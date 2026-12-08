@@ -16,10 +16,20 @@ use kernel::{
 };
 
 // This adapter shares the connector layout with the NVKMS kind mappings.
+#[cfg(not(nv_rs_modeset_unified))]
 #[allow(dead_code)]
 #[path = "modeset_connector_abi.rs"]
 mod connector;
+#[cfg(not(nv_rs_modeset_unified))]
 use connector::Connector;
+#[cfg(nv_rs_modeset_unified)]
+use crate::modeset_connectors_native::connector::Connector;
+#[cfg(nv_rs_modeset_unified)]
+use crate::modeset_semsurf_native::Semaphore;
+#[cfg(nv_rs_modeset_unified)]
+use crate::modeset_vblank_native::Vblank;
+#[cfg(nv_rs_modeset_unified)]
+use crate::DrmCallbacks;
 
 const EINVAL: i32 = -(bindings::EINVAL as i32);
 const ENOMEM: i32 = -(bindings::ENOMEM as i32);
@@ -58,7 +68,7 @@ impl Drop for Guard {
     }
 }
 
-struct KmsDevice {
+pub(crate) struct KmsDevice {
     // OPEN_LOCK serializes the GPU registry and its reference counts.
     next: UnsafeCell<*mut KmsDevice>,
     references: UnsafeCell<usize>,
@@ -76,14 +86,17 @@ impl KmsDevice {
     }
 }
 
+#[cfg(not(nv_rs_modeset_unified))]
 #[repr(C)]
 struct Vblank {
     _private: [u8; 0],
 }
+#[cfg(not(nv_rs_modeset_unified))]
 #[repr(C)]
 struct DrmCallbacks {
     _private: [u8; 0],
 }
+#[cfg(not(nv_rs_modeset_unified))]
 #[repr(C)]
 struct Semaphore {
     _private: [u8; 0],
@@ -274,7 +287,7 @@ unsafe extern "C" fn query_connectors(
 
 const DISPLAY_CONNECTORS: usize = 16;
 
-struct StandaloneDisplay {
+pub(crate) struct StandaloneDisplay {
     device: *mut KmsDevice,
     // The NVKMS file mutex serializes snapshot updates and connector queries.
     connectors: [Connector; DISPLAY_CONNECTORS],

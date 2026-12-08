@@ -87,7 +87,7 @@ cp "$ROOT/kernel-open/compat_probes.mk" "$OUT/"
 cat > "$OUT/Makefile" <<'MAKEFILE'
 include $(src)/compat_probes.mk
 obj-m += nv_rs_edu_test.o
-nv_rs_edu_test-y := edu_module_native.o edu_scheduling.o edu_pci_memory.o edu_fixtures.o edu_uvm_ledger.o edu_rmapi_memory.o hwmon_native.o pci_adapter_native.o gsp_native.o dma_native.o irq_native.o clock_native.o modeset_dma.o p2p_native.o nano_timer_native.o event_work_native.o rom_native.o rom_acpi_native.o uvm_guest_native.o uvm_dma_native.o rom_cpu_test_native.o scheduling_native.o thread_native.o thread_state_native.o rom_fw_native.o gpu_owner_native.o gpu_close_fault_native.o clock_store_native.o registry_native.o software_manager_native.o dmabuf_native.o rmapi_task_native.o rmapi_params_native.o rmapi_ioctl_native.o rust_backing.o page_table_oracle_native.o
+nv_rs_edu_test-y := edu_module_native.o edu_scheduling.o edu_pci_memory.o edu_fixtures.o edu_uvm_ledger.o edu_rmapi_memory.o hwmon_native.o pci_adapter_native.o gsp_native.o dma_native.o irq_native.o clock_native.o modeset_dma.o p2p_native.o nano_timer_native.o event_work_native.o rom_native.o rom_acpi_native.o uvm_guest_native.o rom_cpu_test_native.o scheduling_native.o thread_native.o thread_state_native.o rom_fw_native.o gpu_owner_native.o gpu_close_fault_native.o clock_store_native.o registry_native.o software_manager_native.o dmabuf_native.o rmapi_task_native.o rmapi_params_native.o rmapi_ioctl_native.o rust_backing.o page_table_oracle_native.o
 nv_rs_edu_test-y += rmapi_cpu_native.o
 RUSTFLAGS_rmapi_cpu_native.o += --check-cfg='cfg(CONFIG_SMP, CONFIG_CPUMASK_OFFSTACK)'
 ifeq ($(CONFIG_PROC_FS),y)
@@ -99,7 +99,7 @@ NV_RS_COMPILER_HEADER := $(shell sed -n 's/^#define LINUX_COMPILER[[:space:]]*"\
 export NV_RS_KERNEL_COMPILER := $(if $(NV_RS_COMPILER_HEADER),$(NV_RS_COMPILER_HEADER),$(CC_VERSION_TEXT))
 RUSTFLAGS_rmapi_ioctl_native.o += $(NV_RS_PAGE_LAYOUT_RUST_FLAGS) --cfg nv_rs_rmapi_edu --check-cfg='cfg(nv_rs_platform_host, nv_rs_rmapi_edu, CONFIG_ARM64_LPA2, CONFIG_COMPAT, CONFIG_PROC_FS, CONFIG_PREEMPT_RT, CONFIG_SPARSEMEM_VMEMMAP, CONFIG_DMA_API_DEBUG, CONFIG_NEED_SG_DMA_LENGTH, CONFIG_PCI_DOMAINS, CONFIG_PCI_DOMAINS_GENERIC, CONFIG_DEBUG_SPINLOCK)'
 RUSTFLAGS_gpu_owner_native.o += --cfg nv_rs_owner_edu --check-cfg='cfg(nv_rs_owner_edu, CONFIG_PCI_IOV)'
-RUSTFLAGS_uvm_guest_native.o += $(NV_RS_PAGE_LAYOUT_RUST_FLAGS) --check-cfg='cfg(CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP, CONFIG_DEBUG_PAGE_REF, CONFIG_DEBUG_VM, CONFIG_DEBUG_VIRTUAL, CONFIG_DEBUG_BUGVERBOSE, CONFIG_GENERIC_BUG, CONFIG_JUMP_LABEL)'
+RUSTFLAGS_uvm_guest_native.o += $(NV_RS_PAGE_LAYOUT_RUST_FLAGS) --cfg nv_rs_typed_uvm_guest --check-cfg='cfg(nv_rs_typed_uvm_guest, CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP, CONFIG_DEBUG_PAGE_REF, CONFIG_DEBUG_VM, CONFIG_DEBUG_VIRTUAL, CONFIG_DEBUG_BUGVERBOSE, CONFIG_GENERIC_BUG, CONFIG_JUMP_LABEL)'
 RUSTFLAGS_pci_adapter_native.o += $(NV_RS_PCI_RUST_FLAGS) --cfg nv_rs_pci_edu --check-cfg='cfg(CONFIG_ACPI)'
 RUSTFLAGS_gsp_native.o += --cfg nv_rs_gsp_edu --check-cfg='cfg(nv_rs_gsp_edu, CONFIG_X86_5LEVEL)'
 RUSTFLAGS_registry_native.o += --check-cfg='cfg(nv_rs_registry_host)'

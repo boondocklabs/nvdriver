@@ -4,6 +4,10 @@
 
 use super::*;
 
+#[cfg(nv_rs_modeset_unified)]
+pub(super) type Display = crate::modeset_hw_commit_native::backend::StandaloneDisplay;
+
+#[cfg(not(nv_rs_modeset_unified))]
 #[repr(C)]
 pub(super) struct Display {
     _private: [u8; 0],
