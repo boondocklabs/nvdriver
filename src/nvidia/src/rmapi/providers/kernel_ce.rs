@@ -413,6 +413,21 @@ pub fn engines_for_arch(arch: [u32; 3], stage: Stage, params: &mut [u8]) -> NvSt
     status::OK
 }
 
+/// Four logical CE capabilities returned by NVIDIA on Quadro P2000 Mobile.
+pub(crate) fn quadro_p2000_mobile_caps(params: &mut [u8]) -> NvStatus {
+    const CAPS: [u16; 4] = [0x03e3, 0x03e3, 0x03e0, 0x03e0];
+    for byte in params.iter_mut() {
+        *byte = core::hint::black_box(0);
+    }
+    for (slot, cap) in params.as_chunks_mut::<2>().0.iter_mut().zip(CAPS) {
+        *slot = cap.to_le_bytes();
+    }
+    if let Some(present) = params.get_mut(0x80) {
+        *present = 0x0f;
+    }
+    status::OK
+}
+
 /// Engine list returned by NVIDIA on Quadro P2000 Mobile.
 pub(crate) fn quadro_p2000_mobile_engines(params: &mut [u8]) -> NvStatus {
     const ENGINES: [u32; 9] = [1, 9, 10, 11, 12, 0x13, 0x1b, 0x22, 0x26];

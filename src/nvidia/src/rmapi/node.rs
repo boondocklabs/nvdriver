@@ -1939,7 +1939,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if let Backing::Video { pte_kind, .. } = backing {
             if memory::backing_is_empty(backing)
                 && !memory::empty_backing_kind_ok(
-                    turing_plus, flags, kind_override, pte_kind, virt_kind,
+                    turing_plus,
+                    flags,
+                    kind_override,
+                    pte_kind,
+                    virt_kind,
                 )
             {
                 rollback_va_table(self);

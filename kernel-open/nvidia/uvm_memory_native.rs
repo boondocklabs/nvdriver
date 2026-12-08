@@ -104,7 +104,7 @@ pub unsafe extern "C" fn nv_rs_uvm_alloc_pt_page_for_dev(
         let rc = unsafe { nv_rs_uvm_alloc_phys_pages(0, &mut phys, &mut cpu) };
         if rc != 0 { return rc }
         if phys.checked_add(PAGE_SIZE as u64 - 1).is_some_and(|end| end <= limit) {
-            let page = crate::uvm_page_native::direct_page(cpu);
+            let page = uvm_direct_page(cpu);
             let dma = unsafe { bindings::dma_map_page_attrs(device, page, 0, PAGE_SIZE, TO_DEVICE, 0) };
             #[cfg(CONFIG_DMA_API_DEBUG)]
             unsafe { bindings::debug_dma_mapping_error(device, dma) };
@@ -164,7 +164,7 @@ pub unsafe extern "C" fn nv_rs_uvm_write64_for_dev(
     if !dev.is_null() && !coherent {
         unsafe { bindings::__dma_sync_single_for_cpu(dev.cast(), dma + offset as u64, 8, TO_DEVICE) };
     }
-    unsafe { crate::uvm_page_native::nv_rs_uvm_write64(cpu, offset, value) };
+    unsafe { nv_rs_uvm_write64(cpu, offset, value) };
     if !dev.is_null() && !coherent {
         unsafe { bindings::__dma_sync_single_for_device(dev.cast(), dma + offset as u64, 8, TO_DEVICE) };
     }
@@ -243,13 +243,7 @@ pub unsafe extern "C" fn nv_rs_uvm_kvfree(cpu: *mut c_void) {
     unsafe { bindings::kvfree(cpu.cast_const()) };
 }
 
-// Direct same-crate calls to native Rust modules.
-#[cfg(nv_rs_unified)]
-use crate::uvm_page_native::nv_rs_uvm_alloc_phys_pages;
-
-// Standalone FFI declarations for individually compiled oracle and guest modules.
-#[cfg(not(nv_rs_unified))]
-unsafe extern "C" {
-    fn nv_rs_uvm_alloc_phys_pages(order: u32, phys_out: *mut u64, cpu_out: *mut *mut c_void)
-            -> i32;
-}
+// Direct same-crate calls to the page adapter.
+use crate::uvm_page_native::{
+    direct_page as uvm_direct_page, nv_rs_uvm_alloc_phys_pages, nv_rs_uvm_write64,
+};

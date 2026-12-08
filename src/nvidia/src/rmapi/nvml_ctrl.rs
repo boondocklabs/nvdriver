@@ -1756,7 +1756,11 @@ pub struct PwrLimits {
     pub max_mw: u32,
 }
 
-pub const GP100_PWR_LIMITS: PwrLimits = PwrLimits { min_mw: 125_000, default_mw: 250_000, max_mw: 250_000 };
+pub const GP100_PWR_LIMITS: PwrLimits = PwrLimits {
+    min_mw: 125_000,
+    default_mw: 250_000,
+    max_mw: 250_000,
+};
 
 pub const GV100_PWR_LIMITS: PwrLimits = PwrLimits {
     min_mw: PMGR_PWR_LIMIT_MIN_MW,

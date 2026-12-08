@@ -40,8 +40,9 @@ unsafe extern "C" {
         dev: *mut c_void,
         dma: *mut u64,
         cpu: *mut *mut c_void,
+        coherent: *mut bool,
     ) -> i32;
-    fn nv_rs_uvm_free_pt_page_for_dev(dev: *mut c_void, cpu: *mut c_void, dma: u64);
+    fn nv_rs_uvm_free_pt_page_for_dev(dev: *mut c_void, cpu: *mut c_void, dma: u64, coherent: bool);
     fn nv_rs_uvm_alloc_fault_ring(
         gpu: u32,
         dma: *mut u64,
@@ -125,20 +126,22 @@ unsafe fn uvm_checks(device: *mut b::device) -> u32 {
     let mut cpu = ptr::null_mut();
     let mut dev = ptr::null_mut();
     let mut dma = 0;
+    let mut coherent = false;
     let mut entries = 0;
     // The probe owns the PCI reference. Each allocation is released with the
     // device and DMA address returned by its own allocator.
     unsafe {
         check!(
             checks,
-            nv_rs_uvm_alloc_pt_page_for_dev(device.cast(), ptr::null_mut(), &mut cpu) == EINVAL
+            nv_rs_uvm_alloc_pt_page_for_dev(device.cast(), ptr::null_mut(), &mut cpu, &mut coherent)
+                == EINVAL
         );
         check!(
             checks,
-            nv_rs_uvm_alloc_pt_page_for_dev(device.cast(), &mut dma, &mut cpu) == 0
+            nv_rs_uvm_alloc_pt_page_for_dev(device.cast(), &mut dma, &mut cpu, &mut coherent) == 0
         );
         check!(checks, !cpu.is_null() && zeroed(cpu, b::PAGE_SIZE));
-        nv_rs_uvm_free_pt_page_for_dev(device.cast(), cpu, dma);
+        nv_rs_uvm_free_pt_page_for_dev(device.cast(), cpu, dma, coherent);
 
         check!(
             checks,

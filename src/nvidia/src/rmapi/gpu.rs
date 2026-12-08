@@ -3021,7 +3021,10 @@ impl GpuFacts {
             vbios_ecc_capable: None,
             vbios_chip_sku: [0; 4],
             gp100_inforom: None,
-            gp100_max_clocks: crate::rmapi::nvml_ctrl::Gp100MaxClocks { gpc_khz: None, video_khz: None },
+            gp100_max_clocks: crate::rmapi::nvml_ctrl::Gp100MaxClocks {
+                gpc_khz: None,
+                video_khz: None,
+            },
             gp100_plan: false,
             gp100_app_clock: crate::gpu::gp100_app_clock::AppClock::DEFAULT,
             gp100_pdi: None,
@@ -7304,10 +7307,15 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
 
 #[inline(never)]
 fn nvlink_status_for_gpus(gpus: &mut GpuTable, gpu_id: u32, params: &mut [u8]) -> NvStatus {
-    let Some(gpu) = gpus.facts_mut(gpu_id) else { return status::INVALID_STATE; };
-    if is_gp100_pcie_16gb(gpu)
+    let Some(gpu) = gpus.facts_mut(gpu_id) else {
+        return status::INVALID_STATE;
+    };
+    if physical_pre_gsp_without_kernel_nvlink(gpu)
         && params.len() == crate::gpu::nvlink::STATUS_PARAMS_BYTES_580
     {
+        return crate::gpu::nvlink::encode_status_without_kernel_nvlink(params);
+    }
+    if is_gp100_pcie_16gb(gpu) && params.len() == crate::gpu::nvlink::STATUS_PARAMS_BYTES_580 {
         return crate::gpu::nvlink::encode_status_no_enabled_links(params);
     }
     let local_pci = gpu.pci_device_id;
@@ -7316,72 +7324,80 @@ fn nvlink_status_for_gpus(gpus: &mut GpuTable, gpu_id: u32, params: &mut [u8]) -
     for (i, link) in links.iter().enumerate() {
         if link.active && link.remote_gpu_id != 0 {
             if let Some(remote) = gpus.facts_mut(link.remote_gpu_id) {
-                if remote.pci_device_id != 0 { remote_pcis[i] = remote.pci_device_id; }
+                if remote.pci_device_id != 0 {
+                    remote_pcis[i] = remote.pci_device_id;
+                }
             }
         }
     }
-    crate::gpu::nvlink::encode_status_gv100_with_pci(gpu_id, local_pci, &links, &remote_pcis, params)
+    crate::gpu::nvlink::encode_status_gv100_with_pci(
+        gpu_id,
+        local_pci,
+        &links,
+        &remote_pcis,
+        params,
+    )
 }
 
 #[inline(never)]
 fn clk_get_info_v2(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
-                if params.len() < 8 {
-                    return NvStatus(0x3a);
-                }
-                let count = get(params, 4) as usize;
-                put(params, 0, 0);
-                if count == 0 || count > 31 || 8 + count * 48 > params.len() {
-                    return NvStatus(0x3a);
-                }
-                if count == 1 && get(params, 12) == 0x0000_0010 && gpu.live_mclk_khz == 0 {
-                    return status::NOT_SUPPORTED;
-                }
-                // GP100: a single GPC/XBAR/SYS/NVD query with no measured value is N/A; the
-                // doubled domains NVIDIA's driver names (`gp100_clock_domains`) likewise, and
-                // LTC2CLK and HUB2CLK, which nothing here measures, always.
-                if count == 1 && gpu.is_gp100() {
-                    use crate::gpu::gp100_clock_domains as dom2;
-                    let doubled = is_gp100_recorded_board(gpu);
-                    let unknown = match get(params, 12) {
-                        0x0000_0001 => gpu.live_gpc_khz == 0,
-                        0x0000_0002 => gpu.live_xbar_khz == 0,
-                        0x0000_0004 => gpu.live_sys_khz == 0,
-                        0x0010_0000 => gpu.live_nvd_khz == 0,
-                        dom2::GPC2CLK if doubled => gpu.live_gpc_khz == 0,
-                        dom2::XBAR2CLK if doubled => gpu.live_xbar_khz == 0,
-                        dom2::SYS2CLK if doubled => gpu.live_sys_khz == 0,
-                        dom2::LTC2CLK | dom2::HUB2CLK => doubled,
-                        _ => false,
-                    };
-                    if unknown {
-                        return status::NOT_SUPPORTED;
-                    }
-                }
-                for i in 0..count {
-                    let base = 8 + i * 48;
-                    let dom = get(params, base + 4);
-                    let doubled = gp100_doubled_clock_khz(gpu, dom).filter(|_| gpu.is_gp100());
-                    let (flags, freq, src, res) = match dom {
-                        _ if doubled.is_some() => (0x0, doubled.unwrap_or(0), 0x00, 0x0000_0000),
-                        0x0000_0001 => (0x0, gpu.live_gpc_khz, 0x00, 0x0000_0000), // GPCCLK
-                        0x0000_0002 => (0x0, gpu.live_xbar_khz, 0x00, 0x0000_0000), // XBARCLK
-                        0x0000_0004 => (0x0, gpu.live_sys_khz, 0x00, 0x0000_0000), // SYSCLK
-                        0x0000_0010 => (0x5, gpu.live_mclk_khz, 0x0b, gpu.live_mclk_khz), // MCLK
-                        0x0000_0020 => (0x0, 0x0008_b678, 0x15, 0x0000_0000), // HOSTCLK 571 MHz
-                        0x0004_0000 => (0x8, 0x0001_a5e0, 0x11, 0x0001_a5e0), // UTILSCLK 108 MHz
-                        0x0008_0000 => (0x8, 0x0008_3d60, 0x07, 0x0008_3d60), // PWRCLK 540 MHz
-                        0x0010_0000 => (0x0, gpu.live_nvd_khz, 0x00, 0x0000_0000), // NVDCLK
-                        0x0020_0000 => (0x0, 0x0000_0003, 0x00, 0x0000_0003), // PCIEGENCLK Gen3
-                        _ => (0, 0, 0, 0),
-                    };
-                    put(params, base, flags);
-                    put(params, base + 0x08, freq);
-                    put(params, base + 0x0c, freq);
-                    put(params, base + 0x10, src);
-                    put(params, base + 0x14, res);
-                }
-                status::OK
-            }
+    if params.len() < 8 {
+        return NvStatus(0x3a);
+    }
+    let count = get(params, 4) as usize;
+    put(params, 0, 0);
+    if count == 0 || count > 31 || 8 + count * 48 > params.len() {
+        return NvStatus(0x3a);
+    }
+    if count == 1 && get(params, 12) == 0x0000_0010 && gpu.live_mclk_khz == 0 {
+        return status::NOT_SUPPORTED;
+    }
+    // GP100: a single GPC/XBAR/SYS/NVD query with no measured value is N/A; the
+    // doubled domains NVIDIA's driver names (`gp100_clock_domains`) likewise, and
+    // LTC2CLK and HUB2CLK, which nothing here measures, always.
+    if count == 1 && gpu.is_gp100() {
+        use crate::gpu::gp100_clock_domains as dom2;
+        let doubled = is_gp100_recorded_board(gpu);
+        let unknown = match get(params, 12) {
+            0x0000_0001 => gpu.live_gpc_khz == 0,
+            0x0000_0002 => gpu.live_xbar_khz == 0,
+            0x0000_0004 => gpu.live_sys_khz == 0,
+            0x0010_0000 => gpu.live_nvd_khz == 0,
+            dom2::GPC2CLK if doubled => gpu.live_gpc_khz == 0,
+            dom2::XBAR2CLK if doubled => gpu.live_xbar_khz == 0,
+            dom2::SYS2CLK if doubled => gpu.live_sys_khz == 0,
+            dom2::LTC2CLK | dom2::HUB2CLK => doubled,
+            _ => false,
+        };
+        if unknown {
+            return status::NOT_SUPPORTED;
+        }
+    }
+    for i in 0..count {
+        let base = 8 + i * 48;
+        let dom = get(params, base + 4);
+        let doubled = gp100_doubled_clock_khz(gpu, dom).filter(|_| gpu.is_gp100());
+        let (flags, freq, src, res) = match dom {
+            _ if doubled.is_some() => (0x0, doubled.unwrap_or(0), 0x00, 0x0000_0000),
+            0x0000_0001 => (0x0, gpu.live_gpc_khz, 0x00, 0x0000_0000), // GPCCLK
+            0x0000_0002 => (0x0, gpu.live_xbar_khz, 0x00, 0x0000_0000), // XBARCLK
+            0x0000_0004 => (0x0, gpu.live_sys_khz, 0x00, 0x0000_0000), // SYSCLK
+            0x0000_0010 => (0x5, gpu.live_mclk_khz, 0x0b, gpu.live_mclk_khz), // MCLK
+            0x0000_0020 => (0x0, 0x0008_b678, 0x15, 0x0000_0000),      // HOSTCLK 571 MHz
+            0x0004_0000 => (0x8, 0x0001_a5e0, 0x11, 0x0001_a5e0),      // UTILSCLK 108 MHz
+            0x0008_0000 => (0x8, 0x0008_3d60, 0x07, 0x0008_3d60),      // PWRCLK 540 MHz
+            0x0010_0000 => (0x0, gpu.live_nvd_khz, 0x00, 0x0000_0000), // NVDCLK
+            0x0020_0000 => (0x0, 0x0000_0003, 0x00, 0x0000_0003),      // PCIEGENCLK Gen3
+            _ => (0, 0, 0, 0),
+        };
+        put(params, base, flags);
+        put(params, base + 0x08, freq);
+        put(params, base + 0x0c, freq);
+        put(params, base + 0x10, src);
+        put(params, base + 0x14, res);
+    }
+    status::OK
+}
 
 /// The class behaviour for one request: the object table and the GPUs it refers to.
 pub struct Bound<'a, const N: usize, A: RmAlloc = DefaultAlloc> {
@@ -8425,6 +8441,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
 
     /// The device above the parent of a channel-class object, when its GPU is one the
     /// channel rules were established for.
+    #[inline(never)]
     fn channel_device(&mut self, object: &ObjectRef) -> Result<Entry, NvStatus> {
         // deviceGetByHandle of the constructors.
         let Some(device) = self.classes.ancestor_device(object.client, object.parent) else {
@@ -8514,11 +8531,27 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
 
     /// 0xc36f under a group or a device (`channel::Table::channel_alloc`).
     #[inline(never)]
-    fn gpfifo_channel_alloc(&mut self, object: &ObjectRef, params: &mut [u8], scope: &Scope) -> NvStatus {
+    fn gpfifo_channel_alloc(
+        &mut self,
+        object: &ObjectRef,
+        params: &mut [u8],
+        scope: &Scope,
+    ) -> NvStatus {
         let device = match self.channel_device(object) {
             Ok(device) => device,
             Err(status) => return status,
         };
+        self.gpfifo_channel_alloc_with_device(object, params, scope, device)
+    }
+
+    #[inline(never)]
+    fn gpfifo_channel_alloc_with_device(
+        &mut self,
+        object: &ObjectRef,
+        params: &mut [u8],
+        scope: &Scope,
+        device: Entry,
+    ) -> NvStatus {
         let allow_sysmem_userd = self
             .gpus
             .facts_mut(device.gpu_id)
@@ -9096,89 +9129,98 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     fn parent_is_gp100_recorded_board(&mut self, object: &ObjectRef) -> bool {
-        let Some(gpu_id) = self.classes.find(object.client, object.parent).map(|parent| parent.gpu_id) else { return false; };
-        self.gpus.facts_mut(gpu_id).is_some_and(|gpu| is_gp100_recorded_board(gpu))
+        let Some(gpu_id) = self
+            .classes
+            .find(object.client, object.parent)
+            .map(|parent| parent.gpu_id)
+        else {
+            return false;
+        };
+        self.gpus
+            .facts_mut(gpu_id)
+            .is_some_and(|gpu| is_gp100_recorded_board(gpu))
     }
 
     #[inline(never)]
     fn fb_info_control(&mut self, gpu_id: u32, method_id: u32, params: &mut [u8]) -> NvStatus {
-        let Some(gpu) = self.gpus.facts_mut(gpu_id) else { return status::INVALID_STATE; };
+        let Some(gpu) = self.gpus.facts_mut(gpu_id) else {
+            return status::INVALID_STATE;
+        };
         match &gpu.bars {
-                Some(bars) => {
-                    let (usable_vram, explicit_heap) = if gpu.vram_total_bytes != 0 {
-                        (
-                            gpu.vram_total_bytes,
-                            gpu.video
-                                .map(|v| v.last.saturating_sub(v.base).saturating_add(1)),
+            Some(bars) => {
+                let (usable_vram, explicit_heap) = if gpu.vram_total_bytes != 0 {
+                    (
+                        gpu.vram_total_bytes,
+                        gpu.video
+                            .map(|v| v.last.saturating_sub(v.base).saturating_add(1)),
+                    )
+                } else {
+                    (
+                        gpu.video
+                            .map_or(0, |v| v.last.saturating_add(1).saturating_add(0x2000_0000)),
+                        None,
+                    )
+                };
+                let stats = match gpu.video {
+                    Some(v) => self
+                        .classes
+                        .memory
+                        .video_heap_stats_with_base(
+                            gpu_id,
+                            memory::Extent {
+                                base: v.base,
+                                last: v.last,
+                            },
                         )
-                    } else {
-                        (
-                            gpu.video.map_or(0, |v| {
-                                v.last.saturating_add(1).saturating_add(0x2000_0000)
-                            }),
-                            None,
-                        )
-                    };
-                    let stats = match gpu.video {
-                        Some(v) => self
-                            .classes
-                            .memory
-                            .video_heap_stats_with_base(
-                                gpu_id,
-                                memory::Extent {
-                                    base: v.base,
-                                    last: v.last,
-                                },
-                            )
-                            .map(|(used, largest_sz, largest_base)| {
-                                (used, Some((v.base, largest_sz, largest_base)))
-                            }),
-                        None => self
-                            .classes
-                            .memory
-                            .video_allocated_bytes(gpu_id)
-                            .map(|used| (used, None)),
-                    };
-                    match stats {
-                        Ok((used, heap_stats)) => {
-                            if method_id == CMD_FB_INFO_V1 {
-                                let st = fb_info_v1_with_stats(
-                                    bars,
-                                    fb_topology_for_gpu(gpu, gpu.fb_geo),
-                                    usable_vram,
-                                    explicit_heap,
-                                    used,
-                                    heap_stats,
-                                    params,
-                                    self.nested,
-                                );
-                                if st == status::OK && gpu.is_gp100() {
-                                    gp100_fb_info_overrides(self.nested, get(params, 0) as usize);
-                                }
-                                st
-                            } else {
-                                let st = fb_info_v2_for_gpu_with_explicit_heap_and_stats(
-                                    gpu,
-                                    bars,
-                                    gpu.fb_geo,
-                                    usable_vram,
-                                    explicit_heap,
-                                    used,
-                                    heap_stats,
-                                    params,
-                                );
-                                if st == status::OK && gpu.is_gp100() {
-                                    let count = get(params, 0) as usize;
-                                    gp100_fb_info_overrides(self.nested, count);
-                                }
-                                st
+                        .map(|(used, largest_sz, largest_base)| {
+                            (used, Some((v.base, largest_sz, largest_base)))
+                        }),
+                    None => self
+                        .classes
+                        .memory
+                        .video_allocated_bytes(gpu_id)
+                        .map(|used| (used, None)),
+                };
+                match stats {
+                    Ok((used, heap_stats)) => {
+                        if method_id == CMD_FB_INFO_V1 {
+                            let st = fb_info_v1_with_stats(
+                                bars,
+                                fb_topology_for_gpu(gpu, gpu.fb_geo),
+                                usable_vram,
+                                explicit_heap,
+                                used,
+                                heap_stats,
+                                params,
+                                self.nested,
+                            );
+                            if st == status::OK && gpu.is_gp100() {
+                                gp100_fb_info_overrides(self.nested, get(params, 0) as usize);
                             }
+                            st
+                        } else {
+                            let st = fb_info_v2_for_gpu_with_explicit_heap_and_stats(
+                                gpu,
+                                bars,
+                                gpu.fb_geo,
+                                usable_vram,
+                                explicit_heap,
+                                used,
+                                heap_stats,
+                                params,
+                            );
+                            if st == status::OK && gpu.is_gp100() {
+                                let count = get(params, 0) as usize;
+                                gp100_fb_info_overrides(self.nested, count);
+                            }
+                            st
                         }
-                        Err(st) => st,
                     }
+                    Err(st) => st,
                 }
-                None => status::NOT_SUPPORTED,
-             }
+            }
+            None => status::NOT_SUPPORTED,
+        }
     }
 
     fn child(&mut self, object: &ObjectRef, kind: Kind) -> NvStatus {
@@ -9560,7 +9602,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
 
 impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     #[inline(never)]
-    fn construct_gsp_placeholder(&mut self, object: &ObjectRef, params: &mut [u8], scope: &Scope) -> Option<NvStatus> {
+    fn construct_gsp_placeholder(
+        &mut self,
+        object: &ObjectRef,
+        params: &mut [u8],
+        scope: &Scope,
+    ) -> Option<NvStatus> {
         // On a Turing–Rubin GPU run by GSP-RM these live in GSP-RM (the kernel's gsp_route.rs / gsp_bringup.rs
         // makes them there, or fails the allocation); nvdriver keeps a plain child for the handle: channel groups,
         // context shares, channels, compute/3D/2D/I2M/copy/media objects, display objects, sync/export objects,
@@ -10002,112 +10049,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 true,
             );
         }
-        match self
-            .classes
-            .find(object.client, object.handle)
-            .map(|entry| entry.kind)
-        {
-            Some(Kind::Event) => {
-                if let Some(ev) = self.classes.events.destruct(object.client, object.handle) {
-                    if ev.callback_fn != 0 {
-                        self.os.cancel_kernel_event(ev.gpu_id, ev.client, ev.handle);
-                    }
-                }
-            }
-            Some(Kind::EngineObject) => {
-                let classes = &mut *self.classes;
-                let view = View {
-                    entries: &classes.entries,
-                    spaces: &classes.spaces,
-                    memory: &classes.memory,
-                    device: None,
-                };
-                classes.channels.object_free(
-                    &mut *self.engine,
-                    &view,
-                    object.client,
-                    object.handle,
-                );
-            }
-            Some(Kind::Channel) => {
-                let channel = self.classes.channels.channel(object.client, object.handle);
-                if channel.is_some_and(|channel| channel.pascal_bar1_userd) {
-                    let os = &mut *self.os;
-                    self.classes
-                        .memory
-                        .drop_mappings(object.client, object.handle, |mapping| {
-                            os.unmap_pascal_userd(mapping.userd_cookie);
-                        });
-                }
-                self.classes.channels.channel_free_with_memory(
-                    &mut *self.engine,
-                    &mut self.classes.memory,
-                    self.os,
-                    object.client,
-                    object.handle,
-                );
-                // The channel held a reference on the descriptor of its USERD memory: an
-                // object that was freed meanwhile gives its frames back with the last
-                // such channel.
-                if let Some(channel) = channel {
-                    if channel.userd_aperture != Aperture::Video
-                        || (!channel.internal_userd && channel.userd_memory == 0)
-                    {
-                        channel::release_userd_orphan(
-                            &self.classes.channels,
-                            &mut self.classes.memory,
-                            self.os,
-                            channel.gpu,
-                            channel.userd_aperture,
-                            channel.userd_base,
-                            channel.userd_pages,
-                        );
-                    }
-                }
-            }
-            Some(Kind::ContextShare) => self
-                .classes
-                .channels
-                .share_free(object.client, object.handle),
-            Some(Kind::ChannelGroup) => {
-                self.classes
-                    .channels
-                    .group_free(&mut *self.engine, object.client, object.handle)
-            }
-            Some(Kind::P2p) => {
-                if let Some(link) = self
-                    .classes
-                    .p2p_links
-                    .iter()
-                    .flatten()
-                    .find(|l| l.client == object.client && l.handle == object.handle)
-                    .copied()
-                {
-                    if link.gpu_a != link.gpu_b {
-                        self.engine.p2p_mailbox_teardown(link.gpu_a, link.gpu_b);
-                    }
-                }
-            }
-            // An internal child of a channel-class constructor (no entry of its own).
-            None => {
-                if object.class == channel::CLASS_GROUP {
-                    self.classes.channels.group_free(
-                        &mut *self.engine,
-                        object.client,
-                        object.handle,
-                    );
-                } else {
-                    self.classes.channels.internal_free_with_memory(
-                        &mut *self.engine,
-                        &mut self.classes.memory,
-                        self.os,
-                        object.client,
-                        object.handle,
-                    );
-                }
-            }
-            _ => {}
-        }
+        self.destruct_kind(object);
         // A video memory object that still holds the USERD of a live channel: the frames
         // Freeing a USERD memory object immediately returns its frames to the allocator
         // (verified against the executed original in chan-channel-free line 38818).
@@ -11500,6 +11442,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 );
                 status::OK
             }
+            CMD_CE_ALL_CAPS if gpu.is_quadro_p2000_mobile() => {
+                kernel_ce::quadro_p2000_mobile_caps(params)
+            }
             CMD_CE_ALL_CAPS if let Some(topology) = gpu.gp104_topology => {
                 let Some(reply) = params.get_mut(..136) else {
                     return status::INVALID_PARAM_STRUCT;
@@ -12551,6 +12496,119 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         }
     }
 }
+
+impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
+    #[inline(never)]
+    fn destruct_kind(&mut self, object: &ObjectRef) {
+        match self
+            .classes
+            .find(object.client, object.handle)
+            .map(|entry| entry.kind)
+        {
+            Some(Kind::Event) => {
+                if let Some(ev) = self.classes.events.destruct(object.client, object.handle) {
+                    if ev.callback_fn != 0 {
+                        self.os.cancel_kernel_event(ev.gpu_id, ev.client, ev.handle);
+                    }
+                }
+            }
+            Some(Kind::EngineObject) => {
+                let classes = &mut *self.classes;
+                let view = View {
+                    entries: &classes.entries,
+                    spaces: &classes.spaces,
+                    memory: &classes.memory,
+                    device: None,
+                };
+                classes.channels.object_free(
+                    &mut *self.engine,
+                    &view,
+                    object.client,
+                    object.handle,
+                );
+            }
+            Some(Kind::Channel) => {
+                let channel = self.classes.channels.channel(object.client, object.handle);
+                if channel.is_some_and(|channel| channel.pascal_bar1_userd) {
+                    let os = &mut *self.os;
+                    self.classes
+                        .memory
+                        .drop_mappings(object.client, object.handle, |mapping| {
+                            os.unmap_pascal_userd(mapping.userd_cookie);
+                        });
+                }
+                self.classes.channels.channel_free_with_memory(
+                    &mut *self.engine,
+                    &mut self.classes.memory,
+                    self.os,
+                    object.client,
+                    object.handle,
+                );
+                // The channel held a reference on the descriptor of its USERD memory: an
+                // object that was freed meanwhile gives its frames back with the last
+                // such channel.
+                if let Some(channel) = channel {
+                    if channel.userd_aperture != Aperture::Video
+                        || (!channel.internal_userd && channel.userd_memory == 0)
+                    {
+                        channel::release_userd_orphan(
+                            &self.classes.channels,
+                            &mut self.classes.memory,
+                            self.os,
+                            channel.gpu,
+                            channel.userd_aperture,
+                            channel.userd_base,
+                            channel.userd_pages,
+                        );
+                    }
+                }
+            }
+            Some(Kind::ContextShare) => self
+                .classes
+                .channels
+                .share_free(object.client, object.handle),
+            Some(Kind::ChannelGroup) => {
+                self.classes
+                    .channels
+                    .group_free(&mut *self.engine, object.client, object.handle)
+            }
+            Some(Kind::P2p) => {
+                if let Some(link) = self
+                    .classes
+                    .p2p_links
+                    .iter()
+                    .flatten()
+                    .find(|l| l.client == object.client && l.handle == object.handle)
+                    .copied()
+                {
+                    if link.gpu_a != link.gpu_b {
+                        self.engine.p2p_mailbox_teardown(link.gpu_a, link.gpu_b);
+                    }
+                }
+            }
+            // An internal child of a channel-class constructor (no entry of its own).
+            None => {
+                if object.class == channel::CLASS_GROUP {
+                    self.classes.channels.group_free(
+                        &mut *self.engine,
+                        object.client,
+                        object.handle,
+                    );
+                } else {
+                    self.classes.channels.internal_free_with_memory(
+                        &mut *self.engine,
+                        &mut self.classes.memory,
+                        self.os,
+                        object.client,
+                        object.handle,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 
 #[cfg(test)]
 mod waiter_tests {
