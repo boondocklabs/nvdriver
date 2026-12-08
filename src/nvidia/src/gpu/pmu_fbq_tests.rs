@@ -321,10 +321,14 @@ fn fields(text: &str) -> BTreeMap<String, String> {
 }
 
 fn ready() -> (Model, Transport) {
+    ready_with_memory(0x200)
+}
+
+fn ready_with_memory(bytes: u32) -> (Model, Transport) {
     let mut model = Model::new(0);
     let mut transport = Transport::default();
     model.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize]
-        .copy_from_slice(&init_message(&BTreeMap::new()));
+        .copy_from_slice(&init_message(&BTreeMap::from([("size".to_string(), bytes)])));
     assert_eq!(transport.receive_init(&mut model), Ok(NvStatus::OK));
     model.registers.insert(MSGQ_HEAD, 1);
     model.trace.clear();
@@ -371,6 +375,30 @@ fn flag_two_requests_take_the_short_reply() {
         transport.execute_with_scratch(&mut model, Queue::Low, &mut request, 0),
         Err(NOT_SUPPORTED)
     );
+}
+
+#[test]
+fn gp104_perf_flag_three_uses_short_reply() {
+    let (mut model, mut transport) = ready_with_memory(0x1000);
+    // Stock GP104 posts the PERF clock-change RPC in a full 0x240-byte
+    // buffer with both low control bits set.
+    let mut request = [0u8; 0x240];
+    request[0] = 3;
+    request[1] = 0x13;
+    request[2] = 0x0a;
+    request[0x2c..0x30].copy_from_slice(&4_004_000u32.to_le_bytes());
+    assert_eq!(
+        transport.execute_with_scratch(&mut model, Queue::Low, &mut request, 0),
+        Err(NOT_SUPPORTED)
+    );
+    assert!(model.trace.is_empty());
+    model.replies.push((1, 1, 1, 2, 0, 0, 4));
+    assert_eq!(
+        transport.execute_short_reply(&mut model, Queue::Low, &mut request, 0),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(request[0x2c..0x30], 4_004_000u32.to_le_bytes());
+    assert_eq!(transport.short_reply[5], 0);
 }
 
 #[test]

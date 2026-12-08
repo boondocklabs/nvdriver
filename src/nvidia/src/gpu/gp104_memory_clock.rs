@@ -1,8 +1,9 @@
 //! Read-only GP104 memory clock source and PLL state.
 //!
 //! The Selkirk GTX 1070 reads `0x1373f4 = 0x11` after devinit and under
-//! compute load. The stock driver trace already reads `0x1111` at P0 before
-//! its PMU board-group upload, then `0x12` under P2 compute load. The low
+//! compute load. A fresh stock driver trace reads `0x11` after firmware
+//! initialization, `0x111` after its first low-rate PERF and GPC clock requests, then
+//! `0x1111` at P0 and `0x12` under P2 compute load. The low
 //! selector chooses one of two PLLs; the other fields must also be preserved
 //! when comparing these states. Uploading the stock P-state groups and
 //! replaying stock CLK_LOAD controller requests did not change Selkirk's

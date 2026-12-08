@@ -367,8 +367,7 @@ pub struct Transport {
     /// When set, a wait pass that sees the PMU interrupt runs the class's
     /// interrupt service with this gate.
     pub interrupt_entry: Option<pmu_irq_service::Gate>,
-    /// Set only by `execute_short_reply` for its request: control flag 2
-    /// is accepted.
+    /// Set only by `execute_short_reply`; permits requests with control bit 1.
     short_allowed: bool,
     /// The 16-byte reply header of the last reply that carried flag 2
     /// (`short_received` set by `receive`; cleared at each request).
@@ -693,7 +692,7 @@ impl Transport {
         request[4] = STATUS_PRESET;
         match request[0] & 3 {
             0 => {}
-            2 if self.short_allowed => {}
+            2 | 3 if self.short_allowed => {}
             1 => return Ok(NO_CALLBACK),
             _ => return Err(NOT_SUPPORTED),
         }
@@ -761,9 +760,9 @@ impl Transport {
             self.failed = true;
             return Ok(status);
         }
-        // A flag-2 request keeps what was posted; its status is in the
-        // short reply.
-        let byte = if request[0] & 3 == 2 && self.short_received {
+        // A request with control bit 1 keeps what was posted; its status is
+        // in the short reply.
+        let byte = if request[0] & 2 != 0 && self.short_received {
             self.short_reply[5]
         } else {
             request[5]
@@ -774,14 +773,15 @@ impl Transport {
         })
     }
 
-    /// A request with control flag 2 (`request[0] & 3 == 2`), which
+    /// A request with control bit 1 (`request[0] & 2 != 0`), which
     /// `execute_with_scratch` refuses: the same posting and wait, but the
     /// firmware answers with its 16-byte reply header only (the reply
     /// message carries flag 2, `receive` reads 0x10 bytes). The request
     /// keeps what was posted; the header is in `short_reply` and its status
     /// byte is the returned status. Seen in NVIDIA's GP100 recording for
     /// unit 0x06 function 1 and unit 0x11 function 0 (report 18d). No
-    /// public source names the flag.
+    /// public source names the flag. GP104 PERF clock-change requests use
+    /// both low control bits (3) and the same short-reply format.
     pub fn execute_short_reply<S: Io>(
         &mut self,
         io: &mut S,
@@ -789,7 +789,7 @@ impl Transport {
         request: &mut [u8],
         scratch_bytes: usize,
     ) -> Result<NvStatus, NvStatus> {
-        if request.len() < 0x10 || request[0] & 3 != 2 {
+        if request.len() < 0x10 || !matches!(request[0] & 3, 2 | 3) {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         self.short_allowed = true;
