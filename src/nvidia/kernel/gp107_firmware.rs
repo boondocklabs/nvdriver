@@ -2215,6 +2215,33 @@ impl Gp100Hold<'_, '_> {
         self.rtos.held_clocks()
     }
 
+    /// Current read-only GP100 PMU telemetry, if its monitor is active.
+    pub(crate) fn telemetry_values(&self) -> Option<(u32, u32)> {
+        (!self.aperture_lost)
+            .then(|| self.rtos.telemetry_values())
+            .flatten()
+    }
+
+    pub(crate) fn telemetry_active(&self) -> bool {
+        !self.aperture_lost && self.rtos.telemetry_active()
+    }
+
+    pub(crate) fn refresh_telemetry(&mut self) -> Option<(u32, u32)> {
+        if self.aperture_lost || !self.rtos.telemetry_active() {
+            return None;
+        }
+        let pci = self.lease.pci_token();
+        let mut guard = unsafe { self.lease.lock_register_io() }.ok()?;
+        let mut aperture = Aperture::open(&mut guard).ok()?;
+        let reading = self.rtos.telemetry_tick(&mut aperture);
+        if let Err(error) = aperture.close() {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_01bc, error as u32) };
+            self.aperture_lost = true;
+            return None;
+        }
+        reading
+    }
+
     /// The park loop's period (ms; 0: once a second): `Rtos::idle_poll_ms`.
     pub(crate) fn poll_ms(&self) -> u32 {
         if !self.holding() {
@@ -2328,9 +2355,14 @@ impl PreparedFirmware {
         graphics: &PascalGraphics<'_>,
         run: impl FnOnce(&Gp107RuntimeResources) -> Result<(), Gp107RuntimeError>,
     ) -> Result<(), i32> {
-        self.run_runtime_inner(lease, shadow, fb_bytes, graphics, None, |resources, _, _| {
-            run(resources)
-        })
+        self.run_runtime_inner(
+            lease,
+            shadow,
+            fb_bytes,
+            graphics,
+            None,
+            |resources, _, _| run(resources),
+        )
         .map_err(|err| match err {
             Gp107ClockRunError::Fallback(error) | Gp107ClockRunError::Fatal(error) => error,
         })
@@ -2350,9 +2382,14 @@ impl PreparedFirmware {
             Option<&mut Gp100Hold<'_, '_>>,
         ) -> Result<(), Gp107RuntimeError>,
     ) -> Result<(), i32> {
-        self.run_runtime_inner(lease, shadow, fb_bytes, graphics, None, |resources, _, hold| {
-            run(resources, hold)
-        })
+        self.run_runtime_inner(
+            lease,
+            shadow,
+            fb_bytes,
+            graphics,
+            None,
+            |resources, _, hold| run(resources, hold),
+        )
         .map_err(|err| match err {
             Gp107ClockRunError::Fallback(error) | Gp107ClockRunError::Fatal(error) => error,
         })
@@ -2377,9 +2414,7 @@ impl PreparedFirmware {
             fb_bytes,
             graphics,
             Some(board),
-            |resources, control, _| {
-                run(resources, control.ok_or(Gp107RuntimeError::Clean(-5))?)
-            },
+            |resources, control, _| run(resources, control.ok_or(Gp107RuntimeError::Clean(-5))?),
         )
     }
 
@@ -2882,6 +2917,7 @@ impl ActiveAcrCycle {
         if let Some(rtos) = self.rtos.as_mut() {
             rtos.get()
                 .release(aperture, nv_rs_core::gpu::gp100_ladder::HoldEnd::Teardown);
+            rtos.get().telemetry_stop(aperture);
             rtos.get().stop(aperture.guard)?;
         }
         let unload = AcrFirmware::parse(

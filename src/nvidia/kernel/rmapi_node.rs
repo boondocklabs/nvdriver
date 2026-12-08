@@ -2191,6 +2191,23 @@ pub(crate) unsafe fn gp100_plan_state(
     }
 }
 
+/// A live GP100 PMU counter and board-power reading from the policy-free monitor.
+/// The RM API lock is held by the caller. `None` clears a reading after a failed sample.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gp100_pmu_telemetry_state(
+    pci: *mut core::ffi::c_void,
+    reading: Option<(u32, u32)>,
+) {
+    unsafe {
+        let Some(facts) = facts_of(pci) else {
+            return;
+        };
+        let (gpc, power) = reading.map_or((0, 0), |(gpc2, mw)| (gpc2 / 2, mw));
+        facts.live_gpc_khz = gpc;
+        facts.live_power_mw = power;
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn update_live_telemetry(
     pci: *mut core::ffi::c_void,
@@ -2272,7 +2289,7 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_mclk_khz = mclk_khz;
             f.live_mclk_observed = true;
         } else if mclk_khz == 0 {
-            use nv_rs_core::gpu::legacy_hal::chip::{ChipId, profile_for_arch_impl};
+            use nv_rs_core::gpu::legacy_hal::chip::{profile_for_arch_impl, ChipId};
 
             let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(f.boot0, 0);
             let profile = profile_for_arch_impl(
@@ -5554,10 +5571,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_get_driver_version(out: *mut u8, out_len: u
 
 #[cfg(not(nv_rs_edu_guest))]
 mod build_versions {
-    use core::{ffi::c_void, num::NonZeroU32, ptr};
-    use nv_rs_core::rmapi::build_versions::BuildVersions;
     #[cfg(nv_rs_unified)]
     use crate::rmapi_task_native::{nv_rs_rmapi_current_tgid, nv_rs_rmapi_tgid_alive};
+    use core::{ffi::c_void, num::NonZeroU32, ptr};
+    use nv_rs_core::rmapi::build_versions::BuildVersions;
 
     unsafe extern "C" {
         fn nv_rs_rmapi_current_tgid(retain: bool) -> *mut c_void;

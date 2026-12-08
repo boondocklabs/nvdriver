@@ -1257,16 +1257,16 @@ impl<'a> StageOwner<'a> {
         // `compute_placement`.
         #[cfg(not(nv_rs_edu_guest))]
         {
-            let verified_display = match placement::verify_vga_display_class(
-                guard.read(PCI_CLASS_REGISTER),
-                || guard.read(placement::DISPLAY_FUSE),
-            ) {
-                Ok(v) => v,
-                Err(err) => {
-                    self.stage_errno = Some(err.errno());
-                    return Err(NvStatus(0x40));
-                }
-            };
+            let verified_display =
+                match placement::verify_vga_display_class(guard.read(PCI_CLASS_REGISTER), || {
+                    guard.read(placement::DISPLAY_FUSE)
+                }) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.stage_errno = Some(err.errno());
+                        return Err(NvStatus(0x40));
+                    }
+                };
             self.verified_display = Some(verified_display);
             self.gpu_1f70_190a = verified_display.mc_gpu_1f70_190a();
         }
@@ -2150,9 +2150,9 @@ impl PascalFlushOwnerStore {
         let target = &mut unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }[slot];
         let result = if matches!(target, Some(PascalFlushOwnerState::Retiring(owner)) if *owner == pci)
         {
-            *target = retained.map(PascalFlushOwnerState::Retained).or_else(|| {
-                reserve.then_some(PascalFlushOwnerState::Reserved(pci))
-            });
+            *target = retained
+                .map(PascalFlushOwnerState::Retained)
+                .or_else(|| reserve.then_some(PascalFlushOwnerState::Reserved(pci)));
             Ok(())
         } else {
             Err(-16)
@@ -2287,7 +2287,12 @@ impl PascalFlushPage {
         // new mapping alive if clearing the register cannot be verified.
         let idle = match guard.read(0x88004) {
             Ok(idle) => idle,
-            Err(error) => return Err(PascalFlushRetireFailure { error, owner: Some(self) }),
+            Err(error) => {
+                return Err(PascalFlushRetireFailure {
+                    error,
+                    owner: Some(self),
+                })
+            }
         };
         if idle == u32::MAX || (idle & 0xfff0_0000) == 0xbad0_0000 || idle & 4 != 0 {
             return Err(PascalFlushRetireFailure { error: -5, owner: Some(self) });
@@ -2297,8 +2302,18 @@ impl PascalFlushPage {
         }
         match guard.read(FLUSH_ADDRESS_REGISTER) {
             Ok(0) => {}
-            Ok(_) => return Err(PascalFlushRetireFailure { error: -5, owner: Some(self) }),
-            Err(error) => return Err(PascalFlushRetireFailure { error, owner: Some(self) }),
+            Ok(_) => {
+                return Err(PascalFlushRetireFailure {
+                    error: -5,
+                    owner: Some(self),
+                })
+            }
+            Err(error) => {
+                return Err(PascalFlushRetireFailure {
+                    error,
+                    owner: Some(self),
+                })
+            }
         }
         // All device reachability checks above have succeeded. Let the one
         // owned DMA context retire its mapping, backing and PCI reference as a
@@ -2384,21 +2399,23 @@ fn park_legacy_runtime(
                     // node mutex is tried and with no lock held.
                     let power_mw = power.as_deref_mut().and_then(|power| power.tick());
                     if nv_rs_rmapi_node_trylock() != 0 {
+                        let telemetry_active =
+                            hold.as_deref().is_some_and(|hold| hold.telemetry_active());
+                        let telemetry = hold
+                            .as_deref_mut()
+                            .and_then(|hold| hold.refresh_telemetry());
                         // Or from NVIDIA's firmware (`gp100_pmgr`): one status GET while the plan
                         // holds, under the node mutex (it also guards the PRAMIN window).
                         let cap_mw = crate::rmapi_node::gp100_power_cap(pci);
                         let pmgr_mw = hold.as_deref_mut().and_then(|hold| hold.power(cap_mw));
-                        let power_mw = pmgr_mw.or(power_mw);
+                        let power_mw = telemetry.map(|(_, mw)| mw).or(pmgr_mw).or(power_mw);
                         // utilization.gpu and utilization.memory from the PMU idle counters
                         // (`gp100_util`).
                         let util = hold.as_deref_mut().and_then(|hold| hold.utilization());
-                        crate::rmapi_node::update_live_telemetry(
-                            pci,
-                            0,
-                            util,
-                            power_mw,
-                            None,
-                        );
+                        crate::rmapi_node::update_live_telemetry(pci, 0, util, power_mw, None);
+                        if telemetry_active {
+                            crate::rmapi_node::gp100_pmu_telemetry_state(pci, telemetry);
+                        }
                         nv_rs_rmapi_node_unlock();
                     } else {
                         // An ioctl holds the node mutex (a CUDA program start holds it for
@@ -2484,6 +2501,9 @@ fn serve_gp107_runtime(
         // see the pre-runtime N/A. The park loop refreshes it every second.
         if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
+            if let Some(reading) = hold.as_deref().and_then(|hold| hold.telemetry_values()) {
+                crate::rmapi_node::gp100_pmu_telemetry_state(pci, Some(reading));
+            }
         }
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
         let gp100 = profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100;

@@ -83,16 +83,10 @@ fn log(pci: *mut c_void, kind: u32, a: u32, b: u32, c: u32) {
     unsafe { nv_rs_gp100_pmgr_log(pci, kind, a, b, c) };
 }
 
-/// The state a bring-up starts in, and the experiment options: `gp100_pmgr` bit 0 with the
-/// plan's settings (mode 4, step 15 without `STEP_PMGR`) and the card's built-in plan
-/// (`has_plan`: the ladder board at an address with a plan), and no stop earlier in this
-/// module's life.
-pub(super) fn start(
-    pci: *mut c_void,
-    mode: u32,
-    step: u32,
-    has_plan: bool,
-) -> (Pmgr, pg::Options) {
+/// The state a bring-up starts in. A plan hold uses step 15 on its recorded card; a
+/// telemetry probe uses step 9 on a card without a plan. Both send the SETs at their
+/// stock positions when `gp100_pmgr` bit 0 is set.
+pub(super) fn start(pci: *mut c_void, mode: u32, step: u32, has_plan: bool) -> (Pmgr, pg::Options) {
     let off = (Pmgr::Off, pg::Options::default());
     let parameter = unsafe { nv_rs_gp100_pmgr() };
     let options = match pg::options(parameter) {
@@ -104,13 +98,19 @@ pub(super) fn start(
     let plan_settings = mode == 4
         && point == Some(gp100_replay::LADDER_POINT)
         && step & gp100_replay::STEP_PMGR == 0;
+    // The full policy group halted this P100 shortly after PMGR_LOAD. Keep the
+    // telemetry-only path restricted to an explicit policy omission.
+    let probe_settings = mode == 4
+        && step == 9
+        && !has_plan
+        && options.is_some_and(|options| !options.sends(pg::LAST_SET));
     let why = if options.is_none() {
         1
     } else if STOPPED.load(Ordering::Acquire) {
         2
-    } else if !plan_settings {
+    } else if !plan_settings && !probe_settings {
         3
-    } else if !has_plan {
+    } else if !has_plan && !probe_settings {
         4
     } else {
         0
@@ -374,7 +374,7 @@ impl Rtos {
         self.pmgr_last_mw
     }
 
-    fn pmgr_read(
+    pub(super) fn pmgr_read(
         &mut self,
         aperture: &mut Aperture<'_>,
         transport: &mut pmu_fbq::Transport,

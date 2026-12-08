@@ -37,9 +37,9 @@ use nv_rs_core::gpu::{
     firmware_pack::Pack,
     firmware_unpack::Workspace,
     gp100_app_clock,
-    gp100_idle::{self, Change, IdleWatch},
     gp100_guard::{self, Breach, Window},
     gp100_halt,
+    gp100_idle::{self, Change, IdleWatch},
     gp100_ladder::{
         self as ladder, AfterStage2, Ctrl, CtrlRefused, HoldEnd, HoldSamples, Hub, HubRefused, Left,
         Outcome, Perf, Plan, PlanTop, Rung,
@@ -48,10 +48,9 @@ use nv_rs_core::gpu::{
     gp100_operating_point::{self as point, Action, Limits, SubStep},
     gp100_plan_default::{self as plan_default, Choice, Settings},
     gp100_pmgr::Pmgr,
-    gp100_power_cap,
-    gp100_replay,
-    gp100_util,
+    gp100_power_cap, gp100_replay,
     gp100_rtos::{self, Framing, Pwm, PWM},
+    gp100_util,
     gp107_acr::AcrFirmware,
     gp107_pmu_init::{SURFACE_BYTES, SURFACE_VA},
     pmu_fbq, pmu_irq_service, pmu_level, pmu_reply, pmu_volt,
@@ -61,9 +60,9 @@ use nv_rs_core::gpu::{
 
 use super::super::{
     decode_firmware_record, gp100_file, nv_rs_bringup_note, nv_rs_os_busy_us,
-    nv_rs_os_schedule_tick, nv_rs_rom_buffer_alloc, nv_rs_rom_buffer_free, start_falcon,
-    validate_acr_dma, Aperture, ImageBuffer, LoadUcode, PreparedFirmware, ACR_CODE_BYTES, CODE_VA,
-    PAGE, PMU, read_snapshot, wait_register, write_image,
+    nv_rs_os_schedule_tick, nv_rs_rom_buffer_alloc, nv_rs_rom_buffer_free, read_snapshot,
+    start_falcon, validate_acr_dma, wait_register, write_image, Aperture, ImageBuffer, LoadUcode,
+    PreparedFirmware, ACR_CODE_BYTES, CODE_VA, PAGE, PMU,
 };
 use super::{
     bind_pmu_instance,
@@ -1203,6 +1202,10 @@ pub(crate) struct Rtos {
     /// Status GETs answered 0 so far (`pmgr::GETS_NOTED`: only the first are noted).
     pmgr_gets: u32,
     pmgr_last_mw: Option<u32>,
+    /// Step 9 with policy-free PMGR: live, read-only firmware telemetry.
+    telemetry_active: bool,
+    telemetry_gpc_khz: Option<u32>,
+    telemetry_power_mw: Option<u32>,
 }
 
 /// `Rtos::idle_engines` before the device info was read.
@@ -1377,6 +1380,9 @@ impl RtosStorage {
             (&raw mut (*rtos).pmgr_noted).write(0);
             (&raw mut (*rtos).pmgr_gets).write(0);
             (&raw mut (*rtos).pmgr_last_mw).write(None);
+            (&raw mut (*rtos).telemetry_active).write(false);
+            (&raw mut (*rtos).telemetry_gpc_khz).write(None);
+            (&raw mut (*rtos).telemetry_power_mw).write(None);
         }
         Ok(Self(storage))
     }
@@ -1387,7 +1393,6 @@ impl RtosStorage {
 }
 
 impl Rtos {
-
     fn reached(&mut self, phase: u32) {
         self.phase = phase;
         note(self.pci, note::PHASE, phase);
@@ -2396,12 +2401,17 @@ impl Rtos {
             note(pci, note::REPLAY_REFUSED, 0);
             return Ok(());
         }
-        let result = match steps {
+        let mut result = match steps {
             Some(steps) if steps.count() > 0 => self.replay(aperture, transport, steps),
             _ => Ok(true),
         };
+        // Step 9 with the policy-free PMGR option starts read-only telemetry. The
+        // PMGR SETs were sent by `replay`; do not load the monitor if one failed.
+        if matches!(result, Ok(true)) && self.step == 9 && self.pmgr == Pmgr::Set {
+            result = self.telemetry_probe(aperture, transport);
+        }
         // Step 15 holding a rung keeps the transport for the walk down (`release`).
-        if !self.holding {
+        if !self.holding && !self.telemetry_active {
             transport.shut_down();
         }
         match result {
@@ -2413,6 +2423,150 @@ impl Rtos {
             Ok(false) => self.check(aperture.guard, 15),
             Err(error) => Err(error),
         }
+    }
+
+    /// Read the GPC counter and board monitor without selecting a clock or voltage
+    /// point. A valid first sample keeps PMGR and its transport for periodic reads.
+    #[inline(never)]
+    fn telemetry_probe(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+    ) -> Result<bool, i32> {
+        let raw = unsafe { nv_rs_rom_buffer_alloc(gp100_replay::MAX_REQUEST) }.cast::<u8>();
+        if raw.is_null() {
+            return Err(self.fail(15, -12));
+        }
+        let buffer = unsafe { &mut *raw.cast::<[u8; gp100_replay::MAX_REQUEST]>() };
+        let result = self.telemetry_probe_with(aperture, transport, buffer);
+        unsafe { nv_rs_rom_buffer_free(raw.cast()) };
+        result
+    }
+
+    #[inline(never)]
+    fn telemetry_probe_with(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+    ) -> Result<bool, i32> {
+        self.pmgr_load(aperture, transport, buffer)?;
+        if !self.pmgr.loaded() {
+            return Ok(false);
+        }
+        let domain = point::DOMAINS[0];
+        let mut khz = 0;
+        let mut tries = 0;
+        let mut summary = Summary::default();
+        while tries < point::SAMPLE_TRIES && khz == 0 {
+            if tries > 0 {
+                self.dwell(aperture, point::SAMPLE_GAP_MS)?;
+            }
+            let bytes = point::sample_request(domain, buffer).unwrap_or(0);
+            let request = &mut buffer[..bytes];
+            let status =
+                self.point_send(aperture, transport, request, 154, tries == 0, &mut summary)?;
+            tries += 1;
+            if status != 0 {
+                break;
+            }
+            khz = point::sample_khz(&buffer[..bytes], domain);
+        }
+        note(self.pci, note::POINT_SAMPLE, domain);
+        note(self.pci, note::POINT_SAMPLE, tries);
+        note(self.pci, note::POINT_SAMPLE, khz);
+        let mw = if khz != 0 {
+            self.pmgr_read(aperture, transport, buffer)?
+        } else {
+            None
+        };
+        self.telemetry_active = khz != 0 && mw.is_some();
+        self.telemetry_gpc_khz = (khz != 0).then_some(khz);
+        self.telemetry_power_mw = mw;
+        if !self.telemetry_active {
+            self.pmgr_unload(aperture, transport, buffer)?;
+        }
+        Ok(self.telemetry_active)
+    }
+
+    pub(crate) fn telemetry_values(&self) -> Option<(u32, u32)> {
+        if !self.telemetry_active {
+            return None;
+        }
+        Some((self.telemetry_gpc_khz?, self.telemetry_power_mw?))
+    }
+
+    pub(crate) fn telemetry_active(&self) -> bool {
+        self.telemetry_active
+    }
+
+    /// Once a second during the runtime: one typed CLK_SAMPLE and one PMGR status GET.
+    /// No clock target, voltage target, or board policy is sent.
+    pub(crate) fn telemetry_tick(&mut self, aperture: &mut Aperture<'_>) -> Option<(u32, u32)> {
+        if !self.telemetry_active || self.transport.is_null() || self.tripped() {
+            return None;
+        }
+        let transport = unsafe { &mut *self.transport };
+        if !transport.is_ready() || transport.has_failed() {
+            return None;
+        }
+        let raw = unsafe { nv_rs_rom_buffer_alloc(gp100_replay::MAX_REQUEST) }.cast::<u8>();
+        if raw.is_null() {
+            return None;
+        }
+        let buffer = unsafe { &mut *raw.cast::<[u8; gp100_replay::MAX_REQUEST]>() };
+        let sample = (|| -> Result<Option<(u32, u32)>, i32> {
+            let domain = point::DOMAINS[0];
+            let bytes = point::sample_request(domain, buffer).ok_or(-22)?;
+            let mut summary = Summary::default();
+            if self.point_send(
+                aperture,
+                transport,
+                &mut buffer[..bytes],
+                154,
+                false,
+                &mut summary,
+            )? != 0
+            {
+                return Ok(None);
+            }
+            let khz = point::sample_khz(&buffer[..bytes], domain);
+            if khz == 0 {
+                return Ok(None);
+            }
+            Ok(self
+                .pmgr_read(aperture, transport, buffer)?
+                .map(|mw| (khz, mw)))
+        })();
+        unsafe { nv_rs_rom_buffer_free(raw.cast()) };
+        let sample: Option<(u32, u32)> = sample.ok().flatten();
+        self.telemetry_gpc_khz = sample.map(|(khz, _)| khz);
+        self.telemetry_power_mw = sample.map(|(_, mw)| mw);
+        if !self.pmgr.loaded() || self.tripped() || transport.has_failed() {
+            self.telemetry_active = false;
+            transport.shut_down();
+        }
+        sample
+    }
+
+    /// Teardown while the PMU still runs, before the ACR unload resets it.
+    pub(crate) fn telemetry_stop(&mut self, aperture: &mut Aperture<'_>) {
+        if !self.telemetry_active || self.transport.is_null() {
+            return;
+        }
+        let transport = unsafe { &mut *self.transport };
+        if self.pmgr.loaded() && transport.is_ready() && !transport.has_failed() {
+            let raw = unsafe { nv_rs_rom_buffer_alloc(gp100_replay::MAX_REQUEST) }.cast::<u8>();
+            if !raw.is_null() {
+                let buffer = unsafe { &mut *raw.cast::<[u8; gp100_replay::MAX_REQUEST]>() };
+                let _ = self.pmgr_unload(aperture, transport, buffer);
+                unsafe { nv_rs_rom_buffer_free(raw.cast()) };
+            }
+        }
+        transport.shut_down();
+        self.telemetry_active = false;
+        self.telemetry_gpc_khz = None;
+        self.telemetry_power_mw = None;
     }
 
     /// The requests of `steps`. Ok(true) when every one was sent and answered with status 0.
@@ -3948,9 +4102,13 @@ impl Rtos {
         let cap = cap_mw.unwrap_or(0);
         let (kind, mean, from, to, line) = match decision {
             gp100_power_cap::Decision::None => return,
-            gp100_power_cap::Decision::Down { from, to, mean_mw } => {
-                (1, mean_mw, from as u32, to as u32, engaged.then(|| (1, mhz(to))))
-            }
+            gp100_power_cap::Decision::Down { from, to, mean_mw } => (
+                1,
+                mean_mw,
+                from as u32,
+                to as u32,
+                engaged.then(|| (1, mhz(to))),
+            ),
             gp100_power_cap::Decision::Up { from, to, mean_mw } => {
                 (2, mean_mw, from as u32, to as u32, None)
             }
