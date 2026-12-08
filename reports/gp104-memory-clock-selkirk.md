@@ -16,6 +16,7 @@ Observed on the GTX 1070 at `loom.local` with the stock NVIDIA 580.178.04 VM and
 - A truncated 0x78-byte PERF request returned `INVALID_ARGUMENT` (`0x1f`). The full 0x240-byte request with control byte `3` returned success. The full-size VFE evaluation request likewise succeeded after the earlier short request returned `INVALID_ARGUMENT`.
 - Full-size VFE GET/evaluate/copy-out and the low-voltage, low-GPC-clock, low-PERF, then high-voltage/high-GPC-clock/high-PERF sequence all returned success, but `0x1373f4` remained `0x11`. Read-only QMP sampling every 10 ms during startup saw no intermediate selector state.
 - Adding PMGR function `2` followed by thermal function `2` made the subsequent high PERF request return `INVALID_STATE` (`0x40`) and PMU cleanup also reported `0x40`. This probe was removed. No direct memory PLL or selector writes were made.
+- Replaying the four captured PERFMON unit `0x11` initialization/update requests returned success for those requests, but the later graphics bootstrap returned local transport `INVALID_STATE` (`0x40`), consistent with a PMU halt or lost transport state. The selector still read `0x11`. This probe was removed too; captured PERFMON requests cannot safely be retained without reproducing their dependencies and event handling.
 - A diagnostic SmolLM2 run completed at 96.714 tokens/s for eight tokens in two four-token batches, with selector `0x11`. Its final token ID was `2` instead of baseline `7042`, so this is **not** a validated performance result or evidence of memory-clock scaling.
 
 ## Current status
