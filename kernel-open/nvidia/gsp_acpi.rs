@@ -118,7 +118,10 @@ pub(super) unsafe fn fill(dev: *mut bindings::device, image: *mut u8, primary: u
                 .add(0x0f4)
                 .cast::<u16>()
                 .write_unaligned(((caps & 0xfff00000) >> 20) as u16);
-            image.add(0x0f6).write(0);
+            // gpuSetGC6SBIOSCapabilities_IMPL accepts JT bit 0 at revisions 1.03/2.00.
+            image.add(0x0f6).write(u8::from(
+                caps & 1 != 0 && matches!(((caps & 0xfff00000) >> 20), 0x103 | 0x200),
+            ));
         }
         image.add(0x0ec).cast::<u32>().write_unaligned(jt_status);
 

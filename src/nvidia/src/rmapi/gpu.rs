@@ -3671,7 +3671,7 @@ fn fb_info_index_val(
     idx: u32,
 ) -> Result<u32, NvStatus> {
     let val = match idx {
-        0x7 | 0x10 | 0x17 | 0x18 | 0x30 | 0x32 | 0x33 | 0x34 | 0x36 | 0x3a => 0,
+        0x10 | 0x17 | 0x18 | 0x30 | 0x32 | 0x33 | 0x34 | 0x36 | 0x3a => 0,
         0x4 | 0x19 => match topology {
             Some(t) => t.fbp_count,
             None => return Err(status::NOT_SUPPORTED),
@@ -3682,7 +3682,7 @@ fn fb_info_index_val(
             None => return Err(status::NOT_SUPPORTED),
         },
         0x1d | 0x1f => bar1_avail_kib,
-        0x8 | 0x20 => ram_kib,
+        0x7 | 0x8 | 0x20 => ram_kib,
         0x9 => heap_kib,
         0xa => heap_kib.min(bar1_kib),
         0xb => match topology {
@@ -4006,9 +4006,9 @@ fn fb_info_v1_with_stats(
 }
 
 /// Patches `0x2080_1303` (`NV2080_CTRL_CMD_FB_GET_INFO_V2`) replies returned by GSP-RM so
-/// `RAM_SIZE` (`0x08`, clamped to `ram_cap_bytes` when non-zero), `HEAP_SIZE` (`0x09`),
-/// `LARGEST_FREE_REGION_SIZE_KB` (`0x12`), and `HEAP_FREE` (`0x16`) agree with the
-/// kernel-side capped client heap (`#174`).
+/// `RAM_SIZE` (`0x07`) and `TOTAL_RAM_SIZE` (`0x08`) (clamped to `ram_cap_bytes` when
+/// non-zero), `HEAP_SIZE` (`0x09`), `LARGEST_FREE_REGION_SIZE_KB` (`0x12`), and
+/// `HEAP_FREE` (`0x16`) agree with the kernel-side capped client heap (`#174`, `#817`).
 pub fn patch_fb_info_v2_gsp_reply(
     params: &mut [u8],
     ram_cap_bytes: u64,
@@ -4030,7 +4030,7 @@ pub fn patch_fb_info_v2_gsp_reply(
     for i in 0..count {
         let idx = get(params, 4 + i * 8);
         match idx {
-            0x08 if ram_cap_kib != 0 => {
+            0x07 | 0x08 if ram_cap_kib != 0 => {
                 let gsp_ram_kib = get(params, 8 + i * 8);
                 if gsp_ram_kib == 0 || gsp_ram_kib > ram_cap_kib {
                     put(params, 8 + i * 8, ram_cap_kib);
@@ -8130,7 +8130,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     /// 0xc36f under a group or a device (`channel::Table::channel_alloc`).
-    fn gpfifo_channel(&mut self, object: &ObjectRef, params: &mut [u8], scope: &Scope) -> NvStatus {
+    #[inline(never)]
+    fn gpfifo_channel_alloc(&mut self, object: &ObjectRef, params: &mut [u8], scope: &Scope) -> NvStatus {
         let device = match self.channel_device(object) {
             Ok(device) => device,
             Err(status) => return status,
@@ -8166,14 +8167,20 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 gpu: device.gpu_id,
                 admin: scope.caller.admin,
                 allow_sysmem_userd,
-                owner,
+                owner: channel::IsolationId(owner),
+                userd_owner: channel::UserdFileOwner(scope.caller.owner),
                 params,
                 internal: scope.internal,
             },
         );
-        classes
+        result
+    }
+
+    fn gpfifo_channel(&mut self, object: &ObjectRef, params: &mut [u8], scope: &Scope) -> NvStatus {
+        let result = self.gpfifo_channel_alloc(object, params, scope);
+        self.classes
             .channels
-            .drain_retired_userds(&mut classes.memory, self.os);
+            .drain_retired_userds(&mut self.classes.memory, self.os);
         if result != status::OK {
             return result;
         }
@@ -9054,14 +9061,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 }
 
-impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
-    fn construct(
-        &mut self,
-        object: &ObjectRef,
-        _: &'static ResourceDescriptor,
-        params: &mut [u8],
-        scope: &Scope,
-    ) -> NvStatus {
+impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
+    #[inline(never)]
+    fn construct_gsp_placeholder(&mut self, object: &ObjectRef, params: &mut [u8], scope: &Scope) -> Option<NvStatus> {
         // On a Turing–Rubin GPU run by GSP-RM these live in GSP-RM (the kernel's gsp_route.rs / gsp_bringup.rs
         // makes them there, or fails the allocation); nvdriver keeps a plain child for the handle: channel groups,
         // context shares, channels, compute/3D/2D/I2M/copy/media objects, display objects, sync/export objects,
@@ -9182,7 +9184,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     .facts_mut(d.gpu_id)
                     .is_some_and(|f| f.uses_gsp_rm())
                 {
-                    return self.child(object, Kind::BinaryApi);
+                    return Some(self.child(object, Kind::BinaryApi));
                 }
             }
         }
@@ -9203,9 +9205,24 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         {
             let st = self.event(object, object.class, scope.caller.is_kernel(), params);
             if st == status::OK {
-                return status::OK;
+                return Some(status::OK);
             }
-            return self.child(object, Kind::BinaryApi);
+            return Some(self.child(object, Kind::BinaryApi));
+        }
+        None
+    }
+}
+
+impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
+    fn construct(
+        &mut self,
+        object: &ObjectRef,
+        _: &'static ResourceDescriptor,
+        params: &mut [u8],
+        scope: &Scope,
+    ) -> NvStatus {
+        if let Some(status) = self.construct_gsp_placeholder(object, params, scope) {
+            return status;
         }
         match object.class {
             CLASS_DEVICE => self.device(object, params, scope),

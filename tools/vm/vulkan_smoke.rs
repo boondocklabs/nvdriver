@@ -40,7 +40,13 @@ fn open_nvidia_node(path: &Path) -> Option<File> {
     (result == 0 && name.iter().zip(expected).all(|(&a, &b)| a as u8 == b)).then_some(file)
 }
 
-fn check_drm(explicit: Option<PathBuf>) -> Result<(i64, i64), String> {
+struct DrmTarget {
+    major: i64,
+    minor: i64,
+    parent: Option<(u64, u64)>,
+}
+
+fn check_drm(explicit: Option<PathBuf>) -> Result<DrmTarget, String> {
     let probe = |path: PathBuf| open_nvidia_node(&path).map(|file| (path, file));
     let (path, file) = match explicit {
         Some(path) => probe(path),
@@ -103,7 +109,9 @@ fn check_drm(explicit: Option<PathBuf>) -> Result<(i64, i64), String> {
     {
         return Err("DRM: unexpected UAPI values".into());
     }
-    Ok((major as i64, minor as i64))
+    let parent = PathBuf::from(format!("/sys/dev/char/{major}:{minor}/device"))
+        .metadata().ok().map(|stat| (stat.dev(), stat.ino()));
+    Ok(DrmTarget { major: major as i64, minor: minor as i64, parent })
 }
 
 macro_rules! vk_check {
@@ -121,6 +129,40 @@ fn version_parts(version: u32) -> (u32, u32, u32) {
         (version >> 12) & 0x3ff,
         version & 0xfff,
     )
+}
+
+// Identity order matches the DRM node first, then a unique PCI parent only
+// when that Vulkan device did not report a contradictory DRM node.
+fn choose_identity<T: Copy>(items: &[(T, bool, bool, bool)]) -> Option<(T, bool)> {
+    if let Some((value, _, _, _)) = items.iter().find(|(_, drm, _, _)| *drm) {
+        return Some((*value, false));
+    }
+    let pci_matches = items.iter().filter(|(_, _, pci, _)| *pci).count();
+    if pci_matches != 1 { return None; }
+    items.iter().find(|(_, _, pci, has_nodes)| *pci && !*has_nodes)
+        .map(|(value, _, _, _)| (*value, true))
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::choose_identity;
+
+    #[test]
+    fn exact_drm_wins_over_pci() {
+        assert_eq!(choose_identity(&[(1, false, true, false), (2, true, false, true)]), Some((2, false)));
+    }
+
+    #[test]
+    fn pci_requires_unique_match_without_contradictory_drm() {
+        assert_eq!(choose_identity(&[(1, false, true, false), (2, false, false, false)]), Some((1, true)));
+        assert_eq!(choose_identity(&[(1, false, true, false), (2, false, true, false)]), None);
+        assert_eq!(choose_identity(&[(1, false, true, true)]), None);
+    }
+
+    #[test]
+    fn vendor_only_never_selects() {
+        assert_eq!(choose_identity(&[(1, false, false, false)]), None);
+    }
 }
 
 struct Instance<'v> {
@@ -163,64 +205,94 @@ fn open_instance(vk: &Vulkan) -> Result<Instance<'_>, String> {
 
 fn select_device(
     instance: &Instance<'_>,
-    drm: (i64, i64),
+    drm: DrmTarget,
 ) -> Result<(VkPhysicalDevice, u32), String> {
     let vk = instance.vk;
-    let mut candidates = [null_mut(); 8];
-    let mut count = 0;
     unsafe {
-        vk_check!((vk.enumerate_physical_devices)(
-            instance.handle,
-            &mut count,
-            null_mut()
-        ));
-        if count == 0 {
-            return Err("No Vulkan physical devices found".into());
+        let mut candidates = None;
+        for _ in 0..4 {
+            let mut count = 0;
+            vk_check!((vk.enumerate_physical_devices)(instance.handle, &mut count, null_mut()));
+            if count == 0 { return Err("No Vulkan physical devices found".into()); }
+            let mut found = vec![null_mut(); count as usize];
+            let result = (vk.enumerate_physical_devices)(instance.handle, &mut count, found.as_mut_ptr());
+            if result == VK_SUCCESS as VkResult {
+                found.truncate(count as usize);
+                candidates = Some(found);
+                break;
+            }
+            if result != VK_INCOMPLETE as VkResult {
+                return Err(format!("vkEnumeratePhysicalDevices failed: {result}"));
+            }
         }
-        count = count.min(candidates.len() as u32);
-        let result =
-            (vk.enumerate_physical_devices)(instance.handle, &mut count, candidates.as_mut_ptr());
-        if result != VK_SUCCESS as VkResult && result != VK_INCOMPLETE as VkResult {
-            return Err(format!("vkEnumeratePhysicalDevices failed: {result}"));
-        }
-        let mut fallback = None;
-        for &candidate in candidates.iter().take(count as usize) {
+        let candidates = candidates.ok_or("vkEnumeratePhysicalDevices remained incomplete")?;
+        let mut identities = Vec::new();
+        for &candidate in &candidates {
+            let mut count = 0;
+            let mut extensions = None;
+            for _ in 0..4 {
+                vk_check!((vk.enumerate_device_extension_properties)(candidate, null(), &mut count, null_mut()));
+                let mut found = vec![VkExtensionProperties::default(); count as usize];
+                let result = (vk.enumerate_device_extension_properties)(candidate, null(), &mut count, found.as_mut_ptr());
+                if result == VK_SUCCESS as VkResult { found.truncate(count as usize); extensions = Some(found); break; }
+                if result != VK_INCOMPLETE as VkResult { return Err(format!("vkEnumerateDeviceExtensionProperties failed: {result}")); }
+            }
+            let extensions = extensions.ok_or("vkEnumerateDeviceExtensionProperties remained incomplete")?;
+            let has = |name: &[u8], min_rev: u32| extensions.iter().any(|ext| {
+                let bytes = &ext.extensionName;
+                bytes.get(name.len()) == Some(&0)
+                    && bytes.iter().take(name.len()).map(|&byte| byte as u8).eq(name.iter().copied())
+                    && ext.specVersion >= min_rev
+            });
+            let has_drm = has(b"VK_EXT_physical_device_drm", 1);
+            let has_pci = has(b"VK_EXT_pci_bus_info", 2);
+            if !has_drm && !has_pci { continue; }
             let mut drm_props = VkPhysicalDeviceDrmPropertiesEXT {
                 sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT,
                 ..Default::default()
             };
+            let mut pci_props = VkPhysicalDevicePCIBusInfoPropertiesEXT {
+                sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT,
+                ..Default::default()
+            };
+            if has_drm && has_pci { drm_props.pNext = (&raw mut pci_props).cast(); }
             let props = if let Some(query) = vk.get_physical_device_properties2 {
                 let mut properties = VkPhysicalDeviceProperties2 {
                     sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-                    pNext: (&raw mut drm_props).cast(),
+                    pNext: if has_drm { (&raw mut drm_props).cast() } else { (&raw mut pci_props).cast() },
                     ..Default::default()
                 };
                 query(candidate, &mut properties);
                 properties.properties
             } else {
-                let mut properties = VkPhysicalDeviceProperties::default();
-                (vk.get_physical_device_properties)(candidate, &mut properties);
-                properties
+                continue;
             };
-            if props.vendorID != 0x10de {
+            if props.vendorID != 0x10de || props.apiVersion < VK_API_VERSION_1_4 {
                 continue;
             }
-            let matched = (drm_props.hasRender != 0
-                && (drm_props.renderMajor, drm_props.renderMinor) == drm)
-                || (drm_props.hasPrimary != 0
-                    && (drm_props.primaryMajor, drm_props.primaryMinor) == drm);
+            let matched = (has_drm && drm_props.hasRender != 0
+                && (drm_props.renderMajor, drm_props.renderMinor) == (drm.major, drm.minor))
+                || (has_drm && drm_props.hasPrimary != 0
+                    && (drm_props.primaryMajor, drm_props.primaryMinor) == (drm.major, drm.minor));
             if matched {
-                fallback = Some((candidate, props));
-                break;
+                identities.push(((candidate, props), true, false, true));
+                continue;
             }
-            if drm_props.hasRender == 0 && drm_props.hasPrimary == 0 && fallback.is_none() {
-                fallback = Some((candidate, props));
+            let mut same_pci = false;
+            if has_pci {
+                let path = format!("/sys/bus/pci/devices/{:04x}:{:02x}:{:02x}.{:x}", pci_props.pciDomain, pci_props.pciBus, pci_props.pciDevice, pci_props.pciFunction);
+                if let (Some(parent), Ok(stat)) = (drm.parent, Path::new(&path).metadata()) {
+                    if parent == (stat.dev(), stat.ino()) {
+                        same_pci = true;
+                    }
+                }
             }
+            identities.push(((candidate, props), false, same_pci, has_drm && (drm_props.hasRender != 0 || drm_props.hasPrimary != 0)));
         }
-        let (physical, props) = fallback.ok_or_else(|| {
+        let ((physical, props), matched_by_pci) = choose_identity(&identities).ok_or_else(|| {
             format!(
-                "No Vulkan physical device matched DRM node {}:{}",
-                drm.0, drm.1
+                "No unique NVIDIA Vulkan 1.4+ physical device matched DRM node {}:{}",
+                drm.major, drm.minor
             )
         })?;
         let name: Vec<_> = props
@@ -231,10 +303,11 @@ fn select_device(
             .collect();
         let (major, minor, patch) = version_parts(props.apiVersion);
         println!(
-            "VK_DEVICE name=\"{}\" vendor=0x{:04x} device=0x{:04x} api={major}.{minor}.{patch}",
+            "VK_DEVICE name=\"{}\" vendor=0x{:04x} device=0x{:04x} api={major}.{minor}.{patch} match={}",
             String::from_utf8_lossy(&name),
             props.vendorID,
-            props.deviceID
+            props.deviceID,
+            if matched_by_pci { "pci" } else { "drm" }
         );
         if props.apiVersion < VK_API_VERSION_1_4 {
             return Err(format!(
@@ -244,6 +317,7 @@ fn select_device(
         }
 
         let mut families = [VkQueueFamilyProperties::default(); 16];
+        let mut count = 0;
         (vk.get_physical_device_queue_family_properties)(physical, &mut count, null_mut());
         count = count.min(families.len() as u32);
         (vk.get_physical_device_queue_family_properties)(

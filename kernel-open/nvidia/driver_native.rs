@@ -65,6 +65,8 @@ mod rom_native;
 mod rom_fw_native;
 #[path = "../../target/unified-crate/native/rom_acpi_native.rs"]
 mod rom_acpi_native;
+#[path = "../../target/unified-crate/native/acpi_power_native.rs"]
+mod acpi_power_native;
 #[path = "../../target/unified-crate/native/rmapi_cpu_native.rs"]
 mod rmapi_cpu_native;
 #[path = "../../target/unified-crate/native/pci_adapter_native.rs"]

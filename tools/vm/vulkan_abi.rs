@@ -74,6 +74,7 @@ pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
 pub const VK_STRUCTURE_TYPE_MEMORY_BARRIER: u32 = 46;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2: u32 = 1000059001;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT: u32 = 1000353000;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT: u32 = 1000212000;
 pub const VK_API_VERSION_1_3: u32 = (1 << 22) | (3 << 12);
 pub const VK_API_VERSION_1_4: u32 = 4210688;
 pub const VK_QUEUE_COMPUTE_BIT: u32 = 2;
@@ -170,6 +171,25 @@ pub struct VkPhysicalDeviceDrmPropertiesEXT {
     pub primaryMinor: i64,
     pub renderMajor: i64,
     pub renderMinor: i64,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default)]
+pub struct VkPhysicalDevicePCIBusInfoPropertiesEXT {
+    pub sType: u32,
+    pub pNext: *mut c_void,
+    pub pciDomain: u32,
+    pub pciBus: u32,
+    pub pciDevice: u32,
+    pub pciFunction: u32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct VkExtensionProperties {
+    pub extensionName: [i8; 256],
+    pub specVersion: u32,
+}
+impl Default for VkExtensionProperties {
+    fn default() -> Self { Self { extensionName: [0; 256], specVersion: 0 } }
 }
 impl Default for VkPhysicalDeviceDrmPropertiesEXT {
     fn default() -> Self {
@@ -639,8 +659,8 @@ pub struct Vulkan {
     pub destroy_instance: unsafe extern "C" fn(VkInstance, *const ::std::os::raw::c_void),
     pub enumerate_physical_devices:
         unsafe extern "C" fn(VkInstance, *mut u32, *mut VkPhysicalDevice) -> VkResult,
-    pub get_physical_device_properties:
-        unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties),
+    pub enumerate_device_extension_properties:
+        unsafe extern "C" fn(VkPhysicalDevice, *const i8, *mut u32, *mut VkExtensionProperties) -> VkResult,
     pub get_physical_device_properties2:
         Option<unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties2)>,
     pub get_physical_device_queue_family_properties:
@@ -826,7 +846,7 @@ impl Vulkan {
             create_instance: required!(c"vkCreateInstance"),
             destroy_instance: required!(c"vkDestroyInstance"),
             enumerate_physical_devices: required!(c"vkEnumeratePhysicalDevices"),
-            get_physical_device_properties: required!(c"vkGetPhysicalDeviceProperties"),
+            enumerate_device_extension_properties: required!(c"vkEnumerateDeviceExtensionProperties"),
             get_physical_device_properties2: resolve!(c"vkGetPhysicalDeviceProperties2"),
             get_physical_device_queue_family_properties: required!(
                 c"vkGetPhysicalDeviceQueueFamilyProperties"

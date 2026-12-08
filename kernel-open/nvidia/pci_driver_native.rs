@@ -248,8 +248,12 @@ fn probe_device(dev: &Device) -> Result<(), i32> {
         return Err(ENODEV);
     }
     let (owner, lease) = lease.create_owner(&info)?;
+    if unsafe { crate::acpi_power_native::register(dev.0, nv_rs_pci_gpu_id(lease)) } < 0 {
+        unsafe { bindings::_dev_warn(dev.dev(), c"failed to register ACPI power notifier\n".as_ptr().cast()) };
+    }
     let error = unsafe { nv_rs_gpu_owner_register_open(owner.cast()) };
     if error != 0 {
+        unsafe { crate::acpi_power_native::unregister(dev.0) };
         unsafe { nv_rs_gpu_owner_remove(owner.cast()) };
         return Err(error);
     }
@@ -303,6 +307,7 @@ unsafe extern "C" fn remove(pdev: *mut bindings::pci_dev) {
         return;
     }
     unsafe {
+        crate::acpi_power_native::unregister(pdev);
         let mut removal = MaybeUninit::<VramRemoval>::uninit();
         nv_rs_vram_export_remove(pdev, removal.as_mut_ptr());
         nv_rs_hwmon_unregister_dev(dev.dev().cast());
@@ -698,6 +703,7 @@ pub(crate) extern "C" fn nv_rs_pci_driver_register() -> i32 {
     if rc != 0 {
         return rc;
     }
+    unsafe { crate::acpi_power_native::init() };
 
     let rc = unsafe {
         bindings::__pci_register_driver(
@@ -707,6 +713,7 @@ pub(crate) extern "C" fn nv_rs_pci_driver_register() -> i32 {
         )
     };
     if rc != 0 {
+        unsafe { crate::acpi_power_native::exit() };
         unsafe { nv_rs_gpu_owner_queue_destroy() };
         return rc;
     }
@@ -715,6 +722,7 @@ pub(crate) extern "C" fn nv_rs_pci_driver_register() -> i32 {
         let rc = nv_rs_platform_driver_register();
         if rc != 0 {
             bindings::pci_unregister_driver(&raw mut DRIVER);
+            crate::acpi_power_native::exit();
             nv_rs_gpu_owner_queue_destroy();
             return rc;
         }
@@ -728,6 +736,7 @@ pub(crate) extern "C" fn nv_rs_pci_driver_unregister() {
         #[cfg(all(CONFIG_COMMON_CLK, CONFIG_RESET_CONTROLLER, CONFIG_PM))]
         nv_rs_platform_driver_unregister();
         bindings::pci_unregister_driver(&raw mut DRIVER);
+        crate::acpi_power_native::exit();
         // Retained teardown owners can still have pending timers after unbind.
         nv_rs_gpu_owner_queue_destroy();
     }
