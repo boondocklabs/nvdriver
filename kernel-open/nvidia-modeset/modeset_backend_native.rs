@@ -9,6 +9,8 @@ use super::{
     session::{kms_display_close, kms_display_open, Display, GpuCaps},
     Commit, HeadState,
 };
+#[cfg(nv_rs_modeset_unified)]
+use crate::modeset_connectors_native::{kms_get_edid_native, kms_query_connectors_native};
 use core::{cell::UnsafeCell, ffi::c_void, ptr};
 use kernel::{
     alloc::{flags::GFP_KERNEL, KBox},
@@ -139,8 +141,10 @@ unsafe extern "C" {
         raster: *mut u32,
         output: *mut u32,
     ) -> i32;
+    #[cfg(not(nv_rs_modeset_unified))]
     fn kms_query_connectors_native(
         client: u32,
+        gpu: u32,
         heads: u32,
         sors: u32,
         ready: bool,
@@ -149,9 +153,11 @@ unsafe extern "C" {
         capacity: u32,
         count: *mut u32,
     ) -> i32;
+    #[cfg(not(nv_rs_modeset_unified))]
     fn kms_get_edid_native(
         client: u32,
         physical: bool,
+        virtual_count: u32,
         id: u32,
         output: *mut u8,
         capacity: u32,
@@ -276,6 +282,7 @@ unsafe extern "C" fn query_connectors(
     let rc = unsafe {
         kms_query_connectors_native(
             display.h_client,
+            display.gpu_id,
             display.num_heads,
             u32::from(display.caps.max_sors),
             display.rm_disp_ready,
@@ -544,6 +551,7 @@ unsafe extern "C" fn get_edid(
         kms_get_edid_native(
             display.h_client,
             display.rm_disp_ready && display.has_physical_connectors(),
+            if display.gpu_id == 0 { display.num_heads } else { 1 },
             id,
             buffer,
             capacity,

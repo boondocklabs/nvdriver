@@ -124,6 +124,8 @@ const _: () = {
 };
 
 unsafe extern "C" {
+    #[cfg(not(nv_rs_modeset_unified))]
+    fn nv_rs_modeset_virtual_heads() -> u32;
     fn kms_find_device_instance(gpu: u32) -> u32;
     fn kms_rm_alloc_root(out_client: *mut u32) -> u32;
     fn kms_rm_alloc(client: u32, parent: u32, handle: u32, class: u32, params: *mut c_void) -> u32;
@@ -201,9 +203,18 @@ impl GpuCaps {
     fn fallback(&mut self, gpu: u32) {
         self.gpu_id = gpu;
         self.display_present = 1;
-        self.max_heads = if gpu == 0 { 1 } else { 2 };
-        self.max_sors = if gpu == 0 { 1 } else { 4 };
-        self.max_windows = if gpu == 0 { 2 } else { 4 };
+        let heads = if gpu == 0 {
+            #[cfg(nv_rs_modeset_unified)]
+            let configured = crate::virtual_heads();
+            #[cfg(not(nv_rs_modeset_unified))]
+            let configured = unsafe { nv_rs_modeset_virtual_heads() };
+            configured as u8
+        } else {
+            2
+        };
+        self.max_heads = heads;
+        self.max_sors = if gpu == 0 { heads } else { 4 };
+        self.max_windows = if gpu == 0 { 2 * heads } else { 4 };
         self.generic_page_kind = 0x06;
         self.page_kind_generation = 2;
         self.sector_layout = 1;

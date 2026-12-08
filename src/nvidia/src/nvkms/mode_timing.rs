@@ -29,10 +29,11 @@ pub struct NvkmsModeTiming {
     pub flags: u32,
     pub width_mm: u32,
     pub height_mm: u32,
+    pub image_size_mm: [u16; 2],
     pub refresh_mhz: u32,
     pub preferred: u8,
     pub source: u8,
     pub pad: [u8; 2],
 }
 
-const _: () = assert!(core::mem::size_of::<NvkmsModeTiming>() == 56);
+const _: () = assert!(core::mem::size_of::<NvkmsModeTiming>() == 60);

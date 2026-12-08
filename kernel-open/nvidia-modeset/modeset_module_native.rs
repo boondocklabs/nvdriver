@@ -62,6 +62,7 @@ module! {
 static IMPORT_DMA_BUF: [u8; 18] = *b"import_ns=DMA_BUF\0";
 
 static mut VIRTUAL_DISPLAY: bool = true;
+static mut VIRTUAL_HEADS: u32 = 1;
 static mut MAX_ALLOC_MB: u32 = 512;
 
 macro_rules! param {
@@ -106,6 +107,15 @@ param!(
     "Expose a virtual DP connector when no physical display is attached (default 1)"
 );
 param!(
+    HEADS,
+    "virtual_heads",
+    VIRTUAL_HEADS,
+    param_ops_uint,
+    0o444,
+    "uint",
+    "Number of DisplayPort outputs on the virtual platform device (1-4, default 1)"
+);
+param!(
     MAX_ALLOC,
     "max_alloc_mb",
     MAX_ALLOC_MB,
@@ -118,6 +128,10 @@ param!(
 #[no_mangle]
 extern "C" fn nv_rs_modeset_virtual_display() -> bool {
     unsafe { ptr::read_volatile(&raw const VIRTUAL_DISPLAY) }
+}
+
+pub(crate) fn virtual_heads() -> u32 {
+    unsafe { ptr::read_volatile(&raw const VIRTUAL_HEADS) }
 }
 
 #[no_mangle]
@@ -317,6 +331,9 @@ struct Modeset {
 
 impl kernel::Module for Modeset {
     fn init(_module: &'static ThisModule) -> Result<Self> {
+        if !(1..=4).contains(&unsafe { ptr::read_volatile(&raw const VIRTUAL_HEADS) }) {
+            return Err(kernel::error::Error::from_errno(-(bindings::EINVAL as i32)));
+        }
         unsafe {
             kms_init_backend();
             bindings::__init_rwsem(

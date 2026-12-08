@@ -350,6 +350,34 @@ pub(super) fn begin_shutdown() {
     EXITING.store(true, Ordering::Release);
 }
 
+/// Quiesce active heads while the NVKMS vblank callback is still installed.
+/// The registry lock must be dropped before DRM waits for a vblank.
+pub(super) fn shutdown_heads() {
+    let mut refs = [ptr::null_mut(); 32];
+    let mut count = 0;
+    {
+        let list = DEVICES.lock();
+        let mut device = list.head;
+        unsafe {
+            while !device.is_null() && count < refs.len() {
+                let dev = (*device).dev;
+                if !dev.is_null() {
+                    b::drm_dev_get(dev);
+                    refs[count] = dev;
+                    count += 1;
+                }
+                device = (*device).link.next.cast();
+            }
+        }
+    }
+    for dev in refs.into_iter().take(count) {
+        unsafe {
+            d::drm_atomic_helper_shutdown(dev);
+            b::drm_dev_put(dev);
+        }
+    }
+}
+
 pub(super) fn destroy_devices() {
     let mut list = mem::replace(&mut *DEVICES.lock(), DeviceList::new());
     while !list.head.is_null() {

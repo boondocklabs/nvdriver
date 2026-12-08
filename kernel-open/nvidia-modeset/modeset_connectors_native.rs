@@ -141,8 +141,9 @@ fn detect_connected(client: u32, supported: u32) -> u32 {
 }
 
 #[no_mangle]
-unsafe extern "C" fn kms_query_connectors_native(
+pub(crate) unsafe extern "C" fn kms_query_connectors_native(
     client: u32,
+    gpu: u32,
     heads: u32,
     max_sors: u32,
     ready: bool,
@@ -198,17 +199,24 @@ unsafe extern "C" fn kms_query_connectors_native(
 
     unsafe { physical.write(count != 0) };
     if count == 0 && unsafe { nv_rs_modeset_virtual_display() } {
-        unsafe { output.write(Connector::dp(1, possible_heads)) };
-        count = 1;
+        let virtual_count = if gpu == 0 { heads.min(4) } else { 1 }.min(capacity);
+        for index in 0..virtual_count {
+            let mut connector = Connector::dp(1 << index, possible_heads);
+            connector.physical_index = index;
+            connector.sor_index = index;
+            unsafe { output.add(index as usize).write(connector) };
+        }
+        count = virtual_count;
     }
     unsafe { output_count.write(count) };
     0
 }
 
 #[no_mangle]
-unsafe extern "C" fn kms_get_edid_native(
+pub(crate) unsafe extern "C" fn kms_get_edid_native(
     client: u32,
     physical: bool,
+    virtual_count: u32,
     display_id: u32,
     output: *mut u8,
     capacity: u32,
@@ -240,7 +248,10 @@ unsafe extern "C" fn kms_get_edid_native(
         return 0;
     }
 
-    if display_id != 1 || !unsafe { nv_rs_modeset_virtual_display() } {
+    if !display_id.is_power_of_two()
+        || display_id >= (1 << virtual_count.min(4))
+        || !unsafe { nv_rs_modeset_virtual_display() }
+    {
         return ENODATA;
     }
     unsafe {

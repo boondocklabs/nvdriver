@@ -108,26 +108,27 @@ impl Validation {
 }
 
 // NvModeTimings stores native-endian pixel Hz and 16-bit raster fields.
-// Both raster axes have a fifth field that the C handler ignores.
+// NvModeTimings puts the timing's image dimensions at bytes 30..34.
 #[repr(C)]
 #[derive(Default)]
 struct StockTiming {
     clock_hz: u64,
     refresh_mhz: u32,
     horizontal: [u16; 5],
-    vertical: [u16; 5],
-    properties: [u8; 16],
+    vertical: [u16; 4],
+    image_size_mm: [u16; 2],
+    properties: [u8; 14],
 }
 
 // SAFETY: All bytes are covered by integer scalars or arrays.
 unsafe impl AsBytes for StockTiming {}
 
 const FLAGS: [(usize, u32); 5] = [
-    (2, MODE_FLAG_INTERLACE),
-    (4, MODE_FLAG_PHSYNC),
-    (5, MODE_FLAG_NHSYNC),
-    (6, MODE_FLAG_PVSYNC),
-    (7, MODE_FLAG_NVSYNC),
+    (0, MODE_FLAG_INTERLACE),
+    (2, MODE_FLAG_PHSYNC),
+    (3, MODE_FLAG_NHSYNC),
+    (4, MODE_FLAG_PVSYNC),
+    (5, MODE_FLAG_NVSYNC),
 ];
 
 impl StockTiming {
@@ -147,8 +148,8 @@ impl StockTiming {
                 mode.vsync_start as u16,
                 mode.vsync_end as u16,
                 mode.vtotal as u16,
-                0,
             ],
+            image_size_mm: mode.image_size_mm,
             ..Self::default()
         };
         for (index, flag) in FLAGS {
@@ -165,7 +166,7 @@ impl StockTiming {
             0
         };
         let [hdisplay, hsync_start, hsync_end, htotal, _] = self.horizontal.map(u32::from);
-        let [vdisplay, vsync_start, vsync_end, vtotal, _] = self.vertical.map(u32::from);
+        let [vdisplay, vsync_start, vsync_end, vtotal] = self.vertical.map(u32::from);
         let flags = FLAGS.iter().fold(0, |flags, &(index, bit)| {
             if self.properties[index] != 0 {
                 flags | bit
@@ -184,6 +185,7 @@ impl StockTiming {
             vsync_end,
             vtotal,
             flags,
+            image_size_mm: self.image_size_mm,
             refresh_mhz: self.refresh_mhz,
             ..NvkmsModeTiming::default()
         }
@@ -222,7 +224,8 @@ const _: () = {
     assert!(offset_of!(Validation, dsc) == 160);
     assert!(size_of::<StockTiming>() == 48);
     assert!(offset_of!(StockTiming, vertical) == 22);
-    assert!(offset_of!(StockTiming, properties) == 32);
+    assert!(offset_of!(StockTiming, image_size_mm) == 30);
+    assert!(offset_of!(StockTiming, properties) == 34);
     assert!(size_of::<IndexRequest>() == 208);
     assert!(offset_of!(IndexRequest, index) == 188);
     assert!(size_of::<TimingRequest>() == 288);

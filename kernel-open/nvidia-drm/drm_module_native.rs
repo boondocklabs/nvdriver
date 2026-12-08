@@ -313,6 +313,9 @@ impl Drop for NvDrm {
     fn drop(&mut self) {
         unsafe {
             registry::begin_shutdown();
+            if nv_rs_drm_modeset_enabled() {
+                registry::shutdown_heads();
+            }
             if let Some(set_callbacks) = ops().set_drm_callbacks {
                 set_callbacks(ptr::null());
             }

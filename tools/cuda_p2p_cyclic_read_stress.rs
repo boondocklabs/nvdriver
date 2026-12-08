@@ -12,7 +12,7 @@ const MAX_GPUS: i32 = 16;
 const WORDS: usize = 131072;
 const BYTES: usize = WORDS * size_of::<u32>();
 const ROUNDS: u32 = 8;
-const PEER_ACCESS_UNSUPPORTED: Status = 704;
+const PEER_ACCESS_UNSUPPORTED: Status = 217;
 
 const PTX: &CStr = c".version 6.0
 .target sm_70
@@ -86,6 +86,7 @@ fn exercise(
     gpus: &mut [Gpu],
     input: &mut [u32],
     output: &mut [u32],
+    unsupported: &mut Option<(usize, usize)>,
 ) -> Result<(), Status> {
     let count = gpus.len();
     for (index, gpu) in gpus.iter_mut().enumerate() {
@@ -124,6 +125,8 @@ fn exercise(
                 gpus[next].device,
             ))?;
             if can == 0 {
+                *unsupported = Some((index, next));
+                eprintln!("Peer access is unsupported from GPU {index} to GPU {next}");
                 return Err(PEER_ACCESS_UNSUPPORTED);
             }
             status((runtime.context_current)(gpus[index].kernel.context))?;
@@ -244,7 +247,8 @@ fn run(runtime: &Runtime, peer: &Peer) -> ExitCode {
         return 2.into();
     };
     let mut gpus: Vec<_> = (0..count).map(|_| Gpu::default()).collect();
-    let code = exercise(runtime, peer, &mut gpus, &mut input, &mut output)
+    let mut unsupported = None;
+    let code = exercise(runtime, peer, &mut gpus, &mut input, &mut output, &mut unsupported)
         .err()
         .unwrap_or(0);
     cleanup(runtime, peer, &gpus);
@@ -264,7 +268,11 @@ fn run(runtime: &Runtime, peer: &Peer) -> ExitCode {
     print_list(gpus.iter().map(|gpu| gpu.timeouts));
     print!(r#"],"per_gpu_digests":["#);
     print_list(gpus.iter().map(|gpu| format!(r#""0x{:016x}""#, gpu.digest)));
-    println!("]}}");
+    print!("]");
+    if let Some((source, peer)) = unsupported {
+        print!(r#","unsupported_peer_access":{{"source_gpu":{source},"peer_gpu":{peer}}}"#);
+    }
+    println!("}}");
     u8::from(!passed).into()
 }
 
