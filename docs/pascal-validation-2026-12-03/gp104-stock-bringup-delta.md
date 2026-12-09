@@ -280,3 +280,17 @@ interrupt storm. The `0x851` IRQ status sampled after the halt contains the
 halt indication and does not identify its root cause. The final two P0
 sequences have not been attempted because the PLL sequence halts first.
 The VM was stopped and the host GPU remained on `vfio-pci`.
+
+A second disposable run on the updated pure-rust branch captured the halted
+Falcon's branch trace: `0xa85, 0xa72, 0x37b3, 0x1d4e, 0x27ff, 0x1d4a,
+0x37af, 0xa61` (most recent first). The halt PC is again `0xa9f`; CSW is
+`0x00300000`, CTX `0`, IMB `0x01f81571`, DMB `0x01f81883`, and EXCI
+`0x0102e462`. The script had written selector `0x12` and the following
+readbacks match its programmed values: `0x9a082c = 0x00050000`,
+`0x9a0830 = 0x0067a090`, `0x9a0248 = 0x14144444`,
+`0x9a0290 = 0x1e64dc50`, `0x9a0294 = 0x29878297`, and
+`0x9a0610/0x9a0614 = 0x40044e77`. The failing stage is therefore after
+these memory-controller writes, rather than an immediate script staging or
+BAR0 access failure. The effective memory clock and stock register baseline
+still need direct comparison. The VM was stopped; `vfio-pci` still owns the
+host GPU.
