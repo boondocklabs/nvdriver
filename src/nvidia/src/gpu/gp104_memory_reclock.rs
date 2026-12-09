@@ -322,6 +322,15 @@ pub fn repeat_p0_controller<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
     p0_controller(io)
 }
 
+/// Stock host writes after the second P0 memory script and before the next
+/// voltage request. Preserve the two transitions through 0x8c040 in order.
+pub fn finish_p0<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
+    io.write32(0x625008, 0)?;
+    repeat_low_controller(io)?;
+    clear_partition_gates(io)?;
+    prepare_intermediate_script(io)
+}
+
 fn p0_controller<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
     for &(register, _, value) in &CONTROLLER_SETUP {
         io.write32(register, value)?;
