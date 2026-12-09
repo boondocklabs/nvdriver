@@ -30,9 +30,12 @@ mod tests {
         let mut request = register_request();
         // Transport writes the stock status preset before submission.
         request[4] = 0x1b;
-        assert_eq!(request, [
-            0, 0x0c, 1, 0, 0x1b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0x80, 3, 0, 0, 0xd0, 3, 0,
-        ]);
+        assert_eq!(
+            request,
+            [
+                0, 0x0c, 1, 0, 0x1b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 3, 0, 0,
+                0xd0, 3, 0,
+            ]
+        );
     }
 }

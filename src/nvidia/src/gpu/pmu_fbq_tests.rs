@@ -327,8 +327,9 @@ fn ready() -> (Model, Transport) {
 fn ready_with_memory(bytes: u32) -> (Model, Transport) {
     let mut model = Model::new(0);
     let mut transport = Transport::default();
-    model.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize]
-        .copy_from_slice(&init_message(&BTreeMap::from([("size".to_string(), bytes)])));
+    model.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize].copy_from_slice(
+        &init_message(&BTreeMap::from([("size".to_string(), bytes)])),
+    );
     assert_eq!(transport.receive_init(&mut model), Ok(NvStatus::OK));
     model.registers.insert(MSGQ_HEAD, 1);
     model.trace.clear();
