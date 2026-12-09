@@ -367,3 +367,19 @@ passes. This is evidence against a host interrupt storm. PMU `IRQSTAT`
 `0x11` or `0x851` was sampled after the Falcon halt and includes the halt
 bit; it does not indicate repeated hardware IRQ delivery. Every disposable
 VM was stopped; the host GPU remained bound to `vfio-pci`.
+
+At the pre-PLL boundary, Selkirk still held the initial values in six
+memory-controller registers where stock had written `0x9a0468=0x39c01005`,
+`0x9a0420=0x142`, `0x9a0400=0x1707`, `0x9a0410=0x30018707`,
+`0x9a0440=0x22444f40`, and `0x9a0444=0x0466001f`. A guarded diagnostic
+applied these exact six writes; all six pre-PLL readbacks then matched stock,
+but the PLL script still produced `0xa` in all four FBPA status registers.
+The stock host MMIO trace also has a contiguous 1,510-write block to
+`0x9a` memory-controller registers before the first staged memory script.
+Replaying that complete block in the same disposable Selkirk VM likewise
+left the PLL script failing with four `0xa` statuses. The block capture was
+12,080 bytes of little-endian address/value pairs, SHA-256
+`ed935464d390e321665d47e2909bd21e40a0ad657040f3835e6ae07772c073fe`.
+This test fixture remained outside the repository because replay did not
+establish it as a working bringup requirement. The VM was stopped; host GPU
+ownership returned to `vfio-pci`.

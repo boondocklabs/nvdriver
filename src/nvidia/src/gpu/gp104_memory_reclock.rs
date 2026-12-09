@@ -17,6 +17,14 @@ pub const SOURCE: u32 = 0xe8c0;
 pub const SWITCH: u32 = 0xeb80;
 pub const GATE: u32 = 0xe9a0;
 pub const SETTLE: u32 = 0xeb90;
+pub const CONTROLLER_SETUP: [(u32, u32, u32); 6] = [
+    (0x9a0468, 0x39c4_0040, 0x39c0_1005),
+    (0x9a0420, 0x143, 0x142),
+    (0x9a0400, 0x171f, 0x1707),
+    (0x9a0410, 0x3001_8507, 0x3001_8707),
+    (0x9a0440, 0x22e4_ff40, 0x2244_4f40),
+    (0x9a0444, 0x0466_443f, 0x0466_001f),
+];
 const INVALID_STATE: NvStatus = NvStatus(0x40);
 
 fn transition<S: RegisterIo>(io: &mut S, from: u32, to: u32) -> Result<(), NvStatus> {
@@ -49,6 +57,24 @@ pub fn enter_training<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
         || io.read32(SHADOW_MODE)? != 0x2000_0003
     {
         return Err(INVALID_STATE);
+    }
+    Ok(())
+}
+
+/// Apply the six direct memory-controller writes observed before stock's
+/// first staged PMU memory sequence. The caller restores the original state
+/// if a later training step fails.
+pub fn prepare_controller<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
+    for &(register, before, _) in &CONTROLLER_SETUP {
+        if io.read32(register)? != before {
+            return Err(INVALID_STATE);
+        }
+    }
+    for &(register, _, after) in &CONTROLLER_SETUP {
+        io.write32(register, after)?;
+        if io.read32(register)? != after {
+            return Err(INVALID_STATE);
+        }
     }
     Ok(())
 }
