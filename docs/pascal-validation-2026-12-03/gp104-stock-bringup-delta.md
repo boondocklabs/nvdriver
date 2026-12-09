@@ -291,6 +291,15 @@ readbacks match its programmed values: `0x9a082c = 0x00050000`,
 `0x9a0290 = 0x1e64dc50`, `0x9a0294 = 0x29878297`, and
 `0x9a0610/0x9a0614 = 0x40044e77`. The failing stage is therefore after
 these memory-controller writes, rather than an immediate script staging or
-BAR0 access failure. The effective memory clock and stock register baseline
-still need direct comparison. The VM was stopped; `vfio-pci` still owns the
-host GPU.
+BAR0 access failure. The effective Selkirk memory clock and a stock snapshot
+at this exact intermediate step still need direct measurement. The VM was
+stopped; `vfio-pci` still owns the host GPU.
+
+The disposable stock-driver guest, using NVIDIA 580.178.04 kernel and NVML,
+reached P0 with a reported 4006 MHz memory clock, 1506 MHz graphics clock,
+and 38 C GPU temperature. A read-only BAR0 snapshot at that point showed
+selector `0x1373f4 = 0x1111`, `0x9a082c = 0x00150000`,
+`0x9a0830 = 0x00271091`, `0x9a0290 = 0x0410190c`, and
+`0x9a0610/0x9a0614 = 0x30033e77`. These differ from Selkirk's halted
+intermediate state as expected for a completed P0 transition. The stock guest
+was stopped and the GTX 1070 remains bound to host `vfio-pci`.
