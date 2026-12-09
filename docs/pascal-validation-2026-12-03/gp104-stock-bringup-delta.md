@@ -60,3 +60,27 @@ Map both system-memory regions using reserved IOVA pages in Selkirk's DMA
 lease, verify PTEs and the stock unit `0x04` descriptor, then replay the
 missing initialization in stock order, checking `0x1373f4` after each stage.
 Only benchmark after the selector changes and SmolLM2 token IDs match stock.
+
+## Isolated GTX 1070 runs on loom.local
+
+The Selkirk adapter mapped both system-memory regions in reserved DMA lease
+pages and booted the signed PMU, FECS/GPCCS and CE2 successfully. The
+memory selector stayed `0x11`. Adding the stock-form unit `0x04` request
+(576 bytes, accepted by the firmware) also completed bootstrap; the selector
+still stayed `0x11`. Adding all five stock PMGR groups before that request
+likewise completed bootstrap without changing the selector.
+
+With those groups present, an additional PMGR_LOAD (unit `0x18`, function
+`0x02`, zero patch mask) returned status zero immediately, but the later
+graphics bootstrap and attempted PMU cleanup returned `INVALID_STATE (0x40)`.
+This reproduces the earlier PMGR failure with the board groups and mappings
+in place. The diagnostic sent PMGR_LOAD after Selkirk's high clock request;
+stock sends it after its low operating point. The response does not establish
+that the stock prerequisites or order were satisfied. The PMGR_LOAD was
+removed from the normal Selkirk path after this run.
+
+The next unresolved stock stage before buffer registration consists of unit
+`0x0c` setup and high-priority PG unit `0x06`/`0x03` exchanges. Reproduce
+those and the stock low operating point before retrying PMGR_LOAD. Read both
+PMU health and selector after each request; a status-zero response alone did
+not predict the subsequent health of this PMU.
