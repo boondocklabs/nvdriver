@@ -27,14 +27,12 @@ the framebuffer super surface at `0x4000000`. The shared core models these in
 `gpu/pmu_bar2.rs` and `gpu/pmu_ls_start.rs`, including the system-memory PTE
 form `(iova >> 12) << 8 | 0xf`.
 
-Selkirk sets `pmu_ls_start::Inputs.buffer = false` and `second_surface = false`.
-Its `Access::page_size` and `address_space_map` reject both mappings, and its
-page tables contain only the framebuffer surface. Stock later sends unit
-`0x04`, function `0x00` at trace time 22.978567 s, with a descriptor referring
-to `0x4208000` and size `0x19d0`. Selkirk sends no such request. This is a
-verified bringup difference; whether it alone blocks memory reclocking is
-unproven. The second surface's contents and all fields of the unit `0x04`
-request still require decoding before replay.
+The original Selkirk adapter set `pmu_ls_start::Inputs.buffer = false` and
+`second_surface = false`. A diagnostic adapter now maps both system-memory
+regions in reserved DMA lease pages and registers the stock-form unit `0x04`,
+function `0x00` descriptor (trace time 22.978567 s). Firmware accepts this
+request, but the memory selector stays `0x11`. The mapping and descriptor are
+verified missing setup, but are insufficient to reclock memory alone.
 
 ## Other setup omitted before the first transition
 
@@ -42,11 +40,12 @@ Stock sends, in order, five PMGR board groups (unit `0x18`, classes `0x2a`,
 `0x26`–`0x29`), unit `0x0c` SET and function `0x01`, high-priority PG unit
 `0x06` and unit `0x03` exchanges, the unit `0x04` request, PERFMON unit `0x11`
 function `0x00`, PMGR GPIO pin setup (unit `0x18`, function `0x04`), and later
-PMGR load (unit `0x18`, function `0x02`). Selkirk's board asset has 18 groups
-and omits the five PMGR groups and these initialization RPCs. It does send
-PERF, voltage, thermal, clock, VFE, and fan requests, but not all in stock
-order. Earlier isolated PMGR/PERFMON probes ended in `INVALID_STATE (0x40)`;
-that result does not identify which prerequisite was absent.
+PMGR load (unit `0x18`, function `0x02`). The normal Selkirk board asset has
+18 groups and omits the five PMGR groups and these initialization RPCs. Its
+normal path also omits the PERF unit `0x13`, function `0x0a` request; a
+diagnostic replay now sends it. Earlier isolated PMGR/PERFMON probes ended in
+`INVALID_STATE (0x40)`; that result did not identify which prerequisite was
+absent.
 
 Stock also makes repeated unit `0x0c` function `0x02` calls, ACR calls, and a
 low operating-point voltage/clock request before the first PERF request. The
@@ -56,10 +55,10 @@ reply is insufficient evidence that memory reclocking happened.
 
 ## Next discriminating experiment
 
-Map both system-memory regions using reserved IOVA pages in Selkirk's DMA
-lease, verify PTEs and the stock unit `0x04` descriptor, then replay the
-missing initialization in stock order, checking `0x1373f4` after each stage.
-Only benchmark after the selector changes and SmolLM2 token IDs match stock.
+Decode the unit `0x0c` function `0x01` preconditions and replay the high
+priority PG unit `0x06`/`0x03` exchanges in stock order. Check PMU health and
+`0x1373f4` after each stage. Only benchmark after the selector changes and
+SmolLM2 token IDs match stock.
 
 ## Isolated GTX 1070 runs on loom.local
 
@@ -79,8 +78,29 @@ stock sends it after its low operating point. The response does not establish
 that the stock prerequisites or order were satisfied. The PMGR_LOAD was
 removed from the normal Selkirk path after this run.
 
-The next unresolved stock stage before buffer registration consists of unit
-`0x0c` setup and high-priority PG unit `0x06`/`0x03` exchanges. Reproduce
-those and the stock low operating point before retrying PMGR_LOAD. Read both
-PMU health and selector after each request; a status-zero response alone did
-not predict the subsequent health of this PMU.
+Later diagnostics used the stock low clock point (278/1088/1088 MHz), stepped
+voltage down to 625 mV, sent the stock low PERF request with its short-reply
+control, then placed PMGR_LOAD before the high clock request. Low PERF,
+PMGR_LOAD, thermal policy, and the later high PERF all returned status zero.
+The Falcon remained running (`CPUCTL=0x40`), but `0x1373f4` remained `0x11`
+through the high point. Calling ordinary `Transport::execute` for the PERF
+request instead returned local `NOT_SUPPORTED (0x56)` because its control byte
+is `3`; `execute_short_reply` is the correct transport entry point.
+
+Stock unit `0x0c` SET has class `0`, a 0x410-byte group at surface offset
+`0x43a60`, and a following function `0x01` request with offset `0x38000` and
+length `0x3d0`. The stock host populated that 0x3d0-byte region before PMU
+startup; the bytes match across three starts (SHA-256
+`527a75b5514d0f38e9c2a4a8740a339998a116b3b43140990574b16cfb06d5e7`).
+A disposable Selkirk VM uploaded those captured bytes, sent the group
+(accepted), then sent function `0x01`, which returned firmware
+`INVALID_ARGUMENT (0x1f)`. The same result occurred before uploading the
+region. This leaves an unverified prerequisite or interpretation of that
+request; captured bytes alone do not complete unit `0x0c` initialization.
+
+The still-omitted high-priority stock sequence runs between unit `0x0c`
+function `0x01` and unit `0x04` buffer registration. Its command functions are
+unit `0x06`: `0x00`, `0x14`, `0x15`, `0x16`, `0x19`, `0x13`; unit `0x03`:
+`0x06`, `0x09`; unit `0x06`: `0x13`; unit `0x03`: `0x06`, `0x09`; unit `0x06`:
+`0x01`, `0x20`. The trace does not yet establish which of these is required
+for the memory selector transition.
