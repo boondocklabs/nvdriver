@@ -98,6 +98,15 @@ A disposable Selkirk VM uploaded those captured bytes, sent the group
 region. This leaves an unverified prerequisite or interpretation of that
 request; captured bytes alone do not complete unit `0x0c` initialization.
 
+Two further disposable 1070 runs ruled out simple command ordering around
+this rejection. Moving SEC2 bootstrap until after the board groups, as in the
+stock first-open trace, did not change the unit `0x0c` status. Moving unit
+`0x04` buffer registration until after unit `0x0c`, as stock does, also left
+the status at `0x1f`. This does not rule out the missing PG setup or a
+surface/firmware interpretation mismatch. QEMU's virtual PIC and LAPIC showed
+no in-service or pending LAPIC interrupt after the failure; the diagnostic
+console did not show an interrupt storm.
+
 The still-omitted high-priority stock sequence runs between unit `0x0c`
 function `0x01` and unit `0x04` buffer registration. Its command functions are
 unit `0x06`: `0x00`, `0x14`, `0x15`, `0x16`, `0x19`, `0x13`; unit `0x03`:
