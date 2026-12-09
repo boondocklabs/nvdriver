@@ -70,10 +70,15 @@ pub fn prepare_before_low_clock<S: RegisterIo>(io: &mut S) -> Result<(), NvStatu
 }
 
 pub fn replay_host_pretraining<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
-    for pair in STOCK_HOST_PRETRAINING.as_chunks::<8>().0 {
+    for (index, pair) in STOCK_HOST_PRETRAINING.as_chunks::<8>().0.iter().enumerate() {
         let register = crate::le::idx::u32(pair, 0);
         let value = crate::le::idx::u32(pair, 4);
         io.write32(register, value)?;
+        // The stock trace clears all four partition gates immediately after
+        // the six controller-profile writes at the start of this sweep.
+        if index == 5 {
+            clear_partition_gates(io)?;
+        }
     }
     Ok(())
 }
@@ -181,6 +186,67 @@ pub fn fbpa_low_mode<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
     set_fbpa_mode(io, FBPA_MODE_NORMAL, FBPA_MODE_LOW)
 }
 
+/// Stock writes these immediately after entering low FBPA mode and before
+/// changing the clock-control source for its first memory training sweep.
+pub fn prepare_low_training<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
+    io.write32(0x8b980, 0x0200_a043)?;
+    io.write32(0x8b900, 0x53ff_0000)
+}
+
+/// Stock clears all four partition gates after programming the low controller
+/// profile, before it starts the first memory training sweep.
+pub fn clear_partition_gates<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
+    for register in [0x625248, 0x625a48, 0x626248, 0x626a48] {
+        io.write32(register, 0)?;
+    }
+    Ok(())
+}
+
+/// Host controller writes after the first training sweep, before its PMU
+/// memory script. The stock trace contains this ordered seven-write suffix.
+pub fn start_memory_script<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
+    for (register, value) in [
+        (0x625260, 0xe1),
+        (0x62525c, 0x4000_00d7),
+        (0x62522c, 0xe000_0000),
+        (0x625a2c, 0),
+        (0x62622c, 0),
+        (0x626a2c, 0),
+        (0x625008, 2),
+    ] {
+        io.write32(register, value)?;
+    }
+    Ok(())
+}
+
+/// Stock releases the controller gate at the start of the next PMU phase.
+pub fn finish_memory_script<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
+    io.write32(0x625008, 0)
+}
+
+/// Stock switches this host-side phase immediately after the high-voltage
+/// request and before the high clock request.
+pub fn prepare_high_voltage<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
+    io.write32(0x8b980, 0x0200_a043)?;
+    io.write32(0x8b900, 0xabff_0000)
+}
+
+/// Six stock writes after the voltage read and before the intermediate
+/// controller profile. The two writes to 0x8c040 are separate transitions.
+pub fn prepare_intermediate_script<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
+    for (register, value) in [
+        (0x8b980, 0x0200_a043),
+        (0x8b8c0, 0x0064_0007),
+        (0x8c040, 0x8000_5800),
+        (0x8c040, 0x8000_5801),
+        (0x8b8c0, 0x0064_0003),
+        (0x8b980, 0x0200_a043),
+    ] {
+        io.write32(register, value)?;
+    }
+    Ok(())
+}
+
 /// Stock reissues the low FBPA mode after later clock and voltage requests.
 pub fn fbpa_repeat_low_mode<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
     set_fbpa_mode(io, FBPA_MODE_LOW, FBPA_MODE_LOW)
@@ -218,4 +284,62 @@ pub fn leave_training<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
     io.write32(SWITCH, 0x0202_0015)?;
     io.write32(SOURCE, 0x11)?;
     io.write32(SHADOW_MODE, 0x3000_0003)
+}
+
+/// Host portion of the stock GP104 voltage-to-P0 handoff after CLK function 5
+/// and before the first P0 memory script. The script sees the source and
+/// controller state established here.
+pub fn prepare_p0<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
+    for (register, value) in [
+        (0x8b980, 0x0200_a043),
+        (0x8b900, 0x53ff_0000),
+        (SHADOW_CONTROL, 0x8710_0001),
+        (SHADOW_MODE, 0x2000_0003),
+        (SOURCE, 1),
+        (SWITCH, 0x0202_0011),
+        (SWITCH, 0x0202_0010),
+        (SETTLE, 0xf000_0000),
+        (0xeb84, 0x0001_2801),
+        (SWITCH, 0x0202_0011),
+        (SWITCH, 0x0202_0015),
+        (SOURCE, 0x11),
+        (SHADOW_MODE, 0x3000_0003),
+    ] {
+        io.write32(register, value)?;
+    }
+    p0_controller(io)
+}
+
+/// The stock host repeats this controller setup between the two P0 scripts.
+pub fn repeat_p0_controller<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
+    io.write32(0x625008, 0)?;
+    for &(register, _, value) in &CONTROLLER_SETUP {
+        io.write32(register, value)?;
+    }
+    for register in [0x625248, 0x625a48, 0x626248, 0x626a48] {
+        io.write32(register, 0)?;
+    }
+    p0_controller(io)
+}
+
+fn p0_controller<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
+    for &(register, _, value) in &CONTROLLER_SETUP {
+        io.write32(register, value)?;
+    }
+    for register in [0x625248, 0x625a48, 0x626248, 0x626a48] {
+        io.write32(register, 0)?;
+    }
+    for (register, value) in [
+        (0x137300, 0x2000_0103),
+        (0x625260, 0xe1),
+        (0x62525c, 0x4000_00d7),
+        (0x62522c, 0xe000_0000),
+        (0x625a2c, 0),
+        (0x62622c, 0),
+        (0x626a2c, 0),
+        (0x625008, 2),
+    ] {
+        io.write32(register, value)?;
+    }
+    Ok(())
 }
