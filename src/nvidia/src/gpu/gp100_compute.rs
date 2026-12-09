@@ -12,6 +12,9 @@ use super::{
     registers::RegisterAccess,
 };
 
+mod telemetry;
+pub use telemetry::Firmware as TelemetryFirmware;
+
 const PMU: u32 = 0x10a000;
 const PMC_ENABLE: u32 = 0x200;
 const PMC_ENABLE_PMU: u32 = 1 << 13;
@@ -424,6 +427,8 @@ fn wait_graphics(io: &mut impl Io, register: u32, busy: u32) -> Result<(), i32> 
 
 struct Layout {
     wpr: u64,
+    region: u64,
+    surface: u64,
     code: u64,
     acr_instance: u64,
     instance: u64,
@@ -437,10 +442,22 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(wpr: u64) -> Self {
-        let code = wpr + REGION;
+    fn new(base: u64, telemetry: bool) -> Self {
+        let region = if telemetry {
+            u64::from(super::gp100_rtos::REGION_BYTES)
+        } else {
+            REGION
+        };
+        let wpr = if telemetry { base + region } else { base };
+        let code = wpr + region;
         let acr_instance = code + 0x10000;
-        let instance = acr_instance + 6 * PAGE;
+        let surface = acr_instance + if telemetry { 8 * PAGE } else { 6 * PAGE };
+        let instance = surface
+            + if telemetry {
+                u64::from(super::gp107_pmu_init::SURFACE_BYTES).next_multiple_of(PAGE)
+            } else {
+                0
+            };
         let data = instance + GRAPHICS_TABLE_BYTES;
         let runlist = data + MAPPED;
         let bar1 = runlist + PAGE;
@@ -449,6 +466,8 @@ impl Layout {
         let userd = mmu_read + MMU_BYTES;
         Self {
             wpr,
+            region,
+            surface,
             code,
             acr_instance,
             instance,
@@ -465,9 +484,26 @@ impl Layout {
 
 /// The proven GP100 runtime places its WPR in the last 128 MiB of usable HBM.
 pub fn scratch_range(bytes: u64) -> Option<(u64, u64)> {
-    let wpr = bytes.checked_sub(128 << 20)?;
-    let layout = Layout::new(wpr);
-    (wpr % REGION == 0 && layout.end <= bytes).then_some((wpr, layout.end - wpr))
+    scratch_layout(bytes, false).map(|(base, layout)| (base, layout.end - base))
+}
+
+fn scratch_layout(bytes: u64, telemetry: bool) -> Option<(u64, Layout)> {
+    let base = bytes.checked_sub(128 << 20)?;
+    let layout = Layout::new(base, telemetry);
+    (base % layout.region == 0 && layout.end <= bytes).then_some((base, layout))
+}
+
+pub fn telemetry_scratch_range(
+    bytes: u64,
+    firmware: &TelemetryFirmware<'_>,
+) -> Option<(u64, u64, usize)> {
+    let (base, layout) = scratch_layout(bytes, true)?;
+    let length = layout.end - base;
+    let storage = length as usize
+        + layout.region as usize
+        + telemetry::RECORD_STORAGE
+        + telemetry::extra_work(firmware)?;
+    Some((base, length, storage))
 }
 
 fn write_bytes(io: &mut impl Io, address: u64, bytes: &[u8]) -> Result<(), i32> {
@@ -893,15 +929,40 @@ pub fn probe_with<I: Io>(
     storage: &mut [u8],
     service: impl FnOnce(&mut I, &mut ResidentChannel<'_>) -> Result<(), i32>,
 ) -> Result<u32, i32> {
-    let (base, length) = scratch_range(bytes).ok_or(-22)?;
-    let l = Layout::new(base);
-    if length as usize + REGION as usize > storage.len()
-        || !pascal_gr_init::validate(firmware.noncontext)
-    {
+    probe_inner(io, bytes, firmware, storage, None, service)
+}
+
+/// Run the policy-free PMU probe and retire the runtime after three samples.
+pub fn probe_telemetry<I: Io>(
+    io: &mut I,
+    bytes: u64,
+    firmware: Firmware<'_>,
+    power: TelemetryFirmware<'_>,
+    storage: &mut [u8],
+) -> Result<u32, i32> {
+    probe_inner(io, bytes, firmware, storage, Some(power), |_, _| Ok(()))
+}
+
+fn probe_inner<I: Io>(
+    io: &mut I,
+    bytes: u64,
+    firmware: Firmware<'_>,
+    storage: &mut [u8],
+    power: Option<TelemetryFirmware<'_>>,
+    service: impl FnOnce(&mut I, &mut ResidentChannel<'_>) -> Result<(), i32>,
+) -> Result<u32, i32> {
+    let (base, l) = scratch_layout(bytes, power.is_some()).ok_or(-22)?;
+    let length = (l.end - base) as usize;
+    let need = if let Some(power) = &power {
+        telemetry_scratch_range(bytes, power).ok_or(-22)?.2
+    } else {
+        length + l.region as usize
+    };
+    if need > storage.len() || !pascal_gr_init::validate(firmware.noncontext) {
         return Err(-22);
     }
-    let (backup, work) = storage.split_at_mut(length as usize);
-    let work = &mut work[..REGION as usize];
+    let (backup, work) = storage.split_at_mut(length);
+    let (work, extra) = work.split_at_mut(l.region as usize);
     let acr = AcrFirmware::parse(firmware.load, firmware.boot).map_err(|_| -22)?;
     let unload = AcrFirmware::parse(firmware.unload, firmware.boot).map_err(|_| -22)?;
     if acr.image_size() > 0x10000 || unload.image_size() > 0x10000 {
@@ -958,20 +1019,30 @@ pub fn probe_with<I: Io>(
     }
     let mut acr_started = false;
     let mut channel = false;
+    let mut pmu = None;
     let result = (|| {
         io.note(1, id);
         for address in (base..l.end).step_by(4) {
             io.write_vram(address, 0)?;
         }
-        gm200_wpr::compose(firmware.fecs, firmware.gpccs, l.wpr, work).map_err(|_| -22)?;
-        write_bytes(io, l.wpr, work)?;
-        acr.prepare_load_gm200(l.wpr, REGION as u32, debug, &mut work[..acr.image_size()])
-            .map_err(|_| -22)?;
-        write_bytes(io, l.code, &work[..acr.image_size()])?;
-        let table = &mut work[..6 * PAGE as usize];
-        table.fill(0);
-        instance_image(l.acr_instance, l.code, CODE_VA, 0x10000, 0, table)?;
-        write_bytes(io, l.acr_instance, table)?;
+        let (records, bootvec) = if let Some(power) = &power {
+            let (records, scratch) = extra.split_at_mut(telemetry::RECORD_STORAGE);
+            let records = records.as_mut_array().ok_or(-22)?;
+            let bootvec =
+                telemetry::compose(io, &l, power, firmware.boot, debug, records, work, scratch)?;
+            (Some(&*records), bootvec)
+        } else {
+            gm200_wpr::compose(firmware.fecs, firmware.gpccs, l.wpr, work).map_err(|_| -22)?;
+            write_bytes(io, l.wpr, work)?;
+            acr.prepare_load_gm200(l.wpr, REGION as u32, debug, &mut work[..acr.image_size()])
+                .map_err(|_| -22)?;
+            write_bytes(io, l.code, &work[..acr.image_size()])?;
+            let table = &mut work[..6 * PAGE as usize];
+            table.fill(0);
+            instance_image(l.acr_instance, l.code, CODE_VA, 0x10000, 0, table)?;
+            write_bytes(io, l.acr_instance, table)?;
+            (None, 0)
+        };
         flush(io)?;
         reset_pmu(io)?;
         bind_pmu_instance(io, l.acr_instance)?;
@@ -992,38 +1063,62 @@ pub fn probe_with<I: Io>(
         io.note(3, 0);
         pascal_gr_init::initialize(io, firmware.noncontext, &Profile, -22)?;
         io.note(4, 0);
+        let firmware_acr = if let Some(records) = records {
+            pmu = Some(telemetry::Session::arm(io)?);
+            io.note(0x7312, 0);
+            telemetry::acr(records, firmware.boot)?
+        } else {
+            acr
+        };
         acr_started = true;
-        boot_acr(io, &l, &acr)?;
+        boot_acr(&mut telemetry::guard(io, pmu.as_ref()), &l, &firmware_acr)?;
         let (lo, hi) = wpr_bounds(io)?[0];
-        if lo != l.wpr || hi + 0x20000 != l.wpr + REGION {
+        if power.is_some() {
+            io.note(0x7313, (lo >> 16) as u32);
+            io.note(0x7313, (hi >> 16) as u32);
+        }
+        if lo != l.wpr || hi + 0x20000 != l.wpr + l.region {
             return Err(-5);
         }
         io.note(5, 0);
-        let main = start_graphics_falcons(io)?;
-        if !(0x1000..=0x160000).contains(&main) || main % 4 != 0 {
-            return Err(-22);
+        if let Some(pmu) = &mut pmu {
+            pmu.start(io, &l, bootvec)?;
+            io.note(0x7300, 0);
         }
-        io.note(6, main as u32);
-        flush(io)?;
-        reset_context_switch(io)?;
-        io.write_reg(0x40802c, 1)?;
-        let instance = inst_block_word_vidmem(l.instance);
-        context_method(io, 3, instance, 0x10, 0x20)?;
-        io.write_vram(l.data + 0x1c, 1)?;
-        firmware
-            .context
-            .program(io, GRAPHICS_VA + GOLDEN, wait_graphics, |_, _| {})?;
-        context_method(io, 9, instance, 1, 2)?;
-        masked_write(io, FECS + 0xb00, 0x80000000, 0)?;
-        if io.read_vram(l.data + PREFIX + 0x100)? == 0
-            && io.read_vram(l.data + PREFIX + 0x104)? == 0
-            && !(0..main as u64)
-                .step_by(4)
-                .any(|offset| io.read_vram(l.data + PREFIX + offset).is_ok_and(|v| v != 0))
-        {
-            return Err(-5);
+        let main = {
+            let io = &mut telemetry::guard(io, pmu.as_ref());
+            let main = start_graphics_falcons(io)?;
+            if !(0x1000..=0x160000).contains(&main) || main % 4 != 0 {
+                return Err(-22);
+            }
+            io.note(6, main as u32);
+            flush(io)?;
+            reset_context_switch(io)?;
+            io.write_reg(0x40802c, 1)?;
+            let instance = inst_block_word_vidmem(l.instance);
+            context_method(io, 3, instance, 0x10, 0x20)?;
+            io.write_vram(l.data + 0x1c, 1)?;
+            firmware
+                .context
+                .program(io, GRAPHICS_VA + GOLDEN, wait_graphics, |_, _| {})?;
+            context_method(io, 9, instance, 1, 2)?;
+            masked_write(io, FECS + 0xb00, 0x80000000, 0)?;
+            if io.read_vram(l.data + PREFIX + 0x100)? == 0
+                && io.read_vram(l.data + PREFIX + 0x104)? == 0
+                && !(0..main as u64)
+                    .step_by(4)
+                    .any(|offset| io.read_vram(l.data + PREFIX + offset).is_ok_and(|v| v != 0))
+            {
+                return Err(-5);
+            }
+            io.note(7, 0);
+            main
+        };
+        if let (Some(session), Some(power)) = (&mut pmu, &power) {
+            session.sample(io, &l, power)?;
+            session.stop(io)?;
+            pmu = None;
         }
-        io.note(7, 0);
         let output = run_smoke(io, &l, id, chid, main, firmware.shader)?;
         service(
             io,
@@ -1038,6 +1133,9 @@ pub fn probe_with<I: Io>(
     })();
     // Detach queues and stop GR before restoring the backing pages.
     io.note(8, result.unwrap_or_else(|e| e as u32));
+    if let Some(pmu) = &mut pmu {
+        pmu.stop(io)?;
+    }
     if channel {
         detach(io, &l, id, chid)?;
     }
