@@ -253,3 +253,30 @@ register `0x1373f4` seven times with encoded values from `0x00010011` through
 clock. This proves that the short request is accompanied by a separate script
 write at surface offset `0x206f60`; the next Selkirk diagnostic must stage the
 captured script there before posting the request.
+
+## Staged sequences and PLL halt
+
+Staging the 728-byte sequence at PMU surface offset `0x206f60` before the
+short unit-2 request advances the Selkirk GP104 memory selector from `0x11`
+to `0x111`. The PMU remains running and the CUDA smoke completes. This
+isolates the missing staging write as the cause of the earlier unit-2 halt.
+
+The stock trace has four more staged unit-2 sequences in the initial P0
+transition. Their captured bytes, in request order, are:
+
+| Fixture | Request length word | SHA-256 |
+| --- | ---: | --- |
+| `gp104-stock-sequence-2cc-intermediate.bin` | `0x2cc` | `398c508f689db6cd8309c19b14c3e19298afdcc389a5dc2e4150fd0f152975e5` |
+| `gp104-stock-sequence-4c4-pll.bin` | `0x4c4` | `98e7e3948098b72f44ba2527acbabd32c39850a40499a512487506b82b322455` |
+| `gp104-stock-sequence-41c-p0.bin` | `0x41c` | `7ed4dd49795b06905a9f13410a832e1581b5bf5117252ae0cf656e2a0dd65b97` |
+| `gp104-stock-sequence-2cc-p0.bin` | `0x2cc` | `045f0810aa65ef768a31c70f1b4fe6d8fecca909fc170d43e056b8fb5edb80cd` |
+
+The first 716-byte intermediate sequence completes on Selkirk. The 1220-byte
+PLL sequence changes selector `0x111` to `0x12`, then the PMU halts
+asynchronously. A capture at the halt shows CPUCTL `0x50`, PC `0xa9f`, SP
+`0x290c`, EXCI `0x0102e472`, and zero external and BAR0 error status.
+The console shows four unit-`0x13` events across the run; it does not show an
+interrupt storm. The `0x851` IRQ status sampled after the halt contains the
+halt indication and does not identify its root cause. The final two P0
+sequences have not been attempted because the PLL sequence halts first.
+The VM was stopped and the host GPU remained on `vfio-pci`.
