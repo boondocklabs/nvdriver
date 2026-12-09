@@ -107,6 +107,12 @@ surface/firmware interpretation mismatch. QEMU's virtual PIC and LAPIC showed
 no in-service or pending LAPIC interrupt after the failure; the diagnostic
 console did not show an interrupt storm.
 
+A third run read back all 0x3d0 captured bytes from Selkirk's mapped PMU
+super surface immediately before function `0x01`; every byte matched the
+source, yet firmware again returned `0x1f`. This rules out a lost host upload
+or a simple overwrite of that region before the command. It does not prove
+the command interprets the offset as that surface member.
+
 The still-omitted high-priority stock sequence runs between unit `0x0c`
 function `0x01` and unit `0x04` buffer registration. Its command functions are
 unit `0x06`: `0x00`, `0x14`, `0x15`, `0x16`, `0x19`, `0x13`; unit `0x03`:
