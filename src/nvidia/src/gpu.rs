@@ -86,6 +86,8 @@ pub mod gp100_cold_fb;
 pub mod gp100_cold_post;
 pub mod gp100_fallback;
 pub mod gp100_gating;
+pub mod gp100_gr;
+pub mod gp100_compute;
 pub mod gp100_guard;
 pub mod gp100_halt;
 pub mod gp100_idle;
