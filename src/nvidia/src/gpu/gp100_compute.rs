@@ -371,7 +371,8 @@ const LOCAL_PER_SM: u64 = 0x40000;
 const MAPPED: u64 = LOCAL + 60 * LOCAL_PER_SM;
 const GRAPHICS_LEAVES: u64 = MAPPED.div_ceil(0x200000);
 const GRAPHICS_TABLE_BYTES: u64 = (5 + GRAPHICS_LEAVES) * PAGE;
-const USERD_VA: u64 = 0x1fdf0000;
+const USERD_VA: u64 = 0x0fdf0000;
+const EXTRA_TABLES: u64 = 128;
 const USERD_BYTES: u64 = 4096 * 0x200;
 const MMU_BYTES: u64 = 0x20000;
 const OUTPUT: u64 = 0x41000;
@@ -457,7 +458,7 @@ impl Layout {
             mmu_write,
             mmu_read,
             userd,
-            end: userd + USERD_BYTES,
+            end: userd + USERD_BYTES + EXTRA_TABLES * PAGE,
         }
     }
 }
@@ -767,6 +768,111 @@ fn smoke_state(io: &mut impl Io, l: &Layout, userd: u64) -> Result<(), i32> {
     Ok(())
 }
 
+/// A borrowed running channel. Extra mappings and the GPFIFO remain owned by
+/// the compute transaction and are retired before its HBM scratch is restored.
+pub struct ResidentChannel<'a> {
+    layout: &'a Layout,
+    chid: u32,
+    put: u32,
+    tables: u64,
+}
+
+impl ResidentChannel<'_> {
+    pub const COMPLETION_OFFSET: u64 = OUTPUT + 8;
+    pub const COMPLETION_VA: u64 = GRAPHICS_VA + Self::COMPLETION_OFFSET;
+    pub const LOCAL_VA: u64 = GRAPHICS_VA + LOCAL;
+    pub const LOCAL_BYTES_PER_SM: u32 = LOCAL_PER_SM as u32;
+
+    /// Map a disjoint, contiguous HBM range into the existing GP100 VMM.
+    /// The caller must own the physical range for the lifetime of this channel.
+    pub fn map_vram(
+        &mut self,
+        io: &mut impl Io,
+        va: u64,
+        physical: u64,
+        bytes: u64,
+    ) -> Result<(), i32> {
+        const LEAF_BYTES: u64 = 2 << 20;
+        if va < GRAPHICS_VA + MAPPED
+            || va % LEAF_BYTES != 0
+            || physical % PAGE != 0
+            || bytes == 0
+            || bytes % PAGE != 0
+            || va.checked_add(bytes).is_none_or(|end| end > 512 << 20)
+            || physical.checked_add(bytes).is_none_or(|end| end > 1 << 40)
+        {
+            return Err(-22);
+        }
+        let leaves = bytes.div_ceil(LEAF_BYTES);
+        if self.tables + leaves > EXTRA_TABLES {
+            return Err(-28);
+        }
+        for leaf in 0..leaves {
+            let slot = self.layout.instance + 4 * PAGE + (va / LEAF_BYTES + leaf) * 16;
+            if io.read_vram(slot)? != 0 || io.read_vram(slot + 8)? != 0 {
+                return Err(-16);
+            }
+        }
+        let table_base = self.layout.userd + USERD_BYTES + self.tables * PAGE;
+        for leaf in 0..leaves {
+            let table = table_base + leaf * PAGE;
+            let slot = self.layout.instance + 4 * PAGE + (va / LEAF_BYTES + leaf) * 16 + 8;
+            let pointer = (table >> 4) | 2;
+            for offset in (0..(bytes - leaf * LEAF_BYTES).min(LEAF_BYTES)).step_by(PAGE as usize) {
+                let pte = ((physical + leaf * LEAF_BYTES + offset) >> 4) | 1;
+                let address = table + offset / PAGE * 8;
+                io.write_vram(address, pte as u32)?;
+                io.write_vram(address + 4, (pte >> 32) as u32)?;
+            }
+            io.write_vram(slot, pointer as u32)?;
+            io.write_vram(slot + 4, (pointer >> 32) as u32)?;
+        }
+        self.tables += leaves;
+        flush(io)?;
+        invalidate_context_table(io, self.layout.instance + PAGE, false)
+    }
+
+    pub fn stage_replay(
+        &mut self,
+        io: &mut impl Io,
+        entries: &[u64],
+        lane: u32,
+    ) -> Result<(u64, u32), i32> {
+        if entries.is_empty() || entries.len() > 4 || lane >= 4 {
+            return Err(-22);
+        }
+        let completion = self.layout.data + Self::COMPLETION_OFFSET + u64::from(lane) * 4;
+        io.write_vram(completion, 0)?;
+        for &entry in entries {
+            let slot = self.layout.data + RING + u64::from(self.put) * 8;
+            io.write_vram(slot, entry as u32)?;
+            io.write_vram(slot + 4, (entry >> 32) as u32)?;
+            self.put = (self.put + 1) % 1024;
+        }
+        flush(io)?;
+        Ok((USERD_VA + u64::from(self.chid) * 0x200 + 0x8c, self.put))
+    }
+
+    pub fn wait_replay(&self, io: &mut impl Io, lane: u32, marker: u32) -> Result<(), i32> {
+        if lane >= 4 {
+            return Err(-22);
+        }
+        let completion = self.layout.data + Self::COMPLETION_OFFSET + u64::from(lane) * 4;
+        let start = io.monotonic_ns();
+        loop {
+            if io.read_vram(completion)? == marker {
+                return Ok(());
+            }
+            if io.read_reg(0x400100)? != 0 || io.read_reg(0x259c)? != 0 {
+                return Err(-5);
+            }
+            if io.monotonic_ns().wrapping_sub(start) >= 2_000_000_000 {
+                return Err(-110);
+            }
+        }
+    }
+}
+
 /// Run a single diagnostic on an exclusive P100. No system-memory BAR or bus mastering
 /// is needed: all GPU addresses, including page tables, refer to the reserved HBM range.
 /// The caller supplies a CPU-only backup and workspace, and keeps the device leased
@@ -776,6 +882,16 @@ pub fn probe<I: Io>(
     bytes: u64,
     firmware: Firmware<'_>,
     storage: &mut [u8],
+) -> Result<u32, i32> {
+    probe_with(io, bytes, firmware, storage, |_, _| Ok(()))
+}
+
+pub fn probe_with<I: Io>(
+    io: &mut I,
+    bytes: u64,
+    firmware: Firmware<'_>,
+    storage: &mut [u8],
+    service: impl FnOnce(&mut I, &mut ResidentChannel<'_>) -> Result<(), i32>,
 ) -> Result<u32, i32> {
     let (base, length) = scratch_range(bytes).ok_or(-22)?;
     let l = Layout::new(base);
@@ -908,7 +1024,17 @@ pub fn probe<I: Io>(
             return Err(-5);
         }
         io.note(7, 0);
-        run_smoke(io, &l, id, chid, main, firmware.shader)
+        let output = run_smoke(io, &l, id, chid, main, firmware.shader)?;
+        service(
+            io,
+            &mut ResidentChannel {
+                layout: &l,
+                chid,
+                put: 1,
+                tables: 0,
+            },
+        )?;
+        Ok(output)
     })();
     // Detach queues and stop GR before restoring the backing pages.
     io.note(8, result.unwrap_or_else(|e| e as u32));
