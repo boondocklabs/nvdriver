@@ -95,7 +95,16 @@ fn transition<S: RegisterIo>(io: &mut S, from: u32, to: u32) -> Result<(), NvSta
 }
 
 pub fn enter_training<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
-    if io.read32(SHADOW_MODE)? != 0x2000_0000
+    enter_training_from(io, 0x2000_0000)
+}
+
+/// The later stock memory pass starts from the mode left by the P0 handoff.
+pub fn enter_repeat_training<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
+    enter_training_from(io, 0x3000_0003)
+}
+
+fn enter_training_from<S: RegisterIo>(io: &mut S, mode: u32) -> Result<(), NvStatus> {
+    if io.read32(SHADOW_MODE)? != mode
         || io.read32(SHADOW_CONTROL)? != 0x8710_0001
         || io.read32(CONTROL)? != NORMAL
     {
@@ -267,6 +276,17 @@ pub fn prepare_fabric_dividers<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus
     }
     for &register in &FABRIC_DIVIDERS {
         io.write32(register, FABRIC_DIVIDER_TRAINING)?;
+        if io.read32(register)? != FABRIC_DIVIDER_TRAINING {
+            return Err(INVALID_STATE);
+        }
+    }
+    Ok(())
+}
+
+/// The later low-clock pass observes dividers left in training mode by the
+/// first pass; the stock host reads them without programming them again.
+pub fn confirm_repeat_fabric_dividers<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
+    for &register in &FABRIC_DIVIDERS {
         if io.read32(register)? != FABRIC_DIVIDER_TRAINING {
             return Err(INVALID_STATE);
         }
