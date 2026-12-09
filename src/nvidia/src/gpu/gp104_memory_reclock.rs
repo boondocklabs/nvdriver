@@ -17,6 +17,9 @@ pub const SOURCE: u32 = 0xe8c0;
 pub const SWITCH: u32 = 0xeb80;
 pub const GATE: u32 = 0xe9a0;
 pub const SETTLE: u32 = 0xeb90;
+pub const FABRIC_DIVIDERS: [u32; 2] = [0x1371d0, 0x1371d8];
+pub const FABRIC_DIVIDER_LOW: u32 = 0x8710_0001;
+pub const FABRIC_DIVIDER_TRAINING: u32 = 0x8710_0202;
 pub const CONTROLLER_SETUP: [(u32, u32, u32); 6] = [
     (0x9a0468, 0x39c4_0040, 0x39c0_1005),
     (0x9a0420, 0x143, 0x142),
@@ -73,6 +76,23 @@ pub fn prepare_controller<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
     for &(register, _, after) in &CONTROLLER_SETUP {
         io.write32(register, after)?;
         if io.read32(register)? != after {
+            return Err(INVALID_STATE);
+        }
+    }
+    Ok(())
+}
+
+/// Stock programs both fabric dividers after its clock SET request and before
+/// the high-memory PMU sequence on this GP104 card.
+pub fn prepare_fabric_dividers<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
+    for &register in &FABRIC_DIVIDERS {
+        if io.read32(register)? != FABRIC_DIVIDER_LOW {
+            return Err(INVALID_STATE);
+        }
+    }
+    for &register in &FABRIC_DIVIDERS {
+        io.write32(register, FABRIC_DIVIDER_TRAINING)?;
+        if io.read32(register)? != FABRIC_DIVIDER_TRAINING {
             return Err(INVALID_STATE);
         }
     }

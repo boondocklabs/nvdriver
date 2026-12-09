@@ -383,3 +383,36 @@ left the PLL script failing with four `0xa` statuses. The block capture was
 This test fixture remained outside the repository because replay did not
 establish it as a working bringup requirement. The VM was stopped; host GPU
 ownership returned to `vfio-pci`.
+
+## Live stock clock snapshot and fabric-divider check, 2026-12-08
+
+A fresh stock-driver VM reached P0 at NVML 4006 MHz memory and 1506 MHz
+graphics. Its read-only BAR0 sampler captured selector `0x111` at the
+intermediate-script marker `0x100778=0x82000433`. The captured clock
+registers matched Selkirk's pre-PLL snapshot except for `0x1371d0` and
+`0x1371d8`: stock read `0x87100202`, Selkirk `0x87100001`. The fresh
+stock MMIO trace has the corresponding host writes at 23.417054 and
+23.417058 seconds. Stock `0x1371d4` and Selkirk `0x1371d4` both read
+`0x01100000`.
+
+The stock sampler saw VID duty `0x57` at the intermediate marker and after
+the successful selector-`0x12` transition. This differs from the earlier
+stock sample that saw `0x58` before PLL, so `0x58` is not a proven fixed
+precondition. Selkirk was tested at both duties. A guarded diagnostic wrote
+the two stock fabric-divider values after the high clock SET request.
+Both read back `0x87100202`; the 1220-byte PLL script still changed
+selector to `0x12`, produced `0xa` on all four FBPA status registers, and
+halted at PC `0xa9f`. A second run without the extra 850000-uV request
+matched stock's live `0x57` and failed in the same way.
+
+The expanded pre-PLL snapshot found `0xe8c0=0` in stock and `0xe8c0=1`
+in Selkirk. The Selkirk value was already `1` after the low memory sequence
+and stayed `1` through PLL. A guarded direct zero write immediately before
+PLL did not hold zero. The stock trace writes zero to `0xe8c0` before the
+first staged memory sequence and does not write it again until after PLL.
+One combined Selkirk run replayed the full 1,510-write host pretraining
+block, used the stock fabric dividers, and kept VID duty `0x57`; `0xe8c0`
+remained `1`, and all four FBPA status registers still became `0xa`.
+This isolates a clock/source state difference that copied host writes alone
+have not resolved. All disposable VMs were stopped, with the host GPU back
+under `vfio-pci`.
