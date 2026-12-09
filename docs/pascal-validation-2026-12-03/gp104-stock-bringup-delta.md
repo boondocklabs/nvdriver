@@ -9,8 +9,11 @@ failure.
 ## Observed clock transition
 
 Stock register `0x1373f4` stays `0x11` through PMU startup, changes to `0x111`
-after its first low PERF request (unit `0x13`, function `0x0a`, memory target
-405000 kHz), and later to `0x1111` for P0 (4004000 kHz target). Stock NVML
+at about 23.4389 s, and later to `0x1111` for P0 (4004000 kHz target). The
+first transition follows the low PERF request (unit `0x13`, function `0x0a`,
+memory target 405000 kHz), PMGR load, thermal policy, voltage target, and a
+unit `0x0d` function `0x0b` high clock request. It precedes the high PERF
+request. Stock NVML
 reports about 4006 MHz at P0. Selkirk remains `0x11` after a status-zero PERF
 reply. A 10 ms sampler saw no transient transition. The stock and Selkirk
 values of thirteen clock registers, including `0x137270` and `0x1373f4`,
@@ -48,17 +51,17 @@ diagnostic replay now sends it. Earlier isolated PMGR/PERFMON probes ended in
 absent.
 
 Stock also makes repeated unit `0x0c` function `0x02` calls, ACR calls, and a
-low operating-point voltage/clock request before the first PERF request. The
-first stock memory selector transition occurs only after that low point and
-the subsequent PERF request, not after its P0 request. A status-zero PERF
-reply is insufficient evidence that memory reclocking happened.
+low operating-point voltage/clock request before the first PERF request. A
+status-zero PERF reply is insufficient evidence that memory reclocking
+happened.
 
 ## Next discriminating experiment
 
-Decode the unit `0x0c` function `0x01` preconditions and replay the high
-priority PG unit `0x06`/`0x03` exchanges in stock order. Check PMU health and
-`0x1373f4` after each stage. Only benchmark after the selector changes and
-SmolLM2 token IDs match stock.
+Determine why unit `0x0c` function `0x01` returns `INVALID_ARGUMENT` despite
+the captured surface bytes, and compare the exact voltage and unit `0x0d`
+function `0x0b` clock request sequence immediately before the first stock
+transition. Check PMU health and `0x1373f4` after each stage. Only benchmark
+after the selector changes and SmolLM2 token IDs match stock.
 
 ## Isolated GTX 1070 runs on loom.local
 
@@ -113,9 +116,38 @@ source, yet firmware again returned `0x1f`. This rules out a lost host upload
 or a simple overwrite of that region before the command. It does not prove
 the command interprets the offset as that surface member.
 
-The still-omitted high-priority stock sequence runs between unit `0x0c`
+The stock high-priority sequence between unit `0x0c`
 function `0x01` and unit `0x04` buffer registration. Its command functions are
 unit `0x06`: `0x00`, `0x14`, `0x15`, `0x16`, `0x19`, `0x13`; unit `0x03`:
 `0x06`, `0x09`; unit `0x06`: `0x13`; unit `0x03`: `0x06`, `0x09`; unit `0x06`:
-`0x01`, `0x20`. The trace does not yet establish which of these is required
-for the memory selector transition.
+`0x01`, `0x20`. A later diagnostic replayed all thirteen requests and did not
+change the selector.
+
+## Later request replay and PMU message service
+
+A disposable Selkirk run replayed all thirteen high-priority PG requests in
+the preceding sequence, then the stock PERFMON init/config, PMGR GPIO setup,
+ten unit `0x0c` queries, two low PERFMON requests, six later high-priority PG
+requests, PMGR load, thermal policy, and the post-PMGR clock setup. The PMU
+accepted these requests and graphics bootstrap completed, but `0x1373f4`
+remained `0x11`. Uploading 24 KiB of stock super-surface data around the
+0x3d0-byte region also did not change the unit `0x0c` function `0x01`
+`INVALID_ARGUMENT (0x1f)` result. That request remains unreproduced.
+
+The first diagnostic left PMU IRQSTAT bit `0x40` pending and messages in the
+queue while it passively waited after PMGR. Running `pmu_irq_service::service`
+drained the messages (head equalled tail), cleared the pending interrupt, and
+left CPUCTL `0x40`, yet the selector stayed `0x11`. QEMU's LAPIC showed no
+pending or in-service host interrupt in the earlier failure. There is no
+evidence of a host interrupt storm; a pending PMU message interrupt was a
+real service omission in the diagnostic adapter.
+
+The diagnostic also observed a PERFMON event `(0x11, 1)` and repeated PERF
+events `(0x13, 0)`. The current adapter acknowledges these without executing
+the stock callback. The stock `_nv050826rm` PERF callback calls
+`_nv015017rm`, which processes sample data and can invoke a further Perf
+routine. However, parsing the stock PMU message queue found the first
+`(0x13, 0)` event at 23.508796 s, after the first selector transition at
+about 23.4389 s. This callback cannot explain that first transition. The
+stock messages between PMGR load and the transition are ordinary replies,
+including those to the voltage and high clock requests.
