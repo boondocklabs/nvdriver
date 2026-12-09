@@ -323,12 +323,26 @@ pub fn repeat_p0_controller<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
 }
 
 /// Stock host writes after the second P0 memory script and before the next
-/// voltage request. Preserve the two transitions through 0x8c040 in order.
+/// voltage request. The intermediate controller profile is bracketed by two
+/// writes of the low profile in the stock MMIO trace.
 pub fn finish_p0<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
     io.write32(0x625008, 0)?;
     repeat_low_controller(io)?;
+    for (register, value) in [
+        (0x9a0468, 0x39c2_7027),
+        (0x9a0420, 0x142),
+        (0x9a0400, 0x1700),
+        (0x9a0410, 0x3001_8507),
+        (0x9a0440, 0x22e8_4f40),
+        (0x9a0444, 0x0466_883f),
+    ] {
+        io.write32(register, value)?;
+    }
     clear_partition_gates(io)?;
-    prepare_intermediate_script(io)
+    repeat_low_controller(io)?;
+    clear_partition_gates(io)?;
+    clock_branch_ready(io)?;
+    start_memory_script(io)
 }
 
 fn p0_controller<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
