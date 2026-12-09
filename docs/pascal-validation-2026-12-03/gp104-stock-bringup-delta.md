@@ -455,3 +455,10 @@ selector, `0x132000`, `0x132004`, `0x132010`, `0x132020`, `0x132024`,
 reported 4006 MHz memory and 1506 MHz graphics. Selkirk's `0x9a0050`
 remained `0xff1010fd` versus stock's `0xff1004fd`. Selkirk telemetry does
 not yet report an independently measured effective memory rate.
+
+The integrated adapter was rebuilt against this pure-rust change and run in
+a fresh VM. It again reached `0x1111` with zero FBPA status and decoded eight
+tokens in two doorbells at 87.93 tokens/s; its eighth ID was again `2`.
+After the replay, the host GTX 1070 MSI counter stayed at 8,864 across a
+three-second idle window. There was no continuing interrupt storm. The VM
+was stopped and the host card remained bound to `vfio-pci`.
