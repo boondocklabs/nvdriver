@@ -165,3 +165,21 @@ returned success and GPU compute completed, but selector `0x1373f4` stayed
 `0x11` after the clock RPC and after high PERF. Its effective memory clock
 has therefore not been verified to scale, and no SmolLM2 benchmark is valid
 yet.
+
+## Request allocation sizes
+
+The stock command heap header gives 84 bytes for the unit `0x04` buffer
+registration at 22.978567 s and 232 bytes for both unit `0x13` function
+`0x0a` PERF requests. With the transport's allocation formula
+`(request_len + 0x17) & !3`, these correspond to aligned request lengths
+0x40 and 0xd4. The Selkirk diagnostic previously sent both as 0x240-byte
+requests. Its latest disposable run used the stock-sized requests, the
+corrected unit `0x0c` image registration, and the stock voltage/clock order.
+All were accepted and GPU compute still completed, but the selector stayed
+`0x11` at the low point, after the high clock RPC, and after high PERF.
+
+A post-task QMP snapshot showed PMU CPUCTL `0x40` (not halted), IRQSTAT
+`0x61`, external-error register `0x8402e324`, message head 14 and tail 15.
+These values were measured after Selkirk's failed cleanup, so they do not
+establish whether the external error preceded the reclock attempt. Sample
+them at the actual high clock RPC in a subsequent diagnostic.

@@ -12,7 +12,9 @@ pub const BUFFER_VA: u32 = 0x420_8000;
 pub const SECOND_VA: u32 = 0x420_a000;
 pub const BUFFER_BYTES: u32 = 0x19d0;
 pub const SECOND_BYTES: u32 = 0x1f5b0;
-pub const REQUEST_BYTES: usize = 0x240;
+// Stock command heap allocation is 84 bytes. With the transport's rounded
+// 0x17-byte overhead, this is the 0x40-byte request at 22.978567 s.
+pub const REQUEST_BYTES: usize = 0x40;
 
 pub fn register_request() -> [u8; REQUEST_BYTES] {
     let mut request = [0u8; REQUEST_BYTES];
