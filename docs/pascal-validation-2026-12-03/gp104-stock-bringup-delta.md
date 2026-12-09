@@ -184,6 +184,15 @@ These values were measured after Selkirk's failed cleanup, so they do not
 establish whether the external error preceded the reclock attempt. Sample
 them at the actual high clock RPC in a subsequent diagnostic.
 
+The next disposable VM sampled immediately before the high voltage RPC,
+after it, after the high clock RPC, and after the voltage readback. At all
+four points CPUCTL was `0x40`, IRQSTAT and the external-error register were
+zero, and message head equalled tail. Selector `0x1373f4` was `0x11` at
+every point. Thus the PMU was running without a pending interrupt or external
+error while it accepted the high clock request. The earlier post-task
+external-error snapshot reflects a later state and cannot explain the
+reclock failure.
+
 The stock trace also sends unit `0x0d` function `0x0a` with feature 3 and
 fields `(2, 4)` before the low PERF request, then `(2, 0)` immediately after
 it. The Selkirk diagnostic initially omitted both while sending the later
