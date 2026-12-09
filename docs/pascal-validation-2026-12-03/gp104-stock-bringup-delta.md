@@ -201,3 +201,24 @@ stock order, alongside the corrected image request and stock-sized PERF RPC.
 The requests were accepted and compute completed, but `0x1373f4` still
 remained `0x11` at the low and high points. These feature requests alone do
 not explain the missing memory reclock.
+
+## Callback-form unit 0x02 request
+
+Stock posts a high-priority unit `0x02`, function `0x00` request at
+23.411977 s, between its low-voltage function `0x05` and function `0x02`.
+The 0x20-byte request has control byte 1 and words `0x2d8`, `0x38` at offsets
+`0x18`, `0x1c`; the command heap header allocates 52 bytes at offset zero.
+The message queue returns a normal reply for its sequence at 23.413065 s.
+The original `_nv052461rm` posts control-1 requests only with a non-null
+callback. The shared transport now has a bounded request-and-reply entry
+point for diagnostics that posts the same wire form without running the host
+callback body.
+
+A disposable Selkirk VM sent the captured request between its final low
+voltage function `0x05` and function `0x02`. The PMU halted while processing
+it (CPUCTL `0x50`, halt IRQ `0x11`, no external error), so the request cannot
+yet be replayed safely as a standalone command. The visible request words
+and 52-byte command allocation match stock, but the command evidently also
+depends on state or data not staged by this diagnostic. The VM was stopped;
+the GTX 1070 remained bound to `vfio-pci`. This negative result does not
+establish that omitting unit `0x02` is what prevents memory reclocking.

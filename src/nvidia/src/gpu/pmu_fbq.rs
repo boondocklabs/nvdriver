@@ -369,6 +369,9 @@ pub struct Transport {
     pub interrupt_entry: Option<pmu_irq_service::Gate>,
     /// Set only by `execute_short_reply`; permits requests with control bit 1.
     short_allowed: bool,
+    /// Set only while a caller supplies a synchronous substitute for an
+    /// original callback-form request (control low bits 1).
+    callback_allowed: bool,
     /// The 16-byte reply header of the last reply that carried flag 2
     /// (`short_received` set by `receive`; cleared at each request).
     pub short_reply: [u8; 0x10],
@@ -409,6 +412,7 @@ impl Transport {
             detach_pending: false,
             interrupt_entry: None,
             short_allowed: false,
+            callback_allowed: false,
             short_reply: [0; 0x10],
             short_received: false,
             last_execute_published: false,
@@ -693,6 +697,7 @@ impl Transport {
         match request[0] & 3 {
             0 => {}
             2 | 3 if self.short_allowed => {}
+            1 if self.callback_allowed => {}
             1 => return Ok(NO_CALLBACK),
             _ => return Err(NOT_SUPPORTED),
         }
@@ -795,6 +800,25 @@ impl Transport {
         self.short_allowed = true;
         let result = self.execute_with_scratch(io, queue, request, scratch_bytes);
         self.short_allowed = false;
+        result
+    }
+
+    /// Post a callback-form request and wait for its ordinary reply. The
+    /// original host supplies a callback and continues asynchronously; this
+    /// bounded form is useful when the next operation begins after the reply
+    /// in the recorded trace. It does not execute the host callback body.
+    pub fn execute_callback_reply<S: Io>(
+        &mut self,
+        io: &mut S,
+        queue: Queue,
+        request: &mut [u8],
+    ) -> Result<NvStatus, NvStatus> {
+        if request.len() < 0x10 || request[0] & 3 != 1 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        self.callback_allowed = true;
+        let result = self.execute_with_scratch(io, queue, request, 0);
+        self.callback_allowed = false;
         result
     }
 

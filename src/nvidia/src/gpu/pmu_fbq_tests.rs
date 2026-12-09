@@ -380,9 +380,9 @@ fn flag_two_requests_take_the_short_reply() {
 #[test]
 fn gp104_perf_flag_three_uses_short_reply() {
     let (mut model, mut transport) = ready_with_memory(0x1000);
-    // Stock GP104 posts the PERF clock-change RPC in a full 0x240-byte
-    // buffer with both low control bits set.
-    let mut request = [0u8; 0x240];
+    // Stock GP104's command heap allocation is 232 bytes, matching a
+    // 0xd4-byte PERF request with both low control bits set.
+    let mut request = [0u8; 0xd4];
     request[0] = 3;
     request[1] = 0x13;
     request[2] = 0x0a;
@@ -399,6 +399,28 @@ fn gp104_perf_flag_three_uses_short_reply() {
     );
     assert_eq!(request[0x2c..0x30], 4_004_000u32.to_le_bytes());
     assert_eq!(transport.short_reply[5], 0);
+}
+
+#[test]
+fn gp104_callback_form_posts_and_consumes_ordinary_reply() {
+    let (mut model, mut transport) = ready();
+    model.registers.insert(HPQ_HEAD, 0);
+    model.reply_queue = (Queue::High, HPQ_HEAD);
+    let mut request = [0u8; 0x20];
+    request[0] = 1;
+    request[1] = 2;
+    request[0x18..0x1c].copy_from_slice(&0x2d8u32.to_le_bytes());
+    request[0x1c..0x20].copy_from_slice(&0x38u32.to_le_bytes());
+    // This is the reply form seen for the stock 23.411977 s command.
+    model.replies.push((1, 1, 1, 1, 0, 0, 4));
+    assert_eq!(
+        transport.execute_callback_reply(&mut model, Queue::High, &mut request),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(model.registers[&HPQ_HEAD], 1);
+    assert_eq!(model.registers[&MSGQ_TAIL], 2);
+    assert_eq!(request[4], 0);
+    assert_eq!(request[5], 0);
 }
 
 #[test]
