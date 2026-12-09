@@ -303,3 +303,37 @@ selector `0x1373f4 = 0x1111`, `0x9a082c = 0x00150000`,
 `0x9a0610/0x9a0614 = 0x30033e77`. These differ from Selkirk's halted
 intermediate state as expected for a completed P0 transition. The stock guest
 was stopped and the GTX 1070 remains bound to host `vfio-pci`.
+
+## Isolating the failed high-memory transition
+
+The 1220-byte stock script is a PMU SEQ program. It writes the memory
+controller, then waits for `(FBPA[0..3] + 0x974) & 0xf == 0` twice. A fast,
+read-only stock-guest BAR0 sampler saw all four registers at zero at selector
+`0x111`, at the intermediate-script marker `0x100778 = 0x82000433`, and at
+selector `0x12`. In Selkirk, all four were zero after the 716-byte
+intermediate script but became `0xa` in the 1220-byte script, with selector
+`0x12`; the Falcon then halted. Thus the status divergence starts inside
+the high-memory PLL script. The four registers are the Pascal per-FBPA
+status window; a community decoder calls their low two-bit fields memory
+training status, but that interpretation has not been independently verified
+on this GP104. The script's own zero wait condition and the stock/Selkirk
+comparison do not depend on that label.
+
+The stock guest's intermediate marker and Selkirk's post-intermediate read
+matched at `0x9a082c = 0x00150000`, `0x9a0830 = 0x00271091`,
+`0x9a0290 = 0x0410190c`, `0x9a0610 = 0x40033e77`,
+`0x9a0200 = 0x028f9800`, and `0x9a0978 = 0x887a3e0f`.
+Two other inputs differed: stock live VID period/duty was `0xa0/0x58`
+and register `0x137270` was `0x87100006`; Selkirk was `0xa0/0x57`
+and `0x87100003`. The stock high clock and voltage RPC payloads exactly
+match Selkirk's constructed bytes. Removing Selkirk's extra 625-to-812.5 mV
+manual ramp did not change the pre-PLL VID or clock-control difference.
+A bounded wait with PMU message service also left them unchanged.
+
+An isolated diagnostic used the PMU voltage API to reach the stock live VID
+`0xa0/0x58` before the PLL script. Clock control remained `0x87100003`;
+the script again produced `0xa` in all four status registers and halted the
+PMU. The one-step VID difference alone is therefore insufficient to explain
+the failure. The remaining concrete lead is the different clock-control
+state or an earlier setup dependency that produces it. The disposable VMs
+were stopped and the host card remained on `vfio-pci`.
