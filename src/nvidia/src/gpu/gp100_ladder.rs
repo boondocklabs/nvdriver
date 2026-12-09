@@ -46,6 +46,8 @@ pub struct Rung {
     pub clocks: [u32; 4],
     pub stock_uv: [u32; RAILS],
     pub target_uv: [u32; RAILS],
+    /// The firmware floor for each rail; stock may set it below the target.
+    pub floor_uv: [u32; RAILS],
     pub recorded: u16,
 }
 
@@ -59,7 +61,22 @@ const fn rung(
         clocks,
         stock_uv,
         target_uv,
+        floor_uv: target_uv,
         recorded,
+    }
+}
+
+const fn rung_with_floor(
+    clocks: [u32; 4],
+    target_uv: [u32; RAILS],
+    floor_uv: [u32; RAILS],
+) -> Rung {
+    Rung {
+        clocks,
+        stock_uv: target_uv,
+        target_uv,
+        floor_uv,
+        recorded: 1,
     }
 }
 
@@ -77,11 +94,13 @@ impl Rung {
     /// `point_with`, each target and floor at most `limit_uv` (the plan's outer limit).
     pub fn point_within(&self, margin_uv: u32, limit_uv: u32) -> Point {
         Point {
-            rails: self.target_uv.map(|uv| {
-                let uv = uv.saturating_add(margin_uv).min(limit_uv);
+            rails: [0, 1].map(|index| {
+                let target = self.target_uv[index];
+                let floor = self.floor_uv[index];
+                let uv = target.saturating_add(margin_uv).min(limit_uv);
                 Rail {
                     target_uv: uv,
-                    floor_uv: uv,
+                    floor_uv: floor.saturating_add(margin_uv).min(uv),
                 }
             }),
             clocks: self.clocks,
@@ -495,6 +514,9 @@ impl PlanTop {
 /// Stage 2 of the plan: stock's top point (the clock stock ran the compute phase at, 1328 MHz
 /// as nvidia-smi shows it), the last rung of both ladders.
 pub const PLAN_STAGE2_KHZ: u32 = 2_657_000;
+/// CRC32 of the private board-object image captured with card 01's stock clock points.
+/// The guest PCI address alone does not identify the physical card.
+pub const LADDER_01_IMAGE_CRC: u32 = 0x9c70_690d;
 
 /// The built-in plan of one card: rung 0, stage 1 (`top`), and with `PlanTop::Stock` stage 2
 /// (`high`). Every target is the table plus `margin_uv`, at most `outer_uv`
@@ -713,6 +735,17 @@ pub fn plan(domain: u16, bus: u8, device: u8, function: u8, top: PlanTop) -> Opt
     })
 }
 
+/// The clock plan pinned to the captured private image, independent of PCI slot.
+pub fn plan_for_capture() -> Plan {
+    Plan {
+        rungs: &LADDER_01,
+        top: 1,
+        high: None,
+        margin_uv: 0,
+        outer_uv: 750_000,
+    }
+}
+
 /// The guard window in PWM duty and GPIO-VID code for a card whose voltage may never pass
 /// `outer_uv`: (the highest duty, the lowest code) at or below it (PWM period `period`).
 pub fn outer_bounds(outer_uv: u32, period: u32) -> (u32, u32) {
@@ -809,10 +842,21 @@ impl Arrival {
 
     /// `ms`: the time of this sample on any steady clock.
     pub fn feed(&mut self, clock: u32, khz: u32, ms: u32) -> bool {
+        self.feed_floor(clock, clock, khz, ms)
+    }
+
+    /// As `feed`, with a lower accepted clock bin for a captured dynamic point. The requested
+    /// clock remains the upper bound; both bounds allow the counter's 0.2 % measurement error.
+    pub fn feed_floor(&mut self, clock: u32, floor: u32, khz: u32, ms: u32) -> bool {
         if clock <= FFR_LIMIT_KHZ {
             return u64::from(khz) * 1000 <= u64::from(clock) * 1001;
         }
-        if !within(clock, khz) {
+        let in_range = if floor == clock {
+            within(clock, khz)
+        } else {
+            khz >= floor.saturating_sub(floor / 500) && khz <= clock.saturating_add(clock / 500)
+        };
+        if !in_range {
             self.since_ms = None;
             return false;
         }
@@ -861,6 +905,39 @@ pub enum HoldEnd {
 /// CRC32 of every value of `LADDER_0A` then `LADDER_09` (clocks, stock, target, recorded; u32
 /// little endian), pinned by the tests.
 pub const LADDERS_CRC: u32 = 0x66c6_013a;
+
+/// Card 01 (the isolated P100 VFIO guest). Both points and targets are from its
+/// stock driver's PMU requests #125–#137; the second GPC2 clock is 2,379 MHz.
+/// The card's private image CRC is checked before this table can be selected.
+pub const LADDER_01: [Rung; 2] = [
+    rung_with_floor(
+        [810_000, 1_544_000, 1_544_000, 1_670_000],
+        [706_250, 712_500],
+        [706_250, 712_500],
+    ),
+    rung_with_floor(
+        [2_379_000, 2_354_000, 2_303_000, 2_126_000],
+        [750_000, 750_000],
+        [712_500, 718_750],
+    ),
+];
+
+/// Stock's return point after the captured high point (#145–#149). It has
+/// the idle clocks of rung 0 but higher rail targets than the first point.
+const RETURN_01: Rung = rung_with_floor(
+    [810_000, 1_544_000, 1_544_000, 1_670_000],
+    [712_500, 718_750],
+    [712_500, 718_750],
+);
+
+/// Validate the captured return against the same caps and direction checks
+/// as a plan move, using the return point's recorded rail targets.
+pub fn check_capture_return(
+    current: &Point,
+    cap_uv: [u32; RAILS],
+) -> Result<(Point, Order), Refused> {
+    check_to(&RETURN_01, Some(false), current, cap_uv, 0, 750_000)
+}
 
 /// Card 0a (PCI 0000:0a:00.0).
 #[rustfmt::skip]
@@ -1839,6 +1916,108 @@ mod tests {
         assert_eq!(PlanTop::from_parameter(0), Some(PlanTop::Stock));
         assert_eq!(PlanTop::from_parameter(1), Some(PlanTop::StageOne));
         assert_eq!(PlanTop::from_parameter(2), None);
+    }
+
+    #[test]
+    fn vfio_card_01_stock_clock_point() {
+        let plan = plan_for_capture();
+        assert_eq!(
+            (plan.top, plan.high, plan.margin_uv, plan.outer_uv),
+            (1, None, 0, 750_000)
+        );
+        assert_eq!(
+            plan.point(0).unwrap().clocks,
+            [810_000, 1_544_000, 1_544_000, 1_670_000]
+        );
+        assert_eq!(
+            plan.point(1).unwrap().clocks,
+            [2_379_000, 2_354_000, 2_303_000, 2_126_000]
+        );
+        assert_eq!(plan.point(1).unwrap().rails[0].target_uv, 750_000);
+        assert_eq!(plan.point(1).unwrap().rails[1].target_uv, 750_000);
+        assert_eq!(plan.point(1).unwrap().rails[0].floor_uv, 712_500);
+        assert_eq!(plan.point(1).unwrap().rails[1].floor_uv, 718_750);
+        let point = plan.point(1).unwrap();
+        let mut request = [0u8; super::super::gp100_operating_point::POINT_BYTES];
+        super::super::gp100_operating_point::volt_request(
+            &point,
+            super::super::gp100_operating_point::VOLT_SANITY,
+            &mut request,
+        )
+        .unwrap();
+        assert_eq!(
+            super::super::gp100_replay::body_crc32(&request),
+            0xe5e3_150a
+        );
+        super::super::gp100_operating_point::clock_request(
+            &point,
+            super::super::gp100_operating_point::Direction::Up,
+            &mut request,
+        )
+        .unwrap();
+        assert_eq!(
+            super::super::gp100_replay::body_crc32(&request),
+            0xe883_b792
+        );
+        let (returned, direction) = check_capture_return(&point, [750_000; RAILS]).unwrap();
+        assert_eq!(
+            direction,
+            super::super::gp100_operating_point::Order::ClockFirst
+        );
+        assert_eq!(targets(returned), [712_500, 718_750]);
+        super::super::gp100_operating_point::volt_request(
+            &returned,
+            super::super::gp100_operating_point::VOLT_SANITY,
+            &mut request,
+        )
+        .unwrap();
+        assert_eq!(
+            super::super::gp100_replay::body_crc32(&request),
+            0x74e2_4bfa
+        );
+        super::super::gp100_operating_point::clock_request(
+            &returned,
+            super::super::gp100_operating_point::Direction::Down,
+            &mut request,
+        )
+        .unwrap();
+        assert_eq!(
+            super::super::gp100_replay::body_crc32(&request),
+            0x6bc4_32d6
+        );
+        for (stage, vin_crc, clock_crc) in [
+            (
+                super::super::gp100_operating_point::CapturedPoint::First,
+                0x6772_8b97,
+                0x25c3_e07e,
+            ),
+            (
+                super::super::gp100_operating_point::CapturedPoint::High,
+                0x9fa8_c35f,
+                0xd3a0_88b8,
+            ),
+            (
+                super::super::gp100_operating_point::CapturedPoint::Return,
+                0xa310_6771,
+                0x7b85_4108,
+            ),
+        ] {
+            let size = super::super::gp100_operating_point::captured_vin_load(stage, &mut request)
+                .unwrap();
+            assert_eq!(request[0], 2);
+            assert_eq!(
+                super::super::gp100_replay::body_crc32(&request[..size]),
+                vin_crc
+            );
+            let size =
+                super::super::gp100_operating_point::captured_clock_load(stage, &mut request)
+                    .unwrap();
+            assert_eq!(request[0], 3);
+            assert_eq!(
+                super::super::gp100_replay::body_crc32(&request[..size]),
+                clock_crc
+            );
+        }
     }
 
     #[test]

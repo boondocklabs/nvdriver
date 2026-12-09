@@ -20,7 +20,12 @@ const ALL_AUTO: Settings = Settings {
 /// What the test script passes today.
 const FOUR: Settings = Settings {
     rtos: 4,
-    step: 15,
+    step: 15
+        | (((gp100_replay::EXTRA_0C
+            | gp100_replay::EXTRA_PG
+            | gp100_replay::EXTRA_PERFMON
+            | gp100_replay::EXTRA_IDLE) as u32)
+            << gp100_replay::STEP_EXTRA_SHIFT),
     perf: 1,
     hub: 1,
 };
@@ -75,6 +80,14 @@ fn plan_is_the_four_parameters() {
     assert_eq!(Settings::PLAN.rtos, 4);
     let steps = gp100_replay::steps(Settings::PLAN.step).unwrap();
     assert_eq!(steps.point, gp100_replay::LADDER_POINT);
+    assert_eq!(
+        steps.extra,
+        gp100_replay::EXTRA_GPIO
+            | gp100_replay::EXTRA_0C
+            | gp100_replay::EXTRA_PG
+            | gp100_replay::EXTRA_PERFMON
+            | gp100_replay::EXTRA_IDLE
+    );
     assert!(steps.needs_image());
     assert_eq!(
         Perf::from_parameter(Settings::PLAN.perf),

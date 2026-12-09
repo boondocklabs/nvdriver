@@ -99,6 +99,7 @@ const PMU_REGION_BYTES: u32 = 0x100000;
 const ACR_CODE_BYTES: usize = 0x10000;
 
 unsafe extern "C" {
+    fn nv_rs_copy_owned(destination: *mut c_void, source: *const c_void, bytes: usize);
     fn nv_rs_bringup_note(pci: *mut c_void, stage: u32, value: u32);
     fn nv_rs_gpu_module_get() -> bool;
     fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
@@ -643,6 +644,81 @@ const FB_MMU_READ: u32 = 0x100ccc;
 
 const PCI_COMMAND: u32 = 0x88004;
 const PCI_BUS_MASTER: u32 = 0x4;
+
+/// The coherent system-memory range at PMU VA 0x4208000 for stock GP100
+/// request #14. It stays pinned until the PMU has stopped and DMA is quiesced.
+struct Gp100PgBuffer {
+    dma: LinuxDma,
+    backing: Backing,
+    mapping: DeviceMapping,
+    armed: bool,
+    released: bool,
+}
+
+impl Gp100PgBuffer {
+    #[inline(never)]
+    fn allocate(guard: &mut LockedGpuRegisters, bytes: u64) -> Result<Self, i32> {
+        let mut dma = unsafe { LinuxDma::from_owned_pci(guard.pci_token(), 32) }
+            .map_err(|error| error.0)?;
+        let backing = match dma.allocate(bytes, PAGE) {
+            Ok(backing) => backing,
+            Err(error) => {
+                let _ = dma.close_in_place();
+                return Err(error.0);
+            }
+        };
+        let mapping = match dma.map(&backing) {
+            Ok(mapping) => mapping,
+            Err(error) => {
+                let _ = dma.release(&backing);
+                let _ = dma.close_in_place();
+                return Err(error.0);
+            }
+        };
+        if !backing.coherent
+            || mapping.address == 0
+            || mapping.address & (PAGE - 1) != 0
+            || mapping.bytes < bytes
+            || mapping
+                .address
+                .checked_add(bytes.div_ceil(PAGE) * PAGE)
+                .is_none_or(|end| end > 1u64 << 32)
+        {
+            let _ = dma.unmap(&backing, &mapping);
+            let _ = dma.release(&backing);
+            let _ = dma.close_in_place();
+            return Err(-22);
+        }
+        if let Err(error) = dma.flush_backing(&backing) {
+            let _ = dma.unmap(&backing, &mapping);
+            let _ = dma.release(&backing);
+            let _ = dma.close_in_place();
+            return Err(error.0);
+        }
+        Ok(Self { dma, backing, mapping, armed: false, released: false })
+    }
+
+    fn release(&mut self) -> Result<(), i32> {
+        if self.released {
+            return Ok(());
+        }
+        self.dma.unmap(&self.backing, &self.mapping).map_err(|error| error.0)?;
+        self.dma.release(&self.backing).map_err(|error| error.0)?;
+        self.dma.close_in_place().map_err(|error| error.0)?;
+        self.released = true;
+        Ok(())
+    }
+}
+
+impl Drop for Gp100PgBuffer {
+    fn drop(&mut self) {
+        // Construction failures are before the GPU saw the mapping. Once
+        // staged, only the checked teardown may release it.
+        if !self.armed && !self.released {
+            let _ = self.release();
+        }
+    }
+}
 
 /// The framebuffer's SYS_MEMBAR target must remain mapped through GR and
 /// FIFO teardown. Match the original's zeroed, 32-bit-addressable page.
@@ -2446,7 +2522,7 @@ impl PreparedFirmware {
             None
         };
         let mut aperture = Aperture::open(&mut guard).map_err(Fatal)?;
-        let staged = core::mem::ManuallyDrop::new(ActiveAcrCycle::prepare(
+        if let Err(error) = stage_owned_cycle(
             self,
             &mut aperture,
             shadow,
@@ -2454,27 +2530,11 @@ impl PreparedFirmware {
             owner_lease,
             pmu_baseline,
             graphics.gm200(),
-        ));
-        let cycle = match &*staged {
-            Ok(cycle) => unsafe {
-                unsafe extern "C" {
-                    fn nv_rs_copy_owned(
-                        destination: *mut c_void,
-                        source: *const c_void,
-                        bytes: usize,
-                    );
-                }
-                // Move the owner into the aligned allocation without emitting a
-                // Rust memcpy through the GOT. The source is not dropped.
-                nv_rs_copy_owned(
-                    owner.cast(),
-                    (cycle as *const ActiveAcrCycle).cast(),
-                    core::mem::size_of::<ActiveAcrCycle>(),
-                );
-                &mut *owner
-            },
-            Err(error) => return aperture.close().map_err(Fatal).and(Err(*error)),
-        };
+            owner,
+        ) {
+            return aperture.close().map_err(Fatal).and(Err(error));
+        }
+        let cycle = unsafe { &mut *owner };
 
         let started = cycle.start(&mut aperture, graphics, board);
         let early_failure = match started {
@@ -2547,6 +2607,43 @@ impl PreparedFirmware {
     }
 }
 
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn stage_owned_cycle(
+    firmware: PreparedFirmware,
+    aperture: &mut Aperture<'_>,
+    shadow: u64,
+    fb_bytes: u64,
+    owner_lease: GpuLease,
+    pmu_baseline: Option<[u32; 10]>,
+    gm200: bool,
+    owner: *mut ActiveAcrCycle,
+) -> Result<(), Gp107ClockRunError> {
+    let staged = core::mem::ManuallyDrop::new(ActiveAcrCycle::prepare(
+        firmware,
+        aperture,
+        shadow,
+        fb_bytes,
+        owner_lease,
+        pmu_baseline,
+        gm200,
+    ));
+    let cycle = match &*staged {
+        Ok(cycle) => cycle,
+        Err(error) => return Err(*error),
+    };
+    unsafe {
+        // Move the owner into the aligned allocation without emitting a Rust
+        // memcpy through the GOT. The source is not dropped.
+        nv_rs_copy_owned(
+            owner.cast(),
+            (cycle as *const ActiveAcrCycle).cast(),
+            core::mem::size_of::<ActiveAcrCycle>(),
+        );
+    }
+    Ok(())
+}
+
 struct ActiveAcrCycle {
     firmware: PreparedFirmware,
     shadow: u64,
@@ -2569,6 +2666,10 @@ struct ActiveAcrCycle {
     gm200: bool,
     /// GP100 PMU RTOS (opt-in): watchdog and RTOS state of this cycle.
     rtos: Option<gm200::rtos::RtosStorage>,
+    /// Stock GP100 PMU request #14's coherent two-page buffer.
+    pg_buffer: Option<Gp100PgBuffer>,
+    /// Stock PMU's 32-page second surface at VA 0x420a000.
+    second_buffer: Option<Gp100PgBuffer>,
     _owner_lease: GpuLease,
 }
 
@@ -2653,6 +2754,26 @@ impl ActiveAcrCycle {
             .map_err(|_| -22)?;
         let mut page_tables = ImageBuffer::allocate(table_bytes)?;
         let code_bytes = firmware.load.size.max(unload.image_size());
+        let pci = aperture.guard.pci_token();
+        let needs_pg_buffer = with_rtos
+            && nv_rs_core::gpu::gp100_replay::steps(gm200::rtos::plan_settings(pci).step)
+                .is_some_and(|steps| steps.extra & nv_rs_core::gpu::gp100_replay::EXTRA_PG != 0);
+        let pg_buffer = if needs_pg_buffer {
+            Some(Gp100PgBuffer::allocate(
+                aperture.guard,
+                nv_rs_core::gpu::gp100_rtos::PG_BUFFER_BYTES,
+            )?)
+        } else {
+            None
+        };
+        let second_buffer = if needs_pg_buffer {
+            Some(Gp100PgBuffer::allocate(
+                aperture.guard,
+                nv_rs_core::gpu::gp100_rtos::SECOND_BUFFER_BYTES,
+            )?)
+        } else {
+            None
+        };
         let rtos = match framebuffer.as_ref().filter(|_| with_rtos) {
             Some(placed) => {
                 gm200::rtos::instance_tables(
@@ -2660,6 +2781,8 @@ impl ActiveAcrCycle {
                     code,
                     code_bytes,
                     placed.surface,
+                    pg_buffer.as_ref().map(|buffer| buffer.mapping.address),
+                    second_buffer.as_ref().map(|buffer| buffer.mapping.address),
                     page_tables.bytes_mut(),
                 )?;
                 Some(gm200::rtos::RtosStorage::allocate(
@@ -2714,6 +2837,8 @@ impl ActiveAcrCycle {
             pmu_baseline,
             gm200,
             rtos,
+            pg_buffer,
+            second_buffer,
             _owner_lease: owner_lease,
         })
     }
@@ -2841,6 +2966,12 @@ impl ActiveAcrCycle {
 
     #[inline(never)]
     fn stage_gm200(&mut self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
+        if let Some(buffer) = self.pg_buffer.as_mut() {
+            buffer.armed = true;
+        }
+        if let Some(buffer) = self.second_buffer.as_mut() {
+            buffer.armed = true;
+        }
         let unload = AcrFirmware::parse(
             self.firmware.unload.bytes(),
             self.firmware.unload_boot.bytes(),
@@ -2943,6 +3074,12 @@ impl ActiveAcrCycle {
         }
         restored?;
         self.flush.restore(aperture.guard)?;
+        if let Some(buffer) = self.pg_buffer.as_mut() {
+            buffer.release()?;
+        }
+        if let Some(buffer) = self.second_buffer.as_mut() {
+            buffer.release()?;
+        }
         if self.state.touched_sec2 || self.state.graphics_state.is_some() {
             aperture.guard.write(PMC_ENABLE, self.sec2_pmc)?;
             if aperture.guard.read(PMC_ENABLE)? != self.sec2_pmc {

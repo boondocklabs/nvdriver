@@ -8,6 +8,33 @@ use std::vec::Vec;
 
 const CLOCK: u32 = 2_227_000;
 
+#[test]
+fn captured_p100_high_bin_is_stable_without_loosening_other_moves() {
+    let target = 2_379_000;
+    let floor = 2_328_000;
+    let measured = 2_328_749;
+    let mut ordinary = Watch::new(target, 0);
+    let mut captured = Watch::new(target, 0);
+    for now in (0..=1_500).step_by(100) {
+        assert_eq!(ordinary.feed(now, measured), Step::Wait);
+        let step = captured.feed_floor(now, measured, floor);
+        assert_eq!(
+            step,
+            if now >= 1_300 {
+                Step::Arrived
+            } else {
+                Step::Wait
+            }
+        );
+    }
+    let mut too_low = Watch::new(target, 0);
+    let mut too_high = Watch::new(target, 0);
+    for now in (0..=1_500).step_by(100) {
+        assert_eq!(too_low.feed_floor(now, 2_310_000, floor), Step::Wait);
+        assert_eq!(too_high.feed_floor(now, 2_400_000, floor), Step::Wait);
+    }
+}
+
 fn card_plan(bus: u8) -> Plan {
     gp100_ladder::plan(0, bus, 0, 0, PlanTop::Stock).unwrap()
 }

@@ -246,6 +246,11 @@ pub fn pmu_boot_vector(image: &[u8]) -> Option<u32> {
 
 const PAGE: u64 = 0x1000;
 const LEAF_SPAN: u64 = 0x20_0000;
+/// Stock's two-page coherent buffer immediately after the RTOS surface.
+pub const PG_BUFFER_VA: u64 = 0x420_8000;
+pub const PG_BUFFER_BYTES: u64 = 0x19d0;
+pub const SECOND_BUFFER_VA: u64 = 0x420_a000;
+pub const SECOND_BUFFER_BYTES: u64 = 0x1_f5b0;
 /// Pages of the PMU instance block built by `instance_tables`: instance, root, three
 /// directories, then one 4 KiB page table per 2 MiB of each mapping.
 pub fn instance_pages(mappings: &[(u64, u64, u64)]) -> Option<usize> {
@@ -314,6 +319,73 @@ pub fn instance_tables(
             );
         }
         leaf_page += leaves;
+    }
+    Ok(())
+}
+
+/// Add the coherent system-memory buffer of stock PMU request #14 to the
+/// already built second surface leaf. The surface ends at 0x4207a00, leaving
+/// the next two page entries free in that same leaf.
+pub fn map_pg_buffer(instance: u64, physical: u64, image: &mut [u8]) -> Result<(), BadMapping> {
+    map_system_buffer(instance, physical, PG_BUFFER_VA, PG_BUFFER_BYTES, image)
+}
+
+/// Map stock's second coherent surface, immediately after the PG buffer.
+pub fn map_second_buffer(instance: u64, physical: u64, image: &mut [u8]) -> Result<(), BadMapping> {
+    map_system_buffer(
+        instance,
+        physical,
+        SECOND_BUFFER_VA,
+        SECOND_BUFFER_BYTES,
+        image,
+    )
+}
+
+fn map_system_buffer(
+    instance: u64,
+    physical: u64,
+    va: u64,
+    bytes: u64,
+    image: &mut [u8],
+) -> Result<(), BadMapping> {
+    if physical == 0
+        || physical & (PAGE - 1) != 0
+        || physical
+            .checked_add(bytes.div_ceil(PAGE) * PAGE)
+            .is_none_or(|end| end >= 1 << 47)
+        || image.len() != 8 * PAGE as usize
+    {
+        return Err(BadMapping);
+    }
+    let dir = (4 * PAGE + (va / LEAF_SPAN) * 16 + 8) as usize;
+    let pde = crate::le::get::u64(image, dir).ok_or(BadMapping)?;
+    if pde & 0xff != 2 {
+        return Err(BadMapping);
+    }
+    let leaf = usize::try_from(
+        ((pde & !0xff) << 4)
+            .checked_sub(instance)
+            .ok_or(BadMapping)?,
+    )
+    .map_err(|_| BadMapping)?;
+    if leaf < 5 * PAGE as usize
+        || leaf
+            .checked_add(PAGE as usize)
+            .is_none_or(|end| end > image.len())
+    {
+        return Err(BadMapping);
+    }
+    for page in 0..bytes.div_ceil(PAGE) {
+        let entry = leaf + ((va % LEAF_SPAN) / PAGE + page) as usize * 8;
+        if image[entry..entry + 8].iter().any(|&byte| byte != 0) {
+            return Err(BadMapping);
+        }
+    }
+    for page in 0..bytes.div_ceil(PAGE) {
+        let entry = leaf + ((va % LEAF_SPAN) / PAGE + page) as usize * 8;
+        // Pascal small-page PTE: system coherent aperture (0xf), not VRAM (1).
+        let pte = ((physical + page * PAGE) >> 4) | 0xf;
+        crate::le::idx::put_u64(image, entry, pte);
     }
     Ok(())
 }
@@ -631,6 +703,29 @@ mod tests {
             &mut overlap
         )
         .is_err());
+    }
+
+    #[test]
+    fn pg_buffer_reuses_surface_leaf_with_system_aperture() {
+        let instance = 0x3_f000_0000;
+        let maps = [
+            (0x1_0000, 0x3_e000_0000, 0x1_0000),
+            (0x400_0000, 0x3_f000_8000, 0x20_7a00),
+        ];
+        let mut image = vec![0u8; 8 * 0x1000];
+        instance_tables(instance, &maps, &mut image).unwrap();
+        map_pg_buffer(instance, 0x1234_5000, &mut image).unwrap();
+        map_second_buffer(instance, 0x2345_6000, &mut image).unwrap();
+        let word =
+            |offset: usize| u64::from_le_bytes(image[offset..offset + 8].try_into().unwrap());
+        assert_eq!(word(0x7000 + 8 * 8), (0x1234_5000u64 >> 4) | 0xf);
+        assert_eq!(word(0x7000 + 9 * 8), (0x1234_6000u64 >> 4) | 0xf);
+        assert_eq!(word(0x7000 + 10 * 8), (0x2345_6000u64 >> 4) | 0xf);
+        assert_eq!(word(0x7000 + 41 * 8), (0x2347_5000u64 >> 4) | 0xf);
+        assert_eq!(word(0x7000 + 7 * 8), (0x3_f020_f000u64 >> 4) | 1);
+        assert!(map_pg_buffer(instance, 0x1234_5000, &mut image).is_err());
+        assert!(map_pg_buffer(instance, 0x1234_5001, &mut image).is_err());
+        assert!(map_second_buffer(instance, 0x2345_6000, &mut image).is_err());
     }
 
     #[test]

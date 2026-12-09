@@ -98,6 +98,12 @@ impl Watch {
 
     /// One counter sample (`khz`, 0: no reading) taken at `now_ms`.
     pub fn feed(&mut self, now_ms: u64, khz: u32) -> Step {
+        self.feed_floor(now_ms, khz, self.clock)
+    }
+
+    /// A captured point may settle at a lower supported clock bin. The ordinary watch passes
+    /// its requested clock as `floor`, preserving the exact-arrival rule for all other moves.
+    pub fn feed_floor(&mut self, now_ms: u64, khz: u32, floor: u32) -> Step {
         let elapsed = now_ms
             .saturating_sub(self.started_ms)
             .min(u64::from(u32::MAX)) as u32;
@@ -122,7 +128,7 @@ impl Watch {
             self.low = self.low.min(khz);
             self.high = self.high.max(khz);
         }
-        if khz != 0 && self.arrival.feed(clock, khz, elapsed) {
+        if khz != 0 && self.arrival.feed_floor(clock, floor, khz, elapsed) {
             self.at = elapsed;
             return Step::Arrived;
         }

@@ -28,7 +28,8 @@
 //! - 4: #16, PMGR function 4, the GPIO pin table (`GPIO_PINS`, built here);
 //! - 5: #10 and #11, unit 0x0c (a one-object class 0 SET and a 12-byte body; image v2 only);
 //! - 6: #12 and #13, unit 0x06 (PMU_UNIT_PG_LOADING in nvgpu) functions 1 and 0x20 on the
-//!   high-priority queue, #12 with request flag 2 (stock answers it with status 1);
+//!   high-priority queue, #12 with request flag 2 (stock answers it with status 1), followed by
+//!   #14 with the mapped coherent buffer at PMU VA 0x4208000;
 //! - 7: #15, unit 0x11 (PMU_UNIT_PERFMON_T18X) function 0 (NV_PMU_RPC_ID_PERFMON_T18X_INIT),
 //!   flag 2, the perfmon parameters built here (`PERFMON_*`);
 //! - 8: all four groups together, in stock order;
@@ -44,8 +45,8 @@
 //! idle counters (`PMU_IDLE`) right before #15 and again right after its answer, only when #15
 //! goes out.
 //!
-//! Never sent: #14 (unit 0x04), whose body is the PMU address of a 0x19d0-byte system-memory
-//! buffer the stock driver maps at 0x4208000 and we do not map.
+//! #14 (unit 0x04) is sent only with the PG group. The kernel maps its 0x19d0-byte coherent
+//! system-memory buffer at PMU VA 0x4208000 before the RTOS starts.
 
 /// Request header bytes before the body (the RPC header of every unit).
 pub const HEADER_BYTES: usize = 0x10;
@@ -346,8 +347,8 @@ const fn extra(request: Request, group: u8) -> Request {
     }
 }
 
-/// Stock #1..#42 without #14, in stock order (#10..#13, #15, #16 only in steps 4..8).
-pub const PLAN: [Request; 41] = [
+/// Stock #1..#42 in stock order (#10..#16 only in steps 4..8).
+pub const PLAN: [Request; 42] = [
     set(1, 1, false, 0x13, 0x1c, 1056),
     set(2, 1, false, 0x13, 0x1b, 272),
     set(3, 1, false, 0x13, 0x19, 480),
@@ -393,6 +394,31 @@ pub const PLAN: [Request; 41] = [
             high: true,
             ..built(13, 1, 0x06, 0x20, 0x1c, &[])
         },
+        EXTRA_PG,
+    ),
+    // Stock #14: the PMU virtual address and size of the coherent buffer.
+    extra(
+        built(
+            14,
+            1,
+            0x04,
+            0x00,
+            0x40,
+            &[
+                (0x15, 0x80),
+                (0x16, 0x20),
+                (0x17, 0x04),
+                (0x1c, 0xd0),
+                (0x1d, 0x19),
+                (0x1f, 0x20),
+                (0x28, 0x80),
+                (0x29, 0x07),
+                (0x30, 0x01),
+                (0x34, 0x80),
+                (0x35, 0x07),
+                (0x39, 0x12),
+            ],
+        ),
         EXTRA_PG,
     ),
     // Unit 0x11 PERFMON_T18X INIT (flag 2), unit 0x18 function 4 (GPIO pin table).
@@ -1070,9 +1096,8 @@ mod tests {
         }
         for request in PLAN {
             assert!(usize::from(request.bytes) <= MAX_REQUEST);
-            // #10..#16 only as extra groups, never #14; every extra request precedes #17.
+            // #10..#16 only as extra groups; every extra request precedes #17.
             assert_eq!((10..=16).contains(&request.stock), request.extra != 0);
-            assert_ne!(request.stock, 14);
             assert_eq!(request.flags != 0, matches!(request.stock, 12 | 15));
             assert_eq!(request.high, matches!(request.stock, 12 | 13));
             assert_eq!(request.expect != 0, request.stock == 12);
@@ -1099,6 +1124,19 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[test]
+    fn pg_buffer_request_matches_stock_capture() {
+        let bytes = synthetic_version(2);
+        let image = Image::parse(&bytes).unwrap();
+        let request = PLAN.iter().find(|request| request.stock == 14).unwrap();
+        let mut storage = [0u8; MAX_REQUEST];
+        let built = build_request(request, &image, None, &mut storage).unwrap();
+        assert_eq!(&built[..4], &[0, 0x04, 0, 0]);
+        assert_eq!(built.len(), 0x40);
+        assert_eq!(word(built, 0x14), Some(0x420_8000));
+        assert_eq!(body_crc32(built), 0x29be_f900);
     }
 
     #[test]
@@ -1223,9 +1261,9 @@ mod tests {
         assert_eq!(sent(2), base);
         assert_eq!(sent(4), with(&[16]));
         assert_eq!(sent(5), with(&[10, 11]));
-        assert_eq!(sent(6), with(&[12, 13]));
+        assert_eq!(sent(6), with(&[12, 13, 14]));
         assert_eq!(sent(7), with(&[15]));
-        assert_eq!(sent(8), with(&[10, 11, 12, 13, 15, 16]));
+        assert_eq!(sent(8), with(&[10, 11, 12, 13, 14, 15, 16]));
         assert_eq!(sent(4 | STEP_PMGR).len(), 16);
         // Step 9: step 3.3 with #16 before #17; the same as 3 with the #16 bit.
         let mut nine: Vec<u8> = sent(3);

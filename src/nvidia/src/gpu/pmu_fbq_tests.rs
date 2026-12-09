@@ -378,6 +378,23 @@ fn flag_two_requests_take_the_short_reply() {
 }
 
 #[test]
+fn flag_three_clock_load_uses_its_short_reply() {
+    let (mut model, mut transport) = ready();
+    let mut request = [0u8; 0xd4];
+    request[0] = 3;
+    request[1] = 0x13;
+    request[2] = 0x0a;
+    model.replies.push((1, 1, 1, 3, 0, 0, 4));
+    assert_eq!(
+        transport.execute_short_reply(&mut model, Queue::Low, &mut request, 0),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(model.element(0)[0xd], 3);
+    assert_eq!(request[0], 3);
+    assert_eq!(transport.short_reply[5], 0);
+}
+
+#[test]
 fn gp104_perf_flag_three_uses_short_reply() {
     let (mut model, mut transport) = ready_with_memory(0x1000);
     // Stock GP104's command heap allocation is 232 bytes, matching a

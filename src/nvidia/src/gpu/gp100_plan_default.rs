@@ -1,7 +1,8 @@
 //! GP100 (Tesla P100): when the clock plan runs on a plain load (no `gp100_pmu_*` parameter).
 //!
-//! The plan is the sequence `gp100_pmu_rtos=4 gp100_pmu_step=15 gp100_pmu_perf=1
-//! gp100_pmu_hub=1` gives (`Settings::PLAN`). The four parameters default to `AUTO` (not given):
+//! The plan selects stage 15 with the captured PMU setup before its first
+//! point (`Settings::PLAN`).
+//! The four parameters default to `AUTO` (not given):
 //! - one or more of them given: every one as given, the others 0, which is what each value meant
 //!   before `AUTO` existed (`Choice::Given`; `gp100_pmu_rtos=0` alone switches the plan off);
 //! - none given: `Settings::PLAN` when this card passes the checks the plan itself makes today
@@ -19,7 +20,7 @@
 
 use super::{
     gp100_ladder::{self, PlanTop},
-    gp100_replay::Image,
+    gp100_replay::{self, Image},
 };
 
 /// The default of `gp100_pmu_rtos`, `gp100_pmu_step`, `gp100_pmu_perf` and `gp100_pmu_hub`: not
@@ -51,10 +52,15 @@ impl Settings {
         perf: 0,
         hub: 0,
     };
-    /// The clock plan: `gp100_pmu_rtos=4 gp100_pmu_step=15 gp100_pmu_perf=1 gp100_pmu_hub=1`.
+    /// The captured clock plan with unit 0x0c, PG and perfmon initialized before its first point.
     pub const PLAN: Self = Self {
         rtos: 4,
-        step: 15,
+        step: 15
+            | (((gp100_replay::EXTRA_0C
+                | gp100_replay::EXTRA_PG
+                | gp100_replay::EXTRA_PERFMON
+                | gp100_replay::EXTRA_IDLE) as u32)
+                << gp100_replay::STEP_EXTRA_SHIFT),
         perf: 1,
         hub: 1,
     };

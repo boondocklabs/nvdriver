@@ -41,8 +41,8 @@ use nv_rs_core::gpu::{
     gp100_halt,
     gp100_idle::{self, Change, IdleWatch},
     gp100_ladder::{
-        self as ladder, AfterStage2, Ctrl, CtrlRefused, HoldEnd, HoldSamples, Hub, HubRefused, Left,
-        Outcome, Perf, Plan, PlanTop, Rung,
+        self as ladder, AfterStage2, Ctrl, CtrlRefused, HoldEnd, HoldSamples, Hub, HubRefused,
+        Left, Outcome, Perf, Plan, PlanTop, Rung,
     },
     gp100_move_watch::{self as move_watch, AfterLeg, Leg, LegEnd, LimitLeg, Step, Then},
     gp100_operating_point::{self as point, Action, Limits, SubStep},
@@ -686,6 +686,8 @@ pub(crate) fn instance_tables(
     code: u64,
     code_bytes: usize,
     surface: u64,
+    pg_buffer: Option<u64>,
+    second_buffer: Option<u64>,
     image: &mut [u8],
 ) -> Result<(), i32> {
     gp100_rtos::instance_tables(
@@ -696,7 +698,14 @@ pub(crate) fn instance_tables(
         ],
         image,
     )
-    .map_err(|_| -22)
+    .map_err(|_| -22)?;
+    if let Some(physical) = pg_buffer {
+        gp100_rtos::map_pg_buffer(instance, physical, image).map_err(|_| -22)?;
+    }
+    if let Some(physical) = second_buffer {
+        gp100_rtos::map_second_buffer(instance, physical, image).map_err(|_| -22)?;
+    }
+    Ok(())
 }
 
 /// The composer's heap state (the kernel's code generation rules forbid moving it by value).
@@ -827,10 +836,16 @@ pub(crate) unsafe fn prepare(
             return Err(step(10, -22));
         }
         let mut load = ImageBuffer::allocate(acr.image_size()).map_err(|e| step(11, e))?;
-        acr.prepare_load(shadow, protected, REGION_BYTES, debug_device, load.bytes_mut())
-            .map_err(|_| step(11, -22))?;
-        let unload =
-            FirmwareBytes::request(pci, gp100_file!("acr/ucode_unload")).map_err(|e| step(12, e))?;
+        acr.prepare_load(
+            shadow,
+            protected,
+            REGION_BYTES,
+            debug_device,
+            load.bytes_mut(),
+        )
+        .map_err(|_| step(11, -22))?;
+        let unload = FirmwareBytes::request(pci, gp100_file!("acr/ucode_unload"))
+            .map_err(|e| step(12, e))?;
         let unload_boot =
             FirmwareBytes::request(pci, gp100_file!("acr/bl")).map_err(|e| step(12, e))?;
         let recovery =
@@ -915,7 +930,8 @@ mod replay_slots {
         if copy.is_null() {
             return (null_mut(), 0);
         }
-        (copy, unsafe { copy.cast::<u64>().read_unaligned() } as usize)
+        (copy, unsafe { copy.cast::<u64>().read_unaligned() }
+            as usize)
     }
 }
 
@@ -953,14 +969,26 @@ pub(crate) fn plan_settings(pci: *mut c_void) -> Settings {
 pub(crate) unsafe fn choose_plan(pci: *mut c_void) -> (Choice, u8) {
     let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
     let choice = plan_default::choose(given_settings(), || {
-        let known = unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) };
-        let address = known.then_some((domain, bus, dev, func));
+        let _ = unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) };
         let plan_top = unsafe { nv_rs_gp100_pmu_plan_top() };
-        plan_default::check_card(address, pci_ids(pci), plan_top)?;
-        let mut name = [0u8; gp100_replay::IMAGE_NAME_BYTES];
-        let used = gp100_replay::image_name(bus, &mut name);
-        let file = unsafe { FirmwareBytes::request_nowarn(pci, &name[..used]) };
-        plan_default::check_image(file.as_ref().map(FirmwareBytes::bytes).map_err(|e| *e))
+        let (vendor, device) = pci_ids(pci);
+        if !ladder::ladder_board(vendor, device) {
+            return Err(plan_default::Refusal::new(
+                plan_default::Why::Board,
+                u32::from(vendor) << 16 | u32::from(device),
+            ));
+        }
+        if PlanTop::from_parameter(plan_top).is_none() {
+            return Err(plan_default::Refusal::new(
+                plan_default::Why::PlanTop,
+                plan_top,
+            ));
+        }
+        let file = unsafe { request_capture_image(pci) }.ok_or(plan_default::Refusal::new(
+            plan_default::Why::File,
+            (-2i32) as u32,
+        ))?;
+        plan_default::check_image(Ok(file.bytes()))
     });
     (choice, bus)
 }
@@ -996,7 +1024,10 @@ pub(crate) mod plan_choice {
     }
 
     pub(crate) fn marked(pci: *mut c_void) -> bool {
-        !pci.is_null() && MARKED.iter().any(|slot| slot.load(Ordering::Acquire) == pci)
+        !pci.is_null()
+            && MARKED
+                .iter()
+                .any(|slot| slot.load(Ordering::Acquire) == pci)
     }
 
     pub(crate) fn clear(pci: *mut c_void) {
@@ -1006,27 +1037,29 @@ pub(crate) mod plan_choice {
     }
 }
 
+/// Fixed-name private image from this card's stock capture. The CRC selects its
+/// clock profile even if the host or VM assigns a different PCI bus.
+const CAPTURE_IMAGE: &[u8] = b"nvidia-rs/gp100-replay-9c70690d.bin\0";
+
+unsafe fn request_capture_image(pci: *mut c_void) -> Option<FirmwareBytes> {
+    let image = unsafe { FirmwareBytes::request_nowarn(pci, CAPTURE_IMAGE) }.ok()?;
+    (gp100_replay::crc32(image.bytes()) == ladder::LADDER_01_IMAGE_CRC).then_some(image)
+}
+
 /// Mode 4: the private per-card stage 3 image, if installed (never part of the repository).
 /// Absent is not an error here; the step refuses to run without it.
 ///
 /// # Safety
 /// As `FirmwareBytes::request` (sleepable process context, no spinlock held).
 unsafe fn request_replay(pci: *mut c_void) -> Option<FirmwareBytes> {
-    let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
-    if !unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) } {
-        note(pci, note::REPLAY_IMAGE, (-19i32) as u32);
-        return None;
-    }
-    let mut name = [0u8; gp100_replay::IMAGE_NAME_BYTES];
-    let used = gp100_replay::image_name(bus, &mut name);
-    match unsafe { FirmwareBytes::request(pci, &name[..used]) } {
-        Ok(image) => {
+    match unsafe { request_capture_image(pci) } {
+        Some(image) => {
             note(pci, note::REPLAY_IMAGE, 0);
             note(pci, note::REPLAY_IMAGE, image.bytes().len() as u32);
             Some(image)
         }
-        Err(errno) => {
-            note(pci, note::REPLAY_IMAGE, errno as u32);
+        None => {
+            note(pci, note::REPLAY_IMAGE, (-2i32) as u32);
             None
         }
     }
@@ -1135,6 +1168,8 @@ pub(crate) struct Rtos {
     /// The card's built-in plan when `perf` asks for one (None otherwise, or for a card without
     /// one). With it the climb and every way down are one move each (`Plan::check_jump`).
     plan: Option<Plan>,
+    /// The installed private image identified the captured clock profile, independent of BDF.
+    capture_profile: bool,
     /// `gp100_pmu_plan_top` as given (noted in `PERF_PLAN`).
     plan_top_parameter: u32,
     /// The card's outer limit (µV; 0: a card without one), applied to the guard window at arm
@@ -1202,6 +1237,8 @@ pub(crate) struct Rtos {
     /// Status GETs answered 0 so far (`pmgr::GETS_NOTED`: only the first are noted).
     pmgr_gets: u32,
     pmgr_last_mw: Option<u32>,
+    /// Last valid 0x1000 counter while a captured point is held (doubled kHz).
+    hold_gpc_khz: u32,
     /// Step 9 with policy-free PMGR: live, read-only firmware telemetry.
     telemetry_active: bool,
     telemetry_gpc_khz: Option<u32>,
@@ -1250,30 +1287,30 @@ impl RtosStorage {
     #[inline(never)]
     pub(crate) fn allocate(pci: *mut c_void, wpr_image: &[u8], surface: u64) -> Result<Self, i32> {
         let boot_vector = gp100_rtos::pmu_boot_vector(wpr_image).ok_or(-22)?;
-        let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
-        let known = unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) };
-        let table = if known {
-            gp100_rtos::duty_cap(domain, bus, dev, func)
-        } else {
-            gp100_rtos::duty_cap(u16::MAX, 0, 0, 0)
-        };
+        let table = gp100_rtos::duty_cap(u16::MAX, 0, 0, 0);
         // The four plan parameters as chosen for this bring-up (`plan_settings`).
         let settings = plan_settings(pci);
         let perf = Perf::from_parameter(settings.perf);
         let plan_top_parameter = unsafe { nv_rs_gp100_pmu_plan_top() };
+        // The private image is copied by `prepare` outside the register lock. Its
+        // fingerprint selects the captured clock profile independent of PCI slot.
+        let (copy, copy_bytes) = replay_slots::take(pci);
+        let captured_image = !copy.is_null()
+            && gp100_replay::crc32(unsafe { core::slice::from_raw_parts(copy.add(8), copy_bytes) })
+                == ladder::LADDER_01_IMAGE_CRC;
         // Only on the board the ladders were made on; the card's own data is checked before
         // the first voltage request (`Rtos::ladder_refused`).
         let (vendor, device) = pci_ids(pci);
         let board = ladder::ladder_board(vendor, device);
         let plan = match (perf, PlanTop::from_parameter(plan_top_parameter)) {
-            (Some(Perf::UntilTeardown | Perf::TimeLimit), Some(top)) if known && board => {
-                ladder::plan(domain, bus, dev, func, top)
+            (Some(Perf::UntilTeardown | Perf::TimeLimit), Some(_)) if board && captured_image => {
+                Some(ladder::plan_for_capture())
             }
             _ => None,
         };
         let ctrl_parameter = unsafe { nv_rs_gp100_pmu_ctrl() };
         let ctrl = Ctrl::from_parameter(ctrl_parameter);
-        let card_outer = known.then(|| ladder::outer_limit_uv(domain, bus, dev, func)).flatten();
+        let card_outer = plan.map(|plan| plan.outer_uv);
         // Controllers-on mode: the guard's outer limit is NVIDIA's maximum under load (850 mV);
         // the plan keeps the card's own (`Plan::outer_uv`), so its targets are unchanged.
         let outer = match (ctrl, plan) {
@@ -1296,7 +1333,6 @@ impl RtosStorage {
         let storage = core::ptr::NonNull::new(storage.cast::<Rtos>()).ok_or(-12)?;
         let mode = settings.rtos;
         // Mode 4: the image copy `prepare` kept for this device (owned by the storage now).
-        let (copy, copy_bytes) = replay_slots::take(pci);
         // Field by field into the zeroed allocation (no value of the struct's size is moved).
         unsafe {
             let rtos = storage.as_ptr();
@@ -1330,6 +1366,7 @@ impl RtosStorage {
             (&raw mut (*rtos).pwm_cap_parameter).write(nv_rs_gp100_pmu_pwm_cap());
             (&raw mut (*rtos).perf).write(perf);
             (&raw mut (*rtos).plan).write(plan);
+            (&raw mut (*rtos).capture_profile).write(board && captured_image);
             (&raw mut (*rtos).plan_top_parameter).write(plan_top_parameter);
             (&raw mut (*rtos).outer_uv).write(outer_uv);
             (&raw mut (*rtos).sample_parameter).write(nv_rs_gp100_pmu_sample());
@@ -1346,7 +1383,11 @@ impl RtosStorage {
             (&raw mut (*rtos).limit_blocked).write(None);
             (&raw mut (*rtos).limit_skipped).write(0);
             let idle_s = nv_rs_gp100_pmu_idle_s();
-            let idle_after_ms = if plan.is_some() { gp100_idle::after_ms(idle_s) } else { 0 };
+            let idle_after_ms = if plan.is_some() {
+                gp100_idle::after_ms(idle_s)
+            } else {
+                0
+            };
             (&raw mut (*rtos).idle_after_ms).write(idle_after_ms);
             (&raw mut (*rtos).idle_engines).write(NO_ENGINES);
             (&raw mut (*rtos).idle_watch).write(IdleWatch::NEW);
@@ -1380,6 +1421,7 @@ impl RtosStorage {
             (&raw mut (*rtos).pmgr_noted).write(0);
             (&raw mut (*rtos).pmgr_gets).write(0);
             (&raw mut (*rtos).pmgr_last_mw).write(None);
+            (&raw mut (*rtos).hold_gpc_khz).write(0);
             (&raw mut (*rtos).telemetry_active).write(false);
             (&raw mut (*rtos).telemetry_gpc_khz).write(None);
             (&raw mut (*rtos).telemetry_power_mw).write(None);
@@ -1650,7 +1692,8 @@ impl Rtos {
         note(pci, note::BOOTVEC_WRITTEN, self.boot_vector);
         self.running = true;
         start_falcon(guard, PMU).map_err(|e| self.fail(7, e))?;
-        self.start_guard(aperture.guard).map_err(|e| self.fail(7, e))?;
+        self.start_guard(aperture.guard)
+            .map_err(|e| self.fail(7, e))?;
         self.reached(7);
         let framing = self.watch(aperture)?;
         self.first_message(aperture, framing)?;
@@ -1692,7 +1735,9 @@ impl Rtos {
         let indices = [4, 0, 4, 5, 6];
         let mut held = true;
         for (index, value) in indices.iter().enumerate() {
-            held &= guard.read(PMU + 0xe00 + 4 * index as u32).map_err(|e| self.fail(5, e))?
+            held &= guard
+                .read(PMU + 0xe00 + 4 * index as u32)
+                .map_err(|e| self.fail(5, e))?
                 == *value;
         }
         if !held {
@@ -1712,7 +1757,9 @@ impl Rtos {
     /// bit when it lies above the DMEM boundary (0x10a268), as `pmu_ls_start` writes it.
     fn write_arguments(&mut self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
         let pci = self.pci;
-        let mux = guard.read(pmu_level::CLOCK_MUX).map_err(|e| self.fail(6, e))?;
+        let mux = guard
+            .read(pmu_level::CLOCK_MUX)
+            .map_err(|e| self.fail(6, e))?;
         note(pci, note::CLOCK, mux);
         let khz = match pmu_level::clock_domain_13_khz(&mut ReadOnly(guard), false, false) {
             Ok(Ok(khz)) => khz,
@@ -1780,15 +1827,25 @@ impl Rtos {
                 return Err(error);
             }
             if framing.is_none() {
-                let head = aperture.guard.read(MSGQ_HEAD).map_err(|e| self.fail(8, e))?;
-                let tail = aperture.guard.read(MSGQ_TAIL).map_err(|e| self.fail(8, e))?;
+                let head = aperture
+                    .guard
+                    .read(MSGQ_HEAD)
+                    .map_err(|e| self.fail(8, e))?;
+                let tail = aperture
+                    .guard
+                    .read(MSGQ_TAIL)
+                    .map_err(|e| self.fail(8, e))?;
                 let first = aperture
                     .read(self.surface + u64::from(pmu_fbq::MSGQ_OFFSET))
                     .map_err(|e| self.fail(8, e))?;
                 if head != tail || first != 0 {
                     self.read_slot(aperture, &mut slot)?;
                     let decided = gp100_rtos::classify(head, tail, &slot);
-                    note(pci, note::INIT_MS, (now.wrapping_sub(start) / 1_000_000) as u32);
+                    note(
+                        pci,
+                        note::INIT_MS,
+                        (now.wrapping_sub(start) / 1_000_000) as u32,
+                    );
                     note(pci, note::FRAMING, decided.code());
                     note(pci, note::QUEUE, head);
                     note(pci, note::QUEUE, tail);
@@ -1807,7 +1864,11 @@ impl Rtos {
         note(pci, note::WATCH, (gap / 1000) as u32);
         let guard = &mut *aperture.guard;
         for register in [PMU + 0x100, PMU + 0x040, PMU + 0x044, IRQSTAT] {
-            note(pci, note::AFTER_START, guard.read(register).unwrap_or(u32::MAX));
+            note(
+                pci,
+                note::AFTER_START,
+                guard.read(register).unwrap_or(u32::MAX),
+            );
         }
         Ok(framing.unwrap_or_else(|| {
             note(pci, note::INIT_MS, u32::MAX);
@@ -1882,7 +1943,11 @@ impl Rtos {
             Framing::Unknown { .. } => {
                 let base = self.surface + u64::from(pmu_fbq::MSGQ_OFFSET);
                 for index in 0..16 {
-                    note(pci, note::DUMP, aperture.read(base + 4 * index).unwrap_or(u32::MAX));
+                    note(
+                        pci,
+                        note::DUMP,
+                        aperture.read(base + 4 * index).unwrap_or(u32::MAX),
+                    );
                 }
                 Err(self.fail(8, -71))
             }
@@ -1909,7 +1974,9 @@ impl Rtos {
         let pci = self.pci;
         let mut local;
         let transport: &mut pmu_fbq::Transport = if self.mode >= 3 {
-            let pointer = self.allocate_transport().map_err(|error| self.fail(11, error))?;
+            let pointer = self
+                .allocate_transport()
+                .map_err(|error| self.fail(11, error))?;
             // The heap transport lives as long as the storage; nothing else refers to it.
             unsafe { &mut *pointer }
         } else {
@@ -1936,7 +2003,11 @@ impl Rtos {
             return Err(self.trip(guard, 11, breach, &now));
         }
         for register in [0x40_9240, 0x41_a240] {
-            note(pci, note::GRAPHICS_SCTL, guard.read(register).unwrap_or(u32::MAX));
+            note(
+                pci,
+                note::GRAPHICS_SCTL,
+                guard.read(register).unwrap_or(u32::MAX),
+            );
         }
         if let Err(error) = result {
             return Err(self.fail(11, error));
@@ -2059,7 +2130,11 @@ impl Rtos {
         let mut plan = [gp100_rtos::Query::Rail(0); gp100_rtos::PLAN_MAX];
         let length = gp100_rtos::query_plan(self.query, &mut plan);
         note(self.pci, note::QUERY_SELECT, self.query);
-        note(self.pci, note::QUERY_SELECT, length.map_or(u32::MAX, |n| n as u32));
+        note(
+            self.pci,
+            note::QUERY_SELECT,
+            length.map_or(u32::MAX, |n| n as u32),
+        );
         let Some(length) = length else {
             return Ok(());
         };
@@ -2070,8 +2145,7 @@ impl Rtos {
                 gp100_rtos::Query::Rail(rail) => {
                     note(self.pci, note::QUERY, 14 + u32::from(rail));
                     let mut request = pmu_volt::build_volt_rail_get_voltage_rpc(rail);
-                    let result =
-                        self.query(aperture, transport, &mut request, 0, summary)?;
+                    let result = self.query(aperture, transport, &mut request, 0, summary)?;
                     note(self.pci, note::VOLTAGE, u32::from(rail));
                     note(self.pci, note::VOLTAGE, result);
                     for offset in [0x10, 0x14] {
@@ -2137,7 +2211,11 @@ impl Rtos {
         request[1] = unit;
         request[0x11] = 1;
         let status = self.query(aperture, transport, &mut request, scratch, summary)?;
-        note(self.pci, note::GROUP, u32::from(unit) << 8 | u32::from(class));
+        note(
+            self.pci,
+            note::GROUP,
+            u32::from(unit) << 8 | u32::from(class),
+        );
         note(self.pci, note::GROUP_STATUS, status);
         let mut changed = gp100_rtos::Ranges::default();
         let started = LinuxClock.monotonic_ns();
@@ -2183,7 +2261,11 @@ impl Rtos {
         note(pci, note::TRACE, index);
         for entry in 0..((index >> 16) & 0xff).min(8) {
             let _ = guard.write(PMU + 0x148, entry);
-            note(pci, note::TRACE, guard.read(PMU + 0x14c).unwrap_or(u32::MAX));
+            note(
+                pci,
+                note::TRACE,
+                guard.read(PMU + 0x14c).unwrap_or(u32::MAX),
+            );
         }
         for value in [
             transport.rejected_messages,
@@ -2203,7 +2285,11 @@ impl Rtos {
             let slot = self.surface
                 + u64::from(pmu_fbq::MSGQ_OFFSET + after[5] * pmu_fbq::MESSAGE_ELEMENT);
             for index in 0..16 {
-                note(pci, note::MSGQ_PEEK, aperture.read(slot + 4 * index).unwrap_or(u32::MAX));
+                note(
+                    pci,
+                    note::MSGQ_PEEK,
+                    aperture.read(slot + 4 * index).unwrap_or(u32::MAX),
+                );
             }
         }
         note(pci, note::VERDICT, verdict as u32);
@@ -2687,7 +2773,11 @@ impl Rtos {
             if posting.short {
                 // The 16-byte reply header the firmware sent instead of the whole request.
                 for index in 0..4 {
-                    note(pci, note::REPLAY_VALUE, word_at(&transport.short_reply, 4 * index));
+                    note(
+                        pci,
+                        note::REPLAY_VALUE,
+                        word_at(&transport.short_reply, 4 * index),
+                    );
                 }
             }
             if status != posting.expect || summary.stopped {
@@ -2716,7 +2806,8 @@ impl Rtos {
                 self.read_back(aperture, &member)?;
             }
         }
-        let completed = summary.sent as usize == steps.count() && summary.refused == 0 && !summary.stopped;
+        let completed =
+            summary.sent as usize == steps.count() && summary.refused == 0 && !summary.stopped;
         note(pci, note::REPLAY_SUMMARY, summary.sent);
         note(pci, note::REPLAY_SUMMARY, last);
         note(pci, note::REPLAY_SUMMARY, u32::from(completed));
@@ -2743,37 +2834,27 @@ impl Rtos {
     /// note.
     fn ladder_refused(&self, evaluated: Option<[u32; ladder::EVALUATED_WORDS]>) -> bool {
         let pci = self.pci;
-        let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
-        let known = unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) };
-        let address = if known {
-            (domain, bus, dev, func)
-        } else {
-            (u16::MAX, 0, 0, 0)
-        };
         let (vendor, device) = pci_ids(pci);
-        let Err(refusal) = ladder::ladder_fits(vendor, device, address, evaluated) else {
+        let board = ladder::ladder_board(vendor, device);
+        if board
+            && self.capture_profile
+            && self.plan.is_some()
+            && gp100_replay::steps(self.step)
+                .is_some_and(|steps| steps.point == gp100_replay::LADDER_POINT)
+            && evaluated.is_some()
+        {
             return false;
-        };
-        let (code, event, a, b, c) = match refusal {
-            ladder::NotThisCard::Board { vendor, device } => {
-                let ids = u32::from(vendor) << 16 | u32::from(device);
-                (1, 6, ids, 0, 0)
-            }
-            ladder::NotThisCard::Address => (2, 8, 2, 0, 0),
-            ladder::NotThisCard::Unevaluated => (3, 8, 3, 0, 0),
-            ladder::NotThisCard::Same { index, uv } => (4, 8, 4 << 8 | u32::from(index), uv, 0),
-            ladder::NotThisCard::Limit {
-                rail,
-                uv,
-                low_uv,
-                high_uv,
-            } => (5, 7, u32::from(rail) << 24 | uv & 0xff_ffff, low_uv, high_uv),
-            // The message's "code 0x600" with the difference found (µV).
-            ladder::NotThisCard::Difference { uv, .. } => (6, 8, 6 << 8, uv, 0),
+        }
+        let code = if !board {
+            1
+        } else if !self.capture_profile {
+            2
+        } else {
+            3
         };
         note(pci, note::REPLAY_REFUSED, 5);
         note(pci, note::REPLAY_REFUSED, code);
-        unsafe { nv_rs_gp100_limit_log(pci, event, a, b, c) };
+        unsafe { nv_rs_gp100_limit_log(pci, 8, code, 0, 0) };
         true
     }
 
@@ -2818,6 +2899,22 @@ impl Rtos {
         note(pci, note::POINT_STEP, limits.minimum_uv[0]);
         note(pci, note::POINT_STEP, limits.minimum_uv[1]);
         let mut summary = Summary::default();
+        // Stock reads unit 0x0c's clock area after the base tables and before
+        // the first transition. Keep the captured order, including repeats.
+        for (index, offset) in point::READ_SWEEP_OFFSETS.iter().copied().enumerate() {
+            let bytes = point::read_sweep_request(offset, buffer).ok_or(-22)?;
+            if self.point_send(
+                aperture,
+                transport,
+                &mut buffer[..bytes],
+                41 + index as u32,
+                false,
+                &mut summary,
+            )? != 0
+            {
+                return Ok(false);
+            }
+        }
         let mut expected = true;
         let mut done = 0u32;
         // Away from the first point at the read-backs (c's raised point, 3.5c's second point):
@@ -2927,9 +3024,7 @@ impl Rtos {
                     .map(|offset| index + offset);
                 match back {
                     Some(down)
-                        if away
-                            && !summary.stopped
-                            && !matches!(action, Action::Point { .. }) =>
+                        if away && !summary.stopped && !matches!(action, Action::Point { .. }) =>
                     {
                         index = down;
                     }
@@ -2965,9 +3060,28 @@ impl Rtos {
         if loud {
             let call = stock << 16 | u32::from(request[1]) << 8 | u32::from(request[2]);
             note(pci, note::REPLAY_REQUEST, call);
-            note(pci, note::REPLAY_BODY_CRC, gp100_replay::body_crc32(request));
+            note(
+                pci,
+                note::REPLAY_BODY_CRC,
+                gp100_replay::body_crc32(request),
+            );
         }
-        let status = self.query(aperture, transport, request, 0, summary)?;
+        let status = if request[0] & 2 != 0 {
+            self.query_on(
+                aperture,
+                transport,
+                request,
+                0,
+                summary,
+                Posting {
+                    queue: pmu_fbq::Queue::Low,
+                    short: true,
+                    expect: 0,
+                },
+            )?
+        } else {
+            self.query(aperture, transport, request, 0, summary)?
+        };
         if loud || status != 0 {
             note(pci, note::REPLAY_STATUS, status);
         }
@@ -3035,7 +3149,11 @@ impl Rtos {
                 return Ok(false);
             }
             note(pci, note::POINT_RESAMPLE, domain);
-            note(pci, note::POINT_RESAMPLE, point::sample_khz(&buffer[..bytes], domain));
+            note(
+                pci,
+                note::POINT_RESAMPLE,
+                point::sample_khz(&buffer[..bytes], domain),
+            );
         }
         Ok(true)
     }
@@ -3048,7 +3166,10 @@ impl Rtos {
         note(pci, note::POINT_SNAPSHOT, moment);
         let mut mismatch = 0;
         for (index, &(register, _)) in point::CLOCK_SNAPSHOT.iter().enumerate() {
-            let value = aperture.guard.read(register).map_err(|e| self.fail(15, e))?;
+            let value = aperture
+                .guard
+                .read(register)
+                .map_err(|e| self.fail(15, e))?;
             note(pci, note::POINT_SNAPSHOT, value);
             mismatch |= point::snapshot_bit(index, value);
         }
@@ -3130,7 +3251,10 @@ impl Rtos {
         let pwm = read_pwm(aperture.guard).map_err(|e| self.fail(15, e))?;
         let mut lines = [0u32; 7];
         for (line, register) in lines.iter_mut().zip(gp100_guard::VID_LINES) {
-            *line = aperture.guard.read(register).map_err(|e| self.fail(15, e))?;
+            *line = aperture
+                .guard
+                .read(register)
+                .map_err(|e| self.fail(15, e))?;
         }
         let host = [
             gp100_guard::vid_code(&lines).map_or(0, gp100_guard::vid_microvolts),
@@ -3216,13 +3340,7 @@ impl Rtos {
 
     /// This card's ladder (`gp100_ladder::ladder`; None for any other address).
     fn card_ladder(&self) -> Option<&'static [Rung]> {
-        let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
-        let known = unsafe { nv_rs_pci_bdf(self.pci, &mut domain, &mut bus, &mut dev, &mut func) };
-        let (vendor, device) = pci_ids(self.pci);
-        if !known || !ladder::ladder_board(vendor, device) {
-            return None;
-        }
-        ladder::ladder(domain, bus, dev, func)
+        self.plan.map(|plan| plan.rungs)
     }
 
     /// Stage 3.6 (step 15) after step 9's requests, `readback` the #21/#22 rail voltages: step
@@ -3283,8 +3401,9 @@ impl Rtos {
             readback_uv: readback,
             ..Limits::default()
         };
-        let mut ready = self.point_samples(aperture, transport, buffer, &mut limits, &mut summary)?
-            && self.point_rails(aperture, transport, buffer, readback, &mut summary)?;
+        let mut ready =
+            self.point_samples(aperture, transport, buffer, &mut limits, &mut summary)?
+                && self.point_rails(aperture, transport, buffer, readback, &mut summary)?;
         if ready {
             let bytes = point::controllers_off(buffer).unwrap_or(0);
             let request = &mut buffer[..bytes];
@@ -3302,7 +3421,9 @@ impl Rtos {
             Some(plan) => plan.check(&current, cap_uv),
             None => ladder::check_plan_with(rungs, top, &current, cap_uv, self.margin_uv),
         };
-        let perf_code = plan.is_some().then(|| checked.err().map_or(0, ladder::Refused::code));
+        let perf_code = plan
+            .is_some()
+            .then(|| checked.err().map_or(0, ladder::Refused::code));
         for value in [
             top as u32,
             rungs.len() as u32,
@@ -3339,7 +3460,11 @@ impl Rtos {
         };
         self.rung = from.map_or(NO_RUNG, |rung| rung as u32);
         note(pci, note::LADDER_SUMMARY, top as u32);
-        note(pci, note::LADDER_SUMMARY, reached.map_or(NO_RUNG, |rung| rung as u32));
+        note(
+            pci,
+            note::LADDER_SUMMARY,
+            reached.map_or(NO_RUNG, |rung| rung as u32),
+        );
         note(pci, note::LADDER_SUMMARY, self.rung);
         note(pci, note::LADDER_SUMMARY, summary.sent);
         note(pci, note::LADDER_SUMMARY, u32::from(completed));
@@ -3392,8 +3517,9 @@ impl Rtos {
         let mut reached: Option<usize> = None;
         for to in 0..=top {
             let check = MoveCheck::Ladder;
-            let moved =
-                self.rung_move(aperture, transport, buffer, rungs, from, to, &at, check, summary)?;
+            let moved = self.rung_move(
+                aperture, transport, buffer, rungs, from, to, &at, check, summary,
+            )?;
             match moved {
                 Moved::Arrived(point) => {
                     at = point;
@@ -3430,11 +3556,16 @@ impl Rtos {
     ) -> Result<(Option<usize>, Option<usize>, point::Point, bool), i32> {
         let rungs = plan.rungs;
         let (mut at, mut from, mut reached) = (current, None, None);
-        let first = if plan.top == 0 { &[0][..] } else { &[0, plan.top][..] };
+        let first = if plan.top == 0 {
+            &[0][..]
+        } else {
+            &[0, plan.top][..]
+        };
         for &to in first {
             let check = MoveCheck::Plan;
-            let moved =
-                self.rung_move(aperture, transport, buffer, rungs, from, to, &at, check, summary)?;
+            let moved = self.rung_move(
+                aperture, transport, buffer, rungs, from, to, &at, check, summary,
+            )?;
             match moved {
                 Moved::Arrived(point) => {
                     (at, from, reached) = (point, Some(to), Some(to));
@@ -3462,8 +3593,9 @@ impl Rtos {
         let top = plan.top;
         let to_two = Some(top);
         let check = MoveCheck::Plan;
-        let moved =
-            self.rung_move(aperture, transport, buffer, rungs, to_two, high, &at, check, summary)?;
+        let moved = self.rung_move(
+            aperture, transport, buffer, rungs, to_two, high, &at, check, summary,
+        )?;
         let (two, outcome) = moved.outcome(at);
         let left = match AfterStage2::of(outcome) {
             AfterStage2::Hold => {
@@ -3487,7 +3619,11 @@ impl Rtos {
         }
         // The failure path goes down to rung 0 from where the card is: stage 1 once the move
         // back was sent, stage 2 when nothing of it was set.
-        let rung = if outcome == Outcome::NotSent { high } else { top };
+        let rung = if outcome == Outcome::NotSent {
+            high
+        } else {
+            top
+        };
         self.note_stage(0, Some(rung), left, false);
         Ok((Some(rung), reached, one, false))
     }
@@ -3522,19 +3658,149 @@ impl Rtos {
         check: MoveCheck,
         summary: &mut Summary,
     ) -> Result<Moved, i32> {
-        let begun =
-            self.move_begin(aperture, transport, buffer, rungs, from, to, at, check, summary)?;
+        if self.capture_profile && matches!(check, MoveCheck::Plan) {
+            return self.captured_move(aperture, transport, buffer, from, to, at, summary);
+        }
+        let begun = self.move_begin(
+            aperture, transport, buffer, rungs, from, to, at, check, summary,
+        )?;
         if let Begun::Done(moved) = begun {
             return Ok(moved);
         }
         let arrived = loop {
             self.dwell(aperture, ladder::ARRIVAL_GAP_MS)?;
-            match self.move_sample(aperture, transport, buffer, summary)? {
+            match self.move_sample(aperture, transport, buffer, summary, None)? {
                 Step::Wait => {}
                 step => break step == Step::Arrived,
             }
         };
         self.move_end(aperture, transport, buffer, arrived, summary)
+    }
+
+    /// The captured card's SETs stage a point; VIN LOAD and CLK LOAD commit it.
+    /// Stock sends all five requests before sampling the new GPC counter.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn captured_move(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        from: Option<usize>,
+        to: usize,
+        at: &point::Point,
+        summary: &mut Summary,
+    ) -> Result<Moved, i32> {
+        let Some(plan) = self.plan else {
+            return Ok(Moved::NotSent);
+        };
+        let (stage, first_stock, up) = match (from, to) {
+            (None, 0) => (point::CapturedPoint::First, 125, true),
+            (Some(0), 1) => (point::CapturedPoint::High, 133, true),
+            (Some(1), 0) => (point::CapturedPoint::Return, 145, false),
+            _ => return Ok(Moved::NotSent),
+        };
+        let cap_uv = self.ladder_cap_uv;
+        let checked = if matches!(stage, point::CapturedPoint::Return) {
+            ladder::check_capture_return(at, cap_uv)
+        } else {
+            plan.check_jump(from, to, at, cap_uv)
+        };
+        let (target, _) = match checked {
+            Ok(checked) => checked,
+            Err(refused) => {
+                note(self.pci, note::RUNG_REFUSED, refused.code());
+                note(self.pci, note::RUNG_REFUSED, to as u32);
+                return Ok(Moved::NotSent);
+            }
+        };
+        note(self.pci, note::RUNG, (to as u32) << 8 | u32::from(!up));
+        note(self.pci, note::RUNG, target.rails[0].target_uv);
+        note(self.pci, note::RUNG, target.rails[1].target_uv);
+        note(self.pci, note::RUNG, target.clocks[0]);
+        note(self.pci, note::RUNG, u32::from(!up));
+        self.note_targets(
+            &target,
+            if up {
+                point::Order::VoltageFirst
+            } else {
+                point::Order::ClockFirst
+            },
+        );
+        for index in 0..5 {
+            let bytes = match index {
+                0 => point::volt_request(&target, point::VOLT_SANITY, buffer),
+                1 if up => point::clock_request(&target, point::Direction::Up, buffer),
+                1 => point::volt_request(&target, point::VOLT_SET, buffer),
+                2 if up => point::volt_request(&target, point::VOLT_SET, buffer),
+                2 => point::clock_request(&target, point::Direction::Down, buffer),
+                3 => point::captured_vin_load(stage, buffer),
+                _ => point::captured_clock_load(stage, buffer),
+            }
+            .unwrap_or(0);
+            if self.point_send(
+                aperture,
+                transport,
+                &mut buffer[..bytes],
+                first_stock + index as u32,
+                true,
+                summary,
+            )? != 0
+            {
+                return Ok(if index == 0 {
+                    Moved::NotSent
+                } else {
+                    Moved::Sent(target, Outcome::NotArrived)
+                });
+            }
+            if stage == point::CapturedPoint::First && index < 3 {
+                let step = match index {
+                    0 => point::CapturedHostStep::AfterSanity,
+                    1 => point::CapturedHostStep::AfterClockSet,
+                    _ => point::CapturedHostStep::AfterVoltageSet,
+                };
+                for slot in 0..16 {
+                    let Some((register, value)) = point::captured_host_write(step, slot) else {
+                        break;
+                    };
+                    aperture
+                        .guard
+                        .write(register, value)
+                        .map_err(|error| self.fail(15, error))?;
+                }
+                self.check(aperture.guard, 15)?;
+            }
+        }
+        self.pending.target = target;
+        self.pending.rung = to;
+        self.pending.watch = move_watch::Watch::new(target.clocks[0], now_ms());
+        let arrived = loop {
+            let floor = matches!(stage, point::CapturedPoint::High)
+                .then_some(point::CAPTURED_HIGH_MIN_GPC2_KHZ);
+            match self.move_sample(aperture, transport, buffer, summary, floor)? {
+                Step::Arrived => break true,
+                Step::NotArrived => break false,
+                Step::Wait => self.dwell(aperture, ladder::ARRIVAL_GAP_MS)?,
+            }
+        };
+        note(self.pci, note::RUNG_ARRIVAL, to as u32);
+        for value in self.pending.watch.notes() {
+            note(self.pci, note::RUNG_ARRIVAL, value);
+        }
+        if !arrived {
+            for value in self.pending.watch.watch_notes() {
+                note(self.pci, note::RUNG_WATCH, value);
+            }
+            return Ok(Moved::Sent(target, Outcome::NotArrived));
+        }
+        let want = [target.rails[0].target_uv, target.rails[1].target_uv];
+        Ok(
+            if self.point_rails(aperture, transport, buffer, want, summary)? {
+                Moved::Arrived(target)
+            } else {
+                Moved::Sent(target, Outcome::Rails)
+            },
+        )
     }
 
     /// The first part of a move: `check_move` (`check_jump` for the plan's one move,
@@ -3585,7 +3851,11 @@ impl Rtos {
         note(pci, note::RUNG, target.rails[0].target_uv);
         note(pci, note::RUNG, target.rails[1].target_uv);
         note(pci, note::RUNG, target.clocks[0]);
-        note(pci, note::RUNG, u32::from(matches!(order, point::Order::ClockFirst)));
+        note(
+            pci,
+            note::RUNG,
+            u32::from(matches!(order, point::Order::ClockFirst)),
+        );
         self.note_targets(&target, order);
         let clock = clock_part(order);
         let parts = 0..clock + 1;
@@ -3601,13 +3871,15 @@ impl Rtos {
         self.pending.order = order;
         self.pending.rung = to;
         self.pending.watch = move_watch::Watch::new(target.clocks[0], now_ms());
-        Ok(match self.move_sample(aperture, transport, buffer, summary)? {
-            Step::Wait => Begun::Watch,
-            step => {
-                let arrived = step == Step::Arrived;
-                Begun::Done(self.move_end(aperture, transport, buffer, arrived, summary)?)
-            }
-        })
+        Ok(
+            match self.move_sample(aperture, transport, buffer, summary, None)? {
+                Step::Wait => Begun::Watch,
+                step => {
+                    let arrived = step == Step::Arrived;
+                    Begun::Done(self.move_end(aperture, transport, buffer, arrived, summary)?)
+                }
+            },
+        )
     }
 
     /// One sample of the 0x1000 counter for a move's arrival watch (`gp100_move_watch::
@@ -3619,6 +3891,7 @@ impl Rtos {
         transport: &mut pmu_fbq::Transport,
         buffer: &mut [u8; gp100_replay::MAX_REQUEST],
         summary: &mut Summary,
+        floor: Option<u32>,
     ) -> Result<Step, i32> {
         let domain = point::DOMAINS[0];
         let bytes = point::sample_request(domain, buffer).unwrap_or(0);
@@ -3627,7 +3900,13 @@ impl Rtos {
             return Ok(Step::NotArrived);
         }
         let khz = point::sample_khz(&buffer[..bytes], domain);
-        Ok(self.pending.watch.feed(now_ms(), khz))
+        if khz != 0 {
+            self.hold_gpc_khz = khz;
+        }
+        Ok(match floor {
+            Some(floor) => self.pending.watch.feed_floor(now_ms(), khz, floor),
+            None => self.pending.watch.feed(now_ms(), khz),
+        })
     }
 
     /// The end of a move after its watch: `RUNG_ARRIVAL`; not arrived, nothing more is sent
@@ -3810,12 +4089,19 @@ impl Rtos {
     }
 
     /// The clocks of the rung held (kHz of the doubled clocks, `DOMAINS` order: GPC2, XBAR2,
-    /// LTC2, SYS2; None: not holding).
+    /// LTC2, SYS2; None: not holding). The captured high point reports its live PMU counter;
+    /// the open-loop low point reports its 405 MHz programmed clock, as stock does at idle.
     pub(crate) fn held_clocks(&self) -> Option<[u32; 4]> {
         if !self.holding {
             return None;
         }
-        self.held_point().map(|point| point.clocks)
+        self.held_point().map(|point| {
+            let mut clocks = point.clocks;
+            if self.capture_profile && self.rung == 1 && self.hold_gpc_khz != 0 {
+                clocks[0] = self.hold_gpc_khz;
+            }
+            clocks
+        })
     }
 
     /// Runtime tick while holding (process context, the node lock held, about once a second,
@@ -3903,7 +4189,9 @@ impl Rtos {
         };
         let want = held.rails.map(|rail| rail.target_uv);
         // Two reads: a GPIO-VID code read between two line writes is not a level.
-        let first = host_rails(guard).ok().and_then(|uv| ladder::below_held(uv, want));
+        let first = host_rails(guard)
+            .ok()
+            .and_then(|uv| ladder::below_held(uv, want));
         let Some(rail) = first else {
             return false;
         };
@@ -3920,7 +4208,11 @@ impl Rtos {
             return false;
         };
         let breach = gp100_guard::Breach {
-            index: if rail == 0 { gp100_guard::VID_FIRST } else { gp100_guard::PWM_DUTY_INDEX },
+            index: if rail == 0 {
+                gp100_guard::VID_FIRST
+            } else {
+                gp100_guard::PWM_DUTY_INDEX
+            },
             code: gp100_guard::code::BELOW_HELD,
         };
         let _ = self.trip(guard, 17, breach, &readings);
@@ -3999,7 +4291,10 @@ impl Rtos {
             guard.read(offset).ok()
         });
         let now_ms = LinuxClock.monotonic_ns() / 1_000_000;
-        match self.idle_watch.sample(now_ms, seen.idle(), self.idle_after_ms) {
+        match self
+            .idle_watch
+            .sample(now_ms, seen.idle(), self.idle_after_ms)
+        {
             Change::None => false,
             Change::WentIdle(quiet_ms) => {
                 let quiet = quiet_ms.min(u64::from(u32::MAX)) as u32;
@@ -4035,7 +4330,9 @@ impl Rtos {
             note(self.pci, note::LIMIT_CEILING, value);
         }
         let mhz = |rung: usize| {
-            plan.rungs.get(rung).map_or(0, |rung| gp100_app_clock::shown_khz(rung.clocks[0]) / 1000)
+            plan.rungs
+                .get(rung)
+                .map_or(0, |rung| gp100_app_clock::shown_khz(rung.clocks[0]) / 1000)
         };
         let (asked, now) = (mhz(failed), mhz(held));
         unsafe {
@@ -4058,7 +4355,9 @@ impl Rtos {
     #[inline(never)]
     fn failed_down(&mut self, plan: &Plan, held: usize, failed: usize, idle: bool) {
         let mhz = |rung: usize| {
-            plan.rungs.get(rung).map_or(0, |rung| gp100_app_clock::shown_khz(rung.clocks[0]) / 1000)
+            plan.rungs
+                .get(rung)
+                .map_or(0, |rung| gp100_app_clock::shown_khz(rung.clocks[0]) / 1000)
         };
         let (asked, now) = (mhz(failed), mhz(held));
         if idle && failed == 0 {
@@ -4096,7 +4395,9 @@ impl Rtos {
         let engaged = self.governor.ceiling().is_none();
         let decision = self.governor.tick(input);
         let mhz = |rung: usize| {
-            plan.rungs.get(rung).map_or(0, |rung| gp100_app_clock::shown_khz(rung.clocks[0]) / 1000)
+            plan.rungs
+                .get(rung)
+                .map_or(0, |rung| gp100_app_clock::shown_khz(rung.clocks[0]) / 1000)
         };
         let none = u32::MAX;
         let cap = cap_mw.unwrap_or(0);
@@ -4257,14 +4558,20 @@ impl Rtos {
             return;
         };
         let limit = self.clock_limit;
-        if self.limit_blocked.is_some_and(|blocked| !blocked.holds(limit)) {
+        if self
+            .limit_blocked
+            .is_some_and(|blocked| !blocked.holds(limit))
+        {
             self.limit_blocked = None;
         }
         if to == from {
             self.limit_skipped = 0;
             return;
         }
-        if self.limit_blocked.is_some_and(|blocked| blocked.blocks(to, limit)) {
+        if self
+            .limit_blocked
+            .is_some_and(|blocked| blocked.blocks(to, limit))
+        {
             return;
         }
         let skip = if self.ctrl_on {
@@ -4333,17 +4640,26 @@ impl Rtos {
         };
         let (from, to) = leg.rungs();
         let rungs = plan.rungs;
-        let begun = self.move_begin(
-            aperture,
-            transport,
-            buffer,
-            rungs,
-            Some(from),
-            to,
-            at,
-            check,
-            &mut summary,
-        );
+        let begun = if self.capture_profile {
+            if to > leg.ceiling {
+                Ok(Begun::Done(Moved::NotSent))
+            } else {
+                self.captured_move(aperture, transport, buffer, Some(from), to, at, &mut summary)
+                    .map(Begun::Done)
+            }
+        } else {
+            self.move_begin(
+                aperture,
+                transport,
+                buffer,
+                rungs,
+                Some(from),
+                to,
+                at,
+                check,
+                &mut summary,
+            )
+        };
         let (end, point) = match begun {
             Ok(Begun::Watch) => {
                 self.watch_leg = leg;
@@ -4352,7 +4668,12 @@ impl Rtos {
                 return false;
             }
             Ok(Begun::Done(moved)) => leg_end(moved),
-            Err(_) => (LegEnd::Error { tripped: self.tripped() }, None),
+            Err(_) => (
+                LegEnd::Error {
+                    tripped: self.tripped(),
+                },
+                None,
+            ),
         };
         self.leg_ended(aperture, plan, leg, end, point, started_ns, raw)
     }
@@ -4440,7 +4761,7 @@ impl Rtos {
         let transport = unsafe { &mut *self.transport };
         let buffer = unsafe { &mut *raw.cast::<[u8; gp100_replay::MAX_REQUEST]>() };
         let mut summary = Summary::default();
-        let ended = match self.move_sample(aperture, transport, buffer, &mut summary) {
+        let ended = match self.move_sample(aperture, transport, buffer, &mut summary, None) {
             Ok(Step::Wait) => {
                 self.watch_buffer = raw;
                 return false;
@@ -4528,7 +4849,10 @@ impl Rtos {
         let mut status = [u32::MAX; 2];
         if allowed.is_ok() {
             let mut summary = Summary::default();
-            let loads = [point::ControllerLoad::ResumeHold, point::ControllerLoad::Start];
+            let loads = [
+                point::ControllerLoad::ResumeHold,
+                point::ControllerLoad::Start,
+            ];
             for (slot, load) in loads.into_iter().enumerate() {
                 let bytes = point::controller_load(load, buffer).unwrap_or(0);
                 let request = &mut buffer[..bytes];
@@ -4542,7 +4866,14 @@ impl Rtos {
         }
         let refused = allowed.err().map_or(0, |refused| refused as u32);
         let (cap, floor) = (self.window.pwm_cap(), self.window.vid_floor());
-        for value in [self.ctrl_parameter, refused, status[0], status[1], cap, floor] {
+        for value in [
+            self.ctrl_parameter,
+            refused,
+            status[0],
+            status[1],
+            cap,
+            floor,
+        ] {
             note(self.pci, note::CTRL_ON, value);
         }
         if status == [0, 0] {
@@ -4708,7 +5039,10 @@ impl Rtos {
         let held = self.rung as usize;
         match self.plan {
             Some(plan) => plan.point(held),
-            None => self.card_ladder()?.get(held).map(|rung| rung.point_with(self.margin_uv)),
+            None => self
+                .card_ladder()?
+                .get(held)
+                .map(|rung| rung.point_with(self.margin_uv)),
         }
     }
 
@@ -4770,6 +5104,7 @@ impl Rtos {
         if khz == 0 {
             return Ok(false);
         }
+        self.hold_gpc_khz = khz;
         let low = self.samples.clock(held_khz, khz, now);
         // The other three counters, information only: a failed read is counted, never an
         // error, and does not end the sample (a guard trip inside the request still does).
@@ -4825,7 +5160,13 @@ impl Rtos {
         self.samples_noted = true;
         let s = &self.samples;
         let held = self.held_point().map_or(0, |point| point.clocks[0]);
-        let head = [self.sample_parameter, s.started, s.failed, u32::from(s.stopped), held];
+        let head = [
+            self.sample_parameter,
+            s.started,
+            s.failed,
+            u32::from(s.stopped),
+            held,
+        ];
         let host = [s.host[0].min, s.host[0].max, s.host[1].min, s.host[1].max];
         let tail = [s.first_low_ms.unwrap_or(u32::MAX), s.longest_us, s.total_us];
         let values = head
@@ -4915,7 +5256,11 @@ impl Rtos {
         }
         unsafe { nv_rs_rom_buffer_free(raw.cast()) };
         // Stock puts the divider back after its last point, before the PMU stops.
-        let at = if self.tripped() { hub_at::TRIP } else { hub_at::DOWN };
+        let at = if self.tripped() {
+            hub_at::TRIP
+        } else {
+            hub_at::DOWN
+        };
         self.hub_restore(aperture.guard, at);
         transport.shut_down();
         match walked {
@@ -4986,7 +5331,9 @@ impl Rtos {
         let mut nonzero = 0u32;
         let mut at = 0usize;
         while at < member.size as usize {
-            let value = aperture.read(base + at as u64).map_err(|e| self.fail(15, e))?;
+            let value = aperture
+                .read(base + at as u64)
+                .map_err(|e| self.fail(15, e))?;
             crc.update(&value.to_le_bytes());
             nonzero += u32::from(value != 0);
             at += 4;
@@ -5033,7 +5380,11 @@ impl Rtos {
             return Ok(());
         }
         let _ = self.check(guard, 12);
-        note(self.pci, note::STOP, guard.read(PMU + 0x100).unwrap_or(u32::MAX));
+        note(
+            self.pci,
+            note::STOP,
+            guard.read(PMU + 0x100).unwrap_or(u32::MAX),
+        );
         if self.running {
             reset_pmu(guard)?;
             self.running = false;
@@ -5061,7 +5412,11 @@ impl Rtos {
         // the last rung asked for (stock's own, within the guard window) instead of going back
         // to the boot voltages under it. A tripped guard already restored them.
         let leave = self.stuck && self.latched == 0;
-        note(self.pci, note::END_PWM, if leave && !equal { 2 } else { u32::from(equal) });
+        note(
+            self.pci,
+            note::END_PWM,
+            if leave && !equal { 2 } else { u32::from(equal) },
+        );
         if equal {
             self.reached(13);
         } else if !leave {
@@ -5149,11 +5504,9 @@ struct Posting {
 /// 4}`, `msgq {0x4c8, 0x4cc}`); unreadable registers as 0xffffffff.
 fn read_queues(guard: &mut LockedGpuRegisters) -> [u32; 6] {
     let mut words = [u32::MAX; 6];
-    for (word, register) in
-        words
-            .iter_mut()
-            .zip([0x10_a4a0, 0x10_a4b0, 0x10_a4a4, 0x10_a4b4, MSGQ_HEAD, MSGQ_TAIL])
-    {
+    for (word, register) in words.iter_mut().zip([
+        0x10_a4a0, 0x10_a4b0, 0x10_a4a4, 0x10_a4b4, MSGQ_HEAD, MSGQ_TAIL,
+    ]) {
         *word = guard.read(register).unwrap_or(u32::MAX);
     }
     words
@@ -5182,7 +5535,10 @@ fn now_ms() -> u64 {
 /// The index of the clock request in a point's triplet (`gp100_operating_point::triplet`).
 fn clock_part(order: point::Order) -> usize {
     let parts = point::triplet(order);
-    parts.iter().position(|part| part.0 == point::CLK_UNIT).unwrap_or(parts.len() - 1)
+    parts
+        .iter()
+        .position(|part| part.0 == point::CLK_UNIT)
+        .unwrap_or(parts.len() - 1)
 }
 
 fn elapsed_ms(started: u64) -> u32 {
@@ -5241,7 +5597,10 @@ impl pmu_fbq::Io for FbqIo<'_, '_> {
     }
 
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        self.aperture.guard.write(offset, value).map_err(|_| IO_ERROR)
+        self.aperture
+            .guard
+            .write(offset, value)
+            .map_err(|_| IO_ERROR)
     }
 
     fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
@@ -5305,11 +5664,13 @@ impl pmu_fbq::Io for FbqIo<'_, '_> {
             return Err(IO_ERROR);
         }
         unsafe { nv_rs_os_schedule_tick() };
-        Ok(if self.clock.monotonic_ns().wrapping_sub(*started) >= REQUEST_NS {
-            pmu_fbq::TIMEOUT
-        } else {
-            NvStatus::OK
-        })
+        Ok(
+            if self.clock.monotonic_ns().wrapping_sub(*started) >= REQUEST_NS {
+                pmu_fbq::TIMEOUT
+            } else {
+                NvStatus::OK
+            },
+        )
     }
 
     fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {

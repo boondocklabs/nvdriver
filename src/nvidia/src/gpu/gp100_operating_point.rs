@@ -61,6 +61,11 @@ pub const CLK_UNIT: u8 = 0x0d;
 pub const CLK_SAMPLE: u8 = 0x09;
 pub const CLK_LOAD: u8 = 0x0a;
 pub const CLK_SET: u8 = 0x0b;
+pub const PERF_CLOCK_LOAD_UNIT: u8 = 0x13;
+pub const PERF_CLOCK_LOAD_FUNCTION: u8 = 0x0a;
+/// The lowest supported GPC2 bin seen after this captured high load: 1164 MHz SM. The PMU
+/// requested 1189 MHz, but the idle card settled at this bin with both rails at 750 mV.
+pub const CAPTURED_HIGH_MIN_GPC2_KHZ: u32 = 2_328_000;
 
 /// RPC sizes: the 216-byte operating-point requests, the counter sample, CLK_LOAD, rail get.
 pub const POINT_BYTES: usize = 0xd8;
@@ -385,6 +390,30 @@ fn start(out: &mut [u8], bytes: usize, unit: u8, function: u8) -> Option<()> {
     Some(())
 }
 
+/// The stock PMU's unit 0x0c read sweep between the base tables and the first
+/// clock transition. Repeated offsets are present in the captured request order.
+pub const READ_SWEEP_OFFSETS: [u16; 83] = [
+    0x1010, 0x1010, 0x1090, 0x1110, 0x1190, 0x1210, 0x1290, 0x1310, 0x1390, 0x1410, 0x1490, 0x1510,
+    0x1590, 0x1610, 0x1690, 0x1710, 0x1790, 0x1810, 0x1890, 0x1910, 0x1990, 0x1a10, 0x1a90, 0x1b10,
+    0x1b90, 0x1c10, 0x1c90, 0x1d10, 0x1d90, 0x1e10, 0x1e90, 0x1f10, 0x1f90, 0x7010, 0x7090, 0x7110,
+    0x7190, 0x1010, 0x1090, 0x1110, 0x1190, 0x1210, 0x1290, 0x1310, 0x1390, 0x1410, 0x1490, 0x1510,
+    0x1590, 0x1610, 0x1690, 0x1710, 0x1790, 0x1810, 0x1890, 0x1910, 0x1990, 0x1a10, 0x1a90, 0x1b10,
+    0x1b90, 0x1c10, 0x1c90, 0x1d10, 0x1d90, 0x1e10, 0x1e90, 0x1f10, 0x1f90, 0x7010, 0x7090, 0x7110,
+    0x7190, 0x0190, 0x0190, 0x0210, 0x0190, 0x0210, 0x0290, 0x0310, 0x0390, 0x0410, 0x0490,
+];
+
+/// Build stock unit 0x0c function 2, a 304-byte read request for one offset.
+pub fn read_sweep_request(offset: u16, out: &mut [u8]) -> Option<usize> {
+    if !READ_SWEEP_OFFSETS.contains(&offset) {
+        return None;
+    }
+    start(out, 304, 0x0c, 2)?;
+    out[4] = 0x1b;
+    out[0x14] = 0x70;
+    crate::le::idx::put_u16(out, 0x18, offset);
+    Some(304)
+}
+
 fn rail_records(point: &Point, out: &mut [u8], list: usize) {
     for (index, rail) in point.rails.iter().enumerate() {
         let at = list + index * RAIL_RECORD;
@@ -487,6 +516,125 @@ pub fn controller_load(load: ControllerLoad, out: &mut [u8]) -> Option<usize> {
     out[0x14] = action;
     out[CONTROLLER_WORD] = word;
     Some(LOAD_BYTES)
+}
+
+/// The three clock-point transitions in the captured P100 stock start. These
+/// are selected by the verified private-image profile, never by PCI address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapturedPoint {
+    First,
+    High,
+    Return,
+}
+
+/// VIN LOAD (unit 0x11, function 2) immediately after a point's SETs.
+pub fn captured_vin_load(point: CapturedPoint, out: &mut [u8]) -> Option<usize> {
+    const BYTES: usize = 188;
+    start(out, BYTES, 0x11, 2)?;
+    out[0] = 2;
+    let (action, frequency, fll, spread) = match point {
+        CapturedPoint::First => (0x40100, 0x07d0_0fa0, 0x0866_10cc, 0x0001_5945),
+        CapturedPoint::High => (0x40200, 0x0dac_0fa0, 0x05a1_0b43, 0x0002_02ff),
+        CapturedPoint::Return => (0x40400, 0x0dac_0fa0, 0x0866_10cc, 0x0001_5945),
+    };
+    for (offset, value) in [
+        (0x00, action),
+        (0x04, 0x0020_0100),
+        (0x08, frequency),
+        (0x0c, 0x10000),
+        (0x10, 0x101),
+        (0x14, frequency),
+        (0x18, 0x10000),
+        (0x1c, 0x40103),
+        (0x20, frequency),
+        (0x24, 0x10000),
+        (0x28, 0x0208_0004),
+        (0x2c, fll),
+        (0x30, spread),
+        (0x34, 0x0080_0105),
+        (0x38, frequency),
+        (0x3c, 0x10000),
+        (0x40, 0x0010_0106),
+        (0x44, frequency),
+        (0x48, 0x10000),
+        (0x4c, 0x0100_0107),
+        (0x50, frequency),
+        (0x54, 0x10000),
+        (0x58, 0x0202_00ff),
+        (0x5c, 0x2710_2710),
+        (0x60, 0x10000),
+        (0x64, 0x0240_00ff),
+        (0x68, 0x2710_2710),
+        (0x6c, 0x10000),
+    ] {
+        put_u32(out, 0x10 + offset, value);
+    }
+    Some(BYTES)
+}
+
+/// CLK LOAD (unit 0x13, function 0x0a) that commits the staged clock point.
+pub fn captured_clock_load(point: CapturedPoint, out: &mut [u8]) -> Option<usize> {
+    const BYTES: usize = 212;
+    start(out, BYTES, PERF_CLOCK_LOAD_UNIT, PERF_CLOCK_LOAD_FUNCTION)?;
+    out[0] = 3;
+    let values = match point {
+        CapturedPoint::First => [
+            810_000, 1_544_000, 1_544_000, 715_000, 1_670_000, 810_000, 600_000, 540_000, 648_000,
+            3,
+        ],
+        CapturedPoint::High => [
+            2_379_000, 2_354_000, 2_303_000, 715_000, 2_126_000, 1_296_000, 600_000, 540_000,
+            1_080_000, 3,
+        ],
+        CapturedPoint::Return => [
+            810_000, 1_544_000, 1_544_000, 715_000, 1_670_000, 810_000, 600_000, 540_000, 810_000,
+            3,
+        ],
+    };
+    for (&offset, value) in [0x04, 0x10, 0x1c, 0x28, 0x34, 0x40, 0x4c, 0x58, 0x64, 0x70]
+        .iter()
+        .zip(values)
+    {
+        put_u32(out, 0x10 + offset, value);
+    }
+    Some(BYTES)
+}
+
+/// Host clock registers stock programs around the first captured point's
+/// three SET requests, before VIN LOAD and CLK LOAD. The 16 per-GPC values
+/// and three dividers are from the same physical card's VFIO MMIO capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapturedHostStep {
+    AfterSanity,
+    AfterClockSet,
+    AfterVoltageSet,
+}
+
+pub const fn captured_host_write(step: CapturedHostStep, slot: usize) -> Option<(u32, u32)> {
+    match step {
+        CapturedHostStep::AfterClockSet => {
+            if slot < 3 {
+                Some((0x13_71d0 + 4 * slot as u32, 0x8710_0202))
+            } else {
+                None
+            }
+        }
+        CapturedHostStep::AfterSanity | CapturedHostStep::AfterVoltageSet => {
+            const GPC_LOW: [u32; 16] = [
+                0x46, 0x46, 0x52, 0x52, 0x4e, 0x4e, 0x40, 0x40, 0x40, 0x40, 0x4e, 0x4e, 0x52, 0x52,
+                0x46, 0x46,
+            ];
+            if slot >= GPC_LOW.len() {
+                return None;
+            }
+            let phase = if matches!(step, CapturedHostStep::AfterSanity) {
+                0xff00_0400
+            } else {
+                0xff00_1000
+            };
+            Some((0x90_0050 + 0x4000 * slot as u32, phase | GPC_LOW[slot]))
+        }
+    }
 }
 
 /// VOLT_RAIL_GET_VOLTAGE for `rail`; returns the RPC size.
@@ -783,6 +931,28 @@ mod tests {
     use super::*;
     use crate::gpu::gp100_replay::{crc32, HEADER_BYTES};
 
+    #[test]
+    fn captured_first_point_host_writes_match_stock_trace() {
+        let mut bytes = std::vec::Vec::new();
+        let mut count = 0;
+        for step in [
+            CapturedHostStep::AfterSanity,
+            CapturedHostStep::AfterClockSet,
+            CapturedHostStep::AfterVoltageSet,
+        ] {
+            for slot in 0..16 {
+                let Some((address, value)) = captured_host_write(step, slot) else {
+                    break;
+                };
+                bytes.extend_from_slice(&address.to_le_bytes());
+                bytes.extend_from_slice(&value.to_le_bytes());
+                count += 1;
+            }
+        }
+        assert_eq!(count, 35);
+        assert_eq!(crc32(&bytes), 0x2d1d_3ed4);
+    }
+
     /// Card 0a, step 9: rails 687.5 / 693.75 mV, window floor 82 (no VID rise), duty cap 64.
     fn limits_0a() -> Limits {
         Limits {
@@ -797,6 +967,35 @@ mod tests {
 
     fn body(request: &[u8]) -> u32 {
         crc32(&request[HEADER_BYTES..])
+    }
+
+    #[test]
+    fn read_sweep_matches_stock_first_and_last() {
+        assert_eq!(READ_SWEEP_OFFSETS.len(), 83);
+        let mut request = [0xff; 304];
+        assert_eq!(
+            read_sweep_request(READ_SWEEP_OFFSETS[0], &mut request),
+            Some(304)
+        );
+        assert_eq!(body(&request), 0x1154_7267);
+        assert_eq!(request[0..5], [0, 0x0c, 2, 0, 0x1b]);
+        assert_eq!(
+            read_sweep_request(READ_SWEEP_OFFSETS[82], &mut request),
+            Some(304)
+        );
+        assert_eq!(body(&request), 0x9135_c611);
+        assert_eq!(read_sweep_request(0, &mut request), None);
+    }
+
+    #[test]
+    fn captured_clock_load_matches_stock_unit_and_body() {
+        let mut request = [0u8; 212];
+        assert_eq!(
+            captured_clock_load(CapturedPoint::First, &mut request),
+            Some(212)
+        );
+        assert_eq!(&request[..5], &[3, 0x13, 0x0a, 0, 0]);
+        assert_eq!(body(&request), 0x25c3_e07e);
     }
 
     /// Stock 0a start 1, #129..#131 at 675.0 / 681.25 mV and the idle clocks.
