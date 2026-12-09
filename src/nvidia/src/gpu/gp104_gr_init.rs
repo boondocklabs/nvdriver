@@ -18,6 +18,20 @@ pub fn apply_stock_post_gr<I: RegisterAccess>(io: &mut I) -> Result<(), I::Error
     Ok(())
 }
 
+/// GP104 stock host writes immediately before FECS method 9 saves the golden context.
+pub fn prepare_golden_save<I: RegisterAccess>(io: &mut I) -> Result<(), I::Error> {
+    io.write_reg(0x408804, 0x0400_0040)?;
+    io.write_reg(0x409840, 3)
+}
+
+/// Units enabled in the stock GTX 1070 PMC readback immediately before the
+/// first graphics-channel runlist, beyond the units present after Devinit.
+pub fn enable_stock_pmc_units<I: RegisterAccess>(io: &mut I) -> Result<(), I::Error> {
+    const STOCK_ADDITIONAL_UNITS: u32 = 0x1c6c_80c0;
+    let enabled = io.read_reg(0x200)?;
+    io.write_reg(0x200, enabled | STOCK_ADDITIONAL_UNITS)
+}
+
 pub fn gpc_register(gpc: usize, offset: u32) -> u32 {
     0x500000 + gpc as u32 * 0x8000 + offset
 }
