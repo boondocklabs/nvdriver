@@ -328,7 +328,7 @@ scalar!(
     u32,
     "uint",
     param_ops_uint,
-    0,
+    1,
     0o400,
     "GP100 runtime parameter"
 );

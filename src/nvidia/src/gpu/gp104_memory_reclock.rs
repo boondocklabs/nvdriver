@@ -56,9 +56,7 @@ pub fn enter_training<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
     io.write32(SWITCH, 0x0202_0010)?;
     io.write32(SWITCH, 0x0202_0012)?;
     io.write32(GATE, 0x1000_0000)?;
-    if io.read32(SHADOW_CONTROL)? != TRAINING
-        || io.read32(SHADOW_MODE)? != 0x2000_0003
-    {
+    if io.read32(SHADOW_CONTROL)? != TRAINING || io.read32(SHADOW_MODE)? != 0x2000_0003 {
         return Err(INVALID_STATE);
     }
     Ok(())
