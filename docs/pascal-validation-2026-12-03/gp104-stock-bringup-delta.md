@@ -183,3 +183,12 @@ A post-task QMP snapshot showed PMU CPUCTL `0x40` (not halted), IRQSTAT
 These values were measured after Selkirk's failed cleanup, so they do not
 establish whether the external error preceded the reclock attempt. Sample
 them at the actual high clock RPC in a subsequent diagnostic.
+
+The stock trace also sends unit `0x0d` function `0x0a` with feature 3 and
+fields `(2, 4)` before the low PERF request, then `(2, 0)` immediately after
+it. The Selkirk diagnostic initially omitted both while sending the later
+post-PMGR `(0, 4)` request. A further disposable 1070 VM replayed both in
+stock order, alongside the corrected image request and stock-sized PERF RPC.
+The requests were accepted and compute completed, but `0x1373f4` still
+remained `0x11` at the low and high points. These feature requests alone do
+not explain the missing memory reclock.
