@@ -112,6 +112,7 @@ pub mod gp100_vbios_tables;
 pub mod gp100_voltage;
 pub mod gp104_board;
 pub mod gp104_memory_clock;
+pub mod gp104_gr_init;
 pub mod gp104_memory_reclock;
 pub mod gp104_pmu_buffer;
 pub mod gp104_pmu_image;
