@@ -337,3 +337,33 @@ PMU. The one-step VID difference alone is therefore insufficient to explain
 the failure. The remaining concrete lead is the different clock-control
 state or an earlier setup dependency that produces it. The disposable VMs
 were stopped and the host card remained on `vfio-pci`.
+
+## Clock-control and interrupt check, 2026-12-08
+
+The fresh stock MMIO trace has a host-side sequence immediately after the
+low unit-3 function-9 request: `0xeac4=0x87100006`,
+`0xeac0=0x20000003`, `0xe8c0=0`, `0x137270=0x87100006`,
+`0xeb80=0x02020011`, `0x02020010`, `0x02020012`, and
+`0xe9a0=0x10000000`. After the PLL sequence it writes
+`0x137270=0x87100003`, `0xe9a0=0`, `0xeb80=0x02020010`, and
+`0xeb90=0xf25f0000`.
+
+Three disposable Selkirk runs tested the bounded `0x137270` transition,
+then that transition plus an explicit 850000-uV PMU request, then the
+complete observed host-side sequence with the same voltage request. The
+first run stopped at its pre-PLL guard because VID stayed `0xa0/0x57`.
+The latter two reached `0xa0/0x58` and `0x137270=0x87100006` before
+the PLL script. Both still reached selector `0x12`, read `0xa` from all
+four `FBPA+0x974` status registers, and halted the PMU at PC `0xa9f`.
+The complete host-side sequence is therefore insufficient to explain the
+stock/Selkirk training difference. The stock trace also has many host
+memory-controller writes in the same interval, including `0x9a0468`,
+`0x9a0420`, `0x9a0400`, and repeated `0x9a0918` training-pattern writes.
+Their exact role and Selkirk pre-PLL state remain to be compared.
+
+The host GTX 1070 `vfio-intx` line read eight accumulated interrupts during
+the test runs, and the Selkirk PMU logs showed bounded asynchronous service
+passes. This is evidence against a host interrupt storm. PMU `IRQSTAT`
+`0x11` or `0x851` was sampled after the Falcon halt and includes the halt
+bit; it does not indicate repeated hardware IRQ delivery. Every disposable
+VM was stopped; the host GPU remained bound to `vfio-pci`.
