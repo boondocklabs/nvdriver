@@ -26,6 +26,13 @@ pub trait RegisterIo {
         Ok(())
     }
 }
+/// Register access for callers that must preserve their backend's native error.
+/// Method names differ from `RegisterIo` so a backend can implement both.
+pub trait RegisterAccess {
+    type Error;
+    fn read_reg(&mut self, offset: u32) -> Result<u32, Self::Error>;
+    fn write_reg(&mut self, offset: u32, value: u32) -> Result<(), Self::Error>;
+}
 /// Selects only the verified BAR0 PCI-config-window HAL variant.
 pub struct ConfigWindow<B: RegisterIo> {
     backend: B,

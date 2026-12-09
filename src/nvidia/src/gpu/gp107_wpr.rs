@@ -487,6 +487,25 @@ pub fn compose_pmu_clients(
     Ok(region)
 }
 
+/// Locate SEC2's 84-byte boot descriptor in a composed GP107/GP104 WPR
+/// image. The descriptor addresses the protected copy of this same image;
+/// callers must keep that copy installed while the Falcon runs.
+pub fn sec2_boot_descriptor(image: &[u8]) -> Result<&[u8; BOOT_DESCRIPTOR_BYTES], Error> {
+    for header in image.chunks_exact(WPR_HEADER_BYTES).take(7) {
+        if word(header, 0)? != FALCON_SEC2 {
+            continue;
+        }
+        let lsb = word(header, 4)? as usize;
+        let boot_field = lsb.checked_add(192 + 5 * 4).ok_or(Error::Placement)?;
+        let boot = word(image, boot_field)? as usize;
+        let end = boot.checked_add(BOOT_DESCRIPTOR_BYTES).ok_or(Error::Placement)?;
+        return image.get(boot..end)
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or(Error::Placement);
+    }
+    Err(Error::Firmware)
+}
+
 #[inline(always)]
 fn nvdec_entry<'a>(firmware: &AuxiliaryWprClients<'a>) -> Result<Entry<'a>, Error> {
     let segments = Segments::parse(firmware.nvdec_segments).map_err(|_| Error::Firmware)?;

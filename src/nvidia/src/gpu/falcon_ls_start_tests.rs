@@ -611,6 +611,31 @@ const SEC2_LINES: &str = "r:87048:5 w:87048:4 w:87014:ffffffff w:87010:fff2 w:87
     w:871c4:2310 w:871c4:0 w:871c4:0 w:871c4:4000 w:871c4:fdf30200 w:871c4:7 w:871c4:57f4 \
     w:871c4:1 w:871c4:ff88 w:87040:1 r:87100:50 w:87130:2 w:87080:18e6cc3 r:87294:ff r:87048:4 \
     w:87048:7 w:87134:20008 w:87674:0 w:8783c:fe";
+
+/// GP104 GTX 1070 stock trace between PMU commands 69 and 70. The two
+/// descriptor addresses belong to the stock WPR allocation; a caller's
+/// composed image supplies its own addresses in those words.
+const GP104_SEC2_LINES: &str = "w:87010:fff2 w:8701c:fff2 r:87108:20420100 r:87268:100 \
+    w:871c0:1000000 w:871c4:0 w:871c4:0 w:871c4:0 w:871c4:0 w:871c4:0 w:871c4:0 \
+    w:871c4:0 w:871c4:0 w:871c4:6 w:871c4:fef41200 w:871c4:1 w:871c4:3e00 \
+    w:871c4:2348 w:871c4:0 w:871c4:0 w:871c4:3e00 w:871c4:fef61600 w:871c4:1 \
+    w:871c4:5a7c w:871c4:1 w:871c4:ff88 w:87040:1 r:87100:50 w:87130:2 \
+    w:87080:17e4379 r:87294:ff r:87048:4 w:87048:7 w:87134:20008 w:87674:0 w:8783c:fe";
+
+#[test]
+fn gp104_sec2_runtime_start_matches_stock_register_order() {
+    let mut descriptor = traced_descriptor();
+    for (index, value) in [(9, 0xfef4_1200u32), (10, 1), (11, 0x3e00),
+        (12, 0x2348), (15, 0x3e00), (16, 0xfef6_1600), (17, 1),
+        (18, 0x5a7c)] {
+        descriptor[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let boot = Sec2Boot { descriptor: &descriptor, os_word: 0x017e_4379 };
+    let mut model = Model::replaying(GP104_SEC2_LINES);
+    assert_eq!(gp104_sec2_runtime_start(&mut model, &boot, |_| {}),
+        Ok(NvStatus::OK));
+    assert_eq!(register_accesses(&model.trace), squeezed(GP104_SEC2_LINES));
+}
 /// Lines 166382-166428 on the FECS block and 167022-167028 on the GPCCS block.
 const FECS_LINES: &str = "r:409048:4 w:409014:ffffffff w:409840:ffffffff w:40910c:0 \
     w:409a20:80000002 w:409010:ffd2 w:40901c:fff2 r:409100:50 w:409130:2 r:409294:ff r:409048:4 \

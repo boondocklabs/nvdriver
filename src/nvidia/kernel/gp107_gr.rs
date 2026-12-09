@@ -5,13 +5,10 @@ use core::ffi::c_void;
 
 use crate::{clock::LinuxClock, firmware_pack::FirmwareBytes, gpu::LockedGpuRegisters};
 use nv_rs_core::rmapi::gpu::GrFloorsweeping;
+use nv_rs_core::gpu::pascal_gr_init;
 
-const FIFO_ACCESS: u32 = 0x400500;
-const FIFO_ACCESS_ENABLE: u32 = 0x0001_0001;
 const GR_STATUS: u32 = 0x40060c;
 const GR_ACTIVITY: u32 = 0x400700;
-const HUB_MMU_CONTROL: u32 = 0x100c80;
-const GPC_MMU_CONTROL: u32 = 0x418880;
 const MAX_GPCS: usize = 2;
 const MAX_TPCS_PER_GPC: u32 = 3;
 
@@ -29,15 +26,8 @@ impl NonContextInit {
     pub(crate) unsafe fn request(pci: *mut c_void, with_golden: bool) -> Result<Self, i32> {
         unsafe {
             let data = FirmwareBytes::request(pci, b"nvidia/gp107/gr/sw_nonctx.bin\0")?;
-            let (rows, remainder) = data.bytes().as_chunks::<8>();
-            if rows.is_empty() || rows.len() > 4096 || !remainder.is_empty() {
+            if !pascal_gr_init::validate(data.bytes()) {
                 return Err(-22);
-            }
-            for row in rows {
-                let address = u32::from_le_bytes([row[0], row[1], row[2], row[3]]);
-                if !(0x400000..0x420000).contains(&address) || address & 3 != 0 {
-                    return Err(-22);
-                }
             }
             let golden = with_golden.then(|| GoldenInit::request(pci)).transpose()?;
             Ok(Self {
@@ -62,54 +52,37 @@ impl NonContextInit {
         &self,
         guard: &mut LockedGpuRegisters,
     ) -> Result<GrFloorsweeping, i32> {
-        let fifo_access = guard.read(FIFO_ACCESS)?;
-        guard.write(FIFO_ACCESS, fifo_access & !FIFO_ACCESS_ENABLE)?;
-        let result = self.program(guard);
-        if result.is_err() {
-            guard.write(FIFO_ACCESS, fifo_access)?;
-        }
-        result
+        let (topology, rows) = pascal_gr_init::initialize(guard, self.registers.bytes(), self, -22)?;
+        unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_004d, rows as u32) };
+        Ok(topology.floorsweeping())
     }
+}
 
-    fn program(&self, guard: &mut LockedGpuRegisters) -> Result<GrFloorsweeping, i32> {
-        let fb_mmu = guard.read(HUB_MMU_CONTROL)?;
-        guard.write(GPC_MMU_CONTROL, fb_mmu & 0xf000_1fff)?;
-        guard.write(0x418890, 0)?;
-        guard.write(0x418894, 0)?;
-        for (hub, gpc) in [
-            (0x100cc8, 0x4188b4),
-            (0x100ccc, 0x4188b8),
-            (0x100cc4, 0x4188b0),
-        ] {
-            let value = guard.read(hub)?;
-            guard.write(gpc, value)?;
-        }
+impl pascal_gr_init::GrProfile<LockedGpuRegisters> for NonContextInit {
+    type Topology = Topology;
 
-        let (rows, _) = self.registers.bytes().as_chunks::<8>();
-        for row in rows {
-            let address = u32::from_le_bytes([row[0], row[1], row[2], row[3]]);
-            let value = u32::from_le_bytes([row[4], row[5], row[6], row[7]]);
-            guard.write(address, value)?;
-        }
-
+    fn wait_idle(&self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
         let mut clock = LinuxClock;
         let start = clock.monotonic_ns();
         loop {
             let _ = guard.read(GR_ACTIVITY)?;
             if super::gp107_firmware::read_pri_status(guard, GR_STATUS)? & 1 == 0 {
-                break;
+                return Ok(());
             }
             if clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000 {
                 return Err(-110);
             }
             unsafe { nv_rs_os_schedule_tick() };
         }
-        let topology = Topology::read(guard)?;
-        topology.program_raster(guard)?;
-        guard.write(FIFO_ACCESS, FIFO_ACCESS_ENABLE)?;
-        topology.initialize_exceptions(guard)?;
-        unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_004d, rows.len() as u32) };
-        Ok(topology.floorsweeping())
+    }
+    fn topology(&self, guard: &mut LockedGpuRegisters) -> Result<Topology, i32> {
+        Topology::read(guard)
+    }
+    fn raster(&self, guard: &mut LockedGpuRegisters, topology: &Topology) -> Result<(), i32> {
+        topology.program_raster(guard)
+    }
+    fn exceptions(&self, guard: &mut LockedGpuRegisters, topology: &Topology) -> Result<(), i32> {
+        topology.initialize_exceptions(guard)
     }
 }
 
@@ -276,7 +249,7 @@ fn set_bits(guard: &mut LockedGpuRegisters, register: u32, bits: u32) -> Result<
     guard.write(register, value | bits)
 }
 
-struct Topology {
+pub(crate) struct Topology {
     tpcs: [u32; MAX_GPCS],
     tpc_masks: [u32; MAX_GPCS],
     gpcs: usize,

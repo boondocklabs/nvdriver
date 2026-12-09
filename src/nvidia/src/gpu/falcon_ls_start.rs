@@ -46,7 +46,7 @@
 use super::{
     acr_inputs, clock_gating,
     nvdec_hs_run::{self as flcn, GpuFlags},
-    wpr_blob,
+    registers::RegisterIo, wpr_blob,
 };
 use nv_rs_abi::NvStatus;
 
@@ -333,6 +333,28 @@ pub fn loader_os_word(record: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
 }
 
+/// Start GP104 SEC2 after the PMU has authenticated its light-secure image.
+/// At this phase the stock host has already performed the Falcon reset and
+/// PMU bootstrap request; issuing them again would change command order.
+/// The remaining descriptor, CPU, OS, and clock-gating sequence is shared
+/// with the SEC2 load path below.
+pub fn gp104_sec2_runtime_start<S: RegisterIo>(
+    io: &mut S,
+    boot: &Sec2Boot<'_>,
+    mut delay_us: impl FnMut(u32),
+) -> Result<NvStatus, Error> {
+    let falcon = LsFalcon::gv100_sec2();
+    delay_us(1);
+    io.write32(SEC2_BASE + IRQMSET, falcon.irq_mask)?;
+    io.write32(SEC2_BASE + IRQDEST, falcon.irq_dest)?;
+    start_with_descriptor(io, &falcon, boot)?;
+    if io.read32(SEC2_BASE + READY_STATE)? & 0x11 == 0x11 {
+        interface_enable(io, &falcon.falcon, true, true)?;
+    }
+    clock_gating::load_initial_falcon_slcg(io, SEC2_BASE)?;
+    Ok(NvStatus::OK)
+}
+
 fn refuse_common(falcon: &LsFalcon, environment: &Environment) -> Result<(), Error> {
     if environment.multi_gpu {
         return Err(Error::Unsupported("GPU+cac is not 0x20"));
@@ -350,7 +372,7 @@ fn refuse_common(falcon: &LsFalcon, environment: &Environment) -> Result<(), Err
 }
 
 /// `_nv028539rm(gpu, falcon, first, second)`.
-fn interface_enable<S: Io>(
+fn interface_enable<S: RegisterIo>(
     io: &mut S,
     falcon: &flcn::Falcon,
     first: bool,
@@ -457,7 +479,7 @@ fn slot_128<S: Io>(
 /// Falcon+1c8 `_nv028764rm`: the CPU start through the alias register when
 /// CPUCTL shows it enabled, else through CPUCTL (Falcon+1d0 `_nv028761rm` is
 /// a constant true).
-fn slot_1c8<S: Io>(io: &mut S, falcon: &LsFalcon) -> Result<(), Error> {
+fn slot_1c8<S: RegisterIo>(io: &mut S, falcon: &LsFalcon) -> Result<(), Error> {
     if falcon.mode.wrapping_sub(2) < 2 && falcon.byte_3af {
         return Err(Error::Unsupported("Falcon+2a0 start"));
     }
@@ -473,7 +495,7 @@ fn slot_1c8<S: Io>(io: &mut S, falcon: &LsFalcon) -> Result<(), Error> {
 }
 
 /// The DMEM writer Falcon+1e0 as `_nv028530rm` uses it (port 0, write).
-fn dmem_write<S: Io>(
+fn dmem_write<S: RegisterIo>(
     io: &mut S,
     falcon: &flcn::Falcon,
     destination: u32,
@@ -509,7 +531,7 @@ fn dmem_write<S: Io>(
 }
 
 /// `_nv028398rm` for SEC2: descriptor, MAILBOX0, CPU start, OS word.
-fn start_with_descriptor<S: Io>(
+fn start_with_descriptor<S: RegisterIo>(
     io: &mut S,
     falcon: &LsFalcon,
     boot: &Sec2Boot<'_>,
