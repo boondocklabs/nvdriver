@@ -8,7 +8,7 @@ use crate::gpu::{
     firmware_unpack::{self, Limits, Workspace},
     gp100_guard::{self, Window},
     gp100_operating_point as clocks, gp100_pmgr as power, gp100_replay as replay, gp100_rtos,
-    gp107_acr::StockLoad,
+    gp107_acr::{AcrFirmware, StockLoad},
     gp107_pmu_init::{SURFACE_BYTES, SURFACE_VA},
     pmu_fbq::{self, Transport},
     pmu_irq_service as irq, pmu_level, pmu_reply,
