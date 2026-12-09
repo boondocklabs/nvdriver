@@ -28,6 +28,11 @@ pub const CONTROLLER_SETUP: [(u32, u32, u32); 6] = [
     (0x9a0440, 0x22e4_ff40, 0x2244_4f40),
     (0x9a0444, 0x0466_443f, 0x0466_001f),
 ];
+/// Four FBPA partition mode registers written in the stock GP104 transition.
+/// The low byte is board-specific and is preserved across the clock switch.
+pub const FBPA_MODE: [u32; 4] = [0x900050, 0x904050, 0x908050, 0x90c050];
+const FBPA_MODE_NORMAL: u32 = 0xff10_1000;
+const FBPA_MODE_LOW: u32 = 0xff10_0400;
 const INVALID_STATE: NvStatus = NvStatus(0x40);
 
 /// Host writes in the stock primary-VGA trace before the PMU clock sequence.
@@ -45,8 +50,8 @@ pub const EARLY_CONTROLLER_SETUP: [(u32, u32); 8] = [
 ];
 
 /// Recorded GP104 stock host writes before the low memory script. The
-/// adapter replays them after the low clock request and host controller
-/// setup, matching the successful disposable-VM run. Each record is a
+/// adapter replays them after entering the low memory training mode,
+/// matching the stock trace. Each record is a
 /// little-endian register/value pair. This
 /// captures the ordered training sweep, including repeated writes to the
 /// same address; sorting or deduplicating it changes the hardware sequence.
@@ -93,7 +98,7 @@ pub fn enter_training<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
     }
     io.write32(SHADOW_CONTROL, TRAINING)?;
     io.write32(SHADOW_MODE, 0x2000_0003)?;
-    io.write32(SOURCE, 0)?;
+    io.write32(SOURCE, 1)?;
     transition(io, NORMAL, TRAINING)?;
     io.write32(SWITCH, 0x0202_0011)?;
     io.write32(SWITCH, 0x0202_0010)?;
@@ -123,6 +128,69 @@ pub fn prepare_controller<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
     Ok(())
 }
 
+fn write_controller_profile<S: RegisterIo>(io: &mut S, low: bool) -> Result<(), NvStatus> {
+    for &(register, normal, training) in &CONTROLLER_SETUP {
+        let value = if low { training } else { normal };
+        io.write32(register, value)?;
+        if io.read32(register)? != value {
+            return Err(INVALID_STATE);
+        }
+    }
+    Ok(())
+}
+
+/// Stock repeats this profile after the low script and around the PLL script.
+pub fn repeat_low_controller<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
+    write_controller_profile(io, true)
+}
+
+/// Stock restores the controller profile after its PLL script.
+pub fn restore_normal_controller<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
+    write_controller_profile(io, false)
+}
+
+pub fn clock_branch_ready<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
+    io.write32(0x137300, 0x2000_0103)
+}
+
+pub fn memory_pll_ready<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
+    io.write32(0x132000, 0x1801_0000)?;
+    clock_branch_ready(io)
+}
+
+fn set_fbpa_mode<S: RegisterIo>(io: &mut S, from: u32, to: u32) -> Result<(), NvStatus> {
+    let mut previous = [0u32; FBPA_MODE.len()];
+    for (old, &register) in previous.iter_mut().zip(&FBPA_MODE) {
+        *old = io.read32(register)?;
+        if *old & !0xff != from {
+            return Err(INVALID_STATE);
+        }
+    }
+    for (&register, &old) in FBPA_MODE.iter().zip(&previous) {
+        let next = to | (old & 0xff);
+        io.write32(register, next)?;
+        if io.read32(register)? != next {
+            return Err(INVALID_STATE);
+        }
+    }
+    Ok(())
+}
+
+/// Stock selects this mode before entering the low memory training mode.
+pub fn fbpa_low_mode<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
+    set_fbpa_mode(io, FBPA_MODE_NORMAL, FBPA_MODE_LOW)
+}
+
+/// Stock reissues the low FBPA mode after later clock and voltage requests.
+pub fn fbpa_repeat_low_mode<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
+    set_fbpa_mode(io, FBPA_MODE_LOW, FBPA_MODE_LOW)
+}
+
+/// Stock restores this mode after the first post-PLL PG command.
+pub fn fbpa_normal_mode<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
+    set_fbpa_mode(io, FBPA_MODE_LOW, FBPA_MODE_NORMAL)
+}
+
 /// Stock programs both fabric dividers after its clock SET request and before
 /// the high-memory PMU sequence on this GP104 card.
 pub fn prepare_fabric_dividers<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
@@ -144,5 +212,10 @@ pub fn leave_training<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
     transition(io, TRAINING, NORMAL)?;
     io.write32(GATE, 0)?;
     io.write32(SWITCH, 0x0202_0010)?;
-    io.write32(SETTLE, 0xf25f_0000)
+    io.write32(SETTLE, 0xf25f_0000)?;
+    io.write32(0xeb84, 0x0001_3101)?;
+    io.write32(SWITCH, 0x0202_0011)?;
+    io.write32(SWITCH, 0x0202_0015)?;
+    io.write32(SOURCE, 0x11)?;
+    io.write32(SHADOW_MODE, 0x3000_0003)
 }
