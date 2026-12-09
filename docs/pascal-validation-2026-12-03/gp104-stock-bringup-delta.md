@@ -230,13 +230,26 @@ offset and word count at buffer offsets `0x718` and `0x71c`, then posts a
 control-1 unit-2 command containing that buffer with a `0x720`-byte request.
 On its `0x20`-byte command path, it derives the first
 request word from a difference between two caller-provided addresses and the
-second from a caller-provided count multiplied by four. It copies that many
-source bytes into a staging area via `_nv052695rm` (`os_mem_copy`), calls
+second from a caller-provided count multiplied by four. It copies the first
+word's `0x2d8` source bytes into a staging area via `_nv052695rm`
+(`os_mem_copy`), calls
 `_nv052565rm` to validate a memory object, then writes the two words into the
 short command and posts it. This makes `0x2d8` and `0x38` sequence
-position/size parameters rather than a self-contained script. The static
-callsite match does not prove which path stock executed. The diagnostic only
-replayed the final command and did not recreate the caller's staging state.
-Its PMU halt is a single fault indication, with no evidence of an interrupt
-storm. The next step is to capture the descriptor and staging bytes in a
-stock execution before retrying the command.
+position/size parameters rather than a self-contained script. The diagnostic
+only replayed the final command and did not recreate the caller's staging
+state. Its PMU halt is a single fault indication, with no evidence of an
+interrupt storm.
+
+A fresh stock VM capture resolved the missing data. A tracefs probe on
+`os_mem_copy` recorded exactly one `0x2d8`-byte copy during first GPU open;
+its return address was `_nv016035rm+0x4e6`, the call immediately preceding
+the short unit-2 command. The full source bytes are preserved in
+`gp104-stock-sequence-728.bin` (SHA-256
+`db2f69af420380ce98ea6a4d759c6ff79438ff1ac68b2a425b862cdf241b428e`).
+The copy destination ended in `0x210f60`; subtracting the stock staging
+offset `0x206f60` yields a page-aligned mapping base. The sequence references
+register `0x1373f4` seven times with encoded values from `0x00010011` through
+`0x00000111`. The stock VM then reached P0 and reported a 4006 MHz memory
+clock. This proves that the short request is accompanied by a separate script
+write at surface offset `0x206f60`; the next Selkirk diagnostic must stage the
+captured script there before posting the request.
