@@ -416,3 +416,42 @@ remained `1`, and all four FBPA status registers still became `0xa`.
 This isolates a clock/source state difference that copied host writes alone
 have not resolved. All disposable VMs were stopped, with the host GPU back
 under `vfio-pci`.
+
+## Matched VBE-posted training and P0, 2026-12-08
+
+The preceding `0xe8c0` theory did not survive a matched comparison: a fresh
+stock primary-VGA VM also read `0xe8c0=1` during its successful transition.
+Its host trace had eight early `0x9a` writes after VBIOS POST, a ninth
+`0x9a0160=0x13` before the first low clock request, and the 1,510-write
+controller sweep. The earlier sweep-only replay omitted the first nine.
+The VBE-posted stock PMU scripts also have a 12-byte leading header absent
+from the earlier cold-boot captures. A Selkirk VM with the nine writes,
+ordered sweep, and matched scripts reached selector `0x1111`, with all four
+FBPA status registers zero after the PLL and P0 sequences. The CUDA sm_61
+scratch kernel completed. This is replacement-hardware execution evidence;
+the individual causal contribution of each change remains unisolated.
+
+The ordered sweep is recorded in `src/nvidia/src/gpu/gp104_stock_host_pretraining.bin`
+as 1,510 little-endian register/value pairs (12,080 bytes, SHA-256
+`ed935464d390e321665d47e2909bd21e40a0ad657040f3835e6ae07772c073fe`).
+The eight early writes and separate ninth write are in
+`gp104_memory_reclock.rs`. The Selkirk adapter calls these shared routines.
+The matched stock PMU payloads are retained here as
+`gp104-primary-aligned-low.bin` (740 bytes, SHA-256
+`6ef60586c0d4bb27225a9c2c6a9da570748ae21238da50be4987af34a3afd0c0`),
+`gp104-primary-aligned-intermediate.bin` (728 bytes, SHA-256
+`9474b0b39e771c232e69a3870b545bed223c5d667cd671de817da7b25545e225`),
+and `gp104-primary-aligned-pll.bin` (1,232 bytes, SHA-256
+`52646aa64b94f17f579583d9eecb6878af048550555bf9bd1bd7157cd73307f1`).
+
+In a second disposable VM, Selkirk ran SmolLM2 Q8_0 with two four-token
+doorbells at 87.72 tokens/s and 45.60 ms median batch latency. Its first
+seven token IDs matched the saved baseline, but the eighth was `2` rather
+than `7042`; correctness is unresolved. The saved baseline was 76.54
+tokens/s, while an earlier P0 graphics run reached 89.99 tokens/s, so this
+run does not establish a repeatable inference speedup. Selkirk's P0
+selector, `0x132000`, `0x132004`, `0x132010`, `0x132020`, `0x132024`,
+`0x132030`, `0x137300`, and `0x9a0e00` matched a stock VM whose NVML
+reported 4006 MHz memory and 1506 MHz graphics. Selkirk's `0x9a0050`
+remained `0xff1010fd` versus stock's `0xff1004fd`. Selkirk telemetry does
+not yet report an independently measured effective memory rate.

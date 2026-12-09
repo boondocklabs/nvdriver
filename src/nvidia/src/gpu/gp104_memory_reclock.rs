@@ -30,6 +30,49 @@ pub const CONTROLLER_SETUP: [(u32, u32, u32); 6] = [
 ];
 const INVALID_STATE: NvStatus = NvStatus(0x40);
 
+/// Host writes in the stock primary-VGA trace before the PMU clock sequence.
+/// The final write to 0x9a0160 occurs after PMU setup, before the first low
+/// clock request, so it is issued separately by `prepare_before_low_clock`.
+pub const EARLY_CONTROLLER_SETUP: [(u32, u32); 8] = [
+    (0x9a0000, 0x43),
+    (0x9a0280, 0),
+    (0x9a065c, 0x10),
+    (0x9a070c, 0x4848),
+    (0x9a065c, 0x20),
+    (0x9a070c, 0x4848),
+    (0x9a065c, 0),
+    (0x9a0584, 0x0400_4000),
+];
+
+/// Recorded GP104 stock host writes before the low memory script. The
+/// adapter replays them after the low clock request and host controller
+/// setup, matching the successful disposable-VM run. Each record is a
+/// little-endian register/value pair. This
+/// captures the ordered training sweep, including repeated writes to the
+/// same address; sorting or deduplicating it changes the hardware sequence.
+pub const STOCK_HOST_PRETRAINING: &[u8; 12_080] =
+    include_bytes!("gp104_stock_host_pretraining.bin");
+
+pub fn prepare_early_controller<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
+    for &(register, value) in &EARLY_CONTROLLER_SETUP {
+        io.write32(register, value)?;
+    }
+    Ok(())
+}
+
+pub fn prepare_before_low_clock<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
+    io.write32(0x9a0160, 0x13)
+}
+
+pub fn replay_host_pretraining<S: RegisterIo>(io: &mut S) -> Result<(), NvStatus> {
+    for pair in STOCK_HOST_PRETRAINING.as_chunks::<8>().0 {
+        let register = crate::le::idx::u32(pair, 0);
+        let value = crate::le::idx::u32(pair, 4);
+        io.write32(register, value)?;
+    }
+    Ok(())
+}
+
 fn transition<S: RegisterIo>(io: &mut S, from: u32, to: u32) -> Result<(), NvStatus> {
     if io.read32(CONTROL)? != from {
         return Err(INVALID_STATE);
