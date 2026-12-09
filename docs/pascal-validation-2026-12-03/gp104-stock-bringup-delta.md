@@ -222,3 +222,18 @@ and 52-byte command allocation match stock, but the command evidently also
 depends on state or data not staged by this diagnostic. The VM was stopped;
 the GTX 1070 remained bound to `vfio-pci`. This negative result does not
 establish that omitting unit `0x02` is what prevents memory reclocking.
+
+The stock caller `_nv016035rm` establishes the missing input. On one path it
+copies a variable-length sequence to a `0x724`-byte buffer, stores the sequence
+offset and word count at buffer offsets `0x718` and `0x71c`, then posts a
+control-1 unit-2 command containing that buffer with a `0x720`-byte request.
+On the path used by the observed `0x20`-byte command, it derives the first
+request word from a difference between two caller-provided addresses and the
+second from a caller-provided count multiplied by four. It then calls
+`_nv052565rm` with the sequence source and computed byte length before
+writing those two words into the short command and posting it. Thus `0x2d8`
+and `0x38` are sequence position/length parameters, not a self-contained
+script. The diagnostic only replayed the final command and did not perform
+that preceding upload. Its PMU halt is a single fault indication, with no
+evidence of an interrupt storm. The next step is to map `_nv052565rm`'s upload
+target and reproduce the source sequence before retrying the command.
