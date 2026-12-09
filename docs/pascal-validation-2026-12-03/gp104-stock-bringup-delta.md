@@ -57,11 +57,11 @@ happened.
 
 ## Next discriminating experiment
 
-Determine why unit `0x0c` function `0x01` returns `INVALID_ARGUMENT` despite
-the captured surface bytes, and compare the exact voltage and unit `0x0d`
-function `0x0b` clock request sequence immediately before the first stock
-transition. Check PMU health and `0x1373f4` after each stage. Only benchmark
-after the selector changes and SmolLM2 token IDs match stock.
+Compare the remaining stock setup and asynchronous high-priority requests
+before the first selector transition. The corrected unit `0x0c` image request
+and voltage/clock order now succeed without changing the selector. Check PMU
+health and `0x1373f4` after each stage. Only benchmark after the selector
+changes and SmolLM2 token IDs match stock.
 
 ## Isolated GTX 1070 runs on loom.local
 
@@ -91,33 +91,27 @@ request instead returned local `NOT_SUPPORTED (0x56)` because its control byte
 is `3`; `execute_short_reply` is the correct transport entry point.
 
 Stock unit `0x0c` SET has class `0`, a 0x410-byte group at surface offset
-`0x43a60`, and a following function `0x01` request with offset `0x38000` and
-length `0x3d0`. The stock host populated that 0x3d0-byte region before PMU
-startup; the bytes match across three starts (SHA-256
-`527a75b5514d0f38e9c2a4a8740a339998a116b3b43140990574b16cfb06d5e7`).
-A disposable Selkirk VM uploaded those captured bytes, sent the group
-(accepted), then sent function `0x01`, which returned firmware
-`INVALID_ARGUMENT (0x1f)`. The same result occurred before uploading the
-region. This leaves an unverified prerequisite or interpretation of that
-request; captured bytes alone do not complete unit `0x0c` initialization.
+`0x43a60`, and a following function `0x01` request with fields `0x38000` and
+`0x3d000`. The latter was initially misread as `0x3d0`. A diagnostic that
+uploaded only 0x3d0 bytes and sent that incorrect field received firmware
+`INVALID_ARGUMENT (0x1f)`. The same result occurred with no upload. The
+0x3d0-byte prefix matches across three stock starts (SHA-256
+`527a75b5514d0f38e9c2a4a8740a339998a116b3b43140990574b16cfb06d5e7`),
+but it is only a prefix of a much larger image.
 
-Two further disposable 1070 runs ruled out simple command ordering around
-this rejection. Moving SEC2 bootstrap until after the board groups, as in the
-stock first-open trace, did not change the unit `0x0c` status. Moving unit
-`0x04` buffer registration until after unit `0x0c`, as stock does, also left
-the status at `0x1f`. This does not rule out the missing PG setup or a
-surface/firmware interpretation mismatch. QEMU's virtual PIC and LAPIC showed
-no in-service or pending LAPIC interrupt after the failure; the diagnostic
-console did not show an interrupt storm.
+Two further disposable 1070 runs moved SEC2 bootstrap and unit `0x04` buffer
+registration without changing the rejection of the incorrect request. Those
+ordering tests do not establish a missing prerequisite. QEMU's virtual PIC
+and LAPIC showed no in-service or pending LAPIC interrupt after the failure;
+the diagnostic console did not show an interrupt storm.
 
-A third run read back all 0x3d0 captured bytes from Selkirk's mapped PMU
-super surface immediately before function `0x01`; every byte matched the
-source, yet firmware again returned `0x1f`. This rules out a lost host upload
-or a simple overwrite of that region before the command. It does not prove
-the command interprets the offset as that surface member.
+A third run read back all 0x3d0 prefix bytes from Selkirk's mapped PMU super
+surface immediately before function `0x01`; every byte matched, yet the
+incorrect request still returned `0x1f`. It only rules out a lost prefix
+upload or overwrite, not a missing image tail.
 
-The stock high-priority sequence between unit `0x0c`
-function `0x01` and unit `0x04` buffer registration. Its command functions are
+The stock high-priority sequence between unit `0x0c` function `0x01` and unit
+`0x04` buffer registration has these command functions:
 unit `0x06`: `0x00`, `0x14`, `0x15`, `0x16`, `0x19`, `0x13`; unit `0x03`:
 `0x06`, `0x09`; unit `0x06`: `0x13`; unit `0x03`: `0x06`, `0x09`; unit `0x06`:
 `0x01`, `0x20`. A later diagnostic replayed all thirteen requests and did not
@@ -130,9 +124,8 @@ the preceding sequence, then the stock PERFMON init/config, PMGR GPIO setup,
 ten unit `0x0c` queries, two low PERFMON requests, six later high-priority PG
 requests, PMGR load, thermal policy, and the post-PMGR clock setup. The PMU
 accepted these requests and graphics bootstrap completed, but `0x1373f4`
-remained `0x11`. Uploading 24 KiB of stock super-surface data around the
-0x3d0-byte region also did not change the unit `0x0c` function `0x01`
-`INVALID_ARGUMENT (0x1f)` result. That request remains unreproduced.
+remained `0x11`. Uploading 24 KiB of stock super-surface data while still
+sending the incorrect `0x3d0` field also left function `0x01` at `0x1f`.
 
 The first diagnostic left PMU IRQSTAT bit `0x40` pending and messages in the
 queue while it passively waited after PMGR. Running `pmu_irq_service::service`
@@ -151,3 +144,24 @@ routine. However, parsing the stock PMU message queue found the first
 about 23.4389 s. This callback cannot explain that first transition. The
 stock messages between PMGR load and the transition are ordinary replies,
 including those to the voltage and high clock requests.
+
+## Corrected image request and stock-ordered voltage transition
+
+Re-decoding the raw stock request at 22.963007 s gives little-endian words
+`0x38000` at request offset `0x14` and `0x3d000` at `0x18`. The latter is not
+`0x3d0`. A disposable Selkirk VM uploaded the captured stock surface region
+`[0x38000, 0x75000)` and sent the exact 0x1c-byte request. The PMU accepted
+it; PG and graphics bootstrap completed. This corrects the prior conclusion
+that function `0x01` had an unresolved prerequisite. The capture is a
+diagnostic image, not yet a source-independent firmware package.
+
+The stock high-point sequence is voltage function `0x05` with target
+843750 uV/minimum 812500 uV, clock function `0x0b` with GPC 3012000,
+XBAR 2910000, SYS 2708000 kHz and the same voltage bounds, then voltage
+function `0x02` with those bounds. The earlier Selkirk diagnostic completed
+both voltage functions before the clock RPC and used minimum 843750 uV for
+them. A second disposable VM used the stock order and bounds; all requests
+returned success and GPU compute completed, but selector `0x1373f4` stayed
+`0x11` after the clock RPC and after high PERF. Its effective memory clock
+has therefore not been verified to scale, and no SmolLM2 benchmark is valid
+yet.
