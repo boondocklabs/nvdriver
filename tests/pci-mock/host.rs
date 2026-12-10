@@ -152,6 +152,8 @@ pub(crate) mod bindings {
     pub const GFP_KERNEL: u32 = 1;
     pub const __GFP_ZERO: u32 = 2;
     pub const IORESOURCE_MEM: u32 = 0x200;
+    pub const IORESOURCE_BUSY: u32 = 0x8000_0000;
+    pub const IORESOURCE_MEM_64: u32 = 0x0010_0000;
     pub const IORESOURCE_UNSET: u32 = 0x20000000;
     pub const PCI_BASE_CLASS_DISPLAY: u32 = 3;
     pub const PCI_COMMAND: u32 = 4;

@@ -243,12 +243,13 @@ pub(super) fn register_gpu(gpu: u32, fallback: *mut b::pci_dev) -> i32 {
         if ret != 0 {
             return Err(ret);
         }
+        DEVICES.lock().insert(device);
+        mem::forget(reference);
+        // REGISTER keeps the published device alive while fbdev starts using vblank.
         #[cfg(CONFIG_DRM_CLIENT_SETUP)]
         if nv_rs_drm_modeset_enabled() && nv_rs_drm_fbdev_enabled() {
             d::drm_client_setup(dev, ptr::null());
         }
-        DEVICES.lock().insert(device);
-        mem::forget(reference);
         let name = CStr::from_ptr((*driver).name.cast())
             .to_str()
             .unwrap_or("nvidia-rs-drm");
@@ -287,17 +288,19 @@ unsafe extern "C" fn gpu_probe(gpu: u32) {
 }
 
 unsafe extern "C" fn gpu_remove(gpu: u32) {
-    let device = {
-        let _register = REGISTER.lock();
-        let mut devices = DEVICES.lock();
-        let device = devices.find(gpu);
-        if !device.is_null() {
-            unsafe { devices.remove(device) };
-        }
-        device
-    };
-    if !device.is_null() {
-        unsafe { disconnect_device(device) };
+    let _register = REGISTER.lock();
+    let device = DEVICES.lock().find(gpu);
+    if device.is_null() {
+        return;
+    }
+    // Keep the device available to vblank callbacks throughout shutdown.
+    // The temporary reference also keeps the list node alive until removal.
+    unsafe {
+        let dev = (*device).dev;
+        b::drm_dev_get(dev);
+        let _reference = DeviceReference(dev);
+        disconnect_device(device);
+        DEVICES.lock().remove(device);
     }
 }
 

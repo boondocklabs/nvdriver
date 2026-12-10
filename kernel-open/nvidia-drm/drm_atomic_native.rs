@@ -535,6 +535,7 @@ unsafe fn init_head(device: *mut Device, index: usize) -> Result<(), i32> {
             return Err(ret);
         }
         (*primary).helper_private = &raw const nv_rs_plane_helper_funcs.0;
+        d::drm_plane_create_blend_mode_property(primary, 1 << d::DRM_MODE_BLEND_PREMULTI);
         let ret = d::drm_universal_plane_init(
             dev,
             cursor,
@@ -550,6 +551,7 @@ unsafe fn init_head(device: *mut Device, index: usize) -> Result<(), i32> {
             return Err(ret);
         }
         (*cursor).helper_private = &raw const nv_rs_plane_helper_funcs.0;
+        d::drm_plane_create_blend_mode_property(cursor, 1 << d::DRM_MODE_BLEND_PREMULTI);
         (*crtc).head = index as u32;
         let ret = d::drm_crtc_init_with_planes(
             dev,

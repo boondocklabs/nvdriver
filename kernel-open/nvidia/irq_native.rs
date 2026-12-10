@@ -106,6 +106,10 @@ struct Owner {
     pinned: Cell<bool>,
     pdev: *mut bindings::pci_dev,
     transition: Opaque<bindings::mutex>,
+    #[cfg(not(nv_rs_irq_host))]
+    top_lock: Opaque<bindings::spinlock_t>,
+    #[cfg(nv_rs_irq_host)]
+    top_lock: std::sync::Mutex<()>,
     bound: UnsafeCell<Option<Bound>>,
     count: u32,
     mode: u32,
@@ -225,7 +229,18 @@ unsafe extern "C" fn top(_: i32, cookie: *mut c_void) -> bindings::irqreturn_t {
     }
     // Binding is immutable once published by that release store.
     let bound = unsafe { (*owner.bound.get()).unwrap_unchecked() };
-    match unsafe { (bound.top)(bound.context, vector.index) } {
+    #[cfg(nv_rs_irq_host)]
+    let _guard = owner.top_lock.lock().unwrap();
+    #[cfg(all(not(nv_rs_irq_host), CONFIG_PREEMPT_RT))]
+    unsafe { bindings::spin_lock(owner.top_lock.get()) };
+    #[cfg(all(not(nv_rs_irq_host), not(CONFIG_PREEMPT_RT)))]
+    let flags = unsafe { bindings::_raw_spin_lock_irqsave(owner.top_lock.get().cast()) };
+    let result = unsafe { (bound.top)(bound.context, vector.index) };
+    #[cfg(all(not(nv_rs_irq_host), CONFIG_PREEMPT_RT))]
+    unsafe { bindings::spin_unlock(owner.top_lock.get()) };
+    #[cfg(all(not(nv_rs_irq_host), not(CONFIG_PREEMPT_RT)))]
+    unsafe { bindings::_raw_spin_unlock_irqrestore(owner.top_lock.get().cast(), flags) };
+    match result {
         1 => bindings::irqreturn::IRQ_HANDLED,
         2 => bindings::irqreturn::IRQ_WAKE_THREAD,
         _ => bindings::irqreturn::IRQ_NONE,
@@ -331,6 +346,10 @@ unsafe fn prepare(
         pinned: Cell::new(pinned),
         pdev,
         transition: Opaque::uninit(),
+        #[cfg(not(nv_rs_irq_host))]
+        top_lock: Opaque::uninit(),
+        #[cfg(nv_rs_irq_host)]
+        top_lock: std::sync::Mutex::new(()),
         bound: UnsafeCell::new(bound),
         count: 0,
         mode: 0,
@@ -355,6 +374,11 @@ unsafe fn prepare(
     // Initialize the lock at its permanent allocation address.
     #[cfg(not(nv_rs_irq_host))]
     unsafe {
+        bindings::__spin_lock_init(
+            owner.top_lock.get(),
+            c"nv_rs_irq_top".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
         bindings::__mutex_init(
             owner.transition.get(),
             c"nv_rs_irq_transition".as_ptr().cast(),
@@ -487,6 +511,26 @@ pub unsafe extern "C" fn nv_rs_irq_prepare(
     out: *mut *mut c_void,
 ) -> i32 {
     unsafe { prepare(pci, allowed, max, false, false, ops, context, out) }
+}
+
+/// Reserve GA10x event IRQs in Linux's MSI-X, MSI, INTx priority order.
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn prepare_ga10x(
+    pci: *mut c_void,
+    callbacks: &crate::irq::IrqCallbacks,
+    context: *mut c_void,
+) -> Result<core::ptr::NonNull<c_void>, i32> {
+    let mut irq = ptr::null_mut();
+    let rc = unsafe {
+        prepare(
+            pci, MSIX | MSI | INTX, MAX_VECTORS as u32, false, false,
+            ptr::from_ref(callbacks).cast(), context, &mut irq,
+        )
+    };
+    if rc != 0 {
+        return Err(rc);
+    }
+    core::ptr::NonNull::new(irq).ok_or(-(bindings::EIO as i32))
 }
 
 /// Prepare the cold PCI interrupt mode with a live HAL.

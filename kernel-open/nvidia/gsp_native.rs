@@ -348,23 +348,26 @@ fn boot_has(feature: u32) -> bool {
 
 /// Read the PCI facts used during GSP initialization.
 /// # Safety
-/// Non-null PCI and output must be held live and output writable.
-#[no_mangle]
-pub unsafe extern "C" fn nv_rs_ga10x_pci_info(pci: *mut c_void, out: *mut PciInfo) -> i32 {
+/// The caller must hold the PCI lease live.
+pub(crate) unsafe fn read_pci_info(pci: *mut c_void, out: &mut PciInfo) -> Result<(), i32> {
     let dev = unsafe { pdev(pci) };
-    if dev.is_null() || out.is_null() {
-        return -(bindings::ENODEV as i32);
+    if dev.is_null() {
+        return Err(-(bindings::ENODEV as i32));
     }
     unsafe {
-        out.write_bytes(0, 1);
-        let out = &mut *out;
         let mut cmd = 0;
         let mut cap = 0;
         bindings::pci_read_config_word(dev, bindings::PCI_COMMAND as _, &mut cmd);
+        use crate::pci_adapter_native::GpuBar;
         for i in 0..6usize {
+            let index = match i {
+                1 => GpuBar::Video.resource_index(dev),
+                3 => GpuBar::Instance.resource_index(dev),
+                _ => i,
+            };
             let res = (&raw const (*dev).resource)
                 .cast::<bindings::resource>()
-                .add(i);
+                .add(index);
             let start = (*res).start;
             let end = (*res).end;
             out.bar[i] = start;
@@ -401,7 +404,7 @@ pub unsafe extern "C" fn nv_rs_ga10x_pci_info(pci: *mut c_void, out: *mut PciInf
         let override_ = ptr::read_volatile(&raw const PASSTHRU);
         if override_ >= 0 { out.is_passthru = u8::from(override_ != 0); }
     }
-    0
+    Ok(())
 }
 
 #[cfg(all(CONFIG_ACPI, CONFIG_X86))]

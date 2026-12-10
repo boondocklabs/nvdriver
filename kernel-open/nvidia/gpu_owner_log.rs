@@ -277,3 +277,9 @@ pub(crate) extern "C" fn nv_rs_vram_arena_full_log(_pci: *mut core::ffi::c_void,
 pub(crate) extern "C" fn nv_rs_xid_like_log(_pci: *mut core::ffi::c_void, kind: u32, a: u32, b: u32, c: u32, d: u32, e: u32, f: u32) {
     unsafe { bindings::_printk(c"\x014nvidia_rs: Xid-like kind=%u %x %x %x %x %x %x\n".as_ptr().cast(), kind, a, b, c, d, e, f) };
 }
+
+pub(crate) fn legacy_firmware_request_failed(what: &core::ffi::CStr, error: i32) {
+    unsafe {
+        bindings::_printk(c"\x013nvidia_rs: %s: %d\n".as_ptr().cast(), what.as_ptr(), error);
+    }
+}

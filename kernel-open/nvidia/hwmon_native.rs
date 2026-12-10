@@ -245,8 +245,22 @@ enum Registration {
     },
 }
 
+#[derive(Clone, Copy)]
+enum PollSource {
+    Gsp,
+    #[cfg(all(nv_rs_unified, CONFIG_COMMON_CLK))]
+    Gv11b(Option<core::ptr::NonNull<bindings::clk>>),
+}
+
+#[cfg(all(nv_rs_unified, CONFIG_COMMON_CLK))]
+fn gv11b_sample(gpc_khz: Option<u32>) -> Sample {
+    crate::nv_rs_core::gpu::gv11b_dvfs::build_gv11b_hwmon_sample(gpc_khz, None, None, 15_000)
+}
+
 struct Slot {
     poll_lock: Opaque<bindings::mutex>,
+    // Written before registration and unchanged until sysfs drains all readers.
+    poll_source: UnsafeCell<PollSource>,
     sample_lock: Opaque<bindings::spinlock_t>,
     // An atomic filter avoids taking the IRQ-safe locks for unrelated GPUs.
     // Changing this key and updating the sample are serialized by sample_lock.
@@ -262,6 +276,7 @@ impl Slot {
     const fn new() -> Self {
         Self {
             poll_lock: Opaque::uninit(),
+            poll_source: UnsafeCell::new(PollSource::Gsp),
             sample_lock: Opaque::uninit(),
             key: AtomicU64::new(0),
             sample: UnsafeCell::new(Snapshot::EMPTY),
@@ -290,6 +305,19 @@ impl Slot {
         }
         let _poll = MutexGuard::lock(self.poll_lock.get());
         if self.sample().get().recent(ttl) {
+            return;
+        }
+
+        #[cfg(all(nv_rs_unified, CONFIG_COMMON_CLK))]
+        if let PollSource::Gv11b(clock) = unsafe { self.poll_source.get().read() } {
+            let rate_khz = clock.map_or(0, |clock| {
+                (unsafe { bindings::clk_get_rate(clock.as_ptr()) }) / 1000
+            });
+            let mut locked = self.sample();
+            let cached = locked.get();
+            let before = cached.publications;
+            let fresh = gv11b_sample((rate_khz != 0).then_some(rate_khz.min(u32::MAX as _) as u32));
+            cached.finish_poll(if rate_khz == 0 { ENODATA } else { 0 }, &fresh, before, jiffies());
             return;
         }
 
@@ -614,10 +642,24 @@ static mut GROUPS: [*const bindings::attribute_group; 2] = [&raw const EXTRA_GRO
 
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_hwmon_register_dev(parent: *mut c_void, gpu_id: u32) -> i32 {
+    register_device(parent.cast(), gpu_id, PollSource::Gsp)
+}
+
+/// Register Tegra hwmon while the platform owner holds its clock enabled.
+/// The caller unregisters and drains hwmon before releasing the clock.
+#[cfg(all(nv_rs_unified, CONFIG_COMMON_CLK))]
+pub(crate) unsafe fn register_gv11b(
+    parent: *mut bindings::device,
+    gpu_id: u32,
+    clock: Option<core::ptr::NonNull<bindings::clk>>,
+) -> i32 {
+    register_device(parent, gpu_id, PollSource::Gv11b(clock))
+}
+
+fn register_device(parent: *mut bindings::device, gpu_id: u32, source: PollSource) -> i32 {
     if parent.is_null() {
         return EINVAL;
     }
-    let parent = parent.cast::<bindings::device>();
     let _registry = registry();
     let mut free = None;
     for slot in slots() {
@@ -640,6 +682,11 @@ pub(crate) extern "C" fn nv_rs_hwmon_register_dev(parent: *mut c_void, gpu_id: u
     {
         let mut locked = slot.sample();
         *locked.get() = Snapshot::EMPTY;
+        #[cfg(all(nv_rs_unified, CONFIG_COMMON_CLK))]
+        if matches!(source, PollSource::Gv11b(_)) {
+            locked.get().publish(&gv11b_sample(None), jiffies());
+        }
+        unsafe { slot.poll_source.get().write(source) };
         slot.key.store(key(gpu_id), Ordering::Release);
     }
     unsafe { slot.label.get().write(temperature_label(parent)) };
@@ -669,10 +716,13 @@ pub(crate) extern "C" fn nv_rs_hwmon_register_dev(parent: *mut c_void, gpu_id: u
 
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_hwmon_unregister_dev(parent: *mut c_void) {
+    unregister_device(parent.cast());
+}
+
+pub(crate) fn unregister_device(parent: *mut bindings::device) {
     if parent.is_null() {
         return;
     }
-    let parent = parent.cast::<bindings::device>();
     let retiring = {
         let _registry = registry();
         slots().iter().find_map(|slot| {

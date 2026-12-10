@@ -21,6 +21,7 @@ const CORE_UPDATE: u32 = 0x0200;
 const CORE_SOR_SET_CTRL_BASE: u32 = 0x0300;
 const CORE_WIN_SET_CTRL_BASE: u32 = 0x1000;
 const CORE_WIN_FMT_BOUNDS_OFF: u32 = 0x0004;
+const CORE_WIN_MAX_SCALE_OFF: u32 = 0x000c;
 const CORE_WIN_USAGE_BOUNDS_OFF: u32 = 0x0010;
 const CORE_HEAD_BASE: u32 = 0x2000;
 const HEAD_SET_CONTROL_OR: u32 = 0x0004;
@@ -30,20 +31,28 @@ const HEAD_SET_OUTPUT_SCALER: u32 = 0x0014;
 const HEAD_SET_PCLK_CFG: u32 = 0x001c;
 const HEAD_SET_DISPLAY_ID0: u32 = 0x0020;
 const HEAD_SET_PCLK_MAX: u32 = 0x0028;
+const HEAD_SET_MAX_OUT_SCALE: u32 = 0x002c;
 const HEAD_SET_USAGE_BOUNDS: u32 = 0x0030;
 const HEAD_SET_VP_POINT_IN: u32 = 0x0048;
 const HEAD_SET_VP_SIZE_IN: u32 = 0x004c;
 const HEAD_SET_VP_SIZE_OUT: u32 = 0x0058;
+const HEAD_SET_VP_OUT_ADJUST: u32 = 0x005c;
 const HEAD_SET_RASTER_SIZE: u32 = 0x0064;
 const HEAD_SET_RASTER_SYNC: u32 = 0x0068;
 const HEAD_SET_RASTER_BLK_END: u32 = 0x006c;
 const HEAD_SET_RASTER_BLK_ST: u32 = 0x0070;
 const HEAD_SET_CTX_CURSOR0: u32 = 0x0088;
+const HEAD_SET_CTX_CURSOR1: u32 = 0x008c;
 const HEAD_SET_OFF_CURSOR0: u32 = 0x0090;
+const HEAD_SET_OFF_CURSOR1: u32 = 0x0094;
 const HEAD_SET_STORAGE_CURSOR: u32 = 0x0098;
 const HEAD_SET_CTRL_CURSOR: u32 = 0x009c;
+const HEAD_SET_CTRL_CURSOR_COMP: u32 = 0x00a0;
 const HEAD_SET_CUR_ADDR_HI: u32 = 0x0170;
 const HEAD_SET_CUR_ADDR_LO: u32 = 0x0178;
+const SCALE_FACTOR_1X: u32 = 0x0400_0400;
+const HEAD_SET_HBLANK_DELAY: u32 = 0x0364;
+const HEAD_SET_MIN_FRAME_IDLE: u32 = 0x0218;
 const WIN_UPDATE: u32 = 0x0200;
 const WIN_SET_SIZE: u32 = 0x0224;
 const WIN_SET_STORAGE: u32 = 0x0228;
@@ -225,6 +234,18 @@ fn window(display: &Display, commit: &Commit, stream: &mut Stream<'_>) {
     stream.kickoff();
 }
 
+fn core_usage_bounds(class: u32, width: u32) -> (u32, u32, u32) {
+    if class >= 0xc67d {
+        (0x0e, 0x1011_0000 | ((width + 22) & 0x7fff), 0x1014)
+    } else {
+        (0x0003_ffff, 0x0012_0000, 4)
+    }
+}
+
+fn cursor_control_disabled(class: u32) -> u32 {
+    if class >= 0xc67d { 0xcf } else { 0 }
+}
+
 fn core_channel(
     display: &Display,
     commit: &Commit,
@@ -294,25 +315,34 @@ fn core_channel(
         buffer: &display.core_pb,
         put: unsafe { &mut *display.core_put.get() },
     };
-    if !stream.reserve(256) {
+    if !stream.reserve(320) {
         return Err(EBUSY);
     }
-    let control =
-        (if deep_color { 0x51 } else { 0x41 }) | ((m.flags & (1 << 1)) << 1) | (m.flags & (1 << 3));
-    let is_c67d = display.caps.core_channel_class == 0xc67d;
+    let class = display.caps.core_channel_class;
+    let is_c67d = class >= 0xc67d;
+    let (format_bounds, window_bounds, head_bounds) = core_usage_bounds(class, m.hdisplay);
+    let control = (if deep_color { 0x51 } else { 0x41 })
+        | ((m.flags & (1 << 1)) << 1) | (m.flags & (1 << 3))
+        | if class >= 0xc57d { 0x3f << 26 } else { 0 };
+    let (idle_lead, idle_trail) = if v_blank_end < 2 {
+        (2, 1)
+    } else {
+        (v_blank_end, m.vtotal.saturating_sub(v_blank_start))
+    };
     stream.emit(&[
         (wb, commit.head & 15),
         (
             wb.wrapping_add(CORE_WIN_FMT_BOUNDS_OFF),
-            if is_c67d { 0x0e } else { 0x0003ffff },
+            format_bounds,
         ),
+    ]);
+    if class >= 0xc57d {
+        stream.emit(&[(wb.wrapping_add(CORE_WIN_MAX_SCALE_OFF), SCALE_FACTOR_1X)]);
+    }
+    stream.emit(&[
         (
             wb.wrapping_add(CORE_WIN_USAGE_BOUNDS_OFF),
-            if is_c67d {
-                0x10110000 | ((m.hdisplay + 22) & 0x7fff)
-            } else {
-                0x00120000
-            },
+            window_bounds,
         ),
         (
             CORE_SOR_SET_CTRL_BASE.wrapping_add(sor.wrapping_mul(0x20)),
@@ -325,7 +355,8 @@ fn core_channel(
         (hb(HEAD_SET_DISPLAY_ID0), commit.display),
         (hb(HEAD_SET_PCLK_FREQ), pixel_clock),
         (hb(HEAD_SET_PCLK_MAX), pixel_clock),
-        (hb(HEAD_SET_USAGE_BOUNDS), if is_c67d { 0x1014 } else { 4 }),
+        (hb(HEAD_SET_MAX_OUT_SCALE), SCALE_FACTOR_1X),
+        (hb(HEAD_SET_USAGE_BOUNDS), head_bounds),
         (hb(HEAD_SET_RASTER_SIZE), dimensions(m.htotal, m.vtotal)),
         (
             hb(HEAD_SET_RASTER_SYNC),
@@ -339,8 +370,15 @@ fn core_channel(
             hb(HEAD_SET_RASTER_BLK_ST),
             dimensions(h_blank_start.wrapping_sub(1), v_blank_start.wrapping_sub(1)),
         ),
+        (hb(HEAD_SET_MIN_FRAME_IDLE), dimensions(idle_lead, idle_trail)),
+    ]);
+    if is_c67d {
+        stream.emit(&[(hb(HEAD_SET_HBLANK_DELAY), 0)]);
+    }
+    stream.emit(&[
         (hb(HEAD_SET_VP_POINT_IN), 0),
         (hb(HEAD_SET_VP_SIZE_IN), viewport),
+        (hb(HEAD_SET_VP_OUT_ADJUST), 0),
         (hb(HEAD_SET_VP_SIZE_OUT), viewport),
     ]);
 
@@ -367,21 +405,29 @@ fn core_cursor(display: &Display, commit: &Commit, head_base: u32, stream: &mut 
         } else if cursor.rm_ctxdma_handle != 0 {
             stream.emit(&[
                 (hb(HEAD_SET_CTX_CURSOR0), cursor.rm_ctxdma_handle),
+                (hb(HEAD_SET_CTX_CURSOR1), cursor.rm_ctxdma_handle),
                 (hb(HEAD_SET_OFF_CURSOR0), 0),
+                (hb(HEAD_SET_OFF_CURSOR1), 0),
             ]);
         }
         stream.emit(&[
             (hb(HEAD_SET_STORAGE_CURSOR), 0),
             (hb(HEAD_SET_CTRL_CURSOR), 0x8000_00cf | ((code & 3) << 8)),
+            (hb(HEAD_SET_CTRL_CURSOR_COMP), 0x72ff),
         ]);
     } else {
+        if display.caps.core_channel_class < 0xc97d {
+            stream.emit(&[
+                (hb(HEAD_SET_CTX_CURSOR0), 0),
+                (hb(HEAD_SET_CTX_CURSOR1), 0),
+                (hb(HEAD_SET_OFF_CURSOR0), 0),
+                (hb(HEAD_SET_OFF_CURSOR1), 0),
+            ]);
+        }
+        stream.emit(&[(hb(HEAD_SET_CTRL_CURSOR_COMP), 0x72ff)]);
         stream.emit(&[(
             hb(HEAD_SET_CTRL_CURSOR),
-            if display.caps.core_channel_class == 0xc67d {
-                0xcf
-            } else {
-                0
-            },
+            cursor_control_disabled(display.caps.core_channel_class),
         )]);
     }
 }
@@ -445,11 +491,7 @@ fn kms_hw_commit_head_native(
             ),
             (
                 hb.wrapping_add(HEAD_SET_CTRL_CURSOR),
-                if display.caps.core_channel_class == 0xc67d {
-                    0xcf
-                } else {
-                    0
-                },
+                cursor_control_disabled(display.caps.core_channel_class),
             ),
             (hb.wrapping_add(HEAD_SET_DISPLAY_ID0), 0),
             (CORE_UPDATE, 0),

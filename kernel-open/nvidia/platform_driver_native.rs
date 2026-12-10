@@ -306,6 +306,12 @@ unsafe fn bind(pdev: *mut b::platform_device) -> Result<(), i32> {
             gpu.cast(),
         );
         (*gpu).listed = minor >= 0;
+        #[cfg(all(not(nv_rs_platform_host), CONFIG_HWMON))]
+        crate::hwmon_impl::register_gv11b(
+            device,
+            crate::rmapi_ioctl_native::rmapi_pci_node::platform_gpu_id(),
+            core::ptr::NonNull::new((*gpu)._power.clocks[0]),
+        );
         #[cfg(not(nv_rs_platform_host))]
         if minor < 0 {
             b::_printk(
@@ -335,6 +341,8 @@ unsafe extern "C" fn probe(pdev: *mut b::platform_device) -> i32 {
 
 unsafe extern "C" fn remove(pdev: *mut b::platform_device) {
     let device = unsafe { &raw mut (*pdev).dev };
+    #[cfg(all(not(nv_rs_platform_host), CONFIG_HWMON))]
+    crate::hwmon_impl::unregister_device(device);
     let gpu =
         unsafe { ptr::replace(&raw mut (*device).driver_data, ptr::null_mut()).cast::<Gpu>() };
     if !gpu.is_null() {

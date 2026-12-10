@@ -90,6 +90,11 @@ static RESERVED: AtomicU32 = AtomicU32::new(0);
 
 const PLATFORM_ADDRESS: Address = Address { domain: 0xffff, bus: 0, slot: 0, function: 0 };
 
+#[cfg(all(CONFIG_HWMON, CONFIG_COMMON_CLK, CONFIG_RESET_CONTROLLER, CONFIG_PM))]
+pub(crate) fn platform_gpu_id() -> u32 {
+    PLATFORM_ADDRESS.id()
+}
+
 struct Registration {
     device: *mut b::device,
     pdev: *mut b::pci_dev,
@@ -150,8 +155,9 @@ impl Gpu {
     unsafe fn from_device(pdev: *mut b::pci_dev, address: &Address, boot0: u32) -> Self {
         unsafe {
             let (bar0, bar0_size) = resource(pdev, 0);
-            let (bar1, bar1_size) = resource(pdev, 1);
-            let (bar2, bar2_size) = resource(pdev, 3);
+            use crate::pci_adapter_native::GpuBar;
+            let (bar1, bar1_size) = resource(pdev, GpuBar::Video.resource_index(pdev));
+            let (bar2, bar2_size) = resource(pdev, GpuBar::Instance.resource_index(pdev));
             Self {
                 domain: address.domain, bus: address.bus, slot: address.slot, function: address.function,
                 reserved: 0,

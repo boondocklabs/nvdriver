@@ -165,7 +165,7 @@ pub unsafe extern "C" fn nv_rs_dmabuf_export_bar1(
         return err_ptr(-(bindings::EINVAL as c_int));
     }
     // SAFETY: The caller supplies a live PCI device.
-    let bar1 = unsafe { &(*pdev).resource[1] };
+    let bar1 = unsafe { &(*pdev).resource[crate::pci_adapter_native::GpuBar::Video.resource_index(pdev)] };
     let bar1_start = bar1.start as u64;
     let bar1_len = if bar1.end == 0 {
         0

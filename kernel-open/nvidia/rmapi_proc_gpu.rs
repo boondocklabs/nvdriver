@@ -189,12 +189,18 @@ unsafe extern "C" fn nv_rs_proc_gpu_power_show(file: *mut b::seq_file, _: *mut c
 
 #[no_mangle]
 unsafe extern "C" fn nv_rs_proc_gpu_registry_show(file: *mut b::seq_file, _: *mut c_void) -> i32 {
+    use crate::gpu_owner_native::params::{
+        nv_rs_disable_cuda_p2, nv_rs_gpc_clk_offset_mhz, nv_rs_mem_clk_offset_mhz,
+        nv_rs_unlock_nvenc_sessions,
+    };
     unsafe {
         b::seq_printf(
             file,
-            text(c"RuntimeEngines=%u\nLivePciIrq=%u\nDynBar1P2P=%u\nUnlockAdaTensor=%u\nDisableEcc=%u\nUnprivProfiling=%u\nIdlePstate=%u\nIdlePstateDelayS=%u\nIdlePstateGpcKhz=%u\n"),
+            text(c"RuntimeEngines=%u\nLivePciIrq=%u\nDynBar1P2P=%u\nUnlockAdaTensor=%u\nUnlockNvencSessions=%u\nDisableCudaP2=%u\nGpcClkOffsetMhz=%d\nMemClkOffsetMhz=%d\nDisableEcc=%u\nUnprivProfiling=%u\nIdlePstate=%u\nIdlePstateDelayS=%u\nIdlePstateGpcKhz=%u\n"),
             u32::from(nv_rs_runtime_engines()), u32::from(nv_rs_live_pci_irq()),
             u32::from(nv_rs_dyn_bar1_p2p()), u32::from(nv_rs_unlock_ada_tensor()),
+            u32::from(nv_rs_unlock_nvenc_sessions()), u32::from(nv_rs_disable_cuda_p2()),
+            nv_rs_gpc_clk_offset_mhz(), nv_rs_mem_clk_offset_mhz(),
             u32::from(nv_rs_disable_ecc()), u32::from(nv_rs_unpriv_profiling()),
             u32::from(nv_rs_idle_pstate()), nv_rs_idle_pstate_delay_s(), nv_rs_idle_pstate_gpc_khz(),
         );

@@ -577,3 +577,8 @@ scalar!(
     0o400,
     "GP107 runtime clock control"
 );
+
+scalar!(UNLOCK_NVENC_SESSIONS, nv_rs_unlock_nvenc_sessions, "unlock_nvenc_sessions", bool, "bool", param_ops_bool, true, 0o444, "Remove the GeForce concurrent NVENC session limit on GSP-RM GPUs");
+scalar!(DISABLE_CUDA_P2, nv_rs_disable_cuda_p2, "disable_cuda_p2", bool, "bool", param_ops_bool, false, 0o444, "Keep P0 memory clocks during CUDA compute on GSP-RM GPUs");
+scalar!(GPC_CLK_OFFSET_MHZ, nv_rs_gpc_clk_offset_mhz, "gpc_clk_offset_mhz", i32, "int", param_ops_int, 0, 0o444, "GPU core VF offset in MHz, clamped to VBIOS bounds");
+scalar!(MEM_CLK_OFFSET_MHZ, nv_rs_mem_clk_offset_mhz, "mem_clk_offset_mhz", i32, "int", param_ops_int, 0, 0o444, "Effective memory VF offset in MHz, clamped to VBIOS bounds");

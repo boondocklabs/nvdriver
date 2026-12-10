@@ -54,11 +54,17 @@ mod bindings {
     pub const PCI_COMMAND: i32 = 0x04;
     pub const PCI_COMMAND_MEMORY: u16 = 2;
     pub const IORESOURCE_UNSET: c_ulong = 1;
+    pub const IORESOURCE_MEM: c_ulong = 0x200;
+    pub const IORESOURCE_MEM_64: c_ulong = 0x0010_0000;
+    pub const IORESOURCE_BUSY: c_ulong = 0x8000_0000;
+    pub const EIO: u32 = 5;
     pub const ENOSPC: u32 = 28;
 
     #[derive(Clone, Copy, Default)]
     pub struct resource {
         pub len: u64,
+        pub start: u64,
+        pub end: u64,
         pub flags: c_ulong,
         pub child: *mut resource,
     }
@@ -201,7 +207,9 @@ impl Fixture {
     fn new() -> Self {
         let mut resources = [resource::default(); 4];
         resources[1].len = 256 * MIB;
+        resources[1].flags = bindings::IORESOURCE_MEM | bindings::IORESOURCE_MEM_64;
         resources[3].len = 32 * MIB;
+        resources[3].flags = bindings::IORESOURCE_MEM;
         Self {
             dev: pci_dev {
                 resource: resources,
@@ -229,7 +237,7 @@ impl Fixture {
         if vga {
             VGA_DEFAULT.set(self.bus.owner.cast());
         }
-        rebar::resize_bar1(self.bus.owner);
+        rebar::resize_bar1(self.bus.owner).unwrap();
         VGA_DEFAULT.set(ptr::null_mut());
         assert_eq!(self.dev.command, COMMAND);
     }
@@ -313,6 +321,8 @@ fn restores_original_size_if_bar1_or_bar3_stays_unassigned() {
         f.assert_resize_actions(&[
             Action::Resize(14),
             Action::Assign,
+            #[cfg(not(nv_rs_pci_resize_exclude))]
+            Action::Release(if bar == 1 { 3 } else { 1 }),
             Action::Resize(8),
             Action::Assign,
         ]);
@@ -329,6 +339,8 @@ fn warns_if_original_size_cannot_be_restored_and_bar1_stays_unassigned() {
     f.assert_resize_actions(&[
         Action::Resize(14),
         Action::Assign,
+        #[cfg(not(nv_rs_pci_resize_exclude))]
+        Action::Release(3),
         Action::Resize(8),
         Action::Assign,
     ]);

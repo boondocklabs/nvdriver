@@ -45,12 +45,11 @@ enum Window {
 }
 
 impl Window {
-    fn bar(self) -> usize {
-        if matches!(self, Self::Bar2) {
-            3
-        } else {
-            1
-        }
+    fn bar(self, dev: *mut bindings::pci_dev) -> usize {
+        match self {
+            Self::Bar2 => GpuBar::Instance,
+            Self::Bar1 | Self::Wc => GpuBar::Video,
+        }.resource_index(dev)
     }
 
     fn mapping(self, windows: &mut Windows) -> &mut Mapping {
@@ -76,7 +75,7 @@ impl Window {
             return Err(EBUSY);
         }
 
-        let bar = self.bar();
+        let bar = self.bar(pci.pdev);
         if !memory_bar(pci.pdev, bar)
             || resource_len(pci.pdev, bar)
                 .checked_sub(bytes)
@@ -87,8 +86,8 @@ impl Window {
 
         let base = unsafe {
             match self {
-                Self::Bar1 => bindings::pci_iomap_range(pci.pdev, 1, offset as _, bytes as _),
-                Self::Bar2 => bindings::pci_iomap(pci.pdev, 3, bytes as _),
+                Self::Bar1 => bindings::pci_iomap_range(pci.pdev, bar as _, offset as _, bytes as _),
+                Self::Bar2 => bindings::pci_iomap(pci.pdev, bar as _, bytes as _),
                 Self::Wc => map_wc(pci.pdev, offset, bytes),
             }
         };
@@ -161,10 +160,10 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_bar1_bytes(raw: *mut c_void, bytes: *m
         if cfg!(nv_rs_pci_edu) || pci.removed() {
             return Err(ENODEV);
         }
-        if !memory_bar(pci.pdev, 1) {
+        if !memory_bar(pci.pdev, GpuBar::Video.resource_index(pci.pdev)) {
             return Err(ENXIO);
         }
-        unsafe { bytes.write(resource_len(pci.pdev, 1)) };
+        unsafe { bytes.write(resource_len(pci.pdev, GpuBar::Video.resource_index(pci.pdev))) };
         Ok(())
     })())
 }
@@ -320,11 +319,11 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_bar2_map(raw: *mut c_void, bytes: u64)
 unsafe fn map_wc(pci: *mut bindings::pci_dev, offset: u64, bytes: u64) -> *mut c_void {
     #[cfg(target_arch = "aarch64")]
     unsafe {
-        bindings::pci_iomap_wc_range(pci, 1, offset as _, bytes as _)
+        bindings::pci_iomap_wc_range(pci, GpuBar::Video.resource_index(pci) as _, offset as _, bytes as _)
     }
     #[cfg(not(target_arch = "aarch64"))]
     unsafe {
-        bindings::ioremap_wc(resource_start(pci, 1).wrapping_add(offset), bytes as _)
+        bindings::ioremap_wc(resource_start(pci, GpuBar::Video.resource_index(pci)).wrapping_add(offset), bytes as _)
     }
 }
 
@@ -336,9 +335,9 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_bar1_zero(raw: *mut c_void, offset: u6
         if cfg!(nv_rs_pci_edu) { return Err(ENODEV); }
         let locked = pci.lock();
         locked.alive()?;
-        let start = resource_start(pci.pdev, 1);
-        if !memory_bar(pci.pdev, 1) || start == 0 ||
-            resource_len(pci.pdev, 1).checked_sub(bytes).is_none_or(|max| offset > max) {
+        let start = resource_start(pci.pdev, GpuBar::Video.resource_index(pci.pdev));
+        if !memory_bar(pci.pdev, GpuBar::Video.resource_index(pci.pdev)) || start == 0 ||
+            resource_len(pci.pdev, GpuBar::Video.resource_index(pci.pdev)).checked_sub(bytes).is_none_or(|max| offset > max) {
             return Err(ENXIO);
         }
         start.checked_add(offset).ok_or(ERANGE)?;

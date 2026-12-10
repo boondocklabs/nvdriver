@@ -138,22 +138,19 @@ struct LoadedGspFirmware {
 impl LoadedGspFirmware {
     unsafe fn request(pci: *mut c_void, family: GspFirmwareChipFamily) -> Result<Self, i32> {
         unsafe {
-            // One candidate per release the session's ABI is defined for: R580 has one,
-            // R620 has 620.70.06 and then 620.73.04. A host installs one of them, so the
-            // first path that loads wins; -ENOENT on a missing one is expected.
-            let mut last = -95;
-            for release in gsp_image::releases_for_abi(gsp_abi()) {
-                let Some(name) = gsp_image::firmware_filename_cstr_for_release(family, *release)
-                else {
-                    continue;
-                };
-                match firmware_pack::request_cstr(pci, name.as_ptr()) {
-                    Ok(Requested { handle, data, size }) => return Ok(Self { handle, data, size }),
-                    Err(RequestError::NoData) => return Err(RequestError::NoData.errno()),
-                    Err(RequestError::Loader(err)) => last = err,
-                }
-            }
-            Err(last)
+            // Preserve the diagnostic loader's retry policy. NoData stops,
+            // while loader errors advance only within the selected ABI.
+            let (_, Requested { handle, data, size }) = gsp_image::probe_firmware(
+                family,
+                gsp_image::releases_for_abi(gsp_abi()).iter().copied(),
+                gsp_image::FirmwareRetryPolicy::AnyLoaderError,
+                |name| firmware_pack::request_cstr(pci, name.as_ptr()),
+            )
+            .map_err(|err| match err {
+                gsp_image::FirmwareProbeError::NoImage => -95,
+                gsp_image::FirmwareProbeError::Request(error) => error.errno(),
+            })?;
+            Ok(Self { handle, data, size })
         }
     }
 
@@ -2164,10 +2161,9 @@ impl GspSessionPool {
         slot.wpr_dma = Some(wpr_dma);
         slot.cmdq_dma = Some(cmdq_dma);
         slot.msgq_dma = Some(msgq_dma);
-        let error = unsafe {
-            crate::pci::nv_rs_pci_store_u32_release_for_gen(pci, slot.active.as_ptr(), 1, suspend_gen)
-        };
-        if error != 0 {
+        if let Err(error) = unsafe {
+            crate::pci::store_for_suspend_generation(pci, &slot.active, 1, suspend_gen)
+        } {
             slot.quarantine_skipped();
             return Err(error);
         }

@@ -1,7 +1,10 @@
 //! Stack-bounded `#![no_std]` kernel FFI helpers for Tegra194 `GV11B` firmware
 //! validation and unified-sysmem BAR2 setup.
 use core::slice;
-use nv_rs_core::{gpu::gv11b_fw, mmu::bar2};
+use nv_rs_core::{
+    gpu::gv11b_fw,
+    mmu::bar2,
+};
 
 const EINVAL: i32 = -22;
 
@@ -232,5 +235,27 @@ mod tests {
             assert_eq!(nv_rs_gv11b_validate_pmu_desc(desc.as_ptr(), desc.len(), 0x400, bad), EINVAL);
             assert_eq!(nv_rs_gv11b_validate_netlist(net.as_ptr(), net.len(), bad), EINVAL);
         }
+    }
+
+    #[test]
+    fn dvfs_hwmon_sample_populates_clocks_and_limits() {
+        use nv_rs_core::gpu::{
+            gv11b_dvfs::build_gv11b_hwmon_sample,
+            hwmon_telemetry::{VALID_GPC_CLK, VALID_POWER_CAP, VALID_TEMP_CRIT, VALID_TEMP_MAX},
+        };
+
+        let sample = build_gv11b_hwmon_sample(Some(675_750), None, None, 15_000);
+        assert_eq!(sample.gpc_mhz, 675);
+        assert_eq!(sample.power_cap_uw, 15_000_000);
+        assert_eq!(sample.temp_max_mc, 95_000);
+        assert_eq!(sample.temp_crit_mc, 105_000);
+        assert_eq!(
+            sample.valid_mask,
+            VALID_TEMP_MAX | VALID_TEMP_CRIT | VALID_POWER_CAP | VALID_GPC_CLK
+        );
+
+        let sample = build_gv11b_hwmon_sample(None, None, None, 15_000);
+        assert_eq!(sample.gpc_mhz, 0);
+        assert_eq!(sample.valid_mask & VALID_GPC_CLK, 0);
     }
 }

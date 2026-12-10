@@ -204,6 +204,7 @@ fn record(
     dev: &[u8],
     request: &Request,
     (rc, errno): (c_int, c_int),
+    duration: std::time::Duration,
     (before, after): (&[u8], &[u8]),
     nested: Option<(&[u8], &[u8])>,
 ) -> io::Result<()> {
@@ -213,7 +214,8 @@ fn record(
 
     let file = &mut output.file;
     let tid = unsafe { gettid() };
-    write!(file, r#"{{"seq":{sequence},"tid":{tid},"dev":""#)?;
+    let dur_ns = duration.as_nanos();
+    write!(file, r#"{{"seq":{sequence},"tid":{tid},"dur_ns":{dur_ns},"dev":""#)?;
     write_path(file, dev)?;
     write!(
         file,
@@ -266,9 +268,11 @@ pub unsafe extern "C" fn ioctl(fd: c_int, code: c_ulong, mut args: ...) -> c_int
     let nested = request.nested(&before[..before_len]);
     let nested_before = nested.map(|(address, bytes)| nested_snapshot(address, bytes));
 
+    let start = std::time::Instant::now();
     unsafe { errno.write(incoming_errno) };
     let rc = unsafe { real(fd, code, address) };
     let returned_errno = unsafe { errno.read() };
+    let duration = start.elapsed();
 
     let after_len = snapshot(address.addr(), &mut after[..cap]);
     let nested_after = nested.map(|(address, bytes)| nested_snapshot(address, bytes));
@@ -277,6 +281,7 @@ pub unsafe extern "C" fn ioctl(fd: c_int, code: c_ulong, mut args: ...) -> c_int
         &dev,
         &request,
         (rc, if rc < 0 { returned_errno } else { 0 }),
+        duration,
         (&before[..before_len], &after[..after_len]),
         nested_before.as_deref().zip(nested_after.as_deref()),
     );

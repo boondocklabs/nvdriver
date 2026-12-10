@@ -15,6 +15,21 @@ use nv_rs_core::{
     },
     hardware::RegisterReader,
 };
+pub(crate) unsafe fn store_for_suspend_generation(
+    pci: *mut c_void,
+    dst: &core::sync::atomic::AtomicU32,
+    value: u32,
+    generation: u64,
+) -> Result<(), i32> {
+    #[cfg(nv_rs_unified)]
+    return unsafe { crate::pci_adapter_native::store_for_suspend_generation(pci, dst, value, generation) };
+    #[cfg(not(nv_rs_unified))]
+    {
+        let rc = unsafe { store_standalone_for_suspend_generation(pci, dst.as_ptr(), value, generation) };
+        if rc == 0 { Ok(()) } else { Err(rc) }
+    }
+}
+
 unsafe extern "C" {
     fn nv_rs_pci_open(pdev: *mut c_void, result: *mut *mut c_void) -> i32;
     fn nv_rs_pci_read_config32(
@@ -46,7 +61,9 @@ unsafe extern "C" {
     fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
     fn nv_rs_pci_bus_master_disable_for_gen(pci: *mut c_void, expected_gen: u64) -> i32;
     pub(crate) fn nv_rs_pci_suspend_dma_gen(pci: *mut c_void) -> u64;
-    pub(crate) fn nv_rs_pci_store_u32_release_for_gen(
+    #[cfg(not(nv_rs_unified))]
+    #[link_name = "nv_rs_pci_store_u32_release_for_gen"]
+    fn store_standalone_for_suspend_generation(
         pci: *mut c_void,
         dst: *mut u32,
         value: u32,

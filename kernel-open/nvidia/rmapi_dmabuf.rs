@@ -260,7 +260,7 @@ impl<'lock> ResolvedBatch<'lock> {
         {
             return Err(NOT_SUPPORTED);
         }
-        let bar = unsafe { &(*node.pdev).resource[1] };
+        let bar = unsafe { &(*node.pdev).resource[crate::pci_adapter_native::GpuBar::Video.resource_index(node.pdev)] };
         let start = bar.start as u64;
         let length = (bar.end as u64)
             .checked_sub(start)

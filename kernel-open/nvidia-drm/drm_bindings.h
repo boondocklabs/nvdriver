@@ -12,6 +12,7 @@
 #include <drm/drm_gem_atomic_helper.h>
 #include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_plane.h>
+#include <drm/drm_blend.h>
 #include <drm/drm_vblank.h>
 #include "../nvidia-modeset/nv_rs_kms_abi.h"
 #include <drm/drm_edid.h>

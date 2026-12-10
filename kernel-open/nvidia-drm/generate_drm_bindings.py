@@ -32,6 +32,7 @@ def main():
         "crtc|crtc_state|crtc_funcs|crtc_helper_funcs|crtc_cleanup|crtc_vblank_on|"
         "crtc_vblank_off|crtc_vblank_get|crtc_arm_vblank_event|crtc_send_vblank_event|"
         "connector|connector_state|encoder|gem_plane_helper_prepare_fb)|"
+        "drm_plane_create_blend_mode_property|DRM_MODE_BLEND_PREMULTI|"
         "DRM_MODE_FB_MODIFIERS|DRM_PLANE_NO_SCALING|DRM_FORMAT_MOD_(LINEAR|INVALID|VENDOR_NVIDIA)|"
         "nv_rs_kms_(gpu_caps|head_commit|connector_info|connector_type)|"
         "drm_connector_(funcs|helper_funcs|status|init|cleanup|attach_encoder)|"

@@ -53,7 +53,9 @@ unsafe extern "C" {
     );
     fn nv_rs_ga10x_cfg_read32(pci: *mut c_void, offset: u32, value: *mut u32) -> i32;
     fn nv_rs_ga10x_cfg_write32(pci: *mut c_void, offset: u32, value: u32) -> i32;
-    fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
+    #[cfg(not(nv_rs_unified))]
+    #[link_name = "nv_rs_ga10x_pci_info"]
+    fn read_standalone_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
     fn nv_rs_ga10x_fill_acpi_sysinfo(pci: *mut c_void, sysinfo: *mut u8, len: u32);
     fn nv_rs_unlock_ada_tensor() -> bool;
     fn nv_rs_ada_tensor_unlock_log(gpu_id: u32, status: u8, plm: u32, ss0: u32, ss1: u32);
@@ -192,6 +194,18 @@ fn fw_errno(e: fw::Error) -> i32 {
         fw::Error::Unsupported => EOPNOTSUPP,
         fw::Error::NotFound => -2,
         _ => EINVAL,
+    }
+}
+
+/// Obtain PCI facts through the live lease into a newly initialized snapshot.
+pub(crate) unsafe fn read_pci_info(pci: *mut c_void, out: &mut PciInfo) -> Result<(), i32> {
+    #[cfg(nv_rs_unified)]
+    return unsafe { crate::gsp_native::read_pci_info(pci, out) };
+    #[cfg(not(nv_rs_unified))]
+    if unsafe { read_standalone_pci_info(pci, out) } == 0 {
+        Ok(())
+    } else {
+        Err(ENODEV)
     }
 }
 
@@ -1578,14 +1592,12 @@ impl Ga10xGsp {
         if self.gmc {
             return self.gsprm_load_gmc();
         }
-        const ENOENT: i32 = -2;
         let auto = {
             let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
             nv_rs_core::rmapi::client::is_auto_driver_version()
         };
-        let mut active_release = self.release;
-        let mut fallback = if auto {
-            let next = match active_release {
+        let fallback = if auto {
+            let next = match self.release {
                 GspFwRelease::V580_178_04 => Some(GspFwRelease::V580_196_07),
                 GspFwRelease::V580_196_07 => Some(GspFwRelease::V580_178_04),
                 _ => None,
@@ -1595,10 +1607,14 @@ impl Ga10xGsp {
         } else {
             None
         };
-        let (data, size, handle) = loop {
-            let Some(name) =
-                gsp_image::firmware_filename_cstr_for_release(self.fw_family, active_release)
-            else {
+        let (active_release, fw) = match gsp_image::probe_firmware(
+            self.fw_family,
+            core::iter::once(self.release).chain(fallback),
+            gsp_image::FirmwareRetryPolicy::MissingOnly,
+            |name| unsafe { crate::firmware_pack::request_cstr(self.pci, name.as_ptr()) },
+        ) {
+            Ok(result) => result,
+            Err(gsp_image::FirmwareProbeError::NoImage) => {
                 self.error(
                     b"gsp firmware: no image of this release for the family\0",
                     0,
@@ -1607,22 +1623,14 @@ impl Ga10xGsp {
                     0,
                 );
                 return Err(EOPNOTSUPP);
-            };
-            let failure = match unsafe { crate::firmware_pack::request_cstr(self.pci, name.as_ptr()) }
-            {
-                Ok(fw) => break (fw.data.as_ptr().cast_const(), fw.size, fw.handle.as_ptr()),
-                Err(failure) => failure,
-            };
-            if failure == crate::firmware_pack::RequestError::Loader(ENOENT) {
-                if let Some(next) = fallback.take() {
-                    active_release = next;
-                    continue;
-                }
             }
-            let err = failure.errno();
-            self.error(b"gsp firmware: request_firmware\0", err as u64, 0, 0, 0);
-            return Err(err);
+            Err(gsp_image::FirmwareProbeError::Request(failure)) => {
+                let err = failure.errno();
+                self.error(b"gsp firmware: request_firmware\0", err as u64, 0, 0, 0);
+                return Err(err);
+            }
         };
+        let (data, size, handle) = (fw.data.as_ptr().cast_const(), fw.size, fw.handle.as_ptr());
         if active_release != self.release {
             if self.fw_family == nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Ga10x {
                 if let Err(e) = self.booter_rebuild_for_release(active_release) {
@@ -3131,9 +3139,7 @@ impl Ga10xGsp {
     #[inline(never)]
     fn system_info(&mut self) -> Result<(), i32> {
         let mut info = PciInfo::default();
-        if unsafe { nv_rs_ga10x_pci_info(self.pci, &mut info) } != 0 {
-            return Err(ENODEV);
-        }
+        unsafe { read_pci_info(self.pci, &mut info) }?;
         let (mirror_base, mirror_size) = fw::pci_config_mirror_for_boot(&self.boot_id);
         let bdf = (u64::from(info.domain) << 32)
             | u64::from(info.dev_id & 0xff00)
@@ -4740,9 +4746,7 @@ impl Ga10xGsp {
     #[inline(never)]
     fn system_info_gmc(&mut self) -> Result<u64, i32> {
         let mut info = PciInfo::default();
-        if unsafe { nv_rs_ga10x_pci_info(self.pci, &mut info) } != 0 {
-            return Err(ENODEV);
-        }
+        unsafe { read_pci_info(self.pci, &mut info) }?;
         // bIsPrimary as the 580 path's ACPI helper determines it
         let primary = {
             let mut b = Bytes::zeroed(fw::SYSTEM_INFO_BYTES)?;

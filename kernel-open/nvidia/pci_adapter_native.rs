@@ -215,6 +215,8 @@ fn errno(result: Status) -> i32 {
     result.err().unwrap_or(0)
 }
 
+pub(crate) use rebar::GpuBar;
+
 fn resource(dev: *mut bindings::pci_dev, bar: usize) -> *mut bindings::resource {
     // Callers use only constant BAR resource indices 0, 1 and 3.
     unsafe {
@@ -333,7 +335,7 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_open(pdev: *mut c_void, out: *mut *mut
             recover_retained(pdev)?;
         }
         #[cfg(not(nv_rs_pci_edu))]
-        rebar::resize_bar1(pdev);
+        rebar::resize_bar1(pdev)?;
 
         // Locks are initialized in place. All other fields accept their
         // zeroed representations until set or published below.
@@ -559,6 +561,26 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_suspend_dma_gen(raw: *mut c_void) -> u
     locked.state().suspend_dma_gen
 }
 
+pub(crate) unsafe fn store_for_suspend_generation(
+    raw: *mut c_void,
+    dst: &AtomicU32,
+    value: u32,
+    generation: u64,
+) -> Result<(), i32> {
+    let pci = unsafe { lease(raw) }?;
+    let mut locked = pci.lock();
+    locked.alive()?;
+    if pci.suspend_dma_revoked.load(Ordering::Relaxed) {
+        return Err(EIO);
+    }
+    if locked.state().suspend_dma_gen != generation {
+        return Err(-116);
+    }
+    dst.store(value, Ordering::Release);
+    Ok(())
+}
+
+#[cfg(not(nv_rs_unified))]
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn nv_rs_pci_store_u32_release_for_gen(
     raw: *mut c_void,
@@ -566,16 +588,12 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_store_u32_release_for_gen(
     value: u32,
     generation: u64,
 ) -> i32 {
-    errno((|| {
-        let pci = unsafe { lease(raw) }?;
-        if dst.is_null() { return Err(EINVAL) }
-        let mut locked = pci.lock();
-        locked.alive()?;
-        if pci.suspend_dma_revoked.load(Ordering::Relaxed) { return Err(EIO) }
-        if locked.state().suspend_dma_gen != generation { return Err(-116) }
-        unsafe { AtomicU32::from_ptr(dst).store(value, Ordering::Release) };
-        Ok(())
-    })())
+    if dst.is_null() {
+        return EINVAL;
+    }
+    errno(unsafe {
+        store_for_suspend_generation(raw, AtomicU32::from_ptr(dst), value, generation)
+    })
 }
 
 #[unsafe(no_mangle)]
