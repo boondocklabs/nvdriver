@@ -5,6 +5,7 @@
 //! (`nvKmsIoctl` `.rodata+0x25ee0`, 66 entries, stride 72, `paramsSize` at `+0x18`).
 
 pub mod modes;
+pub mod crc;
 pub mod state;
 
 pub const EINVAL: i32 = -22;

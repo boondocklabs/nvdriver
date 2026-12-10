@@ -3349,9 +3349,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_cmd64_mark(rm_device_id: u32, index: u32) -
     }
 }
 
-/// Decodes a 32-byte (8x u32) hardware NVDisplay CRC32 DMA notifier (`nvkms-dma.c:394-458`).
-/// Returns `0` when a valid CRC32 snapshot is decoded, `-EAGAIN` (`-11`) when pending/overflow,
-/// or `-EINVAL` (`-22`) on invalid arguments.
+/// Decode a C37D hardware notifier for standalone ABI callers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_nvkms_decode_crc32_notifier(
     words: *const u32,
@@ -3359,72 +3357,24 @@ pub unsafe extern "C" fn nv_rs_nvkms_decode_crc32_notifier(
     rg_out: *mut u32,
     out_out: *mut u32,
 ) -> i32 {
-    use nv_rs_core::nvkms::state::{Crc32BitField, decode_crc32_notifier};
-    if words.is_null() {
+    use nv_rs_core::nvkms::crc;
+    if words.is_null() || !words.is_aligned() {
         return -22;
     }
-    let raw = unsafe { core::slice::from_raw_parts(words, 336) };
-    // Exact stock 580.178.04 clc37dcrcnotif.h layout:
-    //   STATUS_0 (word 0): DONE=0:0, COMPOSITOR/RG/PRIMARY_OUTPUT_OVERFLOW=5:3, COUNT=27:16
-    //   CRC_ENTRY0: COMPOSITOR=word 11 (0x0B), RG=word 12 (0x0C), PRIMARY_OUTPUT=word 13 (0x0D)
-    //   CRC_ENTRY1 starts at word 21 (0x15), stride = 10 words; 32 entries = 331 words <= 336.
-    let count_f = Crc32BitField {
-        word_offset: 0,
-        base_bit: 16,
-        extent_bit: 27,
+    let raw = unsafe { core::slice::from_raw_parts(words, crc::NOTIFIER_WORDS) };
+    let Some(frame) = crc::latest(|index| raw[index]) else {
+        return -11;
     };
-    let overflow_f = Crc32BitField {
-        word_offset: 0,
-        base_bit: 3,
-        extent_bit: 5,
-    };
-    let comp_f = Crc32BitField {
-        word_offset: 11,
-        base_bit: 0,
-        extent_bit: 31,
-    };
-    let rg_f = Crc32BitField {
-        word_offset: 12,
-        base_bit: 0,
-        extent_bit: 31,
-    };
-    let out_f = Crc32BitField {
-        word_offset: 13,
-        base_bit: 0,
-        extent_bit: 31,
-    };
-    let raw_count = (raw[0] >> 16) & 0xfff;
-    let entry_index: usize = if raw_count == 0 {
-        0
-    } else {
-        (raw_count - 1).min(31) as usize
-    };
-    match decode_crc32_notifier(
-        raw,
-        10,
-        32,
-        entry_index,
-        count_f,
-        overflow_f,
-        comp_f,
-        rg_f,
-        out_f,
-    ) {
-        Ok((_, Some(snap))) => {
-            if !comp_out.is_null() {
-                unsafe { *comp_out = snap.compositor_crc32 };
-            }
-            if !rg_out.is_null() {
-                unsafe { *rg_out = snap.raster_generator_crc32 };
-            }
-            if !out_out.is_null() {
-                unsafe { *out_out = snap.output_crc32 };
-            }
-            0
+    for (out, value) in [
+        (comp_out, frame.compositor),
+        (rg_out, frame.raster),
+        (out_out, frame.output),
+    ] {
+        if !out.is_null() {
+            unsafe { out.write(value) };
         }
-        Ok((_, None)) => -11,
-        Err(e) => e,
     }
+    0
 }
 
 #[unsafe(no_mangle)]

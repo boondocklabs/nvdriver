@@ -3,6 +3,7 @@
 //! Standalone KMS device ownership and the KAPI shared with the DRM module.
 
 use super::{
+    crc::FrameCrc,
     kms_hw_commit_head_native,
     memory::{self, Inventory, Memory},
     move_cursor_imm,
@@ -82,6 +83,21 @@ pub(crate) struct KmsDevice {
 }
 
 impl KmsDevice {
+    fn frame_crc(&self, head: u32) -> Result<FrameCrc, i32> {
+        if head >= self.display.num_heads || head >= 4 {
+            return Err(EINVAL);
+        }
+        let _guard = Guard::lock(Opaque::cast_into(&raw const KMS_LOCK));
+        let index = head as usize;
+        if self.display.bar.is_null() || self.display.crc_context(index).is_none() {
+            return Err(-(bindings::ENODEV as i32));
+        }
+        if !unsafe { (*self.heads.get())[index].active } {
+            return Err(-(bindings::EAGAIN as i32));
+        }
+        self.display.crc_sample(index).ok_or(-(bindings::EAGAIN as i32))
+    }
+
     fn with_memory<T>(&self, work: impl FnOnce(&mut Inventory) -> T) -> T {
         let _guard = Guard::lock(Opaque::cast_into(&raw const KMS_LOCK));
         // The backend lock covers the list and all token/reference updates.
@@ -134,13 +150,6 @@ unsafe extern "C" {
         vtotal: u32,
         flags: u32,
     );
-    fn kms_vblank_get_crc_native(
-        vblank: *mut Vblank,
-        index: u32,
-        compositor: *mut u32,
-        raster: *mut u32,
-        output: *mut u32,
-    ) -> i32;
     #[cfg(not(nv_rs_modeset_unified))]
     fn kms_query_connectors_native(
         client: u32,
@@ -309,6 +318,11 @@ pub(crate) struct StandaloneDisplay {
 }
 
 impl StandaloneDisplay {
+    pub(crate) fn frame_crc(&self, head: u32) -> Result<FrameCrc, i32> {
+        let device = unsafe { self.device.as_ref() }.ok_or(EINVAL)?;
+        device.frame_crc(head)
+    }
+
     fn refresh_connectors(&mut self) -> i32 {
         let mut connectors = [Connector::default(); DISPLAY_CONNECTORS];
         let mut count = 0;
@@ -705,9 +719,20 @@ unsafe extern "C" fn crc(
     raster: *mut u32,
     output: *mut u32,
 ) -> i32 {
-    vblank_head(raw, head).map_or(EINVAL, |state| unsafe {
-        kms_vblank_get_crc_native(state, head, compositor, raster, output)
-    })
+    let Some(device) = (unsafe { raw.as_ref() }) else {
+        return EINVAL;
+    };
+    let frame = device.frame_crc(head);
+    let (code, values) = match frame {
+        Ok(frame) => (0, [frame.compositor, frame.raster, frame.output]),
+        Err(error) => (error, [0; 3]),
+    };
+    for (dst, value) in [compositor, raster, output].into_iter().zip(values) {
+        if !dst.is_null() {
+            unsafe { dst.write(value) };
+        }
+    }
+    code
 }
 
 unsafe extern "C" fn semsurf_create(raw: *mut KmsDevice, size: u64) -> *mut Semaphore {

@@ -187,10 +187,28 @@ fn query_crc(file: &File, request: &Request) -> Status {
     request.exact(36)?;
     let args @ [handle, display, head] = request.read::<[u32; 3]>()?;
     validate(request, nv_rs_nvkms_validate_query_dpy_crc32, args)?;
-    file.with_state(|state| queries::display_head(state, handle, display, head))?;
-    // NVKMS reports hardware CRC support. The DRM diagnostic counters have a
-    // different contract. All three sources are currently unsupported.
-    request.write(12, &[0_u8; 24])
+    let reply = file.with_state(|state| -> Result<[u8; 24], i32> {
+        let device = queries::display_head(state, handle, display, head)?;
+        #[cfg(nv_rs_modeset_unified)]
+        if let Some(display) = unsafe { device.display.as_ref() } {
+            if let Ok(frame) = display.frame_crc(head) {
+                let mut reply = [0_u8; 24];
+                for (slot, value) in [frame.compositor, frame.raster, frame.output]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let offset = slot * 8;
+                    reply[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+                    reply[offset + 4] = 1;
+                }
+                return Ok(reply);
+            }
+        }
+        #[cfg(not(nv_rs_modeset_unified))]
+        let _ = device;
+        Ok([0_u8; 24])
+    })?;
+    request.write(12, &reply)
 }
 
 pub(super) fn ioctl(file: &File, request: &Request) -> Status {

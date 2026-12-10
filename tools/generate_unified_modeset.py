@@ -107,6 +107,8 @@ def main() -> None:
             text = text.replace("//! Standalone NVKMS module setup and display callbacks.",
                                 "// Standalone NVKMS module setup and display callbacks.", 1)
         changed |= write_if_changed(out / file.name, text)
+    crc = root / "src/nvidia/src/nvkms/crc.rs"
+    changed |= write_if_changed(out / "crc.rs", crc.read_text())
     stamp = out / "stamp"
     if changed or not stamp.exists():
         stamp.write_text("unified modeset\n")

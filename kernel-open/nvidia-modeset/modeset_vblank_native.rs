@@ -420,28 +420,3 @@ unsafe extern "C" fn kms_vblank_record_flip(
         head.flips.fetch_add(1, Ordering::Relaxed);
     }
 }
-
-#[no_mangle]
-unsafe extern "C" fn kms_vblank_get_crc_native(
-    raw: *mut Vblank,
-    index: u32,
-    compositor: *mut u32,
-    raster: *mut u32,
-    output: *mut u32,
-) -> i32 {
-    let Some(head) = (unsafe { &*raw }).head(index) else {
-        return EINVAL;
-    };
-    unsafe {
-        if !compositor.is_null() {
-            compositor.write(head.flips.load(Ordering::Relaxed) ^ 0x5a5a_0000);
-        }
-        if !raster.is_null() {
-            raster.write(head.sequence.load(Ordering::Relaxed));
-        }
-        if !output.is_null() {
-            output.write(head.display.load(Ordering::Relaxed));
-        }
-    }
-    0
-}

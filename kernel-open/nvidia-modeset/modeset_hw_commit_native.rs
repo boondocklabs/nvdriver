@@ -17,6 +17,12 @@ mod memory;
 use memory::Memory;
 use session::{Display, Dma};
 
+#[cfg(nv_rs_modeset_unified)]
+pub(crate) use crate::crc;
+#[cfg(not(nv_rs_modeset_unified))]
+#[path = "../../src/nvidia/src/nvkms/crc.rs"]
+pub(crate) mod crc;
+
 const CORE_UPDATE: u32 = 0x0200;
 const CORE_SOR_SET_CTRL_BASE: u32 = 0x0300;
 const CORE_WIN_SET_CTRL_BASE: u32 = 0x1000;
@@ -120,7 +126,7 @@ struct CursorState {
 
 #[derive(Clone, Copy, Default)]
 struct HeadState {
-    active: bool,
+    pub(crate) active: bool,
     display: u32,
     mode: Mode,
     deep_color: bool,
@@ -382,6 +388,13 @@ fn core_channel(
         (hb(HEAD_SET_VP_SIZE_OUT), viewport),
     ]);
 
+    if let Some(context) = display.crc_context(commit.head as usize) {
+        stream.emit(&[
+            (hb(crc::SET_CONTEXT_DMA_CRC), context),
+            (hb(crc::SET_CRC_CONTROL), crc::control(protocol, sor, commit.head)),
+        ]);
+    }
+
     core_cursor(display, commit, head_base, &mut stream);
     stream.emit(&[(CORE_UPDATE, 0)]);
     stream.kickoff();
@@ -493,6 +506,14 @@ fn kms_hw_commit_head_native(
                 hb.wrapping_add(HEAD_SET_CTRL_CURSOR),
                 cursor_control_disabled(display.caps.core_channel_class),
             ),
+        ]);
+        if display.crc_context(index).is_some() {
+            stream.emit(&[
+                (hb.wrapping_add(crc::SET_CRC_CONTROL), 0),
+                (hb.wrapping_add(crc::SET_CONTEXT_DMA_CRC), 0),
+            ]);
+        }
+        stream.emit(&[
             (hb.wrapping_add(HEAD_SET_DISPLAY_ID0), 0),
             (CORE_UPDATE, 0),
         ]);

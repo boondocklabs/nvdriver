@@ -10,7 +10,7 @@ RUSTFLAGS_nvidia-modeset/nvkms_device_native.o += --check-cfg='cfg(CONFIG_COMPAT
 RUSTFLAGS_nvidia-modeset/modeset_driver_native.o += $(RUSTFLAGS_nvidia-modeset/modeset_semsurf_native.o) $(RUSTFLAGS_nvidia-modeset/nvkms_device_native.o) --cfg nv_rs_modeset_unified --check-cfg='cfg(nv_rs_modeset_unified)'
 NV_RS_MODESET_STAMP := $(src)/../target/unified-modeset/stamp
 NV_RS_MODESET_INPUTS := $(shell find $(src)/nvidia-modeset -name '*.rs' -type f)
-$(NV_RS_MODESET_STAMP): $(src)/../tools/generate_unified_modeset.py $(NV_RS_MODESET_INPUTS)
+$(NV_RS_MODESET_STAMP): $(src)/../tools/generate_unified_modeset.py $(NV_RS_MODESET_INPUTS) $(src)/../src/nvidia/src/nvkms/crc.rs
 	python3 $(src)/../tools/generate_unified_modeset.py --root $(src)/.. --out $(src)/../target/unified-modeset
 $(obj)/nvidia-modeset/modeset_driver_native.o: $(NV_RS_MODESET_STAMP)
 nvidia_rs_drm-y := nvidia-drm/drm_module_native.o

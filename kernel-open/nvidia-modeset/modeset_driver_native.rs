@@ -15,4 +15,7 @@ mod modeset_vblank_native;
 #[path = "../../target/unified-modeset/modeset_hw_commit_native.rs"]
 mod modeset_hw_commit_native;
 
+#[path = "../../target/unified-modeset/crc.rs"]
+mod crc;
+
 include!("../../target/unified-modeset/modeset_module_native.rs");
