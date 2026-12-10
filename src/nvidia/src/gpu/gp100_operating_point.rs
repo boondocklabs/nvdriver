@@ -574,9 +574,6 @@ pub fn captured_vin_load(point: CapturedPoint, out: &mut [u8]) -> Option<usize> 
 
 /// CLK LOAD (unit 0x13, function 0x0a) that commits the staged clock point.
 pub fn captured_clock_load(point: CapturedPoint, out: &mut [u8]) -> Option<usize> {
-    const BYTES: usize = 212;
-    start(out, BYTES, PERF_CLOCK_LOAD_UNIT, PERF_CLOCK_LOAD_FUNCTION)?;
-    out[0] = 3;
     let values = match point {
         CapturedPoint::First => [
             810_000, 1_544_000, 1_544_000, 715_000, 1_670_000, 810_000, 600_000, 540_000, 648_000,
@@ -591,6 +588,14 @@ pub fn captured_clock_load(point: CapturedPoint, out: &mut [u8]) -> Option<usize
             3,
         ],
     };
+    clock_load(values, out)
+}
+
+/// Commit a staged point using the ten frequencies in VBIOS domain order.
+pub fn clock_load(values: [u32; 10], out: &mut [u8]) -> Option<usize> {
+    const BYTES: usize = 212;
+    start(out, BYTES, PERF_CLOCK_LOAD_UNIT, PERF_CLOCK_LOAD_FUNCTION)?;
+    out[0] = 3;
     for (&offset, value) in [0x04, 0x10, 0x1c, 0x28, 0x34, 0x40, 0x4c, 0x58, 0x64, 0x70]
         .iter()
         .zip(values)

@@ -7,6 +7,7 @@ use crate::gpu::{
     firmware_pack::Pack,
     firmware_unpack::{self, Limits, Workspace},
     gp100_guard::{self, Window},
+    gp100_live_ladder::{Ladder, OperatingPoint},
     gp100_operating_point as clocks, gp100_pmgr as power, gp100_replay as replay, gp100_rtos,
     gp107_acr::{AcrFirmware, StockLoad},
     gp107_pmu_init::{SURFACE_BYTES, SURFACE_VA},
@@ -32,6 +33,10 @@ const RECORDS: [(u32, usize); 6] = [
     (0x114fc98, 4),
 ];
 const RECORD_BYTES: usize = 0x304c;
+const SETTLING_UV: u32 = 2 * clocks::STEP_UV;
+// A sustained resident replay reached the next regulator step beyond the
+// smoke-test readback. Keep the guard capped by the evaluated rail limit.
+const RAIL_GUARD_MARGIN_UV: u32 = SETTLING_UV + clocks::STEP_UV;
 const IO_ERROR: NvStatus = NvStatus(0xffff);
 
 pub(super) fn extra_work(fw: &Firmware<'_>) -> Option<usize> {
@@ -153,7 +158,7 @@ impl<I: Io> RegisterIo for Registers<'_, I> {
     }
 }
 
-fn check_rails(io: &mut impl Io, window: &Window) -> Result<(), i32> {
+pub(super) fn check_rails(io: &mut impl Io, window: &Window) -> Result<(), i32> {
     let mut now = [0; gp100_guard::MAX_WATCHED];
     let watched = window.watched();
     for (register, value) in watched.iter().zip(&mut now) {
@@ -161,6 +166,17 @@ fn check_rails(io: &mut impl Io, window: &Window) -> Result<(), i32> {
     }
     if let Some(breach) = window.check(&now[..watched.len()]) {
         io.note(0x73fe, breach.code);
+        io.note(0x73f8, watched[breach.index].register);
+        io.note(0x73f9, now[breach.index]);
+        io.note(0x73fa, watched[breach.index].limit);
+        if breach.code == gp100_guard::code::VID_BELOW_FLOOR {
+            let end = gp100_guard::VID_FIRST + gp100_guard::VID_LINES.len();
+            io.note(
+                0x73fb,
+                gp100_guard::vid_code(&now[gp100_guard::VID_FIRST..end]).unwrap_or(u32::MAX),
+            );
+            io.note(0x73fc, window.vid_floor());
+        }
         return Err(-5);
     }
     Ok(())
@@ -231,6 +247,10 @@ pub(super) struct Session {
 }
 
 impl Session {
+    pub(super) fn window(&self) -> &Window {
+        &self.window
+    }
+
     pub(super) fn arm(io: &mut impl Io) -> Result<Self, i32> {
         let mut pwm = gp100_rtos::Pwm([0; 4]);
         for (register, value) in gp100_rtos::PWM.into_iter().zip(&mut pwm.0) {
@@ -356,13 +376,12 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn sample(
+    fn initialize(
         &mut self,
         io: &mut impl Io,
         l: &Layout,
-        firmware: &Firmware<'_>,
-    ) -> Result<(), i32> {
-        let image = replay::Image::parse(firmware.replay).map_err(|_| -22)?;
+        image: &replay::Image<'_>,
+    ) -> Result<([u32; 6], u32), i32> {
         let steps = replay::steps(9).unwrap();
         let options = power::options(power::PARAM_ON | power::PARAM_NO_POLICIES)
             .unwrap()
@@ -374,14 +393,16 @@ impl Session {
         };
         let mut request = [0; replay::MAX_REQUEST];
         let mut mask = None;
+        let mut limits = [0; 6];
+        let mut curve = None;
         for r in replay::plan() {
             if !(steps.sends(r) || r.pmgr && options.sends(r.stock)) {
                 continue;
             }
-            if let Some(member) = replay::member_of(r, &image).map_err(|_| -22)? {
+            if let Some(member) = replay::member_of(r, image).map_err(|_| -22)? {
                 port.member(&member)?;
             }
-            let bytes = replay::build_request(r, &image, mask, &mut request).map_err(|_| -22)?;
+            let bytes = replay::build_request(r, image, mask, &mut request).map_err(|_| -22)?;
             if r.stock == 40 {
                 mask = Some(get_word(&bytes[replay::HEADER_BYTES..]));
             }
@@ -403,7 +424,35 @@ impl Session {
             if actual != pmu_reply::firmware_status(r.expect).0 {
                 return Err(-5);
             }
+            if r.stock == 41 {
+                for (index, limit) in limits.iter_mut().enumerate() {
+                    *limit = get_word(&bytes[0x10 + 4 * index..]);
+                    port.io.note(0x7340 + index as u32, *limit);
+                }
+            }
+            if r.stock == 42 {
+                curve = replay::member_of(r, image)
+                    .map_err(|_| -22)?
+                    .map(|member| member.offset);
+            }
         }
+        Ok((limits, curve.ok_or(-22)?))
+    }
+
+    pub(super) fn sample(
+        &mut self,
+        io: &mut impl Io,
+        l: &Layout,
+        firmware: &Firmware<'_>,
+    ) -> Result<(), i32> {
+        let image = replay::Image::parse(firmware.replay).map_err(|_| -22)?;
+        self.initialize(io, l, &image)?;
+        let mut port = Port {
+            io,
+            surface: l.surface,
+            window: &self.window,
+        };
+        let mut request = [0; replay::MAX_REQUEST];
         power_request(&mut self.transport, &mut port, &power::LOAD, &mut request)?;
         let sampled = (|| {
             port.dwell(power::LOAD_SETTLE_MS)?;
@@ -443,6 +492,230 @@ impl Session {
         let unloaded = power_request(&mut self.transport, &mut port, &power::UNLOAD, &mut request);
         sampled.and(unloaded)
     }
+
+    pub(super) fn prepare_live(
+        &mut self,
+        io: &mut impl Io,
+        l: &Layout,
+        firmware: &Firmware<'_>,
+        rom: &[u8],
+    ) -> Result<[OperatingPoint; 4], i32> {
+        let image = replay::Image::parse(firmware.replay).map_err(|_| -22)?;
+        let (limits, curve) = self.initialize(io, l, &image)?;
+        let ladder = Ladder::new(rom, &image, limits).ok_or(-22)?;
+        let mut read = |at| io.read_vram(l.surface + u64::from(curve + at)).ok();
+        let points = [
+            ladder.point(ladder.idle(), true, &mut read).ok_or(-22)?,
+            ladder.point(ladder.rated(), false, &mut read).ok_or(-22)?,
+            ladder.point(ladder.idle(), false, &mut read).ok_or(-22)?,
+            ladder.point(ladder.boost(), false, &mut read).ok_or(-22)?,
+        ];
+        let high = points[3].point.rails;
+        if points.iter().any(|p| {
+            p.point
+                .rails
+                .iter()
+                .zip(high)
+                .any(|(a, b)| a.target_uv > b.target_uv)
+        }) {
+            return Err(-22);
+        }
+        let period = io.read_reg(gp100_rtos::PWM[2])?;
+        let duty = io.read_reg(gp100_rtos::PWM[3])? & 0xfff;
+        // Bound transition settling on both regulators separately. The PMU's
+        // reliability limits still constrain the guard, and readbacks must
+        // match the actual requested point.
+        let limits = ladder.maximum_uv();
+        let ceiling = |rail: usize| {
+            high[rail]
+                .target_uv
+                .saturating_add(RAIL_GUARD_MARGIN_UV)
+                .min(limits[rail])
+        };
+        let cap = ladder
+            .pwm
+            .pwm_duty_for(ceiling(1), period)
+            .ok_or(-22)?
+            .max(duty);
+        let floor = (ladder.vid.base_uv.checked_sub(ceiling(0)).ok_or(-22)? / clocks::STEP_UV)
+            .min(self.window.vid_code());
+        if cap > gp100_guard::PWM_DUTY_CEILING || floor < gp100_guard::VID_CODE_FLOOR {
+            return Err(-22);
+        }
+        self.window.set_pwm_cap(cap);
+        self.window.allow_duty_rise(cap - duty);
+        self.window.set_vid_floor(floor);
+        Ok(points)
+    }
+
+    pub(super) fn set_live(
+        &mut self,
+        io: &mut impl Io,
+        l: &Layout,
+        target: &OperatingPoint,
+        stage: clocks::CapturedPoint,
+    ) -> Result<(), i32> {
+        let mut port = Port {
+            io,
+            surface: l.surface,
+            window: &self.window,
+        };
+        let mut buffer = [0; clocks::POINT_BYTES];
+        let up = stage != clocks::CapturedPoint::Return;
+        for rail in target.point.rails {
+            port.io.note(0x7348, rail.target_uv);
+            port.io.note(0x7349, rail.floor_uv);
+        }
+        port.io.note(0x734a, target.point.clocks[0]);
+        let len =
+            clocks::controller_load(clocks::ControllerLoad::HoldOn, &mut buffer).ok_or(-22)?;
+        rpc(&mut self.transport, &mut port, &mut buffer[..len], 0x7350)?;
+        for step in 0..5 {
+            let len = match step {
+                0 => clocks::volt_request(&target.point, clocks::VOLT_SANITY, &mut buffer),
+                1 if up => clocks::clock_request(&target.point, clocks::Direction::Up, &mut buffer),
+                2 if !up => {
+                    clocks::clock_request(&target.point, clocks::Direction::Down, &mut buffer)
+                }
+                1 | 2 => clocks::volt_request(&target.point, clocks::VOLT_SET, &mut buffer),
+                3 => clocks::captured_vin_load(stage, &mut buffer),
+                _ => clocks::clock_load(target.perf_khz, &mut buffer),
+            }
+            .ok_or(-22)?;
+            rpc(
+                &mut self.transport,
+                &mut port,
+                &mut buffer[..len],
+                0x7351 + step,
+            )?;
+            if stage == clocks::CapturedPoint::First && step < 3 {
+                let phase = match step {
+                    0 => clocks::CapturedHostStep::AfterSanity,
+                    1 => clocks::CapturedHostStep::AfterClockSet,
+                    _ => clocks::CapturedHostStep::AfterVoltageSet,
+                };
+                for slot in 0..16 {
+                    let Some((register, value)) = clocks::captured_host_write(phase, slot) else {
+                        break;
+                    };
+                    port.io.write_reg(register, value)?;
+                }
+                port.check()?;
+            }
+        }
+        let len =
+            clocks::controller_load(clocks::ControllerLoad::ResumeHold, &mut buffer).ok_or(-22)?;
+        rpc(&mut self.transport, &mut port, &mut buffer[..len], 0x7356)?;
+        let enable = match stage {
+            clocks::CapturedPoint::First => clocks::ControllerLoad::Start,
+            clocks::CapturedPoint::Return => clocks::ControllerLoad::Stop,
+            clocks::CapturedPoint::High => return Ok(()),
+        };
+        let len = clocks::controller_load(enable, &mut buffer).ok_or(-22)?;
+        rpc(&mut self.transport, &mut port, &mut buffer[..len], 0x735a)
+    }
+
+    pub(super) fn sample_sm_khz(
+        &mut self,
+        io: &mut impl Io,
+        l: &Layout,
+    ) -> Result<Option<u32>, i32> {
+        let mut port = Port {
+            io,
+            surface: l.surface,
+            window: &self.window,
+        };
+        let mut buffer = [0; clocks::SAMPLE_BYTES];
+        let domain = clocks::DOMAINS[0];
+        let len = clocks::sample_request(domain, &mut buffer).ok_or(-22)?;
+        // Effective-average samples are asynchronous. A successful reply can
+        // contain zero until the first measurement window has completed.
+        status(self.transport.execute(&mut port, &mut buffer[..len]))?;
+        port.check()?;
+        let khz = clocks::sample_khz(&buffer, domain) / 2;
+        Ok((khz != 0).then_some(khz))
+    }
+
+    pub(super) fn read_live(
+        &mut self,
+        io: &mut impl Io,
+        l: &Layout,
+        target: &OperatingPoint,
+        under_load: bool,
+    ) -> Result<(), i32> {
+        let mut khz = 0;
+        for _ in 0..8 {
+            khz = self.sample_sm_khz(io, l)?.unwrap_or(0);
+            if khz != 0
+                && (!under_load
+                    || khz.abs_diff(target.point.clocks[0] / 2) <= target.point.clocks[0] / 50)
+            {
+                break;
+            }
+            io.delay_us(2_000);
+        }
+        io.note(if under_load { 0x7366 } else { 0x7361 }, khz);
+        self.verify_rails(io, l, target, under_load)
+    }
+
+    pub(super) fn verify_rails(
+        &mut self,
+        io: &mut impl Io,
+        l: &Layout,
+        target: &OperatingPoint,
+        under_load: bool,
+    ) -> Result<(), i32> {
+        let rails = self.sample_rails_uv(io, l)?;
+        let mut verified = true;
+        for (rail, (&uv, want)) in rails.iter().zip(&target.point.rails).enumerate() {
+            let step = if under_load { 0x7362 } else { 0x7364 };
+            io.note(step + rail as u32, uv);
+            let max = if under_load { want.target_uv + SETTLING_UV } else { want.target_uv };
+            verified &= (want.target_uv..=max).contains(&uv);
+        }
+        if !verified {
+            return Err(-5);
+        }
+        Ok(())
+    }
+
+    pub(super) fn sample_rails_uv(
+        &mut self,
+        io: &mut impl Io,
+        l: &Layout,
+    ) -> Result<[u32; 2], i32> {
+        let mut port = Port {
+            io,
+            surface: l.surface,
+            window: &self.window,
+        };
+        let mut buffer = [0; clocks::RAIL_GET_BYTES];
+        let mut rails = [0; 2];
+        for (rail, uv) in rails.iter_mut().enumerate() {
+            let len = clocks::rail_request(rail as u8, &mut buffer).ok_or(-22)?;
+            status(self.transport.execute(&mut port, &mut buffer[..len]))?;
+            port.check()?;
+            *uv = clocks::rail_uv(&buffer);
+        }
+        Ok(rails)
+    }
+}
+
+fn rpc(
+    transport: &mut Transport,
+    port: &mut Port<'_, impl Io>,
+    bytes: &mut [u8],
+    note: u32,
+) -> Result<(), i32> {
+    let result = if bytes[0] & 2 != 0 {
+        transport.execute_short_reply(port, pmu_fbq::Queue::Low, bytes, 0)
+    } else {
+        transport.execute(port, bytes)
+    };
+    port.io
+        .note(note, result.map_or_else(|s| 0x10000 | s.0, |s| s.0));
+    status(result)?;
+    port.check()
 }
 
 fn power_request(

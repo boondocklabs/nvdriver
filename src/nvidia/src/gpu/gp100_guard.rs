@@ -371,7 +371,13 @@ impl Window {
             } else {
                 watched.mask
             };
-            if (value ^ watched.expected) & mask != 0 {
+            let snapshot = if watched.register == PWM[PWM_DUTY_INDEX] {
+                // The allowed rise changes the watch threshold, not the restore value.
+                self.pwm[PWM_DUTY_INDEX].value
+            } else {
+                watched.expected
+            };
+            if (value ^ snapshot) & mask != 0 {
                 mismatch |= 1 << index;
             }
         }
@@ -668,6 +674,8 @@ mod tests {
             window.check(&at(0x3d)).map(|b| b.code),
             Some(code::ABOVE_CAP)
         );
+        assert_eq!(window.verify(&at(0x3b)), 0);
+        assert_eq!(window.verify(&at(0x3c)), 1 << PWM_DUTY_INDEX);
         // The restore still writes the snapshot duty.
         let mut plan = [Write::default(); MAX_WRITES];
         let (count, _) = window.restore_plan(&at(0x3c), &mut plan);

@@ -209,9 +209,15 @@ pub struct ClockPrograms {
     count: u8,
 }
 
-impl ClockPrograms {
-    /// Parse the programs and check them against the domains that own them.
-    pub fn from_rom(rom: &Gp100Rom<'_>, domains: &ClockDomains) -> Result<Self> {
+/// Clock programs decoded directly from their ROM rows, without an array of
+/// all programs on the caller's stack.
+pub struct ProgramRows<'a, 'd> {
+    body: &'a [u8],
+    domains: &'d ClockDomains,
+}
+
+impl<'a, 'd> ProgramRows<'a, 'd> {
+    pub fn from_rom(rom: &Gp100Rom<'a>, domains: &'d ClockDomains) -> Result<Self> {
         let table = Table::ClockPrograms;
         let data = rom.clock_table(table, 0x0c)?;
         let &[0x10, 8, 13, count, 3, 4, 2, 2, ..] = data else {
@@ -222,6 +228,112 @@ impl ClockPrograms {
         }
         let body =
             super::gp100_vbios_tables::records(table, data, 8, PROGRAM_BYTES, usize::from(count))?;
+        // Every master and slave program range lies inside the table.
+        for domain in domains.domains() {
+            if let Some((_, last)) = domain.programs {
+                if last >= count {
+                    return Err(Error::Reference(Table::ClockDomains, domain.index));
+                }
+            }
+        }
+        Ok(Self { body, domains })
+    }
+
+    pub fn get(&self, index: u8) -> Result<ClockProgram> {
+        let at = usize::from(index) * PROGRAM_BYTES;
+        let record = self
+            .body
+            .get(at..at + PROGRAM_BYTES)
+            .and_then(|row| row.try_into().ok())
+            .ok_or(Error::Record(Table::ClockPrograms, index))?;
+        decode_program(index, record, self.domains)
+    }
+}
+
+fn decode_program(
+    index: u8,
+    record: &[u8; PROGRAM_BYTES],
+    domains: &ClockDomains,
+) -> Result<ClockProgram> {
+    let table = Table::ClockPrograms;
+    let bad = Error::Record(table, index);
+    let slave = |n: usize| SlaveEntry {
+        domain: record[13 + 3 * n],
+        param: u16_at(record, 14 + 3 * n),
+    };
+    let vf = |n: usize| VfEntry {
+        vfe_equation: record[25 + 2 * n],
+        gain_equation: record[26 + 2 * n],
+    };
+    let program = ClockProgram {
+        index,
+        kind: record[0] & 0x0f,
+        source: (record[0] >> 4) & 7,
+        ovoc: record[0] & 0x80 != 0,
+        max_mhz: u16_at(record, 1),
+        param0: record[3],
+        param1: record[4],
+        reserved: record[5..13].try_into().unwrap_or([0; 8]),
+        slaves: [slave(0), slave(1), slave(2), slave(3)],
+        vf: [vf(0), vf(1)],
+    };
+    let Some(owner) = domains.owner(index) else {
+        // Programs no domain owns are blank.
+        if *record != BLANK_PROGRAM {
+            return Err(bad);
+        }
+        return Ok(program);
+    };
+    let is_slave_domain = owner.usage == SLAVE;
+    if (program.kind == PROGRAM_SLAVE) != is_slave_domain
+        || program.kind > PROGRAM_SLAVE
+        || program.source > SOURCE_FLL
+        || program.max_mhz == 0
+        || program.param1 != 0
+        || (program.source != SOURCE_FLL && program.reserved != [0; 8])
+    {
+        return Err(bad);
+    }
+    for entry in program.slaves {
+        if entry.domain == u8::MAX {
+            if entry.param != 0 {
+                return Err(bad);
+            }
+            continue;
+        }
+        // Only masters name slaves, and only their own.
+        let target = domains
+            .get(entry.domain)
+            .ok_or(Error::Reference(table, index))?;
+        if program.kind == PROGRAM_SLAVE || target.master != Some(owner.index) {
+            return Err(Error::Reference(table, index));
+        }
+        let mask = if program.kind == MASTER_RATIO {
+            0x00ff
+        } else {
+            0x3fff
+        };
+        if entry.param == 0 || entry.param & !mask != 0 {
+            return Err(bad);
+        }
+    }
+    if program.kind == PROGRAM_SLAVE
+        && program
+            .vf
+            .iter()
+            .any(|vf| vf.vfe_equation != u8::MAX || vf.gain_equation != u8::MAX)
+    {
+        return Err(bad);
+    }
+    Ok(program)
+}
+
+impl ClockPrograms {
+    /// Parse the programs and check them against the domains that own them.
+    pub fn from_rom(rom: &Gp100Rom<'_>, domains: &ClockDomains) -> Result<Self> {
+        let rows = ProgramRows::from_rom(rom, domains)?;
+        let body = rows.body;
+        let count = (body.len() / PROGRAM_BYTES) as u8;
         let empty = ClockProgram {
             index: 0,
             kind: 0,
@@ -248,85 +360,7 @@ impl ClockPrograms {
             .zip(&mut programs)
             .enumerate()
         {
-            let index = index as u8;
-            let bad = Error::Record(table, index);
-            let slave = |n: usize| SlaveEntry {
-                domain: record[13 + 3 * n],
-                param: u16_at(record, 14 + 3 * n),
-            };
-            let vf = |n: usize| VfEntry {
-                vfe_equation: record[25 + 2 * n],
-                gain_equation: record[26 + 2 * n],
-            };
-            *out = ClockProgram {
-                index,
-                kind: record[0] & 0x0f,
-                source: (record[0] >> 4) & 7,
-                ovoc: record[0] & 0x80 != 0,
-                max_mhz: u16_at(record, 1),
-                param0: record[3],
-                param1: record[4],
-                reserved: record[5..13].try_into().unwrap_or([0; 8]),
-                slaves: [slave(0), slave(1), slave(2), slave(3)],
-                vf: [vf(0), vf(1)],
-            };
-            let Some(owner) = domains.owner(index) else {
-                // Programs no domain owns are blank.
-                if *record != BLANK_PROGRAM {
-                    return Err(bad);
-                }
-                continue;
-            };
-            let program = *out;
-            let is_slave_domain = owner.usage == SLAVE;
-            if (program.kind == PROGRAM_SLAVE) != is_slave_domain
-                || program.kind > PROGRAM_SLAVE
-                || program.source > SOURCE_FLL
-                || program.max_mhz == 0
-                || program.param1 != 0
-                || (program.source != SOURCE_FLL && program.reserved != [0; 8])
-            {
-                return Err(bad);
-            }
-            for entry in program.slaves {
-                if entry.domain == u8::MAX {
-                    if entry.param != 0 {
-                        return Err(bad);
-                    }
-                    continue;
-                }
-                // Only masters name slaves, and only their own.
-                let target = domains
-                    .get(entry.domain)
-                    .ok_or(Error::Reference(table, index))?;
-                if program.kind == PROGRAM_SLAVE || target.master != Some(owner.index) {
-                    return Err(Error::Reference(table, index));
-                }
-                let mask = if program.kind == MASTER_RATIO {
-                    0x00ff
-                } else {
-                    0x3fff
-                };
-                if entry.param == 0 || entry.param & !mask != 0 {
-                    return Err(bad);
-                }
-            }
-            if program.kind == PROGRAM_SLAVE
-                && program
-                    .vf
-                    .iter()
-                    .any(|vf| vf.vfe_equation != u8::MAX || vf.gain_equation != u8::MAX)
-            {
-                return Err(bad);
-            }
-        }
-        // Every master and slave program range lies inside the table.
-        for domain in domains.domains() {
-            if let Some((_, last)) = domain.programs {
-                if last >= count {
-                    return Err(Error::Reference(Table::ClockDomains, domain.index));
-                }
-            }
+            *out = decode_program(index as u8, record, domains)?;
         }
         Ok(Self { programs, count })
     }
@@ -382,6 +416,48 @@ pub struct FllTable {
     pub max_min_freq_mhz: u16,
 }
 
+fn decode_fll(index: u8, record: &[u8]) -> Result<Fll> {
+    let bad = Error::Record(Table::Fll, index);
+    let fll = Fll {
+        index,
+        domain: record[1],
+        device_id: record[2],
+        lut_params: u16_at(record, 3),
+        vin_logic: record[5],
+        vin_sram: record[6],
+        fll_params: u16_at(record, 7),
+        min_freq_vfe_equation: record[9],
+        freq_controller: record[10],
+        ref_freq_mhz: u16_at(record, 11),
+        ffr_cutoff_mhz: u16_at(record, 13),
+    };
+    // Type 1 only; fll_params bits 15:6 clear; MDIV and the
+    // reference frequency nonzero.
+    if record[0] != 1 || fll.fll_params & !0x3f != 0 || fll.mdiv() == 0 || fll.ref_freq_mhz == 0 {
+        return Err(bad);
+    }
+    Ok(fll)
+}
+
+/// Shared reference and fixed-frequency cutoff for a domain's FLLs.
+pub fn fll_reference(rom: &Gp100Rom<'_>, domain: u8) -> Result<(u16, u16)> {
+    let table = Table::Fll;
+    let data = rom.clock_table(table, 0x10)?;
+    let (_, body, stride) = table_v10(table, data, 6, &[15], MAX_FLLS as u8)?;
+    let mut reference = None;
+    for (index, record) in body.chunks_exact(stride).enumerate() {
+        if record[0] != 0 && record[1] == domain {
+            let fll = decode_fll(index as u8, record)?;
+            let clock = (fll.ref_freq_mhz, fll.ffr_cutoff_mhz);
+            if reference.is_some_and(|expected| expected != clock) {
+                return Err(Error::Record(table, index as u8));
+            }
+            reference = Some(clock);
+        }
+    }
+    reference.ok_or(Error::Header(table))
+}
+
 impl FllTable {
     pub fn from_rom(
         rom: &Gp100Rom<'_>,
@@ -405,28 +481,7 @@ impl FllTable {
                 continue;
             }
             let reference = Error::Reference(table, index);
-            let fll = Fll {
-                index,
-                domain: record[1],
-                device_id: record[2],
-                lut_params: u16_at(record, 3),
-                vin_logic: record[5],
-                vin_sram: record[6],
-                fll_params: u16_at(record, 7),
-                min_freq_vfe_equation: record[9],
-                freq_controller: record[10],
-                ref_freq_mhz: u16_at(record, 11),
-                ffr_cutoff_mhz: u16_at(record, 13),
-            };
-            // Type 1 only; fll_params bits 15:6 clear; MDIV and the
-            // reference frequency nonzero.
-            if record[0] != 1
-                || fll.fll_params & !0x3f != 0
-                || fll.mdiv() == 0
-                || fll.ref_freq_mhz == 0
-            {
-                return Err(bad);
-            }
+            let fll = decode_fll(index, record)?;
             let id = 1u32.checked_shl(u32::from(fll.device_id)).ok_or(bad)?;
             if ids & id != 0 {
                 return Err(bad);

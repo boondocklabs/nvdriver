@@ -4,6 +4,7 @@
 use super::{
     gm200_wpr,
     gp100_gr::{ContextInit, Topology, GOLDEN_BUFFER_BYTES},
+    gp100_live_ladder::OperatingPoint,
     gp107_acr::AcrFirmware,
     gp107_wpr::GraphicsFirmware,
     gr_golden::inst_block_word_vidmem,
@@ -629,14 +630,18 @@ fn boot_acr(io: &mut impl Io, l: &Layout, acr: &AcrFirmware<'_>) -> Result<(), i
     run_falcon_bootloader(io, PMU, acr.boot_address, 0)
 }
 
-fn run_smoke(
-    io: &mut impl Io,
+fn run_smoke<I: Io>(
+    io: &mut I,
     l: &Layout,
     id: u32,
     chid: u32,
     main: usize,
     shader: &[u8],
+    load_khz: Option<u32>,
+    sample: impl FnOnce(&mut I) -> Result<(), i32>,
 ) -> Result<u32, i32> {
+    let load = load_khz.is_some();
+    const LOAD_BLOCKS: u32 = 60;
     const HEADER: [(u64, u32); 9] = [
         (0x10, 0),
         (0x14, 0),
@@ -685,16 +690,16 @@ fn run_smoke(
         (4, (1 << 6) | (1 << 10)),
         (5, 0xfc000000),
         (11, (1 << 14) | (1 << 16) | (1 << 26)),
-        (12, 1),
+        (12, if load { LOAD_BLOCKS } else { 1 }),
         (13, 1),
         (14, 1),
         (18, 0x00010021),
-        (19, 0x00010001),
+        (19, if load { 0x00010080 } else { 0x00010001 }),
         (20, 1),
         (23, (GRAPHICS_VA + COMPLETION) as u32),
         (24, 1 << 31),
         (25, RELEASE),
-        (30, 4 << 24),
+        (30, (if load { 24 } else { 4 }) << 24),
         (31, 0x60000800),
         (32, (GRAPHICS_VA + CONSTANTS) as u32),
         (33, (1 << 18) | (0x15 << 19)),
@@ -764,6 +769,24 @@ fn run_smoke(
     io.note(0x10, chid);
     publish(io, l, id, chid, instance)?;
     io.note(0x11, 0);
+    if load {
+        let start = io.monotonic_ns();
+        while io.read_vram(l.data + RESULT)? != 0x60c01001 {
+            if io.read_vram(l.data + COMPLETION)? == RELEASE
+                || io.monotonic_ns().wrapping_sub(start) >= 100_000_000
+            {
+                smoke_state(io, l, userd)?;
+                return Err(-110);
+            }
+            io.delay_us(10);
+        }
+    }
+    let sampled = sample(io).and_then(|()| {
+        if load && io.read_vram(l.data + COMPLETION)? == RELEASE {
+            return Err(-5);
+        }
+        Ok(())
+    });
     let start = io.monotonic_ns();
     loop {
         let output = io.read_vram(l.data + OUTPUT)?;
@@ -772,7 +795,29 @@ fn run_smoke(
             if shader_output == SHADER_RESULT {
                 // The release semaphore is ordered after the shader store.
                 // PFIFO may write its consumed index back to USERD later.
-                return Ok(shader_output);
+                if let Some(expected) = load_khz {
+                    let (mut min, mut max, mut total) = (u32::MAX, 0, 0u64);
+                    for index in 0..LOAD_BLOCKS {
+                        let at = l.data + RESULT + 0x100 + u64::from(index) * 8;
+                        let cycles = io.read_vram(at)?;
+                        let ns = io.read_vram(at + 4)?;
+                        if cycles == 0 || !(100_000_000..=200_000_000).contains(&ns) {
+                            return Err(-5);
+                        }
+                        let khz = (1_000_000 * u64::from(cycles) / u64::from(ns)) as u32;
+                        min = min.min(khz);
+                        max = max.max(khz);
+                        total += u64::from(khz);
+                    }
+                    let mean = (total / u64::from(LOAD_BLOCKS)) as u32;
+                    io.note(0x7360, mean);
+                    io.note(0x7367, min);
+                    io.note(0x7368, max);
+                    if mean.abs_diff(expected) > expected / 25 {
+                        return Err(-5);
+                    }
+                }
+                return sampled.map(|()| shader_output);
             }
         }
         if io.read_reg(0x400100)? != 0 || io.read_reg(0x25a0)? != 0 || io.read_reg(0x259c)? != 0 {
@@ -811,6 +856,32 @@ pub struct ResidentChannel<'a> {
     chid: u32,
     put: u32,
     tables: u64,
+    pmu: Option<LivePower<'a>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Performance {
+    Idle,
+    Rated,
+    Boost,
+}
+
+struct LivePower<'a> {
+    session: &'a mut telemetry::Session,
+    idle: &'a OperatingPoint,
+    rated: &'a OperatingPoint,
+    boost: &'a OperatingPoint,
+    current: Performance,
+}
+
+impl LivePower<'_> {
+    fn point(&self, performance: Performance) -> &OperatingPoint {
+        match performance {
+            Performance::Idle => self.idle,
+            Performance::Rated => self.rated,
+            Performance::Boost => self.boost,
+        }
+    }
 }
 
 impl ResidentChannel<'_> {
@@ -868,6 +939,61 @@ impl ResidentChannel<'_> {
         invalidate_context_table(io, self.layout.instance + PAGE, false)
     }
 
+    /// Sample the PMU's last completed GPC clock measurement, in SM kHz.
+    pub fn graphics_clock_khz(&mut self, io: &mut impl Io) -> Result<Option<u32>, i32> {
+        let Some(pmu) = &mut self.pmu else {
+            return Ok(None);
+        };
+        pmu.session.sample_sm_khz(io, self.layout)
+    }
+
+    pub fn rails_uv(&mut self, io: &mut impl Io) -> Result<Option<[u32; 2]>, i32> {
+        let Some(pmu) = &mut self.pmu else {
+            return Ok(None);
+        };
+        pmu.session.sample_rails_uv(io, self.layout).map(Some)
+    }
+
+    pub fn performance(&self) -> Option<Performance> {
+        self.pmu.as_ref().map(|pmu| pmu.current)
+    }
+
+    pub fn performance_khz(&self, point: Performance) -> Option<u32> {
+        self.pmu.as_ref().map(|pmu| pmu.point(point).point.clocks[0] / 2)
+    }
+
+    /// Select a validated point at a quiescent replay boundary.
+    pub fn set_performance(&mut self, io: &mut impl Io, next: Performance) -> Result<(), i32> {
+        use super::gp100_operating_point::CapturedPoint::{High, Return};
+        let Some(pmu) = &mut self.pmu else {
+            return Err(-22);
+        };
+        if pmu.current == next {
+            return Ok(());
+        }
+        let (point, stage) = match next {
+            Performance::Idle => (pmu.idle, Return),
+            Performance::Rated if pmu.current == Performance::Idle => (pmu.rated, High),
+            Performance::Boost => (pmu.boost, High),
+            Performance::Rated => return Err(-22),
+        };
+        pmu.session.set_live(io, self.layout, point, stage)?;
+        io.delay_us(5_000);
+        pmu.session.verify_rails(io, self.layout, point, next != Performance::Idle)?;
+        pmu.current = next;
+        Ok(())
+    }
+
+    fn check_power(&self, io: &mut impl Io) -> Result<(), i32> {
+        if let Some(pmu) = &self.pmu {
+            telemetry::check_rails(io, pmu.session.window())?;
+            if io.read_reg(PMU + 0x100)? & 0x10 != 0 {
+                return Err(-5);
+            }
+        }
+        Ok(())
+    }
+
     pub fn stage_replay(
         &mut self,
         io: &mut impl Io,
@@ -877,6 +1003,7 @@ impl ResidentChannel<'_> {
         if entries.is_empty() || entries.len() > 4 || lane >= 4 {
             return Err(-22);
         }
+        self.check_power(io)?;
         let completion = self.layout.data + Self::COMPLETION_OFFSET + u64::from(lane) * 4;
         io.write_vram(completion, 0)?;
         for &entry in entries {
@@ -889,23 +1016,32 @@ impl ResidentChannel<'_> {
         Ok((USERD_VA + u64::from(self.chid) * 0x200 + 0x8c, self.put))
     }
 
-    pub fn wait_replay(&self, io: &mut impl Io, lane: u32, marker: u32) -> Result<(), i32> {
+    /// Verify the release after the resident worker has acknowledged its IRQ.
+    pub fn check_replay(&self, io: &mut impl Io, lane: u32, marker: u32) -> Result<(), i32> {
         if lane >= 4 {
             return Err(-22);
         }
         let completion = self.layout.data + Self::COMPLETION_OFFSET + u64::from(lane) * 4;
-        let start = io.monotonic_ns();
-        loop {
-            if io.read_vram(completion)? == marker {
-                return Ok(());
-            }
-            if io.read_reg(0x400100)? != 0 || io.read_reg(0x259c)? != 0 {
-                return Err(-5);
-            }
-            if io.monotonic_ns().wrapping_sub(start) >= 2_000_000_000 {
-                return Err(-110);
-            }
+        if io.read_vram(completion)? != marker {
+            return Err(-5);
         }
+        self.check_power(io)
+    }
+
+    /// Inspect faults and the rail guard on a timer wake without polling the release.
+    pub fn check_replay_health(&self, io: &mut impl Io) -> Result<(), i32> {
+        if io.read_reg(0x400100)? != 0 || io.read_reg(0x259c)? != 0 {
+            return Err(-5);
+        }
+        self.check_power(io)
+    }
+
+    pub fn report_replay(&self, io: &mut impl Io) -> Result<(), i32> {
+        for register in [0x100, 0x104, 0x140, 0x144, 0x2140] {
+            let value = io.read_reg(register)?;
+            io.note(register, value);
+        }
+        smoke_state(io, self.layout, self.layout.userd + u64::from(self.chid) * 0x200)
     }
 }
 
@@ -929,7 +1065,7 @@ pub fn probe_with<I: Io>(
     storage: &mut [u8],
     service: impl FnOnce(&mut I, &mut ResidentChannel<'_>) -> Result<(), i32>,
 ) -> Result<u32, i32> {
-    probe_inner(io, bytes, firmware, storage, None, service)
+    probe_inner(io, bytes, firmware, storage, None, None, service)
 }
 
 /// Run the policy-free PMU probe and retire the runtime after three samples.
@@ -940,7 +1076,45 @@ pub fn probe_telemetry<I: Io>(
     power: TelemetryFirmware<'_>,
     storage: &mut [u8],
 ) -> Result<u32, i32> {
-    probe_inner(io, bytes, firmware, storage, Some(power), |_, _| Ok(()))
+    probe_inner(io, bytes, firmware, storage, Some(power), None, |_, _| {
+        Ok(())
+    })
+}
+
+/// Derive the PMU operating points from this board's ROM, validate the two
+/// rail readbacks during compute, and return to idle before stopping the PMU.
+pub fn probe_live_ladder<I: Io>(
+    io: &mut I,
+    bytes: u64,
+    firmware: Firmware<'_>,
+    power: TelemetryFirmware<'_>,
+    rom: &[u8],
+    storage: &mut [u8],
+) -> Result<u32, i32> {
+    probe_live_ladder_with(io, bytes, firmware, power, rom, storage, |_, _| Ok(()))
+}
+
+/// Start the resident channel at the VBIOS/PMU-derived rated point and allow
+/// the service to select validated points. Submissions and waits check the rail
+/// envelope. Returning retires the channel and returns the PMU to idle.
+pub fn probe_live_ladder_with<I: Io>(
+    io: &mut I,
+    bytes: u64,
+    firmware: Firmware<'_>,
+    power: TelemetryFirmware<'_>,
+    rom: &[u8],
+    storage: &mut [u8],
+    service: impl FnOnce(&mut I, &mut ResidentChannel<'_>) -> Result<(), i32>,
+) -> Result<u32, i32> {
+    probe_inner(
+        io,
+        bytes,
+        firmware,
+        storage,
+        Some(power),
+        Some(rom),
+        service,
+    )
 }
 
 fn probe_inner<I: Io>(
@@ -949,6 +1123,7 @@ fn probe_inner<I: Io>(
     firmware: Firmware<'_>,
     storage: &mut [u8],
     power: Option<TelemetryFirmware<'_>>,
+    live: Option<&[u8]>,
     service: impl FnOnce(&mut I, &mut ResidentChannel<'_>) -> Result<(), i32>,
 ) -> Result<u32, i32> {
     let (base, l) = scratch_layout(bytes, power.is_some()).ok_or(-22)?;
@@ -1114,33 +1289,89 @@ fn probe_inner<I: Io>(
             io.note(7, 0);
             main
         };
-        if let (Some(session), Some(power)) = (&mut pmu, &power) {
-            session.sample(io, &l, power)?;
+        if let (Some(session), Some(power), Some(rom)) = (&mut pmu, &power, live) {
+            use super::gp100_operating_point::CapturedPoint::{First, High, Return};
+            let [idle, load, cooldown, boost] = session.prepare_live(io, &l, power, rom)?;
+            session.set_live(io, &l, &idle, First)?;
+            session.read_live(io, &l, &idle, false)?;
+            let output = (|| {
+                session.set_live(io, &l, &load, High)?;
+                let output = run_smoke(
+                    io,
+                    &l,
+                    id,
+                    chid,
+                    main,
+                    firmware.shader,
+                    Some(load.point.clocks[0] / 2),
+                    |io| {
+                        io.delay_us(5_000);
+                        session.read_live(io, &l, &load, true)
+                    },
+                )?;
+                service(
+                    io,
+                    &mut ResidentChannel {
+                        layout: &l,
+                        chid,
+                        put: 1,
+                        tables: 0,
+                        pmu: Some(LivePower {
+                            session,
+                            idle: &cooldown,
+                            rated: &load,
+                            boost: &boost,
+                            current: Performance::Rated,
+                        }),
+                    },
+                )?;
+                Ok(output)
+            })();
+            // Quiesce the channel before lowering its operating point, even
+            // if the service returned with a failed replay.
+            detach(io, &l, id, chid)?;
+            channel = false;
+            if output.is_err() {
+                masked_write(io, PMC_ENABLE, 1 << 12, 0)?;
+                io.read_reg(PMC_ENABLE)?;
+            }
+            let cooled = session
+                .set_live(io, &l, &cooldown, Return)
+                .and_then(|()| session.read_live(io, &l, &cooldown, false));
+            let output = output.and_then(|value| cooled.map(|()| value))?;
             session.stop(io)?;
             pmu = None;
+            Ok(output)
+        } else {
+            if let (Some(session), Some(power)) = (&mut pmu, &power) {
+                session.sample(io, &l, power)?;
+                session.stop(io)?;
+                pmu = None;
+            }
+            let output = run_smoke(io, &l, id, chid, main, firmware.shader, None, |_| Ok(()))?;
+            service(
+                io,
+                &mut ResidentChannel {
+                    layout: &l,
+                    chid,
+                    put: 1,
+                    tables: 0,
+                    pmu: None,
+                },
+            )?;
+            Ok(output)
         }
-        let output = run_smoke(io, &l, id, chid, main, firmware.shader)?;
-        service(
-            io,
-            &mut ResidentChannel {
-                layout: &l,
-                chid,
-                put: 1,
-                tables: 0,
-            },
-        )?;
-        Ok(output)
     })();
     // Detach queues and stop GR before restoring the backing pages.
     io.note(8, result.unwrap_or_else(|e| e as u32));
-    if let Some(pmu) = &mut pmu {
-        pmu.stop(io)?;
-    }
     if channel {
         detach(io, &l, id, chid)?;
     }
     masked_write(io, PMC_ENABLE, 1 << 12, 0)?;
     io.read_reg(PMC_ENABLE)?;
+    if let Some(pmu) = &mut pmu {
+        pmu.stop(io)?;
+    }
     if acr_started {
         unload
             .prepare_unload(debug, &mut work[..unload.image_size()])

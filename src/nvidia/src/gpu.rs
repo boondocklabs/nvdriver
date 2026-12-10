@@ -93,6 +93,7 @@ pub mod gp100_halt;
 pub mod gp100_idle;
 pub mod gp100_inforom;
 pub mod gp100_ladder;
+pub mod gp100_live_ladder;
 pub mod gp100_move_watch;
 pub mod gp100_nonstall;
 pub mod gp100_operating_point;
