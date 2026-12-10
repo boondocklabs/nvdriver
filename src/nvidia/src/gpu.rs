@@ -204,6 +204,7 @@ pub mod nvlink_gv100;
 pub mod nvlink_telemetry;
 pub mod nvls_multicast;
 pub mod ofa_nvjpg;
+pub mod pascal_dvfs;
 pub mod pascal_grctx;
 pub mod pascal_gr_init;
 pub mod pcie_bif;

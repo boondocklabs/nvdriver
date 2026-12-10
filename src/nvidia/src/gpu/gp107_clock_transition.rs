@@ -126,12 +126,13 @@ impl FllClocks {
     }
 }
 
-fn point_at_or_above(
+fn select_point(
     domains: &ClockDomains<'_>,
     programs: &ClockPrograms<'_>,
     status: &[u8],
     domain_index: u8,
-    requested_mhz: u16,
+    bounds: core::ops::RangeInclusive<u16>,
+    highest: bool,
 ) -> Result<(u8, VfPair), NvStatus> {
     let (first, last) = domains
         .domains()
@@ -145,9 +146,17 @@ fn point_at_or_above(
         }
         for index in program.first..=program.last {
             let point = evaluated_point(status, usize::from(index))?;
-            if point.frequency_mhz >= requested_mhz
+            if bounds.contains(&point.frequency_mhz)
                 && chosen.is_none_or(|(_, old): (u8, VfPair)| {
-                    (point.frequency_mhz, point.voltage_uv) < (old.frequency_mhz, old.voltage_uv)
+                    let frequency = point.frequency_mhz.cmp(&old.frequency_mhz);
+                    let frequency = if highest {
+                        frequency.reverse()
+                    } else {
+                        frequency
+                    };
+                    frequency
+                        .then(point.voltage_uv.cmp(&old.voltage_uv))
+                        .is_lt()
                 })
             {
                 chosen = Some((program.program_index, point));
@@ -184,7 +193,7 @@ pub fn boost_operating_point(
     status: &[u8],
 ) -> Result<OperatingPoint, NvStatus> {
     let pstates = ClockPstates::from_rom(rom)?;
-    boost_operating_point_with_pstates(rom, fll, status, &pstates)
+    boost_operating_point_with_pstates(rom, fll, status, &pstates, None)
 }
 
 /// GP104 has a shorter base-clock header but shares this Pascal curve policy.
@@ -194,14 +203,15 @@ pub fn gp104_boost_operating_point(
     status: &[u8],
 ) -> Result<OperatingPoint, NvStatus> {
     let pstates = ClockPstates::from_gp104_rom(rom)?;
-    boost_operating_point_with_pstates(rom, fll, status, &pstates)
+    boost_operating_point_with_pstates(rom, fll, status, &pstates, None)
 }
 
-fn boost_operating_point_with_pstates(
+pub(super) fn boost_operating_point_with_pstates(
     rom: &[u8],
     fll: &[u8],
     status: &[u8],
     pstates: &ClockPstates<'_>,
+    ceiling_gpc2_mhz: Option<u16>,
 ) -> Result<OperatingPoint, NvStatus> {
     let boost = pstates.boost_clock(0).ok_or(NvStatus::NOT_SUPPORTED)?;
     let active = pstates
@@ -214,16 +224,44 @@ fn boost_operating_point_with_pstates(
     if !(gpc.min_mhz..=gpc.max_mhz).contains(&requested_mhz) {
         return Err(NvStatus::NOT_SUPPORTED);
     }
-    let gpc_point = point_at_or_above(&domains, &programs, status, GPC_DOMAIN, requested_mhz)?;
-    if gpc_point.1.frequency_mhz > gpc.max_mhz {
-        return Err(NvStatus::NOT_SUPPORTED);
+    let mut gpc_point = select_point(
+        &domains,
+        &programs,
+        status,
+        GPC_DOMAIN,
+        requested_mhz..=gpc.max_mhz,
+        false,
+    )?;
+    if let Some(ceiling) = ceiling_gpc2_mhz.filter(|&mhz| mhz < gpc_point.1.frequency_mhz) {
+        gpc_point = select_point(
+            &domains,
+            &programs,
+            status,
+            GPC_DOMAIN,
+            gpc.min_mhz..=ceiling,
+            true,
+        )?;
     }
     // The logic-rail floor also covers the independent video and memory
     // clock programs in NVIDIA's GP107 active descriptor.
     let memory = active.clocks[usize::from(MEMORY_DOMAIN)].nominal_mhz;
     let video = active.clocks[usize::from(VIDEO_DOMAIN)].max_mhz;
-    let memory_point = point_at_or_above(&domains, &programs, status, MEMORY_DOMAIN, memory)?;
-    let video_point = point_at_or_above(&domains, &programs, status, VIDEO_DOMAIN, video)?;
+    let memory_point = select_point(
+        &domains,
+        &programs,
+        status,
+        MEMORY_DOMAIN,
+        memory..=u16::MAX,
+        false,
+    )?;
+    let video_point = select_point(
+        &domains,
+        &programs,
+        status,
+        VIDEO_DOMAIN,
+        video..=u16::MAX,
+        false,
+    )?;
     let slave = |domain, mask| {
         let master_index = domains
             .domains()
@@ -409,12 +447,13 @@ mod tests {
         let active = pstates
             .state_by_id(pstates.boost_clock(0).unwrap().pstate_id)
             .unwrap();
-        point_at_or_above(
+        select_point(
             &ClockDomains::from_rom(rom).unwrap(),
             &ClockPrograms::from_rom(rom).unwrap(),
             status,
             MEMORY_DOMAIN,
-            active.clocks[usize::from(MEMORY_DOMAIN)].nominal_mhz,
+            active.clocks[usize::from(MEMORY_DOMAIN)].nominal_mhz..=u16::MAX,
+            false,
         )
         .unwrap()
     }

@@ -3,6 +3,8 @@
 use super::{gp107_voltage, rom_bit};
 use nv_rs_abi::NvStatus;
 
+pub use super::pascal_dvfs::ClockBounds;
+
 const CLOCK_DOMAINS: usize = 8;
 const DOMAIN_SLOTS: usize = CLOCK_DOMAINS + 1;
 const PSTATE_HEADER_BYTES: usize = 10;
@@ -14,14 +16,6 @@ const BASE_CLOCK_HEADER_BYTES: usize = 0x12;
 const BASE_CLOCK_SLOTS: usize = 4;
 const BASE_CLOCK_SLOT_BYTES: usize = 10;
 const BASE_CLOCK_RECORD_BYTES: usize = 1 + BASE_CLOCK_SLOTS * BASE_CLOCK_SLOT_BYTES;
-const FREQUENCY_MASK: u32 = 0x3fff;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ClockBounds {
-    pub nominal_mhz: u16,
-    pub min_mhz: u16,
-    pub max_mhz: u16,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PcieBounds {
@@ -62,20 +56,10 @@ fn table<'a>(rom: &'a [u8], power: &[u8], pointer: usize) -> Result<&'a [u8], Nv
         .ok_or_else(invalid)
 }
 
-fn decode_bounds(record: &[u8; PSTATE_BYTES], domain: usize) -> (u16, u16, u16) {
+fn decode_bounds(record: &[u8; PSTATE_BYTES], domain: usize) -> ClockBounds {
     let offset = PSTATE_BASE_BYTES + domain * CLOCK_BYTES;
-    let nominal = u16::from_le_bytes([record[offset], record[offset + 1]]);
-    let limits = u32::from_le_bytes([
-        record[offset + 2],
-        record[offset + 3],
-        record[offset + 4],
-        record[offset + 5],
-    ]);
-    (
-        nominal & FREQUENCY_MASK as u16,
-        (limits & FREQUENCY_MASK) as u16,
-        ((limits >> 14) & FREQUENCY_MASK) as u16,
-    )
+    // This parser historically accepts the reserved bits. GP100 requires zero.
+    ClockBounds::decode(record[offset..offset + CLOCK_BYTES].try_into().unwrap()).0
 }
 
 impl<'a> ClockPstates<'a> {
@@ -113,8 +97,7 @@ impl<'a> ClockPstates<'a> {
                 .ok_or_else(invalid)?;
             levels |= bit;
             for domain in 0..DOMAIN_SLOTS {
-                let (nominal, min, max) = decode_bounds(record, domain);
-                if min > nominal || nominal > max {
+                if !decode_bounds(record, domain).ordered() {
                     return Err(invalid());
                 }
             }
@@ -174,18 +157,15 @@ impl<'a> ClockPstates<'a> {
         if record[0] == u8::MAX {
             return None;
         }
-        let (nominal, min, max) = decode_bounds(record, CLOCK_DOMAINS);
+        let pcie = decode_bounds(record, CLOCK_DOMAINS);
         Some(Pstate {
             id: 0xf - record[0],
-            clocks: core::array::from_fn(|domain| {
-                let (nominal_mhz, min_mhz, max_mhz) = decode_bounds(record, domain);
-                ClockBounds {
-                    nominal_mhz,
-                    min_mhz,
-                    max_mhz,
-                }
-            }),
-            pcie: PcieBounds { nominal, min, max },
+            clocks: core::array::from_fn(|domain| decode_bounds(record, domain)),
+            pcie: PcieBounds {
+                nominal: pcie.nominal_mhz,
+                min: pcie.min_mhz,
+                max: pcie.max_mhz,
+            },
         })
     }
 

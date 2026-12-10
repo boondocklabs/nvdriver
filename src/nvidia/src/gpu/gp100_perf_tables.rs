@@ -11,6 +11,8 @@ use super::gp100_vbios_tables::{
     records, table_v10, u16_at, u32_at, Error, Gp100Rom, Result, Table,
 };
 
+pub use super::pascal_dvfs::ClockBounds;
+
 const MAX_PSTATES: usize = 16;
 const PSTATE_CLOCKS: usize = super::gp100_clock_tables::DOMAIN_COUNT;
 const PSTATE_BYTES: usize = 3 + PSTATE_CLOCKS * 6;
@@ -25,13 +27,6 @@ const MAX_FIELD_REGISTERS: usize = 16;
 const MAX_THERM_DEVICES: usize = 32;
 const MAX_THERM_CHANNELS: usize = 32;
 const SKIP: u8 = 0xff;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ClockBounds {
-    pub nominal_mhz: u16,
-    pub min_mhz: u16,
-    pub max_mhz: u16,
-}
 
 /// A P-state 5.x entry; clock bounds follow the clocks-table domain order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,20 +71,12 @@ impl Pstates {
             let mut clocks = [ClockBounds::default(); PSTATE_CLOCKS];
             for (domain, bounds) in clocks.iter_mut().enumerate() {
                 let at = 3 + domain * 6;
-                let param0 = u16_at(record, at);
-                let param1 = u32_at(record, at + 2);
-                *bounds = ClockBounds {
-                    nominal_mhz: param0 & 0x3fff,
-                    min_mhz: (param1 & 0x3fff) as u16,
-                    max_mhz: ((param1 >> 14) & 0x3fff) as u16,
-                };
-                if param0 >> 14 != 0
-                    || param1 >> 28 != 0
-                    || bounds.min_mhz > bounds.nominal_mhz
-                    || bounds.nominal_mhz > bounds.max_mhz
-                {
+                let (decoded, reserved_zero) =
+                    ClockBounds::decode(record[at..at + 6].try_into().unwrap());
+                if !reserved_zero || !decoded.ordered() {
                     return Err(bad);
                 }
+                *bounds = decoded;
             }
             pstates[index] = Some(Pstate {
                 level: record[0],

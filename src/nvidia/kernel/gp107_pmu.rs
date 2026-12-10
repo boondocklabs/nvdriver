@@ -14,6 +14,7 @@ use nv_rs_core::gpu::gp107_clock_transition::{
     FllClocks, LogicRail, OperatingPoint, VoltageAction, GPC2CLK, SYS2CLK, XBAR2CLK,
 };
 use nv_rs_core::gpu::gp107_pmu_init::Framebuffer;
+use nv_rs_core::gpu::pascal_dvfs::{SingleRailBoard, SingleRailPoints, OperatingPoints};
 use nv_rs_core::gpu::{
     gp107_clock_control, gp107_clock_domains, gp107_clock_fll, gp107_clock_points,
     gp107_clock_programs, gp107_clock_pstate, gp107_clock_thermal, gp107_clock_transition,
@@ -483,8 +484,15 @@ impl BoardGroups {
         rom: &[u8],
         fll: &[u8],
         status: &[u8],
+        vid: &gp107_voltage::ThermalVid,
     ) -> Result<OperatingPoint, NvStatus> {
-        let point = gp107_clock_transition::boost_operating_point(rom, fll, status)?;
+        let board = SingleRailBoard::gp107(rom, vid)?;
+        let point = SingleRailPoints {
+            board: &board,
+            fll,
+            vf_status: status,
+        }
+        .active_point(None)?;
         io.note(0x4c47_01a1, point.clocks.gpc_khz);
         io.note(0x4c47_01a2, point.clocks.xbar_khz);
         io.note(0x4c47_01a3, point.clocks.sys_khz);
@@ -975,9 +983,8 @@ impl Session {
         status: &mut [u8],
     ) -> Result<RuntimeClock, NvStatus> {
         BoardGroups::read_clock_curve(io, transport, status)?;
-        let point = BoardGroups::note_operating_point(io, tables.rom, tables.fll, status)?;
         let vid = gp107_voltage::ThermalVid::from_groups(board.voltage.bytes())?;
-        vid.expected_duty(point.rail.target_uv)?;
+        let point = BoardGroups::note_operating_point(io, tables.rom, tables.fll, status, &vid)?;
         let (duty, initial_uv) = BoardGroups::read_vid(io, &vid)?;
         let initial = BoardGroups::read_fll_requests(io, tables.fll)?;
         if initial_uv != BoardGroups::read_logic_voltage(io, transport)?

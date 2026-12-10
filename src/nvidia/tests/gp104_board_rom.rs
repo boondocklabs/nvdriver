@@ -4,6 +4,7 @@
 use nv_rs_core::gpu::{
     gp104_board::{self, Board},
     gp107_clock_control, gp107_clock_fll, gp107_clock_programs, gp107_voltage, gv100_pmu_tables,
+    pascal_dvfs::{BoardLimits, Rail, SingleRailBoard, VoltageDeviceLimits},
     rom_bit, rom_image,
 };
 
@@ -18,6 +19,19 @@ fn captured_gp104_board_tables() {
     assert_eq!(layout.uefi_bytes, 0x11000);
     let mut voltage = vec![0; gp107_voltage::GROUP_BYTES];
     let board = Board::from_logical_rom(&rom[..layout.logical_bytes], &mut voltage).unwrap();
+    let vid = gp107_voltage::ThermalVid::from_groups(&voltage).unwrap();
+    let limits = SingleRailBoard::gp104(&rom[..layout.logical_bytes], &vid).unwrap();
+    let graphics = limits.graphics_limits().unwrap();
+    assert!(graphics.min_khz < graphics.nominal_khz);
+    assert!(graphics.nominal_khz <= graphics.max_khz);
+    assert_eq!(
+        limits.voltage_device_limits(Rail::Logic),
+        Some(VoltageDeviceLimits {
+            min_uv: 300_000,
+            max_uv: 1_300_000,
+        })
+    );
+    assert_eq!(limits.voltage_device_limits(Rail::Sram), None);
     let bit = rom_bit::locate(&rom[..layout.logical_bytes], 0).unwrap();
     let vb = gv100_pmu_tables::Vbios::new(&rom[..layout.logical_bytes], bit.offset, 0, 0).unwrap();
     for (index, variable) in ["GP104_STOCK_PSTATE_GROUP", "GP104_STOCK_VPSTATE_GROUP"]

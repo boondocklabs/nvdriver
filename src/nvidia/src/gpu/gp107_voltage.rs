@@ -36,6 +36,11 @@ pub struct ThermalVid {
 }
 
 impl ThermalVid {
+    /// Raw voltage-device bounds from the serialized VBIOS table.
+    pub const fn device_bounds_uv(&self) -> (u32, u32) {
+        (self.min_uv, self.max_uv)
+    }
+
     pub fn from_groups(groups: &[u8]) -> Result<Self, NvStatus> {
         if groups.len() != GROUP_BYTES || groups[..3] != [1, 0xff, CLASS_DEVICE] {
             return Err(invalid());
