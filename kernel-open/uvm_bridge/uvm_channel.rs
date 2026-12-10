@@ -22,6 +22,7 @@ use kernel::{
 };
 
 const NO_MEMORY: NV_STATUS = 0x51;
+const CHANNEL_ACTIVE: u8 = 1;
 const MAX_CHANNELS: usize = 256;
 const VOLTA_CHANNEL_GPFIFO_A: NvU32 = 0xc36f;
 
@@ -38,6 +39,10 @@ unsafe extern "C" {
         bar0: *mut u64,
     ) -> u32;
     fn nv_rs_uvm_iface_channel_destroy(channel: u64) -> u32;
+    fn nv_rs_uvm_iface_filter_live_channels(handles: *const u64, count: usize, live_out: *mut u8) -> u32;
+    fn nv_rs_uvm_iface_retain_channel_pages(channel: u64, userd: usize, userd_bytes: usize, gpfifo: usize, gpfifo_bytes: usize) -> u32;
+    fn nv_rs_uvm_iface_release_session_completions();
+
 }
 
 struct Pages {
@@ -134,10 +139,58 @@ pub(super) fn init() {
     };
 }
 
-pub(super) fn drain() {
-    for slot in CHANNELS.lock().iter_mut() {
-        *slot = None;
+impl Channel {
+    fn handoff(self) {
+        #[cfg(nv_rs_uvm_resources_standalone)]
+        let backing = self.backing;
+        #[cfg(not(nv_rs_uvm_resources_standalone))]
+        let backing = KBox::into_inner(self.backing);
+        let userd = core::mem::ManuallyDrop::new(backing.userd);
+        let gpfifo = core::mem::ManuallyDrop::new(backing.gpfifo);
+        unsafe {
+            nv_rs_uvm_iface_retain_channel_pages(
+                self.id, userd.cpu.as_ptr().addr(), userd.bytes, gpfifo.cpu.as_ptr().addr(), gpfifo.bytes,
+            );
+        }
     }
+}
+
+pub(super) fn handoff_retiring() {
+    let mut channels = CHANNELS.lock();
+    for slots in channels.chunks_mut(16) {
+        let mut ids = [0; 16];
+        let mut live = [0u8; 16];
+        for (slot, id) in slots.iter().zip(&mut ids) {
+            if let Some(channel) = slot {
+                *id = channel.id;
+            }
+        }
+        if ids.iter().all(|&id| id == 0) {
+            continue;
+        }
+        if unsafe { nv_rs_uvm_iface_filter_live_channels(ids.as_ptr(), slots.len(), live.as_mut_ptr()) } != NV_OK {
+            continue;
+        }
+        for (slot, live) in slots.iter_mut().zip(live) {
+            if live != CHANNEL_ACTIVE {
+                if let Some(channel) = slot.take() {
+                    channel.handoff();
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn drain() {
+    handoff_retiring();
+    for slot in CHANNELS.lock().iter_mut() {
+        if let Some(channel) = slot.take() {
+            if unsafe { nv_rs_uvm_iface_channel_destroy(channel.id) } != NV_OK {
+                channel.handoff();
+            }
+        }
+    }
+    unsafe { nv_rs_uvm_iface_release_session_completions() };
 }
 
 uvm_abi! {
@@ -157,17 +210,15 @@ uvm_abi! {
         let mut runlist = 1;
         let mut hardware_channel = 0;
         let tsg = handle(tsg);
+        let mut channels = CHANNELS.lock();
+        let Some(slot) = channels.iter_mut().find(|slot| slot.is_none()) else {
+            return NO_MEMORY;
+        };
         let status = unsafe {
             nv_rs_uvm_iface_channel_allocate(tsg, params.cast(), backing.userd.physical(), backing.gpfifo.physical(),
                 fifo_bytes as u64, &mut id, &mut runlist, &mut hardware_channel, &mut bar0)
         };
         if status != NV_OK { return status; }
-        let mut channels = CHANNELS.lock();
-        let Some(slot) = channels.iter_mut().find(|slot| slot.is_none()) else {
-            drop(channels);
-            unsafe { nv_rs_uvm_iface_channel_destroy(id) };
-            return NO_MEMORY;
-        };
         let channel_backing = slot.insert(Channel { id, backing });
         unsafe {
             channel.write(pointer(id));
@@ -198,10 +249,15 @@ uvm_abi! {
     fn nvUvmInterfaceChannelDestroy(channel: uvmGpuChannelHandle) {
         let id = handle(channel);
         trace_abi!("ChannelDestroy(ch=0x%llx)", id);
-        unsafe { nv_rs_uvm_iface_channel_destroy(id) };
-        let backing = CHANNELS.lock().iter_mut()
+        let mut channels = CHANNELS.lock();
+        let status = unsafe { nv_rs_uvm_iface_channel_destroy(id) };
+        let backing = channels.iter_mut()
             .find(|slot| slot.as_ref().is_some_and(|entry| entry.id == id))
             .and_then(Option::take);
-        drop(backing);
+        if status != NV_OK {
+            if let Some(channel) = backing {
+                channel.handoff();
+            }
+        }
     }
 }

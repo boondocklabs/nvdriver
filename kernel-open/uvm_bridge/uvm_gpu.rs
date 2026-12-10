@@ -520,6 +520,7 @@ uvm_abi! {
         let device = handle(device);
         REGISTRY.lock().devices.remove(device);
         unsafe { nv_rs_uvm_iface_device_destroy(device) };
+        super::uvm_channel::handoff_retiring();
     }
 }
 
@@ -558,6 +559,7 @@ uvm_abi! {
         let space = handle(space);
         REGISTRY.lock().spaces.remove(space);
         unsafe { nv_rs_uvm_iface_address_space_destroy(space) };
+        super::uvm_channel::handoff_retiring();
     }
 }
 
@@ -582,6 +584,7 @@ uvm_abi! {
         let tsg = handle(tsg);
         REGISTRY.lock().tsgs.remove(tsg);
         unsafe { nv_rs_uvm_iface_tsg_destroy(tsg) };
+        super::uvm_channel::handoff_retiring();
     }
 }
 

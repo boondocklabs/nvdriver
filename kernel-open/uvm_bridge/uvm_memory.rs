@@ -47,6 +47,7 @@ unsafe extern "C" {
         count: u64,
         gpu_va: *mut u64,
         info: *mut c_void,
+        cpu_ptr: usize,
     ) -> u32;
     fn nv_rs_uvm_iface_memory_free(space: u64, gpu_va: u64);
     fn nv_rs_uvm_iface_memory_cpu_map(space: u64, gpu_va: u64, length: u64, cpu: *mut u64) -> u32;
@@ -158,10 +159,24 @@ impl Drop for Buffer {
     }
 }
 
+enum Backing {
+    Bridge(Buffer),
+    Rm,
+}
+
+impl Backing {
+    fn cpu(&self) -> Option<*mut c_void> {
+        match self {
+            Self::Bridge(buffer) => Some(buffer.cpu()),
+            Self::Rm => None,
+        }
+    }
+}
+
 struct Allocation {
     space: u64,
     address: u64,
-    buffer: Buffer,
+    backing: Backing,
 }
 
 #[cfg(not(nv_rs_uvm_resources_standalone))]
@@ -186,12 +201,15 @@ pub(super) fn init() {
 }
 
 pub(super) fn drain() {
-    for slot in ALLOCATIONS.lock().iter_mut() {
-        *slot = None;
+    for index in 0..MAX_ALLOCATIONS {
+        let entry = ALLOCATIONS.lock()[index].take();
+        if let Some(entry) = entry {
+            unsafe { nv_rs_uvm_iface_memory_free(entry.space, entry.address) };
+        }
     }
 }
 
-fn store(space: u64, address: u64, buffer: Buffer) -> bool {
+fn store(space: u64, address: u64, backing: Backing) -> bool {
     let mut allocations = ALLOCATIONS.lock();
     let Some(slot) = allocations.iter_mut().find(|slot| slot.is_none()) else {
         return false;
@@ -199,7 +217,7 @@ fn store(space: u64, address: u64, buffer: Buffer) -> bool {
     *slot = Some(Allocation {
         space,
         address,
-        buffer,
+        backing,
     });
     true
 }
@@ -210,7 +228,7 @@ fn find(space: u64, address: u64) -> Option<*mut c_void> {
         .iter()
         .flatten()
         .find(|entry| entry.space == space && entry.address == address)
-        .map(|entry| entry.buffer.cpu())
+        .and_then(|entry| entry.backing.cpu())
 }
 
 fn remove(space: u64, address: u64) -> Option<Allocation> {
@@ -230,7 +248,7 @@ uvm_abi! {
         let status = unsafe { nv_rs_uvm_iface_memory_alloc_fb(space, length, gpu, info.cast()) };
         if status == NV_OK && !gpu.is_null() && length != 0 {
             let address = unsafe { gpu.read() };
-            if !Buffer::allocate(length as usize, BufferKind::ZeroedBytes).is_some_and(|buffer| store(space, address, buffer)) {
+            if !Buffer::allocate(length as usize, BufferKind::ZeroedBytes).is_some_and(|buffer| store(space, address, Backing::Bridge(buffer))) {
                 unsafe { nv_rs_uvm_iface_memory_free(space, address) };
                 return NO_MEMORY;
             }
@@ -244,8 +262,8 @@ uvm_abi! {
 uvm_abi! {
     fn nvUvmInterfaceMemoryAllocSys(space: uvmGpuAddressSpaceHandle, length: NvLength, gpu: *mut UvmGpuPointer, info: *mut UvmGpuAllocInfo) -> NV_STATUS {
         let space = handle(space);
-        if length == 0 {
-            return unsafe { nv_rs_uvm_iface_memory_alloc_sys(space, 0, ptr::null(), 0, gpu, info.cast()) };
+        if length == 0 || gpu.is_null() || info.is_null() {
+            return NV_ERR_INVALID_ARGUMENT;
         }
         let Some(rounded) = page_align(length as usize) else {
             return NV_ERR_INVALID_ARGUMENT;
@@ -261,13 +279,19 @@ uvm_abi! {
         for index in 0..count {
             unsafe { physical.add(index).write(buffer.page_phys(index)) };
         }
-        let status = unsafe { nv_rs_uvm_iface_memory_alloc_sys(space, length, physical, count as u64, gpu, info.cast()) };
+        let cpu = buffer.ptr.cast::<c_void>();
+        // RM consumes this pointer on every outcome. It may keep the allocation
+        // after a failed map until it can confirm the GPU has stopped using it.
+        core::mem::forget(buffer);
+        let status = unsafe {
+            nv_rs_uvm_iface_memory_alloc_sys(space, length, physical, count as u64, gpu, info.cast(), cpu.as_ptr().addr())
+        };
         drop(pages);
         if status != NV_OK || gpu.is_null() {
             return status;
         }
         let address = unsafe { gpu.read() };
-        if !store(space, address, buffer) {
+        if !store(space, address, Backing::Rm) {
             unsafe { nv_rs_uvm_iface_memory_free(space, address) };
             return NO_MEMORY;
         }
@@ -294,7 +318,8 @@ uvm_abi! {
 uvm_abi! {
     fn nvUvmInterfaceMemoryFree(space: uvmGpuAddressSpaceHandle, gpu: UvmGpuPointer) {
         let space = handle(space);
-        drop(remove(space, gpu));
+        let removed = remove(space, gpu);
         unsafe { nv_rs_uvm_iface_memory_free(space, gpu) };
+        drop(removed);
     }
 }

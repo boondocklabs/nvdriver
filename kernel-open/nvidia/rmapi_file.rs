@@ -72,6 +72,10 @@ unsafe fn context_new(file: *mut b::file, gpu: i32) -> Result<*mut FileContext, 
 }
 
 unsafe extern "C" fn open_control(inode: *mut b::inode, file: *mut b::file) -> i32 {
+    #[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
+    if !crate::rmapi_node::nv_rs_rmapi_driver_version_supported() {
+        return -(b::EPROTO as i32);
+    }
     let context = match unsafe { context_new(file, -1) } {
         Ok(context) => context,
         Err(error) => return error,
@@ -155,6 +159,10 @@ unsafe fn attach_gpu(minor: u32, lock: NodeLock) -> Result<u32, i32> {
 }
 
 unsafe extern "C" fn open_gpu(inode: *mut b::inode, file: *mut b::file) -> i32 {
+    #[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
+    if !crate::rmapi_node::nv_rs_rmapi_driver_version_supported() {
+        return -(b::EPROTO as i32);
+    }
     unsafe {
         let device = (*inode).i_rdev;
         let minor = if device >> b::MINORBITS == COMPAT_MAJOR {

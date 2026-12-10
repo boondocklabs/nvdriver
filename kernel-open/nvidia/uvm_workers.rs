@@ -12,7 +12,6 @@ use super::{RmapiGuard, UvmGuard};
 
 unsafe extern "C" {
     fn nv_rs_uvm_node_cleanup();
-    fn nv_rs_uvm_drain_deferred_frees();
     fn nv_rs_uvm_drain_cpu_dma_ht();
     fn nv_rs_uvm_service_replayable_faults(
         mapped: *mut u32,
@@ -33,15 +32,50 @@ unsafe extern "C" {
 
 static mut DRAIN_WORK: Opaque<bindings::work_struct> = Opaque::uninit();
 static mut FAULT_WORK: Opaque<bindings::delayed_work> = Opaque::uninit();
+#[cfg(not(nv_rs_edu_guest))]
+static mut BACKING_WORK: Opaque<bindings::delayed_work> = Opaque::uninit();
+#[cfg(not(nv_rs_edu_guest))]
+static BACKING_LIVE: AtomicBool = AtomicBool::new(false);
 static POLLING: AtomicBool = AtomicBool::new(false);
 
 const CPU_UNBOUND: i32 = bindings::wq_misc_consts_WORK_CPU_UNBOUND as i32;
 
 unsafe extern "C" fn drain_deferred(_: *mut bindings::work_struct) {
+    let pending = drain_deferred_frees();
+    #[cfg(not(nv_rs_edu_guest))]
+    if pending {
+        queue_backing_reclaim(true);
+    }
+    #[cfg(nv_rs_edu_guest)]
+    let _ = pending;
+}
+
+fn drain_deferred_frees() -> bool {
     let _rmapi = RmapiGuard::lock();
     let _uvm = UvmGuard::lock();
-    // SAFETY: Deferred cleanup is serialized with RMAPI and UVM operations.
-    unsafe { nv_rs_uvm_drain_deferred_frees() };
+    unsafe { crate::uvm_node::drain_deferred_frees() }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+unsafe extern "C" fn reclaim_backings(_: *mut bindings::work_struct) {
+    unsafe { crate::uvm_interface_ffi::reclaim_backings_for_worker() };
+    if drain_deferred_frees() {
+        queue_backing_reclaim(true);
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn queue_backing_reclaim(retry: bool) {
+    if BACKING_LIVE.load(Ordering::Acquire) {
+        unsafe {
+            bindings::queue_delayed_work_on(
+                CPU_UNBOUND,
+                bindings::system_percpu_wq,
+                Opaque::cast_into(&raw const BACKING_WORK),
+                if retry { bindings::__msecs_to_jiffies(100) } else { 0 },
+            );
+        }
+    }
 }
 
 struct CancelledFault {
@@ -160,6 +194,19 @@ fn queue_fault_poll() {
 /// # Safety
 /// Called once during module initialization, before any use of the work items.
 pub(super) unsafe fn init() {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let backing = Opaque::cast_into(&raw const BACKING_WORK);
+        bindings::init_work_with_key(
+            &raw mut (*backing).work, Some(reclaim_backings), false,
+            c"nv_rs_uvm_backing_work".as_ptr().cast(), static_lock_class!().as_ptr(),
+        );
+        bindings::timer_init_key(
+            &raw mut (*backing).timer, Some(bindings::delayed_work_timer_fn),
+            bindings::TIMER_IRQSAFE, c"nv_rs_uvm_backing_timer".as_ptr().cast(), static_lock_class!().as_ptr(),
+        );
+        BACKING_LIVE.store(true, Ordering::Release);
+    }
     let delayed = Opaque::cast_into(&raw const FAULT_WORK);
     unsafe {
         bindings::init_work_with_key(
@@ -212,6 +259,13 @@ pub(crate) extern "C" fn nv_rs_uvm_fault_poll_stop() {
     unsafe { bindings::cancel_delayed_work_sync(Opaque::cast_into(&raw const FAULT_WORK)) };
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn stop_backing_reclaim() {
+    if BACKING_LIVE.swap(false, Ordering::AcqRel) {
+        unsafe { bindings::disable_delayed_work_sync(Opaque::cast_into(&raw const BACKING_WORK)) };
+    }
+}
+
 /// Stop the device and drain remaining UVM work and DMA state.
 ///
 /// # Safety
@@ -220,14 +274,18 @@ pub(crate) extern "C" fn nv_rs_uvm_fault_poll_stop() {
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_uvm_node_exit() {
     nv_rs_uvm_fault_poll_stop();
+    #[cfg(not(nv_rs_edu_guest))]
+    stop_backing_reclaim();
     unsafe { super::unregister() };
     let deferred = Opaque::cast_into(&raw const DRAIN_WORK);
     unsafe { bindings::cancel_work_sync(deferred) };
+    crate::gpu_owner_native::nv_rs_rm_api_lock();
     {
         let _rmapi = RmapiGuard::lock();
         let _uvm = UvmGuard::lock();
         unsafe { nv_rs_uvm_node_cleanup() };
     }
+    crate::gpu_owner_native::nv_rs_rm_api_unlock();
     // Cleanup can enqueue a final deferred free, so join the work a second time.
     unsafe {
         bindings::cancel_work_sync(deferred);

@@ -352,6 +352,16 @@ unsafe extern "C" fn remove(pdev: *mut bindings::pci_dev) {
         nv_rs_vram_export_remove(pdev, removal.as_mut_ptr());
         nv_rs_hwmon_unregister_dev(dev.dev().cast());
         nv_rs_rmapi_node_gpu_remove(pdev.cast());
+        #[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
+        {
+            let pci = crate::gpu_owner_native::nv_rs_gpu_owner_pci_get(owner.cast());
+            if pci.is_null() || !crate::rmapi_node::defer_pci_dma_unmap(pci) {
+                crate::rmapi_ioctl_native::rmapi_pci_node::unmap_device_dma(dev.dev());
+            }
+            if !pci.is_null() {
+                crate::pci_adapter_native::nv_rs_pci_put(pci);
+            }
+        }
         bindings::dev_set_drvdata(dev.dev(), ptr::null_mut());
         nv_rs_gpu_owner_remove(owner.cast());
         nv_rs_vram_export_remove_done(removal.as_mut_ptr());
@@ -1071,6 +1081,8 @@ pub(crate) extern "C" fn nv_rs_pci_driver_register() -> i32 {
 
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_pci_driver_unregister() {
+    #[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
+    crate::uvm_device_native::workers::stop_backing_reclaim();
     unsafe {
         #[cfg(all(CONFIG_COMMON_CLK, CONFIG_RESET_CONTROLLER, CONFIG_PM))]
         nv_rs_platform_driver_unregister();

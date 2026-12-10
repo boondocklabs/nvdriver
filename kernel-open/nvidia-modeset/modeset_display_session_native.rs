@@ -55,7 +55,7 @@ pub(crate) struct GpuCaps {
     pub(crate) window_channel_class: u32,
     window_imm_channel_class: u32,
     pub(crate) cursor_channel_class: u32,
-    reserved: u32,
+    rm_abi_flags: u32,
     bar0_phys: u64,
     bar0_size: u64,
     pub(crate) bar1_phys: u64,
@@ -249,6 +249,10 @@ fn valid_heads(heads: u32) -> bool {
 }
 
 impl GpuCaps {
+    pub(super) fn uses_gmc_abi(&self) -> bool {
+        self.rm_abi_flags & 1 != 0
+    }
+
     fn fallback(&mut self, gpu: u32) {
         self.gpu_id = gpu;
         self.display_present = 1;

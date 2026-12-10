@@ -61,11 +61,12 @@ pub fn parse_header(
         if position + bytes > needed {
             break;
         }
-        let mut scalar = [0; 4];
-        for byte in 0..bytes {
-            scalar[byte] = input[position + byte];
-        }
-        *value = u32::from_le_bytes(scalar);
+        // Fixed-width loads keep this ROM parser free of memcpy in the kernel object.
+        *value = match bytes {
+            1 => u32::from(input[position]),
+            2 => u32::from(crate::le::idx::u16(input, position)),
+            _ => crate::le::idx::u32(input, position),
+        };
         position += bytes;
     }
     put(output, 0, values[1]);

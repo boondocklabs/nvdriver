@@ -693,6 +693,13 @@ unsafe extern "C" fn cleanup_module() {
         bindings::mutex_destroy(Opaque::cast_into(&raw const DEVICE_LOCK));
         bindings::kfree(DEVICE_STATE);
         DEVICE_STATE = ptr::null_mut();
+        #[cfg(nv_rs_unified)]
+        {
+            let retained = crate::dma_native::retained_context_count();
+            if retained != 0 {
+                bindings::_printk(c"\x014nvidia_rs: %u DMA contexts still retained at module exit\n".as_ptr().cast(), retained);
+            }
+        }
     }
 }
 

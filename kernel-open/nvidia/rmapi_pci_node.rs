@@ -440,7 +440,7 @@ impl Retiring {
     }
 }
 
-unsafe fn remove_gpu(address: &Address, device: *mut b::device) {
+unsafe fn remove_gpu(address: &Address, device: *mut b::device, retire_inline: bool) {
     unsafe {
         if NodeLock::uninterruptible().state().is_null() {
             return;
@@ -456,8 +456,9 @@ unsafe fn remove_gpu(address: &Address, device: *mut b::device) {
         if let Some(retiring) = &retiring {
             retiring.join_runtime(device);
         }
-        nv_rs_rmapi_allocs_unmap_dev(device);
-        nv_rs_uvm_unmap_gpu_dev(device.cast());
+        if retire_inline {
+            unmap_device_dma(device);
+        }
         if let Some(retiring) = retiring {
             retiring.deregister();
         }
@@ -466,12 +467,12 @@ unsafe fn remove_gpu(address: &Address, device: *mut b::device) {
 
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_rmapi_node_gpu_remove(pdev: *mut b::pci_dev) {
-    unsafe { remove_gpu(&Address::from_device(pdev), &raw mut (*pdev).dev) };
+    unsafe { remove_gpu(&Address::from_device(pdev), &raw mut (*pdev).dev, cfg!(nv_rs_rmapi_edu)) };
 }
 
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_rmapi_platform_remove(device: *mut b::device) {
-    unsafe { remove_gpu(&PLATFORM_ADDRESS, device) };
+    unsafe { remove_gpu(&PLATFORM_ADDRESS, device, true) };
 }
 
 #[no_mangle]
@@ -509,5 +510,22 @@ pub(super) unsafe fn retire_remaining() {
             retiring.join_runtime(ptr::null_mut());
             retiring.deregister();
         }
+    }
+}
+
+pub(crate) unsafe fn unmap_device_dma(device: *mut b::device) {
+    nv_rs_rmapi_allocs_unmap_dev(device);
+    unsafe { nv_rs_uvm_unmap_gpu_dev(device.cast()) };
+}
+
+#[cfg(not(nv_rs_rmapi_edu))]
+pub(crate) unsafe fn retire_pci_dma(pci: *mut c_void) {
+    use crate::pci_adapter_native::nv_rs_pci_device;
+    let device = unsafe { nv_rs_pci_device(pci) };
+    nv_rs_rmapi_allocs_unmap_dev(device.cast());
+    let _uvm = crate::uvm_device_native::UvmGuard::lock();
+    unsafe {
+        crate::uvm_node::retire_gpu_page_trees(device);
+        nv_rs_uvm_unmap_gpu_dev(device);
     }
 }

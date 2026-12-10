@@ -8,6 +8,7 @@ use kernel::{bindings, ffi::c_char};
 static mut GLOBAL_OPTIONS: *mut c_char = ptr::null_mut();
 static mut DEVICE_OPTIONS: *mut c_char = ptr::null_mut();
 static mut ENABLE_MSI: u32 = 1;
+static mut FIRMWARE_PROVENANCE: bool = false;
 
 macro_rules! param_metadata {
     ($id:ident, $entry:literal) => {
@@ -61,6 +62,15 @@ registry_param!(
     DEVICE_OPTIONS
 );
 registry_param!(PARAM_MSI, "NVreg_EnableMSI", param_ops_uint, ENABLE_MSI);
+registry_param!(PARAM_PROVENANCE, "firmware_provenance", param_ops_bool, FIRMWARE_PROVENANCE);
+param_metadata!(TYPE_PROVENANCE, "parmtype=firmware_provenance:bool");
+param_metadata!(DESC_PROVENANCE, "parm=firmware_provenance:Record staged firmware SHA-256 and observed startup facts");
+
+pub(crate) fn firmware_provenance() -> bool {
+    // The loader publishes this read-only parameter before driver initialization.
+    unsafe { FIRMWARE_PROVENANCE }
+}
+
 param_metadata!(TYPE_GLOBAL, "parmtype=registry_dwords:charp");
 param_metadata!(TYPE_GLOBAL_ALIAS, "parmtype=NVreg_RegistryDwords:charp");
 param_metadata!(

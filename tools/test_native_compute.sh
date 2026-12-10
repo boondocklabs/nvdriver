@@ -4,7 +4,6 @@ TASK_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$TASK_ROOT"
 TASK_OUT="$TASK_ROOT/target/native-compute"
 mkdir -p "$TASK_OUT"
-RUSTC=${RUSTC:-$(command -v rustc || echo "$HOME/.cargo/bin/rustc")}
 ANALYSIS_ROOT=${NV_RS_ANALYSIS_ROOT:-/home/geodd/nvidia-driver/analysis-580.178.04}
 OPEN_GPU_DOC_COMPUTE=${OPEN_GPU_DOC_COMPUTE:-$ANALYSIS_ROOT/reference/open-gpu-doc/classes/compute}
 if [ ! -d "$OPEN_GPU_DOC_COMPUTE" ]; then

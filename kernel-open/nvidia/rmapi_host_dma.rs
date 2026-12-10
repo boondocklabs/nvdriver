@@ -52,7 +52,7 @@ unsafe extern "C" {
     fn nv_rs_dma_reg_for_each_alloc(allocation: *mut c_void, cb: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>, ctx: *mut c_void);
 }
 
-unsafe fn address_needs_sync(device: *mut b::device, address: u64, page: *mut b::page) -> bool {
+pub(crate) unsafe fn address_needs_sync(device: *mut b::device, address: u64, page: *mut b::page) -> bool {
     unsafe {
         if device.is_null() || page.is_null() { return true; }
         #[cfg(any(CONFIG_ARCH_HAS_SYNC_DMA_FOR_DEVICE, CONFIG_ARCH_HAS_SYNC_DMA_FOR_CPU,

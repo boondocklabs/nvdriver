@@ -404,6 +404,10 @@ pub(super) unsafe fn create_semsurf_fence(
         if ctx.is_null() || (*ctx).kind != FENCE_CTX || (*ctx).semsurf.is_null() {
             return gem::err_ptr(EINVAL);
         }
+        let signal_error = super::sync::SignalQueue::take_error(&raw mut (*ctx).signals);
+        if signal_error < 0 {
+            return gem::err_ptr(signal_error);
+        }
         let fence = match setup(ctx, Some(timeout_work)) {
             Ok(fence) => fence,
             Err(ret) => return gem::err_ptr(ret),

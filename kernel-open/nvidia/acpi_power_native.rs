@@ -199,7 +199,18 @@ mod enabled {
         if retry { unsafe { schedule_retry() }; }
     }
 
-    unsafe extern "C" fn psr_work(_: *mut b::work_struct) { unsafe { sync_all(false) }; }
+    unsafe extern "C" fn psr_work(_: *mut b::work_struct) {
+        unsafe { sync_all(false) };
+        // Firmware may notify before _PSR reflects the change.
+        if !EXITING.load(Ordering::Acquire) {
+            unsafe {
+                b::mod_delayed_work_on(
+                    CPU_UNBOUND, b::system_wq, &raw mut RETRY_WORK,
+                    b::__msecs_to_jiffies(RETRY_MS),
+                );
+            }
+        }
+    }
     unsafe extern "C" fn retry_work(_: *mut b::work_struct) { unsafe { sync_all(true) }; }
     unsafe extern "C" fn psr_notify(_: b::acpi_handle, event: u32, _: *mut c_void) {
         if !EXITING.load(Ordering::Acquire) && matches!(event, 0 | 0x80) {
@@ -329,7 +340,7 @@ mod enabled {
         if slot.notify && !slot.handle.is_null() {
             unsafe { b::acpi_remove_notify_handler(slot.handle, b::ACPI_DEVICE_NOTIFY, Some(dev_notify)) };
         }
-        unsafe { b::cancel_delayed_work_sync(&raw mut slot.dnot_work); b::flush_work(&raw mut PSR_WORK); b::flush_delayed_work(&raw mut RETRY_WORK) };
+        unsafe { b::cancel_delayed_work_sync(&raw mut slot.dnot_work); b::flush_work(&raw mut PSR_WORK); b::flush_work(&raw mut RETRY_WORK.work) };
         unsafe { b::mutex_lock(&raw mut SLOTS_LOCK) };
         slot.pdev = ptr::null_mut(); slot.handle = ptr::null_mut(); slot.post_valid = false;
         slot.psr_synced = false; slot.psr_failed = false; slot.in_use = false;

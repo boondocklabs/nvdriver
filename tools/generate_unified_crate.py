@@ -49,6 +49,7 @@ RUST_ABI_INTRA = {
     "nv_rs_rmapi_execute", "nv_rs_rmapi_reserve_build_version",
     "nv_rs_rmapi_finish_build_version", "nv_rs_rmapi_current_tgid",
     "nv_rs_rmapi_tgid_alive", "nv_rs_rmapi_owns_standard_nodes",
+    "nv_rs_rmapi_revoke_runtime_userd", "nv_rs_rmapi_runtime_userd_ready",
 }
 
 
@@ -190,7 +191,7 @@ def rewrite(source: Path, group: str, root: Path, native: dict[str, str], driver
         lines.append(line)
     text = "".join(lines)
     if re.search(r"(?m)^[ \t]*fn nv_rs_\w+\s*\(", text):
-        raise ValueError(f"unresolved Rust-to-Rust FFI declaration in {source}")
+        raise ValueError(f"unresolved Rust-to-Rust FFI declaration in {source}: " + ", ".join(re.findall(r"(?m)^[ \t]*fn (nv_rs_\w+)\s*\(", text)))
     return text
 
 
@@ -232,7 +233,7 @@ def main() -> None:
     out = (args.out or root / "target/unified-crate").resolve()
     changed = False
     native = direct_native_symbols(root)
-    driver = direct_driver_symbols(root)
+    driver = {name: module for name, module in direct_driver_symbols(root).items() if name not in native}
     for group, source in (
         ("core", root / "src/nvidia/src"),
         ("driver", root / "src/nvidia/kernel"),

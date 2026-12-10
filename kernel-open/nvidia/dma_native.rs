@@ -8,7 +8,7 @@ use core::{
     ffi::c_void,
     mem::size_of,
     ptr,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 #[cfg(not(nv_rs_dma_host))]
 use kernel::{
@@ -47,6 +47,31 @@ mod fault_word_test;
 
 const SLOTS: usize = 64;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+const MAX_PCI_CONTEXTS: u32 = 160;
+static PCI_CONTEXTS: AtomicU32 = AtomicU32::new(0);
+
+struct RetentionSlot;
+
+impl RetentionSlot {
+    fn acquire() -> Result<Self, i32> {
+        PCI_CONTEXTS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            (count < MAX_PCI_CONTEXTS).then(|| count + 1)
+        }).map_err(|_| err(bindings::EBUSY))?;
+        Ok(Self)
+    }
+}
+
+impl Drop for RetentionSlot {
+    fn drop(&mut self) {
+        PCI_CONTEXTS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(nv_rs_unified)]
+pub(crate) fn retained_context_count() -> u32 {
+    PCI_CONTEXTS.load(Ordering::Relaxed)
+}
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
@@ -149,6 +174,9 @@ struct Context {
     device: *mut bindings::device,
     pci: *mut c_void,
     pci_abandoned: AtomicBool,
+    retention_slot: UnsafeCell<Option<RetentionSlot>>,
+    #[cfg(not(nv_rs_dma_host))]
+    module_pinned: AtomicBool,
     lock: Lock,
     mask: u64,
     slots: UnsafeCell<[Slot; SLOTS]>,
@@ -218,8 +246,15 @@ unsafe fn destroy(ctx: *mut Context) {
         #[cfg(nv_rs_dma_host)]
         ptr::drop_in_place(&raw mut (*ctx).lock);
         if abandoned { core::mem::forget(lease); } else { drop(lease); }
+        ptr::drop_in_place(&raw mut (*ctx).retention_slot);
+        #[cfg(not(nv_rs_dma_host))]
+        let pinned = (*ctx).module_pinned.load(Ordering::Relaxed);
         #[cfg(not(nv_rs_dma_host))]
         bindings::kfree(ctx.cast());
+        #[cfg(not(nv_rs_dma_host))]
+        if pinned {
+            bindings::module_put(&raw mut bindings::__this_module);
+        }
         #[cfg(nv_rs_dma_host)]
         std::alloc::dealloc(ctx.cast(), Layout::new::<Context>());
     }
@@ -252,7 +287,11 @@ pub unsafe extern "C" fn nv_rs_dma_context_create(
     }
     lease.acquired = true;
     lease.device = unsafe { nv_rs_pci_device(pci) }.cast::<bindings::device>();
-    unsafe { create_context(lease, bits, out) }
+    let retention_slot = match RetentionSlot::acquire() {
+        Ok(slot) => slot,
+        Err(error) => return error,
+    };
+    unsafe { create_context(lease, bits, out, Some(retention_slot)) }
 }
 
 /// Create a context owned by a platform device with an already-negotiated mask.
@@ -275,10 +314,12 @@ pub unsafe extern "C" fn nv_rs_dma_context_create_dev(
         pci: ptr::null_mut(),
         acquired: false,
     };
-    unsafe { create_context(lease, bits, out) }
+    unsafe { create_context(lease, bits, out, None) }
 }
 
-unsafe fn create_context(lease: Lease, bits: u32, out: *mut *mut c_void) -> i32 {
+unsafe fn create_context(
+    lease: Lease, bits: u32, out: *mut *mut c_void, retention_slot: Option<RetentionSlot>,
+) -> i32 {
     let dev = lease.device;
     let pci = lease.pci;
     if dev.is_null() || bits == 0 || bits > 64 || unsafe { (*dev).dma_mask.is_null() } {
@@ -313,6 +354,9 @@ unsafe fn create_context(lease: Lease, bits: u32, out: *mut *mut c_void) -> i32 
         (*ctx).device = dev;
         (*ctx).pci = pci;
         (&raw mut (*ctx).pci_abandoned).write(AtomicBool::new(false));
+        (&raw mut (*ctx).retention_slot).write(UnsafeCell::new(retention_slot));
+        #[cfg(not(nv_rs_dma_host))]
+        (&raw mut (*ctx).module_pinned).write(AtomicBool::new(false));
         (*ctx).mask = mask;
         #[cfg(not(nv_rs_dma_host))]
         bindings::__mutex_init(
@@ -350,6 +394,14 @@ pub unsafe extern "C" fn nv_rs_dma_context_abandon_pci(raw: *mut c_void) -> i32 
             c"nvidia_rs: quarantined DMA context retaining %u allocations; PCIe DMA quiesce failed, keeping PCI lease\n".as_ptr().cast(), live) };
         return quiesce;
     }
+    // Even an empty abandoned context keeps its slot for this module lifetime.
+    let slot = unsafe { (&mut *ctx.retention_slot.get()).take() };
+    core::mem::forget(slot);
+    #[cfg(not(nv_rs_dma_host))]
+    ctx.module_pinned.store(
+        unsafe { bindings::try_module_get(&raw mut bindings::__this_module) },
+        Ordering::Relaxed,
+    );
     ctx.pci_abandoned.store(true, Ordering::Release);
     drop(locked);
     #[cfg(not(nv_rs_dma_host))]

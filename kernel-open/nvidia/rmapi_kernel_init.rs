@@ -74,6 +74,7 @@ static mut CONTROL: b::miscdevice = b::miscdevice {
 static mut COMPAT_CONTROL_CDEV: b::cdev = unsafe { mem::MaybeUninit::zeroed().assume_init() };
 static mut COMPAT_GPU_CDEV: b::cdev = unsafe { mem::MaybeUninit::zeroed().assume_init() };
 static mut COMPAT_CONTROL_REGISTERED: bool = false;
+static mut SYSFS_NVIDIA_LINKED: bool = false;
 
 /// Whether the Rust driver owns the standard NVIDIA control and GPU nodes.
 #[no_mangle]
@@ -175,6 +176,11 @@ unsafe fn compat_init() {
 
 unsafe fn compat_exit() {
     unsafe {
+        if SYSFS_NVIDIA_LINKED {
+            let module = &raw mut b::__this_module.mkobj.kobj;
+            b::sysfs_remove_link((*module).parent, c"nvidia".as_ptr().cast());
+            SYSFS_NVIDIA_LINKED = false;
+        }
         let class = ptr::replace(&raw mut nv_rs_compat_class, ptr::null_mut());
         if ptr::replace(&raw mut nv_rs_compat_gpu_registered, false) {
             b::cdev_del(&raw mut COMPAT_GPU_CDEV);
@@ -262,6 +268,13 @@ unsafe fn configure(state: *mut c_void) {
             CStr::from_ptr(version.cast())
         };
         nv_rs_rmapi_set_driver_version(version.as_ptr().cast(), version.to_bytes().len());
+        #[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
+        if !crate::rmapi_node::nv_rs_rmapi_driver_version_supported() {
+            b::_printk(
+                c"\x013nvidia_rs: driver_version=%s is unsupported by this GSP ABI; device opens will fail with -EPROTO\n".as_ptr().cast(),
+                version.as_ptr(),
+            );
+        }
     }
 }
 
@@ -302,6 +315,12 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_node_init() -> i32 {
         }
         if ptr::read(&raw const nv_rs_rmapi_compat_chardev) {
             compat_init();
+        }
+        let module = &raw mut b::__this_module.mkobj.kobj;
+        if nv_rs_rmapi_owns_standard_nodes() && !(*module).parent.is_null() {
+            SYSFS_NVIDIA_LINKED = b::sysfs_create_link_nowarn(
+                (*module).parent, module, c"nvidia".as_ptr().cast(),
+            ) == 0;
         }
         #[cfg(CONFIG_PROC_FS)]
         nv_rs_proc_init();
@@ -348,8 +367,12 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_node_exit() {
         compat_exit();
         b::misc_deregister(&raw mut CONTROL);
         nv_rs_gpu_nice_join();
+        let close = nv_rs_rmapi_close(state.cast(), u64::MAX);
+        if close != 0 {
+            b::_printk(c"\x013nvidia_rs: RMAPI shutdown retained unconfirmed GPU backing (%d)\n".as_ptr().cast(), close);
+            return;
+        }
         drain_allocations();
-        nv_rs_rmapi_close(state.cast(), u64::MAX);
         super::rmapi_external::drain();
         nv_rs_rmapi_pool_exit();
         b::kvfree(state);

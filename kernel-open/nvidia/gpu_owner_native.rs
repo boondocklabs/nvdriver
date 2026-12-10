@@ -1022,6 +1022,38 @@ pub(crate) unsafe extern "C" fn nv_rs_firmware_probe(pci: *mut c_void, name: *co
     rc
 }
 
+static PROVENANCE_ATTEMPT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn begin_firmware_provenance(pci: *mut c_void, generation: u64) -> u64 {
+    if !crate::registry_native::params::firmware_provenance() || pci.is_null() {
+        return 0;
+    }
+    let attempt = PROVENANCE_ATTEMPT.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    unsafe {
+        bindings::_dev_info(
+            nv_rs_pci_device(pci).cast(),
+            c"provenance v1 begin attempt=%llu generation=%llu\n".as_ptr().cast(),
+            attempt, generation,
+        );
+    }
+    attempt
+}
+
+pub(crate) fn report_firmware_provenance(pci: *mut c_void, attempt: u64, role: u32, version: &[u8], bytes: &[u8]) {
+    if attempt == 0 || pci.is_null() || version.is_empty() || version.len() > 32 || bytes.is_empty() {
+        return;
+    }
+    let mut digest = [0u8; 32];
+    unsafe {
+        bindings::sha256(bytes.as_ptr(), bytes.len(), digest.as_mut_ptr());
+        bindings::_dev_info(
+            nv_rs_pci_device(pci).cast(),
+            c"provenance v1 staged attempt=%llu role=%u version=%.*s size=%zu sha256=%*phN\n".as_ptr().cast(),
+            attempt, role, version.len() as i32, version.as_ptr(), bytes.len(), 32i32, digest.as_ptr(),
+        );
+    }
+}
+
 // Standalone FFI declarations for individually compiled oracle and guest modules.
 #[cfg(not(nv_rs_unified))]
 unsafe extern "C" {

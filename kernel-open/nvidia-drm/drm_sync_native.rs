@@ -6,15 +6,17 @@ use core::{
     ffi::c_void,
     mem::{self, offset_of},
     ptr,
+    sync::atomic::{AtomicI32, Ordering},
 };
 use kernel::{bindings as b, static_lock_class};
 
 use crate::{
     atomic, drm_ext as d, fence,
     gem::{self, copy_user, init_object, DeviceAccess, Gem, GemRef, FENCE_CTX, PRIME_FENCE_CTX},
-    nv_rs_drm_fence_workqueue, ops,
+    nv_rs_drm_fence_workqueue, ops, registry,
 };
 
+const EAGAIN: i32 = -(b::EAGAIN as i32);
 const ENOMEM: i32 = -(b::ENOMEM as i32);
 const ENODEV: i32 = -(b::ENODEV as i32);
 const ENOENT: i32 = -(b::ENOENT as i32);
@@ -91,6 +93,9 @@ unsafe fn context(
         (*context).semsurf = semaphore;
         (*context).fence_ctx_id = b::dma_fence_context_alloc(1);
         (*context).fence_sem_index = index;
+        if kind == FENCE_CTX {
+            SignalQueue::init(&raw mut (*context).signals);
+        }
         Ok(GemRef(context))
     }
 }
@@ -294,52 +299,123 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_semsurf_fence_create(
 }
 
 #[repr(C)]
+pub(super) struct SignalQueue {
+    lock: b::spinlock_t,
+    drain_lock: b::mutex,
+    head: *mut Completion,
+    tail: *mut Completion,
+    error: AtomicI32,
+}
+
+impl SignalQueue {
+    unsafe fn init(queue: *mut Self) {
+        unsafe {
+            b::__spin_lock_init(&raw mut (*queue).lock, c"nv_rs_drm_signal_queue".as_ptr().cast(), static_lock_class!().as_ptr());
+            b::__mutex_init(&raw mut (*queue).drain_lock, c"nv_rs_drm_signal_drain".as_ptr().cast(), static_lock_class!().as_ptr());
+            (&raw mut (*queue).error).write(AtomicI32::new(0));
+        }
+    }
+
+    pub(super) unsafe fn destroy(queue: *mut Self) {
+        unsafe { b::mutex_destroy(&raw mut (*queue).drain_lock) };
+    }
+
+    pub(super) unsafe fn take_error(queue: *mut Self) -> i32 {
+        unsafe { (*queue).error.swap(0, Ordering::AcqRel) }
+    }
+}
+
+#[repr(C)]
 struct Completion {
     callback: b::dma_fence_cb,
     work: b::work_struct,
     context: *mut Gem,
     value: u64,
+    refs: b::refcount_t,
+    next: *mut Completion,
 }
 
 unsafe fn release(completion: *mut Completion) {
     unsafe {
-        gem::put_object((*completion).context.cast());
-        b::kfree(completion.cast());
-        b::module_put(&raw mut b::__this_module);
+        if b::refcount_dec_and_test(&raw mut (*completion).refs) {
+            gem::put_object((*completion).context.cast());
+            b::kfree(completion.cast());
+            b::module_put(&raw mut b::__this_module);
+        }
     }
 }
 
-unsafe fn signal(completion: *mut Completion) {
+unsafe fn signal(completion: *mut Completion) -> i32 {
     unsafe {
         let context = (*completion).context;
-        (ops().semsurf_signal)(
-            (*context).semsurf,
-            (*context).fence_sem_index,
-            (*completion).value,
-        );
+        for _ in 0..20 {
+            let status = (ops().semsurf_signal)(
+                (*context).semsurf,
+                (*context).fence_sem_index,
+                (*completion).value,
+            );
+            if status != EAGAIN {
+                return status;
+            }
+            b::usleep_range_state(100, 300, b::TASK_UNINTERRUPTIBLE);
+        }
+        EAGAIN
+    }
+}
+
+unsafe fn drain_locked(queue: *mut SignalQueue) {
+    unsafe {
+        loop {
+            let lock = (&raw mut (*queue).lock).cast();
+            let flags = b::_raw_spin_lock_irqsave(lock);
+            let next = (*queue).head;
+            if !next.is_null() {
+                (*queue).head = (*next).next;
+                if (*queue).head.is_null() {
+                    (*queue).tail = ptr::null_mut();
+                }
+            }
+            b::_raw_spin_unlock_irqrestore(lock, flags);
+            if next.is_null() {
+                break;
+            }
+            let status = signal(next);
+            if status < 0 {
+                let _ = (*queue).error.compare_exchange(0, status, Ordering::AcqRel, Ordering::Relaxed);
+            }
+            release(next); // FIFO reference.
+        }
     }
 }
 
 unsafe extern "C" fn complete_work(work: *mut b::work_struct) {
     unsafe {
-        let completion = work
-            .byte_sub(offset_of!(Completion, work))
-            .cast::<Completion>();
-        signal(completion);
-        release(completion);
+        let completion = work.byte_sub(offset_of!(Completion, work)).cast::<Completion>();
+        let queue = &raw mut (*(*completion).context).signals;
+        b::mutex_lock(&raw mut (*queue).drain_lock);
+        drain_locked(queue);
+        b::mutex_unlock(&raw mut (*queue).drain_lock);
+        release(completion); // Work reference.
     }
 }
 
 unsafe extern "C" fn complete(_: *mut b::dma_fence, callback: *mut b::dma_fence_cb) {
     unsafe {
         let completion = callback.cast::<Completion>();
-        let queue = nv_rs_drm_fence_workqueue();
-        let queue = if queue.is_null() { b::system_wq } else { queue };
-        // Fence callbacks run under the input fence's spinlock. Complete
-        // the semaphore from workqueue context, outside that lock.
+        let queue = &raw mut (*(*completion).context).signals;
+        let lock = (&raw mut (*queue).lock).cast();
+        let flags = b::_raw_spin_lock_irqsave(lock);
+        b::refcount_inc(&raw mut (*completion).refs);
+        if (*queue).tail.is_null() {
+            (*queue).head = completion;
+        } else {
+            (*(*queue).tail).next = completion;
+        }
+        (*queue).tail = completion;
+        b::_raw_spin_unlock_irqrestore(lock, flags);
         b::queue_work_on(
             b::wq_misc_consts_WORK_CPU_UNBOUND as i32,
-            queue,
+            nv_rs_drm_fence_workqueue(),
             &raw mut (*completion).work,
         );
     }
@@ -358,6 +434,9 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_semsurf_fence_wait(
             return Err(EINVAL);
         }
         let input = FenceRef::new(d::sync_file_get_fence(p.fd))?;
+        if nv_rs_drm_fence_workqueue().is_null() || registry::nv_rs_drm_is_exiting() {
+            return Err(ENODEV);
+        }
         if !b::try_module_get(&raw mut b::__this_module) {
             return Err(ENODEV);
         }
@@ -370,6 +449,7 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_semsurf_fence_wait(
         }
         (*completion).context = context.0;
         (*completion).value = p.after;
+        (*completion).refs.refs.counter = 1;
         b::refcount_inc(&raw mut (*context.0).base.refcount.refcount);
         b::init_work_with_key(
             &raw mut (*completion).work,
@@ -383,9 +463,20 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_semsurf_fence_wait(
         match ret {
             0 => Ok(0),
             ENOENT => {
-                signal(completion);
+                let queue = &raw mut (*context.0).signals;
+                b::mutex_lock(&raw mut (*queue).drain_lock);
+                drain_locked(queue);
+                let status = signal(completion);
+                let pending_error = SignalQueue::take_error(queue);
+                b::mutex_unlock(&raw mut (*queue).drain_lock);
                 release(completion);
-                Ok(0)
+                if status < 0 {
+                    Err(status)
+                } else if pending_error < 0 {
+                    Err(pending_error)
+                } else {
+                    Ok(0)
+                }
             }
             _ => {
                 release(completion);

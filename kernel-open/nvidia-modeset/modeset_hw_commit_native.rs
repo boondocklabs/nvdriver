@@ -309,6 +309,7 @@ fn core_channel(
             commit.head,
             pixel_clock,
             deep_color,
+            display.caps.uses_gmc_abi(),
         )
     {
         return Err(EIO);

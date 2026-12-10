@@ -250,6 +250,72 @@ pub(crate) unsafe extern "C" fn nv_rs_uvm_write64(cpu: *mut c_void, offset: u32,
 #[cfg(any(nv_rs_unified, nv_rs_typed_uvm_guest))]
 use crate::uvm_dma_native::nv_rs_uvm_unmap_cpu_dma;
 
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) struct PinnedSystemRoot {
+    device: *mut bindings::device,
+    page: *mut bindings::page,
+    dma: bindings::dma_addr_t,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl PinnedSystemRoot {
+    const DIRECTION: bindings::dma_data_direction = bindings::dma_data_direction::DMA_BIDIRECTIONAL;
+    const ATTRS: usize = bindings::DMA_ATTR_SKIP_CPU_SYNC as usize;
+
+    pub(crate) fn new(gpu: u32, physical: u64) -> Result<Self, crate::nv_rs_abi::NvStatus> {
+        use crate::nv_rs_core::rmapi::status;
+        let physical = usize::try_from(physical).map_err(|_| status::INVALID_ADDRESS)?;
+        if physical % PAGE_SIZE != 0 || unsafe { bindings::page_is_ram(physical >> PAGE_SHIFT) } == 0 {
+            return Err(status::INVALID_ADDRESS);
+        }
+        let offset = physical.checked_sub(direct_map_phys_base()).ok_or(status::INVALID_ADDRESS)?;
+        let page = ptr::with_exposed_provenance_mut(
+            vmemmap_base().wrapping_add((offset >> PAGE_SHIFT).wrapping_mul(size_of::<bindings::page>())),
+        );
+        let head = unsafe { compound_head(page) };
+        let refs = unsafe { folio_refcount(head) }.ok_or(status::INVALID_ADDRESS)?;
+        refs.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |refs| {
+            (refs > 0 && refs < i32::MAX - 127).then(|| refs + 1)
+        }).map_err(|_| status::INVALID_ADDRESS)?;
+        let device = crate::rmapi_ioctl_native::rmapi_device_state::nv_rs_rmapi_gpu_device_get(gpu);
+        if device.is_null() {
+            unsafe { nv_rs_uvm_dma_page_put(page.cast()) };
+            return Err(status::INVALID_ADDRESS);
+        }
+        let dma = unsafe { bindings::dma_map_page_attrs(device, page, 0, PAGE_SIZE, Self::DIRECTION, Self::ATTRS) };
+        let result = if dma == bindings::dma_addr_t::MAX {
+            Err(status::INVALID_ADDRESS)
+        } else if unsafe { crate::rmapi_ioctl_native::rmapi_host_dma::address_needs_sync(device, dma, page) } {
+            unsafe { bindings::dma_unmap_page_attrs(device, dma, PAGE_SIZE, Self::DIRECTION, Self::ATTRS) };
+            Err(status::NOT_SUPPORTED)
+        } else {
+            unsafe { bindings::__module_get(&raw mut bindings::__this_module) };
+            return Ok(Self { device, page, dma });
+        };
+        unsafe {
+            nv_rs_uvm_dma_page_put(page.cast());
+            bindings::put_device(device);
+        }
+        result
+    }
+
+    pub(crate) fn dma_address(&self) -> u64 {
+        self.dma as u64
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for PinnedSystemRoot {
+    fn drop(&mut self) {
+        unsafe {
+            bindings::dma_unmap_page_attrs(self.device, self.dma, PAGE_SIZE, Self::DIRECTION, Self::ATTRS);
+            nv_rs_uvm_dma_page_put(self.page.cast());
+            bindings::put_device(self.device);
+            bindings::module_put(&raw mut bindings::__this_module);
+        }
+    }
+}
+
 // Standalone FFI declarations for individually compiled oracle and guest modules.
 #[cfg(not(any(nv_rs_unified, nv_rs_typed_uvm_guest)))]
 unsafe extern "C" {

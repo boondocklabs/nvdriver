@@ -84,8 +84,8 @@ ld -r --gc-sections --whole-archive "$OUT/libvm_rust_backing.kernel.a" --no-whol
 # when the kernel builds module BTF (same failure #42 fixed for the production module).
 objcopy --strip-debug --remove-section=.llvmbc --remove-section=.llvmcmd --remove-section=.eh_frame --remove-section=.eh_frame_hdr --remove-section=.gcc_except_table "$OUT/rust_backing.o_binary"
 # Kbuild resolves the physical module directory, which can be outside the checkout.
-cp "$ROOT/kernel-open/compat_probes.mk" "$OUT/"
-cat > "$OUT/Makefile" <<'MAKEFILE'
+copy_if_changed "$ROOT/kernel-open/compat_probes.mk" "$OUT/compat_probes.mk"
+cat > "$OUT/Makefile.tmp.$$" <<'MAKEFILE'
 include $(src)/compat_probes.mk
 obj-m += nv_rs_edu_test.o
 nv_rs_edu_test-y := edu_module_native.o edu_scheduling.o edu_pci_memory.o edu_fixtures.o edu_uvm_ledger.o edu_rmapi_memory.o hwmon_native.o pci_adapter_native.o gsp_native.o dma_native.o irq_native.o clock_native.o modeset_dma.o p2p_native.o nano_timer_native.o event_work_native.o rom_native.o rom_acpi_native.o uvm_guest_native.o rom_cpu_test_native.o scheduling_native.o thread_native.o thread_state_native.o rom_fw_native.o gpu_owner_native.o gpu_close_fault_native.o clock_store_native.o registry_native.o software_manager_native.o dmabuf_native.o rmapi_task_native.o rmapi_params_native.o rmapi_ioctl_native.o rust_backing.o page_table_oracle_native.o
@@ -127,7 +127,9 @@ targets += rust_backing.o
 $(obj)/rust_backing.o: $(src)/rust_backing.o_binary FORCE
 	$(call if_changed,rustcopy)
 MAKEFILE
+copy_if_changed "$OUT/Makefile.tmp.$$" "$OUT/Makefile"
+rm -f "$OUT/Makefile.tmp.$$"
 # clang-built kernels need LLVM=1 for external modules (see utils.mk).
 if [ -z "${LLVM+x}" ] && grep -q '^CONFIG_CC_IS_CLANG=y$' "$KERNEL_BUILD/.config" 2>/dev/null; then export LLVM=1; fi
-make -C "$KERNEL_BUILD" M="$OUT" modules
+make -C "$KERNEL_BUILD" -j"$KBUILD_JOBS" M="$OUT" modules
 RUSTC="$RUSTC" python3 "$ROOT/tools/vm/verify_rust_guest.py" --build-flags="$RUSTFLAGS"

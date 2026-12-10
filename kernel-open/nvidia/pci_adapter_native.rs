@@ -62,6 +62,7 @@ struct Lease {
     removed: AtomicBool,
     suspend_dma_revoked: AtomicBool,
     retained: AtomicBool,
+    module_pinned: AtomicBool,
     drained: AtomicBool,
     retained_next: UnsafeCell<*mut Lease>,
     pm_resume_task: AtomicPtr<c_void>,
@@ -453,8 +454,9 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_put(raw: *mut c_void) {
         #[cfg(CONFIG_PM)]
         stop_pm_err_work(pci);
         let retained = pci.retained.load(Ordering::Relaxed);
+        let pinned = pci.module_pinned.load(Ordering::Relaxed);
         unsafe {
-            if !retained {
+            if !pci.drained.load(Ordering::Acquire) && !disconnected(pci.pdev) && !retained {
                 bindings::pci_clear_master(pci.pdev);
             }
             bars::release_all(pci);
@@ -469,7 +471,7 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_put(raw: *mut c_void) {
             #[cfg(CONFIG_PM)]
             bindings::mutex_destroy(pci.pm_err_lock.get());
             bindings::kfree(raw);
-            if retained {
+            if pinned {
                 bindings::module_put(&raw mut bindings::__this_module);
             }
         }
@@ -962,6 +964,14 @@ fn bus_master_locked(pci: &Lease, enable: bool) -> Status {
     if enable && pci.suspend_dma_revoked.load(Ordering::Relaxed) { return Err(EACCES) }
     unsafe {
             if enable {
+                #[cfg(not(nv_rs_pci_host))]
+                if !pci.module_pinned.load(Ordering::Relaxed) {
+                    if !bindings::try_module_get(&raw mut bindings::__this_module) {
+                        return Err(ENODEV);
+                    }
+                    pci.module_pinned.store(true, Ordering::Relaxed);
+                    bindings::_dev_info(pci.dev(), c"DMA ownership pins nvidia_rs; unbind this GPU before unloading\n".as_ptr().cast());
+                }
                 bindings::pci_set_master(pci.pdev);
                 let mut command = 0u16;
                 if bindings::pci_read_config_word(pci.pdev, bindings::PCI_COMMAND as i32, &mut command) != 0
@@ -1094,17 +1104,34 @@ fn drain_retained_locked(pci: &Lease) -> Status {
     Ok(())
 }
 
+fn track_retained_dma(pci: &Lease) {
+    let _guard = RetainedGuard::lock();
+    if pci.retained.load(Ordering::Relaxed) {
+        return;
+    }
+    unsafe {
+        *pci.retained_next.get() = RETAINED;
+        RETAINED = ptr::from_ref(pci).cast_mut();
+    }
+    pci.retained.store(true, Ordering::Release);
+}
+
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn retain_removed_dma(raw: *mut c_void) {
+    if let Ok(pci) = unsafe { lease(raw) } {
+        let _access = pci.lock();
+        track_retained_dma(pci);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn nv_rs_pci_retain_devinit_dma(raw: *mut c_void) {
     let Ok(pci) = (unsafe { lease(raw) }) else { return };
-    let _guard = RetainedGuard::lock();
-    if pci.retained.load(Ordering::Relaxed) { return; }
-    unsafe {
-        bindings::__module_get(&raw mut bindings::__this_module);
-        *pci.retained_next.get() = RETAINED;
-        RETAINED = raw.cast();
+    let _access = pci.lock();
+    if !pci.module_pinned.swap(true, Ordering::Relaxed) {
+        unsafe { bindings::__module_get(&raw mut bindings::__this_module) };
     }
-    pci.retained.store(true, Ordering::Release);
+    track_retained_dma(pci);
 }
 
 #[unsafe(no_mangle)]

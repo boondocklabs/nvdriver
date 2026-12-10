@@ -214,13 +214,21 @@ pub(super) fn kms_train_dp_native(
     head: u32,
     pclk_hz: u32,
     deep_color: bool,
+    gmc_abi: bool,
 ) -> bool {
     if client == 0 || display == 0 {
         return false;
     }
-    let mut caps = [0u32; 15];
+    let mut caps = [0u32; 16];
     caps[1] = sor;
-    let max_bw = if control(client, 0x0073_1369, &mut caps) == 0 {
+    let caps_status = if gmc_abi {
+        control(client, 0x0073_1369, &mut caps)
+    } else if let Some(r580_caps) = caps.first_chunk_mut::<15>() {
+        control(client, 0x0073_1369, r580_caps)
+    } else {
+        unreachable!()
+    };
+    let max_bw = if caps_status == 0 {
         match caps[2] {
             1 => 0x06,
             2 => 0x0a,

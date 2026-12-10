@@ -66,7 +66,9 @@ unsafe extern "C" {
 
 uvm_abi! {
     fn nvUvmInterfaceSessionDestroy(session: uvmGpuSessionHandle) -> NV_STATUS {
-        unsafe { nv_rs_uvm_iface_session_destroy(handle(session)) }
+        let status = unsafe { nv_rs_uvm_iface_session_destroy(handle(session)) };
+        super::uvm_channel::handoff_retiring();
+        status
     }
 }
 

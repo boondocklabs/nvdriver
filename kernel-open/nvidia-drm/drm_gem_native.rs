@@ -55,6 +55,7 @@ pub(super) struct Gem {
     pub(super) fence_ctx_id: u64,
     pub(super) fence_sem_index: u64,
     pub(super) fence_seqno: b::atomic64_t,
+    pub(super) signals: super::sync::SignalQueue,
 }
 
 const NVKMS: u32 = 0;
@@ -105,6 +106,9 @@ unsafe extern "C" fn nv_rs_gem_free_object(obj: *mut b::drm_gem_object) {
             _ => {}
         }
 
+        if (*gem).kind == FENCE_CTX {
+            super::sync::SignalQueue::destroy(&raw mut (*gem).signals);
+        }
         b::drm_gem_object_release(obj);
         b::kfree(gem.cast());
         b::drm_dev_put(dev);

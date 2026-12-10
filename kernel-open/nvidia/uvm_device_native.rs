@@ -135,10 +135,10 @@ unsafe extern "C" {
 
 static mut UVM_LOCK: Opaque<bindings::mutex> = Opaque::uninit();
 
-struct UvmGuard;
+pub(crate) struct UvmGuard;
 
 impl UvmGuard {
-    fn lock() -> Self {
+    pub(crate) fn lock() -> Self {
         // SAFETY: Node initialization initializes the lock before any caller.
         unsafe { bindings::mutex_lock(Opaque::cast_into(&raw const UVM_LOCK)) };
         Self
@@ -604,6 +604,8 @@ pub unsafe extern "C" fn nv_rs_uvm_node_init() -> i32 {
         workers::init();
         let status = bindings::misc_register(&raw mut DEVICE);
         if status != 0 {
+            #[cfg(not(nv_rs_edu_guest))]
+            workers::stop_backing_reclaim();
             return status;
         }
         let module = &raw mut bindings::__this_module;
