@@ -14,6 +14,8 @@ use super::{
 };
 use nv_rs_abi::NvStatus;
 
+pub mod governor;
+
 /// The three 14-bit fields in a Pascal VBIOS P-state clock slot.
 /// Some chips also use this encoding for the PCIe rate-code slot.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

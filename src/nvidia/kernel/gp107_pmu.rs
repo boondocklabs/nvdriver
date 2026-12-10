@@ -14,7 +14,10 @@ use nv_rs_core::gpu::gp107_clock_transition::{
     FllClocks, LogicRail, OperatingPoint, VoltageAction, GPC2CLK, SYS2CLK, XBAR2CLK,
 };
 use nv_rs_core::gpu::gp107_pmu_init::Framebuffer;
-use nv_rs_core::gpu::pascal_dvfs::{SingleRailBoard, SingleRailPoints, OperatingPoints};
+use nv_rs_core::gpu::pascal_dvfs::{
+    governor::{Activity, Ceilings, Governor},
+    Demand, OperatingPoints, SingleRailBoard, SingleRailPoints,
+};
 use nv_rs_core::gpu::{
     gp107_clock_control, gp107_clock_domains, gp107_clock_fll, gp107_clock_points,
     gp107_clock_programs, gp107_clock_pstate, gp107_clock_thermal, gp107_clock_transition,
@@ -192,6 +195,7 @@ pub(super) struct RuntimeClock {
 struct RuntimeClockData {
     hardware: ClockHardware,
     boost: gp107_boost::State,
+    governor: Governor,
     owners: KernelVec<Option<BoostOwner>>,
 }
 
@@ -1053,6 +1057,7 @@ impl Session {
             io: &mut io,
             transport: &mut self.transport,
             hardware: &mut clock.hardware,
+            governor: &mut clock.governor,
         };
         if let Some([client, handle, flags, duration, _]) = request {
             let existing = clock.owners.iter().position(|slot| {
@@ -1202,6 +1207,7 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).rollback_retries).write(0);
             core::ptr::addr_of_mut!((*hardware).packet).write(packet);
             core::ptr::addr_of_mut!((*data).boost).write(gp107_boost::State::default());
+            core::ptr::addr_of_mut!((*data).governor).write(Governor::NEW);
             core::ptr::addr_of_mut!((*data).owners).write(KernelVec::new());
         }
         Ok(Self { storage })
@@ -1358,6 +1364,20 @@ struct RuntimeClockPolicy<'a, 'io, 'regs> {
     io: &'a mut PmuIo<'io, 'regs>,
     transport: &'a mut pmu_fbq::Transport,
     hardware: &'a mut ClockHardware,
+    governor: &'a mut Governor,
+}
+
+impl RuntimeClockPolicy<'_, '_, '_> {
+    fn apply_activity(&mut self, activity: Activity) -> Result<(), NvStatus> {
+        let now_ms = self.io.clock.monotonic_ns() / 1_000_000;
+        // The CUDA demand countdown has already provided the idle delay.
+        self.governor.observe(now_ms, activity, Some(0));
+        let restore_khz = self.hardware.baseline.clocks.gpc_khz / 2;
+        match self.governor.demand(Ceilings::default(), Some(restore_khz)) {
+            Demand::Active { .. } => self.hardware.raise(self.io, self.transport),
+            Demand::Idle => self.hardware.restore(self.io, self.transport),
+        }
+    }
 }
 
 impl gp107_boost::Policy for RuntimeClockPolicy<'_, '_, '_> {
@@ -1370,15 +1390,16 @@ impl gp107_boost::Policy for RuntimeClockPolicy<'_, '_, '_> {
     }
 
     fn acquire_cuda(&mut self, _target: u32) -> Result<(), NvStatus> {
-        self.hardware.raise(self.io, self.transport)
+        self.apply_activity(Activity::Busy)
     }
 
     fn update_demand(&mut self, demand: gp107_boost::Demand) -> Result<(), NvStatus> {
-        if demand.highest_target.is_some() {
-            self.hardware.raise(self.io, self.transport)
+        let activity = if demand.highest_target.is_some() {
+            Activity::Busy
         } else {
-            self.hardware.restore(self.io, self.transport)
-        }
+            Activity::Quiet
+        };
+        self.apply_activity(activity)
     }
 }
 

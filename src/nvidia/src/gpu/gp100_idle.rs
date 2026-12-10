@@ -108,52 +108,24 @@ pub fn look(gr_status: Option<u32>, mask: u16, mut status: impl FnMut(u32) -> Op
     Seen::Idle
 }
 
-/// What a look changed (`IdleWatch::sample`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Change {
-    None,
-    /// No work for the whole idle time: the target is rung 0 now. The ms without work.
-    WentIdle(u64),
-    /// Work while idle: the target is the limit's again. The ms the card was idle.
-    Woke(u64),
-}
+pub use super::pascal_dvfs::governor::ActivityChange as Change;
+use super::pascal_dvfs::governor::{Activity, Governor};
 
-/// The idle state from the looks: idle after `after_ms` of looks that all saw no work, awake
-/// at the first look that sees work.
+/// Adapt the P100's idle timeout and activity probes to the shared governor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IdleWatch {
-    /// Since when no look saw work (ms; None: the last look saw work, or none yet).
-    quiet_since: Option<u64>,
-    /// Since when the target is rung 0 (None: not idle).
-    idle_since: Option<u64>,
-}
+pub struct IdleWatch(Governor);
 
 impl IdleWatch {
-    pub const NEW: Self = Self {
-        quiet_since: None,
-        idle_since: None,
-    };
+    pub const NEW: Self = Self(Governor::NEW);
 
     pub const fn idle(&self) -> bool {
-        self.idle_since.is_some()
+        self.0.idle()
     }
 
-    /// One look at `now_ms`; `after_ms` 0 never goes idle.
+    /// One look at `now_ms`; `after_ms` 0 never enters idle.
     pub fn sample(&mut self, now_ms: u64, idle: bool, after_ms: u64) -> Change {
-        if !idle {
-            self.quiet_since = None;
-            return match self.idle_since.take() {
-                Some(since) => Change::Woke(now_ms.saturating_sub(since)),
-                None => Change::None,
-            };
-        }
-        let quiet = *self.quiet_since.get_or_insert(now_ms);
-        let quiet_ms = now_ms.saturating_sub(quiet);
-        if after_ms == 0 || self.idle_since.is_some() || quiet_ms < after_ms {
-            return Change::None;
-        }
-        self.idle_since = Some(now_ms);
-        Change::WentIdle(quiet_ms)
+        let activity = if idle { Activity::Quiet } else { Activity::Busy };
+        self.0.observe(now_ms, activity, (after_ms != 0).then_some(after_ms))
     }
 }
 
