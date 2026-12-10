@@ -18,6 +18,7 @@ struct State {
     dma_users: u32,
     bits: u32,
     removed: bool,
+    bus_master: bool,
 }
 
 struct Pci {
@@ -42,6 +43,7 @@ extern "C" fn fixture_pci_create() -> *mut c_void {
                 dma_users: 0,
                 bits: 0,
                 removed: false,
+                bus_master: false,
             }),
             mask: UnsafeCell::new(initial_mask),
             device: UnsafeCell::new(device {
@@ -212,4 +214,41 @@ unsafe extern "C" fn nv_rs_pci_drain_removed_dma(pci: *const c_void) -> i32 {
     } else {
         -16
     }
+}
+
+pub(super) unsafe fn command(pci: *mut c_void) -> Result<u32, i32> {
+    let pci = unsafe { pci.cast::<Pci>().as_ref() }.ok_or(-19)?;
+    let state = pci.state.lock().unwrap();
+    if state.removed { Err(-19) } else { Ok(u32::from(state.bus_master) << 2) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32 {
+    let Some(pci) = (unsafe { pci.cast::<Pci>().as_ref() }) else {
+        return -19;
+    };
+    let mut state = pci.state.lock().unwrap();
+    if state.removed {
+        return -19;
+    }
+    state.bus_master = enabled;
+    0
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nv_rs_pci_bus_master_disable_for_gen(pci: *mut c_void, generation: u64) -> i32 {
+    if generation != nv_rs_pci_suspend_dma_gen(pci) {
+        return -116;
+    }
+    unsafe { nv_rs_pci_bus_master(pci, false) }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn nv_rs_pci_suspend_dma_gen(_pci: *mut c_void) -> u64 {
+    0
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn nv_rs_pci_is_suspend_dma_revoked(_pci: *mut c_void) -> bool {
+    false
 }

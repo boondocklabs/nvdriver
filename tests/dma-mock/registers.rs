@@ -61,6 +61,7 @@ struct Tlb {
     low: u32,
     high: u32,
     command: u32,
+    ack: u32,
 }
 
 #[derive(Default)]
@@ -106,7 +107,7 @@ impl Registers {
                 if offset == 0x100c80 {
                     match self.tlb.stage {
                         TlbStage::Initial => Ok(0x10000),
-                        TlbStage::CommandWritten => Ok(0x8000),
+                        TlbStage::CommandWritten => Ok(self.tlb.ack),
                         _ => panic!("TLB status read before command"),
                     }
                 } else {
@@ -197,7 +198,12 @@ unsafe extern "C" fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut
     if unsafe { fixture_pci_is_removed(pci) } {
         return NO_DEVICE;
     }
-    match regs.read(offset) {
+    let register = if offset == 0x88004 {
+        unsafe { super::pci::command(pci) }
+    } else {
+        regs.read(offset)
+    };
+    match register {
         Ok(word) => {
             unsafe { value.write(word) };
             0
@@ -326,8 +332,21 @@ extern "C" fn fixture_tlb_config(fail: bool, busy: bool) {
         enabled: true,
         fail,
         busy,
+        ack: 0x8000,
         ..Default::default()
     };
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fixture_tlb_set_ack(ack: u32) {
+    REGISTERS.lock().unwrap().tlb.ack = ack;
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nv_rs_pci_write32_unless_suspend_revoked(
+    pci: *mut c_void, offset: u64, value: u32,
+) -> i32 {
+    unsafe { nv_rs_pci_write32(pci, offset, value) }
 }
 
 #[unsafe(no_mangle)]
