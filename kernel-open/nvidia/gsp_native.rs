@@ -626,6 +626,178 @@ pub unsafe extern "C" fn nv_rs_ga10x_link_caps(
     }
 }
 
+#[cfg(nv_rs_unified)]
+mod radix3 {
+    use core::{ffi::c_void, ptr::NonNull};
+    use kernel::{alloc::{flags::GFP_KERNEL, KBox}, bindings as b};
+
+    use crate::{
+        kernel_vec::AutoKernelVec,
+        pci_adapter_native::{nv_rs_pci_device, nv_rs_pci_get, nv_rs_pci_is_removed, nv_rs_pci_put},
+        uvm_page_native::page_layout::direct_address,
+    };
+
+    const GSP_PAGE: usize = 4096;
+    const HOST_PAGE: usize = b::PAGE_SIZE;
+    const ENTRIES: usize = GSP_PAGE / size_of::<u64>();
+    const TO_DEVICE: b::dma_data_direction = b::dma_data_direction::DMA_TO_DEVICE;
+    const _: () = assert!(HOST_PAGE >= GSP_PAGE && HOST_PAGE % GSP_PAGE == 0);
+
+    struct PayloadPage {
+        page: NonNull<b::page>,
+        dma: b::dma_addr_t,
+    }
+
+    struct TablePage {
+        cpu: NonNull<c_void>,
+        dma: b::dma_addr_t,
+    }
+
+    impl TablePage {
+        fn write(&mut self, index: usize, address: u64) {
+            debug_assert!(index < ENTRIES);
+            // Coherent table entries contain little-endian DMA addresses.
+            unsafe { self.cpu.cast::<u64>().as_ptr().add(index).write_volatile(address.to_le()) };
+        }
+    }
+
+    /// Owns single host-page payload mappings and separate coherent GSP table pages.
+    pub(crate) struct Radix3Image {
+        pci: Option<NonNull<c_void>>,
+        device: NonNull<b::device>,
+        payload: AutoKernelVec<PayloadPage>,
+        tables: AutoKernelVec<TablePage>,
+        page_count: usize,
+    }
+
+    impl Radix3Image {
+        /// # Safety
+        /// The caller holds a live PCI lease for the duration of this call.
+        #[inline(never)]
+        pub(crate) unsafe fn load(pci: *mut c_void, bytes: &[u8]) -> Result<KBox<Self>, i32> {
+            let page_count = bytes.len().div_ceil(GSP_PAGE);
+            let level2 = page_count.div_ceil(ENTRIES);
+            let level1 = level2.div_ceil(ENTRIES);
+            if level1 == 0 {
+                return Err(-(b::EINVAL as i32));
+            }
+            if level1 > ENTRIES {
+                return Err(-(b::EFBIG as i32));
+            }
+
+            let pci = NonNull::new(pci).ok_or(-(b::ENODEV as i32))?;
+            if !unsafe { nv_rs_pci_get(pci.as_ptr()) } {
+                return Err(-(b::ENODEV as i32));
+            }
+            let device = (!unsafe { nv_rs_pci_is_removed(pci.as_ptr()) })
+                .then(|| unsafe { b::get_device(nv_rs_pci_device(pci.as_ptr()).cast()) })
+                .and_then(NonNull::new);
+            let Some(device) = device else {
+                unsafe { nv_rs_pci_put(pci.as_ptr()) };
+                return Err(-(b::ENODEV as i32));
+            };
+
+            let mut image = Self {
+                pci: Some(pci),
+                device,
+                payload: AutoKernelVec::new(),
+                tables: AutoKernelVec::new(),
+                page_count,
+            };
+            let table_count = level2 + level1 + 1;
+            if !image.payload.0.reserve(bytes.len().div_ceil(HOST_PAGE))
+                || !image.tables.0.reserve(table_count)
+            {
+                return Err(-(b::ENOMEM as i32));
+            }
+            image.map_payload(bytes)?;
+            for _ in 0..table_count {
+                let mut dma = 0;
+                let cpu = NonNull::new(unsafe {
+                    b::dma_alloc_attrs(device.as_ptr(), GSP_PAGE, &mut dma, b::GFP_KERNEL | b::__GFP_ZERO, 0)
+                }).ok_or(-(b::ENOMEM as i32))?;
+                // Capacity was reserved before any DMA allocation.
+                image.tables.0.push(TablePage { cpu, dma }).unwrap();
+            }
+            image.fill_tables(level2, level1);
+            KBox::new(image, GFP_KERNEL).map_err(|_| -(b::ENOMEM as i32))
+        }
+
+        #[inline(never)]
+        fn map_payload(&mut self, bytes: &[u8]) -> Result<(), i32> {
+            for chunk in bytes.chunks(HOST_PAGE) {
+                let page = NonNull::new(unsafe { b::alloc_pages(b::GFP_KERNEL | b::__GFP_ZERO, 0) })
+                    .ok_or(-(b::ENOMEM as i32))?;
+                let cpu = direct_address(page.as_ptr()).cast::<u8>();
+                for (index, byte) in chunk.iter().copied().enumerate() {
+                    unsafe { cpu.add(index).write_volatile(byte) };
+                }
+                let dma = unsafe { b::dma_map_page_attrs(self.device.as_ptr(), page.as_ptr(), 0, HOST_PAGE, TO_DEVICE, 0) };
+                if dma == b::dma_addr_t::MAX {
+                    unsafe { b::__free_pages(page.as_ptr(), 0) };
+                    return Err(-(b::EIO as i32));
+                }
+                #[cfg(CONFIG_DMA_API_DEBUG)]
+                unsafe { b::debug_dma_mapping_error(self.device.as_ptr(), dma) };
+                self.payload.0.push(PayloadPage { page, dma }).unwrap();
+            }
+            Ok(())
+        }
+
+        fn fill_tables(&mut self, level2: usize, level1: usize) {
+            let (leaf, parents) = self.tables.0.as_mut_slice().split_at_mut(level2);
+            let (middle, root) = parents.split_at_mut(level1);
+            for page in 0..self.page_count {
+                let offset = page * GSP_PAGE;
+                let payload = &self.payload.0.as_slice()[offset / HOST_PAGE];
+                let address = payload.dma as u64 + (offset % HOST_PAGE) as u64;
+                leaf[page / ENTRIES].write(page % ENTRIES, address);
+            }
+            for (index, table) in leaf.iter().enumerate() {
+                middle[index / ENTRIES].write(index % ENTRIES, table.dma as u64);
+            }
+            for (index, table) in middle.iter().enumerate() {
+                root[0].write(index, table.dma as u64);
+            }
+            unsafe { b::dma_wmb() };
+        }
+
+        pub(crate) fn address(&self) -> u64 {
+            self.tables.0.as_slice().last().map_or(0, |table| table.dma as u64)
+        }
+
+        pub(crate) fn page_count(&self) -> u64 {
+            self.page_count as u64
+        }
+
+        pub(crate) fn release_pci_lease(&mut self) {
+            if let Some(pci) = self.pci.take() {
+                unsafe { nv_rs_pci_put(pci.as_ptr()) };
+            }
+        }
+    }
+
+    impl Drop for Radix3Image {
+        fn drop(&mut self) {
+            let dev = self.device.as_ptr();
+            unsafe {
+                for table in self.tables.0.as_slice().iter().rev() {
+                    b::dma_free_attrs(dev, GSP_PAGE, table.cpu.as_ptr(), table.dma, 0);
+                }
+                for page in self.payload.0.as_slice() {
+                    b::dma_unmap_page_attrs(dev, page.dma, HOST_PAGE, TO_DEVICE, 0);
+                    b::__free_pages(page.page.as_ptr(), 0);
+                }
+                b::put_device(dev);
+            }
+            self.release_pci_lease();
+        }
+    }
+}
+
+#[cfg(nv_rs_unified)]
+pub(crate) use radix3::Radix3Image;
+
 // Standalone FFI declarations for individually compiled oracle and guest modules.
 #[cfg(not(nv_rs_unified))]
 unsafe extern "C" {

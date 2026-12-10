@@ -50,6 +50,7 @@ RUST_ABI_INTRA = {
     "nv_rs_rmapi_finish_build_version", "nv_rs_rmapi_current_tgid",
     "nv_rs_rmapi_tgid_alive", "nv_rs_rmapi_owns_standard_nodes",
     "nv_rs_rmapi_revoke_runtime_userd", "nv_rs_rmapi_runtime_userd_ready",
+    "nv_rs_pci_get", "nv_rs_pci_put", "nv_rs_pci_device", "nv_rs_pci_is_removed",
 }
 
 

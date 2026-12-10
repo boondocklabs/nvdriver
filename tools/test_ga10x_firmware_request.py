@@ -461,6 +461,8 @@ fn old_hs(release: Release, which: u8) -> Hs {
          sigs_off: parsed.sigs_off, patched: true }
 }
 
+enum FirmwareRole { Rm }
+
 struct Ga10xGsp {
     pci: *mut c_void,
     release: Release,
@@ -504,14 +506,15 @@ impl Ga10xGsp {
     @HS_AND_DMA@
 
     fn begin_provenance(&mut self) {}
-    fn observe_staged(&self, role: u32, handle: *mut c_void) {
+    fn observe_staged(&self, role: FirmwareRole, bytes: &[u8]) {
         STATE.with(|cell| {
             let mut state = cell.borrow_mut();
-            assert_eq!(role, 0);
-            assert!(state.live_handles.contains(&(handle as usize)));
+            assert!(matches!(role, FirmwareRole::Rm));
+            assert_eq!(state.live_handles.len(), 1);
             assert!(state.copy_result.is_ok());
-            assert!(matches!(state.events.last(), Some(Event::Copy(..))));
-            state.observations.push(handle as usize);
+            assert!(matches!(state.events.last(), Some(Event::Copy(_, copied)) if copied == bytes));
+            let handle = *state.live_handles.iter().next().unwrap();
+            state.observations.push(handle);
         });
     }
 

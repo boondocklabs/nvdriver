@@ -2,7 +2,7 @@
 
 //! Page primitives shared by UVM and ROM firmware on SPARSEMEM_VMEMMAP kernels.
 
-mod page_layout;
+pub(crate) mod page_layout;
 mod page_ref;
 
 use core::{arch::asm, ffi::c_void, mem::size_of, ptr, sync::atomic::Ordering};

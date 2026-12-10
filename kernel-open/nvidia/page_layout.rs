@@ -56,7 +56,7 @@ pub(super) fn physical(page: *mut bindings::page) -> usize {
     direct_map_phys_base().wrapping_add(page_offset(page))
 }
 
-pub(super) fn direct_address(page: *mut bindings::page) -> *mut c_void {
+pub(crate) fn direct_address(page: *mut bindings::page) -> *mut c_void {
     let address = direct_map_base().wrapping_add(page_offset(page));
     #[cfg(all(
         target_arch = "aarch64",
