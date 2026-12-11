@@ -91,11 +91,18 @@ pub(super) unsafe fn init() {
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_rmapi_node_lock() {
     unsafe { b::mutex_lock(&raw mut nv_rs_rmapi_lock) };
+    #[cfg(all(nv_rs_unified, not(CONFIG_PREEMPT_RT)))]
+    super::rmapi_events::completion_irq::invalidate();
 }
 
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_rmapi_node_trylock() -> i32 {
-    unsafe { b::mutex_trylock(&raw mut nv_rs_rmapi_lock) }
+    let acquired = unsafe { b::mutex_trylock(&raw mut nv_rs_rmapi_lock) };
+    #[cfg(all(nv_rs_unified, not(CONFIG_PREEMPT_RT)))]
+    if acquired != 0 {
+        super::rmapi_events::completion_irq::invalidate();
+    }
+    acquired
 }
 
 #[no_mangle]

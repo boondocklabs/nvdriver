@@ -6791,6 +6791,46 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
     unsafe { gpu_events(node, gpu, mask, &mut remaining) }
 }
 
+fn nonstall_notifier_bits(mask: u32, notifier: u32) -> Option<u32> {
+    // On Turing and later, the host/FIFO notifier receives every engine
+    // non-stall interrupt.
+    if notifier == 0x23 {
+        Some(mask & !((1 << crate::ga10x_events::SLOT_GSP) | (1 << crate::ga10x_events::SLOT_DISP)))
+    } else {
+        crate::ga10x_events::slot_of_notifier(notifier).map(|slot| mask & (1 << slot))
+    }
+}
+
+/// Called under the RMAPI mutex after threaded delivery. A GR0 interrupt can
+/// be fully delivered from hard IRQ only when all its enabled listeners resolve
+/// to one OS event file and there is no memory-completion work.
+#[cfg(all(nv_rs_unified, not(CONFIG_PREEMPT_RT)))]
+pub(crate) fn direct_gr0_target(node: &Node, gpu: u32) -> Option<u64> {
+    if has_mapper_work() || node.classes.has_semsurf_waiters() {
+        return None;
+    }
+    let events = &node.classes.events;
+    let mut file = None;
+    for event in events.events.iter().flatten() {
+        let notifier = event.notify_index & 0xffff;
+        if !event.nonstall || event.gpu_id != gpu
+            || nonstall_notifier_bits(crate::ga10x_events::GR0_NONSTALL_MASK, notifier).unwrap_or(0) == 0
+            || nonstall_action(event.client, event.source, notifier) == 0
+        {
+            continue;
+        }
+        if event.callback_fn != 0 {
+            return None;
+        }
+        let owner = events.os.iter().flatten().find(|os| os.serial == event.record)?.file;
+        if owner == 0 || file.is_some_and(|file| file != owner) {
+            return None;
+        }
+        file = Some(owner);
+    }
+    file
+}
+
 unsafe fn gpu_events(
     node: *mut core::ffi::c_void,
     gpu: u32,
@@ -7004,8 +7044,6 @@ unsafe fn gpu_events(
                 }
             }
         }
-        let engine_nonstall_mask = mask
-            & !((1u32 << crate::ga10x_events::SLOT_GSP) | (1u32 << crate::ga10x_events::SLOT_DISP));
         let mut registered = 0u32;
         for e in events.events.iter().flatten() {
             if !e.nonstall || e.gpu_id != gpu {
@@ -7015,18 +7053,10 @@ unsafe fn gpu_events(
             if nonstall_action(e.client, e.source, nidx) == 0 {
                 continue;
             }
-            // 580.196.07 `intrServiceNotificationRecords_IMPL` (`0x22d339..0x22d36d`): on Turing+
-            // (`bDefaultNonstallNotify == true`), every engine non-stall interrupt also notifies
-            // `NV2080_ENGINE_TYPE_HOST` (`NV2080_NOTIFIERS_FIFO_EVENT_MTHD`, `0x23`).
-            let fired_bits = if nidx == 0x23 {
-                registered += 1;
-                engine_nonstall_mask
-            } else if let Some(slot) = crate::ga10x_events::slot_of_notifier(nidx) {
-                registered += 1;
-                mask & (1 << slot)
-            } else {
-                0
+            let Some(fired_bits) = nonstall_notifier_bits(mask, nidx) else {
+                continue;
             };
+            registered += 1;
             if fired_bits == 0 {
                 continue;
             }

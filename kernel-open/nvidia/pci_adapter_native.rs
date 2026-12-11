@@ -53,6 +53,10 @@ pub(crate) struct Lease {
     // The BAR0 mapping is immutable once the PCI lease is published.
     bar0: Mapping,
     access: Opaque<bindings::mutex>,
+    #[cfg(nv_rs_unified)]
+    irq_admission: Opaque<bindings::mutex>,
+    #[cfg(nv_rs_unified)]
+    irq_unbinding: AtomicBool,
     timer_irq: Opaque<bindings::raw_spinlock_t>,
     fifo_irq: Opaque<bindings::raw_spinlock_t>,
     context_irq: Opaque<bindings::raw_spinlock_t>,
@@ -192,6 +196,78 @@ impl Lease {
     fn lock(&self) -> Locked<'_> {
         unsafe { bindings::mutex_lock(self.access.get()) };
         Locked(self)
+    }
+}
+
+// The PCI remove callback closes admission before draining runtime operations.
+// This mutex is separate from MMIO access and is never taken by an IRQ handler.
+#[cfg(nv_rs_unified)]
+struct IrqAdmission<'a>(&'a Lease);
+
+#[cfg(nv_rs_unified)]
+impl<'a> IrqAdmission<'a> {
+    fn lock(pci: &'a Lease) -> Self {
+        unsafe { bindings::mutex_lock(pci.irq_admission.get()) };
+        Self(pci)
+    }
+}
+
+#[cfg(nv_rs_unified)]
+impl Drop for IrqAdmission<'_> {
+    fn drop(&mut self) {
+        unsafe { bindings::mutex_unlock(self.0.irq_admission.get()) };
+    }
+}
+
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn stop_irq_admission(raw: *mut c_void) {
+    if let Ok(pci) = unsafe { lease(raw) } {
+        let _gate = IrqAdmission::lock(pci);
+        pci.irq_unbinding.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn with_bound_irq_device<T>(
+    raw: *mut c_void,
+    operation: impl FnOnce(&kernel::pci::Device<kernel::device::Bound>) -> Status<T>,
+) -> Status<T> {
+    let pci = unsafe { lease(raw) }?;
+    let _gate = IrqAdmission::lock(pci);
+    if pci.irq_unbinding.load(Ordering::Relaxed) || pci.removed() {
+        return Err(ENODEV);
+    }
+    // Probe validated the driver and holds a PCI reference. Removal cannot
+    // finish, or enter device-managed cleanup, until admission is closed.
+    let dev = unsafe { kernel::device::Device::<kernel::device::Bound>::from_raw(pci.dev()) };
+    let dev = <&kernel::pci::Device<kernel::device::Bound>>::try_from(dev)
+        .map_err(|error| error.to_errno())?;
+    operation(dev)
+}
+
+/// Direct IRQ-side access to the PCI lease's live removal and error state.
+/// The caller retaining the PCI lease also keeps both pointees alive.
+#[cfg(nv_rs_unified)]
+pub(crate) struct IrqPresence {
+    removed: *const AtomicBool,
+    pdev: *mut bindings::pci_dev,
+}
+
+#[cfg(nv_rs_unified)]
+impl IrqPresence {
+    #[inline]
+    pub(crate) fn removed(&self) -> bool {
+        (unsafe { (*self.removed).load(Ordering::Relaxed) }) || disconnected(self.pdev)
+    }
+}
+
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn irq_presence(raw: *mut c_void) -> IrqPresence {
+    // The IRQ owner has successfully taken a reference on this lease.
+    let pci = unsafe { &*raw.cast::<Lease>() };
+    IrqPresence {
+        removed: &raw const pci.removed,
+        pdev: pci.pdev,
     }
 }
 
@@ -381,6 +457,12 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_open(pdev: *mut c_void, out: *mut *mut
                 c"nv_rs_pci_access".as_ptr().cast(),
                 static_lock_class!().as_ptr(),
             );
+            #[cfg(nv_rs_unified)]
+            bindings::__mutex_init(
+                pci.irq_admission.get(),
+                c"nv_rs_pci_irq_admission".as_ptr().cast(),
+                static_lock_class!().as_ptr(),
+            );
             #[cfg(CONFIG_PM)]
             {
                 bindings::__mutex_init(pci.pm_err_lock.get(), c"nv_rs_pci_pm_err".as_ptr().cast(), static_lock_class!().as_ptr());
@@ -468,6 +550,8 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_put(raw: *mut c_void) {
             }
             bindings::pci_dev_put(pci.pdev);
             bindings::mutex_destroy(pci.access.get());
+            #[cfg(nv_rs_unified)]
+            bindings::mutex_destroy(pci.irq_admission.get());
             #[cfg(CONFIG_PM)]
             bindings::mutex_destroy(pci.pm_err_lock.get());
             bindings::kfree(raw);
@@ -505,6 +589,8 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_is_suspended(raw: *mut c_void) -> bool
 
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn nv_rs_pci_mark_removed(raw: *mut c_void) {
+    #[cfg(nv_rs_unified)]
+    unsafe { stop_irq_admission(raw) };
     if let Ok(pci) = unsafe { lease(raw) } {
         {
             let _locked = pci.lock();

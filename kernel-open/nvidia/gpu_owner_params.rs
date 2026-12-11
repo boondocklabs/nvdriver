@@ -186,6 +186,10 @@ scalar!(BRINGUP_BAR1, nv_rs_bringup_bar1, "bringup_bar1", bool, "bool", param_op
 
 scalar!(RUNTIME_ENGINES, nv_rs_runtime_engines, "runtime_engines", bool, "bool", param_ops_bool, !cfg!(nv_rs_owner_edu), 0o400, "Run faithful first-open stages through Level 9 + BAR1 and keep engines live across RM API / UVM sessions (default: 1); tears down on remove");
 
+scalar!(COMPLETION_HARDIRQ, nv_rs_completion_hardirq, "completion_hardirq", bool, "bool", param_ops_bool, true, 0o400, "Use hard IRQ delivery for eligible GSP GR0 completions (0=threaded)");
+scalar!(COMPLETION_COALESCE_NS, nv_rs_completion_coalesce_ns, "completion_coalesce_ns", u32, "uint", param_ops_uint, 3_000, 0o400, "Hard IRQ completion wake delay in ns (default=3000, 0=immediate, max=10000)");
+
+
 scalar!(
     LIVE_PCI_IRQ,
     nv_rs_live_pci_irq,

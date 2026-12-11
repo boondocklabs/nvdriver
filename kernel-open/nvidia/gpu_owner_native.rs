@@ -665,6 +665,10 @@ pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_remove(raw: *mut Owner) {
         return;
     };
     owner.open_removing.store(true, Ordering::Release);
+    // Close admission on normal remove and probe rollback, including paths
+    // that retain the GPU owner after a registry retirement error.
+    #[cfg(nv_rs_unified)]
+    unsafe { crate::pci_adapter_native::stop_irq_admission(owner.pci) };
     if owner.open_registered.swap(false, Ordering::Relaxed) {
         unsafe { bindings::misc_deregister(owner.open_device.get()) };
     }

@@ -8,13 +8,27 @@ use core::{
 };
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{gv100::load::access::PciAddress, msix};
+#[cfg(nv_rs_unified)]
+pub(crate) type IrqMask = unsafe fn(*mut c_void) -> i32;
+#[cfg(nv_rs_unified)]
+pub(crate) type IrqTop = unsafe fn(*mut c_void, u32) -> u32;
+#[cfg(nv_rs_unified)]
+pub(crate) type IrqThread = unsafe fn(*mut c_void, u32);
+
+#[cfg(not(nv_rs_unified))]
+pub(crate) type IrqMask = unsafe extern "C" fn(*mut c_void) -> i32;
+#[cfg(not(nv_rs_unified))]
+pub(crate) type IrqTop = unsafe extern "C" fn(*mut c_void, u32) -> u32;
+#[cfg(not(nv_rs_unified))]
+pub(crate) type IrqThread = unsafe extern "C" fn(*mut c_void, u32);
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct IrqCallbacks {
-    pub mask: unsafe extern "C" fn(*mut c_void) -> i32,
-    pub unmask: unsafe extern "C" fn(*mut c_void) -> i32,
-    pub top: unsafe extern "C" fn(*mut c_void, u32) -> u32,
-    pub thread: unsafe extern "C" fn(*mut c_void, u32),
+    pub mask: IrqMask,
+    pub unmask: IrqMask,
+    pub top: IrqTop,
+    pub thread: IrqThread,
 }
 pub const MSIX: u32 = 1;
 pub const MSI: u32 = 2;

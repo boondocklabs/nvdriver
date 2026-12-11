@@ -89,6 +89,9 @@ unsafe fn prepare_event_irq(
 /// - `27` = SEC2 (`MC_ENGINE_IDX_SEC2` `0x2f` / `NV2080_NOTIFIERS_SEC2` `0x73`)
 /// - `28` = FIFO/HOST (`MC_ENGINE_IDX_FIFO` `0x04` / `NV2080_NOTIFIERS_FIFO_EVENT_MTHD` `0x23`)
 pub(crate) const SLOTS: usize = 29;
+#[cfg(all(nv_rs_unified, not(CONFIG_PREEMPT_RT)))]
+pub(crate) const GR0_NONSTALL_MASK: u32 = 1;
+
 pub(crate) const SLOT_GSP: usize = 11;
 pub(crate) const SLOT_DISP: usize = 12;
 const SLOT_NVDEC0: usize = 13;
@@ -682,7 +685,19 @@ unsafe extern "C" fn ga10x_top(ctx: *mut c_void, _vector: u32) -> u32 {
         // Queue non-DISP slots into `e.pending`, plus `SLOT_DISP` only when AWAKEN/WIN_SEM/RG_SEM
         // needs RM event lookup (pure VBLANK bypasses `nv_rs_rmapi_lock` via `vblank_pending`).
         let rm_slots = (got & !(1 << SLOT_DISP)) | if disp_rm_events { 1 << SLOT_DISP } else { 0 };
-        if rm_slots != 0 {
+        #[cfg(all(nv_rs_unified, not(CONFIG_PREEMPT_RT)))]
+        let direct_candidate = rm_slots == GR0_NONSTALL_MASK
+            && vblank_heads == 0
+            && e.on.load(Ordering::Acquire)
+            && crate::rmapi_ioctl_native::rmapi_events::completion_irq::enabled()
+            && e.pending.load(Ordering::Acquire) == 0
+            && e.vblank_pending.load(Ordering::Acquire) == 0
+            && e.hotplug_plug_pending.load(Ordering::Acquire) == 0
+            && e.hotplug_unplug_pending.load(Ordering::Acquire) == 0
+            && !e.has_pending_kcb();
+        #[cfg(not(all(nv_rs_unified, not(CONFIG_PREEMPT_RT))))]
+        let direct_candidate = false;
+        if rm_slots != 0 && !direct_candidate {
             e.pending.fetch_or(rm_slots, Ordering::AcqRel);
         }
         // TOP_EN_CLEAR, then TOP_EN_SET: whatever is still pending re-asserts at the top level.
@@ -692,6 +707,16 @@ unsafe extern "C" fn ga10x_top(ctx: *mut c_void, _vector: u32) -> u32 {
         wr(e.pci, INTR + 0x1608, e.top);
         if e.msi_policy.should_rearm_msi_on_isr_exit(got) {
             wr(e.pci, MSI_REARM, 0);
+        }
+        #[cfg(all(nv_rs_unified, not(CONFIG_PREEMPT_RT)))]
+        if direct_candidate {
+            if crate::rmapi_ioctl_native::rmapi_events::completion_irq::try_post(
+                e.gpu.load(Ordering::Relaxed),
+            ) {
+                e.posts.fetch_add(1, Ordering::Relaxed);
+                return HANDLED;
+            }
+            e.pending.fetch_or(rm_slots, Ordering::AcqRel);
         }
         if rm_slots != 0 || vblank_heads != 0 {
             WAKE_THREAD

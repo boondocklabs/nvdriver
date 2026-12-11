@@ -211,17 +211,23 @@ impl NodeLock {
         if unsafe { b::mutex_lock_interruptible(&raw mut nv_rs_rmapi_lock) } != 0 {
             return Err(ERESTARTSYS);
         }
-        Ok(Self)
+        Ok(Self::acquired())
     }
 
     fn uninterruptible() -> Self {
         unsafe { b::mutex_lock(&raw mut nv_rs_rmapi_lock) };
-        Self
+        Self::acquired()
     }
 
     #[cfg(not(nv_rs_rmapi_edu))]
     fn try_lock() -> Option<Self> {
-        (unsafe { b::mutex_trylock(&raw mut nv_rs_rmapi_lock) } != 0).then_some(Self)
+        (unsafe { b::mutex_trylock(&raw mut nv_rs_rmapi_lock) } != 0).then(Self::acquired)
+    }
+
+    fn acquired() -> Self {
+        #[cfg(all(nv_rs_unified, not(CONFIG_PREEMPT_RT)))]
+        rmapi_events::completion_irq::invalidate();
+        Self
     }
 
     fn state(&self) -> *mut c_void {
@@ -553,15 +559,38 @@ fn export_dmabuf(gpu: i32, top: &Buffer<'_>) -> i32 {
     0
 }
 
-// The caller holds the RMAPI mutex and keeps the context alive during wakeup.
+// The caller keeps the context alive through the RMAPI mutex or the IRQ
+// completion snapshot guard.
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_rmapi_file_post(owner: u64) {
-    if owner == 0 {
-        return;
+    if owner != 0 {
+        unsafe { rmapi_file_post(owner) };
     }
+}
+
+pub(crate) unsafe fn rmapi_file_post(owner: u64) {
+    unsafe { rmapi_file_mark_ready(owner) };
     let context = ptr::with_exposed_provenance_mut::<FileContext>(owner as usize);
+    unsafe { wake_rmapi_file(context) };
+}
+
+#[cfg(all(nv_rs_unified, not(CONFIG_PREEMPT_RT)))]
+pub(crate) unsafe fn rmapi_file_wake_if_ready(owner: u64) -> bool {
+    let context = ptr::with_exposed_provenance_mut::<FileContext>(owner as usize);
+    if unsafe { (*context).events.load(Ordering::Acquire) } & 1 == 0 {
+        return false;
+    }
+    unsafe { wake_rmapi_file(context) };
+    true
+}
+
+pub(crate) unsafe fn rmapi_file_mark_ready(owner: u64) {
+    let context = ptr::with_exposed_provenance_mut::<FileContext>(owner as usize);
+    unsafe { (*context).events.fetch_or(1, Ordering::Release) };
+}
+
+unsafe fn wake_rmapi_file(context: *mut FileContext) {
     unsafe {
-        (*context).events.fetch_or(1, Ordering::Relaxed);
         b::__wake_up(
             &raw mut (*context).wait,
             b::TASK_INTERRUPTIBLE,

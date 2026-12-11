@@ -51,6 +51,16 @@ RUST_ABI_INTRA = {
     "nv_rs_rmapi_tgid_alive", "nv_rs_rmapi_owns_standard_nodes",
     "nv_rs_rmapi_revoke_runtime_userd", "nv_rs_rmapi_runtime_userd_ready",
     "nv_rs_runtime_request_gr_reset", "nv_rs_runtime_gr_reset_complete",
+    "nv_rs_rmapi_engine_events", "nv_rs_rmapi_engine_events_later",
+    "nv_rs_rmapi_engine_events_now", "nv_rs_rmapi_file_post",
+    "nv_rs_gpu_events", "nv_rs_gpu_events_retry", "nv_rs_gpu_events_dispatch_modeset",
+    "nv_rs_gpu_dispatch_pending_kcbs",
+    "nv_rs_irq_prepare", "nv_rs_irq_prepare_cold_pci", "nv_rs_irq_bind",
+    "ga10x_mask", "ga10x_unmask", "ga10x_top", "ga10x_thread",
+    "gv100_mask", "gv100_unmask", "gv100_top", "gv100_thread",
+    "chain_mask", "chain_unmask", "chain_top", "chain_thread",
+    "gp100_mask", "gp100_unmask", "gp100_top", "gp100_thread",
+    "live_irq_mask", "live_irq_unmask", "live_irq_top", "live_irq_thread",
     "nv_rs_pci_get", "nv_rs_pci_put", "nv_rs_pci_device", "nv_rs_pci_is_removed",
 }
 
