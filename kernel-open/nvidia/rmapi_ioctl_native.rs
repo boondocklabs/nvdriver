@@ -582,7 +582,12 @@ unsafe extern "C" fn nv_rs_rmapi_poll(file: *mut b::file, wait: *mut b::poll_tab
                 core::sync::atomic::fence(Ordering::SeqCst);
             }
         }
-        if (*context).events.fetch_and(!1, Ordering::SeqCst) & 1 != 0 {
+        let events = &(*context).events;
+        // Check after registering the waiter. A ready bit is still consumed
+        // atomically because another poller or GET_EVENT can clear it.
+        if events.load(Ordering::Acquire) & 1 != 0
+            && events.fetch_and(!1, Ordering::SeqCst) & 1 != 0
+        {
             b::POLLPRI | b::POLLIN
         } else {
             0
