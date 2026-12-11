@@ -9,6 +9,16 @@ const ENOSPC: i32 = -(bindings::ENOSPC as i32);
 const ENOSYS: i32 = -(bindings::ENOSYS as i32);
 const ETIMEDOUT: i32 = -(bindings::ETIMEDOUT as i32);
 
+#[repr(u32)]
+enum GrResetState {
+    Idle,
+    Pending,
+    Running,
+    Preparing,
+}
+
+use GrResetState::{Idle, Pending, Preparing, Running};
+
 unsafe extern "C" {
     fn nv_rs_pci_is_pm_resuming_current(pci: *mut c_void) -> bool;
     fn nv_rs_pci_is_pm_resume_caller(pci: *mut c_void) -> bool;
@@ -46,7 +56,9 @@ pub(super) struct Runtime {
     stop_requested: AtomicBool,
     stopping: AtomicBool,
     aer: AtomicBool,
-    gr_requested: AtomicBool,
+    gr_request_lock: Opaque<bindings::mutex>,
+    gr_publish_lock: Opaque<bindings::spinlock_t>,
+    gr_state: AtomicU32,
     hshub_requested: AtomicBool,
     gr_rc: AtomicI32,
     hshub_rc: AtomicI32,
@@ -67,6 +79,33 @@ impl Runtime {
         !self.task.load(Ordering::Acquire).is_null()
     }
 
+    pub(super) unsafe fn init_gr_reset(&self) {
+        unsafe {
+            bindings::__mutex_init(
+                self.gr_request_lock.get(),
+                c"nv_rs_gr_request".as_ptr().cast(),
+                static_lock_class!().as_ptr(),
+            );
+            bindings::__spin_lock_init(
+                self.gr_publish_lock.get(),
+                c"nv_rs_gr_publish".as_ptr().cast(),
+                static_lock_class!().as_ptr(),
+            );
+        }
+    }
+
+    pub(super) unsafe fn destroy_gr_reset(&self) {
+        unsafe { bindings::mutex_destroy(self.gr_request_lock.get()) };
+    }
+
+    fn with_gr_publication<T>(&self, operation: impl FnOnce() -> T) -> T {
+        let lock = self.gr_publish_lock.get();
+        let flags = unsafe { crate::thread_state_native::lock_irqsave(lock) };
+        let result = operation();
+        unsafe { crate::thread_state_native::unlock_irqrestore(lock, flags) };
+        result
+    }
+
     fn reset(&self) {
         unsafe {
             init_completion(self.ready.get());
@@ -80,7 +119,7 @@ impl Runtime {
         );
         self.parked.store(false, Ordering::Relaxed);
         self.stop_requested.store(false, Ordering::Relaxed);
-        self.gr_requested.store(false, Ordering::Relaxed);
+        self.gr_state.store(Idle as u32, Ordering::Relaxed);
         self.hshub_requested.store(false, Ordering::Relaxed);
         self.gr_rc.store(0, Ordering::Relaxed);
         self.hshub_rc.store(0, Ordering::Relaxed);
@@ -200,16 +239,20 @@ pub(crate) unsafe extern "C" fn nv_rs_runtime_park_wait(pci: *mut c_void) -> i32
         if ready != 0 { return ready }
         super::nv_rs_rm_api_unlock();
     }
-    runtime.wait.wait(timeout(1000) as kernel::ffi::c_long, bindings::TASK_IDLE, || {
+    runtime.wait.wait(timeout(200) as kernel::ffi::c_long, bindings::TASK_IDLE, || {
         runtime.stop_requested.load(Ordering::Acquire)
-            || runtime.gr_requested.load(Ordering::Acquire)
+            || runtime.gr_state.load(Ordering::Acquire) == Pending as u32
             || runtime.hshub_requested.load(Ordering::Acquire)
     });
     if runtime.stop_requested.load(Ordering::Acquire) {
         super::nv_rs_rm_api_lock();
         return 0;
     }
-    if runtime.gr_requested.swap(false, Ordering::AcqRel) {
+    if runtime
+        .gr_state
+        .compare_exchange(Pending as u32, Running as u32, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
         return 1;
     }
     if runtime.hshub_requested.swap(false, Ordering::AcqRel) {
@@ -294,13 +337,58 @@ pub(crate) unsafe extern "C" fn nv_rs_runtime_request_gr_reset(pci: *mut c_void)
         return ENODEV;
     };
     let runtime = &owner.runtime;
-    request(
-        runtime,
-        &runtime.gr_done,
-        &runtime.gr_requested,
-        &runtime.gr_rc,
-        || {},
-    )
+    if !runtime.parked.load(Ordering::Acquire) || runtime.stop_requested.load(Ordering::Acquire) {
+        return ENODEV;
+    }
+    let Some(_request) = MutexGuard::try_lock(runtime.gr_request_lock.get()) else {
+        return EBUSY;
+    };
+    let queued = runtime.with_gr_publication(|| {
+        if runtime
+            .gr_state
+            .compare_exchange(Idle as u32, Preparing as u32, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        // The worker cannot claim the slot until the completion is reinitialized.
+        unsafe { ptr::addr_of_mut!((*runtime.gr_done.get()).done).write_volatile(0) };
+        runtime.gr_rc.store(EIO, Ordering::Relaxed);
+        runtime.gr_state.store(Pending as u32, Ordering::Release);
+        true
+    });
+    if !queued {
+        return EBUSY;
+    }
+
+    runtime.wait.wake(1);
+    let wait_done = || unsafe {
+        bindings::wait_for_completion_timeout(runtime.gr_done.get(), timeout(5000)) != 0
+    };
+    if !wait_done() {
+        // Cancel only unclaimed work. A worker already running must publish
+        // completion before the slot can be used for a subsequent request.
+        if runtime
+            .gr_state
+            .compare_exchange(Pending as u32, Idle as u32, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            || !wait_done()
+        {
+            return ETIMEDOUT;
+        }
+    }
+    runtime.with_gr_publication(|| runtime.gr_rc.load(Ordering::Relaxed))
+}
+
+pub(crate) fn gr_reset_in_flight(pci: *mut crate::pci_adapter_native::Lease) -> bool {
+    // Read the state while the registry pins the owner against unregistration.
+    let _lock = MutexGuard::lock(OWNERS.lock.get());
+    let slots = unsafe { &*OWNERS.slots.get() };
+    slots.iter().any(|raw| {
+        unsafe { raw.as_ref() }.is_some_and(|owner| {
+            owner.pci == pci.cast() && owner.runtime.gr_state.load(Ordering::Acquire) != Idle as u32
+        })
+    })
 }
 
 #[no_mangle]
@@ -314,8 +402,12 @@ pub(crate) unsafe extern "C" fn nv_rs_runtime_hshub_complete(pci: *mut c_void, r
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_runtime_gr_reset_complete(pci: *mut c_void, rc: i32) {
     if let Some(owner) = unsafe { find_owner(pci).as_ref() } {
-        owner.runtime.gr_rc.store(rc, Ordering::Relaxed);
-        unsafe { bindings::complete(owner.runtime.gr_done.get()) };
+        let runtime = &owner.runtime;
+        runtime.with_gr_publication(|| {
+            runtime.gr_rc.store(rc, Ordering::Relaxed);
+            unsafe { bindings::complete(runtime.gr_done.get()) };
+            runtime.gr_state.store(Idle as u32, Ordering::Release);
+        });
     }
 }
 

@@ -307,6 +307,7 @@ unsafe extern "C" fn destroy_owner(raw: *mut c_void) {
         }
         bindings::mutex_destroy(owner.operation.get());
         bindings::mutex_destroy(owner.diagnostic_open.get());
+        owner.runtime.destroy_gr_reset();
         bindings::mutex_destroy(owner.runtime.lock.get());
         bindings::kfree(raw);
     }
@@ -400,6 +401,7 @@ unsafe fn init_owner(owner: &Owner) {
             c"nv_rs_gpu_runtime".as_ptr().cast(),
             static_lock_class!().as_ptr(),
         );
+        owner.runtime.init_gr_reset();
         let retry = owner.retry.get();
         bindings::init_work_with_key(
             &raw mut (*retry).work,
@@ -467,6 +469,7 @@ pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_create(
         unsafe {
             bindings::mutex_destroy(owner.operation.get());
             bindings::mutex_destroy(owner.diagnostic_open.get());
+            owner.runtime.destroy_gr_reset();
             bindings::mutex_destroy(owner.runtime.lock.get());
             bindings::kfree(gpu);
             bindings::kfree(raw.cast());

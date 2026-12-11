@@ -48,7 +48,7 @@ const EIO: i32 = -(bindings::EIO as i32);
 const EACCES: i32 = -(bindings::EACCES as i32);
 type Status<T = ()> = Result<T, i32>;
 
-struct Lease {
+pub(crate) struct Lease {
     pdev: *mut bindings::pci_dev,
     // The BAR0 mapping is immutable once the PCI lease is published.
     bar0: Mapping,

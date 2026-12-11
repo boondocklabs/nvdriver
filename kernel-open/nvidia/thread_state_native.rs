@@ -81,10 +81,14 @@ pub unsafe extern "C" fn nv_rs_thread_lock_destroy(lock: *mut c_void) {
 /// release it exactly once on the acquiring context with the returned flags.
 #[no_mangle]
 pub unsafe extern "C" fn nv_rs_thread_lock(lock: *mut c_void) -> c_ulong {
+    unsafe { lock_irqsave(lock.cast()) }
+}
+
+pub(crate) unsafe fn lock_irqsave(lock: *mut bindings::spinlock_t) -> c_ulong {
     #[cfg(CONFIG_PREEMPT_RT)]
     {
         // SAFETY: On PREEMPT_RT, spin_lock_irqsave uses spin_lock and flags 0.
-        unsafe { bindings::spin_lock(lock.cast()) };
+        unsafe { bindings::spin_lock(lock) };
         0
     }
     #[cfg(not(CONFIG_PREEMPT_RT))]
@@ -99,11 +103,15 @@ pub unsafe extern "C" fn nv_rs_thread_lock(lock: *mut c_void) -> c_ulong {
 /// The caller must own the lock and supply the matching saved flags.
 #[no_mangle]
 pub unsafe extern "C" fn nv_rs_thread_unlock(lock: *mut c_void, flags: c_ulong) {
+    unsafe { unlock_irqrestore(lock.cast(), flags) };
+}
+
+pub(crate) unsafe fn unlock_irqrestore(lock: *mut bindings::spinlock_t, flags: c_ulong) {
     #[cfg(CONFIG_PREEMPT_RT)]
     {
         let _ = flags;
         // SAFETY: The caller owns the RT spinlock.
-        unsafe { bindings::spin_unlock(lock.cast()) };
+        unsafe { bindings::spin_unlock(lock) };
     }
     #[cfg(not(CONFIG_PREEMPT_RT))]
     // SAFETY: This is the same raw lock and interrupt state from acquisition.
