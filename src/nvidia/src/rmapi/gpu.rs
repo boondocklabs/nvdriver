@@ -5360,6 +5360,7 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     user_shared_data_polls: Slab<UserSharedDataPoll, 0, A>,
     semsurfs: Slab<SemSurfEntry, 0, A>,
     semsurf_waiters: Slab<SemSurfWaiter, 0, A>,
+    semsurf_waiter_count: usize,
     next_waiter_order: u64,
     next_semsurf_id: u32,
     /// Memory objects and their CPU mappings (`rmapi::memory`).
@@ -5404,6 +5405,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             user_shared_data_polls: Slab::new(),
             semsurfs: Slab::new(),
             semsurf_waiters: Slab::new(),
+            semsurf_waiter_count: 0,
             next_waiter_order: 0,
             next_semsurf_id: 1,
             memory: memory::Table::new(),
@@ -5531,6 +5533,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             for wslot in self.semsurf_waiters.iter_mut() {
                 if wslot.is_some_and(|w| w.semsurf_id == id) {
                     *wslot = None;
+                    self.semsurf_waiter_count -= 1;
                 }
             }
             for pin_handle in [0x8000_0000 | id, 0x9000_0000 | id] {
@@ -5550,7 +5553,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     fn add_semsurf_waiter(&mut self, mut waiter: SemSurfWaiter) -> Option<usize> {
         waiter.order = self.next_waiter_order;
         self.next_waiter_order += 1;
-        self.semsurf_waiters.insert(waiter)
+        let slot = self.semsurf_waiters.insert(waiter)?;
+        self.semsurf_waiter_count += 1;
+        Some(slot)
     }
 
     pub fn register_semsurf_waiter(
@@ -5570,6 +5575,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 .threshold_pending = true;
         } else if st != status::OK {
             self.semsurf_waiters[slot] = None;
+            self.semsurf_waiter_count -= 1;
             return st;
         }
         status::OK
@@ -5600,12 +5606,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
         if let Some((_, idx)) = first {
             self.semsurf_waiters[idx] = None;
+            self.semsurf_waiter_count -= 1;
         }
         first.is_some()
     }
 
     pub fn has_semsurf_waiters(&self) -> bool {
-        self.semsurf_waiters.iter().any(Option::is_some)
+        self.semsurf_waiter_count != 0
     }
 
     pub fn has_client_semsurf_handle(&self, client: u32, semsurf_id: u32) -> bool {
@@ -5649,6 +5656,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     dirty_count += 1;
                 }
                 *wslot = None;
+                self.semsurf_waiter_count -= 1;
                 if w.callback_fn != 0 && w.handle != 0 {
                     os.cancel_kernel_event(w.gpu, w.client, w.handle);
                 }
@@ -6088,6 +6096,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     .copied()
                 else {
                     *slot = None;
+                    self.semsurf_waiter_count -= 1;
                     continue;
                 };
                 let Ok(cur) = Self::read_semsurf_value_in(&self.memory, &rec, w.index, os) else {
@@ -6122,6 +6131,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                     wrote_new = true;
                 }
                 *slot = None;
+                self.semsurf_waiter_count -= 1;
                 if need_dirty {
                     dirty_slots[dirty_count] = key;
                     dirty_count += 1;

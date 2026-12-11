@@ -4,8 +4,6 @@
 
 use core::{ffi::c_void, mem, ptr};
 use kernel::bindings as b;
-#[cfg(nv_rs_unified)]
-use crate::rmapi_node::memory_os::nv_rs_dma_reg_for_each_alloc;
 
 use super::{
     rmapi_device_state::{
@@ -22,7 +20,7 @@ const MAX_SEGMENT: u32 = 0x80000000;
 const BIDIRECTIONAL: b::dma_data_direction = b::dma_data_direction::DMA_BIDIRECTIONAL;
 
 #[repr(C)]
-struct Mapping {
+pub(crate) struct Mapping {
     device: *mut b::device,
     gpu_id: u32,
     contiguous: bool,
@@ -31,6 +29,8 @@ struct Mapping {
     count: u64,
     sg_table: b::sg_table,
     sg_mapped: bool,
+    #[cfg(nv_rs_unified)]
+    next: *mut Mapping,
     encoded: [u64; 0],
 }
 
@@ -197,6 +197,33 @@ unsafe fn dma_map(
 unsafe fn dma_unmap(device: *mut b::device, encoded: u64, bytes: usize, attrs: usize) {
     if encoded != 0 {
         unsafe { b::dma_unmap_page_attrs(device, encoded.wrapping_sub(1), bytes, BIDIRECTIONAL, attrs) };
+    }
+}
+
+/// Link a newly inserted ledger record. The caller holds AllocLock and pins both objects.
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn link_mapping(allocation: *mut Allocation, mapping: *mut Mapping) {
+    unsafe {
+        (*mapping).next = (*allocation).dma_head;
+        (*allocation).dma_head = mapping;
+    }
+}
+
+/// Unlink a retired ledger record before releasing or abandoning the backing.
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn unlink_mapping(allocation: *mut Allocation, mapping: *mut Mapping) {
+    // AllocLock serializes all list mutations and protects both pointees.
+    unsafe {
+        let mut link = &raw mut (*allocation).dma_head;
+        while !(*link).is_null() {
+            if *link == mapping {
+                *link = (*mapping).next;
+                (*mapping).next = ptr::null_mut();
+                return;
+            }
+            link = &raw mut (**link).next;
+        }
+        debug_assert!(false, "retired DMA map was missing from its allocation");
     }
 }
 
@@ -449,10 +476,8 @@ struct SyncContext {
     for_device: bool,
 }
 
-unsafe extern "C" fn sync_mapping(raw: *mut c_void, ctx: *mut c_void) {
+unsafe fn sync_mapping(mapping: *mut Mapping, ctx: &SyncContext) {
     unsafe {
-        let mapping = raw.cast::<Mapping>();
-        let ctx = &*ctx.cast::<SyncContext>();
         if (ctx.gpu_id != 0 && (*mapping).gpu_id != ctx.gpu_id) || ctx.length == 0 || (*mapping).coherent {
             return;
         }
@@ -511,10 +536,35 @@ unsafe extern "C" fn sync_mapping(raw: *mut c_void, ctx: *mut c_void) {
     }
 }
 
-pub(super) unsafe fn sync_range(allocation: *mut Allocation, gpu_id: u32, offset: u64, length: usize, for_device: bool) {
-    if length == 0 { return; }
-    let mut ctx = SyncContext { gpu_id, offset, length: length as u64, for_device };
-    unsafe { nv_rs_dma_reg_for_each_alloc(allocation.cast(), Some(sync_mapping), (&raw mut ctx).cast()) };
+#[cfg(not(nv_rs_unified))]
+unsafe extern "C" fn sync_mapping_standalone(raw: *mut c_void, ctx: *mut c_void) {
+    unsafe { sync_mapping(raw.cast(), &*ctx.cast::<SyncContext>()) };
+}
+
+pub(super) unsafe fn sync_range(
+    allocation: *mut Allocation, gpu_id: u32, offset: u64, length: usize, for_device: bool,
+) {
+    if length == 0 {
+        return;
+    }
+    let ctx = SyncContext { gpu_id, offset, length: length as u64, for_device };
+    #[cfg(nv_rs_unified)]
+    unsafe {
+        let mut mapping = (*allocation).dma_head;
+        while !mapping.is_null() {
+            sync_mapping(mapping, &ctx);
+            mapping = (*mapping).next;
+        }
+    }
+    #[cfg(not(nv_rs_unified))]
+    {
+        let mut ctx = ctx;
+        unsafe {
+            nv_rs_dma_reg_for_each_alloc(
+                allocation.cast(), Some(sync_mapping_standalone), (&raw mut ctx).cast(),
+            )
+        };
+    }
 }
 
 /// Synchronize a bounced mapping reached through another allocation or through

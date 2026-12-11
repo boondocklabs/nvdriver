@@ -425,6 +425,24 @@ static mut MM_POOL: [MemMapperNode; MAX_MM_PENDING] = [MemMapperNode::EMPTY; MAX
 
 static mut MM_PENDING_COUNT: u32 = 0;
 static mut MM_PUMP_CURSOR: usize = 0;
+// Like the queue and its pending count, this bitmap is protected by the RM node lock.
+// A failed operation can leave an undelivered notification after its queue is empty.
+static mut MM_PENDING_NOTIFICATIONS: u128 = 0;
+
+fn set_mapper_notification(index: usize, pending: bool) {
+    let bit = 1u128 << index;
+    unsafe {
+        if pending {
+            MM_PENDING_NOTIFICATIONS |= bit;
+        } else {
+            MM_PENDING_NOTIFICATIONS &= !bit;
+        }
+    }
+}
+
+fn has_mapper_work() -> bool {
+    unsafe { MM_PENDING_COUNT != 0 || MM_PENDING_NOTIFICATIONS != 0 }
+}
 
 fn mem_mappers() -> &'static mut [MemMapper; MAX_MEM_MAPPERS] {
     unsafe { &mut *core::ptr::addr_of_mut!(MEM_MAPPERS) }
@@ -462,6 +480,7 @@ fn drop_mem_mapper(client: u32, object: u32) {
         {
             mm_clear_queue(i);
             mem_mappers()[i] = EMPTY_MEM_MAPPER;
+            set_mapper_notification(i, false);
         }
     }
 }
@@ -472,6 +491,7 @@ fn drop_mem_mapper_client(client: u32) {
         if mm.used && mm.client == client {
             mm_clear_queue(i);
             mem_mappers()[i] = EMPTY_MEM_MAPPER;
+            set_mapper_notification(i, false);
         }
     }
 }
@@ -704,6 +724,7 @@ pub(crate) fn forget_gpu(gpu: u32, gpu_nice: Option<&mut nv_rs_core::gpu_nice::G
         if mm.used && mm.gpu == gpu {
             mm_clear_queue(i);
             mem_mappers()[i] = EMPTY_MEM_MAPPER;
+            set_mapper_notification(i, false);
         }
     }
     let hi = mirror_hi();
@@ -4256,6 +4277,7 @@ fn drain_mem_mapper(
             .apply_op_outcome(mm_pool(), mm_pending_count(), result)
         {
             mm.notification_pending |= mm.queue.failed_status != 0;
+            set_mapper_notification(idx, mm.notification_pending);
             break;
         }
     }
@@ -4266,6 +4288,7 @@ fn fail_mem_mapper(idx: usize, status: u32) {
     let mm = &mut mem_mappers()[idx];
     mm.queue.failed_status = status;
     mm.notification_pending = true;
+    set_mapper_notification(idx, true);
     mm_clear_queue(idx);
 }
 
@@ -4287,7 +4310,9 @@ fn publish_mem_mapper_failure(node: &Node, idx: usize) -> bool {
         }
         st
     });
-    mm.notification_pending
+    let pending = mm.notification_pending;
+    set_mapper_notification(idx, pending);
+    pending
 }
 
 fn write_mem_mapper_status(
@@ -6568,10 +6593,17 @@ fn poll_semsurf_waiters_and_queue(
     let mut fired_any = false;
     let mut mm_pending = false;
     for _pass in 0..8 {
-        let (mm_sig, pend) = pump_all_mem_mappers(node, engine, gpu_filter, remaining);
+        let (mm_sig, pend) = if !has_mapper_work() {
+            (false, false)
+        } else {
+            pump_all_mem_mappers(node, engine, gpu_filter, remaining)
+        };
         mm_pending = pend;
         let mut pass_fired = false;
         loop {
+            if !node.classes.has_semsurf_waiters() {
+                break;
+            }
             let mut min_free = 8usize;
             ga10x::each_active(|g| {
                 if gpu_filter.is_none_or(|id| id == g.gpu_id) {

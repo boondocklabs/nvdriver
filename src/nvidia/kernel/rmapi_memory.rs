@@ -1233,6 +1233,8 @@ pub unsafe extern "C" fn nv_rs_dma_reg_insert(
             if needs_sync {
                 unsafe { DMA_MAP_NEEDS_SYNC_COUNT += 1 };
             }
+            #[cfg(nv_rs_unified)]
+            unsafe { crate::rmapi_ioctl_native::rmapi_host_dma::link_mapping(alloc_ptr.cast(), dm_ptr.cast()) };
             0
         }
         Err(DmaMapInsertError::Conflict) => status::NOT_SUPPORTED.0,
@@ -1344,6 +1346,12 @@ fn retire_dma_record(rec: Option<DmaMapRecord>) -> *mut c_void {
                     DMA_MAP_NEEDS_SYNC_COUNT -= 1;
                 }
             }
+            #[cfg(nv_rs_unified)]
+            unsafe {
+                crate::rmapi_ioctl_native::rmapi_host_dma::unlink_mapping(
+                    rec.alloc_ptr as *mut _, rec.dm_ptr as *mut _,
+                )
+            };
             rec.dm_ptr as *mut c_void
         }
         None => ptr::null_mut(),

@@ -77,7 +77,7 @@ pub(crate) extern "C" fn nv_rs_rmapi_os_sleep_us(us: u32) {
 }
 
 #[repr(C)]
-pub(super) struct Allocation {
+pub(crate) struct Allocation {
     pub(super) token: u64,
     pub(super) count: u64,
     pub(super) cache: u32,
@@ -94,6 +94,8 @@ pub(super) struct Allocation {
     pub(super) coherent_bytes: usize,
     pub(super) atomic_pin_count: u64,
     pub(super) external: *mut super::rmapi_external::External,
+    // Protected by AllocLock. Ledger retirement unlinks every mapping before its backing is freed.
+    pub(super) dma_head: *mut super::rmapi_host_dma::Mapping,
     pub(super) pages: [*mut b::page; 0],
 }
 
