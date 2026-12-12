@@ -1039,7 +1039,7 @@ pub(crate) fn begin_firmware_provenance(pci: *mut c_void, generation: u64) -> u6
     unsafe {
         bindings::_dev_info(
             nv_rs_pci_device(pci).cast(),
-            c"provenance v1 begin attempt=%llu generation=%llu\n".as_ptr().cast(),
+            c"provenance v2 begin attempt=%llu generation=%llu\n".as_ptr().cast(),
             attempt, generation,
         );
     }
@@ -1055,8 +1055,25 @@ pub(crate) fn report_firmware_provenance(pci: *mut c_void, attempt: u64, role: u
         bindings::sha256(bytes.as_ptr(), bytes.len(), digest.as_mut_ptr());
         bindings::_dev_info(
             nv_rs_pci_device(pci).cast(),
-            c"provenance v1 staged attempt=%llu role=%u version=%.*s size=%zu sha256=%*phN\n".as_ptr().cast(),
+            c"provenance v2 staged attempt=%llu role=%u version=%.*s size=%zu sha256=%*phN\n".as_ptr().cast(),
             attempt, role, version.len() as i32, version.as_ptr(), bytes.len(), 32i32, digest.as_ptr(),
+        );
+    }
+}
+
+pub(crate) fn report_aux_firmware_provenance(
+    pci: *mut c_void, attempt: u64, role: u32, source: u32, bytes: &[u8],
+) {
+    if attempt == 0 || pci.is_null() || role > 3 || source > 2 || bytes.is_empty() {
+        return;
+    }
+    let mut digest = [0u8; 32];
+    unsafe {
+        bindings::sha256(bytes.as_ptr(), bytes.len(), digest.as_mut_ptr());
+        bindings::_dev_info(
+            nv_rs_pci_device(pci).cast(),
+            c"provenance v2 auxiliary attempt=%llu role=%u source=%u size=%zu sha256=%*phN\n".as_ptr().cast(),
+            attempt, role, source, bytes.len(), 32i32, digest.as_ptr(),
         );
     }
 }

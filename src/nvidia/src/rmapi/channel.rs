@@ -703,6 +703,43 @@ pub trait Engine {
     /// allocated VRAM extent before reuse.
     fn async_scrub_video_memory(&mut self, _gpu: u32, _offset: u64, _bytes: u64) {}
 
+    /// Retries any deferred dynamic BAR1 hardware unmaps on `gpu` so recovered hardware
+    /// can retire both BAR1 aperture reservations and their retained VRAM backing extents.
+    fn retry_bar1_pending_unmaps(&mut self, _gpu: u32) {}
+
+    /// True when `gpu` holds any live or unretired-quarantined dynamic BAR1 hardware
+    /// translation whose VRAM backing must remain pinned against reallocation and scrubbing.
+    fn has_bar1_pinned_vram(&self, _gpu: u32) -> bool {
+        false
+    }
+
+    /// Visits every VRAM physical range `(base, bytes)` currently referenced by a live or
+    /// unretired-quarantined dynamic BAR1 hardware translation on `gpu`. Returns `false`
+    /// if `visit` stops early (callers must fail closed rather than ignore pinned ranges).
+    fn visit_bar1_pinned_vram(&self, _gpu: u32, _visit: &mut dyn FnMut(u64, u64) -> bool) -> bool {
+        true
+    }
+
+    /// True when any live or unretired-quarantined dynamic BAR1 translation on `gpu` overlaps
+    /// the inclusive VRAM extent `[base, last]`.
+    fn bar1_pins_overlap_vram(&self, gpu: u32, base: u64, last: u64) -> bool {
+        if !self.has_bar1_pinned_vram(gpu) || base > last {
+            return false;
+        }
+        let mut overlaps = false;
+        let _ = self.visit_bar1_pinned_vram(gpu, &mut |pin_base, pin_bytes| {
+            if pin_bytes != 0 {
+                let pin_last = pin_base.saturating_add(pin_bytes - 1);
+                if pin_base <= last && pin_last >= base {
+                    overlaps = true;
+                    return false;
+                }
+            }
+            true
+        });
+        overlaps
+    }
+
     /// Programs the GV100 hardware PCIe P2P Mailbox (`NV50_P2P` `_nv049876rm` ->
     /// `kbusCreateP2PMappingForMailbox` `_nv039348rm` -> `_nv039581rm` ->
     /// `_nv018646rm` / `_nv018649rm` / `_nv039666rm`) between `gpu_a` and `gpu_b`.
@@ -951,6 +988,21 @@ pub trait Engine {
     /// capable of verifying GPU address-space liveness (false for `NoEngine`).
     fn has_engine(&self) -> bool {
         true
+    }
+
+    /// Binds a display `NV01_CONTEXT_DMA` (`0x0002`) onto a display channel / NvDisplay
+    /// object (`NV_ESC_RM_BIND_CONTEXT_DMA`, `0x59`) in the GPU's hardware display runtime.
+    ///
+    /// Defaults to `status::NOT_SUPPORTED` when no display-bind writer is active for `gpu`
+    /// so RMAPI never reports `OK` without completing the hardware bind.
+    fn bind_display_context_dma(
+        &mut self,
+        _gpu: u32,
+        _client: u32,
+        _channel: u32,
+        _ctx_dma: u32,
+    ) -> NvStatus {
+        status::NOT_SUPPORTED
     }
 }
 
@@ -1315,6 +1367,9 @@ pub struct Channel {
     /// Handle of the RM-allocated 0xa06c group when the channel's parent was a Device
     /// (`bAllocatedByRm`); 0 when the caller supplied a group.
     pub rm_group: u32,
+    /// Hardware TSG id of the owning group, preserved across `retire_pending` so
+    /// method buffers stay mapped until deferred channel retirement completes.
+    pub group_id: u32,
     /// Teardown could not yet confirm runlist removal because an earlier runlist submission was
     /// still pending; `unbind` and `instance_free` are deferred until recovery completes both.
     pub retire_pending: bool,
@@ -1635,6 +1690,11 @@ impl<A: RmAlloc> Table<A> {
                     .iter()
                     .flatten()
                     .any(|group| group.gpu == gpu && group.id == *id)
+                && !self
+                    .channels
+                    .iter()
+                    .flatten()
+                    .any(|ch| ch.gpu == gpu && ch.retire_pending && ch.group_id == *id)
         })
     }
 
@@ -1772,7 +1832,17 @@ impl<A: RmAlloc> Table<A> {
             return;
         };
         let group = slot.take().expect("slot is live");
-        engine.method_buffers_free(group.gpu, group.id);
+        // Keep the group's fault method buffers mapped until every unretired
+        // member channel has confirmed retirement so CE_SHIM cannot fault or
+        // alias recycled BAR2 slots while a bound channel is still draining.
+        let has_unretired_member = self
+            .channels
+            .iter()
+            .flatten()
+            .any(|ch| ch.gpu == group.gpu && ch.retire_pending && ch.group_id == group.id);
+        if !has_unretired_member {
+            engine.method_buffers_free(group.gpu, group.id);
+        }
     }
 
     /// `kctxshareInitCommon_IMPL`: the subcontext id of a share with these flags.
@@ -2410,6 +2480,7 @@ impl<A: RmAlloc> Table<A> {
             enable_staged: false,
             flag_3b0,
             rm_group,
+            group_id: group.id,
             retire_pending: false,
         });
         if group.in_use && !flag_3b0 {
@@ -4498,8 +4569,8 @@ impl<A: RmAlloc> Table<A> {
             if ch.retire_pending && ch.gpu == gpu && ch.runlist == runlist {
                 if ch.bound {
                     if engine.unbind(ch.gpu, ch.id) != status::OK {
-                        // Keep the channel and its hardware slot reserved until CCSR unbind
-                        // succeeds.
+                        // Keep the channel, its group_id, and its BAR2 method buffers
+                        // reserved until CCSR unbind succeeds.
                         continue;
                     }
                     if let Some(slot) = self.channels[idx].as_mut() {
@@ -4507,6 +4578,20 @@ impl<A: RmAlloc> Table<A> {
                     }
                 }
                 self.free_channel_instance(engine, idx, &ch);
+                let gid = ch.group_id;
+                let group_still_owned = self
+                    .groups
+                    .iter()
+                    .flatten()
+                    .any(|g| g.gpu == ch.gpu && g.id == gid)
+                    || self
+                        .channels
+                        .iter()
+                        .flatten()
+                        .any(|other| other.gpu == ch.gpu && other.group_id == gid);
+                if !group_still_owned {
+                    engine.method_buffers_free(ch.gpu, gid);
+                }
                 if ch.userd_aperture == Aperture::Video
                     || (ch.userd_aperture == Aperture::SystemCoherent && ch.userd_pages != 0)
                 {
@@ -5363,6 +5448,7 @@ mod unit_tests {
                 physical: 0,
                 gpu: 0,
                 group: shared_group_handle,
+                group_id: 0,
                 share: 0,
                 space: 0,
                 veid: 0,
@@ -5726,6 +5812,7 @@ mod unit_tests {
             physical: 0,
             gpu: 0,
             group,
+            group_id: 0,
             share: 0,
             space: 0,
             veid: 0,
@@ -5943,6 +6030,7 @@ mod unit_tests {
             physical: 0,
             gpu: 0,
             group,
+            group_id: 0,
             share: 0,
             space: 0,
             veid: 0,
@@ -6175,6 +6263,7 @@ mod unit_tests {
                 physical: 0,
                 gpu: 0,
                 group,
+                group_id: 0,
                 share: 0,
                 space: 0,
                 veid: 0,
@@ -6422,6 +6511,7 @@ mod unit_tests {
             physical: 0xc572_0001,
             gpu: 0,
             group,
+            group_id: 0,
             share: 0,
             space: 0,
             veid: 0,
@@ -6499,6 +6589,7 @@ mod unit_tests {
             physical: 0xc572_0002,
             gpu: 0,
             group,
+            group_id: 0,
             share: 0,
             space: 0,
             veid: 0,
@@ -6804,6 +6895,7 @@ mod unit_tests {
                     gpu_cacheable: false,
                     kernel_mapped: false,
                     shared: false,
+                    pte_kind: 0,
                 },
             })
             .unwrap();
@@ -6834,6 +6926,7 @@ mod unit_tests {
             physical: 0xc572_0001,
             gpu: 0,
             group,
+            group_id: 0,
             share: 0,
             space: 0,
             veid: 0,
@@ -6876,6 +6969,7 @@ mod unit_tests {
             physical: 0xc572_0002,
             gpu: 0,
             group,
+            group_id: 0,
             share: 0,
             space: 0,
             veid: 0,
@@ -6992,6 +7086,7 @@ mod unit_tests {
                     physical: 0xc572_0000 | id,
                     gpu: 0,
                     group,
+                    group_id: 0,
                     share: 0,
                     space: 0,
                     veid: 0,

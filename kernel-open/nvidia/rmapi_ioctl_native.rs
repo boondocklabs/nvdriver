@@ -26,6 +26,8 @@ pub(crate) mod rmapi_device_state;
 pub(crate) mod rmapi_dmabuf;
 #[cfg(not(nv_rs_rmapi_edu))]
 pub(crate) mod rmapi_events;
+#[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+pub(crate) mod rmapi_bar1_dynamic;
 mod rmapi_external;
 pub(crate) mod rmapi_file;
 pub(crate) mod rmapi_globals;
@@ -105,6 +107,10 @@ struct GpuNode {
     pascal_userd_gpu: bool,
     userd_runtime_live: bool,
     userd_pm_lost: bool,
+    #[cfg(nv_rs_unified)]
+    dyn_bar1_live: bool,
+    #[cfg(nv_rs_unified)]
+    dyn_bar1_lost: bool,
     generation: u32,
     read32: Option<unsafe extern "C" fn(*mut c_void, u64, *mut u32) -> i32>,
     release: Option<unsafe extern "C" fn(*mut c_void)>,

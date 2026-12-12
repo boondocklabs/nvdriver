@@ -30,6 +30,7 @@ struct Extent {
 pub(super) struct Segment {
     pub(super) io_phys: u64,
     pub(super) io_bytes: u64,
+    end: u64,
 }
 
 #[repr(C)]
@@ -98,6 +99,10 @@ impl MappingFile {
             let node = gpu_node(gpu);
             if !(*node).live || (*node).gpu_id != gpu_id {
                 return Err(INVALID_ARGUMENT);
+            }
+            #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+            if super::rmapi_bar1_dynamic::occupied(file) {
+                return Err(STATE_IN_USE);
             }
             Ok(Self { _reference: reference, context, node })
         }
@@ -226,7 +231,7 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_map_video(
     })())
 }
 
-struct Scatter(*mut ScatterHeader);
+pub(super) struct Scatter(*mut ScatterHeader);
 
 impl Scatter {
     fn new(count: usize) -> Result<Self, u32> {
@@ -241,6 +246,14 @@ impl Scatter {
         }
         unsafe { raw.write(ScatterHeader { count: count as u32, pad: 0 }) };
         Ok(Self(raw))
+    }
+
+    pub(super) fn physical_at(&self, offset: u64) -> Option<u64> {
+        let segments = unsafe {
+            slice::from_raw_parts(self.0.add(1).cast::<Segment>(), (*self.0).count as usize)
+        };
+        let segment = segments.get(segments.partition_point(|segment| segment.end <= offset))?;
+        segment.io_phys.checked_add(offset.checked_sub(segment.end - segment.io_bytes)?)
     }
 
     fn write(&mut self, index: usize, segment: Segment) {
@@ -268,29 +281,7 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_map_video_scatter(
             return Err(INVALID_ARGUMENT);
         }
         let file = MappingFile::open(gpu_id, descriptor)?;
-        let mut scatter = Scatter::new(count)?;
-        let mut total = 0u64;
-        let mut first_address = 0;
-        for (index, extent) in slice::from_raw_parts(extents, count).iter().enumerate() {
-            let length = extent.last.checked_sub(extent.base)
-                .and_then(|distance| distance.checked_add(1))
-                .ok_or(INVALID_ARGUMENT)?;
-            let offset = bar1_base.checked_add(extent.base).ok_or(INVALID_ARGUMENT)?;
-            let end = offset.checked_add(length).ok_or(INVALID_ARGUMENT)?;
-            // Adjacent segments meet at page boundaries for remap_pfn_range.
-            if (index > 0 && offset & PAGE_MASK != 0)
-                || (index + 1 < count && end & PAGE_MASK != 0)
-            {
-                return Err(NOT_SUPPORTED);
-            }
-            let (aligned_offset, aligned_length) = page_window(offset, length)?;
-            total = total.checked_add(aligned_length).ok_or(INVALID_ARGUMENT)?;
-            let (phys, user) = file.validate(Bar::Video, aligned_offset, aligned_length, offset)?;
-            scatter.write(index, Segment { io_phys: phys, io_bytes: aligned_length });
-            if index == 0 {
-                first_address = user;
-            }
-        }
+        let (scatter, total, first_address) = build_bar1_scatter(&file, bar1_base, slice::from_raw_parts(extents, count))?;
         commit_mapping(|| nv_rs_file_map_insert_io_scatter(file.owner(), scatter.0.cast(), total, 3, 2))?;
         // The mapping ledger releases the segment array at file close.
         mem::forget(scatter);
@@ -298,6 +289,62 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_map_video_scatter(
         Ok(())
     })())
 }
+
+fn build_bar1_scatter(file: &MappingFile, bar1_base: u64, extents: &[Extent]) -> Result<(Scatter, u64, u64), u32> {
+    let count = extents.len();
+    let mut scatter = Scatter::new(count)?;
+    let mut total = 0u64;
+    let mut first_address = 0;
+    for (index, extent) in extents.iter().enumerate() {
+        let length = extent.last.checked_sub(extent.base)
+            .and_then(|distance| distance.checked_add(1))
+            .ok_or(INVALID_ARGUMENT)?;
+        let offset = bar1_base.checked_add(extent.base).ok_or(INVALID_ARGUMENT)?;
+        let end = offset.checked_add(length).ok_or(INVALID_ARGUMENT)?;
+        // Adjacent segments meet at page boundaries for remap_pfn_range.
+        if (index > 0 && offset & PAGE_MASK != 0)
+            || (index + 1 < count && end & PAGE_MASK != 0)
+        {
+            return Err(NOT_SUPPORTED);
+        }
+        let (aligned_offset, aligned_length) = page_window(offset, length)?;
+        total = total.checked_add(aligned_length).ok_or(INVALID_ARGUMENT)?;
+        let (phys, user) = file.validate(Bar::Video, aligned_offset, aligned_length, offset)?;
+        scatter.write(index, Segment { io_phys: phys, io_bytes: aligned_length, end: total });
+        if index == 0 {
+            first_address = user;
+        }
+    }
+    Ok((scatter, total, first_address))
+}
+
+#[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+pub(crate) fn map_dynamic_video(
+    gpu_id: u32, extents: &[Extent], read_only: bool, cookie: u64, descriptor: i32,
+) -> Result<u64, u32> {
+    use super::{rmapi_file::FileMapping, rmapi_system_view::AllocLock, rmapi_userd::UserdLock};
+
+    if cookie == 0 || !(1..=65536).contains(&extents.len()) {
+        return Err(INVALID_ARGUMENT);
+    }
+    let file = unsafe { MappingFile::open(gpu_id, descriptor) }?;
+    let userd = UserdLock::lock();
+    if unsafe { (*file.context).userd_file } {
+        return Err(STATE_IN_USE);
+    }
+    {
+        let _alloc = AllocLock::lock();
+        let mut existing = mem::MaybeUninit::<FileMapping>::uninit();
+        if unsafe { crate::rmapi_node::memory_os::nv_rs_file_map_get(file.owner(), existing.as_mut_ptr().cast()) } {
+            return Err(STATE_IN_USE);
+        }
+    }
+    drop(userd);
+    let (scatter, total, address) = build_bar1_scatter(&file, 0, extents)?;
+    unsafe { super::rmapi_bar1_dynamic::register(file.context, gpu_id, cookie, total, read_only, scatter) }?;
+    Ok(address)
+}
+
 
 fn kernel_phys(device: *mut b::pci_dev, bar: Bar, offset: u64, length: u64) -> Result<u64, u32> {
     let index = match bar {

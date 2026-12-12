@@ -54,6 +54,38 @@ static mut CAPS_OPS: bindings::file_operations = bindings::file_operations {
     ..unsafe { MaybeUninit::zeroed().assume_init() }
 };
 
+pub(crate) fn acquire_capability(minor: u32, descriptor: i32) -> Result<u64, u32> {
+    if minor != MIG_CONFIG && minor != MIG_MONITOR {
+        return Err(0x1f);
+    }
+    if unsafe { CAPS_DEVNO } == 0 {
+        return Err(0x56);
+    }
+    let fd = u32::try_from(descriptor).map_err(|_| 0x1bu32)?;
+    let file = unsafe { bindings::fget(fd) };
+    if file.is_null() {
+        return Err(0x1b);
+    }
+    unsafe {
+        let inode = (*file).f_inode;
+        if inode.is_null()
+            || !core::ptr::eq((*file).f_op, &raw const CAPS_OPS)
+            || ((*inode).i_rdev & ((1 << bindings::MINORBITS) - 1)) != minor
+        {
+            bindings::fput(file);
+            return Err(0x1b);
+        }
+    }
+    Ok(file.expose_provenance() as u64)
+}
+
+/// The token owns the file reference retained by acquire_capability.
+pub(crate) unsafe fn release_capability(token: u64) {
+    if token != 0 {
+        unsafe { bindings::fput(core::ptr::with_exposed_provenance_mut(token as usize)) };
+    }
+}
+
 fn register_caps() -> i32 {
     let mut devno = 0;
     let rc = unsafe {

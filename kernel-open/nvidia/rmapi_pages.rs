@@ -186,7 +186,7 @@ impl NewAllocation {
         self.initialized = self.initialized.wrapping_add(1);
     }
 
-    fn allocate(&mut self, count: usize, contiguous: bool) -> Result<(), u32> {
+    fn allocate(&mut self, count: usize, contiguous: bool, use_pool: bool) -> Result<(), u32> {
         if contiguous {
             let order = usize::BITS - count.wrapping_sub(1).leading_zeros();
             if order > b::MAX_PAGE_ORDER {
@@ -206,20 +206,44 @@ impl NewAllocation {
                 }
             }
         } else {
+            if use_pool {
+                while self.initialized < count {
+                    let limit = (count - self.initialized).min(32) as u32;
+                    let out = unsafe { self.pages().add(self.initialized) };
+                    let pooled = unsafe { pop_pooled_pages(out, limit) };
+                    self.initialized += pooled;
+                    if pooled != limit as usize {
+                        break;
+                    }
+                }
+            }
+            let mut max_order = b::MAX_PAGE_ORDER.min(9);
             while self.initialized < count {
-                let limit = (count - self.initialized).min(32);
-                let pages = unsafe { self.pages().add(self.initialized) };
-                let pooled = unsafe { pop_pooled_pages(pages, limit as u32) };
-                self.initialized = self.initialized.wrapping_add(pooled);
-                if pooled == limit {
-                    continue;
+                let remaining = count - self.initialized;
+                let mut order = (usize::BITS - 1 - remaining.leading_zeros()).min(max_order);
+                loop {
+                    if order < 4 { order = 0; }
+                    let flags = if order != 0 {
+                        b::GFP_NOWAIT | b::__GFP_ZERO | b::__GFP_NOWARN
+                    } else {
+                        ALLOC_FLAGS
+                    };
+                    let head = unsafe { b::alloc_pages_noprof(flags, order) };
+                    if !head.is_null() {
+                        if order != 0 {
+                            unsafe { b::split_page(head, order) };
+                        }
+                        for i in 0..1usize << order {
+                            self.push(unsafe { head.add(i) });
+                        }
+                        break;
+                    }
+                    if order == 0 {
+                        return Err(NO_MEMORY);
+                    }
+                    order -= 1;
+                    max_order = order;
                 }
-                // Allocate one fresh page before retrying a pool that may refill.
-                let page = unsafe { b::alloc_pages_noprof(ALLOC_FLAGS, 0) };
-                if page.is_null() {
-                    return Err(NO_MEMORY);
-                }
-                self.push(page);
             }
         }
         Ok(())
@@ -264,19 +288,20 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_alloc_pages(
         if page != PAGE_SIZE as u64 {
             return Err(NOT_SUPPORTED);
         }
+        let contiguous = contiguous && count > 1;
+        let use_pool = cache == 0 && !contiguous;
         let pool = nv_rs_sysmem_pool_len();
         {
             let _lock = AllocLock::lock();
             if !nv_rs_alloc_reg_can_admit(
-                count, false, true, pool, nv_rs_rmapi_total_max_pages(), nv_rs_rmapi_memory_max_pages(),
+                count, false, use_pool, pool, nv_rs_rmapi_total_max_pages(), nv_rs_rmapi_memory_max_pages(),
             ) {
                 return Err(NO_MEMORY);
             }
         }
         let pages = usize::try_from(count).map_err(|_| NO_MEMORY)?;
         let mut allocation = NewAllocation::new(pages)?;
-        let contiguous = contiguous && count > 1;
-        allocation.allocate(pages, contiguous)?;
+        allocation.allocate(pages, contiguous, use_pool)?;
         let raw = allocation.raw;
         (*raw).count = count;
         (*raw).cache = cache;

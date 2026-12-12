@@ -270,6 +270,82 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_mem_unpin_atomic(token: u64) {
     }
 }
 
+#[cfg(nv_rs_unified)]
+pub(crate) struct KmsPages {
+    pub(crate) pages: *mut *mut b::page,
+    pub(crate) count: u32,
+    pub(crate) token: u64,
+}
+
+#[cfg(nv_rs_unified)]
+pub(crate) fn acquire_kms_pages(token: u64, bytes: u64) -> Result<KmsPages, i32> {
+    if bytes == 0 || bytes % PAGE_SIZE != 0 {
+        return Err(-(b::EINVAL as i32));
+    }
+    let count = u32::try_from(bytes / PAGE_SIZE).map_err(|_| -(b::EINVAL as i32))?;
+    let lock = AllocLock::lock();
+    let allocation = lock.find(token).map_err(|_| -(b::ENOENT as i32))?;
+    unsafe {
+        if !(*allocation).external.is_null() || !(*allocation).coherent_cpu.is_null()
+            || (*allocation).kernel_uc || !(*allocation).writable
+        {
+            return Err(-(b::EOPNOTSUPP as i32));
+        }
+        if u64::from(count) > (*allocation).count {
+            return Err(-(b::EINVAL as i32));
+        }
+        if let Err(status) = atomic_range(token, 0, bytes) {
+            return Err(if status == NO_MEMORY { -(b::ENOMEM as i32) } else { -(b::EOPNOTSUPP as i32) });
+        }
+        if (*allocation).atomic_pin_count == u64::MAX || TOTAL_ATOMIC_PINS == u64::MAX {
+            return Err(-(b::ENOMEM as i32));
+        }
+        let size = (count as usize).checked_mul(core::mem::size_of::<*mut b::page>())
+            .ok_or(-(b::ENOMEM as i32))?;
+        let pages = b::__kvmalloc_node_noprof(
+            size, ptr::null_mut(), core::mem::align_of::<*mut b::page>(), b::GFP_KERNEL, b::NUMA_NO_NODE,
+        ).cast::<*mut b::page>();
+        if pages.is_null() {
+            return Err(-(b::ENOMEM as i32));
+        }
+        if !crate::rmapi_node::memory_os::nv_rs_alloc_reg_retain_ptr(allocation.cast()) {
+            b::kvfree(pages.cast());
+            return Err(-(b::ENOMEM as i32));
+        }
+        (*allocation).atomic_pin_count += 1;
+        TOTAL_ATOMIC_PINS += 1;
+        for i in 0..count as usize {
+            let page = page_at(allocation, i as u64);
+            crate::uvm_page_native::get_page_reference(page);
+            pages.add(i).write(page);
+        }
+        Ok(KmsPages { pages, count, token })
+    }
+}
+
+#[cfg(nv_rs_unified)]
+#[no_mangle]
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_release_kms_pages(token: u64) {
+    let mut charge = 0;
+    let (allocation, destroy) = {
+        let _lock = AllocLock::lock();
+        unsafe {
+            let allocation = nv_rs_alloc_reg_retain_any(token).cast::<Allocation>();
+            if allocation.is_null() { return; }
+            if (*allocation).atomic_pin_count != 0 {
+                (*allocation).atomic_pin_count -= 1;
+                TOTAL_ATOMIC_PINS = TOTAL_ATOMIC_PINS.saturating_sub(1);
+            }
+            let _ = nv_rs_alloc_reg_put_ptr(allocation.cast(), &mut charge);
+            let destroy = nv_rs_alloc_reg_put_ptr(allocation.cast(), &mut charge);
+            (allocation, destroy)
+        }
+    };
+    if destroy {
+        unsafe { super::rmapi_pins::nv_rs_rmapi_alloc_destroy(allocation, charge) };
+    }
+}
+
 unsafe fn compare_exchange<T>(token: u64, offset: u64, width: u64, expected: T, desired: T,
     out: *mut T, operation: impl FnOnce(*mut u8, T, T) -> T) -> u32 {
     if out.is_null() || offset & (width - 1) != 0 { return INVALID_ARGUMENT; }

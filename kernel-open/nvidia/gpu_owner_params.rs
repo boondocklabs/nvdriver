@@ -473,7 +473,10 @@ scalar!(P100_HBM_NDIV, nv_rs_p100_hbm_ndiv, "p100_hbm_ndiv", u32, "uint", param_
 
 scalar!(GA100_HBM_NDIV, nv_rs_ga100_hbm_ndiv, "ga100_hbm_ndiv", u32, "uint", param_ops_uint, 0, 0o644, "Opt-in GA100 (A100 / CMP 170HX) HBM2e PLL NDIV target (default 0=leave the device clock unchanged; requires unlocked PLM WRITE_L0; range 30..80 at 27MHz/step; restored on teardown, #170)");
 
-scalar!(V100_P0_GPC_NDIV, nv_rs_v100_p0_gpc_ndiv, "v100_p0_gpc_ndiv", u32, "uint", param_ops_uint, 190, 0o644, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (runtime-writable via sysfs; default 190=1425MHz w/ PMU VOLT V/F scaling, auto-caps to 172=1290MHz if VOLT HS scaling unavailable; 204=1530MHz; 0=boot 555MHz)");
+scalar!(V100_P0_GPC_NDIV, nv_rs_v100_p0_gpc_ndiv, "v100_p0_gpc_ndiv", u32, "uint", param_ops_uint, 511, 0o644, "Live GV100/V100 dynamic P0 GPC NDIV (511=auto from VBIOS, 0=boot clock)");
+scalar!(V100_PMU_VOLT, nv_rs_v100_pmu_volt, "v100_pmu_volt", bool, "bool", param_ops_bool, true, 0o444, "Enable GV100 PMU voltage selection from VBIOS tables");
+scalar!(IDLE_PCIE_GEN, nv_rs_idle_pcie_gen, "idle_pcie_gen", bool, "bool", param_ops_bool, false, 0o644, "Opt-in PCIe Gen1 downstep during low power and restore on wake");
+
 
 static mut V100_P0_VOLT_UV: u32 = 0;
 parameter!("v100_p0_volt_uv", 0o444, &raw const bindings::param_ops_uint,

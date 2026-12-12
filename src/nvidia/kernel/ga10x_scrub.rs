@@ -67,7 +67,7 @@ fn check(gpu: &Ga10xGpu, stage: &'static [u8], status: u32) -> Result<(), i32> {
 
 #[inline(never)]
 fn prepare(gpu: &mut Ga10xGpu) -> Result<(), i32> {
-    let engine = super::nv2080_to_rm_engine_type(COPY_ENGINE).ok_or(ga10x_gsp::EINVAL)?;
+    let engine = fw::nv2080_to_rm_engine_type(COPY_ENGINE).ok_or(ga10x_gsp::EINVAL)?;
     if !gpu.runlist_valid.get(engine).copied().unwrap_or(false) {
         return Err(ga10x_gsp::EINVAL);
     }
@@ -120,7 +120,7 @@ fn prepare(gpu: &mut Ga10xGpu) -> Result<(), i32> {
             status,
         )?;
     }
-    let (status, root) = vas_kernel_side(gpu, CLIENT, VAS, 0)?;
+    let (status, root) = vas_kernel_side(gpu, CLIENT, VAS, 0, 0)?;
     check(gpu, b"scrub: private page tables rejected\0", status)?;
     let vid = gpu.scrubber.vid;
     for (va, offset) in [(RING_VA, RING), (PUSH_VA, PUSH), (SEMAPHORE_VA, SEMAPHORE)] {
@@ -186,7 +186,7 @@ fn submit(gpu: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i32> {
 
 #[inline(never)]
 fn kick(gpu: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i32> {
-    let engine = super::nv2080_to_rm_engine_type(COPY_ENGINE).ok_or(ga10x_gsp::EINVAL)?;
+    let engine = fw::nv2080_to_rm_engine_type(COPY_ENGINE).ok_or(ga10x_gsp::EINVAL)?;
     let scrub = &mut gpu.scrubber;
     let seq = scrub.sequence.wrapping_add(1);
     let mut space = crate::ga10x_mem::params(256)?;

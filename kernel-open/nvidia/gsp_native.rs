@@ -599,31 +599,42 @@ pub unsafe extern "C" fn nv_rs_firmware_installed(name: *const u8) -> bool {
     found
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn nv_rs_ga10x_link_caps(
-    pci: *mut c_void, gpu: *mut u32, root: *mut u32,
-) {
+fn read_link_registers(dev: *mut bindings::pci_dev) -> (u32, u32) {
+    let (mut cap, mut control, mut status) = (0, 0, 0);
     unsafe {
-        if !gpu.is_null() { gpu.write(0); }
-        if !root.is_null() { root.write(0); }
+        bindings::pcie_capability_read_dword(dev, bindings::PCI_EXP_LNKCAP as i32, &mut cap);
+        let ok = bindings::pcie_capability_read_word(dev, bindings::PCI_EXP_LNKCTL as i32, &mut control) == 0
+            && bindings::pcie_capability_read_word(dev, bindings::PCI_EXP_LNKSTA as i32, &mut status) == 0;
+        (cap, if ok { u32::from(control) | (u32::from(status) << 16) } else { 0 })
+    }
+}
+
+/// The caller holds the GPU PCI lease live.
+pub(crate) unsafe fn read_link_caps(pci: *mut c_void) -> nv_rs_core::gpu::cpu_rm_info::LinkCaps {
+    use nv_rs_core::gpu::cpu_rm_info::LinkCaps;
+
+    let mut caps = LinkCaps { gpu: 0, root: 0, gpu_ctrl_status: 0, root_ctrl_status: 0 };
+    unsafe {
         let dev = pdev(pci);
-        if dev.is_null() || nv_rs_pci_is_removed(pci) { return; }
-        if !gpu.is_null() {
-            bindings::pcie_capability_read_dword(dev, bindings::PCI_EXP_LNKCAP as i32, gpu);
+        if dev.is_null() || nv_rs_pci_is_removed(pci) {
+            return caps;
         }
-        if root.is_null() { return; }
+        (caps.gpu, caps.gpu_ctrl_status) = read_link_registers(dev);
         let mut bus = (*dev).bus;
         while !bus.is_null() && !(*bus).parent.is_null() {
             let up = (*bus).self_;
-            if up.is_null() { break; }
+            if up.is_null() {
+                break;
+            }
             let kind = (u32::from((*up).pcie_flags_reg) & bindings::PCI_EXP_FLAGS_TYPE) >> 4;
             if (*up).pcie_cap != 0 && kind == bindings::PCI_EXP_TYPE_ROOT_PORT {
-                bindings::pcie_capability_read_dword(up, bindings::PCI_EXP_LNKCAP as i32, root);
-                return;
+                (caps.root, caps.root_ctrl_status) = read_link_registers(up);
+                break;
             }
             bus = (*up).bus;
         }
     }
+    caps
 }
 
 #[cfg(nv_rs_unified)]
@@ -726,11 +737,22 @@ mod radix3 {
         #[inline(never)]
         fn map_payload(&mut self, bytes: &[u8]) -> Result<(), i32> {
             for chunk in bytes.chunks(HOST_PAGE) {
-                let page = NonNull::new(unsafe { b::alloc_pages(b::GFP_KERNEL | b::__GFP_ZERO, 0) })
+                let flags = if chunk.len() == HOST_PAGE {
+                    b::GFP_KERNEL
+                } else {
+                    b::GFP_KERNEL | b::__GFP_ZERO
+                };
+                let page = NonNull::new(unsafe { b::alloc_pages(flags, 0) })
                     .ok_or(-(b::ENOMEM as i32))?;
                 let cpu = direct_address(page.as_ptr()).cast::<u8>();
-                for (index, byte) in chunk.iter().copied().enumerate() {
-                    unsafe { cpu.add(index).write_volatile(byte) };
+                let words = chunk.chunks_exact(size_of::<u64>());
+                let tail = words.remainder();
+                for (index, word) in words.enumerate() {
+                    let value = u64::from_ne_bytes(word.try_into().unwrap());
+                    unsafe { cpu.cast::<u64>().add(index).write_volatile(value) };
+                }
+                for (index, byte) in tail.iter().copied().enumerate() {
+                    unsafe { cpu.add(chunk.len() - tail.len() + index).write_volatile(byte) };
                 }
                 let dma = unsafe { b::dma_map_page_attrs(self.device.as_ptr(), page.as_ptr(), 0, HOST_PAGE, TO_DEVICE, 0) };
                 if dma == b::dma_addr_t::MAX {

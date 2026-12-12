@@ -110,6 +110,13 @@ unsafe fn bad_page_ref(page: *mut bindings::page) -> ! {
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_uvm_dma_page_get(cpu: *mut c_void) -> *mut c_void {
     let page = direct_page(cpu);
+    unsafe { get_page_reference(page) };
+    // The DMA mapping uses the exact page, even when the reference is on the head.
+    page.cast()
+}
+
+/// The caller owns a live reference to this page.
+pub(crate) unsafe fn get_page_reference(page: *mut bindings::page) {
     let head = unsafe { compound_head(page) };
     if let Some(refcount) = unsafe { folio_refcount(head) } {
         #[cfg(CONFIG_DEBUG_VM)]
@@ -128,8 +135,6 @@ pub(crate) unsafe extern "C" fn nv_rs_uvm_dma_page_get(cpu: *mut c_void) -> *mut
             }
         }
     }
-    // The DMA mapping uses the exact page, even when the reference is on the head.
-    page.cast()
 }
 
 #[no_mangle]

@@ -23,7 +23,7 @@ const EAGAIN: i32 = -(b::EAGAIN as i32);
 const SIGBUS: b::vm_fault_t = b::vm_fault_reason_VM_FAULT_SIGBUS;
 
 const PAGE_SIZE: usize = 1 << b::PAGE_SHIFT;
-const IO_FLAGS: b::vm_flags_t = b::VM_IO | b::VM_PFNMAP | b::VM_DONTEXPAND | b::VM_DONTDUMP;
+pub(super) const IO_FLAGS: b::vm_flags_t = b::VM_IO | b::VM_PFNMAP | b::VM_DONTEXPAND | b::VM_DONTDUMP;
 
 unsafe extern "C" {
     fn nv_rs_file_map_get(owner: u64, out: *mut FileMapping) -> bool;
@@ -35,7 +35,7 @@ fn lookup(_fault_lock: &UserdLock, owner: u64) -> Option<FileMapping> {
     unsafe { nv_rs_file_map_get(owner, mapping.as_mut_ptr().cast()).then(|| mapping.assume_init()) }
 }
 
-unsafe fn update_flags(
+pub(super) unsafe fn update_flags(
     vma: *mut b::vm_area_struct,
     clear: b::vm_flags_t,
     set: b::vm_flags_t,
@@ -72,7 +72,7 @@ fn with_cache_mode(prot: b::pgprot_t, cache: u32) -> b::pgprot_t {
     super::arm64_page_protection::with_memory_type(prot, attribute)
 }
 
-unsafe fn apply_protection(vma: *mut b::vm_area_struct, protection: u32, cache: u32) {
+pub(super) unsafe fn apply_protection(vma: *mut b::vm_area_struct, protection: u32, cache: u32) {
     unsafe {
         if protection & 2 == 0 {
             let flags = update_flags(vma, b::VM_WRITE | b::VM_MAYWRITE, 0);
@@ -191,6 +191,10 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_mmap(file: *mut b::file, vma: *mut b
         };
         let pages = size >> b::PAGE_SHIFT;
         let context = (*file).private_data.cast::<FileContext>();
+        #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+        if let Some(result) = super::rmapi_bar1_dynamic::mmap(file, vma, size) {
+            return result;
+        }
         let guard = UserdLock::lock();
         if (*context).userd_file {
             if !nv_rs_rmapi_userd_live_locked(context.cast()) {

@@ -210,6 +210,11 @@ unsafe fn publish(node: *mut GpuNode, minor: u32, registration: &Registration, g
         (*node).tensor_fp32_rate.store(0, Ordering::Relaxed);
         (*node).pascal_userd_gpu = matches!((gpu.boot0 >> 20) & 0x1ff, 0x130 | 0x134);
         (*node).userd_runtime_live = false;
+        #[cfg(nv_rs_unified)]
+        {
+            (*node).dyn_bar1_live = false;
+            (*node).dyn_bar1_lost = false;
+        }
         (*node).userd_pm_lost = false;
         (*node).live = true;
     }
@@ -397,6 +402,8 @@ impl Retiring {
 
     unsafe fn join_runtime(&self, device: *mut b::device) {
         super::rmapi_platform_mmap::revoke(self.minor, self.generation);
+        #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+        super::rmapi_bar1_dynamic::revoke_minor(self.minor, self.generation);
         unsafe {
             nv_rs_rmapi_revoke_gpu_userd(self.minor as i32, self.generation);
             let mut entry = mem::MaybeUninit::<b::wait_queue_entry>::uninit();
