@@ -8,6 +8,10 @@
 //! [`Pmgr`] keeps that order and stops at the first answer that is not status 0.
 
 use super::gp100_replay::{Request, Source, HEADER_BYTES, MAX_REQUEST};
+use super::{pascal_pmgr, pmu_pmgr};
+pub use super::pascal_pmgr::{
+    CHANNEL_AT, CHANNEL_POWER_AT, STATUS_HEADER_BYTES as STATUS_HEAD_BYTES, STATUS_MASK_AT,
+};
 
 /// The parameter: 0 off; bit 0 the SETs, PMGR_LOAD and the reading; the other bits are
 /// one experiment each (report 37 addendum), only with bit 0.
@@ -95,15 +99,15 @@ pub const LOAD: Request = built(137, 0x02, 0x14, 0, Source::Built, &[]);
 /// The power monitor status GET (class 0x28): its region holds the header of SET #8.
 pub const STATUS: Request = built(
     153,
-    0x00,
-    0x14,
-    96,
+    pmu_pmgr::FUNC_BOARDOBJ_GRP_CMD,
+    pascal_pmgr::STATUS_REQUEST_BYTES as u16,
+    pascal_pmgr::STATUS_SCRATCH_BYTES as u16,
     Source::Get {
         set: STATUS_SET,
-        offset: 0x3_8690,
-        size: 0xe20,
+        offset: pascal_pmgr::STATUS_SURFACE_OFFSET,
+        size: pascal_pmgr::STATUS_SURFACE_BYTES as u32,
     },
-    &[(0x10, 0x28), (0x11, 1)],
+    pascal_pmgr::STATUS_FIELDS,
 );
 /// The PMGR unload: unit 0x18 function 3, no body.
 pub const UNLOAD: Request = built(168, 0x03, 0x10, 0, Source::Built, &[]);
@@ -120,16 +124,8 @@ pub const THERM_OFF: Request = Request {
     ..built(167, 0x02, 0x14, 0, Source::Built, &[])
 };
 
-/// The GET region: the object mask at +8, channel k's status at +0x10 + 0x60 k: type byte at
-/// +0, power (mW) at +0x0c.
-pub const STATUS_MASK_AT: u32 = 8;
-pub const CHANNEL_AT: u32 = 0x10;
-pub const CHANNEL_POWER_AT: u32 = 0x0c;
-/// The bytes of an E32 group header the GET copies from SET #8 (type, 0xff, class, count, mask).
-pub const STATUS_HEAD_BYTES: usize = 12;
-
 /// The sanity window of a reading (mW); outside it power.draw is N/A.
-pub const MAX_BOARD_MW: u32 = 300_000;
+pub const MAX_BOARD_MW: u32 = <pascal_pmgr::Gp100 as pascal_pmgr::Monitor>::MAX_BOARD_MW;
 
 const fn built(
     stock: u8,
@@ -143,7 +139,7 @@ const fn built(
         stock,
         step: 3,
         pmgr: true,
-        unit: 0x18,
+        unit: pmu_pmgr::UNIT_PMGR,
         function,
         bytes,
         scratch,
@@ -175,7 +171,8 @@ pub fn build<'o>(request: &Request, out: &'o mut [u8; MAX_REQUEST]) -> &'o mut [
 /// the low byte) and its power. None when the firmware did not fill channel 0 or the value is
 /// outside 0..=`MAX_BOARD_MW`.
 pub fn board_mw(mask: u32, first: u32, power_mw: u32) -> Option<u32> {
-    (mask & 1 != 0 && first & 0xff != 0 && power_mw <= MAX_BOARD_MW).then_some(power_mw)
+    pascal_pmgr::BoardStatus { mask, channel_type: first, power_mw }
+        .board_mw::<pascal_pmgr::Gp100>()
 }
 
 /// Where the PMGR sequence is.

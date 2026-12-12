@@ -24,6 +24,7 @@ use nv_rs_core::gpu::{
     gp100_halt,
     gp100_pmgr::{self as pg, Pmgr},
     gp100_replay::{self, Image, Member, Request, Source},
+    pascal_pmgr::{self, Gp100},
     pmu_fbq,
 };
 
@@ -395,19 +396,18 @@ impl Rtos {
             return Ok(None);
         }
         let base = self.surface + u64::from(offset);
-        let mask = aperture.read(base + u64::from(pg::STATUS_MASK_AT))?;
-        let channel = base + u64::from(pg::CHANNEL_AT);
-        let first = aperture.read(channel)?;
-        let power = aperture.read(channel + u64::from(pg::CHANNEL_POWER_AT))?;
-        let reading = pg::board_mw(mask, first, power);
+        let status = pascal_pmgr::read_status::<Gp100, _>(|offset| {
+            aperture.read(base + u64::from(offset))
+        })?;
+        let reading = status.board_mw::<Gp100>();
         let kind = match reading {
             Some(_) => (NOTED_FIRST, log::FIRST),
             None => (NOTED_WINDOW, log::WINDOW),
         };
         if self.pmgr_noted & kind.0 == 0 {
             self.pmgr_noted |= kind.0;
-            note(self.pci, note::PMGR_READING, power);
-            log(self.pci, kind.1, power, mask, first);
+            note(self.pci, note::PMGR_READING, status.power_mw);
+            log(self.pci, kind.1, status.power_mw, status.mask, status.channel_type);
         }
         Ok(reading)
     }

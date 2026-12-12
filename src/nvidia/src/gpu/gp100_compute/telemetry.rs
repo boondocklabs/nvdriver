@@ -11,6 +11,7 @@ use crate::gpu::{
     gp100_operating_point as clocks, gp100_pmgr as power, gp100_replay as replay, gp100_rtos,
     gp107_acr::{AcrFirmware, StockLoad},
     gp107_pmu_init::{SURFACE_BYTES, SURFACE_VA},
+    pascal_pmgr::{self, Gp100},
     pmu_fbq::{self, Transport},
     pmu_irq_service as irq, pmu_level, pmu_reply,
     registers::RegisterIo,
@@ -469,13 +470,10 @@ impl Session {
                     port.member(&member)?;
                     power_request(&mut self.transport, &mut port, &power::STATUS, &mut request)?;
                     let base = l.surface + u64::from(member.offset);
-                    let mask = port.io.read_vram(base + u64::from(power::STATUS_MASK_AT))?;
-                    let channel = base + u64::from(power::CHANNEL_AT);
-                    let first = port.io.read_vram(channel)?;
-                    let mw = port
-                        .io
-                        .read_vram(channel + u64::from(power::CHANNEL_POWER_AT))?;
-                    let mw = power::board_mw(mask, first, mw).ok_or(-5)?;
+                    let status = pascal_pmgr::read_status::<Gp100, _>(|offset| {
+                        port.io.read_vram(base + u64::from(offset))
+                    })?;
+                    let mw = status.board_mw::<Gp100>().ok_or(-5)?;
                     port.io.note(0x7301, khz / 2);
                     port.io.note(0x7302, mw);
                     samples += 1;

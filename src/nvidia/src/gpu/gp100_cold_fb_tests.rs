@@ -118,6 +118,33 @@ fn all_groups_write_nvidias_values_in_its_order() {
 }
 
 #[test]
+fn cold_memory_gating_is_interleaved_with_validated_fbpa_setup() {
+    let mut card = Card::cold();
+    for entry in gp100_gating::TABLE {
+        if entry.read_at != 0 {
+            card.regs.insert(entry.read_at, entry.stock_read);
+        }
+    }
+    card.regs.insert(0x13c924, 0xbadf_5040);
+    assert_eq!(apply_with_memory_gating(&mut card).unwrap_err().register, 0x13c924);
+    assert!(card.writes.is_empty());
+    card.regs.insert(0x13c924, 0);
+    card.regs.insert(0x13cbe0, 0xbadf_1201);
+    card.regs.insert(0x13cbe4, 0xbadf_1201);
+    assert_eq!(apply_with_memory_gating(&mut card), Ok(7));
+    assert!(!card.reads.iter().any(|&r| matches!(r, 0x13cbe0 | 0x13cbe4)));
+    let addresses: Vec<u32> = card.writes.iter().map(|&(register, _)| register).collect();
+    assert_eq!(&addresses[8..14],
+        &[0x9a0474, 0x13c820, 0x13dc04, 0x13c920, 0x13cbe0, 0x9a0450]);
+    assert_eq!(&addresses[14..],
+        &[0x100d10, 0x100d30, 0x100d3c, 0x100d48, 0x100c98, 0x1facb0, 0x9a0000,
+          0x17e030, 0x17e040, 0x17e3e0, 0x17e3c8, 0x100d14, 0x100c9c, 0x1facb4,
+          0x17e050, 0x17e35c, 0x9a0280, 0x13c824, 0x13dc08, 0x13c924, 0x13cbe4,
+          0x9a0584, 0x10ecc0]);
+
+}
+
+#[test]
 fn ram_group_alone_is_nouveaus_tail() {
     let mut card = Card::cold();
     assert_eq!(apply(&mut card, GROUP_RAM), Ok(GROUP_RAM));

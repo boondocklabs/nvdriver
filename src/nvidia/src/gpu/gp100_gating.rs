@@ -297,6 +297,24 @@ pub const TABLE: &[Entry] = &[
     e(HOST, 0x1200a8, 0x00000000, 0x1200a8, 0x00000000, 0x00000000, 0x00000001, Kind::Second), // slcg_priring
 ];
 
+/// The two memory clock-gating phases in the cold stock trace.
+/// The crossbar BLCG words first appeared before FBPA +0x450. The
+/// remaining memory and FBPA writes followed it, before FBPA +0x584.
+pub(crate) fn cold_memory_entries(early_crossbar: bool) -> impl Iterator<Item = &'static Entry> {
+    TABLE.iter().filter(move |entry| {
+        entry.group & (GROUP_MEM | GROUP_FBPA) != 0
+            && matches!(entry.write, 0x13c820 | 0x13dc04 | 0x13c920 | 0x13cbe0) == early_crossbar
+    })
+}
+
+pub(crate) fn cold_memory_readbacks() -> impl Iterator<Item = &'static Entry> {
+    cold_memory_entries(true)
+        .chain(cold_memory_entries(false))
+        // The cold stock trace only writes the XBAR +0x3e0/+0x3e4 pair.
+        // Reads of those copies return PRI error 0xbadf1201 at this stage.
+        .filter(|entry| entry.read_at != 0 && !matches!(entry.read_at, 0x13cbe0 | 0x13cbe4))
+}
+
 /// Register access for [`apply`].
 pub trait GateIo {
     fn read32(&mut self, register: u32) -> Result<u32, i32>;

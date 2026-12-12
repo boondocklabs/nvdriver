@@ -34,6 +34,8 @@
 //! was seen to read there, and writes the broadcast address with the value NVIDIA's host wrote.
 //! All checks come before the first write: a refusal writes nothing.
 
+use super::gp100_gating;
+
 /// `gp100_cold_fb` bits.
 pub const GROUP_RAM: u32 = 1;
 pub const GROUP_450: u32 = 2;
@@ -237,7 +239,15 @@ fn read_fbpas<I: FbIo>(io: &mut I, word: u32) -> Result<u32, Refusal> {
     Ok(first)
 }
 
-fn run<I: FbIo>(io: &mut I, bits: u32) -> Result<u32, Refusal> {
+fn write<I: FbIo>(io: &mut I, register: u32, value: u32) -> Result<(), Refusal> {
+    io.write32(register, value).map_err(|errno| Refusal {
+        code: refusal::ACCESS,
+        register,
+        value: errno as u32,
+    })
+}
+
+fn run<I: FbIo>(io: &mut I, bits: u32, memory_gating: bool) -> Result<u32, Refusal> {
     if bits & !KNOWN_BITS != 0 {
         return Err(Refusal {
             code: refusal::UNKNOWN_BITS,
@@ -285,13 +295,34 @@ fn run<I: FbIo>(io: &mut I, bits: u32) -> Result<u32, Refusal> {
     if bits & READ_ONLY != 0 {
         return Ok(READ_ONLY);
     }
-    for write in plan(groups, w450, w474, w584).as_slice() {
-        io.write32(write.register, write.value)
-            .map_err(|errno| Refusal {
-                code: refusal::ACCESS,
-                register: write.register,
-                value: errno as u32,
-            })?;
+    if memory_gating {
+        for entry in gp100_gating::cold_memory_readbacks() {
+            let value = read(io, entry.read_at)?;
+            if !gp100_gating::accepted_before(entry, value) {
+                return Err(Refusal {
+                    code: refusal::UNEXPECTED,
+                    register: entry.read_at,
+                    value,
+                });
+            }
+        }
+    }
+    for command in plan(groups, w450, w474, w584).as_slice() {
+        let fbpa_word = command.register.checked_sub(FBPA_BROADCAST);
+        if memory_gating && matches!(fbpa_word, Some(W450 | W584)) {
+            let early_crossbar = fbpa_word == Some(W450);
+            for entry in gp100_gating::cold_memory_entries(early_crossbar) {
+                write(io, entry.write, entry.value)?;
+            }
+        }
+        write(io, command.register, command.value)?;
+    }
+    if memory_gating {
+        let mut mismatches = 0;
+        for entry in gp100_gating::cold_memory_readbacks() {
+            mismatches += u32::from(read(io, entry.read_at)? != entry.stock_read);
+        }
+        io.note(gp100_gating::note::MISMATCHES, mismatches);
     }
     let a584 = read(io, FBPA_BASE + W584)?;
     let a450 = read(io, FBPA_BASE + W450)?;
@@ -308,7 +339,17 @@ pub fn apply<I: FbIo>(io: &mut I, bits: u32) -> Result<u32, Refusal> {
     if bits == 0 {
         return Ok(0);
     }
-    let result = run(io, bits);
+    apply_and_note(io, bits, false)
+}
+
+/// Apply all cold FBPA groups with the stock memory clock-gating writes
+/// interleaved between them. Call only after this driver completes cold POST.
+pub fn apply_with_memory_gating<I: FbIo>(io: &mut I) -> Result<u32, Refusal> {
+    apply_and_note(io, GROUP_388 | GROUP_450 | GROUP_RAM, true)
+}
+
+fn apply_and_note<I: FbIo>(io: &mut I, bits: u32, memory_gating: bool) -> Result<u32, Refusal> {
+    let result = run(io, bits, memory_gating);
     match result {
         Ok(done) => io.note(note::RESULT, done),
         Err(refusal) => {

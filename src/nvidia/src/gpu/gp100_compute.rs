@@ -14,6 +14,7 @@ use super::{
 };
 
 mod telemetry;
+mod copy;
 pub use telemetry::Firmware as TelemetryFirmware;
 
 const PMU: u32 = 0x10a000;
@@ -23,6 +24,7 @@ const WPR_INDEX: u32 = 0x100cd4;
 const FECS: u32 = 0x409000;
 const GPCCS: u32 = 0x41a000;
 const PAGE: u64 = 4096;
+const COHERENT_SYSTEM_PTE: u64 = (2 << 1) | (1 << 3);
 const CODE_VA: u64 = 0x10000;
 
 pub trait Io: RegisterAccess<Error = i32> {
@@ -478,7 +480,7 @@ impl Layout {
             mmu_write,
             mmu_read,
             userd,
-            end: userd + USERD_BYTES + EXTRA_TABLES * PAGE,
+            end: userd + USERD_BYTES + EXTRA_TABLES * PAGE + copy::SCRATCH_BYTES,
         }
     }
 }
@@ -522,10 +524,10 @@ fn flush(io: &mut impl Io) -> Result<(), i32> {
     wait_register(io, 0x70000, |v| v & 2 == 0)
 }
 
-fn submit(io: &mut impl Io, layout: &Layout, id: u32, entries: u16) -> Result<(), i32> {
+fn submit(io: &mut impl Io, runlist: u64, id: u32, entries: u16) -> Result<(), i32> {
     wait_register(io, 0x2284 + id * 8, |v| v & 0x100000 == 0)?;
     flush(io)?;
-    for op in fifo::encode_runlist_submit_mmio((layout.runlist >> 12) as u32, 0, entries, id) {
+    for op in fifo::encode_runlist_submit_mmio((runlist >> 12) as u32, 0, entries, id) {
         match op {
             MmioOp::Write32 { reg, val } => io.write_reg(reg, val)?,
             MmioOp::Poll32 { reg, mask, expect } => wait_register(io, reg, |v| v & mask == expect)?,
@@ -535,7 +537,7 @@ fn submit(io: &mut impl Io, layout: &Layout, id: u32, entries: u16) -> Result<()
     Ok(())
 }
 
-fn publish(io: &mut impl Io, l: &Layout, id: u32, chid: u32, instance: u64) -> Result<(), i32> {
+fn publish(io: &mut impl Io, runlist: u64, id: u32, chid: u32, instance: u64) -> Result<(), i32> {
     let control = 0x800000 + chid * 8;
     let entry = fifo::encode_pascal_runlist_channel([
         0,
@@ -544,26 +546,26 @@ fn publish(io: &mut impl Io, l: &Layout, id: u32, chid: u32, instance: u64) -> R
         (instance >> 32) as u32,
     ])
     .ok_or(-22)?;
-    io.write_vram(l.runlist + 8, entry[0])?;
-    io.write_vram(l.runlist + 12, entry[1])?;
+    io.write_vram(runlist + 8, entry[0])?;
+    io.write_vram(runlist + 12, entry[1])?;
     masked_write(io, 0x2630, 1 << id, 0)?;
     io.read_reg(0x2630)?;
     io.write_reg(control, inst_block_word_vidmem(instance))?;
     masked_write(io, control + 4, 0x400, 0x400)?;
-    submit(io, l, id, 2)?;
+    submit(io, runlist, id, 2)?;
     if io.read_reg(0x2284 + id * 8)? & 0xffff != 2 {
         return Err(-5);
     }
     Ok(())
 }
 
-fn detach(io: &mut impl Io, l: &Layout, id: u32, chid: u32) -> Result<(), i32> {
+fn detach(io: &mut impl Io, runlist: u64, id: u32, chid: u32) -> Result<(), i32> {
     let control = 0x800000 + chid * 8;
     if io.read_reg(control)? & 0x80000000 != 0 {
         masked_write(io, control + 4, 0x800, 0x800)?;
         io.write_reg(0x2634, 0x01000000 | chid)?;
         wait_register(io, 0x2634, |v| v & 0x100000 == 0)?;
-        submit(io, l, id, 0)?;
+        submit(io, runlist, id, 0)?;
         io.write_reg(control, 0)?;
     }
     if io.read_reg(control)? != 0 || io.read_reg(0x2284 + id * 8)? & 0x0010ffff != 0 {
@@ -657,7 +659,7 @@ fn run_smoke<I: Io>(
     if clone_offset + main as u64 > RING {
         return Err(-22);
     }
-    detach(io, l, id, chid)?;
+    detach(io, l.runlist, id, chid)?;
     for offset in (0..main as u64).step_by(4) {
         let value = io.read_vram(l.data + PREFIX + offset)?;
         io.write_vram(l.data + clone_offset + offset, value)?;
@@ -767,7 +769,7 @@ fn run_smoke<I: Io>(
     let userd = l.userd + u64::from(chid) * 0x200;
     io.write_vram(userd + 0x8c, 1)?;
     io.note(0x10, chid);
-    publish(io, l, id, chid, instance)?;
+    publish(io, l.runlist, id, chid, instance)?;
     io.note(0x11, 0);
     if load {
         let start = io.monotonic_ns();
@@ -857,6 +859,7 @@ pub struct ResidentChannel<'a> {
     put: u32,
     tables: u64,
     pmu: Option<LivePower<'a>>,
+    copy: &'a mut Option<copy::Channel>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -891,13 +894,38 @@ impl ResidentChannel<'_> {
     pub const LOCAL_BYTES_PER_SM: u32 = LOCAL_PER_SM as u32;
 
     /// Map a disjoint, contiguous HBM range into the existing GP100 VMM.
-    /// The caller must own the physical range for the lifetime of this channel.
+    /// Complete aligned 2 MiB spans use direct PDEs. Any partial or unaligned
+    /// span uses 4 KiB PTEs. The caller owns the range for the channel lifetime.
     pub fn map_vram(
         &mut self,
         io: &mut impl Io,
         va: u64,
         physical: u64,
         bytes: u64,
+    ) -> Result<(), i32> {
+        self.map_pages(io, va, physical, bytes, 0)
+    }
+
+    /// Map private coherent DMA pages into the GP100 address space.
+    /// The caller keeps the IOMMU mapping and backing pages pinned until the
+    /// graphics channel is quiesced and its address space retired.
+    pub fn map_descriptor_pages(
+        &mut self,
+        io: &mut impl Io,
+        va: u64,
+        iova: u64,
+        bytes: u64,
+    ) -> Result<(), i32> {
+        self.map_pages(io, va, iova, bytes, COHERENT_SYSTEM_PTE)
+    }
+
+    fn map_pages(
+        &mut self,
+        io: &mut impl Io,
+        va: u64,
+        physical: u64,
+        bytes: u64,
+        aperture: u64,
     ) -> Result<(), i32> {
         const LEAF_BYTES: u64 = 2 << 20;
         if va < GRAPHICS_VA + MAPPED
@@ -911,30 +939,50 @@ impl ResidentChannel<'_> {
             return Err(-22);
         }
         let leaves = bytes.div_ceil(LEAF_BYTES);
-        if self.tables + leaves > EXTRA_TABLES {
+        let direct_leaves = if aperture == 0 && physical.is_multiple_of(LEAF_BYTES) {
+            bytes / LEAF_BYTES
+        } else {
+            0
+        };
+        let small_leaves = leaves - direct_leaves;
+        if self.tables + small_leaves > EXTRA_TABLES {
             return Err(-28);
         }
+        let directory = self.layout.instance + 4 * PAGE + (va / LEAF_BYTES) * 16;
         for leaf in 0..leaves {
-            let slot = self.layout.instance + 4 * PAGE + (va / LEAF_BYTES + leaf) * 16;
-            if io.read_vram(slot)? != 0 || io.read_vram(slot + 8)? != 0 {
-                return Err(-16);
+            let slot = directory + leaf * 16;
+            for offset in [0, 4, 8, 12] {
+                if io.read_vram(slot + offset)? != 0 {
+                    return Err(-16);
+                }
             }
         }
         let table_base = self.layout.userd + USERD_BYTES + self.tables * PAGE;
+        // Reserve the small tables before publishing directory entries. The
+        // channel teardown keeps them owned even if setup fails partway.
+        self.tables += small_leaves;
         for leaf in 0..leaves {
-            let table = table_base + leaf * PAGE;
-            let slot = self.layout.instance + 4 * PAGE + (va / LEAF_BYTES + leaf) * 16 + 8;
+            let slot = directory + leaf * 16;
+            let physical = physical + leaf * LEAF_BYTES;
+            if leaf < direct_leaves {
+                // A valid PDE0 big entry maps the whole 2 MiB span.
+                let pte = (physical >> 4) | 1;
+                io.write_vram(slot + 4, (pte >> 32) as u32)?;
+                io.write_vram(slot, pte as u32)?;
+                continue;
+            }
+            let table = table_base + (leaf - direct_leaves) * PAGE;
             let pointer = (table >> 4) | 2;
-            for offset in (0..(bytes - leaf * LEAF_BYTES).min(LEAF_BYTES)).step_by(PAGE as usize) {
-                let pte = ((physical + leaf * LEAF_BYTES + offset) >> 4) | 1;
+            let span = (bytes - leaf * LEAF_BYTES).min(LEAF_BYTES);
+            for offset in (0..span).step_by(PAGE as usize) {
+                let pte = ((physical + offset) >> 4) | 1 | aperture;
                 let address = table + offset / PAGE * 8;
                 io.write_vram(address, pte as u32)?;
                 io.write_vram(address + 4, (pte >> 32) as u32)?;
             }
-            io.write_vram(slot, pointer as u32)?;
-            io.write_vram(slot + 4, (pointer >> 32) as u32)?;
+            io.write_vram(slot + 12, (pointer >> 32) as u32)?;
+            io.write_vram(slot + 8, pointer as u32)?;
         }
-        self.tables += leaves;
         flush(io)?;
         invalidate_context_table(io, self.layout.instance + PAGE, false)
     }
@@ -1194,6 +1242,7 @@ fn probe_inner<I: Io>(
     }
     let mut acr_started = false;
     let mut channel = false;
+    let mut copy_channel = None;
     let mut pmu = None;
     let result = (|| {
         io.note(1, id);
@@ -1234,7 +1283,7 @@ fn probe_inner<I: Io>(
         io.read_reg(PMC_ENABLE)?;
         prepare_graphics(io, &l, chid, work)?;
         channel = true;
-        publish(io, &l, id, chid, l.instance)?;
+        publish(io, l.runlist, id, chid, l.instance)?;
         io.note(3, 0);
         pascal_gr_init::initialize(io, firmware.noncontext, &Profile, -22)?;
         io.note(4, 0);
@@ -1316,6 +1365,7 @@ fn probe_inner<I: Io>(
                         chid,
                         put: 1,
                         tables: 0,
+                        copy: &mut copy_channel,
                         pmu: Some(LivePower {
                             session,
                             idle: &cooldown,
@@ -1329,7 +1379,8 @@ fn probe_inner<I: Io>(
             })();
             // Quiesce the channel before lowering its operating point, even
             // if the service returned with a failed replay.
-            detach(io, &l, id, chid)?;
+            copy::stop(io, &mut copy_channel)?;
+            detach(io, l.runlist, id, chid)?;
             channel = false;
             if output.is_err() {
                 masked_write(io, PMC_ENABLE, 1 << 12, 0)?;
@@ -1356,6 +1407,7 @@ fn probe_inner<I: Io>(
                     chid,
                     put: 1,
                     tables: 0,
+                    copy: &mut copy_channel,
                     pmu: None,
                 },
             )?;
@@ -1364,8 +1416,9 @@ fn probe_inner<I: Io>(
     })();
     // Detach queues and stop GR before restoring the backing pages.
     io.note(8, result.unwrap_or_else(|e| e as u32));
+    copy::stop(io, &mut copy_channel)?;
     if channel {
-        detach(io, &l, id, chid)?;
+        detach(io, l.runlist, id, chid)?;
     }
     masked_write(io, PMC_ENABLE, 1 << 12, 0)?;
     io.read_reg(PMC_ENABLE)?;
