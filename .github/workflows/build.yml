@@ -1,12 +1,11 @@
 name: Build gate
 
-# Portable build/test gate for PRs and master. The repository ships no build or
-# test CI today; everything here runs on stock GitHub-hosted Ubuntu runners,
-# without a GPU and without the proprietary analysis artefacts.
+# Portable build/test gate for PRs, master and pure-rust. Everything runs on
+# GitHub-hosted Ubuntu runners without a GPU or proprietary analysis artefacts.
 # The gate runs `make check`, `make modules` and the offline python tests, not tools/validate_all.sh.
 #
 # The gate runs on every pull request (opened, synchronize, reopened), on pushes
-# to master and on manual dispatch; there is no label or other condition on any
+# to master or pure-rust and on manual dispatch; there is no label or other condition on any
 # job. The check meant to be marked "required" in branch protection is
 # `build-gate`: an aggregate job that always runs and fails unless every other
 # job succeeded (a skipped or cancelled job counts as a failure). Require only
@@ -15,7 +14,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
   push:
-    branches: [master]
+    branches: [master, pure-rust]
   workflow_dispatch:
 
 permissions:

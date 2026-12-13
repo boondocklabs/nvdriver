@@ -2,6 +2,18 @@
 
 This fork of [nvdriver](https://github.com/nvdriver/nvdriver) replaces the main driver's C shim with a unified, kernel-built Rust module (`nvidia_rs.ko`). The Rust driver core and its kernel adapters compile together, so internal calls can use Rust types and direct calls instead of an `extern "C"` boundary between them. This reduces glue code, simplifies ownership and error handling across the former boundary, and makes the main module easier to build, review, and optimize. Compatibility interfaces required by the Linux kernel and NVIDIA userspace remain.
 
+## Validation status of this fork
+
+The upstream README below includes results from other revisions and hardware.
+Those results do not establish support on the head of `pure-rust`.
+
+| Area | Evidence on this fork |
+| --- | --- |
+| Offline build and tests | The [Build gate](../../actions/workflows/build.yml?query=branch%3Apure-rust) checks Rust, offline fixtures and Linux module builds on GitHub-hosted runners. It does not load the driver on a GPU. |
+| RTX 2060 (Turing), CUDA | [CUDA workloads passed in Debian 13 VFIO guests](reports/rtx2060-pure-rust-bench-2026-12-08.md) on fork revision `3cc45dae` with kernel `7.3.4+deb13-amd64-rust100`. |
+| RTX 2060, physical HDMI | The VFIO CUDA results do not verify HDMI. Physical output on the RTX 2060 remains unverified for this fork. |
+| Tesla P100 (Pascal GP100) | The new dedicated copy channel and shared Pascal power parsing are bring-up work. Captured-data fixtures are not a hardware validation of the new copy path. |
+
 ### Initial RTX 2060 CUDA comparison
 
 The same CUDA microbenchmark binaries ran on one RTX 2060 (TU106) in disposable Debian 13 VFIO guests using kernel `7.3.4+deb13-amd64-rust100`. Each column shows the two guest results, in run order; lower is better for every metric. The middle column is the original nvdriver C-shim build, while the first is NVIDIA's proprietary `580.178.04` driver.
