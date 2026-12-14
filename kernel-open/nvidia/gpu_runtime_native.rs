@@ -7,6 +7,7 @@ use core::sync::atomic::AtomicI32;
 
 const ENOSPC: i32 = -(bindings::ENOSPC as i32);
 const ENOSYS: i32 = -(bindings::ENOSYS as i32);
+const EINPROGRESS: i32 = -(bindings::EINPROGRESS as i32);
 const ETIMEDOUT: i32 = -(bindings::ETIMEDOUT as i32);
 
 #[repr(u32)]
@@ -372,9 +373,11 @@ pub(crate) unsafe extern "C" fn nv_rs_runtime_request_gr_reset(pci: *mut c_void)
             .gr_state
             .compare_exchange(Pending as u32, Idle as u32, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
-            || !wait_done()
         {
             return ETIMEDOUT;
+        }
+        if !wait_done() {
+            return EINPROGRESS;
         }
     }
     runtime.with_gr_publication(|| runtime.gr_rc.load(Ordering::Relaxed))

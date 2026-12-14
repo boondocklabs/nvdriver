@@ -240,6 +240,8 @@ fn rusd_work_ptr() -> *mut b::delayed_work {
 /// Called before publishing the RMAPI node and registering GPU interrupts.
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_rmapi_events_init() {
+    #[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
+    super::rmapi_pgraph_rc::init();
     #[cfg(all(nv_rs_unified, not(CONFIG_PREEMPT_RT)))]
     completion_irq::init();
     RUSD_STOPPING.store(false, Ordering::Release);
@@ -280,6 +282,8 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_events_init() {
 /// Called after GPU teardown, once IRQ threads can no longer enqueue this work.
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_rmapi_events_stop() {
+    #[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
+    super::rmapi_pgraph_rc::stop();
     RUSD_STOPPING.store(true, Ordering::Release);
     unsafe { b::cancel_delayed_work_sync(rusd_work_ptr()) };
     unsafe { b::cancel_delayed_work_sync(work_ptr()) };

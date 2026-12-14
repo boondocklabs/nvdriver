@@ -837,3 +837,15 @@ pub(crate) extern "C" fn nv_rs_hwmon_set_limits(gpu_id: u32, power_cap_mw: u32, 
     }
     unsafe { nv_rs_hwmon_update_sample(gpu_id, &sample) };
 }
+
+
+/// Clear a stale live reading and invalidate polls that raced the change.
+pub(crate) fn invalidate_mem_clock(gpu: u32) {
+    with_gpu(gpu, |current| {
+        let metric = Metric::MemClock;
+        current.valid &= !metric.bit();
+        current.values[metric as usize] = 0;
+        let publication = &mut current.publications[metric as usize];
+        *publication = publication.wrapping_add(1);
+    });
+}

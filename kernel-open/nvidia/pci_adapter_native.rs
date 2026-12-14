@@ -1415,3 +1415,31 @@ pub(crate) unsafe fn host_irq_locks(raw: *mut c_void) -> u32 {
         | (held(&pci.context_irq) << 2)
         | (held(&pci.pmu_dmem_irq) << 3)
 }
+
+/// The PCI ROM resource's boot VGA shadow flag.
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn rom_shadowed(dev: *mut bindings::pci_dev) -> bool {
+    const ROM_RESOURCE: usize = 6;
+    const ROM_SHADOW: usize = 1 << 1;
+    unsafe { (*dev).resource[ROM_RESOURCE].flags & ROM_SHADOW != 0 }
+}
+
+/// Size of a firmware framebuffer declared as a child of the video or instance BAR.
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn firmware_console_size(dev: *mut bindings::pci_dev) -> u64 {
+    for (bar, displacement) in [(GpuBar::Video, 0), (GpuBar::Instance, 0x100_0000)] {
+        let resource = unsafe { &(*dev).resource[bar.resource_index(dev)] };
+        let Some(child) = (unsafe { resource.child.as_ref() }) else { continue };
+        if child.name.is_null() || resource.start.checked_add(displacement) != Some(child.start)
+            || child.end < child.start
+        {
+            continue;
+        }
+        let name = unsafe { core::ffi::CStr::from_ptr(child.name.cast()) };
+        let name = name.to_bytes();
+        if name.len() > 2 && name[name.len() - 2..].eq_ignore_ascii_case(b"fb") {
+            return child.end - child.start + 1;
+        }
+    }
+    0
+}

@@ -160,14 +160,44 @@ pub unsafe extern "C" fn nv_rs_uvm_write64_for_dev(
     offset: u32,
     value: u64,
 ) {
-    if cpu.is_null() || offset as usize > PAGE_SIZE - core::mem::size_of::<u64>() { return }
-    if !dev.is_null() && !coherent {
-        unsafe { bindings::__dma_sync_single_for_cpu(dev.cast(), dma + offset as u64, 8, TO_DEVICE) };
+    unsafe { store_page_batch(dev, cpu, dma, coherent, offset, 1, |_| value) };
+}
+
+/// Publish a bounded batch in a single streaming DMA synchronization.
+pub(crate) unsafe fn store_page_batch(
+    dev: *mut c_void,
+    cpu: *mut c_void,
+    dma: u64,
+    coherent: bool,
+    offset: u32,
+    count: usize,
+    value: impl Fn(usize) -> u64,
+) {
+    let offset = offset as usize;
+    if cpu.is_null() || offset % 8 != 0 || offset >= PAGE_SIZE || count > (PAGE_SIZE - offset) / 8 || count == 0 {
+        return;
     }
-    unsafe { nv_rs_uvm_write64(cpu, offset, value) };
-    if !dev.is_null() && !coherent {
-        unsafe { bindings::__dma_sync_single_for_device(dev.cast(), dma + offset as u64, 8, TO_DEVICE) };
+    let bytes = count * 8;
+    let streaming = !dev.is_null() && !coherent;
+    unsafe {
+        if streaming {
+            bindings::__dma_sync_single_for_cpu(dev.cast(), dma + offset as u64, bytes, TO_DEVICE);
+        }
+        bindings::smp_wmb();
+        let words = cpu.byte_add(offset).cast::<u64>();
+        for index in 0..count {
+            words.add(index).write_volatile(value(index));
+        }
+        bindings::smp_wmb();
+        if streaming {
+            bindings::__dma_sync_single_for_device(dev.cast(), dma + offset as u64, bytes, TO_DEVICE);
+        }
     }
+}
+
+/// Give the scheduler a chance to run between page-table retirement batches.
+pub(crate) fn reschedule() {
+    unsafe { bindings::schedule() };
 }
 
 /// Allocate a zeroed fault ring and transfer its optional device reference.
