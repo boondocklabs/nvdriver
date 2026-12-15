@@ -21,13 +21,14 @@ class GuestModuleBuildTests(unittest.TestCase):
         if with_src:
             (checkout / "tests/dma-mock").mkdir(parents=True)
             shutil.copyfile(
-                ROOT / "tests/dma-mock/page_table_oracle.c",
-                checkout / "tests/dma-mock/page_table_oracle.c",
+                ROOT / "tests/dma-mock/page_table_oracle_native.rs",
+                checkout / "tests/dma-mock/page_table_oracle_native.rs",
             )
             (checkout / "tests/vm").mkdir(parents=True)
             for item in (ROOT / "tests/vm").iterdir():
                 if item.is_file():
                     shutil.copyfile(item, checkout / "tests/vm" / item.name)
+            shutil.copyfile(ROOT / "tools/generate_page_table_oracle.py", checkout / "tools/generate_page_table_oracle.py")
             (checkout / "tools/prepare_kernel_archive.py").write_text("# stub\n", encoding="utf-8")
             (checkout / "tools/vm/verify_rust_guest.py").write_text("# stub\n", encoding="utf-8")
             for rel, body in (
@@ -123,6 +124,7 @@ class GuestModuleBuildTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertIn(f"-C {kernel} -j3 ", make_args_log.read_text(encoding="utf-8"))
 
+    @unittest.skipUnless(Path("/proc/self/fd").is_dir() and shutil.which("flock"), "requires Linux build locking")
     def test_incremental_receipts_skip_unchanged_and_invalidate_on_edits(self):
         with tempfile.TemporaryDirectory() as work:
             scratch = Path(work)
@@ -183,7 +185,20 @@ class GuestModuleBuildTests(unittest.TestCase):
                 'if [ "${1:-}" = "--version" ]; then echo "GNU objcopy (stub) 2.42"; exit 0; fi\n'
                 'exit 0\n',
             )
-            write_stub("python3", "exit 0\n")
+            py_args = scratch / "python3_args.log"
+            write_stub("python3", f'echo "$*" >> "{py_args}"\nexit 0\n')
+            for tool in ("ar", "nm", "llvm-ar-stub"):
+                write_stub(tool, f'if [ "${{1:-}}" = "--version" ]; then echo "{tool} (stub) 1.0"; fi\nexit 0\n')
+            # Like llvm-nm: the first line is the same for every release, the version follows it.
+            nm_ver_file = scratch / "llvm_nm_ver.txt"
+            nm_ver_file.write_text("  LLVM version 18.1.8\n", encoding="utf-8")
+            write_stub(
+                "llvm-nm-stub",
+                'if [ "${1:-}" = "--version" ]; then\n'
+                '    echo "llvm-nm, compatible with GNU nm"\n'
+                f'    cat "{nm_ver_file}"\n'
+                'fi\nexit 0\n',
+            )
             write_stub("make", "exit 0\n")
 
             env = dict(
@@ -193,6 +208,9 @@ class GuestModuleBuildTests(unittest.TestCase):
                 NV_RS_KBUILD_JOBS="2",
                 PATH=f"{bin_dir}:{os.environ['PATH']}",
             )
+            # The defaults are under test first: a developer's own AR or NM must not reach it.
+            env.pop("AR", None)
+            env.pop("NM", None)
 
             def run_once():
                 log_file.write_text("", encoding="utf-8")
@@ -200,28 +218,49 @@ class GuestModuleBuildTests(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
                 return [line for line in log_file.read_text(encoding="utf-8").splitlines() if line]
 
-            # 1. Cold build runs gcc, all 3 Rust stages, and ld.
+            # 1. Cold build builds the Rust RMAPI user test, all 3 Rust stages, and ld.
             self.assertEqual(
                 run_once(),
-                ["gcc", "rustc:nv_rs_abi", "rustc:nv_rs_core", "rustc:vm_rust_backing", "ld"],
+                ["rustc:", "rustc:nv_rs_abi", "rustc:nv_rs_core", "rustc:vm_rust_backing", "ld"],
             )
-            # 2. Unchanged warm rebuild skips all cached Rust stages (gcc always rebuilds rmapi_user_test).
-            self.assertEqual(run_once(), ["gcc"])
+            # The archive step gets the default ar and nm when AR and NM are not set.
+            def archive_tools():
+                calls = [
+                    line for line in py_args.read_text(encoding="utf-8").splitlines()
+                    if "prepare_kernel_archive.py" in line
+                ]
+                return calls[-1].split(" --ar ", 1)[1]
+
+            self.assertEqual(archive_tools(), "ar --nm nm")
+            # 2. Unchanged warm rebuild skips all cached Rust stages (the Rust RMAPI user test always rebuilds).
+            self.assertEqual(run_once(), ["rustc:"])
             # 3. Editing kernel-only Rust rebuilds only vm_rust_backing + ld.
             (checkout / "src/nvidia/kernel/lib.rs").write_text("// kernel v2\n", encoding="utf-8")
-            self.assertEqual(run_once(), ["gcc", "rustc:vm_rust_backing", "ld"])
+            self.assertEqual(run_once(), ["rustc:", "rustc:vm_rust_backing", "ld"])
             # 4. Editing ABI Rust invalidates all 3 Rust stages.
             (checkout / "src/common/abi/src/lib.rs").write_text("// abi v2\n", encoding="utf-8")
             self.assertEqual(
                 run_once(),
-                ["gcc", "rustc:nv_rs_abi", "rustc:nv_rs_core", "rustc:vm_rust_backing", "ld"],
+                ["rustc:", "rustc:nv_rs_abi", "rustc:nv_rs_core", "rustc:vm_rust_backing", "ld"],
             )
             # 5. Tampering with an output artifact invalidates its receipt.
             (external_target / "vm-module/rust_backing.o_binary").write_bytes(b"corrupt")
-            self.assertEqual(run_once(), ["gcc", "rustc:vm_rust_backing", "ld"])
+            self.assertEqual(run_once(), ["rustc:", "rustc:vm_rust_backing", "ld"])
             # 6. Upgrading ld invalidates rust_backing.o_binary even when sources are unchanged.
             ld_ver_file.write_text("GNU ld (stub) 2.43\n", encoding="utf-8")
-            self.assertEqual(run_once(), ["gcc", "rustc:vm_rust_backing", "ld"])
+            self.assertEqual(run_once(), ["rustc:", "rustc:vm_rust_backing", "ld"])
+            # 6b. AR and NM select the archive tools, and a different tool invalidates the receipt.
+            py_args.write_text("", encoding="utf-8")
+            env.update(AR="llvm-ar-stub", NM="llvm-nm-stub")
+            self.assertEqual(run_once(), ["rustc:", "rustc:vm_rust_backing", "ld"])
+            self.assertEqual(archive_tools(), "llvm-ar-stub --nm llvm-nm-stub")
+            self.assertEqual(run_once(), ["rustc:"])
+            # A new release of the selected nm behind the same first line invalidates the receipt.
+            nm_ver_file.write_text("  LLVM version 19.1.7\n", encoding="utf-8")
+            self.assertEqual(run_once(), ["rustc:", "rustc:vm_rust_backing", "ld"])
+            self.assertEqual(run_once(), ["rustc:"])
+            del env["AR"], env["NM"]
+            self.assertEqual(run_once(), ["rustc:", "rustc:vm_rust_backing", "ld"])
             # 7. Without flock, receipts are not reused (all Rust stages rebuild cleanly).
             no_flock_bin = scratch / "no_flock_bin"
             no_flock_bin.mkdir()
@@ -235,7 +274,7 @@ class GuestModuleBuildTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertEqual(
                 [line for line in log_file.read_text(encoding="utf-8").splitlines() if line],
-                ["gcc", "rustc:nv_rs_abi", "rustc:nv_rs_core", "rustc:vm_rust_backing", "ld"],
+                ["rustc:", "rustc:nv_rs_abi", "rustc:nv_rs_core", "rustc:vm_rust_backing", "ld"],
             )
 
 

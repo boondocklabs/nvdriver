@@ -158,9 +158,21 @@ impl Gpu {
             use crate::pci_adapter_native::GpuBar;
             let (bar1, bar1_size) = resource(pdev, GpuBar::Video.resource_index(pdev));
             let (bar2, bar2_size) = resource(pdev, GpuBar::Instance.resource_index(pdev));
+            #[cfg(nv_rs_unified)]
+            let primary = crate::pci_adapter_native::rom_shadowed(pdev)
+                || crate::pci_adapter_native::firmware_console_size(pdev) != 0;
+            #[cfg(not(nv_rs_unified))]
+            let primary = false;
+            #[cfg(CONFIG_IOMMU_API)]
+            let translating = {
+                let domain = b::iommu_get_domain_for_dev(&raw mut (*pdev).dev);
+                !domain.is_null() && (*domain).type_ != b::IOMMU_DOMAIN_IDENTITY
+            };
+            #[cfg(not(CONFIG_IOMMU_API))]
+            let translating = false;
             Self {
                 domain: address.domain, bus: address.bus, slot: address.slot, function: address.function,
-                reserved: 0,
+                reserved: u8::from(primary) | (u8::from(translating) << 1),
                 vendor: (*pdev).vendor, device: (*pdev).device, irq: (*pdev).irq,
                 bar0, bar0_size, bar1, bar1_size, bar2, bar2_size,
                 subsystem_vendor: (*pdev).subsystem_vendor, subsystem: (*pdev).subsystem_device,

@@ -847,10 +847,13 @@ fn nv_rs_gpu_pm_suspend_begin(
 }
 
 unsafe extern "C" fn shutdown(pdev: *mut bindings::pci_dev) {
-    let owner = Device(pdev).owner();
+    let device = Device(pdev);
+    let owner = device.owner();
     unsafe {
         if !owner.is_null() {
-            nv_rs_gpu_owner_runtime_stop_bounded(owner.cast(), 10000);
+            #[cfg(nv_rs_unified)]
+            crate::modeset_ffi::nv_rs_modeset_unregister_gpu(device.gpu_id());
+            nv_rs_gpu_owner_runtime_stop_bounded(owner.cast(), 3000);
         }
         // Quiesce DMA before kexec or reboot can hand off the PCI device.
         bindings::pci_clear_master(pdev);

@@ -67,7 +67,14 @@ impl<'a> ClockPrograms<'a> {
         let token = rom_bit::find_bit_token(rom, bit.offset, rom_bit::BitTokenId::Clock)?
             .filter(|token| token.data_version == 2)
             .ok_or(NvStatus::NOT_SUPPORTED)?;
-        let address = rom_bit::parse_bit_clock_ptrs(rom, &token)?.clock_programming_ptr as usize;
+        let rom_bit::BitClockPtrs::V2 {
+            clock_programming_ptr,
+            ..
+        } = rom_bit::parse_bit_clock_ptrs(rom, &token)?
+        else {
+            return Err(NvStatus(0x56));
+        };
+        let address = clock_programming_ptr as usize;
         let table = rom
             .get(address..)
             .filter(|_| address != 0)

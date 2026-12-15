@@ -26,6 +26,8 @@ pub(crate) mod rmapi_device_state;
 pub(crate) mod rmapi_dmabuf;
 #[cfg(not(nv_rs_rmapi_edu))]
 pub(crate) mod rmapi_events;
+#[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
+pub(crate) mod rmapi_pgraph_rc;
 #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
 pub(crate) mod rmapi_bar1_dynamic;
 mod rmapi_external;

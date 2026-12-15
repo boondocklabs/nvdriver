@@ -1972,17 +1972,11 @@ impl Rtos {
             return Err(self.fail(11, -5));
         }
         let pci = self.pci;
-        let mut local;
-        let transport: &mut pmu_fbq::Transport = if self.mode >= 3 {
-            let pointer = self
-                .allocate_transport()
-                .map_err(|error| self.fail(11, error))?;
-            // The heap transport lives as long as the storage; nothing else refers to it.
-            unsafe { &mut *pointer }
-        } else {
-            local = pmu_fbq::Transport::for_gp107();
-            &mut local
-        };
+        let pointer = self
+            .allocate_transport()
+            .map_err(|error| self.fail(11, error))?;
+        // This storage stays pinned for the entire request sequence.
+        let transport = unsafe { &mut *pointer };
         let latch = self.latch();
         let mut io = FbqIo {
             aperture,
@@ -1996,6 +1990,10 @@ impl Rtos {
         let result = Self::requests(&mut io, transport);
         if self.mode == 2 || result.is_err() || io.tripped.is_some() {
             transport.shut_down();
+        }
+        if self.mode == 2 {
+            self.transport = core::ptr::null_mut();
+            unsafe { nv_rs_rom_buffer_free(pointer.cast()) };
         }
         let tripped = io.tripped;
         let guard = &mut *io.aperture.guard;
@@ -2044,8 +2042,8 @@ impl Rtos {
         Ok(())
     }
 
-    /// Mode 3: the heap FBQ transport (constructed on the stack and copied, as `gp107_pmu` keeps
-    /// its session, so no value of its size is moved by compiler-generated copies).
+    /// Construct the FBQ transport in a separate frame before copying it to pinned storage.
+    #[inline(never)]
     fn allocate_transport(&mut self) -> Result<*mut pmu_fbq::Transport, i32> {
         if !self.transport.is_null() {
             return Ok(self.transport);

@@ -37,7 +37,8 @@ unsafe extern "C" {
     fn nv_rs_rmapi_gpu_minor(state: *mut c_void, domain: u32, bus: u8, slot: u8) -> i32;
     fn nv_rs_gpu_owner_runtime_start(owner: *mut c_void) -> i32;
     fn nv_rs_rmapi_attach_register_count() -> u32;
-    fn nv_rs_rmapi_attach_register(index: u32) -> u32;
+    #[cfg(not(nv_rs_unified))]
+    fn nv_rs_rmapi_attach_register(state: *mut c_void, minor: u32, index: u32, optional: *mut bool) -> u32;
     fn nv_rs_rmapi_gpu_needs_registers(state: *mut c_void, minor: u32) -> bool;
     fn nv_rs_rmapi_gpu_attach_registers(
         state: *mut c_void,
@@ -96,10 +97,16 @@ unsafe fn read_attach_registers(state: *mut c_void, node: *mut GpuNode, minor: u
         }
         let mut values = [0; REGISTERS];
         for (index, value) in values.iter_mut().take(count).enumerate() {
-            if read32((*node).cookie, u64::from(nv_rs_rmapi_attach_register(index as u32)), value)
-                != 0
-            {
-                return;
+            let mut optional = false;
+            #[cfg(nv_rs_unified)]
+            let reg = crate::rmapi_node::nv_rs_rmapi_attach_register(state.cast(), minor, index as u32, &mut optional);
+            #[cfg(not(nv_rs_unified))]
+            let reg = nv_rs_rmapi_attach_register(state, minor, index as u32, &mut optional);
+            if read32((*node).cookie, u64::from(reg), value) != 0 {
+                if !optional {
+                    return;
+                }
+                *value = u32::MAX;
             }
         }
         nv_rs_rmapi_gpu_attach_registers(state.cast(), minor, values.as_ptr(), count as u32);

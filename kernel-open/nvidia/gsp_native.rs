@@ -335,7 +335,9 @@ pub struct PciInfo {
     pub(crate) fhb_vendor_id: u16,
     pub(crate) fhb_subdevice_id: u16,
     pub(crate) fhb_subvendor_id: u16,
-    pub(crate) pad2: [u8; 6],
+    pub(crate) primary_vga: u8,
+    pub(crate) pad2: [u8; 5],
+    pub(crate) console_fb_size: u64,
 }
 
 #[cfg(CONFIG_X86)]
@@ -385,6 +387,8 @@ pub(crate) unsafe fn read_pci_info(pci: *mut c_void, out: &mut PciInfo) -> Resul
         out.subsystem_vendor = (*dev).subsystem_vendor;
         out.subsystem_device = (*dev).subsystem_device;
         out.revision = (*dev).revision;
+        out.primary_vga = u8::from(crate::pci_adapter_native::rom_shadowed(dev));
+        out.console_fb_size = crate::pci_adapter_native::firmware_console_size(dev);
         if bindings::pcie_capability_read_dword(dev, bindings::PCI_EXP_DEVCAP as _, &mut cap) == 0 {
             out.flr_supported = u8::from(cap & bindings::PCI_EXP_DEVCAP_FLR != 0);
         }

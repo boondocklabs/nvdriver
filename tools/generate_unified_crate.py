@@ -23,6 +23,7 @@ NESTED_NATIVE_PATHS = {
     "gpu_owner_params.rs": "gpu_owner_native::params",
     "rmapi_globals.rs": "rmapi_ioctl_native::rmapi_globals",
     "rmapi_system_view.rs": "rmapi_ioctl_native::rmapi_system_view",
+    "rmapi_pgraph_rc.rs": "rmapi_ioctl_native::rmapi_pgraph_rc",
     "rmapi_events.rs": "rmapi_ioctl_native::rmapi_events",
     "rmapi_pages.rs": "rmapi_ioctl_native::rmapi_pages",
     "rmapi_mmio.rs": "rmapi_ioctl_native::rmapi_mmio",
@@ -187,6 +188,8 @@ def rewrite(source: Path, group: str, root: Path, native: dict[str, str], driver
             "nv_rs_hwmon_update", "nv_rs_hwmon_set_limits",
         ):
             text = direct_import(text, symbol, f"hwmon_impl::{symbol}")
+    text = text.replace("nv_rs_core::forward_timeout_io!", "crate::forward_timeout_io!")
+    text = text.replace("crate::crate::forward_timeout_io!", "crate::forward_timeout_io!")
     for name in ("nv_rs_core", "nv_rs_abi"):
         text = re.sub(rf"(?<!crate::)\b{name}::", f"crate::{name}::", text)
     # A symbol declared in both the native ABI block and the standalone FFI
@@ -231,6 +234,8 @@ def driver_root(root: Path) -> str:
                 break
     assert end is not None
     text = text[:start] + text[end:]
+    text = text.replace("nv_rs_core::forward_timeout_io!", "crate::forward_timeout_io!")
+    text = text.replace("crate::crate::forward_timeout_io!", "crate::forward_timeout_io!")
     for name in ("nv_rs_core", "nv_rs_abi"):
         text = re.sub(rf"(?<!crate::)\b{name}::", f"crate::{name}::", text)
     return text
