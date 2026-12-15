@@ -28,6 +28,7 @@ const CORE_SOR_SET_CTRL_BASE: u32 = 0x0300;
 const CORE_WIN_SET_CTRL_BASE: u32 = 0x1000;
 const CORE_WIN_FMT_BOUNDS_OFF: u32 = 0x0004;
 const CORE_WIN_MAX_SCALE_OFF: u32 = 0x000c;
+const CORE_WIN_ROTATED_FMT_BOUNDS_OFF: u32 = 0x0008;
 const CORE_WIN_USAGE_BOUNDS_OFF: u32 = 0x0010;
 const CORE_HEAD_BASE: u32 = 0x2000;
 const HEAD_SET_CONTROL_OR: u32 = 0x0004;
@@ -72,7 +73,7 @@ const WIN_SET_CONTROL: u32 = 0x0308;
 const WIN_SET_SURF_HI_ISO0: u32 = 0x0658;
 const WIN_SET_SURF_LO_ISO0: u32 = 0x0670;
 
-const CHANNEL_STRIDE: usize = 0x1000;
+pub(super) const CHANNEL_STRIDE: usize = 0x1000;
 const HDMI: u32 = 2;
 const EDP: u32 = 3;
 const DP: u32 = 1;
@@ -157,6 +158,30 @@ impl Stream<'_> {
     }
 }
 
+impl Display {
+    pub(super) fn initialise_c57d_core(&self, context: u32) -> bool {
+        let mut stream = Stream {
+            control: self.bar,
+            buffer: &self.core_pb,
+            put: unsafe { &mut *self.core_put.get() },
+        };
+        if !stream.reserve(200) {
+            return false;
+        }
+        stream.emit(&[(0x0208, context)]);
+        for window in 0..8 {
+            let base = CORE_WIN_SET_CTRL_BASE + window * 0x80;
+            stream.emit(&[
+                (base + CORE_WIN_FMT_BOUNDS_OFF, 0xf),
+                (base + CORE_WIN_ROTATED_FMT_BOUNDS_OFF, 0),
+                (base + CORE_WIN_USAGE_BOUNDS_OFF, 0x0011_7fff),
+            ]);
+        }
+        stream.kickoff();
+        wait_idle(stream.control, *stream.put)
+    }
+}
+
 fn dimensions(width: u32, height: u32) -> u32 {
     ((height & 0x7fff) << 16) | (width & 0x7fff)
 }
@@ -235,13 +260,14 @@ fn window(display: &Display, commit: &Commit, stream: &mut Stream<'_>) {
         (WIN_SET_CROPPED_SIZE_IN, size),
         (WIN_SET_SIZE_OUT, size),
         (WIN_SET_CONTROL, 0),
-        (WIN_UPDATE, u32::from(commit.tearing != 0)),
+        (WIN_UPDATE, if display.caps.core_channel_class == 0xc57d { 1 }
+            else { u32::from(commit.tearing != 0) }),
     ]);
     stream.kickoff();
 }
 
 fn core_usage_bounds(class: u32, width: u32) -> (u32, u32, u32) {
-    if class >= 0xc67d {
+    if class >= 0xc57d {
         (0x0e, 0x1011_0000 | ((width + 22) & 0x7fff), 0x1014)
     } else {
         (0x0003_ffff, 0x0012_0000, 4)
@@ -249,7 +275,7 @@ fn core_usage_bounds(class: u32, width: u32) -> (u32, u32, u32) {
 }
 
 fn cursor_control_disabled(class: u32) -> u32 {
-    if class >= 0xc67d { 0xcf } else { 0 }
+    if class >= 0xc57d { 0xcf } else { 0 }
 }
 
 fn core_channel(
@@ -396,8 +422,11 @@ fn core_channel(
         ]);
     }
 
+    if class == 0xc57d {
+        stream.emit(&[(hb(0x02d4), 0), (hb(0x02d8), 0)]);
+    }
     core_cursor(display, commit, head_base, &mut stream);
-    stream.emit(&[(CORE_UPDATE, 0)]);
+    stream.emit(&[(CORE_UPDATE, u32::from(class == 0xc57d))]);
     stream.kickoff();
     Ok(())
 }
@@ -569,7 +598,7 @@ fn kms_hw_commit_head_native(
             return Err(EBUSY);
         }
         core_cursor(display, commit, hb, &mut stream);
-        stream.emit(&[(CORE_UPDATE, 0)]);
+        stream.emit(&[(CORE_UPDATE, u32::from(display.caps.core_channel_class == 0xc57d))]);
         stream.kickoff();
         state.cursor = cursor_state;
     }

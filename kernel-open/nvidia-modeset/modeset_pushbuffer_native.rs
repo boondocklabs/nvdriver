@@ -6,7 +6,7 @@ use core::{ffi::c_void, mem::size_of, ptr};
 use kernel::bindings;
 
 const RING_BYTES: u32 = 0x1000;
-const PUT_LIMIT: u32 = 0x0fd0;
+pub(super) const PUT_LIMIT: u32 = 0x0fd0;
 const JUMP_TO_START: u32 = 0x20000000;
 const GET_OFFSET: usize = 4;
 const POLLS: usize = 4000;
@@ -55,6 +55,7 @@ pub(super) unsafe fn nvdisp_pb_make_room(
                 if get <= *put && get > need + 16 {
                     unsafe { ring.add((*put >> 2) as usize).write_volatile(JUMP_TO_START) };
                     *put = 0;
+                    unsafe { nvdisp_pb_kickoff(control, 0) };
                     return true;
                 }
             } else if get <= *put || get - *put > need + 16 {
@@ -90,6 +91,20 @@ pub(super) unsafe fn nvdisp_pb_kickoff(control: *mut c_void, put: u32) {
         bindings::wmb();
         bindings::writel(put, control);
     }
+}
+
+pub(super) fn wait_idle(control: *mut c_void, put: u32) -> bool {
+    for _ in 0..200 {
+        if read_get(control) == put {
+            return true;
+        }
+        unsafe { bindings::usleep_range_state(200, 500, bindings::TASK_UNINTERRUPTIBLE) };
+    }
+    false
+}
+
+pub(super) fn read_get(control: *mut c_void) -> u32 {
+    unsafe { bindings::readl(control.wrapping_byte_add(GET_OFFSET)) }
 }
 
 unsafe extern "C" {

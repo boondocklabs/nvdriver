@@ -14,6 +14,12 @@ use kernel::bindings;
 use super::crc::{self, FrameCrc};
 
 const MAX_HEADS: usize = 4;
+use super::pushbuffer::{self, PUT_LIMIT};
+use super::CHANNEL_STRIDE;
+
+const NOTIFIER_MEMORY: u32 = 0x40;
+const NOTIFIER_CONTEXT: u32 = 0x41;
+const CRC_DMA_BYTES: u64 = (crc::NOTIFIER_WORDS * size_of::<u32>()) as u64;
 const CORE_MMIO_OFFSET: u64 = 0x0068_0000;
 const DISPLAY_MMIO_BYTES: u64 = 0x6_0000;
 const CHANNEL_DMA_BYTES: u64 = 0x1000;
@@ -81,7 +87,7 @@ struct CrcNotifier {
 impl CrcNotifier {
     fn allocate(&mut self, gpu: u32, client: u32, head: u32) {
         let context = CRC_CTX_BASE + head;
-        if alloc_dma_context(gpu, client, CRC_MEM_BASE + head, context, &mut self.buffer)
+        if alloc_dma_context(gpu, client, CRC_MEM_BASE + head, context, 0x003e, CRC_DMA_BYTES, &mut self.buffer)
             && unsafe { nv_rs_modeset_gsp_bind_ctxdma(gpu, client, CORE_CHANNEL, context) } == 0
         {
             self.context = context;
@@ -97,20 +103,10 @@ impl CrcNotifier {
             return None;
         }
         let words = self.buffer.cpu.cast::<u32>();
-        crc::latest(|index| {
-            // The device publishes the frame count after writing its payload.
-            // Order the payload after the first status read and the final status
-            // read after the payload.
-            unsafe {
-                if index == 0 {
-                    bindings::dma_rmb();
-                }
-                let word = words.add(index).read_volatile();
-                if index == 0 {
-                    bindings::dma_rmb();
-                }
-                u32::from_le(word)
-            }
+        crc::latest(crc::NOTIFIER_WORDS, |index| unsafe {
+            let word = words.add(index).read_volatile();
+            bindings::dma_rmb();
+            u32::from_le(word)
         })
     }
 }
@@ -126,6 +122,7 @@ pub(crate) struct Display {
     pub(crate) caps: GpuCaps,
     pub(crate) bar: *mut c_void,
     pub(crate) core_pb: Dma,
+    core_notifier: Dma,
     pub(crate) core_put: UnsafeCell<u32>,
     pub(crate) win_pb: [Dma; MAX_HEADS],
     pub(crate) win_put: UnsafeCell<[u32; MAX_HEADS]>,
@@ -185,6 +182,7 @@ unsafe extern "C" {
         params: *mut c_void,
         size: u32,
     ) -> u32;
+    fn kms_rm_alloc_sized(client: u32, parent: u32, handle: u32, class: u32, params: *mut c_void, size: u32) -> u32;
     fn kms_rm_free(client: u32, parent: u32, handle: u32);
     fn nv_rs_modeset_query_gpu_caps(gpu: u32, caps: *mut GpuCaps) -> i32;
     fn nv_rs_modeset_open_gpu(gpu: u32, stack: *mut c_void) -> i32;
@@ -216,15 +214,16 @@ unsafe extern "C" {
     fn nv_rs_modeset_gsp_bind_ctxdma(gpu: u32, client: u32, channel: u32, context: u32) -> u32;
 }
 
-fn alloc_dma_context(gpu: u32, client: u32, memory: u32, context: u32, pb: &mut Dma) -> bool {
+fn alloc_dma_context(gpu: u32, client: u32, memory: u32, context: u32,
+    class: u32, bytes: u64, pb: &mut Dma) -> bool {
     unsafe {
-        nv_rs_modeset_dma_alloc(gpu, CHANNEL_DMA_BYTES, pb) == 0
+        nv_rs_modeset_dma_alloc(gpu, bytes, pb) == 0
             && nv_rs_modeset_gsp_register_mem(
                 gpu,
                 client,
                 DEVICE,
                 memory,
-                0x003e,
+                class,
                 pb.dma_addr,
                 pb.size,
                 0,
@@ -363,8 +362,15 @@ impl Display {
         if !valid_heads(heads) {
             heads = 1;
         }
-        self.setup_channels(heads);
+        self.num_heads = heads;
         self.rm_disp_ready = true;
+    }
+
+    fn allocate_display_channel<T>(&self, handle: u32, class: u32, params: &mut T) -> u32 {
+        unsafe {
+            kms_rm_alloc_sized(self.h_client, NVDISPLAY, handle, class,
+                ptr::from_mut(params).cast(), size_of::<T>() as u32)
+        }
     }
 
     fn setup_channels(&mut self, heads: u32) {
@@ -374,16 +380,28 @@ impl Display {
         if caps.display_present == 0
             || caps.core_channel_class == 0
             || caps.window_channel_class == 0
-            || !alloc_dma_context(gpu, client, CORE_PB_MEM, CORE_PB_CTX, &mut self.core_pb)
+            || !alloc_dma_context(gpu, client, CORE_PB_MEM, CORE_PB_CTX, 0x003e, CHANNEL_DMA_BYTES, &mut self.core_pb)
         {
             return;
         }
 
+        let c57d = caps.core_channel_class == 0xc57d;
+        if c57d && !alloc_dma_context(gpu, client, NOTIFIER_MEMORY, NOTIFIER_CONTEXT,
+            0x0040, CHANNEL_DMA_BYTES, &mut self.core_notifier)
+        {
+            return;
+        }
         let mut core = DmaChannelParams {
             object_buffer: CORE_PB_CTX,
+            control: if c57d { self.core_pb.dma_addr } else { 0 },
             ..DmaChannelParams::default()
         };
-        if self.alloc(NVDISPLAY, CORE_CHANNEL, caps.core_channel_class, &mut core) != 0 {
+        if self.allocate_display_channel(CORE_CHANNEL, caps.core_channel_class, &mut core) != 0 {
+            return;
+        }
+        if c57d && (unsafe { nv_rs_modeset_gsp_bind_ctxdma(gpu, client, CORE_CHANNEL, NOTIFIER_CONTEXT) } != 0
+            || !self.initialise_c57d_core(NOTIFIER_CONTEXT))
+        {
             return;
         }
         for index in 0..heads {
@@ -396,6 +414,8 @@ impl Display {
                 client,
                 WIN_PB_MEM_BASE.wrapping_add(index),
                 context,
+                0x003e,
+                CHANNEL_DMA_BYTES,
                 pushbuffer,
             ) {
                 continue;
@@ -403,10 +423,10 @@ impl Display {
             let mut window = DmaChannelParams {
                 channel_instance: index,
                 object_buffer: context,
+                control: if c57d { pushbuffer.dma_addr } else { 0 },
                 ..DmaChannelParams::default()
             };
-            if self.alloc(
-                NVDISPLAY,
+            if self.allocate_display_channel(
                 WIN_CHANNEL_BASE.wrapping_add(index),
                 caps.window_channel_class,
                 &mut window,
@@ -416,6 +436,16 @@ impl Display {
                     *ready = true;
                 }
                 self.hw_channels_ready = true;
+                if c57d && !self.bar.is_null() {
+                    let head = index as usize;
+                    let control = self.bar.wrapping_byte_add(0x10000 + head * CHANNEL_STRIDE);
+                    let get = pushbuffer::read_get(control);
+                    if get < PUT_LIMIT && get.is_multiple_of(4) {
+                        self.win_put.get_mut()[head] = get;
+                    } else if get != u32::MAX {
+                        unsafe { pushbuffer::nvdisp_pb_kickoff(control, 0) };
+                    }
+                }
                 self.crc_notifiers[index as usize].allocate(gpu, client, index);
             }
             if caps.cursor_channel_class != 0 {
@@ -466,6 +496,9 @@ pub(crate) unsafe extern "C" fn kms_display_open(display: *mut Display, gpu: u32
             display.bar = unsafe { bindings::ioremap(start, DISPLAY_MMIO_BYTES as _) };
         }
     }
+    if display.rm_disp_ready {
+        display.setup_channels(display.num_heads);
+    }
 }
 
 #[no_mangle]
@@ -480,6 +513,7 @@ pub(crate) unsafe extern "C" fn kms_display_close(display: *mut Display) {
         display.h_client = 0;
     }
     for buffer in core::iter::once(&mut display.core_pb)
+        .chain(core::iter::once(&mut display.core_notifier))
         .chain(display.win_pb.iter_mut())
         .chain(display.crc_notifiers.iter_mut().map(|notifier| {
             notifier.context = 0;

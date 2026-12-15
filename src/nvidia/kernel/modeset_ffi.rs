@@ -3510,8 +3510,9 @@ pub unsafe extern "C" fn nv_rs_nvkms_decode_crc32_notifier(
     if words.is_null() || !words.is_aligned() {
         return -22;
     }
-    let raw = unsafe { core::slice::from_raw_parts(words, crc::NOTIFIER_WORDS) };
-    let Some(frame) = crc::latest(|index| raw[index]) else {
+    // The fixed ABI supplies 336 words.
+    let raw = unsafe { core::slice::from_raw_parts(words, 336) };
+    let Some(frame) = crc::latest(raw.len(), |index| raw[index]) else {
         return -11;
     };
     for (out, value) in [

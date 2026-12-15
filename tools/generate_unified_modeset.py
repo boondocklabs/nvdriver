@@ -22,6 +22,7 @@ DEFINITION = re.compile(
 )
 
 RUST_ABI_INTRA = {
+    "kms_rm_alloc_sized",
     "kms_query_connectors_native", "kms_standalone_connector_index",
     "kms_standalone_query_display", "kms_vblank_record_flip", "kms_display_open",
 }
