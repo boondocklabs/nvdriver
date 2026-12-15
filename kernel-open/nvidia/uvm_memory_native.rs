@@ -56,7 +56,7 @@ unsafe fn alloc_coherent(dev: *mut c_void, bytes: usize) -> Option<(*mut c_void,
             dev.cast(),
             bytes,
             &mut dma,
-            bindings::GFP_KERNEL | bindings::__GFP_ZERO,
+            bindings::GFP_KERNEL_ACCOUNT | bindings::__GFP_ZERO,
             0,
         )
     };

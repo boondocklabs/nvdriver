@@ -121,7 +121,7 @@ pub(crate) unsafe extern "C" fn nv_rs_version_unlock() {
     unsafe { b::mutex_unlock(&raw mut VERSION_LOCK) };
 }
 
-fn ram_pages() -> u64 {
+pub(crate) fn ram_pages() -> u64 {
     let count = (&raw mut b::_totalram_pages).cast::<isize>();
     unsafe { AtomicIsize::from_ptr(count) }.load(Ordering::Relaxed) as u64
 }

@@ -16,7 +16,7 @@ const INVALID_ARGUMENT: u32 = 0x1f;
 const NO_MEMORY: u32 = 0x51;
 const NOT_SUPPORTED: u32 = 0x56;
 const PAGE_SIZE: usize = 1 << b::PAGE_SHIFT;
-const ALLOC_FLAGS: b::gfp_t = b::GFP_KERNEL | b::__GFP_ZERO;
+const ALLOC_FLAGS: b::gfp_t = b::GFP_KERNEL_ACCOUNT | b::__GFP_ZERO;
 
 #[allow(improper_ctypes)]
 unsafe extern "C" {

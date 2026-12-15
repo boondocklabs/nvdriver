@@ -56,6 +56,7 @@ unsafe extern "C" {
         duplicate: u32,
         offset: u64,
         size: u64,
+        mapping_type: u32,
         page_size: u64,
         output: *mut u64,
         capacity: u64,
@@ -283,7 +284,7 @@ uvm_abi! {
         let mut written = 0;
         let mut remaining = 0;
         let status = unsafe { nv_rs_uvm_iface_get_external_alloc_phys_addrs(handle(space), duplicate, offset, size,
-            (*info).mappingPageSize, (*info).physAddrBuffer, (*info).physAddrBufferSize, &mut written, &mut remaining) };
+            (*info).mappingType as u32, (*info).mappingPageSize, (*info).physAddrBuffer, (*info).physAddrBufferSize, &mut written, &mut remaining) };
         if status == NV_OK {
             unsafe {
                 (*info).numWrittenPhysAddrs = written;

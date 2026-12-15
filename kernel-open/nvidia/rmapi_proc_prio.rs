@@ -458,15 +458,18 @@ struct Override {
     value: i32,
 }
 
-fn effective_uid() -> u32 {
+fn effective_uid(file: *mut b::file) -> u32 {
     unsafe {
-        let cred = ptr::read_volatile(&raw const (*Task::current_raw()).cred);
+        let cred = (*file).f_cred;
         b::from_kuid_munged(&raw mut b::init_user_ns, (*cred).euid)
     }
 }
 
-fn privileged() -> bool {
-    unsafe { b::capable(b::CAP_SYS_NICE as i32) || b::capable(b::CAP_SYS_ADMIN as i32) }
+fn privileged(file: *mut b::file) -> bool {
+    unsafe {
+        b::file_ns_capable(file, &raw mut b::init_user_ns, b::CAP_SYS_NICE as i32)
+            || b::file_ns_capable(file, &raw mut b::init_user_ns, b::CAP_SYS_ADMIN as i32)
+    }
 }
 
 fn finish(lock: NodeLock, result: i32) -> Result<(), i32> {
@@ -480,10 +483,10 @@ fn finish(lock: NodeLock, result: i32) -> Result<(), i32> {
     }
 }
 
-fn change_pid(pid: u32, change: Override) -> Result<(), i32> {
+fn change_pid(file: *mut b::file, pid: u32, change: Override) -> Result<(), i32> {
     let (mut process, live) = Process::resolve(pid)?;
-    let uid = effective_uid();
-    let privileged = privileged();
+    let uid = effective_uid(file);
+    let privileged = privileged(file);
     if change.desktop == 1 && !privileged {
         return Err(EPERM);
     }
@@ -615,7 +618,7 @@ fn override_value(token: &[u8]) -> Result<Override, i32> {
     })
 }
 
-fn run_command(bytes: &[u8]) -> Result<(), i32> {
+fn run_command(file: *mut b::file, bytes: &[u8]) -> Result<(), i32> {
     let start = bytes
         .iter()
         .position(|byte| !whitespace(*byte))
@@ -636,9 +639,9 @@ fn run_command(bytes: &[u8]) -> Result<(), i32> {
         if pid == 0 || words.next().is_some() {
             return Err(EINVAL);
         }
-        return change_pid(pid, change);
+        return change_pid(file, pid, change);
     }
-    if !privileged() {
+    if !privileged(file) {
         return Err(EPERM);
     }
     match command {
@@ -695,7 +698,7 @@ unsafe extern "C" fn open(_: *mut b::inode, file: *mut b::file) -> i32 {
 }
 
 unsafe extern "C" fn write(
-    _: *mut b::file,
+    file: *mut b::file,
     user: *const c_char,
     count: usize,
     _: *mut b::loff_t,
@@ -718,7 +721,7 @@ unsafe extern "C" fn write(
         if content.iter().any(|byte| *byte == 0) {
             return EINVAL as isize;
         }
-        run_command(content).map_or_else(|error| error as isize, |_| count as isize)
+        run_command(file, content).map_or_else(|error| error as isize, |_| count as isize)
     }
 }
 

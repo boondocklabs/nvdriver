@@ -10,6 +10,7 @@ use super::{
     rmapi_device_state::pci_device, FileContext, FileRef, GpuNode, MAX_GPUS,
 };
 
+const INVALID_STATE: u32 = 0x40;
 const INVALID_ARGUMENT: u32 = 0x1f;
 const NO_MEMORY: u32 = 0x51;
 const NOT_SUPPORTED: u32 = 0x56;
@@ -89,7 +90,13 @@ impl MappingFile {
                 return Err(INVALID_ARGUMENT);
             }
             let context = (*file).private_data.cast::<FileContext>();
-            if context.is_null() || (*context).owner != context.addr() as u64 {
+            if context.is_null() {
+                return Err(INVALID_ARGUMENT);
+            }
+            if (*context).owner == 0 {
+                return Err(INVALID_STATE);
+            }
+            if (*context).owner != context.addr() as u64 {
                 return Err(INVALID_ARGUMENT);
             }
             let gpu = (*context).gpu as usize;
@@ -213,9 +220,10 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_map_video(
     length: u64,
     descriptor: i32,
     address: *mut u64,
+    owner: *mut u64,
 ) -> u32 {
     status((|| unsafe {
-        if address.is_null() || length == 0 {
+        if address.is_null() || owner.is_null() || length == 0 {
             return Err(INVALID_ARGUMENT);
         }
         let (aligned_offset, aligned_length) = page_window(offset, length)?;
@@ -227,6 +235,7 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_map_video(
         let (phys, user_address) = file.validate(Bar::Video, aligned_offset, aligned_length, offset)?;
         commit_mapping(|| nv_rs_file_map_insert_io(file.owner(), phys, aligned_length, 3, 2))?;
         address.write(user_address);
+        owner.write(file.owner());
         Ok(())
     })())
 }
@@ -238,7 +247,7 @@ impl Scatter {
         let bytes = mem::size_of::<ScatterHeader>() + count * mem::size_of::<Segment>();
         let raw: *mut ScatterHeader = unsafe {
             b::__kvmalloc_node_noprof(
-                bytes, ptr::null_mut(), mem::align_of::<Segment>(), b::GFP_KERNEL, b::NUMA_NO_NODE,
+                bytes, ptr::null_mut(), mem::align_of::<Segment>(), b::GFP_KERNEL_ACCOUNT, b::NUMA_NO_NODE,
             )
         }.cast();
         if raw.is_null() {
@@ -275,9 +284,10 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_map_video_scatter(
     count: usize,
     descriptor: i32,
     address: *mut u64,
+    owner: *mut u64,
 ) -> u32 {
     status((|| unsafe {
-        if address.is_null() || extents.is_null() || !(1..=65536).contains(&count) {
+        if address.is_null() || owner.is_null() || extents.is_null() || !(1..=65536).contains(&count) {
             return Err(INVALID_ARGUMENT);
         }
         let file = MappingFile::open(gpu_id, descriptor)?;
@@ -286,6 +296,7 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_map_video_scatter(
         // The mapping ledger releases the segment array at file close.
         mem::forget(scatter);
         address.write(first_address);
+        owner.write(file.owner());
         Ok(())
     })())
 }

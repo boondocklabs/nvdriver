@@ -236,6 +236,16 @@ pub(crate) extern "C" fn nv_rs_rm_api_lock() {
     unsafe { bindings::mutex_lock(Opaque::cast_into(&raw const RM_API)) };
 }
 
+#[cfg(not(nv_rs_unified))]
+#[no_mangle]
+pub(crate) extern "C" fn nv_rs_rm_api_trylock() -> bool {
+    try_rm_api_lock()
+}
+
+pub(crate) fn try_rm_api_lock() -> bool {
+    unsafe { bindings::mutex_trylock(Opaque::cast_into(&raw const RM_API)) != 0 }
+}
+
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_rm_api_unlock() {
     unsafe { bindings::mutex_unlock(Opaque::cast_into(&raw const RM_API)) };

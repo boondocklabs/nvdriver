@@ -404,7 +404,12 @@ struct Direction {
     can_status: Status,
     can: i32,
     enable_status: Status,
+    context_status: Status,
+    alloc_status: Status,
     copy_status: Status,
+    sync_status: Status,
+    read_status: Status,
+    free_status: Status,
     copy: Check,
 }
 
@@ -414,7 +419,12 @@ impl Default for Direction {
             can_status: -1,
             can: -1,
             enable_status: -1,
+            context_status: -1,
+            alloc_status: -1,
             copy_status: -1,
+            sync_status: -1,
+            read_status: -1,
+            free_status: -1,
             copy: Check::default(),
         }
     }
@@ -444,20 +454,28 @@ impl Direction {
 
     fn copy(&mut self, api: &Api, source: &Gpu, target: &Gpu, output: &mut [u32]) {
         let mut dest = 0;
-        let _ = target.select(api);
+        self.context_status = target.select(api).err().unwrap_or(0);
+        if self.context_status != 0 {
+            return;
+        }
         unsafe {
-            if (api.alloc)(&mut dest, BYTES) != 0 {
+            self.alloc_status = (api.alloc)(&mut dest, BYTES);
+            if self.alloc_status != 0 {
                 return;
             }
             self.copy_status =
                 (api.peer_copy)(dest, target.context, source.dest, source.context, BYTES);
             if self.copy_status == 0 {
-                (api.sync)();
-                if (api.download)(output.as_mut_ptr().cast(), dest, BYTES) == 0 {
-                    self.copy = Check::compare(output, &source.output);
+                self.sync_status = (api.sync)();
+                if self.sync_status == 0 {
+                    self.read_status = (api.download)(output.as_mut_ptr().cast(), dest, BYTES);
+                    if self.read_status == 0 {
+                        self.copy = Check::compare(output, &source.output);
+                    }
                 }
             }
-            (api.free)(dest);
+            self.free_status = (api.free)(dest);
+            self.copy.ok &= self.free_status == 0;
         }
     }
 }
@@ -839,8 +857,10 @@ fn execute(api: &Api) -> bool {
             concat!(
                 r#"{{"src":{},"dst":{},"rc_can_fwd":{},"can_fwd":{},"rc_en_fwd":{},"#,
                 r#""rc_can_bwd":{},"can_bwd":{},"rc_en_bwd":{},"#,
-                r#""rc_memcpy_fwd":{},"ok_fwd":{},"digest_fwd":"0x{:016x}","#,
-                r#""rc_memcpy_bwd":{},"ok_bwd":{},"digest_bwd":"0x{:016x}"}}"#,
+                r#""rc_ctx_fwd":{},"rc_alloc_fwd":{},"rc_memcpy_fwd":{},"rc_sync_fwd":{},"#,
+                r#""rc_dtoh_fwd":{},"rc_free_fwd":{},"ok_fwd":{},"digest_fwd":"0x{:016x}","#,
+                r#""rc_ctx_bwd":{},"rc_alloc_bwd":{},"rc_memcpy_bwd":{},"rc_sync_bwd":{},"#,
+                r#""rc_dtoh_bwd":{},"rc_free_bwd":{},"ok_bwd":{},"digest_bwd":"0x{:016x}"}}"#,
             ),
             index,
             next,
@@ -850,10 +870,20 @@ fn execute(api: &Api) -> bool {
             b.can_status,
             b.can,
             b.enable_status,
+            f.context_status,
+            f.alloc_status,
             f.copy_status,
+            f.sync_status,
+            f.read_status,
+            f.free_status,
             f.copy.ok,
             f.copy.digest,
+            b.context_status,
+            b.alloc_status,
             b.copy_status,
+            b.sync_status,
+            b.read_status,
+            b.free_status,
             b.copy.ok,
             b.copy.digest,
         );

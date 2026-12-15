@@ -16,9 +16,9 @@ use core::{
     ffi::c_void,
     mem::size_of,
     ptr,
-    sync::atomic::{AtomicI64, AtomicPtr, Ordering},
+    sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU64, Ordering},
 };
-use kernel::bindings as b;
+use kernel::{bindings as b, static_lock_class};
 
 use super::atomic::Device;
 
@@ -56,6 +56,10 @@ pub(super) struct Gem {
     pub(super) fence_sem_index: u64,
     pub(super) fence_seqno: b::atomic64_t,
     pub(super) signals: super::sync::SignalQueue,
+    fence_lifecycle: b::mutex,
+    open_fence_handles: u32,
+    pub(super) fence_closing: AtomicBool,
+    fence_generation: AtomicU64,
 }
 
 const NVKMS: u32 = 0;
@@ -68,6 +72,86 @@ const EINVAL: i32 = -(b::EINVAL as i32);
 const ENODEV: i32 = -(b::ENODEV as i32);
 const ENOMEM: i32 = -(b::ENOMEM as i32);
 const EOPNOTSUPP: i32 = -(b::EOPNOTSUPP as i32);
+
+fn is_fence_context(kind: u32) -> bool {
+    matches!(kind, FENCE_CTX | PRIME_FENCE_CTX)
+}
+
+pub(super) struct FenceContextLock(*mut Gem);
+
+impl FenceContextLock {
+    unsafe fn lock(gem: *mut Gem) -> Self {
+        unsafe { b::mutex_lock(&raw mut (*gem).fence_lifecycle) };
+        Self(gem)
+    }
+
+    pub(super) unsafe fn active(gem: *mut Gem) -> Result<Self, i32> {
+        unsafe {
+            let generation = (*gem).fence_generation.load(Ordering::Acquire);
+            let guard = Self::lock(gem);
+            if (*gem).fence_closing.load(Ordering::Acquire)
+                || generation != (*gem).fence_generation.load(Ordering::Acquire)
+            {
+                return Err(ENODEV);
+            }
+            Ok(guard)
+        }
+    }
+}
+
+impl Drop for FenceContextLock {
+    fn drop(&mut self) {
+        unsafe { b::mutex_unlock(&raw mut (*self.0).fence_lifecycle) };
+    }
+}
+
+unsafe extern "C" fn fence_handle_open(obj: *mut b::drm_gem_object, _: *mut b::drm_file) -> i32 {
+    unsafe {
+        let gem = obj.cast::<Gem>();
+        if !is_fence_context((*gem).kind) {
+            return 0;
+        }
+        let _guard = FenceContextLock::lock(gem);
+        let Some(next) = (*gem).open_fence_handles.checked_add(1) else {
+            return -(b::EMFILE as i32);
+        };
+        if (*gem).open_fence_handles == 0 {
+            (*gem).fence_generation.fetch_add(1, Ordering::AcqRel);
+            (*gem).fence_closing.store(false, Ordering::Release);
+        }
+        (*gem).open_fence_handles = next;
+        0
+    }
+}
+
+unsafe extern "C" fn fence_handle_close(obj: *mut b::drm_gem_object, _: *mut b::drm_file) {
+    unsafe {
+        let gem = obj.cast::<Gem>();
+        if !is_fence_context((*gem).kind) {
+            return;
+        }
+        let _guard = FenceContextLock::lock(gem);
+        if (*gem).open_fence_handles == 0 {
+            return;
+        }
+        (*gem).open_fence_handles -= 1;
+        if (*gem).open_fence_handles != 0 {
+            return;
+        }
+        (*gem).fence_closing.store(true, Ordering::Release);
+        if (*gem).kind == FENCE_CTX {
+            super::sync::cancel_waits(gem);
+        }
+        super::fence::cancel_context(gem);
+        let queue = super::nv_rs_drm_fence_workqueue();
+        if !queue.is_null() {
+            b::__flush_workqueue(queue);
+        }
+        if (*gem).kind == FENCE_CTX {
+            super::sync::SignalQueue::take_error(&raw mut (*gem).signals);
+        }
+    }
+}
 
 pub(super) fn err_ptr<T>(errno: i32) -> *mut T {
     ptr::without_provenance_mut(errno as isize as usize)
@@ -108,6 +192,9 @@ unsafe extern "C" fn nv_rs_gem_free_object(obj: *mut b::drm_gem_object) {
 
         if (*gem).kind == FENCE_CTX {
             super::sync::SignalQueue::destroy(&raw mut (*gem).signals);
+        }
+        if is_fence_context((*gem).kind) {
+            b::mutex_destroy(&raw mut (*gem).fence_lifecycle);
         }
         b::drm_gem_object_release(obj);
         b::kfree(gem.cast());
@@ -163,6 +250,15 @@ pub(super) unsafe fn init_object(
         if ret != 0 {
             b::kfree(gem.cast());
             return Err(ret);
+        }
+        if is_fence_context(kind) {
+            b::__mutex_init(
+                &raw mut (*gem).fence_lifecycle,
+                c"nv_rs_drm_fence_lifecycle".as_ptr().cast(),
+                static_lock_class!().as_ptr(),
+            );
+            (&raw mut (*gem).fence_closing).write(AtomicBool::new(true));
+            (&raw mut (*gem).fence_generation).write(AtomicU64::new(0));
         }
         b::drm_dev_get(dev);
         Ok(gem)
@@ -491,6 +587,8 @@ unsafe impl Sync for ObjectFuncs {}
 
 static GEM_OBJECT_FUNCS: ObjectFuncs = ObjectFuncs(b::drm_gem_object_funcs {
     free: Some(nv_rs_gem_free_object),
+    open: Some(fence_handle_open),
+    close: Some(fence_handle_close),
     export: Some(b::drm_gem_prime_export),
     get_sg_table: Some(nv_rs_gem_get_sg_table),
     vmap: Some(gem_vmap),

@@ -11,7 +11,7 @@ use core::{
 use kernel::{bindings as b, static_lock_class};
 
 use crate::{
-    gem::{self, Gem, FENCE_CTX, PRIME_FENCE_CTX},
+    gem::{self, FenceContextLock, Gem, FENCE_CTX, PRIME_FENCE_CTX},
     nv_rs_drm_fence_workqueue, ops, registry,
 };
 
@@ -37,6 +37,7 @@ struct Fence {
     threshold: u32,
     deadline: usize,
     done: bool,
+    timeout_armed: bool,
 }
 
 struct FenceOps(b::dma_fence_ops);
@@ -284,15 +285,15 @@ unsafe fn signal_once(fence: *mut Fence, error: i32) {
 unsafe extern "C" fn waiter_fired(context: *mut c_void) {
     unsafe {
         let fence = context.cast::<Fence>();
-        let signal = {
+        let (done, armed) = {
             let _locked = IrqGuard::lock(&raw mut (*fence).lock);
             (*fence).waiter = ptr::null_mut();
-            (&raw mut (*fence).done).replace(true)
+            ((&raw mut (*fence).done).replace(true), (*fence).timeout_armed)
         };
-        if !signal {
+        if !done {
             signal_once(fence, 0);
         }
-        if b::cancel_delayed_work(&raw mut (*fence).timeout_work) {
+        if armed && b::cancel_delayed_work(&raw mut (*fence).timeout_work) {
             fence_put(fence); // Timer reference.
         }
         fence_put(fence); // Waiter reference.
@@ -351,6 +352,7 @@ unsafe extern "C" fn prime_poll(work: *mut b::work_struct) {
             } else if !reached
                 && !expired
                 && !registry::nv_rs_drm_is_exiting()
+                && !(*(*fence).context).fence_closing.load(Ordering::Acquire)
                 && queue_timeout(fence, 1)
             {
                 return; // The requeued work retains its reference.
@@ -375,6 +377,10 @@ pub(super) unsafe fn create_prime_fence(ctx: *mut Gem, threshold: u32) -> *mut b
         {
             return gem::err_ptr(EINVAL);
         }
+        let _lifecycle = match FenceContextLock::active(ctx) {
+            Ok(guard) => guard,
+            Err(error) => return gem::err_ptr(error),
+        };
         let fence = match setup(ctx, Some(prime_poll)) {
             Ok(fence) => fence,
             Err(ret) => return gem::err_ptr(ret),
@@ -404,6 +410,10 @@ pub(super) unsafe fn create_semsurf_fence(
         if ctx.is_null() || (*ctx).kind != FENCE_CTX || (*ctx).semsurf.is_null() {
             return gem::err_ptr(EINVAL);
         }
+        let _lifecycle = match FenceContextLock::active(ctx) {
+            Ok(guard) => guard,
+            Err(error) => return gem::err_ptr(error),
+        };
         let signal_error = super::sync::SignalQueue::take_error(&raw mut (*ctx).signals);
         if signal_error < 0 {
             return gem::err_ptr(signal_error);
@@ -445,6 +455,7 @@ pub(super) unsafe fn create_semsurf_fence(
                 // the state lock across arming so the waiter can cancel safely.
                 let _locked = IrqGuard::lock(&raw mut (*fence).lock);
                 if !(*fence).done && queue_timeout(fence, timeout) {
+                    (*fence).timeout_armed = true;
                     return &raw mut (*fence).base;
                 }
                 (*fence).done
@@ -460,16 +471,26 @@ pub(super) unsafe fn create_semsurf_fence(
 }
 
 pub(super) fn drain() {
+    cancel_context(ptr::null_mut());
+}
+
+/// Cancel the pending timers of one closed context, or all timers on shutdown.
+pub(super) fn cancel_context(context: *mut Gem) {
     loop {
         let next = unsafe {
             let _active = IrqGuard::lock((&raw mut ACTIVE_LOCK).cast());
             let mut fence = ACTIVE;
             while !fence.is_null() {
+                let following = (*fence).next;
+                if !context.is_null() && (*fence).context != context {
+                    fence = following;
+                    continue;
+                }
                 remove_locked(fence);
                 if try_fence_get(fence) {
                     break;
                 }
-                fence = ACTIVE;
+                fence = following;
             }
             fence
         };

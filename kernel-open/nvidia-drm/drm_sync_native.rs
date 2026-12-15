@@ -12,7 +12,7 @@ use kernel::{bindings as b, static_lock_class};
 
 use crate::{
     atomic, drm_ext as d, fence,
-    gem::{self, copy_user, init_object, DeviceAccess, Gem, GemRef, FENCE_CTX, PRIME_FENCE_CTX},
+    gem::{self, copy_user, init_object, DeviceAccess, FenceContextLock, Gem, GemRef, FENCE_CTX, PRIME_FENCE_CTX},
     nv_rs_drm_fence_workqueue, ops, registry,
 };
 
@@ -302,6 +302,7 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_semsurf_fence_create(
 pub(super) struct SignalQueue {
     lock: b::spinlock_t,
     drain_lock: b::mutex,
+    pending: *mut Completion,
     head: *mut Completion,
     tail: *mut Completion,
     error: AtomicI32,
@@ -333,11 +334,14 @@ struct Completion {
     value: u64,
     refs: b::refcount_t,
     next: *mut Completion,
+    pending_next: *mut Completion,
+    input: *mut b::dma_fence,
 }
 
 unsafe fn release(completion: *mut Completion) {
     unsafe {
         if b::refcount_dec_and_test(&raw mut (*completion).refs) {
+            fence::put_base((*completion).input);
             gem::put_object((*completion).context.cast());
             b::kfree(completion.cast());
             b::module_put(&raw mut b::__this_module);
@@ -348,6 +352,9 @@ unsafe fn release(completion: *mut Completion) {
 unsafe fn signal(completion: *mut Completion) -> i32 {
     unsafe {
         let context = (*completion).context;
+        if (*context).fence_closing.load(Ordering::Acquire) {
+            return 0;
+        }
         for _ in 0..20 {
             let status = (ops().semsurf_signal)(
                 (*context).semsurf,
@@ -399,12 +406,60 @@ unsafe extern "C" fn complete_work(work: *mut b::work_struct) {
     }
 }
 
+// The caller holds the signal queue spinlock.
+unsafe fn remove_pending(queue: *mut SignalQueue, item: *mut Completion) {
+    unsafe {
+        let mut link = &raw mut (*queue).pending;
+        while !(*link).is_null() {
+            if *link == item {
+                *link = (*item).pending_next;
+                (*item).pending_next = ptr::null_mut();
+                return;
+            }
+            link = &raw mut (**link).pending_next;
+        }
+    }
+}
+
+pub(super) unsafe fn cancel_waits(context: *mut Gem) {
+    unsafe {
+        let queue = &raw mut (*context).signals;
+        let lock = (&raw mut (*queue).lock).cast();
+        loop {
+            let flags = b::_raw_spin_lock_irqsave(lock);
+            let item = (*queue).pending;
+            if !item.is_null() {
+                // Keep the callback and its source fence alive across removal.
+                b::refcount_inc(&raw mut (*item).refs);
+                remove_pending(queue, item);
+            }
+            b::_raw_spin_unlock_irqrestore(lock, flags);
+            if item.is_null() {
+                break;
+            }
+            if b::dma_fence_remove_callback((*item).input, &raw mut (*item).callback) {
+                release(item); // Callback reference.
+            }
+            release(item); // Temporary cancellation reference.
+        }
+    }
+}
+
 unsafe extern "C" fn complete(_: *mut b::dma_fence, callback: *mut b::dma_fence_cb) {
     unsafe {
         let completion = callback.cast::<Completion>();
         let queue = &raw mut (*(*completion).context).signals;
         let lock = (&raw mut (*queue).lock).cast();
         let flags = b::_raw_spin_lock_irqsave(lock);
+        remove_pending(queue, completion);
+        if (*(*completion).context).fence_closing.load(Ordering::Acquire) {
+            // Transfer the callback reference to work so release never puts
+            // the input fence while the dma_fence callback lock is held.
+            b::queue_work_on(b::wq_misc_consts_WORK_CPU_UNBOUND as i32,
+                nv_rs_drm_fence_workqueue(), &raw mut (*completion).work);
+            b::_raw_spin_unlock_irqrestore(lock, flags);
+            return;
+        }
         b::refcount_inc(&raw mut (*completion).refs);
         if (*queue).tail.is_null() {
             (*queue).head = completion;
@@ -412,12 +467,12 @@ unsafe extern "C" fn complete(_: *mut b::dma_fence, callback: *mut b::dma_fence_
             (*(*queue).tail).next = completion;
         }
         (*queue).tail = completion;
-        b::_raw_spin_unlock_irqrestore(lock, flags);
         b::queue_work_on(
             b::wq_misc_consts_WORK_CPU_UNBOUND as i32,
             nv_rs_drm_fence_workqueue(),
             &raw mut (*completion).work,
         );
+        b::_raw_spin_unlock_irqrestore(lock, flags);
     }
 }
 
@@ -433,6 +488,7 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_semsurf_fence_wait(
         if (*context.0).kind != FENCE_CTX || (*context.0).semsurf.is_null() {
             return Err(EINVAL);
         }
+        let _lifecycle = FenceContextLock::active(context.0)?;
         let input = FenceRef::new(d::sync_file_get_fence(p.fd))?;
         if nv_rs_drm_fence_workqueue().is_null() || registry::nv_rs_drm_is_exiting() {
             return Err(ENODEV);
@@ -448,6 +504,8 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_semsurf_fence_wait(
             return Err(ENOMEM);
         }
         (*completion).context = context.0;
+        (*completion).input = input.0;
+        mem::forget(input);
         (*completion).value = p.after;
         (*completion).refs.refs.counter = 1;
         b::refcount_inc(&raw mut (*context.0).base.refcount.refcount);
@@ -458,8 +516,20 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_semsurf_fence_wait(
             c"nv_rs_drm_sync_complete".as_ptr().cast(),
             static_lock_class!().as_ptr(),
         );
-        let ret =
-            b::dma_fence_add_callback(input.0, &raw mut (*completion).callback, Some(complete));
+        let queue = &raw mut (*context.0).signals;
+        let pending_lock = (&raw mut (*queue).lock).cast();
+        let flags = b::_raw_spin_lock_irqsave(pending_lock);
+        (*completion).pending_next = (*queue).pending;
+        (*queue).pending = completion;
+        b::_raw_spin_unlock_irqrestore(pending_lock, flags);
+        let ret = b::dma_fence_add_callback(
+            (*completion).input, &raw mut (*completion).callback, Some(complete),
+        );
+        if ret != 0 {
+            let flags = b::_raw_spin_lock_irqsave(pending_lock);
+            remove_pending(queue, completion);
+            b::_raw_spin_unlock_irqrestore(pending_lock, flags);
+        }
         match ret {
             0 => Ok(0),
             ENOENT => {

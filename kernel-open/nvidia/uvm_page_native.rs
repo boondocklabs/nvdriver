@@ -180,7 +180,7 @@ pub(crate) unsafe extern "C" fn nv_rs_uvm_alloc_phys_pages(
     if phys_out.is_null() || cpu_out.is_null() {
         return -(bindings::EINVAL as i32);
     }
-    let page = unsafe { bindings::alloc_pages(bindings::GFP_KERNEL | bindings::__GFP_ZERO, order) };
+    let page = unsafe { bindings::alloc_pages(bindings::GFP_KERNEL_ACCOUNT | bindings::__GFP_ZERO, order) };
     if page.is_null() {
         return -(bindings::ENOMEM as i32);
     }

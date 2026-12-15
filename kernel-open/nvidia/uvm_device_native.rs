@@ -208,7 +208,7 @@ impl Buffer {
                 size,
                 ptr::null_mut(),
                 1,
-                bindings::GFP_KERNEL,
+                bindings::GFP_KERNEL_ACCOUNT,
                 bindings::NUMA_NO_NODE,
             )
         };

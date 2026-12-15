@@ -32,6 +32,7 @@ void nv_rs_gp100_runtime_fallback_log(struct nv_rs_pci *pci, u32 reason, u32 a, 
                                       const char *name);
 void nv_rs_gp100_limit_log(struct nv_rs_pci *pci, u32 event, u32 a, u32 b, u32 c);
 void nv_rs_rm_api_lock(void);
+bool nv_rs_rm_api_trylock(void);
 void nv_rs_rm_api_unlock(void);
 /* Dedicated native GSP session-pool mutex, strictly below nv_rs_rmapi_lock
  * (lock order: rm_api -> nv_rs_rmapi_lock -> gsp_sessions_lock -> p->access). */

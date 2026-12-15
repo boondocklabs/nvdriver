@@ -378,10 +378,13 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_kernel_cmpxchg_u32(
     }) }
 }
 
-unsafe fn region(token: u64, offset: u64, length: u64, action: impl FnOnce(*mut u8)) -> u32 {
+unsafe fn region(token: u64, offset: u64, length: u64, write: bool, action: impl FnOnce(*mut u8)) -> u32 {
     status((|| unsafe {
         let lock = AllocLock::lock();
         let allocation = lock.find(token)?;
+        if write && (!(*allocation).external.is_null() || ((*allocation).user_pinned && !(*allocation).writable)) {
+            return Err(0x40); // NV_ERR_INVALID_STATE
+        }
         let size = (*allocation).count.checked_mul(PAGE_SIZE).ok_or(INVALID_ARGUMENT)?;
         if offset > size || length > size - offset {
             return Err(INVALID_ARGUMENT);
@@ -415,7 +418,7 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_kernel_unmap(token: u64) {
 
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_kernel_map(token: u64, size: u64) -> u32 {
-    unsafe { region(token, 0, size, |_| {}) }
+    unsafe { region(token, 0, size, false, |_| {}) }
 }
 
 #[no_mangle]
@@ -423,7 +426,7 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_kernel_map_va(token: u64, offset:
     if out.is_null() || size == 0 {
         return INVALID_ARGUMENT;
     }
-    unsafe { region(token, offset, size, |address| out.write(address.expose_provenance() as u64)) }
+    unsafe { region(token, offset, size, false, |address| out.write(address.expose_provenance() as u64)) }
 }
 
 #[no_mangle]
@@ -482,7 +485,7 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_kernel_write(
         return INVALID_ARGUMENT;
     }
     unsafe {
-        region(token, offset, len as u64, |address| {
+        region(token, offset, len as u64, true, |address| {
             super::rmapi_host_dma::sync_range(
                 nv_rs_alloc_reg_find(token).cast(), gpu_id, offset, len, false,
             );
@@ -525,7 +528,7 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_kernel_read(
         return INVALID_ARGUMENT;
     }
     unsafe {
-        region(token, offset, len as u64, |address| {
+        region(token, offset, len as u64, false, |address| {
             super::rmapi_host_dma::sync_range(
                 nv_rs_alloc_reg_find(token).cast(), gpu_id, offset, len, false,
             );

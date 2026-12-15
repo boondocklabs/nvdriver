@@ -191,6 +191,18 @@ scalar!(COMPLETION_COALESCE_NS, nv_rs_completion_coalesce_ns, "completion_coales
 
 
 scalar!(
+    UVM_PMA_WINDOW,
+    nv_rs_uvm_pma_window_enabled,
+    "uvm_pma_window",
+    bool,
+    "bool",
+    param_ops_bool,
+    false,
+    0o444,
+    "Carve a separate PMA window for the UVM compatibility bridge on legacy GPUs"
+);
+
+scalar!(
     LIVE_PCI_IRQ,
     nv_rs_live_pci_irq,
     "live_pci_irq",

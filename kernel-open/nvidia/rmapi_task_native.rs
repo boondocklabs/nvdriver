@@ -293,3 +293,21 @@ pub(crate) unsafe extern "C" fn nv_rs_sample_tid_meta_rcu(
         true
     }
 }
+
+/// Translate an initial-namespace task ID into the caller's PID namespace.
+pub(crate) fn namespace_pid(pid: u32) -> u32 {
+    let Ok(pid) = i32::try_from(pid) else {
+        return 0;
+    };
+    if pid == 0 {
+        return 0;
+    }
+    let _guard = Rcu::new();
+    unsafe {
+        let target = b::find_pid_ns(pid, &raw mut b::init_pid_ns);
+        if target.is_null() {
+            return 0;
+        }
+        b::pid_vnr(target).max(0) as u32
+    }
+}

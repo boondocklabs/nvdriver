@@ -197,7 +197,7 @@ def rewrite(source: Path, group: str, root: Path, native: dict[str, str], driver
     seen_imports: set[str] = set()
     lines: list[str] = []
     for line in text.splitlines(keepends=True):
-        if line.startswith("use crate::"):
+        if line.startswith("use crate::") and line.rstrip().endswith(";"):
             if line in seen_imports:
                 if lines and lines[-1].lstrip().startswith("#[cfg("):
                     lines.pop()

@@ -22,6 +22,7 @@ const BIDIRECTIONAL: b::dma_data_direction = b::dma_data_direction::DMA_BIDIRECT
 #[repr(C)]
 pub(crate) struct Mapping {
     device: *mut b::device,
+    direction: b::dma_data_direction,
     gpu_id: u32,
     contiguous: bool,
     coherent: bool,
@@ -181,8 +182,9 @@ unsafe fn dma_map(
     device: *mut b::device,
     page: *mut b::page,
     bytes: usize,
+    direction: b::dma_data_direction,
 ) -> Result<b::dma_addr_t, u32> {
-    let address = unsafe { b::dma_map_page_attrs(device, page, 0, bytes, BIDIRECTIONAL, 0) };
+    let address = unsafe { b::dma_map_page_attrs(device, page, 0, bytes, direction, 0) };
     #[cfg(CONFIG_DMA_API_DEBUG)]
     unsafe {
         b::debug_dma_mapping_error(device, address);
@@ -194,9 +196,9 @@ unsafe fn dma_map(
     }
 }
 
-unsafe fn dma_unmap(device: *mut b::device, encoded: u64, bytes: usize, attrs: usize) {
+unsafe fn dma_unmap(device: *mut b::device, encoded: u64, bytes: usize, direction: b::dma_data_direction, attrs: usize) {
     if encoded != 0 {
-        unsafe { b::dma_unmap_page_attrs(device, encoded.wrapping_sub(1), bytes, BIDIRECTIONAL, attrs) };
+        unsafe { b::dma_unmap_page_attrs(device, encoded.wrapping_sub(1), bytes, direction, attrs) };
     }
 }
 
@@ -234,13 +236,13 @@ unsafe fn destroy(mapping: *mut Mapping, attrs: usize) {
             // The coherent allocation owns the DMA mapping.
         } else if (*mapping).sg_mapped {
             let table = &raw mut (*mapping).sg_table;
-            b::dma_unmap_sgtable(device, table, BIDIRECTIONAL, attrs);
+            b::dma_unmap_sgtable(device, table, (*mapping).direction, attrs);
             b::sg_free_table(table);
         } else if (*mapping).contiguous {
-            dma_unmap(device, entry(mapping, 0).read(), ((*mapping).count as usize) << b::PAGE_SHIFT, attrs);
+            dma_unmap(device, entry(mapping, 0).read(), ((*mapping).count as usize) << b::PAGE_SHIFT, (*mapping).direction, attrs);
         } else {
             for index in 0..(*mapping).count {
-                dma_unmap(device, entry(mapping, index).read(), PAGE_SIZE, attrs);
+                dma_unmap(device, entry(mapping, index).read(), PAGE_SIZE, (*mapping).direction, attrs);
             }
         }
         b::put_device(device);
@@ -257,13 +259,13 @@ unsafe fn map_whole(mapping: *mut Mapping, allocation: *mut Allocation) {
         let table = &raw mut (*mapping).sg_table;
         let pages = (&raw mut (*allocation).pages).cast::<*mut b::page>();
         if b::sg_alloc_table_from_pages_segment(
-            table, pages, count as u32, 0, (count as usize) << b::PAGE_SHIFT, MAX_SEGMENT, b::GFP_KERNEL,
+            table, pages, count as u32, 0, (count as usize) << b::PAGE_SHIFT, MAX_SEGMENT, b::GFP_KERNEL_ACCOUNT,
         ) != 0 {
             return;
         }
 
         let device = (*mapping).device;
-        if b::dma_map_sgtable(device, table, BIDIRECTIONAL, 0) != 0 {
+        if b::dma_map_sgtable(device, table, (*mapping).direction, 0) != 0 {
             b::sg_free_table(table);
             return;
         }
@@ -284,7 +286,7 @@ unsafe fn map_whole(mapping: *mut Mapping, allocation: *mut Allocation) {
             sg = b::sg_next(sg);
         }
         if index != count {
-            b::dma_unmap_sgtable(device, table, BIDIRECTIONAL, b::DMA_ATTR_SKIP_CPU_SYNC as usize);
+            b::dma_unmap_sgtable(device, table, (*mapping).direction, b::DMA_ATTR_SKIP_CPU_SYNC as usize);
             b::sg_free_table(table);
             #[cfg(nv_rs_unified)]
             crate::mem_ops_native::fill_bytes(entry(mapping, 0).cast(), 0, count as usize * core::mem::size_of::<u64>());
@@ -303,7 +305,7 @@ unsafe fn map_whole(mapping: *mut Mapping, allocation: *mut Allocation) {
 }
 
 unsafe fn mapping_new(
-    device: &mut DeviceRef, gpu_id: u32, count: u64,
+    device: &mut DeviceRef, gpu_id: u32, count: u64, direction: b::dma_data_direction,
 ) -> Result<*mut Mapping, u32> {
     let bytes = (count as usize).checked_mul(mem::size_of::<u64>())
         .and_then(|bytes| bytes.checked_add(mem::size_of::<Mapping>()))
@@ -311,7 +313,7 @@ unsafe fn mapping_new(
     let mapping = unsafe {
         b::__kvmalloc_node_noprof(
             bytes, ptr::null_mut(), mem::align_of::<Mapping>(),
-            b::GFP_KERNEL | b::__GFP_ZERO, b::NUMA_NO_NODE,
+            b::GFP_KERNEL_ACCOUNT | b::__GFP_ZERO, b::NUMA_NO_NODE,
         )
     }.cast::<Mapping>();
     if mapping.is_null() {
@@ -321,6 +323,7 @@ unsafe fn mapping_new(
         (*mapping).device = mem::replace(&mut device.0, ptr::null_mut());
         (*mapping).gpu_id = gpu_id;
         (*mapping).count = count;
+        (*mapping).direction = direction;
     }
     Ok(mapping)
 }
@@ -338,7 +341,7 @@ unsafe fn map_addresses(
         }
         if (*allocation).contiguous && entry(mapping, start).read() == 0 {
             let bytes = ((*allocation).count as usize) << b::PAGE_SHIFT;
-            let address = dma_map(device, page_at(allocation, 0), bytes)?;
+            let address = dma_map(device, page_at(allocation, 0), bytes, (*mapping).direction)?;
             let mut needs_sync = (*mapping).needs_sync;
             for page in 0..(*allocation).count {
                 if address_needs_sync(device, address + (page << b::PAGE_SHIFT), page_at(allocation, page)) {
@@ -347,12 +350,12 @@ unsafe fn map_addresses(
                 }
             }
             if let Err(status) = admit_range(allocation, 0, (*allocation).count, needs_sync, mapping) {
-                b::dma_unmap_page_attrs(device, address, bytes, BIDIRECTIONAL, b::DMA_ATTR_SKIP_CPU_SYNC as usize);
+                b::dma_unmap_page_attrs(device, address, bytes, (*mapping).direction, b::DMA_ATTR_SKIP_CPU_SYNC as usize);
                 return Err(status);
             }
             if needs_sync && !(*mapping).needs_sync {
                 if !nv_rs_dma_reg_mark_needs_sync(allocation.cast(), (*mapping).gpu_id, device.cast()) {
-                    b::dma_unmap_page_attrs(device, address, bytes, BIDIRECTIONAL, b::DMA_ATTR_SKIP_CPU_SYNC as usize);
+                    b::dma_unmap_page_attrs(device, address, bytes, (*mapping).direction, b::DMA_ATTR_SKIP_CPU_SYNC as usize);
                     return Err(NOT_SUPPORTED);
                 }
                 (*mapping).needs_sync = true;
@@ -368,15 +371,15 @@ unsafe fn map_addresses(
             let slot = entry(mapping, index);
             let mut encoded = slot.read();
             if encoded == 0 {
-                let address = dma_map(device, page_at(allocation, index), PAGE_SIZE)?;
+                let address = dma_map(device, page_at(allocation, index), PAGE_SIZE, (*mapping).direction)?;
                 let sync = address_needs_sync(device, address, page_at(allocation, index));
                 if let Err(status) = admit_range(allocation, index, 1, (*mapping).needs_sync || sync, mapping) {
-                    b::dma_unmap_page_attrs(device, address, PAGE_SIZE, BIDIRECTIONAL, b::DMA_ATTR_SKIP_CPU_SYNC as usize);
+                    b::dma_unmap_page_attrs(device, address, PAGE_SIZE, (*mapping).direction, b::DMA_ATTR_SKIP_CPU_SYNC as usize);
                     return Err(status);
                 }
                 if sync && !(*mapping).needs_sync {
                     if !nv_rs_dma_reg_mark_needs_sync(allocation.cast(), (*mapping).gpu_id, device.cast()) {
-                        b::dma_unmap_page_attrs(device, address, PAGE_SIZE, BIDIRECTIONAL, b::DMA_ATTR_SKIP_CPU_SYNC as usize);
+                        b::dma_unmap_page_attrs(device, address, PAGE_SIZE, (*mapping).direction, b::DMA_ATTR_SKIP_CPU_SYNC as usize);
                         return Err(NOT_SUPPORTED);
                     }
                     (*mapping).needs_sync = true;
@@ -433,7 +436,12 @@ unsafe fn map_pages(
 
         let mut mapping = nv_rs_dma_reg_find(allocation.cast(), gpu_id, device.cast()).cast::<Mapping>();
         if mapping.is_null() {
-            mapping = mapping_new(&mut reference, gpu_id, (*allocation).count)?;
+            mapping = mapping_new(&mut reference, gpu_id, (*allocation).count,
+                if (*allocation).user_pinned && !(*allocation).writable {
+                    b::dma_data_direction::DMA_TO_DEVICE
+                } else {
+                    BIDIRECTIONAL
+                })?;
             // Preserve single-lookup versus batch-first scatter setup.
             if prefer_scatter {
                 map_whole(mapping, allocation);
@@ -484,9 +492,9 @@ unsafe fn sync_mapping(mapping: *mut Mapping, ctx: &SyncContext) {
         let Some(end) = ctx.offset.checked_add(ctx.length) else { return };
         let sync = |address: u64, length: usize| {
             if ctx.for_device {
-                b::__dma_sync_single_for_device((*mapping).device, address, length, BIDIRECTIONAL);
+                b::__dma_sync_single_for_device((*mapping).device, address, length, (*mapping).direction);
             } else {
-                b::__dma_sync_single_for_cpu((*mapping).device, address, length, BIDIRECTIONAL);
+                b::__dma_sync_single_for_cpu((*mapping).device, address, length, (*mapping).direction);
             }
         };
         if (*mapping).sg_mapped {
@@ -594,10 +602,10 @@ pub(super) unsafe fn sync_bounced_alias(allocation: *mut Allocation, offset: u64
                     let address = encoded - 1 + in_page;
                     if for_device {
                         b::__dma_sync_single_for_device((*mapping).device, address,
-                            chunk as usize, BIDIRECTIONAL);
+                            chunk as usize, (*mapping).direction);
                     } else {
                         b::__dma_sync_single_for_cpu((*mapping).device, address,
-                            chunk as usize, BIDIRECTIONAL);
+                            chunk as usize, (*mapping).direction);
                     }
                     break;
                 }
@@ -635,7 +643,7 @@ pub(super) unsafe fn insert_coherent(
     allocation: *mut Allocation, gpu_id: u32, device: *mut b::device, dma: b::dma_addr_t,
 ) -> Result<(), u32> {
     let mut reference = DeviceRef(unsafe { b::get_device(device) });
-    let mapping = unsafe { mapping_new(&mut reference, gpu_id, 1)? };
+    let mapping = unsafe { mapping_new(&mut reference, gpu_id, 1, BIDIRECTIONAL)? };
     unsafe {
         (*mapping).coherent = true;
         entry(mapping, 0).write(dma.wrapping_add(1));

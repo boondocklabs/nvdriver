@@ -69,6 +69,31 @@ const INLINE_IOCTL_WORDS: usize = 8;
 const MAX_GPUS: usize = 32;
 
 #[cfg(nv_rs_unified)]
+use crate::nv_rs_core::rmapi::memory::OsDescPin;
+
+#[cfg(not(nv_rs_unified))]
+#[repr(C)]
+struct OsDescPin {
+    address: u64,
+    pages: u64,
+    token: u64,
+    status: u32,
+    writable: bool,
+    taken: bool,
+}
+
+struct PinnedDescriptor(OsDescPin);
+
+impl Drop for PinnedDescriptor {
+    fn drop(&mut self) {
+        let pin = &self.0;
+        if pin.token != 0 && !pin.taken {
+            rmapi_pins::nv_rs_rmapi_os_unlock_user_pages(pin.token);
+        }
+    }
+}
+
+#[cfg(nv_rs_unified)]
 type Write = crate::rmapi_node::RmapiWrite;
 #[cfg(not(nv_rs_unified))]
 #[repr(C)]
@@ -189,6 +214,7 @@ unsafe extern "C" {
         output: *mut u64,
         length: *mut usize,
     ) -> i32;
+    fn nv_rs_rmapi_os_desc_request(command: u32, top: *const u8, len: usize, out: *mut OsDescPin) -> bool;
     fn nv_rs_rmapi_execute(
         node: *mut c_void,
         owner: u64,
@@ -205,6 +231,7 @@ unsafe extern "C" {
         nested_len: usize,
         writes: *mut Write,
         write_count: *mut u32,
+        os_desc: *mut OsDescPin,
         build_major: *mut u32,
     ) -> i32;
     fn nv_rs_rmapi_reserve_build_version() -> usize;
@@ -279,9 +306,9 @@ impl<'scratch> Buffer<'scratch> {
     fn read(address: u64, len: usize, may_vmalloc: bool) -> Result<Self, i32> {
         let data = unsafe {
             if may_vmalloc {
-                b::__kvmalloc_node_noprof(len, ptr::null_mut(), 1, b::GFP_KERNEL, b::NUMA_NO_NODE)
+                b::__kvmalloc_node_noprof(len, ptr::null_mut(), 1, b::GFP_KERNEL_ACCOUNT, b::NUMA_NO_NODE)
             } else {
-                b::__kmalloc_noprof(len.max(1), b::GFP_KERNEL)
+                b::__kmalloc_noprof(len.max(1), b::GFP_KERNEL_ACCOUNT)
             }
         };
         if data.is_null() {
@@ -757,6 +784,20 @@ fn transport(
 
         let mut writes: [Write; 3] = mem::zeroed();
         let mut write_count = 0;
+        // Pin under mmap_lock before taking the RM node mutex. Drop the pin if
+        // dispatch is interrupted or the allocation never takes ownership.
+        let mut descriptor = MaybeUninit::uninit();
+        let mut descriptor = if nv_rs_rmapi_os_desc_request(
+            req.command, top.data, top.len, descriptor.as_mut_ptr(),
+        ) {
+            let mut pin = descriptor.assume_init();
+            pin.status = rmapi_pins::nv_rs_rmapi_os_lock_user_pages(
+                pin.address, pin.pages, pin.writable, &mut pin.token,
+            );
+            Some(PinnedDescriptor(pin))
+        } else {
+            None
+        };
         let mut build_major = 0;
         let mut reservation_failed = false;
         let scheduling = matches!(req.command, CONTROL | ALLOC);
@@ -790,6 +831,7 @@ fn transport(
                 nested.len,
                 writes.as_mut_ptr(),
                 &mut write_count,
+                descriptor.as_mut().map_or(ptr::null_mut(), |pin| &mut pin.0),
                 &mut build_major,
             );
             if build_major != 0 {

@@ -62,6 +62,8 @@ struct Queue {
     poll: bool,
     diagnostic: Option<Fault>,
     dropped: Option<Fault>,
+    in_flight_instance: u64,
+    in_flight_stale: bool,
 }
 
 impl Queue {
@@ -78,6 +80,8 @@ impl Queue {
         poll: false,
         diagnostic: None,
         dropped: None,
+        in_flight_instance: 0,
+        in_flight_stale: false,
     };
 
     fn has_room(&self) -> bool {
@@ -165,6 +169,8 @@ impl State {
                 queue.head = (queue.head + 1) % CAPACITY;
                 queue.count -= 1;
                 queue.reserved += 1;
+                queue.in_flight_instance = request.fault.instance;
+                queue.in_flight_stale = false;
                 Some(request)
             };
             queue.poll &= !poll;
@@ -327,6 +333,31 @@ pub(crate) fn purge(gpu: u32) {
             queue.poll = false;
             queue.diagnostic = None;
             queue.dropped = None;
+            queue.in_flight_instance = 0;
+            queue.in_flight_stale = false;
+        }
+    });
+}
+
+pub(crate) fn cancel_instance(gpu: u32, instance: u64) {
+    if instance == 0 {
+        return;
+    }
+    with_state(|state| {
+        let Some(queue) = state.queue(gpu, false) else {
+            return;
+        };
+        let mut kept = 0;
+        for index in 0..queue.count {
+            let request = queue.ring[(queue.head + index) % CAPACITY];
+            if request.fault.instance != instance {
+                queue.ring[(queue.head + kept) % CAPACITY] = request;
+                kept += 1;
+            }
+        }
+        queue.count = kept;
+        if queue.in_flight_instance == instance {
+            queue.in_flight_stale = true;
         }
     });
 }
@@ -350,14 +381,19 @@ unsafe extern "C" fn run(_: *mut b::work_struct) {
         if let Some(mut request) = request {
             let fault = request.fault;
             let mut retry = false;
-            let mut stale = false;
+            let mut stale;
             let mut chid = u32::MAX;
             let mut tsg = u32::MAX;
             let mut diagnostic = [0; 3];
             {
                 let _lock = NodeLock::uninterruptible();
-                unsafe {
-                    crate::rmapi_node::nv_rs_rmapi_rc_recover_pgraph_fault(
+                stale = with_state(|state| {
+                    state.queue(gpu, false).is_none_or(|queue| {
+                        queue.epoch != epoch || queue.in_flight_stale
+                    })
+                });
+                if !stale {
+                    unsafe { crate::rmapi_node::nv_rs_rmapi_rc_recover_pgraph_fault(
                         gpu,
                         fault.generation,
                         fault.instance,
@@ -367,7 +403,7 @@ unsafe extern "C" fn run(_: *mut b::work_struct) {
                         diagnostic.as_mut_ptr(),
                         &mut stale,
                         &mut retry,
-                    );
+                    ) };
                 }
             }
             if retry && request.retries < RETRIES {
@@ -378,7 +414,10 @@ unsafe extern "C" fn run(_: *mut b::work_struct) {
                         state.queue(gpu, false).filter(|queue| queue.epoch == epoch)
                     {
                         queue.reserved -= 1;
-                        queue.push(request);
+                        if !queue.in_flight_stale {
+                            queue.push(request);
+                        }
+                        queue.in_flight_instance = 0;
                     }
                 });
             } else {
@@ -393,6 +432,11 @@ unsafe extern "C" fn run(_: *mut b::work_struct) {
                         },
                     );
                 }
+                with_state(|state| {
+                    if let Some(queue) = state.queue(gpu, false).filter(|queue| queue.epoch == epoch) {
+                        queue.in_flight_instance = 0;
+                    }
+                });
                 release(gpu, epoch, 1);
             }
         }

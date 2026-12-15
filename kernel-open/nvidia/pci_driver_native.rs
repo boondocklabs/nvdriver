@@ -642,6 +642,7 @@ fn nv_rs_gpu_pm_suspend_begin(
             return Err(EIO);
         }
         if decision == 0 {
+            crate::gsp_bringup::nv_rs_gpu_pm_forget_heap_zero(gpu_id);
             if action == STANDBY {
                 if unsafe { nv_rs_pci_save_state_master_disabled(gpu.pci.0) } != 0 { return Err(EIO) }
             }

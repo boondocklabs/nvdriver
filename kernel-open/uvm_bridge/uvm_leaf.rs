@@ -148,8 +148,11 @@ uvm_abi! {
         pages: *mut NvU64,
         page_count: NvLength,
         page_size: NvU64,
-        _flags: NvU32,
+        flags: NvU32,
     ) {
+        if flags & PMA_CONTIGUOUS != 0 && page_count > 1 {
+            return;
+        }
         unsafe { nv_rs_uvm_iface_pma_free_pages(handle(pma), pages, page_count as usize, page_size) };
     }
 }
@@ -479,8 +482,13 @@ uvm_abi! {
     }
 }
 
+const PMA_CONTIGUOUS: u32 = 1 << 6;
+
 uvm_abi! {
     fn nvUvmInterfacePmaAllocPages(pma: *mut c_void, count: NvLength, page_size: NvU64, options: *mut UvmPmaAllocationOptions, pages: *mut NvU64) -> NV_STATUS {
+        if count > 1 && !options.is_null() && unsafe { (*options).flags & PMA_CONTIGUOUS != 0 } {
+            return NV_ERR_NOT_SUPPORTED;
+        }
         let status = unsafe { nv_rs_uvm_iface_pma_alloc_pages(handle(pma), page_size, pages, count as usize) };
         if status == NV_OK && !options.is_null() {
             unsafe { (*options).numPagesAllocated = count };
