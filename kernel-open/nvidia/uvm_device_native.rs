@@ -418,12 +418,17 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
                 mm_same,
                 mm_other.cast(),
                 (&mut diagnostic as *mut ExternalMapDiagnostic).cast(),
+                true,
             )
         };
         unsafe { log_ioctl(command, result, data, size, &diagnostic) };
         result
     };
     drop(target);
+    // User accesses must run outside both driver locks.
+    let result = if result == 0 {
+        unsafe { crate::uvm_node::nv_rs_uvm_file_tools_copy((*handle).0.cast(), command, data.cast(), size) }
+    } else { result };
     // SAFETY: The successful copy-in initialized all bytes. The kernel
     // usercopy helper handles invalid or partially accessible user addresses.
     if result == 0
@@ -647,6 +652,25 @@ use crate::uvm_memory_native::nv_rs_uvm_kvfree;
 use crate::uvm_dma_native::nv_rs_uvm_dma_lock_init;
 #[cfg(nv_rs_unified)]
 use crate::uvm_memory_native::nv_rs_uvm_kvzalloc;
+
+pub(crate) unsafe fn nv_rs_uvm_vid_area_ending(gpu: u32) {
+    let _guard = UvmGuard::lock();
+    unsafe { crate::uvm_node::nv_rs_uvm_vid_area_lost(gpu) };
+}
+
+pub(crate) fn nv_rs_uvm_pt_location_vid() -> bool { true }
+pub(crate) unsafe fn nv_rs_uvm_tools_lock() {
+    unsafe { bindings::mutex_lock(Opaque::cast_into(&raw const UVM_LOCK)) };
+}
+pub(crate) unsafe fn nv_rs_uvm_tools_unlock() {
+    unsafe { bindings::mutex_unlock(Opaque::cast_into(&raw const UVM_LOCK)) };
+}
+pub(crate) unsafe fn nv_rs_uvm_copy_to_user(user: u64, src: *const c_void, len: usize) -> usize {
+    unsafe { bindings::copy_to_user(user as *mut _, src, len) }
+}
+pub(crate) unsafe fn nv_rs_uvm_copy_from_user(dst: *mut c_void, user: u64, len: usize) -> usize {
+    unsafe { bindings::copy_from_user(dst, user as *const _, len) }
+}
 
 // Standalone FFI declarations for individually compiled oracle and guest modules.
 #[cfg(not(nv_rs_unified))]

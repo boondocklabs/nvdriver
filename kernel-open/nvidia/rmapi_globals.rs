@@ -32,6 +32,7 @@ static mut nv_rs_rmapi_userd_revoke_lock: b::mutex =
 static mut nv_rs_rmapi_userd_lock: b::mutex = unsafe { mem::MaybeUninit::zeroed().assume_init() };
 #[no_mangle]
 static mut nv_rs_sysmem_pool_lock: b::mutex = unsafe { mem::MaybeUninit::zeroed().assume_init() };
+static mut SEM_LOCK: b::spinlock_t = unsafe { mem::MaybeUninit::zeroed().assume_init() };
 static mut VERSION_LOCK: b::mutex = unsafe { mem::MaybeUninit::zeroed().assume_init() };
 
 #[no_mangle]
@@ -72,6 +73,11 @@ pub(super) unsafe fn init() {
         b::__mutex_init(
             &raw mut VERSION_LOCK,
             c"nv_rs_version_lock".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
+        b::__spin_lock_init(
+            &raw mut SEM_LOCK,
+            c"nv_rs_fast_semsurf_lock".as_ptr().cast(),
             static_lock_class!().as_ptr(),
         );
         b::__spin_lock_init(
@@ -146,4 +152,21 @@ pub(crate) extern "C" fn nv_rs_rmapi_memory_max_pages() -> u64 {
 pub(crate) extern "C" fn nv_rs_rmapi_total_max_pages() -> u64 {
     let total = ram_pages();
     total.wrapping_sub(total / 8)
+}
+
+pub(crate) unsafe fn nv_rs_fast_semsurf_lock_acquire() {
+    #[cfg(CONFIG_PREEMPT_RT)]
+    unsafe { b::spin_lock(&raw mut SEM_LOCK) };
+    #[cfg(not(CONFIG_PREEMPT_RT))]
+    unsafe { b::_raw_spin_lock((&raw mut SEM_LOCK).cast()) };
+}
+pub(crate) unsafe fn nv_rs_fast_semsurf_lock_release() {
+    #[cfg(CONFIG_PREEMPT_RT)]
+    unsafe { b::spin_unlock(&raw mut SEM_LOCK) };
+    #[cfg(not(CONFIG_PREEMPT_RT))]
+    unsafe { b::_raw_spin_unlock((&raw mut SEM_LOCK).cast()) };
+}
+pub(crate) static WAITERS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub(crate) fn nv_rs_rmapi_lock_is_contended() -> bool {
+    WAITERS.load(core::sync::atomic::Ordering::Relaxed) != 0
 }

@@ -82,6 +82,7 @@ bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev);
 int nv_rs_rmapi_test_retained_dma(struct device *dev, u32 gpu_id);
 #endif
 void nv_rs_rmapi_file_post(u64 owner);
+bool nv_rs_rmapi_file_post_data(u64 owner, u32 h_object, u32 notify_index, u32 info32, u16 info16);
 unsigned int nv_rs_rmapi_gpu_dma_bits(u32 gpu_id);
 void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits);
 bool nv_rs_rmapi_gpu_is_suspend_dma_revoked(u32 gpu_id);
@@ -102,7 +103,9 @@ void nv_rs_rmapi_update_power_telemetry(u32 gpu_id, u8 idle_mode, u64 transition
                                         u64 idle_secs, u32 power_cap_mw);
 void nv_rs_rmapi_set_power_cap_mw(u32 gpu_id, u32 power_cap_mw);
 void nv_rs_rmapi_set_tensor_fp32_rate(u32 gpu_id, u8 rate);
+void nv_rs_rmapi_set_gcx_support(u32 gpu_id, bool gc6, bool gcoff);
 u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_code);
+void nv_rs_gv100_irq_diag_log(u32 gpu_id, u32 kind, u32 a, u32 b, u32 c, u32 d);
 u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor);
 u32 nv_rs_rmapi_os_ns_pid(u32 pid);
 u32 nv_rs_rmapi_os_acquire_cap(u32 expected_minor, s32 fd, u64 *token_out);

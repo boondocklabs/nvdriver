@@ -200,3 +200,10 @@ pub(crate) extern "C" fn nv_rs_rmapi_set_tensor_fp32_rate(gpu_id: u32, rate: u8)
         unsafe { (*node).tensor_fp32_rate.store(value, Ordering::Relaxed) };
     }
 }
+
+pub(crate) fn nv_rs_rmapi_set_gcx_support(gpu: u32, gc6: bool, gcoff: bool) {
+    let guard = DeviceLock::lock();
+    if let Some(node) = guard.node(gpu) {
+        unsafe { (*node).gcx.store(gc6 as usize | ((gcoff as usize) << 1), Ordering::Relaxed) };
+    }
+}

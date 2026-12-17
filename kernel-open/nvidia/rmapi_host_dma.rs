@@ -394,7 +394,7 @@ unsafe fn map_addresses(
 }
 
 unsafe fn map_pages(
-    gpu_id: u32, token: u64, start: u64, count: u64, out: *mut u64, prefer_scatter: bool,
+    gpu_id: u32, token: u64, start: u64, count: u64, out: *mut u64, prefer_scatter: bool, peek: bool,
 ) -> u32 {
     let result = (|| unsafe {
         if out.is_null() || count == 0 {
@@ -435,6 +435,14 @@ unsafe fn map_pages(
         }
 
         let mut mapping = nv_rs_dma_reg_find(allocation.cast(), gpu_id, device.cast()).cast::<Mapping>();
+        if peek {
+            if mapping.is_null() { return Err(NOT_SUPPORTED); }
+            if !(*mapping).coherent {
+                for index in start..end {
+                    if entry(mapping, index).read() == 0 { return Err(NOT_SUPPORTED); }
+                }
+            }
+        }
         if mapping.is_null() {
             mapping = mapping_new(&mut reference, gpu_id, (*allocation).count,
                 if (*allocation).user_pinned && !(*allocation).writable {
@@ -467,14 +475,14 @@ unsafe fn map_pages(
 
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page: u64, out: *mut u64) -> u32 {
-    unsafe { map_pages(gpu_id, token, page, 1, out, true) }
+    unsafe { map_pages(gpu_id, token, page, 1, out, true, false) }
 }
 
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_page_dma_batch(
     gpu_id: u32, token: u64, start: u64, count: u64, out: *mut u64,
 ) -> u32 {
-    unsafe { map_pages(gpu_id, token, start, count, out, false) }
+    unsafe { map_pages(gpu_id, token, start, count, out, false, false) }
 }
 
 struct SyncContext {
@@ -662,4 +670,10 @@ pub(super) unsafe fn abandon_maps(allocation: *mut Allocation) -> u64 {
         count += 1;
     }
     count
+}
+
+pub(crate) unsafe fn nv_rs_rmapi_os_page_dma_peek_batch(
+    gpu: u32, token: u64, start: u64, count: u64, out: *mut u64,
+) -> u32 {
+    unsafe { map_pages(gpu, token, start, count, out, false, true) }
 }

@@ -63,6 +63,7 @@ unsafe fn context_new(file: *mut b::file, gpu: i32) -> Result<*mut FileContext, 
         (*context).gpu = gpu;
         (*context).file = file;
         b::INIT_LIST_HEAD(&raw mut (*context).userd_link);
+        b::__spin_lock_init(&raw mut (*context).queue_lock, c"rmapi_event_queue".as_ptr().cast(), kernel::static_lock_class!().as_ptr());
         b::__init_waitqueue_head(
             &raw mut (*context).wait,
             c"nv_rs_rmapi_file_wait".as_ptr().cast(),
@@ -189,6 +190,7 @@ unsafe extern "C" fn open_gpu(inode: *mut b::inode, file: *mut b::file) -> i32 {
         match attach_gpu(minor, NodeLock::uninterruptible()) {
             Ok(generation) => (*context).generation = generation,
             Err(error) => {
+                while super::dequeue(context).is_some() {}
                 b::kfree(context.cast());
                 return error;
             }
@@ -273,6 +275,7 @@ unsafe extern "C" fn release(_: *mut b::inode, file: *mut b::file) -> i32 {
                 b::fput(file);
             }
         }
+        while super::dequeue(context).is_some() {}
         b::kfree(context.cast());
         nv_rs_rmapi_trim_page_pools_on_client_close();
     }

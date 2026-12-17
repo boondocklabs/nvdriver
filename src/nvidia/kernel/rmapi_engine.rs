@@ -15,7 +15,8 @@ use nv_rs_core::gpu::gr_global_buffers;
 use nv_rs_core::gpu::gv100_irq_service::{
     clear_pgraph_exceptions_capturing, clear_pgraph_exceptions_into, FatalFaultSink,
     PgraphClearPhaseError, PgraphExceptionSummary, ServiceOutcome, StormGuardedServicer,
-    PMC_BIT_PFIFO, PMC_BIT_PGRAPH, PMC_INTR_EN_SET_0, XVE_EOI,
+    PFIFO_INTR_0_PBDMA_INTR, PFIFO_INTR_0_RUNLIST_EVENT, PFIFO_SCHED_ERROR_CTXSW_TIMEOUT,
+    PMC_BIT_PFIFO, PMC_BIT_PGRAPH, PMC_INTR_0, PMC_INTR_EN_SET_0, XID_FIFO_CTXSW_TIMEOUT, XVE_EOI,
 };
 use nv_rs_core::gpu::legacy_hal::{
     self,
@@ -62,6 +63,8 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_vram_arena_full_log(pci: *mut c_void, used_kib: u32, left_kib: u32, request: u32);
+    fn nv_rs_v100_internal_vram_mb() -> u32;
+    fn nv_rs_gv100_irq_diag_log(gpu_id: u32, kind: u32, a: u32, b: u32, c: u32, d: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_pascal_tlb_ack() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
@@ -378,6 +381,72 @@ static COLD_IRQ_HANDLE: [AtomicPtr<c_void>; MAX_LIVE_GPUS] =
 static COLD_IRQ_GEN: [AtomicU64; MAX_LIVE_GPUS] = [const { AtomicU64::new(0) }; MAX_LIVE_GPUS];
 static NEXT_COLD_IRQ_GEN: AtomicU64 = AtomicU64::new(1);
 
+/// Emits ratelimited kernel log diagnostics for GV100 IRQ outcomes that would otherwise
+/// be silent (PBDMA errors, non-CTXSW_TIMEOUT PFIFO errors, non-fatal PGRAPH/SM global
+/// ESR events, and storm-breaker quarantines).
+#[inline(never)]
+fn log_gv100_service_outcome(
+    gpu_id: u32,
+    outcome: &ServiceOutcome,
+    active_mask: u32,
+    err: u32,
+    pmc0: u32,
+) {
+    if outcome.pbdma_id_mask != 0 || outcome.pbdma_intr0 != 0 || outcome.pbdma_intr1 != 0 {
+        unsafe {
+            nv_rs_gv100_irq_diag_log(
+                gpu_id,
+                2,
+                outcome.pbdma_id_mask,
+                outcome.pbdma_intr0,
+                outcome.pbdma_intr1,
+                outcome.pfifo_serviced,
+            );
+        }
+    }
+    let pfifo_err =
+        outcome.pfifo_serviced & !(PFIFO_INTR_0_RUNLIST_EVENT | PFIFO_INTR_0_PBDMA_INTR);
+    let timeout_only_pfifo = pfifo_err == 0x0000_0100
+        && outcome.fatal_xid == XID_FIFO_CTXSW_TIMEOUT
+        && outcome.pfifo_sched_error == PFIFO_SCHED_ERROR_CTXSW_TIMEOUT;
+    if pfifo_err != 0 && !timeout_only_pfifo {
+        let chsw_lb = ((outcome.pfifo_chsw_error & 0xffff) << 16)
+            | (outcome.pfifo_lb_error & 0xffff);
+        unsafe {
+            nv_rs_gv100_irq_diag_log(
+                gpu_id,
+                3,
+                outcome.pfifo_serviced,
+                outcome.pfifo_sched_error,
+                outcome.pfifo_bind_error,
+                chsw_lb,
+            );
+        }
+    }
+    let gr_other = outcome.pgraph_serviced & !(0x10 | 0x0020_0000);
+    let pgraph_fatal = outcome.fatal_xid != 0 && outcome.fatal_xid != XID_FIFO_CTXSW_TIMEOUT;
+    if gr_other != 0
+        || (!pgraph_fatal
+            && (outcome.pgraph_exception != 0 || outcome.pgraph_sm_global_esr != 0))
+    {
+        unsafe {
+            nv_rs_gv100_irq_diag_log(
+                gpu_id,
+                4,
+                outcome.pgraph_serviced,
+                outcome.pgraph_exception,
+                outcome.pgraph_exception_detail,
+                outcome.pgraph_sm_global_esr,
+            );
+        }
+    }
+    if outcome.stuck_mask != 0 || err != 0 {
+        unsafe {
+            nv_rs_gv100_irq_diag_log(gpu_id, 1, outcome.stuck_mask, active_mask, err, pmc0);
+        }
+    }
+}
+
 /// Atomic per-`LiveEngine` IRQ callback context kept completely separate from
 /// `LiveEngine` so `irq_adapter.c` callbacks (`mask`, `unmask`, `top`, `thread`)
 /// NEVER borrow `&mut LiveEngine` or `&LiveEngine`, eliminating aliasing UB with
@@ -510,6 +579,12 @@ impl LiveIrqContext {
                     self.armed.store(false, Ordering::SeqCst);
                 }
             }
+            let pmc0 = if outcome.stuck_mask != 0 {
+                pci_read32_checked(pci, u64::from(PMC_INTR_0)).unwrap_or(u32::MAX)
+            } else {
+                0
+            };
+            log_gv100_service_outcome(gpu_id, &outcome, final_servicer.active_mask, 0, pmc0);
             // If `live_irq_mask` raced concurrently with `thread_service_into_with_sink`
             // during `nv_rs_irq_quiesce`, re-mask only the stall bank (`PMC_INTR_EN_CLEAR_0`)
             // before returning so `synchronize_irq` guarantees stall interrupts stay masked
@@ -526,6 +601,15 @@ impl LiveIrqContext {
         self.active_mask.store(0, Ordering::Release);
         let _ = StormGuardedServicer::mask_stall(&mut io, failed_mask);
         self.armed.store(false, Ordering::SeqCst);
+        let pmc0 = pci_read32_checked(pci, u64::from(PMC_INTR_0)).unwrap_or(u32::MAX);
+        outcome.stuck_mask |= failed_mask;
+        log_gv100_service_outcome(
+            gpu_id,
+            &outcome,
+            0,
+            if last_err.0 != 0 { last_err.0 } else { 1 },
+            pmc0,
+        );
         unsafe {
             nv_rs_bringup_note(
                 pci,
@@ -929,6 +1013,9 @@ const NOTE_ARENA_END_FAILED: u32 = 0x4c47_0404;
 /// The first failed `alloc_vram` of this engine since module load: the bytes asked for
 /// (with the kernel warning from `nv_rs_vram_arena_full_log`).
 const NOTE_ARENA_FULL: u32 = 0x4c47_0405;
+/// Internal VRAM window: size in KiB (`..._0001`) and bytes consumed so far in KiB (`..._0002`).
+const NOTE_INTERNAL_WINDOW_SIZE_KIB: u32 = 0x4957_0001;
+const NOTE_INTERNAL_WINDOW_USED_KIB: u32 = 0x4957_0002;
 const NOTE_PT_QUIESCENCE_UNCONFIRMED: u32 = 0x5054_0001;
 const NOTE_BAR1_DYNAMIC: u32 = 0x4231_0021;
 
@@ -1339,8 +1426,17 @@ impl EngineArchMode {
 ///
 /// On 32 GiB V100 (`0x8_0000_0000`) this yields `(0x7_fd00_0000, 0x7_e000_0000, 0x7_dfff_ffff)`.
 /// On 16 GiB V100 (`0x4_0000_0000`) this yields `(0x3_fd00_0000, 0x3_e000_0000, 0x3_dfff_ffff)`.
+#[cfg(test)]
 pub(crate) const fn gv100_vram_window(vram_usable: u64) -> (u64, u64, u64) {
     nv_rs_core::mmu::vram::gv100_vram_window(vram_usable)
+}
+
+/// Window for the module parameter `v100_internal_vram_mb` (default 512 = [`gv100_vram_window`]).
+/// The parameter is read-only after load, so every caller sees the same value.
+pub(crate) fn gv100_vram_window_live(vram_usable: u64) -> (u64, u64, u64) {
+    nv_rs_core::mmu::vram::gv100_vram_window_with_reserve(vram_usable, unsafe {
+        nv_rs_v100_internal_vram_mb()
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -1474,6 +1570,8 @@ pub struct LiveEngine {
     pub num_channels: u32,
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
     pub vram_cursor: u64,
+    /// Initial `vram_cursor` at `activate` / `activate_legacy` (top of the internal allocator window).
+    pub vram_cursor_init: u64,
     pub vram_floor: u64,
     pub dummy_page: u64,
     /// Lazily-allocated GV100 MMU v2 root page directory (`PDE3`) for the RM-managed
@@ -1755,6 +1853,7 @@ impl LiveEngine {
             pascal_userd_bar1: None,
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
+            vram_cursor_init: 0x7_fd00_0000,
             vram_floor: 0x7_e000_0000,
             dummy_page: 0,
             rm_default_pdb: 0,
@@ -2043,7 +2142,22 @@ impl LiveEngine {
         }
         let scratch = unsafe { &mut *core::ptr::addr_of_mut!(FAULT_BATCH_SCRATCH) };
         mapper.set_faulting_gpu(self.gpu_id);
-        let res = ring.service_batch(self, entries, scratch, mapper).ok();
+        let res = match ring.service_batch(self, entries, scratch, mapper) {
+            Ok(summary) => Some(summary),
+            Err(st) => {
+                unsafe {
+                    nv_rs_gv100_irq_diag_log(
+                        self.gpu_id,
+                        5,
+                        st.0,
+                        ring.cached_get,
+                        ring.cached_put,
+                        ring.max_entries,
+                    );
+                }
+                None
+            }
+        };
         self.fault_ring = ring;
         res
     }
@@ -2149,6 +2263,18 @@ impl LiveEngine {
                 }
             }
         } else {
+            let pmc0 = self.rd32(u64::from(PMC_INTR_0));
+            let outcome = ServiceOutcome {
+                stuck_mask: self.irq_servicer.stuck_mask,
+                ..ServiceOutcome::default()
+            };
+            log_gv100_service_outcome(
+                self.gpu_id,
+                &outcome,
+                self.irq_servicer.active_mask,
+                0,
+                pmc0,
+            );
             unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, self.irq_servicer.stuck_mask) };
         }
     }
@@ -2219,6 +2345,14 @@ impl LiveEngine {
             );
         }
         if self.irq_servicer.active_mask == 0 || self.irq_servicer.stuck_mask != 0 {
+            let pmc0 = self.rd32(u64::from(PMC_INTR_0));
+            log_gv100_service_outcome(
+                self.gpu_id,
+                &outcome,
+                self.irq_servicer.active_mask,
+                0,
+                pmc0,
+            );
             unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, self.irq_servicer.stuck_mask) };
         }
     }
@@ -6114,8 +6248,9 @@ impl LiveEngine {
         self.reset_mig_and_pmu_defaults(false);
         self.bar1_identity_base = bar1_base;
         self.bar1_identity_bytes = bar1_bytes;
-        let (vram_cursor, vram_floor, _) = gv100_vram_window(vram_usable);
+        let (vram_cursor, vram_floor, _) = gv100_vram_window_live(vram_usable);
         self.vram_cursor = vram_cursor;
+        self.vram_cursor_init = vram_cursor;
         self.vram_floor = vram_floor;
         self.free_blocks.clear_and_free();
         self.disarm_pgraph_irq();
@@ -6236,7 +6371,33 @@ impl LiveEngine {
         if !use_dynamic_bar1 {
             self.extend_bar1_identity_map(vram_usable);
         }
+        self.note_internal_window();
         Ok(())
+    }
+
+    /// Bytes handed out by the downward bump cursor since `activate`.
+    fn internal_window_used_bytes(&self) -> u64 {
+        self.vram_cursor_init.saturating_sub(self.vram_cursor)
+    }
+
+    /// Read-only diagnostic: logs allocator window size (excluding the 48 MiB top guard) and
+    /// bump-cursor usage in KiB as a bring-up note pair. Intentionally called at both `activate`
+    /// and `deactivate` with the same codes (`0x4957_0001`/`0x4957_0002`) so `dmesg` brackets
+    /// initial bring-up cost vs teardown usage.
+    fn note_internal_window(&self) {
+        if self.pci.is_null() {
+            return;
+        }
+        let kib = |bytes: u64| (bytes >> 10).min(u64::from(u32::MAX)) as u32;
+        let size = self.vram_cursor_init.saturating_sub(self.vram_floor);
+        unsafe {
+            nv_rs_bringup_note(self.pci, NOTE_INTERNAL_WINDOW_SIZE_KIB, kib(size));
+            nv_rs_bringup_note(
+                self.pci,
+                NOTE_INTERNAL_WINDOW_USED_KIB,
+                kib(self.internal_window_used_bytes()),
+            );
+        }
     }
 
     /// Walks the bound GV100 BAR1 instance block (`0x1704`) -> `PDE3` -> `PDE2` -> `PDE1`
@@ -7090,7 +7251,7 @@ impl LiveEngine {
             return;
         };
 
-        let (_, _, video_last) = gv100_vram_window(vram_usable);
+        let (_, _, video_last) = gv100_vram_window_live(vram_usable);
         let max_phys = aperture.saturating_sub(self.bar1_identity_base) & !0x1f_ffff;
         let target_phys = video_last
             .saturating_add(1)
@@ -8018,6 +8179,9 @@ impl LiveEngine {
         self.note_arena_end();
         let verified = self.has_gp107_graphics();
         let gp100 = verified && self.arch_mode == EngineArchMode::Pascal(ChipId::Gp100);
+        if self.active {
+            self.note_internal_window();
+        }
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
         self.scrub_ce.active = false;
         self.scrub_ce.retire_pending = false;
@@ -9224,6 +9388,7 @@ impl LiveEngine {
             self.gpu_id = 0;
             return Err(-12);
         }
+        self.vram_cursor_init = self.vram_cursor;
         self.free_blocks.clear_and_free();
         if vram_probed {
             if let Err(error) = self.init_pascal_userd_bar1(profile.id) {
@@ -13896,14 +14061,39 @@ impl Engine for LiveEnginePool {
         bytes: u64,
         runlists: &dyn RunlistOwner,
     ) -> NvStatus {
+        self.scrub_video_memory_for_kind(gpu, offset, bytes, 0, runlists)
+    }
+
+    fn scrub_video_memory_for_kind(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        bytes: u64,
+        pte_kind: u8,
+        runlists: &dyn RunlistOwner,
+    ) -> NvStatus {
         if bytes == 0 {
             return status::OK;
         }
+        let clear_cbc = nv_rs_core::rmapi::memory::is_turing_compressible_kind(pte_kind);
         #[cfg(not(nv_rs_edu_guest))]
-        match crate::gsp_route::zero_video(gpu, offset, bytes) {
-            Some(true) => return status::OK,
-            Some(false) => return NvStatus(0x65), // NV_ERR_TIMEOUT
-            None => {}
+        if !clear_cbc {
+            match crate::gsp_route::zero_video(gpu, offset, bytes) {
+                Some(true) => return status::OK,
+                Some(false) => return NvStatus(0x65), // NV_ERR_TIMEOUT
+                None => {}
+            }
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.by_gpu_mut(gpu).is_none()
+            && crate::gsp_bringup::has_scrub_provider_locked(gpu, clear_cbc)
+        {
+            return crate::gsp_bringup::scrub_video_memory_for_kind_locked(
+                gpu, offset, bytes, clear_cbc,
+            );
+        }
+        if clear_cbc {
+            return status::NOT_SUPPORTED;
         }
         match self.by_gpu_mut(gpu) {
             Some(e) => e.scrub_video_memory(gpu, offset, bytes, runlists),
@@ -13912,6 +14102,20 @@ impl Engine for LiveEnginePool {
             #[cfg(not(nv_rs_edu_guest))]
             None => status::INVALID_STATE,
         }
+    }
+
+    /// Background scrub-on-free hook. Dispatches to the GSP CE scrubber only when the
+    /// session has an active CE channel (`scrub_ce.active`); until follow-up GSP channel
+    /// bring-up activates `SCRUB_CE_CLIENT`, `has_async_scrub_ready_locked` returns `false`.
+    fn async_scrub_video_memory(&mut self, gpu: u32, offset: u64, bytes: u64) {
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.by_gpu_mut(gpu).is_none()
+            && crate::gsp_bringup::has_async_scrub_ready_locked(gpu)
+        {
+            crate::gsp_bringup::async_scrub_video_memory_locked(gpu, offset, bytes);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = (gpu, offset, bytes);
     }
 
     fn video_scrub_active(&mut self, gpu: u32) -> bool {
@@ -14453,6 +14657,22 @@ mod tests {
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_bringup_note(_pci: *mut c_void, _code: u32, _value: u32) {}
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_v100_internal_vram_mb() -> u32 {
+        nv_rs_core::mmu::vram::GV100_INTERNAL_RESERVE_MB_DEFAULT
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_gv100_irq_diag_log(
+        _gpu_id: u32,
+        _kind: u32,
+        _a: u32,
+        _b: u32,
+        _c: u32,
+        _d: u32,
+    ) {
+    }
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_uvm_fault_poll_stop() {}
@@ -24875,6 +25095,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn scrub_video_memory_for_kind_fails_closed_without_provider() {
+        let mut pool = LiveEnginePool::new();
+        let runlists = nv_rs_core::rmapi::channel::Table::new();
+        const UNREGISTERED_GPU: u32 = 0x00fa_0001;
+
+        assert_eq!(
+            Engine::scrub_video_memory_for_kind(&mut pool, UNREGISTERED_GPU, 0x1000, 0, 0, &runlists),
+            status::OK
+        );
+        assert_eq!(
+            Engine::scrub_video_memory_for_kind(
+                &mut pool,
+                UNREGISTERED_GPU,
+                0x1000,
+                0x1000,
+                0,
+                &runlists
+            ),
+            status::INVALID_STATE
+        );
+        assert_eq!(
+            Engine::scrub_video_memory(&mut pool, UNREGISTERED_GPU, 0x1000, 0x1000, &runlists),
+            status::INVALID_STATE
+        );
+        assert_eq!(
+            Engine::scrub_video_memory_for_kind(
+                &mut pool,
+                UNREGISTERED_GPU,
+                0x1000,
+                0x1000,
+                0x08,
+                &runlists
+            ),
+            status::NOT_SUPPORTED
+        );
+    }
+
     /// `map_rm_default_sysmem` routes through `map_rm_default_sysmem_with_flags`: the two
     /// refuse the same engine states with the same status.
     #[test]
@@ -24898,5 +25156,38 @@ mod tests {
             eng.map_rm_default_sysmem(PAGE, 1, 0, 1, false),
             status::NOT_SUPPORTED
         );
+    }
+
+    #[test]
+    fn internal_window_used_bytes_tracks_alloc_rollback_and_custom_reserve() {
+        let mut eng = LiveEngine::new();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::gv100_vram_window_with_reserve(32u64 << 30, 256);
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        eng.vram_floor = floor;
+        assert_eq!(eng.vram_cursor_init - eng.vram_floor, 208 << 20);
+        assert_eq!(eng.internal_window_used_bytes(), 0);
+
+        let saved = eng.vram_cursor;
+        let a = eng.alloc_vram(0x1000, 0x1000).expect("first 4 KiB alloc");
+        assert_eq!(a, cursor - 0x1000);
+        assert_eq!(eng.internal_window_used_bytes(), 0x1000);
+
+        let b = eng.alloc_vram(0x2000, 0x1000).expect("second 8 KiB alloc");
+        assert_eq!(b, cursor - 0x3000);
+        assert_eq!(eng.internal_window_used_bytes(), 0x3000);
+
+        // Rolling back vram_cursor on a failed bring-up step restores used bytes to 0.
+        eng.vram_cursor = saved;
+        assert_eq!(eng.internal_window_used_bytes(), 0);
+
+        // Legacy window initializes vram_cursor_init identically and reports 0 used initially.
+        let (leg_cursor, leg_floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(16u64 << 30);
+        eng.vram_cursor = leg_cursor;
+        eng.vram_cursor_init = leg_cursor;
+        eng.vram_floor = leg_floor;
+        assert_eq!(eng.vram_cursor_init - eng.vram_floor, 464 << 20);
+        assert_eq!(eng.internal_window_used_bytes(), 0);
     }
 }

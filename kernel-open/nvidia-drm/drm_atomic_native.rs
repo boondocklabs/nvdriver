@@ -73,6 +73,14 @@ unsafe extern "C" fn plane_check(
         if state.is_null() || (*state).crtc.is_null() || (*state).fb.is_null() {
             return 0;
         }
+        if (*plane).type_ == d::drm_plane_type_DRM_PLANE_TYPE_PRIMARY {
+            let s = &*state;
+            if (s.src_x | s.src_y | s.src_w | s.src_h) & 0xffff != 0
+                || s.src_w >> 16 > 0x7fff || s.src_h >> 16 > 0x7fff
+            {
+                return -(b::EINVAL as i32);
+            }
+        }
         if gem::framebuffer::unscannable((*state).fb) {
             return -(b::EINVAL as i32);
         }
@@ -213,6 +221,10 @@ unsafe fn fill_plane(commit: &mut d::nv_rs_kms_head_commit, crtc: *mut d::drm_cr
         if let Some(primary) = (*crtc).primary.as_ref() {
             if let Some(state) = primary.state.as_ref() {
                 if let Some(fb) = state.fb.as_ref() {
+                    commit.src_x = state.src_x >> 16;
+                    commit.src_y = state.src_y >> 16;
+                    commit.src_w = state.src_w >> 16;
+                    commit.src_h = state.src_h >> 16;
                     commit.fb_width = fb.width;
                     commit.fb_height = fb.height;
                     commit.fb_pitch = fb.pitches[0];

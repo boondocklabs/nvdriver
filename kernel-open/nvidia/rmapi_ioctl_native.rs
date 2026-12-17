@@ -122,6 +122,10 @@ struct FileContext {
     userd_link: b::list_head,
     wait: b::wait_queue_head,
     events: AtomicUsize,
+    queue_lock: b::spinlock_t,
+    queued: AtomicUsize,
+    first: *mut DataEvent,
+    last: *mut DataEvent,
 }
 
 // Shared layout of nv_rs_rmapi_gpu_node in rmapi_node.c.
@@ -155,6 +159,7 @@ struct GpuNode {
     idle_pstate_transitions: AtomicI64,
     idle_pstate_total_secs: AtomicI64,
     power_cap_mw: AtomicI64,
+    gcx: AtomicUsize,
     tensor_fp32_rate: AtomicI32,
     minor_index: i32,
     #[cfg(CONFIG_PROC_FS)]
@@ -243,7 +248,10 @@ struct NodeLock;
 
 impl NodeLock {
     fn lock() -> Result<Self, i32> {
-        if unsafe { b::mutex_lock_interruptible(&raw mut nv_rs_rmapi_lock) } != 0 {
+        rmapi_globals::WAITERS.fetch_add(1, Ordering::Relaxed);
+        let rc = unsafe { b::mutex_lock_interruptible(&raw mut nv_rs_rmapi_lock) };
+        rmapi_globals::WAITERS.fetch_sub(1, Ordering::Relaxed);
+        if rc != 0 {
             return Err(ERESTARTSYS);
         }
         Ok(Self::acquired())
@@ -649,8 +657,8 @@ unsafe extern "C" fn nv_rs_rmapi_poll(file: *mut b::file, wait: *mut b::poll_tab
         let events = &(*context).events;
         // Check after registering the waiter. A ready bit is still consumed
         // atomically because another poller or GET_EVENT can clear it.
-        if events.load(Ordering::Acquire) & 1 != 0
-            && events.fetch_and(!1, Ordering::SeqCst) & 1 != 0
+        if (*context).queued.load(Ordering::Acquire) != 0 || events.load(Ordering::Acquire) & 1 != 0
+                && events.fetch_and(!1, Ordering::SeqCst) & 1 != 0
         {
             b::POLLPRI | b::POLLIN
         } else {
@@ -669,9 +677,11 @@ unsafe fn direct(file: *mut b::file, req: &Request, top: &Buffer<'_>) -> Option<
             #[cfg(nv_rs_rmapi_edu)]
             EXPORT_DMABUF => export_dmabuf((*context).gpu, top),
             GET_EVENT if top.len == 16 => {
-                let pending = (*context).events.fetch_and(!1, Ordering::SeqCst) & 1 != 0;
-                top.set_word(8, 0);
-                top.set_word(12, if pending { 0 } else { NO_EVENT });
+                let status = if let Some(payload) = dequeue(context) {
+                    if b::copy_to_user(top.qword(0) as *mut _, payload.as_ptr().cast(), 16) == 0 { 0 } else { 0x1e }
+                } else if (*context).events.fetch_and(!1, Ordering::SeqCst) & 1 != 0 { 0 } else { NO_EVENT };
+                top.set_word(8, u32::from((*context).queued.load(Ordering::Acquire) != 0));
+                top.set_word(12, status);
                 0
             }
             GET_EVENT => return Some(Err(EINVAL)),
@@ -938,6 +948,65 @@ unsafe extern "C" fn nv_rs_rmapi_compat_ioctl(
 // Direct same-crate calls to native Rust modules.
 #[cfg(nv_rs_unified)]
 use crate::dmabuf_native::nv_rs_dmabuf_export_bar1_fd;
+
+struct DataEvent {
+    next: *mut DataEvent,
+    payload: [u32; 4],
+}
+
+// Keep the poll fast path lock-free. The spinlock protects only queue links.
+unsafe fn with_queue<T>(ctx: *mut FileContext, op: impl FnOnce() -> T) -> T {
+    unsafe {
+        let lock = &raw mut (*ctx).queue_lock;
+        #[cfg(CONFIG_PREEMPT_RT)]
+        b::spin_lock(lock);
+        #[cfg(not(CONFIG_PREEMPT_RT))]
+        let flags = b::_raw_spin_lock_irqsave(lock.cast());
+        let result = op();
+        #[cfg(CONFIG_PREEMPT_RT)]
+        b::spin_unlock(lock);
+        #[cfg(not(CONFIG_PREEMPT_RT))]
+        b::_raw_spin_unlock_irqrestore(lock.cast(), flags);
+        result
+    }
+}
+
+pub(crate) unsafe fn nv_rs_rmapi_file_post_data(owner: u64, object: u32, index: u32, info: u32, extra: u16) -> bool {
+    let ctx = ptr::with_exposed_provenance_mut::<FileContext>(owner as usize);
+    if ctx.is_null() { return false; }
+    unsafe {
+        let event = b::__kmalloc_noprof(core::mem::size_of::<DataEvent>(), b::GFP_ATOMIC).cast::<DataEvent>();
+        if event.is_null() { return false; }
+        event.write(DataEvent { next: ptr::null_mut(), payload: [object, index, info, u32::from(extra)] });
+        let queued = with_queue(ctx, || {
+            if (*ctx).queued.load(Ordering::Relaxed) >= 4096 { return false; }
+            if (*ctx).last.is_null() { (*ctx).first = event; } else { (*(*ctx).last).next = event; }
+            (*ctx).last = event;
+            (*ctx).queued.fetch_add(1, Ordering::Release);
+            true
+        });
+        if queued { wake_rmapi_file(ctx); } else { b::kfree(event.cast()); }
+        queued
+    }
+}
+
+unsafe fn dequeue(ctx: *mut FileContext) -> Option<[u32; 4]> {
+    unsafe {
+        let event = with_queue(ctx, || {
+            let head = (*ctx).first;
+            if !head.is_null() {
+                (*ctx).first = (*head).next;
+                if (*ctx).first.is_null() { (*ctx).last = ptr::null_mut(); }
+                (*ctx).queued.fetch_sub(1, Ordering::Release);
+            }
+            head
+        });
+        if event.is_null() { return None; }
+        let payload = (*event).payload;
+        b::kfree(event.cast());
+        Some(payload)
+    }
+}
 
 // Standalone FFI declarations for individually compiled oracle and guest modules.
 #[cfg(not(nv_rs_unified))]

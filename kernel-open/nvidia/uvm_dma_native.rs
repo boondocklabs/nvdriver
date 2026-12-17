@@ -37,7 +37,8 @@ fn nv_rs_uvm_dma_find(cpu: *mut c_void, gpu_id: u32, dma: *mut u64) -> bool;
     ) -> i32;
     fn nv_rs_uvm_dma_pop_cpu(cpu: *mut c_void, out: *mut Record) -> bool;
     fn nv_rs_uvm_dma_detach_dev(dev: *mut c_void) -> u32;
-    fn nv_rs_uvm_dma_pop_detached(head: *mut u32, out: *mut Record) -> bool;
+    fn nv_rs_uvm_dma_pop_detached_batch(head: *mut u32, out: *mut Record, capacity: u32) -> u32;
+    fn nv_rs_uvm_dma_cached_prefix(pages: *const *mut c_void, gpu: u32, dma: u64, count: u32) -> i32;
     fn nv_rs_uvm_dma_pop_batch(out: *mut Record, capacity: u32) -> u32;
     fn nv_rs_uvm_dma_release_storage();
 }
@@ -187,7 +188,15 @@ pub unsafe extern "C" fn nv_rs_uvm_unmap_gpu_dev(dev: *mut c_void) {
         let _guard = LedgerGuard::lock();
         unsafe { nv_rs_uvm_dma_detach_dev(dev) }
     };
-    drain(|record| head != 0 && unsafe { nv_rs_uvm_dma_pop_detached(&mut head, record.cast()) });
+    let mut records = [Record::default(); 16];
+    while head != 0 {
+        let count = {
+            let _guard = LedgerGuard::lock();
+            unsafe { nv_rs_uvm_dma_pop_detached_batch(&mut head, records.as_mut_ptr().cast(), 16) }
+        };
+        if count == 0 { break; }
+        for &record in records.iter().take(count as usize) { release_record(record); }
+    }
 }
 
 /// Drain the ledger after UVM users have stopped.
@@ -229,6 +238,11 @@ use crate::uvm_page_native::nv_rs_uvm_dma_page_get;
 
 #[cfg(nv_rs_unified)]
 const _: () = assert!(core::mem::size_of::<Record>() == core::mem::size_of::<crate::nv_rs_core::rmapi::alloc_registry::UvmCpuDmaRecord>() && core::mem::align_of::<Record>() == core::mem::align_of::<crate::nv_rs_core::rmapi::alloc_registry::UvmCpuDmaRecord>());
+
+pub(crate) unsafe fn nv_rs_uvm_cached_dma_prefix(gpu: u32, pages: *const *mut c_void, dma: u64, count: u32) -> i32 {
+    let _guard = LedgerGuard::lock();
+    unsafe { nv_rs_uvm_dma_cached_prefix(pages, gpu, dma, count) }
+}
 
 // Standalone FFI declarations for individually compiled oracle and guest modules.
 #[cfg(not(any(nv_rs_unified, nv_rs_typed_uvm_guest)))]

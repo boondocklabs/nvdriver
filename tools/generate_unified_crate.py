@@ -103,6 +103,11 @@ def direct_native_symbols(root: Path) -> dict[str, str]:
             for invocation in re.findall(r'\birq_lock!\(\s*(nv_rs_\w+)\s*,\s*(nv_rs_\w+)', content):
                 for name in invocation:
                     found.setdefault(name, set()).add(module)
+    # Native Rust helpers use the Rust ABI directly.
+    for source in (root / "kernel-open/nvidia").glob("*.rs"):
+        module = NESTED_NATIVE_PATHS.get(source.name, source.stem)
+        for name in re.findall(r"(?m)^pub\(crate\) (?:unsafe )?fn (nv_rs_\w+)\(", source.read_text()):
+            found.setdefault(name, set()).add(module)
     return {name: next(iter(modules)) for name, modules in found.items() if len(modules) == 1}
 
 
@@ -258,6 +263,9 @@ def main() -> None:
     ):
         for path in source.rglob("*"):
             if not path.is_file() or (group == "native" and path.suffix != ".rs"):
+                continue
+            # The standalone GA102 diagnostic uses upstream's C DMA adapter.
+            if group == "driver" and path.name == "ga102_boot.rs":
                 continue
             target = out / group / path.relative_to(source)
             data = rewrite(path, group, root, native, driver).encode() if path.suffix == ".rs" else path.read_bytes()

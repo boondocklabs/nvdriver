@@ -338,6 +338,11 @@ pub struct PciInfo {
     pub(crate) primary_vga: u8,
     pub(crate) pad2: [u8; 5],
     pub(crate) console_fb_size: u64,
+    pub(crate) pf0_device_control2: u32,
+    pub(crate) chipset_l1ss_enable: u32,
+    pub(crate) pcie_atomics_cpl_dev_cap_mask: u32,
+    pub(crate) pad3: u32,
+    pub(crate) pcie_atomics_op_mask: u64,
 }
 
 #[cfg(CONFIG_X86)]
@@ -388,6 +393,33 @@ pub(crate) unsafe fn read_pci_info(pci: *mut c_void, out: &mut PciInfo) -> Resul
         out.subsystem_device = (*dev).subsystem_device;
         out.revision = (*dev).revision;
         out.primary_vga = u8::from(crate::pci_adapter_native::rom_shadowed(dev));
+        // PCIe Device Control 2 and atomic completion widths (Device Capabilities 2).
+        let mut caps = 0;
+        bindings::pcie_capability_read_dword(dev, 0x28, &mut out.pf0_device_control2);
+        if bindings::pcie_capability_read_dword(dev, 0x24, &mut caps) == 0 {
+            out.pcie_atomics_cpl_dev_cap_mask = ((caps >> 7) & 1) * 0x15
+                | ((caps >> 8) & 1) * 0x2a | ((caps >> 9) & 1) * 0x40;
+        }
+        let mut route = out.pf0_device_control2 & 0x40 != 0;
+        let mut bus = (*dev).bus;
+        while !bus.is_null() && !(*bus).parent.is_null() {
+            let up = (*bus).self_;
+            if up.is_null() || (*up).pcie_cap == 0 { break; }
+            let kind = (u32::from((*up).pcie_flags_reg) & bindings::PCI_EXP_FLAGS_TYPE) >> 4;
+            let has_caps = bindings::pcie_capability_read_dword(up, 0x24, &mut caps) == 0;
+            if kind == bindings::PCI_EXP_TYPE_ROOT_PORT {
+                if route && has_caps { out.pcie_atomics_op_mask = u64::from((caps >> 7) & 7); }
+                let l1ss = bindings::pci_find_ext_capability(up, 0x1e);
+                if l1ss != 0 {
+                    bindings::pci_read_config_dword(up, i32::from(l1ss) + 8, &mut out.chipset_l1ss_enable);
+                }
+                break;
+            }
+            let mut ctl = 0;
+            route &= has_caps && caps & 0x40 != 0
+                && bindings::pcie_capability_read_word(up, 0x28, &mut ctl) == 0 && ctl & 0x80 == 0;
+            bus = (*up).bus;
+        }
         out.console_fb_size = crate::pci_adapter_native::firmware_console_size(dev);
         if bindings::pcie_capability_read_dword(dev, bindings::PCI_EXP_DEVCAP as _, &mut cap) == 0 {
             out.flr_supported = u8::from(cap & bindings::PCI_EXP_DEVCAP_FLR != 0);
@@ -823,6 +855,22 @@ mod radix3 {
 
 #[cfg(nv_rs_unified)]
 pub(crate) use radix3::Radix3Image;
+
+pub(crate) unsafe fn nv_rs_ga10x_xid(line: *const u8, len: u32) {
+    if !line.is_null() {
+        let bytes = unsafe { core::slice::from_raw_parts(line, len.min(512) as usize) };
+        kernel::pr_err!("{}\n", core::str::from_utf8(bytes).unwrap_or("invalid GPU Xid"));
+    }
+}
+pub(crate) fn nv_rs_gsp_log(_pci: *mut c_void, stage: u32, a: u32, b: u32) {
+    kernel::pr_debug!("GSP stage={} {:#x} {:#x}\n", stage, a, b);
+}
+pub(crate) fn nv_rs_v100_internal_vram_mb() -> u32 {
+    crate::nv_rs_core::mmu::vram::GV100_INTERNAL_RESERVE_MB_DEFAULT
+}
+pub(crate) fn nv_rs_gv100_irq_diag_log(gpu: u32, kind: u32, a: u32, b: u32, c: u32, d: u32) {
+    kernel::pr_warn!("GV100 GPU {} IRQ {} {:#x} {:#x} {:#x} {:#x}\n", gpu, kind, a,b,c,d);
+}
 
 // Standalone FFI declarations for individually compiled oracle and guest modules.
 #[cfg(not(nv_rs_unified))]

@@ -67,6 +67,7 @@ const WIN_SET_PARAMS: u32 = 0x022c;
 const WIN_SET_PLANAR_STRG0: u32 = 0x0230;
 const WIN_SET_CTX_DMA_ISO0: u32 = 0x0240;
 const WIN_SET_OFFSET_ISO0: u32 = 0x0260;
+const WIN_SET_POINT_IN0: u32 = 0x0290;
 const WIN_SET_CROPPED_SIZE_IN: u32 = 0x0298;
 const WIN_SET_SIZE_OUT: u32 = 0x02a4;
 const WIN_SET_CONTROL: u32 = 0x0308;
@@ -111,6 +112,10 @@ struct Commit {
     fb_format: u32,
     fb_modifier: u64,
     fb_offset: u32,
+    src_x: u32,
+    src_y: u32,
+    src_w: u32,
+    src_h: u32,
     cursor_mem: *const Memory,
     cursor_x: i32,
     cursor_y: i32,
@@ -212,7 +217,19 @@ fn window_stream<'a>(display: &'a Display, commit: &Commit, index: usize) -> Opt
     })
 }
 
-fn window(display: &Display, commit: &Commit, stream: &mut Stream<'_>) {
+fn source_rect(commit: &Commit) -> Result<(u32, u32), i32> {
+    let (x, y) = (commit.src_x, commit.src_y);
+    let w = if commit.src_w == 0 { commit.fb_width } else { commit.src_w };
+    let h = if commit.src_h == 0 { commit.fb_height } else { commit.src_h };
+    if x > 0xffff || y > 0xffff || !(1..=0x7fff).contains(&w) || !(1..=0x7fff).contains(&h)
+        || x + w > commit.fb_width || y + h > commit.fb_height
+    {
+        return Err(-22);
+    }
+    Ok(((y << 16) | x, dimensions(w, h)))
+}
+
+fn window(display: &Display, commit: &Commit, stream: &mut Stream<'_>, crop: (u32, u32)) {
     let primary = unsafe { commit.primary_mem.as_ref() };
     let class = display.caps.window_channel_class;
     let format = nvdisp_fourcc_to_hw_fmt(class, commit.fb_format);
@@ -257,8 +274,9 @@ fn window(display: &Display, commit: &Commit, stream: &mut Stream<'_>) {
         ]);
     }
     stream.emit(&[
-        (WIN_SET_CROPPED_SIZE_IN, size),
-        (WIN_SET_SIZE_OUT, size),
+        (WIN_SET_POINT_IN0, crop.0),
+        (WIN_SET_CROPPED_SIZE_IN, crop.1),
+        (WIN_SET_SIZE_OUT, crop.1),
         (WIN_SET_CONTROL, 0),
         (WIN_UPDATE, if display.caps.core_channel_class == 0xc57d { 1 }
             else { u32::from(commit.tearing != 0) }),
@@ -571,6 +589,7 @@ fn kms_hw_commit_head_native(
 
     // Reserve the window ring before publishing any corresponding core update.
     let mut window_stream = window_stream(display, commit, index);
+    let crop = window_stream.as_ref().map(|_| source_rect(commit)).transpose()?;
     if let Some(stream) = window_stream.as_mut() {
         if !stream.reserve(128) {
             return Err(EBUSY);
@@ -602,8 +621,8 @@ fn kms_hw_commit_head_native(
         stream.kickoff();
         state.cursor = cursor_state;
     }
-    if let Some(mut stream) = window_stream {
-        window(display, commit, &mut stream);
+    if let (Some(mut stream), Some(crop)) = (window_stream, crop) {
+        window(display, commit, &mut stream, crop);
     }
 
     if !commit.cursor_mem.is_null() {
