@@ -862,6 +862,30 @@ pub(crate) unsafe fn nv_rs_ga10x_xid(line: *const u8, len: u32) {
         kernel::pr_err!("{}\n", core::str::from_utf8(bytes).unwrap_or("invalid GPU Xid"));
     }
 }
+/// Copy a fallback PCI ROM while the caller holds the diagnostic GPU lease.
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn copy_expansion_rom(pci: *mut c_void, out: &mut [u8]) -> Result<usize, i32> {
+    let dev = unsafe { pdev(pci) };
+    if dev.is_null() || unsafe { nv_rs_pci_is_removed(pci) } {
+        return Err(-19);
+    }
+    let mut size = 0;
+    let rom = unsafe { bindings::pci_map_rom(dev, &mut size) };
+    if rom.is_null() {
+        return Err(-2);
+    }
+    let len = size.min(out.len());
+    if len >= 512 {
+        unsafe { bindings::memcpy_fromio(out.as_mut_ptr().cast(), rom, len) };
+    }
+    unsafe { bindings::pci_unmap_rom(dev, rom) };
+    if len < 512 {
+        Err(-5)
+    } else {
+        Ok(len)
+    }
+}
+
 pub(crate) fn nv_rs_gsp_log(_pci: *mut c_void, stage: u32, a: u32, b: u32) {
     kernel::pr_debug!("GSP stage={} {:#x} {:#x}\n", stage, a, b);
 }

@@ -1025,7 +1025,7 @@ const FALCON_APP_FWSEC: [u8; 2] = [0x05, 0x85];
 /// Where the PCI ROM image starts in the PROM. Some boards (A100 PCIe) wrap the PROM in an `"NVGI"` header and put
 /// the first `0x55aa` image at a later 512-byte boundary; every other PROM starts with the image at 0. `rd32` reads
 /// the little-endian word at a 4-byte-aligned PROM offset below `len`.
-pub fn pci_rom_offset(rd32: impl Fn(usize) -> u32, len: usize) -> usize {
+pub fn pci_rom_offset(mut rd32: impl FnMut(usize) -> u32, len: usize) -> usize {
     if len < 4 || rd32(0) != u32::from_le_bytes(*b"NVGI") {
         return 0;
     }

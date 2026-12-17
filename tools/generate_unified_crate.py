@@ -182,7 +182,10 @@ def rewrite(source: Path, group: str, root: Path, native: dict[str, str], driver
             text = re.sub(r'(?m)^#\[unsafe\(no_mangle\)\]\n(?=pub unsafe extern "C" fn nv_rs_alloc_reg_)', "", text)
             text = text.replace('pub unsafe extern "C" fn nv_rs_alloc_reg_', 'pub unsafe fn nv_rs_alloc_reg_')
     if group in {"native", "driver"}:
-        for symbol in RUST_ABI_INTRA:
+        # The coherent DMA backend is linked into this crate. Only standalone
+        # fixtures need its external calling convention.
+        dma_calls = {s for s, owner in native.items() if owner == "dma_native" and s.startswith("nv_rs_dma_")}
+        for symbol in RUST_ABI_INTRA | dma_calls:
             text = re.sub(
                 rf'(?m)^([ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?)extern "C"(\s+fn\s+{symbol}\s*\()',
                 r'\1\2', text,
@@ -263,9 +266,6 @@ def main() -> None:
     ):
         for path in source.rglob("*"):
             if not path.is_file() or (group == "native" and path.suffix != ".rs"):
-                continue
-            # The standalone GA102 diagnostic uses upstream's C DMA adapter.
-            if group == "driver" and path.name == "ga102_boot.rs":
                 continue
             target = out / group / path.relative_to(source)
             data = rewrite(path, group, root, native, driver).encode() if path.suffix == ".rs" else path.read_bytes()

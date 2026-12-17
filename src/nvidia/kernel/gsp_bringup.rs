@@ -65,7 +65,7 @@ use nv_rs_core::{
 };
 use nv_rs_core::le::idx;
 
-#[cfg(all(not(nv_rs_edu_guest), not(nv_rs_unified)))]
+#[cfg(not(nv_rs_edu_guest))]
 #[path = "gsp_bringup/ga102_boot.rs"]
 pub(crate) mod ga102_boot;
 
@@ -2497,8 +2497,7 @@ fn retry_dma_leases(gpu_id: u32) -> bool {
     }
     #[cfg(not(nv_rs_edu_guest))]
     let rmapi_drained = {
-        #[cfg(not(nv_rs_unified))]
-        { drained &= ga102_boot::retry_retained_dma(gpu_id); }
+        drained &= ga102_boot::retry_retained_dma(gpu_id);
         drained &= crate::ga10x::retry_retained_dma(gpu_id);
         crate::rmapi_node::retire_removed_pci_engine(gpu_id)
     };
@@ -4590,11 +4589,11 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
     if let OpenPrecheck::Done(result) =
         check_quarantine_and_dispatch_ga102_r620(gpu_id, fw_family, gsp_abi(), level, || {
-            #[cfg(not(any(nv_rs_edu_guest, test, nv_rs_unified)))]
+            #[cfg(not(any(nv_rs_edu_guest, test)))]
             {
                 ga102_boot::boot_ga102_r620_diagnostic(lease, boot_id, level)
             }
-            #[cfg(any(nv_rs_edu_guest, test, nv_rs_unified))]
+            #[cfg(any(nv_rs_edu_guest, test))]
             {
                 Err(-95)
             }

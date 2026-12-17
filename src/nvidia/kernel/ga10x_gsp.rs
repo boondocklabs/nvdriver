@@ -476,13 +476,13 @@ impl Drop for Bytes {
 // ---- radix3 tables ----
 
 /// Firmware backing can only be released after the boot owner confirms retirement.
-struct Radix3 {
+pub(crate) struct Radix3 {
     #[cfg(nv_rs_unified)]
     image: Option<core::mem::ManuallyDrop<kernel::alloc::KBox<crate::gsp_native::Radix3Image>>>,
 }
 
 impl Radix3 {
-    fn alloc(pci: *mut c_void, bytes: &[u8]) -> Result<Self, i32> {
+    pub(crate) fn alloc(pci: *mut c_void, bytes: &[u8]) -> Result<Self, i32> {
         #[cfg(nv_rs_unified)]
         {
             // The boot owner keeps this PCI lease live for the call.
@@ -496,7 +496,7 @@ impl Radix3 {
         }
     }
 
-    fn addr(&self) -> u64 {
+    pub(crate) fn addr(&self) -> u64 {
         #[cfg(nv_rs_unified)]
         return self.image.as_ref().map_or(0, |image| image.address());
         #[cfg(not(nv_rs_unified))]
@@ -514,7 +514,7 @@ impl Radix3 {
         self.pages().div_ceil(RADIX3_L2_PAGES)
     }
 
-    fn free(&mut self) {
+    pub(crate) fn free(&mut self) {
         #[cfg(nv_rs_unified)]
         if let Some(image) = self.image.take() {
             drop(core::mem::ManuallyDrop::into_inner(image));
@@ -523,7 +523,7 @@ impl Radix3 {
 
     /// Keep the mapped firmware pages when falcon retirement is unconfirmed.
     /// The caller has already verified PCIe DMA quiescence.
-    fn abandon_pci(&mut self) {
+    pub(crate) fn abandon_pci(&mut self) {
         #[cfg(nv_rs_unified)]
         if let Some(mut image) = self.image.take() {
             image.release_pci_lease();
