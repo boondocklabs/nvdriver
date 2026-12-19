@@ -32,6 +32,7 @@ unsafe extern "C" {
     fn nv_rs_sysmem_make_uncached(pages: *mut *mut b::page, count: u64) -> i32;
     fn nv_rs_sysmem_may_release(pages: *mut *mut b::page, count: u64, uncached: bool) -> bool;
     #[cfg(target_arch = "x86_64")]
+    fn set_pages_array_wc(pages: *mut *mut b::page, count: i32) -> i32;
     fn set_pages_array_uc(pages: *mut *mut b::page, count: i32) -> i32;
     #[cfg(target_arch = "x86_64")]
     fn set_pages_array_wb(pages: *mut *mut b::page, count: i32) -> i32;
@@ -134,6 +135,12 @@ pub(crate) extern "C" fn nv_rs_rmapi_kvalloc_count() -> i64 {
 
 #[cfg(target_arch = "x86_64")]
 #[no_mangle]
+pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_pages_wc(pages: *mut *mut b::page, count: u64) -> bool {
+    i32::try_from(count).is_ok_and(|count| unsafe { set_pages_array_wc(pages, count) == 0 })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_pages_uc(pages: *mut *mut b::page, count: u64) -> bool {
     i32::try_from(count).is_ok_and(|count| unsafe { set_pages_array_uc(pages, count) == 0 })
 }
@@ -142,6 +149,12 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_pages_uc(pages: *mut *mut b::page
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_pages_wb(pages: *mut *mut b::page, count: u64) -> bool {
     i32::try_from(count).map_or(true, |count| unsafe { set_pages_array_wb(pages, count) == 0 })
+}
+
+#[cfg(target_arch = "aarch64")]
+#[no_mangle]
+pub(crate) extern "C" fn nv_rs_rmapi_os_pages_wc(_: *mut *mut b::page, _: u64) -> bool {
+    false
 }
 
 #[cfg(target_arch = "aarch64")]

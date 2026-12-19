@@ -22,6 +22,12 @@ macro_rules! export_modeset_symbol {
     };
 }
 
+#[no_mangle]
+pub extern "C" fn nv_rs_device_file_initial_mode() -> u16 {
+    crate::gpu_owner_native::params::initial_mode()
+}
+
+export_modeset_symbol!(nv_rs_device_file_initial_mode);
 export_modeset_symbol!(nv_rs_modeset_get_rm_ops);
 export_modeset_symbol!(nv_rs_modeset_alloc_stack);
 export_modeset_symbol!(nv_rs_modeset_free_stack);

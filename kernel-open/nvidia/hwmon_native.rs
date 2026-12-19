@@ -90,8 +90,17 @@ struct Sample {
     gpu_util_pct: u32,
     mem_util_pct: u32,
     pstate: u32,
+    temp_hotspot_mc: i32,
+    temp_mem_mc: i32,
+    pin_valid_mask: u8,
+    pin_source: u8,
+    pin_guard_flags: u8,
+    _pin_pad: u8,
+    curr_pin_ma: [u32; 6],
+    in_pin_mv: [u32; 6],
+    pin_acq_age_ms: u32,
 }
-const _: () = assert!(size_of::<Sample>() == 56);
+const _: () = assert!(size_of::<Sample>() == 120);
 
 #[derive(Clone, Copy)]
 #[repr(usize)]

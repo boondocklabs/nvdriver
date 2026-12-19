@@ -24,6 +24,7 @@ pub(crate) struct Pin {
     pub scatter_id: u32,
     pub offset: u64,
     pub bytes: u64,
+    pub dyn_bar1_cookie: u64,
 }
 
 #[repr(C)]

@@ -180,6 +180,20 @@ pub(crate) extern "C" fn nv_rs_open_trace_enabled() -> i32 {
     i32::from(unsafe { ptr::read_volatile(&raw const OPEN_TRACE) })
 }
 
+scalar!(DEV_UID, nv_rs_dev_uid, "NVreg_DeviceFileUID", u32, "uint", param_ops_uint, 0, 0o444, "Device node owner for udev");
+scalar!(DEV_GID, nv_rs_dev_gid, "NVreg_DeviceFileGID", u32, "uint", param_ops_uint, 0, 0o444, "Device node group for udev");
+scalar!(DEV_MODE, nv_rs_dev_mode, "NVreg_DeviceFileMode", u32, "uint", param_ops_uint, 0o666, 0o444, "Device node permissions");
+
+#[cfg(nv_rs_unified)]
+pub(crate) fn initial_mode() -> u16 {
+    let mode = (nv_rs_dev_mode() & 0o666) as u16;
+    if mode == 0 || nv_rs_dev_uid() != 0 || nv_rs_dev_gid() != 0 {
+        0o600
+    } else {
+        mode
+    }
+}
+
 scalar!(BRINGUP, nv_rs_bringup_level, "bringup", u32, "uint", param_ops_uint, 0, 0o400, "Faithful first-open stage bring-up bound (stage::pre_init -> stage::init -> stage::load): 0 software-only gate (no register writes), 1 MC engine enable, 2 adds timer init, 3 pre-stage engine reset first, 4 adds BAR2 setup, 5 adds NVDEC HS Falcon run + reset, 6 adds PFIFO host load + unload, 7 adds Graphics InitLocked/StateLoad/StateUnload with BAR2 bound, 8 adds OBJACR Load/Unload on SEC2/PMU, 9 adds LS PMU/SEC2/FECS/GPCCS + golden GR context + reverse-order unload");
 
 scalar!(BRINGUP_BAR1, nv_rs_bringup_bar1, "bringup_bar1", bool, "bool", param_ops_bool, false, 0o400, "With bringup >= 4: during first-open stage::load while BAR2 is bound, run BAR1 KernelBus PostLoad setup, proof mapping, and unbind (notes 4231xxxx). Off: levels 1 to 9 make no BAR1 access");

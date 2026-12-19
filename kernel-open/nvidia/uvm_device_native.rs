@@ -33,7 +33,7 @@ const SHARED_RW: bindings::vm_flags_t = flags::SHARED | flags::READ | flags::WRI
 
 const EXPORT_VRAM: u32 = 0x4e52_0001;
 
-static mut UVM_SYSFS_COMPAT: bool = false;
+static mut UVM_SYSFS_COMPAT: bool = true;
 static mut SYSFS_NVIDIA_UVM_LINKED: bool = false;
 #[used(compiler)]
 #[link_section = "__param"]
@@ -54,8 +54,8 @@ static UVM_SYSFS_COMPAT_TYPE: [u8; b"parmtype=uvm_sysfs_compat:bool\0".len()] =
     *b"parmtype=uvm_sysfs_compat:bool\0";
 #[used(compiler)]
 #[link_section = ".modinfo"]
-static UVM_SYSFS_COMPAT_DESC: [u8; b"parm=uvm_sysfs_compat:Expose /sys/module/nvidia_uvm for built-in UVM when nvidia_rs owns major 195 (default 0)\0".len()] =
-    *b"parm=uvm_sysfs_compat:Expose /sys/module/nvidia_uvm for built-in UVM when nvidia_rs owns major 195 (default 0)\0";
+static UVM_SYSFS_COMPAT_DESC: [u8; b"parm=uvm_sysfs_compat:Expose /sys/module/nvidia_uvm for built-in UVM when nvidia_rs owns major 195 (default 1)\0".len()] =
+    *b"parm=uvm_sysfs_compat:Expose /sys/module/nvidia_uvm for built-in UVM when nvidia_rs owns major 195 (default 1)\0";
 
 unsafe extern "C" {
     fn nv_rs_rmapi_owns_standard_nodes() -> bool;
@@ -607,6 +607,8 @@ pub unsafe extern "C" fn nv_rs_uvm_node_init() -> i32 {
         );
         nv_rs_uvm_dma_lock_init();
         workers::init();
+        #[cfg(nv_rs_unified)]
+        { DEVICE.mode = crate::gpu_owner_native::params::initial_mode(); }
         let status = bindings::misc_register(&raw mut DEVICE);
         if status != 0 {
             #[cfg(not(nv_rs_edu_guest))]

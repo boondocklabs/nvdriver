@@ -90,7 +90,11 @@ fn error_pointer<T>(address: *mut T) -> bool {
 
 unsafe extern "C" fn compat_devnode(_: *const b::device, mode: *mut b::umode_t) -> *mut c_char {
     if !mode.is_null() {
-        unsafe { mode.write(0o666) };
+        #[cfg(nv_rs_unified)]
+        let initial = crate::gpu_owner_native::params::initial_mode();
+        #[cfg(not(nv_rs_unified))]
+        let initial = 0o666;
+        unsafe { mode.write(initial) };
     }
     ptr::null_mut()
 }
@@ -308,6 +312,8 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_node_init() -> i32 {
         #[cfg(not(nv_rs_rmapi_edu))]
         nv_rs_rmapi_events_init();
         ptr::write(&raw mut nv_rs_rmapi_state, state);
+        #[cfg(nv_rs_unified)]
+        { CONTROL.mode = crate::gpu_owner_native::params::initial_mode(); }
         let status = b::misc_register(&raw mut CONTROL);
         if status != 0 {
             ptr::write(&raw mut nv_rs_rmapi_state, ptr::null_mut());

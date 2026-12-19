@@ -58,6 +58,7 @@ const DEVICE_REPLY: usize = 624;
 const MAX_REQUEST: usize = 65_536;
 
 unsafe extern "C" {
+    fn nv_rs_device_file_initial_mode() -> u16;
     fn nv_rs_nvkms_validate_alloc_device(address: u64, size: u32, gpu: u32, mig: u32) -> i32;
     fn nv_rs_nvkms_validate_free_device(address: u64, size: u32, device: u32) -> i32;
     fn nv_rs_nvkms_validate_query_disp(
@@ -524,6 +525,8 @@ extern "C" fn nv_rs_modeset_nodes_init() -> i32 {
             c"nv_rs_modeset_owner".as_ptr().cast(),
             static_lock_class!().as_ptr(),
         );
+        PRIMARY.mode = nv_rs_device_file_initial_mode();
+        COMPAT.mode = PRIMARY.mode;
         let ret = bindings::misc_register(&raw mut PRIMARY);
         if ret != 0 {
             bindings::mutex_destroy(Opaque::cast_into(&raw const OWNER_LOCK));

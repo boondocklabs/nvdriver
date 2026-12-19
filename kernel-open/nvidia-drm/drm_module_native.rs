@@ -201,7 +201,9 @@ fn nv_rs_drm_fence_workqueue() -> *mut bindings::workqueue_struct {
 // The generated kernel structs contain opaque Linux types reached through pointers.
 #[allow(improper_ctypes)]
 unsafe extern "C" {
-    fn nv_rs_kms_get_ops_v2(output: *mut core::ffi::c_void) -> i32;
+    fn nv_rs_kms_get_ops_v2(
+        output: *mut core::ffi::c_void, version: u32, ops_size: usize, commit_size: usize,
+    ) -> i32;
 }
 
 fn setup_driver() {
@@ -254,7 +256,12 @@ impl kernel::Module for NvDrm {
     fn init(_module: &'static ThisModule) -> Result<Self> {
         registry::init();
         fence::init();
-        let rc = unsafe { nv_rs_kms_get_ops_v2((&raw mut KMS_OPS).cast()) };
+        let rc = unsafe {
+            nv_rs_kms_get_ops_v2(
+                (&raw mut KMS_OPS).cast(), 2, core::mem::size_of::<KmsOps>(),
+                core::mem::size_of::<drm_ext::nv_rs_kms_head_commit>(),
+            )
+        };
         if rc != 0 {
             return Err(kernel::error::Error::from_errno(rc));
         }

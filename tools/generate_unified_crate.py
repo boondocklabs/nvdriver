@@ -56,6 +56,7 @@ RUST_ABI_INTRA = {
     "nv_rs_rmapi_engine_events_now", "nv_rs_rmapi_file_post",
     "nv_rs_gpu_events", "nv_rs_gpu_events_retry", "nv_rs_gpu_events_dispatch_modeset",
     "nv_rs_gpu_dispatch_pending_kcbs",
+    "nv_rs_kcb_lock_acquire", "nv_rs_kcb_lock_release", "nv_rs_rmapi_os_pages_wc",
     "nv_rs_irq_prepare", "nv_rs_irq_prepare_cold_pci", "nv_rs_irq_bind",
     "ga10x_mask", "ga10x_unmask", "ga10x_top", "ga10x_thread",
     "gv100_mask", "gv100_unmask", "gv100_top", "gv100_thread",

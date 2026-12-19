@@ -843,8 +843,12 @@ struct Ops {
 const _: () = assert!(core::mem::size_of::<Ops>() == 28 * core::mem::size_of::<usize>());
 
 #[no_mangle]
-unsafe extern "C" fn nv_rs_kms_get_ops_v2(output: *mut Ops) -> i32 {
-    if output.is_null() {
+unsafe extern "C" fn nv_rs_kms_get_ops_v2(
+    output: *mut Ops, version: u32, ops_size: usize, commit_size: usize,
+) -> i32 {
+    if output.is_null() || version != 2 || ops_size != core::mem::size_of::<Ops>()
+        || commit_size != core::mem::size_of::<Commit>()
+    {
         return EINVAL;
     }
     unsafe {

@@ -190,6 +190,7 @@ impl WaitQueue {
 // SAFETY: Linux's initialized wait queue synchronizes waiters and wakeups.
 unsafe impl Sync for WaitQueue {}
 
+static mut KCB_LOCK: Opaque<bindings::spinlock_t> = Opaque::uninit();
 static mut REGISTRY_LOCK: Opaque<bindings::spinlock_t> = Opaque::uninit();
 static mut RM_API: Opaque<bindings::mutex> = Opaque::uninit();
 static OWNER_WAIT: WaitQueue = WaitQueue::new();
@@ -213,6 +214,11 @@ pub(crate) extern "C" fn nv_rs_gpu_owner_init_globals() {
     // The production entry point and the EDU test entry point each initialize
     // their own static locks once, before the registry or any worker is used.
     unsafe {
+        bindings::__spin_lock_init(
+            Opaque::cast_into(&raw const KCB_LOCK),
+            c"nv_rs_kcb".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
         bindings::__spin_lock_init(
             Opaque::cast_into(&raw const REGISTRY_LOCK),
             c"nv_rs_gpu_registry".as_ptr().cast(),
@@ -249,6 +255,16 @@ pub(crate) fn try_rm_api_lock() -> bool {
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_rm_api_unlock() {
     unsafe { bindings::mutex_unlock(Opaque::cast_into(&raw const RM_API)) };
+}
+
+#[no_mangle]
+pub(crate) extern "C" fn nv_rs_kcb_lock_acquire() -> c_ulong {
+    unsafe { nv_rs_thread_lock(Opaque::cast_into(&raw const KCB_LOCK).cast()) }
+}
+
+#[no_mangle]
+pub(crate) extern "C" fn nv_rs_kcb_lock_release(flags: c_ulong) {
+    unsafe { nv_rs_thread_unlock(Opaque::cast_into(&raw const KCB_LOCK).cast(), flags) };
 }
 
 #[no_mangle]

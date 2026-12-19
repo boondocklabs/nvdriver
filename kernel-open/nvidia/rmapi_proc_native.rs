@@ -264,6 +264,13 @@ unsafe extern "C" {
 unsafe extern "C" fn show_params(seq: *mut SeqFile, _: *mut c_void) -> i32 {
     let mut global = ptr::null();
     let mut per_device = ptr::null();
+    #[cfg(nv_rs_unified)]
+    let (uid, gid, mode) = {
+        use crate::gpu_owner_native::params;
+        (params::nv_rs_dev_uid(), params::nv_rs_dev_gid(), params::nv_rs_dev_mode())
+    };
+    #[cfg(not(nv_rs_unified))]
+    let (uid, gid, mode) = (0u32, 0u32, 0o666u32);
     let enable_msi = unsafe { nv_rs_registry_msi_options(&mut global, &mut per_device) };
     #[cfg(not(nv_rs_rmapi_edu))]
     let gpu_firmware = unsafe { nv_rs_ga10x_gsp_enabled() };
@@ -278,9 +285,9 @@ unsafe extern "C" fn show_params(seq: *mut SeqFile, _: *mut c_void) -> i32 {
     ResmanDebugLevel: 4294967295\n\
     RmLogonRC: 1\n\
     ModifyDeviceFiles: 0\n\
-    DeviceFileUID: 0\n\
-    DeviceFileGID: 0\n\
-    DeviceFileMode: 438\n\
+    DeviceFileUID: %u\n\
+    DeviceFileGID: %u\n\
+    DeviceFileMode: %u\n\
     InitializeSystemMemoryAllocations: 1\n\
     UsePageAttributeTable: 4294967295\n\
     EnableMSI: %u\n\
@@ -309,6 +316,7 @@ unsafe extern "C" fn show_params(seq: *mut SeqFile, _: *mut c_void) -> i32 {
             "
             .as_ptr()
             .cast(),
+            uid, gid, mode,
             enable_msi,
             u32::from(admin_only),
             u32::from(gpu_firmware),

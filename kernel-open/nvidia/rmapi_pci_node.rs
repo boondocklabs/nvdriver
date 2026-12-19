@@ -202,6 +202,8 @@ unsafe fn publish(node: *mut GpuNode, minor: u32, registration: &Registration, g
         (*node).misc.name = name;
         (*node).misc.fops = &raw const nv_rs_rmapi_gpu_operations;
         (*node).misc.mode = 0o666;
+        #[cfg(nv_rs_unified)]
+        { (*node).misc.mode = crate::gpu_owner_native::params::initial_mode(); }
         (*node).read32 = registration.reader;
         (*node).release = None;
         (*node).cookie = registration.cookie;
