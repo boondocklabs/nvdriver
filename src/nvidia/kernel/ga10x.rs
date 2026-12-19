@@ -1706,8 +1706,12 @@ impl Ga10xGpu {
     /// Clear large private graphics buffers with the Turing copy engine.
     #[inline(never)]
     pub fn alloc_gr_video(&mut self, bytes: u64, align: u64) -> Option<u64> {
+        // GR globals precede runlist discovery. Keep them on the zeroing allocator
+        // until heap publication has activated the scrubber. Probing it too early
+        // retires the channel for this entire load.
         if bytes < 0x4_0000
             || self.boot_id().arch_family() != Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing)
+            || crate::ga10x_scrub::is_fresh(self)
         {
             return self.mem.alloc(bytes, align);
         }

@@ -11800,6 +11800,14 @@ pub(crate) fn scrub_take_fault(gpu: u32) -> Option<bool> {
     ga10x::get(gpu).and_then(|g| crate::ga10x_scrub::take_fault(g))
 }
 
+/// Scanout can use a live scrubber through grant_client_video, or the
+/// synchronous fallback after clean retirement. A failed stop blocks both.
+pub(crate) fn modeset_scrub_ready(gpu: u32) -> bool {
+    ga10x::get(gpu).is_none_or(|g| {
+        crate::ga10x_scrub::is_active(g) || crate::ga10x_scrub::retired_clean(g)
+    })
+}
+
 pub(crate) fn scrub_retired_clean(gpu: u32) -> bool {
     ga10x::get(gpu)
         .map(|g| crate::ga10x_scrub::retired_clean(g))

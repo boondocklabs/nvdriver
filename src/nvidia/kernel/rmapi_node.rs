@@ -1371,7 +1371,7 @@ pub(crate) unsafe fn register_modeset_video_mem(
         let Some(node) = live_rmapi_node_mut() else {
             return 0x56;
         };
-        if !crate::gsp_route::scrub_retired_clean(gpu_id) {
+        if !crate::gsp_route::modeset_scrub_ready(gpu_id) {
             return 0x65; // NV_ERR_TIMEOUT
         }
         node.register_external_video_memory(client, device, handle, gpu_id, offset, bytes, pte_kind)
@@ -7148,7 +7148,7 @@ pub(crate) unsafe fn modeset_vram_alloc(
         let Some(node) = live_rmapi_node_mut() else {
             return -19; // -ENODEV
         };
-        if !crate::gsp_route::scrub_retired_clean(gpu_id) {
+        if !crate::gsp_route::modeset_scrub_ready(gpu_id) {
             return -110; // -ETIMEDOUT
         }
         let Some((heap_base, client_last, bar1_phys_base, bar1_mapped, is_turing_plus)) =
