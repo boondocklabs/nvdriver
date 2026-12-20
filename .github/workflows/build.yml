@@ -134,9 +134,11 @@ jobs:
           git -C "$src" fetch --depth=1 https://github.com/gregkh/linux.git 7595a62d45ee1a2297eafa5f2ef5d0a45142d84d
           git -C "$src" checkout --detach FETCH_HEAD
           sh tools/ci_kernel.sh "$src" "$out"
-          echo "KERNEL_SOURCES=$src" >> "$GITHUB_ENV"
-          echo "KERNEL_OUTPUT=$out" >> "$GITHUB_ENV"
-          echo "BINDGEN=$BINDGEN" >> "$GITHUB_ENV"
+          {
+            echo "KERNEL_SOURCES=$src"
+            echo "KERNEL_OUTPUT=$out"
+            echo "BINDGEN=$BINDGEN"
+          } >> "$GITHUB_ENV"
       - name: make modules
         run: make -j"$(nproc)" modules
       - name: IBT rule status of this module
