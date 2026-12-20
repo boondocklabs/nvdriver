@@ -25958,7 +25958,10 @@ fn clk_get_info_v2_preserves_unread_default_and_rejects_failed_mclk() {
 
     // Pure Rust waits for GP100 telemetry. An explicitly seeded value is
     // reportable until a failed read invalidates it.
-    assert_eq!(sub.control(CMD_CLK_GET_INFO_V2, &mut params), status::NOT_SUPPORTED.0);
+    assert_eq!(
+        sub.control(CMD_CLK_GET_INFO_V2, &mut params),
+        status::NOT_SUPPORTED.0
+    );
     sub.facts().live_mclk_khz = 715_500;
     assert_eq!(sub.control(CMD_CLK_GET_INFO_V2, &mut params), status::OK.0);
     assert_eq!(word(&params, 8 + 0x08), 715_500);

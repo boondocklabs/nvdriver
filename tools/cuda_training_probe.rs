@@ -246,7 +246,7 @@ impl fmt::Display for Loss {
 }
 
 pub fn library(name: &CStr) -> Library {
-    Library::open_path(name, false).unwrap_or_else(|error| {
+    Library::cuda_runtime(name).unwrap_or_else(|error| {
         eprintln!("dlopen {} failed: {error}", name.to_string_lossy());
         std::process::exit(2);
     })

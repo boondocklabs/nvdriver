@@ -314,7 +314,7 @@ pub(crate) extern "C" fn nv_rs_rusd_schedule(ms: u32) {
     unsafe {
         b::queue_delayed_work_on(
             CPU_UNBOUND,
-            b::system_wq,
+            b::system_percpu_wq,
             rusd_work_ptr(),
             b::__msecs_to_jiffies(ms),
         );
@@ -376,5 +376,5 @@ pub(crate) extern "C" fn nv_rs_rmapi_engine_events_later() {
 
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_rmapi_engine_events_now() {
-    unsafe { b::mod_delayed_work_on(CPU_UNBOUND, b::system_wq, work_ptr(), 0) };
+    unsafe { b::mod_delayed_work_on(CPU_UNBOUND, b::system_percpu_wq, work_ptr(), 0) };
 }

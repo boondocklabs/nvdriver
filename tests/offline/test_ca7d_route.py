@@ -14,6 +14,11 @@ def helper(text, signature):
     return text[a:text.index('\n}', a) + 2]
 
 
+@unittest.skipIf(
+    (ROOT / "kernel-open/nvidia-modeset/modeset_hw_commit_native.rs").is_file()
+    and not (ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c").exists(),
+    "CA7D boot route is only implemented by the C modeset backend",
+)
 class RouteTests(unittest.TestCase):
     def test_boot_route(self):
         text = SOURCE.read_text()

@@ -190,7 +190,7 @@ unsafe extern "C" fn release(base: *mut b::dma_fence) {
             remove_locked(fence);
         }
         let queue = nv_rs_drm_fence_workqueue();
-        let queue = if queue.is_null() { b::system_wq } else { queue };
+        let queue = if queue.is_null() { b::system_percpu_wq } else { queue };
         b::queue_work_on(UNBOUND_CPU, queue, &raw mut (*fence).release_work);
     }
 }

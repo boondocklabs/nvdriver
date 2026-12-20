@@ -509,8 +509,7 @@ fn collect_top_leaves<B: Ga10xTopBus>(
     let check_fault = cfg.fault_attached && top_val.is_some_and(|tv| (tv & cfg.fault_top_bit) != 0);
     let mut got = 0u32;
     for &leaf in cfg.leaves {
-        if leaf < 64 && top_val.is_some_and(|tv| (tv & (1 << (leaf / 2))) == 0)
-        {
+        if leaf < 64 && top_val.is_some_and(|tv| (tv & (1 << (leaf / 2))) == 0) {
             continue;
         }
         let leaf_addr = GA10X_INTR_LEAF0 + 4 * leaf;

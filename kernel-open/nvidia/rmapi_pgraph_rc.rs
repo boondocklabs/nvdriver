@@ -217,7 +217,7 @@ fn kick() {
     unsafe {
         b::queue_work_on(
             b::wq_misc_consts_WORK_CPU_UNBOUND as i32,
-            b::system_unbound_wq,
+            b::system_dfl_wq,
             work(),
         )
     };

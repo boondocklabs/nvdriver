@@ -1554,7 +1554,10 @@ impl HbmDeferredStep {
             // allow an explicit operator baseline request (`0` or `baseline.ndiv()`) to
             // rearm a fresh bounded rollback recovery pass so the held scheduler can be
             // recovered once the transient fault clears.
-            if let Some(base) = session.baseline.filter(|_| session.state == HbmSessionState::ClockUnknown) {
+            if let Some(base) = session
+                .baseline
+                .filter(|_| session.state == HbmSessionState::ClockUnknown)
+            {
                 let effective = effective_user_target_ndiv(requested_ndiv, session);
                 if requested_ndiv == 0 || effective == base.ndiv() {
                     self.pending_rollback = Some(base);
@@ -2034,7 +2037,8 @@ pub fn valid_clock_map(spec: &[u8], signed: bool) -> bool {
             if signed {
                 parse_dec_i32(value).is_some()
             } else {
-                parse_dec_u32(value).is_some_and(|v| super::gsp_clk_offset::clamp_gpc_clk_max_mhz(v) == v)
+                parse_dec_u32(value)
+                    .is_some_and(|v| super::gsp_clk_offset::clamp_gpc_clk_max_mhz(v) == v)
             }
         })
 }
@@ -2044,7 +2048,12 @@ fn validate_live_clock_maps() {
     assert!(valid_clock_map(b"01:00.0=-20,0000:02:00.1=+50\n", true));
     assert!(valid_clock_map(b"01:00.0=0,02:00.0=5000", false));
     assert!(valid_clock_map(b"\n", false));
-    for bad in ["01:00.0=209", "01:00.0=5001", "01:00.0=250,bad", "100:00.0=300"] {
+    for bad in [
+        "01:00.0=209",
+        "01:00.0=5001",
+        "01:00.0=250,bad",
+        "100:00.0=300",
+    ] {
         assert!(!valid_clock_map(bad.as_bytes(), false));
     }
     assert!(!valid_clock_map(b"01:00.0=-2147483649", true));

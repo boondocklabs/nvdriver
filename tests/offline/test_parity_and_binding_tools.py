@@ -100,7 +100,7 @@ class DualGpuParityTests(unittest.TestCase):
 
             with (mock.patch.object(sys, "argv", ["dual_gpu_parity", "--no-rebind"]),
                   mock.patch.object(Path, "exists", fake_exists),
-                  mock.patch.multiple(dual_gpu_parity, SUITE_BIN=suite, SUITE_SRC=suite,
+                  mock.patch.multiple(dual_gpu_parity, SUITE_BIN=suite, build_suite=mock.Mock(),
                                       REPORT_OUT=report, OUT_DIR=base),
                   mock.patch.object(dual_gpu_parity, "check_health", return_value=(0, True)),
                   mock.patch.object(dual_gpu_parity, "sh", side_effect=fake_run),

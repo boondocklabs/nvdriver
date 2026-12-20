@@ -72,8 +72,8 @@ impl ResidentChannel<'_> {
         if self.copy.is_some()
             || host_pages == 0
             || host_pages > 508
-            || host_iova % PAGE != 0
-            || flush_iova % PAGE != 0
+            || !host_iova.is_multiple_of(PAGE)
+            || !flush_iova.is_multiple_of(PAGE)
             || host_iova
                 .checked_add(host_pages as u64 * PAGE)
                 .is_none_or(|end| end > 1 << 40)

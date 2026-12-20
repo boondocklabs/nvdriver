@@ -67,23 +67,23 @@ pub fn initialize_exceptions<I: RegisterAccess>(
     io.write_reg(0x405840, 0xc000_0000)?;
     io.write_reg(0x405844, 0x00ff_ffff)?;
     set_bits(io, 0x419cc0, 8)?;
-    for gpc in 0..gpcs as usize {
-        for tpc in 0..u32::from(tpcs[gpc]) {
+    for (gpc, count) in tpcs[..gpcs as usize].iter().enumerate() {
+        for tpc in 0..u32::from(*count) {
             io.write_reg(gpc_register(gpc, 0x448c + tpc * 0x800), 0xc000_0000)?;
         }
     }
-    for gpc in 0..gpcs as usize {
-        for ppc in 0..3 {
-            if ppc_masks[gpc][ppc] != 0 {
+    for (gpc, masks) in ppc_masks[..gpcs as usize].iter().enumerate() {
+        for (ppc, &mask) in masks[..3].iter().enumerate() {
+            if mask != 0 {
                 io.write_reg(gpc_register(gpc, 0x3038 + ppc as u32 * 0x200), 0xc000_0000)?;
             }
         }
     }
-    for gpc in 0..gpcs as usize {
+    for (gpc, count) in tpcs[..gpcs as usize].iter().enumerate() {
         for offset in [0x420, 0x900, 0x824, 0x1028] {
             io.write_reg(gpc_register(gpc, offset), 0xc000_0000)?;
         }
-        for tpc in 0..u32::from(tpcs[gpc]) {
+        for tpc in 0..u32::from(*count) {
             let base = gpc_register(gpc, 0x4000 + tpc * 0x800);
             for (register, value) in [
                 (base + 0x508, u32::MAX),

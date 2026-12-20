@@ -1010,10 +1010,7 @@ mod tests {
             ),
             (
                 "drain",
-                body(
-                    node,
-                    "pub(crate) unsafe fn drain_deferred_frees(",
-                ),
+                body(node, "pub(crate) unsafe fn drain_deferred_frees("),
             ),
             (
                 "cleanup",

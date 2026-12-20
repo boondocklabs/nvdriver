@@ -55,25 +55,56 @@ pub fn effective_khz<S: RegisterIo>(io: &mut S) -> Result<u32, NvStatus> {
     if source & 3 != 0 {
         return Err(NvStatus::NOT_SUPPORTED);
     }
-    let crystal = if io.read32(CRYSTAL_SELECT)? & 0x40 == 0 { 27_000 } else { 25_000 };
-    let parent = if source & 0x0003_0000 == 0x0003_0000 { 108_000 } else { crystal };
+    let crystal = if io.read32(CRYSTAL_SELECT)? & 0x40 == 0 {
+        27_000
+    } else {
+        25_000
+    };
+    let parent = if source & 0x0003_0000 == 0x0003_0000 {
+        108_000
+    } else {
+        crystal
+    };
     let (a_control, a_coefficient, a_fractional) = if selected.selected_pll == MEMORY_PLL_A {
         (selected.control, selected.coefficient, selected.fractional)
     } else {
-        (io.read32(MEMORY_PLL_A)?, io.read32(MEMORY_PLL_A + 4)?,
-            io.read32(MEMORY_PLL_A + 0x10)?)
+        (
+            io.read32(MEMORY_PLL_A)?,
+            io.read32(MEMORY_PLL_A + 4)?,
+            io.read32(MEMORY_PLL_A + 0x10)?,
+        )
     };
-    let a_khz = pll_khz(parent, a_control, a_coefficient, a_fractional >> 16,
-        (a_coefficient >> 16) & 0x3f)?;
+    let a_khz = pll_khz(
+        parent,
+        a_control,
+        a_coefficient,
+        a_fractional >> 16,
+        (a_coefficient >> 16) & 0x3f,
+    )?;
     if selected.selected_pll == MEMORY_PLL_A {
         return Ok(a_khz);
     }
-    let b_divider = if selected.coefficient & 0x1000_0000 != 0 { 2 } else { 1 };
-    pll_khz(a_khz, selected.control, selected.coefficient, 0xf000, b_divider)
+    let b_divider = if selected.coefficient & 0x1000_0000 != 0 {
+        2
+    } else {
+        1
+    };
+    pll_khz(
+        a_khz,
+        selected.control,
+        selected.coefficient,
+        0xf000,
+        b_divider,
+    )
 }
 
-fn pll_khz(parent: u32, control: u32, coefficient: u32, fractional: u32,
-    divider: u32) -> Result<u32, NvStatus> {
+fn pll_khz(
+    parent: u32,
+    control: u32,
+    coefficient: u32,
+    fractional: u32,
+    divider: u32,
+) -> Result<u32, NvStatus> {
     let numerator = (coefficient >> 8) & 0xff;
     let multiplier = coefficient & 0xff;
     let divider = divider.max(1);
@@ -155,10 +186,28 @@ mod tests {
     impl RegisterIo for CapturedClock {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             Ok(match offset {
-                MEMORY_SOURCE_SELECT => if self.high { 0x12 } else { 0x11 },
+                MEMORY_SOURCE_SELECT => {
+                    if self.high {
+                        0x12
+                    } else {
+                        0x11
+                    }
+                }
                 MEMORY_PLL_A => 0x2003_0001,
-                x if x == MEMORY_PLL_A + 4 => if self.high { 0x0005_3401 } else { 0x0004_3b01 },
-                x if x == MEMORY_PLL_A + 0x10 => if self.high { 0x1000_0004 } else { 0x1000_0006 },
+                x if x == MEMORY_PLL_A + 4 => {
+                    if self.high {
+                        0x0005_3401
+                    } else {
+                        0x0004_3b01
+                    }
+                }
+                x if x == MEMORY_PLL_A + 0x10 => {
+                    if self.high {
+                        0x1000_0004
+                    } else {
+                        0x1000_0006
+                    }
+                }
                 MEMORY_PLL_B => 0x9803_0001,
                 x if x == MEMORY_PLL_B + 4 => 0x0001_0e01,
                 x if x == MEMORY_PLL_B + 0x10 => 0xbadf_5040,
@@ -174,7 +223,13 @@ mod tests {
 
     #[test]
     fn stock_gtx1070_low_and_p2_plls_have_distinct_effective_rates() {
-        assert_eq!(effective_khz(&mut CapturedClock { high: false }), Ok(405_000));
-        assert_eq!(effective_khz(&mut CapturedClock { high: true }), Ok(4_006_800));
+        assert_eq!(
+            effective_khz(&mut CapturedClock { high: false }),
+            Ok(405_000)
+        );
+        assert_eq!(
+            effective_khz(&mut CapturedClock { high: true }),
+            Ok(4_006_800)
+        );
     }
 }

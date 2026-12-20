@@ -46,7 +46,8 @@
 use super::{
     acr_inputs, clock_gating,
     nvdec_hs_run::{self as flcn, GpuFlags},
-    registers::RegisterIo, wpr_blob,
+    registers::RegisterIo,
+    wpr_blob,
 };
 use nv_rs_abi::NvStatus;
 

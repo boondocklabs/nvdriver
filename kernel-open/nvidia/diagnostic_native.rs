@@ -128,7 +128,7 @@ info!(
     "description=Clean-room Rust NVIDIA GPU driver (Maxwell-Blackwell)"
 );
 info!(AUTHOR, "author=nvidia-driver-rs reconstruction project");
-info!(VERSION, "version=0.3.2");
+info!(VERSION, "version=0.4.0");
 info!(PROTOCOL_TYPE, "parmtype=protocol_version:uint");
 info!(
     PROTOCOL_DESC,

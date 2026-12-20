@@ -182,8 +182,11 @@ class NativeTraining(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             for probe in ("cuda_ddp_training_parity", "cuda_ml_training_parity", "cuda_large_vram_parity"):
                 executable = Path(directory) / probe
-                subprocess.run(["cc", "-O2", str(ROOT / "tools" / (probe + ".c")), str(fixture),
-                                "-Wl,--wrap=dlopen,--wrap=dlsym", "-ldl", "-lm", "-o", str(executable)], check=True)
+                obj = Path(directory) / "loader.o"
+                subprocess.run(["cc", "-c", str(fixture), "-o", str(obj)], check=True)
+                subprocess.run(["rustc", "--edition=2024", str(ROOT / "tools" / (probe + ".rs")),
+                                "-C", f"link-arg={obj}", "-C", "link-arg=-Wl,--wrap=dlopen,--wrap=dlsym",
+                                "-o", str(executable)], check=True)
                 for toolkit in (11, 12, 13):
                     names = ["libcuda.so.1", f"libcublas.so.{toolkit}"]
                     if probe == "cuda_large_vram_parity":

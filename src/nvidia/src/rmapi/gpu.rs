@@ -11687,7 +11687,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return status::OK;
         };
         let gpu_id = device.gpu_id;
-        if self.classes.insert_user_shared_data_poll(object.client, object.handle, gpu_id, initial_mask).is_err() {
+        if self
+            .classes
+            .insert_user_shared_data_poll(object.client, object.handle, gpu_id, initial_mask)
+            .is_err()
+        {
             if let Some(mem) = self.classes.memory.remove(object.client, object.handle) {
                 if !self.classes.memory.has_backing_ref(mem.gpu, mem.backing) {
                     memory::release(&mem, self.os);
@@ -11700,7 +11704,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             .gpus
             .facts_mut(gpu_id)
             .is_some_and(|f| f.arch()[0] >= 0x170);
-        if shared_rusd.is_some() && is_rusd_arch && (initial_mask != 0 || self.has_rusd_poll_pending(gpu_id)) {
+        if shared_rusd.is_some()
+            && is_rusd_arch
+            && (initial_mask != 0 || self.has_rusd_poll_pending(gpu_id))
+        {
             let union_mask = self.user_shared_data_poll_union(gpu_id);
             let poll_st = self
                 .engine

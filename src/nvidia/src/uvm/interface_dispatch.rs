@@ -2482,7 +2482,8 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         for index in start..start + self.allocs.len() {
             let index = index % self.allocs.len();
             let slot = &mut self.allocs[index];
-            if let Some((alloc, backing)) = slot.filter(|alloc| alloc.pending_free)
+            if let Some((alloc, backing)) = slot
+                .filter(|alloc| alloc.pending_free)
                 .and_then(|alloc| alloc.sysmem.map(|backing| (alloc, backing)))
             {
                 let unmap_pde3 = alloc.sysmem_unmap_root(&self.address_spaces);

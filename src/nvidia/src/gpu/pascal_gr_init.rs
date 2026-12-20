@@ -89,7 +89,8 @@ pub fn initialize_with_buffers<I: RegisterAccess, C: GrProfile<I>>(
     buffers: MmuBuffers,
     invalid_image: I::Error,
 ) -> Result<(C::Topology, usize, PreviousMmu), I::Error> {
-    let (topology, rows, previous) = initialize_inner(io, image, chip, Some(buffers), invalid_image)?;
+    let (topology, rows, previous) =
+        initialize_inner(io, image, chip, Some(buffers), invalid_image)?;
     Ok((topology, rows, previous.expect("buffer setup requested")))
 }
 
@@ -104,9 +105,12 @@ fn initialize_inner<I: RegisterAccess, C: GrProfile<I>>(
         return Err(invalid_image);
     }
     if let Some(buffers) = buffers {
-        if buffers.write == 0 || buffers.read == 0
-            || buffers.write & 0xff != 0 || buffers.read & 0xff != 0
-            || buffers.write >> 40 != 0 || buffers.read >> 40 != 0
+        if buffers.write == 0
+            || buffers.read == 0
+            || buffers.write & 0xff != 0
+            || buffers.read & 0xff != 0
+            || buffers.write >> 40 != 0
+            || buffers.read >> 40 != 0
             || !matches!(buffers.bytes, 0x10000 | 0x20000)
         {
             return Err(invalid_image);
@@ -129,7 +133,11 @@ fn initialize_inner<I: RegisterAccess, C: GrProfile<I>>(
             previous_mmu = Some(saved);
             io.write_reg(MMU_WRITE, (buffers.write >> 8) as u32)?;
             io.write_reg(MMU_READ, (buffers.read >> 8) as u32)?;
-            let code = if buffers.bytes == 0x10000 { 0x20000 } else { 0x40000 };
+            let code = if buffers.bytes == 0x10000 {
+                0x20000
+            } else {
+                0x40000
+            };
             io.write_reg(MMU_BUFFER_SIZE, (saved.size & !0x60000) | code)?;
         }
         for (source, target) in [
@@ -185,7 +193,10 @@ mod tests {
         fn read_reg(&mut self, offset: u32) -> Result<u32, u32> {
             self.reads.push(offset);
             if self.track_mmu && matches!(offset, MMU_BUFFER_SIZE | MMU_WRITE | MMU_READ) {
-                return Ok(self.writes.iter().rev()
+                return Ok(self
+                    .writes
+                    .iter()
+                    .rev()
                     .find(|&&(register, _)| register == offset)
                     .map_or(0, |&(_, value)| value));
             }
@@ -210,7 +221,11 @@ mod tests {
             io.read_reg(0x40060c).map(|_| ())
         }
         fn topology(&self, io: &mut Model) -> Result<u32, u32> {
-            if io.fail_topology { Err(2) } else { Ok(3) }
+            if io.fail_topology {
+                Err(2)
+            } else {
+                Ok(3)
+            }
         }
         fn raster(&self, io: &mut Model, topology: &u32) -> Result<(), u32> {
             io.write_reg(0x418980, *topology)
@@ -225,14 +240,26 @@ mod tests {
         let image = [0x00, 0x00, 0x40, 0x00, 0x78, 0x56, 0x34, 0x12];
         let mut model = Model::default();
         assert_eq!(initialize(&mut model, &image, &TestChip, 1), Ok((3, 1)));
-        assert_eq!(model.writes.as_slice(), &[
-            (FIFO_ACCESS, 0),
-            (0x418880, 0xf000_187f), (0x418890, 0), (0x418894, 0),
-            (0x4188b4, 0x1234), (0x4188b8, 0x5678), (0x4188b0, 0x9abc),
-            (0x400000, 0x1234_5678), (0x418980, 3),
-            (FIFO_ACCESS, FIFO_ENABLE), (0x400100, 3),
-        ]);
-        let mut model = Model { fail_topology: true, ..Model::default() };
+        assert_eq!(
+            model.writes.as_slice(),
+            &[
+                (FIFO_ACCESS, 0),
+                (0x418880, 0xf000_187f),
+                (0x418890, 0),
+                (0x418894, 0),
+                (0x4188b4, 0x1234),
+                (0x4188b8, 0x5678),
+                (0x4188b0, 0x9abc),
+                (0x400000, 0x1234_5678),
+                (0x418980, 3),
+                (FIFO_ACCESS, FIFO_ENABLE),
+                (0x400100, 3),
+            ]
+        );
+        let mut model = Model {
+            fail_topology: true,
+            ..Model::default()
+        };
         assert_eq!(initialize(&mut model, &image, &TestChip, 1), Err(2));
         assert_eq!(model.writes.last(), Some(&(FIFO_ACCESS, FIFO_ENABLE)));
         let mut model = Model::default();
@@ -244,20 +271,35 @@ mod tests {
     fn gp104_mmu_buffers_match_stock_gr_load_prefix() {
         let image = [0x00, 0x00, 0x40, 0x00, 0x78, 0x56, 0x34, 0x12];
         let buffers = MmuBuffers::gp104_stock_8gib(8u64 << 30).unwrap();
-        let mut model = Model { track_mmu: true, ..Model::default() };
-        let (_, _, previous) = initialize_with_buffers(&mut model, &image, &TestChip, buffers, 1).unwrap();
-        assert_eq!(&model.writes[..14], &[
-            (FIFO_ACCESS, 0),
-            (0x418880, 0xf000_187f), (0x418890, 0), (0x418894, 0),
-            (MMU_WRITE, 0x01fe_fa00), (MMU_READ, 0x01fe_fb00),
-            (MMU_BUFFER_SIZE, 0x20000),
-            (0x4188b4, 0x01fe_fa00), (0x4188b8, 0x01fe_fb00),
-            (0x4188b0, 0x20000),
-            (0x40880c, 0), (0x408910, 0), (0x408984, 0), (0x41a8a0, 0),
-        ]);
+        let mut model = Model {
+            track_mmu: true,
+            ..Model::default()
+        };
+        let (_, _, previous) =
+            initialize_with_buffers(&mut model, &image, &TestChip, buffers, 1).unwrap();
+        assert_eq!(
+            &model.writes[..14],
+            &[
+                (FIFO_ACCESS, 0),
+                (0x418880, 0xf000_187f),
+                (0x418890, 0),
+                (0x418894, 0),
+                (MMU_WRITE, 0x01fe_fa00),
+                (MMU_READ, 0x01fe_fb00),
+                (MMU_BUFFER_SIZE, 0x20000),
+                (0x4188b4, 0x01fe_fa00),
+                (0x4188b8, 0x01fe_fb00),
+                (0x4188b0, 0x20000),
+                (0x40880c, 0),
+                (0x408910, 0),
+                (0x408984, 0),
+                (0x41a8a0, 0),
+            ]
+        );
         previous.restore(&mut model).unwrap();
-        assert_eq!(&model.writes[model.writes.len() - 3..], &[
-            (MMU_WRITE, 0), (MMU_READ, 0), (MMU_BUFFER_SIZE, 0),
-        ]);
+        assert_eq!(
+            &model.writes[model.writes.len() - 3..],
+            &[(MMU_WRITE, 0), (MMU_READ, 0), (MMU_BUFFER_SIZE, 0),]
+        );
     }
 }

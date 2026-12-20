@@ -447,8 +447,8 @@ impl Topology {
             u32::from(self.tpc_total) << 8 | u32::from(self.gpcs),
         )?;
         let mut tpc_mask = 0u32;
-        for gpc in 0..self.gpcs as usize {
-            tpc_mask |= ((1u32 << self.tpcs[gpc]) - 1) << (gpc as u32 * c.tpc_nr);
+        for (gpc, count) in self.tpcs[..self.gpcs as usize].iter().enumerate() {
+            tpc_mask |= ((1u32 << *count) - 1) << (gpc as u32 * c.tpc_nr);
         }
         guard.write_reg(0x4041c4, tpc_mask)?;
         for index in 0..u32::from(self.tpc_total).div_ceil(4) {
@@ -518,8 +518,8 @@ impl Topology {
         guard.write_reg(0x405840, 0xc000_0000)?;
         guard.write_reg(0x405844, 0x00ff_ffff)?;
         set_bits(guard, 0x419cc0, 8)?;
-        for gpc in 0..self.gpcs as usize {
-            for tpc in 0..u32::from(self.tpcs[gpc]) {
+        for (gpc, count) in self.tpcs[..self.gpcs as usize].iter().enumerate() {
+            for tpc in 0..u32::from(*count) {
                 guard.write_reg(gpc_register(gpc, 0x448c + tpc * 0x800), 0xc000_0000)?;
             }
         }
@@ -527,18 +527,18 @@ impl Topology {
         set_bits(guard, 0x419c9c, 0x0001_0000)?;
         set_bits(guard, 0x419c9c, 0x0002_0000)?;
         // gk104 init_ppc_exceptions: every present PPC
-        for gpc in 0..self.gpcs as usize {
-            for ppc in 0..chip_gr().ppc_nr {
-                if self.ppc_masks[gpc][ppc] != 0 {
+        for (gpc, masks) in self.ppc_masks[..self.gpcs as usize].iter().enumerate() {
+            for (ppc, &mask) in masks[..chip_gr().ppc_nr].iter().enumerate() {
+                if mask != 0 {
                     guard.write_reg(gpc_register(gpc, 0x3038 + ppc as u32 * 0x200), 0xc000_0000)?;
                 }
             }
         }
-        for gpc in 0..self.gpcs as usize {
+        for (gpc, count) in self.tpcs[..self.gpcs as usize].iter().enumerate() {
             for offset in [0x420, 0x900, 0x1028, 0x824] {
                 guard.write_reg(gpc_register(gpc, offset), 0xc000_0000)?;
             }
-            for tpc in 0..u32::from(self.tpcs[gpc]) {
+            for tpc in 0..u32::from(*count) {
                 let base = gpc_register(gpc, 0x4000 + tpc * 0x800);
                 for (offset, value) in [
                     (0x508, u32::MAX),

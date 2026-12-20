@@ -106,30 +106,39 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install build deps and kernel headers
+      - name: Install kernel build dependencies
         run: |
           set -euo pipefail
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list*
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential binutils bc bison flex libelf-dev dwarves \
-            zstd kmod linux-headers-generic
-          hdr=$(ls -d /usr/src/linux-headers-*-generic 2>/dev/null | sort -V | tail -1)
-          test -n "$hdr" || { echo "no generic headers found"; ls -d /usr/src/linux-headers-* || true; exit 2; }
-          kv=${hdr##*/linux-headers-}
-          echo "headers: $hdr (kernel $kv)"
-          echo "KERNEL_OUTPUT=$hdr" >> "$GITHUB_ENV"
-          echo "KERNEL_UNAME=$kv" >> "$GITHUB_ENV"
+            build-essential binutils bc bison flex libelf-dev libssl-dev \
+            clang libclang-dev dwarves zstd kmod cpio rsync
       - name: Install the pinned Rust toolchain
         run: |
           set -euo pipefail
           pin=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
           test -n "$pin"
           rustup toolchain install "$pin" --profile minimal \
-            --component rustfmt --component clippy --target x86_64-unknown-none
+            --component rust-src --target x86_64-unknown-none
           rustc --version | grep -q "^rustc $pin" || { echo "unexpected rustc: $(rustc --version)"; exit 2; }
+          echo "RUSTUP_TOOLCHAIN=$pin" >> "$GITHUB_ENV"
+      - name: Build Linux 7.3.4 with matching Rust bindings and symbol versions
+        run: |
+          set -euo pipefail
+          cargo install --locked --version 0.72.1 bindgen-cli
+          export BINDGEN="$HOME/.cargo/bin/bindgen"
+          src="$RUNNER_TEMP/linux"
+          out="$RUNNER_TEMP/linux-build"
+          git init -q "$src"
+          git -C "$src" fetch --depth=1 https://github.com/gregkh/linux.git 7595a62d45ee1a2297eafa5f2ef5d0a45142d84d
+          git -C "$src" checkout --detach FETCH_HEAD
+          sh tools/ci_kernel.sh "$src" "$out"
+          echo "KERNEL_SOURCES=$src" >> "$GITHUB_ENV"
+          echo "KERNEL_OUTPUT=$out" >> "$GITHUB_ENV"
+          echo "BINDGEN=$BINDGEN" >> "$GITHUB_ENV"
       - name: make modules
-        run: make modules
+        run: make -j"$(nproc)" modules
       - name: IBT rule status of this module
         # make modules runs tools/check_kernel_module.py, which writes this
         # report. A green job is not IBT coverage when the flag is false.

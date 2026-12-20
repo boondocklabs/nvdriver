@@ -4764,7 +4764,9 @@ impl BlockThrashingState {
 
         if any_mitigated {
             if let Some(mut pin_res) = self.pinned_residency {
-            if !newly_detected && requester != pin_res && !pcie_accessible_from(pin_res, requester)
+                if !newly_detected
+                    && requester != pin_res
+                    && !pcie_accessible_from(pin_res, requester)
                 {
                     pin_res = Self::choose_pin_residency(
                         self.thrashing_processors,

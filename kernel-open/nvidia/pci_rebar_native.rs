@@ -63,6 +63,12 @@ pub(super) fn is_primary(dev: *mut bindings::pci_dev) -> bool {
 static mut RESIZE: bool = true;
 
 #[cfg(not(any(nv_rs_rebar_host, nv_rs_pci_edu)))]
+pub(crate) fn resize_enabled() -> bool {
+    // This module parameter is read-only after module initialization.
+    unsafe { RESIZE }
+}
+
+#[cfg(not(any(nv_rs_rebar_host, nv_rs_pci_edu)))]
 #[used(compiler)]
 #[link_section = "__param"]
 static RESIZE_PARAM: KernelParam = KernelParam::new(bindings::kernel_param {

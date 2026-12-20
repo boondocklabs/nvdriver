@@ -280,6 +280,13 @@ unsafe extern "C" fn show_params(seq: *mut SeqFile, _: *mut c_void) -> i32 {
     let gpu_firmware = unsafe { nv_rs_ga10x_gsp_enabled() };
     #[cfg(nv_rs_rmapi_edu)]
     let gpu_firmware = true;
+    #[cfg(all(nv_rs_unified, not(nv_rs_pci_edu)))]
+    let (nvlink, resize) = (
+        crate::gpu_owner_native::params::nv_rs_nvlink_enabled(),
+        crate::pci_adapter_native::resize_enabled(),
+    );
+    #[cfg(any(not(nv_rs_unified), nv_rs_pci_edu))]
+    let (nvlink, resize) = (true, true);
     let admin_only = !unsafe { nv_rs_unpriv_profiling() };
     let empty = c"".as_ptr().cast();
     unsafe {
@@ -295,10 +302,14 @@ unsafe extern "C" fn show_params(seq: *mut SeqFile, _: *mut c_void) -> i32 {
     InitializeSystemMemoryAllocations: 1\n\
     UsePageAttributeTable: 4294967295\n\
     EnableMSI: %u\n\
-    EnablePCIERelaxedOrderingMode: %u\n\
     EnablePCIeGen3: 0\n\
+    MemoryPoolSize: 0\n\
+    KMallocHeapMaxSize: 0\n\
+    VMallocHeapMaxSize: 0\n\
+    IgnoreMMIOCheck: 0\n\
     EnableStreamMemOPs: 0\n\
     EnableUserNUMAManagement: 1\n\
+    NvLinkDisable: %u\n\
     RmProfilingAdminOnly: %u\n\
     PreserveVideoMemoryAllocations: 0\n\
     EnableS0ixPowerManagement: 0\n\
@@ -306,11 +317,17 @@ unsafe extern "C" fn show_params(seq: *mut SeqFile, _: *mut c_void) -> i32 {
     DynamicPowerManagement: 3\n\
     DynamicPowerManagementVideoMemoryThreshold: 200\n\
     RegisterPCIDriver: 1\n\
-    EnableResizableBar: 1\n\
+    EnablePCIERelaxedOrderingMode: %u\n\
+    EnableResizableBar: %u\n\
     EnableGpuFirmware: %u\n\
     EnableGpuFirmwareLogs: 2\n\
+    RmNvlinkBandwidthLinkCount: 0\n\
+    EnableDbgBreakpoint: 0\n\
     OpenRmEnableUnsupportedGpus: 1\n\
     DmaRemapPeerMmio: 1\n\
+    ImexChannelCount: 2048\n\
+    CreateImexChannel0: 0\n\
+    GrdmaPciTopoCheckOverride: 0\n\
     CoherentGPUMemoryMode: \"\"\n\
     RegistryDwords: \"%s\"\n\
     RegistryDwordsPerDevice: \"%s\"\n\
@@ -318,13 +335,10 @@ unsafe extern "C" fn show_params(seq: *mut SeqFile, _: *mut c_void) -> i32 {
     GpuBlacklist: \"\"\n\
     TemporaryFilePath: \"\"\n\
     ExcludedGpus: \"\"\n\
-            "
-            .as_ptr()
-            .cast(),
-            uid, gid, mode,
-            enable_msi, ordering,
-            u32::from(admin_only),
-            u32::from(gpu_firmware),
+            ".as_ptr().cast(),
+            uid, gid, mode & 0o666, enable_msi,
+            u32::from(!nvlink), u32::from(admin_only), ordering,
+            u32::from(resize), if gpu_firmware { 18u32 } else { 0u32 },
             if global.is_null() { empty } else { global },
             if per_device.is_null() {
                 empty
@@ -333,6 +347,16 @@ unsafe extern "C" fn show_params(seq: *mut SeqFile, _: *mut c_void) -> i32 {
             },
         );
     }
+    0
+}
+
+unsafe extern "C" fn show_warnings(seq: *mut SeqFile, _: *mut c_void) -> i32 {
+    unsafe { bindings::__seq_puts(seq, c"The NVIDIA graphics driver tries to detect potential problems\nwith the host system and warns about them using the system's\nlogging mechanisms. Important warning message are also logged\nto dedicated text files in this directory.\n".as_ptr().cast()) };
+    0
+}
+
+unsafe extern "C" fn show_patches(seq: *mut SeqFile, _: *mut c_void) -> i32 {
+    unsafe { bindings::__seq_puts(seq, c"The NVIDIA graphics driver's kernel interface files can be\npatched to improve compatibility with new Linux kernels or to\nfix bugs in these files. When applied, each official patch\nprovides a short text file with a short description of itself\nin this directory.\n".as_ptr().cast()) };
     0
 }
 
@@ -345,4 +369,12 @@ unsafe extern "C" fn show_registry(seq: *mut SeqFile, _: *mut c_void) -> i32 {
 pub(crate) unsafe extern "C" fn nv_rs_rmapi_proc_info_init(parent: *mut ProcDir) {
     add_file(parent, c"params", show_params, 0);
     add_file(parent, c"registry", show_registry, 0);
+    let warnings = unsafe { proc_mkdir(c"warnings".as_ptr().cast(), parent) };
+    if !warnings.is_null() {
+        add_file(warnings, c"README", show_warnings, 0);
+    }
+    let patches = unsafe { proc_mkdir(c"patches".as_ptr().cast(), parent) };
+    if !patches.is_null() {
+        add_file(patches, c"README", show_patches, 0);
+    }
 }

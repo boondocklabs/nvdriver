@@ -668,7 +668,11 @@ impl Session {
         for (rail, (&uv, want)) in rails.iter().zip(&target.point.rails).enumerate() {
             let step = if under_load { 0x7362 } else { 0x7364 };
             io.note(step + rail as u32, uv);
-            let max = if under_load { want.target_uv + SETTLING_UV } else { want.target_uv };
+            let max = if under_load {
+                want.target_uv + SETTLING_UV
+            } else {
+                want.target_uv
+            };
             verified &= (want.target_uv..=max).contains(&uv);
         }
         if !verified {
@@ -768,8 +772,8 @@ impl<I: Io> Port<'_, I> {
         self.check()
     }
     fn address(&self, offset: u32, len: usize) -> Result<u64, NvStatus> {
-        if offset % 4 != 0
-            || len % 4 != 0
+        if !offset.is_multiple_of(4)
+            || !len.is_multiple_of(4)
             || u64::from(offset) + len as u64 > u64::from(SURFACE_BYTES)
         {
             return Err(NvStatus::INVALID_ARGUMENT);

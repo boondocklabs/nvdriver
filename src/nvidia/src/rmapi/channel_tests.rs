@@ -266,9 +266,12 @@ impl Engine for RecordingEngine {
         if self.unavailable_userd_block == Some(block) {
             return false;
         }
-        if self.pinned_userd_block_owner.is_some_and(|(pinned_block, pinned_owner)| {
-            pinned_block == block && pinned_owner != owner
-        }) {
+        if self
+            .pinned_userd_block_owner
+            .is_some_and(|(pinned_block, pinned_owner)| {
+                pinned_block == block && pinned_owner != owner
+            })
+        {
             return false;
         }
         true

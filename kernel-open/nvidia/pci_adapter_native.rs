@@ -36,6 +36,8 @@ use bars::{Mapping, Windows};
 
 #[path = "pci_rebar_native.rs"]
 mod rebar;
+#[cfg(all(nv_rs_unified, not(nv_rs_pci_edu)))]
+pub(crate) use rebar::resize_enabled;
 
 #[cfg(any(nv_rs_unified, nv_rs_pci_host))]
 #[path = "pci_ordering.rs"]
@@ -838,7 +840,7 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_pm_runtime_err_schedule(
         unsafe { bindings::mutex_unlock(pci.pm_err_lock.get()) };
         if !pci.pm_err_stopping.load(Ordering::Acquire) && !pci.removed() {
             unsafe { bindings::queue_work_on(bindings::wq_misc_consts_WORK_CPU_UNBOUND as i32,
-                bindings::system_wq, pci.pm_err_work.get()) };
+                bindings::system_percpu_wq, pci.pm_err_work.get()) };
         }
     }
     #[cfg(not(CONFIG_PM))]

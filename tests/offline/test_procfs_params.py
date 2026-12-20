@@ -1,9 +1,4 @@
-"""/proc/driver/nvidia/params, warnings/README and patches/README text against goldens.
-
-Compiles tests/procfs-params/fixture.c, which renders kernel-open/nvidia/procfs_params.h on the host.
-params-stock-580.golden is stock 580.196.07's params with default options [O]; with nvdriver's options
-set to the same meaning, nvdriver's text may differ from it only in ModifyDeviceFiles (procfs_params.h).
-"""
+"""Exercise native procfs callbacks with host printf and mock module options."""
 from pathlib import Path
 import shutil
 import subprocess
@@ -14,14 +9,22 @@ ROOT = Path(__file__).resolve().parents[2]
 GOLD = ROOT / "tests/procfs-params"
 
 
-@unittest.skipUnless(shutil.which("cc"), "requires cc")
+@unittest.skipUnless(shutil.which("rustc"), "requires rustc")
 class ProcfsParams(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls._tmp = tempfile.TemporaryDirectory()
         cls.fixture = Path(cls._tmp.name) / "fixture"
-        subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
-                        str(GOLD / "fixture.c"), "-o", str(cls.fixture)], check=True)
+        native = ROOT / "kernel-open/nvidia"
+        proc = (native / "rmapi_proc_native.rs").read_text()
+        owner = (native / "gpu_owner_params.rs").read_text()
+        callbacks = proc[proc.index('unsafe extern "C" fn show_params'):proc.index('unsafe extern "C" fn show_registry')]
+        callbacks = callbacks.replace("bindings::seq_printf(\n            seq,", "bindings::printf(")
+        mode = owner[owner.index("pub(crate) fn initial_mode"):].split("\n}", 1)[0] + "\n}"
+        src = cls.fixture.with_suffix(".rs")
+        src.write_text((GOLD / "fixture.rs").read_text() + callbacks + mode)
+        subprocess.run(["rustc", "--edition=2024", "--cfg", "nv_rs_unified",
+                        src, "-o", cls.fixture], check=True)
 
     @classmethod
     def tearDownClass(cls):
@@ -87,20 +90,9 @@ class ProcfsParams(unittest.TestCase):
             ).stdout.strip()
             self.assertEqual(got, expected, f"mode={cfg} uid={uid} gid={gid}")
 
-        rmapi_src = (ROOT / "kernel-open/nvidia/rmapi_node.c").read_text(encoding="utf-8")
-        uvm_src = (ROOT / "kernel-open/nvidia/uvm_node.c").read_text(encoding="utf-8")
-        modeset_src = (ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c").read_text(encoding="utf-8")
-        self.assertIn("*mode = nv_rs_device_file_initial_mode();", rmapi_src)
-        self.assertIn("node->misc.mode = nv_rs_device_file_initial_mode();", rmapi_src)
-        self.assertIn("nv_rs_rmapi_device.mode = nv_rs_device_file_initial_mode();", rmapi_src)
-        self.assertIn("EXPORT_SYMBOL_GPL(nv_rs_device_file_initial_mode);", rmapi_src)
-        self.assertIn("nv_rs_uvm_device.mode = nv_rs_device_file_initial_mode();", uvm_src)
-        self.assertIn("nv_rs_modeset_misc.mode = devnode_mode;", modeset_src)
-        self.assertIn("nv_rs_modeset_compat_misc.mode = devnode_mode;", modeset_src)
-        self.assertNotIn(".mode = 0666", rmapi_src)
-        self.assertNotIn(".mode = 0666", uvm_src)
-        self.assertNotIn(".mode  = 0666", modeset_src)
-
-
-if __name__ == "__main__":
-    unittest.main()
+        native = ROOT / "kernel-open"
+        for path in ("nvidia/rmapi_kernel_init.rs", "nvidia/rmapi_pci_node.rs",
+                     "nvidia/uvm_device_native.rs", "nvidia/modeset_exports.rs"):
+            self.assertIn("params::initial_mode()", (native / path).read_text())
+        self.assertIn("PRIMARY.mode = nv_rs_device_file_initial_mode()",
+                      (native / "nvidia-modeset/nvkms_device_native.rs").read_text())

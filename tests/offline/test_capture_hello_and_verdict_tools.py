@@ -201,7 +201,7 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             space_checkout = tmp_root / "checkout with space"
             space_tools = space_checkout / "tools/ioctl_capture"
             space_tools.mkdir(parents=True)
-            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+            for name in ("capture_stock.sh", "nv_ioctl_capture.rs"):
                 (space_tools / name).write_text(
                     (tmp_root / "tools/ioctl_capture" / name).read_text()
                 )

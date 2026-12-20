@@ -79,7 +79,8 @@ impl Snapshot {
         snapshot
     }
 
-    fn uuid(&self) -> [u8; 16] {
+    fn uuid(&self) -> Option<[u8; 16]> {
+        if !self.present { return None; }
         let mut bytes = [0; 16];
         let real_uuid = {
             let lock = NodeLock::uninterruptible();
@@ -87,18 +88,7 @@ impl Snapshot {
                 nv_rs_rmapi_gpu_uuid(lock.state().cast(), self.gpu_id, bytes.as_mut_ptr()) == 1
             }
         };
-        if !real_uuid {
-            let words = [
-                ((self.device << 16) | self.vendor) ^ 0x56313030,
-                ((self.subdevice << 16) | self.subvendor) ^ self.boot0,
-                self.gpu_id ^ 0x4e565253,
-                self.boot0.rotate_left(13) ^ self.gpu_id.rotate_right(5),
-            ];
-            for (chunk, word) in bytes.chunks_exact_mut(4).zip(words) {
-                chunk.copy_from_slice(&word.to_le_bytes());
-            }
-        }
-        bytes
+        real_uuid.then_some(bytes)
     }
 }
 
@@ -124,8 +114,8 @@ unsafe extern "C" fn nv_rs_proc_gpu_info_show(file: *mut b::seq_file, _: *mut c_
         let data = Snapshot::read(node);
         b::seq_printf(file, text(c"Model: \t\t NVIDIA GPU (0x%04x)\n"), data.device);
         b::seq_printf(file, text(c"IRQ:   \t\t %u\n"), data.irq);
-        if data.present {
-            print_uuid(file, data.uuid());
+        if let Some(uuid) = data.uuid() {
+            print_uuid(file, uuid);
         } else {
             __seq_puts(file, text(c"GPU UUID: \t GPU-????????-????-????-????-????????????\n"));
         }

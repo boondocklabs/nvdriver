@@ -625,15 +625,27 @@ const GP104_SEC2_LINES: &str = "w:87010:fff2 w:8701c:fff2 r:87108:20420100 r:872
 #[test]
 fn gp104_sec2_runtime_start_matches_stock_register_order() {
     let mut descriptor = traced_descriptor();
-    for (index, value) in [(9, 0xfef4_1200u32), (10, 1), (11, 0x3e00),
-        (12, 0x2348), (15, 0x3e00), (16, 0xfef6_1600), (17, 1),
-        (18, 0x5a7c)] {
+    for (index, value) in [
+        (9, 0xfef4_1200u32),
+        (10, 1),
+        (11, 0x3e00),
+        (12, 0x2348),
+        (15, 0x3e00),
+        (16, 0xfef6_1600),
+        (17, 1),
+        (18, 0x5a7c),
+    ] {
         descriptor[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
     }
-    let boot = Sec2Boot { descriptor: &descriptor, os_word: 0x017e_4379 };
+    let boot = Sec2Boot {
+        descriptor: &descriptor,
+        os_word: 0x017e_4379,
+    };
     let mut model = Model::replaying(GP104_SEC2_LINES);
-    assert_eq!(gp104_sec2_runtime_start(&mut model, &boot, |_| {}),
-        Ok(NvStatus::OK));
+    assert_eq!(
+        gp104_sec2_runtime_start(&mut model, &boot, |_| {}),
+        Ok(NvStatus::OK)
+    );
     assert_eq!(register_accesses(&model.trace), squeezed(GP104_SEC2_LINES));
 }
 /// Lines 166382-166428 on the FECS block and 167022-167028 on the GPCCS block.

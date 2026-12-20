@@ -661,6 +661,19 @@ def check_rm_kernel_rmapi_op_dispatch_unicorn(emu: Emulator) -> dict:
     }
 
 
+def stock_drm_include_root() -> Path:
+    override = os.environ.get("STOCK_NVIDIA_SRC")
+    candidates = [Path(override).expanduser()] if override else [
+        ORIGINAL.parent.parent,
+        Path("/usr/src/nvidia-580.178.04"),
+        Path("/usr/src/nvidia-srv-580.178.04"),
+    ]
+    for root in candidates:
+        if (root / "nvidia-drm/nvidia-drm-ioctl.h").is_file():
+            return root
+    raise FileNotFoundError("580.178.04 nvidia-drm-ioctl.h missing; set STOCK_NVIDIA_SRC to the kernel source tree")
+
+
 def run_checks() -> list[dict]:
     emu = Emulator()
     _install_os_mem_helpers(emu)
@@ -673,7 +686,9 @@ def run_checks() -> list[dict]:
         check_sor_head_ihub_regs_unicorn(emu),
         check_rm_kernel_rmapi_op_dispatch_unicorn(emu),
         check_rodata_class_db_and_nv0073_table(),
-        check_display_abi(),
+        check_display_abi(stock_drm_include_root() / "nvidia-drm/nvidia-drm-ioctl.h")
+        if os.environ.get("STOCK_NVIDIA_SRC") or (ORIGINAL.parent.parent / "nvidia-drm/nvidia-drm-ioctl.h").is_file()
+        else check_display_abi(),
     ]
 
 

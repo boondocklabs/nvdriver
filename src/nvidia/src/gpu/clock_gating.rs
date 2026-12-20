@@ -254,10 +254,7 @@ pub fn load_slcg<S: Services>(
 /// Program the first SLCG profile for a newly started Falcon when its
 /// feature record has not yet been published. Direct GPU owners without an
 /// RM feature object use this at SEC2 startup.
-pub fn load_initial_falcon_slcg<R: RegisterIo>(
-    io: &mut R,
-    table: u32,
-) -> Result<(), NvStatus> {
+pub fn load_initial_falcon_slcg<R: RegisterIo>(io: &mut R, table: u32) -> Result<(), NvStatus> {
     if is_graphics_table(table) || slcg_table(table).is_empty() {
         return Err(NvStatus::INVALID_ARGUMENT);
     }

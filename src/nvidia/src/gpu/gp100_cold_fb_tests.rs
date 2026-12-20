@@ -126,7 +126,10 @@ fn cold_memory_gating_is_interleaved_with_validated_fbpa_setup() {
         }
     }
     card.regs.insert(0x13c924, 0xbadf_5040);
-    assert_eq!(apply_with_memory_gating(&mut card).unwrap_err().register, 0x13c924);
+    assert_eq!(
+        apply_with_memory_gating(&mut card).unwrap_err().register,
+        0x13c924
+    );
     assert!(card.writes.is_empty());
     card.regs.insert(0x13c924, 0);
     card.regs.insert(0x13cbe0, 0xbadf_1201);
@@ -134,14 +137,18 @@ fn cold_memory_gating_is_interleaved_with_validated_fbpa_setup() {
     assert_eq!(apply_with_memory_gating(&mut card), Ok(7));
     assert!(!card.reads.iter().any(|&r| matches!(r, 0x13cbe0 | 0x13cbe4)));
     let addresses: Vec<u32> = card.writes.iter().map(|&(register, _)| register).collect();
-    assert_eq!(&addresses[8..14],
-        &[0x9a0474, 0x13c820, 0x13dc04, 0x13c920, 0x13cbe0, 0x9a0450]);
-    assert_eq!(&addresses[14..],
-        &[0x100d10, 0x100d30, 0x100d3c, 0x100d48, 0x100c98, 0x1facb0, 0x9a0000,
-          0x17e030, 0x17e040, 0x17e3e0, 0x17e3c8, 0x100d14, 0x100c9c, 0x1facb4,
-          0x17e050, 0x17e35c, 0x9a0280, 0x13c824, 0x13dc08, 0x13c924, 0x13cbe4,
-          0x9a0584, 0x10ecc0]);
-
+    assert_eq!(
+        &addresses[8..14],
+        &[0x9a0474, 0x13c820, 0x13dc04, 0x13c920, 0x13cbe0, 0x9a0450]
+    );
+    assert_eq!(
+        &addresses[14..],
+        &[
+            0x100d10, 0x100d30, 0x100d3c, 0x100d48, 0x100c98, 0x1facb0, 0x9a0000, 0x17e030,
+            0x17e040, 0x17e3e0, 0x17e3c8, 0x100d14, 0x100c9c, 0x1facb4, 0x17e050, 0x17e35c,
+            0x9a0280, 0x13c824, 0x13dc08, 0x13c924, 0x13cbe4, 0x9a0584, 0x10ecc0
+        ]
+    );
 }
 
 #[test]

@@ -55,7 +55,10 @@ unsafe fn nv_rs_pci_write32(pci: *mut Pci, reg: u64, value: u32) -> i32 {
     0
 }
 
+#[derive(PartialEq)] enum ChipId { Gp100 }
+#[derive(PartialEq)] enum EngineArchMode { Pascal(ChipId), Other }
 struct LiveEngine {
+    arch_mode: EngineArchMode,
     active: bool,
     pci: *mut Pci,
     gpu_id: u32,
@@ -74,10 +77,10 @@ impl PgraphExceptionSummary {
     fn faulting_inst_ptr(&self) -> Option<u64> { None }
 }
 
-unsafe fn nv_rs_rmapi_pgraph_rc_reserve_slot(_: u32, _: bool) -> u64 { 1 }
-unsafe fn nv_rs_rmapi_pgraph_rc_release_slots(_: u32, _: u64, _: u32) {}
+unsafe fn reserve_pgraph_slot(_: u32, _: bool) -> u64 { 1 }
+unsafe fn release_pgraph_slots(_: u32, _: u64, _: u32) {}
 
-unsafe fn nv_rs_rmapi_schedule_pgraph_rc_fault(
+unsafe fn submit_pgraph_fault(
     _: u32,
     _: u64,
     _: u64,
@@ -101,12 +104,14 @@ impl LiveEngine {
         panic!("fixture has no PFIFO interrupt");
     }
 
+    fn log_gp100_fifo_faults(&self, _: u32) { panic!("unexpected Pascal fault"); }
+    fn log_gp100_gr_fault(&self, _: u32) { panic!("unexpected Pascal fault"); }
     /* ENGINE_METHODS */
 }
 
 fn service(status: Option<u32>) -> Vec<(char, u64, u32)> {
     let mut pci = Pci { status: [status, Some(0)].into(), accesses: Vec::new() };
-    LiveEngine { active: true, pci: &mut pci, gpu_id: 0, runtime_gen: 1 }.service_interrupts();
+    LiveEngine { arch_mode: EngineArchMode::Other, active: true, pci: &mut pci, gpu_id: 0, runtime_gen: 1 }.service_interrupts();
     pci.accesses
 }
 

@@ -185,8 +185,8 @@ const CAP_IDS: [(&str, u32); 6] = [
     ("max_w", 16),
     ("max_h", 17),
     ("ten_bit", 39),
-    ("min_w", 36),
-    ("min_h", 37),
+    ("min_w", 45),
+    ("min_h", 46),
 ];
 
 type Caps = [(u32, i32); CAP_IDS.len()];

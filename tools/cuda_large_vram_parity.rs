@@ -173,7 +173,7 @@ fn check(kind: &str, status: Status, call: &str) -> Result<(), Failure> {
 }
 
 fn library(name: &CStr) -> Result<Library, Failure> {
-    Library::open_path(name, false)
+    Library::cuda_runtime(name)
         .map_err(|err| Failure::setup(format!("dlopen({}) failed: {err}", name.to_string_lossy())))
 }
 
@@ -410,8 +410,8 @@ fn large_vram(cuda: &Cuda, fill: Function) -> Result<Vram, Failure> {
     })
 }
 
-fn gemm(cuda: &Cuda, context: Context) -> Result<Sample, Failure> {
-    let blas = Blas::load(&library(c"libcublas.so.11")?).map_err(Failure::setup)?;
+fn gemm(cuda: &Cuda, context: Context, lib: &Library) -> Result<Sample, Failure> {
+    let blas = Blas::load(lib).map_err(Failure::setup)?;
     let mut handle = ptr::null_mut();
     check(
         "Library",
@@ -514,8 +514,8 @@ fn gemm(cuda: &Cuda, context: Context) -> Result<Sample, Failure> {
     Ok(Sample { ok, digest })
 }
 
-fn fft(cuda: &Cuda, context: Context) -> Result<Sample, Failure> {
-    let fft = Fft::load(&library(c"libcufft.so.10")?).map_err(Failure::setup)?;
+fn fft(cuda: &Cuda, context: Context, lib: &Library) -> Result<Sample, Failure> {
+    let fft = Fft::load(lib).map_err(Failure::setup)?;
     const DIM: i32 = 64;
     const ELEMENTS: usize = (DIM as usize).pow(3);
     let mut input = host::<f32>(2 * ELEMENTS, "malloc for cuFFT 3D failed")?;
@@ -703,7 +703,10 @@ fn graph(cuda: &Cuda, context: Context, graph_kernel: Function) -> Result<Sample
 }
 
 fn run() -> Result<bool, Failure> {
-    let cuda = Cuda::load(&library(c"libcuda.so.1")?).map_err(Failure::setup)?;
+    let driver = library(c"libcuda.so.1")?;
+    let blas_lib = library(c"libcublas.so.11")?;
+    let fft_lib = library(c"libcufft.so.10")?;
+    let cuda = Cuda::load(&driver).map_err(Failure::setup)?;
     let mut device = 0;
     let mut context = ptr::null_mut();
     let mut module = ptr::null_mut();
@@ -736,8 +739,8 @@ fn run() -> Result<bool, Failure> {
     )?;
 
     let vram = large_vram(&cuda, fill)?;
-    let gemm = gemm(&cuda, context)?;
-    let fft = fft(&cuda, context)?;
+    let gemm = gemm(&cuda, context, &blas_lib)?;
+    let fft = fft(&cuda, context, &fft_lib)?;
     let graph = graph(&cuda, context, lcg)?;
     check(
         "CUDA",

@@ -8,10 +8,10 @@
 //! [`Pmgr`] keeps that order and stops at the first answer that is not status 0.
 
 use super::gp100_replay::{Request, Source, HEADER_BYTES, MAX_REQUEST};
-use super::{pascal_pmgr, pmu_pmgr};
 pub use super::pascal_pmgr::{
     CHANNEL_AT, CHANNEL_POWER_AT, STATUS_HEADER_BYTES as STATUS_HEAD_BYTES, STATUS_MASK_AT,
 };
+use super::{pascal_pmgr, pmu_pmgr};
 
 /// The parameter: 0 off; bit 0 the SETs, PMGR_LOAD and the reading; the other bits are
 /// one experiment each (report 37 addendum), only with bit 0.
@@ -171,8 +171,12 @@ pub fn build<'o>(request: &Request, out: &'o mut [u8; MAX_REQUEST]) -> &'o mut [
 /// the low byte) and its power. None when the firmware did not fill channel 0 or the value is
 /// outside 0..=`MAX_BOARD_MW`.
 pub fn board_mw(mask: u32, first: u32, power_mw: u32) -> Option<u32> {
-    pascal_pmgr::BoardStatus { mask, channel_type: first, power_mw }
-        .board_mw::<pascal_pmgr::Gp100>()
+    pascal_pmgr::BoardStatus {
+        mask,
+        channel_type: first,
+        power_mw,
+    }
+    .board_mw::<pascal_pmgr::Gp100>()
 }
 
 /// Where the PMGR sequence is.

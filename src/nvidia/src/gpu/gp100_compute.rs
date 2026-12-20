@@ -13,8 +13,8 @@ use super::{
     registers::RegisterAccess,
 };
 
-mod telemetry;
 mod copy;
+mod telemetry;
 pub use telemetry::Firmware as TelemetryFirmware;
 
 const PMU: u32 = 0x10a000;
@@ -108,9 +108,9 @@ fn stage_falcon_bootloader(
     }
     let boot_offset = code_capacity.checked_sub(boot_len).ok_or(-22)?;
     guard.write_reg(base + 0x180, (1 << 24) | boot_offset)?;
-    for (index, block) in acr.bootloader.chunks_exact(0x100).enumerate() {
+    for (index, block) in acr.bootloader.as_chunks::<0x100>().0.iter().enumerate() {
         guard.write_reg(base + 0x188, (acr.boot_address >> 8) + index as u32)?;
-        for word in block.chunks_exact(4) {
+        for word in block.as_chunks::<4>().0 {
             guard.write_reg(base + 0x184, get_word(word))?;
         }
     }
@@ -119,11 +119,11 @@ fn stage_falcon_bootloader(
     let descriptor = &mut storage[..acr.boot_descriptor_bytes()];
     acr.boot_descriptor(CODE_VA, descriptor).map_err(|_| -22)?;
     guard.write_reg(base + 0x1c0, 1 << 24)?;
-    for word in descriptor.chunks_exact(4) {
+    for word in descriptor.as_chunks::<4>().0 {
         guard.write_reg(base + 0x1c4, get_word(word))?;
     }
     guard.write_reg(base + 0x1c0, 1 << 25)?;
-    for word in descriptor.chunks_exact(4) {
+    for word in descriptor.as_chunks::<4>().0 {
         if guard.read_reg(base + 0x1c4)? != get_word(word) {
             return Err(-5);
         }
@@ -510,10 +510,10 @@ pub fn telemetry_scratch_range(
 }
 
 fn write_bytes(io: &mut impl Io, address: u64, bytes: &[u8]) -> Result<(), i32> {
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return Err(-22);
     }
-    for (index, word) in bytes.chunks_exact(4).enumerate() {
+    for (index, word) in bytes.as_chunks::<4>().0.iter().enumerate() {
         io.write_vram(address + 4 * index as u64, get_word(word))?;
     }
     Ok(())
@@ -929,10 +929,10 @@ impl ResidentChannel<'_> {
     ) -> Result<(), i32> {
         const LEAF_BYTES: u64 = 2 << 20;
         if va < GRAPHICS_VA + MAPPED
-            || va % LEAF_BYTES != 0
-            || physical % PAGE != 0
+            || !va.is_multiple_of(LEAF_BYTES)
+            || !physical.is_multiple_of(PAGE)
             || bytes == 0
-            || bytes % PAGE != 0
+            || !bytes.is_multiple_of(PAGE)
             || va.checked_add(bytes).is_none_or(|end| end > 512 << 20)
             || physical.checked_add(bytes).is_none_or(|end| end > 1 << 40)
         {
@@ -1007,7 +1007,9 @@ impl ResidentChannel<'_> {
     }
 
     pub fn performance_khz(&self, point: Performance) -> Option<u32> {
-        self.pmu.as_ref().map(|pmu| pmu.point(point).point.clocks[0] / 2)
+        self.pmu
+            .as_ref()
+            .map(|pmu| pmu.point(point).point.clocks[0] / 2)
     }
 
     /// Select a validated point at a quiescent replay boundary.
@@ -1027,7 +1029,8 @@ impl ResidentChannel<'_> {
         };
         pmu.session.set_live(io, self.layout, point, stage)?;
         io.delay_us(5_000);
-        pmu.session.verify_rails(io, self.layout, point, next != Performance::Idle)?;
+        pmu.session
+            .verify_rails(io, self.layout, point, next != Performance::Idle)?;
         pmu.current = next;
         Ok(())
     }
@@ -1089,7 +1092,11 @@ impl ResidentChannel<'_> {
             let value = io.read_reg(register)?;
             io.note(register, value);
         }
-        smoke_state(io, self.layout, self.layout.userd + u64::from(self.chid) * 0x200)
+        smoke_state(
+            io,
+            self.layout,
+            self.layout.userd + u64::from(self.chid) * 0x200,
+        )
     }
 }
 
@@ -1237,7 +1244,7 @@ fn probe_inner<I: Io>(
         *value = io.read_reg(register)?;
     }
     let debug = io.read_reg(PMU + 0xc08)? & (1 << 20) != 0;
-    for (index, word) in backup.chunks_exact_mut(4).enumerate() {
+    for (index, word) in backup.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         word.copy_from_slice(&io.read_vram(base + index as u64 * 4)?.to_le_bytes());
     }
     let mut acr_started = false;

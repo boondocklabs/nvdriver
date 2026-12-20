@@ -4,8 +4,8 @@
 //! Reference table verified directly from `target/stock-580-kmods/nvidia-modeset.ko`
 //! (`nvKmsIoctl` `.rodata+0x25ee0`, 66 entries, stride 72, `paramsSize` at `+0x18`).
 
-pub mod modes;
 pub mod crc;
+pub mod modes;
 pub mod state;
 
 pub const EINVAL: i32 = -22;

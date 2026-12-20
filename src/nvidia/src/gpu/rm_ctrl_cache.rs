@@ -313,7 +313,8 @@ impl RmCtrlCache {
                 return;
             }
         }
-        if let Some(key) = key_before.filter(|_| is_large_cacheable(class, cmd) && params.len() <= LARGE_MAX_BYTES)
+        if let Some(key) =
+            key_before.filter(|_| is_large_cacheable(class, cmd) && params.len() <= LARGE_MAX_BYTES)
         {
             if cmd == 0x2080_3801 && !self.mig_known_disabled() {
                 return;

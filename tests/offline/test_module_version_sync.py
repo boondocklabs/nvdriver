@@ -144,9 +144,11 @@ def _parse_module_version(text: str) -> str:
 
 
 def _read_module_version() -> str:
-    return _parse_module_version(
-        (REPO_ROOT / "kernel-open/nvidia/diagnostic.c").read_text(encoding="utf-8")
-    )
+    source = (REPO_ROOT / "kernel-open/nvidia/diagnostic_native.rs").read_text()
+    versions = re.findall(r'^info!\(VERSION, "version=([^"]+)"\);', source, re.M)
+    if len(versions) != 1:
+        raise AssertionError(f"expected one Rust module version, found {versions!r}")
+    return versions[0]
 
 
 class ModuleVersionSyncTests(unittest.TestCase):
@@ -215,7 +217,7 @@ class ModuleVersionSyncTests(unittest.TestCase):
         self.assertEqual(
             module_version,
             dkms_version,
-            "kernel-open/nvidia/diagnostic.c MODULE_VERSION must match dkms.conf PACKAGE_VERSION",
+            "kernel-open/nvidia/diagnostic_native.rs VERSION must match dkms.conf PACKAGE_VERSION",
         )
 
 

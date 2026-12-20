@@ -124,8 +124,13 @@ impl IdleWatch {
 
     /// One look at `now_ms`; `after_ms` 0 never enters idle.
     pub fn sample(&mut self, now_ms: u64, idle: bool, after_ms: u64) -> Change {
-        let activity = if idle { Activity::Quiet } else { Activity::Busy };
-        self.0.observe(now_ms, activity, (after_ms != 0).then_some(after_ms))
+        let activity = if idle {
+            Activity::Quiet
+        } else {
+            Activity::Busy
+        };
+        self.0
+            .observe(now_ms, activity, (after_ms != 0).then_some(after_ms))
     }
 }
 
