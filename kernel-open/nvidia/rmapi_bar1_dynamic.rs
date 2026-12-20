@@ -61,14 +61,33 @@ pub(super) fn init() {
     }
 }
 
-pub(crate) fn ready(gpu: u32) {
-    let _revoke = REVOKE.lock();
-    let _maps = MAPPINGS.lock();
-    if let Some(node) = DeviceLock::lock().node(gpu) {
+pub(crate) fn ready(gpu: u32, dynamic: bool, static_end: u64) {
+    let dev = {
+        let _revoke = REVOKE.lock();
+        let _maps = MAPPINGS.lock();
+        let lock = DeviceLock::lock();
+        let Some(node) = lock.node(gpu) else { return };
         unsafe {
-            (*node).dyn_bar1_live = !(*node).dyn_bar1_lost;
+            if (*node).dyn_bar1_lost { return; }
+            (*node).dyn_bar1_live = dynamic;
+            (*node).static_bar1_end = Some(static_end);
+            b::pci_dev_get((*node).pdev)
         }
+    };
+    if !dev.is_null() {
+        // An export may have been admitted before verification. Never wait for
+        // an importer with the device spinlock or mapping locks held.
+        crate::dmabuf_native::vram::revoke_above(dev, static_end);
+        unsafe { b::pci_dev_put(dev) };
     }
+}
+
+pub(crate) fn static_limit(dev: *mut b::pci_dev) -> Option<u64> {
+    let _lock = DeviceLock::lock();
+    (0..MAX_GPUS).find_map(|i| unsafe {
+        let node = gpu_node(i);
+        if (*node).live && (*node).pdev == dev { (*node).static_bar1_end } else { None }
+    })
 }
 
 pub(crate) fn live(gpu: u32) -> bool {
@@ -215,6 +234,7 @@ pub(super) fn revoke_minor(minor: u32, generation: u32) {
 }
 
 pub(crate) fn revoke_runtime(gpu: u32, lost: bool) {
+    let mut dev = ptr::null_mut();
     let _revoke = REVOKE.lock();
     {
         let _maps = MAPPINGS.lock();
@@ -223,10 +243,17 @@ pub(crate) fn revoke_runtime(gpu: u32, lost: bool) {
             unsafe {
                 (*node).dyn_bar1_live = false;
                 (*node).dyn_bar1_lost |= lost;
+                if (*node).static_bar1_end.is_some() { (*node).static_bar1_end = Some(0); }
+                dev = b::pci_dev_get((*node).pdev);
             }
         }
     }
     revoke_locked(|entry| entry.gpu == gpu);
+    drop(_revoke);
+    if !dev.is_null() {
+        crate::dmabuf_native::vram::revoke_dynamic(dev);
+        unsafe { b::pci_dev_put(dev) };
+    }
 }
 
 pub(super) unsafe fn mmap(

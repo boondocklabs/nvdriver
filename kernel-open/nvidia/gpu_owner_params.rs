@@ -613,5 +613,30 @@ scalar!(
 
 scalar!(UNLOCK_NVENC_SESSIONS, nv_rs_unlock_nvenc_sessions, "unlock_nvenc_sessions", bool, "bool", param_ops_bool, true, 0o444, "Remove the GeForce concurrent NVENC session limit on GSP-RM GPUs");
 scalar!(DISABLE_CUDA_P2, nv_rs_disable_cuda_p2, "disable_cuda_p2", bool, "bool", param_ops_bool, false, 0o444, "Keep P0 memory clocks during CUDA compute on GSP-RM GPUs");
-scalar!(GPC_CLK_OFFSET_MHZ, nv_rs_gpc_clk_offset_mhz, "gpc_clk_offset_mhz", i32, "int", param_ops_int, 0, 0o444, "GPU core VF offset in MHz, clamped to VBIOS bounds");
-scalar!(MEM_CLK_OFFSET_MHZ, nv_rs_mem_clk_offset_mhz, "mem_clk_offset_mhz", i32, "int", param_ops_int, 0, 0o444, "Effective memory VF offset in MHz, clamped to VBIOS bounds");
+
+#[cfg(nv_rs_unified)]
+#[path = "gpu_overrides.rs"]
+pub(crate) mod overrides;
+
+unsafe extern "C" fn set_mode(val: *const c_char, kp: *const bindings::kernel_param) -> i32 {
+    if val.is_null() { return -(bindings::EINVAL as i32); }
+    let value = unsafe { core::ffi::CStr::from_ptr(val.cast()) }.to_bytes().trim_ascii();
+    let [mode @ b'0'..=b'2'] = value else { return -(bindings::EINVAL as i32); };
+    unsafe { (*kp).__bindgen_anon_1.arg.cast::<u32>().write(u32::from(*mode - b'0')) };
+    0
+}
+
+static MODE_OPS: bindings::kernel_param_ops = bindings::kernel_param_ops {
+    set: Some(set_mode),
+    get: Some(bindings::param_get_uint),
+    ..unsafe { core::mem::zeroed() }
+};
+static mut PINS: u32 = 0;
+static mut RO: u32 = 0;
+parameter!("hwmon_12vhpwr_pins", 0o444, &MODE_OPS, (&raw mut PINS).cast(), "Pin monitoring (0 off, 1 allowlisted I2C and PMGR, 2 force I2C probe and PMGR)");
+parameter!("enable_pcie_relaxed_ordering", 0o444, &MODE_OPS, (&raw mut RO).cast(), "PCIe relaxed ordering (0 stock, 1 check quirks, 2 force)");
+parameter!("NVreg_EnablePCIERelaxedOrderingMode", 0o444, &MODE_OPS, (&raw mut RO).cast(), "Alias for enable_pcie_relaxed_ordering");
+pub(crate) fn pins_mode() -> u32 { unsafe { PINS } }
+pub(crate) fn ro_mode() -> u32 { unsafe { RO } }
+
+scalar!(DYNAMIC_IMPORT, dynamic_import, "dmabuf_p2p_dynamic", bool, "bool", param_ops_bool, false, 0o444, "Allow verified unpinned P2P importers that drain on invalidation");

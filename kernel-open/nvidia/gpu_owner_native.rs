@@ -201,6 +201,8 @@ static MODULE_INIT_COMMITTED: AtomicBool = AtomicBool::new(false);
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_gpu_module_init_commit() {
     MODULE_INIT_COMMITTED.store(true, Ordering::Release);
+    #[cfg(nv_rs_unified)]
+    params::overrides::start();
 }
 
 #[no_mangle]

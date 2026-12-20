@@ -27,32 +27,8 @@ use nv_rs_core::gpu::gsp_rpc::{
     FREE_PAYLOAD_BYTES, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
 };
 
-#[cfg(not(any(test, feature = "host", nv_rs_unified)))]
-#[repr(C)]
-struct GspClkSnapshot {
-    gen_id: u32,
-    gpc_offset_mhz: i32,
-    mem_offset_mhz: i32,
-    gpc_max_mhz: u32,
-    gpc_map_len: u16,
-    mem_map_len: u16,
-    max_map_len: u16,
-    _pad: u16,
-    gpc_map: [u8; 256],
-    mem_map: [u8; 256],
-    max_map: [u8; 256],
-}
-
-#[cfg(not(any(test, feature = "host", nv_rs_unified)))]
-#[repr(C)]
-struct LaptopTgpSnapshot {
-    gen_id: u32,
-    target_mw: u32,
-    failclosed_epoch: u32,
-    budget_gen: u32,
-    allow_override: u8,
-    _pad: [u8; 3],
-}
+#[cfg(nv_rs_unified)]
+use crate::gpu_owner_native::params::overrides;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -92,44 +68,6 @@ unsafe extern "C" {
     fn nv_rs_uvm_vid_area_ending(gpu_id: u32);
     fn nv_rs_acpi_request_dnotifier(pci: *mut c_void);
     #[cfg(not(any(test, feature = "host")))]
-    fn nv_rs_pci_bdf(
-        pci: *mut c_void,
-        domain: *mut u16,
-        bus: *mut u8,
-        dev: *mut u8,
-        func: *mut u8,
-    ) -> bool;
-    #[cfg(not(any(test, feature = "host", nv_rs_unified)))]
-    #[link_name = "nv_rs_hwmon_12vhpwr_pins"]
-    fn standalone_hwmon_12vhpwr_pins() -> u32;
-    #[cfg(not(any(test, feature = "host", nv_rs_unified)))]
-    #[link_name = "nv_rs_hwmon_poll_ms"]
-    fn standalone_hwmon_poll_ms() -> u32;
-    #[cfg(not(any(test, feature = "host", nv_rs_unified)))]
-    #[link_name = "nv_rs_hwmon_bound_pin_source"]
-    fn standalone_hwmon_bound_pin_source(gpu_id: u32) -> u8;
-    #[cfg(not(any(test, feature = "host", nv_rs_unified)))]
-    #[link_name = "nv_rs_gsp_clk_any_override_configured"]
-    fn standalone_gsp_clk_any_override_configured() -> bool;
-    #[cfg(not(any(test, feature = "host", nv_rs_unified)))]
-    #[link_name = "nv_rs_gsp_clk_override_snapshot"]
-    fn standalone_gsp_clk_override_snapshot(out: *mut GspClkSnapshot);
-    #[cfg(not(any(test, feature = "host", nv_rs_unified)))]
-    #[link_name = "nv_rs_gsp_clk_override_schedule_retry"]
-    fn standalone_gsp_clk_override_schedule_retry();
-    #[cfg(not(any(test, feature = "host", nv_rs_unified)))]
-    #[link_name = "nv_rs_laptop_tgp_override_gen"]
-    fn standalone_laptop_tgp_override_gen() -> u32;
-    #[cfg(not(any(test, feature = "host", nv_rs_unified)))]
-    #[link_name = "nv_rs_laptop_tgp_snapshot"]
-    fn standalone_laptop_tgp_snapshot(out: *mut LaptopTgpSnapshot);
-    #[cfg(not(any(test, feature = "host", nv_rs_unified)))]
-    #[link_name = "nv_rs_laptop_tgp_schedule_retry"]
-    fn standalone_laptop_tgp_schedule_retry(reset_delay: bool);
-    #[cfg(not(any(test, feature = "host", nv_rs_unified)))]
-    #[link_name = "nv_rs_acpi_is_ac_online"]
-    fn standalone_acpi_is_ac_online() -> bool;
-    #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_gpu_module_init_committed() -> bool;
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_gpu_module_get() -> bool;
@@ -139,53 +77,36 @@ unsafe extern "C" {
 
 #[inline]
 fn read_laptop_tgp_override_gen() -> u32 {
-    #[cfg(not(any(test, feature = "host", nv_rs_unified)))]
-    {
-        // SAFETY: `nv_rs_laptop_tgp_override_gen` performs an atomic read of the module counter.
-        unsafe { standalone_laptop_tgp_override_gen() }
-    }
-    #[cfg(any(test, feature = "host", nv_rs_unified))]
+    #[cfg(nv_rs_unified)]
+    { overrides::tgp_gen() }
+    #[cfg(not(nv_rs_unified))]
     {
         0
     }
 }
 
+#[derive(Default)]
+pub(crate) struct LaptopTgpSnapshot {
+    pub gen_id: u32,
+    pub allow_override: bool,
+    pub raw_target_mw: u32,
+    pub failclosed_epoch: u32,
+    pub budget_gen: u32,
+}
+
 #[inline]
-fn read_laptop_tgp_snapshot() -> (u32, bool, u32, u32, u32) {
-    #[cfg(not(any(test, feature = "host", nv_rs_unified)))]
-    {
-        let mut snap = LaptopTgpSnapshot {
-            gen_id: 0,
-            target_mw: 0,
-            failclosed_epoch: 0,
-            budget_gen: 0,
-            allow_override: 0,
-            _pad: [0; 3],
-        };
-        // SAFETY: `snap` is a valid writable stack local of `LaptopTgpSnapshot` matching C layout.
-        unsafe { standalone_laptop_tgp_snapshot(&mut snap) };
-        (
-            snap.gen_id,
-            snap.allow_override != 0,
-            snap.target_mw,
-            snap.failclosed_epoch,
-            snap.budget_gen,
-        )
-    }
-    #[cfg(any(test, feature = "host", nv_rs_unified))]
-    {
-        (0, false, 0, 0, 0)
-    }
+fn read_laptop_tgp_snapshot() -> LaptopTgpSnapshot {
+    #[cfg(nv_rs_unified)]
+    { overrides::tgp_snapshot() }
+    #[cfg(not(nv_rs_unified))]
+    { LaptopTgpSnapshot::default() }
 }
 
 #[inline]
 fn acpi_is_ac_online() -> bool {
-    #[cfg(not(any(test, feature = "host", nv_rs_unified)))]
-    {
-        // SAFETY: `nv_rs_acpi_is_ac_online` evaluates ACPI `_PSR` and fails closed to `false`.
-        unsafe { standalone_acpi_is_ac_online() }
-    }
-    #[cfg(any(test, feature = "host", nv_rs_unified))]
+    #[cfg(nv_rs_unified)]
+    { crate::acpi_power_native::online() }
+    #[cfg(not(nv_rs_unified))]
     {
         false
     }
@@ -193,13 +114,9 @@ fn acpi_is_ac_online() -> bool {
 
 #[inline]
 fn hwmon_12vhpwr_pins_mode() -> u32 {
-    #[cfg(not(any(test, feature = "host", nv_rs_unified)))]
-    {
-        // SAFETY: `nv_rs_hwmon_12vhpwr_pins` reads an immutable module parameter (`0444`) and
-        // takes no pointers.
-        unsafe { standalone_hwmon_12vhpwr_pins() }
-    }
-    #[cfg(any(test, feature = "host", nv_rs_unified))]
+    #[cfg(nv_rs_unified)]
+    { crate::hwmon_impl::pins_mode() }
+    #[cfg(not(nv_rs_unified))]
     {
         0
     }
@@ -207,12 +124,9 @@ fn hwmon_12vhpwr_pins_mode() -> u32 {
 
 #[inline]
 fn hwmon_poll_ms_val() -> u32 {
-    #[cfg(not(any(test, feature = "host", nv_rs_unified)))]
-    {
-        // SAFETY: `nv_rs_hwmon_poll_ms` reads the module parameter via `READ_ONCE`.
-        unsafe { standalone_hwmon_poll_ms() }
-    }
-    #[cfg(any(test, feature = "host", nv_rs_unified))]
+    #[cfg(nv_rs_unified)]
+    { crate::hwmon_impl::poll_ms() }
+    #[cfg(not(nv_rs_unified))]
     {
         0
     }
@@ -220,13 +134,9 @@ fn hwmon_poll_ms_val() -> u32 {
 
 #[inline]
 fn hwmon_bound_pin_source(gpu_id: u32) -> u8 {
-    #[cfg(not(any(test, feature = "host", nv_rs_unified)))]
-    {
-        // SAFETY: `nv_rs_hwmon_bound_pin_source` takes only `slot->sample_lock` (leaf spinlock
-        // below `rmapi_node_lock`) and returns a plain `u8` pin source enum.
-        unsafe { standalone_hwmon_bound_pin_source(gpu_id) }
-    }
-    #[cfg(any(test, feature = "host", nv_rs_unified))]
+    #[cfg(nv_rs_unified)]
+    { crate::hwmon_impl::bound_source(gpu_id) }
+    #[cfg(not(nv_rs_unified))]
     {
         let _ = gpu_id;
         0
@@ -235,12 +145,9 @@ fn hwmon_bound_pin_source(gpu_id: u32) -> u8 {
 
 #[inline]
 fn gsp_clk_any_override_configured() -> bool {
-    #[cfg(not(any(test, feature = "host", nv_rs_unified)))]
-    {
-        // SAFETY: `nv_rs_gsp_clk_any_override_configured` performs an atomic read of a module flag.
-        unsafe { standalone_gsp_clk_any_override_configured() }
-    }
-    #[cfg(any(test, feature = "host", nv_rs_unified))]
+    #[cfg(nv_rs_unified)]
+    { overrides::configured() }
+    #[cfg(not(nv_rs_unified))]
     {
         false
     }
@@ -249,79 +156,14 @@ fn gsp_clk_any_override_configured() -> bool {
 fn read_clock_override_targets(
     pci: *mut c_void,
 ) -> Option<(u32, nv_rs_core::gpu::gsp_clk_offset::ClockOverrideTargets)> {
-    use nv_rs_core::gpu::gsp_clk_offset as co;
-    #[cfg(not(any(test, feature = "host", nv_rs_unified)))]
+    #[cfg(nv_rs_unified)]
     {
-        // Heap-allocate the 792-byte snapshot so one `kernel_param_lock` acquisition captures
-        // generation, globals, and all three per-BDF maps atomically without bloating the stack.
-        let raw = ga10x_gsp::alloc_zeroed(core::mem::size_of::<GspClkSnapshot>());
-        if raw.is_null() {
-            return None;
-        }
-        let snap_ptr = raw.cast::<GspClkSnapshot>();
-        // SAFETY: `alloc_zeroed` returned `size_of::<GspClkSnapshot>()` zeroed writable bytes
-        // with standard kernel alignment (`>= align_of::<GspClkSnapshot>()` = 4).
-        unsafe { standalone_gsp_clk_override_snapshot(snap_ptr) };
-        // SAFETY: `snap_ptr` is initialized by `nv_rs_gsp_clk_override_snapshot` and exclusively owned.
-        let snap = unsafe { &*snap_ptr };
-        let override_gen = snap.gen_id;
-        let global_gpc = snap.gpc_offset_mhz;
-        let global_mem = snap.mem_offset_mhz;
-        let global_max = snap.gpc_max_mhz;
-
-        let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
-        // SAFETY: `pci` is a live `struct nv_rs_pci` owned by this `Ga10xGpu`; out pointers
-        // are valid stack locals.
-        let has_bdf = !pci.is_null()
-            && unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) };
-        let targets = if !has_bdf {
-            co::ClockOverrideTargets {
-                gpc_offset_mhz: global_gpc,
-                mem_offset_mhz: global_mem,
-                gpc_max_mhz: co::clamp_gpc_clk_max_mhz(global_max),
-            }
-        } else {
-            let n_gpc = usize::from(snap.gpc_map_len).min(snap.gpc_map.len());
-            let gpc_offset_mhz = nv_rs_core::gpu::hbm_clock::parse_bdf_signed_override_bytes(
-                &snap.gpc_map[..n_gpc],
-                domain,
-                bus,
-                dev,
-                func,
-            )
-            .unwrap_or(global_gpc);
-
-            let n_mem = usize::from(snap.mem_map_len).min(snap.mem_map.len());
-            let mem_offset_mhz = nv_rs_core::gpu::hbm_clock::parse_bdf_signed_override_bytes(
-                &snap.mem_map[..n_mem],
-                domain,
-                bus,
-                dev,
-                func,
-            )
-            .unwrap_or(global_mem);
-
-            let n_max = usize::from(snap.max_map_len).min(snap.max_map.len());
-            let raw_max = nv_rs_core::gpu::hbm_clock::parse_bdf_clock_override_bytes(
-                &snap.max_map[..n_max],
-                domain,
-                bus,
-                dev,
-                func,
-            )
-            .unwrap_or(global_max);
-
-            co::ClockOverrideTargets {
-                gpc_offset_mhz,
-                mem_offset_mhz,
-                gpc_max_mhz: co::clamp_gpc_clk_max_mhz(raw_max),
-            }
-        };
-        ga10x_gsp::free(raw);
-        Some((override_gen, targets))
+        // SAFETY: the GPU retains its PCI lease throughout clock reconciliation.
+        Some(overrides::clock_targets(unsafe { crate::pci_adapter_native::address(pci) }))
     }
-    #[cfg(any(test, feature = "host", nv_rs_unified))]
+    #[cfg(not(nv_rs_unified))]
     {
+        use nv_rs_core::gpu::gsp_clk_offset as co;
         let _ = pci;
         Some((0, co::ClockOverrideTargets::default()))
     }
@@ -4578,7 +4420,7 @@ impl Ga10xGpu {
         // settles cleanly on pass 0 while live `_PSR` reports AC with a nonzero target, pass 1
         // immediately applies the configured target without blocking healthy peers.
         for _ in 0..2 {
-            let (gen_id, allow_override, raw_target_mw, failclosed_epoch, budget_gen) =
+            let LaptopTgpSnapshot { gen_id, allow_override, raw_target_mw, failclosed_epoch, budget_gen } =
                 read_laptop_tgp_snapshot();
             if self.laptop_tgp_apply_retry_gen != budget_gen {
                 self.laptop_tgp_apply_retry_gen = budget_gen;
@@ -4751,7 +4593,10 @@ impl Ga10xGpu {
                     // target update arriving during probe, GET, reservation, or ACPI evaluation
                     // aborts before issuing the override SET.
                     let ac_now = ac_online_override.unwrap_or_else(acpi_is_ac_online);
-                    let (gen_now, allow_now, target_now, epoch_now, _) = read_laptop_tgp_snapshot();
+                    let LaptopTgpSnapshot {
+                        gen_id: gen_now, allow_override: allow_now, raw_target_mw: target_now,
+                        failclosed_epoch: epoch_now, ..
+                    } = read_laptop_tgp_snapshot();
                     let epoch_changed = epoch_now != self.laptop_tgp_acked_failclosed_epoch;
                     if !ac_now || epoch_changed || !allow_now || target_now == 0 || gen_now != gen_id
                     {
@@ -4933,12 +4778,12 @@ impl Ga10xGpu {
             self.laptop_tgp_ext_ambiguous_mw = requested_mw;
             if self.reconcile_external_power_limit_locked().is_err() {
                 self.sync_pending_tgp_record_locked();
-                #[cfg(not(any(test, feature = "host", nv_rs_unified)))]
+                #[cfg(nv_rs_unified)]
                 {
                     // SAFETY: `nv_rs_laptop_tgp_schedule_retry` takes only
                     // `kernel_param_lock(THIS_MODULE)` (leaf lock below `rmapi_node_lock`) to
                     // schedule delayed reconciliation without altering the external RM status.
-                    unsafe { standalone_laptop_tgp_schedule_retry(false) };
+                    overrides::retry_tgp(false);
                 }
             }
         }
@@ -5320,13 +5165,11 @@ pub(crate) fn set_power_source(
         // Re-sample live fail-closed ACPI _PSR instead of trusting a potentially stale AC event.
         tgp_outcome = g.sync_laptop_tgp_override_locked(None);
     }
-    #[cfg(not(any(test, feature = "host", nv_rs_unified)))]
+    #[cfg(nv_rs_unified)]
     if tgp_outcome != LaptopTgpSyncOutcome::Settled {
         // SAFETY: `nv_rs_laptop_tgp_schedule_retry` takes only `kernel_param_lock(THIS_MODULE)`
         // (leaf lock below `psr_state_lock -> rmapi_node_lock`) to enqueue delayed retry.
-        unsafe {
-            standalone_laptop_tgp_schedule_retry(tgp_outcome == LaptopTgpSyncOutcome::RetryApplyFresh)
-        };
+        overrides::retry_tgp(tgp_outcome == LaptopTgpSyncOutcome::RetryApplyFresh);
     }
     #[cfg(any(test, feature = "host"))]
     let _ = tgp_outcome;
@@ -5340,8 +5183,8 @@ pub(crate) fn set_power_source(
 /// backoff delay after a clean restore), or `3` for unbounded restore retry.
 /// Caller must hold `nv_rs_rmapi_node_lock`.
 #[inline(never)]
-pub(crate) fn sync_laptop_tgp_overrides() -> u32 {
-    let mut worst = LaptopTgpSyncOutcome::Settled as u32;
+pub(crate) fn sync_laptop_tgp_overrides() -> LaptopTgpSyncOutcome {
+    let mut worst = LaptopTgpSyncOutcome::Settled;
     for s in SLOTS.iter() {
         if s.state.load(Ordering::Acquire) == ACTIVE {
             let p = s.gpu.load(Ordering::Relaxed);
@@ -5349,8 +5192,8 @@ pub(crate) fn sync_laptop_tgp_overrides() -> u32 {
                 // SAFETY: caller holds `nv_rs_rmapi_node_lock`, matching `get()`, so the
                 // ACTIVE slot's `Ga10xGpu` remains live and exclusively accessed.
                 let g = unsafe { &mut *p };
-                let o = g.sync_laptop_tgp_override_locked(None) as u32;
-                if o > worst {
+                let o = g.sync_laptop_tgp_override_locked(None);
+                if (o as u32) > worst as u32 {
                     worst = o;
                 }
             }
@@ -5777,20 +5620,18 @@ fn publish_facts(gpu_id: u32) {
         g.poll_telemetry_locked(true);
     }
     unsafe { nv_rs_rmapi_node_unlock() };
-    #[cfg(not(any(test, feature = "host", nv_rs_unified)))]
+    #[cfg(nv_rs_unified)]
     if !clk_sync_ok {
         // SAFETY: `nv_rs_rmapi_node_lock` is released; `nv_rs_gsp_clk_override_schedule_retry`
         // serializes under `kernel_param_lock(THIS_MODULE)` against module teardown.
-        unsafe { standalone_gsp_clk_override_schedule_retry() };
+        overrides::retry_clock();
     }
-    #[cfg(any(test, feature = "host", nv_rs_unified))]
+    #[cfg(not(nv_rs_unified))]
     let _ = clk_sync_ok;
-    #[cfg(not(any(test, feature = "host", nv_rs_unified)))]
+    #[cfg(nv_rs_unified)]
     if tgp_outcome != LaptopTgpSyncOutcome::Settled {
         // SAFETY: `nv_rs_rmapi_node_lock` is released; schedules delayed retry under param lock.
-        unsafe {
-            standalone_laptop_tgp_schedule_retry(tgp_outcome == LaptopTgpSyncOutcome::RetryApplyFresh)
-        };
+        overrides::retry_tgp(tgp_outcome == LaptopTgpSyncOutcome::RetryApplyFresh);
     }
     #[cfg(any(test, feature = "host"))]
     let _ = tgp_outcome;

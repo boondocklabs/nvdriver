@@ -3885,11 +3885,11 @@ impl Ga10xGsp {
         // SAFETY: `self.pci` is a live `struct nv_rs_pci` owned for the duration of GSP boot;
         // only send firmware relaxed-ordering keys when this specific device was authorized.
         #[cfg(nv_rs_unified)]
-        let ro_active = false;
+        let ro_active = unsafe { crate::pci_adapter_native::relaxed_ordering(self.pci) };
         #[cfg(not(nv_rs_unified))]
         let ro_active = unsafe { standalone_ro_active(self.pci) };
         #[cfg(nv_rs_unified)]
-        let ro_mode = 0u32;
+        let ro_mode = crate::gpu_owner_native::params::ro_mode();
         #[cfg(not(nv_rs_unified))]
         let ro_mode = unsafe { standalone_ro_mode() };
         let reg_opts = fw::BootRegistryOptions {
@@ -5736,15 +5736,15 @@ impl Ga10xGsp {
         // SAFETY: `self.pci` is a live `struct nv_rs_pci` owned for the duration of GSP boot;
         // only send firmware relaxed-ordering keys when this specific device was authorized.
         #[cfg(nv_rs_unified)]
-        let ro_active = false;
+        let ro_active = unsafe { crate::pci_adapter_native::relaxed_ordering(self.pci) };
         #[cfg(not(nv_rs_unified))]
         let ro_active = unsafe { standalone_ro_active(self.pci) };
         if ro_active {
             // SAFETY: read-only module parameter accessor returning `NVreg_EnablePCIERelaxedOrderingMode`.
             #[cfg(nv_rs_unified)]
-        let ro_mode = 0u32;
-        #[cfg(not(nv_rs_unified))]
-        let ro_mode = unsafe { standalone_ro_mode() };
+            let ro_mode = crate::gpu_owner_native::params::ro_mode();
+            #[cfg(not(nv_rs_unified))]
+            let ro_mode = unsafe { standalone_ro_mode() };
             self.note(
                 b"gmc: RmSetPCIERelaxedOrdering=1 enabled for device (mode)\0",
                 u64::from(ro_mode),

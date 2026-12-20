@@ -142,6 +142,8 @@ struct GpuNode {
     dyn_bar1_live: bool,
     #[cfg(nv_rs_unified)]
     dyn_bar1_lost: bool,
+    #[cfg(nv_rs_unified)]
+    static_bar1_end: Option<u64>,
     generation: u32,
     read32: Option<unsafe extern "C" fn(*mut c_void, u64, *mut u32) -> i32>,
     release: Option<unsafe extern "C" fn(*mut c_void)>,

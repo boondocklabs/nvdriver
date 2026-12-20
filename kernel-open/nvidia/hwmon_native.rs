@@ -116,6 +116,9 @@ enum Metric {
     GpuUtilization,
     MemUtilization,
     Pstate,
+    Hotspot,
+    MemoryTemp,
+    Pins,
 }
 
 impl Metric {
@@ -124,12 +127,12 @@ impl Metric {
     }
 }
 
-const METRICS: usize = Metric::Pstate as usize + 1;
+const METRICS: usize = Metric::Pins as usize + 1;
 const STATIC_METRICS: u32 =
     Metric::TemperatureMax.bit() | Metric::TemperatureCrit.bit() | Metric::PowerCap.bit();
 const LIVE_METRICS: u32 = ((1 << METRICS) - 1) & !STATIC_METRICS;
 
-fn poll_ms() -> u32 {
+pub(crate) fn poll_ms() -> u32 {
     unsafe { AtomicU32::from_ptr(&raw mut POLL_MS) }
         .load(Ordering::Relaxed)
         .min(MAX_POLL_MS)
@@ -146,6 +149,11 @@ fn live_ttl() -> c_ulong {
 }
 
 struct Snapshot {
+    source: u8,
+    last_alert: Option<c_ulong>,
+    pin_mask: u8,
+    currents: [u32; 6],
+    voltages: [u32; 6],
     last_poll: Option<c_ulong>,
     stamp: [c_ulong; METRICS],
     publications: [u64; METRICS],
@@ -155,6 +163,11 @@ struct Snapshot {
 
 impl Snapshot {
     const EMPTY: Self = Self {
+        source: 0,
+        last_alert: None,
+        pin_mask: 0,
+        currents: [0; 6],
+        voltages: [0; 6],
         last_poll: None,
         stamp: [0; METRICS],
         publications: [0; METRICS],
@@ -163,7 +176,31 @@ impl Snapshot {
     };
 
     fn apply(&mut self, sample: &Sample, mask: u32, now: c_ulong) {
-        let mask = sample.valid_mask & mask;
+        let mut mask = sample.valid_mask & mask;
+        if mask & Metric::Pins.bit() != 0 {
+            mask &= !Metric::Pins.bit();
+            if pins_mode() != 0 && sample.pin_acq_age_ms < 2000
+                && sample.pin_valid_mask & 0x3f != 0 && matches!(sample.pin_source, 1 | 2)
+                && (self.source == 0 || self.source == sample.pin_source)
+            {
+                // Bind labels for the lifetime of this registration. Pin freshness
+                // starts at acquisition, even for samples mirrored from another poll.
+                if sample.pin_source == 2 && sample.pin_guard_flags != 0
+                    && self.last_alert.is_none_or(|last| now.wrapping_sub(last) >= unsafe { bindings::__msecs_to_jiffies(5000) })
+                {
+                    self.last_alert = Some(now);
+                    kernel::pr_warn!("12VHPWR pin guard alert flags={:#x} mask={:#x} limit=9500 mA\n",
+                        sample.pin_guard_flags, sample.pin_valid_mask);
+                }
+                self.source = sample.pin_source;
+                self.pin_mask = sample.pin_valid_mask & 0x3f;
+                self.currents = sample.curr_pin_ma;
+                self.voltages = sample.in_pin_mv;
+                self.stamp[Metric::Pins as usize] = now.wrapping_sub(
+                    unsafe { bindings::__msecs_to_jiffies(sample.pin_acq_age_ms) });
+                self.valid |= Metric::Pins.bit();
+            }
+        }
         // Preserve the signed representation used by Linux hwmon and the
         // previous atomic_t fields, including signed temperature readings.
         let values = [
@@ -178,6 +215,8 @@ impl Snapshot {
             i64::from(sample.gpu_util_pct as i32),
             i64::from(sample.mem_util_pct as i32),
             i64::from(sample.pstate as i32),
+            i64::from(sample.temp_hotspot_mc),
+            i64::from(sample.temp_mem_mc),
         ];
         for (index, (current, incoming)) in self.values.iter_mut().zip(values).enumerate() {
             let bit = 1u32 << index;
@@ -442,6 +481,18 @@ fn key(gpu_id: u32) -> u64 {
 // accounts for the hwmon_ops.visible field added ahead of the callbacks.
 const TEMPERATURE: u32 = 1;
 const VOLTAGE: u32 = 2;
+const CURRENT: u32 = 3;
+const PIN_LABEL: u32 = 10;
+const PIN_CRIT: u32 = 5;
+
+fn pin_index(kind: u32, channel: i32) -> Option<usize> {
+    if pins_mode() == 0 { return None; }
+    match (kind, channel) {
+        (CURRENT, 0..=5) => Some(channel as usize),
+        (VOLTAGE, 1..=6) => Some((channel - 1) as usize),
+        _ => None,
+    }
+}
 const POWER: u32 = 4;
 const TEMP_INPUT: u32 = 1;
 const TEMP_MAX: u32 = 7;
@@ -497,20 +548,28 @@ static mut OPS: Ops = Ops {
 };
 static mut TEMP_CHANNEL: Channel = Channel {
     kind: TEMPERATURE,
-    config: [1 << TEMP_INPUT | 1 << TEMP_MAX | 1 << TEMP_CRIT | 1 << TEMP_LABEL, 0].as_ptr(),
+    config: [1 << TEMP_INPUT | 1 << TEMP_MAX | 1 << TEMP_CRIT | 1 << TEMP_LABEL,
+        1 << TEMP_INPUT | 1 << TEMP_LABEL, 1 << TEMP_INPUT | 1 << TEMP_LABEL, 0].as_ptr(),
 };
 static mut VOLT_CHANNEL: Channel = Channel {
     kind: VOLTAGE,
-    config: [1 << VOLTAGE_INPUT, 0].as_ptr(),
+    config: [1 << VOLTAGE_INPUT, V, V, V, V, V, V, 0].as_ptr(),
+};
+const V: u32 = 1 << VOLTAGE_INPUT | 1 << PIN_LABEL;
+const C: u32 = V | 1 << PIN_CRIT;
+static mut CURR_CHANNEL: Channel = Channel {
+    kind: CURRENT,
+    config: [C, C, C, C, C, C, 0].as_ptr(),
 };
 static mut POWER_CHANNEL: Channel = Channel {
     kind: POWER,
     config: [1 << POWER_AVERAGE | 1 << POWER_CAP, 0].as_ptr(),
 };
-static mut CHANNELS: [*const Channel; 4] = [
+static mut CHANNELS: [*const Channel; 5] = [
     &raw const TEMP_CHANNEL,
     &raw const POWER_CHANNEL,
     &raw const VOLT_CHANNEL,
+    &raw const CURR_CHANNEL,
     ptr::null(),
 ];
 static mut CHIP_INFO: ChipInfo = ChipInfo {
@@ -524,7 +583,9 @@ unsafe extern "C" fn is_visible(
     attr: u32,
     channel: i32,
 ) -> bindings::umode_t {
-    if channel == 0 && (metric(kind, attr).is_some() || (kind == TEMPERATURE && attr == TEMP_LABEL)) {
+    if pin_index(kind, channel).is_some()
+        || (kind == TEMPERATURE && (1..=2).contains(&channel) && matches!(attr, TEMP_INPUT | TEMP_LABEL))
+        || (channel == 0 && (metric(kind, attr).is_some() || (kind == TEMPERATURE && attr == TEMP_LABEL))) {
         0o444
     } else {
         0
@@ -540,10 +601,25 @@ unsafe extern "C" fn read_string(
 ) -> i32 {
     let slot = unsafe { bindings::dev_get_drvdata(dev).cast::<Slot>().as_ref() };
     let Some(slot) = slot else { return EINVAL };
-    if channel != 0 || kind != TEMPERATURE || attr != TEMP_LABEL || out.is_null() {
-        return EOPNOTSUPP;
-    }
-    unsafe { out.write(slot.label.get().read()) };
+    if out.is_null() { return EINVAL; }
+    let label = if kind == TEMPERATURE && attr == TEMP_LABEL {
+        match channel {
+            0 => unsafe { slot.label.get().read() },
+            1 => c"hotspot".as_ptr().cast(),
+            2 => c"mem".as_ptr().cast(),
+            _ => return EOPNOTSUPP,
+        }
+    } else if attr == PIN_LABEL {
+        let Some(i) = pin_index(kind, channel) else { return EOPNOTSUPP };
+        if slot.sample().get().source == 0 { slot.refresh(); }
+        let labels = match slot.sample().get().source {
+            2 => [c"12vhpwr_pin1", c"12vhpwr_pin2", c"12vhpwr_pin3", c"12vhpwr_pin4", c"12vhpwr_pin5", c"12vhpwr_pin6"],
+            1 => [c"pwr_rail1", c"pwr_rail2", c"pwr_rail3", c"pwr_rail4", c"pwr_rail5", c"pwr_rail6"],
+            _ => [c"pwr_ch1", c"pwr_ch2", c"pwr_ch3", c"pwr_ch4", c"pwr_ch5", c"pwr_ch6"],
+        };
+        labels[i].as_ptr().cast()
+    } else { return EOPNOTSUPP };
+    unsafe { out.write(label) };
     0
 }
 
@@ -569,11 +645,30 @@ unsafe extern "C" fn read(
 ) -> i32 {
     let slot = unsafe { bindings::dev_get_drvdata(dev).cast::<Slot>().as_ref() };
     let Some(slot) = slot else { return EINVAL };
-    if channel != 0 {
-        return EINVAL;
+    if let Some(i) = pin_index(kind, channel) {
+        slot.refresh();
+        let mut guard = slot.sample();
+        let sample = guard.get();
+        let ttl = unsafe { bindings::__msecs_to_jiffies(2000) };
+        if slot.matches(0) || sample.pin_mask & (1 << i) == 0
+            || sample.value(Metric::Pins, jiffies(), ttl).is_err() { return ENODATA; }
+        let value = match (kind, attr) {
+            (VOLTAGE, VOLTAGE_INPUT) => sample.voltages[i],
+            (CURRENT, 1) => sample.currents[i],
+            (CURRENT, PIN_CRIT) if sample.source == 2 => 9500,
+            _ => return ENODATA,
+        };
+        unsafe { out.write(value as c_long) };
+        return 0;
     }
-    let Some(metric) = metric(kind, attr) else {
-        return EOPNOTSUPP;
+    let metric = match (kind, attr, channel) {
+        (TEMPERATURE, TEMP_INPUT, 1) => Metric::Hotspot,
+        (TEMPERATURE, TEMP_INPUT, 2) => Metric::MemoryTemp,
+        (_, _, 0) => match metric(kind, attr) {
+            Some(m) => m,
+            None => return EOPNOTSUPP,
+        },
+        _ => return EINVAL,
     };
     let reading = slot.read_metric(metric);
     match reading {
@@ -858,3 +953,13 @@ pub(crate) fn invalidate_mem_clock(gpu: u32) {
         *publication = publication.wrapping_add(1);
     });
 }
+
+pub(crate) fn bound_source(gpu_id: u32) -> u8 {
+    let mut source = 0;
+    with_gpu(gpu_id, |sample| source = sample.source);
+    source
+}
+#[cfg(nv_rs_unified)]
+pub(crate) use crate::gpu_owner_native::params::pins_mode;
+#[cfg(not(nv_rs_unified))]
+fn pins_mode() -> u32 { 0 }

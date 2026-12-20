@@ -94,8 +94,21 @@ pub(super) unsafe fn init() {
     }
 }
 
+#[cfg(nv_rs_unified)]
+pub(crate) fn with_node_lock<T>(f: impl FnOnce() -> T) -> T {
+    lock_node();
+    let result = f();
+    // SAFETY: the lock acquired above remains held across the closure.
+    unsafe { unlock_node() };
+    result
+}
+
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_rmapi_node_lock() {
+    lock_node()
+}
+
+fn lock_node() {
     unsafe { b::mutex_lock(&raw mut nv_rs_rmapi_lock) };
     #[cfg(all(nv_rs_unified, not(CONFIG_PREEMPT_RT)))]
     super::rmapi_events::completion_irq::invalidate();
@@ -113,6 +126,10 @@ pub(crate) extern "C" fn nv_rs_rmapi_node_trylock() -> i32 {
 
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_rmapi_node_unlock() {
+    unsafe { unlock_node() }
+}
+
+unsafe fn unlock_node() {
     unsafe { b::mutex_unlock(&raw mut nv_rs_rmapi_lock) };
 }
 

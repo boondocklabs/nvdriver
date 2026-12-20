@@ -30,3 +30,7 @@ pub(crate) extern "C" fn nv_rs_hwmon_update(_: u32, _: u32, _: u32, _: u32, _: u
 
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_hwmon_set_limits(_: u32, _: u32, _: u32, _: u32) {}
+
+pub(crate) fn bound_source(_: u32) -> u8 { 0 }
+pub(crate) fn poll_ms() -> u32 { 0 }
+pub(crate) fn pins_mode() -> u32 { 0 }

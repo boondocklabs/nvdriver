@@ -37,6 +37,15 @@ use bars::{Mapping, Windows};
 #[path = "pci_rebar_native.rs"]
 mod rebar;
 
+#[cfg(any(nv_rs_unified, nv_rs_pci_host))]
+#[path = "pci_ordering.rs"]
+pub(crate) mod ordering;
+
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn relaxed_ordering(raw: *mut c_void) -> bool {
+    unsafe { lease(raw) }.is_ok_and(|pci| pci.ordering.active)
+}
+
 #[cfg(nv_rs_pci_edu)]
 mod edu_pci_config;
 
@@ -49,6 +58,8 @@ const EACCES: i32 = -(bindings::EACCES as i32);
 type Status<T = ()> = Result<T, i32>;
 
 pub(crate) struct Lease {
+    #[cfg(nv_rs_unified)]
+    ordering: ordering::State,
     pdev: *mut bindings::pci_dev,
     // The BAR0 mapping is immutable once the PCI lease is published.
     bar0: Mapping,
@@ -498,6 +509,8 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_open(pdev: *mut c_void, out: *mut *mut
                 );
             }
             bindings::refcount_set(pci.refs.get(), 1);
+            #[cfg(nv_rs_unified)]
+            { (*raw).ordering = ordering::open(pdev); }
             out.write(raw.cast());
         }
         core::mem::forget(opening);
@@ -541,6 +554,8 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_put(raw: *mut c_void) {
             if !pci.drained.load(Ordering::Acquire) && !disconnected(pci.pdev) && !retained {
                 bindings::pci_clear_master(pci.pdev);
             }
+            #[cfg(nv_rs_unified)]
+            ordering::release(pci.pdev, &pci.ordering);
             bars::release_all(pci);
             bindings::pci_iounmap(pci.pdev, pci.bar0.base);
             bindings::pci_release_region(pci.pdev, 0);
@@ -1385,6 +1400,30 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_gsp_domain(raw: *mut c_void) -> u32 {
     let Ok(pci) = (unsafe { lease(raw) }) else {
         return 0;
     };
+    domain_number(pci)
+}
+
+#[cfg(nv_rs_unified)]
+pub(crate) struct Bdf {
+    pub domain: u16,
+    pub bus: u8,
+    pub slot: u8,
+    pub function: u8,
+}
+
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn address(raw: *mut c_void) -> Option<Bdf> {
+    let pci = unsafe { lease(raw) }.ok()?;
+    let dev = unsafe { &*pci.pdev };
+    Some(Bdf {
+        domain: domain_number(pci) as u16,
+        bus: unsafe { (*dev.bus).number },
+        slot: ((dev.devfn >> 3) & 31) as u8,
+        function: (dev.devfn & 7) as u8,
+    })
+}
+
+fn domain_number(pci: &Lease) -> u32 {
     #[cfg(CONFIG_PCI_DOMAINS_GENERIC)]
     unsafe {
         return (*(*pci.pdev).bus).domain_nr as u32;

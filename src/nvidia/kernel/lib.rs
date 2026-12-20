@@ -513,7 +513,7 @@ pub extern "C" fn nv_rs_ga10x_sync_clock_overrides() -> bool {
 pub extern "C" fn nv_rs_ga10x_sync_laptop_tgp_overrides() -> u32 {
     #[cfg(not(nv_rs_edu_guest))]
     {
-        ga10x::sync_laptop_tgp_overrides()
+        ga10x::sync_laptop_tgp_overrides() as u32
     }
     #[cfg(nv_rs_edu_guest)]
     {

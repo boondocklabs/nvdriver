@@ -449,23 +449,12 @@ unsafe extern "C" {
         out_page_count: *mut u32,
         out_pin_token: *mut u64,
     ) -> i32;
-    #[cfg(not(any(nv_rs_unified, nv_rs_edu_guest)))]
-    #[link_name = "nv_rs_acpi_nvpcf_present"]
-    fn standalone_acpi_nvpcf_present() -> bool;
-    #[cfg(not(any(nv_rs_unified, nv_rs_edu_guest)))]
-    #[link_name = "nv_rs_acpi_eval_nvpcf_dsm"]
-    fn standalone_acpi_eval_nvpcf_dsm(
-        subfunc: u32,
-        in_buf: *const u8,
-        in_len: u16,
-        out_buf: *mut u8,
-        inout_len: *mut u16,
-    ) -> i32;
+
 }
 
 /// Host CPU-RM handler for `0x0000_013b` (`NV0000_CTRL_CMD_SYSTEM_NVPCF_GET_POWER_MODE_INFO`)
 /// backed by ACPI `\_SB.NPCF._DSM` when present on laptop platforms.
-#[cfg(not(any(nv_rs_unified, nv_rs_edu_guest)))]
+#[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
 #[inline(never)]
 fn handle_host_nvpcf_013b(
     node: &Node,
@@ -494,25 +483,8 @@ fn handle_host_nvpcf_013b(
         caller_is_admin,
         s_in,
         s_out,
-        |subfunc, inp, out| {
-        let mut len = out.len().min(u16::MAX as usize) as u16;
-        let in_ptr = if inp.is_empty() {
-            core::ptr::null()
-        } else {
-            inp.as_ptr()
-        };
-        let in_len = inp.len().min(u16::MAX as usize) as u16;
-        // SAFETY: `in_ptr` is null when `in_len == 0` or points to `in_len` readable bytes;
-        // `out.as_mut_ptr()` points to `len` writable bytes; `len` is a valid stack local.
-        let rc = unsafe {
-            standalone_acpi_eval_nvpcf_dsm(subfunc, in_ptr, in_len, out.as_mut_ptr(), &mut len)
-        };
-        if rc == 0 && usize::from(len) <= out.len() {
-            Some(usize::from(len))
-        } else {
-            None
-        }
-    });
+        crate::acpi_power_native::eval_nvpcf,
+    );
     crate::ga10x_gsp::free(raw);
     st
 }
@@ -708,7 +680,7 @@ pub(crate) unsafe fn mark_dyn_bar1_ready(gpu_id: u32, static_end: u64) {
     // SAFETY: Caller does not hold `nv_rs_rmapi_node_lock`; `nv_rs_rmapi_dyn_bar1_ready` opens
     // dynamic BAR1 admission and revokes any pre-activation raw BAR1 dma-bufs above `static_end`.
     #[cfg(nv_rs_unified)]
-    crate::rmapi_ioctl_native::rmapi_bar1_dynamic::ready(gpu_id);
+    crate::rmapi_ioctl_native::rmapi_bar1_dynamic::ready(gpu_id, true, static_end);
     #[cfg(not(nv_rs_unified))]
     unsafe { standalone_dyn_bar1_ready(gpu_id, static_end) };
 }
@@ -717,6 +689,8 @@ pub(crate) unsafe fn mark_dyn_bar1_ready(gpu_id: u32, static_end: u64) {
 pub(crate) unsafe fn mark_bar1_static_ready(gpu_id: u32, static_end: u64) {
     // SAFETY: Caller does not hold `nv_rs_rmapi_node_lock`; publishes the verified static BAR1
     // extent without enabling dynamic BAR1 admission and revokes raw BAR1 dma-bufs above it.
+    #[cfg(nv_rs_unified)]
+    crate::rmapi_ioctl_native::rmapi_bar1_dynamic::ready(gpu_id, false, static_end);
     #[cfg(not(nv_rs_unified))]
     unsafe { standalone_rmapi_bar1_static_ready(gpu_id, static_end) };
 }
@@ -737,6 +711,8 @@ pub(crate) unsafe fn release_bar1_mappings_locked(gpu_id: u32) {
     // `nv_rs_rmapi_dmabuf_unpin` with no overlapping `&mut Node` reference.
     unsafe {
         if !(*ptr::addr_of!(RMAPI_NODE_PTR)).is_null() {
+            #[cfg(nv_rs_unified)]
+            crate::dmabuf_native::vram::drop_revoked_pins(gpu_id);
             #[cfg(not(nv_rs_unified))]
             standalone_rmapi_drop_revoked_dmabuf_pins(gpu_id);
         }
@@ -8500,11 +8476,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 let object = nv_rs_core::le::idx::u32(top, 4);
                 let cmd = nv_rs_core::le::idx::u32(top, 8);
                 let serialized = nv_rs_core::le::idx::u32(top, 12) & 0x4 != 0;
-                #[cfg(not(nv_rs_unified))]
+                #[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
                 if cmd == nv_rs_core::gpu::nvpcf::CMD_SYSTEM_NVPCF_GET_POWER_MODE_INFO
                     && client == object
                     && !serialized
-                    && standalone_acpi_nvpcf_present()
+                    && crate::acpi_power_native::nvpcf_present()
                 {
                     let st = handle_host_nvpcf_013b(&*node, caller.admin, params_slice);
                     nv_rs_core::le::idx::put_u32(top, 28, st.0);

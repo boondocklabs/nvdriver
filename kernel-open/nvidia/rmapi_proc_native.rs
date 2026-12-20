@@ -271,6 +271,10 @@ unsafe extern "C" fn show_params(seq: *mut SeqFile, _: *mut c_void) -> i32 {
     };
     #[cfg(not(nv_rs_unified))]
     let (uid, gid, mode) = (0u32, 0u32, 0o666u32);
+    #[cfg(nv_rs_unified)]
+    let ordering = crate::gpu_owner_native::params::ro_mode();
+    #[cfg(not(nv_rs_unified))]
+    let ordering = 0u32;
     let enable_msi = unsafe { nv_rs_registry_msi_options(&mut global, &mut per_device) };
     #[cfg(not(nv_rs_rmapi_edu))]
     let gpu_firmware = unsafe { nv_rs_ga10x_gsp_enabled() };
@@ -291,6 +295,7 @@ unsafe extern "C" fn show_params(seq: *mut SeqFile, _: *mut c_void) -> i32 {
     InitializeSystemMemoryAllocations: 1\n\
     UsePageAttributeTable: 4294967295\n\
     EnableMSI: %u\n\
+    EnablePCIERelaxedOrderingMode: %u\n\
     EnablePCIeGen3: 0\n\
     EnableStreamMemOPs: 0\n\
     EnableUserNUMAManagement: 1\n\
@@ -317,7 +322,7 @@ unsafe extern "C" fn show_params(seq: *mut SeqFile, _: *mut c_void) -> i32 {
             .as_ptr()
             .cast(),
             uid, gid, mode,
-            enable_msi,
+            enable_msi, ordering,
             u32::from(admin_only),
             u32::from(gpu_firmware),
             if global.is_null() { empty } else { global },

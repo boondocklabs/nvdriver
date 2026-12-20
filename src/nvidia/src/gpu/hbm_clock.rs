@@ -2023,6 +2023,33 @@ fn parse_bdf_prefix_bytes(entry_raw: &[u8]) -> Option<(Option<u16>, u8, u8, u8, 
     Some((dom_opt, bus, dev, func, val_bytes))
 }
 
+/// Reject the entire live parameter write if even one entry is malformed.
+pub fn valid_clock_map(spec: &[u8], signed: bool) -> bool {
+    let spec = spec.trim_ascii();
+    spec.is_empty()
+        || spec.split(|&b| b == b',').all(|entry| {
+            let Some((_, _, _, _, value)) = parse_bdf_prefix_bytes(entry) else {
+                return false;
+            };
+            if signed {
+                parse_dec_i32(value).is_some()
+            } else {
+                parse_dec_u32(value).is_some_and(|v| super::gsp_clk_offset::clamp_gpc_clk_max_mhz(v) == v)
+            }
+        })
+}
+
+#[test]
+fn validate_live_clock_maps() {
+    assert!(valid_clock_map(b"01:00.0=-20,0000:02:00.1=+50\n", true));
+    assert!(valid_clock_map(b"01:00.0=0,02:00.0=5000", false));
+    assert!(valid_clock_map(b"\n", false));
+    for bad in ["01:00.0=209", "01:00.0=5001", "01:00.0=250,bad", "100:00.0=300"] {
+        assert!(!valid_clock_map(bad.as_bytes(), false));
+    }
+    assert!(!valid_clock_map(b"01:00.0=-2147483649", true));
+}
+
 fn parse_bdf_entry_bytes(entry_raw: &[u8]) -> Option<(Option<u16>, u8, u8, u8, u32)> {
     let (dom_opt, bus, dev, func, val_bytes) = parse_bdf_prefix_bytes(entry_raw)?;
     let val = parse_dec_u32(val_bytes)?;

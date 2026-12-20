@@ -46,6 +46,7 @@ struct Export {
     total_size: u64,
     filled_size: u64,
     allow_mmap: bool,
+    raw_end: Option<u64>,
     revoked: bool,
     maps: usize,
     extents: Table<Extent>,
@@ -67,6 +68,7 @@ impl Drop for Export {
 struct Registry {
     live: *mut Export,
     deferred: *mut Export,
+    revoked: *mut Export,
     removing: *mut Removal,
 }
 
@@ -77,8 +79,13 @@ kernel::sync::global_lock! {
     unsafe(uninit) static REGISTRY: Mutex<Registry> = Registry {
         live: ptr::null_mut(),
         deferred: ptr::null_mut(),
+        revoked: ptr::null_mut(),
         removing: ptr::null_mut(),
     };
+}
+
+kernel::sync::global_lock! {
+    unsafe(uninit) static REVOKING: Mutex<()> = ();
 }
 
 static mut UNPIN_WORK: Opaque<b::work_struct> = Opaque::uninit();
@@ -91,6 +98,7 @@ fn work() -> *mut b::work_struct {
 pub(crate) extern "C" fn nv_rs_vram_export_init() {
     unsafe {
         REGISTRY.init();
+        REVOKING.init();
         b::init_work_with_key(
             work(),
             Some(unpin_work),
@@ -173,6 +181,21 @@ unsafe extern "C" fn release(dmabuf: *mut b::dma_buf) {
     }
 }
 
+unsafe fn allow_dynamic(attachment: *mut b::dma_buf_attachment) -> bool {
+    #[cfg(nv_rs_unified)]
+    unsafe {
+        if !crate::gpu_owner_native::params::dynamic_import() { return false; }
+        let Some(ops) = (*attachment).importer_ops.as_ref() else { return false };
+        let Some(driver) = (*(*attachment).dev).driver.as_ref() else { return false };
+        if ops.invalidate_mappings.is_none() || driver.name.is_null() { return false; }
+        // These unpinned importers unmap synchronously on invalidation.
+        matches!(core::ffi::CStr::from_ptr(driver.name.cast()).to_bytes(),
+            b"amdgpu" | b"mlx5_core" | b"nvme")
+    }
+    #[cfg(not(nv_rs_unified))]
+    { let _ = attachment; false }
+}
+
 unsafe extern "C" fn attach(
     dmabuf: *mut b::dma_buf,
     attachment: *mut b::dma_buf_attachment,
@@ -180,7 +203,7 @@ unsafe extern "C" fn attach(
     if attachment.is_null() || unsafe { (*attachment).dev.is_null() } {
         return EINVAL;
     }
-    if !unsafe { (*attachment).peer2peer && b::dma_buf_attach_revocable(attachment) } {
+    if !unsafe { (*attachment).peer2peer && (b::dma_buf_attach_revocable(attachment) || allow_dynamic(attachment)) } {
         return EOPNOTSUPP;
     }
     let _registry = REGISTRY.lock();
@@ -191,8 +214,8 @@ unsafe extern "C" fn attach(
     }
 }
 
-unsafe extern "C" fn pin(_: *mut b::dma_buf_attachment) -> i32 {
-    0
+unsafe extern "C" fn pin(attachment: *mut b::dma_buf_attachment) -> i32 {
+    if unsafe { b::dma_buf_attach_revocable(attachment) } { 0 } else { EOPNOTSUPP }
 }
 unsafe extern "C" fn unpin(_: *mut b::dma_buf_attachment) {}
 
@@ -449,12 +472,26 @@ fn batch_size(extents: &[Extent], available: u64) -> Option<u64> {
 
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_vram_export_create(batch: *const Batch) -> *mut b::dma_buf {
-    let batch = unsafe { &*batch };
+    unsafe { create(&*batch, None) }
+}
+
+#[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+pub(super) unsafe fn export_raw(device: *mut b::pci_dev, base: u64, offset: u64, size: u64) -> *mut b::dma_buf {
+    let extent = Extent { physical: base + offset, size };
+    let batch = Batch {
+        device, owner: 0, client: 0, gpu: u32::MAX, total_objects: 0, total_size: size,
+        allow_mmap: false, extents: &extent, extent_count: 1,
+        pins: ptr::NonNull::<MemoryPin>::dangling().as_ptr(), pin_count: 0,
+    };
+    unsafe { create(&batch, Some(offset + size)) }
+}
+
+unsafe fn create(batch: &Batch, raw_end: Option<u64>) -> *mut b::dma_buf {
     let total_objects = batch.total_objects as usize;
     if batch.device.is_null()
-        || total_objects == 0
+        || (total_objects == 0 && raw_end.is_none())
         || total_objects > MAX_OBJECTS
-        || batch.pin_count == 0
+        || (batch.pin_count == 0 && raw_end.is_none())
         || batch.pin_count > total_objects
         || batch.extent_count == 0
         || batch.extent_count > MAX_EXTENTS
@@ -482,6 +519,7 @@ pub(crate) unsafe extern "C" fn nv_rs_vram_export_create(batch: *const Batch) ->
         total_size: batch.total_size,
         filled_size: size,
         allow_mmap: batch.allow_mmap,
+        raw_end,
         revoked: false,
         maps: 0,
         extents: Table::new(),
@@ -498,6 +536,15 @@ pub(crate) unsafe extern "C" fn nv_rs_vram_export_create(batch: *const Batch) ->
     let mut registry = REGISTRY.lock();
     if remove_in_progress(&registry, batch.device) {
         return err_ptr(ENODEV);
+    }
+    #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+    {
+        use crate::rmapi_ioctl_native::rmapi_bar1_dynamic as bar1;
+        if raw_end.zip(bar1::static_limit(batch.device)).is_some_and(|(end, limit)| end > limit)
+            || (pins.iter().any(|p| p.dyn_bar1_cookie != 0) && !bar1::live(batch.gpu))
+        {
+            return err_ptr(ENODEV);
+        }
     }
     let raw = KBox::into_raw(private);
     let info = b::dma_buf_export_info {
@@ -552,6 +599,12 @@ pub(crate) unsafe extern "C" fn nv_rs_vram_export_append(fd: i32, index: u32, ba
         }
         let extents = unsafe { slice::from_raw_parts(batch.extents, batch.extent_count) };
         let pins = unsafe { slice::from_raw_parts(batch.pins, batch.pin_count) };
+        #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+        if pins.iter().any(|p| p.dyn_bar1_cookie != 0)
+            && !crate::rmapi_ioctl_native::rmapi_bar1_dynamic::live(batch.gpu)
+        {
+            return Err(ENODEV);
+        }
         let size =
             batch_size(extents, entry.total_size.wrapping_sub(entry.filled_size)).ok_or(EINVAL)?;
         let filled = entry.filled_size.wrapping_add(size);
@@ -576,21 +629,84 @@ pub(crate) unsafe extern "C" fn nv_rs_vram_export_append(fd: i32, index: u32, ba
 
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_vram_export_remove(device: *mut b::pci_dev, removal: *mut Removal) {
+    unsafe { revoke(device, Scope::Removal(removal)) };
+}
+
+enum Scope {
+    Removal(*mut Removal),
+    Dynamic,
+    Above(u64),
+}
+
+impl Scope {
+    fn matches(&self, entry: &Export) -> bool {
+        match self {
+            Self::Removal(_) => true,
+            Self::Dynamic => entry.pins.iter().any(|p| p.dyn_bar1_cookie != 0),
+            Self::Above(limit) => entry.raw_end.is_some_and(|end| end > *limit),
+        }
+    }
+}
+
+pub(crate) fn revoke_above(device: *mut b::pci_dev, limit: u64) {
+    unsafe { revoke(device, Scope::Above(limit)) };
+}
+
+pub(crate) fn revoke_dynamic(device: *mut b::pci_dev) {
+    unsafe { revoke(device, Scope::Dynamic) };
+}
+
+// Called after PM-loss quarantine and before tearing down BAR1, under RMAPI.
+// Each entry holds a dma-buf reference until its dynamic translations are gone.
+pub(crate) unsafe fn drop_revoked_pins(gpu: u32) {
+    loop {
+        let entry = {
+            let mut registry = REGISTRY.lock();
+            let mut cursor = registry.revoked;
+            unsafe {
+                while !cursor.is_null() && (*cursor).gpu != gpu { cursor = (*cursor).next; }
+                if cursor.is_null() { return; }
+                unlink(&mut registry.revoked, cursor);
+            }
+            cursor
+        };
+        unsafe {
+            let pins = core::mem::take(&mut (*entry).pins);
+            let state = nv_rs_rmapi_state;
+            if !state.is_null() {
+                for pin in pins.iter() { nv_rs_rmapi_dmabuf_unpin(state.cast(), pin); }
+            }
+            b::dma_buf_put((*entry).dmabuf);
+        }
+    }
+}
+
+unsafe fn revoke(device: *mut b::pci_dev, scope: Scope) {
+    let _serialize = REVOKING.lock();
     let mut revoking = ptr::null_mut();
     {
         let mut registry = REGISTRY.lock();
-        unsafe {
-            removal.write(Removal {
-                device,
-                next: registry.removing,
-            })
-        };
-        registry.removing = removal;
+        if let Scope::Removal(removal) = scope {
+            unsafe { removal.write(Removal { device, next: registry.removing }) };
+            registry.removing = removal;
+            // Removal also owns any runtime revocation still awaiting teardown.
+            let mut link = &raw mut registry.revoked;
+            unsafe {
+                while !(*link).is_null() {
+                    let e = *link;
+                    if (*e).device == device {
+                        *link = (*e).next;
+                        (*e).next = revoking;
+                        revoking = e;
+                    } else { link = &raw mut (*e).next; }
+                }
+            }
+        }
         let mut cursor = registry.live;
         while !cursor.is_null() {
             unsafe {
                 let next = (*cursor).next;
-                if (*cursor).device == device {
+                if (*cursor).device == device && scope.matches(&*cursor) {
                     (*cursor).revoked = true;
                     let dmabuf = (*cursor).dmabuf;
                     if !b::get_file_active(&raw mut (*dmabuf).file).is_null() {
@@ -645,6 +761,13 @@ pub(crate) unsafe extern "C" fn nv_rs_vram_export_remove(device: *mut b::pci_dev
                 }
                 b::msleep(1);
             }
+            if matches!(scope, Scope::Dynamic) {
+                let mut registry = REGISTRY.lock();
+                (*revoking).next = registry.revoked;
+                registry.revoked = revoking;
+                revoking = next;
+                continue;
+            }
             let pins = {
                 let _registry = REGISTRY.lock();
                 core::mem::take(&mut (*revoking).pins)
@@ -660,7 +783,7 @@ pub(crate) unsafe extern "C" fn nv_rs_vram_export_remove(device: *mut b::pci_dev
         let registry = REGISTRY.lock();
         let mut cursor = registry.live;
         unsafe {
-            while !cursor.is_null() && (*cursor).device != device {
+            while !cursor.is_null() && ((*cursor).device != device || !scope.matches(&*cursor)) {
                 cursor = (*cursor).next;
             }
         }

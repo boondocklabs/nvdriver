@@ -178,6 +178,11 @@ pub unsafe extern "C" fn nv_rs_dmabuf_export_bar1(
     if size > u32::MAX as u64 {
         return err_ptr(-(bindings::E2BIG as c_int));
     }
+    #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu), not(nv_rs_dmabuf_guest)))]
+    return unsafe { vram::export_raw(pdev, bar1_start, bar1_offset, size) };
+
+    #[cfg(any(not(nv_rs_unified), nv_rs_rmapi_edu, nv_rs_dmabuf_guest))]
+    {
     let private = match KBox::new(
         DmaBufPriv {
             pdev: core::ptr::null_mut(),
@@ -215,6 +220,7 @@ pub unsafe extern "C" fn nv_rs_dmabuf_export_bar1(
         }
     }
     dmabuf
+    }
 }
 
 /// Export a BAR1 range directly as a userspace dma-buf file descriptor.

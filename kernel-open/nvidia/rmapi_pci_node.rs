@@ -228,6 +228,7 @@ unsafe fn publish(node: *mut GpuNode, minor: u32, registration: &Registration, g
         {
             (*node).dyn_bar1_live = false;
             (*node).dyn_bar1_lost = false;
+            (*node).static_bar1_end = None;
         }
         (*node).userd_pm_lost = false;
         (*node).live = true;

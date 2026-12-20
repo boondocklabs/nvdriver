@@ -682,6 +682,8 @@ unsafe extern "C" fn init_module() -> i32 {
 unsafe extern "C" fn cleanup_module() {
     unsafe {
         bindings::misc_deregister(&raw mut CONTROL);
+        #[cfg(nv_rs_unified)]
+        crate::gpu_owner_native::params::overrides::stop();
         nv_rs_pci_driver_unregister();
         nv_rs_vram_export_flush();
         nv_rs_uvm_node_exit();

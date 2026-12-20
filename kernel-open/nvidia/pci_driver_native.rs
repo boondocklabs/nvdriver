@@ -1094,6 +1094,8 @@ pub(crate) extern "C" fn nv_rs_pci_driver_unregister() {
         crate::acpi_power_native::exit();
         // Retained teardown owners can still have pending timers after unbind.
         nv_rs_gpu_owner_queue_destroy();
+        #[cfg(nv_rs_unified)]
+        crate::pci_adapter_native::ordering::drain();
     }
 }
 

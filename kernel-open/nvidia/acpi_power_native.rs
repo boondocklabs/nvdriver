@@ -108,6 +108,76 @@ mod enabled {
         }
     }
 
+    use crate::gpu_owner_native::params::overrides;
+    static mut NPCF: b::acpi_handle = ptr::null_mut();
+    static mut NPCF_NOTIFY: bool = false;
+    static EVENTS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    static mut LAST_AC: Option<u32> = None;
+
+    unsafe extern "C" fn nvpcf_notify(_: b::acpi_handle, event: u32, _: *mut c_void) {
+        if event == 0xc0 && !EXITING.load(Ordering::Acquire) {
+            EVENTS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    // The handles are published before PCI registration and retained until
+    // all driver users have drained. Never acquire PSR_LOCK under RMAPI.
+    pub(crate) fn online() -> bool {
+        !EXITING.load(Ordering::Acquire) && unsafe { PSR_NOTIFY && psr_read() == Ok(1) }
+    }
+
+    pub(crate) fn nvpcf_present() -> bool {
+        !EXITING.load(Ordering::Acquire) && !unsafe { NPCF }.is_null()
+    }
+
+    pub(crate) fn eval_nvpcf(func: u32, input: &[u8], out: &mut [u8]) -> Option<usize> {
+        const GUID: b::guid_t = b::guid_t { b: [0x10,0x97,0xb4,0x36,0x83,0x24,0xe7,0x11,0x95,0x98,8,0,0x20,0x0c,0x9a,0x66] };
+        if !nvpcf_present() || func >= 64 || out.is_empty() { return None; }
+        // RMAPI serializes requests. Give AML its own writable buffer.
+        unsafe {
+            if func != 0 && !b::acpi_check_dsm(NPCF, &GUID, 0x200, 1u64 << func) { return None; }
+            let data = if input.is_empty() { &[0u8;4][..] } else { input };
+            let tmp = b::__kmalloc_noprof(data.len(), b::GFP_KERNEL);
+            if tmp.is_null() { return None; }
+            for (i, &byte) in data.iter().enumerate() {
+                tmp.cast::<u8>().add(i).write_volatile(byte);
+            }
+            let mut argv = b::acpi_object { buffer: b::acpi_object__bindgen_ty_3 {
+                type_: b::ACPI_TYPE_BUFFER, length: data.len() as u32, pointer: tmp.cast(),
+            }};
+            let obj = b::acpi_evaluate_dsm(NPCF, &GUID, 0x200, func as u64, &mut argv);
+            b::kfree(tmp);
+            if obj.is_null() { return None; }
+            let integer;
+            let bytes = if (*obj).type_ == b::ACPI_TYPE_INTEGER {
+                integer = ((*obj).integer.value as u32).to_le_bytes();
+                &integer[..]
+            } else if (*obj).type_ == b::ACPI_TYPE_BUFFER && !(*obj).buffer.pointer.is_null() {
+                core::slice::from_raw_parts((*obj).buffer.pointer, (*obj).buffer.length as usize)
+            } else {
+                b::kfree(obj.cast());
+                return None;
+            };
+            let len = bytes.len();
+            let error = <[u8;4]>::try_from(bytes).is_ok_and(|v| (0x8000_0001..=0x8000_0003).contains(&u32::from_le_bytes(v)));
+            let ok = !error && len <= out.len();
+            if ok {
+                for (dst, &byte) in out.iter_mut().zip(bytes) {
+                    ptr::write_volatile(dst, byte);
+                }
+            }
+            b::kfree(obj.cast());
+            ok.then_some(len)
+        }
+    }
+
+    // Called under PSR_LOCK so failed reads cannot race a later recovery.
+    fn publish_power(ac: Result<u32, i32>, fresh: bool) {
+        let next = ac.ok();
+        let changed = unsafe { core::ptr::replace(&raw mut LAST_AC, next) } != next;
+        overrides::transition(fresh || changed, next.is_none());
+    }
+
     unsafe fn psr_read() -> Result<u32, i32> {
         let handle = unsafe { PSR_HANDLE };
         if handle.is_null() { return Err(-(b::ENODEV as i32)); }
@@ -148,7 +218,7 @@ mod enabled {
 
     unsafe fn schedule_retry() {
         if !EXITING.load(Ordering::Acquire) {
-            unsafe { b::queue_delayed_work_on(CPU_UNBOUND, b::system_wq, &raw mut RETRY_WORK, b::__msecs_to_jiffies(RETRY_MS)) };
+            unsafe { b::queue_delayed_work_on(CPU_UNBOUND, b::system_percpu_wq, &raw mut RETRY_WORK, b::__msecs_to_jiffies(RETRY_MS)) };
         }
     }
 
@@ -157,7 +227,9 @@ mod enabled {
         unsafe { b::mutex_lock(&raw mut PSR_LOCK) };
         if EXITING.load(Ordering::Acquire) { unsafe { b::mutex_unlock(&raw mut PSR_LOCK) }; return; }
         if !is_retry { unsafe { PSR_READ_RETRIES = 0 }; }
-        let ac = match unsafe { psr_read() } {
+        let reading = unsafe { psr_read() };
+        publish_power(reading, !is_retry);
+        let ac = match reading {
             Ok(ac) => ac,
             Err(rc) => {
                 let retry = rc == -(b::EIO as i32) && unsafe { PSR_READ_RETRIES } < RETRIES;
@@ -205,7 +277,7 @@ mod enabled {
         if !EXITING.load(Ordering::Acquire) {
             unsafe {
                 b::mod_delayed_work_on(
-                    CPU_UNBOUND, b::system_wq, &raw mut RETRY_WORK,
+                    CPU_UNBOUND, b::system_percpu_wq, &raw mut RETRY_WORK,
                     b::__msecs_to_jiffies(RETRY_MS),
                 );
             }
@@ -214,7 +286,7 @@ mod enabled {
     unsafe extern "C" fn retry_work(_: *mut b::work_struct) { unsafe { sync_all(true) }; }
     unsafe extern "C" fn psr_notify(_: b::acpi_handle, event: u32, _: *mut c_void) {
         if !EXITING.load(Ordering::Acquire) && matches!(event, 0 | 0x80) {
-            unsafe { b::queue_work_on(CPU_UNBOUND, b::system_wq, &raw mut PSR_WORK) };
+            unsafe { b::queue_work_on(CPU_UNBOUND, b::system_percpu_wq, &raw mut PSR_WORK) };
         }
     }
     unsafe extern "C" fn find_psr(handle: b::acpi_handle, _: u32, _: *mut c_void, _: *mut *mut c_void) -> b::acpi_status {
@@ -255,7 +327,7 @@ mod enabled {
             if requeue { s.pending_aux = aux; s.dnot_retries = retries + 1; }
             unsafe { b::mutex_unlock(&raw mut SLOTS_LOCK) };
             if requeue && !EXITING.load(Ordering::Acquire) {
-                unsafe { b::queue_delayed_work_on(CPU_UNBOUND, b::system_wq, &raw mut (*slot).dnot_work, b::__msecs_to_jiffies(RETRY_MS)) };
+                unsafe { b::queue_delayed_work_on(CPU_UNBOUND, b::system_percpu_wq, &raw mut (*slot).dnot_work, b::__msecs_to_jiffies(RETRY_MS)) };
                 return;
             }
         }
@@ -268,7 +340,7 @@ mod enabled {
         let active = s.in_use && !s.removing;
         if active { s.pending_aux = (event - 0xd1) as i32; s.dnot_retries = 0; }
         unsafe { b::mutex_unlock(&raw mut SLOTS_LOCK) };
-        if active { unsafe { b::mod_delayed_work_on(CPU_UNBOUND, b::system_wq, &raw mut (*slot).dnot_work, 0) }; }
+        if active { unsafe { b::mod_delayed_work_on(CPU_UNBOUND, b::system_percpu_wq, &raw mut (*slot).dnot_work, 0) }; }
     }
 
     fn init_work(work: *mut b::delayed_work, callback: unsafe extern "C" fn(*mut b::work_struct), name: &'static core::ffi::CStr) {
@@ -285,6 +357,9 @@ mod enabled {
             b::__mutex_init(&raw mut PSR_LOCK, c"nv_rs_acpi_psr".as_ptr().cast(), static_lock_class!().as_ptr());
             b::init_work_with_key(&raw mut PSR_WORK, Some(psr_work), false, c"nv_rs_psr_work".as_ptr().cast(), static_lock_class!().as_ptr());
             init_work(&raw mut RETRY_WORK, retry_work, c"nv_rs_psr_retry");
+            if b::acpi_get_handle(ptr::null_mut(), c"\\_SB.NPCF".as_ptr().cast_mut().cast(), &raw mut NPCF) == 0 && !NPCF.is_null() {
+                NPCF_NOTIFY = b::acpi_install_notify_handler(NPCF, b::ACPI_DEVICE_NOTIFY, Some(nvpcf_notify), ptr::null_mut()) == 0;
+            }
             PSR_HANDLE = ptr::null_mut(); PSR_NOTIFY = false; PSR_READ_RETRIES = 0;
             let _ = b::acpi_walk_namespace(b::ACPI_TYPE_DEVICE, ptr::null_mut(), u32::MAX, Some(find_psr), None, ptr::null_mut(), ptr::null_mut());
             if !PSR_HANDLE.is_null() {
@@ -296,6 +371,7 @@ mod enabled {
     pub(super) unsafe fn exit() {
         EXITING.store(true, Ordering::Release);
         unsafe {
+            if NPCF_NOTIFY { b::acpi_remove_notify_handler(NPCF, b::ACPI_DEVICE_NOTIFY, Some(nvpcf_notify)); NPCF_NOTIFY = false; }
             if PSR_NOTIFY { b::acpi_remove_notify_handler(PSR_HANDLE, b::ACPI_ALL_NOTIFY, Some(psr_notify)); PSR_NOTIFY = false; }
             b::cancel_work_sync(&raw mut PSR_WORK);
             b::cancel_delayed_work_sync(&raw mut RETRY_WORK);
@@ -373,6 +449,7 @@ mod enabled {
         unsafe { PSR_READ_RETRIES = 0 };
         let mut retry = false;
         let ac = unsafe { psr_read() };
+        publish_power(ac, false);
         let aux = match ac {
             Ok(ac) => unsafe { deliver(chosen, pdev_ref, gpu, ac, &mut retry) },
             Err(rc) => { retry = rc == -(b::EIO as i32); None },
@@ -399,6 +476,9 @@ use enabled as implementation;
 mod implementation {
     use core::ffi::c_void;
     use kernel::bindings;
+    pub(crate) fn online() -> bool { false }
+    pub(crate) fn nvpcf_present() -> bool { false }
+    pub(crate) fn eval_nvpcf(_: u32, _: &[u8], _: &mut [u8]) -> Option<usize> { None }
     pub(super) unsafe fn init() {}
     pub(super) unsafe fn exit() {}
     pub(super) unsafe fn register(_: *mut bindings::pci_dev, _: u32) -> i32 { 0 }
@@ -418,3 +498,5 @@ pub(crate) extern "C" fn nv_rs_acpi_invalidate_gpu(gpu: u32) { unsafe { implemen
 pub(crate) extern "C" fn nv_rs_acpi_sync_initial(pci: *mut core::ffi::c_void) { unsafe { implementation::sync_initial(pci) }; }
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_acpi_request_dnotifier(pci: *mut core::ffi::c_void) { unsafe { implementation::request_dnotifier(pci) }; }
+
+pub(crate) use implementation::{online, nvpcf_present, eval_nvpcf};
