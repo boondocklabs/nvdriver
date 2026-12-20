@@ -134,9 +134,12 @@ jobs:
           git -C "$src" fetch --depth=1 https://github.com/gregkh/linux.git 7595a62d45ee1a2297eafa5f2ef5d0a45142d84d
           git -C "$src" checkout --detach FETCH_HEAD
           sh tools/ci_kernel.sh "$src" "$out"
+          release=$(cat "$out/include/config/kernel.release")
+          test -n "$release"
           {
             echo "KERNEL_SOURCES=$src"
             echo "KERNEL_OUTPUT=$out"
+            echo "KERNEL_UNAME=$release"
             echo "BINDGEN=$BINDGEN"
           } >> "$GITHUB_ENV"
       - name: make modules
