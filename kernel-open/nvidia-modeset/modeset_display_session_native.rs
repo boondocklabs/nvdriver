@@ -66,7 +66,7 @@ pub(crate) struct GpuCaps {
     bar0_size: u64,
     pub(crate) bar1_phys: u64,
     bar1_size: u64,
-    os_device_ptr: *mut c_void,
+    pub(super) os_device_ptr: *mut c_void,
 }
 
 #[repr(C)]
@@ -131,6 +131,8 @@ pub(crate) struct Display {
     crc_notifiers: [CrcNotifier; MAX_HEADS],
     pub(crate) num_heads: u32,
     pub(crate) boot_display_mask: u32,
+    pub(super) route: super::route::Route,
+    pub(super) boot_connected: AtomicBool,
 }
 
 #[repr(C)]
@@ -498,6 +500,23 @@ pub(crate) unsafe extern "C" fn kms_display_open(display: *mut Display, gpu: u32
     }
     if display.rm_disp_ready {
         display.setup_channels(display.num_heads);
+        #[cfg(nv_rs_modeset_unified)]
+        if display.hw_channels_ready && !display.bar.is_null() && unsafe { crate::CA_SST } {
+            let mut route = super::route::Route::capture(
+                display.caps.core_channel_class,
+                display.boot_display_mask,
+                display.num_heads,
+                display.caps.max_sors.into(),
+                |offset| display.core_read(offset),
+            );
+            // Module options are read-only after initialization.
+            route.multi = unsafe { crate::CA_MULTI } && route.id != 0;
+            route.rgb8 = unsafe { crate::CA_RGB8 };
+            display.route = route;
+            display
+                .boot_connected
+                .store(route.id != 0, Ordering::Relaxed);
+        }
     }
 }
 

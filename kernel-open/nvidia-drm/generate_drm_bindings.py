@@ -25,7 +25,7 @@ def main():
     names = (
         "drm_framebuffer|drm_framebuffer_funcs|drm_framebuffer_cleanup|"
         "drm_framebuffer_init|drm_format_info_min_pitch|drm_helper_mode_fill_fb_struct|"
-        "drm_atomic_commit|drm_atomic_helper_(check_plane_state|update_plane|disable_plane|"
+        "drm_modeset_lock|drm_atomic_commit|drm_atomic_helper_(check_plane_state|update_plane|disable_plane|"
         "plane_reset|plane_duplicate_state|plane_destroy_state|set_config|page_flip|"
         "crtc_reset|crtc_duplicate_state|crtc_destroy_state)|"
         "drm_(plane|plane_state|plane_type|plane_funcs|plane_helper_funcs|plane_cleanup|"

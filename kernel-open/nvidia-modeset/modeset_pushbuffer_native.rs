@@ -117,7 +117,7 @@ unsafe extern "C" {
     ) -> u32;
 }
 
-fn control<T>(client: u32, command: u32, params: &mut T) -> u32 {
+pub(super) fn control<T>(client: u32, command: u32, params: &mut T) -> u32 {
     unsafe {
         kms_rm_control(
             client,
@@ -230,6 +230,7 @@ pub(super) fn kms_train_dp_native(
     pclk_hz: u32,
     deep_color: bool,
     gmc_abi: bool,
+    handover: Option<(&super::Display, bool)>,
 ) -> bool {
     if client == 0 || display == 0 {
         return false;
@@ -266,7 +267,13 @@ pub(super) fn kms_train_dp_native(
         return false;
     }
 
-    let entered = kms_set_sor_flush(client, sor, head, true);
+    // A freshly detached firmware SST stream has no running SOR to flush.
+    // Keep the normal RM path on UHBR devices or if any owner is still live.
+    let idle_sst = handover.is_some_and(|(d, busy)| {
+        let uhbr = caps_status != 0 || (caps[3] & 4 != 0 && caps[4] != 0);
+        super::route::can_switch_sst(uhbr, busy, d.caps.max_sors.into(), |off| d.core_read(off))
+    });
+    let entered = !idle_sst && kms_set_sor_flush(client, sor, head, true);
     let data = (bandwidth << 8) | 4;
     let status = control(client, TRAIN_DP, &mut [0, display, 0x83, data, 0, 0, 0]);
     let trained =

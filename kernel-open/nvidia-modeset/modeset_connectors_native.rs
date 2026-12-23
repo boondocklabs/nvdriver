@@ -48,6 +48,7 @@ impl Connector {
             is_dp_mst: 0,
             internal: 0,
             display_type: 2,
+            boot_head_mask: 0,
         }
     }
 }

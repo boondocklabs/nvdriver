@@ -290,6 +290,18 @@ unsafe extern "C" fn atomic_flush(crtc: *mut d::drm_crtc, state: *mut d::drm_ato
                     commit.dpy_id = connector.info.dpy_id;
                     commit.connector_type = connector.info.type_;
                     commit.sor_index = connector.info.sor_index;
+                    if matches!(
+                        commit.connector_type,
+                        d::nv_rs_kms_connector_type_NV_RS_KMS_CONN_DP
+                            | d::nv_rs_kms_connector_type_NV_RS_KMS_CONN_HDMI
+                    ) && connector.base.display_info.has_audio
+                    {
+                        // DRM rewrites the ELD on hotplug. Snapshot it before any RM call.
+                        let lock = (&raw const connector.base.eld_mutex).cast_mut().cast();
+                        b::mutex_lock(lock);
+                        commit.audio_eld.copy_from_slice(&connector.base.eld[..96]);
+                        b::mutex_unlock(lock);
+                    }
                     break;
                 }
             }
@@ -446,6 +458,9 @@ unsafe extern "C" fn connector_detect(
                 let id = (*private).info.dpy_id;
                 if let Some(actual) = snapshot[..count].iter().find(|item| item.dpy_id == id) {
                     (*private).info.connected = actual.connected;
+                    (*private).info.possible_heads = actual.possible_heads;
+                    (*private).encoder.possible_crtcs =
+                        crtc_mask(device((*connector).dev), actual.possible_heads);
                     (*private).info.sor_index = actual.sor_index;
                     (*private).info.type_ = actual.type_;
                 } else if count < MAX_CONNECTORS {
@@ -525,13 +540,13 @@ const PRIMARY_FORMATS: [u32; 9] = [
 ];
 const CURSOR_FORMATS: [u32; 1] = [u32::from_le_bytes(*b"AR24")];
 
-unsafe fn init_head(device: *mut Device, index: usize) -> Result<(), i32> {
+unsafe fn init_head(device: *mut Device, index: usize, order: usize) -> Result<(), i32> {
     unsafe {
         let dev = (*device).dev;
         let crtc = &raw mut (*device).crtcs[index];
         let primary = &raw mut (*device).primary_planes[index];
         let cursor = &raw mut (*device).cursor_planes[index];
-        let mask = 1 << index;
+        let mask = 1 << order;
         let ret = d::drm_universal_plane_init(
             dev,
             primary,
@@ -581,6 +596,18 @@ unsafe fn init_head(device: *mut Device, index: usize) -> Result<(), i32> {
     }
 }
 
+unsafe fn crtc_mask(device: *mut Device, heads: u32) -> u32 {
+    let mut mask = 0;
+    unsafe {
+        for head in 0..(*device).heads {
+            if heads == 0 || heads & (1 << head) != 0 {
+                mask |= 1 << (*device).crtcs[head as usize].base.index;
+            }
+        }
+    }
+    mask
+}
+
 unsafe fn init_connector(
     device: *mut Device,
     index: usize,
@@ -594,11 +621,7 @@ unsafe fn init_connector(
         } else {
             b::DRM_MODE_ENCODER_TMDS
         };
-        (*connector).encoder.possible_crtcs = if info.possible_heads == 0 {
-            (1 << (*device).heads) - 1
-        } else {
-            info.possible_heads
-        };
+        (*connector).encoder.possible_crtcs = crtc_mask(device, info.possible_heads);
         let ret = d::drm_encoder_init(
             dev,
             &raw mut (*connector).encoder,
@@ -643,6 +666,141 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+fn boot_topology_valid(active: u32, boot: u32, sides: u32, assigned: u32) -> bool {
+    active == 0 || (assigned == boot && active & boot != 0 && active & !(boot | sides) == 0)
+}
+
+unsafe extern "C" fn check_topology(
+    dev: *mut b::drm_device,
+    raw: *mut b::drm_atomic_commit,
+) -> i32 {
+    unsafe {
+        let rc = drm_atomic_helper_check(dev, raw);
+        if rc != 0 {
+            return rc;
+        }
+        let private = device(dev);
+        let state = raw.cast::<d::drm_atomic_commit>();
+        let heads = (*private).heads as usize;
+        let links = &*(&raw const (*private).links);
+        let Some(boot) = links
+            .iter()
+            .take((*private).connectors as usize)
+            .find(|c| c.info.boot_head_mask != 0)
+        else {
+            return 0;
+        };
+        if !(0..heads).any(|i| {
+            let crtc = &raw mut (*private).crtcs[i].base;
+            new_crtc_state(state, crtc)
+                .as_ref()
+                .is_some_and(|s| s.mode_changed() || s.active_changed() || s.connectors_changed())
+        }) {
+            return 0;
+        }
+        let ctx = (*state).acquire_ctx;
+        let rc = d::drm_modeset_lock((&raw mut (*dev).mode_config.connection_mutex).cast(), ctx);
+        if rc != 0 {
+            return rc;
+        }
+        if boot.info.connected == 0 {
+            return 0;
+        }
+        let mut active = 0;
+        for i in 0..heads {
+            let crtc = &raw mut (*private).crtcs[i].base;
+            let mut cs = new_crtc_state(state, crtc);
+            if cs.is_null() {
+                let rc = d::drm_modeset_lock(&raw mut (*crtc).mutex, ctx);
+                if rc != 0 {
+                    return rc;
+                }
+                cs = (*crtc).state;
+            }
+            if !cs.is_null() && (*cs).active {
+                active |= 1 << i;
+            }
+        }
+        let mut cs = boot.base.state;
+        for i in 0..(*state).num_connector.max(0) as usize {
+            let entry = &*(*state).connectors.add(i);
+            if ptr::eq(entry.ptr, &boot.base) && !entry.new_state.is_null() {
+                cs = entry.new_state;
+                break;
+            }
+        }
+        let assigned = if cs.is_null() || (*cs).crtc.is_null() {
+            0
+        } else {
+            1 << (*(*cs).crtc.cast::<Crtc>()).head
+        };
+        let boot_mask = boot.info.boot_head_mask;
+        let others = ((1u32 << heads) - 1) & !boot_mask;
+        let rest = others & others.wrapping_sub(1);
+        let sides = others ^ (rest & rest.wrapping_sub(1));
+        if boot_topology_valid(active, boot_mask, sides, assigned) {
+            0
+        } else {
+            -(b::EINVAL as i32)
+        }
+    }
+}
+
+// A nonblocking boot modeset can publish its new CRTC state before hardware
+// programming completes. Wait outside the KMS lock without adding another flip.
+unsafe extern "C" fn commit_topology(
+    dev: *mut b::drm_device,
+    raw: *mut b::drm_atomic_commit,
+    nonblock: bool,
+) -> i32 {
+    unsafe {
+        let private = device(dev);
+        let state = raw.cast::<d::drm_atomic_commit>();
+        let links = &*(&raw const (*private).links);
+        let boot = links
+            .iter()
+            .take((*private).connectors as usize)
+            .find(|c| c.info.boot_head_mask != 0 && c.info.connected != 0)
+            .map_or(32, |c| c.info.boot_head_mask.trailing_zeros());
+        if boot < (*private).heads {
+            let crtc = &raw mut (*private).crtcs[boot as usize].base;
+            if new_crtc_state(state, crtc).is_null()
+                && (0..(*private).heads).any(|i| {
+                    let side = &raw mut (*private).crtcs[i as usize].base;
+                    new_crtc_state(state, side).as_ref().is_some_and(|s| {
+                        s.active
+                            && (s.mode_changed() || s.active_changed() || s.connectors_changed())
+                    })
+                })
+            {
+                let rc = d::drm_modeset_lock(&raw mut (*crtc).mutex, (*state).acquire_ctx);
+                if rc != 0 {
+                    return rc;
+                }
+                let cs = (*crtc).state;
+                if !cs.is_null() && !(*cs).commit.is_null() {
+                    let done = (&raw mut (*(*cs).commit).hw_done).cast();
+                    if nonblock {
+                        if !b::completion_done(done) {
+                            return -(b::EBUSY as i32);
+                        }
+                    } else {
+                        let rc =
+                            b::wait_for_completion_interruptible_timeout(done, (10 * b::HZ) as _);
+                        if rc == 0 {
+                            return -(b::ETIMEDOUT as i32);
+                        }
+                        if rc < 0 {
+                            return rc as i32;
+                        }
+                    }
+                }
+            }
+        }
+        drm_atomic_helper_commit(dev, raw, nonblock)
+    }
+}
+
 struct ModeConfigFuncs(b::drm_mode_config_funcs);
 
 // Linux only reads the mode configuration callback table.
@@ -650,8 +808,8 @@ unsafe impl Sync for ModeConfigFuncs {}
 
 static MODE_CONFIG_FUNCS: ModeConfigFuncs = ModeConfigFuncs(b::drm_mode_config_funcs {
     fb_create: Some(gem::framebuffer::nv_rs_fb_create),
-    atomic_check: Some(drm_atomic_helper_check),
-    atomic_commit: Some(drm_atomic_helper_commit),
+    atomic_check: Some(check_topology),
+    atomic_commit: Some(commit_topology),
     ..unsafe { core::mem::zeroed() }
 });
 
@@ -671,15 +829,30 @@ unsafe fn init_objects(device: *mut Device) -> Result<(), i32> {
         let heads = u32::from((*device).caps.max_heads);
         let heads = if (1..=4).contains(&heads) { heads } else { 1 };
         (*device).heads = heads;
-        for head in 0..heads as usize {
-            init_head(device, head)?;
+        let mut snapshot = [const { core::mem::zeroed() }; MAX_CONNECTORS];
+        let (_, count) = query_connectors((*device).kms, &mut snapshot);
+        let boot = snapshot[..count]
+            .iter()
+            .find_map(|info| {
+                let head = info.boot_head_mask.trailing_zeros();
+                (head < heads).then_some(head)
+            })
+            .unwrap_or(0);
+        // Atomic helpers flush in registration order. Keep all arrays indexed by hardware head.
+        for order in 0..heads {
+            let head = if order == 0 {
+                boot
+            } else if order <= boot {
+                order - 1
+            } else {
+                order
+            };
+            init_head(device, head as usize, order as usize)?;
         }
         let ret = d::drm_vblank_init(dev, heads);
         if ret != 0 {
             return Err(ret);
         }
-        let mut snapshot = [const { core::mem::zeroed() }; MAX_CONNECTORS];
-        let (_, count) = query_connectors((*device).kms, &mut snapshot);
         for (index, info) in snapshot.into_iter().take(count).enumerate() {
             init_connector(device, index, info)?;
         }

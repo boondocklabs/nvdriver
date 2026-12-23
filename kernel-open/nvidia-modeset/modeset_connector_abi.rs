@@ -20,6 +20,7 @@ pub(crate) struct Connector {
     pub(crate) is_dp_mst: u8,
     pub(crate) internal: u8,
     pub(crate) display_type: u8,
+    pub(crate) boot_head_mask: u32,
 }
 
-const _: () = assert!(core::mem::size_of::<Connector>() == 24);
+const _: () = assert!(core::mem::size_of::<Connector>() == 28);

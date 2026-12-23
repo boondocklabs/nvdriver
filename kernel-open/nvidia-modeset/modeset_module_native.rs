@@ -97,6 +97,57 @@ macro_rules! param {
     };
 }
 
+static mut CA_SST: bool = false;
+static mut CA_MULTI: bool = false;
+static mut CA_RGB8: bool = false;
+param!(
+    SST,
+    "ca_sst",
+    CA_SST,
+    param_ops_bool,
+    0o444,
+    "bool",
+    "CA7D firmware DisplayPort SST handover"
+);
+param!(
+    MULTI,
+    "ca_multi",
+    CA_MULTI,
+    param_ops_bool,
+    0o444,
+    "bool",
+    "CA7D independent secondary tiles"
+);
+param!(
+    RGB8,
+    "ca_rgb8",
+    CA_RGB8,
+    param_ops_bool,
+    0o444,
+    "bool",
+    "CA7D external SDR 8 bpc link"
+);
+
+// Compatibility with existing CA7D boot profiles.
+param!(
+    SST_ALIAS,
+    "hp_sst_trial",
+    CA_SST,
+    param_ops_bool,
+    0o444,
+    "bool",
+    "Alias of ca_sst"
+);
+param!(
+    RGB8_ALIAS,
+    "hp_x34_165",
+    CA_RGB8,
+    param_ops_bool,
+    0o444,
+    "bool",
+    "Alias of ca_rgb8"
+);
+
 param!(
     VIRTUAL,
     "virtual_display",

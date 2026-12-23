@@ -80,6 +80,7 @@ pub(crate) struct KmsDevice {
     vblank: *mut Vblank,
     memory: UnsafeCell<Inventory>,
     heads: UnsafeCell<[HeadState; 4]>,
+    audio: UnsafeCell<super::audio::Audio>,
 }
 
 impl KmsDevice {
@@ -229,6 +230,7 @@ unsafe extern "C" fn open_device(gpu: u32, output: *mut *mut KmsDevice) -> i32 {
         (&raw mut (*raw).vblank).write(vblank);
         (&raw mut (*raw).memory).write(UnsafeCell::new(Inventory::new()));
         (&raw mut (*raw).heads).write(UnsafeCell::new([HeadState::default(); 4]));
+        (&raw mut (*raw).audio).write(UnsafeCell::new(super::audio::Audio::default()));
         kms_display_open(&raw mut (*raw).display, gpu);
         if (*raw).display.rm_open {
             kms_vblank_register_irqs(vblank, gpu, (*raw).display.num_heads);
@@ -260,6 +262,10 @@ unsafe extern "C" fn close_device(raw: *mut KmsDevice) {
     // Stop references from callbacks and workers before releasing device state.
     unsafe { kms_vblank_destroy((*raw).vblank) };
     let mut device = unsafe { KBox::from_raw(raw) };
+    let device = &mut *device;
+    for head in 0..4 {
+        device.audio.get_mut().disable(&device.display, head, 0);
+    }
     device.with_memory(|list| list.close(&device.display));
     unsafe { kms_display_close(&mut device.display) };
 }
@@ -303,6 +309,28 @@ unsafe extern "C" fn query_connectors(
     };
     if rc == 0 {
         unsafe { super::session::kms_display_set_physical(display, physical) };
+        let route = display.route;
+        if route.multi && physical && !output.is_null() && !count.is_null() {
+            let len = unsafe { *count }.min(capacity) as usize;
+            let connectors = unsafe { core::slice::from_raw_parts_mut(output, len) };
+            if let Some(boot) = connectors
+                .iter_mut()
+                .find(|c| c.dpy_id == route.id && c.connector_type == DP)
+            {
+                boot.boot_head_mask = 1 << route.head;
+                let connected = boot.connected != 0;
+                display
+                    .boot_connected
+                    .store(connected, core::sync::atomic::Ordering::Release);
+                for c in connectors {
+                    c.possible_heads = route.possible(
+                        c.dpy_id,
+                        if connected { route.id } else { 0 },
+                        c.possible_heads,
+                    );
+                }
+            }
+        }
     }
     rc
 }
@@ -676,8 +704,9 @@ unsafe extern "C" fn commit_head(raw: *mut KmsDevice, commit: *const Commit) -> 
         return EINVAL;
     }
     let _guard = Guard::lock(Opaque::cast_into(&raw const KMS_LOCK));
-    let state = unsafe { &mut (*device.heads.get())[config.head as usize] };
-    if let Err(status) = kms_hw_commit_head_native(&device.display, config, state) {
+    let heads = unsafe { &mut *device.heads.get() };
+    let audio = unsafe { &mut *device.audio.get() };
+    if let Err(status) = kms_hw_commit_head_native(&device.display, config, heads, audio) {
         return status;
     }
     unsafe {

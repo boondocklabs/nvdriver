@@ -103,6 +103,7 @@ struct nv_rs_kms_connector_info {
 	u8  is_dp_mst;
 	u8  internal;
 	u8  display_type;     /* NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_* */
+	u32 boot_head_mask;   /* CA7D firmware DP connector, zero otherwise */
 };
 
 struct nv_rs_kms_mode_timings {
@@ -211,6 +212,7 @@ struct nv_rs_kms_head_commit {
 	s32 cursor_y;
 	u32 cursor_w;
 	u32 cursor_h;
+	u8 audio_eld[96]; /* DRM baseline ELD, all zero when unavailable */
 };
 
 struct nv_rs_kms_device;

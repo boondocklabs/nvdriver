@@ -5,8 +5,14 @@
 use core::ffi::c_void;
 use kernel::bindings;
 
+#[path = "modeset_audio.rs"]
+mod audio;
+#[path = "modeset_hda.rs"]
+mod hda;
 #[path = "modeset_pushbuffer_native.rs"]
 mod pushbuffer;
+#[path = "modeset_route.rs"]
+mod route;
 #[path = "modeset_display_session_native.rs"]
 mod session;
 use pushbuffer::*;
@@ -121,6 +127,7 @@ struct Commit {
     cursor_y: i32,
     cursor_w: u32,
     cursor_h: u32,
+    audio_eld: [u8; 96],
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -133,6 +140,8 @@ struct CursorState {
 #[derive(Clone, Copy, Default)]
 struct HeadState {
     pub(crate) active: bool,
+    detach_pending: bool,
+    sor: u32,
     display: u32,
     mode: Mode,
     deep_color: bool,
@@ -164,6 +173,89 @@ impl Stream<'_> {
 }
 
 impl Display {
+    fn core_read(&self, offset: u32) -> u32 {
+        // Only used with the mapped display aperture and bounded core offsets.
+        unsafe { bindings::readl(self.bar.wrapping_byte_add(offset as usize)) }
+    }
+
+    // Re-read every owner just before blanking. Never detach a guessed SOR.
+    fn detach_firmware(
+        &self,
+        commit: &Commit,
+        state: &mut HeadState,
+        hb: u32,
+    ) -> Result<Option<[(u32, u32); 4]>, i32> {
+        let route = self.route;
+        if route.id == 0
+            || commit.display != route.id
+            || commit.head != route.head
+            || commit.connector_type != DP
+            || (state.display != 0 && !state.detach_pending)
+        {
+            return Ok(None);
+        }
+        let sor = CORE_SOR_SET_CTRL_BASE + route.sor * 0x20;
+        let window = CORE_WIN_SET_CTRL_BASE + commit.head * 0x80;
+        let saved = [
+            sor,
+            window,
+            hb + HEAD_SET_CTRL_CURSOR,
+            hb + HEAD_SET_DISPLAY_ID0,
+        ]
+        .map(|reg| (reg, self.core_read(reg)));
+        if saved[0].1 & 255 == 0 {
+            state.detach_pending = false;
+            return Ok(None);
+        }
+        if !route::matches(saved[0].1, commit.head)
+            || saved[1].1 & 15 != commit.head
+            || (saved[3].1 != 0 && saved[3].1 != commit.display)
+        {
+            return Err(EBUSY);
+        }
+        let mut stream = Stream {
+            control: self.bar,
+            buffer: &self.core_pb,
+            put: unsafe { &mut *self.core_put.get() },
+        };
+        if !stream.reserve(800) {
+            return Err(EBUSY);
+        }
+        state.detach_pending = true;
+        state.display = route.id;
+        state.sor = route.sor;
+        stream.emit(&[
+            (sor, 0),
+            (window, 15),
+            (hb + HEAD_SET_CTRL_CURSOR, 0xcf),
+            (hb + HEAD_SET_DISPLAY_ID0, 0),
+            (0x218, 0),
+            (0x21c, 0),
+            (CORE_UPDATE, 0),
+        ]);
+        stream.kickoff();
+        if !wait_idle(self.bar, *stream.put) {
+            return Err(EBUSY);
+        }
+        // GET reaching PUT confirms consumption, not physical link quiescence.
+        unsafe { bindings::msleep(40) };
+        Ok(Some(saved))
+    }
+
+    fn restore_firmware(&self, saved: [(u32, u32); 4]) {
+        let mut stream = Stream {
+            control: self.bar,
+            buffer: &self.core_pb,
+            put: unsafe { &mut *self.core_put.get() },
+        };
+        if stream.reserve(64) {
+            stream.emit(&saved);
+            stream.emit(&[(0x218, 0), (0x21c, 0), (CORE_UPDATE, 0)]);
+            stream.kickoff();
+            let _ = wait_idle(self.bar, *stream.put);
+        }
+    }
+
     pub(super) fn initialise_c57d_core(&self, context: u32) -> bool {
         let mut stream = Stream {
             control: self.bar,
@@ -296,12 +388,18 @@ fn cursor_control_disabled(class: u32) -> u32 {
     if class >= 0xc57d { 0xcf } else { 0 }
 }
 
+struct FirmwareHandover {
+    other_heads_busy: bool,
+}
+
 fn core_channel(
     display: &Display,
     commit: &Commit,
     head_base: u32,
     deep_color: bool,
-) -> Result<(), i32> {
+    tile: Option<u32>,
+    handover: Option<FirmwareHandover>,
+) -> Result<u32, i32> {
     let m = &commit.mode;
     let pixel_clock = m.pixel_clock_khz.wrapping_mul(1000);
     let tmds_hz = u64::from(pixel_clock) * if deep_color { 5 } else { 4 } / 4;
@@ -332,12 +430,24 @@ fn core_channel(
     } else {
         commit.head % max_sors
     };
+    let route = display.route;
+    let fallback = if route.id != 0 && route.id == commit.display && route.head == commit.head {
+        route.sor
+    } else {
+        fallback
+    };
     let assigned = kms_assign_sor_native(client, commit.display, fallback);
     let sor = if assigned < max_sors {
         assigned
     } else {
         fallback
     };
+    if route.id != 0 {
+        let owner = display.core_read(CORE_SOR_SET_CTRL_BASE + sor * 0x20) & 255;
+        if owner != 0 && owner != 1 << commit.head {
+            return Err(EBUSY);
+        }
+    }
     let protocol = kms_query_protocol(client, commit.display, commit.connector_type, tmds_hz);
     if commit.connector_type == HDMI {
         kms_enable_hdmi_native(client, commit.display, true);
@@ -354,6 +464,7 @@ fn core_channel(
             pixel_clock,
             deep_color,
             display.caps.uses_gmc_abi(),
+            handover.map(|state| (display, state.other_heads_busy)),
         )
     {
         return Err(EIO);
@@ -366,9 +477,6 @@ fn core_channel(
         buffer: &display.core_pb,
         put: unsafe { &mut *display.core_put.get() },
     };
-    if !stream.reserve(320) {
-        return Err(EBUSY);
-    }
     let class = display.caps.core_channel_class;
     let is_c67d = class >= 0xc67d;
     let (format_bounds, window_bounds, head_bounds) = core_usage_bounds(class, m.hdisplay);
@@ -380,6 +488,18 @@ fn core_channel(
     } else {
         (v_blank_end, m.vtotal.saturating_sub(v_blank_start))
     };
+    if let Some(tile) = tile {
+        stream.emit(&[
+            (hb(0x60), 1 << tile),
+            (wb + 0x14, 1 << tile),
+            (0x6000 + tile * 0x200, m.hdisplay << 16),
+        ]);
+    }
+    if route.id != 0 && route.rgb8 && (route.head == commit.head || route.multi) {
+        let dither = route.rgb8(commit.display, commit.connector_type)
+            && nvdisp_fourcc_is_10bpc(commit.fb_format);
+        stream.emit(&[(hb(0x18), if dither { 0x11 } else { 0 })]);
+    }
     stream.emit(&[
         (wb, commit.head & 15),
         (
@@ -444,9 +564,12 @@ fn core_channel(
         stream.emit(&[(hb(0x02d4), 0), (hb(0x02d8), 0)]);
     }
     core_cursor(display, commit, head_base, &mut stream);
+    if route.id != 0 && (route.head == commit.head || route.multi) {
+        stream.emit(&[(0x218, 0), (0x21c, 0)]);
+    }
     stream.emit(&[(CORE_UPDATE, u32::from(class == 0xc57d))]);
     stream.kickoff();
-    Ok(())
+    Ok(sor)
 }
 
 fn core_cursor(display: &Display, commit: &Commit, head_base: u32, stream: &mut Stream<'_>) {
@@ -518,7 +641,8 @@ fn move_cursor_imm(display: &Display, head: usize, x: i32, y: i32) -> Result<(),
 fn kms_hw_commit_head_native(
     display: &Display,
     commit: &Commit,
-    state: &mut HeadState,
+    heads: &mut [HeadState; 4],
+    audio: &mut audio::Audio,
 ) -> Result<(), i32> {
     if !display.hw_channels_ready
         || display.bar.is_null()
@@ -530,6 +654,15 @@ fn kms_hw_commit_head_native(
     }
 
     let index = commit.head as usize;
+    let route = display.route;
+    let primary = &heads[route.head as usize];
+    let running = (primary.active && !primary.detach_pending).then_some(primary.display);
+    let other_heads_busy = route.id != 0
+        && heads
+            .iter()
+            .enumerate()
+            .any(|(i, head)| i != index && (head.active || head.detach_pending));
+    let state = &mut heads[index];
     let stride = if display.caps.core_channel_class >= 0xc97d {
         0x800
     } else {
@@ -542,9 +675,20 @@ fn kms_hw_commit_head_native(
             buffer: &display.core_pb,
             put: unsafe { &mut *display.core_put.get() },
         };
-        if !stream.reserve(48) {
+        if !stream.reserve(if display.route.id == 0 { 48 } else { 96 }) {
             return Err(EBUSY);
         }
+        if display.route.id != 0 {
+            if state.display != 0 {
+                let ctrl = display.core_read(CORE_SOR_SET_CTRL_BASE + state.sor * 0x20);
+                if ctrl & 255 != 0 && ctrl & 255 != 1 << commit.head {
+                    return Err(EBUSY);
+                }
+                stream.emit(&[(CORE_SOR_SET_CTRL_BASE + state.sor * 0x20, 0)]);
+            }
+            stream.emit(&[(0x218, 0), (0x21c, 0)]);
+        }
+        audio.disable(display, index, 0);
         stream.emit(&[
             (
                 CORE_WIN_SET_CTRL_BASE.wrapping_add(commit.head.wrapping_mul(0x80)),
@@ -566,6 +710,10 @@ fn kms_hw_commit_head_native(
             (CORE_UPDATE, 0),
         ]);
         stream.kickoff();
+        if display.route.id != 0 && !wait_idle(stream.control, *stream.put) {
+            state.detach_pending = true;
+            return Err(EBUSY);
+        }
         if state.display != 0 {
             kms_set_monitor_power_native(display.h_client, state.display, false);
         }
@@ -581,11 +729,28 @@ fn kms_hw_commit_head_native(
             .map_or(0, |cursor| cursor.vram_offset),
         width: commit.cursor_w,
     };
-    let deep_color = nvdisp_fourcc_is_10bpc(commit.fb_format);
+    let deep_color = nvdisp_fourcc_is_10bpc(commit.fb_format)
+        && !route.rgb8(commit.display, commit.connector_type);
     let needs_modeset = !state.active
+        || state.detach_pending
         || state.display != commit.display
         || state.mode != commit.mode
         || state.deep_color != deep_color;
+
+    if needs_modeset && route.multi {
+        let connected = display
+            .boot_connected
+            .load(core::sync::atomic::Ordering::Acquire);
+        if !route.allows(
+            commit.display,
+            commit.head,
+            connected,
+            display.num_heads,
+            running,
+        ) {
+            return Err(-(bindings::EINVAL as i32));
+        }
+    }
 
     // Reserve the window ring before publishing any corresponding core update.
     let mut window_stream = window_stream(display, commit, index);
@@ -596,12 +761,47 @@ fn kms_hw_commit_head_native(
         }
     }
     if needs_modeset && commit.mode.hdisplay > 0 && commit.mode.vdisplay > 0 {
-        if let Err(status) = core_channel(display, commit, hb, deep_color) {
-            state.active = false;
-            return Err(status);
+        let tile = if route.multi && commit.head != route.head {
+            Some(
+                route::secondary_tile(commit.head, commit.head, |off| display.core_read(off))
+                    .ok_or(EBUSY)?,
+            )
+        } else {
+            None
+        };
+        // Do not mute live audio or detach firmware unless both rings have room.
+        let mut core = Stream {
+            control: display.bar,
+            buffer: &display.core_pb,
+            put: unsafe { &mut *display.core_put.get() },
+        };
+        if !core.reserve(if route.id == 0 { 320 } else { 416 }) {
+            return Err(EBUSY);
         }
+        let saved = display.detach_firmware(commit, state, hb)?;
+        let handover = saved
+            .is_some()
+            .then_some(FirmwareHandover { other_heads_busy });
+        let next = if commit.audio_eld[0] == 0 {
+            0
+        } else {
+            commit.display
+        };
+        audio.disable(display, index, next);
+        let sor = match core_channel(display, commit, hb, deep_color, tile, handover) {
+            Ok(sor) => sor,
+            Err(status) => {
+                state.active = false;
+                if let Some(saved) = saved {
+                    display.restore_firmware(saved);
+                }
+                return Err(status);
+            }
+        };
         *state = HeadState {
             active: true,
+            detach_pending: false,
+            sor,
             display: commit.display,
             mode: commit.mode,
             deep_color,
@@ -620,6 +820,15 @@ fn kms_hw_commit_head_native(
         stream.emit(&[(CORE_UPDATE, u32::from(display.caps.core_channel_class == 0xc57d))]);
         stream.kickoff();
         state.cursor = cursor_state;
+    }
+    if state.active && display.h_client != 0 {
+        audio.update(
+            display,
+            index,
+            commit.display,
+            commit.connector_type,
+            &commit.audio_eld,
+        );
     }
     if let (Some(mut stream), Some(crop)) = (window_stream, crop) {
         window(display, commit, &mut stream, crop);
