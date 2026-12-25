@@ -37,7 +37,7 @@ unsafe extern "C" {
     fn nv_rs_os_capable_nice() -> bool;
     fn nv_rs_current_uid() -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma: *mut u64) -> u32;
-    fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
+    fn nv_rs_rmapi_os_kernel_address(token: u64) -> *mut core::ffi::c_void;
     fn nv_rs_rusd_schedule(ms: u32);
     fn nv_rs_rmapi_os_page_dma_batch(
         gpu_id: u32,

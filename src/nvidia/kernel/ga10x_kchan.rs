@@ -33,7 +33,7 @@ unsafe extern "C" {
     ) -> u32;
     fn nv_rs_rmapi_os_free_pages(token: u64);
     fn nv_rs_rmapi_os_kernel_map(token: u64, size: u64) -> u32;
-    fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
+    fn nv_rs_rmapi_os_kernel_address(token: u64) -> *mut core::ffi::c_void;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_rmapi_os_mem_pin_atomic(gpu_id: u32, token: u64, offset: u64, length: u64) -> u32;
     fn nv_rs_rmapi_os_mem_unpin_atomic(token: u64);
@@ -364,7 +364,8 @@ fn channel(
 ) -> Result<(), Fail> {
     // Do NOT force `INTERNAL_TSG_ID_VALID` on GMCAPI/620: user `0xa06c` TSGs
     // (`ga10x_objects::tsg_alloc`), standalone user channels (`ga10x_objects::channel_alloc`),
-    // golden context (`golden_run`), and CE scrubber (`ga10x_scrub`) all leave `TSG_ID_VALID` /
+    // golden context and GR scrubber (`internal_gr_channel`), and CE scrubber (`ga10x_scrub`)
+    // all leave `TSG_ID_VALID` /
     // `INTERNAL_TSG_ID_VALID` clear so GSP-RM auto-assigns a free `grpID` on each per-runlist
     // `CHID_MGR` (`kfifoChidMgrAllocChannelGroupHwID` with `bFixedGrpID = NV_FALSE`,
     // `kernel_fifo.c:1469-1480`; matches stock 620's `!IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED` bypass
@@ -539,7 +540,7 @@ fn alloc_memory(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
     if st != 0 {
         return Err(Fail::status(Step::ChannelBuffer, st));
     }
-    let cpu = unsafe { nv_rs_rmapi_os_kernel_address(token) } as *mut u32;
+    let cpu = unsafe { nv_rs_rmapi_os_kernel_address(token) }.cast::<u32>();
     if cpu.is_null() {
         return Err(Fail::errno(Step::ChannelBuffer, ENOMEM));
     }
