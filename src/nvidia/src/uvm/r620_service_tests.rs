@@ -724,9 +724,7 @@ impl ServiceIo for Gpu {
     fn service_fault(&mut self, pdb: u64, f: &rf::Fault) -> Serviced {
         self.check_service();
         self.service_calls += 1;
-        if let Some((n, gone)) = self.destroy_at
-            && n == self.service_calls
-        {
+        if let Some((_, gone)) = self.destroy_at.filter(|(n, _)| *n == self.service_calls) {
             // `destroy_gpu_va_space` detaches the tree under `managed_sem` for writing: between two services
             self.managed.retain(|(p, _)| *p != gone);
             self.ptes_written.retain(|(p, _)| *p != gone);

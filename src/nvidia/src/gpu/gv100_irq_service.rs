@@ -1254,9 +1254,9 @@ mod tests {
                 PFIFO_INTR_0 | PFIFO_INTR_RUNLIST | PGRAPH_INTR => {
                     let cur = self.get(offset);
                     self.regs.insert(offset, cur & !value);
-                    if offset == PGRAPH_INTR
-                        && value == PGRAPH_INTR_SW_METHOD
-                        && let Some((intr, addr)) = self.after_sw.pop_front()
+                    let sw_method = offset == PGRAPH_INTR && value == PGRAPH_INTR_SW_METHOD;
+                    if let Some((intr, addr)) =
+                        sw_method.then(|| self.after_sw.pop_front()).flatten()
                     {
                         self.set(PGRAPH_INTR, intr);
                         self.set(PGRAPH_TRAPPED_ADDR, addr);

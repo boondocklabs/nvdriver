@@ -495,8 +495,7 @@ impl Ga10xMem {
 
     pub fn wr32(&self, fb: u64, v: u32) {
         if self.zero_fb {
-            if (fb & 3) == 0
-                && let Some(p) = self.sys_pool_ptr(fb, 4)
+            if let Some(p) = self.sys_pool_ptr(fb, 4).filter(|_| fb & 3 == 0)
             {
                 unsafe { core::ptr::write_volatile(p.cast::<u32>(), v) };
             }
@@ -525,8 +524,7 @@ impl Ga10xMem {
             return;
         }
         if self.zero_fb {
-            if (fb & 3) == 0
-                && let Some(p) = self.sys_pool_ptr(fb, (words.len() as u64) * 4)
+            if let Some(p) = self.sys_pool_ptr(fb, (words.len() as u64) * 4).filter(|_| fb & 3 == 0)
             {
                 let dst = p.cast::<u32>();
                 for (i, &w) in words.iter().enumerate() {
@@ -900,8 +898,7 @@ impl Ga10xMem {
         }
         let dst = pt + start_idx * 8;
         if self.zero_fb {
-            if (dst & 7) == 0
-                && let Some(p) = self.sys_pool_ptr(dst, count * 8)
+            if let Some(p) = self.sys_pool_ptr(dst, count * 8).filter(|_| dst & 7 == 0)
             {
                 let out = p.cast::<u64>();
                 for i in 0..count as usize {

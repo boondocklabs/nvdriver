@@ -9158,8 +9158,7 @@ impl LiveEngine {
         self.wr32(eng_reg, TRIGGER);
         for _ in 0..10_000 {
             if pascal {
-                if let Some(fault_id) = self.read_pri_register(0x259c)
-                    && fault_id & triggered_unit != 0
+                if self.read_pri_register(0x259c).is_some_and(|id| id & triggered_unit != 0)
                 {
                     if uncaptured & triggered_unit == 0 {
                         let record = 0x2800 + (TRIGGER & 0x1f) * 0x10;
