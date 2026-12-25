@@ -772,8 +772,16 @@ unsafe extern "C" fn commit_head(raw: *mut KmsDevice, commit: *const Commit) -> 
     let _guard = Guard::lock(Opaque::cast_into(&raw const KMS_LOCK));
     let heads = unsafe { &mut *device.heads.get() };
     let audio = unsafe { &mut *device.audio.get() };
-    if let Err(status) = kms_hw_commit_head_native(&device.display, config, heads, audio) {
-        return status;
+    let wait = match kms_hw_commit_head_native(&device.display, config, heads, audio) {
+        Ok(wait) => wait,
+        Err(status) => return status,
+    };
+    // Other heads can commit while this window latches its update.
+    if let Some(window) = wait {
+        drop(_guard);
+        if !window.complete() {
+            return super::EBUSY;
+        }
     }
     unsafe {
         kms_vblank_record_flip(

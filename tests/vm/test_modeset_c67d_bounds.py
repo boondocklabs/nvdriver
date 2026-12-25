@@ -46,3 +46,7 @@ fn main() {
                 text=True, check=True,
             )
             subprocess.run([binary], check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -148,6 +148,8 @@ struct HeadState {
     mode: Mode,
     deep_color: bool,
     dp_link: bool,
+    // Last submitted window update. Disabling the head alone does not alter it.
+    window_off: bool,
     cursor: CursorState,
 }
 
@@ -286,12 +288,8 @@ fn dimensions(width: u32, height: u32) -> u32 {
     ((height & 0x7fff) << 16) | (width & 0x7fff)
 }
 
-fn window_stream<'a>(display: &'a Display, commit: &Commit, index: usize) -> Option<Stream<'a>> {
-    if !display.win_ready[index]
-        || commit.fb_width == 0
-        || commit.fb_height == 0
-        || (commit.primary_mem.is_null() && commit.primary_dma_addr == 0)
-    {
+fn window_stream(display: &Display, index: usize) -> Option<Stream<'_>> {
+    if !display.win_ready[index] {
         return None;
     }
     let buffer = &display.win_pb[index];
@@ -377,6 +375,41 @@ fn window(display: &Display, commit: &Commit, stream: &mut Stream<'_>, crop: (u3
             else { u32::from(commit.tearing != 0) }),
     ]);
     stream.kickoff();
+}
+
+fn window_off_methods(class: u32) -> ([(u32, u32); 3], u32) {
+    let (first, second, armed) = if class >= 0xc97e {
+        (WIN_SET_SURF_HI_ISO0, WIN_SET_SURF_LO_ISO0, WIN_SET_SURF_LO_ISO0)
+    } else {
+        (WIN_SET_CTX_DMA_ISO0, WIN_SET_OFFSET_ISO0, WIN_SET_CTX_DMA_ISO0)
+    };
+    ([(first, 0), (second, 0), (WIN_UPDATE, 1)], 0x800 + armed)
+}
+
+struct WindowWait {
+    control: *mut c_void,
+    put: u32,
+    armed: Option<u32>,
+}
+
+impl WindowWait {
+    fn complete(self) -> bool {
+        if !wait_idle(self.control, self.put) {
+            return false;
+        }
+        // GET reaching PUT only confirms consumption. Scanout may still
+        // hold the previous framebuffer until the next non-tearing update.
+        let Some(offset) = self.armed else { return true };
+        let armed = self.control.wrapping_byte_add(offset as usize);
+        for _ in 0..500 {
+            // The commit owns a device reference until this wait completes.
+            if unsafe { bindings::readl(armed) } == 0 {
+                return true;
+            }
+            unsafe { bindings::usleep_range_state(200, 500, bindings::TASK_UNINTERRUPTIBLE) };
+        }
+        false
+    }
 }
 
 fn core_usage_bounds(class: u32, width: u32) -> (u32, u32, u32) {
@@ -647,14 +680,14 @@ fn kms_hw_commit_head_native(
     commit: &Commit,
     heads: &mut [HeadState; 4],
     audio: &mut audio::Audio,
-) -> Result<(), i32> {
+) -> Result<Option<WindowWait>, i32> {
     if !display.hw_channels_ready
         || display.bar.is_null()
         || !display.has_physical_connectors()
         || display.core_pb.cpu.is_null()
         || commit.head >= 4
     {
-        return Ok(());
+        return Ok(None);
     }
 
     let index = commit.head as usize;
@@ -721,8 +754,8 @@ fn kms_hw_commit_head_native(
         if state.display != 0 && !state.dp_link {
             kms_set_monitor_power_native(display.h_client, state.display, false);
         }
-        *state = HeadState::default();
-        return Ok(());
+        *state = HeadState { window_off: state.window_off, ..HeadState::default() };
+        return Ok(None);
     }
 
     let cursor = unsafe { commit.cursor_mem.as_ref() };
@@ -733,8 +766,13 @@ fn kms_hw_commit_head_native(
             .map_or(0, |cursor| cursor.vram_offset),
         width: commit.cursor_w,
     };
-    let deep_color = nvdisp_fourcc_is_10bpc(commit.fb_format)
-        && !route.rgb8(commit.display, commit.connector_type);
+    let have_surface = commit.fb_width != 0 && commit.fb_height != 0
+        && (!commit.primary_mem.is_null() || commit.primary_dma_addr != 0);
+    let deep_color = if have_surface {
+        nvdisp_fourcc_is_10bpc(commit.fb_format) && !route.rgb8(commit.display, commit.connector_type)
+    } else {
+        state.deep_color
+    };
     let needs_modeset = !state.active
         || state.detach_pending
         || state.display != commit.display
@@ -758,8 +796,15 @@ fn kms_hw_commit_head_native(
     }
 
     // Reserve the window ring before publishing any corresponding core update.
-    let mut window_stream = window_stream(display, commit, index);
-    let crop = window_stream.as_ref().map(|_| source_rect(commit)).transpose()?;
+    let mut window_stream = if have_surface || !state.window_off {
+        window_stream(display, index)
+    } else {
+        None
+    };
+    if have_surface && window_stream.is_none() {
+        return Err(EIO);
+    }
+    let crop = have_surface.then(|| source_rect(commit)).transpose()?;
     if let Some(stream) = window_stream.as_mut() {
         if !stream.reserve(128) {
             return Err(EBUSY);
@@ -812,6 +857,7 @@ fn kms_hw_commit_head_native(
             // Track the requested depth so an 8 bpc fallback does not retrain on every flip.
             deep_color,
             dp_link: matches!(commit.connector_type, DP | EDP),
+            window_off: state.window_off,
             cursor: cursor_state,
         };
     } else if state.cursor != cursor_state {
@@ -837,12 +883,25 @@ fn kms_hw_commit_head_native(
             &commit.audio_eld,
         );
     }
-    if let (Some(mut stream), Some(crop)) = (window_stream, crop) {
-        window(display, commit, &mut stream, crop);
+    let mut wait = None;
+    if let Some(mut stream) = window_stream {
+        let armed = if let Some(crop) = crop {
+            window(display, commit, &mut stream, crop);
+            None
+        } else {
+            let (methods, offset) = window_off_methods(display.caps.window_channel_class);
+            stream.emit(&methods);
+            stream.kickoff();
+            Some(offset)
+        };
+        state.window_off = armed.is_some();
+        if state.window_off || commit.tearing != 0 {
+            wait = Some(WindowWait { control: stream.control, put: *stream.put, armed });
+        }
     }
 
     if !commit.cursor_mem.is_null() {
         let _ = move_cursor_imm(display, index, commit.cursor_x, commit.cursor_y);
     }
-    Ok(())
+    Ok(wait)
 }
