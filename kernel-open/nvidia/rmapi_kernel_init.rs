@@ -332,6 +332,8 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_node_init() -> i32 {
         }
         #[cfg(CONFIG_PROC_FS)]
         nv_rs_proc_init();
+        #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+        super::rmapi_pages::wb::init(nv_rs_rmapi_gsp_abi, &*(&raw const PROFILE_VERSION));
         0
     }
 }

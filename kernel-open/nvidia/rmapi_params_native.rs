@@ -88,8 +88,30 @@ param!(GPU_NICE_AUTO, "gpu_nice_auto", nv_rs_rmapi_nice_auto, &raw const NICE_OP
     "Automatically map Linux process nice (-20..+19) to GPU TSG priority (1=on, 0=off)");
 param!(GPU_DESKTOP_BOOST, "gpu_desktop_boost", nv_rs_rmapi_desktop_boost, &raw const NICE_OPS, 0o644;
     "Protect interactive desktop/compositor GPU workloads with HIGH interleave (1=on, 0=off)");
+#[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+static mut WB_LIMIT: i32 = -1;
+#[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+unsafe extern "C" fn set_wb_limit(value: *const c_char, param: *const b::kernel_param) -> i32 {
+    let mut mb = 0;
+    let rc = unsafe { b::kstrtoint(value, 0, &mut mb) };
+    if rc != 0 { return rc; }
+    if mb < -1 { return -(b::EINVAL as i32); }
+    // sysfs serializes access to the parameter backing storage.
+    unsafe { (*param).__bindgen_anon_1.arg.cast::<i32>().write(mb) };
+    crate::rmapi_ioctl_native::rmapi_pages::wb::set_limit(mb);
+    0
+}
+
+#[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+static WB_OPS: b::kernel_param_ops = b::kernel_param_ops {
+    flags: 0, set: Some(set_wb_limit), get: Some(b::param_get_int), free: None,
+};
+#[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+param!(WB_HIGHORDER, "wb_highorder_pool_mb", WB_LIMIT, &raw const WB_OPS, 0o644, "int";
+    "MiB of reclaimable high-order WB pages (-1=256 on GSP-only R620+, 0=off)");
+
 param!(POOL_RETAIN, "system_memory_pool_retain_mb", nv_rs_rmapi_pool_retain, &raw const b::param_ops_int, 0o644, "int";
-    "MiB of freed system memory pages to retain in pool on client close (0=trim all, -1=disable trim)");
+    "MiB of freed order-zero system memory pages to retain in pool on client close (0=trim all, -1=disable trim)");
 param!(
     NVREG_POOL_RETAIN,
     "NVreg_SystemMemoryPoolRetainMB",

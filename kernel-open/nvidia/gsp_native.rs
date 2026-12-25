@@ -142,6 +142,10 @@ metadata!(DESC_TRACE, "parm=gsp_route_trace:Log GA10x GSP-RM routing: controls, 
 /// Return the read-only GSP load option.
 #[no_mangle]
 pub extern "C" fn nv_rs_ga10x_gsp_enabled() -> bool {
+    gsp_enabled()
+}
+
+pub(crate) fn gsp_enabled() -> bool {
     unsafe { GSP }
 }
 

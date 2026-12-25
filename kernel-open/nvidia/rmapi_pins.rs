@@ -3,8 +3,6 @@
 //! RMAPI long-term user pins and the system-memory allocation lifetime.
 
 use core::{ffi::c_void, mem, ptr};
-#[cfg(nv_rs_unified)]
-use crate::rmapi_node::memory_os::nv_rs_alloc_reg_can_admit;
 use kernel::{bindings as b, task::Task};
 
 use super::{
@@ -24,9 +22,6 @@ const MAX_SOURCES: usize = 1024;
 #[allow(improper_ctypes)]
 unsafe extern "C" {
     static mut nv_rs_rmapi_pool_retain: i32;
-    fn nv_rs_sysmem_pool_len() -> u64;
-    fn nv_rs_rmapi_total_max_pages() -> u64;
-    fn nv_rs_rmapi_memory_max_pages() -> u64;
     fn nv_rs_sysmem_may_release(pages: *mut *mut b::page, count: u64, uncached: bool) -> bool;
     fn nv_rs_pinned_area_bytes(start: u64, end: u64, vma_start: u64, vma_end: u64) -> u64;
     fn nv_rs_pinned_range_cache(bytes: u64, uncached: u64, write_combined: u64) -> u32;
@@ -259,6 +254,10 @@ pub(super) unsafe extern "C" fn nv_rs_rmapi_alloc_destroy(allocation: *mut Alloc
             // Only then may owners of pages pinned through their VMAs restore write-back.
             put_sources(allocation);
         } else if nv_rs_sysmem_may_release(pages.cast(), count, (*allocation).kernel_uc) {
+            #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+            let count = if (*allocation).cache == 0 && !(*allocation).contiguous && !(*allocation).kernel_uc {
+                super::rmapi_pages::wb::retain(core::slice::from_raw_parts_mut(pages, count as usize)) as u64
+            } else { count };
             let retain = ptr::read_volatile(&raw const nv_rs_rmapi_pool_retain);
             for index in 0..count as usize {
                 let page = pages.add(index).read();
@@ -312,15 +311,7 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_lock_user_pages(
         if count == 0 || out.is_null() || mm.is_null() || start & (PAGE_SIZE - 1) != 0 {
             return Err(INVALID_ARGUMENT);
         }
-        let pool = nv_rs_sysmem_pool_len();
-        {
-            let _lock = AllocLock::lock();
-            if !nv_rs_alloc_reg_can_admit(
-                count, true, false, pool, nv_rs_rmapi_total_max_pages(), nv_rs_rmapi_memory_max_pages(),
-            ) {
-                return Err(NO_MEMORY);
-            }
-        }
+        let reservation = super::rmapi_pages::Reservation::pinned(count)?;
         let pages = usize::try_from(count).map_err(|_| NO_MEMORY)?;
         let bytes = pages.checked_mul(PAGE_SIZE).ok_or(INVALID_ADDRESS)?;
         let end = start.checked_add(bytes).ok_or(INVALID_ADDRESS)?;
@@ -355,6 +346,7 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_lock_user_pages(
         if !inserted {
             return Err(NO_MEMORY);
         }
+        reservation.registered();
         (*allocation).token = token;
         out.write(token);
         mem::forget(pin);
@@ -370,7 +362,6 @@ use crate::rmapi_node::memory_os::{nv_rs_alloc_reg_insert, nv_rs_alloc_reg_mark_
 // Standalone FFI declarations for individually compiled oracle and guest modules.
 #[cfg(not(nv_rs_unified))]
 unsafe extern "C" {
-    fn nv_rs_alloc_reg_can_admit(count: u64, pinned: bool, pool_reuse: bool, pool: u64, total: u64, scoped: u64) -> bool;
     fn nv_rs_alloc_reg_insert(allocation: *mut Allocation, count: u64, charge: u64, map_charge: u64, pinned: bool, token: *mut u64) -> bool;
     fn nv_rs_alloc_reg_mark_freed_and_put(token: u64, allocation: *mut *mut Allocation, charge: *mut u64) -> bool;
     fn nv_rs_alloc_reg_put_ptr(allocation: *mut c_void, charge: *mut u64) -> bool;

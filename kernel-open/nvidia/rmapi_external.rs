@@ -7,8 +7,6 @@ use core::{
     mem, ptr,
     sync::atomic::{AtomicPtr, Ordering},
 };
-#[cfg(nv_rs_unified)]
-use crate::rmapi_node::memory_os::nv_rs_alloc_reg_can_admit;
 use kernel::{bindings as b, static_lock_class};
 
 use super::{
@@ -36,9 +34,6 @@ static QUEUE: AtomicPtr<b::workqueue_struct> = AtomicPtr::new(ptr::null_mut());
 
 #[allow(improper_ctypes)]
 unsafe extern "C" {
-    fn nv_rs_sysmem_pool_len() -> u64;
-    fn nv_rs_rmapi_total_max_pages() -> u64;
-    fn nv_rs_rmapi_memory_max_pages() -> u64;
     fn nv_rs_rmapi_node_lock();
     fn nv_rs_rmapi_node_unlock();
     fn nv_rs_rmapi_os_unlock_user_pages(token: u64);
@@ -168,22 +163,9 @@ unsafe extern "C" fn nv_rs_rmapi_register_external_sgt(
     if count > u64::from(u32::MAX) || !(1..=64).contains(&width) {
         return EINVAL;
     }
-    let pool = unsafe { nv_rs_sysmem_pool_len() };
-    {
-        let _lock = AllocLock::lock();
-        if !unsafe {
-            nv_rs_alloc_reg_can_admit(
-                count,
-                true,
-                false,
-                pool,
-                nv_rs_rmapi_total_max_pages(),
-                nv_rs_rmapi_memory_max_pages(),
-            )
-        } {
-            return ENOMEM;
-        }
-    }
+    let Ok(reservation) = super::rmapi_pages::Reservation::pinned(count) else {
+        return ENOMEM;
+    };
     let Some(bytes) = (count as usize)
         .checked_mul(mem::size_of::<u64>())
         .and_then(|bytes| bytes.checked_add(mem::size_of::<External>()))
@@ -229,6 +211,7 @@ unsafe extern "C" fn nv_rs_rmapi_register_external_sgt(
                 b::kvfree(external.cast());
                 return ENOMEM;
             }
+            reservation.registered();
             (*alloc).token = token;
         }
         nv_rs_rmapi_node_lock();
@@ -267,13 +250,5 @@ use crate::rmapi_node::memory_os::{nv_rs_alloc_reg_insert};
 // Standalone FFI declarations for individually compiled oracle and guest modules.
 #[cfg(not(nv_rs_unified))]
 unsafe extern "C" {
-    fn nv_rs_alloc_reg_can_admit(
-            count: u64,
-            pinned: bool,
-            pool_reuse: bool,
-            pool: u64,
-            total: u64,
-            scoped: u64,
-        ) -> bool;
     fn nv_rs_alloc_reg_insert(alloc: *mut Allocation, count: u64, charge: u64, map_charge: u64, pinned: bool, token: *mut u64) -> bool;
 }

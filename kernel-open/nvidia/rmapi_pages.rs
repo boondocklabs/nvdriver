@@ -4,7 +4,7 @@
 
 use core::{ffi::c_void, mem, ptr, sync::atomic::{AtomicI64, Ordering}};
 #[cfg(nv_rs_unified)]
-use crate::rmapi_node::memory_os::{nv_rs_alloc_reg_can_admit, nv_rs_alloc_reg_reserve, nv_rs_alloc_reg_unreserve, nv_rs_alloc_reg_abandon, nv_rs_alloc_reg_release_charge, nv_rs_alloc_reg_pool_trim_target};
+use crate::rmapi_node::memory_os::{nv_rs_alloc_reg_can_admit, nv_rs_alloc_reg_reserve, nv_rs_alloc_reg_unreserve, nv_rs_alloc_reg_abandon, nv_rs_alloc_reg_release_charge, nv_rs_alloc_reg_pool_trim_target_fresh};
 use kernel::bindings as b;
 
 use super::rmapi_pins::nv_rs_rmapi_alloc_destroy;
@@ -53,6 +53,26 @@ unsafe extern "C" {
     fn set_pages_array_wb(pages: *mut *mut b::page, count: i32) -> i32;
 }
 
+#[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+#[path = "rmapi_wb.rs"]
+pub(crate) mod wb;
+
+fn pooled_pages() -> u64 {
+    let pages = unsafe { nv_rs_sysmem_pool_len() };
+    #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+    let pages = pages.saturating_add(wb::pages());
+    pages
+}
+
+fn trim_budget(target: u64) {
+    #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+    let target = {
+        wb::trim(target);
+        target.saturating_sub(wb::pages())
+    };
+    trim(target);
+}
+
 static KV_ALLOCS: AtomicI64 = AtomicI64::new(0);
 
 struct PoolLock;
@@ -91,19 +111,6 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_kvfree(allocation: *mut c_void) {
     }
 }
 
-unsafe fn pop_pooled_pages(pages: *mut *mut b::page, limit: u32) -> usize {
-    let count = {
-        let _pool = PoolLock::lock();
-        unsafe { nv_rs_sysmem_pool_pop_batch(pages.cast(), limit) as usize }
-    };
-    // Pool admission only accepts pages whose direct mapping is write-back.
-    for index in 0..count {
-        let page = unsafe { pages.add(index).read() };
-        unsafe { ptr::write_bytes(direct_address(page).cast::<u8>(), 0, PAGE_SIZE) };
-    }
-    count
-}
-
 #[no_mangle]
 pub(super) unsafe extern "C" fn nv_rs_sysmem_pool_push_page(page: *mut b::page) {
     let pooled = {
@@ -138,6 +145,8 @@ pub(crate) extern "C" fn nv_rs_rmapi_trim_page_pools_on_client_close() {
 
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_rmapi_pool_exit() {
+    #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+    wb::exit();
     trim(0);
     let _pool = PoolLock::lock();
     unsafe { nv_rs_sysmem_pool_release_storage() };
@@ -190,6 +199,55 @@ pub(super) fn allocation_bytes(count: usize) -> Result<usize, u32> {
         .ok_or(NO_MEMORY)
 }
 
+// Every insertion consumes a reservation in the shared ledger. Leaving a
+// pinned registration unreserved could consume another allocation's credit.
+pub(super) struct Reservation {
+    count: u64,
+    pinned: bool,
+}
+
+impl Reservation {
+    pub(super) fn pinned(count: u64) -> Result<Self, u32> {
+        Self::acquire(count, true, None).map(|(reservation, _)| reservation)
+    }
+
+    fn acquire(count: u64, pinned: bool, cached: Option<&mut NewAllocation>) -> Result<(Self, usize), u32> {
+        let total = unsafe { nv_rs_rmapi_total_max_pages() };
+        let scoped = unsafe { nv_rs_rmapi_memory_max_pages() };
+        let mut lock = AllocLock::lock();
+        let high = cached.map_or(0, |a| a.take_cached(count as usize, &lock));
+        for attempt in 0..2 {
+            let pool = pooled_pages();
+            // All reusable pages have been detached. Charge the full allocation
+            // against the remaining pool, including any too-large chunks.
+            if unsafe { nv_rs_alloc_reg_reserve(count, pinned, false, pool, total, scoped) } {
+                return Ok((Self { count, pinned }, high));
+            }
+            let mut target = 0;
+            if attempt != 0 || !unsafe { nv_rs_alloc_reg_pool_trim_target_fresh(
+                count, pinned, pool, total, scoped, &mut target,
+            ) } {
+                break;
+            }
+            drop(lock);
+            trim_budget(target);
+            lock = AllocLock::lock();
+        }
+        Err(NO_MEMORY)
+    }
+
+    pub(super) fn registered(self) {
+        mem::forget(self);
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let _lock = AllocLock::lock();
+        unsafe { nv_rs_alloc_reg_unreserve(self.count, self.pinned) };
+    }
+}
+
 struct NewAllocation {
     raw: *mut Allocation,
     initialized: usize,
@@ -214,7 +272,34 @@ impl NewAllocation {
         self.initialized = self.initialized.wrapping_add(1);
     }
 
-    fn allocate(&mut self, count: usize, contiguous: bool, use_pool: bool) -> Result<(), u32> {
+    // The allocation ledger serializes removal and reservation. No pages
+    // remain claimed in either pool while fresh allocation can sleep.
+    fn take_cached(&mut self, count: usize, _lock: &AllocLock) -> usize {
+        #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+        { self.initialized = unsafe { wb::pop(self.pages(), count) }; }
+        let high = self.initialized;
+        while self.initialized < count {
+            let limit = (count - self.initialized).min(32) as u32;
+            let out = unsafe { self.pages().add(self.initialized) };
+            let _pool = PoolLock::lock();
+            let pooled = unsafe { nv_rs_sysmem_pool_pop_batch(out.cast(), limit) };
+            self.initialized += pooled as usize;
+            if pooled != limit { break; }
+        }
+        high
+    }
+
+    fn scrub_cached(&self) {
+        for index in 0..self.initialized {
+            // SAFETY: each page is exclusively owned and restored to WB.
+            unsafe {
+                let page = self.pages().add(index).read();
+                ptr::write_bytes(direct_address(page).cast::<u8>(), 0, PAGE_SIZE);
+            }
+        }
+    }
+
+    fn allocate(&mut self, count: usize, contiguous: bool) -> Result<(), u32> {
         if contiguous {
             let order = usize::BITS - count.wrapping_sub(1).leading_zeros();
             if order > b::MAX_PAGE_ORDER {
@@ -234,17 +319,6 @@ impl NewAllocation {
                 }
             }
         } else {
-            if use_pool {
-                while self.initialized < count {
-                    let limit = (count - self.initialized).min(32) as u32;
-                    let out = unsafe { self.pages().add(self.initialized) };
-                    let pooled = unsafe { pop_pooled_pages(out, limit) };
-                    self.initialized += pooled;
-                    if pooled != limit as usize {
-                        break;
-                    }
-                }
-            }
             let mut max_order = b::MAX_PAGE_ORDER.min(9);
             while self.initialized < count {
                 let remaining = count - self.initialized;
@@ -317,18 +391,22 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_alloc_pages(
         }
         let contiguous = contiguous && count > 1;
         let use_pool = cache == 0 && !contiguous;
-        let pool = nv_rs_sysmem_pool_len();
+        let total = nv_rs_rmapi_total_max_pages();
+        let scoped = nv_rs_rmapi_memory_max_pages();
         {
             let _lock = AllocLock::lock();
-            if !nv_rs_alloc_reg_can_admit(
-                count, false, use_pool, pool, nv_rs_rmapi_total_max_pages(), nv_rs_rmapi_memory_max_pages(),
-            ) {
+            if !nv_rs_alloc_reg_can_admit(count, false, false, 0, total, scoped) {
                 return Err(NO_MEMORY);
             }
         }
         let pages = usize::try_from(count).map_err(|_| NO_MEMORY)?;
         let mut allocation = NewAllocation::new(pages)?;
-        allocation.allocate(pages, contiguous, use_pool)?;
+        let (reservation, high) = Reservation::acquire(
+            count, false, use_pool.then_some(&mut allocation),
+        )?;
+        let reused = allocation.initialized;
+        allocation.scrub_cached();
+        allocation.allocate(pages, contiguous)?;
         let raw = allocation.raw;
         (*raw).count = count;
         (*raw).cache = cache;
@@ -353,6 +431,10 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_alloc_pages(
             }
             return Err(NO_MEMORY);
         }
+        reservation.registered();
+        #[cfg(nv_rs_unified)]
+        kernel::pr_debug!("os_alloc_pages count={} cache={} contig={} ho_pooled={} o0_pooled={} fresh={}\n",
+            count, cache, contiguous, high, reused - high, pages - reused);
         (*raw).token = token;
         out.write(token);
         mem::forget(allocation);
@@ -420,29 +502,11 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_alloc_rusd(
     if device.is_null() { return INVALID_ARGUMENT; }
     nv_rs_rmapi_gpu_negotiate_dma(gpu_id, 47);
     let result = (|| unsafe {
-        for attempt in 0..2 {
-            let admitted = {
-                let _lock = AllocLock::lock();
-                nv_rs_alloc_reg_reserve(count, false, false, nv_rs_sysmem_pool_len(),
-                    nv_rs_rmapi_total_max_pages(), nv_rs_rmapi_memory_max_pages())
-            };
-            if admitted { break; }
-            let pool = nv_rs_sysmem_pool_len();
-            let mut target = 0;
-            let fit = {
-                let _lock = AllocLock::lock();
-                nv_rs_alloc_reg_pool_trim_target(count, 0, pool,
-                    nv_rs_rmapi_total_max_pages(), nv_rs_rmapi_memory_max_pages(), &mut target)
-            };
-            if attempt != 0 || !fit || pool <= target { return Err(NO_MEMORY); }
-            trim(target);
-        }
+        let (reservation, _) = Reservation::acquire(count, false, None)?;
         let bytes = (count as usize) << b::PAGE_SHIFT;
         let mut dma: b::dma_addr_t = 0;
         let cpu = b::dma_alloc_attrs(device, bytes, &mut dma, ALLOC_FLAGS, 0);
         if cpu.is_null() {
-            let _lock = AllocLock::lock();
-            nv_rs_alloc_reg_unreserve(count, false);
             return Err(NO_MEMORY);
         }
         let mut allocation = NewAllocation::new(count as usize);
@@ -478,6 +542,7 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_alloc_rusd(
                 }
             };
             if inserted {
+                reservation.registered();
                 (*a.raw).token = token;
                 token_out.write(token);
                 dma_out.write(dma);
@@ -488,15 +553,10 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_alloc_rusd(
             b::put_device((*a.raw).coherent_dev);
             a.leak_pages();
             if charge != 0 {
+                reservation.registered();
                 let _lock = AllocLock::lock();
                 nv_rs_alloc_reg_release_charge(charge, false);
-            } else {
-                let _lock = AllocLock::lock();
-                nv_rs_alloc_reg_unreserve(count, false);
             }
-        } else {
-            let _lock = AllocLock::lock();
-            nv_rs_alloc_reg_unreserve(count, false);
         }
         b::dma_free_attrs(device, bytes, cpu, dma, 0);
         Err(NO_MEMORY)
@@ -523,7 +583,7 @@ pub(crate) extern "C" fn nv_rs_rmapi_os_abandon_pages(token: u64) {
 // Standalone FFI declarations for individually compiled oracle and guest modules.
 #[cfg(not(nv_rs_unified))]
 unsafe extern "C" {
-    fn nv_rs_alloc_reg_pool_trim_target(count: u64, map_pages: u64, pool: u64, total: u64, scoped: u64, target: *mut u64) -> bool;
+    fn nv_rs_alloc_reg_pool_trim_target_fresh(count: u64, pinned: bool, pool: u64, total: u64, scoped: u64, target: *mut u64) -> bool;
     fn nv_rs_alloc_reg_reserve(count: u64, pinned: bool, pool_reuse: bool, pool: u64, total: u64, scoped: u64) -> bool;
     fn nv_rs_alloc_reg_unreserve(count: u64, pinned: bool);
     fn nv_rs_alloc_reg_abandon(token: u64) -> *mut c_void;

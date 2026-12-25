@@ -271,6 +271,8 @@ unsafe fn add_gpu(address: &Address, gpu: &Gpu, registration: &Registration) -> 
         RESERVED.fetch_or(1 << minor, Ordering::Relaxed);
         let node = gpu_node(minor as usize);
         publish(node, minor as u32, registration, gpu, address.id());
+        #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+        super::rmapi_pages::wb::observe(minor as u32, Some(gpu.boot0));
         drop(lock);
 
         // misc_open can enter RMAPI as soon as Linux publishes the device.
@@ -284,6 +286,8 @@ unsafe fn add_gpu(address: &Address, gpu: &Gpu, registration: &Registration) -> 
                 (*node).pdev = ptr::null_mut();
                 (*node).device = ptr::null_mut();
             }
+            #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+            super::rmapi_pages::wb::observe(minor as u32, None);
             (*node).read32 = None;
             (*node).cookie = ptr::null_mut();
             address.remove(&lock);
@@ -415,6 +419,8 @@ impl Retiring {
                 (*node).device = ptr::null_mut();
                 mem::replace(&mut (*node).owner, ptr::null_mut())
             };
+            #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+            super::rmapi_pages::wb::observe(minor, None);
             let generation = mem::replace(&mut (*node).generation, nv_rs_gpu_slot_deactivate(minor));
             (*node).read32 = None;
             Some(Self {
