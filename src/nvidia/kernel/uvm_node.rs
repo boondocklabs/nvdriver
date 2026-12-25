@@ -5437,20 +5437,33 @@ pub extern "C" fn nv_rs_uvm_file_align() -> usize {
     mem::align_of::<UvmFile>()
 }
 
+/// Copy the large, pristine state directly into its final private allocation.
+/// The template contains no owned resources or live mappings.
+pub(crate) fn prepare_file(slot: &mut mem::MaybeUninit<UvmFile>) -> &mut UvmFile {
+    // SAFETY: The destination is exclusive, aligned and disjoint from EMPTY.
+    unsafe {
+        ptr::copy_nonoverlapping(ptr::addr_of!(EMPTY), slot.as_mut_ptr(), 1);
+        slot.assume_init_mut()
+    }
+}
+
 /// # Safety
-/// `file` is exclusive writable storage of `nv_rs_uvm_file_size()` bytes; caller holds
-/// `nv_rs_rmapi_node_lock()` so the process's negotiated RM version can be latched once.
+/// The caller holds the RM node lock and owns writable, aligned file storage.
+#[cfg(not(nv_rs_unified))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_file_init(file: *mut UvmFile) -> i32 {
+    if !valid(file) {
+        return EINVAL;
+    }
+    let state = prepare_file(unsafe { &mut *file.cast::<mem::MaybeUninit<UvmFile>>() });
+    unsafe { latch_file_version(state) };
+    0
+}
+
+/// # Safety
+/// The caller holds the RM node lock for the process version lookup.
+pub(crate) unsafe fn latch_file_version(file: &mut UvmFile) {
     unsafe {
-        if !valid(file) {
-            return EINVAL;
-        }
-        let src = ptr::addr_of!(EMPTY).cast::<mem::MaybeUninit<u8>>();
-        let dst = file.cast::<mem::MaybeUninit<u8>>();
-        for i in 0..mem::size_of::<UvmFile>() {
-            ptr::write_volatile(dst.add(i), ptr::read_volatile(src.add(i)));
-        }
         #[cfg(not(nv_rs_edu_guest))]
         let pid = {
             unsafe extern "C" {
@@ -5464,12 +5477,11 @@ pub unsafe extern "C" fn nv_rs_uvm_file_init(file: *mut UvmFile) -> i32 {
         // R595+ (595.112.07) and R615+ both use the shortened UVM_FREE (16 B)
         // and UVM_UNREGISTER_CHANNEL (12 B) layouts.
         if negotiated_major.is_some_and(|m| m >= 590) {
-            (*file).set_r615_uvm_free(true);
+            file.set_r615_uvm_free(true);
         }
         // UVM_INIT_FLAGS_MASK has a later cutover: 0x3 through 595.112.13, 0x7 from
         // 610.43.02 (uvm_types.h); see ioctl::init_flags_mask_for_rm_major.
-        (*file).latch_init_flags_mask(negotiated_major);
-        0
+        file.latch_init_flags_mask(negotiated_major);
     }
 }
 

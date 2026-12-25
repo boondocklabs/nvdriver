@@ -220,6 +220,12 @@ impl Request {
             (b'd', 0x41 | 0x49 | 0x4d | 0x54) if args.len() >= 24 => (u64_at(8), u64_at(16)),
             _ => return None,
         };
+        // NV0005_ALLOC_PARAMETERS has a fixed layout when RM_ALLOC omits
+        // paramsSize. Both allocation headers put the class at byte 12.
+        let bytes = match (self.kind, self.number, bytes) {
+            (b'F', 0x2b, 0) if matches!(u32_at(12), 0x05 | 0x79) => 24,
+            _ => bytes,
+        };
         (address != 0 && bytes != 0)
             .then_some((address as usize, bytes.min(PARAM_LIMIT as u64) as usize))
     }

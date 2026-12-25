@@ -5416,15 +5416,37 @@ fn unmap_external<const R: usize, const C: usize>(
 /// Opening the UVM device charges the handle and private state to the opener.
 #[test]
 fn uvm_open_charges_the_file_state_to_the_openers_memcg() {
-    let handle = include_str!("../../../../kernel-open/nvidia/uvm_device_native.rs");
-    let state = include_str!("../../../../kernel-open/nvidia/uvm_memory_native.rs");
-    assert!(handle.contains("KBox::new(state, GFP_KERNEL_ACCOUNT)"));
-    assert!(handle.contains("nv_rs_uvm_kvzalloc(size)"));
-    assert!(state.contains("KVmalloc::alloc(layout, GFP_KERNEL_ACCOUNT | __GFP_ZERO"));
+    let adapter = include_str!("../../../../kernel-open/nvidia/uvm_device_native.rs");
+    assert!(adapter.contains("KBox::new(state, GFP_KERNEL_ACCOUNT)"));
+    assert!(adapter.contains("let Some(state) = Buffer::uninitialized(size)"));
+    let allocator = adapter
+        .split("fn uninitialized(")
+        .nth(1)
+        .unwrap()
+        .split("impl Drop")
+        .next()
+        .unwrap();
+    assert!(allocator.contains("bindings::GFP_KERNEL_ACCOUNT"));
+    assert!(!allocator.contains("__GFP_ZERO"));
+}
+
+#[test]
+fn uvm_open_fills_the_file_state_before_it_takes_the_node_lock() {
+    let adapter = include_str!("../../../../kernel-open/nvidia/uvm_device_native.rs");
+    let open = adapter
+        .split("fn open(")
+        .nth(1)
+        .unwrap()
+        .split("fn release(")
+        .next()
+        .unwrap();
+    let lock = open.find("RmapiGuard::lock()").unwrap();
+    assert!(open.find("prepare_file(slot)").unwrap() < lock);
+    assert!(lock < open.find("latch_file_version(state)").unwrap());
 }
 
 /// Issue #412: the kernel file holds more than 4,096 external mappings, and still fits the
-/// adapter's 4 MiB `kvzalloc` cap (`uvm_device_native.rs`).
+/// adapter’s 4 MiB allocation cap in uvm_device_native.rs.
 #[test]
 fn the_kernel_file_holds_more_than_4096_external_mappings() {
     assert!(core::mem::size_of::<KernelFile<FILE_RANGES, FILE_CHANNELS>>() <= 4 << 20);

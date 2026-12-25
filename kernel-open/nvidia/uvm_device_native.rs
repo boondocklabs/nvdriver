@@ -101,9 +101,6 @@ unsafe extern "C" {
     ) -> i32;
     fn nv_rs_vram_export_reply(reply: *mut VramReply, delivered: bool);
 
-    fn nv_rs_uvm_file_size() -> usize;
-    fn nv_rs_uvm_file_align() -> usize;
-    fn nv_rs_uvm_file_init(state: *mut c_void) -> i32;
     fn nv_rs_uvm_file_release(state: *mut c_void);
     fn nv_rs_uvm_route_size(command: u32, size: *mut usize) -> i32;
     fn nv_rs_uvm_route_status_offset(command: u32, offset: *mut usize) -> i32;
@@ -192,17 +189,8 @@ impl Drop for RmapiGuard {
 struct Buffer(*mut c_void);
 
 impl Buffer {
-    fn new(size: usize) -> Option<Self> {
-        let ptr = unsafe { nv_rs_uvm_kvzalloc(size) };
-        if ptr.is_null() {
-            None
-        } else {
-            Some(Self(ptr))
-        }
-    }
-
-    fn ioctl_storage(size: usize) -> Option<Self> {
-        // The entire block is copied from userspace before dispatch.
+    // Both callers initialize the entire allocation before using its contents.
+    fn uninitialized(size: usize) -> Option<Self> {
         let data = unsafe {
             bindings::__kvmalloc_node_noprof(
                 size,
@@ -240,21 +228,24 @@ impl Drop for FileRef {
 type Handle = Buffer;
 
 unsafe extern "C" fn open(_: *mut bindings::inode, file: *mut bindings::file) -> c_int {
-    // SAFETY: The size and alignment functions return properties of UVM state.
-    let (size, align) = unsafe { (nv_rs_uvm_file_size(), nv_rs_uvm_file_align()) };
+    use crate::uvm_node::{latch_file_version, prepare_file, UvmFile};
+    let (size, align) = (size_of::<UvmFile>(), core::mem::align_of::<UvmFile>());
     if align > bindings::ARCH_KMALLOC_MINALIGN || size > 4 * 1024 * 1024 {
         return -(bindings::EINVAL as i32);
     }
-    let Some(state) = Buffer::new(size) else {
+    let Some(state) = Buffer::uninitialized(size) else {
         return -(bindings::ENOMEM as i32);
     };
     let Ok(handle) = KBox::new(state, GFP_KERNEL_ACCOUNT) else {
         return -(bindings::ENOMEM as i32);
     };
-    // SAFETY: The buffer matches the required size and alignment.
-    let error = unsafe { nv_rs_uvm_file_init(handle.0.cast()) };
-    if error != 0 {
-        return error;
+    // SAFETY: The private allocation has the size and alignment checked above.
+    let slot = unsafe { &mut *handle.0.cast::<MaybeUninit<UvmFile>>() };
+    let state = prepare_file(slot);
+    {
+        let _rmapi = RmapiGuard::lock();
+        // SAFETY: The RM guard protects the version lookup until it is latched.
+        unsafe { latch_file_version(state) };
     }
     // SAFETY: VFS supplies the newly opened file with exclusive initialization.
     unsafe { (*file).private_data = KBox::into_raw(handle).cast() };
@@ -363,7 +354,7 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
     let data = if size <= size_of::<[u64; INLINE_IOCTL_WORDS]>() {
         inline.as_mut_ptr().cast::<c_void>()
     } else {
-        let Some(buffer) = Buffer::ioctl_storage(size) else {
+        let Some(buffer) = Buffer::uninitialized(size) else {
             return -(bindings::ENOMEM as c_long);
         };
         heap = buffer;
@@ -652,8 +643,6 @@ use crate::uvm_memory_native::nv_rs_uvm_kvfree;
 // Direct same-crate calls to native Rust modules.
 #[cfg(nv_rs_unified)]
 use crate::uvm_dma_native::nv_rs_uvm_dma_lock_init;
-#[cfg(nv_rs_unified)]
-use crate::uvm_memory_native::nv_rs_uvm_kvzalloc;
 
 pub(crate) unsafe fn nv_rs_uvm_vid_area_ending(gpu: u32) {
     let _guard = UvmGuard::lock();
@@ -679,5 +668,4 @@ pub(crate) unsafe fn nv_rs_uvm_copy_from_user(dst: *mut c_void, user: u64, len: 
 unsafe extern "C" {
     fn nv_rs_uvm_kvfree(buffer: *mut c_void);
     fn nv_rs_uvm_dma_lock_init();
-    fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
 }

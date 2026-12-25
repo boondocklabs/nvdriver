@@ -102,6 +102,46 @@ def _make_rm_alloc_48_record(dev: str, cls: int, size: int, status: int) -> dict
 
 
 class IoctlCaptureTests(unittest.TestCase):
+    def test_event_payload_masks_only_opaque_data(self) -> None:
+        masks = replay_diff.load_field_masks()
+        for cls in (0x05, 0x79):
+            stock = dict(kind="alloc", status=0, pout="00" * 24, **{"class": cls})
+            ours = dict(stock, pout="00" * 16 + "ff" * 8)
+            self.assertEqual(replay_diff.compare_step_payload(stock, ours, masks), (16, 16, [], []))
+            ours["pout"] = "00" * 15 + "ff" * 9
+            compared, matched, diffs, volatile = replay_diff.compare_step_payload(stock, ours, masks)
+            self.assertEqual((compared, matched, volatile), (16, 15, []))
+            self.assertEqual([diff["offset"] for diff in diffs], [15])
+
+    def test_capture_implicit_event_params(self) -> None:
+        from native_fixture import run_rust
+
+        source = (ROOT / "tools/ioctl_capture/nv_ioctl_capture.rs").read_text()
+        request = source[source.index("struct Request {"):source.index("fn write_hex(")]
+        run_rust("""
+use std::ffi::c_ulong;
+const TOP_LIMIT: usize = 1024;
+const PARAM_LIMIT: usize = 1 << 16;
+""" + request + """
+fn main() {
+    for size in [32,48] {
+        let req = Request::new((size << 16) | (0x46 << 8) | 0x2b);
+        let mut args = vec![0u8; req.capture_size()];
+        let offset = if size == 32 { 24 } else { 32 };
+        for cls in [0x05u32,0x79,0x80] {
+            args.fill(0);
+            args[12..16].copy_from_slice(&cls.to_le_bytes());
+            assert_eq!(req.nested(&args), None);
+            args[16..24].copy_from_slice(&42u64.to_le_bytes());
+            assert_eq!(req.nested(&args[..offset+3]), None);
+            assert_eq!(req.nested(&args), (cls != 0x80).then_some((42,24)));
+            args[offset..offset+4].copy_from_slice(&4u32.to_le_bytes());
+            assert_eq!(req.nested(&args), Some((42,4)));
+        }
+    }
+}
+""")
+
     def test_multi_gpu_node_kind_and_step_decoding(self) -> None:
         self.assertEqual(replay_diff.node_kind("/dev/nvidiactl"), "ctl")
         self.assertEqual(replay_diff.node_kind("/dev/nvidia0"), "gpu")
@@ -157,6 +197,34 @@ class IoctlCaptureTests(unittest.TestCase):
                 )
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(baseline.read_text()), [])
+
+    def test_baseline_counts_new_and_fixed_occurrences(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            raw = root / "candidate.jsonl"
+            golden = root / "golden.json"
+            baseline = root / "baseline.json"
+            good = _make_rm_control_record("/dev/nvidiactl", 0x20800101, 16, 0)
+            bad = _make_rm_control_record("/dev/nvidiactl", 0x20800101, 16, 0x56)
+            steps = [replay_diff.step_of(good)] * 3
+            golden.write_text(json.dumps({"workloads": {"sample": steps}}))
+            args = ["diff", str(golden), "sample", str(raw), "--baseline", str(baseline)]
+
+            raw.write_text("\n".join(map(json.dumps, [bad, bad, good])))
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(replay_diff.main([*args, "--update-baseline"]), 0)
+            accepted = json.loads(baseline.read_text())
+            self.assertEqual(len(accepted), 2)
+            self.assertEqual(accepted[0], accepted[1])
+
+            for count, report, code in [(3, "new 1, fixed 0", 1), (1, "new 0, fixed 1", 0)]:
+                with self.subTest(count=count):
+                    raw.write_text("\n".join(map(json.dumps, [bad] * count + [good] * (3 - count))))
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        self.assertEqual(replay_diff.main(args), code)
+                    self.assertIn(report, output.getvalue())
+                    self.assertEqual(json.loads(baseline.read_text()), accepted)
 
     def test_capture_uvm_status_uses_selected_abi(self) -> None:
         from native_fixture import run_rust
