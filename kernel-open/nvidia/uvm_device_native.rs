@@ -122,7 +122,6 @@ unsafe extern "C" {
         shared_rw: bool,
         same_mm: bool,
     ) -> i32;
-    fn nv_rs_uvm_file_vma_closed(state: *mut c_void, start: u64);
 
     fn nv_rs_rmapi_node_lock();
     fn nv_rs_rmapi_node_trylock() -> i32;
@@ -510,7 +509,15 @@ unsafe extern "C" fn vma_close(vma: *mut bindings::vm_area_struct) {
         // SAFETY: The VMA close callback retains the file under mmap teardown.
         let start = unsafe { (*vma).__bindgen_anon_1.__bindgen_anon_1.vm_start };
         let _guard = UvmGuard::lock();
-        unsafe { nv_rs_uvm_file_vma_closed((*handle).0.cast(), start as u64) };
+        // exit_mmap runs after the last mm user drops. Keep managed pages
+        // until file release in that case, while channels can still be live.
+        // SAFETY: The VMA retains its mm during the close callback.
+        let mm = unsafe { (*vma).vm_mm };
+        let exiting = unsafe { bindings::atomic_read(&raw const (*mm).__bindgen_anon_1.mm_users) == 0 };
+        // SAFETY: The file handle owns initialized UvmFile storage under UVM_LOCK.
+        unsafe {
+            crate::uvm_node::nv_rs_uvm_file_vma_closed((*handle).0.cast(), start as u64, exiting)
+        };
     }
 }
 
