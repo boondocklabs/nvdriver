@@ -186,6 +186,16 @@ pub mod chip {
             }
         }
 
+        /// The fallback path reached only if signed graphics startup did not run.
+        pub const fn no_compute_log(self) -> Option<&'static core::ffi::CStr> {
+            match self {
+                Self::Gp100 => Some(
+                    c"GP100 fallback runtime: signed graphics firmware is inactive, CUDA context creation may hang or fail",
+                ),
+                _ => None,
+            }
+        }
+
         /// REA-verified 580.178.04 `(acr_hs_bundle, acr_sig_bundle)` pair for Maxwell/Pascal
         /// (`_nv016827rm`/`_nv016823rm` GM20x, `_nv016828rm`/`_nv016825rm` GP100, `_nv016888rm` GP10x),
         /// or `None` on GM107/GM108 which do not support ACR (`_nv016915rm`).
@@ -3017,6 +3027,31 @@ mod tests {
             chip::ChipId::Gm107.missing_firmware_log(),
             chip::ChipId::Gm204.missing_firmware_log()
         );
+    }
+
+    #[test]
+    fn only_gp100_warns_on_unsigned_fallback() {
+        fn has(hay: &[u8], needle: &[u8]) -> bool {
+            hay.windows(needle.len()).any(|window| window == needle)
+        }
+        let msg = chip::ChipId::Gp100
+            .no_compute_log()
+            .expect("GP100 needs the fallback warning")
+            .to_bytes_with_nul();
+        assert_eq!(msg.last().copied(), Some(0));
+        assert_eq!(msg.iter().filter(|&&byte| byte == 0).count(), 1);
+        for needle in [&b"CUDA"[..], b"GP100", b"fallback", b"hang"] {
+            assert!(has(msg, needle), "log does not say {needle:?}");
+        }
+        for id in [
+            chip::ChipId::Gm107,
+            chip::ChipId::Gm200,
+            chip::ChipId::Gp102,
+            chip::ChipId::Gp104,
+            chip::ChipId::Gp107,
+        ] {
+            assert_eq!(id.no_compute_log(), None, "{id:?}");
+        }
     }
 
     struct MockBar0 {

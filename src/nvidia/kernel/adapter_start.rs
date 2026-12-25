@@ -3510,6 +3510,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             };
             crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+            // The signed GP100 runtime returned above. Only this fallback
+            // lacks the graphics firmware needed for compute.
+            #[cfg(nv_rs_unified)]
+            if let Some(message) = profile.id.no_compute_log() {
+                crate::gpu_owner_native::log::legacy_firmware_request_failed(message, -95);
+            }
             let park_err = (!park_legacy_runtime(pci, None, None, None)).then_some(-5);
             let mut restore_err: Option<i32> = None;
             if profile.id.is_pascal() {
