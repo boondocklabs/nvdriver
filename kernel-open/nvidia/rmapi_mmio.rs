@@ -257,10 +257,12 @@ impl Scatter {
         Ok(Self(raw))
     }
 
+    pub(super) fn segments(&self) -> &[Segment] {
+        unsafe { slice::from_raw_parts(self.0.add(1).cast::<Segment>(), (*self.0).count as usize) }
+    }
+
     pub(super) fn physical_at(&self, offset: u64) -> Option<u64> {
-        let segments = unsafe {
-            slice::from_raw_parts(self.0.add(1).cast::<Segment>(), (*self.0).count as usize)
-        };
+        let segments = self.segments();
         let segment = segments.get(segments.partition_point(|segment| segment.end <= offset))?;
         segment.io_phys.checked_add(offset.checked_sub(segment.end - segment.io_bytes)?)
     }

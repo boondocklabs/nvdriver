@@ -33,6 +33,35 @@ const SHARED_RW: bindings::vm_flags_t = flags::SHARED | flags::READ | flags::WRI
 
 const EXPORT_VRAM: u32 = 0x4e52_0001;
 
+static mut UVM_ENABLE_VA_SPACE_MM: i32 = 1;
+#[used(compiler)]
+#[link_section = "__param"]
+static UVM_ENABLE_VA_SPACE_MM_PARAM: KernelParam = KernelParam::new(bindings::kernel_param {
+    name: c"uvm_enable_va_space_mm".as_ptr().cast(),
+    mod_: &raw mut bindings::__this_module,
+    ops: &raw const bindings::param_ops_int,
+    perm: 0o444,
+    level: -1,
+    flags: 0,
+    __bindgen_anon_1: bindings::kernel_param__bindgen_ty_1 {
+        arg: (&raw mut UVM_ENABLE_VA_SPACE_MM).cast(),
+    },
+});
+static mut UVM_DISABLE_HMM: bool = false;
+#[used(compiler)]
+#[link_section = "__param"]
+static UVM_DISABLE_HMM_PARAM: KernelParam = KernelParam::new(bindings::kernel_param {
+    name: c"uvm_disable_hmm".as_ptr().cast(),
+    mod_: &raw mut bindings::__this_module,
+    ops: &raw const bindings::param_ops_bool,
+    perm: 0o444,
+    level: -1,
+    flags: 0,
+    __bindgen_anon_1: bindings::kernel_param__bindgen_ty_1 {
+        arg: (&raw mut UVM_DISABLE_HMM).cast(),
+    },
+});
+
 static mut UVM_SYSFS_COMPAT: bool = true;
 static mut SYSFS_NVIDIA_UVM_LINKED: bool = false;
 #[used(compiler)]
@@ -157,6 +186,22 @@ impl UvmGuard {
     }
 }
 
+// Acquire RM first but let other clients run if a long mmap holds UVM.
+// The final ordered acquisition bounds retries under sustained contention.
+fn with_node(interruptible: bool) -> Result<(UvmGuard, RmapiGuard), i32> {
+    let wait = || if interruptible { UvmGuard::interruptible() } else { Ok(UvmGuard::lock()) };
+    for _ in 0..8 {
+        let rm = RmapiGuard::lock();
+        if let Some(uvm) = UvmGuard::try_lock() {
+            return Ok((uvm, rm));
+        }
+        drop(rm);
+        drop(wait()?);
+    }
+    let rm = RmapiGuard::lock();
+    Ok((wait()?, rm))
+}
+
 impl Drop for UvmGuard {
     fn drop(&mut self) {
         // SAFETY: The guard can only be constructed after acquisition.
@@ -256,8 +301,7 @@ unsafe extern "C" fn release(_: *mut bindings::inode, file: *mut bindings::file)
     if !handle.is_null() {
         // SAFETY: The VFS calls release once after the last file reference.
         let handle = unsafe { KBox::from_raw(handle) };
-        let _rmapi = RmapiGuard::lock();
-        let _uvm = UvmGuard::lock();
+        let _guards = with_node(false).expect("uninterruptible UVM lock");
         unsafe { nv_rs_uvm_file_release(handle.0.cast()) };
     }
     0
@@ -388,8 +432,7 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
     };
 
     let result = {
-        let _rmapi = RmapiGuard::lock();
-        let _uvm = match UvmGuard::interruptible() {
+        let _guards = match with_node(true) {
             Ok(guard) => guard,
             Err(error) => return error as c_long,
         };
@@ -592,6 +635,14 @@ static mut DEVICE: bindings::miscdevice = bindings::miscdevice {
     ..unsafe { MaybeUninit::zeroed().assume_init() }
 };
 
+fn module_config(enable: i32, disable: bool) -> (u32, bool) {
+    let bits = u32::from(cfg!(CONFIG_MMU_NOTIFIER))
+        | (u32::from(cfg!(all(CONFIG_HMM_MIRROR, CONFIG_DEVICE_PRIVATE, nv_rs_migrate_device_range))) << 1)
+        | (u32::from(enable != 0) << 2)
+        | (u32::from(disable) << 3);
+    (bits, enable != 1 || disable)
+}
+
 /// Initialize the UVM lock and publish the character device.
 /// # Safety
 /// Module initialization must call this once before workers or file operations.
@@ -604,6 +655,12 @@ pub unsafe extern "C" fn nv_rs_uvm_node_init() -> i32 {
             static_lock_class!().as_ptr(),
         );
         nv_rs_uvm_dma_lock_init();
+        // Read-only module parameters. HMM capabilities remain gated by the core.
+        let (bits, changed) = module_config(UVM_ENABLE_VA_SPACE_MM, UVM_DISABLE_HMM);
+        crate::uvm_node::nv_rs_uvm_set_module_config(bits);
+        if changed {
+            bindings::_printk(c"\x015nvidia_rs: UVM mm switches accepted, HMM is not yet active\n".as_ptr().cast());
+        }
         workers::init();
         #[cfg(nv_rs_unified)]
         { DEVICE.mode = crate::gpu_owner_native::params::initial_mode(); }

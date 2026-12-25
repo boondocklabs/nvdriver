@@ -39,8 +39,7 @@ unsafe extern "C" fn drain_deferred(_: *mut bindings::work_struct) {
 }
 
 fn drain_deferred_frees() -> bool {
-    let _rmapi = RmapiGuard::lock();
-    let _uvm = UvmGuard::lock();
+    let _guards = super::with_node(false).expect("uninterruptible UVM lock");
     unsafe { crate::uvm_node::drain_deferred_frees() }
 }
 

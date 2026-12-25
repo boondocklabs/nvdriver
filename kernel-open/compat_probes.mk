@@ -18,6 +18,7 @@ NV_RS_MM_HEADERS := $(srctree)/include/linux/mm.h $(srctree)/include/linux/mm_ty
 # the actual call signature and availability; otherwise keep scalar mmap.
 ifeq ($(shell grep -qs 'int vm_insert_pages' $(NV_RS_MM_HEADERS) && grep -qsw 'vm_insert_pages' $(objtree)/Module.symvers && echo y),y)
 ccflags-y += -DNV_RS_HAVE_VM_INSERT_PAGES
+RUSTFLAGS_nvidia/driver_native.o += --cfg nv_rs_vm_insert_pages
 endif
 ifeq ($(shell grep -qs 'vm_flags_set' $(NV_RS_MM_HEADERS) && echo y),y)
 ccflags-y += -DNV_RS_HAVE_VM_FLAGS_SET
@@ -27,6 +28,11 @@ ccflags-y += -DNV_RS_HAVE_VMA_FLAGS_SET_WORD
 endif
 ifeq ($(shell grep -qs 'vma_start_write' $(NV_RS_MM_HEADERS) && echo y),y)
 ccflags-y += -DNV_RS_HAVE_VMA_START_WRITE
+endif
+# migrate_device_range() (6.1): part of stock UVM's UVM_IS_CONFIG_HMM() (conftest NV_MIGRATE_DEVICE_RANGE_PRESENT)
+ifeq ($(shell grep -qs 'migrate_device_range' $(srctree)/include/linux/migrate.h && echo y),y)
+ccflags-y += -DNV_RS_HAVE_MIGRATE_DEVICE_RANGE
+RUSTFLAGS_nvidia/driver_native.o += --cfg nv_rs_migrate_device_range
 endif
 # pin_user_pages() lost its `vmas` argument in 6.5 (stock conftest: NV_PIN_USER_PAGES_HAS_ARGS_VMAS)
 ifeq ($(shell grep -A2 'long pin_user_pages.unsigned long start' $(srctree)/include/linux/mm.h 2>/dev/null | grep -q 'vm_area_struct' && echo y),y)

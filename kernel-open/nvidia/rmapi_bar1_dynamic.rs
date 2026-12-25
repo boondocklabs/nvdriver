@@ -32,6 +32,36 @@ struct Mapping {
     revoked: bool,
     vmas: usize,
     scatter: Scatter,
+    wc_registered: bool,
+}
+
+impl Mapping {
+    // Fault-inserted PFNs inherit the registered memory type on x86.
+    // A refusal leaves the entire mapping usable with the default type.
+    #[cfg(target_arch = "x86_64")]
+    fn register_wc(&mut self) {
+        let segments = self.scatter.segments();
+        for (index, segment) in segments.iter().enumerate() {
+            if unsafe { b::arch_io_reserve_memtype_wc(segment.io_phys, segment.io_bytes) } != 0 {
+                for prior in segments[..index].iter().rev() {
+                    unsafe { b::arch_io_free_memtype_wc(prior.io_phys, prior.io_bytes) };
+                }
+                return;
+            }
+        }
+        self.wc_registered = true;
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        #[cfg(target_arch = "x86_64")]
+        if self.wc_registered {
+            for segment in self.scatter.segments() {
+                unsafe { b::arch_io_free_memtype_wc(segment.io_phys, segment.io_bytes) };
+            }
+        }
+    }
 }
 
 struct Registry {
@@ -154,7 +184,7 @@ pub(super) unsafe fn register(
     let (file, minor, generation) = unsafe { ((*context).file, (*context).gpu as u32, (*context).generation) };
     let mut entry = KBox::new(Mapping {
         next: ptr::null_mut(), file, minor, generation, gpu, cookie,
-        pgoff: 0, bytes, read_only, revoked: false, vmas: 0, scatter,
+        pgoff: 0, bytes, read_only, revoked: false, vmas: 0, scatter, wc_registered: false,
     }, GFP_KERNEL).map_err(|_| NO_MEMORY)?;
     let mut registry = MAPPINGS.lock();
     if !admitted(minor, generation) {
@@ -166,6 +196,8 @@ pub(super) unsafe fn register(
     let next = registry.next_pgoff.checked_add(bytes / PAGE_SIZE)
         .filter(|pgoff| *pgoff <= (i64::MAX as u64) >> PAGE_SHIFT)
         .ok_or(NO_MEMORY)?;
+    #[cfg(target_arch = "x86_64")]
+    entry.register_wc();
     entry.pgoff = registry.next_pgoff;
     entry.next = registry.head;
     registry.head = KBox::into_raw(entry);

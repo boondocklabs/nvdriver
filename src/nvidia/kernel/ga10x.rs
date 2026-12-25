@@ -58,6 +58,7 @@ unsafe extern "C" {
         root: *mut u32,
         gpu_ctrl_status: *mut u32,
         root_ctrl_status: *mut u32,
+        irq: *mut u32,
     );
     fn nv_rs_runtime_park(pci: *mut c_void) -> i32;
     fn nv_rs_rm_api_lock();
@@ -2350,6 +2351,7 @@ impl Ga10xGpu {
         #[cfg(not(nv_rs_unified))]
         {
             let (mut gpu, mut root, mut gpu_ctrl_status, mut root_ctrl_status) = (0u32, 0u32, 0u32, 0u32);
+            let mut irq = 0;
             unsafe {
                 standalone_link_caps(
                     pci,
@@ -2357,6 +2359,7 @@ impl Ga10xGpu {
                     &mut root,
                     &mut gpu_ctrl_status,
                     &mut root_ctrl_status,
+                    &mut irq,
                 )
             };
             nv_rs_core::gpu::cpu_rm_info::LinkCaps {
@@ -2364,6 +2367,7 @@ impl Ga10xGpu {
                 root,
                 gpu_ctrl_status,
                 root_ctrl_status,
+                irq,
             }
         }
     }

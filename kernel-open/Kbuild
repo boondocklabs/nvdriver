@@ -101,6 +101,8 @@ RUSTFLAGS_nvidia/driver_native.o += --check-cfg='cfg(CONFIG_HWMON, CONFIG_COMMON
 RUSTFLAGS_nvidia/driver_native.o += $(shell python3 $(src)/../tools/timer-timeout-build-product.py) --check-cfg='cfg(nv_rs_build_product_resolved, nv_rs_vgx_dom0, nv_rs_vgx_kvm, nv_rs_vgx_device_vm)'
 RUSTFLAGS_nvidia/driver_native.o += -Cllvm-args=-max-store-memcpy=1024 -Cllvm-args=-max-store-memset=1024 -Cllvm-args=-disable-memcpy-idiom
 
+RUSTFLAGS_nvidia/driver_native.o += --check-cfg='cfg(nv_rs_migrate_device_range, nv_rs_vm_insert_pages, CONFIG_MMU_NOTIFIER, CONFIG_HMM_MIRROR, CONFIG_DEVICE_PRIVATE)'
+
 NV_RS_UNIFIED_STAMP := $(src)/../target/unified-crate/stamp
 NV_RS_UNIFIED_INPUTS := $(shell find $(src)/../src/nvidia/src $(src)/../src/nvidia/kernel $(src)/../src/common/abi/src -type f) $(shell find $(src)/nvidia -name '*.rs' -type f)
 $(NV_RS_UNIFIED_STAMP): $(src)/../tools/generate_unified_crate.py $(NV_RS_UNIFIED_INPUTS)

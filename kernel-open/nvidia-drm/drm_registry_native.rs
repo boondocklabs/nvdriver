@@ -310,30 +310,49 @@ unsafe extern "C" fn gpu_remove(gpu: u32) {
     }
 }
 
-unsafe extern "C" fn gpu_suspend(gpu: u32) {
+// Modesetting may wait for vblank, whose callback also takes DEVICES.
+fn modeset_device(gpu: u32) -> Option<DeviceReference> {
     let registry = DEVICES.lock();
     let device = registry.find(gpu);
-    if !device.is_null() && nv_rs_drm_modeset_enabled() {
-        unsafe { d::drm_kms_helper_poll_disable((*device).dev) };
+    if device.is_null() || !nv_rs_drm_modeset_enabled() {
+        return None;
+    }
+    // SAFETY: Publication under DEVICES holds the original DRM reference.
+    unsafe {
+        let dev = (*device).dev;
+        if dev.is_null() { return None; }
+        b::drm_dev_get(dev);
+        Some(DeviceReference(dev))
     }
 }
 
-unsafe extern "C" fn gpu_resume(gpu: u32) {
-    let registry = DEVICES.lock();
-    let device = registry.find(gpu);
-    if !device.is_null() && nv_rs_drm_modeset_enabled() {
-        unsafe {
-            d::drm_kms_helper_poll_enable((*device).dev);
-            d::drm_kms_helper_hotplug_event((*device).dev);
+fn send_hotplug(dev: &DeviceReference) {
+    let mut index = 0;
+    // SAFETY: Unplug waits for every successful enter to exit.
+    unsafe {
+        if b::drm_dev_enter(dev.0, &mut index) {
+            d::drm_kms_helper_hotplug_event(dev.0);
+            b::drm_dev_exit(index);
         }
     }
 }
 
+unsafe extern "C" fn gpu_suspend(gpu: u32) {
+    if let Some(dev) = modeset_device(gpu) {
+        unsafe { d::drm_kms_helper_poll_disable(dev.0) };
+    }
+}
+
+unsafe extern "C" fn gpu_resume(gpu: u32) {
+    if let Some(dev) = modeset_device(gpu) {
+        unsafe { d::drm_kms_helper_poll_enable(dev.0) };
+        send_hotplug(&dev);
+    }
+}
+
 unsafe extern "C" fn hotplug(gpu: u32, _mask: u32) {
-    let registry = DEVICES.lock();
-    let device = registry.find(gpu);
-    if !device.is_null() && nv_rs_drm_modeset_enabled() {
-        unsafe { d::drm_kms_helper_hotplug_event((*device).dev) };
+    if let Some(dev) = modeset_device(gpu) {
+        send_hotplug(&dev);
     }
 }
 

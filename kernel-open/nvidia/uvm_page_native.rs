@@ -208,11 +208,81 @@ pub(crate) unsafe extern "C" fn nv_rs_uvm_free_pt_page(cpu: *mut c_void) {
     }
 }
 
+// Set the dirty bit only on writable x86 PTEs, never on a shadow stack.
+unsafe fn preset_dirty(vma: *mut bindings::vm_area_struct) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let prot = &raw mut (*vma).vm_page_prot.pgprot;
+        let old = prot.read_volatile();
+        if (*vma).__bindgen_anon_2.vm_flags & 2 != 0 && old & 2 != 0 && old & 64 == 0 {
+            prot.write_volatile(old | 64);
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = vma;
+}
+
+/// Every published page remains owned by the caller, even after partial insertion.
+#[inline(never)]
+#[no_mangle]
+pub(crate) unsafe extern "C" fn nv_rs_uvm_alloc_insert_pages(
+    raw: *mut c_void, addr: u64, out: *mut *mut c_void, count: u32,
+) -> i32 {
+    let vma = raw.cast::<bindings::vm_area_struct>();
+    if vma.is_null() || out.is_null() || !(1..=64).contains(&count) {
+        return -(bindings::EINVAL as i32);
+    }
+    let mut pages = [ptr::null_mut(); 64];
+    // SAFETY: mmap owns the VMA and count slots of the caller's zeroed array.
+    unsafe {
+        let range = &(*vma).__bindgen_anon_1.__bindgen_anon_1;
+        let blocks = range.vm_end - range.vm_start > 8 << 20;
+        let mut done = 0usize;
+        while done < count as usize {
+            let mut order = if blocks { (count as usize - done).ilog2() } else { 0 };
+            let flags = bindings::GFP_KERNEL_ACCOUNT | bindings::__GFP_ZERO;
+            let head = loop {
+                let mask = if order == 0 { flags } else {
+                    (flags & !(1 << bindings::___GFP_DIRECT_RECLAIM_BIT)) | bindings::__GFP_NOWARN
+                };
+                let page = bindings::alloc_pages(mask, order);
+                if !page.is_null() {
+                    if order != 0 { bindings::split_page(page, order); }
+                    break page;
+                }
+                if order == 0 { return -(bindings::ENOMEM as i32); }
+                order -= 1;
+            };
+            for i in 0..(1usize << order) {
+                let page = head.add(i);
+                pages[done] = page;
+                out.add(done).write(page_layout::direct_address(page));
+                done += 1;
+            }
+        }
+        preset_dirty(vma);
+        #[cfg(nv_rs_vm_insert_pages)]
+        {
+            let mut remaining = count as _;
+            let rc = bindings::vm_insert_pages(vma, addr as _, pages.as_mut_ptr(), &mut remaining);
+            if rc != 0 { return rc; }
+            if remaining != 0 { return -(bindings::EAGAIN as i32); }
+        }
+        #[cfg(not(nv_rs_vm_insert_pages))]
+        for (i, page) in pages[..done].iter().enumerate() {
+            let rc = bindings::vm_insert_page(vma, addr as usize + i * PAGE_SIZE, *page);
+            if rc != 0 { return rc; }
+        }
+    }
+    0
+}
+
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_uvm_insert_page(vma: *mut c_void, addr: u64, cpu: *mut c_void) -> i32 {
     if vma.is_null() || cpu.is_null() {
         return -(bindings::EINVAL as i32);
     }
+    unsafe { preset_dirty(vma.cast()) };
     unsafe { bindings::vm_insert_page(vma.cast(), addr as _, direct_page(cpu)) }
 }
 
