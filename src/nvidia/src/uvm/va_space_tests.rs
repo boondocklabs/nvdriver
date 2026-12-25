@@ -5707,7 +5707,10 @@ fn unmap_external<const R: usize, const C: usize>(
 #[test]
 fn uvm_open_charges_the_file_state_to_the_openers_memcg() {
     let adapter = include_str!("../../../../kernel-open/nvidia/uvm_device_native.rs");
-    assert!(adapter.contains("KBox::new(state, GFP_KERNEL_ACCOUNT)"));
+    let handle = adapter.split_once("KBox::new(Handle {").unwrap().1;
+    let (fields, allocation) = handle.split_once('}').unwrap();
+    assert!(fields.split(',').any(|field| field.trim() == "state"));
+    assert!(allocation.trim_start().starts_with(", GFP_KERNEL_ACCOUNT)"));
     assert!(adapter.contains("let Some(state) = Buffer::uninitialized(size)"));
     let allocator = adapter
         .split("fn uninitialized(")

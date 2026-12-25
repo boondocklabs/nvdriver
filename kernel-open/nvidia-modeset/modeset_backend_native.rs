@@ -782,7 +782,13 @@ unsafe extern "C" fn commit_head(raw: *mut KmsDevice, commit: *const Commit) -> 
     if let Some(window) = wait {
         drop(_guard);
         if !window.complete() {
-            return super::EBUSY;
+            return -(bindings::ETIMEDOUT as i32);
+        }
+        if window.armed.is_some() {
+            let _guard = Guard::lock(Opaque::cast_into(&raw const KMS_LOCK));
+            // SAFETY: The head was validated above and KMS_LOCK is held again.
+            let head = unsafe { &mut (*device.heads.get())[config.head as usize] };
+            window.confirm(&mut head.pending_off);
         }
     }
     unsafe {

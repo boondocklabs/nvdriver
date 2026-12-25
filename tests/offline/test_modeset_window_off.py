@@ -33,10 +33,18 @@ fn main() {
         assert!(!wait(0,Some(addr)));
         assert!(wait(1,None));
         assert_eq!(bindings::WAITS.load(Relaxed),0);
-        assert!(!wait(1,Some(addr)));
+        let mut pending = Some(1);
+        let retry = WindowWait { control, put: 1, armed: Some(addr) };
+        if retry.complete() { retry.confirm(&mut pending); }
+        assert_eq!(pending, Some(1));
         assert_eq!(bindings::WAITS.swap(0,Relaxed),500);
         regs[addr as usize / 4] = 0;
-        assert!(wait(1,Some(addr)));
+        assert!(retry.complete());
+        retry.confirm(&mut pending);
+        assert_eq!(pending,None);
+        pending = Some(2);
+        retry.confirm(&mut pending);
+        assert_eq!(pending,Some(2));
     }
 }
 """)

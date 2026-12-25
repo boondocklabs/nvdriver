@@ -150,6 +150,7 @@ struct HeadState {
     dp_link: bool,
     // Last submitted window update. Disabling the head alone does not alter it.
     window_off: bool,
+    pending_off: Option<u32>,
     cursor: CursorState,
 }
 
@@ -393,7 +394,14 @@ struct WindowWait {
 }
 
 impl WindowWait {
-    fn complete(self) -> bool {
+    fn confirm(&self, pending: &mut Option<u32>) {
+        // The lock was released during the wait. A newer update wins.
+        if self.armed.is_some() && *pending == Some(self.put) {
+            *pending = None;
+        }
+    }
+
+    fn complete(&self) -> bool {
         if !wait_idle(self.control, self.put) {
             return false;
         }
@@ -754,7 +762,7 @@ fn kms_hw_commit_head_native(
         if state.display != 0 && !state.dp_link {
             kms_set_monitor_power_native(display.h_client, state.display, false);
         }
-        *state = HeadState { window_off: state.window_off, ..HeadState::default() };
+        *state = HeadState { window_off: state.window_off, pending_off: state.pending_off, ..HeadState::default() };
         return Ok(None);
     }
 
@@ -858,6 +866,7 @@ fn kms_hw_commit_head_native(
             deep_color,
             dp_link: matches!(commit.connector_type, DP | EDP),
             window_off: state.window_off,
+            pending_off: state.pending_off,
             cursor: cursor_state,
         };
     } else if state.cursor != cursor_state {
@@ -895,9 +904,15 @@ fn kms_hw_commit_head_native(
             Some(offset)
         };
         state.window_off = armed.is_some();
+        state.pending_off = armed.map(|_| *stream.put);
         if state.window_off || commit.tearing != 0 {
             wait = Some(WindowWait { control: stream.control, put: *stream.put, armed });
         }
+    } else if let Some(put) = state.pending_off {
+        // Retry the latch wait without re-emitting the window-off methods.
+        let stream = self::window_stream(display, index).ok_or(EBUSY)?;
+        let (_, offset) = window_off_methods(display.caps.window_channel_class);
+        wait = Some(WindowWait { control: stream.control, put, armed: Some(offset) });
     }
 
     if !commit.cursor_mem.is_null() {
