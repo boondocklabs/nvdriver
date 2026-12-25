@@ -5579,13 +5579,18 @@ mod r620_table {
 /// ([`ModuleConfig::from_bits`]); 0 until then.
 static MODULE_CONFIG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// The HMM steps of `reports/hmm-rea/README.md` §6 this kernel side implements. Neither H2 (the VA
-/// space's mm) nor H3 (GPU faults on pageable addresses) is here yet, so every VA space keeps the
-/// 580.178.04 behaviour (`UVM_PAGEABLE_MEM_ACCESS` 0, `UVM_MM_INITIALIZE` `NV_WARN_NOTHING_TO_DO`)
-/// whatever the profile and kernel would give stock; each step switches its half on here. Until then the stock
-/// switches `uvm_enable_va_space_mm` and `uvm_disable_hmm` are accepted (a modprobe.d line written for stock loads)
-/// and have no effect, which `uvm_node.c` reports for a non-default value.
-const HMM_SUPPORT: HmmSupport = HmmSupport::NONE;
+/// The HMM steps of `reports/hmm-rea/README.md` §6 this kernel side implements. H2 is here: a VA space
+/// of a 6xx profile on a kernel with MMU notifiers takes a reference on its mm at `UVM_INITIALIZE`,
+/// `UVM_MM_INITIALIZE` binds it (`NV_OK` as stock, not `NV_WARN_NOTHING_TO_DO`), and closing that file
+/// shuts the VA space down ([`file_mm_shutdown`], `uvm_node.c`). H3 (GPU faults on pageable
+/// addresses) is not, so `UVM_PAGEABLE_MEM_ACCESS` stays 0 whatever the profile and kernel would give
+/// stock. Of the stock switches (parameters of nvidia_rs, set as `options nvidia_rs`; an `options nvidia_uvm` line
+/// does not reach them), `uvm_enable_va_space_mm` now counts; `uvm_disable_hmm` has no effect until H3, which
+/// `uvm_node.c` reports for a non-default value.
+const HMM_SUPPORT: HmmSupport = HmmSupport {
+    va_space_mm: true,
+    pageable_faults: false,
+};
 
 /// Called once by `nv_rs_uvm_node_init` before the device node exists: the `ModuleConfig` bits.
 #[unsafe(no_mangle)]
@@ -5593,13 +5598,17 @@ pub extern "C" fn nv_rs_uvm_set_module_config(bits: u32) {
     MODULE_CONFIG.store(bits, core::sync::atomic::Ordering::Release);
 }
 
-/// The environment of every UVM request: what the stock module of the active release has on this
-/// kernel with these parameters ([`Environment::stock`]; 580.178.04 without a driver profile),
-/// limited to [`HMM_SUPPORT`].
-fn environment() -> Environment {
+/// The environment of a UVM request on `file`: what the stock module of the release this file's
+/// process expects has on this kernel with these parameters ([`Environment::stock`]). The release
+/// is open-module when a 6xx driver profile is active, or when the process negotiated RM major
+/// >= 610 ([`KernelFile::open_module`]; stock 610+ ships the open nvidia-uvm with HMM) - the
+/// latter covers Turing's 580 GSP-RM path with 610 userspace. No major negotiated yet: 580.178.04
+/// (proprietary) behaviour. Limited to [`HMM_SUPPORT`].
+fn environment(file: &UvmFile) -> Environment {
+    let open = nv_rs_core::profile::active().is_some() || file.open_module();
     let config = ModuleConfig::from_bits(
         MODULE_CONFIG.load(core::sync::atomic::Ordering::Acquire),
-        nv_rs_core::profile::active().is_some(),
+        open,
     );
     Environment::stock(config).limited_to(HMM_SUPPORT)
 }
@@ -5752,6 +5761,9 @@ pub unsafe extern "C" fn nv_rs_uvm_route_size(command: u32, size: *mut usize) ->
     }
 }
 
+/// `mm_live` (`UVM_MM_INITIALIZE` only): the Linux adapter took a user reference (`mmget_not_zero`) on the
+/// mm `UVM_INITIALIZE` grabbed for `mm_other`'s VA space.
+///
 /// # Safety
 /// `file` was initialized; `block` holds `length` bytes; `mm_other` is either null or
 /// another initialized `UvmFile` distinct from `file`. `diagnostic` is writable.
@@ -5763,6 +5775,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
     length: usize,
     mm_same: bool,
     mm_other: *mut UvmFile,
+    mm_live: bool,
     diagnostic: *mut ExternalMapDiagnostic,
     rm_lock_held: bool,
 ) -> i32 {
@@ -5783,14 +5796,18 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         };
         let mut backend = KernelUvmBackend::default();
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
+        let target_environment = other.as_deref().map(environment);
         let rc = with_rmapi_lock(|| {
+            let env = environment(&*file);
             match (&mut *file).ioctl(
-                &environment(),
+                &env,
                 &mut backend,
                 command,
                 slice,
                 mm_same,
                 other,
+                target_environment.as_ref(),
+                mm_live,
             ) {
                 Ok(rc) => rc,
                 Err(_) => EOPNOTSUPP,
@@ -5990,7 +6007,8 @@ pub unsafe extern "C" fn nv_rs_uvm_file_mmap(
             shared_rw,
             same_mm,
         };
-        let rc = match (&mut *file).mmap(&environment(), &mut backend, &desc) {
+        let env = environment(&*file);
+        let rc = match (&mut *file).mmap(&env, &mut backend, &desc) {
             Ok(rc) => rc,
             Err(_) => EOPNOTSUPP,
         };
@@ -6012,6 +6030,47 @@ pub unsafe extern "C" fn nv_rs_uvm_file_vma_closed(file: *mut UvmFile, start: u6
         let mut backend = KernelUvmBackend::default();
         (&mut *file).vma_closed(&mut backend, start, exiting);
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
+    }
+}
+
+/// Whether `file` is a VA space with an mm association (`uvm_va_space_mm_enabled`): after a
+/// successful `UVM_INITIALIZE` the Linux adapter takes a reference on the caller's mm for it (`mmgrab`,
+/// `uvm_va_space_mm_register`).
+///
+/// # Safety
+/// `file` was initialized; the caller holds the UVM lock.
+pub(crate) unsafe fn file_mm_enabled(file: *mut UvmFile) -> bool {
+    unsafe { valid(file) && (&*file).mm_enabled(&environment(&*file)) }
+}
+
+/// Whether `file` became the holder of another file's mm (`UVM_FD_MM`) in `UVM_MM_INITIALIZE`.
+///
+/// # Safety
+/// `file` was initialized; the caller holds the UVM lock.
+pub(crate) unsafe fn file_is_mm(file: *mut UvmFile) -> bool {
+    unsafe { valid(file) && (&*file).is_mm() }
+}
+
+/// The mm file bound to `file`'s VA space is closing (`uvm_release_mm` -> `uvm_va_space_mm_unregister` ->
+/// `uvm_va_space_mm_shutdown`): its channels are stopped and detached, no further GPU or channel is
+/// registered, and the mm is released. The Linux adapter then drops its references on the mm.
+///
+/// # Safety
+/// `file` was initialized; the caller holds the RM API node lock and the UVM lock.
+pub(crate) unsafe fn file_mm_shutdown(file: *mut UvmFile) {
+    unsafe {
+        if !valid(file) {
+            return;
+        }
+        // the release path holds the RM API node's lock and then nv_rs_uvm_lock (uvm_node.c), as for
+        // nv_rs_uvm_file_release: the channels it stops are RM objects
+        with_rmapi_lock(|| {
+            drain_deferred_tlb_and_frees(true);
+            *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
+            let mut backend = KernelUvmBackend::default();
+            let _ = (&mut *file).mm_shutdown(&mut backend);
+            *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
+        });
     }
 }
 
@@ -6319,22 +6378,57 @@ fn retire_page_trees(
 mod tests {
     use super::*;
 
-    /// HMM H1 end to end: whatever `uvm_node.c` reports (every ModuleConfig bit, `nv_rs_uvm_set_module_config`) and
-    /// whether a driver profile is active, [`environment`] keeps the 580.178.04 behaviour (no VA-space mm, no pageable
-    /// access) while no HMM step is implemented, and is exactly the stock mapping limited to that.
+    /// HMM end to end: whatever `uvm_node.c` reports (every ModuleConfig bit, `nv_rs_uvm_set_module_config`) and
+    /// whether a driver profile is active, [`environment`] is the stock mapping limited to the implemented steps: since
+    /// H2 the VA space's mm follows the open module (profile, MMU notifiers, `uvm_enable_va_space_mm`), and pageable
+    /// access stays off until H3.
     #[test]
-    fn environment_keeps_the_580_behaviour_while_no_hmm_step_is_implemented() {
+    fn environment_follows_the_stock_mapping_limited_to_the_implemented_steps() {
+        let file = UvmFile::new();
         for profile in [None, Some(0)] {
             nv_rs_core::profile::select(profile);
             for bits in 0..16 {
                 nv_rs_uvm_set_module_config(bits);
-                let env = environment();
-                assert!(!env.va_space_mm && !env.pageable_memory, "profile {profile:?} bits {bits:#x}");
-                let config = ModuleConfig::from_bits(bits, nv_rs_core::profile::active().is_some());
-                assert_eq!(env, Environment::stock(config).limited_to(HmmSupport::NONE));
+                let env = environment(&file);
+                let open = nv_rs_core::profile::active().is_some() || file.open_module();
+                let config = ModuleConfig::from_bits(bits, open);
+                assert_eq!(env, Environment::stock(config).limited_to(HMM_SUPPORT), "bits {bits:#x}");
+                let mm = open
+                    && bits & ModuleConfig::MMU_NOTIFIERS != 0
+                    && bits & ModuleConfig::ENABLE_VA_SPACE_MM != 0;
+                assert_eq!(env.va_space_mm, mm, "profile {profile:?} bits {bits:#x}");
+                assert!(!env.pageable_memory, "profile {profile:?} bits {bits:#x}");
             }
         }
         nv_rs_core::profile::select(None);
+        nv_rs_uvm_set_module_config(0);
+    }
+
+    /// A process that negotiated RM major >= 610 latches `INIT_FLAGS_MASK_R610` and expects the
+    /// open module's UVM (stock 610+ ships it with HMM), even under the 580 GSP-RM profile.
+    #[test]
+    fn environment_is_open_module_for_rm610_userspace_without_a_profile() {
+        nv_rs_core::profile::select(None);
+        nv_rs_uvm_set_module_config(0xf);
+        for (major, open) in [
+            (None, false),
+            (Some(580), false),
+            (Some(595), false),
+            (Some(610), true),
+            (Some(615), true),
+            (Some(620), true),
+        ] {
+            let mut file = UvmFile::new();
+            file.latch_init_flags_mask(major);
+            assert_eq!(file.open_module(), open, "major {major:?}");
+            let config = ModuleConfig::from_bits(0xf, open);
+            assert_eq!(
+                environment(&file),
+                Environment::stock(config).limited_to(HMM_SUPPORT),
+                "major {major:?}"
+            );
+            assert_eq!(environment(&file).va_space_mm, open, "major {major:?}");
+        }
         nv_rs_uvm_set_module_config(0);
     }
 

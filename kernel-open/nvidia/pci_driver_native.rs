@@ -337,6 +337,11 @@ fn probe_device(dev: &Device) -> Result<(), i32> {
 }
 
 unsafe extern "C" fn probe(pdev: *mut bindings::pci_dev, _: *const bindings::pci_device_id) -> i32 {
+    // The GPU identifier omits the function, so a VF could alias its PF.
+    // SAFETY: PCI core holds pdev alive throughout probe.
+    if unsafe { (*pdev).is_virtfn() != 0 } {
+        return -(bindings::ENODEV as i32);
+    }
     probe_device(&Device(pdev)).err().unwrap_or(0)
 }
 

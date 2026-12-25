@@ -11,7 +11,8 @@ use kernel::{
     alloc::{flags::GFP_KERNEL_ACCOUNT, KBox},
     bindings,
     ffi::{c_int, c_long, c_uint, c_ulong},
-    mm::virt::{flags, VmaNew},
+    mm::{virt::{flags, VmaNew}, Mm, MmWithUser},
+    sync::aref::ARef,
     module_param::KernelParam,
     static_lock_class,
     types::Opaque,
@@ -27,6 +28,7 @@ struct ExternalMapDiagnostic {
     mapped_bytes: u64,
 }
 
+const INITIALIZE: u32 = 0x30000001;
 const MM_INITIALIZE: u32 = 0x4b;
 const INLINE_IOCTL_WORDS: usize = 8;
 const SHARED_RW: bindings::vm_flags_t = flags::SHARED | flags::READ | flags::WRITE;
@@ -140,7 +142,9 @@ unsafe extern "C" {
         size: usize,
         mm_same: bool,
         mm_other: *mut c_void,
+        mm_live: bool,
         diagnostic: *mut ExternalMapDiagnostic,
+        rm_lock_held: bool,
     ) -> i32;
     fn nv_rs_uvm_file_mmap(
         state: *mut c_void,
@@ -269,7 +273,13 @@ impl Drop for FileRef {
     }
 }
 
-type Handle = Buffer;
+// The UVM lock serializes changes to the association. A bound mm file
+// keeps its VA file alive until shutdown, even if the original fd closes.
+struct Handle {
+    state: Buffer,
+    mm: Option<ARef<Mm>>,
+    bound: Option<(ARef<MmWithUser>, FileRef)>,
+}
 
 unsafe extern "C" fn open(_: *mut bindings::inode, file: *mut bindings::file) -> c_int {
     use crate::uvm_node::{latch_file_version, prepare_file, UvmFile};
@@ -280,11 +290,11 @@ unsafe extern "C" fn open(_: *mut bindings::inode, file: *mut bindings::file) ->
     let Some(state) = Buffer::uninitialized(size) else {
         return -(bindings::ENOMEM as i32);
     };
-    let Ok(handle) = KBox::new(state, GFP_KERNEL_ACCOUNT) else {
+    let Ok(handle) = KBox::new(Handle { state, mm: None, bound: None }, GFP_KERNEL_ACCOUNT) else {
         return -(bindings::ENOMEM as i32);
     };
     // SAFETY: The private allocation has the size and alignment checked above.
-    let slot = unsafe { &mut *handle.0.cast::<MaybeUninit<UvmFile>>() };
+    let slot = unsafe { &mut *handle.state.0.cast::<MaybeUninit<UvmFile>>() };
     let state = prepare_file(slot);
     {
         let _rmapi = RmapiGuard::lock();
@@ -300,9 +310,27 @@ unsafe extern "C" fn release(_: *mut bindings::inode, file: *mut bindings::file)
     let handle = unsafe { (*file).private_data.cast::<Handle>() };
     if !handle.is_null() {
         // SAFETY: The VFS calls release once after the last file reference.
-        let handle = unsafe { KBox::from_raw(handle) };
-        let _guards = with_node(false).expect("uninterruptible UVM lock");
-        unsafe { nv_rs_uvm_file_release(handle.0.cast()) };
+        let mut handle = unsafe { KBox::from_raw(handle) };
+        let bound = handle.bound.take();
+        let mm = {
+            let _guards = with_node(false).expect("uninterruptible UVM lock");
+            // SAFETY: A bound file holds a reference to the original UVM file.
+            unsafe {
+                let mm = if let Some((_, target)) = &bound {
+                    let va = (*target.0).private_data.cast::<Handle>();
+                    crate::uvm_node::file_mm_shutdown((*va).state.0.cast());
+                    (*va).mm.take()
+                } else {
+                    handle.mm.take()
+                };
+                nv_rs_uvm_file_release(handle.state.0.cast());
+                mm
+            }
+        };
+        // mmput can close VMAs and re-enter UVM. Drop mm_count, mm_users,
+        // then the VA file outside both locks.
+        drop(mm);
+        drop(bound);
     }
     0
 }
@@ -332,7 +360,7 @@ fn export_vram(handle: *mut Handle, arg: c_ulong) -> c_long {
             };
             unsafe {
                 nv_rs_uvm_file_external_object(
-                    (*handle).0.cast(),
+                    (*handle).state.0.cast(),
                     request.va,
                     request.size,
                     &mut client,
@@ -411,8 +439,8 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
     }
 
     let mut mm_same = false;
-    let mut mm_other = ptr::null_mut();
-    let target = if command == MM_INITIALIZE && size >= size_of::<c_uint>() {
+    let mut other_handle: *mut Handle = ptr::null_mut();
+    let mut target = if command == MM_INITIALIZE && size >= size_of::<c_uint>() {
         // SAFETY: The copied ioctl block contains at least one fully initialized
         // fd-sized field. fget accepts the unsigned conversion of negative fds.
         let fd = unsafe { data.cast::<c_uint>().read_unaligned() };
@@ -423,7 +451,7 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
             if other == handle {
                 mm_same = true;
             } else if !other.is_null() {
-                mm_other = unsafe { (*other).0 };
+                other_handle = other;
             }
         }
         target
@@ -431,6 +459,7 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
         FileRef(ptr::null_mut())
     };
 
+    let mut mm_user;
     let result = {
         let _guards = match with_node(true) {
             Ok(guard) => guard,
@@ -443,24 +472,47 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
             mapped_bytes: 0,
         };
         let result = unsafe {
-            nv_rs_uvm_file_ioctl(
-                (*handle).0.cast(),
+            use crate::uvm_node::{file_is_mm, file_mm_enabled};
+            let state = (*handle).state.0.cast();
+            let was_mm = file_is_mm(state);
+            let had_mm = file_mm_enabled(state);
+            let mm_other = if other_handle.is_null() {
+                mm_user = None;
+                ptr::null_mut()
+            } else {
+                mm_user = (*other_handle).mm.as_deref().and_then(Mm::mmget_not_zero);
+                (*other_handle).state.0
+            };
+            let rc = nv_rs_uvm_file_ioctl(
+                state,
                 command,
                 data.cast(),
                 size,
                 mm_same,
                 mm_other.cast(),
+                mm_user.is_some(),
                 (&mut diagnostic as *mut ExternalMapDiagnostic).cast(),
                 true,
-            )
+            );
+            if command == MM_INITIALIZE && !was_mm && file_is_mm(state) {
+                if let Some(mm) = mm_user.take() {
+                    let file = core::mem::replace(&mut target, FileRef(ptr::null_mut()));
+                    (*handle).bound = Some((mm, file));
+                }
+            }
+            if command == INITIALIZE && !had_mm && file_mm_enabled(state) {
+                (*handle).mm = kernel::current!().mm().map(|mm| ARef::from(&**mm));
+            }
+            rc
         };
         unsafe { log_ioctl(command, result, data, size, &diagnostic) };
         result
     };
+    drop(mm_user);
     drop(target);
     // User accesses must run outside both driver locks.
     let result = if result == 0 {
-        unsafe { crate::uvm_node::nv_rs_uvm_file_tools_copy((*handle).0.cast(), command, data.cast(), size) }
+        unsafe { crate::uvm_node::nv_rs_uvm_file_tools_copy((*handle).state.0.cast(), command, data.cast(), size) }
     } else { result };
     // SAFETY: The successful copy-in initialized all bytes. The kernel
     // usercopy helper handles invalid or partially accessible user addresses.
@@ -559,7 +611,7 @@ unsafe extern "C" fn vma_close(vma: *mut bindings::vm_area_struct) {
         let exiting = unsafe { bindings::atomic_read(&raw const (*mm).__bindgen_anon_1.mm_users) == 0 };
         // SAFETY: The file handle owns initialized UvmFile storage under UVM_LOCK.
         unsafe {
-            crate::uvm_node::nv_rs_uvm_file_vma_closed((*handle).0.cast(), start as u64, exiting)
+            crate::uvm_node::nv_rs_uvm_file_vma_closed((*handle).state.0.cast(), start as u64, exiting)
         };
     }
 }
@@ -585,13 +637,15 @@ unsafe extern "C" fn mmap(file: *mut bindings::file, vma: *mut bindings::vm_area
         };
         unsafe {
             nv_rs_uvm_file_mmap(
-                (*handle).0.cast(),
+                (*handle).state.0.cast(),
                 vma.cast(),
                 start,
                 end,
                 offset,
                 shared_rw,
-                true,
+                (*handle).mm.as_ref().is_some_and(|mm| {
+                    kernel::current!().mm().is_some_and(|task_mm| task_mm.as_raw() == mm.as_raw())
+                }),
             )
         }
     };
@@ -640,7 +694,7 @@ fn module_config(enable: i32, disable: bool) -> (u32, bool) {
         | (u32::from(cfg!(all(CONFIG_HMM_MIRROR, CONFIG_DEVICE_PRIVATE, nv_rs_migrate_device_range))) << 1)
         | (u32::from(enable != 0) << 2)
         | (u32::from(disable) << 3);
-    (bits, enable != 1 || disable)
+    (bits, disable)
 }
 
 /// Initialize the UVM lock and publish the character device.
@@ -659,7 +713,7 @@ pub unsafe extern "C" fn nv_rs_uvm_node_init() -> i32 {
         let (bits, changed) = module_config(UVM_ENABLE_VA_SPACE_MM, UVM_DISABLE_HMM);
         crate::uvm_node::nv_rs_uvm_set_module_config(bits);
         if changed {
-            bindings::_printk(c"\x015nvidia_rs: UVM mm switches accepted, HMM is not yet active\n".as_ptr().cast());
+            bindings::_printk(c"\x015nvidia_rs: uvm_disable_hmm accepted, pageable HMM faults are not yet active\n".as_ptr().cast());
         }
         workers::init();
         #[cfg(nv_rs_unified)]

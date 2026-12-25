@@ -17,8 +17,8 @@ class ModuleConfig(unittest.TestCase):
 fn main() {
     let kernel_features = """ + str(bits) + """;
     for (enable, disable, mask, notice) in [
-        (1,false,4,false), (0,false,0,true), (1,true,12,true),
-        (0,true,8,true), (2,false,4,true), (-1,true,12,true)
+        (1,false,4,false), (0,false,0,false), (1,true,12,true),
+        (0,true,8,true), (2,false,4,false), (-1,true,12,true)
     ] {
         assert_eq!(module_config(enable, disable), (kernel_features | mask, notice));
     }
