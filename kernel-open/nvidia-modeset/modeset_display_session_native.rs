@@ -133,6 +133,7 @@ pub(crate) struct Display {
     pub(crate) boot_display_mask: u32,
     pub(super) route: super::route::Route,
     pub(super) boot_connected: AtomicBool,
+    pub(super) dp: super::dp::Cache,
 }
 
 #[repr(C)]

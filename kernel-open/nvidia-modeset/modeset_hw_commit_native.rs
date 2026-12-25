@@ -7,6 +7,8 @@ use kernel::bindings;
 
 #[path = "modeset_audio.rs"]
 mod audio;
+#[path = "modeset_dp.rs"]
+mod dp;
 #[path = "modeset_hda.rs"]
 mod hda;
 #[path = "modeset_pushbuffer_native.rs"]
@@ -145,6 +147,7 @@ struct HeadState {
     display: u32,
     mode: Mode,
     deep_color: bool,
+    dp_link: bool,
     cursor: CursorState,
 }
 
@@ -448,15 +451,16 @@ fn core_channel(
             return Err(EBUSY);
         }
     }
+    let mut deep_color = deep_color;
     let protocol = kms_query_protocol(client, commit.display, commit.connector_type, tmds_hz);
     if commit.connector_type == HDMI {
         kms_enable_hdmi_native(client, commit.display, true);
         if protocol == HDMI_FRL && !kms_train_hdmi_frl(client, commit.display, tmds_hz) {
             return Err(EIO);
         }
-    } else if matches!(commit.connector_type, DP | EDP)
-        && matches!(protocol, 8 | 9)
-        && !kms_train_dp_native(
+    } else if matches!(commit.connector_type, DP | EDP) && matches!(protocol, 8 | 9) {
+        deep_color = kms_train_dp_native(
+            display.dp.load(commit.display),
             client,
             commit.display,
             sor,
@@ -465,11 +469,11 @@ fn core_channel(
             deep_color,
             display.caps.uses_gmc_abi(),
             handover.map(|state| (display, state.other_heads_busy)),
-        )
-    {
-        return Err(EIO);
+        ).ok_or(EIO)?;
     }
-    kms_set_monitor_power_native(client, commit.display, true);
+    if !matches!(commit.connector_type, DP | EDP) {
+        kms_set_monitor_power_native(client, commit.display, true);
+    }
     let wb = CORE_WIN_SET_CTRL_BASE.wrapping_add(commit.head.wrapping_mul(0x80));
     let hb = |offset| head_base.wrapping_add(offset);
     let mut stream = Stream {
@@ -714,7 +718,7 @@ fn kms_hw_commit_head_native(
             state.detach_pending = true;
             return Err(EBUSY);
         }
-        if state.display != 0 {
+        if state.display != 0 && !state.dp_link {
             kms_set_monitor_power_native(display.h_client, state.display, false);
         }
         *state = HeadState::default();
@@ -735,7 +739,8 @@ fn kms_hw_commit_head_native(
         || state.detach_pending
         || state.display != commit.display
         || state.mode != commit.mode
-        || state.deep_color != deep_color;
+        || state.deep_color != deep_color
+        || state.dp_link != matches!(commit.connector_type, DP | EDP);
 
     if needs_modeset && route.multi {
         let connected = display
@@ -804,7 +809,9 @@ fn kms_hw_commit_head_native(
             sor,
             display: commit.display,
             mode: commit.mode,
+            // Track the requested depth so an 8 bpc fallback does not retrain on every flip.
             deep_color,
+            dp_link: matches!(commit.connector_type, DP | EDP),
             cursor: cursor_state,
         };
     } else if state.cursor != cursor_state {

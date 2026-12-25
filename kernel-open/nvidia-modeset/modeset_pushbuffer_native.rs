@@ -222,7 +222,50 @@ fn kms_set_sor_flush(client: u32, sor: u32, head: u32, enable: bool) -> bool {
     }
 }
 
+fn aux_read(client: u32, display: u32, address: u32, bytes: &mut [u8]) -> bool {
+    let mut done = 0;
+    while done < bytes.len() {
+        let chunk = (bytes.len() - done).min(16);
+        let mut got = 0;
+        for _ in 0..5 {
+            let mut params = [0u32; 12];
+            params[1] = display;
+            params[3] = 9;
+            params[4] = address + done as u32;
+            params[9] = chunk as u32 - 1;
+            let status = control(client, 0x0073_1341, &mut params);
+            if status == 0 && params[10] & 15 == 0 && params[9] != 0 {
+                got = chunk.min(params[9] as usize);
+                for (i, byte) in bytes.iter_mut().skip(done).take(got).enumerate() {
+                    *byte = (params[5 + i / 4] >> (8 * (i % 4))) as u8;
+                }
+                break;
+            }
+            if !matches!(status, 0 | 3 | 0x65 | 0x66) {
+                return false;
+            }
+            unsafe { bindings::msleep(params[11].clamp(1, 50)) };
+        }
+        if got == 0 {
+            return false;
+        }
+        done += got;
+    }
+    true
+}
+
+pub(super) fn probe_sink(client: u32, display: u32) -> Option<super::dp::Sink> {
+    super::dp::probe(
+        |addr, bytes| aux_read(client, display, addr, bytes),
+        || {
+            let mut info = [0, display, 0, 0];
+            (control(client, 0x0073_1140, &mut info) == 0).then_some(((info[2] >> 26) & 15) as u8)
+        },
+    )
+}
+
 pub(super) fn kms_train_dp_native(
+    sink: super::dp::Sink,
     client: u32,
     display: u32,
     sor: u32,
@@ -231,9 +274,9 @@ pub(super) fn kms_train_dp_native(
     deep_color: bool,
     gmc_abi: bool,
     handover: Option<(&super::Display, bool)>,
-) -> bool {
+) -> Option<bool> {
     if client == 0 || display == 0 {
-        return false;
+        return None;
     }
     let mut caps = [0u32; 16];
     caps[1] = sor;
@@ -245,7 +288,7 @@ pub(super) fn kms_train_dp_native(
         unreachable!()
     };
     let max_bw = if caps_status == 0 {
-        match caps[2] {
+        match caps[2] & 7 {
             1 => 0x06,
             2 => 0x0a,
             3 => 0x14,
@@ -254,32 +297,39 @@ pub(super) fn kms_train_dp_native(
     } else {
         0x1e
     };
-    let bits_per_pixel = if deep_color { 30 } else { 24 };
-    let mbps = (u64::from(pclk_hz) * bits_per_pixel).div_ceil(1_000_000);
-    let bandwidth = match mbps {
-        0..=5_184 => 0x06,
-        5_185..=8_640 => 0x0a,
-        8_641..=17_280 => 0x14,
-        17_281..=25_920 => 0x1e,
-        _ => return false,
-    };
-    if bandwidth > max_bw {
-        return false;
-    }
-
+    let (data, depth) = sink.plan(pclk_hz, deep_color, max_bw)?;
     // A freshly detached firmware SST stream has no running SOR to flush.
     // Keep the normal RM path on UHBR devices or if any owner is still live.
     let idle_sst = handover.is_some_and(|(d, busy)| {
         let uhbr = caps_status != 0 || (caps[3] & 4 != 0 && caps[4] != 0);
-        super::route::can_switch_sst(uhbr, busy, d.caps.max_sors.into(), |off| d.core_read(off))
+        sink.enhanced
+            && super::route::can_switch_sst(uhbr, busy, d.caps.max_sors.into(), |off| {
+                d.core_read(off)
+            })
     });
     let entered = !idle_sst && kms_set_sor_flush(client, sor, head, true);
-    let data = (bandwidth << 8) | 4;
-    let status = control(client, TRAIN_DP, &mut [0, display, 0x83, data, 0, 0, 0]);
-    let trained =
-        status == 0 || control(client, TRAIN_DP, &mut [0, display, 0x4083, data, 0, 0, 0]) == 0;
+    let downspread = caps_status != 0 || caps[7] & 0xff00 != 0;
+    let repeaters = if caps_status == 0 && caps[6] & 0xff0000 != 0 {
+        sink.repeaters
+    } else {
+        None
+    };
+    let trained = super::dp::train(
+        data,
+        downspread,
+        repeaters,
+        |cmd, request| {
+            let mut params = [0, display, cmd, request, 0, 0, 0];
+            if control(client, TRAIN_DP, &mut params) == 0 {
+                Ok(())
+            } else {
+                Err(params[5])
+            }
+        },
+        |ms| unsafe { bindings::msleep(ms) },
+    );
     let exited = !entered || kms_set_sor_flush(client, sor, head, false);
-    trained && exited
+    (trained && exited).then_some(depth)
 }
 
 pub(super) fn nvdisp_fourcc_is_10bpc(format: u32) -> bool {

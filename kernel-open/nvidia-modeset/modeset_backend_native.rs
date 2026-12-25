@@ -305,6 +305,7 @@ unsafe extern "C" fn query_connectors(
     };
     let display = &device.display;
     let mut physical = false;
+    let generation = display.dp.begin();
     let rc = unsafe {
         kms_query_connectors_native(
             display.h_client,
@@ -321,9 +322,20 @@ unsafe extern "C" fn query_connectors(
     if rc == 0 {
         unsafe { super::session::kms_display_set_physical(display, physical) };
         let route = display.route;
-        if route.multi && physical && !output.is_null() && !count.is_null() {
+        if physical && !output.is_null() && !count.is_null() {
             let len = unsafe { *count }.min(capacity) as usize;
             let connectors = unsafe { core::slice::from_raw_parts_mut(output, len) };
+            for c in connectors.iter() {
+                let sink = if c.connected != 0 && matches!(c.connector_type, DP | EDP) {
+                    super::pushbuffer::probe_sink(display.h_client, c.dpy_id)
+                } else {
+                    None
+                };
+                display.dp.publish(c.dpy_id, generation, sink);
+            }
+            if !route.multi {
+                return rc;
+            }
             if let Some(boot) = connectors
                 .iter_mut()
                 .find(|c| c.dpy_id == route.id && c.connector_type == DP)
@@ -381,6 +393,8 @@ impl StandaloneDisplay {
         device.frame_crc(head)
     }
 
+    // Keep the temporary connector snapshot out of the caller's stack frame.
+    #[inline(never)]
     fn refresh_connectors(&mut self) -> i32 {
         let mut connectors = [Connector::default(); DISPLAY_CONNECTORS];
         let mut count = 0;
