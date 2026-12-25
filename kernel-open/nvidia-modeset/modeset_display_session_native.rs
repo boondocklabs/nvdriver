@@ -375,7 +375,9 @@ impl Display {
         }
     }
 
-    fn setup_channels(&mut self, heads: u32) {
+    // Without a Core channel software operation remains available. Once RM
+    // grants Core, every exposed head must own its primary Window.
+    fn setup_channels(&mut self, heads: u32) -> Result<(), ()> {
         let gpu = self.gpu_id;
         let client = self.h_client;
         let caps = &self.caps;
@@ -384,14 +386,14 @@ impl Display {
             || caps.window_channel_class == 0
             || !alloc_dma_context(gpu, client, CORE_PB_MEM, CORE_PB_CTX, 0x003e, CHANNEL_DMA_BYTES, &mut self.core_pb)
         {
-            return;
+            return Ok(());
         }
 
         let c57d = caps.core_channel_class == 0xc57d;
         if c57d && !alloc_dma_context(gpu, client, NOTIFIER_MEMORY, NOTIFIER_CONTEXT,
             0x0040, CHANNEL_DMA_BYTES, &mut self.core_notifier)
         {
-            return;
+            return Ok(());
         }
         let mut core = DmaChannelParams {
             object_buffer: CORE_PB_CTX,
@@ -399,17 +401,17 @@ impl Display {
             ..DmaChannelParams::default()
         };
         if self.allocate_display_channel(CORE_CHANNEL, caps.core_channel_class, &mut core) != 0 {
-            return;
+            return Ok(());
         }
         if c57d && (unsafe { nv_rs_modeset_gsp_bind_ctxdma(gpu, client, CORE_CHANNEL, NOTIFIER_CONTEXT) } != 0
             || !self.initialise_c57d_core(NOTIFIER_CONTEXT))
         {
-            return;
+            return Err(());
         }
         for index in 0..heads {
             let context = WIN_PB_CTX_BASE.wrapping_add(index);
             let Some(pushbuffer) = self.win_pb.get_mut(index as usize) else {
-                break;
+                return Err(());
             };
             if !alloc_dma_context(
                 gpu,
@@ -420,7 +422,7 @@ impl Display {
                 CHANNEL_DMA_BYTES,
                 pushbuffer,
             ) {
-                continue;
+                return Err(());
             }
             let mut window = DmaChannelParams {
                 channel_instance: index,
@@ -437,7 +439,6 @@ impl Display {
                 if let Some(ready) = self.win_ready.get_mut(index as usize) {
                     *ready = true;
                 }
-                self.hw_channels_ready = true;
                 if c57d && !self.bar.is_null() {
                     let head = index as usize;
                     let control = self.bar.wrapping_byte_add(0x10000 + head * CHANNEL_STRIDE);
@@ -449,6 +450,8 @@ impl Display {
                     }
                 }
                 self.crc_notifiers[index as usize].allocate(gpu, client, index);
+            } else {
+                return Err(());
             }
             if caps.cursor_channel_class != 0 {
                 let mut cursor = CursorChannelParams {
@@ -468,12 +471,12 @@ impl Display {
                 }
             }
         }
+        self.hw_channels_ready = true;
+        Ok(())
     }
 }
 
-#[no_mangle]
-pub(crate) unsafe extern "C" fn kms_display_open(display: *mut Display, gpu: u32) {
-    let display = unsafe { &mut *display };
+pub(crate) fn kms_display_open(display: &mut Display, gpu: u32) -> Result<(), ()> {
     display.gpu_id = gpu;
     if gpu == 0 || unsafe { nv_rs_modeset_query_gpu_caps(gpu, &mut display.caps) } != 0 {
         display.caps.fallback(gpu);
@@ -499,7 +502,7 @@ pub(crate) unsafe extern "C" fn kms_display_open(display: *mut Display, gpu: u32
         }
     }
     if display.rm_disp_ready {
-        display.setup_channels(display.num_heads);
+        display.setup_channels(display.num_heads)?;
         #[cfg(nv_rs_modeset_unified)]
         if display.hw_channels_ready && !display.bar.is_null() && unsafe { crate::CA_SST } {
             let mut route = super::route::Route::capture(
@@ -518,11 +521,10 @@ pub(crate) unsafe extern "C" fn kms_display_open(display: *mut Display, gpu: u32
                 .store(route.id != 0, Ordering::Relaxed);
         }
     }
+    Ok(())
 }
 
-#[no_mangle]
-pub(crate) unsafe extern "C" fn kms_display_close(display: *mut Display) {
-    let display = unsafe { &mut *display };
+pub(crate) fn kms_display_close(display: &mut Display) {
     if !display.bar.is_null() {
         unsafe { bindings::iounmap(display.bar) };
         display.bar = ptr::null_mut();

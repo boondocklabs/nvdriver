@@ -231,7 +231,13 @@ unsafe extern "C" fn open_device(gpu: u32, output: *mut *mut KmsDevice) -> i32 {
         (&raw mut (*raw).memory).write(UnsafeCell::new(Inventory::new()));
         (&raw mut (*raw).heads).write(UnsafeCell::new([HeadState::default(); 4]));
         (&raw mut (*raw).audio).write(UnsafeCell::new(super::audio::Audio::default()));
-        kms_display_open(&raw mut (*raw).display, gpu);
+        if kms_display_open(&mut (*raw).display, gpu).is_err() {
+            // OPEN_LOCK still excludes a new session. No callbacks or list
+            // entries exist yet, so release just the resources acquired above.
+            kms_vblank_destroy(vblank);
+            kms_display_close(&mut (*raw).display);
+            return -(bindings::EIO as i32);
+        }
         if (*raw).display.rm_open {
             kms_vblank_register_irqs(vblank, gpu, (*raw).display.num_heads);
         }
@@ -267,7 +273,7 @@ unsafe extern "C" fn close_device(raw: *mut KmsDevice) {
         device.audio.get_mut().disable(&device.display, head, 0);
     }
     device.with_memory(|list| list.close(&device.display));
-    unsafe { kms_display_close(&mut device.display) };
+    kms_display_close(&mut device.display);
 }
 
 unsafe extern "C" fn get_gpu_caps(raw: *mut KmsDevice, output: *mut GpuCaps) -> i32 {
