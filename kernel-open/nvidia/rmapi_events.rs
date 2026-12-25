@@ -352,11 +352,26 @@ unsafe extern "C" fn retry(_: *mut b::work_struct) {
     if state.is_null() {
         return;
     }
-    let mut pending = [PendingModeset::default(); MAX_GPUS];
-    let count = unsafe { nv_rs_gpu_events_retry(state, pending.as_mut_ptr(), MAX_GPUS as u32) };
+    // Each entry includes four u64 vblank counters. Keep the full batch
+    // out of the kernel stack without allocating on the recovery path.
+    static mut PENDING: [PendingModeset; MAX_GPUS] = [PendingModeset {
+        gpu_id: 0,
+        vblank_heads: 0,
+        plug_mask: 0,
+        unplug_mask: 0,
+        vblank_edges: [0; 4],
+    }; MAX_GPUS];
+    let pending = (&raw mut PENDING).cast::<PendingModeset>();
+    // SAFETY: only this single delayed_work accesses PENDING. It is always
+    // queued on system_percpu_wq with the same function, so Linux excludes
+    // concurrent execution even when a callback requeues it on another CPU.
+    // NodeLock protects state and the callee borrows the buffer synchronously.
+    let count = unsafe { nv_rs_gpu_events_retry(state, pending, MAX_GPUS as u32) };
     drop(lock);
     if count != 0 {
-        unsafe { nv_rs_gpu_events_dispatch_modeset(pending.as_ptr(), count.min(MAX_GPUS as u32)) };
+        // SAFETY: this work item still owns the initialized prefix after
+        // dropping NodeLock. Dispatch consumes it before the worker returns.
+        unsafe { nv_rs_gpu_events_dispatch_modeset(pending, count.min(MAX_GPUS as u32)) };
     }
     if count >= MAX_GPUS as u32 {
         nv_rs_rmapi_engine_events_later();
