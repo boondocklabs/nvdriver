@@ -288,6 +288,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_proc_info_init(parent: *mut b::proc_dir_entry);
     fn nv_rs_rmapi_caps_init(parent: *mut b::proc_dir_entry) -> *mut b::proc_dir_entry;
     fn nv_rs_rmapi_caps_exit();
+    #[cfg(not(nv_rs_unified))]
     fn nv_rs_rmapi_get_driver_version(out: *mut u8, size: usize) -> usize;
 }
 
@@ -296,21 +297,24 @@ pub(crate) fn active_driver_version() -> [u8; 64] {
     let len = {
         let lock = NodeLock::uninterruptible();
         if lock.state().is_null() { 0 } else {
+            #[cfg(nv_rs_unified)]
+            { crate::rmapi_node::copy_active_version(&mut version) }
+            #[cfg(not(nv_rs_unified))]
             unsafe { nv_rs_rmapi_get_driver_version(version.as_mut_ptr(), version.len()) }
         }
     };
     if len == 0 || version[0] == 0 {
         // The profile is fixed during initialization, before publishing procfs.
         let selected = unsafe { ptr::read(&raw const super::rmapi_kernel_init::PROFILE_VERSION) };
-        let fallback: &[u8] = if selected[0] != 0 {
-            &selected
+        // Fixed copy sizes keep the fallback inline in the kernel object.
+        if selected[0] != 0 {
+            version[..selected.len()].copy_from_slice(&selected);
+            version[selected.len()] = 0;
         } else if unsafe { ptr::read_volatile(&raw const nv_rs_rmapi_gsp_abi) } == 580 {
-            b"580.178.04"
+            version[..11].copy_from_slice(b"580.178.04\0");
         } else {
-            b"620.73.04"
-        };
-        version.fill(0);
-        version[..fallback.len()].copy_from_slice(fallback);
+            version[..10].copy_from_slice(b"620.73.04\0");
+        }
     }
     version[63] = 0;
     version

@@ -39,6 +39,50 @@ class ProcfsParams(unittest.TestCase):
     def golden(self, name):
         return (GOLD / name).read_text()
 
+    def test_driver_version_precedence_and_termination(self):
+        from native_fixture import function, run_rust
+
+        source = (ROOT / "kernel-open/nvidia/rmapi_proc_gpu.rs").read_text()
+        run_rust("""
+mod rmapi_kernel_init {
+    pub static mut PROFILE_VERSION: [u8; 32] = [0; 32];
+}
+mod rmapi_node {
+    pub fn copy_active_version(out: &mut [u8; 64]) -> usize {
+        out[..6].copy_from_slice(b"621.73");
+        6
+    }
+}
+mod proc_gpu {
+    use std::ptr;
+    #[allow(non_upper_case_globals)]
+    pub static mut nv_rs_rmapi_gsp_abi: u32 = 580;
+    pub static mut READY: bool = false;
+    struct NodeLock;
+    impl NodeLock {
+        fn uninterruptible() -> Self { Self }
+        fn state(&self) -> *mut u8 {
+            if unsafe { READY } { ptr::dangling_mut() } else { ptr::null_mut() }
+        }
+    }
+    pub """ + function(source, "active_driver_version") + """
+}
+fn main() {
+    fn check(expected: &str) {
+        let version = proc_gpu::active_driver_version();
+        assert_eq!(std::ffi::CStr::from_bytes_until_nul(&version).unwrap().to_bytes(),
+                   expected.as_bytes());
+    }
+    check("580.178.04");
+    unsafe { proc_gpu::nv_rs_rmapi_gsp_abi = 620 };
+    check("620.73.04");
+    unsafe { rmapi_kernel_init::PROFILE_VERSION = [b'7'; 32] };
+    check(&"7".repeat(32));
+    unsafe { proc_gpu::READY = true };
+    check("621.73");
+}
+""", cfg=("nv_rs_unified",))
+
     def test_params_with_nvdriver_defaults(self):
         self.assertEqual(self.render("default"), self.golden("params-default.golden"))
 

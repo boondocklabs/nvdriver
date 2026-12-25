@@ -10166,6 +10166,12 @@ pub extern "C" fn nv_rs_rmapi_set_strict_version_check(strict: bool) {
     nv_rs_core::rmapi::client::set_strict_version_check(strict);
 }
 
+/// Read the negotiated version under the same lock used to update it.
+pub(crate) fn copy_active_version(out: &mut [u8; 64]) -> usize {
+    let _ver_guard = VersionLockGuard::acquire();
+    nv_rs_core::rmapi::client::copy_driver_version(out)
+}
+
 /// Copies the active global/auto driver version string (NUL-terminated) into `out` and
 /// returns its byte length excluding NUL (`0` if `out` is null or `out_len == 0`).
 ///
@@ -10178,10 +10184,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_get_driver_version(out: *mut u8, out_len: u
             return 0;
         }
         let mut buf = [0u8; 64];
-        let len = {
-            let _ver_guard = VersionLockGuard::acquire();
-            nv_rs_core::rmapi::client::copy_driver_version(&mut buf)
-        };
+        let len = copy_active_version(&mut buf);
         let copy_len = len.min(out_len - 1);
         let mut i = 0usize;
         while i < copy_len {
