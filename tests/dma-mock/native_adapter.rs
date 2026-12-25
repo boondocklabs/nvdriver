@@ -492,7 +492,7 @@ unsafe fn abandon_pci_on_quarantine(pci: *mut c_void) {
     assert_eq!(unsafe { nv_rs_dma_unmap(ctx, &backing, &mapping) }, ENODEV);
     assert_eq!(unsafe { nv_rs_dma_release(ctx, &backing) }, ENODEV);
     assert_eq!(unsafe { nv_rs_dma_context_force_close(ctx, ptr::null_mut()) }, ENODEV);
-    assert_eq!(unsafe { nv_rs_dma_context_close(ctx) }, EBUSY);
+    assert_eq!(unsafe { nv_rs_dma_context_close(ctx) }, ENODEV);
 }
 
 #[test]

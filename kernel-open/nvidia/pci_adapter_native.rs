@@ -1180,19 +1180,25 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_quiesce_retained_dma(raw: *mut c_void)
 }
 
 fn quiesce_dma_locked(pci: &Lease) -> Status {
-    if unsafe { (*pci.pdev).pcie_cap } == 0 { return Err(ENODEV); }
+    unsafe { quiesce_function(pci.pdev) }
+}
+
+/// # Safety
+/// Caller pins the PCI function and serializes changes to bus mastering.
+pub(crate) unsafe fn quiesce_function(pdev: *mut bindings::pci_dev) -> Status {
+    if unsafe { (*pdev).pcie_cap } == 0 { return Err(ENODEV); }
     let mut command = 0;
     let mut status_word = 0;
     unsafe {
-        bindings::pci_clear_master(pci.pdev);
-        if bindings::pci_read_config_word(pci.pdev, bindings::PCI_COMMAND as i32, &mut command) != 0
+        bindings::pci_clear_master(pdev);
+        if bindings::pci_read_config_word(pdev, bindings::PCI_COMMAND as i32, &mut command) != 0
             || command == u16::MAX || command & bindings::PCI_COMMAND_MASTER as u16 != 0 {
             return Err(EIO);
         }
-        if bindings::pci_wait_for_pending_transaction(pci.pdev) == 0 {
+        if bindings::pci_wait_for_pending_transaction(pdev) == 0 {
             return Err(-(bindings::ETIMEDOUT as i32));
         }
-        if bindings::pcie_capability_read_word(pci.pdev, bindings::PCI_EXP_DEVSTA as i32, &mut status_word) != 0
+        if bindings::pcie_capability_read_word(pdev, bindings::PCI_EXP_DEVSTA as i32, &mut status_word) != 0
             || status_word == u16::MAX || status_word & bindings::PCI_EXP_DEVSTA_TRPND as u16 != 0 {
             return Err(EIO);
         }

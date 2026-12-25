@@ -612,8 +612,8 @@ impl Radix3 {
     /// The caller has already verified PCIe DMA quiescence.
     pub(crate) fn abandon_pci(&mut self) {
         #[cfg(nv_rs_unified)]
-        if let Some(mut image) = self.image.take() {
-            image.release_pci_lease();
+        if let Some(image) = self.image.take() {
+            crate::retained_native::retain_image(core::mem::ManuallyDrop::into_inner(image));
         }
     }
 }
@@ -4272,14 +4272,10 @@ impl Ga10xGsp {
         Ok(())
     }
 
-    /// `kflcnIsRiscvActive_HAL`: `NV_PRISCV_RISCV_CORE_SWITCH_RISCV_STATUS.ACTIVE_STAT` on Turing, `RISCV_CPUCTL` bit 7
-    /// on GA10x.
+    /// `kflcnIsRiscvActive_HAL`.
     fn riscv_active(&self) -> bool {
-        if self.tu_falcons() {
-            self.frd(GSP, RV + 0x240) & 1 != 0
-        } else {
-            self.frd(GSP, RV + 0x388) & 0x80 != 0
-        }
+        let (reg, active) = fw::riscv_active_stat(self.fw_family);
+        self.frd(GSP, RV + reg) & active != 0
     }
 
     // ---- boot ----

@@ -800,8 +800,9 @@ mod radix3 {
 
     /// Owns single host-page payload mappings and separate coherent GSP table pages.
     pub(crate) struct Radix3Image {
+        pub(crate) retained: crate::retained_native::Link,
         pci: Option<NonNull<c_void>>,
-        device: NonNull<b::device>,
+        pub(crate) device: NonNull<b::device>,
         payload: AutoKernelVec<PayloadPage>,
         tables: AutoKernelVec<TablePage>,
         page_count: usize,
@@ -835,6 +836,7 @@ mod radix3 {
             };
 
             let mut image = Self {
+                retained: crate::retained_native::Link::new(),
                 pci: Some(pci),
                 device,
                 payload: AutoKernelVec::new(),
@@ -916,6 +918,10 @@ mod radix3 {
 
         pub(crate) fn page_count(&self) -> u64 {
             self.page_count as u64
+        }
+
+        pub(crate) fn take_pci_lease(&mut self) -> Option<NonNull<c_void>> {
+            self.pci.take()
         }
 
         pub(crate) fn release_pci_lease(&mut self) {

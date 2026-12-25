@@ -251,6 +251,8 @@ unsafe extern "C" fn rmapi_put(cookie: *mut c_void) {
 }
 
 fn probe_device(dev: &Device) -> Result<(), i32> {
+    #[cfg(nv_rs_unified)]
+    if crate::retained_native::blocked(dev.dev()) { return Err(ENODEV); }
     if !dev.targeted() {
         return Err(ENODEV);
     }
@@ -1062,6 +1064,8 @@ pub(crate) extern "C" fn nv_rs_pci_driver_register() -> i32 {
         return rc;
     }
     unsafe { crate::acpi_power_native::init() };
+    #[cfg(nv_rs_unified)]
+    unsafe { crate::retained_native::init() };
 
     let rc = unsafe {
         bindings::__pci_register_driver(
@@ -1085,6 +1089,18 @@ pub(crate) extern "C" fn nv_rs_pci_driver_register() -> i32 {
             return rc;
         }
     }
+    #[cfg(nv_rs_unified)]
+    unsafe {
+        let rc = crate::retained_native::register(&raw mut DRIVER.driver);
+        if rc != 0 {
+            #[cfg(all(CONFIG_COMMON_CLK, CONFIG_RESET_CONTROLLER, CONFIG_PM))]
+            nv_rs_platform_driver_unregister();
+            bindings::pci_unregister_driver(&raw mut DRIVER);
+            crate::acpi_power_native::exit();
+            nv_rs_gpu_owner_queue_destroy();
+            return rc;
+        }
+    }
     0
 }
 
@@ -1095,6 +1111,8 @@ pub(crate) extern "C" fn nv_rs_pci_driver_unregister() {
     unsafe {
         #[cfg(all(CONFIG_COMMON_CLK, CONFIG_RESET_CONTROLLER, CONFIG_PM))]
         nv_rs_platform_driver_unregister();
+        #[cfg(nv_rs_unified)]
+        crate::retained_native::unregister(&raw mut DRIVER.driver);
         bindings::pci_unregister_driver(&raw mut DRIVER);
         crate::acpi_power_native::exit();
         // Retained teardown owners can still have pending timers after unbind.

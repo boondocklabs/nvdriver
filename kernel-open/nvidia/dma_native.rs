@@ -171,7 +171,9 @@ impl Drop for Lease {
     }
 }
 
-struct Context {
+pub(crate) struct Context {
+    #[cfg(nv_rs_unified)]
+    retained: crate::retained_native::Link,
     device: *mut bindings::device,
     pci: *mut c_void,
     pci_abandoned: AtomicBool,
@@ -395,10 +397,8 @@ pub unsafe extern "C" fn nv_rs_dma_context_abandon_pci(raw: *mut c_void) -> i32 
             c"nvidia_rs: quarantined DMA context retaining %u allocations; PCIe DMA quiesce failed, keeping PCI lease; unbind alone did not drain DMA\n".as_ptr().cast(), live) };
         return quiesce;
     }
-    // Even an empty abandoned context keeps its slot for this module lifetime.
-    let slot = unsafe { (&mut *ctx.retention_slot.get()).take() };
-    core::mem::forget(slot);
-    #[cfg(not(nv_rs_dma_host))]
+    // The context owns its retention token until a verified reset.
+    #[cfg(not(any(nv_rs_dma_host, nv_rs_unified)))]
     ctx.module_pinned.store(
         unsafe { bindings::try_module_get(&raw mut bindings::__this_module) },
         Ordering::Relaxed,
@@ -408,8 +408,28 @@ pub unsafe extern "C" fn nv_rs_dma_context_abandon_pci(raw: *mut c_void) -> i32 
     #[cfg(not(nv_rs_dma_host))]
     unsafe { bindings::_dev_warn(ctx.device,
         c"nvidia_rs: quarantined DMA context retaining %u allocations; DMA quiesced, releasing PCI lease\n".as_ptr().cast(), live) };
-    unsafe { nv_rs_pci_dma_release(ctx.pci); nv_rs_pci_put(ctx.pci) };
+    let pci = ctx.pci;
+    #[cfg(nv_rs_unified)]
+    unsafe {
+        let owner = raw.cast::<Context>();
+        crate::retained_native::retain(&raw mut (*owner).retained, ctx.device,
+            crate::retained_native::Owner::Dma(owner));
+    }
+    unsafe { nv_rs_pci_dma_release(pci); nv_rs_pci_put(pci) };
     0
+}
+
+/// # Safety
+/// Called once for a detached, abandoned context after PCI and GSP quiescence.
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn release_retained(raw: *mut Context) {
+    unsafe {
+        let ctx = &*raw;
+        for slot in ctx.lock().slots().iter_mut().filter(|slot| slot.live()) {
+            slot.free(ctx.device);
+        }
+        destroy(raw);
+    }
 }
 
 /// Close an empty context, retaining a busy context for later cleanup.
@@ -422,6 +442,7 @@ pub unsafe extern "C" fn nv_rs_dma_context_close(ctx: *mut c_void) -> i32 {
     let Some(ctx) = (unsafe { raw.as_ref() }) else {
         return err(bindings::EINVAL);
     };
+    if ctx.pci_abandoned.load(Ordering::Acquire) { return err(bindings::ENODEV); }
     if ctx.lock().slots().iter().any(Slot::live) {
         return err(bindings::EBUSY);
     }
