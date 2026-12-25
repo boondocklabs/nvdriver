@@ -38,7 +38,7 @@ mod pci_adapter_native {
         unsafe { (*dev).domain }
     }
 }
-""" + info + path + """
+""" + info + path.replace("#[cfg(nv_rs_unified)]", "") + """
 fn main() {
     let mut out = PciInfo::default();
     let mut path = PciePath::default();

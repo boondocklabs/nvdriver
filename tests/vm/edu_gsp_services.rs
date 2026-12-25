@@ -2,11 +2,11 @@
 
 //! Check GSP service metadata on the EDU guest without using a NVIDIA GPU.
 
-use core::{ffi::c_void, mem::MaybeUninit, ptr};
+use core::{ffi::c_void, ptr};
 use kernel::{bindings as b, task::Task};
 
 use super::{
-    nv_rs_ga10x_cfg_read32, nv_rs_ga10x_fill_acpi_sysinfo, nv_rs_ga10x_pci_info,
+    nv_rs_ga10x_cfg_read32, nv_rs_ga10x_fill_acpi_sysinfo, read_pci_info, PciInfo,
     nv_rs_ga10x_route_trace, nv_rs_os_cpu_clock, nv_rs_pci_gsp_is_primary,
 };
 
@@ -45,15 +45,14 @@ macro_rules! check {
 #[no_mangle]
 unsafe extern "C" fn vm_edu_gsp_services_check(pci: *mut c_void, pdev: *mut b::pci_dev) -> u32 {
     let mut count = 0;
-    let mut info = MaybeUninit::uninit();
+    let mut info = PciInfo::default();
     let mut id = 0;
     let mut image = [0xa5_u8; 0x3a8];
     // SAFETY: The probe retains both PCI pointers. The config and ACPI APIs
     // write to the local storage using their ABI lengths.
     unsafe {
         check!(count, nv_rs_ga10x_route_trace());
-        check!(count, nv_rs_ga10x_pci_info(pci, info.as_mut_ptr()) == 0);
-        let info = info.assume_init();
+        check!(count, read_pci_info(pci, &mut info).is_ok());
         let devfn = (u32::from((*(*pdev).bus).number) << 8) | (*pdev).devfn;
         let bar = &(*pdev).resource[0];
         check!(

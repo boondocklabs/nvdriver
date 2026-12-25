@@ -3,7 +3,7 @@
 //! ACPI AC-adapter and GPU D-notifier power bridge for the unified Rust module.
 //! The callback ordering and retry bounds follow upstream's 580.178.04 ACPI bridge.
 
-#[cfg(all(CONFIG_ACPI, target_arch = "x86_64"))]
+#[cfg(all(CONFIG_ACPI, target_arch = "x86_64", not(nv_rs_acpi_edu)))]
 mod enabled {
     use core::{ffi::c_void, mem::MaybeUninit, ptr, sync::atomic::{AtomicBool, Ordering}};
     use kernel::{bindings as b, static_lock_class};
@@ -469,10 +469,10 @@ mod enabled {
     }
 }
 
-#[cfg(all(CONFIG_ACPI, target_arch = "x86_64"))]
+#[cfg(all(CONFIG_ACPI, target_arch = "x86_64", not(nv_rs_acpi_edu)))]
 use enabled as implementation;
 
-#[cfg(not(all(CONFIG_ACPI, target_arch = "x86_64")))]
+#[cfg(not(all(CONFIG_ACPI, target_arch = "x86_64", not(nv_rs_acpi_edu))))]
 mod implementation {
     use core::ffi::c_void;
     use kernel::bindings;

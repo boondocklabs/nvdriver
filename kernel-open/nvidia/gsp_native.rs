@@ -44,6 +44,7 @@ static GSP_RM_580: &[u8] = b"580\0";
 static mut GSP_RM: *const c_char = GSP_RM_580.as_ptr().cast();
 static mut EVENTS: bool = true;
 static mut PASSTHRU: i32 = -1;
+static mut V100_RESERVE_MB: u32 = 0;
 static mut PRIMARY: i32 = -1;
 static TRACE: AtomicBool = AtomicBool::new(false);
 
@@ -122,8 +123,11 @@ param!(
 param!(PARAM_GSP_RM, "ga10x_gsp_rm", &raw const bindings::param_ops_charp, (&raw mut GSP_RM).cast(), 0o444);
 metadata!(TYPE_GSP_RM, "parmtype=ga10x_gsp_rm:charp");
 metadata!(DESC_GSP_RM, "parm=ga10x_gsp_rm:GSP-RM profile release or auto (default: 580)");
+param!(PARAM_V100_RESERVE, "v100_internal_vram_mb", &raw const bindings::param_ops_uint, (&raw mut V100_RESERVE_MB).cast(), 0o444);
 param!(PARAM_PASSTHRU, "gsp_passthru", &raw const bindings::param_ops_int, (&raw mut PASSTHRU).cast(), 0o444);
 param!(PARAM_PRIMARY, "gsp_primary", &raw const bindings::param_ops_int, (&raw mut PRIMARY).cast(), 0o444);
+metadata!(TYPE_V100_RESERVE, "parmtype=v100_internal_vram_mb:uint");
+metadata!(DESC_V100_RESERVE, "parm=v100_internal_vram_mb:GV100 internal VRAM in MiB, 0 selects 212 MiB + FB/512");
 metadata!(TYPE_PASSTHRU, "parmtype=gsp_passthru:int");
 metadata!(TYPE_PRIMARY, "parmtype=gsp_primary:int");
 metadata!(DESC_PASSTHRU, "parm=gsp_passthru:GspSystemInfo.bIsPassthru, -1 auto or 0/1 override");
@@ -385,6 +389,7 @@ impl PciePath {
     }
 }
 
+#[cfg(nv_rs_unified)]
 pub(crate) fn bridge_subsystem(domain: u32, vendor: u16, device: u16) -> Option<(u16, u16)> {
     let mut found = None;
     let mut current = ptr::null_mut();
@@ -417,8 +422,12 @@ pub(crate) unsafe fn read_pci_info(pci: *mut c_void, out: &mut PciInfo) -> Resul
         let mut cmd = 0;
         let mut cap = 0;
         bindings::pci_read_config_word(dev, bindings::PCI_COMMAND as _, &mut cmd);
+        #[cfg(nv_rs_unified)]
         use crate::pci_adapter_native::GpuBar;
         for i in 0..6usize {
+            #[cfg(not(nv_rs_unified))]
+            let index = i;
+            #[cfg(nv_rs_unified)]
             let index = match i {
                 1 => GpuBar::Video.resource_index(dev),
                 3 => GpuBar::Instance.resource_index(dev),
@@ -444,7 +453,8 @@ pub(crate) unsafe fn read_pci_info(pci: *mut c_void, out: &mut PciInfo) -> Resul
         out.subsystem_vendor = (*dev).subsystem_vendor;
         out.subsystem_device = (*dev).subsystem_device;
         out.revision = (*dev).revision;
-        out.primary_vga = u8::from(crate::pci_adapter_native::rom_shadowed(dev));
+        #[cfg(nv_rs_unified)]
+        { out.primary_vga = u8::from(crate::pci_adapter_native::rom_shadowed(dev)); }
         // PCIe Device Control 2 and atomic completion widths (Device Capabilities 2).
         let mut caps = 0;
         bindings::pcie_capability_read_dword(dev, 0x28, &mut out.pf0_device_control2);
@@ -483,7 +493,8 @@ pub(crate) unsafe fn read_pci_info(pci: *mut c_void, out: &mut PciInfo) -> Resul
             route &= has_caps && caps & 0x40 != 0 && has_control && ctl & 0x80 == 0;
             bus = (*up).bus;
         }
-        out.console_fb_size = crate::pci_adapter_native::firmware_console_size(dev);
+        #[cfg(nv_rs_unified)]
+        { out.console_fb_size = crate::pci_adapter_native::firmware_console_size(dev); }
         if bindings::pcie_capability_read_dword(dev, bindings::PCI_EXP_DEVCAP as _, &mut cap) == 0 {
             out.flr_supported = u8::from(cap & bindings::PCI_EXP_DEVCAP_FLR != 0);
         }
@@ -494,7 +505,10 @@ pub(crate) unsafe fn read_pci_info(pci: *mut c_void, out: &mut PciInfo) -> Resul
         out.dev_id = (u32::from((*bus).number) << 8 | (*dev).devfn) & 0xffff;
         out.max_user_va = nv_rs_pci_gsp_task_size();
         out.page_size = bindings::PAGE_SIZE as u64;
-        out.domain = crate::pci_adapter_native::device_domain(dev);
+        #[cfg(nv_rs_unified)]
+        { out.domain = crate::pci_adapter_native::device_domain(dev); }
+        #[cfg(not(nv_rs_unified))]
+        { out.domain = nv_rs_pci_gsp_domain(pci); }
         let host = bindings::pci_get_domain_bus_and_slot(out.domain as i32, 0, 0);
         if !host.is_null() {
             out.fhb_vendor_id = (*host).vendor;
@@ -716,6 +730,7 @@ fn read_link_registers(dev: *mut bindings::pci_dev) -> (u32, u32) {
 }
 
 /// The caller holds the GPU PCI lease live.
+#[cfg(nv_rs_unified)]
 pub(crate) unsafe fn read_link_caps(pci: *mut c_void) -> nv_rs_core::gpu::cpu_rm_info::LinkCaps {
     use nv_rs_core::gpu::cpu_rm_info::LinkCaps;
 
@@ -960,7 +975,8 @@ pub(crate) fn nv_rs_gsp_log(_pci: *mut c_void, stage: u32, a: u32, b: u32) {
     kernel::pr_debug!("GSP stage={} {:#x} {:#x}\n", stage, a, b);
 }
 pub(crate) fn nv_rs_v100_internal_vram_mb() -> u32 {
-    crate::nv_rs_core::mmu::vram::GV100_INTERNAL_RESERVE_MB_DEFAULT
+    // SAFETY: the module parameter is read-only after load.
+    unsafe { ptr::read_volatile(&raw const V100_RESERVE_MB) }
 }
 pub(crate) fn nv_rs_gv100_irq_diag_log(gpu: u32, kind: u32, a: u32, b: u32, c: u32, d: u32) {
     kernel::pr_warn!("GV100 GPU {} IRQ {} {:#x} {:#x} {:#x} {:#x}\n", gpu, kind, a,b,c,d);
@@ -972,6 +988,7 @@ unsafe extern "C" {
     fn nv_rs_pci_device(pci: *mut c_void) -> *mut c_void;
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
     fn nv_rs_pci_gsp_is_primary(pci: *mut c_void) -> bool;
+    fn nv_rs_pci_gsp_domain(pci: *mut c_void) -> u32;
     fn nv_rs_pci_gsp_task_size() -> u64;
     fn nv_rs_pci_pdev(pci: *mut c_void) -> *mut c_void;
 }

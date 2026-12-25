@@ -277,6 +277,46 @@ class GuestModuleBuildTests(unittest.TestCase):
                 ["rustc:", "rustc:nv_rs_abi", "rustc:nv_rs_core", "rustc:vm_rust_backing", "ld"],
             )
 
+    def test_guest_module_stages_and_builds_acpi_power_adapter(self):
+        # The Rust EDU module links the non-hardware ACPI implementation.
+        with tempfile.TemporaryDirectory() as work:
+            scratch = Path(work)
+            _, script, kernel, external_target = self._setup_checkout(scratch, with_src=False)
+            bin_dir = scratch / "bin"
+            bin_dir.mkdir()
+            for name in ("gcc", "ld", "objcopy", "python3"):
+                (bin_dir / name).symlink_to(shutil.which("true"))
+            make = bin_dir / "make"
+            make.write_text("exit 0\n", encoding="utf-8")
+            make.chmod(0o755)
+            env = dict(os.environ, RUSTC="true", KERNEL_OUTPUT=str(kernel),
+                       PATH=f"{bin_dir}:{os.environ['PATH']}")
+            env.pop("NV_RS_KBUILD_JOBS", None)
+            result = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            out = external_target / "vm-module"
+            for name in ("acpi_power_native.rs",):
+                self.assertTrue((out / name).is_file(), f"{name} was not staged")
+            makefile = (out / "Makefile").read_text(encoding="utf-8")
+            objects = next(line for line in makefile.splitlines()
+                           if line.startswith("nv_rs_edu_test-y :="))
+            self.assertIn("acpi_power_native.o", objects.split())
+
+    def test_guest_backing_exports_and_anchors_the_ga10x_power_symbols(self):
+        # The production ACPI adapter calls two GA10x power hooks
+        # that src/nvidia/kernel/lib.rs answers with -19 in the nv_rs_edu_guest build. The EDU
+        # module links rust_backing.o, not that crate root, so tests/vm/rust_backing.rs must
+        # export both stubs and the ld -r --gc-sections line must keep them with -u anchors.
+        script_text = (ROOT / "tools/vm/build_guest_test.sh").read_text(encoding="utf-8")
+        backing_text = (ROOT / "tests/vm/rust_backing.rs").read_text(encoding="utf-8")
+        for symbol in ("nv_rs_ga10x_set_power_source", "nv_rs_ga10x_set_aux_power_state"):
+            self.assertIn(f"-u {symbol}", script_text, f"{symbol} has no -u anchor")
+            self.assertRegex(
+                backing_text,
+                r'#\[unsafe\(no_mangle\)\]\s*pub extern "C" fn ' + symbol + r"\(",
+                f"{symbol} is not exported by the guest rust_backing",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

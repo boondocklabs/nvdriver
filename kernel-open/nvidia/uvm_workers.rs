@@ -15,14 +15,7 @@ use kernel::sync::Mutex;
 unsafe extern "C" {
     fn nv_rs_uvm_node_cleanup();
     fn nv_rs_uvm_drain_cpu_dma_ht();
-    fn nv_rs_rmapi_rc_recover_fault(
-        gpu_id: u32,
-        inst_ptr: u64,
-        xid_code: u32,
-        channel: *mut u32,
-        tsg: *mut u32,
-        diagnostics: *mut u32,
-    ) -> u32;
+
 }
 
 static mut DRAIN_WORK: Opaque<bindings::work_struct> = Opaque::uninit();
@@ -79,33 +72,15 @@ struct CancelledFault {
     address: u64,
 }
 
-struct Recovery {
-    channel: u32,
-    tsg: u32,
-    diag: [u32; 3],
-    notified: u32,
-}
+use crate::rmapi_node::FaultRecovery as Recovery;
 
 impl CancelledFault {
     fn recover(&self, _: &RmapiGuard) -> Recovery {
-        let mut out = Recovery {
-            channel: 0,
-            tsg: 0,
-            diag: [0; 3],
-            notified: 0,
-        };
-        // SAFETY: The caller still holds RMAPI and has released UVM.
-        out.notified = unsafe {
-            nv_rs_rmapi_rc_recover_fault(
-                self.gpu,
-                self.instance,
-                31,
-                &mut out.channel,
-                &mut out.tsg,
-                out.diag.as_mut_ptr(),
-            )
-        };
-        out
+        if self.instance == 0 {
+            return Recovery::default();
+        }
+        // SAFETY: the caller retains RMAPI after releasing UVM.
+        unsafe { crate::rmapi_node::recover_fault(self.gpu, self.instance, 31, Some(self.address)) }
     }
 
     fn log(&self, recovery: Recovery) {
@@ -134,7 +109,11 @@ unsafe extern "C" fn poll_faults(_: *mut bindings::work_struct) {
     }
     // RMAPI may stop this worker while holding its lock. Neither lock can be
     // acquired in blocking mode here, and RMAPI always precedes UVM.
-    if let Some(rmapi) = RmapiGuard::try_lock() {
+    for _ in 0..16 {
+        if !POLLING.load(Ordering::Acquire) {
+            break;
+        }
+        let Some(rmapi) = RmapiGuard::try_lock() else { break };
         let legacy = LEGACY.lock();
         let batch = if let Some(_uvm) = UvmGuard::try_lock() {
             // SAFETY: RMAPI and UVM are both held, in that order.
@@ -142,12 +121,10 @@ unsafe extern "C" fn poll_faults(_: *mut bindings::work_struct) {
         } else {
             crate::uvm_node::FaultBatch::default()
         };
-        let recovered = batch.cancelled.and_then(|(gpu, instance, address)| {
+        let recovered = batch.cancelled.map(|(gpu, instance, address)| {
             let fault = CancelledFault { gpu, instance, address };
-            (instance != 0).then(|| {
-                let recovery = fault.recover(&rmapi);
-                (fault, recovery)
-            })
+            let recovery = fault.recover(&rmapi);
+            (fault, recovery)
         });
         drop(legacy);
         drop(rmapi);
@@ -159,9 +136,9 @@ unsafe extern "C" fn poll_faults(_: *mut bindings::work_struct) {
                 )
             };
         }
-        if let Some((fault, recovery)) = recovered {
-            fault.log(recovery);
-        }
+        let Some((fault, recovery)) = recovered else { break };
+        if recovery.retry { break; }
+        fault.log(recovery);
     }
     if POLLING.load(Ordering::Acquire) {
         queue_fault_poll();

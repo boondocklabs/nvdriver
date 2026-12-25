@@ -80,7 +80,6 @@ unsafe extern "C" {
     fn nv_rs_gpu_owner_runtime_join(owner: *mut c_void) -> i32;
     fn nv_rs_rmapi_allocs_unmap_dev(device: *mut b::device);
     fn nv_rs_uvm_unmap_gpu_dev(device: *mut b::device);
-    fn nv_rs_rmapi_rc_recover_fault(gpu: u32, instance: u64, xid: u32, channel: *mut u32, tsg: *mut u32, diag: *mut u32) -> u32;
     #[cfg(CONFIG_PROC_FS)]
     fn proc_remove(entry: *mut b::proc_dir_entry);
 }
@@ -524,9 +523,22 @@ unsafe extern "C" fn nv_rs_rmapi_handle_rc_fault(gpu: u32, instance: u64, addres
     if lock.state().is_null() || instance == 0 {
         return 0;
     }
-    let (mut channel, mut tsg, mut diagnostics) = (0, 0, [0u32; 3]);
-    let notified = unsafe {
-        nv_rs_rmapi_rc_recover_fault(gpu, instance, xid, &mut channel, &mut tsg, diagnostics.as_mut_ptr())
+    // SAFETY: NodeLock pins this GPU and serializes the engine table.
+    #[cfg(nv_rs_unified)]
+    let crate::rmapi_node::FaultRecovery { channel, tsg, diag: diagnostics, notified, .. } =
+        unsafe { crate::rmapi_node::recover_fault(gpu, instance, xid, None) };
+    #[cfg(not(nv_rs_unified))]
+    let (channel, tsg, diagnostics, notified) = {
+        // The EDU module links its RM backing as a separate object.
+        unsafe extern "C" {
+            #[link_name = "nv_rs_rmapi_rc_recover_fault"]
+            fn guest_recover(gpu: u32, instance: u64, xid: u32, cancelled: bool, channel: *mut u32,
+                             tsg: *mut u32, diag: *mut u32, retry: *mut bool) -> u32;
+        }
+        let (mut ch, mut tsg, mut diag) = (0, 0, [0u32; 3]);
+        // SAFETY: NodeLock serializes recovery and all output buffers are live.
+        let sent = unsafe { guest_recover(gpu, instance, xid, false, &mut ch, &mut tsg, diag.as_mut_ptr(), ptr::null_mut()) };
+        (ch, tsg, diag, sent)
     };
     drop(lock);
     unsafe {
