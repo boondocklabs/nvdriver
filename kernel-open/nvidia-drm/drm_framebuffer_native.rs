@@ -10,10 +10,19 @@ struct Framebuffer {
     base: drm::drm_framebuffer,
     gem: *mut Gem,
     has_unscannable_import: bool,
+    imported_cursor: bool,
 }
 
-pub(crate) unsafe fn unscannable(fb: *mut drm::drm_framebuffer) -> bool {
-    unsafe { (*fb.cast::<Framebuffer>()).has_unscannable_import }
+pub(crate) unsafe fn unscannable(fb: *mut drm::drm_framebuffer, cursor: bool) -> bool {
+    let fb = unsafe { &*fb.cast::<Framebuffer>() };
+    fb.has_unscannable_import || (cursor && fb.imported_cursor)
+}
+
+// Before C97E a window needs a context DMA, which imports lack.
+// Headless devices have no window and retain the registration-only path.
+fn supports_import(kind: u32, window: Option<u32>, cursor: bool) -> bool {
+    kind == super::NVKMS || window.is_none()
+        || (!cursor && kind == DMABUF && window.is_some_and(|class| class >= 0xc97e))
 }
 
 struct FramebufferFuncs(drm::drm_framebuffer_funcs);
@@ -87,6 +96,10 @@ unsafe fn framebuffer(
         let info = info.cast::<drm::drm_format_info>().as_ref().ok_or(EINVAL)?;
         let mode = &*mode;
         let mut gems: [Option<GemRef>; 4] = core::array::from_fn(|_| None);
+        let device = super::super::atomic::device(dev);
+        let caps = &(*device).caps;
+        let window = (caps.display_present != 0 && caps.window_channel_class != 0)
+            .then_some(caps.window_channel_class);
         let mut has_unscannable_import = false;
         let planes = usize::from(info.num_planes);
         if planes == 0 || planes > gems.len() || mode.width == 0 || mode.height == 0 {
@@ -127,7 +140,8 @@ unsafe fn framebuffer(
                 .and_then(|size| size.checked_add(min_pitch))
                 .and_then(|size| size.checked_add(u64::from(mode.offsets[plane])))
                 .ok_or(EINVAL)?;
-            has_unscannable_import |= check_plane(gem.0, minimum)?;
+            has_unscannable_import |= check_plane(gem.0, minimum)?
+                || !supports_import((*gem.0).kind, window, false);
             *slot = Some(gem);
         }
 
@@ -142,6 +156,7 @@ unsafe fn framebuffer(
         }
         (*wrapper).gem = (*base).obj[0].cast();
         (*wrapper).has_unscannable_import = has_unscannable_import;
+        (*wrapper).imported_cursor = !supports_import((*(*wrapper).gem).kind, window, true);
         drm::drm_helper_mode_fill_fb_struct(dev, base, info, mode);
         let ret = drm::drm_framebuffer_init(dev, base, &raw const FRAMEBUFFER_FUNCS.0);
         if ret != 0 {

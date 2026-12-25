@@ -47,6 +47,7 @@ NESTED_NATIVE_PATHS = {
 # These symbols only connect Rust modules inside the unified nvidia_rs crate.
 # Standalone oracle objects retain their exported C ABI; Kbuild uses Rust calls.
 RUST_ABI_INTRA = {
+    "nv_rs_gpu_is_diagnostic_only",
     "nv_rs_gpu_owner_runtime_start", "nv_rs_gpu_owner_set_aer_recovering",
     "nv_rs_rmapi_os_page_dma_batch", "nv_rs_rmapi_os_page_dma",
     "nv_rs_rm_api_lock", "nv_rs_rm_api_unlock", "nv_rs_rmapi_node_trylock",
@@ -247,6 +248,11 @@ def rewrite(source: Path, group: str, root: Path, native: dict[str, str], driver
 
 def driver_root(root: Path) -> str:
     text = (root / "src/nvidia/kernel/lib.rs").read_text()
+    # Root symbols bypass rewrite(). Resolve the load-time inventory getter
+    # here as well, since unified parameter getters have Rust linkage only.
+    text = direct_import(text, "nv_rs_hardware_inventory", "gpu_owner_native::params::nv_rs_hardware_inventory")
+    text = text.replace('pub extern "C" fn nv_rs_pci_admitted(', 'pub fn nv_rs_pci_admitted(')
+    text = text.replace("unsafe { nv_rs_hardware_inventory() }", "nv_rs_hardware_inventory()")
     text = text.replace("#![cfg_attr(not(feature = \"host\"), no_std)]\n", "", 1)
     text = text.replace("//! Copied-buffer FFI for the isolated nvidia-rsctl control device.", "// Freestanding driver implementation.", 1)
     text = re.sub(

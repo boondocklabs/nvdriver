@@ -118,7 +118,7 @@ unsafe extern "C" fn plane_check(
                 return -(b::EINVAL as i32);
             }
         }
-        if gem::framebuffer::unscannable((*state).fb) {
+        if gem::framebuffer::unscannable((*state).fb, (*plane).type_ == d::drm_plane_type_DRM_PLANE_TYPE_CURSOR) {
             return -(b::EINVAL as i32);
         }
         let crtc_state = new_crtc_state(commit, (*state).crtc);

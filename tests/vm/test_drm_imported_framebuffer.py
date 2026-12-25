@@ -18,8 +18,24 @@ struct Gem { base: Base, kind: u32, import_sgt: *mut Table }
 struct Base { size: usize }
 struct Table { nents: u32, sgl: *mut Segment }
 struct Segment { dma_length: u32 }
+const NVKMS: u32 = 0;
+mod policy {
+    use super::DMABUF;
+    pub """ + function(src, "supports_import") + """
+}
 unsafe """ + function(src, "check_plane") + """
 fn main() {
+    use policy::supports_import;
+    for class in [0x917c, 0x927c, 0xc37e, 0xc97d, 0xc97e, 0xca7e] {
+        assert_eq!(supports_import(DMABUF, Some(class), false), class >= 0xc97e);
+        assert!(!supports_import(DMABUF, Some(class), true));
+        for cursor in [false, true] {
+            assert!(supports_import(NVKMS, Some(class), cursor));
+            assert!(!supports_import(2, Some(class), cursor));
+            assert!(supports_import(2, None, cursor));
+            assert!(supports_import(DMABUF, None, cursor));
+        }
+    }
     let mut g = Gem { base: Base { size: 4096 }, kind: 0, import_sgt: core::ptr::null_mut() };
     let check = |g: &mut Gem| unsafe { check_plane(g, 4096) };
     assert_eq!(check(&mut g), Ok(false));

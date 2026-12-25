@@ -95,7 +95,9 @@ impl PromSelection {
         } else {
             let arch = u8::try_from(architecture).map_err(|_| NvStatus::NOT_SUPPORTED)?;
             let imp = u8::try_from(implementation).map_err(|_| NvStatus::NOT_SUPPORTED)?;
-            chip::profile_for_arch_impl(arch, imp).ok_or(NvStatus::NOT_SUPPORTED)?;
+            chip::profile_for_arch_impl(arch, imp)
+                .filter(|p| !p.id.is_kepler())
+                .ok_or(NvStatus::NOT_SUPPORTED)?;
             MAXWELL_PASCAL_MAX_BYTES
         };
         Ok(Self { max_bytes })

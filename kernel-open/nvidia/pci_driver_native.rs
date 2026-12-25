@@ -57,6 +57,7 @@ struct VramRemoval {
 unsafe extern "C" {
     fn nv_rs_vram_export_remove(device: *mut bindings::pci_dev, removal: *mut VramRemoval);
     fn nv_rs_vram_export_remove_done(removal: *mut VramRemoval);
+    fn nv_rs_gpu_is_diagnostic_only(storage: *const c_void) -> bool;
     fn nv_rs_pci_admitted(
         class: u8,
         subclass: u32,
@@ -64,6 +65,7 @@ unsafe extern "C" {
         device: u16,
         subvendor: u16,
         subdevice: u16,
+        named: bool,
     ) -> bool;
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fn nv_rs_pci_init_retained();
@@ -267,6 +269,7 @@ fn probe_device(dev: &Device) -> Result<(), i32> {
             info.device,
             info.subvendor,
             info.subdevice,
+            CStr::from_ptr(PCI_TARGET.cast()).to_bytes() != b"*",
         )
     } {
         unsafe {
@@ -543,6 +546,11 @@ fn nv_rs_gpu_pm_suspend_begin(
                     nv_rs_pci_put(lease);
                     self.rollback_power(true);
                     return Err(ResumeError::Quarantine);
+                }
+                // Diagnostic devices must stay isolated even after resume.
+                if super::nv_rs_gpu_is_diagnostic_only(self.state.cast()) {
+                    nv_rs_pci_put(lease);
+                    return Ok(false);
                 }
                 let was_revoked = nv_rs_pci_clear_suspend_dma_revoked(lease);
                 let error = nv_rs_pci_bus_master(lease, true);
@@ -974,6 +982,10 @@ unsafe extern "C" fn aer_slot_reset(pdev: *mut bindings::pci_dev) -> bindings::p
         || unsafe { nv_rs_gpu_pm_quarantine_state(gpu_id) } != 0) {
         unsafe { nv_rs_pci_put(lease); bindings::pci_clear_master(pdev); bindings::pci_disable_device(pdev) };
         return disconnect;
+    }
+    if unsafe { nv_rs_gpu_is_diagnostic_only(gpu.cast()) } {
+        unsafe { nv_rs_pci_put(lease) };
+        return bindings::pci_ers_result_PCI_ERS_RESULT_RECOVERED;
     }
     let was_revoked = if revoked { unsafe { nv_rs_pci_clear_suspend_dma_revoked(lease) } } else { false };
     let error = unsafe { nv_rs_pci_bus_master(lease, true) };
