@@ -280,7 +280,8 @@ class TestVfioGuestHelpers(unittest.TestCase):
     def test_fuser_runs_directly_and_live_run_requires_root(self) -> None:
         with mock.patch.object(vfio.os, "geteuid", return_value=1000):
             why = vfio.root_refusal()
-        self.assertIn("sudo python3 tools/vm/run_vfio_guest.py", why)
+        self.assertEqual(why, "the live run must be root: sudo python3 tools/vm/run_vfio_guest.py ... "
+                              "(--self-check works without root)")
         with mock.patch.object(vfio.os, "geteuid", return_value=0):
             self.assertIsNone(vfio.root_refusal())
         src = Path(vfio.__file__).read_text()
@@ -1633,13 +1634,16 @@ class MainEndToEndTests(unittest.TestCase):
     STUB_HEAD = (
         "import fcntl,json,os,pathlib,sys,time\n"
         "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()))\n"
-        "inherited = [os.path.realpath('/proc/self/fd/' + f) for f in os.listdir('/proc/self/fd')]\n"
+        "inherited = []\n"
+        "for f in os.listdir('/proc/self/fd' if os.path.isdir('/proc/self/fd') else '/dev/fd'):\n"
+        "    try: inherited.append(os.fstat(int(f)))\n"
+        "    except OSError: pass  # listdir's temporary descriptor is closed\n"
         "for d in sys.argv[3:]:\n"
         "    if not os.path.isdir(d): continue\n"
         "    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)\n"
         "    try:\n        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); print('LOCK_FREE', d)\n"
         "    except OSError:\n        print('LOCK_HELD', d)\n"
-        "    print('LOCK_FD_PASSED' if os.path.realpath(d) in inherited else 'LOCK_FD_MISSING', d)\n"
+        "    print('LOCK_FD_PASSED' if any(os.path.samestat(os.fstat(fd), s) for s in inherited) else 'LOCK_FD_MISSING', d)\n"
         "rep = json.loads(pathlib.Path(sys.argv[2]).read_text())\n"
         "print('REPORT_STATE', rep['state'], 'PIDS', [c['pid'] for c in rep['live_children']], 'ME', os.getpid())\n"
         "print('NV_RS_VFIO_BOOT_OK')\n")
@@ -1853,7 +1857,9 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertEqual(drivers, {b: "nouveau" for b in bdfs})
 
     def test_a_rust_module_rebuilt_after_staging_is_refused_before_any_lock_or_unbind(self) -> None:
-        live = {**vfio.ignored_inputs(Path(tempfile.mkdtemp())), vfio.LIVE_RUST_MODULE: "0" * 64}  # not the staged b"KO"
+        empty = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, empty, True)
+        live = {**vfio.ignored_inputs(empty), vfio.LIVE_RUST_MODULE: "0" * 64}  # not the staged b"KO"
         err = io.StringIO()
         with mock.patch.object(vfio, "ignored_inputs", lambda *a: live), contextlib.redirect_stderr(err):
             rc, report, drivers, qemu_ran, steps = self._run()
