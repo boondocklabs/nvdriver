@@ -4,6 +4,7 @@
 
 use core::{
     ffi::c_void,
+    pin::Pin,
     sync::atomic::{AtomicBool, Ordering},
 };
 use kernel::{bindings, static_lock_class, task::Task, types::Opaque};
