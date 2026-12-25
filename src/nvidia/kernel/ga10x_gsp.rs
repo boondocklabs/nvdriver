@@ -275,7 +275,9 @@ pub(crate) struct PciInfo {
     pub fhb_subvendor_id: u16,
     /// `nv->primary_vga` (nv-pci.c): the ROM resource is the shadowed boot VGA ROM.
     pub primary_vga: u8,
-    pub pad2: [u8; 5],
+    pub upstream_l1_supported: u8,
+    pub upstream_ltr_supported: u8,
+    pub pad2: [u8; 3],
     /// `nv_get_screen_info`'s size of a firmware framebuffer console mapped on this GPU, 0 without one.
     pub console_fb_size: u64,
     pub pf0_device_control2: u32,
@@ -4150,7 +4152,7 @@ impl Ga10xGsp {
         } else {
             info.bar[3]
         };
-        let s = fw::SystemInfo {
+        let mut s = fw::SystemInfo {
             bar0: info.bar[0],
             bar1: info.bar[1],
             bar3,
@@ -4192,7 +4194,25 @@ impl Ga10xGsp {
             is_passthru: info.is_passthru != 0,
             link_cap: info.link_cap,
             host_page_size: info.page_size,
+            ..fw::SystemInfo::default()
         };
+        if !is_zero_fb {
+            s.set_pcie_chipset(
+                info.upstream_l1_supported != 0,
+                info.upstream_ltr_supported != 0,
+                info.chipset_l1ss_enable,
+                |vendor, device| {
+                    #[cfg(nv_rs_unified)]
+                    return crate::gsp_native::bridge_subsystem(info.domain, vendor, device);
+                    #[cfg(not(nv_rs_unified))]
+                    {
+                        // Standalone fixtures have no Linux PCI bus.
+                        let _ = (vendor, device);
+                        None
+                    }
+                },
+            );
+        }
         note(
             self.pci,
             b"sysinfo (hypervisor, passthru, fhb vid:did, up_aspm_dis)\0",

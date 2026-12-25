@@ -1426,18 +1426,23 @@ pub(crate) unsafe fn address(raw: *mut c_void) -> Option<Bdf> {
 }
 
 fn domain_number(pci: &Lease) -> u32 {
+    unsafe { device_domain(pci.pdev) }
+}
+
+/// The caller holds a live PCI device with its bus attached.
+pub(crate) unsafe fn device_domain(pdev: *mut bindings::pci_dev) -> u32 {
     #[cfg(CONFIG_PCI_DOMAINS_GENERIC)]
     unsafe {
-        return (*(*pci.pdev).bus).domain_nr as u32;
+        return (*(*pdev).bus).domain_nr as u32;
     }
     #[cfg(all(CONFIG_PCI_DOMAINS, not(CONFIG_PCI_DOMAINS_GENERIC), target_arch = "x86_64"))]
     unsafe {
-        let sysdata = (*(*pci.pdev).bus).sysdata.cast::<bindings::pci_sysdata>();
+        let sysdata = (*(*pdev).bus).sysdata.cast::<bindings::pci_sysdata>();
         return (*sysdata).domain as u32;
     }
     #[cfg(not(any(CONFIG_PCI_DOMAINS_GENERIC, all(CONFIG_PCI_DOMAINS, target_arch = "x86_64"))))]
     {
-        let _ = pci;
+        let _ = pdev;
         0
     }
 }

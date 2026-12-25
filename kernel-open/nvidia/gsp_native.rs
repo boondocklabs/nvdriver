@@ -336,7 +336,9 @@ pub struct PciInfo {
     pub(crate) fhb_subdevice_id: u16,
     pub(crate) fhb_subvendor_id: u16,
     pub(crate) primary_vga: u8,
-    pub(crate) pad2: [u8; 5],
+    pub(crate) upstream_l1_supported: u8,
+    pub(crate) upstream_ltr_supported: u8,
+    pub(crate) pad2: [u8; 3],
     pub(crate) console_fb_size: u64,
     pub(crate) pf0_device_control2: u32,
     pub(crate) chipset_l1ss_enable: u32,
@@ -351,6 +353,56 @@ fn boot_has(feature: u32) -> bool {
     let cpu = &raw const bindings::boot_cpu_data;
     let bits = unsafe { (&raw const (*cpu).__bindgen_anon_3.x86_capability).cast::<u32>() };
     unsafe { bits.add((feature / 32) as usize).read() & (1 << (feature % 32)) != 0 }
+}
+
+#[derive(Default)]
+struct PciePath {
+    link: Option<u32>,
+    root: bool,
+    switched: bool,
+    ltr_blocked: bool,
+}
+
+impl PciePath {
+    fn port(&mut self, root: bool, link: Option<u32>, caps: u32, control: u16) {
+        self.switched |= self.link.is_some() && root;
+        self.root |= root;
+        self.link.get_or_insert(link.filter(|v| *v != u32::MAX).unwrap_or(0));
+        self.ltr_blocked |= caps == u32::MAX || caps & 0x800 == 0
+            || control == u16::MAX || control & 0x400 == 0;
+    }
+
+    fn publish(&self, out: &mut PciInfo) {
+        // ASPM comes from the nearest port. Disable flags require a known,
+        // distinct root port. LTR must be enabled at every hop.
+        let link = self.link.unwrap_or(0);
+        out.upstream_address_valid = u8::from(self.link.is_some());
+        out.behind_bridge = u8::from(self.switched);
+        out.upstream_l1_supported = u8::from(link & 0x800 != 0);
+        out.upstream_l0s_unsupported = u8::from(self.switched && link & 0x400 == 0);
+        out.upstream_l1_unsupported = u8::from(self.switched && link & 0x800 == 0);
+        out.upstream_ltr_supported = u8::from(self.root && !self.ltr_blocked);
+    }
+}
+
+pub(crate) fn bridge_subsystem(domain: u32, vendor: u16, device: u16) -> Option<(u16, u16)> {
+    let mut found = None;
+    let mut current = ptr::null_mut();
+    // pci_get_device consumes the last reference, including on exhaustion.
+    unsafe {
+        loop {
+            current = bindings::pci_get_device(vendor.into(), device.into(), current);
+            let Some(dev) = current.as_ref() else { break };
+            if dev.class >> 16 != 6 || crate::pci_adapter_native::device_domain(current) != domain {
+                continue;
+            }
+            let id = (u32::from((*dev.bus).number) << 8) | dev.devfn;
+            if found.is_none_or(|(first, _)| id < first) {
+                found = Some((id, (dev.subsystem_vendor, dev.subsystem_device)));
+            }
+        }
+    }
+    found.map(|(_, subsystem)| subsystem)
 }
 
 /// Read the PCI facts used during GSP initialization.
@@ -400,13 +452,26 @@ pub(crate) unsafe fn read_pci_info(pci: *mut c_void, out: &mut PciInfo) -> Resul
             out.pcie_atomics_cpl_dev_cap_mask = ((caps >> 7) & 1) * 0x15
                 | ((caps >> 8) & 1) * 0x2a | ((caps >> 9) & 1) * 0x40;
         }
+        let mut path = PciePath::default();
         let mut route = out.pf0_device_control2 & 0x40 != 0;
         let mut bus = (*dev).bus;
         while !bus.is_null() && !(*bus).parent.is_null() {
             let up = (*bus).self_;
-            if up.is_null() || (*up).pcie_cap == 0 { break; }
+            if up.is_null() { break; }
+            if (*up).pcie_cap == 0 {
+                path.port(false, None, 0, 0);
+                break;
+            }
             let kind = (u32::from((*up).pcie_flags_reg) & bindings::PCI_EXP_FLAGS_TYPE) >> 4;
             let has_caps = bindings::pcie_capability_read_dword(up, 0x24, &mut caps) == 0;
+            let mut link = 0;
+            let nearest = (path.link.is_none()
+                && bindings::pcie_capability_read_dword(up, bindings::PCI_EXP_LNKCAP as _, &mut link) == 0)
+                .then_some(link);
+            let mut ctl = 0;
+            let has_control = bindings::pcie_capability_read_word(up, 0x28, &mut ctl) == 0;
+            path.port(kind == bindings::PCI_EXP_TYPE_ROOT_PORT, nearest,
+                      if has_caps { caps } else { 0 }, if has_control { ctl } else { 0 });
             if kind == bindings::PCI_EXP_TYPE_ROOT_PORT {
                 if route && has_caps { out.pcie_atomics_op_mask = u64::from((caps >> 7) & 7); }
                 let l1ss = bindings::pci_find_ext_capability(up, 0x1e);
@@ -415,9 +480,7 @@ pub(crate) unsafe fn read_pci_info(pci: *mut c_void, out: &mut PciInfo) -> Resul
                 }
                 break;
             }
-            let mut ctl = 0;
-            route &= has_caps && caps & 0x40 != 0
-                && bindings::pcie_capability_read_word(up, 0x28, &mut ctl) == 0 && ctl & 0x80 == 0;
+            route &= has_caps && caps & 0x40 != 0 && has_control && ctl & 0x80 == 0;
             bus = (*up).bus;
         }
         out.console_fb_size = crate::pci_adapter_native::firmware_console_size(dev);
@@ -427,11 +490,20 @@ pub(crate) unsafe fn read_pci_info(pci: *mut c_void, out: &mut PciInfo) -> Resul
         out.bar0_64b =
             u8::from((*dev).resource[0].flags & bindings::IORESOURCE_MEM_64 as usize != 0);
         let bus = (*dev).bus;
-        out.behind_bridge = u8::from(!bus.is_null() && !(*bus).self_.is_null());
+        path.publish(out);
         out.dev_id = (u32::from((*bus).number) << 8 | (*dev).devfn) & 0xffff;
         out.max_user_va = nv_rs_pci_gsp_task_size();
         out.page_size = bindings::PAGE_SIZE as u64;
-        out.domain = nv_rs_pci_gsp_domain(pci);
+        out.domain = crate::pci_adapter_native::device_domain(dev);
+        let host = bindings::pci_get_domain_bus_and_slot(out.domain as i32, 0, 0);
+        if !host.is_null() {
+            out.fhb_vendor_id = (*host).vendor;
+            out.fhb_device_id = (*host).device;
+            out.fhb_subvendor_id = (*host).subsystem_vendor;
+            out.fhb_subdevice_id = (*host).subsystem_device;
+            out.fhb_revision_id = (*host).revision;
+            bindings::pci_dev_put(host);
+        }
         bindings::pcie_capability_read_dword(dev, bindings::PCI_EXP_LNKCAP as _, &mut out.link_cap);
         #[cfg(CONFIG_X86)]
         {
@@ -602,8 +674,6 @@ pub extern "C" fn nv_rs_os_cpu_clock(which: u32) -> u64 {
 // Direct same-crate calls to native Rust modules.
 #[cfg(nv_rs_unified)]
 use crate::pci_adapter_native::nv_rs_pci_device;
-#[cfg(nv_rs_unified)]
-use crate::pci_adapter_native::nv_rs_pci_gsp_domain;
 #[cfg(nv_rs_unified)]
 use crate::pci_adapter_native::nv_rs_pci_is_removed;
 
@@ -900,7 +970,6 @@ pub(crate) fn nv_rs_gv100_irq_diag_log(gpu: u32, kind: u32, a: u32, b: u32, c: u
 #[cfg(not(nv_rs_unified))]
 unsafe extern "C" {
     fn nv_rs_pci_device(pci: *mut c_void) -> *mut c_void;
-    fn nv_rs_pci_gsp_domain(pci: *mut c_void) -> u32;
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
     fn nv_rs_pci_gsp_is_primary(pci: *mut c_void) -> bool;
     fn nv_rs_pci_gsp_task_size() -> u64;
