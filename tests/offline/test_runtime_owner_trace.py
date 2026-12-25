@@ -1,0 +1,21 @@
+"""Drive the Rust worker through real readiness, park, timeout and retirement logic."""
+from pathlib import Path
+import unittest
+from native_fixture import KERNEL, function, run_rust
+
+
+def run_owner(aer):
+    src = (KERNEL / "nvidia/gpu_runtime_native.rs").read_text()
+    fixture = Path(__file__).with_suffix(".rs").read_text()
+    lease = src[src.index("struct PowerLease"):src.index("fn start(")]
+    functions = [lease, function(src, "stop_locked"), function(src, "drain_before_remove")]
+    for name in ("publish_ready", "nv_rs_runtime_park_wait", "nv_rs_gpu_owner_runtime_start",
+                 "nv_rs_gpu_owner_runtime_stop_bounded"):
+        functions.append('unsafe extern "C" ' + function(src, name))
+    run_rust(fixture.replace("// NATIVE_RUNTIME", "\n".join(functions)) +
+             "\nfn main() {worker::run(" + str(aer).lower() + ");}")
+
+
+class RuntimeOwner(unittest.TestCase):
+    def test_worker_schedules(self):
+        run_owner(False)

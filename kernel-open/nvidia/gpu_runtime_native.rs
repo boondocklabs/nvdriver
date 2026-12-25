@@ -475,6 +475,9 @@ pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_runtime_start(raw: *mut Owner) -
     if !params::nv_rs_runtime_engines() {
         return 0;
     }
+    if owner.runtime.aer.load(Ordering::Acquire) {
+        return -(bindings::EAGAIN as i32);
+    }
     // Acquire power before the runtime lock to avoid locking against PM suspend.
     let pci = unsafe { nv_rs_gpu_owner_pci_get(raw) };
     if pci.is_null() {
@@ -488,6 +491,11 @@ pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_runtime_start(raw: *mut Owner) -
     let _power = PowerLease(pci);
     let runtime = &owner.runtime;
     let _lock = MutexGuard::lock(runtime.lock.get());
+    // AER may have begun while runtime PM resumed. Drop the lock before
+    // PowerLease releases the power reference and PCI lease.
+    if runtime.aer.load(Ordering::Acquire) {
+        return -(bindings::EAGAIN as i32);
+    }
     if runtime.started() {
         return runtime.error.load(Ordering::Relaxed);
     }

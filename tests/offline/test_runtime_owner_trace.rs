@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: MIT
+// Host implementation of the Linux operations used by the native runtime worker.
+#![allow(dead_code, unused_unsafe, non_camel_case_types, non_upper_case_globals)]
+use std::{ffi::c_void, ptr, sync::atomic::*};
+const EIO: i32 = -5;
+const EBUSY: i32 = -16;
+const ENODEV: i32 = -19;
+const ENOSYS: i32 = -38;
+const Pending: u32 = 1;
+const Running: u32 = 2;
+static OWNER: AtomicPtr<Owner> = AtomicPtr::new(ptr::null_mut());
+static LOCKED: AtomicBool = AtomicBool::new(false);
+static RACE: AtomicBool = AtomicBool::new(false);
+static POWER: AtomicI32 = AtomicI32::new(0);
+static REFS: AtomicI32 = AtomicI32::new(0);
+static STARTS: AtomicI32 = AtomicI32::new(0);
+static API: AtomicI32 = AtomicI32::new(1);
+static DONE: AtomicBool = AtomicBool::new(false);
+static READY: AtomicU32 = AtomicU32::new(0);
+static WAKES: AtomicU32 = AtomicU32::new(0);
+static SUSPENDED: AtomicBool = AtomicBool::new(false);
+fn nv_rs_rm_api_lock() {
+    assert_eq!(API.swap(1, Ordering::SeqCst), 0)
+}
+fn nv_rs_rm_api_unlock() {
+    assert_eq!(API.swap(0, Ordering::SeqCst), 1)
+}
+mod kernel {
+    pub mod ffi {
+        pub type c_long = i64;
+    }
+    pub mod task {
+        pub struct Task;
+        impl Task {
+            pub fn current_raw() -> *mut u8 {
+                std::ptr::dangling_mut()
+            }
+        }
+    }
+}
+mod bindings {
+    use super::*;
+    pub const TASK_IDLE: i32 = 0;
+    pub const EAGAIN: u32 = 11;
+    pub fn wait_for_completion_timeout(_: (), _: u64) -> u64 {
+        DONE.load(Ordering::Relaxed) as u64
+    }
+    pub fn try_wait_for_completion(_: ()) -> bool {
+        DONE.swap(false, Ordering::Relaxed)
+    }
+    pub fn wait_for_completion(_: ()) {
+        assert!(DONE.load(Ordering::Relaxed))
+    }
+    pub fn complete(_: ()) {
+        READY.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn msleep(_: u32) {}
+    pub fn _printk(_: *const u8) {
+        panic!("unexpected stalled stop")
+    }
+}
+mod params {
+    pub fn nv_rs_runtime_engines() -> bool {
+        true
+    }
+}
+#[derive(Default)]
+struct Handle;
+impl Handle {
+    fn get(&self) {}
+    fn wait(&self, _: i64, _: i32, test: impl FnOnce() -> bool) {
+        let _ = test();
+    }
+    fn wake(&self, _: u32) {
+        WAKES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+#[derive(Default)]
+struct Runtime {
+    aer: AtomicBool,
+    started: AtomicBool,
+    starting: AtomicU32,
+    stopping: AtomicBool,
+    stop_requested: AtomicBool,
+    error: AtomicI32,
+    parked: AtomicBool,
+    lock: Handle,
+    stopped: Handle,
+    ready: Handle,
+    wait: Handle,
+    gr_state: AtomicU32,
+    hshub_requested: AtomicBool,
+    task: AtomicPtr<u8>,
+}
+impl Runtime {
+    fn started(&self) -> bool {
+        self.started.load(Ordering::Acquire)
+    }
+    fn has_task(&self) -> bool {
+        !self.task.load(Ordering::Acquire).is_null()
+    }
+}
+#[derive(Default)]
+struct Owner {
+    runtime: Runtime,
+    gpu: *mut u8,
+}
+struct MutexGuard;
+impl MutexGuard {
+    fn lock(_: ()) -> Self {
+        assert!(!LOCKED.swap(true, Ordering::SeqCst));
+        if RACE.swap(false, Ordering::SeqCst) {
+            unsafe {
+                (*find_owner(ptr::null_mut()))
+                    .runtime
+                    .aer
+                    .store(true, Ordering::Release)
+            }
+        }
+        Self
+    }
+    fn try_lock(_: ()) -> Option<Self> {
+        (!LOCKED.load(Ordering::Acquire)).then(|| Self::lock(()))
+    }
+}
+impl Drop for MutexGuard {
+    fn drop(&mut self) {
+        assert!(LOCKED.swap(false, Ordering::SeqCst))
+    }
+}
+fn nv_rs_gpu_owner_pci_get(raw: *mut Owner) -> *mut c_void {
+    REFS.fetch_add(1, Ordering::Relaxed);
+    raw.cast()
+}
+fn nv_rs_pci_put(_: *mut c_void) {
+    assert!(!LOCKED.load(Ordering::Acquire));
+    assert_eq!(REFS.fetch_sub(1, Ordering::Relaxed), 1)
+}
+fn nv_rs_pci_power_get(_: *mut c_void) -> i32 {
+    assert!(!LOCKED.load(Ordering::Acquire));
+    POWER.fetch_add(1, Ordering::Relaxed);
+    0
+}
+fn nv_rs_pci_power_put(_: *mut c_void) {
+    assert!(!LOCKED.load(Ordering::Acquire));
+    assert_eq!(POWER.fetch_sub(1, Ordering::Relaxed), 1)
+}
+fn nv_rs_gpu_pm_is_suspended(_: *mut c_void) -> bool {
+    false
+}
+fn nv_rs_gpu_pm_is_runtime_suspended(_: *mut c_void) -> bool {
+    false
+}
+fn nv_rs_pci_is_pm_resume_caller(_: *mut c_void) -> bool {
+    false
+}
+fn nv_rs_pci_is_suspended(_: *mut c_void) -> bool {
+    SUSPENDED.load(Ordering::Relaxed)
+}
+fn start(_: *mut Owner, r: &Runtime) -> i32 {
+    assert!(LOCKED.load(Ordering::Acquire));
+    assert_eq!(r.starting.load(Ordering::Acquire), 1);
+    STARTS.fetch_add(1, Ordering::Relaxed);
+    r.started.store(true, Ordering::Release);
+    r.task
+        .store(kernel::task::Task::current_raw(), Ordering::Release);
+    0
+}
+fn find_owner(_: *mut c_void) -> *mut Owner {
+    OWNER.load(Ordering::Acquire)
+}
+fn timeout(ms: u32) -> u64 {
+    ms as u64
+}
+fn nv_rs_pci_call_unless_suspend_revoked(
+    _: *mut c_void,
+    cb: Option<unsafe extern "C" fn(*mut c_void)>,
+    p: *mut c_void,
+) -> i32 {
+    if SUSPENDED.load(Ordering::Acquire) {
+        return EIO;
+    }
+    if let Some(f) = cb {
+        unsafe { f(p) }
+    }
+    0
+}
+mod worker {
+    use super::*;
+    // NATIVE_RUNTIME
+    pub fn run(aer: bool) {
+        let mut owner = Owner::default();
+        let raw = &raw mut owner;
+        OWNER.store(raw, Ordering::Release);
+        let r = &owner.runtime;
+        let begin = || unsafe { nv_rs_gpu_owner_runtime_start(raw) };
+        let wait = || unsafe { nv_rs_runtime_park_wait(raw.cast()) };
+        let stop = || unsafe { nv_rs_gpu_owner_runtime_stop_bounded(raw, 20) };
+        if aer {
+            r.aer.store(true, Ordering::Release);
+            assert_eq!(begin(), -11);
+            r.aer.store(false, Ordering::Release);
+            RACE.store(true, Ordering::Release);
+            assert_eq!(begin(), -11);
+            assert_eq!(STARTS.load(Ordering::Relaxed), 0);
+            r.aer.store(false, Ordering::Release);
+            SUSPENDED.store(true, Ordering::Release);
+            assert_eq!(begin(), EIO);
+            SUSPENDED.store(false, Ordering::Release);
+            assert_eq!(begin(), 0);
+            r.aer.store(true, Ordering::Release);
+            assert_eq!(begin(), -11);
+        } else {
+            assert_eq!(begin(), 0);
+            SUSPENDED.store(true, Ordering::Release);
+            assert_eq!(wait(), EIO);
+            assert_eq!(READY.load(Ordering::Relaxed), 0);
+            SUSPENDED.store(false, Ordering::Release);
+            r.gr_state.store(Pending, Ordering::Release);
+            r.hshub_requested.store(true, Ordering::Release);
+            assert_eq!(wait(), 1);
+            assert_eq!(wait(), 3);
+            assert_eq!(wait(), 2);
+            assert_eq!(READY.load(Ordering::Relaxed), 1);
+            assert_eq!(API.load(Ordering::Acquire), 0);
+            assert!(!stop());
+            assert_eq!(begin(), EBUSY);
+            assert_eq!(wait(), 0);
+            assert_eq!(API.load(Ordering::Acquire), 1);
+            r.task.store(ptr::null_mut(), Ordering::Release);
+            DONE.store(true, Ordering::Release);
+            assert!(stop());
+            assert!(!r.parked.load(Ordering::Acquire));
+            assert_eq!(drain_before_remove(&owner), 0);
+            assert_eq!(WAKES.load(Ordering::Relaxed), 1);
+        }
+        assert_eq!(STARTS.load(Ordering::Relaxed), 1);
+        assert_eq!(POWER.load(Ordering::Relaxed), 0);
+        assert_eq!(REFS.load(Ordering::Relaxed), 0);
+    }
+}

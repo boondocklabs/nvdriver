@@ -20,4 +20,4 @@ fi
 "$RUSTC" -D warnings --edition=2024 --crate-name nv_rs_abi --crate-type=rlib src/common/abi/src/lib.rs -o "$TASK_OUT/libnv_rs_abi.rlib"
 "$RUSTC" -D warnings --edition=2024 --crate-name nv_rs_core --crate-type=rlib src/nvidia/src/lib.rs --extern nv_rs_abi="$TASK_OUT/libnv_rs_abi.rlib" -o "$TASK_OUT/libnv_rs_core.rlib"
 "$RUSTC" -D warnings --edition=2024 --cfg nv_rs_rom_fw_host --cfg CONFIG_X86 --cfg CONFIG_ACPI --test --crate-name nv_rom_fw -C opt-level=2 tests/rom-fw-mock/fixture.rs --extern nv_rs_abi="$TASK_OUT/libnv_rs_abi.rlib" --extern nv_rs_core="$TASK_OUT/libnv_rs_core.rlib" -L dependency="$TASK_OUT" -C link-arg="$TASK_OUT/native-dma.o" -C link-arg="$TASK_OUT/native-rom.o" -o "$TASK_OUT/rust-fixture"
-"$TASK_OUT/rust-fixture"
+"$TASK_OUT/rust-fixture" --test-threads=1
