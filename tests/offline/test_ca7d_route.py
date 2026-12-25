@@ -12,6 +12,7 @@ class RouteTests(unittest.TestCase):
         drm = (KERNEL / "nvidia-drm/drm_atomic_native.rs").read_text()
         program += function(drm, "boot_topology_valid")
         core = (KERNEL / "nvidia-modeset/modeset_hw_commit_native.rs").read_text()
+        program += function(core, "detach_sor")
         program += "\nimpl Display {\n"
         for name in ("detach_firmware", "restore_firmware"):
             program += function(core, name, "    ") + "\n"

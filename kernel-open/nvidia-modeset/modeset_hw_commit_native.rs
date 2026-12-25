@@ -143,7 +143,7 @@ struct CursorState {
 struct HeadState {
     pub(crate) active: bool,
     detach_pending: bool,
-    sor: u32,
+    sor: Option<u32>,
     display: u32,
     mode: Mode,
     deep_color: bool,
@@ -229,7 +229,7 @@ impl Display {
         }
         state.detach_pending = true;
         state.display = route.id;
-        state.sor = route.sor;
+        state.sor = Some(route.sor);
         stream.emit(&[
             (sor, 0),
             (window, 15),
@@ -376,6 +376,33 @@ fn window(display: &Display, commit: &Commit, stream: &mut Stream<'_>, crop: (u3
             else { u32::from(commit.tearing != 0) }),
     ]);
     stream.kickoff();
+}
+
+// A detach may be followed immediately by another flip on the same ring.
+const WIN_COMMIT_BYTES: u32 = 128;
+
+fn detach_sor(display: &Display, head: u32, sor: Option<u32>) -> Option<(u32, u32)> {
+    let address = CORE_SOR_SET_CTRL_BASE + sor? * 0x20;
+    let owner = display.core_read(address) & 255;
+    (owner == 0 || owner == 1 << head).then_some((address, 0))
+}
+
+fn detach_window(display: &Display, index: usize, state: &mut HeadState) {
+    let Some(mut stream) = window_stream(display, index) else { return };
+    let (methods, offset) = window_off_methods(display.caps.window_channel_class);
+    if !state.window_off && stream.reserve(WIN_COMMIT_BYTES) {
+        stream.emit(&methods);
+        stream.kickoff();
+        state.window_off = true;
+        state.pending_off = Some(*stream.put);
+    }
+    // A timed-out release stays pending. Still detach the head to stop scanout.
+    if let Some(put) = state.pending_off {
+        let wait = WindowWait { control: stream.control, put, armed: Some(offset) };
+        if wait.complete() {
+            wait.confirm(&mut state.pending_off);
+        }
+    }
 }
 
 fn window_off_methods(class: u32) -> ([(u32, u32); 3], u32) {
@@ -707,7 +734,8 @@ fn kms_hw_commit_head_native(
             .iter()
             .enumerate()
             .any(|(i, head)| i != index && (head.active || head.detach_pending));
-    let state = &mut heads[index];
+    let (before, rest) = heads.split_at_mut(index);
+    let (state, after) = rest.split_first_mut().ok_or(EBUSY)?;
     let stride = if display.caps.core_channel_class >= 0xc97d {
         0x800
     } else {
@@ -715,30 +743,31 @@ fn kms_hw_commit_head_native(
     };
     let hb = CORE_HEAD_BASE.wrapping_add(commit.head.wrapping_mul(stride));
     if commit.enable == 0 {
+        // Firmware can restore its window owner but cannot reconstruct its surface.
+        let firmware = route.id != 0 && route.head == commit.head
+            && !state.active && state.mode.hdisplay == 0 && !state.window_off;
+        if !firmware {
+            detach_window(display, index, state);
+        }
         let mut stream = Stream {
             control: display.bar,
             buffer: &display.core_pb,
             put: unsafe { &mut *display.core_put.get() },
         };
-        if !stream.reserve(if display.route.id == 0 { 48 } else { 96 }) {
+        if !stream.reserve(96) {
             return Err(EBUSY);
         }
+        if let Some(method) = detach_sor(display, commit.head, state.sor) {
+            stream.emit(&[method]);
+        }
         if display.route.id != 0 {
-            if state.display != 0 {
-                let ctrl = display.core_read(CORE_SOR_SET_CTRL_BASE + state.sor * 0x20);
-                if ctrl & 255 != 0 && ctrl & 255 != 1 << commit.head {
-                    return Err(EBUSY);
-                }
-                stream.emit(&[(CORE_SOR_SET_CTRL_BASE + state.sor * 0x20, 0)]);
-            }
             stream.emit(&[(0x218, 0), (0x21c, 0)]);
         }
         audio.disable(display, index, 0);
+        if firmware {
+            stream.emit(&[(CORE_WIN_SET_CTRL_BASE + commit.head * 0x80, 15)]);
+        }
         stream.emit(&[
-            (
-                CORE_WIN_SET_CTRL_BASE.wrapping_add(commit.head.wrapping_mul(0x80)),
-                0x0f,
-            ),
             (
                 hb.wrapping_add(HEAD_SET_CTRL_CURSOR),
                 cursor_control_disabled(display.caps.core_channel_class),
@@ -814,7 +843,7 @@ fn kms_hw_commit_head_native(
     }
     let crop = have_surface.then(|| source_rect(commit)).transpose()?;
     if let Some(stream) = window_stream.as_mut() {
-        if !stream.reserve(128) {
+        if !stream.reserve(WIN_COMMIT_BYTES) {
             return Err(EBUSY);
         }
     }
@@ -856,10 +885,16 @@ fn kms_hw_commit_head_native(
                 return Err(status);
             }
         };
+        // SOR_SET_CTRL assigned this output exclusively to the new head.
+        for other in before.iter_mut().chain(after) {
+            if other.sor == Some(sor) {
+                other.sor = None;
+            }
+        }
         *state = HeadState {
             active: true,
             detach_pending: false,
-            sor,
+            sor: Some(sor),
             display: commit.display,
             mode: commit.mode,
             // Track the requested depth so an 8 bpc fallback does not retrain on every flip.

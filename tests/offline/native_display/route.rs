@@ -26,7 +26,7 @@ struct Commit {
 #[derive(Default)]
 struct HeadState {
     display: u32,
-    sor: u32,
+    sor: Option<u32>,
     detach_pending: bool,
 }
 struct Stream<'a> {
@@ -98,6 +98,12 @@ fn main() {
                 .unwrap();
             assert_eq!(r[win], 15);
             assert_eq!(r[(0x300 + 0x20 * sor) as usize / 4], 0);
+            let addr = 0x300 + 0x20 * sor;
+            assert_eq!(detach_sor(&display, head, state.sor), Some((addr, 0)));
+            assert_eq!(detach_sor(&display, head, None), None);
+            r[addr as usize / 4] = 1 << ((head + 1) % 4);
+            assert_eq!(detach_sor(&display, head, state.sor), None);
+            r[addr as usize / 4] = 0;
             assert!(state.detach_pending);
             display.restore_firmware(saved);
             assert_eq!(r, before);

@@ -1,5 +1,5 @@
 import unittest
-from native_fixture import KERNEL, run_rust
+from native_fixture import KERNEL, run_rust, function
 
 
 class WindowOff(unittest.TestCase):
@@ -20,7 +20,22 @@ mod bindings {
         WAITS.fetch_add(1,Relaxed);
     }
 }
-""" + "\n".join(constants) + src[src.index("fn window_off_methods("):src.index("fn core_usage_bounds(")] + """
+""" + "\n".join(constants) + function(src, "detach_window") + src[src.index("fn window_off_methods("):src.index("fn core_usage_bounds(")] + """
+struct Caps { window_channel_class: u32 }
+struct Display { caps: Caps, control: *mut c_void, room: bool, kicks: std::cell::Cell<u32> }
+#[derive(Default)]
+struct HeadState { window_off: bool, pending_off: Option<u32> }
+struct Stream<'a> { display: &'a Display, control: *mut c_void, put: Box<u32> }
+fn window_stream(display: &Display, _: usize) -> Option<Stream<'_>> {
+    Some(Stream { display, control: display.control, put: Box::new(1) })
+}
+impl Stream<'_> {
+    fn reserve(&self, bytes:u32) -> bool { assert_eq!(bytes,128); self.display.room }
+    fn emit(&self, ops:&[(u32,u32)]) {
+        assert_eq!(ops,window_off_methods(self.display.caps.window_channel_class).0);
+    }
+    fn kickoff(&self) { self.display.kicks.set(self.display.kicks.get()+1); }
+}
 fn main() {
     use core::sync::atomic::Ordering::Relaxed;
     for (class, hi, lo, offset) in [(0xc67e,0x240,0x260,0xa40), (0xc97e,0x658,0x670,0xe70)] {
@@ -45,6 +60,21 @@ fn main() {
         pending = Some(2);
         retry.confirm(&mut pending);
         assert_eq!(pending,Some(2));
+        let mut display = Display { caps: Caps { window_channel_class:class }, control,
+            room:false, kicks:std::cell::Cell::new(0) };
+        let mut state = HeadState::default();
+        detach_window(&display, 0, &mut state);
+        assert!(!state.window_off);
+        display.room = true;
+        regs[addr as usize / 4] = 1;
+        detach_window(&display, 0, &mut state);
+        assert!(state.window_off);
+        assert_eq!(state.pending_off,Some(1));
+        assert_eq!(bindings::WAITS.swap(0,Relaxed),500);
+        regs[addr as usize / 4] = 0;
+        detach_window(&display, 0, &mut state);
+        assert_eq!(state.pending_off,None);
+        assert_eq!(display.kicks.get(),1);
     }
 }
 """)
