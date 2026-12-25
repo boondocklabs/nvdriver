@@ -39,7 +39,32 @@ mod alloc {
         }
     }
 }
+mod page {
+    pub struct BorrowedPage(std::ptr::NonNull<crate::bindings::page>);
+    impl BorrowedPage {
+        pub unsafe fn from_raw(page: std::ptr::NonNull<crate::bindings::page>) -> Self {
+            Self(page)
+        }
+        pub fn nid(&self) -> i32 {
+            unsafe { (self.0.as_ref().pfn / 512) as i32 }
+        }
+    }
+}
 mod bindings {
+    pub type pglist_data = std::sync::atomic::AtomicIsize;
+    pub static mut contig_page_data: pglist_data = pglist_data::new(0);
+    static mut SECOND: pglist_data = pglist_data::new(0);
+    pub static mut node_data: [*mut pglist_data; 2] = [&raw mut contig_page_data, &raw mut SECOND];
+    pub const node_stat_item_NR_KERNEL_MISC_RECLAIMABLE: u32 = 33;
+    pub unsafe fn mod_node_page_state(node: *mut pglist_data, item: u32, pages: isize) {
+        assert!(BUSY.load(Relaxed));
+        assert_eq!(item, 33);
+        let before = unsafe { (*node).fetch_add(pages, Relaxed) };
+        assert!(before + pages >= 0);
+    }
+    pub fn totals() -> [isize; 2] {
+        unsafe { [(*node_data[0]).load(Relaxed), (*node_data[1]).load(Relaxed)] }
+    }
     use super::*;
     pub const PAGE_SHIFT: u32 = 12;
     pub const pageflags_PG_head: u32 = 6;
@@ -166,6 +191,16 @@ mod pages {
             wb::observe(0, Some(0x16000000));
             assert_eq!(wb::retain(&mut input), 0);
             assert_eq!(wb::pages(), 1024);
+            assert_eq!(
+                totals(),
+                if !cfg!(nv_rs_wb_accounting) {
+                    [0, 0]
+                } else if cfg!(CONFIG_NUMA) {
+                    [512, 512]
+                } else {
+                    [1024, 0]
+                }
+            );
             assert_eq!(wb::pop(input.as_mut_ptr(), 511), 0);
             assert_eq!(wb::pop(input.as_mut_ptr(), 512), 512);
             assert_eq!(input[..512], original[512..]);
@@ -201,6 +236,7 @@ mod pages {
             assert_ne!(wb::pages(), 0);
             wb::set_limit(-1);
             assert_eq!(wb::pages(), 0);
+            assert_eq!(totals(), [0, 0]);
             assert_eq!(FREED.load(Relaxed), 976);
             wb::set_limit(0);
             assert_eq!(wb::retain(&mut input[0..48]), 48);

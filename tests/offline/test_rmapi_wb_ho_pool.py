@@ -8,7 +8,9 @@ from native_fixture import KERNEL, run_rust
 class HighOrderPool(unittest.TestCase):
     def test_ownership_and_reclaim(self):
         program = Path(__file__).with_name("wb_pool.rs").read_text()
-        run_rust(program.replace("../../kernel-open/", f"{KERNEL}/"))
+        for cfg in ((), ("nv_rs_wb_accounting",), ("nv_rs_wb_accounting", "CONFIG_NUMA")):
+            with self.subTest(cfg=cfg):
+                run_rust(program.replace("../../kernel-open/", f"{KERNEL}/"), cfg=cfg)
 
     def test_admission_rollback_and_scrub(self):
         source = (KERNEL / "nvidia/rmapi_pages.rs").read_text()

@@ -16,6 +16,36 @@ mod policy;
 #[path = "page_ref.rs"]
 mod refs;
 
+/// The pool mutex protects both ownership transitions. The run remains
+/// live until after the matching debit, including on reclaim and unload.
+#[cfg(nv_rs_wb_accounting)]
+unsafe fn account(head: *mut b::page, delta: isize) {
+    #[cfg(CONFIG_NUMA)]
+    let node = {
+        let Some(head) = ptr::NonNull::new(head) else {
+            return;
+        };
+        // SAFETY: the pool owns every page of the run. A live page is
+        // necessarily on a valid node, which cannot go offline under it.
+        let page = unsafe { kernel::page::BorrowedPage::from_raw(head) };
+        let Ok(nid) = usize::try_from(page.nid()) else {
+            return;
+        };
+        let nodes = (&raw const b::node_data).cast::<*mut b::pglist_data>();
+        unsafe { nodes.wrapping_add(nid).read() }
+    };
+    #[cfg(not(CONFIG_NUMA))]
+    let node = {
+        let _ = head;
+        &raw mut b::contig_page_data
+    };
+    if !node.is_null() {
+        unsafe {
+            b::mod_node_page_state(node, b::node_stat_item_NR_KERNEL_MISC_RECLAIMABLE, delta)
+        };
+    }
+}
+
 struct Chunk {
     head: *mut b::page,
     next: *mut Chunk,
@@ -59,6 +89,10 @@ impl Pool {
                 // Each linked pointer is the unique owner transferred by put.
                 let item = unsafe { KBox::from_raw(*slot) };
                 *slot = item.next;
+                #[cfg(nv_rs_wb_accounting)]
+                unsafe {
+                    account(item.head, -(count as isize))
+                };
                 PAGES.fetch_sub(count as u64, Ordering::Release);
                 return Some((item, count));
             }
@@ -85,6 +119,10 @@ fn put(head: *mut b::page, count: usize) -> bool {
         let slot = &mut pool.heads[count.trailing_zeros() as usize];
         item.next = *slot;
         *slot = KBox::into_raw(item);
+        #[cfg(nv_rs_wb_accounting)]
+        unsafe {
+            account(head, count as isize)
+        };
         PAGES.fetch_add(count as u64, Ordering::Release);
         true
     })

@@ -213,3 +213,12 @@ ifeq ($(shell grep -qs 'int set_pages_array_wc' $(srctree)/arch/x86/include/asm/
 ccflags-y += -DNV_RS_HAVE_PAT_WC_POOL
 endif
 endif
+
+# Reclaimable non-slab kernel page accounting (`NR_KERNEL_MISC_RECLAIMABLE` +
+# `mod_node_page_state`) so shrinker-backed high-order sysmem pools count toward
+# `MemAvailable` (matching Stock 620.73.04/620.85.02 `nv-vm.c:410-418`).
+NV_RS_PAGE_LAYOUT_RUST_FLAGS += --check-cfg='cfg(nv_rs_wb_accounting, CONFIG_NUMA)'
+nv_rs_pgdat := $(if $(CONFIG_NUMA),node_data,contig_page_data)
+ifeq ($(shell grep -qsw 'NR_KERNEL_MISC_RECLAIMABLE' $(srctree)/include/linux/mmzone.h && grep -qsw 'mod_node_page_state' $(srctree)/include/linux/vmstat.h && grep -qsw 'mod_node_page_state' $(objtree)/Module.symvers && grep -qsw '$(nv_rs_pgdat)' $(objtree)/Module.symvers && echo y),y)
+NV_RS_PAGE_LAYOUT_RUST_FLAGS += --cfg nv_rs_wb_accounting
+endif

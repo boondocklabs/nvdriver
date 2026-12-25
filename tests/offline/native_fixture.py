@@ -12,11 +12,12 @@ def function(source, name, indent=""):
     return source[start:end + len(indent) + 2]
 
 
-def run_rust(program):
+def run_rust(program, *, cfg=()):
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp) / "fixture.rs"
         binary = src.with_suffix("")
         src.write_text(program)
-        subprocess.run(["rustc", "--edition=2024", src, "-o", binary], check=True)
+        flags = [x for name in cfg for x in ("--cfg", name)]
+        subprocess.run(["rustc", "--edition=2024", *flags, src, "-o", binary], check=True)
         return subprocess.run([binary], check=True, capture_output=True, text=True,
                               timeout=10).stdout
