@@ -6994,7 +6994,7 @@ fn rmapi_close_retains_client_with_unconfirmed_gsp_free_and_channel_userd() {
 
     let _lock = lock_test_engine_pool();
     // SAFETY: the fixture holds the test engine lock across the reset.
-    unsafe { nv_rs_test_fast_nonstall_reset() };
+    unsafe { host_test_fast_nonstall_reset() };
     crate::gsp_route::test_clear_fast_nonstall_state();
 
     const OWNER: u64 = 0xdead_1781_0001;
@@ -7098,7 +7098,7 @@ fn rmapi_close_retains_client_with_unconfirmed_gsp_free_and_channel_userd() {
     reconcile_gsp_clients(node, RETAINED_GSP_CLOSE_OWNER);
     assert!(!node.client_owned_by(CLIENT, RETAINED_GSP_CLOSE_OWNER));
     // SAFETY: the fixture holds the test engine lock across the reset.
-    unsafe { nv_rs_test_fast_nonstall_reset() };
+    unsafe { host_test_fast_nonstall_reset() };
     crate::gsp_route::test_clear_fast_nonstall_state();
 }
 
