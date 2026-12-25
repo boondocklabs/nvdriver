@@ -129,6 +129,51 @@ info!(
 );
 info!(AUTHOR, "author=nvidia-driver-rs reconstruction project");
 info!(VERSION, "version=0.4.0");
+
+// Materialize the registry in the module itself so installers can check the
+// staged binary even when it came from a different checkout.
+#[cfg(nv_rs_unified)]
+mod profile_info {
+    use crate::nv_rs_core::profile::PROFILES;
+
+    const PREFIX: &[u8] = b"nv_rs_profiles=";
+    const LEN: usize = {
+        let mut len = PREFIX.len() + 1;
+        let mut index = 0;
+        while index < PROFILES.len() {
+            len += PROFILES[index].version.len() + (index != 0) as usize;
+            index += 1;
+        }
+        len
+    };
+
+    #[used(compiler)]
+    #[link_section = ".modinfo"]
+    static RELEASES: [u8; LEN] = {
+        let mut bytes = [0; LEN];
+        let mut at = 0;
+        let mut index = 0;
+        while index <= PROFILES.len() {
+            let part = if index == 0 {
+                PREFIX
+            } else {
+                if index > 1 {
+                    bytes[at] = b' ';
+                    at += 1;
+                }
+                PROFILES[index - 1].version.as_bytes()
+            };
+            let mut i = 0;
+            while i < part.len() {
+                bytes[at] = part[i];
+                at += 1;
+                i += 1;
+            }
+            index += 1;
+        }
+        bytes
+    };
+}
 info!(PROTOCOL_TYPE, "parmtype=protocol_version:uint");
 info!(
     PROTOCOL_DESC,

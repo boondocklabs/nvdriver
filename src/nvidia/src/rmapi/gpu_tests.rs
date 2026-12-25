@@ -4327,6 +4327,41 @@ fn nvml_complete_parity_controls() {
     assert_eq!(u32::from_le_bytes(acc[8..12].try_into().unwrap()), 1);
 }
 
+/// Stock 580.178.04 on the Quadro RTX 6000 (`10de:1e30`) answers `GPU_GET_INFOROM_OBJECT_VERSION`
+/// (`0x2080014b`): OBD 1.1, ECC 5.0, EEN 1.0 and PBL 3.0 with status OK, PWR/CFG with status
+/// `0x57` OBJECT_NOT_FOUND [T]. The generic table already matches; pin the captured answers.
+#[test]
+fn tu102_580_inforom_object_versions_match_stock_capture() {
+    use super::nvml_ctrl;
+
+    let dev = (0x1e30u32 << 16) | 0x10de;
+    for (tag, want) in [
+        (*b"OBD", (1u8, 1u8)),
+        (*b"ECC", (5, 0)),
+        (*b"EEN", (1, 0)),
+        (*b"PBL", (3, 0)),
+    ] {
+        let mut v = [tag[0], tag[1], tag[2], 0xff, 0xff];
+        assert_eq!(
+            nvml_ctrl::gpu_inforom_object_version(&mut v, dev),
+            status::OK
+        );
+        assert_eq!((v[3], v[4]), want);
+    }
+    for tag in [*b"PWR", *b"CFG"] {
+        let mut v = [tag[0], tag[1], tag[2], 0, 0];
+        assert_eq!(
+            nvml_ctrl::gpu_inforom_object_version(&mut v, dev),
+            status::OBJECT_NOT_FOUND
+        );
+    }
+    let mut unknown = [b'Z', b'Z', b'Z', 0, 0];
+    assert_eq!(
+        nvml_ctrl::gpu_inforom_object_version(&mut unknown, dev),
+        status::OBJECT_NOT_FOUND
+    );
+}
+
 /// `0x2080a034` (`_nv058407rm`) writes bytes 0-5 and 8-19 and never bytes 6-7, with or without
 /// a PERF TEST SPEC record; a buffer under 20 bytes is refused before anything is written.
 #[test]
@@ -9097,6 +9132,218 @@ fn kernel_event_callbacks_0x78_and_0x7e_require_kernel_caller_and_allow_disp_com
     assert_eq!(rec78.class, 0x78);
     assert_eq!(rec78.callback_fn, 0xffff_ffff_c002_0000);
     assert_eq!(rec78.callback_arg, 0);
+}
+
+/// A CPU-only callback reservation (`NV9010_VBLANK_CALLBACK`) takes no children: a kernel callback event (`0x78`),
+/// a mirrored, imported or internally duplicated object beneath it is refused with `NV_ERR_INVALID_OBJECT_PARENT`, so
+/// its release stays a leaf free that cancels nothing and needs no more pending-free room than the reservation took.
+#[test]
+fn cpu_reservation_takes_no_children() {
+    use super::memory::{MappingContext, NoOs, OsMemory, OsToken};
+    use nv_rs_abi::NvStatus;
+
+    #[derive(Default)]
+    struct CancelOs {
+        cancelled: Vec<(u32, u32)>,
+    }
+    impl OsMemory for CancelOs {
+        fn alloc_pages(
+            &mut self,
+            a: u32,
+            b: u64,
+            c: u64,
+            d: bool,
+            e: u32,
+            f: i32,
+        ) -> Result<OsToken, NvStatus> {
+            NoOs.alloc_pages(a, b, c, d, e, f)
+        }
+        fn free_pages(&mut self, a: u32, b: OsToken, c: u64, d: bool, e: u32) {
+            NoOs.free_pages(a, b, c, d, e)
+        }
+        fn kernel_map(&mut self, a: u32, b: OsToken, c: u64) -> Result<(), NvStatus> {
+            NoOs.kernel_map(a, b, c)
+        }
+        fn kernel_unmap(&mut self, a: u32, b: OsToken) {
+            NoOs.kernel_unmap(a, b)
+        }
+        fn user_map(
+            &mut self,
+            a: OsToken,
+            b: u64,
+            c: u32,
+            d: u64,
+            e: u32,
+        ) -> Result<u64, NvStatus> {
+            NoOs.user_map(a, b, c, d, e)
+        }
+        fn user_unmap(&mut self, a: OsToken, b: u64) {
+            NoOs.user_unmap(a, b)
+        }
+        fn match_offset(&mut self, a: OsToken, b: u64) -> Option<u64> {
+            NoOs.match_offset(a, b)
+        }
+        fn add_context(&mut self, a: &MappingContext) -> NvStatus {
+            NoOs.add_context(a)
+        }
+        fn lock_user_pages(&mut self, a: u64, b: u64, c: bool) -> Result<OsToken, NvStatus> {
+            NoOs.lock_user_pages(a, b, c)
+        }
+        fn unlock_user_pages(&mut self, a: OsToken, b: u64, c: bool) {
+            NoOs.unlock_user_pages(a, b, c)
+        }
+        fn lookup_user_io(&mut self, a: u64, b: u64) -> NvStatus {
+            NoOs.lookup_user_io(a, b)
+        }
+        fn register_user_pages(
+            &mut self,
+            a: u32,
+            b: OsToken,
+            c: u64,
+            d: bool,
+        ) -> Result<OsToken, NvStatus> {
+            NoOs.register_user_pages(a, b, c, d)
+        }
+        fn unregister_user_pages(&mut self, a: u32, b: OsToken, c: u64) {
+            NoOs.unregister_user_pages(a, b, c)
+        }
+        fn reserve_page_tables(&mut self, a: u32, b: u64, c: u64) -> NvStatus {
+            NoOs.reserve_page_tables(a, b, c)
+        }
+        fn flush_gpu_cache(&mut self, a: u32) {
+            NoOs.flush_gpu_cache(a)
+        }
+        fn map_video(&mut self, a: u32, b: u64, c: u64, d: i32) -> Result<u64, NvStatus> {
+            NoOs.map_video(a, b, c, d)
+        }
+        fn unmap_video(&mut self, a: u32, b: u64) {
+            NoOs.unmap_video(a, b)
+        }
+        fn cancel_kernel_event(&mut self, _gpu: u32, client: u32, handle: u32) {
+            self.cancelled.push((client, handle));
+        }
+    }
+
+    let mut node = Box::new(Node::new());
+    node.gpus
+        .add(gsp_gpu(0, 0x0100, 0x2208, 0x1720_00a1))
+        .unwrap();
+    node.gpu_open(0).unwrap();
+    let mut os = CancelOs::default();
+    let mut writes = UserWrites::default();
+    let kcaller = Caller {
+        owner: super::server::KERNEL_MODESET_OWNER,
+        pid: 0,
+        admin: true,
+        gpu_access: u32::MAX,
+        pinned: false,
+    };
+    let mut alloc64 = |node: &mut Node,
+                       os: &mut CancelOs,
+                       root: u32,
+                       parent: u32,
+                       new: u32,
+                       class: u32,
+                       params: &mut [u8]| {
+        let mut top = [0u8; 0x30];
+        top[0..4].copy_from_slice(&root.to_le_bytes());
+        top[4..8].copy_from_slice(&parent.to_le_bytes());
+        top[8..12].copy_from_slice(&new.to_le_bytes());
+        top[12..16].copy_from_slice(&class.to_le_bytes());
+        if !params.is_empty() {
+            top[16..24].copy_from_slice(&1u64.to_le_bytes());
+            top[32..36].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        }
+        let call = Call {
+            caller: kcaller,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        let _ = node.execute_full(
+            os,
+            &mut super::channel::NoEngine,
+            &call,
+            &mut top,
+            params,
+            &mut [],
+            &mut writes,
+        );
+        u32::from_le_bytes(top[40..44].try_into().unwrap())
+    };
+
+    let kclient = root(&mut node, &kcaller);
+    let mut dev_p = device_block(kclient);
+    assert_eq!(
+        alloc64(&mut node, &mut os, kclient, kclient, 0x80, 0x80, &mut dev_p),
+        0
+    );
+    let mut sub_p = [0u8; 4];
+    assert_eq!(
+        alloc64(&mut node, &mut os, kclient, 0x80, 0x2080, 0x2080, &mut sub_p),
+        0
+    );
+    assert_eq!(
+        node.reserve_cpu_object(&kcaller, kclient, 0x80, 0x9011, 0x9010),
+        status::OK
+    );
+
+    // A kernel callback event beneath the reservation, with the subdevice as its source, is refused.
+    let mut kev = [0u8; 24];
+    kev[0..4].copy_from_slice(&kclient.to_le_bytes());
+    kev[4..8].copy_from_slice(&0x2080u32.to_le_bytes());
+    kev[8..12].copy_from_slice(&0x78u32.to_le_bytes());
+    kev[12..16].copy_from_slice(&0x10u32.to_le_bytes());
+    kev[16..24].copy_from_slice(&0xffff_ffff_c002_0000u64.to_le_bytes());
+    assert_eq!(
+        alloc64(&mut node, &mut os, kclient, 0x9011, 0x9012, 0x78, &mut kev),
+        status::INVALID_OBJECT_PARENT.0
+    );
+    assert!(node.classes.events.event(kclient, 0x9012).is_none());
+    assert!(node.server.object(kclient, 0x9012).is_none());
+    // The same event beneath the subdevice is accepted.
+    assert_eq!(
+        alloc64(&mut node, &mut os, kclient, 0x2080, 0x9012, 0x78, &mut kev),
+        0
+    );
+    // Nor is a GSP-RM object mirrored beneath it.
+    assert_eq!(
+        node.mirror_gsp_placeholder(&kcaller, kclient, 0x9011, 0x9013, 0x5080),
+        status::INVALID_OBJECT_PARENT
+    );
+    assert!(node.server.object(kclient, 0x9013).is_none());
+    // Nor an imported memory object (the FD-import controls) or an internal duplicate.
+    let mut imported = 0x9014u32;
+    assert_eq!(
+        node.server
+            .import_resource(&kcaller, kclient, 0x9011, &mut imported, 0x3e, 0x3e, false)
+            .err(),
+        Some(status::INVALID_OBJECT_PARENT)
+    );
+    let mut internal = 0x9015u32;
+    assert_eq!(
+        node.server
+            .alloc_internal_resource(kclient, 0x9011, &mut internal, 0x3e)
+            .err(),
+        Some(status::INVALID_OBJECT_PARENT)
+    );
+    assert!(node.server.object(kclient, 0x9014).is_none());
+    assert!(node.server.object(kclient, 0x9015).is_none());
+    // Under the device both go on unchanged.
+    let mut imported = 0x9014u32;
+    assert!(node
+        .server
+        .import_resource(&kcaller, kclient, 0x80, &mut imported, 0x3e, 0x3e, false)
+        .is_ok());
+
+    // The release is a leaf free: nothing is cancelled and the event beneath the subdevice stays.
+    assert_eq!(
+        node.free_placeholder(super::server::KERNEL_MODESET_OWNER, kclient, 0x9011),
+        status::OK
+    );
+    assert!(os.cancelled.is_empty());
+    assert!(node.server.object(kclient, 0x9011).is_none());
+    assert!(node.classes.find(kclient, 0x9011).is_none());
+    assert!(node.classes.events.event(kclient, 0x9012).is_some());
 }
 
 #[test]
@@ -16522,6 +16769,176 @@ mod pr10_tests {
         assert_eq!(os.released_shared, vec![0xdead_beef]);
     }
 
+    /// The modeset `NV9010_VBLANK_CALLBACK` reservation: its handle is in the namespace, a duplicate of it is
+    /// refused as stock (`resCanCopy_IMPL` is `NV_FALSE`, `rs_server.c:1729`), and freeing its device removes it.
+    #[test]
+    fn vblank_callback_reservation_is_not_copyable_and_goes_with_its_parent() {
+        let mut node = Box::new(Node::new());
+        node.gpus.add(ga106(0, 0x1063)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(30, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+
+        assert_eq!(
+            node.mirror_gsp_placeholder(&who, cl, dev, 0x9011, 0x9010),
+            status::OK
+        );
+        assert_eq!(
+            node.mirror_gsp_placeholder(&who, cl, dev, 0x9011, 0x9010),
+            status::INSERT_DUPLICATE_NAME
+        );
+
+        let mut dup_top = [0u8; 28];
+        dup_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        dup_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        dup_top[8..12].copy_from_slice(&0x9012u32.to_le_bytes());
+        dup_top[12..16].copy_from_slice(&cl.to_le_bytes());
+        dup_top[16..20].copy_from_slice(&0x9011u32.to_le_bytes());
+        run_escape(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_DUP_OBJECT,
+            &mut dup_top,
+            &mut [],
+        );
+        assert_eq!(
+            u32::from_le_bytes(dup_top[24..28].try_into().unwrap()),
+            status::INVALID_ARGUMENT.0
+        );
+        assert!(node.server.object(cl, 0x9012).is_none());
+
+        let mut free_top = [0u8; 16];
+        free_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        free_top[4..8].copy_from_slice(&cl.to_le_bytes());
+        free_top[8..12].copy_from_slice(&dev.to_le_bytes());
+        run_escape(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            escape::RM_FREE,
+            &mut free_top,
+            &mut [],
+        );
+        assert_eq!(u32::from_le_bytes(free_top[12..16].try_into().unwrap()), 0);
+        assert!(node.server.object(cl, 0x9011).is_none());
+        assert!(node.classes.find(cl, 0x9011).is_none());
+
+        // An exact free of a reservation is local and reports the server's status; a second free of
+        // the now absent handle is the server's no-op `NV_OK` (`free_target`).
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        assert_eq!(
+            node.mirror_gsp_placeholder(&who, cl, dev, 0x9013, 0x9010),
+            status::OK
+        );
+        assert_eq!(node.free_placeholder(who.owner, cl, 0x9013), status::OK);
+        assert!(node.server.object(cl, 0x9013).is_none());
+        assert_eq!(node.free_placeholder(who.owner, cl, 0x9013), status::OK);
+    }
+
+    /// A callback handle stays unique across the gsp_bringup path, where an allocation or duplicate goes to GSP-RM
+    /// without the local duplicate check and its object is recorded only in `GpuClasses`. Both orders, both escapes.
+    #[test]
+    fn cpu_reservation_handle_is_unique_across_the_forwarded_path() {
+        let mut node = Box::new(Node::new());
+        node.gpus.add(ga106(0, 0x1063)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(30, false, 1);
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+
+        // Callback first: a forwarded RM_ALLOC or RM_DUP_OBJECT onto its handle is refused before it leaves.
+        assert_eq!(
+            node.reserve_cpu_object(&who, cl, dev, 0x9011, 0x9010),
+            status::OK
+        );
+        assert!(node.is_cpu_reservation(cl, 0x9011, 0x9010));
+        let mut alloc_top = [0u8; 0x30];
+        alloc_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        alloc_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        alloc_top[8..12].copy_from_slice(&0x9011u32.to_le_bytes());
+        alloc_top[12..16].copy_from_slice(&0x0000_5080u32.to_le_bytes());
+        assert!(node.refuse_forward_onto_reservation(escape::RM_ALLOC, &mut alloc_top, 0x9010));
+        assert_eq!(
+            u32::from_le_bytes(alloc_top[40..44].try_into().unwrap()),
+            status::INSERT_DUPLICATE_NAME.0
+        );
+        let mut dup_top = [0u8; 0x1c];
+        dup_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        dup_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        dup_top[8..12].copy_from_slice(&0x9011u32.to_le_bytes());
+        dup_top[12..16].copy_from_slice(&cl.to_le_bytes());
+        dup_top[16..20].copy_from_slice(&dev.to_le_bytes());
+        assert!(node.refuse_forward_onto_reservation(escape::RM_DUP_OBJECT, &mut dup_top, 0x9010));
+        assert_eq!(
+            u32::from_le_bytes(dup_top[24..28].try_into().unwrap()),
+            status::INSERT_DUPLICATE_NAME.0
+        );
+        // A fresh handle, another client's handle or another escape goes on untouched.
+        for (client, handle) in [(cl, 0x9012u32), (cl + 1, 0x9011)] {
+            let mut top = alloc_top;
+            top[0..4].copy_from_slice(&client.to_le_bytes());
+            top[8..12].copy_from_slice(&handle.to_le_bytes());
+            top[40..44].fill(0);
+            assert!(!node.refuse_forward_onto_reservation(escape::RM_ALLOC, &mut top, 0x9010));
+            assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), 0);
+        }
+        let mut free_top = [0u8; 16];
+        free_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        free_top[8..12].copy_from_slice(&0x9011u32.to_le_bytes());
+        assert!(!node.refuse_forward_onto_reservation(escape::RM_FREE, &mut free_top, 0x9010));
+        // A fresh handle with the reservation as its parent is refused too: the reservation takes no children.
+        let mut child_top = alloc_top;
+        child_top[4..8].copy_from_slice(&0x9011u32.to_le_bytes());
+        child_top[8..12].copy_from_slice(&0x9012u32.to_le_bytes());
+        child_top[40..44].fill(0);
+        assert!(node.refuse_forward_onto_reservation(escape::RM_ALLOC, &mut child_top, 0x9010));
+        assert_eq!(
+            u32::from_le_bytes(child_top[40..44].try_into().unwrap()),
+            status::INVALID_OBJECT_PARENT.0
+        );
+        let mut child_dup = dup_top;
+        child_dup[4..8].copy_from_slice(&0x9011u32.to_le_bytes());
+        child_dup[8..12].copy_from_slice(&0x9012u32.to_le_bytes());
+        child_dup[24..28].fill(0);
+        assert!(node.refuse_forward_onto_reservation(
+            escape::RM_DUP_OBJECT,
+            &mut child_dup,
+            0x9010
+        ));
+        assert_eq!(
+            u32::from_le_bytes(child_dup[24..28].try_into().unwrap()),
+            status::INVALID_OBJECT_PARENT.0
+        );
+
+        // Generic object first: an object the forwarded path allocated (by RM_ALLOC or RM_DUP_OBJECT) is recorded in
+        // `GpuClasses` only, as `on_gsp_legacy_object_alloc` does; a callback reservation on its handle is refused and
+        // leaves it as it was.
+        assert_eq!(
+            node.classes.insert_gsp_placeholder(cl, 0x9020, dev, 0x5080),
+            status::OK
+        );
+        assert!(node.server.object(cl, 0x9020).is_none());
+        assert_eq!(
+            node.reserve_cpu_object(&who, cl, dev, 0x9020, 0x9010),
+            status::INSERT_DUPLICATE_NAME
+        );
+        assert!(node.server.object(cl, 0x9020).is_none());
+        assert!(!node.is_cpu_reservation(cl, 0x9020, 0x9010));
+        assert_eq!(
+            node.classes.find(cl, 0x9020).map(|e| e.instance),
+            Some(0x5080)
+        );
+    }
+
     #[test]
     fn mirror_gsp_placeholder_retained_client_owner_and_legacy_escapes() {
         let mut node = Box::new(Node::new());
@@ -21220,6 +21637,133 @@ mod pr10_tests {
             );
             assert_eq!(eng.sysmem_maps.last().unwrap().4, kind, "{ty} {attr:#x}");
         }
+    }
+
+    /// Stock 580/620 `osCreateMemFromOsDescriptor` (`osmemdesc.c:234-250`) +
+    /// `osdescmemConstruct_IMPL` (`os_desc_mem.c:94` -> `rmapi_deprecated_utils.c:269-281`) +
+    /// `memdescGetVolatility` (`mem_desc.c:3627`): `NVOS02_FLAGS_GPU_CACHEABLE_YES`
+    /// (`0x4004_1010`) sets `Backing::UserPages::gpu_cacheable` so default DMA/UVM mappings clear
+    /// `VOL` (`volatile=false`), while unset (`0x4000_1010`) and imported PRIME DMA-BUF
+    /// registrations stay `gpu_cacheable=false` (`volatile=true`).
+    #[test]
+    fn os_descriptor_propagates_gpu_cacheable_to_user_pages_and_dma_map() {
+        assert!(!memory::attr2_gpu_cacheable(0)); // _DEFAULT
+        assert!(memory::attr2_gpu_cacheable(1 << 2)); // _YES
+        assert!(!memory::attr2_gpu_cacheable(2 << 2)); // _NO
+
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1088u32;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(89, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl = root(&mut node, &who);
+        let mut dev_p = device_block(cl);
+        dev_p[48] = 0;
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+        assert_eq!(st, 0);
+
+        let mut dyn_p = [0u8; 24];
+        dyn_p[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x70f3, 0x70, &mut dyn_p),
+            0
+        );
+
+        let map_and_volatile =
+            |node: &mut Node, os: &mut TestOs, eng: &mut TestEngine, handle: u32| {
+                let mut map_top = [0u8; 0x40];
+                map_top[0..4].copy_from_slice(&cl.to_le_bytes());
+                map_top[4..8].copy_from_slice(&dev.to_le_bytes());
+                map_top[8..12].copy_from_slice(&0x70f3u32.to_le_bytes());
+                map_top[12..16].copy_from_slice(&handle.to_le_bytes());
+                map_top[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
+                assert_eq!(
+                    run_escape(node, os, eng, who, 0x57, &mut map_top, &mut []),
+                    0
+                );
+                eng.sysmem_maps.last().unwrap().6
+            };
+
+        const CACHED_H: u32 = 0x5c00_0072;
+        const UNCACHED_H: u32 = 0x5c00_005d;
+        const DMABUF_H: u32 = 0x5c00_0073;
+        for (idx, (handle, flags, want_cacheable, want_volatile)) in [
+            (CACHED_H, 0x4004_1010u32, true, false),
+            (UNCACHED_H, 0x4000_1010u32, false, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut top = [0u8; 0x38];
+            top[0..4].copy_from_slice(&cl.to_le_bytes());
+            top[4..8].copy_from_slice(&dev.to_le_bytes());
+            top[8..12].copy_from_slice(&handle.to_le_bytes());
+            top[12..16].copy_from_slice(&memory::CLASS_OS_DESCRIPTOR.to_le_bytes());
+            top[16..20].copy_from_slice(&flags.to_le_bytes());
+            top[0x18..0x20].copy_from_slice(&0x7f00_0000u64.to_le_bytes());
+            top[0x20..0x28].copy_from_slice(&0x1fffu64.to_le_bytes());
+            let mut pin = memory::OsDescPin {
+                address: 0x7f00_0000,
+                pages: 2,
+                token: 0x2000_0001 + idx as u64,
+                status: 0,
+                writable: true,
+                taken: false,
+            };
+            let call = Call {
+                caller: who,
+                escape: escape::RM_ALLOC_MEMORY,
+                control_node: false,
+            };
+            let mut writes = UserWrites::default();
+            assert_eq!(
+                node.execute_full_with_file_owner(
+                    &mut os,
+                    &mut eng,
+                    &call,
+                    who.owner,
+                    &mut top,
+                    &mut [],
+                    &mut [],
+                    &mut writes,
+                    Some(&mut pin),
+                ),
+                0
+            );
+            assert_eq!(word(&top, 40), 0);
+            assert!(pin.taken);
+            assert!(matches!(
+                node.classes.memory.find(cl, handle).map(|m| m.backing),
+                Some(Backing::UserPages {
+                    writable: true,
+                    gpu_cacheable,
+                    ..
+                }) if gpu_cacheable == want_cacheable
+            ));
+            assert_eq!(
+                map_and_volatile(&mut node, &mut os, &mut eng, handle),
+                want_volatile,
+                "flags={flags:#x}"
+            );
+        }
+
+        // Imported external PRIME DMA-BUF UserPages remain non-GPU-cacheable (`VOL=1`).
+        assert_eq!(
+            node.register_external_user_pages(cl, dev, DMABUF_H, gpu_id, 0x3000_0001, 0x2000),
+            status::OK
+        );
+        assert!(matches!(
+            node.classes.memory.find(cl, DMABUF_H).map(|m| m.backing),
+            Some(Backing::UserPages {
+                writable: true,
+                gpu_cacheable: false,
+                ..
+            })
+        ));
+        assert!(map_and_volatile(&mut node, &mut os, &mut eng, DMABUF_H));
     }
 
     #[test]

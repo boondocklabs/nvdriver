@@ -432,7 +432,30 @@ fn main() {
     std::process::exit(run());
 }
 
+#[cfg(target_arch = "x86_64")]
+fn edu_virt_mode() -> Option<u32> {
+    let mut mode = None;
+    for leaf in (0x40000000..0x40001000).step_by(0x100) {
+        let id = core::arch::x86_64::__cpuid_count(leaf, 0);
+        let signature = [id.ebx, id.ecx, id.edx].map(u32::to_le_bytes);
+        match signature.as_flattened() {
+            b"Microsoft Hv" => return None,
+            b"KVMKVMKVM\0\0\0" => mode = Some(1),
+            b"TCGTCGTCGTCG" if leaf == 0x40000000 => mode = Some(0),
+            _ => {}
+        }
+    }
+    mode
+}
+
 fn run() -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    let Some(virt_mode) = edu_virt_mode() else {
+        eprintln!("NV_RS_VM_RMAPI_FAIL expected KVM or TCG without Hyper-V leaves");
+        return 1;
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let virt_mode = 0;
     let mut checks = 0;
     macro_rules! check {
         ($passed:expr) => {{
@@ -1042,7 +1065,7 @@ fn run() -> i32 {
         words[..2].fill(u32::from_ne_bytes([0xa5; 4]));
         check!(
             control(fd, client, hdev, 0x800289, payload(&mut words), 8) == Ok(0)
-                && words[0] == 0
+                && words[0] == virt_mode
                 && words[1] == 0xa5a5a500
         );
         words[..4].fill(u32::from_ne_bytes([0xa5; 4]));

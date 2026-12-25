@@ -20,6 +20,7 @@ struct PendingModeset {
     vblank_heads: u32,
     plug_mask: u32,
     unplug_mask: u32,
+    vblank_edges: [u64; 4],
 }
 
 unsafe extern "C" {
