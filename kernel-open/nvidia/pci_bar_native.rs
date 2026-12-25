@@ -400,17 +400,37 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_bar1_wc_read64(raw: *mut c_void, offse
     })())
 }
 
+pub(crate) enum PteBatch<'a> {
+    Values(&'a [u64]),
+    Zero(u32),
+}
+
+/// The caller pins the live WC mapping until the final store fence.
+pub(crate) unsafe fn store_ptes(raw: *mut c_void, offset: u64, batch: PteBatch<'_>) -> Status {
+    let count = match batch {
+        PteBatch::Values(values) => u32::try_from(values.len()).map_err(|_| EINVAL)?,
+        PteBatch::Zero(n) => n,
+    };
+    if count == 0 {
+        return Ok(());
+    }
+    let address = wc_address(raw, offset, 8, count)?.cast::<u64>();
+    for index in 0..count as usize {
+        let value = match batch {
+            PteBatch::Values(values) => values[index],
+            PteBatch::Zero(_) => 0,
+        };
+        // SAFETY: wc_address checked alignment and the entire mapped range.
+        unsafe { bindings::writeq_relaxed(value, address.add(index).cast()) };
+    }
+    nv_rs_pci_context_wc_flush();
+    Ok(())
+}
+
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn nv_rs_pci_bar1_wc_write64(raw: *mut c_void, offset: u64, value: u64) -> i32 {
-    errno((|| {
-        let address = wc_address(raw, offset, 8, 1)?;
-        unsafe {
-            bindings::writel_relaxed(value as u32, address);
-            bindings::writel_relaxed((value >> 32) as u32, address.cast::<u8>().add(4).cast());
-        }
-        nv_rs_pci_context_wc_flush();
-        Ok(())
-    })())
+    // SAFETY: the caller owns a live mapping for this synchronous write.
+    errno(unsafe { store_ptes(raw, offset, PteBatch::Values(&[value])) })
 }
 
 #[unsafe(no_mangle)]

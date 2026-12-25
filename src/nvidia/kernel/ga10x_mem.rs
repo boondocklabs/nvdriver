@@ -196,23 +196,83 @@ pub(crate) struct PtWindow {
 }
 
 impl PtWindow {
+    #[inline]
+    fn check_range(&self, fb: u64, count: u32) -> Option<u64> {
+        let bytes = u64::from(count).checked_mul(8)?;
+        if (fb & 7) != 0 || fb < self.floor || !fb.checked_add(bytes).is_some_and(|e| e <= self.top)
+        {
+            return None;
+        }
+        Some(fb - self.floor)
+    }
+
     /// One 8-byte entry at FB address `fb`; false: not written (`fb` unaligned or outside the area, or the write
     /// failed).
     pub fn wr64(&self, fb: u64, v: u64) -> bool {
-        (fb & 7) == 0
-            && fb >= self.floor
-            && fb.checked_add(8).is_some_and(|end| end <= self.top)
-            && unsafe { nv_rs_pci_bar1_wc_write64(self.pci, fb - self.floor, v) } == 0
+        let Some(rel) = self.check_range(fb, 1) else {
+            return false;
+        };
+        // SAFETY: `self.pci` is a live `nv_rs_pci` handle whose BAR1 WC window stays mapped until
+        // `Ga10xMem::fini` drops all `PtWindow` copies under the UVM lock; `check_range` verified
+        // `rel` is 8-byte aligned and `[rel, rel + 8)` lies within `[0, top - floor)`.
+        unsafe { nv_rs_pci_bar1_wc_write64(self.pci, rel, v) == 0 }
+    }
+
+    /// Contiguous 64-bit non-tearing PTE writes starting at `fb` with a single trailing WC flush.
+    pub fn wr64_batch(&self, fb: u64, vals: &[u64]) -> bool {
+        if vals.is_empty() {
+            return true;
+        }
+        let Ok(count) = u32::try_from(vals.len()) else {
+            return false;
+        };
+        let Some(rel) = self.check_range(fb, count) else {
+            return false;
+        };
+        #[cfg(nv_rs_unified)]
+        {
+            use crate::pci_adapter_native::bars::{store_ptes, PteBatch};
+            // SAFETY: the UVM lock pins this lease and its mapped WC range.
+            unsafe { store_ptes(self.pci, rel, PteBatch::Values(vals)).is_ok() }
+        }
+        #[cfg(not(nv_rs_unified))]
+        (0..count).all(|i| {
+            // SAFETY: check_range validated every entry before the first write.
+            unsafe { nv_rs_pci_bar1_wc_write64(self.pci, rel + u64::from(i) * 8, vals[i as usize]) == 0 }
+        })
+    }
+
+    /// Contiguous 64-bit non-tearing PTE clears starting at `fb` with a single trailing WC flush.
+    pub fn zero64_batch(&self, fb: u64, count: u32) -> bool {
+        if count == 0 {
+            return true;
+        }
+        let Some(rel) = self.check_range(fb, count) else {
+            return false;
+        };
+        #[cfg(nv_rs_unified)]
+        {
+            use crate::pci_adapter_native::bars::{store_ptes, PteBatch};
+            // SAFETY: the UVM lock pins this lease and its mapped WC range.
+            unsafe { store_ptes(self.pci, rel, PteBatch::Zero(count)).is_ok() }
+        }
+        #[cfg(not(nv_rs_unified))]
+        (0..count).all(|i| {
+            // SAFETY: check_range validated every entry before the first write.
+            unsafe { nv_rs_pci_bar1_wc_write64(self.pci, rel + u64::from(i) * 8, 0) == 0 }
+        })
     }
 
     /// One 8-byte entry at FB address `fb`, through the same BAR1 window as [`Self::wr64`]. `None`: `fb` is
     /// unaligned or outside the area, or the read failed. A failed read is not a zero entry.
     pub fn rd64(&self, fb: u64) -> Option<u64> {
-        if (fb & 7) != 0 || fb < self.floor || !fb.checked_add(8).is_some_and(|end| end <= self.top) {
-            return None;
-        }
+        let rel = self.check_range(fb, 1)?;
         let mut v = 0u64;
-        if unsafe { nv_rs_pci_bar1_wc_read64(self.pci, fb - self.floor, &mut v) } == 0 {
+        // SAFETY: `self.pci` is a live `nv_rs_pci` handle whose BAR1 WC window stays mapped until
+        // `Ga10xMem::fini` drops all `PtWindow` copies under the UVM lock; `check_range` verified
+        // `rel` is 8-byte aligned and `[rel, rel + 8)` lies within `[0, top - floor)`; `&mut v` is
+        // a valid, uniquely borrowed `u64` out-parameter for the synchronous C call.
+        if unsafe { nv_rs_pci_bar1_wc_read64(self.pci, rel, &mut v) } == 0 {
             Some(v)
         } else {
             None

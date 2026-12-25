@@ -18,6 +18,21 @@ const NOT_SUPPORTED: u32 = 0x56;
 const PAGE_SIZE: usize = 1 << b::PAGE_SHIFT;
 const ALLOC_FLAGS: b::gfp_t = b::GFP_KERNEL_ACCOUNT | b::__GFP_ZERO;
 
+// Keep kernel memory accounting on every attempt. Once compaction fails,
+// the caller lowers max_order for the rest of this allocation.
+fn fresh_pages<T>(order: u32, mut alloc: impl FnMut(b::gfp_t) -> Option<T>) -> Option<T> {
+    if order == 0 {
+        return alloc(ALLOC_FLAGS);
+    }
+    let flags = ALLOC_FLAGS | b::__GFP_NOWARN;
+    let quick = alloc(flags | (1 << b::___GFP_NORETRY_BIT));
+    if order == 9 && quick.is_none() {
+        alloc(flags | (1 << b::___GFP_RETRY_MAYFAIL_BIT))
+    } else {
+        quick
+    }
+}
+
 #[allow(improper_ctypes)]
 unsafe extern "C" {
     static mut nv_rs_sysmem_pool_lock: b::mutex;
@@ -236,13 +251,12 @@ impl NewAllocation {
                 let mut order = (usize::BITS - 1 - remaining.leading_zeros()).min(max_order);
                 loop {
                     if order < 4 { order = 0; }
-                    let flags = if order != 0 {
-                        b::GFP_NOWAIT | b::__GFP_ZERO | b::__GFP_NOWARN
-                    } else {
-                        ALLOC_FLAGS
-                    };
-                    let head = unsafe { b::alloc_pages_noprof(flags, order) };
-                    if !head.is_null() {
+                    if let Some(head) = fresh_pages(order, |flags| {
+                        // SAFETY: the order is bounded by MAX_PAGE_ORDER and the
+                        // successful allocation is immediately owned by self.
+                        core::ptr::NonNull::new(unsafe { b::alloc_pages_noprof(flags, order) })
+                    }) {
+                        let head = head.as_ptr();
                         if order != 0 {
                             unsafe { b::split_page(head, order) };
                         }
