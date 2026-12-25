@@ -3536,6 +3536,32 @@ impl KernelUvmBackend {
 }
 
 impl Backend for KernelUvmBackend {
+    fn table<T: 'static>(
+        &mut self,
+        len: usize,
+        fill: impl Fn() -> T,
+    ) -> Option<&'static mut [T]> {
+        let bytes = len.checked_mul(mem::size_of::<T>())?;
+        // SAFETY: a `GFP_KERNEL_ACCOUNT` allocation; UVM file operations hold mutexes only.
+        let table = unsafe { nv_rs_uvm_kvzalloc(bytes) }.cast::<T>();
+        if table.is_null() {
+            return None;
+        }
+        for i in 0..len {
+            // black_box on the index: keep the fill a loop, not a `memset` or `memcpy` call the
+            // kernel audit rejects. `fill` builds each entry in place.
+            // SAFETY: `i < len` entries fit the allocation, which is aligned for any kernel type.
+            unsafe { table.add(core::hint::black_box(i)).write(fill()) };
+        }
+        // SAFETY: `len` initialized entries that nothing else refers to until `free_table`.
+        Some(unsafe { slice::from_raw_parts_mut(table, len) })
+    }
+
+    fn free_table<T: 'static>(&mut self, table: &'static mut [T]) {
+        // SAFETY: `table` is what `table` returned, and the caller gave up its only reference.
+        unsafe { nv_rs_uvm_kvfree(table.as_mut_ptr().cast()) };
+    }
+
     fn retain_gpu(
         &mut self,
         uuid: &[u8; 16],
@@ -5437,12 +5463,25 @@ pub extern "C" fn nv_rs_uvm_file_align() -> usize {
     mem::align_of::<UvmFile>()
 }
 
-/// Copy the large, pristine state directly into its final private allocation.
+/// Initialize the private state before locking. Tables are allocated on first use.
 /// The template contains no owned resources or live mappings.
 pub(crate) fn prepare_file(slot: &mut mem::MaybeUninit<UvmFile>) -> &mut UvmFile {
     // SAFETY: The destination is exclusive, aligned and disjoint from EMPTY.
     unsafe {
-        ptr::copy_nonoverlapping(ptr::addr_of!(EMPTY), slot.as_mut_ptr(), 1);
+        #[cfg(all(nv_rs_unified, target_arch = "x86_64"))]
+        crate::mem_ops_native::copy_bytes(
+            slot.as_mut_ptr().cast(),
+            ptr::addr_of!(EMPTY).cast(),
+            mem::size_of::<UvmFile>(),
+        );
+        #[cfg(not(all(nv_rs_unified, target_arch = "x86_64")))]
+        {
+            let src = ptr::addr_of!(EMPTY).cast::<mem::MaybeUninit<u8>>();
+            let dst = slot.as_mut_ptr().cast::<mem::MaybeUninit<u8>>();
+            for i in 0..mem::size_of::<UvmFile>() {
+                ptr::write_volatile(dst.add(i), ptr::read_volatile(src.add(i)));
+            }
+        }
         slot.assume_init_mut()
     }
 }
@@ -7930,6 +7969,18 @@ mod tests {
             "unconfirmed flush cleared pending backing"
         );
         assert!(retry);
+    }
+
+    #[test]
+    fn a_file_table_is_filled_and_an_allocation_failure_gives_none() {
+        let mut backend = KernelUvmBackend::default();
+        {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            assert!(backend.table(4, || 7u64).is_none());
+        }
+        let table = backend.table(16384, || Some(7u64)).unwrap();
+        assert!(table.len() == 16384 && table.iter().all(|entry| *entry == Some(7)));
+        backend.free_table(table);
     }
 
     static mut FILE_CLOSE_FIXTURE: UvmFile = UvmFile::new();
