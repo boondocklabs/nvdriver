@@ -80,7 +80,8 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_ioctl_trace(
             0x2b if size >= 0x20 => {
                 let class = word(data, 12);
                 let status = word(data, if size >= 0x30 { 40 } else { 28 });
-                if status != 0 && !limited(1) {
+                // The repeated GT200_DEBUGGER probe should not consume the alloc log budget.
+                if status != 0 && (class, status) != (0x83de, 0x19) && !limited(1) {
                     b::_printk(
                         c"\x016nvidia_rs: rt RM_ALLOC class=0x%x status=0x%x\n"
                             .as_ptr()

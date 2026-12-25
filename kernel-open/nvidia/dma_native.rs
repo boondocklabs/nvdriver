@@ -46,7 +46,8 @@ const __LOG_PREFIX: &[u8] = b"nv_rs_edu_test\0";
 mod fault_word_test;
 
 const SLOTS: usize = 64;
-const MAX_BYTES: u64 = 64 * 1024 * 1024;
+// GB20B ZERO_FB requires a contiguous 133 MiB GSP heap.
+const MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 const MAX_PCI_CONTEXTS: u32 = 160;
 static PCI_CONTEXTS: AtomicU32 = AtomicU32::new(0);
