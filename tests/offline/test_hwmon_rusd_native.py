@@ -53,3 +53,34 @@ fn main() {
     assert_eq!(source_date(&s, wrap + 1), (3, wrap + 5_000_000));
 }
 """)
+
+    def test_lookup_does_not_follow_gpu_replacement(self):
+        from native_fixture import function
+        src = (KERNEL / "nvidia/hwmon_native.rs").read_text()
+        run_rust("""
+use std::sync::atomic::{AtomicU64,Ordering};
+struct Slot { key: AtomicU64, generation: AtomicU64 }
+impl Slot {
+""" + function(src, "serves", "    ") + """
+}
+""" + function(src, "key") + """
+fn main() {
+    let old = Slot { key: AtomicU64::new(key(7)), generation: AtomicU64::new(5) };
+    let other = Slot { key: AtomicU64::new(0), generation: AtomicU64::new(0) };
+    let ceiling=5;
+    assert!(old.serves(key(7),ceiling));
+    old.key.store(0,Ordering::Release);
+    assert!(!old.serves(key(7),ceiling));
+    for (i,slot) in [&old,&other].into_iter().enumerate() {
+        let seq=6+i as u64;
+        slot.generation.store(seq,Ordering::Relaxed);
+        slot.key.store(key(8),Ordering::Release);
+        assert!(!slot.serves(key(7),ceiling));
+        slot.key.store(key(7),Ordering::Release);
+        assert!(!slot.serves(key(7),ceiling));
+        assert!(slot.serves(key(7),seq));
+        slot.key.store(0,Ordering::Release);
+        assert!(!slot.serves(key(7),seq));
+    }
+}
+""")

@@ -967,6 +967,9 @@ pub(crate) struct Ga10xGpu {
     pub gr_sm_order_buf: [u8; 10_264],
     /// True once any ZBC table write (`0x9096_0101/0102/0104/0105`) ran on this GPU session.
     pub zbc_mutated: bool,
+    /// Unsent `NV0080_CTRL_CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE` (`0x0080_2004`) decrements
+    /// carried over from retired `Device` mirrors whose disable attempt failed before execution.
+    pub cuda_limit_pending_disables: u32,
     /// Per-GPU cache of immutable RM controls and `GET_INFO` indices (`rmapi_cache.c`).
     pub rm_ctrl_cache: nv_rs_core::gpu::rm_ctrl_cache::RmCtrlCache,
     /// Opt-in laptop OEM TGP override safety guard and discovered VBIOS envelope (all-zero valid).
@@ -2010,6 +2013,13 @@ impl Ga10xGpu {
     pub(crate) fn clear_scrub_rc(&mut self) {
         if !self.gsp.is_null() {
             unsafe { (*self.gsp).scrub_rc = false };
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_scrub_rc_for_test(&mut self) {
+        if !self.gsp.is_null() {
+            unsafe { (*self.gsp).scrub_rc = true };
         }
     }
 
@@ -6219,7 +6229,7 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
 }
 
 fn hold_if_unclean(gpu_id: u32, g: &Ga10xGpu) {
-    if crate::ga10x_scrub::unclean(g) {
+    if crate::ga10x_scrub::client_may_write(g) {
         let _ = unsafe { crate::rmapi_node::ga10x_hold_video(gpu_id) };
     }
 }

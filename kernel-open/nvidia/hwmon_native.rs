@@ -379,6 +379,7 @@ struct Slot {
     // An atomic filter avoids taking the IRQ-safe locks for unrelated GPUs.
     // Changing this key and updating the sample are serialized by sample_lock.
     key: AtomicU64,
+    generation: AtomicU64,
     sample: UnsafeCell<Snapshot>,
     // Accessed only under REGISTRY_LOCK.
     registration: UnsafeCell<Registration>,
@@ -395,6 +396,7 @@ impl Slot {
             poll_source: UnsafeCell::new(PollSource::Gsp),
             sample_lock: Opaque::uninit(),
             key: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
             sample: UnsafeCell::new(Snapshot::EMPTY),
             registration: UnsafeCell::new(Registration::Free),
             label: UnsafeCell::new(c"nvdriver live TSENSE".as_ptr().cast()),
@@ -408,6 +410,11 @@ impl Slot {
 
     fn matches(&self, key: u64) -> bool {
         self.key.load(Ordering::Relaxed) == key
+    }
+
+    fn serves(&self, key: u64, ceiling: u64) -> bool {
+        self.key.load(Ordering::Acquire) == key
+            && self.generation.load(Ordering::Relaxed) <= ceiling
     }
 
     fn refresh(&self) {
@@ -556,6 +563,9 @@ impl Drop for MutexGuard {
     }
 }
 
+// Only registration advances this counter, under REGISTRY_LOCK. A lookup
+// that predates reuse must not publish into a successor, even at the same BDF.
+static REGISTRATION: AtomicU64 = AtomicU64::new(0);
 static mut REGISTRY_LOCK: Opaque<bindings::mutex> = Opaque::uninit();
 static mut SLOTS: [Slot; MAX_GPUS] = [const { Slot::new() }; MAX_GPUS];
 
@@ -930,7 +940,12 @@ fn register_device(parent: *mut bindings::device, gpu_id: u32, source: PollSourc
             locked.get().publish(&gv11b_sample(None), jiffies());
         }
         unsafe { slot.poll_source.get().write(source) };
+        let Some(generation) = REGISTRATION.load(Ordering::Relaxed).checked_add(1) else {
+            return -(bindings::EOVERFLOW as i32);
+        };
+        slot.generation.store(generation, Ordering::Relaxed);
         slot.key.store(key(gpu_id), Ordering::Release);
+        REGISTRATION.store(generation, Ordering::Release);
     }
     unsafe { slot.label.get().write(temperature_label(parent)) };
     let hwmon = unsafe {
@@ -1000,12 +1015,13 @@ pub(crate) fn unregister_device(parent: *mut bindings::device) {
 }
 
 fn with_gpu(gpu_id: u32, mut update: impl FnMut(&mut Snapshot)) {
+    let ceiling = REGISTRATION.load(Ordering::Acquire);
     let key = key(gpu_id);
     for slot in slots() {
-        if slot.matches(key) {
+        if slot.serves(key, ceiling) {
             let mut sample = slot.sample();
             // Recheck under the lock in case unregister recycled the slot.
-            if slot.matches(key) {
+            if slot.serves(key, ceiling) {
                 update(sample.get());
                 return;
             }
