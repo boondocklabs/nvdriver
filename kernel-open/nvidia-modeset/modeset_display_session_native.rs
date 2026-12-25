@@ -31,6 +31,7 @@ const SUBDEVICE: u32 = 0x0008_0002;
 const DISP_COMMON: u32 = 0x0008_0003;
 const NVDISPLAY: u32 = 0x0008_0004;
 const SF_USER: u32 = 0x0008_0005;
+const HOTPLUG_EVENT: u32 = 0x0008_0006;
 const CORE_PB_MEM: u32 = 0x0008_0008;
 const CORE_PB_CTX: u32 = 0x0008_0009;
 const WIN_PB_MEM_BASE: u32 = 0x0008_0010;
@@ -276,6 +277,65 @@ impl GpuCaps {
     }
 }
 
+#[repr(C)]
+struct HotplugCallback {
+    invoke: extern "C" fn(*mut c_void, *mut c_void, u32, u32, u32),
+    argument: usize,
+}
+
+// The existing hotplug IRQ path delivers the masks from the same GSP post.
+// RM requires a callback registration to send the post in the first place.
+extern "C" fn hotplug_post(_: *mut c_void, _: *mut c_void, _: u32, _: u32, _: u32) {}
+static HOTPLUG_CALLBACK: HotplugCallback = HotplugCallback { invoke: hotplug_post, argument: 0 };
+
+#[repr(C)]
+struct EventAlloc {
+    client: u32,
+    source: u32,
+    class: u32,
+    notify: u32,
+    callback: u64,
+}
+
+#[repr(C)]
+struct Notification {
+    event: u32,
+    action: u32,
+    state: u32,
+    info32: u32,
+    info16: u32,
+}
+
+const _: () = {
+    assert!(size_of::<EventAlloc>() == 24);
+    assert!(size_of::<Notification>() == 20);
+};
+
+fn register_hotplug(client: u32) -> Result<(), u32> {
+    const CALLBACK_EX: u32 = 0x7e;
+    const HOTPLUG: u32 = 1;
+    const REPEAT: u32 = 2;
+    let mut event = EventAlloc {
+        client, source: 0, class: CALLBACK_EX, notify: HOTPLUG,
+        callback: (&raw const HOTPLUG_CALLBACK) as u64,
+    };
+    // The subdevice owns the event until client teardown, including when
+    // setting the action fails. The callback descriptor has static storage.
+    let result = unsafe {
+        kms_rm_alloc_sized(client, SUBDEVICE, HOTPLUG_EVENT, CALLBACK_EX,
+            ptr::from_mut(&mut event).cast(), size_of::<EventAlloc>() as u32)
+    };
+    if result != 0 { return Err(result); }
+    let mut params = Notification {
+        event: HOTPLUG, action: REPEAT, state: 0, info32: 0, info16: 0,
+    };
+    let result = unsafe {
+        kms_rm_control(client, SUBDEVICE, 0x2080_0301, ptr::from_mut(&mut params).cast(),
+            size_of::<Notification>() as u32)
+    };
+    if result == 0 { Ok(()) } else { Err(result) }
+}
+
 impl Display {
     pub(crate) fn crc_context(&self, head: usize) -> Option<u32> {
         let context = self.crc_notifiers.get(head)?.context;
@@ -322,6 +382,15 @@ impl Display {
             || self.alloc_display_object(DEVICE, DISP_COMMON, 0x0073) != 0
         {
             return;
+        }
+
+        if let Err(status) = register_hotplug(client) {
+            unsafe {
+                bindings::_printk(
+                    c"\x014nvidia_rs_modeset: display hotplug unavailable (0x%x)\n".as_ptr().cast(),
+                    status,
+                );
+            }
         }
 
         if self.caps.disp_class != 0 {
