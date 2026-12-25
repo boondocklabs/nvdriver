@@ -140,6 +140,70 @@ unsafe extern "C" fn nv_rs_proc_gpu_info_show(file: *mut b::seq_file, _: *mut c_
     0
 }
 
+#[cfg(nv_rs_unified)]
+unsafe fn show_tgp(file: *mut b::seq_file, node: *mut GpuNode) {
+    use crate::nv_rs_core::gpu::nvpcf::*;
+    let publication = {
+        let _guard = DeviceLock::lock();
+        if node.is_null() { TgpPublication::default() } else { unsafe { (*node).tgp } }
+    };
+    // The parameter mutex must never nest inside the per-device spinlock.
+    let config = crate::gpu_owner_native::params::overrides::tgp_snapshot();
+    let TgpPublication { state, applied_mw: active, last_status: status, gen_id,
+        target_mw: target, failclosed_epoch, rollback_owned } = publication;
+    macro_rules! emit {
+        ($fmt:expr $(, $value:expr)*) => {{
+            unsafe { b::seq_printf(file, text($fmt) $(, $value)*); }
+        }};
+    }
+    emit!(c"Laptop TGP Override:        ");
+    if state == LAPTOP_TGP_STATUS_RESTORE_PENDING && status != 0 {
+        emit!(c"Restore Pending (status 0x%x)", status);
+    } else if state == LAPTOP_TGP_STATUS_RESTORE_PENDING
+        || (rollback_owned && failclosed_epoch != config.failclosed_epoch) {
+        emit!(c"Restore Pending");
+    } else if !config.allow_override {
+        emit!(c"Disabled");
+    } else if !matches!(state, LAPTOP_TGP_STATUS_UNSET | LAPTOP_TGP_STATUS_NON_MOBILE)
+        && gen_id != config.gen_id {
+        if config.raw_target_mw == 0 { emit!(c"Pending (Default)"); }
+        else { emit!(c"Pending (%u mW target)", config.raw_target_mw); }
+    } else {
+        match state {
+            LAPTOP_TGP_STATUS_NON_MOBILE => emit!(c"Not Supported (Non-Mobile GPU)"),
+            LAPTOP_TGP_STATUS_DEFAULT => emit!(c"Armed (Default)"),
+            LAPTOP_TGP_STATUS_APPLIED => emit!(c"Applied (%u mW, target %u mW)", active, target),
+            LAPTOP_TGP_STATUS_DC_INACTIVE => emit!(c"Inactive (On Battery / Fail-Closed)"),
+            LAPTOP_TGP_STATUS_YIELDED => emit!(c"Yielded (External Limit, target %u mW)", target),
+            LAPTOP_TGP_STATUS_UNSUPPORTED => {
+                emit!(c"Not Supported");
+                match (status, active) {
+                    (0, 0) => {}
+                    (0, _) => emit!(c" (active %u mW)", active),
+                    (_, 0) => emit!(c" (status 0x%x)", status),
+                    _ => emit!(c" (status 0x%x, active %u mW)", status, active),
+                }
+            }
+            LAPTOP_TGP_STATUS_NOT_APPLIED | LAPTOP_TGP_STATUS_PENDING => {
+                if state == LAPTOP_TGP_STATUS_PENDING {
+                    emit!(c"Pending (");
+                    if status == 0 { emit!(c"%u mW target", target); }
+                    else { emit!(c"last status 0x%x, target %u mW", status, target); }
+                } else {
+                    emit!(c"Not Applied (");
+                    if status != 0 { emit!(c"status 0x%x, ", status); }
+                    emit!(c"target %u mW", target);
+                }
+                if active != 0 { emit!(c", active %u mW", active); }
+                emit!(c")");
+            }
+            _ if config.raw_target_mw == 0 => emit!(c"Armed (Default)"),
+            _ => emit!(c"Armed (%u mW target)", config.raw_target_mw),
+        }
+    }
+    emit!(c"\n");
+}
+
 #[no_mangle]
 unsafe extern "C" fn nv_rs_proc_gpu_power_show(file: *mut b::seq_file, _: *mut c_void) -> i32 {
     unsafe {
@@ -165,6 +229,8 @@ unsafe extern "C" fn nv_rs_proc_gpu_power_show(file: *mut b::seq_file, _: *mut c
         b::seq_printf(file, text(c"Idle P-State Governor:      %s\n"), text(governor));
         b::seq_printf(file, text(c"Idle P-State Transitions:   %lld\n"), transitions);
         b::seq_printf(file, text(c"Idle P-State Total Seconds: %lld\n"), idle_seconds);
+        #[cfg(nv_rs_unified)]
+        show_tgp(file, node);
         if cap_mw > 0 {
             let milliwatts = cap_mw as u64;
             b::seq_printf(file, text(c"Power Limit Override:       %llu.%03llu W (%lld mW)\n\n"),

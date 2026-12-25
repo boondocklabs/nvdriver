@@ -161,6 +161,8 @@ struct GpuNode {
     idle_pstate_transitions: AtomicI64,
     idle_pstate_total_secs: AtomicI64,
     power_cap_mw: AtomicI64,
+    #[cfg(nv_rs_unified)]
+    tgp: crate::nv_rs_core::gpu::nvpcf::TgpPublication,
     gcx: AtomicUsize,
     tensor_fp32_rate: AtomicI32,
     minor_index: i32,

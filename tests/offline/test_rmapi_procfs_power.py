@@ -54,3 +54,54 @@ unsafe """ + show.replace("b::seq_printf(file, ", "b::printf("))
                 " Video Memory Off:          Supported\n"
             )
         self.assertEqual(shown, expected)
+
+    def test_native_tgp_publication(self):
+        src = (KERNEL / "nvidia/rmapi_proc_gpu.rs").read_text()
+        core = (KERNEL.parent / "src/nvidia/src/gpu/nvpcf.rs").read_text()
+        start = core.index("pub const LAPTOP_TGP_STATUS_UNSET")
+        end = core.index("\n}", core.index("pub struct TgpPublication")) + 2
+        fixture = """
+mod nv_rs_core { pub mod gpu { pub mod nvpcf {
+""" + core[start:end] + """
+}}}
+use nv_rs_core::gpu::nvpcf::*;
+struct GpuNode { tgp: TgpPublication }
+struct DeviceLock;
+impl DeviceLock { fn lock() -> Self { Self } }
+mod gpu_owner_native { pub mod params { pub mod overrides {
+    pub struct Config {
+        pub gen_id:u32, pub failclosed_epoch:u32, pub allow_override:bool, pub raw_target_mw:u32,
+    }
+    pub fn tgp_snapshot() -> Config {
+        Config { gen_id:1, failclosed_epoch:2, allow_override:true, raw_target_mw:45000 }
+    }
+}}}
+mod b {
+    #[allow(non_camel_case_types)]
+    pub type seq_file = ();
+    unsafe extern "C" { pub fn printf(fmt:*const std::ffi::c_char, ...) -> i32; }
+}
+fn text(s:&std::ffi::CStr) -> *const std::ffi::c_char { s.as_ptr() }
+fn main() {
+    let mut gpu = GpuNode { tgp: TgpPublication {
+        state:LAPTOP_TGP_STATUS_APPLIED, applied_mw:42000, target_mw:43000,
+        gen_id:1, failclosed_epoch:2, rollback_owned:true, last_status:0,
+    }};
+    unsafe {
+        show_tgp(&mut (), &mut gpu);
+        gpu.tgp.gen_id = 0;
+        show_tgp(&mut (), &mut gpu);
+        gpu.tgp.failclosed_epoch = 1;
+        show_tgp(&mut (), &mut gpu);
+        gpu.tgp.state = LAPTOP_TGP_STATUS_RESTORE_PENDING;
+        gpu.tgp.last_status = 0x65;
+        show_tgp(&mut (), &mut gpu);
+    }
+}
+unsafe """ + function(src, "show_tgp").replace("b::seq_printf(file, ", "b::printf(")
+        self.assertEqual(run_rust(fixture).splitlines(), [
+            "Laptop TGP Override:        Applied (42000 mW, target 43000 mW)",
+            "Laptop TGP Override:        Pending (45000 mW target)",
+            "Laptop TGP Override:        Restore Pending",
+            "Laptop TGP Override:        Restore Pending (status 0x65)",
+        ])

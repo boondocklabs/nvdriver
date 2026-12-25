@@ -5714,6 +5714,30 @@ fn publish_power_cap_mw(gpu_id: u32, cap_mw: u32) {
     }
 }
 
+/// Publishes the per-GPU laptop TGP override state to `/proc/driver/nvidia/gpus/<bdf>/power`.
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn publish_laptop_tgp_status(
+    gpu_id: u32,
+    state: u8,
+    applied_mw: u32,
+    last_status: u32,
+    gen_id: u32,
+    target_mw: u32,
+    failclosed_epoch: u32,
+    rollback_owned: bool,
+) {
+    #[cfg(nv_rs_unified)]
+    crate::rmapi_ioctl_native::rmapi_device_state::publish_tgp(
+        gpu_id,
+        crate::nv_rs_core::gpu::nvpcf::TgpPublication {
+            state, applied_mw, last_status, gen_id, target_mw, failclosed_epoch, rollback_owned,
+        },
+    );
+    #[cfg(not(nv_rs_unified))]
+    let _ = (gpu_id, state, applied_mw, last_status, gen_id, target_mw, failclosed_epoch, rollback_owned);
+}
+
 #[inline]
 fn gpu_vbios_power_limits(gpu_id: u32) -> Option<nv_rs_core::rmapi::nvml_ctrl::PwrLimits> {
     let slot = power_limit_slot(gpu_id, false)?;

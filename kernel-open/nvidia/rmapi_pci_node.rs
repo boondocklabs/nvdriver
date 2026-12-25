@@ -209,7 +209,22 @@ unsafe fn publish(node: *mut GpuNode, minor: u32, registration: &Registration, g
         (*node).cookie = registration.cookie;
         (*node).minor_index = minor as i32;
         (*node).generation = nv_rs_gpu_slot_activate(minor, gpu_id, gpu.bar0, gpu.bar0_size, gpu.bar1, gpu.bar1_size);
+        // NodeLock serializes the teardown ledger. Read the DSN before taking DeviceLock.
+        #[cfg(nv_rs_unified)]
+        let restore = if registration.pdev.is_null() {
+            None
+        } else {
+            crate::ga10x::pending_tgp_restore_for_probe(b::pci_get_dsn(registration.pdev))
+        };
         let _device = DeviceLock::lock();
+        #[cfg(nv_rs_unified)]
+        {
+            use crate::nv_rs_core::gpu::nvpcf::{TgpPublication, LAPTOP_TGP_STATUS_RESTORE_PENDING};
+            (*node).tgp = restore.map_or_else(TgpPublication::default, |last_status| TgpPublication {
+                state: LAPTOP_TGP_STATUS_RESTORE_PENDING, last_status, rollback_owned: true,
+                ..TgpPublication::default()
+            });
+        }
         (*node).pdev = registration.pdev;
         (*node).device = registration.device;
         (*node).device_id = gpu.device;

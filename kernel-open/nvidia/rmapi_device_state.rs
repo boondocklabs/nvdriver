@@ -207,3 +207,12 @@ pub(crate) fn nv_rs_rmapi_set_gcx_support(gpu: u32, gc6: bool, gcoff: bool) {
         unsafe { (*node).gcx.store(gc6 as usize | ((gcoff as usize) << 1), Ordering::Relaxed) };
     }
 }
+
+#[cfg(nv_rs_unified)]
+pub(crate) fn publish_tgp(gpu_id: u32, status: crate::nv_rs_core::gpu::nvpcf::TgpPublication) {
+    let guard = DeviceLock::lock();
+    if let Some(node) = guard.node(gpu_id) {
+        // SAFETY: the live node's publication is protected by DeviceLock.
+        unsafe { (*node).tgp = status };
+    }
+}
