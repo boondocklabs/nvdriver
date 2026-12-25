@@ -4,6 +4,11 @@
 //! The transparent wrappers preserve the ABI and use the Itanium spellings
 //! that Clang hashes for C int (i) and unsigned int (j).
 
+#[cfg(nv_rs_modeset_615)]
+#[repr(transparent)]
+#[cfi_encoding = "h"]
+pub(super) struct NvBool(pub(super) u8);
+
 #[repr(transparent)]
 #[cfi_encoding = "i"]
 pub(super) struct CInt(i32);

@@ -222,6 +222,11 @@ impl Entry {
     }
 
     pub(super) fn destroy(self: KBox<Self>, display: &Display) {
+        self.release_gpu(display);
+        self.unmap();
+    }
+
+    pub(super) fn unmap(&self) {
         let memory = &self.memory;
         let address = memory.kmap_addr.load(Ordering::Acquire);
         unsafe {
@@ -232,6 +237,12 @@ impl Entry {
                     vunmap(address);
                 }
             }
+        }
+    }
+
+    pub(super) fn release_gpu(&self, display: &Display) {
+        let memory = &self.memory;
+        unsafe {
             if display.h_client != 0 {
                 if memory.rm_ctxdma_handle != 0 {
                     kms_rm_free(display.h_client, DEVICE, memory.rm_ctxdma_handle);
@@ -301,6 +312,23 @@ impl Inventory {
             }
             link = unsafe { &raw mut (*raw).next };
         }
+    }
+
+    // A token import can share this entry with multiple GEMs. Move it
+    // exactly once, without consuming any of their references.
+    pub(super) fn detach_pages(&mut self, memory: *mut Memory) -> Option<KBox<Entry>> {
+        let mut link = &raw mut self.head;
+        unsafe {
+            while let Some(entry) = (*link).as_ref() {
+                let raw = *link;
+                if ptr::eq(&entry.memory, memory) && entry._pages.is_some() {
+                    *link = entry.next;
+                    return Some(KBox::from_raw(raw));
+                }
+                link = &raw mut (*raw).next;
+            }
+        }
+        None
     }
 
     pub(super) fn close(&mut self, display: &Display) {

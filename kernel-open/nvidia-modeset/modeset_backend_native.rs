@@ -76,6 +76,7 @@ pub(crate) struct KmsDevice {
     // OPEN_LOCK serializes the GPU registry and its reference counts.
     next: UnsafeCell<*mut KmsDevice>,
     references: UnsafeCell<usize>,
+    removing: UnsafeCell<bool>,
     display: Display,
     vblank: *mut Vblank,
     memory: UnsafeCell<Inventory>,
@@ -203,6 +204,9 @@ unsafe extern "C" fn open_device(gpu: u32, output: *mut *mut KmsDevice) -> i32 {
         let mut entry = OPEN_DEVICES;
         while let Some(dev) = entry.as_ref() {
             if dev.display.gpu_id == gpu {
+                if *dev.removing.get() {
+                    return -(bindings::ENODEV as i32);
+                }
                 let refs = dev.references.get();
                 let Some(next) = (*refs).checked_add(1) else {
                     return ENOMEM;
@@ -224,6 +228,7 @@ unsafe extern "C" fn open_device(gpu: u32, output: *mut *mut KmsDevice) -> i32 {
     unsafe {
         let raw = owner.as_mut_ptr();
         (&raw mut (*raw).next).write(UnsafeCell::new(OPEN_DEVICES));
+        (&raw mut (*raw).removing).write(UnsafeCell::new(false));
         (&raw mut (*raw).references).write(UnsafeCell::new(1));
         // Display has zero-valid fields, including the initial atomic flag.
         (&raw mut (*raw).display).write_bytes(0, 1);
@@ -351,7 +356,26 @@ pub(crate) struct StandaloneDisplay {
     valid: bool,
 }
 
+// OPEN_LOCK serializes removal with the last close and the first open.
+pub(crate) fn begin_remove(gpu: u32) {
+    let _open = Guard::lock(Opaque::cast_into(&raw const OPEN_LOCK));
+    unsafe {
+        let mut entry = OPEN_DEVICES;
+        while let Some(dev) = entry.as_ref() {
+            if dev.display.gpu_id == gpu {
+                *dev.removing.get() = true;
+            }
+            entry = *dev.next.get();
+        }
+    }
+}
+
 impl StandaloneDisplay {
+    pub(crate) fn gpu_id(&self) -> u32 {
+        // The standalone display owns a reference until its slot is detached.
+        unsafe { (*self.device).display.gpu_id }
+    }
+
     pub(crate) fn frame_crc(&self, head: u32) -> Result<FrameCrc, i32> {
         let device = unsafe { self.device.as_ref() }.ok_or(EINVAL)?;
         device.frame_crc(head)
@@ -691,8 +715,30 @@ unsafe extern "C" fn export_dmabuf_sgt_fd(
     memory::export_external_sgt(&device.display, table, size, fd, release)
 }
 
+// Detached entries remain owned by their GEMs. The modeset module stays
+// pinned by DRM, and KMS_LOCK also protects this list after device close.
+static mut DETACHED: Inventory = Inventory::new();
+
+unsafe extern "C" fn disown_memory(raw: *mut KmsDevice, memory: *mut Memory) {
+    let Some(device) = (unsafe { raw.as_ref() }) else { return };
+    let _lock = Guard::lock(Opaque::cast_into(&raw const KMS_LOCK));
+    unsafe {
+        if let Some(entry) = (*device.memory.get()).detach_pages(memory) {
+            entry.release_gpu(&device.display);
+            (*(&raw mut DETACHED)).insert(entry);
+        }
+    }
+}
+
 unsafe extern "C" fn free_memory(raw: *mut KmsDevice, memory: *mut Memory) {
     let Some(device) = (unsafe { raw.as_ref() }) else {
+        let entry = {
+            let _lock = Guard::lock(Opaque::cast_into(&raw const KMS_LOCK));
+            unsafe { (*(&raw mut DETACHED)).take_reference(memory) }
+        };
+        if let Some(entry) = entry {
+            entry.unmap();
+        }
         return;
     };
     if !memory.is_null() {
@@ -852,6 +898,7 @@ struct Ops {
         *mut bindings::module,
     ) -> i32,
     free_memory: unsafe extern "C" fn(*mut KmsDevice, *mut Memory),
+    disown_memory: unsafe extern "C" fn(*mut KmsDevice, *mut Memory),
     commit_head: unsafe extern "C" fn(*mut KmsDevice, *const Commit) -> i32,
     enable_vblank: unsafe extern "C" fn(*mut KmsDevice, u32) -> i32,
     disable_vblank: unsafe extern "C" fn(*mut KmsDevice, u32),
@@ -875,13 +922,13 @@ struct Ops {
     release_issuer_permissions: unsafe extern "C" fn(u64),
 }
 
-const _: () = assert!(core::mem::size_of::<Ops>() == 28 * core::mem::size_of::<usize>());
+const _: () = assert!(core::mem::size_of::<Ops>() == 29 * core::mem::size_of::<usize>());
 
 #[no_mangle]
 unsafe extern "C" fn nv_rs_kms_get_ops_v2(
     output: *mut Ops, version: u32, ops_size: usize, commit_size: usize,
 ) -> i32 {
-    if output.is_null() || version != 2 || ops_size != core::mem::size_of::<Ops>()
+    if output.is_null() || version != 3 || ops_size != core::mem::size_of::<Ops>()
         || commit_size != core::mem::size_of::<Commit>()
     {
         return EINVAL;
@@ -902,6 +949,7 @@ unsafe extern "C" fn nv_rs_kms_get_ops_v2(
             export_memory_fd,
             export_dmabuf_sgt_fd,
             free_memory,
+            disown_memory,
             commit_head,
             enable_vblank,
             disable_vblank,

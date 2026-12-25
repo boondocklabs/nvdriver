@@ -4,6 +4,7 @@
 
 use core::ffi::c_void;
 use core::ptr;
+use core::sync::atomic::{AtomicU32, Ordering};
 use kernel::bindings as b;
 
 use crate::{drm_ext as d, gem, ops};
@@ -28,6 +29,8 @@ pub(super) struct Device {
     pub(super) pci: *mut b::pci_dev,
     pub(super) platform: *mut b::platform_device,
     pub(super) kms: *mut c_void,
+    pub(super) gems: *mut gem::Gem,
+    kms_users: AtomicU32,
     pub(super) caps: d::nv_rs_kms_gpu_caps,
     pub(super) gpu_id: u32,
     pub(super) heads: u32,
@@ -37,6 +40,40 @@ pub(super) struct Device {
     primary_planes: [d::drm_plane; 4],
     cursor_planes: [d::drm_plane; 4],
     links: [Connector; 16],
+}
+
+// DRM unplug drains ioctl users before atomic shutdown. Vblank, however,
+// can enter in IRQ context and still needs KMS during shutdown. Close this
+// second gate only after shutdown and wait in the removal task, never in IRQ.
+const CLOSED: u32 = 1 << 31;
+pub(super) struct KmsAccess(*mut Device);
+
+impl KmsAccess {
+    pub(super) unsafe fn enter(device: *mut Device) -> Option<Self> {
+        let users = unsafe { &(*device).kms_users };
+        users.try_update(Ordering::Acquire, Ordering::Relaxed, |n| {
+            (n < CLOSED - 1).then(|| n + 1)
+        }).ok()?;
+        Some(Self(device))
+    }
+
+    fn get(&self) -> *mut c_void {
+        unsafe { (*self.0).kms }
+    }
+
+    pub(super) unsafe fn drain(device: *mut Device) {
+        let users = unsafe { &(*device).kms_users };
+        users.fetch_or(CLOSED, Ordering::AcqRel);
+        while users.load(Ordering::Acquire) != CLOSED {
+            unsafe { b::msleep(1) };
+        }
+    }
+}
+
+impl Drop for KmsAccess {
+    fn drop(&mut self) {
+        unsafe { (*self.0).kms_users.fetch_sub(1, Ordering::Release) };
+    }
 }
 
 impl Device {
@@ -159,7 +196,8 @@ ops_table!(
 
 unsafe extern "C" fn enable_vblank(crtc: *mut d::drm_crtc) -> i32 {
     unsafe {
-        let kms = (*device((*crtc).dev)).kms;
+        let access = KmsAccess::enter(device((*crtc).dev));
+        let kms = access.as_ref().map_or(ptr::null_mut(), KmsAccess::get);
         if kms.is_null() {
             return 0;
         }
@@ -169,7 +207,8 @@ unsafe extern "C" fn enable_vblank(crtc: *mut d::drm_crtc) -> i32 {
 
 unsafe extern "C" fn disable_vblank(crtc: *mut d::drm_crtc) {
     unsafe {
-        let kms = (*device((*crtc).dev)).kms;
+        let access = KmsAccess::enter(device((*crtc).dev));
+        let kms = access.as_ref().map_or(ptr::null_mut(), KmsAccess::get);
         if !kms.is_null() {
             (ops().disable_vblank)(kms, (*crtc.cast::<Crtc>()).head);
         }
@@ -206,7 +245,8 @@ fn submit_head(kms: *mut c_void, commit: &d::nv_rs_kms_head_commit) {
 
 unsafe extern "C" fn atomic_disable(crtc: *mut d::drm_crtc, _: *mut d::drm_atomic_commit) {
     unsafe {
-        let kms = (*device((*crtc).dev)).kms;
+        let access = KmsAccess::enter(device((*crtc).dev));
+        let kms = access.as_ref().map_or(ptr::null_mut(), KmsAccess::get);
         if !kms.is_null() {
             let mut commit: d::nv_rs_kms_head_commit = core::mem::zeroed();
             commit.head = (*crtc.cast::<Crtc>()).head;
@@ -276,7 +316,8 @@ unsafe fn send_event(crtc: *mut d::drm_crtc) {
 unsafe extern "C" fn atomic_flush(crtc: *mut d::drm_crtc, state: *mut d::drm_atomic_commit) {
     unsafe {
         let dev = device((*crtc).dev);
-        let kms = (*dev).kms;
+        let access = KmsAccess::enter(dev);
+        let kms = access.as_ref().map_or(ptr::null_mut(), KmsAccess::get);
         let crtc_state = new_crtc_state(state, crtc);
         if !kms.is_null() && !crtc_state.is_null() && (*crtc_state).active {
             let mut commit: d::nv_rs_kms_head_commit = core::mem::zeroed();
@@ -386,7 +427,8 @@ unsafe extern "C" fn read_edid(
 unsafe extern "C" fn connector_modes(connector: *mut d::drm_connector) -> i32 {
     unsafe {
         let dev = device((*connector).dev);
-        let kms = (*dev).kms;
+        let access = KmsAccess::enter(dev);
+        let kms = access.as_ref().map_or(ptr::null_mut(), KmsAccess::get);
         let mut count = 0;
         if !kms.is_null() {
             let bytes =
@@ -449,7 +491,8 @@ unsafe extern "C" fn connector_detect(
 ) -> d::drm_connector_status {
     unsafe {
         let private = connector.cast::<Connector>();
-        let kms = (*device((*connector).dev)).kms;
+        let access = KmsAccess::enter(device((*connector).dev));
+        let kms = access.as_ref().map_or(ptr::null_mut(), KmsAccess::get);
         if force && !kms.is_null() {
             // Query to a private buffer and publish the new status of this connector.
             let mut snapshot = [const { core::mem::zeroed() }; MAX_CONNECTORS];

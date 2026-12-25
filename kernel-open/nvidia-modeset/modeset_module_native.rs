@@ -328,6 +328,8 @@ unsafe extern "C" fn probe(info: *const GpuInfo) {
 }
 
 unsafe extern "C" fn remove(gpu: u32) {
+    #[cfg(nv_rs_modeset_unified)]
+    crate::nvkms_device_native::remove_gpu(gpu);
     with_callbacks(lifecycle_lock(), |table| {
         if let Some(callback) = table.gpu_remove {
             unsafe { callback(gpu) };
@@ -409,6 +411,8 @@ impl kernel::Module for Modeset {
             return Err(ENOMEM);
         }
         WORKQUEUE.store(queue, Ordering::Release);
+        #[cfg(nv_rs_modeset_unified)]
+        crate::nvkms_device_native::init_files();
         let owns_rm_callbacks =
             unsafe { nv_rs_modeset_set_callbacks(&raw const RM_CALLBACKS) } == 0;
         let rc = unsafe { nv_rs_modeset_nodes_init() };

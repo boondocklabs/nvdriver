@@ -15,6 +15,7 @@ pub(crate) mod framebuffer;
 use core::{
     ffi::c_void,
     mem::size_of,
+    pin::Pin,
     ptr,
     sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU64, Ordering},
 };
@@ -44,7 +45,10 @@ pub(super) struct Memory {
 #[repr(C)]
 pub(super) struct Gem {
     pub(super) base: b::drm_gem_object,
-    device: *mut Device,
+    pub(super) device: *mut Device,
+    next: *mut Gem,
+    detached: bool,
+    pub(super) host_pages: bool,
     pub(super) kind: u32,
     pub(super) memory: *mut Memory,
     user_pages: *mut *mut b::page,
@@ -111,6 +115,7 @@ unsafe extern "C" fn fence_handle_open(obj: *mut b::drm_gem_object, _: *mut b::d
         if !is_fence_context((*gem).kind) {
             return 0;
         }
+        let Ok(_access) = DeviceAccess::enter((*obj).dev) else { return ENODEV };
         let _guard = FenceContextLock::lock(gem);
         let Some(next) = (*gem).open_fence_handles.checked_add(1) else {
             return -(b::EMFILE as i32);
@@ -157,23 +162,114 @@ pub(super) fn err_ptr<T>(errno: i32) -> *mut T {
     ptr::without_provenance_mut(errno as isize as usize)
 }
 
+kernel::sync::global_lock! {
+    unsafe(uninit) static TRACKING: Mutex<()> = ();
+}
+
+pub(super) unsafe fn init_tracking() {
+    unsafe { TRACKING.init() };
+}
+
+// TRACKING protects each device list. A final put unlinks and releases
+// its KMS resources before the removal task can observe an empty list.
+unsafe fn unlink(gem: *mut Gem) {
+    unsafe {
+        let mut link = &raw mut (*(*gem).device).gems;
+        while !(*link).is_null() {
+            if *link == gem {
+                *link = (*gem).next;
+                return;
+            }
+            link = &raw mut (**link).next;
+        }
+    }
+}
+
+unsafe fn release_gpu(gem: *mut Gem, kms: *mut c_void, removing: bool) {
+    unsafe {
+        let memory = (*gem).memory;
+        if !memory.is_null() {
+            if removing && (*gem).host_pages {
+                (super::ops().disown_memory)(kms, memory);
+            } else {
+                (super::ops().free_memory)(kms, memory);
+                (*gem).memory = ptr::null_mut();
+            }
+        }
+        if !(*gem).semsurf.is_null() {
+            (super::ops().semsurf_destroy)(kms, (*gem).semsurf);
+            (*gem).semsurf = ptr::null_mut();
+        }
+    }
+}
+
+// Called after DRM unplug and KMS reader drain. Pin one GEM at a time
+// so neither mmap locks nor fence callbacks run under TRACKING.
+pub(super) unsafe fn detach_device(device: *mut Device) {
+    unsafe {
+        let kms = (*device).kms;
+        loop {
+            let gem = {
+                let guard = TRACKING.lock();
+                let gem = (*device).gems;
+                if gem.is_null() {
+                    (*device).kms = ptr::null_mut();
+                    break;
+                }
+                if !super::fence::try_get(&raw mut (*gem).base.refcount.refcount) {
+                    // A final put is waiting to unlink this object.
+                    drop(guard);
+                    b::msleep(1);
+                    continue;
+                }
+                unlink(gem);
+                gem
+            };
+            let _pin = GemRef(gem);
+            if (*gem).kind == FENCE_CTX {
+                let _guard = FenceContextLock::lock(gem);
+                (*gem).fence_closing.store(true, Ordering::Release);
+                super::sync::cancel_waits(gem);
+                super::fence::cancel_context(gem);
+                let queue = super::nv_rs_drm_fence_workqueue();
+                if !queue.is_null() {
+                    b::__flush_workqueue(queue);
+                }
+            }
+            if !(*gem).memory.is_null() {
+                let inode = (*(*device).dev).anon_inode;
+                if !inode.is_null() && !(*inode).i_mapping.is_null() {
+                    let start = (*gem).base.vma_node.vm_node.start << b::PAGE_SHIFT;
+                    b::unmap_mapping_range((*inode).i_mapping, start as i64, (*gem).base.size as i64, 1);
+                }
+            }
+            release_gpu(gem, kms, true);
+            (*gem).detached = true;
+        }
+        if !kms.is_null() {
+            (super::ops().close_device)(kms);
+        }
+    }
+}
+
 unsafe extern "C" fn nv_rs_gem_free_object(obj: *mut b::drm_gem_object) {
     // The last GEM reference owns its backing and the DRM device reference.
     unsafe {
         let gem = obj.cast::<Gem>();
         let dev = (*obj).dev;
-        let kms_dev = (*(*gem).device).kms;
-        let memory = (*gem).memory;
-
-        match (*gem).kind {
-            NVKMS | PRIME_FENCE_CTX | DMABUF => {
-                if !memory.is_null() && !kms_dev.is_null() {
-                    (super::ops().free_memory)(kms_dev, memory);
+        {
+            let _tracking = TRACKING.lock();
+            if (*gem).detached {
+                if !(*gem).memory.is_null() {
+                    (super::ops().free_memory)(ptr::null_mut(), (*gem).memory);
                 }
-                if (*gem).kind == DMABUF {
-                    b::drm_prime_gem_destroy(obj, (*gem).import_sgt);
-                }
+            } else {
+                unlink(gem);
+                release_gpu(gem, (*(*gem).device).kms, false);
             }
+        }
+        match (*gem).kind {
+            DMABUF => b::drm_prime_gem_destroy(obj, (*gem).import_sgt),
             USERMEMORY if !(*gem).user_pages.is_null() => {
                 let count = (*gem).user_pages_count;
                 b::unpin_user_pages((*gem).user_pages, count);
@@ -183,9 +279,6 @@ unsafe extern "C" fn nv_rs_gem_free_object(obj: *mut b::drm_gem_object) {
                     AtomicI64::from_ptr(pinned_vm(mm)).fetch_sub(count as i64, Ordering::Relaxed);
                     b::mmdrop(mm);
                 }
-            }
-            FENCE_CTX if !(*gem).semsurf.is_null() && !kms_dev.is_null() => {
-                (super::ops().semsurf_destroy)(kms_dev, (*gem).semsurf);
             }
             _ => {}
         }
@@ -205,6 +298,7 @@ unsafe extern "C" fn nv_rs_gem_free_object(obj: *mut b::drm_gem_object) {
 unsafe extern "C" fn nv_rs_gem_get_sg_table(obj: *mut b::drm_gem_object) -> *mut b::sg_table {
     // DRM holds the object alive while the callback runs.
     unsafe {
+        let Ok(_access) = DeviceAccess::enter((*obj).dev) else { return err_ptr(ENODEV) };
         let gem = obj.cast::<Gem>();
         let memory = (*gem).memory;
         if (*gem).kind == NVKMS && !memory.is_null() {
@@ -243,6 +337,7 @@ pub(super) unsafe fn init_object(
         (*gem).device = device;
         (*gem).kind = kind;
         (*gem).memory = memory;
+        (*gem).host_pages = !memory.is_null() && (*memory).is_vidmem == 0 && !(*memory).pages.is_null();
         (*gem).import_sgt = import_sgt;
         (*gem).base.funcs = &raw const GEM_OBJECT_FUNCS.0;
         let dev = (*device).dev;
@@ -261,6 +356,9 @@ pub(super) unsafe fn init_object(
             (&raw mut (*gem).fence_generation).write(AtomicU64::new(0));
         }
         b::drm_dev_get(dev);
+        let _tracking = TRACKING.lock();
+        (*gem).next = (*device).gems;
+        (*device).gems = gem;
         Ok(gem)
     }
 }
@@ -304,6 +402,7 @@ pub(super) unsafe extern "C" fn nv_rs_gem_prime_import_sg_table(
 ) -> *mut b::drm_gem_object {
     unsafe {
         let device = (*dev).dev_private.cast::<Device>();
+        let Ok(_access) = DeviceAccess::enter(dev) else { return err_ptr(ENODEV) };
         let size = (*(*attach).dmabuf).size as usize;
         match init_object(device, size, DMABUF, ptr::null_mut(), sgt) {
             Ok(gem) => gem.cast(),
@@ -415,10 +514,15 @@ pub(super) unsafe fn mapped_address(memory: *const Memory) -> *mut c_void {
 
 unsafe extern "C" fn gem_vmap(obj: *mut b::drm_gem_object, map: *mut b::iosys_map) -> i32 {
     unsafe {
+        let Ok(_access) = DeviceAccess::enter((*obj).dev) else { return ENODEV };
         let gem = obj.cast::<Gem>();
         let memory = (*gem).memory;
         if (*gem).kind != NVKMS || memory.is_null() {
             return EINVAL;
+        }
+        // A dma-buf importer can keep its kernel mapping after unplug.
+        if (*memory).is_vidmem != 0 {
+            return EOPNOTSUPP;
         }
         let (address, is_io) = match map_memory(memory) {
             Ok(mapping) => mapping,
@@ -442,6 +546,7 @@ unsafe extern "C" fn gem_fault(fault: *mut b::vm_fault) -> b::vm_fault_t {
     unsafe {
         let vma = (*fault).__bindgen_anon_1.vma;
         let obj = (*vma).vm_private_data.cast::<b::drm_gem_object>();
+        let Ok(_access) = DeviceAccess::enter((*obj).dev) else { return b::vm_fault_reason_VM_FAULT_SIGBUS };
         let gem = obj.cast::<Gem>();
         let offset = (*fault)
             .__bindgen_anon_1
@@ -449,6 +554,14 @@ unsafe extern "C" fn gem_fault(fault: *mut b::vm_fault) -> b::vm_fault_t {
             .wrapping_sub((*obj).vma_node.vm_node.start as usize);
 
         let memory = (*gem).memory;
+        if (*gem).kind == NVKMS && !memory.is_null() && (*memory).is_vidmem != 0 {
+            if offset >= (*memory).page_count as usize || (*memory).bar1_phys == 0 {
+                return b::vm_fault_reason_VM_FAULT_SIGBUS;
+            }
+            let (_, prot) = wc_io_protection((*vma).__bindgen_anon_2.vm_flags);
+            let pfn = ((*memory).bar1_phys >> b::PAGE_SHIFT) as usize + offset;
+            return b::vmf_insert_pfn_prot(vma, (*fault).__bindgen_anon_1.address, pfn, prot);
+        }
         let (pages, count) = match (*gem).kind {
             NVKMS if !memory.is_null() => ((*memory).pages, (*memory).page_count as usize),
             USERMEMORY => ((*gem).user_pages, (*gem).user_pages_count),
@@ -501,6 +614,7 @@ unsafe fn update_vma_flags(vma: *mut b::vm_area_struct, clear: usize, set: usize
 
 unsafe extern "C" fn gem_mmap(obj: *mut b::drm_gem_object, vma: *mut b::vm_area_struct) -> i32 {
     unsafe {
+        let Ok(_access) = DeviceAccess::enter((*obj).dev) else { return ENODEV };
         let gem = obj.cast::<Gem>();
         let attach = (*obj).import_attach;
         if (*gem).kind == DMABUF && !attach.is_null() {
@@ -549,21 +663,14 @@ unsafe extern "C" fn gem_mmap(obj: *mut b::drm_gem_object, vma: *mut b::vm_area_
                     if size as u64 > (*memory).size - offset {
                         return EINVAL;
                     }
-                    (*vma).vm_pgoff = relative;
+                    // Keep the DRM object offset so unplug can revoke all
+                    // mappings. Insert PFNs only in faults guarded by drm_dev_enter.
                     let flags = update_vma_flags(
-                        vma,
-                        0,
-                        b::VM_IO | b::VM_PFNMAP | b::VM_DONTEXPAND | b::VM_DONTDUMP,
+                        vma, 0, b::VM_IO | b::VM_PFNMAP | b::VM_DONTEXPAND | b::VM_DONTDUMP,
                     );
-                    let (vma_prot, io_prot) = wc_io_protection(flags);
-                    (*vma).vm_page_prot = vma_prot;
-                    return b::remap_pfn_range(
-                        vma,
-                        bounds.vm_start,
-                        (((*memory).bar1_phys >> b::PAGE_SHIFT) as usize) + relative,
-                        size,
-                        io_prot,
-                    );
+                    (*vma).vm_page_prot = wc_io_protection(flags).0;
+                    (*vma).vm_ops = &raw const GEM_VM_OPS.0;
+                    return 0;
                 }
                 if (*memory).pages.is_null() {
                     return EINVAL;
@@ -1089,6 +1196,7 @@ pub(super) unsafe extern "C" fn nv_rs_dumb_create(
     args: *mut b::drm_mode_create_dumb,
 ) -> i32 {
     ioctl_result((|| unsafe {
+        let _access = DeviceAccess::enter(dev)?;
         let args = &mut *args;
         if args.width == 0 || args.height == 0 || args.bpp == 0 {
             return Err(EINVAL);

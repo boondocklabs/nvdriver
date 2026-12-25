@@ -32,6 +32,8 @@ unsafe extern "C" {
     static mut nv_rs_rmapi_owner_wq: b::wait_queue_head;
     static mut nv_rs_rmapi_alloc_lock: b::mutex;
     fn nv_rs_rmapi_close(state: *mut c_void, owner: u64) -> i32;
+    #[cfg(not(nv_rs_unified))]
+    fn nv_rs_rmapi_gpu_external_client(state: *mut c_void, minor: u32, incr: u32) -> i32;
     fn nv_rs_rmapi_gpu_release(state: *mut c_void, minor: u32) -> i32;
     fn nv_rs_rmapi_gpu_open(state: *mut c_void, minor: u32) -> i32;
     fn nv_rs_rmapi_gpu_minor(state: *mut c_void, domain: u32, bus: u8, slot: u8) -> i32;
@@ -214,21 +216,56 @@ fn lookup_gpu(lock: &NodeLock, gpu_id: u32) -> Result<u32, i32> {
     Ok(minor)
 }
 
-#[no_mangle]
-pub(crate) extern "C" fn nv_rs_rmapi_kernel_open_gpu(gpu_id: u32) -> i32 {
+fn external_client_count(lock: &NodeLock, minor: u32, add: bool) -> Result<(), i32> {
+    #[cfg(nv_rs_unified)]
+    {
+        // NodeLock protects this GPU table and the registration pins the minor.
+        let node = unsafe { lock.state().cast::<crate::rmapi_node::Node>().as_mut() }.ok_or(ENODEV)?;
+        node.gpus.set_external_kernel_client(minor, add)
+    }
+    #[cfg(not(nv_rs_unified))]
+    {
+        let rc = unsafe { nv_rs_rmapi_gpu_external_client(lock.state(), minor, u32::from(add)) };
+        if rc == 0 { Ok(()) } else { Err(rc) }
+    }
+}
+
+#[cfg(not(nv_rs_unified))]
+#[export_name = "nv_rs_rmapi_kernel_open_gpu"]
+pub(crate) extern "C" fn fixture_kernel_open_gpu(gpu: u32, external: bool) -> i32 {
+    nv_rs_rmapi_kernel_open_gpu(gpu, external)
+}
+
+pub(crate) fn nv_rs_rmapi_kernel_open_gpu(gpu_id: u32, external_client: bool) -> i32 {
     let result = (|| {
         let lock = NodeLock::uninterruptible();
         let minor = lookup_gpu(&lock, gpu_id)?;
-        unsafe { attach_gpu(minor, lock) }
+        let generation = unsafe { attach_gpu(minor, lock) }?;
+        if external_client {
+            let lock = NodeLock::uninterruptible();
+            if let Err(error) = external_client_count(&lock, minor, true) {
+                unsafe { nv_rs_rmapi_gpu_release(lock.state().cast(), minor) };
+                return Err(error);
+            }
+        }
+        Ok(generation)
     })();
     result.map_or_else(|error| error, |_| 0)
 }
 
-#[no_mangle]
-pub(crate) extern "C" fn nv_rs_rmapi_kernel_close_gpu(gpu_id: u32) {
+#[cfg(not(nv_rs_unified))]
+#[export_name = "nv_rs_rmapi_kernel_close_gpu"]
+pub(crate) extern "C" fn fixture_kernel_close_gpu(gpu: u32, external: bool) {
+    nv_rs_rmapi_kernel_close_gpu(gpu, external)
+}
+
+pub(crate) fn nv_rs_rmapi_kernel_close_gpu(gpu_id: u32, external_client: bool) {
     let lock = NodeLock::uninterruptible();
     if let Ok(minor) = lookup_gpu(&lock, gpu_id) {
         unsafe { nv_rs_rmapi_gpu_release(lock.state().cast(), minor) };
+        if external_client {
+            let _ = external_client_count(&lock, minor, false);
+        }
     }
 }
 

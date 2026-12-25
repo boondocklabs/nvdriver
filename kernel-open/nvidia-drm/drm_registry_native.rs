@@ -37,6 +37,7 @@ kernel::sync::global_lock! {
 
 pub(super) fn init() {
     unsafe {
+        super::gem::init_tracking();
         REGISTER.init();
         DEVICES.init();
     }
@@ -273,6 +274,8 @@ unsafe fn disconnect_device(device: *mut Device) {
         if nv_rs_drm_modeset_enabled() {
             d::drm_atomic_helper_shutdown(dev);
         }
+        super::atomic::KmsAccess::drain(device);
+        super::gem::detach_device(device);
     }
 }
 

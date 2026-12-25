@@ -81,6 +81,7 @@ struct KmsOps {
         Option<unsafe extern "C" fn(*mut c_void)>, *mut c_void, *mut bindings::module,
     ) -> i32>,
     free_memory: unsafe extern "C" fn(*mut c_void, *mut gem::Memory),
+    disown_memory: unsafe extern "C" fn(*mut c_void, *mut gem::Memory),
     commit_head: unsafe extern "C" fn(*mut c_void, *const drm_ext::nv_rs_kms_head_commit) -> i32,
     enable_vblank: unsafe extern "C" fn(*mut c_void, u32) -> i32,
     disable_vblank: unsafe extern "C" fn(*mut c_void, u32),
@@ -104,7 +105,7 @@ struct KmsOps {
     release_issuer_permissions: unsafe extern "C" fn(u64),
 }
 
-const _: () = assert!(core::mem::size_of::<KmsOps>() == 28 * core::mem::size_of::<usize>());
+const _: () = assert!(core::mem::size_of::<KmsOps>() == 29 * core::mem::size_of::<usize>());
 
 static mut KMS_OPS: core::mem::MaybeUninit<KmsOps> = core::mem::MaybeUninit::zeroed();
 
@@ -258,7 +259,7 @@ impl kernel::Module for NvDrm {
         fence::init();
         let rc = unsafe {
             nv_rs_kms_get_ops_v2(
-                (&raw mut KMS_OPS).cast(), 2, core::mem::size_of::<KmsOps>(),
+                (&raw mut KMS_OPS).cast(), 3, core::mem::size_of::<KmsOps>(),
                 core::mem::size_of::<drm_ext::nv_rs_kms_head_commit>(),
             )
         };

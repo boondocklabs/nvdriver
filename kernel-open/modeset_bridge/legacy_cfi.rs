@@ -22,8 +22,14 @@ fn allows(id: u64, target: *const c_void) -> bool {
         0x03af_338e_d03e_2cdd => alloc_stack as *const (),       // _ZTSFiPP14nvidia_stack_sE
         0xab4a_0118_0d4c_b74d => free_stack as *const (),        // _ZTSFvP14nvidia_stack_sE
         0x34f4_2572_40b8_c0ee => enumerate as *const (),         // _ZTSFjP13nv_gpu_info_tE
+        #[cfg(not(nv_rs_modeset_615))]
         0xb8d6_5cb2_0a62_16f4 => open as *const (),              // _ZTSFijP14nvidia_stack_sE
+        #[cfg(nv_rs_modeset_615)]
+        0x733b8249b67e2522 => open as *const (), // _ZTSFijP14nvidia_stack_shE
+        #[cfg(not(nv_rs_modeset_615))]
         0x934d_95ee_c899_398e => close as *const (),             // _ZTSFvjP14nvidia_stack_sE
+        #[cfg(nv_rs_modeset_615)]
+        0xae17b9c725429810 => close as *const (), // _ZTSFvjP14nvidia_stack_shE
         0xfd34_3354_d6f3_99dc => dispatch as *const (),          // _ZTSFvP14nvidia_stack_sPvE
         0x732b_0c63_7879_fb4e => callbacks as *const (), // _ZTSFiPK26nvidia_modeset_callbacks_tE
         0x02b3_a43e_2924_2445 => init_module as *const (), // _ZTSFivE

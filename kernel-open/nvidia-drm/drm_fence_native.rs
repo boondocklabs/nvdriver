@@ -135,7 +135,12 @@ pub(super) unsafe fn put_base(fence: *mut b::dma_fence) {
 
 unsafe fn try_fence_get(fence: *mut Fence) -> bool {
     unsafe {
-        let refs = &raw mut (*fence).base.refcount.refcount;
+        try_get(&raw mut (*fence).base.refcount.refcount)
+    }
+}
+
+pub(super) unsafe fn try_get(refs: *mut b::refcount_t) -> bool {
+    unsafe {
         let count = AtomicI32::from_ptr(&raw mut (*refs).refs.counter);
         let mut current = count.load(Ordering::Relaxed);
         loop {
@@ -321,6 +326,16 @@ unsafe extern "C" fn timeout_work(work: *mut b::work_struct) {
 
 unsafe fn read_prime(context: *mut Gem) -> u32 {
     unsafe {
+        // Page-backed semaphores stay pinned by the GEM through detach.
+        // VRAM readers must finish before the BAR mapping is revoked.
+        let _access = if (*context).host_pages {
+            None
+        } else {
+            let Some(guard) = super::atomic::KmsAccess::enter((*context).device) else {
+                return 0;
+            };
+            Some(guard)
+        };
         let memory = (*context).memory;
         let offset = (*context).fence_sem_index.wrapping_mul(16);
         if memory.is_null() || offset.checked_add(4).is_none_or(|end| end > (*memory).size) {

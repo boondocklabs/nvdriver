@@ -56,7 +56,10 @@ modinfo!(
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".init.text")]
 pub(super) extern "C" fn init_module() -> CInt {
-    info!("loaded (580.178.04 RM<->Modeset bridge)\n");
+    if unsafe { super::nv_rs_modeset_interface() } != super::FORM {
+        return (-22).into();
+    }
+    info!("loaded (RM<->Modeset bridge, interface %u)\n", super::FORM);
     0.into()
 }
 

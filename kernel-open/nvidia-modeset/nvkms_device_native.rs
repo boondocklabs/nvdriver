@@ -138,7 +138,54 @@ impl State {
 
 }
 
+// List membership pins the file against final release during GPU removal.
+// Lock order is FILES_LOCK -> OWNER_LOCK -> file state. No user copies
+// are allowed under FILES_LOCK.
+static mut FILES_LOCK: Opaque<bindings::mutex> = Opaque::uninit();
+static mut FILES: *mut File = ptr::null_mut();
+
+pub(crate) fn init_files() {
+    unsafe {
+        bindings::__mutex_init(
+            Opaque::cast_into(&raw const FILES_LOCK),
+            c"nv_rs_modeset_files".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
+    }
+}
+
+fn files_lock() -> Lock {
+    Lock::acquire(Opaque::cast_into(&raw const FILES_LOCK))
+}
+
+#[cfg(nv_rs_modeset_unified)]
+pub(crate) fn remove_gpu(gpu: u32) {
+    let _files = files_lock();
+    crate::modeset_hw_commit_native::backend::begin_remove(gpu);
+    // SAFETY: release must unlink under FILES_LOCK before destroying any file.
+    let mut current = unsafe { FILES };
+    while let Some(file) = unsafe { current.as_ref() } {
+        let handles = file.with_state(|state| {
+            state.devices.map(|slot| {
+                // Only the file mutex protects the standalone display pointer.
+                match unsafe { slot.display.as_ref() } {
+                    Some(display) if display.gpu_id() == gpu => slot.handle,
+                    _ => 0,
+                }
+            })
+        });
+        for handle in handles {
+            if handle != 0 {
+                // A concurrent FREE_DEVICE may already have closed the slot.
+                let _ = file.release_device(handle);
+            }
+        }
+        current = unsafe { *file.next.get() };
+    }
+}
+
 struct File {
+    next: UnsafeCell<*mut File>,
     lock: Opaque<bindings::mutex>,
     role: AtomicI32,
     event_pending: AtomicBool,
@@ -255,6 +302,7 @@ fn allocate_device(file: &File, request: &Request) -> Status {
     check(unsafe {
         nv_rs_nvkms_validate_alloc_device(request.address, request.size, gpu, data[9])
     })?;
+    let files = files_lock();
     let mut heads = 0;
     let display = unsafe { events::kms_standalone_open(gpu, &mut heads) };
     let handle = match file.with_state(|state| {
@@ -278,6 +326,7 @@ fn allocate_device(file: &File, request: &Request) -> Status {
             return Err(error);
         }
     };
+    drop(files);
     // Emit the fixed header followed by zeros through the entire caller-supplied reply.
     let mut header = [0u32; 13];
     header[1] = handle;
@@ -415,6 +464,9 @@ unsafe extern "C" fn open(_: *mut bindings::inode, file: *mut bindings::file) ->
             c"nv_rs_nvkms_event".as_ptr().cast(),
             static_lock_class!().as_ptr(),
         );
+        let _files = files_lock();
+        *(*raw).next.get() = FILES;
+        FILES = raw;
         (*file).private_data = raw.cast();
     }
     0
@@ -423,6 +475,19 @@ unsafe extern "C" fn open(_: *mut bindings::inode, file: *mut bindings::file) ->
 unsafe extern "C" fn release(_: *mut bindings::inode, file: *mut bindings::file) -> i32 {
     let raw = unsafe { (*file).private_data }.cast::<File>();
     if let Some(file) = unsafe { raw.as_ref() } {
+        {
+            let _files = files_lock();
+            unsafe {
+                let mut link = &raw mut FILES;
+                while let Some(entry) = (*link).as_ref() {
+                    if ptr::eq(entry, file) {
+                        *link = *entry.next.get();
+                        break;
+                    }
+                    link = entry.next.get();
+                }
+            }
+        }
         {
             let _owner = owner_lock();
             unsafe {
@@ -519,6 +584,8 @@ static mut COMPAT_REGISTERED: bool = false;
 
 #[no_mangle]
 extern "C" fn nv_rs_modeset_nodes_init() -> i32 {
+    #[cfg(not(nv_rs_modeset_unified))]
+    init_files();
     unsafe {
         bindings::__mutex_init(
             Opaque::cast_into(&raw const OWNER_LOCK),

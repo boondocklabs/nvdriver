@@ -75,6 +75,7 @@ unsafe extern "C" {
     fn nv_rs_gpu_slot_deactivate(minor: u32) -> u32;
     fn nv_rs_modeset_register_gpu(gpu: u32, domain: u32, bus: u8, slot: u8, function: u8, dev: *mut c_void) -> bool;
     fn nv_rs_modeset_unregister_gpu(gpu: u32) -> bool;
+    fn nv_rs_modeset_retire_gpu(gpu: u32) -> bool;
     fn nv_rs_rmapi_revoke_gpu_userd(minor: i32, generation: u32);
     fn nv_rs_gpu_owner_runtime_join(owner: *mut c_void) -> i32;
     fn nv_rs_rmapi_allocs_unmap_dev(device: *mut b::device);
@@ -483,7 +484,12 @@ unsafe fn remove_gpu(address: &Address, device: *mut b::device, retire_inline: b
             return;
         }
         // Modeset clients must be told before tearing down GSP, DMA, and RM.
-        nv_rs_modeset_unregister_gpu(address.id());
+        if nv_rs_modeset_unregister_gpu(address.id()) {
+            // A close can re-enter the node, so never wait under NodeLock.
+            while !nv_rs_modeset_retire_gpu(address.id()) {
+                b::msleep(500);
+            }
+        }
         let retiring = {
             let lock = NodeLock::uninterruptible();
             let minor = address.minor(&lock);

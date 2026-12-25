@@ -47,6 +47,7 @@ NESTED_NATIVE_PATHS = {
 # These symbols only connect Rust modules inside the unified nvidia_rs crate.
 # Standalone oracle objects retain their exported C ABI; Kbuild uses Rust calls.
 RUST_ABI_INTRA = {
+    "nv_rs_modeset_unregister_gpu", "nv_rs_modeset_retire_gpu",
     "nv_rs_rmapi_dmabuf_unpin", "nv_rs_vram_export_create", "nv_rs_vram_export_append",
     "nv_rs_gpu_module_init_commit", "nv_rs_gpu_module_init_committed",
     "nv_rs_gpu_module_get", "nv_rs_gpu_module_put", "nv_rs_pci_bdf",
@@ -142,6 +143,7 @@ def direct_driver_symbols(root: Path) -> dict[str, str]:
     unique = {name: next(iter(paths)) for name, paths in found.items() if len(paths) == 1}
     unique["nv_rs_modeset_register_gpu"] = "modeset_ffi"
     unique["nv_rs_modeset_unregister_gpu"] = "modeset_ffi"
+    unique["nv_rs_modeset_retire_gpu"] = "modeset_ffi"
     return unique
 
 

@@ -483,6 +483,9 @@ pub(crate) fn kms_display_open(display: &mut Display, gpu: u32) -> Result<(), ()
     } else if unsafe { nv_rs_modeset_open_gpu(gpu, ptr::null_mut()) } == 0 {
         display.rm_open = true;
         display.setup_display();
+    } else {
+        // A query can race removal. Never map BARs without the RM open.
+        return Err(());
     }
 
     if display.num_heads == 0 {
