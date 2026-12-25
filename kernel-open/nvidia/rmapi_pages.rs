@@ -57,7 +57,7 @@ unsafe extern "C" {
 #[path = "rmapi_wb.rs"]
 pub(crate) mod wb;
 
-fn pooled_pages() -> u64 {
+pub(super) fn pooled_pages() -> u64 {
     let pages = unsafe { nv_rs_sysmem_pool_len() };
     #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
     let pages = pages.saturating_add(wb::pages());

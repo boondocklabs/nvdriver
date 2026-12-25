@@ -30,6 +30,9 @@ pub(crate) struct Mapping {
     count: u64,
     sg_table: b::sg_table,
     sg_mapped: bool,
+    guard_pinned: bool,
+    guard_page: *mut b::page,
+    guard_charge: u64,
     #[cfg(nv_rs_unified)]
     next: *mut Mapping,
     encoded: [u64; 0],
@@ -238,6 +241,7 @@ unsafe fn destroy(mapping: *mut Mapping, attrs: usize) {
             let table = &raw mut (*mapping).sg_table;
             b::dma_unmap_sgtable(device, table, (*mapping).direction, attrs);
             b::sg_free_table(table);
+            free_guard(mapping);
         } else if (*mapping).contiguous {
             dma_unmap(device, entry(mapping, 0).read(), ((*mapping).count as usize) << b::PAGE_SHIFT, (*mapping).direction, attrs);
         } else {
@@ -250,25 +254,178 @@ unsafe fn destroy(mapping: *mut Mapping, attrs: usize) {
     }
 }
 
+// Estimate AMD-Vi v1 NextLevel=7 coverage for one physical run.
+// Aligned 512 KiB interiors use large entries and must not count as NL7.
+fn amd_coverage(iova: u64, phys: u64, len: u64) -> (u64, u64) {
+    let covered = |size: u64| {
+        if (iova ^ phys) & (size - 1) != 0 {
+            return 0;
+        }
+        let start = (iova + size - 1) & !(size - 1);
+        let end = (iova + len) & !(size - 1);
+        end.saturating_sub(start)
+    };
+    let large = covered(512 << 10);
+    (covered(8192) - large, large)
+}
+
+fn guard_benefits(bytes: u64, normal: u64, shifted: u64, large: u64) -> bool {
+    bytes >= 32 << 20 && normal >= (bytes / 8).min(32 << 20)
+        && large <= bytes / 2 && shifted < normal
+}
+
+#[cfg(all(nv_rs_unified, CONFIG_IOMMU_API))]
+unsafe fn amd_guard_eligible(mapping: *mut Mapping) -> bool {
+    // SAFETY: Mapping holds the device, and the PCI reference pins its parent.
+    unsafe {
+        let dev = (*mapping).device;
+        let count = (*mapping).count;
+        if PAGE_SIZE != 4096 || count < 8192 || count >= u64::from(u32::MAX) {
+            return false;
+        }
+        let domain = b::iommu_get_domain_for_dev(dev);
+        if domain.is_null() || (*domain).type_ == b::IOMMU_DOMAIN_IDENTITY
+            || (*domain).pgsize_bitmap & 8192 == 0 {
+            return false;
+        }
+        let Some(iommu) = (*dev).iommu.as_ref() else { return false };
+        let Some(unit) = iommu.iommu_dev.as_ref() else { return false };
+        let Some(controller) = unit.dev.as_ref() else { return false };
+        let name = controller.kobj.name;
+        if name.is_null() || !b"ivhd".iter().enumerate().all(|(i, byte)| *name.cast::<u8>().add(i) == *byte) {
+            return false;
+        }
+        let Some(pci) = super::rmapi_device_state::pci_device((*mapping).gpu_id) else { return false };
+        if (&raw mut (*pci.0).dev) != dev || (*pci.0).untrusted() != 0 {
+            return false;
+        }
+        let boundary = (*dev).dma_parms.as_ref().map_or(0, |p| p.segment_boundary_mask);
+        let mask = if boundary == 0 { u32::MAX as u64 } else { boundary as u64 };
+        (count + 1) * 4096 - 1 <= mask
+    }
+}
+
+fn guard_charges(entries: u32, per_chunk: u64) -> (u64, u64) {
+    let pages = |n: u64| (n - 1).div_ceil(per_chunk - 1).max(1);
+    let keep = 1 + pages(u64::from(entries) + 1);
+    (keep + 1 + pages(u64::from(entries)), keep)
+}
+
+unsafe fn free_guard(mapping: *mut Mapping) {
+    #[cfg(all(nv_rs_unified, CONFIG_IOMMU_API))]
+    unsafe {
+        let page = mem::replace(&mut (*mapping).guard_page, ptr::null_mut());
+        if !page.is_null() {
+            b::__free_pages(page, 0);
+            let charge = mem::take(&mut (*mapping).guard_charge);
+            crate::rmapi_node::memory_os::nv_rs_alloc_reg_uncharge_extra(charge, (*mapping).guard_pinned);
+        }
+    }
+}
+
+// AllocLock protects the ledger and the still-private mapping. Keep the original
+// table until the complete replacement is ready so every miss is reversible.
+#[cfg(all(nv_rs_unified, CONFIG_IOMMU_API))]
+unsafe fn try_guard(mapping: *mut Mapping, allocation: *mut Allocation) {
+    use crate::rmapi_node::memory_os::{nv_rs_alloc_reg_charge_extra, nv_rs_alloc_reg_uncharge_extra};
+    use super::{rmapi_globals, rmapi_pages};
+    unsafe {
+        if !amd_guard_eligible(mapping) { return; }
+        let table = &raw mut (*mapping).sg_table;
+        let entries = (*table).orig_nents;
+        if entries == 0 || entries == u32::MAX { return; }
+        let mut src = (*table).sgl;
+        let (mut bytes, mut normal, mut shifted, mut large) = (0, 0, 0, 0);
+        for _ in 0..entries {
+            // sg_next skips chain links. The low two bits are SG_CHAIN/SG_END.
+            let page = ((*src).page_link & !3) as *mut b::page;
+            let phys = physical(page) + u64::from((*src).offset);
+            let len = u64::from((*src).length);
+            let (nl7, fast) = amd_coverage(bytes, phys, len);
+            normal += nl7;
+            large += fast;
+            shifted += amd_coverage(bytes + 4096, phys, len).0;
+            bytes += len;
+            src = b::sg_next(src);
+        }
+        if !guard_benefits(bytes, normal, shifted, large) { return; }
+        let pinned = (*allocation).user_pinned;
+        let per_chunk = (PAGE_SIZE / mem::size_of::<b::scatterlist>()) as u64;
+        // Native mappings do not prepay scatterlist storage in the RM ledger.
+        let (peak, keep) = guard_charges(entries, per_chunk);
+        if !nv_rs_alloc_reg_charge_extra(peak, pinned, rmapi_pages::pooled_pages(),
+            rmapi_globals::nv_rs_rmapi_total_max_pages(), rmapi_globals::nv_rs_rmapi_memory_max_pages()) {
+            return;
+        }
+        let flags = b::GFP_KERNEL_ACCOUNT | b::__GFP_ZERO;
+        let mut pad = b::alloc_pages_noprof(flags, 0);
+        let first = physical(page_at(allocation, 0));
+        if !pad.is_null() && physical(pad) + 4096 == first {
+            let other = b::alloc_pages_noprof(flags, 0);
+            b::__free_pages(pad, 0);
+            pad = other;
+        }
+        let mut padded = b::sg_table::default();
+        if pad.is_null() || physical(pad) + 4096 == first
+            || b::sg_alloc_table(&mut padded, entries + 1, b::GFP_KERNEL_ACCOUNT) != 0 {
+            if !pad.is_null() { b::__free_pages(pad, 0); }
+            nv_rs_alloc_reg_uncharge_extra(peak, pinned);
+            return;
+        }
+        let mut dst = padded.sgl;
+        (*dst).page_link = ((*dst).page_link & 3) | pad as usize;
+        (*dst).offset = 0;
+        (*dst).length = 4096;
+        src = (*table).sgl;
+        for _ in 0..entries {
+            dst = b::sg_next(dst);
+            (*dst).page_link = ((*dst).page_link & 3) | ((*src).page_link & !3);
+            (*dst).offset = (*src).offset;
+            (*dst).length = (*src).length;
+            src = b::sg_next(src);
+        }
+        b::sg_free_table(table);
+        table.write(padded);
+        (*mapping).guard_page = pad;
+        (*mapping).guard_charge = keep;
+        (*mapping).guard_pinned = pinned;
+        nv_rs_alloc_reg_uncharge_extra(peak - keep, pinned);
+    }
+}
+
 unsafe fn map_whole(mapping: *mut Mapping, allocation: *mut Allocation) {
     unsafe {
         let count = (*mapping).count;
         if count < 2 || count > u64::from(u32::MAX) {
             return;
         }
+        for first_attempt in [true, false] {
+            if map_sg_attempt(mapping, allocation, first_attempt) { break; }
+        }
+    }
+}
+
+// False requests one retry without the optional guard.
+unsafe fn map_sg_attempt(mapping: *mut Mapping, allocation: *mut Allocation, first_attempt: bool) -> bool {
+    unsafe {
+        let count = (*mapping).count;
         let table = &raw mut (*mapping).sg_table;
         let pages = (&raw mut (*allocation).pages).cast::<*mut b::page>();
         if b::sg_alloc_table_from_pages_segment(
             table, pages, count as u32, 0, (count as usize) << b::PAGE_SHIFT, MAX_SEGMENT, b::GFP_KERNEL_ACCOUNT,
         ) != 0 {
-            return;
+            return true;
         }
-
+        #[cfg(all(nv_rs_unified, CONFIG_IOMMU_API))]
+        if first_attempt { try_guard(mapping, allocation); }
+        let padded = !(*mapping).guard_page.is_null();
         let device = (*mapping).device;
         if b::dma_map_sgtable(device, table, (*mapping).direction, 0) != 0 {
             b::sg_free_table(table);
-            return;
+            free_guard(mapping);
+            return !padded;
         }
+        let mut lead = if padded { PAGE_SIZE } else { 0 };
         let mut sg = (*table).sgl;
         let mut index = 0;
         for _ in 0..(*table).nents {
@@ -276,7 +433,8 @@ unsafe fn map_whole(mapping: *mut Mapping, allocation: *mut Allocation) {
             let length = (*sg).dma_length as usize;
             #[cfg(not(CONFIG_NEED_SG_DMA_LENGTH))]
             let length = (*sg).length as usize;
-            let mut offset = 0;
+            if length % PAGE_SIZE != 0 || length < lead { break; }
+            let mut offset = mem::take(&mut lead);
             while offset < length && index < count {
                 let encoded = (*sg).dma_address.wrapping_add(offset as u64).wrapping_add(1);
                 entry(mapping, index).write(encoded);
@@ -292,7 +450,8 @@ unsafe fn map_whole(mapping: *mut Mapping, allocation: *mut Allocation) {
             crate::mem_ops_native::fill_bytes(entry(mapping, 0).cast(), 0, count as usize * core::mem::size_of::<u64>());
             #[cfg(not(nv_rs_unified))]
             ptr::write_bytes(entry(mapping, 0), 0, count as usize);
-            return;
+            free_guard(mapping);
+            return !padded;
         }
         (*mapping).sg_mapped = true;
         for page in 0..count {
@@ -301,6 +460,7 @@ unsafe fn map_whole(mapping: *mut Mapping, allocation: *mut Allocation) {
                 break;
             }
         }
+        true
     }
 }
 
@@ -507,6 +667,9 @@ unsafe fn sync_mapping(mapping: *mut Mapping, ctx: &SyncContext) {
         };
         if (*mapping).sg_mapped {
             let mut sg = (*mapping).sg_table.sgl;
+            let lead = if (*mapping).guard_page.is_null() { 0 } else { PAGE_SIZE as u64 };
+            let Some(begin) = ctx.offset.checked_add(lead) else { return };
+            let end = end.saturating_add(lead);
             let mut segment_start = 0u64;
             for _ in 0..(*mapping).sg_table.nents {
                 #[cfg(CONFIG_NEED_SG_DMA_LENGTH)]
@@ -514,7 +677,7 @@ unsafe fn sync_mapping(mapping: *mut Mapping, ctx: &SyncContext) {
                 #[cfg(not(CONFIG_NEED_SG_DMA_LENGTH))]
                 let segment_len = (*sg).length as u64;
                 let segment_end = segment_start.saturating_add(segment_len);
-                let start = ctx.offset.max(segment_start);
+                let start = begin.max(segment_start);
                 let stop = end.min(segment_end);
                 if start < stop {
                     let mut at = start;

@@ -72,6 +72,8 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 | `set_pages_array_wc` + `pat_enabled` (`<asm/set_memory.h>`, `<asm/memtype.h>`) | x86 declarations + `Module.symvers` exports (5.6+ `<asm/memtype.h>`) | `nvidia/rmapi_node.c`, `tests/vm/edu_adapter_test.c` (via `NV_RS_HAVE_PAT_WC_POOL` from `kernel-open/compat_probes.mk`) |
 | NR_KERNEL_MISC_RECLAIMABLE and mod_node_page_state | Requires the vmstat export and node_data (NUMA) or contig_page_data (UMA). Reclaim works without these exports, but MemAvailable then excludes retained pages. | nvidia/rmapi_wb.rs, nv_rs_wb_accounting in kernel-open/compat_probes.mk |
 
+- **Recognising the AMD-Vi driver** (`amd_guard_eligible` in `rmapi_host_dma.rs`) needs no guard and no symbol: `dev->iommu->iommu_dev->dev` exists in every supported kernel, and the driver has registered its instances as `ivhd%d` in each release checked (5.15, 6.1, 6.6, 6.12, 6.18, 7.0, 7.3). Its `iommu_ops` are static and `iommu_ops.owner` is `NULL` for every built-in IOMMU driver, so neither identifies it. If a kernel renames the instances, the guard page of SD-26 silently stops being used and DMA addresses are stock's again.
+
 ## ENDBR / IBT (`CONFIG_X86_KERNEL_IBT=y` + `CONFIG_OBJTOOL_WERROR=y`)
 
 - Stock `nv-kernel.o_binary` emits `endbr64` (`f3 0f 1e fa`) at indirect-call/vtable entries and omits it on direct-only internal functions.
