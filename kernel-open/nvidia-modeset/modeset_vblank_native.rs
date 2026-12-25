@@ -56,7 +56,39 @@ enum Waiters {
     All,
 }
 
+fn frame_ticks(clock_khz: u32, htotal: u32, vtotal: u32, flags: u32, frequency: u32) -> Option<u64> {
+    if clock_khz == 0 || !(1..=65535).contains(&htotal) || !(1..=65535).contains(&vtotal) {
+        return None;
+    }
+    let mut ticks = u64::from(htotal) * u64::from(vtotal) * u64::from(frequency);
+    let mut hz = u64::from(clock_khz) * 1000;
+    if flags & (1 << 4) != 0 { hz *= 2; }
+    if flags & (1 << 5) != 0 { ticks *= 2; }
+    Some(((ticks + hz / 2) / hz).max(1))
+}
+
+struct VirtualClock {
+    deadline: u64,
+    period: u64,
+}
+
+impl VirtualClock {
+    fn tick(&mut self, now: u64, repeat: bool) -> bool {
+        if self.deadline == 0 || now < self.deadline {
+            return false;
+        }
+        let late = (now - self.deadline) % self.period;
+        self.deadline = if repeat { now + (self.period - late) } else { 0 };
+        true
+    }
+}
+
+const ABSOLUTE: bindings::hrtimer_mode = bindings::hrtimer_mode_HRTIMER_MODE_ABS;
+
 struct Head {
+    timer: Opaque<bindings::hrtimer>,
+    timer_lock: Opaque<bindings::spinlock_t>,
+    clock: UnsafeCell<VirtualClock>,
     waiters_lock: Opaque<bindings::mutex>,
     delivery_lock: Opaque<bindings::mutex>,
     waiters: UnsafeCell<*mut Waiter>,
@@ -78,6 +110,16 @@ impl Head {
     unsafe fn init(raw: *mut Self, gpu: u32, index: u32) {
         unsafe {
             ptr::addr_of_mut!((*raw).gpu).write(gpu);
+            if gpu == 0 {
+                (*raw).clock.get().write(VirtualClock { deadline: 0, period: 16_000_000 });
+                bindings::__spin_lock_init(
+                    (*raw).timer_lock.get(), c"nv_rs_virtual_clock".as_ptr().cast(),
+                    static_lock_class!().as_ptr(),
+                );
+                bindings::hrtimer_setup(
+                    (*raw).timer.get(), Some(virtual_expired), bindings::CLOCK_MONOTONIC as _, ABSOLUTE,
+                );
+            }
             ptr::addr_of_mut!((*raw).index).write(index);
             (*raw).irq_slot.store(-1, Ordering::Relaxed);
             (*raw).frame_jiffies.store(
@@ -156,11 +198,36 @@ impl Head {
         ready
     }
 
+    // Virtual heads alone own a timer. DRM can disable vblank from softirq.
+    fn update_clock(&self, update: impl FnOnce(&mut VirtualClock, u64) -> bool) -> bool {
+        let _guard = super::modeset_semsurf_native::Guard::acquire(self.timer_lock.get());
+        let clock = unsafe { &mut *self.clock.get() };
+        let previous = clock.deadline;
+        let result = update(clock, unsafe { bindings::ktime_get() as u64 });
+        if clock.deadline != previous && clock.deadline != 0 {
+            unsafe { bindings::hrtimer_start_range_ns(self.timer.get(), clock.deadline as i64, 0, ABSOLUTE) };
+        }
+        result
+    }
+
+    fn start_virtual(&self) {
+        self.update_clock(|clock, now| {
+            if clock.deadline == 0 && (self.enabled.load(Ordering::Acquire) || self.pending.load(Ordering::SeqCst)) {
+                clock.deadline = now + clock.period;
+            }
+            true
+        });
+    }
+
     fn frame_delay(&self) -> usize {
         self.frame_jiffies.load(Ordering::Relaxed).max(1)
     }
 
     fn queue_next(&self) {
+        if self.gpu == 0 {
+            self.start_virtual();
+            return;
+        }
         let delay = self.frame_delay();
         let delay = if self.hardware_seen.swap(false, Ordering::Relaxed) {
             (delay * 4).max(unsafe { bindings::__msecs_to_jiffies(100) })
@@ -196,6 +263,13 @@ fn retire_waiters(mut raw: *mut Waiter, notify: bool) {
     }
 }
 
+unsafe extern "C" fn virtual_expired(timer: *mut bindings::hrtimer) -> bindings::hrtimer_restart {
+    // Destruction cancels this timer synchronously before draining delivery work.
+    let head = unsafe { &*timer.byte_sub(offset_of!(Head, timer)).cast::<Head>() };
+    head.queue(0);
+    bindings::hrtimer_restart::HRTIMER_NORESTART
+}
+
 unsafe extern "C" fn vblank_work(work: *mut bindings::work_struct) {
     let raw = unsafe {
         work.cast::<u8>()
@@ -204,12 +278,16 @@ unsafe extern "C" fn vblank_work(work: *mut bindings::work_struct) {
     };
     let head = unsafe { &*raw };
     unsafe { bindings::mutex_lock(head.delivery_lock.get()) };
+    if head.gpu == 0 && !head.update_clock(|clock, now| clock.tick(now, head.enabled.load(Ordering::Acquire))) {
+        unsafe { bindings::mutex_unlock(head.delivery_lock.get()) };
+        return;
+    }
     retire_waiters(head.take_waiters(Waiters::Ready), true);
     unsafe { bindings::mutex_unlock(head.delivery_lock.get()) };
     if head.enabled.load(Ordering::Acquire) {
         head.sequence.fetch_add(1, Ordering::Relaxed);
         unsafe { nv_rs_modeset_notify_vblank(head.gpu, head.index) };
-        if head.enabled.load(Ordering::Acquire) {
+        if head.gpu != 0 && head.enabled.load(Ordering::Acquire) {
             head.queue_next();
         }
     }
@@ -301,6 +379,10 @@ unsafe extern "C" fn kms_vblank_destroy(raw: *mut Vblank) {
         unsafe { nv_rs_modeset_unregister_irq_callback(slot as u32) };
     }
     for head in &state.heads {
+        if head.gpu == 0 {
+            head.update_clock(|clock, _| { clock.deadline = 0; true });
+            unsafe { bindings::hrtimer_cancel(head.timer.get()) };
+        }
         unsafe { bindings::cancel_delayed_work_sync(head.work.get()) };
         retire_waiters(head.take_waiters(Waiters::All), false);
         unsafe { bindings::mutex_destroy(head.delivery_lock.get()) };
@@ -348,7 +430,9 @@ unsafe extern "C" fn kms_vblank_arm_event(
         waiter.next = *head.waiters.get();
         *head.waiters.get() = KBox::into_raw(waiter);
         head.pending.store(true, Ordering::SeqCst);
-        if !hardware {
+        if head.gpu == 0 {
+            head.start_virtual();
+        } else if !hardware {
             head.queue(head.frame_delay());
         } else if irq != head.irq_sequence.load(Ordering::SeqCst) {
             head.queue(0);
@@ -384,6 +468,15 @@ unsafe extern "C" fn kms_vblank_enable_native(raw: *mut Vblank, index: u32) -> i
 unsafe extern "C" fn kms_vblank_disable_native(raw: *mut Vblank, index: u32) {
     if let Some(head) = (unsafe { &*raw }).head(index) {
         head.enabled.store(false, Ordering::Release);
+        if head.gpu == 0 {
+            head.update_clock(|clock, _| {
+                // A timer already firing is harmless. The worker checks the deadline.
+                if !head.pending.load(Ordering::SeqCst) && !head.enabled.load(Ordering::Acquire) {
+                    clock.deadline = 0;
+                }
+                true
+            });
+        }
     }
 }
 
@@ -403,20 +496,21 @@ unsafe extern "C" fn kms_vblank_record_flip(
     };
     head.display.store(display, Ordering::Relaxed);
     if enable {
-        let delay = if htotal == 0 || vtotal == 0 || clock_khz == 0 {
-            unsafe { bindings::__msecs_to_jiffies(DEFAULT_FRAME_MS) }.max(1)
+        if head.gpu == 0 {
+            let period = frame_ticks(clock_khz, htotal, vtotal, flags, 1_000_000_000).unwrap_or(16_000_000);
+            head.update_clock(|clock, now| {
+                if period != clock.period {
+                    clock.period = period;
+                    if clock.deadline != 0 { clock.deadline = now + period; }
+                }
+                true
+            });
         } else {
-            let mut ticks = u64::from(htotal) * u64::from(vtotal) * u64::from(bindings::HZ);
-            let mut clock_hz = u64::from(clock_khz) * 1000;
-            if flags & (1 << 4) != 0 {
-                clock_hz *= 2;
-            }
-            if flags & (1 << 5) != 0 {
-                ticks *= 2;
-            }
-            ((ticks + clock_hz / 2) / clock_hz).max(1) as usize
-        };
-        head.frame_jiffies.store(delay, Ordering::Relaxed);
+            let delay = frame_ticks(clock_khz, htotal, vtotal, flags, bindings::HZ as u32)
+                .map_or_else(|| unsafe { bindings::__msecs_to_jiffies(DEFAULT_FRAME_MS) }.max(1),
+                    |ticks| ticks as usize);
+            head.frame_jiffies.store(delay, Ordering::Relaxed);
+        }
         head.flips.fetch_add(1, Ordering::Relaxed);
     }
 }

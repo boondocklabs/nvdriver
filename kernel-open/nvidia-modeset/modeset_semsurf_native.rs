@@ -146,10 +146,10 @@ pub(crate) struct Semaphore {
     rm: RmHandles,
 }
 
-struct Guard(*mut bindings::spinlock_t, c_ulong);
+pub(super) struct Guard(*mut bindings::spinlock_t, c_ulong);
 
 impl Guard {
-    fn acquire(lock: *mut bindings::spinlock_t) -> Self {
+    pub(super) fn acquire(lock: *mut bindings::spinlock_t) -> Self {
         #[cfg(CONFIG_PREEMPT_RT)]
         {
             unsafe { bindings::spin_lock(lock) };
