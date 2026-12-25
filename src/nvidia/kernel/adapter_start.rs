@@ -2490,7 +2490,7 @@ fn park_legacy_runtime(
                     // GP100 board power (`gp100_pwr_sensor`): the I2C reads run here, before the
                     // node mutex is tried and with no lock held.
                     let power_mw = power.as_deref_mut().and_then(|power| power.tick());
-                    if nv_rs_rmapi_node_trylock() != 0 {
+                    if let Some(node_guard) = crate::rmapi_node::RmapiNodeLockGuard::try_acquire() {
                         let telemetry_active =
                             hold.as_deref().is_some_and(|hold| hold.telemetry_active());
                         let telemetry = hold
@@ -2504,11 +2504,10 @@ fn park_legacy_runtime(
                         // utilization.gpu and utilization.memory from the PMU idle counters
                         // (`gp100_util`).
                         let util = hold.as_deref_mut().and_then(|hold| hold.utilization());
-                        crate::rmapi_node::update_live_telemetry(pci, 0, util, power_mw, None);
                         if telemetry_active {
                             crate::rmapi_node::gp100_pmu_telemetry_state(pci, telemetry);
                         }
-                        nv_rs_rmapi_node_unlock();
+                        crate::rmapi_node::update_live_telemetry_locked(pci, 0, util, power_mw, None, node_guard);
                     } else {
                         // An ioctl holds the node mutex (a CUDA program start holds it for
                         // seconds). The facts wait for the next tick, but hwmon serves a
@@ -2592,8 +2591,9 @@ fn serve_gp107_runtime(
         // client is let in, as the unsigned legacy path does, so the first nvidia-smi does not
         // see the pre-runtime N/A. The park loop refreshes it every second.
         if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
-            crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
+            crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, true);
             if let Some(reading) = hold.as_deref().and_then(|hold| hold.telemetry_values()) {
+                let _node = crate::rmapi_node::RmapiNodeLockGuard::acquire();
                 crate::rmapi_node::gp100_pmu_telemetry_state(pci, Some(reading));
             }
         }
@@ -2606,6 +2606,7 @@ fn serve_gp107_runtime(
         // from the first client on (the park loop's ticks keep both current).
         let held = hold.as_deref().filter(|hold| hold.holding()).map(|hold| hold.held_clocks());
         if let Some(clocks) = held {
+            let _node = crate::rmapi_node::RmapiNodeLockGuard::acquire();
             crate::rmapi_node::gp100_plan_state(pci, true, clocks);
         }
         // GP100 board power (`gp100_pwr_sensor`): parameter, board, PMU plan and VBIOS layout
@@ -3463,6 +3464,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
     #[cfg(not(nv_rs_edu_guest))]
     if runtime {
+        unsafe extern "C" {
+            fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
+            fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
+            fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
+        }
+        // SAFETY: `lease` keeps `pci` live. ApiGuard holds the RM API lock for activation,
+        // initial telemetry and retirement. Parked ticks use the non-blocking node lock.
         unsafe {
             // `nv_rs_runtime_park_wait` drops the RM API lock while parked and takes it
             // again at stop, so the caller must own it across activate, park and
@@ -3508,7 +3516,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 }
             };
-            crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None);
+            crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None, true);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
             // The signed GP100 runtime returned above. Only this fallback
             // lacks the graphics firmware needed for compute.
@@ -3516,7 +3524,37 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             if let Some(message) = profile.id.no_compute_log() {
                 crate::gpu_owner_native::log::legacy_firmware_request_failed(message, -95);
             }
-            let park_err = (!park_legacy_runtime(pci, None, None, None)).then_some(-5);
+            let mut park_err: Option<i32> = None;
+            loop {
+                match nv_rs_runtime_park_wait(pci) {
+                    0 => break,
+                    1 => {
+                        nv_rs_runtime_gr_reset_complete(pci, -95);
+                        crate::rmapi_engine::notify_gr_reset_complete(pci);
+                    }
+                    2 => {
+                        let hw_power_mw = legacy_ina3221.and_then(|cfg| {
+                            match poll_legacy_ina3221(lease, cfg, false) {
+                                LegacyIna3221Poll::Identified(mw) => mw,
+                                LegacyIna3221Poll::Unavailable { .. } => None,
+                            }
+                        });
+                        crate::rmapi_node::update_live_telemetry(
+                            pci, 0, None, hw_power_mw, None, false,
+                        );
+                    }
+                    3 => nv_rs_runtime_hshub_complete(pci, -95),
+                    rc => {
+                        if rc < 0 {
+                            park_err = Some(rc);
+                        }
+                        break;
+                    }
+                }
+            }
+            // Invalidate live power telemetry on legacy runtime retirement so a stopped
+            // producer never leaves a stale reading in RMAPI GPU facts.
+            crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, true);
             let mut restore_err: Option<i32> = None;
             if profile.id.is_pascal() {
                 match lease.lock_register_io() {

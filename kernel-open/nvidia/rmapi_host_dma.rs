@@ -94,7 +94,7 @@ unsafe fn admit_range(allocation: *mut Allocation, start: u64, count: u64,
                     if other_page == page { continue; }
                     let in_candidate = other_page >= start && other_page < start + count;
                     if in_candidate && other_page < page { continue; }
-                    if !in_candidate && (exclude.is_null() || entry(exclude, other_page).read() == 0) {
+                    if !in_candidate && (exclude.is_null() || encoded_at(exclude, other_page) == 0) {
                         continue;
                     }
                     if budget == 0 { return Err(NO_MEMORY); }
@@ -123,7 +123,7 @@ unsafe fn admit_range(allocation: *mut Allocation, start: u64, count: u64,
                 for mapped_page in 0..(*peer).count {
                     if budget == 0 { return Err(NO_MEMORY); }
                     budget -= 1;
-                    if entry(peer, mapped_page).read() != 0 &&
+                    if encoded_at(peer, mapped_page) != 0 &&
                         candidate == physical(page_at(other, mapped_page)) {
                         return Err(NOT_SUPPORTED);
                     }
@@ -156,7 +156,7 @@ pub(super) unsafe fn bounced_alias(allocation: *mut Allocation, offset: u64, len
                 for mapped_page in 0..(*mapping).count {
                     if budget == 0 { return Err(NO_MEMORY); }
                     budget -= 1;
-                    if entry(mapping, mapped_page).read() != 0
+                    if encoded_at(mapping, mapped_page) != 0
                         && target_phys == physical(page_at(other, mapped_page)) {
                         return Ok(true);
                     }
@@ -179,6 +179,30 @@ impl Drop for DeviceRef {
 
 unsafe fn entry(mapping: *mut Mapping, index: u64) -> *mut u64 {
     unsafe { (&raw mut (*mapping).encoded).cast::<u64>().add(index as usize) }
+}
+
+fn span_base(base: u64, start: u64, count: u64) -> Result<u64, u32> {
+    let pages = (u64::MAX - base) / PAGE_SIZE as u64;
+    if count == 0 || base % PAGE_SIZE as u64 != 0 || start > pages || count > pages - start {
+        return Err(0x1e); // NV_ERR_INVALID_ADDRESS
+    }
+    Ok(base + start * PAGE_SIZE as u64)
+}
+
+// One immutable DMA segment can be represented by its first usable address.
+// The guard has already been skipped when entry zero was populated.
+unsafe fn linear_sg(mapping: *mut Mapping) -> bool {
+    unsafe { (*mapping).sg_mapped && (*mapping).sg_table.nents == 1 }
+}
+
+unsafe fn encoded_at(mapping: *mut Mapping, index: u64) -> u64 {
+    unsafe {
+        if linear_sg(mapping) {
+            entry(mapping, 0).read().wrapping_add(index << b::PAGE_SHIFT)
+        } else {
+            entry(mapping, index).read()
+        }
+    }
 }
 
 unsafe fn dma_map(
@@ -246,7 +270,7 @@ unsafe fn destroy(mapping: *mut Mapping, attrs: usize) {
             dma_unmap(device, entry(mapping, 0).read(), ((*mapping).count as usize) << b::PAGE_SHIFT, (*mapping).direction, attrs);
         } else {
             for index in 0..(*mapping).count {
-                dma_unmap(device, entry(mapping, index).read(), PAGE_SIZE, (*mapping).direction, attrs);
+                dma_unmap(device, encoded_at(mapping, index), PAGE_SIZE, (*mapping).direction, attrs);
             }
         }
         b::put_device(device);
@@ -393,6 +417,26 @@ unsafe fn try_guard(mapping: *mut Mapping, allocation: *mut Allocation) {
     }
 }
 
+// A bounced segment or an untrusted device must take the full verification
+// path. Linux exposes bounce status on the mapped SG entry even when the
+// SWIOTLB pool type is opaque to bindgen.
+unsafe fn single_sync_check(mapping: *mut Mapping, allocation: *mut Allocation) -> Option<bool> {
+    unsafe {
+        if !linear_sg(mapping) { return None; }
+        let dev = (*mapping).device;
+        let pci = super::rmapi_device_state::pci_device((*mapping).gpu_id)?;
+        if (&raw mut (*pci.0).dev) != dev || (*pci.0).untrusted() != 0 { return None; }
+        #[cfg(CONFIG_DMA_NEED_SYNC)]
+        if (*dev).flags[0] & (1 << b::struct_device_flags_DEV_FLAG_DMA_SKIP_SYNC) == 0 { return None; }
+        #[cfg(CONFIG_SWIOTLB)]
+        if (*(*mapping).sg_table.sgl).dma_flags & b::SG_DMA_SWIOTLB != 0 { return None; }
+        #[cfg(any(CONFIG_ARCH_HAS_SYNC_DMA_FOR_DEVICE, CONFIG_ARCH_HAS_SYNC_DMA_FOR_CPU,
+                  CONFIG_ARCH_HAS_SYNC_DMA_FOR_CPU_ALL))]
+        if (*dev).flags[0] & (1 << b::struct_device_flags_DEV_FLAG_DMA_COHERENT) == 0 { return None; }
+        Some(address_needs_sync(dev, encoded_at(mapping, 0).wrapping_sub(1), page_at(allocation, 0)))
+    }
+}
+
 unsafe fn map_whole(mapping: *mut Mapping, allocation: *mut Allocation) {
     unsafe {
         let count = (*mapping).count;
@@ -433,8 +477,24 @@ unsafe fn map_sg_attempt(mapping: *mut Mapping, allocation: *mut Allocation, fir
             let length = (*sg).dma_length as usize;
             #[cfg(not(CONFIG_NEED_SG_DMA_LENGTH))]
             let length = (*sg).length as usize;
-            if length % PAGE_SIZE != 0 || length < lead { break; }
+            let pages = (length / PAGE_SIZE) as u64;
+            if length % PAGE_SIZE != 0 || length < lead
+                || span_base((*sg).dma_address, 0, pages).is_err()
+                || pages - (lead / PAGE_SIZE) as u64 > count - index {
+                index = 0;
+                break;
+            }
             let mut offset = mem::take(&mut lead);
+            if (*table).nents == 1 {
+                let base = (*sg).dma_address.checked_add(offset as u64);
+                if (length - offset) / PAGE_SIZE == count as usize {
+                    if let Some(base) = base.filter(|base| span_base(*base, 0, count).is_ok()) {
+                        entry(mapping, 0).write(base + 1);
+                        index = count;
+                    }
+                }
+                break;
+            }
             while offset < length && index < count {
                 let encoded = (*sg).dma_address.wrapping_add(offset as u64).wrapping_add(1);
                 entry(mapping, index).write(encoded);
@@ -454,8 +514,12 @@ unsafe fn map_sg_attempt(mapping: *mut Mapping, allocation: *mut Allocation, fir
             return !padded;
         }
         (*mapping).sg_mapped = true;
+        if let Some(sync) = single_sync_check(mapping, allocation) {
+            (*mapping).needs_sync = sync;
+            return true;
+        }
         for page in 0..count {
-            if address_needs_sync(device, entry(mapping, page).read() - 1, page_at(allocation, page)) {
+            if address_needs_sync(device, encoded_at(mapping, page).wrapping_sub(1), page_at(allocation, page)) {
                 (*mapping).needs_sync = true;
                 break;
             }
@@ -496,6 +560,13 @@ unsafe fn map_addresses(
         if (*mapping).coherent {
             for offset in 0..count {
                 out.add(offset as usize).write((*allocation).coherent_dma + ((start + offset) << b::PAGE_SHIFT));
+            }
+            return Ok(());
+        }
+        if linear_sg(mapping) {
+            let base = span_base(encoded_at(mapping, 0) - 1, start, count)?;
+            for offset in 0..count {
+                out.add(offset as usize).write(base + (offset << b::PAGE_SHIFT));
             }
             return Ok(());
         }
@@ -553,8 +624,21 @@ unsafe fn map_addresses(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lookup { Page, Batch, Peek, Span }
+
+pub(crate) fn single_segment(gpu: u32, token: u64, start: u64, count: u64) -> Result<u64, u32> {
+    let mut base = 0;
+    // SAFETY: Span mode writes exactly one word, only after all range checks.
+    match unsafe { map_pages(gpu, token, start, count, &mut base, Lookup::Span) } {
+        0 => Ok(base),
+        NO_MEMORY => Err(NOT_SUPPORTED),
+        rc => Err(rc),
+    }
+}
+
 unsafe fn map_pages(
-    gpu_id: u32, token: u64, start: u64, count: u64, out: *mut u64, prefer_scatter: bool, peek: bool,
+    gpu_id: u32, token: u64, start: u64, count: u64, out: *mut u64, lookup: Lookup,
 ) -> u32 {
     let result = (|| unsafe {
         if out.is_null() || count == 0 {
@@ -577,6 +661,7 @@ unsafe fn map_pages(
             if (*external).gpu != gpu_id {
                 return Err(INVALID_ARGUMENT);
             }
+            if lookup == Lookup::Span { return Err(NOT_SUPPORTED); }
             for offset in 0..count {
                 out.add(offset as usize)
                     .write(super::rmapi_external::address(external, start.wrapping_add(offset)));
@@ -584,6 +669,7 @@ unsafe fn map_pages(
             return Ok(());
         }
         if device.is_null() {
+            if lookup == Lookup::Span { return Err(NOT_SUPPORTED); }
             for offset in 0..count {
                 let index = start.wrapping_add(offset);
                 out.add(offset as usize).write(physical(page_at(allocation, index)));
@@ -595,15 +681,16 @@ unsafe fn map_pages(
         }
 
         let mut mapping = nv_rs_dma_reg_find(allocation.cast(), gpu_id, device.cast()).cast::<Mapping>();
-        if peek {
+        if lookup == Lookup::Peek {
             if mapping.is_null() { return Err(NOT_SUPPORTED); }
-            if !(*mapping).coherent {
+            if !(*mapping).coherent && !linear_sg(mapping) {
                 for index in start..end {
-                    if entry(mapping, index).read() == 0 { return Err(NOT_SUPPORTED); }
+                    if encoded_at(mapping, index) == 0 { return Err(NOT_SUPPORTED); }
                 }
             }
         }
         if mapping.is_null() {
+            if lookup == Lookup::Span && (*allocation).count < 2 { return Err(NOT_SUPPORTED); }
             mapping = mapping_new(&mut reference, gpu_id, (*allocation).count,
                 if (*allocation).user_pinned && !(*allocation).writable {
                     b::dma_data_direction::DMA_TO_DEVICE
@@ -611,8 +698,12 @@ unsafe fn map_pages(
                     BIDIRECTIONAL
                 })?;
             // Preserve single-lookup versus batch-first scatter setup.
-            if prefer_scatter {
+            if matches!(lookup, Lookup::Page | Lookup::Span) {
                 map_whole(mapping, allocation);
+            }
+            if lookup == Lookup::Span && !(*mapping).sg_mapped {
+                destroy(mapping, b::DMA_ATTR_SKIP_CPU_SYNC as usize);
+                return Err(NOT_SUPPORTED);
             }
             if (*mapping).sg_mapped {
                 if let Err(status) = admit_range(allocation, 0, (*mapping).count,
@@ -628,6 +719,14 @@ unsafe fn map_pages(
                 return Err(inserted);
             }
         }
+        if lookup == Lookup::Span {
+            if !(*mapping).coherent && !(*mapping).contiguous && !linear_sg(mapping) {
+                return Err(NOT_SUPPORTED);
+            }
+            let base = entry(mapping, 0).read().checked_sub(1).ok_or(INVALID_ARGUMENT)?;
+            out.write(span_base(base, start, count)?);
+            return Ok(());
+        }
         map_addresses(mapping, allocation, start, count, out)
     })();
     result.err().unwrap_or(0)
@@ -635,14 +734,14 @@ unsafe fn map_pages(
 
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page: u64, out: *mut u64) -> u32 {
-    unsafe { map_pages(gpu_id, token, page, 1, out, true, false) }
+    unsafe { map_pages(gpu_id, token, page, 1, out, Lookup::Page) }
 }
 
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_page_dma_batch(
     gpu_id: u32, token: u64, start: u64, count: u64, out: *mut u64,
 ) -> u32 {
-    unsafe { map_pages(gpu_id, token, start, count, out, false, false) }
+    unsafe { map_pages(gpu_id, token, start, count, out, Lookup::Batch) }
 }
 
 struct SyncContext {
@@ -768,7 +867,7 @@ pub(super) unsafe fn sync_bounced_alias(allocation: *mut Allocation, offset: u64
                 let other = raw_allocation.cast::<Allocation>();
                 let mapping = raw_mapping.cast::<Mapping>();
                 for mapped_page in 0..(*mapping).count {
-                    let encoded = entry(mapping, mapped_page).read();
+                    let encoded = encoded_at(mapping, mapped_page);
                     if encoded == 0 || target != physical(page_at(other, mapped_page)) { continue; }
                     let address = encoded - 1 + in_page;
                     if for_device {
@@ -838,5 +937,5 @@ pub(super) unsafe fn abandon_maps(allocation: *mut Allocation) -> u64 {
 pub(crate) unsafe fn nv_rs_rmapi_os_page_dma_peek_batch(
     gpu: u32, token: u64, start: u64, count: u64, out: *mut u64,
 ) -> u32 {
-    unsafe { map_pages(gpu, token, start, count, out, false, true) }
+    unsafe { map_pages(gpu, token, start, count, out, Lookup::Peek) }
 }

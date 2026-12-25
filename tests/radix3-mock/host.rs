@@ -1,6 +1,15 @@
 #![allow(non_camel_case_types, dead_code)]
 extern crate self as kernel;
 
+// The layout harness owns images directly. The recovery fixture separately
+// exercises intrusive list insertion and per-device retirement.
+mod retained_native {
+    pub struct Link;
+    impl Link {
+        pub fn new() -> Self { Self }
+    }
+}
+
 use std::{cell::RefCell, collections::HashMap, ffi::c_void, ptr};
 
 #[derive(Default)]

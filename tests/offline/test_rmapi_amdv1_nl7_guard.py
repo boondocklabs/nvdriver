@@ -55,6 +55,7 @@ struct Mapping {
 unsafe fn entry(m:*mut Mapping,i:u64)->*mut u64 { (&raw mut (*m).encoded).cast::<u64>().add(i as usize) }
 fn page_at(_: *mut Allocation, _:u64) {}
 fn address_needs_sync(_:usize, _:u64, _:())->bool {false}
+fn single_sync_check(_: *mut Mapping, _: *mut Allocation) -> Option<bool> {None}
 mod mem_ops_native {
     pub unsafe fn fill_bytes(p:*mut u8,v:u8,n:usize) {p.write_bytes(v,n)}
 }
@@ -90,8 +91,8 @@ mod b {
     pub unsafe fn __dma_sync_single_for_device(_:usize,a:u64,n:usize,_:u32){assert_eq!(n,10);SYNC=a;}
     pub use self::__dma_sync_single_for_device as __dma_sync_single_for_cpu;
 }
-""" + "\n".join("unsafe " + function(SRC, name) for name in (
-            "map_whole", "map_sg_attempt", "sync_mapping"
+""" + function(SRC, "span_base") + "\n".join("unsafe " + function(SRC, name) for name in (
+            "linear_sg", "encoded_at", "map_whole", "map_sg_attempt", "sync_mapping"
         )) + """
 fn main() {
     for mode in 0..4 {
@@ -103,7 +104,9 @@ fn main() {
         assert_eq!(m.guard_page.is_null(),!padded);
         assert_eq!(m.sg_table.attempts,if mode>=2 && cfg!(CONFIG_IOMMU_API) {2} else {1});
         let base=if !padded {0x10000} else if mode==0 {0x11000} else {0x50000};
-        assert_eq!(m.encoded,[base+1,base+4097]);
+        assert_eq!(unsafe {encoded_at(&mut m, 0)},base+1);
+        assert_eq!(unsafe {encoded_at(&mut m, 1)},base+4097);
+        if m.sg_table.nents == 1 {assert_eq!(m.encoded[1],0);}
         unsafe {
             sync_mapping(&mut m,&SyncContext{gpu_id:0,offset:4103,length:10,for_device:true});
             let synced=b::SYNC;

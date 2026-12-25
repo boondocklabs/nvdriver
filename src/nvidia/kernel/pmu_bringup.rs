@@ -4776,6 +4776,8 @@ fn run_runtime_engines(
                                             }
                                         }
                                     }
+                                    // SAFETY: `regs` retains the live PCI handle. Parked ticks
+                                    // use trylock so an RM ioctl waiting for this worker can proceed.
                                     unsafe {
                                         crate::rmapi_node::update_live_telemetry(
                                             regs.pci_token(),
@@ -4783,6 +4785,7 @@ fn run_runtime_engines(
                                             hw_util,
                                             hw_power_mw,
                                             tick_aux.live_volt_uv,
+                                            false,
                                         );
                                     }
                                 };
@@ -4894,6 +4897,7 @@ fn runtime_init_tick_aux(
     let init_power_mw = ina3221_loc
         .and_then(|(port, addr)| runtime_ina3221_poll(io.registers, port, addr))
         .or_else(|| pmu_power_read(io));
+    // SAFETY: Startup holds the RM API lock before parking, and io retains the live PCI handle.
     unsafe {
         crate::rmapi_node::update_live_telemetry(
             io.registers.pci_token(),
@@ -4901,6 +4905,7 @@ fn runtime_init_tick_aux(
             None,
             init_power_mw,
             live_volt_uv,
+            true,
         );
     }
     let init_gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };

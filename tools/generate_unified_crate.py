@@ -47,6 +47,10 @@ NESTED_NATIVE_PATHS = {
 # These symbols only connect Rust modules inside the unified nvidia_rs crate.
 # Standalone oracle objects retain their exported C ABI; Kbuild uses Rust calls.
 RUST_ABI_INTRA = {
+    "nv_rs_rmapi_os_page_dma_batch", "nv_rs_rmapi_os_page_dma",
+    "nv_rs_rm_api_lock", "nv_rs_rm_api_unlock", "nv_rs_rmapi_node_trylock",
+    "nv_rs_rmapi_node_lock", "nv_rs_rmapi_node_unlock",
+    "nv_rs_runtime_park_wait", "nv_rs_runtime_hshub_complete",
     "nv_rs_pci_save_state_master_disabled", "nv_rs_pci_quiesce_retained_dma",
     "nv_rs_rmapi_total_max_pages", "nv_rs_rmapi_memory_max_pages",
     "nv_rs_uvm_file_ioctl", "nv_rs_uvm_file_release", "nv_rs_uvm_file_mmap",
@@ -202,7 +206,10 @@ def rewrite(source: Path, group: str, root: Path, native: dict[str, str], driver
         # fixtures need its external calling convention.
         dma_calls = {s for s, owner in native.items() if owner == "dma_native" and s.startswith("nv_rs_dma_")}
         for symbol in RUST_ABI_INTRA | dma_calls:
-            if symbol == "nv_rs_bringup_note" and group != "native":
+            if group != "native" and symbol in {
+                "nv_rs_bringup_note", "nv_rs_rm_api_lock", "nv_rs_rm_api_unlock",
+                "nv_rs_rmapi_node_lock", "nv_rs_rmapi_node_trylock", "nv_rs_rmapi_node_unlock",
+            }:
                 # The driver group also defines an extern host test stub.
                 continue
             text = re.sub(
