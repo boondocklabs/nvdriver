@@ -953,11 +953,15 @@ fn run() -> i32 {
             /* Controls that read channel state: no channel can exist. */
             check!(control(fd, client, hdev, 0x80170d, payload(&mut listing), 24) == Ok(0x1f));
             words[0] = 0x1234;
+            words[1] = 0x5678;
             listing.count = 1;
             listing.handles = words.as_mut_ptr().expose_provenance() as u64;
+            listing.ids = (&raw mut words[1]).expose_provenance() as u64;
             check!(
-                control(fd, client, hdev, 0x80170d, payload(&mut listing), 24) == Ok(0)
-                    && words[0] == 0xffffffff
+                control(fd, client, 0xbad, 0x80170d, payload(&mut listing), 24) == Ok(0x57)
+                    && words[1] == 0x5678
+                    && control(fd, client, hdev, 0x80170d, payload(&mut listing), 24) == Ok(0)
+                    && words[1] == 0xffffffff
             );
             words[0] = 0x1234;
             words[1] = 0;

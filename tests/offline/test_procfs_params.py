@@ -1,5 +1,6 @@
 """Exercise native procfs callbacks with host printf and mock module options."""
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -7,6 +8,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 GOLD = ROOT / "tests/procfs-params"
+BIND_HOST_PATHS = re.compile(r"/run/\.containerenv|/\.dockerenv|/(?:dev|sys|proc)/")
 
 
 @unittest.skipUnless(shutil.which("rustc"), "requires rustc")

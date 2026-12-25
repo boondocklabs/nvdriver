@@ -193,7 +193,7 @@ fn digest(words: &[u32]) -> u64 {
     )
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Check {
     ok: bool,
     mismatches: usize,
@@ -400,7 +400,9 @@ struct Link {
     backward: Direction,
 }
 
+#[derive(Clone, Copy)]
 struct Direction {
+    enable_context_status: Status,
     can_status: Status,
     can: i32,
     enable_status: Status,
@@ -419,6 +421,7 @@ impl Default for Direction {
             can_status: -1,
             can: -1,
             enable_status: -1,
+            enable_context_status: -1,
             context_status: -1,
             alloc_status: -1,
             copy_status: -1,
@@ -442,7 +445,10 @@ impl Direction {
         self.enable_status = if *enabled {
             0
         } else {
-            let _ = source.select(api);
+            self.enable_context_status = source.select(api).err().unwrap_or(0);
+            if self.enable_context_status != 0 {
+                return;
+            }
             unsafe { (api.enable)(target.context, 0) }
         };
         *enabled |= self.enable_status == 0;
@@ -766,7 +772,13 @@ fn execute(api: &Api) -> bool {
     if all_kernels_ok {
         let mut enabled = [[false; MAX_GPUS]; MAX_GPUS];
         let mut scratch = vec![0; WORDS];
-        for (index, link) in links.iter_mut().enumerate() {
+        for index in 0..links.len() {
+            if count == 2 && index == 1 {
+                links[1].forward = links[0].backward;
+                links[1].backward = links[0].forward;
+                break;
+            }
+            let link = &mut links[index];
             let next = (index + 1) % count;
             let (source, target) = (&gpus[index], &gpus[next]);
             link.forward.query(api, source, target);
@@ -801,8 +813,7 @@ fn execute(api: &Api) -> bool {
 
         for (i, gpu) in gpus.iter().enumerate() {
             for (j, peer) in gpus.iter().enumerate() {
-                if enabled[i][j] {
-                    let _ = gpu.select(api);
+                if enabled[i][j] && gpu.select(api).is_ok() {
                     unsafe { (api.disable)(peer.context) };
                 }
             }
@@ -855,8 +866,8 @@ fn execute(api: &Api) -> bool {
         let (f, b) = (&link.forward, &link.backward);
         print!(
             concat!(
-                r#"{{"src":{},"dst":{},"rc_can_fwd":{},"can_fwd":{},"rc_en_fwd":{},"#,
-                r#""rc_can_bwd":{},"can_bwd":{},"rc_en_bwd":{},"#,
+                r#"{{"src":{},"dst":{},"rc_can_fwd":{},"can_fwd":{},"rc_en_ctx_fwd":{},"rc_en_fwd":{},"#,
+                r#""rc_can_bwd":{},"can_bwd":{},"rc_en_ctx_bwd":{},"rc_en_bwd":{},"#,
                 r#""rc_ctx_fwd":{},"rc_alloc_fwd":{},"rc_memcpy_fwd":{},"rc_sync_fwd":{},"#,
                 r#""rc_dtoh_fwd":{},"rc_free_fwd":{},"ok_fwd":{},"digest_fwd":"0x{:016x}","#,
                 r#""rc_ctx_bwd":{},"rc_alloc_bwd":{},"rc_memcpy_bwd":{},"rc_sync_bwd":{},"#,
@@ -866,9 +877,11 @@ fn execute(api: &Api) -> bool {
             next,
             f.can_status,
             f.can,
+            f.enable_context_status,
             f.enable_status,
             b.can_status,
             b.can,
+            b.enable_context_status,
             b.enable_status,
             f.context_status,
             f.alloc_status,

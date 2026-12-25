@@ -35,7 +35,16 @@ impl Fault {
         {
             return false;
         }
+        // Xid 31 encodes one VA and INFO record. Keep the first fault intact.
+        if self.xid == 31 {
+            return true;
+        }
         self.mask |= other.mask;
+        if self.xid == 32 {
+            self.detail |= other.detail;
+            self.warp_esr |= other.warp_esr;
+            return true;
+        }
         if self.detail == 0 {
             self.detail = other.detail;
         }

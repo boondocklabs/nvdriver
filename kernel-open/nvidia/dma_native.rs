@@ -391,7 +391,7 @@ pub unsafe extern "C" fn nv_rs_dma_context_abandon_pci(raw: *mut c_void) -> i32 
     if quiesce != 0 {
         #[cfg(not(nv_rs_dma_host))]
         unsafe { bindings::_dev_warn(ctx.device,
-            c"nvidia_rs: quarantined DMA context retaining %u allocations; PCIe DMA quiesce failed, keeping PCI lease\n".as_ptr().cast(), live) };
+            c"nvidia_rs: quarantined DMA context retaining %u allocations; PCIe DMA quiesce failed, keeping PCI lease; unbind alone did not drain DMA\n".as_ptr().cast(), live) };
         return quiesce;
     }
     // Even an empty abandoned context keeps its slot for this module lifetime.

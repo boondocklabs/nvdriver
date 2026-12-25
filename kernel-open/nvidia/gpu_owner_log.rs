@@ -283,3 +283,23 @@ pub(crate) fn legacy_firmware_request_failed(what: &core::ffi::CStr, error: i32)
         bindings::_printk(c"\x013nvidia_rs: %s: %d\n".as_ptr().cast(), what.as_ptr(), error);
     }
 }
+
+pub(crate) fn nv_rs_hbm_clock_quiesce_abort_log(
+    gpu_id: u32, reason: u32, active_ndiv: u32, detail: u32, dbe_urgent: u32, streak: u32,
+) {
+    let why = match reason {
+        1 => c"previous PFIFO scheduler hold still pending",
+        2 => c"instability tracking slot busy",
+        3 => c"RMAPI lock contended",
+        4 => c"NV_PFIFO_SCHED_DISABLE pause failed",
+        5 if dbe_urgent != 0 => c"NV_PGRAPH_STATUS did not drain within 250 ms",
+        5 => c"NV_PGRAPH_STATUS did not drain within 50 ms",
+        6 => c"pre-write quiescence check busy",
+        7 => c"NV_PGRAPH_STATUS read failed",
+        _ => c"unknown abort reason",
+    };
+    unsafe {
+        bindings::_printk(c"\x014nvidia_rs: GV100 HBM2 active-quiesce backoff deferred (gpu=0x%08x active_ndiv=%u dbe=%u attempt=%u detail=0x%08x: %s)\n".as_ptr().cast(),
+            gpu_id, active_ndiv, dbe_urgent, streak, detail, why.as_ptr());
+    }
+}

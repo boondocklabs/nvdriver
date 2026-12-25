@@ -243,6 +243,8 @@ unsafe extern "C" {
     ) -> i32;
     fn nv_rs_rmapi_reserve_build_version() -> usize;
     fn nv_rs_rmapi_finish_build_version(reservation: usize, major: u32);
+    #[cfg(not(nv_rs_unified))]
+    fn nv_rs_rmapi_nested_copy_out(top: *const u8, top_length: usize) -> bool;
     fn nv_rs_rmapi_copy_fault(command: u32, top: *mut u8, len: usize, output: bool) -> i32;
 }
 
@@ -882,7 +884,13 @@ fn transport(
                 break;
             }
         }
-        if nested.len != 0 && !nested.write(nested_out) {
+        #[cfg(nv_rs_unified)]
+        let copy_nested = nested.len != 0 && !top.data.is_null() && crate::rmapi_node::Node::nested_copy_out(
+            core::slice::from_raw_parts(top.data, top.len),
+        );
+        #[cfg(not(nv_rs_unified))]
+        let copy_nested = nested.len != 0 && nv_rs_rmapi_nested_copy_out(top.data, top.len);
+        if copy_nested && !nested.write(nested_out) {
             copy_fault();
             reply_copied = false;
         }
