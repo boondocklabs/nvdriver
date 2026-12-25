@@ -170,8 +170,10 @@ fn run(cuda: &Cuda, replay: &Replay, bdf: &CStr) -> Result<bool, Failure> {
 fn main() -> ExitCode {
     let mut args = env::args_os();
     let program = args.next().unwrap_or_default();
-    let bdf = args.next().unwrap_or_default();
-    if args.next().is_some() || bdf.as_bytes().starts_with(b"-") {
+    let requested = args.next();
+    let empty = requested.as_ref().is_some_and(|arg| arg.is_empty());
+    let bdf = requested.unwrap_or_default();
+    if empty || args.next().is_some() || bdf.as_bytes().starts_with(b"-") {
         eprintln!("usage: {} [pci-bdf]", program.to_string_lossy());
         return ExitCode::from(2);
     }

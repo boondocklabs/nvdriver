@@ -127,9 +127,15 @@ impl Cuda {
     pub fn select_device(&self, bdf: &CStr) -> Result<Device, Failure> {
         check("cuInit(0)", unsafe { (self.init)(0) })?;
         let mut device = 0;
-        if bdf.is_empty() || unsafe { (self.device_by_pci)(&mut device, bdf.as_ptr()) } != 0 {
+        if bdf.is_empty() {
+            // SAFETY: CUDA has initialized and device is a writable output.
             check("cuDeviceGet(&dev, 0)", unsafe {
                 (self.device_get)(&mut device, 0)
+            })?;
+        } else {
+            // SAFETY: the BDF is terminated and remains live for the lookup.
+            check("cuDeviceGetByPCIBusId(&dev, bdf)", unsafe {
+                (self.device_by_pci)(&mut device, bdf.as_ptr())
             })?;
         }
         Ok(device)

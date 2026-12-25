@@ -89,6 +89,8 @@ fn arguments() -> Result<(CString, Mode), String> {
             )?;
         } else if arg.as_bytes().starts_with(b"-") {
             return Err(format!("unknown option: {}", arg.to_string_lossy()));
+        } else if arg.is_empty() {
+            return Err("empty PCI BDF argument".into());
         } else if !bdf.is_empty() {
             return Err(format!(
                 "unexpected extra positional argument: {}",
