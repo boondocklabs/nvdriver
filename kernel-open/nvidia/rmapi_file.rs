@@ -136,7 +136,7 @@ unsafe fn finish_attach(
     }
 }
 
-unsafe fn attach_gpu(minor: u32, lock: NodeLock) -> Result<u32, i32> {
+unsafe fn attach_gpu(minor: u32, lock: NodeLock, external: bool) -> Result<u32, i32> {
     unsafe {
         let node = gpu_node(minor as usize);
         if !(*node).live {
@@ -146,12 +146,26 @@ unsafe fn attach_gpu(minor: u32, lock: NodeLock) -> Result<u32, i32> {
         let owner = (*node).owner;
         if owner.is_null() {
             finish_attach(&lock, minor, node, generation)?;
+            if external {
+                if let Err(error) = external_client_count(&lock, minor, true) {
+                    nv_rs_rmapi_gpu_release(lock.state().cast(), minor);
+                    return Err(error);
+                }
+            }
             return Ok(generation);
         }
+        #[cfg(nv_rs_unified)]
+        let binding = crate::pci_adapter_native::rtd3::binding((*node).pdev)?;
         // The removal path waits for this counter before joining the runtime.
         (*node).runtime_start_users.fetch_add(1, Ordering::Relaxed);
         drop(lock);
-        let status = if nv_rs_runtime_engines() {
+        #[cfg(nv_rs_unified)]
+        let hold = binding.map(crate::pci_adapter_native::rtd3::Binding::wake).transpose();
+        #[cfg(not(nv_rs_unified))]
+        let hold: Result<Option<()>, i32> = Ok(None);
+        let status = if let Err(error) = &hold {
+            *error
+        } else if nv_rs_runtime_engines() {
             nv_rs_gpu_owner_runtime_start(owner.cast())
         } else {
             0
@@ -163,7 +177,17 @@ unsafe fn attach_gpu(minor: u32, lock: NodeLock) -> Result<u32, i32> {
             return Err(status);
         }
         let lock = NodeLock::uninterruptible();
+        if (*node).owner != owner { return Err(ENODEV); }
         finish_attach(&lock, minor, node, generation)?;
+        if external {
+            if let Err(error) = external_client_count(&lock, minor, true) {
+                nv_rs_rmapi_gpu_release(lock.state().cast(), minor);
+                return Err(error);
+            }
+        }
+        // Transfer to the generation-checked close path under this lock.
+        #[cfg(nv_rs_unified)]
+        core::mem::forget(hold?);
         Ok(generation)
     }
 }
@@ -189,7 +213,7 @@ unsafe extern "C" fn open_gpu(inode: *mut b::inode, file: *mut b::file) -> i32 {
             Ok(context) => context,
             Err(error) => return error,
         };
-        match attach_gpu(minor, NodeLock::uninterruptible()) {
+        match attach_gpu(minor, NodeLock::uninterruptible(), false) {
             Ok(generation) => (*context).generation = generation,
             Err(error) => {
                 while super::dequeue(context).is_some() {}
@@ -240,14 +264,7 @@ pub(crate) fn nv_rs_rmapi_kernel_open_gpu(gpu_id: u32, external_client: bool) ->
     let result = (|| {
         let lock = NodeLock::uninterruptible();
         let minor = lookup_gpu(&lock, gpu_id)?;
-        let generation = unsafe { attach_gpu(minor, lock) }?;
-        if external_client {
-            let lock = NodeLock::uninterruptible();
-            if let Err(error) = external_client_count(&lock, minor, true) {
-                unsafe { nv_rs_rmapi_gpu_release(lock.state().cast(), minor) };
-                return Err(error);
-            }
-        }
+        let generation = unsafe { attach_gpu(minor, lock, external_client) }?;
         Ok(generation)
     })();
     result.map_or_else(|error| error, |_| 0)
@@ -263,6 +280,8 @@ pub(crate) fn nv_rs_rmapi_kernel_close_gpu(gpu_id: u32, external_client: bool) {
     let lock = NodeLock::uninterruptible();
     if let Ok(minor) = lookup_gpu(&lock, gpu_id) {
         unsafe { nv_rs_rmapi_gpu_release(lock.state().cast(), minor) };
+        #[cfg(nv_rs_unified)]
+        crate::pci_adapter_native::rtd3::close(unsafe { (*gpu_node(minor as usize)).pdev });
         if external_client {
             let _ = external_client_count(&lock, minor, false);
         }
@@ -291,6 +310,8 @@ unsafe extern "C" fn release(_: *mut b::inode, file: *mut b::file) -> i32 {
         let gpu = (*context).gpu as u32;
         if (gpu as usize) < MAX_GPUS && nv_rs_gpu_slot_is_live_gen(gpu, (*context).generation) {
             nv_rs_rmapi_gpu_release(lock.state().cast(), gpu);
+            #[cfg(nv_rs_unified)]
+            crate::pci_adapter_native::rtd3::close((*gpu_node(gpu as usize)).pdev);
         }
         {
             let _revoke = super::rmapi_userd::RevokeLock::lock();

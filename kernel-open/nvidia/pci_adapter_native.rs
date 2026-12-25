@@ -59,6 +59,10 @@ const EIO: i32 = -(bindings::EIO as i32);
 const EACCES: i32 = -(bindings::EACCES as i32);
 type Status<T = ()> = Result<T, i32>;
 
+#[cfg(nv_rs_unified)]
+#[path = "rtd3.rs"]
+pub(crate) mod rtd3;
+
 pub(crate) struct Lease {
     #[cfg(nv_rs_unified)]
     ordering: ordering::State,

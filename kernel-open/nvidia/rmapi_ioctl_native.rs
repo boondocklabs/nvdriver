@@ -158,6 +158,8 @@ struct GpuNode {
     gpu_id: u32,
     boot0: u32,
     runtime_start_users: AtomicI32,
+    #[cfg(nv_rs_unified)]
+    rtd3: core::sync::atomic::AtomicBool,
     idle_pstate_mode: AtomicI32,
     idle_pstate_transitions: AtomicI64,
     idle_pstate_total_secs: AtomicI64,
@@ -489,6 +491,15 @@ impl Drop for FileRef {
 }
 
 struct PciRef(*mut b::pci_dev);
+struct Bar1Device {
+    pci: PciRef,
+    #[cfg(nv_rs_unified)]
+    binding: Option<crate::pci_adapter_native::rtd3::Binding>,
+    #[cfg(nv_rs_unified)]
+    minor: usize,
+    #[cfg(nv_rs_unified)]
+    generation: u32,
+}
 
 impl Drop for PciRef {
     fn drop(&mut self) {
@@ -575,7 +586,7 @@ unsafe fn gpu_node(index: usize) -> *mut GpuNode {
     }
 }
 
-fn bar1_device(gpu: i32) -> Option<PciRef> {
+fn bar1_device(gpu: i32) -> Option<Bar1Device> {
     let _lock = NodeLock::uninterruptible();
     unsafe {
         let node = if (gpu as usize) < MAX_GPUS && (*gpu_node(gpu as usize)).live {
@@ -590,7 +601,17 @@ fn bar1_device(gpu: i32) -> Option<PciRef> {
         if device.is_null() || ((*node).pascal_userd_gpu && nv_rs_runtime_engines()) {
             return None;
         }
-        Some(PciRef(b::pci_dev_get(device)))
+        #[cfg(nv_rs_unified)]
+        let binding = crate::pci_adapter_native::rtd3::binding(device).ok()?;
+        Some(Bar1Device {
+            pci: PciRef(b::pci_dev_get(device)),
+            #[cfg(nv_rs_unified)]
+            binding,
+            #[cfg(nv_rs_unified)]
+            minor: (*node).minor_index as usize,
+            #[cfg(nv_rs_unified)]
+            generation: (*node).generation,
+        })
     }
 }
 
@@ -611,7 +632,7 @@ fn export_dmabuf(gpu: i32, top: &Buffer<'_>) -> i32 {
         top.qword(24)
     };
     let fd = match bar1_device(gpu) {
-        Some(device) if size > 0 => unsafe { nv_rs_dmabuf_export_bar1_fd(device.0, offset, size) },
+        Some(device) if size > 0 => unsafe { nv_rs_dmabuf_export_bar1_fd(device.pci.0, offset, size) },
         _ => -1,
     };
     top.set_word(0, fd.max(-1) as u32);

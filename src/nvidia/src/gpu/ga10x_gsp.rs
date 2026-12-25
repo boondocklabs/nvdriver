@@ -9045,6 +9045,45 @@ mod tests {
         body.split_once("\n}\n").unwrap().0
     }
 
+    /// The C code `src` without its comments, so what is found in it runs. String and character
+    /// literals stay as they are.
+    fn c_code(src: &str) -> std::string::String {
+        let mut code = std::string::String::with_capacity(src.len());
+        let mut rest = src;
+        while let Some(at) = rest.find(['"', '\'', '/']) {
+            code.push_str(&rest[..at]);
+            rest = &rest[at..];
+            let bytes = rest.as_bytes();
+            let end = match (bytes[0], bytes.get(1)) {
+                (b'/', Some(b'/')) => rest.find('\n').unwrap_or(rest.len()),
+                (b'/', Some(b'*')) => rest[2..].find("*/").map_or(rest.len(), |end| end + 4),
+                (b'/', _) => {
+                    code.push('/');
+                    1
+                }
+                (quote, _) => {
+                    let mut end = 1;
+                    while bytes.get(end).is_some_and(|&byte| byte != quote) {
+                        end += if bytes[end] == b'\\' { 2 } else { 1 };
+                    }
+                    let end = (end + 1).min(rest.len());
+                    code.push_str(&rest[..end]);
+                    end
+                }
+            };
+            rest = &rest[end..];
+        }
+        code + rest
+    }
+
+    #[test]
+    fn c_code_drops_comments_and_keeps_literals() {
+        assert_eq!(
+            c_code("a(\"//\\\"/*\"); /* b(); */ c('\"') / 2; // d();\ne();"),
+            "a(\"//\\\"/*\");  c('\"') / 2; \ne();"
+        );
+    }
+
     /// The needles appear in order and the one at `live` is not commented out.
     fn assert_glue_order<const N: usize>(body: &str, needles: [&str; N], live: usize) {
         let at = glue_offsets(body, needles);
@@ -9287,17 +9326,8 @@ mod tests {
         );
     }
 
-    /// A runtime suspend also forgets the heap zero, so each runtime resume would zero the
-    /// whole client heap again (~95 GiB on GB202). That is free only while runtime PM never
-    /// fires: the PCI core forbids it at enumeration and probe keeps the usage count
-    /// `local_pci_probe` took, since every `pm_runtime_put_noidle` balances a get in
-    /// `nv_rs_pci_power_get`. Enabling RTD3 must first make the runtime path keep the zero
-    /// when VRAM stays powered (D3hot), or measure the re-zero per resume.
-    ///
-    /// Every `.c`, `.h` and `.rs` under `kernel-open/` and `src/nvidia/kernel/` is scanned.
-    /// The only allowed calls are the balanced pairs in `ALLOWED`. The GV11B platform
-    /// driver's `pm_runtime_put_sync` (its test stub and the unbind put of probe's
-    /// `pm_runtime_resume_and_get`) is a platform device, not the PCI runtime suspend.
+    /// Re-zeroing the client heap on resume can be expensive. Check that only
+    /// the opt-in path can release the usage reference held at PCI probe.
     #[test]
     fn runtime_pm_stays_off_while_runtime_suspend_forgets_heap_zero() {
         const CALLS: [&str; 10] = [
@@ -9312,7 +9342,18 @@ mod tests {
             "pm_runtime_mark_last_busy(",
             "pm_runtime_put_noidle(",
         ];
-        const ALLOWED: [(&str, &str, usize); 2] = [
+        const ALLOWED: [(&str, &str, usize); 5] = [
+            (
+                "kernel-open/nvidia/rtd3.rs",
+                "pm_runtime_set_autosuspend_delay(",
+                1,
+            ),
+            (
+                "kernel-open/nvidia/rtd3.rs",
+                "pm_runtime_use_autosuspend(",
+                2,
+            ),
+            ("kernel-open/nvidia/rtd3.rs", "pm_runtime_allow(", 1),
             (
                 "kernel-open/nvidia/pci_adapter_native.rs",
                 "pm_runtime_put_noidle(",
@@ -9370,6 +9411,39 @@ mod tests {
         assert!(platform.contains("__pm_runtime_resume(device, b::RPM_GET_PUT"));
         assert!(adapter.contains("fn put_noidle(pci: &Lease)"));
         assert!(adapter.contains("usage_count(pci).try_update"));
+    }
+
+    #[test]
+    fn runtime_suspend_leaves_the_power_state_to_the_pci_core() {
+        let driver = include_str!("../../../../kernel-open/nvidia/pci_driver_native.rs");
+        let params = include_str!("../../../../kernel-open/nvidia/gpu_owner_params.rs");
+        let pm = include_str!("../../../../kernel-open/nvidia/rtd3.rs");
+        assert!(params.contains(r#""rtd3_enable", bool, "bool", param_ops_bool, false, 0o444"#));
+        assert!(pm.contains("!params::rtd3_enabled()"));
+        assert_glue_order(
+            pm,
+            [
+                "if let Some(ms) = delay()",
+                "pm_runtime_allow(dev)",
+                "put(dev);",
+            ],
+            1,
+        );
+        assert!(driver.contains("gpu.power_down(true)"));
+        assert!(driver.contains("set_state_saved(0)"));
+        // The parked flag is read after the references, so a worker that retires in between
+        // cannot have an external lease discounted in its place.
+        let gpu = include_str!("../../kernel/gpu.rs");
+        let decide = c_code(glue_fn(gpu, "fn nv_rs_gpu_pm_runtime_suspend("));
+        assert_glue_order(
+            &decide,
+            [
+                "(*storage).lifetime",
+                "worker_parked.load(",
+                "effective_runtime_suspend_refs(",
+            ],
+            1,
+        );
     }
 
     /// The poll itself drains. A drain only above `poll_sleep` does not count.

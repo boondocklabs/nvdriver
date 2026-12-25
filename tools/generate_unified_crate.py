@@ -47,6 +47,7 @@ NESTED_NATIVE_PATHS = {
 # These symbols only connect Rust modules inside the unified nvidia_rs crate.
 # Standalone oracle objects retain their exported C ABI; Kbuild uses Rust calls.
 RUST_ABI_INTRA = {
+    "nv_rs_gpu_pm_runtime_suspend", "nv_rs_pci_power_get", "nv_rs_pci_power_put",
     "nv_rs_gpu_is_diagnostic_only",
     "nv_rs_gpu_owner_runtime_start", "nv_rs_gpu_owner_set_aer_recovering",
     "nv_rs_rmapi_os_page_dma_batch", "nv_rs_rmapi_os_page_dma",

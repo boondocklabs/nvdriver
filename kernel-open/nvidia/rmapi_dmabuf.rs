@@ -337,6 +337,50 @@ impl Drop for ResolvedBatch<'_> {
     }
 }
 
+// Resolve and pin under NodeLock. If the device was asleep, discard
+// those pins before the blocking wake, then authorize the whole batch again.
+#[derive(Default)]
+struct WakeRetry {
+    #[cfg(nv_rs_unified)]
+    pending: Option<crate::pci_adapter_native::rtd3::Binding>,
+    #[cfg(nv_rs_unified)]
+    held: Option<crate::pci_adapter_native::rtd3::Hold>,
+}
+
+impl WakeRetry {
+    fn check(&mut self, _device: *mut b::pci_dev) -> Result<(), u32> {
+        #[cfg(nv_rs_unified)]
+        {
+            use crate::pci_adapter_native::rtd3;
+            let binding = rtd3::binding(_device).map_err(status)?;
+            if self.held.is_some() {
+                if binding != self.pending { return Err(INVALID_STATE); }
+            } else if let Some(id) = binding {
+                match rtd3::active(_device) {
+                    Ok(hold) => self.held = hold,
+                    Err(e) if e == -(b::EAGAIN as i32) => {
+                        self.pending = Some(id);
+                        return Err(INVALID_STATE);
+                    }
+                    Err(e) => return Err(status(e)),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn retry(&mut self) -> bool {
+        #[cfg(nv_rs_unified)]
+        if self.held.is_none() {
+            if let Some(id) = self.pending {
+                self.held = id.wake().ok();
+                return self.held.is_some();
+            }
+        }
+        false
+    }
+}
+
 pub(super) fn export(
     file: *mut b::file,
     top: &Buffer<'_>,
@@ -359,8 +403,22 @@ pub(super) fn export(
         let chunk = top.qword(SIZES);
         let size = if chunk == 0 { size } else { chunk };
         if let Some(device) = bar1_device(unsafe { (*context).gpu }).filter(|_| size != 0) {
+            #[cfg(nv_rs_unified)]
+            let _power = device.binding.map(crate::pci_adapter_native::rtd3::Binding::wake).transpose()?;
+            #[cfg(nv_rs_unified)]
+            let _guard = NodeLock::lock()?;
+            #[cfg(nv_rs_unified)]
+            unsafe {
+                let node = super::gpu_node(device.minor);
+                if !(*node).live || (*node).generation != device.generation
+                    || (*node).pdev != device.pci.0
+                    || crate::pci_adapter_native::rtd3::binding(device.pci.0)? != device.binding
+                {
+                    return Err(-(b::ENODEV as i32));
+                }
+            }
             out_fd = pending
-                .reserve(unsafe { nv_rs_dmabuf_export_bar1(device.0, top.qword(OFFSETS), size) });
+                .reserve(unsafe { nv_rs_dmabuf_export_bar1(device.pci.0, top.qword(OFFSETS), size) });
             if out_fd >= 0 {
                 0
             } else {
@@ -383,11 +441,12 @@ pub(super) fn export(
         INVALID_ARGUMENT
     } else {
         let mut new_buffer = ptr::null_mut();
-        let result = {
+        let mut wake = WakeRetry::default();
+        let result = loop {
             let lock = NodeLock::lock()?;
             let caller = unsafe { Caller::read(context, client, &lock) };
             let mut resolved = ResolvedBatch::new(&lock);
-            (|| {
+            let attempt = (|| {
                 for index in 0..count {
                     resolved.resolve(
                         &caller,
@@ -401,6 +460,7 @@ pub(super) fn export(
                 let batch =
                     resolved.encode(client, total, size, unsafe { top.data.add(33).read() } != 0);
                 if index == 0 {
+                    wake.check(batch.device)?;
                     new_buffer = resolved.create(&batch)?;
                 } else {
                     let fd = top.word(0) as i32;
@@ -408,7 +468,10 @@ pub(super) fn export(
                     out_fd = fd;
                 }
                 Ok(())
-            })()
+            })();
+            drop(resolved);
+            drop(lock);
+            if !wake.retry() { break attempt; }
         };
         if let Err(code) = result {
             code
@@ -462,13 +525,14 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_export_vram_object(
     if ops != &raw const nv_rs_rmapi_operations && ops != &raw const nv_rs_rmapi_gpu_operations {
         return EINVAL;
     }
-    let result = {
+    let mut wake = WakeRetry::default();
+    let result = loop {
         let Ok(lock) = NodeLock::lock() else {
             return ERESTARTSYS;
         };
         let caller = unsafe { Caller::read((*file).private_data.cast(), client, &lock) };
         let mut exports = ResolvedBatch::new(&lock);
-        (|| {
+        let attempt = (|| {
             exports.resolve(
                 &caller,
                 Object {
@@ -478,8 +542,12 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_export_vram_object(
                 },
             )?;
             let batch = exports.encode(client, 1, size, allow_mmap);
+            wake.check(batch.device)?;
             exports.create(&batch)
-        })()
+        })();
+        drop(exports);
+        drop(lock);
+        if !wake.retry() { break attempt; }
     };
     match result {
         Ok(buffer) => {

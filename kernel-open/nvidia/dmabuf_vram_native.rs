@@ -47,6 +47,8 @@ struct Export {
     filled_size: u64,
     allow_mmap: bool,
     raw_end: Option<u64>,
+    #[cfg(nv_rs_unified)]
+    power: Option<crate::pci_adapter_native::rtd3::Hold>,
     revoked: bool,
     maps: usize,
     extents: Table<Extent>,
@@ -520,6 +522,14 @@ unsafe fn create(batch: &Batch, raw_end: Option<u64>) -> *mut b::dma_buf {
         filled_size: size,
         allow_mmap: batch.allow_mmap,
         raw_end,
+        #[cfg(nv_rs_unified)]
+        power: match crate::pci_adapter_native::rtd3::active(batch.device) {
+            Ok(hold) => hold,
+            Err(error) => {
+                unsafe { b::pci_dev_put(batch.device) };
+                return err_ptr(error);
+            }
+        },
         revoked: false,
         maps: 0,
         extents: Table::new(),
@@ -708,6 +718,8 @@ unsafe fn revoke(device: *mut b::pci_dev, scope: Scope) {
                 let next = (*cursor).next;
                 if (*cursor).device == device && scope.matches(&*cursor) {
                     (*cursor).revoked = true;
+                    #[cfg(nv_rs_unified)]
+                    drop((*cursor).power.take());
                     let dmabuf = (*cursor).dmabuf;
                     if !b::get_file_active(&raw mut (*dmabuf).file).is_null() {
                         unlink(&mut registry.live, cursor);

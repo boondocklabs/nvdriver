@@ -225,7 +225,15 @@ unsafe extern "C" fn nv_rs_proc_gpu_power_show(file: *mut b::seq_file, _: *mut c
         } else {
             c"active"
         };
-        __seq_puts(file, text(c"Runtime D3 status:          Not supported\nVideo Memory:               Active\n"));
+        #[cfg(nv_rs_unified)]
+        let enabled = !node.is_null() && (*node).rtd3.load(Ordering::Acquire);
+        #[cfg(not(nv_rs_unified))]
+        let enabled = false;
+        __seq_puts(file, text(if enabled {
+            c"Runtime D3 status:          Enabled (coarse-grained)\nVideo Memory:               Active\n"
+        } else {
+            c"Runtime D3 status:          Not supported\nVideo Memory:               Active\n"
+        }));
         b::seq_printf(file, text(c"Idle P-State Governor:      %s\n"), text(governor));
         b::seq_printf(file, text(c"Idle P-State Transitions:   %lld\n"), transitions);
         b::seq_printf(file, text(c"Idle P-State Total Seconds: %lld\n"), idle_seconds);

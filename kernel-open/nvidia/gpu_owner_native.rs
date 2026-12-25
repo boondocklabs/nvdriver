@@ -598,6 +598,20 @@ pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_wait_diagnostic_open(raw: *mut O
     acquired.load(Ordering::Relaxed)
 }
 
+#[cfg(nv_rs_unified)]
+pub(crate) fn pm_parked(owner: &Owner) -> &AtomicBool {
+    &owner.runtime.pm_parked
+}
+
+#[cfg(nv_rs_unified)]
+unsafe extern "C" fn release_gpu(_: *mut bindings::inode, file: *mut bindings::file) -> i32 {
+    let raw = unsafe { (*file).private_data.cast::<crate::pci_adapter_native::rtd3::Hold>() };
+    if !raw.is_null() {
+        unsafe { drop(kernel::alloc::KBox::from_raw(raw)) };
+    }
+    0
+}
+
 unsafe extern "C" fn open_gpu(_: *mut bindings::inode, file: *mut bindings::file) -> i32 {
     let dev = unsafe { (*file).private_data }.cast::<bindings::miscdevice>();
     if dev.is_null() {
@@ -610,11 +624,28 @@ unsafe extern "C" fn open_gpu(_: *mut bindings::inode, file: *mut bindings::file
             .sub(offset_of!(Owner, open_device))
             .cast::<Owner>()
     };
+    #[cfg(nv_rs_unified)]
+    let hold = {
+        use crate::pci_adapter_native::{rtd3, nv_rs_pci_pdev};
+        let device = unsafe { nv_rs_pci_pdev(owner.pci) };
+        match rtd3::binding(device.cast()).and_then(|id| id.map(rtd3::Binding::wake).transpose()) {
+            Ok(Some(hold)) => match kernel::alloc::KBox::new(hold, kernel::alloc::flags::GFP_KERNEL) {
+                Ok(boxed) => Some(boxed),
+                Err(_) => return -(bindings::ENOMEM as i32),
+            },
+            Ok(None) => None,
+            Err(error) => return error,
+        }
+    };
     if !unsafe { nv_rs_gpu_owner_trylock_diagnostic_open(owner as *const Owner as *mut Owner) } {
         return EBUSY;
     }
     let result = open_gpu_locked(owner);
     unsafe { nv_rs_gpu_owner_unlock_diagnostic_open(owner as *const Owner as *mut Owner) };
+    #[cfg(nv_rs_unified)]
+    if result == 0 {
+        unsafe { (*file).private_data = hold.map_or(ptr::null_mut(), |h| kernel::alloc::KBox::into_raw(h).cast()) };
+    }
     result
 }
 
@@ -639,6 +670,8 @@ fn open_gpu_locked(owner: &Owner) -> i32 {
 static mut GPU_OPEN_OPS: bindings::file_operations = bindings::file_operations {
     owner: &raw mut bindings::__this_module,
     open: Some(open_gpu),
+    #[cfg(nv_rs_unified)]
+    release: Some(release_gpu),
     ..unsafe { MaybeUninit::zeroed().assume_init() }
 };
 

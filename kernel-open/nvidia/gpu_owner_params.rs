@@ -165,6 +165,11 @@ scalar!(
     "Log a read-only register inventory at first open"
 );
 
+scalar!(RTD3_ENABLE, rtd3_enabled, "rtd3_enable", bool, "bool", param_ops_bool, false, 0o444,
+    "Allow runtime suspend after the last client closes");
+scalar!(RTD3_DELAY, rtd3_delay, "rtd3_delay_ms", u32, "uint", param_ops_uint, 500, 0o444,
+    "Idle delay in milliseconds before runtime suspend");
+
 static mut OPEN_TRACE: bool = false;
 parameter!(
     "open_trace",

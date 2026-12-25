@@ -84,6 +84,7 @@ struct Runtime {
     stop_requested: AtomicBool,
     error: AtomicI32,
     parked: AtomicBool,
+    pm_parked: AtomicBool,
     lock: Handle,
     stopped: Handle,
     ready: Handle,
@@ -185,6 +186,15 @@ fn nv_rs_pci_call_unless_suspend_revoked(
     }
     0
 }
+mod pci_adapter_native {
+    pub mod rtd3 {
+        use super::super::*;
+        pub static PARKS: AtomicI32 = AtomicI32::new(0);
+        pub fn delay() -> Option<i32> { Some(500) }
+        pub fn park(_: *mut u8) { assert_eq!(PARKS.fetch_add(1, Ordering::SeqCst), 0); }
+        pub fn unpark(_: *mut u8) { assert_eq!(PARKS.fetch_sub(1, Ordering::SeqCst), 1); }
+    }
+}
 mod worker {
     use super::*;
     // NATIVE_RUNTIME
@@ -219,6 +229,7 @@ mod worker {
             r.gr_state.store(Pending, Ordering::Release);
             r.hshub_requested.store(true, Ordering::Release);
             assert_eq!(wait(), 1);
+            assert!(r.pm_parked.load(Ordering::Acquire));
             assert_eq!(wait(), 3);
             assert_eq!(wait(), 2);
             assert_eq!(READY.load(Ordering::Relaxed), 1);
@@ -226,6 +237,8 @@ mod worker {
             assert!(!stop());
             assert_eq!(begin(), EBUSY);
             assert_eq!(wait(), 0);
+            assert!(!r.pm_parked.load(Ordering::Acquire));
+            assert_eq!(pci_adapter_native::rtd3::PARKS.load(Ordering::Acquire), 0);
             assert_eq!(API.load(Ordering::Acquire), 1);
             r.task.store(ptr::null_mut(), Ordering::Release);
             DONE.store(true, Ordering::Release);

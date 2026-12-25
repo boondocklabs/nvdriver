@@ -96,6 +96,7 @@ pub(crate) fn platform_gpu_id() -> u32 {
 }
 
 struct Registration {
+    owner: *mut c_void,
     device: *mut b::device,
     pdev: *mut b::pci_dev,
     dma_bits: u8,
@@ -225,7 +226,10 @@ unsafe fn publish(node: *mut GpuNode, minor: u32, registration: &Registration, g
                 ..TgpPublication::default()
             });
         }
+        (*node).owner = registration.owner;
         (*node).pdev = registration.pdev;
+        #[cfg(nv_rs_unified)]
+        (*node).rtd3.store(!registration.pdev.is_null() && crate::pci_adapter_native::rtd3::delay().is_some(), Ordering::Release);
         (*node).device = registration.device;
         (*node).device_id = gpu.device;
         (*node).dma_bits = registration.dma_bits;
@@ -316,11 +320,15 @@ unsafe fn add_gpu(address: &Address, gpu: &Gpu, registration: &Registration) -> 
 
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_rmapi_node_gpu_add(pdev: *mut b::pci_dev, boot0: u32) -> i32 {
+    unsafe { add_owned(pdev, boot0, ptr::null_mut()) }
+}
+
+pub(crate) unsafe fn add_owned(pdev: *mut b::pci_dev, boot0: u32, owner: *mut c_void) -> i32 {
     unsafe {
         let address = Address::from_device(pdev);
         let gpu = Gpu::from_device(pdev, &address, boot0);
         add_gpu(&address, &gpu, &Registration {
-            device: &raw mut (*pdev).dev, pdev, dma_bits: 0,
+            owner, device: &raw mut (*pdev).dev, pdev, dma_bits: 0,
             reader: None, cookie: ptr::null_mut(),
         })
     }
@@ -339,6 +347,7 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_platform_add(
         subsystem: chip, revision: boot0 as u8, boot0, pci_class: 0,
     };
     unsafe { add_gpu(&PLATFORM_ADDRESS, &gpu, &Registration {
+        owner: ptr::null_mut(),
         device, pdev: ptr::null_mut(), dma_bits, reader: Some(reader), cookie,
     }) }
 }

@@ -54,6 +54,7 @@ pub(super) struct Runtime {
     task: AtomicPtr<bindings::task_struct>,
     started: AtomicBool,
     parked: AtomicBool,
+    pub(super) pm_parked: AtomicBool,
     stop_requested: AtomicBool,
     stopping: AtomicBool,
     aer: AtomicBool,
@@ -239,6 +240,11 @@ pub(crate) unsafe extern "C" fn nv_rs_runtime_park_wait(pci: *mut c_void) -> i32
         let ready = unsafe { nv_rs_pci_call_unless_suspend_revoked(pci, Some(publish_ready), raw.cast()) };
         if ready != 0 { return ready }
         super::nv_rs_rm_api_unlock();
+        #[cfg(nv_rs_unified)]
+        if crate::pci_adapter_native::rtd3::delay().is_some() {
+            runtime.pm_parked.store(true, Ordering::Release);
+            unsafe { crate::pci_adapter_native::rtd3::park(pci.cast()) };
+        }
     }
     runtime.wait.wait(timeout(200) as kernel::ffi::c_long, bindings::TASK_IDLE, || {
         runtime.stop_requested.load(Ordering::Acquire)
@@ -246,6 +252,11 @@ pub(crate) unsafe extern "C" fn nv_rs_runtime_park_wait(pci: *mut c_void) -> i32
             || runtime.hshub_requested.load(Ordering::Acquire)
     });
     if runtime.stop_requested.load(Ordering::Acquire) {
+        #[cfg(nv_rs_unified)]
+        if runtime.pm_parked.load(Ordering::Acquire) {
+            unsafe { crate::pci_adapter_native::rtd3::unpark(pci.cast()) };
+            runtime.pm_parked.store(false, Ordering::Release);
+        }
         super::nv_rs_rm_api_lock();
         return 0;
     }

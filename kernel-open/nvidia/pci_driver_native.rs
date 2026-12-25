@@ -296,8 +296,15 @@ fn probe_device(dev: &Device) -> Result<(), i32> {
     if unsafe { crate::acpi_power_native::register(dev.0, nv_rs_pci_gpu_id(lease)) } < 0 {
         unsafe { bindings::_dev_warn(dev.dev(), c"failed to register ACPI power notifier\n".as_ptr().cast()) };
     }
+    #[cfg(nv_rs_unified)]
+    if let Err(error) = unsafe { crate::pci_adapter_native::rtd3::register(dev.0, lease.cast()) } {
+        unsafe { crate::acpi_power_native::unregister(dev.0); nv_rs_gpu_owner_remove(owner.cast()); }
+        return Err(error);
+    }
     let error = unsafe { nv_rs_gpu_owner_register_open(owner.cast()) };
     if error != 0 {
+        #[cfg(nv_rs_unified)]
+        crate::pci_adapter_native::rtd3::retire(dev.0);
         unsafe { crate::acpi_power_native::unregister(dev.0) };
         unsafe { nv_rs_gpu_owner_remove(owner.cast()) };
         return Err(error);
@@ -305,6 +312,9 @@ fn probe_device(dev: &Device) -> Result<(), i32> {
 
     unsafe {
         bindings::dev_set_drvdata(dev.dev(), owner);
+        #[cfg(nv_rs_unified)]
+        let rc = crate::rmapi_ioctl_native::rmapi_pci_node::add_owned(dev.0, info.boot0, owner);
+        #[cfg(not(nv_rs_unified))]
         let rc = nv_rs_rmapi_node_gpu_add(dev.0.cast(), info.boot0);
         if rc < 0 {
             bindings::_dev_warn(
@@ -321,6 +331,7 @@ fn probe_device(dev: &Device) -> Result<(), i32> {
             {
                 nv_rs_pci_put(lease);
             }
+            #[cfg(not(nv_rs_unified))]
             nv_rs_rmapi_node_gpu_runtime(dev.0.cast(), owner);
         }
         if nv_rs_hwmon_register_dev(dev.dev().cast(), nv_rs_pci_gpu_id(lease)) < 0 {
@@ -331,6 +342,8 @@ fn probe_device(dev: &Device) -> Result<(), i32> {
                     .cast(),
             );
         }
+        #[cfg(nv_rs_unified)]
+        crate::pci_adapter_native::rtd3::arm(dev.dev());
         bindings::_dev_info(
             dev.dev(),
             c"Rust PCI/DMA preparation complete; engine initialization and CUDA unavailable\n"
@@ -357,6 +370,8 @@ unsafe extern "C" fn remove(pdev: *mut bindings::pci_dev) {
         return;
     }
     unsafe {
+        #[cfg(nv_rs_unified)]
+        crate::pci_adapter_native::rtd3::disarm(dev.dev());
         crate::acpi_power_native::unregister(pdev);
         let mut removal = MaybeUninit::<VramRemoval>::uninit();
         nv_rs_vram_export_remove(pdev, removal.as_mut_ptr());
@@ -372,6 +387,8 @@ unsafe extern "C" fn remove(pdev: *mut bindings::pci_dev) {
                 crate::pci_adapter_native::nv_rs_pci_put(pci);
             }
         }
+        #[cfg(nv_rs_unified)]
+        crate::pci_adapter_native::rtd3::retire(pdev);
         bindings::dev_set_drvdata(dev.dev(), ptr::null_mut());
         nv_rs_gpu_owner_remove(owner.cast());
         nv_rs_vram_export_remove_done(removal.as_mut_ptr());
@@ -444,7 +461,7 @@ fn nv_rs_gpu_pm_suspend_begin(
             can_retry: Option<unsafe extern "C" fn(*mut bindings::pci_dev) -> bool>,
         );
         fn nv_rs_pci_pm_runtime_err_flush(lease: *mut c_void);
-        fn nv_rs_gpu_pm_runtime_suspend(gpu: *mut c_void, runtime_active: bool) -> i32;
+        fn nv_rs_gpu_pm_runtime_suspend(gpu: *mut c_void, runtime_active: bool, parked: &core::sync::atomic::AtomicBool) -> i32;
         fn nv_rs_gpu_pm_runtime_resume(gpu: *mut c_void, flags: *mut u32) -> i32;
         fn nv_rs_gpu_pm_verify_alive(gpu: *mut c_void) -> i32;
         fn nv_rs_modeset_notify_suspend(gpu_id: u32);
@@ -485,13 +502,18 @@ fn nv_rs_gpu_pm_suspend_begin(
             id
         }
 
-        fn power_down(&self) -> i32 {
+        fn power_down(&self, runtime: bool) -> i32 {
             unsafe {
                 bindings::pci_clear_master(self.pci.0);
                 let error = nv_rs_pci_save_state_master_disabled(self.pci.0);
                 bindings::pci_disable_device(self.pci.0);
-                let power_error = bindings::pci_set_power_state(self.pci.0, PCI_D3HOT);
-                if error != 0 { error } else { power_error }
+                if error != 0 { return error; }
+                if runtime {
+                    // PCI core chooses D3hot or D3cold from the platform policy.
+                    (*self.pci.0).set_state_saved(0);
+                    return 0;
+                }
+                bindings::pci_set_power_state(self.pci.0, PCI_D3HOT)
             }
         }
 
@@ -700,7 +722,7 @@ fn nv_rs_gpu_pm_suspend_begin(
             }
             if diagnostic_locked { nv_rs_gpu_owner_unlock_diagnostic_open(gpu.owner.cast()) };
         }
-        status(gpu.power_down())
+        status(gpu.power_down(false))
     }
 
     fn suspend_system(dev: *mut bindings::device, action: u32) -> i32 {
@@ -774,7 +796,11 @@ fn nv_rs_gpu_pm_suspend_begin(
             return 0;
         };
         if !unsafe { nv_rs_gpu_owner_trylock_diagnostic_open(gpu.owner.cast()) } { return EBUSY; }
-        let decision = unsafe { nv_rs_gpu_pm_runtime_suspend(gpu.state.cast(), gpu.runtime_active()) };
+        #[cfg(nv_rs_unified)]
+        let parked = unsafe { crate::gpu_owner_native::pm_parked(&*gpu.owner.cast()) };
+        #[cfg(not(nv_rs_unified))]
+        let parked = &core::sync::atomic::AtomicBool::new(false);
+        let decision = unsafe { nv_rs_gpu_pm_runtime_suspend(gpu.state.cast(), gpu.runtime_active(), parked) };
         let result = match decision {
             EAGAIN => EAGAIN,
             ..=-1 => EIO,
@@ -795,7 +821,7 @@ fn nv_rs_gpu_pm_suspend_begin(
                         if !lease.is_null() { nv_rs_pci_advance_suspend_dma_gen(lease); nv_rs_pci_put(lease) };
                     }
                 }
-                gpu.power_down()
+                gpu.power_down(true)
             }
             _ => 0,
         };
@@ -1077,7 +1103,7 @@ pub(crate) extern "C" fn nv_rs_pci_driver_register() -> i32 {
     }
     unsafe { crate::acpi_power_native::init() };
     #[cfg(nv_rs_unified)]
-    unsafe { crate::retained_native::init() };
+    unsafe { crate::retained_native::init(); crate::pci_adapter_native::rtd3::init(); };
 
     let rc = unsafe {
         bindings::__pci_register_driver(

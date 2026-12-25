@@ -13,7 +13,7 @@ def run_owner(aer):
                  "nv_rs_gpu_owner_runtime_stop_bounded"):
         functions.append('unsafe extern "C" ' + function(src, name))
     run_rust(fixture.replace("// NATIVE_RUNTIME", "\n".join(functions)) +
-             "\nfn main() {worker::run(" + str(aer).lower() + ");}")
+             "\nfn main() {worker::run(" + str(aer).lower() + ");}", cfg=("nv_rs_unified",))
 
 
 class RuntimeOwner(unittest.TestCase):
