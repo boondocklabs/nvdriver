@@ -207,7 +207,9 @@ unsafe extern "C" fn scan(_: *mut b::shrinker, sc: *mut b::shrink_control) -> us
     let Some(sc) = (unsafe { sc.as_mut() }) else {
         return 0;
     };
-    if sc.nr_to_scan == 0 { return 0; }
+    if sc.nr_to_scan == 0 {
+        return 0;
+    }
     if sc.gfp_mask & (1 << b::___GFP_DIRECT_RECLAIM_BIT) == 0 {
         return b::SHRINK_STOP as usize;
     }

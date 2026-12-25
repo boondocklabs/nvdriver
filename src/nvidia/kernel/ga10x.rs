@@ -42,7 +42,9 @@ pub(crate) enum LaptopTgpSyncOutcome {
 const LAPTOP_TGP_APPLY_RETRY_MAX: u8 = 5;
 
 unsafe extern "C" {
-    fn nv_rs_ga10x_gsp_enabled() -> bool;
+    #[cfg(not(nv_rs_unified))]
+    #[link_name = "nv_rs_ga10x_gsp_enabled"]
+    fn standalone_gsp_enabled() -> bool;
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
@@ -6007,7 +6009,10 @@ pub(crate) fn sync_clock_overrides() -> bool {
 
 /// Module parameter `ga10x_gsp` (default on): off sends a GA10x GPU down gsp_bringup's own path.
 pub(crate) fn gsp_enabled() -> bool {
-    unsafe { nv_rs_ga10x_gsp_enabled() }
+    #[cfg(nv_rs_unified)]
+    { crate::gsp_native::gsp_enabled() }
+    #[cfg(not(nv_rs_unified))]
+    unsafe { standalone_gsp_enabled() }
 }
 
 /// Whether any GA10x GPU is published.

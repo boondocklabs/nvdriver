@@ -82,6 +82,22 @@ pub(crate) fn ready(gpu: u32, dynamic: bool, static_end: u64) {
     }
 }
 
+/// A successful root rollback withdraws the verified ceiling. A lost
+/// device must keep its fail-closed limit until it is probed again.
+pub(crate) fn clear_static(gpu: u32) {
+    let _revoke = REVOKE.lock();
+    let _maps = MAPPINGS.lock();
+    let lock = DeviceLock::lock();
+    let Some(node) = lock.node(gpu) else { return };
+    // SAFETY: the device lock stabilizes the live node and both fields.
+    unsafe {
+        if !(*node).dyn_bar1_lost {
+            (*node).dyn_bar1_live = false;
+            (*node).static_bar1_end = None;
+        }
+    }
+}
+
 pub(crate) fn static_limit(dev: *mut b::pci_dev) -> Option<u64> {
     let _lock = DeviceLock::lock();
     (0..MAX_GPUS).find_map(|i| unsafe {
