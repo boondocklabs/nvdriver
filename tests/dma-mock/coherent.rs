@@ -36,6 +36,7 @@ struct State {
     fail_allocation: bool,
     fail_at: u32,
     override_address: u64,
+    advance: bool,
     remove_on_allocate: bool,
     require_operation: bool,
     operation_held: bool,
@@ -51,6 +52,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     fail_allocation: false,
     fail_at: 0,
     override_address: 0,
+    advance: false,
     remove_on_allocate: false,
     require_operation: false,
     operation_held: false,
@@ -73,7 +75,7 @@ unsafe extern "C" fn fixture_dma_alloc(_: *mut c_void, bytes: usize, dma: *mut u
     if state.fail_allocation || state.allocations == state.fail_at {
         return ptr::null_mut();
     }
-    assert!(bytes > 0 && state.live.len() < 256);
+    assert!(bytes > 0 && state.live.len() < 512);
     let Ok(layout) = Layout::from_size_align(bytes, 16) else {
         return ptr::null_mut();
     };
@@ -83,7 +85,11 @@ unsafe extern "C" fn fixture_dma_alloc(_: *mut c_void, bytes: usize, dma: *mut u
     let address = if state.override_address == 0 {
         0x100000 + (u64::from(state.allocations) << 16)
     } else {
-        state.override_address
+        let start = state.override_address;
+        if state.advance {
+            state.override_address += bytes as u64;
+        }
+        start
     };
     unsafe {
         cpu.as_ptr().write_bytes(0xab, bytes);
@@ -190,7 +196,16 @@ extern "C" fn fixture_dma_fail_allocate(fail: bool) {
 
 #[unsafe(no_mangle)]
 extern "C" fn fixture_dma_bad_address(address: u64) {
-    STATE.lock().unwrap().override_address = address;
+    let mut state = STATE.lock().unwrap();
+    state.override_address = address;
+    state.advance = false;
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fixture_dma_sequence(address: u64) {
+    let mut state = STATE.lock().unwrap();
+    state.override_address = address;
+    state.advance = true;
 }
 
 #[unsafe(no_mangle)]

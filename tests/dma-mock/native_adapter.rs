@@ -20,6 +20,8 @@ unsafe extern "C" {
     fn fixture_dma_acquires() -> u32;
     fn fixture_dma_releases() -> u32;
     fn fixture_dma_bad_address(address: u64);
+    fn fixture_dma_sequence(address: u64);
+    fn fixture_fail_nth_dma(nth: u32);
     fn fixture_dma_remove_during_allocate(remove: bool);
     fn fixture_dma_fail_allocate(fail: bool);
     fn fixture_dma_set_removed(pci: *mut c_void, removed: bool);
@@ -206,6 +208,31 @@ unsafe fn failures(pci: *mut c_void) {
             ENOMEM
         );
         fixture_dma_fail_allocate(false);
+        for (address, tries) in [(0xbacf_f000, 1), (0xbadf_e000, 3), (0xbae0_0000, 1),
+                                 (0x1_badf_f000, 2), (0xbad0_0000, 257)] {
+            fixture_dma_sequence(address);
+            let calls = fixture_dma_alloc_calls();
+            let backing = allocate_page(ctx);
+            assert_eq!(fixture_dma_alloc_calls() - calls, tries);
+            assert_eq!(fixture_live_dma(), before + 1);
+            assert_eq!(nv_rs_dma_release(ctx, &backing), 0);
+            assert_eq!(fixture_live_dma(), before);
+        }
+        fixture_dma_bad_address(0xbad0_0000);
+        let calls = fixture_dma_alloc_calls();
+        assert_eq!(nv_rs_dma_allocate(ctx, 65536, PAGE, out.as_mut_ptr()), ENOMEM);
+        assert_eq!(fixture_dma_alloc_calls() - calls, 17);
+        assert_eq!(fixture_live_dma(), before);
+        fixture_dma_sequence(0xbadf_d000);
+        fixture_fail_nth_dma(3);
+        assert_eq!(nv_rs_dma_allocate(ctx, PAGE, PAGE, out.as_mut_ptr()), ENOMEM);
+        fixture_fail_nth_dma(0);
+        assert_eq!(fixture_live_dma(), before);
+        fixture_dma_remove_during_allocate(true);
+        assert_eq!(nv_rs_dma_allocate(ctx, PAGE, PAGE, out.as_mut_ptr()), ENODEV);
+        fixture_dma_remove_during_allocate(false);
+        fixture_dma_set_removed(pci, false);
+        assert_eq!(fixture_live_dma(), before);
         for invalid in [1, 1 << 40] {
             fixture_dma_bad_address(invalid);
             assert_eq!(
@@ -491,7 +518,7 @@ fn native_adapter_exercises_allocation_tokens_copies_barriers_and_teardown() {
             ),
             (1, 0, 0)
         );
-        assert_eq!(fixture_dma_alloc_calls(), fixture_dma_free_calls() + 1);
+        assert_eq!(fixture_dma_alloc_calls(), fixture_dma_free_calls() + 2);
         assert_eq!(fixture_pci_close(pci), 0);
         let quarantined = fixture_pci_create();
         abandon_pci_on_quarantine(quarantined);

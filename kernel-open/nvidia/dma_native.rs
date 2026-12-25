@@ -488,6 +488,56 @@ pub unsafe extern "C" fn nv_rs_dma_context_leaked(ctx: *mut c_void) {
     }
 }
 
+/// A firmware mailbox containing 0xbadXXXXX can look like a failed PRI read.
+/// Keep rejected allocations live during retry so the allocator cannot return
+/// the same buffer. Each private, page-aligned buffer stores its own link.
+fn allocate_coherent(ctx: &Context, bytes: usize) -> Result<(*mut c_void, bindings::dma_addr_t), i32> {
+    struct Held {
+        next: *mut Held,
+        dma: bindings::dma_addr_t,
+    }
+    if bytes < size_of::<Held>() {
+        return Err(err(bindings::EINVAL));
+    }
+    let mut held = ptr::null_mut::<Held>();
+    // A 32-bit DMA aperture can contain at most this many disjoint starts
+    // in the 1 MiB window. Bound retries even on a wider host aperture.
+    let mut remaining = (1usize << 20).div_ceil(bytes);
+    let result = loop {
+        let mut dma = 0;
+        // SAFETY: The caller holds the live context lock and device reference.
+        let cpu = unsafe {
+            bindings::dma_alloc_attrs(ctx.device, bytes, &mut dma, bindings::GFP_KERNEL, 0)
+        };
+        if cpu.is_null() {
+            break Err(err(bindings::ENOMEM));
+        }
+        if (dma as u32) & 0xfff0_0000 != 0xbad0_0000 {
+            break Ok((cpu, dma));
+        }
+        // SAFETY: No GPU has seen this buffer. DMA allocation alignment is
+        // at least a page and the size check above covers the link.
+        unsafe { cpu.cast::<Held>().write(Held { next: held, dma }) };
+        held = cpu.cast();
+        if ctx.removed() {
+            break Err(err(bindings::ENODEV));
+        }
+        let Some(left) = remaining.checked_sub(1) else {
+            break Err(err(bindings::ENOMEM));
+        };
+        remaining = left;
+    };
+    while !held.is_null() {
+        // SAFETY: The list contains only owned allocations of this size.
+        unsafe {
+            let Held { next, dma } = held.read();
+            bindings::dma_free_attrs(ctx.device, bytes, held.cast(), dma, 0);
+            held = next;
+        }
+    }
+    result
+}
+
 /// Allocate and clear coherent backing within the negotiated address mask.
 /// # Safety
 /// A non-null context must be live and a non-null output writable.
@@ -523,13 +573,10 @@ pub unsafe extern "C" fn nv_rs_dma_allocate(
         return err(bindings::ENOSPC);
     };
     let allocated = bytes.max(alignment) as usize;
-    let mut dma = 0;
-    let cpu = unsafe {
-        bindings::dma_alloc_attrs(ctx.device, allocated, &mut dma, bindings::GFP_KERNEL, 0)
+    let (cpu, dma) = match allocate_coherent(ctx, allocated) {
+        Ok(pair) => pair,
+        Err(status) => return status,
     };
-    if cpu.is_null() {
-        return err(bindings::ENOMEM);
-    }
     *slot = Slot {
         token,
         bytes,
