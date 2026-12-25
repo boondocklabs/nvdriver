@@ -257,10 +257,12 @@ unsafe fn configure(state: *mut c_void) {
             }
             if (selected == 1 || selected == 2) && open_items != 0 {
                 b::_printk(
-                    c"\x014nvidia_rs: driver profile has %u open items\n"
+                    c"\x014nvidia_rs: driver profile %s has %u open items including inherited items. See reports/driver-profiles or run tools/driver_profile.py report %s\n"
                         .as_ptr()
                         .cast(),
+                    (&raw const PROFILE_VERSION).cast::<c_char>(),
                     open_items,
+                    (&raw const PROFILE_VERSION).cast::<c_char>(),
                 );
             }
         }

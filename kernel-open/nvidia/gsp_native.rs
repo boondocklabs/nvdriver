@@ -137,7 +137,7 @@ metadata!(TYPE_EVENTS, "parmtype=ga10x_events:bool");
 metadata!(TYPE_TRACE, "parmtype=gsp_route_trace:bool");
 metadata!(DESC_GSP, "parm=ga10x_gsp:GA10x: boot GSP-RM and run the kernel-side RM in ga10x*.rs; 0 = gsp_bringup's own path (default: 1)");
 metadata!(DESC_EVENTS, "parm=ga10x_events:GA10x and GV100: RM events from the engines' non-stall interrupts (default: 1)");
-metadata!(DESC_TRACE, "parm=gsp_route_trace:Log GA10x GSP-RM routing: controls, mirrored allocs and frees (default: 0)");
+metadata!(DESC_TRACE, "parm=gsp_route_trace:Log GA10x GSP-RM routing: controls, mirrored allocs and frees, and UVM R620 fault cancellations (default: 0)");
 
 /// Return the read-only GSP load option.
 #[no_mangle]

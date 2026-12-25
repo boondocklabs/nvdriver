@@ -172,6 +172,8 @@ fn source_date(sample: &Sample, ns: u64) -> (u32, u64) {
 }
 
 struct Snapshot {
+    fan: [Option<u32>; 2],
+    fan_stamp: c_ulong,
     session: u32,
     deadlines: [u64; METRICS],
     limits_live: bool,
@@ -190,6 +192,8 @@ struct Snapshot {
 
 impl Snapshot {
     const EMPTY: Self = Self {
+        fan: [None; 2],
+        fan_stamp: 0,
         session: 0,
         deadlines: [0; METRICS],
         limits_live: false,
@@ -205,6 +209,18 @@ impl Snapshot {
         valid: 0,
         values: [0; METRICS],
     };
+
+    fn publish_fan(&mut self, pwm: Option<u32>, rpm: Option<u32>, now: c_ulong) {
+        self.fan = [pwm.map(|v| v.min(255)), rpm.map(|v| v.min(i32::MAX as u32))];
+        self.fan_stamp = now;
+    }
+
+    fn fan_value(&mut self, index: usize, now: c_ulong, ttl: c_ulong) -> Result<i64, i32> {
+        if now.wrapping_sub(self.fan_stamp) >= ttl {
+            self.fan = [None; 2];
+        }
+        self.fan.get(index).copied().flatten().map(i64::from).ok_or(ENODATA)
+    }
 
     fn apply(&mut self, sample: &Sample, mask: u32, now: c_ulong) {
         let mut mask = sample.valid_mask & mask & (LIVE_METRICS | STATIC_METRICS);
@@ -643,6 +659,19 @@ fn pin_index(kind: u32, channel: i32) -> Option<usize> {
     }
 }
 const POWER: u32 = 4;
+// hwmon_energy64 was inserted before humidity on newer kernels.
+const FAN: u32 = if cfg!(nv_rs_hwmon_energy64) { 8 } else { 7 };
+const PWM: u32 = FAN + 1;
+const FAN_INPUT: u32 = 1;
+const PWM_INPUT: u32 = 0;
+
+fn fan_index(kind: u32, attr: u32, channel: i32) -> Option<usize> {
+    match (kind, attr, channel) {
+        (PWM, PWM_INPUT, 0) => Some(0),
+        (FAN, FAN_INPUT, 0) => Some(1),
+        _ => None,
+    }
+}
 const TEMP_INPUT: u32 = 1;
 const TEMP_MAX: u32 = 7;
 const TEMP_CRIT: u32 = 9;
@@ -714,7 +743,11 @@ static mut POWER_CHANNEL: Channel = Channel {
     kind: POWER,
     config: [1 << POWER_AVERAGE | 1 << POWER_CAP, 0].as_ptr(),
 };
-static mut CHANNELS: [*const Channel; 5] = [
+static mut PWM_CHANNEL: Channel = Channel { kind: PWM, config: [1 << PWM_INPUT, 0].as_ptr() };
+static mut FAN_CHANNEL: Channel = Channel { kind: FAN, config: [1 << FAN_INPUT, 0].as_ptr() };
+static mut CHANNELS: [*const Channel; 7] = [
+    &raw const PWM_CHANNEL,
+    &raw const FAN_CHANNEL,
     &raw const TEMP_CHANNEL,
     &raw const POWER_CHANNEL,
     &raw const VOLT_CHANNEL,
@@ -732,7 +765,7 @@ unsafe extern "C" fn is_visible(
     attr: u32,
     channel: i32,
 ) -> bindings::umode_t {
-    if pin_index(kind, channel).is_some()
+    if fan_index(kind, attr, channel).is_some() || pin_index(kind, channel).is_some()
         || (kind == TEMPERATURE && (1..=2).contains(&channel) && matches!(attr, TEMP_INPUT | TEMP_LABEL))
         || (channel == 0 && (metric(kind, attr).is_some() || (kind == TEMPERATURE && attr == TEMP_LABEL))) {
         0o444
@@ -794,6 +827,16 @@ unsafe extern "C" fn read(
 ) -> i32 {
     let slot = unsafe { bindings::dev_get_drvdata(dev).cast::<Slot>().as_ref() };
     let Some(slot) = slot else { return EINVAL };
+    if let Some(index) = fan_index(kind, attr, channel) {
+        // Directly published fan samples must not trigger an active poll.
+        let mut guard = slot.sample();
+        if slot.matches(0) { return ENODATA; }
+        let ttl = unsafe { bindings::__msecs_to_jiffies(2000) };
+        return match guard.get().fan_value(index, jiffies(), ttl) {
+            Ok(value) => { unsafe { out.write(value as c_long) }; 0 }
+            Err(rc) => rc,
+        };
+    }
     if let Some(i) = pin_index(kind, channel) {
         slot.refresh();
         let mut guard = slot.sample();
@@ -1012,6 +1055,10 @@ pub(crate) fn unregister_device(parent: *mut bindings::device) {
         let _registry = registry();
         unsafe { slot.registration.get().write(Registration::Free) };
     }
+}
+
+pub(crate) fn update_fan(gpu: u32, pwm: Option<u32>, rpm: Option<u32>) {
+    with_gpu(gpu, |cache| cache.publish_fan(pwm, rpm, jiffies()));
 }
 
 fn with_gpu(gpu_id: u32, mut update: impl FnMut(&mut Snapshot)) {

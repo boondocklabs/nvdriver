@@ -5,6 +5,20 @@ from native_fixture import KERNEL, run_rust
 
 
 class RusdSnapshotTest(unittest.TestCase):
+    def test_fan_selectors(self):
+        src = (KERNEL / "nvidia/hwmon_native.rs").read_text()
+        selectors = src[src.index("const FAN:"):src.index("const TEMP_INPUT:")]
+        for features in [(), ("nv_rs_hwmon_energy64",)]:
+            run_rust(selectors + """
+fn main() {
+    let fan = if cfg!(nv_rs_hwmon_energy64) {8} else {7};
+    assert_eq!(fan_index(fan, 1, 0), Some(1));
+    assert_eq!(fan_index(fan+1, 0, 0), Some(0));
+    assert_eq!(fan_index(fan, 0, 0), None);
+    assert_eq!(fan_index(fan+1, 0, 1), None);
+}
+""", cfg=features)
+
     def test_session_deadline_and_limits(self):
         src = (KERNEL / "nvidia/hwmon_native.rs").read_text()
         sample = src[src.index("#[repr(C)]\n#[derive(Default)]\nstruct Sample"):src.index("pub(crate) fn poll_ms")]
@@ -25,6 +39,17 @@ mod bindings {
 fn main() {
     use Metric::*;
     let mut cache = Snapshot::EMPTY;
+    assert_eq!(cache.fan_value(0, 0, 2000), Err(ENODATA));
+    cache.publish_fan(Some(300), Some(u32::MAX), 100);
+    assert_eq!(cache.fan_value(0, 2099, 2000), Ok(255));
+    assert_eq!(cache.fan_value(1, 2099, 2000), Ok(i32::MAX as i64));
+    assert_eq!(cache.fan_value(1, 2100, 2000), Err(ENODATA));
+    cache.publish_fan(Some(0), None, u64::MAX - 3);
+    assert_eq!(cache.fan_value(0, 1, 2000), Ok(0));
+    assert_eq!(cache.fan_value(1, 1, 2000), Err(ENODATA));
+    cache.publish_fan(None, Some(0), 3);
+    assert_eq!(cache.fan_value(0, 3, 2000), Err(ENODATA));
+    assert_eq!(cache.fan_value(1, 3, 2000), Ok(0));
     cache.check_session(1);
     let mut s = Sample {
         valid_mask: VALID_SOURCE_AGE | VALID_LIMITS_LIVE | Power.bit() | TemperatureMax.bit(),

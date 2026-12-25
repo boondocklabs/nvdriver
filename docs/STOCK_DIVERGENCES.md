@@ -77,6 +77,16 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/gpu/pmu_pmgr.rs` (`IDLE_MASK_FB`).
 - **Status:** open.
 
+### SD-74 — GV100 class 0x28 polling membership comes from the ROM
+
+- **Stock**: 580.178.04 `nv-kernel.o_binary` `_nv051697rm` builds the mask by calling each installed channel's polling callback. For physical channels, `_nv015452rm` delegates to the installed device.
+- **nvdriver**: Derives the mask from the ROM channel, sensor and DCB I²C tables, including physical INA3221 channels and the admitted aggregate channels. Without a sensor table, it retains the low-eight-slot topology fallback.
+- **Why**: Initial SET encoding runs before live RM device state exists.
+- **Stock's likely reason**: Guess: callbacks let each installed device declare how it is sampled.
+- **Suspect it when**: Class 0x28's sampling mask differs on a board with different sensor routing.
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_channel_poll_mask`).
+- **Status**: Open. The full class 0x28 payload matches all three ROM-matched stock captures.
+
 ## GSP-RM events and RC
 
 ### SD-32 — A busy error notifier holds the GPU's later RC records
@@ -568,3 +578,27 @@ below. DSC, FEC and UHBR negotiation remain outside this path.
   DMA contexts (including queue storage) and Radix3 images. The native modeset driver owns its own
   buffers separately. The reset verdict comes from `src/nvidia/src/gpu/ga10x_gsp.rs`.
 - **Status:** open.
+
+## VBIOS Fan 2.x admission
+
+### SD-85 — Fan Cooler Table count and extent are checked before entry classification
+
+- **Stock**: 580.178.04 `_nv000199rm` dispatches to `_nv013029rm`, which reads entries individually, skips non-cooler types and attempts insertion at each active entry's slot (loop at `0x2b4402`, insertion at `0x2b43f0`).
+- **nvdriver**: Rejects a declared count above the 32 slots of the cooler group or an extent outside the PROM window before returning an active-cooler result.
+- **Why**: An active prefix cannot establish the validity of an oversized or truncated declaration.
+- **Stock's likely reason**: The stock loop constructs objects as it reads them and can report failures during the walk.
+- **Suspect it when**: A malformed cooler table falls back to unclassified fan capability even though an early entry is active.
+- **Code**: `src/nvidia/src/rmapi/nvml_ctrl.rs` (`PerfGroupTable::fan_coolers_built`).
+- **Status**: Open.
+
+## PMGR power policy
+
+### SD-75 — GV100 class 0x29 SET uses initial host policy state
+
+- **Stock**: 580.178.04 `nv-kernel.o_binary` `_nv053486rm` and `_nv053533rm` serialize live policy state and client counts. `_nv051580rm` and `_nv029968rm` resolve the logical GPIO function to its lowest registered pin. `_nv053694rm` and `_nv015719rm` account for violation clients.
+- **nvdriver**: Encodes initial client counts and the PMGR PWM clock from the matched boot profile and computes violation references from ROM tails. Extended type-0 SETs require the host's nonzero ordered TGP envelope capped at 1,000,000 mW. Unsupported type-0 parameters, duplicate physical pins (SD-54), and conflicting PWM modes are refused. Other layouts use the existing V100 encoder.
+- **Why**: Initial SET encoding has ROM data and no live RM policy graph.
+- **Stock's likely reason**: Guess: serializing live objects supports policy updates and board-specific GPIO routing.
+- **Suspect it when**: Policy counts differ after reconfiguration or an extended envelope or GPIO route refuses replay.
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_policy`, `pwr_policy_gpio`, `visit_pmgr_gpio`).
+- **Status**: Open. The full class 0x29 payload matches all three ROM-matched stock captures.
