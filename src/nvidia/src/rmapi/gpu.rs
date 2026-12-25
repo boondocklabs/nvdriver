@@ -12076,6 +12076,114 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 }
 
+impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
+    // Looking up a reservation copies the full memory object. Keep that
+    // temporary out of the path that walks and retires pending DMA records.
+    #[inline(never)]
+    #[allow(clippy::type_complexity)]
+    fn sparse_cleanup_target(
+        &self,
+        object: &ObjectRef,
+    ) -> Option<(
+        u32,
+        memory::Extent,
+        u64,
+        Option<u64>,
+        u64,
+        Option<(u32, u32)>,
+    )> {
+        self.classes
+            .memory
+            .find(object.client, object.handle)
+            .and_then(|mem| {
+                let Backing::Virtual {
+                    space,
+                    range: Some(ext),
+                    sparse: true,
+                    ..
+                } = mem.backing
+                else {
+                    return None;
+                };
+                let len = ext.last.saturating_sub(ext.base).saturating_add(1);
+                if len == 0 {
+                    return None;
+                }
+                let resolved_dir = self.classes.resolve_space_page_dir_checked_with_gpu(
+                    object.client,
+                    space,
+                    object.parent,
+                    object.handle,
+                );
+                let space_pdb_opt = match resolved_dir {
+                    Ok(Some((_, dir))) if dir.sysmem => None,
+                    Ok(Some((_, dir))) => Some(dir.address),
+                    Ok(None) => Some(0),
+                    Err(_) => None,
+                };
+                let space_id = self.classes.resolve_space_id(
+                    object.client,
+                    space,
+                    object.parent,
+                    object.handle,
+                );
+                let other_ref = self.classes.has_other_sparse_virtual_ref(
+                    object.client,
+                    object.handle,
+                    mem.gpu,
+                    space,
+                    space_pdb_opt.unwrap_or(0),
+                    space_id,
+                    ext,
+                    mem.duped,
+                );
+                Some((mem.gpu, ext, len, space_pdb_opt, space_id, other_ref))
+            })
+    }
+
+    // Keep the channel snapshot out of the generic object destructor.
+    #[inline(never)]
+    fn destroy_channel(&mut self, object: &ObjectRef) {
+        let channel = self.classes.channels.channel(object.client, object.handle);
+        let channel_gpu = channel.map_or(0, |c| c.gpu);
+        let os = &mut *self.os;
+        self.classes
+            .memory
+            .drop_mappings(object.client, object.handle, |mapping| {
+                if mapping.userd_cookie != 0 {
+                    os.unmap_pascal_userd(mapping.userd_cookie);
+                } else if mapping.video || mapping.kernel_io || mapping.bar1_cookie != 0 {
+                    memory::release_video_mapping(os, channel_gpu, mapping);
+                }
+            });
+        self.classes.channels.channel_free_with_memory(
+            &mut *self.engine,
+            &mut self.classes.memory,
+            self.os,
+            object.client,
+            object.handle,
+        );
+        // The channel held a reference on the descriptor of its USERD memory: an
+        // object that was freed meanwhile gives its frames back with the last
+        // such channel.
+        if let Some(channel) = channel {
+            if channel.userd_aperture != Aperture::Video
+                || (!channel.internal_userd && channel.userd_memory == 0)
+            {
+                channel::release_userd_orphan(
+                    &self.classes.channels,
+                    &mut self.classes.memory,
+                    self.os,
+                    channel.gpu,
+                    channel.userd_aperture,
+                    channel.userd_base,
+                    channel.userd_pages,
+                );
+            }
+        }
+    }
+}
+
 impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
     fn construct(
         &mut self,
@@ -12440,43 +12548,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 );
             }
             Some(Kind::Channel) => {
-                let channel = self.classes.channels.channel(object.client, object.handle);
-                let channel_gpu = channel.map_or(0, |c| c.gpu);
-                let os = &mut *self.os;
-                self.classes
-                    .memory
-                    .drop_mappings(object.client, object.handle, |mapping| {
-                        if mapping.userd_cookie != 0 {
-                            os.unmap_pascal_userd(mapping.userd_cookie);
-                        } else if mapping.video || mapping.kernel_io || mapping.bar1_cookie != 0 {
-                            memory::release_video_mapping(os, channel_gpu, mapping);
-                        }
-                    });
-                self.classes.channels.channel_free_with_memory(
-                    &mut *self.engine,
-                    &mut self.classes.memory,
-                    self.os,
-                    object.client,
-                    object.handle,
-                );
-                // The channel held a reference on the descriptor of its USERD memory: an
-                // object that was freed meanwhile gives its frames back with the last
-                // such channel.
-                if let Some(channel) = channel {
-                    if channel.userd_aperture != Aperture::Video
-                        || (!channel.internal_userd && channel.userd_memory == 0)
-                    {
-                        channel::release_userd_orphan(
-                            &self.classes.channels,
-                            &mut self.classes.memory,
-                            self.os,
-                            channel.gpu,
-                            channel.userd_aperture,
-                            channel.userd_base,
-                            channel.userd_pages,
-                        );
-                    }
-                }
+                self.destroy_channel(object);
             }
             Some(Kind::ContextShare) => self
                 .classes
@@ -12565,53 +12637,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         // Check upfront whether `object` is a `FLAG_SPARSE` virtual reservation and whether any
         // other live memory handle (e.g. from `RM_DUP_OBJECT`) still shares that reservation.
         let sparse_cleanup_target = if entry_kind.is_none_or(|k| k == Kind::Memory) {
-            self.classes
-                .memory
-                .find(object.client, object.handle)
-                .and_then(|mem| {
-                    let Backing::Virtual {
-                        space,
-                        range: Some(ext),
-                        sparse: true,
-                        ..
-                    } = mem.backing
-                    else {
-                        return None;
-                    };
-                    let len = ext.last.saturating_sub(ext.base).saturating_add(1);
-                    if len == 0 {
-                        return None;
-                    }
-                    let resolved_dir = self.classes.resolve_space_page_dir_checked_with_gpu(
-                        object.client,
-                        space,
-                        object.parent,
-                        object.handle,
-                    );
-                    let space_pdb_opt = match resolved_dir {
-                        Ok(Some((_, dir))) if dir.sysmem => None,
-                        Ok(Some((_, dir))) => Some(dir.address),
-                        Ok(None) => Some(0),
-                        Err(_) => None,
-                    };
-                    let space_id = self.classes.resolve_space_id(
-                        object.client,
-                        space,
-                        object.parent,
-                        object.handle,
-                    );
-                    let other_ref = self.classes.has_other_sparse_virtual_ref(
-                        object.client,
-                        object.handle,
-                        mem.gpu,
-                        space,
-                        space_pdb_opt.unwrap_or(0),
-                        space_id,
-                        ext,
-                        mem.duped,
-                    );
-                    Some((mem.gpu, ext, len, space_pdb_opt, space_id, other_ref))
-                })
+            self.sparse_cleanup_target(object)
         } else {
             None
         };

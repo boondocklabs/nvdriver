@@ -281,6 +281,19 @@ struct NegotiatedVersion {
     version: [u8; 64],
 }
 
+struct DynamicDmaVa {
+    client: u32,
+    va_space_handle: u32,
+    dma: u32,
+    handle: u32,
+    gpu: u32,
+    space_pdb: u64,
+    space_id: u64,
+    map_len_aligned: u64,
+    shared_gpu: Option<(u32, u64)>,
+    large_backing: bool,
+}
+
 struct DmaMapExecPlan {
     client: u32,
     dma: u32,
@@ -2039,6 +2052,57 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
+    // Keep the dynamic allocation path separate from fixed-VA rollback state.
+    #[inline(never)]
+    fn allocate_dynamic_dma_va(&mut self, request: DynamicDmaVa) -> (u64, Option<usize>) {
+        let DynamicDmaVa {
+            client,
+            va_space_handle,
+            dma,
+            handle,
+            gpu,
+            space_pdb,
+            space_id,
+            map_len_aligned,
+            shared_gpu,
+            large_backing,
+        } = request;
+        let map_len_for_va = map_len_aligned.max(0x1000);
+        // Dynamic `0x70` (`NV01_MEMORY_VIRTUAL`) or un-ranged DMA handle without
+        // `NVOS46_FLAGS_DMA_OFFSET_FIXED`: `dmaOffset` is output-only (may contain
+        // uninitialized stack bytes), so always allocate a fresh non-overlapping VA.
+        if let Some((alloc_va, slot)) = self.classes.alloc_dma_va(
+            client,
+            va_space_handle,
+            dma,
+            handle,
+            gpu,
+            space_pdb,
+            space_id,
+            map_len_for_va,
+            map_len_aligned,
+            shared_gpu,
+        ) {
+            (alloc_va, Some(slot))
+        } else {
+            let dma_align = if map_len_for_va >= memory::PAGE_2M && large_backing {
+                memory::PAGE_2M
+            } else {
+                0x1_0000
+            };
+            (
+                self.classes.alloc_space_dma_va(
+                    gpu,
+                    space_pdb,
+                    space_id,
+                    map_len_for_va,
+                    dma_align,
+                ),
+                None,
+            )
+        }
+    }
+
     /// `NV_ESC_RM_MAP_MEMORY_DMA` (`_nv000659rm`, NVOS46_PARAMETERS, 64 bytes).
     /// `flags` is at `+0x20`, `flags2` at `+0x24`, `kindOverride` at `+0x28`,
     /// `dmaOffset` at `+0x30`, `status` at `+0x38`.
@@ -2241,10 +2305,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             };
             (aligned, Some(tracked))
         } else {
-            // Dynamic `0x70` (`NV01_MEMORY_VIRTUAL`) or un-ranged DMA handle without
-            // `NVOS46_FLAGS_DMA_OFFSET_FIXED`: `dmaOffset` is output-only (may contain
-            // uninitialized stack bytes), so always allocate a fresh non-overlapping VA.
-            if let Some((alloc_va, slot)) = self.classes.alloc_dma_va(
+            let (va, slot) = self.allocate_dynamic_dma_va(DynamicDmaVa {
                 client,
                 va_space_handle,
                 dma,
@@ -2252,30 +2313,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 gpu,
                 space_pdb,
                 space_id,
-                map_len_for_va,
                 map_len_aligned,
                 shared_gpu,
-            ) {
-                (alloc_va, Some((slot, None)))
-            } else {
-                let dma_align = if map_len_for_va >= memory::PAGE_2M
-                    && matches!(backing, Backing::Video { .. } | Backing::System { .. })
-                {
-                    memory::PAGE_2M
-                } else {
-                    0x1_0000
-                };
-                (
-                    self.classes.alloc_space_dma_va(
-                        gpu,
-                        space_pdb,
-                        space_id,
-                        map_len_for_va,
-                        dma_align,
-                    ),
-                    None,
-                )
-            }
+                large_backing: matches!(backing, Backing::Video { .. } | Backing::System { .. }),
+            });
+            (va, slot.map(|i| (i, None)))
         };
         let rollback_va_table = |this: &mut Self| {
             if let Some((slot, prev)) = dma_va_slot {

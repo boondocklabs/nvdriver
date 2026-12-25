@@ -3904,6 +3904,243 @@ pub(crate) fn apply_gpu_nice_sync(
     (sched_outcome, preempt_outcome, channels_ok, false)
 }
 
+// Keep the control RPC call frames separate from allocation and teardown.
+#[inline(never)]
+fn forward_control(
+    engine: &mut GspRpcEngine,
+    host: &mut GspPciHost<'_>,
+    ws: &mut GspWorkspace,
+    top: &mut [u8],
+    params: &mut [u8],
+    #[cfg_attr(nv_rs_edu_guest, allow(unused_variables))] needs_nice_drain: &mut bool,
+) -> NvStatus {
+    let client = idx::u32(top, 0);
+    let object = idx::u32(top, 4);
+    let cmd = idx::u32(top, 8);
+    // SET_INTERLEAVE_LEVEL: under 580/615 (`table_nice == true`) stock CPU-RM answers NOT_SUPPORTED for any
+    // GSP-RM RPC failure (including `level > 2`); under 620.73.04+ (`table_nice == false`)
+    // `kfifoValidateInterleaveLevelAccess_IMPL` returns INVALID_ARGUMENT for `level > 2` and propagates
+    // RPC errors via `NV_CHECK_OK_OR_RETURN`. See `gsp_route::pre`.
+    let st = if matches!(cmd, 0xa06c_0107 | 0xa06f_0109) && params.len() >= 4 {
+        let req_level = idx::u32(params, 0);
+        let table_nice = nv_rs_core::gpu_nice::interleave_table_requires_nice(cmd);
+        if req_level > 2 {
+            nv_rs_core::gpu_nice::interleave_invalid_level_status(table_nice)
+        } else {
+            #[cfg(not(nv_rs_edu_guest))]
+            let (has_nice_cap, can_unpriv_high, eff_level) = unsafe {
+                let cap = nv_rs_os_capable_admin() || nv_rs_os_capable_nice();
+                let unpriv_ok = crate::rmapi_node::on_gsp_can_unpriv_high_interleave();
+                let eff = crate::rmapi_node::on_gsp_interleave_request(
+                    client, object, req_level, cap,
+                )
+                .unwrap_or(req_level);
+                (cap, unpriv_ok, eff)
+            };
+            #[cfg(nv_rs_edu_guest)]
+            let (has_nice_cap, can_unpriv_high, eff_level) = (true, true, req_level);
+            if !nv_rs_core::gpu_nice::interleave_level_permitted(
+                table_nice,
+                req_level,
+                eff_level,
+                has_nice_cap,
+                can_unpriv_high,
+            ) {
+                nv_rs_core::rmapi::status::INSUFFICIENT_PERMISSIONS
+            } else {
+                let mut p = eff_level.to_le_bytes();
+                #[cfg(not(nv_rs_edu_guest))]
+                let st = {
+                    let rpc_res = engine.rm_control_staged(
+                        host,
+                        &mut ws.cmdq,
+                        &mut ws.msgq,
+                        &mut ws.scratch,
+                        &mut ws.tx_payload,
+                        &mut ws.rx_payload,
+                        client,
+                        object,
+                        cmd,
+                        &mut p,
+                    );
+                    match &rpc_res {
+                        Ok(NvStatus::OK) => {
+                            unsafe {
+                                crate::rmapi_node::on_gsp_direct_interleave_write(
+                                    client, object, eff_level,
+                                );
+                            }
+                            *needs_nice_drain = true;
+                        }
+                        res if is_ambiguous_rm_control_result(res) => unsafe {
+                            crate::rmapi_node::on_gsp_direct_interleave_unknown(
+                                client, object, eff_level,
+                            );
+                        },
+                        _ => {}
+                    }
+                    match rpc_res {
+                        Ok(NvStatus::OK) => NvStatus::OK,
+                        Ok(st) | Err((st, _)) => {
+                            nv_rs_core::gpu_nice::interleave_rpc_error_status(
+                                table_nice, st,
+                            )
+                        }
+                    }
+                };
+                #[cfg(nv_rs_edu_guest)]
+                let st = engine
+                    .rm_control(
+                        host,
+                        &mut ws.cmdq,
+                        &mut ws.msgq,
+                        &mut ws.scratch,
+                        &mut ws.tx_payload,
+                        &mut ws.rx_payload,
+                        client,
+                        object,
+                        cmd,
+                        &mut p,
+                    )
+                    .unwrap_or_else(|e| e);
+                st
+            }
+        }
+    } else if cmd == 0xa06c_0103 && params.len() >= 8 {
+        let written_us =
+            u64::from(idx::u32(params, 0)) | (u64::from(idx::u32(params, 4)) << 32);
+        #[cfg(not(nv_rs_edu_guest))]
+        let st = {
+            let rpc_res = engine.rm_control_staged(
+                host,
+                &mut ws.cmdq,
+                &mut ws.msgq,
+                &mut ws.scratch,
+                &mut ws.tx_payload,
+                &mut ws.rx_payload,
+                client,
+                object,
+                cmd,
+                params,
+            );
+            match &rpc_res {
+                Ok(NvStatus::OK) => {
+                    unsafe {
+                        crate::rmapi_node::on_gsp_direct_timeslice_write(
+                            client, object, written_us,
+                        );
+                    }
+                    *needs_nice_drain = true;
+                }
+                res if is_ambiguous_rm_control_result(res) => unsafe {
+                    crate::rmapi_node::on_gsp_direct_timeslice_unknown(
+                        client, object, written_us,
+                    );
+                },
+                _ => {}
+            }
+            rpc_res.unwrap_or_else(|(e, _)| e)
+        };
+        #[cfg(nv_rs_edu_guest)]
+        let st = engine
+            .rm_control(
+                host,
+                &mut ws.cmdq,
+                &mut ws.msgq,
+                &mut ws.scratch,
+                &mut ws.tx_payload,
+                &mut ws.rx_payload,
+                client,
+                object,
+                cmd,
+                params,
+            )
+            .unwrap_or_else(|e| e);
+        st
+    } else if cmd == 0x2080_1210 && params.len() >= 32 {
+        #[cfg(not(nv_rs_edu_guest))]
+        let st = {
+            let flags = idx::u32(params, 0);
+            let h_channel = idx::u32(params, 4);
+            let gfxp_mode = idx::u32(params, 8);
+            let cilp_mode = idx::u32(params, 12);
+            let rpc_res = engine.rm_control_staged(
+                host,
+                &mut ws.cmdq,
+                &mut ws.msgq,
+                &mut ws.scratch,
+                &mut ws.tx_payload,
+                &mut ws.rx_payload,
+                client,
+                object,
+                cmd,
+                params,
+            );
+            if matches!(rpc_res, Ok(NvStatus::OK)) {
+                let (obs_gfx, obs_compute) =
+                    nv_rs_core::gpu_nice::direct_ctxsw_preempt_observation(
+                        flags, gfxp_mode, cilp_mode,
+                    );
+                unsafe {
+                    crate::rmapi_node::on_gsp_observe_channel_preempt_ioctl(
+                        client,
+                        h_channel,
+                        obs_gfx,
+                        obs_compute,
+                    );
+                }
+            } else if is_ambiguous_rm_control_result(&rpc_res) {
+                use nv_rs_core::gpu_nice::ChannelModeWriteResult;
+                let gfx_res = ((flags & 2) != 0).then_some(ChannelModeWriteResult::Unknown);
+                let compute_res =
+                    ((flags & 1) != 0).then_some(ChannelModeWriteResult::Unknown);
+                unsafe {
+                    crate::rmapi_node::on_gsp_channel_preempt_result(
+                        client,
+                        h_channel,
+                        gfx_res,
+                        compute_res,
+                    );
+                }
+            }
+            rpc_res.unwrap_or_else(|(e, _)| e)
+        };
+        #[cfg(nv_rs_edu_guest)]
+        let st = engine
+            .rm_control(
+                host,
+                &mut ws.cmdq,
+                &mut ws.msgq,
+                &mut ws.scratch,
+                &mut ws.tx_payload,
+                &mut ws.rx_payload,
+                client,
+                object,
+                cmd,
+                params,
+            )
+            .unwrap_or_else(|e| e);
+        st
+    } else {
+        engine
+            .rm_control(
+                host,
+                &mut ws.cmdq,
+                &mut ws.msgq,
+                &mut ws.scratch,
+                &mut ws.tx_payload,
+                &mut ws.rx_payload,
+                client,
+                object,
+                cmd,
+                params,
+            )
+            .unwrap_or_else(|e| e)
+    };
+    idx::put_u32(top, 28, st.0);
+    st
+}
+
 /// Forwards an RM ioctl escape (`ALLOC` `0x2b`, `CONTROL` `0x2a`, `FREE` `0x29`,
 /// `DUP_OBJECT` `0x34`, `MAP_MEMORY_DMA` `0x57`) over the live GSP-RM RPC command queue
 /// for `gpu_id`.
@@ -3999,234 +4236,7 @@ pub fn forward_escape(
         }
         // NV_ESC_RM_CONTROL (0x2a, 0x20 bytes: hClient, hObject, cmd, flags, params_ptr, params_size, status)
         0x2a if top.len() >= 0x20 => {
-            let client = idx::u32(top, 0);
-            let object = idx::u32(top, 4);
-            let cmd = idx::u32(top, 8);
-            // SET_INTERLEAVE_LEVEL: under 580/615 (`table_nice == true`) stock CPU-RM answers NOT_SUPPORTED for any
-            // GSP-RM RPC failure (including `level > 2`); under 620.73.04+ (`table_nice == false`)
-            // `kfifoValidateInterleaveLevelAccess_IMPL` returns INVALID_ARGUMENT for `level > 2` and propagates
-            // RPC errors via `NV_CHECK_OK_OR_RETURN`. See `gsp_route::pre`.
-            let st = if matches!(cmd, 0xa06c_0107 | 0xa06f_0109) && params.len() >= 4 {
-                let req_level = idx::u32(params, 0);
-                let table_nice = nv_rs_core::gpu_nice::interleave_table_requires_nice(cmd);
-                if req_level > 2 {
-                    nv_rs_core::gpu_nice::interleave_invalid_level_status(table_nice)
-                } else {
-                    #[cfg(not(nv_rs_edu_guest))]
-                    let (has_nice_cap, can_unpriv_high, eff_level) = unsafe {
-                        let cap = nv_rs_os_capable_admin() || nv_rs_os_capable_nice();
-                        let unpriv_ok = crate::rmapi_node::on_gsp_can_unpriv_high_interleave();
-                        let eff = crate::rmapi_node::on_gsp_interleave_request(
-                            client, object, req_level, cap,
-                        )
-                        .unwrap_or(req_level);
-                        (cap, unpriv_ok, eff)
-                    };
-                    #[cfg(nv_rs_edu_guest)]
-                    let (has_nice_cap, can_unpriv_high, eff_level) = (true, true, req_level);
-                    if !nv_rs_core::gpu_nice::interleave_level_permitted(
-                        table_nice,
-                        req_level,
-                        eff_level,
-                        has_nice_cap,
-                        can_unpriv_high,
-                    ) {
-                        nv_rs_core::rmapi::status::INSUFFICIENT_PERMISSIONS
-                    } else {
-                        let mut p = eff_level.to_le_bytes();
-                        #[cfg(not(nv_rs_edu_guest))]
-                        let st = {
-                            let rpc_res = session.engine.rm_control_staged(
-                                &mut host,
-                                &mut ws.cmdq,
-                                &mut ws.msgq,
-                                &mut ws.scratch,
-                                &mut ws.tx_payload,
-                                &mut ws.rx_payload,
-                                client,
-                                object,
-                                cmd,
-                                &mut p,
-                            );
-                            match &rpc_res {
-                                Ok(NvStatus::OK) => {
-                                    unsafe {
-                                        crate::rmapi_node::on_gsp_direct_interleave_write(
-                                            client, object, eff_level,
-                                        );
-                                    }
-                                    needs_nice_drain = true;
-                                }
-                                res if is_ambiguous_rm_control_result(res) => unsafe {
-                                    crate::rmapi_node::on_gsp_direct_interleave_unknown(
-                                        client, object, eff_level,
-                                    );
-                                },
-                                _ => {}
-                            }
-                            match rpc_res {
-                                Ok(NvStatus::OK) => NvStatus::OK,
-                                Ok(st) | Err((st, _)) => {
-                                    nv_rs_core::gpu_nice::interleave_rpc_error_status(
-                                        table_nice, st,
-                                    )
-                                }
-                            }
-                        };
-                        #[cfg(nv_rs_edu_guest)]
-                        let st = session
-                            .engine
-                            .rm_control(
-                                &mut host,
-                                &mut ws.cmdq,
-                                &mut ws.msgq,
-                                &mut ws.scratch,
-                                &mut ws.tx_payload,
-                                &mut ws.rx_payload,
-                                client,
-                                object,
-                                cmd,
-                                &mut p,
-                            )
-                            .unwrap_or_else(|e| e);
-                        st
-                    }
-                }
-            } else if cmd == 0xa06c_0103 && params.len() >= 8 {
-                let written_us =
-                    u64::from(idx::u32(params, 0)) | (u64::from(idx::u32(params, 4)) << 32);
-                #[cfg(not(nv_rs_edu_guest))]
-                let st = {
-                    let rpc_res = session.engine.rm_control_staged(
-                        &mut host,
-                        &mut ws.cmdq,
-                        &mut ws.msgq,
-                        &mut ws.scratch,
-                        &mut ws.tx_payload,
-                        &mut ws.rx_payload,
-                        client,
-                        object,
-                        cmd,
-                        params,
-                    );
-                    match &rpc_res {
-                        Ok(NvStatus::OK) => {
-                            unsafe {
-                                crate::rmapi_node::on_gsp_direct_timeslice_write(
-                                    client, object, written_us,
-                                );
-                            }
-                            needs_nice_drain = true;
-                        }
-                        res if is_ambiguous_rm_control_result(res) => unsafe {
-                            crate::rmapi_node::on_gsp_direct_timeslice_unknown(
-                                client, object, written_us,
-                            );
-                        },
-                        _ => {}
-                    }
-                    rpc_res.unwrap_or_else(|(e, _)| e)
-                };
-                #[cfg(nv_rs_edu_guest)]
-                let st = session
-                    .engine
-                    .rm_control(
-                        &mut host,
-                        &mut ws.cmdq,
-                        &mut ws.msgq,
-                        &mut ws.scratch,
-                        &mut ws.tx_payload,
-                        &mut ws.rx_payload,
-                        client,
-                        object,
-                        cmd,
-                        params,
-                    )
-                    .unwrap_or_else(|e| e);
-                st
-            } else if cmd == 0x2080_1210 && params.len() >= 32 {
-                #[cfg(not(nv_rs_edu_guest))]
-                let st = {
-                    let flags = idx::u32(params, 0);
-                    let h_channel = idx::u32(params, 4);
-                    let gfxp_mode = idx::u32(params, 8);
-                    let cilp_mode = idx::u32(params, 12);
-                    let rpc_res = session.engine.rm_control_staged(
-                        &mut host,
-                        &mut ws.cmdq,
-                        &mut ws.msgq,
-                        &mut ws.scratch,
-                        &mut ws.tx_payload,
-                        &mut ws.rx_payload,
-                        client,
-                        object,
-                        cmd,
-                        params,
-                    );
-                    if matches!(rpc_res, Ok(NvStatus::OK)) {
-                        let (obs_gfx, obs_compute) =
-                            nv_rs_core::gpu_nice::direct_ctxsw_preempt_observation(
-                                flags, gfxp_mode, cilp_mode,
-                            );
-                        unsafe {
-                            crate::rmapi_node::on_gsp_observe_channel_preempt_ioctl(
-                                client,
-                                h_channel,
-                                obs_gfx,
-                                obs_compute,
-                            );
-                        }
-                    } else if is_ambiguous_rm_control_result(&rpc_res) {
-                        use nv_rs_core::gpu_nice::ChannelModeWriteResult;
-                        let gfx_res = ((flags & 2) != 0).then_some(ChannelModeWriteResult::Unknown);
-                        let compute_res =
-                            ((flags & 1) != 0).then_some(ChannelModeWriteResult::Unknown);
-                        unsafe {
-                            crate::rmapi_node::on_gsp_channel_preempt_result(
-                                client,
-                                h_channel,
-                                gfx_res,
-                                compute_res,
-                            );
-                        }
-                    }
-                    rpc_res.unwrap_or_else(|(e, _)| e)
-                };
-                #[cfg(nv_rs_edu_guest)]
-                let st = session
-                    .engine
-                    .rm_control(
-                        &mut host,
-                        &mut ws.cmdq,
-                        &mut ws.msgq,
-                        &mut ws.scratch,
-                        &mut ws.tx_payload,
-                        &mut ws.rx_payload,
-                        client,
-                        object,
-                        cmd,
-                        params,
-                    )
-                    .unwrap_or_else(|e| e);
-                st
-            } else {
-                session
-                    .engine
-                    .rm_control(
-                        &mut host,
-                        &mut ws.cmdq,
-                        &mut ws.msgq,
-                        &mut ws.scratch,
-                        &mut ws.tx_payload,
-                        &mut ws.rx_payload,
-                        client,
-                        object,
-                        cmd,
-                        params,
-                    )
-                    .unwrap_or_else(|e| e)
-            };
-            idx::put_u32(top, 28, st.0);
+            let st = forward_control(&mut session.engine, &mut host, ws, top, params, &mut needs_nice_drain);
             Some(st)
         }
         // NV_ESC_RM_ALLOC (0x2b, 0x20 or 0x30 bytes: hRoot, hObjectParent, hObjectNew, hClass, ...)
