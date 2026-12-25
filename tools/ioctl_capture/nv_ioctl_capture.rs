@@ -122,6 +122,56 @@ fn nested_snapshot(address: usize, bytes: usize) -> Vec<u8> {
     data
 }
 
+#[derive(Clone, Copy)]
+struct UvmLayout {
+    size: usize,
+    status: usize,
+}
+
+impl UvmLayout {
+    fn for_request(device: &[u8], abi: Option<&str>, code: c_ulong) -> Option<Self> {
+        if !matches!(device, b"/dev/nvidia-uvm" | b"/dev/nvidia-rs-uvm")
+            || !matches!(abi, Some("580" | "620"))
+        {
+            return None;
+        }
+        let (size, status) = match code {
+            0x30000001 => (16, 8),
+            0x17 | 0x18 if abi == Some("580") => (16, 8),
+            0x19 => (32, 28),
+            0x1a | 0x26 => (20, 16),
+            0x1b => (56, 48),
+            0x21 => (9264, 9260),
+            0x25 => (40, 36),
+            0x27 | 0x4b => (8, 4),
+            0x41 => (40, 32),
+            0x44 => (9248, 9240),
+            0x46 => (24, 20),
+            0x48 | 0x49 => (24, 16),
+            // FREE and UNREGISTER_CHANNEL can vary between open files.
+            _ => return None,
+        };
+        Some(Self { size, status })
+    }
+
+    fn cap(self) -> usize {
+        self.size.min(512)
+    }
+
+    fn read_status(self, rc: c_int, after: &[u8], address: usize) -> Option<u32> {
+        if rc != 0 || after.len() != self.cap() {
+            return None;
+        }
+        let mut bytes = [0; 4];
+        if let Some(field) = after.get(self.status..self.status + 4) {
+            bytes.copy_from_slice(field);
+        } else if snapshot(address.checked_add(self.status)?, &mut bytes) != 4 {
+            return None;
+        }
+        Some(u32::from_ne_bytes(bytes))
+    }
+}
+
 struct Request {
     code: c_ulong,
     kind: u8,
@@ -203,7 +253,7 @@ fn record(
     output: &Mutex<Capture>,
     dev: &[u8],
     request: &Request,
-    (rc, errno): (c_int, c_int),
+    (rc, errno, status): (c_int, c_int, Option<u32>),
     duration: std::time::Duration,
     (before, after): (&[u8], &[u8]),
     nested: Option<(&[u8], &[u8])>,
@@ -231,7 +281,11 @@ fn record(
         file.write_all(br#"","pout":""#)?;
         write_hex(file, pout)?;
     }
-    writeln!(file, "\"}}")?;
+    file.write_all(b"\"")?;
+    if let Some(status) = status {
+        write!(file, r#","rm_status":{status}"#)?;
+    }
+    writeln!(file, "}}")?;
     file.flush()
 }
 
@@ -261,7 +315,8 @@ pub unsafe extern "C" fn ioctl(fd: c_int, code: c_ulong, mut args: ...) -> c_int
     };
 
     let request = Request::new(code);
-    let cap = request.capture_size();
+    let uvm = UvmLayout::for_request(&dev, env::var("NV_CAPTURE_UVM_ABI").ok().as_deref(), code);
+    let cap = uvm.map_or_else(|| request.capture_size(), UvmLayout::cap);
     let mut before = [0; TOP_LIMIT];
     let mut after = [0; TOP_LIMIT];
     let before_len = snapshot(address.addr(), &mut before[..cap]);
@@ -280,7 +335,11 @@ pub unsafe extern "C" fn ioctl(fd: c_int, code: c_ulong, mut args: ...) -> c_int
         output,
         &dev,
         &request,
-        (rc, if rc < 0 { returned_errno } else { 0 }),
+        (
+            rc,
+            if rc < 0 { returned_errno } else { 0 },
+            uvm.and_then(|layout| layout.read_status(rc, &after[..after_len], address.addr())),
+        ),
         duration,
         (&before[..before_len], &after[..after_len]),
         nested_before.as_deref().zip(nested_after.as_deref()),

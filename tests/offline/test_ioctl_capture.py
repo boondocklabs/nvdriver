@@ -158,6 +158,47 @@ class IoctlCaptureTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(baseline.read_text()), [])
 
+    def test_capture_uvm_status_uses_selected_abi(self) -> None:
+        from native_fixture import run_rust
+        source = (ROOT / "tools/ioctl_capture/nv_ioctl_capture.rs").read_text()
+        layout = source[source.index("struct UvmLayout"):source.index("struct Request")]
+        run_rust("""
+use std::ffi::{c_int,c_ulong};
+fn snapshot(address:usize, bytes:&mut [u8])->usize {
+    assert_eq!(address, 100+9260);
+    bytes.copy_from_slice(&6u32.to_ne_bytes());
+    4
+}
+#[derive(Clone, Copy)]
+""" + layout + """
+fn main() {
+    for dev in [b"/dev/nvidia-uvm".as_slice(),b"/dev/nvidia-rs-uvm"] {
+        let get = |abi,req| UvmLayout::for_request(dev,Some(abi),req);
+        for abi in ["580","620"] {
+            for code in [0x1c,0x22,0xffff] {assert!(get(abi,code).is_none());}
+            for code in [0x17,0x18] {
+                if abi=="620" {assert!(get(abi,code).is_none()); continue;}
+                let mut out=[0u8;16];
+                out[8]=7;
+                assert_eq!(get(abi,code).unwrap().read_status(0,&out,0),Some(7));
+            }
+            let map=get(abi,0x21).unwrap();
+            assert_eq!(map.cap(),512);
+            assert_eq!(map.read_status(0,&[0;512],100),Some(6));
+            assert_eq!(map.read_status(0,&[0;511],100),None);
+            assert_eq!(map.read_status(0,&[0;512],usize::MAX),None);
+            for code in [0x25,0x44] {
+                let req=get(abi,code).unwrap();
+                assert_eq!(req.read_status(-1,&vec![0;req.cap()],100),None);
+            }
+            assert_eq!(get(abi,0x26).unwrap().cap(),20);
+        }
+        assert!(get("unknown",0x21).is_none());
+    }
+    assert!(UvmLayout::for_request(b"/dev/nvidia0",Some("580"),0x21).is_none());
+}
+""")
+
     def test_cli_rates_require_comparable_steps_and_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             gold, raw, report = (Path(td) / name for name in ("gold.json", "ours.jsonl", "report.json"))
