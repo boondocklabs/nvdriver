@@ -117,6 +117,8 @@ mod enabled {
     unsafe extern "C" fn nvpcf_notify(_: b::acpi_handle, event: u32, _: *mut c_void) {
         if event == 0xc0 && !EXITING.load(Ordering::Acquire) {
             EVENTS.fetch_add(1, Ordering::Relaxed);
+            #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+            crate::rmapi_ioctl_native::notify_nvpcf();
         }
     }
 

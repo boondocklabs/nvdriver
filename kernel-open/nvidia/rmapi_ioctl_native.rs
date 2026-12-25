@@ -284,6 +284,16 @@ impl NodeLock {
     }
 }
 
+/// Serialize the ACPI notification with event registration and teardown.
+#[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+pub(crate) fn notify_nvpcf() {
+    let lock = NodeLock::uninterruptible();
+    // SAFETY: the node cannot be unpublished or freed while this guard lives.
+    if let Some(node) = unsafe { lock.state().cast::<crate::rmapi_node::Node>().as_ref() } {
+        crate::gsp_route::post_nvpcf_events(node);
+    }
+}
+
 impl Drop for NodeLock {
     fn drop(&mut self) {
         unsafe { b::mutex_unlock(&raw mut nv_rs_rmapi_lock) };
