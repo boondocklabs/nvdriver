@@ -840,6 +840,10 @@ unsafe extern "C" fn commit_topology(
                 }
             }
         }
+        // Full cursor commits must wait for flip completion before retiring buffers.
+        if !(*state).async_update() {
+            (*state).set_legacy_cursor_update(false);
+        }
         drm_atomic_helper_commit(dev, raw, nonblock)
     }
 }

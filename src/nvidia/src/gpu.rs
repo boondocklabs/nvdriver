@@ -236,6 +236,7 @@ pub mod pascal_dvfs;
 pub mod pascal_gr_init;
 pub mod pascal_grctx;
 pub mod pascal_pmgr;
+pub mod pascal_sm_order;
 pub mod pcie_bif;
 pub mod pf;
 pub mod pf_construct;

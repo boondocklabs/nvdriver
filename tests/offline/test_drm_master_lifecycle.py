@@ -71,3 +71,11 @@ fn main() {
     }
 }
 """)
+
+    def test_full_cursor_commit_waits_for_flip(self):
+        src = (KERNEL / "nvidia-drm/drm_atomic_native.rs").read_text()
+        body = function(src, "commit_topology")
+        guard = body.index("if !(*state).async_update()")
+        clear = body.index("set_legacy_cursor_update(false)")
+        self.assertLess(guard, clear)
+        self.assertLess(clear, body.index("drm_atomic_helper_commit("))
