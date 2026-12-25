@@ -47,7 +47,7 @@ NESTED_NATIVE_PATHS = {
 # These symbols only connect Rust modules inside the unified nvidia_rs crate.
 # Standalone oracle objects retain their exported C ABI; Kbuild uses Rust calls.
 RUST_ABI_INTRA = {
-    "nv_rs_rmapi_os_kernel_address",
+    "nv_rs_rmapi_os_kernel_address", "nv_rs_clock_store_process_context", "nv_rs_bringup_note",
     "nv_rs_rmapi_requeue_replayable_cancelled",
     "nv_rs_pci_bar1_wc_write64", "nv_rs_pci_context_wc_flush",
     "nv_rs_modeset_unregister_gpu", "nv_rs_modeset_retire_gpu",
@@ -197,6 +197,9 @@ def rewrite(source: Path, group: str, root: Path, native: dict[str, str], driver
         # fixtures need its external calling convention.
         dma_calls = {s for s, owner in native.items() if owner == "dma_native" and s.startswith("nv_rs_dma_")}
         for symbol in RUST_ABI_INTRA | dma_calls:
+            if symbol == "nv_rs_bringup_note" and group != "native":
+                # The driver group also defines an extern host test stub.
+                continue
             text = re.sub(
                 rf'(?m)^([ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?)extern "C"(\s+fn\s+{symbol}\s*\()',
                 r'\1\2', text,
