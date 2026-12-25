@@ -1290,6 +1290,10 @@ mod tests {
                 let g = crate::ga10x::get(gpu).expect("test gpu");
                 g.sys.open(dma_pci, 0x1000).expect("open test syspool");
 
+                // The generic control fixture has no framebuffer. This test
+                // exercises CPU fallback on a discrete GPU, including bounds.
+                g.mem.info.fb_length = 1 << 20;
+                assert_eq!(g.mem.zero(1 << 20, 4096), Err(EINVAL));
                 let scrub_root_1 = 0x6_0000_u64;
                 objs::seed_test_vas(
                     g,
