@@ -64,8 +64,61 @@ struct Tlb {
     ack: u32,
 }
 
+/// Register bank for the devinit runtime tests. Setup writes do not count
+/// as hardware writes, and both injected read failures remain active.
+#[derive(Default)]
+struct Devinit {
+    values: std::collections::BTreeMap<u64, u32>,
+    failures: [Option<u64>; 2],
+    writes: u32,
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fixture_mmio_enable() {
+    REGISTERS.lock().unwrap().devinit = Some(Devinit::default());
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fixture_mmio_disable() {
+    REGISTERS.lock().unwrap().devinit = None;
+}
+
+fn with_devinit<T>(f: impl FnOnce(&mut Devinit) -> T) -> T {
+    let mut regs = REGISTERS.lock().unwrap();
+    f(regs.devinit.as_mut().expect("MMIO fixture not enabled"))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fixture_mmio_set(offset: u64, value: u32) {
+    with_devinit(|d| d.values.insert(offset, value));
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fixture_mmio_fail_read(offset: u64) {
+    with_devinit(|d| d.failures[0] = Some(offset));
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fixture_mmio_fail_read_again(offset: u64) {
+    with_devinit(|d| d.failures[1] = Some(offset));
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fixture_mmio_writes() -> u32 {
+    with_devinit(|d| d.writes)
+}
+
+// Host equivalent of the PCI owner's diagnostic sink.
+#[unsafe(no_mangle)]
+extern "C" fn nv_rs_xid_like_log(
+    _: *mut c_void, kind: u32, a: u32, b: u32, c: u32, d: u32, e: u32, f: u32,
+) {
+    eprintln!("Xid kind {kind}: {a:x} {b:x} {c:x} {d:x} {e:x} {f:x}");
+}
+
 #[derive(Default)]
 struct Registers {
+    devinit: Option<Devinit>,
     calls: u32,
     value: u32,
     fault_size: FaultSize,
@@ -78,6 +131,12 @@ static REGISTERS: LazyLock<Mutex<Registers>> = LazyLock::new(|| Mutex::new(Regis
 
 impl Registers {
     fn read(&mut self, offset: u64) -> Result<u32, i32> {
+        if let Some(d) = &self.devinit {
+            if d.failures.contains(&Some(offset)) {
+                return Err(IO);
+            }
+            return Ok(d.values.get(&offset).copied().unwrap_or(0));
+        }
         if self.vram.enabled {
             assert!(self.fault_size.held);
             return self.vram.read(offset);
@@ -121,6 +180,14 @@ impl Registers {
     }
 
     fn write(&mut self, offset: u64, value: u32) -> Result<(), i32> {
+        if let Some(d) = &mut self.devinit {
+            if d.writes >= 512 {
+                return Err(-28);
+            }
+            d.writes += 1;
+            d.values.insert(offset, value);
+            return Ok(());
+        }
         if self.vram.enabled {
             assert!(self.fault_size.held);
             return self.vram.write(offset, value);

@@ -236,7 +236,10 @@ pub(super) fn register_gpu(gpu: u32, fallback: *mut b::pci_dev) -> i32 {
             if ret != 0 {
                 return Err(ret);
             }
-            if !(*device).pci.is_null() && (*device).caps.display_present != 0 {
+            // Keep firmware scanout until there is an output for the console.
+            if !(*device).pci.is_null() && (*device).caps.display_present != 0
+                && (*device).connectors != 0
+            {
                 d::aperture_remove_conflicting_pci_devices((*device).pci, (*driver).name);
             }
         }

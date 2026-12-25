@@ -148,6 +148,7 @@ pub(crate) unsafe extern "C" fn kms_query_connectors_native(
     heads: u32,
     max_sors: u32,
     ready: bool,
+    channels: bool,
     physical: *mut bool,
     output: *mut Connector,
     capacity: u32,
@@ -162,6 +163,15 @@ pub(crate) unsafe extern "C" fn kms_query_connectors_native(
     } else {
         0
     };
+    // A real output without display channels cannot latch a commit. Report
+    // physical presence to suppress virtual fallback, but expose no outputs.
+    if mask != 0 && !channels {
+        unsafe {
+            physical.write(true);
+            output_count.write(0);
+        }
+        return 0;
+    }
     let connected = if mask != 0 {
         detect_connected(client, mask)
     } else {
