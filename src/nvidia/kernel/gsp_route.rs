@@ -19222,7 +19222,8 @@ mod tests {
         unsafe extern "C" {
             fn fixture_pci_create() -> *mut c_void;
             fn fixture_pci_close(pci: *mut c_void) -> i32;
-            fn nv_rs_test_set_current_task(
+            #[link_name = "nv_rs_test_set_current_task"]
+            fn fixture_set_current_task(
                 active: bool,
                 tgid: u32,
                 start_time: u64,
@@ -19235,14 +19236,14 @@ mod tests {
         impl CurrentTaskGuard {
             fn enter(tgid: u32, nice: i32) -> Self {
                 // SAFETY: sets thread-local host test stub state for the current test thread only.
-                unsafe { nv_rs_test_set_current_task(true, tgid, u64::from(tgid), 1000, nice, false) };
+                unsafe { fixture_set_current_task(true, tgid, u64::from(tgid), 1000, nice, false) };
                 Self
             }
         }
         impl Drop for CurrentTaskGuard {
             fn drop(&mut self) {
                 // SAFETY: clears thread-local host test stub state on exit/unwind.
-                unsafe { nv_rs_test_set_current_task(false, 0, 0, 0, 0, false) };
+                unsafe { fixture_set_current_task(false, 0, 0, 0, 0, false) };
             }
         }
 
