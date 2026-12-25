@@ -262,6 +262,11 @@ unsafe extern "C" {
 }
 
 unsafe extern "C" fn show_params(seq: *mut SeqFile, _: *mut c_void) -> i32 {
+    let version = crate::rmapi_ioctl_native::active_driver_version();
+    let major = version.iter().take_while(|b| b.is_ascii_digit()).fold(0u32, |v, b| {
+        v.saturating_mul(10).saturating_add(u32::from(*b - b'0'))
+    });
+    let modern = major >= 615;
     let mut global = ptr::null();
     let mut per_device = ptr::null();
     #[cfg(nv_rs_unified)]
@@ -300,7 +305,7 @@ unsafe extern "C" fn show_params(seq: *mut SeqFile, _: *mut c_void) -> i32 {
     DeviceFileGID: %u\n\
     DeviceFileMode: %u\n\
     InitializeSystemMemoryAllocations: 1\n\
-    UsePageAttributeTable: 4294967295\n\
+    %s\
     EnableMSI: %u\n\
     EnablePCIeGen3: 0\n\
     MemoryPoolSize: 0\n\
@@ -308,17 +313,17 @@ unsafe extern "C" fn show_params(seq: *mut SeqFile, _: *mut c_void) -> i32 {
     VMallocHeapMaxSize: 0\n\
     IgnoreMMIOCheck: 0\n\
     EnableStreamMemOPs: 0\n\
-    EnableUserNUMAManagement: 1\n\
+    %s\
     NvLinkDisable: %u\n\
     RmProfilingAdminOnly: %u\n\
-    PreserveVideoMemoryAllocations: 0\n\
+    %s\
     EnableS0ixPowerManagement: 0\n\
     S0ixPowerManagementVideoMemoryThreshold: 256\n\
     DynamicPowerManagement: 3\n\
     DynamicPowerManagementVideoMemoryThreshold: 200\n\
-    RegisterPCIDriver: 1\n\
+    %sRegisterPCIDriver: 1\n\
     EnablePCIERelaxedOrderingMode: %u\n\
-    EnableResizableBar: %u\n\
+    %sEnableResizableBar: %u\n\
     EnableGpuFirmware: %u\n\
     EnableGpuFirmwareLogs: 2\n\
     RmNvlinkBandwidthLinkCount: 0\n\
@@ -327,24 +332,38 @@ unsafe extern "C" fn show_params(seq: *mut SeqFile, _: *mut c_void) -> i32 {
     DmaRemapPeerMmio: 1\n\
     ImexChannelCount: 2048\n\
     CreateImexChannel0: 0\n\
-    GrdmaPciTopoCheckOverride: 0\n\
-    CoherentGPUMemoryMode: \"\"\n\
+    %s\
     RegistryDwords: \"%s\"\n\
     RegistryDwordsPerDevice: \"%s\"\n\
-    RmMsg: \"\"\n\
+    %sRmMsg: \"\"\n\
     GpuBlacklist: \"\"\n\
     TemporaryFilePath: \"\"\n\
     ExcludedGpus: \"\"\n\
             ".as_ptr().cast(),
-            uid, gid, mode & 0o666, enable_msi,
-            u32::from(!nvlink), u32::from(admin_only), ordering,
+            uid, gid, mode & 0o666,
+            if modern { c"".as_ptr() } else { c"UsePageAttributeTable: 4294967295\n".as_ptr() },
+            enable_msi,
+            if major >= 620 { c"EnableNUMA: 0\n" } else if modern {
+                c"EnableUserNUMAManagement: 0\n"
+            } else { c"EnableUserNUMAManagement: 1\n" }.as_ptr(),
+            u32::from(!nvlink), u32::from(admin_only),
+            if modern {
+                c"PreserveVideoMemoryAllocations: 2\nUseKernelSuspendNotifiers: 1\n"
+            } else { c"PreserveVideoMemoryAllocations: 0\n" }.as_ptr(),
+            if modern { c"TegraGpuPgMask: 4294967295\n".as_ptr() } else { c"".as_ptr() },
+            ordering,
+            if major >= 620 { c"EnablePCIeErrorRecovery: 1\n".as_ptr() } else { c"".as_ptr() },
             u32::from(resize), if gpu_firmware { 18u32 } else { 0u32 },
+            if modern {
+                c"EnableSystemMemoryPools: 529\nOsEnableCxlSupport: 1\nEnableDebuggerInterface: 0\nGpuInitOnProbe: 2\nCoherentGPUMemoryMode: \"driver\"\n"
+            } else { c"GrdmaPciTopoCheckOverride: 0\nCoherentGPUMemoryMode: \"\"\n" }.as_ptr(),
             if global.is_null() { empty } else { global },
             if per_device.is_null() {
                 empty
             } else {
                 per_device
             },
+            if modern { c"RegistryBinaryFilePerDevice: \"\"\n".as_ptr() } else { c"".as_ptr() },
         );
     }
     0

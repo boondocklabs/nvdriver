@@ -43,6 +43,16 @@ mod gpu_owner_native {
         pub fn nv_rs_nvlink_enabled() -> bool { option() != "options" }
     }
 }
+mod rmapi_ioctl_native {
+    pub fn active_driver_version() -> [u8; 64] {
+        let mut out = [0; 64];
+        let mode = super::option();
+        let major = mode.strip_prefix("stock-options-").unwrap_or("580");
+        out[..3].copy_from_slice(major.as_bytes());
+        out[3] = b'.';
+        out
+    }
+}
 mod pci_adapter_native {
     pub fn resize_enabled() -> bool { super::option() == "default" }
 }

@@ -55,6 +55,19 @@ class ProcfsParams(unittest.TestCase):
         # 35 nv_parms DWORDs, then the 7 string parameters
         self.assertEqual(len(ours), 42)
 
+    def test_params_follow_the_driver_profile(self):
+        keep = lambda lines: [l for l in lines if not l.startswith("ModifyDeviceFiles: ")]
+        for profile, gold, dwords in (("615", "params-stock-615.golden", 39), ("620", "params-stock-620.golden", 40),
+                                      ("621", "params-stock-620.golden", 40)):
+            with self.subTest(profile=profile):
+                stock = self.golden(gold).splitlines()
+                ours = self.render(f"stock-options-{profile}").splitlines()
+                self.assertIn("ModifyDeviceFiles: 1", stock)
+                self.assertIn("ModifyDeviceFiles: 0", ours)
+                self.assertEqual(keep(ours), keep(stock))
+                # the nv_parms DWORDs, then 8 string parameters (RegistryBinaryFilePerDevice is new in 615)
+                self.assertEqual(len(ours), dwords + 8)
+
     def test_readmes(self):
         self.assertEqual(self.render("warnings-readme"), self.golden("warnings-README.golden"))
         self.assertEqual(self.render("patches-readme"), self.golden("patches-README.golden"))

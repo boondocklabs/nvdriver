@@ -44,6 +44,7 @@ pub(crate) mod rmapi_pins;
 mod rmapi_platform_mmap;
 #[cfg(CONFIG_PROC_FS)]
 mod rmapi_proc_gpu;
+pub(crate) use rmapi_proc_gpu::active_driver_version;
 #[cfg(CONFIG_PROC_FS)]
 mod rmapi_proc_prio;
 pub(crate) mod rmapi_system_view;

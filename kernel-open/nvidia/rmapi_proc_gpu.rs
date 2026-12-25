@@ -291,7 +291,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_get_driver_version(out: *mut u8, size: usize) -> usize;
 }
 
-unsafe extern "C" fn version_show(file: *mut b::seq_file, _: *mut c_void) -> i32 {
+pub(crate) fn active_driver_version() -> [u8; 64] {
     let mut version = [0u8; 64];
     let len = {
         let lock = NodeLock::uninterruptible();
@@ -299,22 +299,30 @@ unsafe extern "C" fn version_show(file: *mut b::seq_file, _: *mut c_void) -> i32
             unsafe { nv_rs_rmapi_get_driver_version(version.as_mut_ptr(), version.len()) }
         }
     };
-    unsafe {
-        let selected = &raw const super::rmapi_kernel_init::PROFILE_VERSION;
-        let shown = if len == 0 || version[0] == 0 {
-            if (*selected)[0] != 0 { selected.cast::<u8>().cast() } else
-            if ptr::read_volatile(&raw const nv_rs_rmapi_gsp_abi) == 580 {
-                text(c"580.178.04")
-            } else {
-                text(c"620.73.04")
-            }
+    if len == 0 || version[0] == 0 {
+        // The profile is fixed during initialization, before publishing procfs.
+        let selected = unsafe { ptr::read(&raw const super::rmapi_kernel_init::PROFILE_VERSION) };
+        let fallback: &[u8] = if selected[0] != 0 {
+            &selected
+        } else if unsafe { ptr::read_volatile(&raw const nv_rs_rmapi_gsp_abi) } == 580 {
+            b"580.178.04"
         } else {
-            version.as_ptr().cast()
+            b"620.73.04"
         };
+        version.fill(0);
+        version[..fallback.len()].copy_from_slice(fallback);
+    }
+    version[63] = 0;
+    version
+}
+
+unsafe extern "C" fn version_show(file: *mut b::seq_file, _: *mut c_void) -> i32 {
+    let version = active_driver_version();
+    unsafe {
         b::seq_printf(
             file,
             text(c"NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  %s  Release Build  (nvdriver clean-room Rust)\n"),
-            shown,
+            version.as_ptr().cast::<c_char>(),
         );
         let compiler = env!("NV_RS_KERNEL_COMPILER").as_bytes();
         b::seq_printf(file, text(c"GCC version:  %.*s\n"), compiler.len() as i32, compiler.as_ptr());
