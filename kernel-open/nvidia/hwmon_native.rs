@@ -31,6 +31,7 @@ const EOPNOTSUPP: i32 = -(bindings::EOPNOTSUPP as i32);
 unsafe extern "C" {
     fn nv_rs_rmapi_node_lock();
     fn nv_rs_rmapi_node_unlock();
+    #[cfg(not(nv_rs_unified))]
     fn nv_rs_ga10x_hwmon_poll(gpu_id: u32, out: *mut Sample) -> i32;
     fn nv_rs_thread_lock(lock: *mut c_void) -> c_ulong;
     fn nv_rs_thread_unlock(lock: *mut c_void, flags: c_ulong);
@@ -99,8 +100,10 @@ struct Sample {
     curr_pin_ma: [u32; 6],
     in_pin_mv: [u32; 6],
     pin_acq_age_ms: u32,
+    source_time_ms: u32,
+    source_deadline_ms: u32,
 }
-const _: () = assert!(size_of::<Sample>() == 120);
+const _: () = assert!(size_of::<Sample>() == 128);
 
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -148,7 +151,31 @@ fn live_ttl() -> c_ulong {
     unsafe { bindings::__msecs_to_jiffies(age) }
 }
 
+#[cfg(nv_rs_unified)]
+use crate::nv_rs_core::gpu::hwmon_telemetry::{VALID_SOURCE_AGE, VALID_LIMITS_LIVE};
+#[cfg(not(nv_rs_unified))]
+const VALID_SOURCE_AGE: u32 = 1 << 15;
+#[cfg(not(nv_rs_unified))]
+const VALID_LIMITS_LIVE: u32 = 1 << 14;
+
+// Expand the provider's wrapping millisecond timestamps against CLOCK_MONOTONIC.
+// A deadline of zero is reserved for samples with no source age.
+fn source_date(sample: &Sample, ns: u64) -> (u32, u64) {
+    const MS: u64 = 1_000_000;
+    let now = ns / MS;
+    let since = (now as u32).wrapping_sub(sample.source_time_ms) as i32;
+    let measured = now.saturating_sub(since.max(0) as u64);
+    let age = (ns - measured * MS).div_ceil(MS).min(60_000);
+    let remaining = sample.source_deadline_ms.wrapping_sub(now as u32) as i32;
+    let deadline = if remaining > 0 { (now + remaining as u64) * MS } else { 1 };
+    (age as u32, deadline)
+}
+
 struct Snapshot {
+    session: u32,
+    deadlines: [u64; METRICS],
+    limits_live: bool,
+    live_limits: u32,
     source: u8,
     last_alert: Option<c_ulong>,
     pin_mask: u8,
@@ -163,6 +190,10 @@ struct Snapshot {
 
 impl Snapshot {
     const EMPTY: Self = Self {
+        session: 0,
+        deadlines: [0; METRICS],
+        limits_live: false,
+        live_limits: 0,
         source: 0,
         last_alert: None,
         pin_mask: 0,
@@ -176,7 +207,11 @@ impl Snapshot {
     };
 
     fn apply(&mut self, sample: &Sample, mask: u32, now: c_ulong) {
-        let mut mask = sample.valid_mask & mask;
+        let mut mask = sample.valid_mask & mask & (LIVE_METRICS | STATIC_METRICS);
+        let (age, deadline) = if sample.valid_mask & VALID_SOURCE_AGE != 0 {
+            source_date(sample, unsafe { bindings::ktime_get() as u64 })
+        } else { (0, 0) };
+        let measured = now.wrapping_sub(unsafe { bindings::__msecs_to_jiffies(age) });
         if mask & Metric::Pins.bit() != 0 {
             mask &= !Metric::Pins.bit();
             if pins_mode() != 0 && sample.pin_acq_age_ms < 2000
@@ -222,17 +257,34 @@ impl Snapshot {
             let bit = 1u32 << index;
             if mask & bit != 0 {
                 *current = incoming;
-                if LIVE_METRICS & bit != 0 {
-                    self.stamp[index] = now;
+                if bit != Metric::Pins.bit() {
+                    self.stamp[index] = measured;
+                    self.deadlines[index] = deadline;
                 }
             }
         }
         self.valid |= mask;
     }
 
+    fn check_session(&mut self, session: u32) {
+        if self.session != session {
+            for (i, deadline) in self.deadlines.iter_mut().enumerate() {
+                if *deadline != 0 {
+                    self.valid &= !(1 << i);
+                    *deadline = 0;
+                }
+            }
+            self.session = session;
+        }
+    }
+
     fn value(&mut self, metric: Metric, now: c_ulong, ttl: c_ulong) -> Result<i64, i32> {
         let index = metric as usize;
-        if LIVE_METRICS & metric.bit() != 0 && now.wrapping_sub(self.stamp[index]) >= ttl {
+        let deadline = self.deadlines[index];
+        if ((LIVE_METRICS | self.live_limits) & metric.bit() != 0
+            && now.wrapping_sub(self.stamp[index]) >= ttl)
+            || (deadline != 0 && unsafe { bindings::ktime_get() as u64 } >= deadline)
+        {
             self.valid &= !metric.bit();
         }
         let value = self.values[index];
@@ -245,6 +297,13 @@ impl Snapshot {
     }
 
     fn finish_poll(&mut self, rc: i32, fresh: &Sample, before: [u64; METRICS], now: c_ulong) {
+        if self.limits_live {
+            self.valid &= !self.live_limits;
+            self.live_limits = 0;
+            if rc == ENODEV || (rc == 0 && fresh.valid_mask & VALID_LIMITS_LIVE == 0) {
+                self.limits_live = false;
+            }
+        }
         if rc != ENODEV {
             // Mirror publications that raced the poll take precedence
             // independently for each live metric.
@@ -257,6 +316,10 @@ impl Snapshot {
                 & LIVE_METRICS;
             self.valid &= !covered;
             if rc == 0 {
+                if fresh.valid_mask & VALID_LIMITS_LIVE != 0 {
+                    self.limits_live = true;
+                    self.live_limits = fresh.valid_mask & STATIC_METRICS;
+                }
                 self.apply(fresh, covered | STATIC_METRICS, now);
             }
         }
@@ -264,6 +327,7 @@ impl Snapshot {
     }
 
     fn publish(&mut self, sample: &Sample, now: c_ulong) {
+        self.live_limits &= !sample.valid_mask;
         let published = sample.valid_mask & LIVE_METRICS;
         for (index, sequence) in self.publications.iter_mut().enumerate() {
             if published & (1u32 << index) != 0 {
@@ -306,6 +370,8 @@ fn gv11b_sample(gpc_khz: Option<u32>) -> Sample {
 }
 
 struct Slot {
+    #[cfg(nv_rs_unified)]
+    observer: Opaque<bindings::delayed_work>,
     poll_lock: Opaque<bindings::mutex>,
     // Written before registration and unchanged until sysfs drains all readers.
     poll_source: UnsafeCell<PollSource>,
@@ -323,6 +389,8 @@ struct Slot {
 impl Slot {
     const fn new() -> Self {
         Self {
+            #[cfg(nv_rs_unified)]
+            observer: Opaque::uninit(),
             poll_lock: Opaque::uninit(),
             poll_source: UnsafeCell::new(PollSource::Gsp),
             sample_lock: Opaque::uninit(),
@@ -343,7 +411,10 @@ impl Slot {
     }
 
     fn refresh(&self) {
-        let poll_ms = poll_ms();
+        self.refresh_interval(poll_ms());
+    }
+
+    fn refresh_interval(&self, poll_ms: u32) {
         if poll_ms == 0 || self.key.load(Ordering::Acquire) == 0 {
             return;
         }
@@ -377,15 +448,48 @@ impl Slot {
             (self.key.load(Ordering::Relaxed), sample.get().publications)
         };
         if let Some(gpu_id) = key.checked_sub(1) {
-            let mut fresh = Sample::default();
-            let rc = unsafe { nv_rs_ga10x_hwmon_poll(gpu_id as u32, &mut fresh) };
+            #[cfg(nv_rs_unified)]
+            let (rc, fresh, session) = {
+                let gpu = gpu_id as u32;
+                let session = crate::ga10x::rusd_session(gpu);
+                match crate::ga10x::get(gpu) {
+                    Some(device) => (0, device.poll_hwmon(), session),
+                    None => (ENODEV, Sample::default(), session),
+                }
+            };
+            #[cfg(not(nv_rs_unified))]
+            let (rc, fresh, session) = {
+                let mut fresh = Sample::default();
+                let rc = unsafe { nv_rs_ga10x_hwmon_poll(gpu_id as u32, &mut fresh) };
+                (rc, fresh, 0)
+            };
             let mut locked = self.sample();
             if self.matches(key) {
                 let sample = locked.get();
+                sample.check_session(session);
                 sample.finish_poll(rc, &fresh, before, jiffies());
+                #[cfg(nv_rs_unified)]
+                if sample.limits_live {
+                    self.arm_observer();
+                }
             }
         }
         unsafe { nv_rs_rmapi_node_unlock() };
+    }
+
+    #[cfg(nv_rs_unified)]
+    fn arm_observer(&self) {
+        let interval = poll_ms().min(500);
+        // Called under sample_lock, which also clears the key before cancellation.
+        if interval != 0 && self.key.load(Ordering::Relaxed) != 0 {
+            unsafe {
+                bindings::queue_delayed_work_on(
+                    bindings::wq_misc_consts_WORK_CPU_UNBOUND as i32,
+                    bindings::system_percpu_wq, self.observer.get(),
+                    bindings::__msecs_to_jiffies(interval),
+                );
+            }
+        }
     }
 
     fn read_metric(&self, metric: Metric) -> Result<i64, i32> {
@@ -394,7 +498,28 @@ impl Slot {
         if self.key.load(Ordering::Relaxed) == 0 {
             return Err(ENODATA);
         }
+        #[cfg(nv_rs_unified)]
+        if sample.get().deadlines[metric as usize] != 0 {
+            let gpu = (self.key.load(Ordering::Relaxed) - 1) as u32;
+            sample.get().check_session(crate::ga10x::rusd_session(gpu));
+        }
         sample.get().value(metric, jiffies(), live_ttl())
+    }
+}
+
+// A delayed observation keeps the RUSD change timestamps meaningful even
+// when sysfs readers arrive more slowly than the source freshness bound.
+#[cfg(nv_rs_unified)]
+unsafe extern "C" fn observe(work: *mut bindings::work_struct) {
+    // Slots have static storage. Unregister cancels the work before reuse.
+    if let Some(slot) = slots().iter().find(|slot| {
+        unsafe { (&raw mut (*slot.observer.get()).work) == work }
+    }) {
+        slot.refresh_interval(poll_ms().min(500));
+        let mut locked = slot.sample();
+        if locked.get().limits_live {
+            slot.arm_observer();
+        }
     }
 }
 
@@ -454,6 +579,20 @@ pub(crate) extern "C" fn nv_rs_hwmon_init() {
             static_lock_class!().as_ptr(),
         );
         for slot in slots() {
+            #[cfg(nv_rs_unified)]
+            {
+                let work = slot.observer.get();
+                work.write(core::mem::zeroed());
+                bindings::init_work_with_key(
+                    &raw mut (*work).work, Some(observe), false,
+                    c"nv_rs_hwmon_observe".as_ptr().cast(), static_lock_class!().as_ptr(),
+                );
+                bindings::timer_init_key(
+                    &raw mut (*work).timer, Some(bindings::delayed_work_timer_fn),
+                    bindings::TIMER_IRQSAFE, c"nv_rs_hwmon_observe".as_ptr().cast(),
+                    static_lock_class!().as_ptr(),
+                );
+            }
             bindings::__mutex_init(
                 slot.poll_lock.get(),
                 c"nv_rs_hwmon_poll".as_ptr().cast(),
@@ -853,6 +992,8 @@ pub(crate) fn unregister_device(parent: *mut bindings::device) {
         // Sysfs drains readers before the slot can be assigned to a new GPU.
         // Holding REGISTRY_LOCK across unregister would block other operations.
         unsafe { hwmon_device_unregister(hwmon.cast()) };
+        #[cfg(nv_rs_unified)]
+        unsafe { bindings::cancel_delayed_work_sync(slot.observer.get()) };
         let _registry = registry();
         unsafe { slot.registration.get().write(Registration::Free) };
     }
