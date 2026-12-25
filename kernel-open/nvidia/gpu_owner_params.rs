@@ -642,4 +642,5 @@ pub(crate) fn ro_mode() -> u32 { unsafe { RO } }
 scalar!(DYNAMIC_IMPORT, dynamic_import, "dmabuf_p2p_dynamic", bool, "bool", param_ops_bool, false, 0o444, "Allow verified unpinned P2P importers that drain on invalidation");
 
 scalar!(PASCAL_UNVERIFIED, nv_rs_pascal_cold_post_unverified, "pascal_cold_post_unverified", bool, "bool", param_ops_bool, false, 0o400, "Opt in to cold POST on unverified Pascal GP102-GP108 boards");
+scalar!(UVM_R620_FAULTS, nv_rs_uvm_r620_faults_param, "uvm_r620_faults", u32, "uint", param_ops_uint, 0, 0o444, "GA10x/AD10x GSP-RM replayable faults: 0 off, 2 cancel-only (requires uvm_kchan=1)");
 scalar!(UVM_KCHAN, nv_rs_uvm_kchan_enabled, "uvm_kchan", bool, "bool", param_ops_bool, false, 0o444, "Create the GA10x/AD10x UVM kernel channel under GSP-RM");

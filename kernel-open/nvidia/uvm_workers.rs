@@ -9,17 +9,11 @@ use core::{
 use kernel::{bindings, static_lock_class, task::Task, types::Opaque};
 
 use super::{RmapiGuard, UvmGuard};
+use kernel::sync::Mutex;
 
 unsafe extern "C" {
     fn nv_rs_uvm_node_cleanup();
     fn nv_rs_uvm_drain_cpu_dma_ht();
-    fn nv_rs_uvm_service_replayable_faults(
-        mapped: *mut u32,
-        replays: *mut u32,
-        cancelled_gpu_id: *mut u32,
-        cancelled_inst_ptr: *mut u64,
-        cancelled_va: *mut u64,
-    ) -> u32;
     fn nv_rs_rmapi_rc_recover_fault(
         gpu_id: u32,
         inst_ptr: u64,
@@ -140,35 +134,31 @@ unsafe extern "C" fn poll_faults(_: *mut bindings::work_struct) {
     // RMAPI may stop this worker while holding its lock. Neither lock can be
     // acquired in blocking mode here, and RMAPI always precedes UVM.
     if let Some(rmapi) = RmapiGuard::try_lock() {
-        let (mut raw, mut mapped, mut replays) = (0, 0, 0);
-        let mut fault = CancelledFault {
-            gpu: 0,
-            instance: 0,
-            address: 0,
+        let legacy = LEGACY.lock();
+        let batch = if let Some(_uvm) = UvmGuard::try_lock() {
+            // SAFETY: RMAPI and UVM are both held, in that order.
+            unsafe { crate::uvm_node::nv_rs_uvm_service_replayable_faults(*legacy) }
+        } else {
+            crate::uvm_node::FaultBatch::default()
         };
-        if let Some(_uvm) = UvmGuard::try_lock() {
-            // SAFETY: Both required locks are held and all outputs are writable.
-            raw = unsafe {
-                nv_rs_uvm_service_replayable_faults(
-                    &mut mapped,
-                    &mut replays,
-                    &mut fault.gpu,
-                    &mut fault.instance,
-                    &mut fault.address,
-                )
-            };
-        }
-        let recovery = (fault.instance != 0).then(|| fault.recover(&rmapi));
+        let recovered = batch.cancelled.and_then(|(gpu, instance, address)| {
+            let fault = CancelledFault { gpu, instance, address };
+            (instance != 0).then(|| {
+                let recovery = fault.recover(&rmapi);
+                (fault, recovery)
+            })
+        });
+        drop(legacy);
         drop(rmapi);
-        if raw != 0 {
+        if batch.raw != 0 {
             unsafe {
                 bindings::_printk(
                     c"\x016nvidia_rs: UVM replayable fault batch serviced: raw=%u mapped=%u replays=%u\n".as_ptr().cast(),
-                    raw, mapped, replays,
+                    batch.raw, batch.mapped, batch.replays,
                 )
             };
         }
-        if let Some(recovery) = recovery {
+        if let Some((fault, recovery)) = recovered {
             fault.log(recovery);
         }
     }
@@ -194,6 +184,10 @@ fn queue_fault_poll() {
 /// # Safety
 /// Called once during module initialization, before any use of the work items.
 pub(super) unsafe fn init() {
+    unsafe {
+        POLL_USERS.init();
+        LEGACY.init();
+    }
     #[cfg(not(nv_rs_edu_guest))]
     unsafe {
         let backing = Opaque::cast_into(&raw const BACKING_WORK);
@@ -245,18 +239,59 @@ pub(crate) extern "C" fn nv_rs_uvm_schedule_deferred_drain() {
     };
 }
 
-/// Begin polling for replayable faults.
-#[no_mangle]
-pub(crate) extern "C" fn nv_rs_uvm_fault_poll_start() {
-    POLLING.store(true, Ordering::Release);
-    queue_fault_poll();
+#[derive(Default)]
+struct PollUsers {
+    r620: u32,
+    closed: bool,
 }
 
-/// Disable polling and wait for the last invocation.
+kernel::sync::global_lock! {
+    unsafe(uninit) static POLL_USERS: Mutex<PollUsers> = PollUsers { r620: 0, closed: false };
+}
+
+// Worker passes only take LEGACY, never POLL_USERS. A legacy stop waits
+// through recovery even when another GPU keeps the worker running.
+kernel::sync::global_lock! {
+    unsafe(uninit) static LEGACY: Mutex<bool> = false;
+}
+
+fn update_polling(users: &PollUsers, legacy: bool) {
+    let active = !users.closed && (legacy || users.r620 != 0);
+    POLLING.store(active, Ordering::Release);
+    if active {
+        queue_fault_poll();
+    } else {
+        unsafe { bindings::cancel_delayed_work_sync(Opaque::cast_into(&raw const FAULT_WORK)) };
+    }
+}
+
+pub(crate) fn fault_poll_r620(on: bool) {
+    let mut users = POLL_USERS.lock();
+    users.r620 = if on { users.r620.saturating_add(1) } else { users.r620.saturating_sub(1) };
+    let legacy = *LEGACY.lock();
+    update_polling(&users, legacy);
+}
+
+fn legacy_polling(active: bool) {
+    let users = POLL_USERS.lock();
+    *LEGACY.lock() = active;
+    update_polling(&users, active);
+}
+
+#[no_mangle]
+pub(crate) extern "C" fn nv_rs_uvm_fault_poll_start() {
+    legacy_polling(true);
+}
+
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_uvm_fault_poll_stop() {
-    POLLING.store(false, Ordering::Release);
-    unsafe { bindings::cancel_delayed_work_sync(Opaque::cast_into(&raw const FAULT_WORK)) };
+    legacy_polling(false);
+}
+
+fn shutdown_polling() {
+    let mut users = POLL_USERS.lock();
+    users.closed = true;
+    update_polling(&users, false);
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -273,7 +308,7 @@ pub(crate) fn stop_backing_reclaim() {
 /// after PCI users are disconnected. No new fault polling may start.
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_uvm_node_exit() {
-    nv_rs_uvm_fault_poll_stop();
+    shutdown_polling();
     #[cfg(not(nv_rs_edu_guest))]
     stop_backing_reclaim();
     unsafe { super::unregister() };

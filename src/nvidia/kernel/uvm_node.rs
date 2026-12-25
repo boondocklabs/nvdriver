@@ -49,6 +49,9 @@ unsafe extern "C" {
         count: u32,
     ) -> i32;
     fn nv_rs_uvm_fault_poll_start();
+    #[cfg(not(nv_rs_unified))]
+    #[link_name = "nv_rs_uvm_fault_poll_r620"]
+    fn standalone_uvm_fault_poll_r620(on: bool);
     fn nv_rs_uvm_schedule_deferred_drain();
     fn nv_rs_uvm_write64_for_dev(
         dev_ptr: *mut c_void,
@@ -5193,60 +5196,51 @@ impl FaultPageMapper for ManagedFaultMapper {
     }
 }
 
-/// Services pending GV100 replayable MMU faults under `nv_rs_uvm_lock`.
-/// Returns the raw fault packet count serviced in this pass.
-///
+/// Called under RMAPI while registering or retiring a GSP replayable buffer.
+pub(crate) fn fault_poll_r620(on: bool) {
+    #[cfg(nv_rs_unified)]
+    crate::uvm_device_native::workers::fault_poll_r620(on);
+    #[cfg(not(nv_rs_unified))]
+    unsafe { standalone_uvm_fault_poll_r620(on) };
+}
+
+#[derive(Default)]
+pub(crate) struct FaultBatch {
+    pub raw: u32,
+    pub mapped: u32,
+    pub replays: u32,
+    pub cancelled: Option<(u32, u64, u64)>,
+}
+
 /// # Safety
-/// Caller holds `nv_rs_uvm_lock`; `pages_mapped_out` and `replays_out` are optional writable pointers.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
-    pages_mapped_out: *mut u32,
-    replays_out: *mut u32,
-    cancelled_gpu_id_out: *mut u32,
-    cancelled_inst_ptr_out: *mut u64,
-    cancelled_va_out: *mut u64,
-) -> u32 {
-    unsafe {
-        if !cancelled_gpu_id_out.is_null() {
-            ptr::write(cancelled_gpu_id_out, 0);
-        }
-        if !cancelled_inst_ptr_out.is_null() {
-            ptr::write(cancelled_inst_ptr_out, 0);
-        }
-        if !cancelled_va_out.is_null() {
-            ptr::write(cancelled_va_out, 0);
-        }
+/// The worker holds RMAPI followed by UVM throughout this pass.
+#[inline(never)]
+pub(crate) unsafe fn nv_rs_uvm_service_replayable_faults(legacy: bool) -> FaultBatch {
+    let mut batch = FaultBatch::default();
+    if legacy {
         let mut mapper = ManagedFaultMapper { faulting_gpu_id: 0 };
-        let serviced = with_rmapi_lock(|| rmapi_node::service_replayable_faults(&mut mapper));
-        if let Some((summary, cancelled_gpu_id)) = serviced {
-            if !pages_mapped_out.is_null() {
-                ptr::write(pages_mapped_out, summary.pages_mapped);
-            }
-            if !replays_out.is_null() {
-                ptr::write(
-                    replays_out,
-                    u32::from(
-                        summary.replay_issued
-                            != nv_rs_core::uvm::replayable_faults::ReplayType::None,
-                    ),
-                );
-            }
-            if let Some(fatal) = summary.first_cancelled {
-                if !cancelled_gpu_id_out.is_null() {
-                    ptr::write(cancelled_gpu_id_out, cancelled_gpu_id);
-                }
-                if !cancelled_inst_ptr_out.is_null() {
-                    ptr::write(cancelled_inst_ptr_out, fatal.inst_ptr);
-                }
-                if !cancelled_va_out.is_null() {
-                    ptr::write(cancelled_va_out, fatal.page_va);
-                }
-            }
-            summary.raw_fetched
-        } else {
-            0
+        if let Some((summary, gpu)) = unsafe {
+            with_rmapi_lock(|| rmapi_node::service_replayable_faults(&mut mapper))
+        } {
+            batch.raw = summary.raw_fetched;
+            batch.mapped = summary.pages_mapped;
+            batch.replays = u32::from(summary.replay_issued
+                != nv_rs_core::uvm::replayable_faults::ReplayType::None);
+            batch.cancelled = summary.first_cancelled.map(|f| (gpu, f.inst_ptr, f.page_va));
         }
     }
+    batch.raw = batch.raw.saturating_add(unsafe { with_rmapi_lock(r620_poll) });
+    batch
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn r620_poll() -> u32 {
+    crate::uvm_r620::poll_all()
+}
+
+#[cfg(nv_rs_edu_guest)]
+fn r620_poll() -> u32 {
+    0
 }
 
 #[unsafe(no_mangle)]

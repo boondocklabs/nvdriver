@@ -62,7 +62,8 @@ unsafe extern "C" {
     );
     fn nv_rs_ga10x_xid(line: *const u8, len: u32);
     #[cfg(not(nv_rs_unified))]
-    fn nv_rs_ga10x_bug_check(pci: *mut c_void, code: u32, text: *const u8, len: u32);
+    #[link_name = "nv_rs_ga10x_bug_check"]
+    fn standalone_ga10x_bug_check(pci: *mut c_void, code: u32, text: *const u8, len: u32);
     fn nv_rs_ga10x_cfg_read32(pci: *mut c_void, offset: u32, value: *mut u32) -> i32;
     fn nv_rs_ga10x_cfg_write32(pci: *mut c_void, offset: u32, value: u32) -> i32;
     #[cfg(not(nv_rs_unified))]
@@ -2849,7 +2850,7 @@ impl Ga10xGsp {
                 panic!("GSP-RM bugcheck {code:#x}: {why}");
                 // The standalone test adapter reads the static reason during this call.
                 #[cfg(not(nv_rs_unified))]
-                unsafe { nv_rs_ga10x_bug_check(self.pci, code, why.as_ptr(), why.len() as u32) };
+                unsafe { standalone_ga10x_bug_check(self.pci, code, why.as_ptr(), why.len() as u32) };
             }
             Event::RecoveryAction { kind, value } => self.recovery_action(abi, kind, value),
             Event::FecsError { gr_idx, error_type } => {

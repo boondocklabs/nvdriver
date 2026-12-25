@@ -998,7 +998,7 @@ mod tests {
         let ioctl = body(node, "pub unsafe extern \"C\" fn nv_rs_uvm_file_ioctl(");
         let faults = body(
             node,
-            "pub unsafe extern \"C\" fn nv_rs_uvm_service_replayable_faults(",
+            "pub(crate) unsafe fn nv_rs_uvm_service_replayable_faults(",
         );
         let mmap = body(node, "pub unsafe extern \"C\" fn nv_rs_uvm_file_mmap(");
         for (name, entry) in [
