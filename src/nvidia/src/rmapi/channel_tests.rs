@@ -27,6 +27,7 @@ use super::status;
 use super::system::Gpu;
 use super::vaspace::{self, VaSpace};
 use crate::fifo::{self, RamfcParameters, RamfcServices, RunlistChannel};
+use crate::gpu::sm_errors::SmError;
 use crate::mmu::ramin::Aperture;
 use nv_rs_abi::{CardInfo, NvStatus, PciInfo};
 extern crate std;
@@ -70,6 +71,12 @@ pub(super) struct RecordingEngine {
     ce2_runlist: Option<u32>,
     unavailable_userd_block: Option<u32>,
     pinned_userd_block_owner: Option<(u32, u64)>,
+    /// SM errors that the interrupt found, with their instance block.
+    pub sm_errors: Vec<(u64, SmError)>,
+    /// The SMs whose error the recovery could not keep.
+    pub lost_sm_errors: Vec<u32>,
+    /// The instance blocks of the channels so far.
+    pub sm_error_starts: Vec<u64>,
     instances: u64,
     /// Method buffers the core handed back for reuse.
     pub reused: Vec<u64>,
@@ -106,6 +113,9 @@ impl Default for RecordingEngine {
             unavailable_userd_block: None,
             reused: Vec::new(),
             pinned_userd_block_owner: None,
+            sm_errors: Vec::new(),
+            lost_sm_errors: Vec::new(),
+            sm_error_starts: Vec::new(),
             instances: 0,
         }
     }
@@ -127,6 +137,24 @@ impl RecordingEngine {
 }
 
 impl Engine for RecordingEngine {
+    fn start_sm_errors(&mut self, _: u32, at: u64) -> u64 {
+        self.sm_error_starts.push(at);
+        self.sm_error_starts.len() as u64
+    }
+    fn take_sm_errors(
+        &mut self,
+        _: u32,
+        at: u64,
+        since: u64,
+        each: &mut dyn FnMut(SmError) -> bool,
+    ) {
+        assert_eq!(self.sm_error_starts[since as usize - 1], at);
+        for (_, error) in self.sm_errors.extract_if(.., |error| error.0 == at) {
+            if !each(error) {
+                self.lost_sm_errors.push(error.sm);
+            }
+        }
+    }
     fn present(&self, _: u32) -> bool {
         self.present
     }
@@ -8157,4 +8185,67 @@ fn pascal_userd_block_availability_uses_caller_file_owner() {
         .map(|c| c.id)
         .collect();
     assert_eq!(ids, vec![0, 1]);
+}
+
+#[test]
+fn recovery_keeps_sm_errors_separate_for_clients_reusing_group_handles() {
+    let mut world = World::bare();
+    let clients = [world.client, world.root(0x2000)];
+    let [first, other] = clients.map(|client| {
+        world.client = client;
+        world.populate(client);
+        world.compute_group(TSG, SHARE);
+        let params = ChannelParams::workload(0, 0, SHARE);
+        assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+        world.node.classes.channels.channel(client, CH0).unwrap()
+    });
+    let one = first.instance.address;
+    let two = other.instance.address;
+    world.engine.sm_errors = vec![
+        (one, SmError::new(5, 6, [0xf; 12])),
+        (two, SmError::new(4, 6, [0xe; 12])),
+    ];
+    let channels = &mut world.node.classes.channels;
+    assert!(channels
+        .rc_recover_by_instance(&mut world.engine, &mut world.os, first.gpu, one, 31, 1)
+        .is_some());
+    assert_eq!(channels.sm_errors((clients[1], TSG)).count(), 0);
+    channels.keep_sm_errors(&mut world.engine, other.gpu, two);
+    for (client, warp) in [(clients[0], 0xf), (clients[1], 0xe)] {
+        let errors: Vec<_> = channels
+            .sm_errors((client, TSG))
+            .map(|(sm, words)| (sm, words[1]))
+            .collect();
+        assert_eq!(errors, [(6, warp)]);
+    }
+}
+
+#[test]
+fn recovery_merges_sibling_sm_errors_and_reports_storage_failure() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    for (channel, offset) in [(CH0, 0), (CH1, 1)] {
+        let params = ChannelParams::workload(offset, 0, SHARE);
+        assert_eq!(world.channel(TSG, channel, &params).0, 0);
+    }
+    let table = &mut world.node.classes.channels;
+    let [first, second] = [CH0, CH1].map(|handle| table.channel(world.client, handle).unwrap());
+    let group = (world.client, TSG);
+    let one = first.instance.address;
+    let two = second.instance.address;
+    world.engine.sm_errors = vec![
+        (one, SmError::new(5, 6, [0xf; 12])),
+        (two, SmError::new(4, 6, [0xe; 12])),
+    ];
+    table.keep_sm_errors(&mut world.engine, first.gpu, one);
+    assert_eq!(table.sm_errors(group).next().unwrap().1[1], 0xe);
+    world.engine.sm_errors = vec![(two, SmError::new(3, 6, [0xd; 12]))];
+    table.keep_sm_errors(&mut world.engine, first.gpu, one);
+    assert_eq!(table.sm_errors(group).next().unwrap().1[1], 0xd);
+    world.engine.sm_errors = vec![(one, SmError::new(6, 7, [0x10; 12]))];
+    super::slab::fail::set(Some("SmErrorState"));
+    table.keep_sm_errors(&mut world.engine, first.gpu, one);
+    super::slab::fail::set(None);
+    assert_eq!(world.engine.lost_sm_errors, [7]);
+    assert_eq!(table.sm_errors(group).count(), 1);
 }
