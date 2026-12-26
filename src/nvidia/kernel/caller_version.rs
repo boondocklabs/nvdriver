@@ -30,9 +30,7 @@ impl CallerVersion {
             self.len = 0;
             return false;
         }
-        for (dst, &src) in self.bytes.iter_mut().zip(release) {
-            *dst = src;
-        }
+        nv_rs_core::le::idx::copy(&mut self.bytes, release);
         self.len = release.len();
         true
     }
