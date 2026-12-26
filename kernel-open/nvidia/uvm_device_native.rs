@@ -21,12 +21,9 @@ use kernel::{
 #[path = "uvm_workers.rs"]
 pub(crate) mod workers;
 
-#[repr(C)]
-struct ExternalMapDiagnostic {
-    stage: *const kernel::ffi::c_char,
-    gpu_minor: i32,
-    mapped_bytes: u64,
-}
+use crate::uvm_node::ExternalMapDiagnostic;
+use crate::nv_rs_core::uvm::status;
+use crate::nv_rs_abi::NvStatus;
 
 const INITIALIZE: u32 = 0x30000001;
 const MM_INITIALIZE: u32 = 0x4b;
@@ -135,17 +132,6 @@ unsafe extern "C" {
     fn nv_rs_uvm_file_release(state: *mut c_void);
     fn nv_rs_uvm_route_size(command: u32, size: *mut usize) -> i32;
     fn nv_rs_uvm_route_status_offset(command: u32, offset: *mut usize) -> i32;
-    fn nv_rs_uvm_file_ioctl(
-        state: *mut c_void,
-        command: u32,
-        block: *mut u8,
-        size: usize,
-        mm_same: bool,
-        mm_other: *mut c_void,
-        mm_live: bool,
-        diagnostic: *mut ExternalMapDiagnostic,
-        rm_lock_held: bool,
-    ) -> i32;
     fn nv_rs_rmapi_node_lock();
     fn nv_rs_rmapi_node_trylock() -> i32;
     fn nv_rs_rmapi_node_unlock();
@@ -474,6 +460,8 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
         FileRef(ptr::null_mut())
     };
 
+    let mut deferred = None;
+    let mut migration_mm = None;
     let mut mm_user;
     let result = {
         let _guards = match with_node(true) {
@@ -498,17 +486,20 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
                 mm_user = (*other_handle).mm.as_deref().and_then(Mm::mmget_not_zero);
                 (*other_handle).state.0
             };
-            let rc = nv_rs_uvm_file_ioctl(
+            let rc = crate::uvm_node::file_ioctl(
                 state,
                 command,
-                data.cast(),
-                size,
+                core::slice::from_raw_parts_mut(data.cast::<u8>(), size),
                 mm_same,
                 mm_other.cast(),
                 mm_user.is_some(),
-                (&mut diagnostic as *mut ExternalMapDiagnostic).cast(),
+                &mut diagnostic,
+                &mut deferred,
                 true,
             );
+            if deferred.is_some() {
+                migration_mm = (*handle).mm.as_deref().and_then(Mm::mmget_not_zero);
+            }
             if command == MM_INITIALIZE && !was_mm && file_is_mm(state) {
                 if let Some(mm) = mm_user.take() {
                     let file = core::mem::replace(&mut target, FileRef(ptr::null_mut()));
@@ -525,6 +516,30 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
     };
     drop(mm_user);
     drop(target);
+    if let Some(work) = deferred {
+        use crate::nv_rs_core::uvm::ioctl as routes;
+        let Some(route) = routes::route_of(routes::UVM_MIGRATE) else {
+            return -(bindings::EINVAL as c_long);
+        };
+        if command != route.command || size != route.size {
+            return -(bindings::EINVAL as c_long);
+        }
+        let status = match migration_mm.as_deref() {
+            Some(mm) => populate_pageable(mm, work.request.base, work.request.length),
+            None => status::INVALID_ADDRESS,
+        };
+        drop(migration_mm);
+        let status = if status == status::OK && work.request.semaphore.is_some() {
+            let _guard = UvmGuard::lock();
+            // SAFETY: The ioctl pins this file, and the lock protects the semaphore table.
+            unsafe { work.complete() }
+        } else {
+            status
+        };
+        // SAFETY: The initialized ioctl buffer is exclusively ours until copy-out.
+        let block = unsafe { core::slice::from_raw_parts_mut(data.cast::<u8>(), size) };
+        routes::put32(block, route.status, status.0);
+    }
     // User accesses must run outside both driver locks.
     let result = if result == 0 {
         unsafe { crate::uvm_node::nv_rs_uvm_file_tools_copy((*handle).state.0.cast(), command, data.cast(), size) }
@@ -538,6 +553,141 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
         return -(bindings::EFAULT as c_long);
     }
     result as c_long
+}
+
+/// Populate ordinary pageable memory with no driver locks held. Until device-private
+/// migration is available, a GPU destination also uses CPU-backed memory.
+#[inline(never)]
+fn populate_pageable(mm: &MmWithUser, base: u64, length: u64) -> NvStatus {
+    use kernel::page::PAGE_SIZE;
+    let (Ok(start), Some(end)) = (
+        usize::try_from(base),
+        base.checked_add(length)
+            .and_then(|v| usize::try_from(v).ok()),
+    ) else {
+        return status::INVALID_ADDRESS;
+    };
+    if start >= end || (start | end) & (PAGE_SIZE - 1) != 0 {
+        return status::INVALID_ADDRESS;
+    }
+    let guard = mm.mmap_read_lock();
+    // Check coverage before faulting the first page. A later hole must have no side effects.
+    for populate in [false, true] {
+        let mut addr = start;
+        while addr < end {
+            let Some(vma) = guard.vma_lookup(addr) else {
+                return status::INVALID_ADDRESS;
+            };
+            let stop = end.min(vma.end());
+            if populate {
+                let flags = vma.flags();
+                // SAFETY: The mmap guard stabilizes the VMA and its backing file.
+                let file = unsafe { (*vma.as_ptr()).vm_file };
+                if flags & bindings::VM_READ == 0
+                    || (!file.is_null() && unsafe { (*file).f_op == &raw const FOPS })
+                {
+                    return status::INVALID_ADDRESS;
+                }
+                #[cfg(CONFIG_USERFAULTFD)]
+                // SAFETY: Changes to the userfaultfd context require the mmap write lock.
+                if !unsafe { (*vma.as_ptr()).vm_userfaultfd_ctx.ctx }.is_null() {
+                    return status::INVALID_ADDRESS;
+                }
+                let result = populate_vma(vma, addr, stop);
+                if result != status::OK {
+                    return result;
+                }
+            }
+            addr = stop;
+        }
+    }
+    status::OK
+}
+
+#[inline(never)]
+fn populate_vma(vma: &kernel::mm::virt::VmaRef, start: usize, end: usize) -> NvStatus {
+    use kernel::{bindings as b, page::PAGE_SIZE};
+    let special = vma.flags() & (b::VM_IO | b::VM_PFNMAP) != 0;
+    let write = special || vma.flags() & b::VM_WRITE != 0;
+    let flags = b::fault_flag_FAULT_FLAG_REMOTE
+        | if write {
+            b::fault_flag_FAULT_FLAG_WRITE
+        } else {
+            0
+        };
+    for _ in 0..2 {
+        for addr in (start..end).step_by(PAGE_SIZE) {
+            // SAFETY: The VMA covers the address under mmap_read_lock. No ALLOW_RETRY,
+            // so the fault handler cannot drop our lock. This is a remote, non-trap fault.
+            let result =
+                unsafe { b::handle_mm_fault(vma.as_ptr(), addr as _, flags, ptr::null_mut()) };
+            if result & b::vm_fault_reason_VM_FAULT_OOM != 0 {
+                return status::NO_MEMORY;
+            }
+            if result
+                & (b::vm_fault_reason_VM_FAULT_SIGBUS
+                    | b::vm_fault_reason_VM_FAULT_SIGSEGV
+                    | b::vm_fault_reason_VM_FAULT_HWPOISON
+                    | b::vm_fault_reason_VM_FAULT_HWPOISON_LARGE
+                    | b::vm_fault_reason_VM_FAULT_FALLBACK
+                    | b::vm_fault_reason_VM_FAULT_RETRY)
+                != 0
+            {
+                return status::INVALID_ADDRESS;
+            }
+            if (addr - start) / PAGE_SIZE % 256 == 255 {
+                crate::uvm_memory_native::reschedule();
+            }
+        }
+    }
+    if special {
+        return status::OK;
+    }
+    let mut pages = [ptr::null_mut(); 16];
+    let mut addr = start;
+    while addr < end {
+        let count = pages.len().min((end - addr) / PAGE_SIZE);
+        // SAFETY: The mmap guard covers the batch. Null locked keeps the lock with us.
+        // GUP initializes one slot for each page reference it returns.
+        let got = unsafe {
+            b::get_user_pages_remote(
+                vma.mm().as_raw(),
+                addr as _,
+                count as _,
+                if write { b::FOLL_WRITE } else { 0 },
+                pages.as_mut_ptr(),
+                ptr::null_mut(),
+            )
+        };
+        if got < 0 {
+            return match -got as u32 {
+                b::ENOMEM => status::NO_MEMORY,
+                b::EACCES => status::INVALID_ACCESS_TYPE,
+                b::EAGAIN | b::EBUSY | b::EINTR => status::BUSY_RETRY,
+                b::EINVAL | b::E2BIG => status::INVALID_ARGUMENT,
+                _ => status::INVALID_ADDRESS,
+            };
+        }
+        if got > 0 {
+            // SAFETY: Release exactly the initialized prefix, including short batches.
+            unsafe {
+                b::release_pages(
+                    b::release_pages_arg {
+                        pages: pages.as_mut_ptr(),
+                    },
+                    got as i32,
+                )
+            };
+        }
+        if got as usize != count {
+            return status::NO_MEMORY;
+        }
+        addr += count * PAGE_SIZE;
+        if (addr - start) / PAGE_SIZE % 256 == 0 {
+            crate::uvm_memory_native::reschedule();
+        }
+    }
+    status::OK
 }
 
 unsafe fn log_ioctl(

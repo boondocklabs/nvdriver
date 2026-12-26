@@ -33,6 +33,7 @@ const UUID_C: [u8; 16] = [0xc3; 16];
 /// on request.
 #[derive(Default)]
 struct Mock {
+    migration: Option<PageableMigration>,
     log: Vec<String>,
     fail: Option<(&'static str, NvStatus)>,
     /// The operation that gives `Err(Unavailable)` instead of running.
@@ -726,7 +727,9 @@ impl Backend for Mock {
         }
         Ok(status::OK)
     }
-    fn defer_pageable_migrate(&mut self, to_gpu: bool) {
+    fn defer_pageable_migrate(&mut self, request: PageableMigration) {
+        self.migration = Some(request);
+        let to_gpu = matches!(request.destination, ProcessorId::Gpu(_));
         self.log.push(format!("defer_pageable_migrate {to_gpu}"));
     }
     fn semaphore_pool_release(&mut self, addr: u64, payload: u32) -> Result<NvStatus, Unavailable> {
@@ -1419,6 +1422,48 @@ fn a_pageable_migrate_needs_the_mm_pageable_access_and_no_range() {
         0
     );
     assert_eq!(mock.taken(), ["defer_pageable_migrate false"]);
+    assert_eq!(
+        mock.migration.take(),
+        Some(PageableMigration {
+            base: OUT,
+            length: 0x20_0000,
+            destination: ProcessorId::Cpu,
+            semaphore: None,
+        })
+    );
+    // Capture the async payload before leaving the ioctl and never signal it inline.
+    let route = ioctl::route_of(ioctl::UVM_ALLOC_SEMAPHORE_POOL).unwrap();
+    let mut pool = vec![0; route.size];
+    put64(&mut pool, 0, 0x800_0000);
+    put64(&mut pool, 8, 0x1000);
+    assert_eq!(
+        target.ioctl(
+            &MM_ENV,
+            &mut mock,
+            route.command,
+            &mut pool,
+            false,
+            None,
+            None,
+            false
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&pool, route.status), 0);
+    mock.taken();
+    put32(&mut mig, 32, 1);
+    put64(&mut mig, 40, 0x800_0004);
+    put32(&mut mig, 48, 0xface);
+    assert_eq!(
+        pageable_migrate(&mut target, &mut mock, &MM_ENV, &mut mig),
+        0
+    );
+    assert_eq!(mock.taken(), ["defer_pageable_migrate false"]);
+    assert_eq!(
+        mock.migration.take().unwrap().semaphore,
+        Some((0x800_0004, 0xface))
+    );
+    mig[32..52].fill(0);
     // without pageable access (the 580 environment)
     assert_eq!(
         pageable_migrate(&mut target, &mut mock, &ENV, &mut mig),
@@ -8325,6 +8370,10 @@ mod policy_tests {
     }
 
     impl Backend for PolicySpy {
+        fn defer_pageable_migrate(&mut self, _: PageableMigration) {
+            panic!("policy-only backend has no pageable memory")
+        }
+
         fn table<T: 'static>(
             &mut self,
             len: usize,

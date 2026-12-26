@@ -995,7 +995,7 @@ mod tests {
         assert!(set.contains("set_vaspace_page_directory_full(client,handle,Some(tree.root_phys),512,!tree.root_vid(),)")
             || set.contains("set_vaspace_page_directory_full(client,handle,Some(tree.root_phys),512,!tree.root_vid())"));
         assert!(body(node, "    fn write64(").contains("if page.vid"));
-        let ioctl = body(node, "pub unsafe extern \"C\" fn nv_rs_uvm_file_ioctl(");
+        let ioctl = body(node, "pub(crate) unsafe fn file_ioctl(");
         let faults = body(
             node,
             "pub(crate) unsafe fn nv_rs_uvm_service_replayable_faults(",

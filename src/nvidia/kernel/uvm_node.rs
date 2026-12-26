@@ -17,6 +17,7 @@ use nv_rs_core::uvm::pde0_split::{self, Pde0Entry, Split2m, Unmap4k, Write2m, Wr
 use nv_rs_core::uvm::range_cursor::RangeCursor;
 use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPageMapper};
 use nv_rs_core::uvm::status;
+use nv_rs_core::uvm::va_space::PageableMigration;
 use nv_rs_core::uvm::va_space::{
     Backend, ChannelInfo, ChannelResource, ChannelStop, Environment, ExternalHostMapFailure,
     GpuProperties, HmmSupport, KernelFile, ManagedUnmapReason, ModuleConfig, Protection, QuarantineOutcome,
@@ -67,7 +68,6 @@ unsafe extern "C" {
         offset: u32,
         val: u64,
     );
-    fn nv_rs_uvm_write32(cpu_ptr: *mut c_void, offset: u32, val: u32);
     fn nv_rs_uvm_insert_page(vma: *mut c_void, addr: u64, cpu_ptr: *mut c_void) -> i32;
     fn nv_rs_uvm_alloc_insert_pages(
         vma: *mut c_void,
@@ -4274,6 +4274,9 @@ struct SemPool {
     base: u64,
     tree_refs: usize,
     pages: KernelVec<*mut c_void>,
+    /// Which allocation this is ([`SemaphorePoolTable::alloc`]): never the same for two allocations, even of the same
+    /// owner at the same base, so a release deferred past the locks finds the pool it was checked against or none.
+    serial: u64,
 }
 
 impl SemPool {
@@ -4283,6 +4286,7 @@ impl SemPool {
             base: 0,
             tree_refs: 0,
             pages: KernelVec::new(),
+            serial: 0,
         }
     }
 
@@ -4303,13 +4307,30 @@ impl SemPool {
 
 struct SemaphorePoolTable {
     pools: KernelVec<SemPool>,
+    /// The serial of the last allocation (0: none yet).
+    serial: u64,
 }
 
 impl SemaphorePoolTable {
     const fn new() -> Self {
         Self {
             pools: KernelVec::new(),
+            serial: 0,
         }
+    }
+
+    /// The semaphore at `addr` in one of `owner`'s pools: its pool's serial, the CPU page and the offset in it.
+    fn semaphore(&self, owner: usize, addr: u64) -> Option<(u64, *mut c_void, u32)> {
+        self.pools
+            .iter()
+            .filter(|pool| pool.owner == owner)
+            .find_map(|pool| {
+                let offset = addr.checked_sub(pool.base)?;
+                let page_offset = (offset % PAGE_4K) as u32;
+                let &cpu = pool.pages.as_slice().get((offset / PAGE_4K) as usize)?;
+                (page_offset.is_multiple_of(4) && page_offset <= PAGE_4K as u32 - 4)
+                    .then_some((pool.serial, cpu, page_offset))
+            })
     }
 
     fn find_pool(&self, owner: usize, base: u64) -> Option<usize> {
@@ -4346,6 +4367,9 @@ impl SemaphorePoolTable {
         }
         pool.owner = owner;
         pool.base = base;
+        // a u64 count of allocations does not wrap; 0 stays "no pool"
+        self.serial = self.serial.wrapping_add(1).max(1);
+        pool.serial = self.serial;
         status::OK
     }
 
@@ -4394,6 +4418,30 @@ fn invalidate_semaphore_tlb(gpu_id: u32, root_phys: u64) -> Result<(), NvStatus>
     unsafe { rmapi_node::flush_gpu_tlb_checked(gpu_id, root_phys) }
 }
 
+
+/// `payload` written to the semaphore at `addr` in one of `owner`'s pools, if that pool is the allocation `serial`
+/// names (any pool without one). `NV_ERR_INVALID_ADDRESS` otherwise.
+fn release_semaphore(
+    table: &SemaphorePoolTable,
+    owner: usize,
+    addr: u64,
+    payload: u32,
+    serial: Option<u64>,
+) -> NvStatus {
+    match table.semaphore(owner, addr) {
+        Some((pool, cpu, offset)) if serial.is_none_or(|s| s == pool) => {
+            // SAFETY: `cpu` is a live page of one of `owner`'s pools, which the caller's `nv_rs_uvm_lock` keeps
+            // allocated, and `offset + 4` lies within it (`SemaphorePoolTable::semaphore`).
+            // Pages are aligned, and lookup rejects misaligned offsets. Publish prior writes
+            // before the single semaphore store observed by the GPU.
+            let word = unsafe { cpu.cast::<u8>().add(offset as usize).cast::<u32>() };
+            unsafe { core::sync::atomic::AtomicU32::from_ptr(word) }
+                .store(payload, core::sync::atomic::Ordering::Release);
+            status::OK
+        }
+        _ => status::INVALID_ADDRESS,
+    }
+}
 static mut SEM_POOLS: SemaphorePoolTable = SemaphorePoolTable::new();
 static mut CURRENT_MMAP_VMA: *mut c_void = ptr::null_mut();
 static mut CURRENT_UVM_FILE: usize = 0;
@@ -4592,13 +4640,30 @@ fn valid(file: *mut UvmFile) -> bool {
     !file.is_null() && (file as usize).is_multiple_of(mem::align_of::<UvmFile>())
 }
 
-/// Per-ioctl output shared with the C logging adapter. Stage is a static C string.
-#[repr(C)]
+/// Per-ioctl diagnostic for the Linux logging adapter.
 #[derive(Default)]
-pub struct ExternalMapDiagnostic {
-    stage: *const c_char,
-    gpu_minor: i32,
-    mapped_bytes: u64,
+pub(crate) struct ExternalMapDiagnostic {
+    pub(crate) stage: *const c_char,
+    pub(crate) gpu_minor: i32,
+    pub(crate) mapped_bytes: u64,
+}
+
+/// A validated request and the identity of its semaphore allocation before the locks drop.
+pub(crate) struct DeferredMigration {
+    pub(crate) request: PageableMigration,
+    owner: usize,
+    serial: u64,
+}
+
+impl DeferredMigration {
+    /// # Safety
+    /// The issuing file remains open and the caller holds the UVM lock.
+    pub(crate) unsafe fn complete(self) -> NvStatus {
+        let Some((addr, payload)) = self.request.semaphore else { return status::OK };
+        // SAFETY: The UVM lock keeps the allocation table stable through the write.
+        let table = unsafe { &*ptr::addr_of!(SEM_POOLS) };
+        release_semaphore(table, self.owner, addr, payload, Some(self.serial))
+    }
 }
 
 /// Ownership and backing bounds for one external allocation. `map_external` and the
@@ -4630,6 +4695,7 @@ fn external_object_bounds(
 /// and the RM API node.
 #[derive(Default)]
 struct KernelUvmBackend {
+    pageable_migrate: Option<PageableMigration>,
     last_map_cached_sysmem: bool,
     diagnostic: ExternalMapDiagnostic,
     releasing_file: bool,
@@ -5945,23 +6011,14 @@ impl Backend for KernelUvmBackend {
         Ok(close_eager_range(owner, start, end))
     }
 
+    fn defer_pageable_migrate(&mut self, request: PageableMigration) {
+        self.pageable_migrate = Some(request);
+    }
+
     fn semaphore_pool_release(&mut self, addr: u64, payload: u32) -> Result<NvStatus, Unavailable> {
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
         let table = unsafe { &*ptr::addr_of!(SEM_POOLS) };
-        for pool in table.pools.iter().filter(|pool| pool.owner == owner) {
-            let Some(offset) = addr.checked_sub(pool.base) else {
-                continue;
-            };
-            let page_offset = (offset % PAGE_4K) as u32;
-            if page_offset > PAGE_4K as u32 - 4 {
-                continue;
-            }
-            if let Some(&cpu) = pool.pages.as_slice().get((offset / PAGE_4K) as usize) {
-                unsafe { nv_rs_uvm_write32(cpu, page_offset, payload) };
-                return Ok(status::OK);
-            }
-        }
-        Ok(status::INVALID_ADDRESS)
+        Ok(release_semaphore(table, owner, addr, payload, None))
     }
 
     #[inline(never)]
@@ -7371,30 +7428,24 @@ pub unsafe extern "C" fn nv_rs_uvm_route_size(command: u32, size: *mut usize) ->
 /// mm `UVM_INITIALIZE` grabbed for `mm_other`'s VA space.
 ///
 /// # Safety
-/// `file` was initialized; `block` holds `length` bytes; `mm_other` is either null or
-/// another initialized `UvmFile` distinct from `file`. `diagnostic` is writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
+/// Both driver locks are held. `file` is initialized and `mm_other` is either null
+/// or another initialized UVM file distinct from `file`.
+pub(crate) unsafe fn file_ioctl(
     file: *mut UvmFile,
     command: u32,
-    block: *mut u8,
-    length: usize,
+    block: &mut [u8],
     mm_same: bool,
     mm_other: *mut UvmFile,
     mm_live: bool,
-    diagnostic: *mut ExternalMapDiagnostic,
+    diagnostic: &mut ExternalMapDiagnostic,
+    deferred: &mut Option<DeferredMigration>,
     rm_lock_held: bool,
 ) -> i32 {
     unsafe {
-        if !valid(file) || (block.is_null() && length != 0) {
+        if !valid(file) {
             return EINVAL;
         }
         drain_deferred_tlb_and_frees(rm_lock_held);
-        let slice = if length == 0 {
-            &mut []
-        } else {
-            slice::from_raw_parts_mut(block, length)
-        };
         let other = if !mm_other.is_null() && valid(mm_other) && mm_other != file {
             Some(&mut *mm_other)
         } else {
@@ -7409,7 +7460,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
                 &env,
                 &mut backend,
                 command,
-                slice,
+                block,
                 mm_same,
                 other,
                 target_environment.as_ref(),
@@ -7419,7 +7470,14 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
                 Err(_) => EOPNOTSUPP,
             }
         });
-        ptr::write(diagnostic, backend.diagnostic);
+        *diagnostic = backend.diagnostic;
+        *deferred = backend.pageable_migrate.filter(|_| rc == 0).map(|request| {
+            let owner = file as usize;
+            let table = &*ptr::addr_of!(SEM_POOLS);
+            let serial = request.semaphore.and_then(|(addr, _)| table.semaphore(owner, addr))
+                .map_or(0, |(serial, _, _)| serial);
+            DeferredMigration { request, owner, serial }
+        });
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
         rc
     }
@@ -7503,7 +7561,7 @@ fn managed_tools_access(
 }
 
 /// Completes `UVM_TOOLS_READ/WRITE_PROCESS_MEMORY` and `UVM_TOOLS_GET_PROCESSOR_UUID_TABLE(_V2)`
-/// after [`nv_rs_uvm_file_ioctl`] has run them (`uvm::tools::finish`), with a staging buffer of
+/// after [`file_ioctl`] has run them (`uvm::tools::finish`), with a staging buffer of
 /// [`tools::STAGE_BYTES`]; does nothing for any other command. Returns 0, or -EINVAL for a bad
 /// argument.
 ///
@@ -8596,6 +8654,50 @@ mod tests {
             .fold(root, |parent, slot| tree.find_child(parent, slot).unwrap());
         let page = tree.pages.as_slice()[pt];
         unsafe { *page.cpu.cast::<u64>().add(usize::from(ip)) }
+    }
+
+    /// A pageable `UVM_MIGRATE` releases its semaphore after the locks it checked the pool under: a pool freed and
+    /// allocated again at the same base by the same file is another allocation, and the release refuses it.
+    #[test]
+    fn a_deferred_semaphore_release_signals_only_the_pool_it_checked() {
+        const OWNER: usize = 1;
+        let base = 0x7000_0000;
+        let sema = base + PAGE_4K + 8;
+        let mut pools = SemaphorePoolTable::new();
+        assert_eq!(pools.alloc(OWNER, base, 2 * PAGE_4K), status::OK);
+        let (checked, _, _) = pools.semaphore(OWNER, sema).unwrap();
+        assert_ne!(checked, 0);
+        assert!(pools.semaphore(OWNER + 1, sema).is_none());
+        assert!(pools.semaphore(OWNER, base + 2 * PAGE_4K).is_none());
+        assert!(pools.semaphore(OWNER, base + PAGE_4K - 2).is_none());
+        assert!(pools.semaphore(OWNER, sema + 1).is_none());
+        assert_eq!(release_semaphore(&pools, OWNER, sema, 7, Some(checked)), status::OK);
+        let word = |pools: &SemaphorePoolTable| {
+            let (_, cpu, offset) = pools.semaphore(OWNER, sema).unwrap();
+            unsafe { *cpu.cast::<u8>().add(offset as usize).cast::<u32>() }
+        };
+        assert_eq!(word(&pools), 7);
+        let index = pools.find_pool(OWNER, base).unwrap();
+        assert_eq!(pools.release_pool(index, &mut [], |_, _| Ok(())), Ok(()));
+        assert_eq!(
+            release_semaphore(&pools, OWNER, sema, 8, Some(checked)),
+            status::INVALID_ADDRESS
+        );
+        assert_eq!(pools.alloc(OWNER, base, 2 * PAGE_4K), status::OK);
+        let (replacement, _, _) = pools.semaphore(OWNER, sema).unwrap();
+        assert_ne!(replacement, checked);
+        let before = word(&pools);
+        assert_eq!(
+            release_semaphore(&pools, OWNER, sema, 9, Some(checked)),
+            status::INVALID_ADDRESS
+        );
+        assert_eq!(word(&pools), before);
+        assert_eq!(release_semaphore(&pools, OWNER, sema, 9, Some(replacement)), status::OK);
+        assert_eq!(word(&pools), 9);
+        for pool in pools.pools.iter_mut() {
+            pool.free_pages();
+        }
+        pools.pools.clear_and_free();
     }
 
     #[test]
