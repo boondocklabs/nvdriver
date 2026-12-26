@@ -635,9 +635,20 @@ pub(crate) unsafe fn ga10x_rusd_hwmon_sample(
     }
 }
 
+#[cfg(not(test))]
+pub(crate) fn publish_hwmon(gpu_id: u32, sample: &nv_rs_core::gpu::hwmon_telemetry::HwmonSample) {
+    #[cfg(nv_rs_unified)]
+    crate::hwmon_impl::publish_sample(gpu_id, sample);
+    #[cfg(not(nv_rs_unified))]
+    // SAFETY: the standalone adapter reads the borrowed sample synchronously.
+    unsafe { standalone_hwmon_sample(gpu_id, sample) }
+}
+
 // SAFETY: These signatures match the kernel C adapters. Each call must satisfy the adapter's contract.
 unsafe extern "C" {
-    fn nv_rs_hwmon_update_sample(
+    #[cfg(all(not(test), not(nv_rs_unified)))]
+    #[link_name = "nv_rs_hwmon_update_sample"]
+    fn standalone_hwmon_sample(
         gpu_id: u32,
         sample: *const nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
     );
@@ -762,7 +773,7 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
         );
         if sample.valid_mask != 0 {
             #[cfg(not(test))]
-            nv_rs_hwmon_update_sample(gpu_id, &sample);
+            publish_hwmon(gpu_id, &sample);
         }
         #[cfg(not(test))]
         nv_rs_hwmon_mark_polled(gpu_id);
@@ -4404,13 +4415,6 @@ pub(crate) unsafe fn publish_temperature_only(pci: *mut core::ffi::c_void) {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
             fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
         }
-        #[cfg(not(test))]
-        unsafe extern "C" {
-            fn nv_rs_hwmon_update_sample(
-                gpu_id: u32,
-                sample: *const nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
-            );
-        }
         if pci.is_null() {
             return;
         }
@@ -4434,7 +4438,7 @@ pub(crate) unsafe fn publish_temperature_only(pci: *mut core::ffi::c_void) {
         );
         if sample.valid_mask != 0 {
             #[cfg(not(test))]
-            nv_rs_hwmon_update_sample(gpu_id, &sample);
+            publish_hwmon(gpu_id, &sample);
         }
     }
 }
@@ -4817,7 +4821,7 @@ pub(crate) unsafe fn update_live_telemetry_locked(
                 #[cfg(not(nv_rs_unified))]
                 standalone_hwmon_invalidate_mem_clk(gpu_id);
             }
-            nv_rs_hwmon_update_sample(gpu_id, &sample);
+            publish_hwmon(gpu_id, &sample);
         }
     }
 }

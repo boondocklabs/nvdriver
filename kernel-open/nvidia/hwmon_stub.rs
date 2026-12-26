@@ -19,6 +19,10 @@ pub(crate) extern "C" fn nv_rs_hwmon_register_dev(_: *mut c_void, _: u32) -> i32
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_hwmon_unregister_dev(_: *mut c_void) {}
 
+#[cfg(nv_rs_unified)]
+pub(crate) fn publish_sample(_: u32, _: &Sample) {}
+
+#[cfg(not(nv_rs_unified))]
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_hwmon_update_sample(_: u32, _: *const Sample) {}
 

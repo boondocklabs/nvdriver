@@ -59,11 +59,6 @@ unsafe extern "C" {
     ) -> bool;
     fn nv_rs_rmapi_engine_events_later();
     #[cfg(not(test))]
-    fn nv_rs_hwmon_update_sample(
-        gpu_id: u32,
-        sample: *const nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
-    );
-    #[cfg(not(test))]
     fn nv_rs_unlock_nvenc_sessions() -> bool;
     #[cfg(not(test))]
     fn nv_rs_disable_cuda_p2() -> bool;
@@ -4637,9 +4632,7 @@ pub(crate) fn pre_for_file(
                     sample.temp_crit_mc = tc_mc;
                     sample.valid_mask |= ht::VALID_TEMP_CRIT;
                     #[cfg(not(test))]
-                    unsafe {
-                        nv_rs_hwmon_update_sample(m.gpu, &sample);
-                    }
+                    crate::rmapi_node::publish_hwmon(m.gpu, &sample);
                     let _ = (m.gpu, sample);
                     wr(top, 28, 0);
                     return Some(0);
@@ -4800,9 +4793,7 @@ pub(crate) fn pre_for_file(
             &mut sample,
         ) {
             #[cfg(not(test))]
-            unsafe {
-                nv_rs_hwmon_update_sample(m.gpu, &sample);
-            }
+            crate::rmapi_node::publish_hwmon(m.gpu, &sample);
             let _ = (m.gpu, sample);
         }
     }
@@ -4989,6 +4980,11 @@ fn forward_r620_resized_gsp(
     let Some(cache_key_before) = answer_from_cache(&g.rm_ctrl_cache, class, cmd, top, params) else {
         return Some(0);
     };
+    // The hwmon sniffer below runs while `g` is borrowed by the in-scratch RPC; take the
+    // maps it needs first (a 853a/a612 map recorded by the previous call is already in place).
+    let mirror_therm_map = g.hwmon_therm_map();
+    let mirror_volt_rail = g.primary_hwmon_volt_rail();
+    let mirror_pwr_rails = g.hwmon_pwr_rails_for_mirror().copied();
     let r = g.rm_control_in_scratch(client, object, cmd, target_len, |v580| {
         r620::encode_single_req(cmd, params, v580)?;
         Ok(())
@@ -5026,6 +5022,23 @@ fn forward_r620_resized_gsp(
                     0x2080_0513 | 0x2080_8546 | 0x2080_9004 | 0x2080_a097 | 0x2080_a613 | 0x2080_a61f
                 ) {
                     sync_hwmon_from_gsp_reply(node, gpu_id, cmd, v580);
+                }
+                // As the non-translated route does after copying a GSP-RM reply back:
+                // `mirror_control_reply_with_rails` parses 580 reply layouts, so it sees the 580
+                // reply here (a translated R620 `0x2080_853b` thermal status would otherwise
+                // never reach hwmon).
+                let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::default();
+                if nv_rs_core::gpu::hwmon_telemetry::mirror_control_reply_with_rails(
+                    cmd,
+                    v580,
+                    mirror_therm_map,
+                    mirror_volt_rail,
+                    mirror_pwr_rails.as_ref(),
+                    &mut sample,
+                ) {
+                    #[cfg(not(test))]
+                    crate::rmapi_node::publish_hwmon(gpu_id, &sample);
+                    let _ = (gpu_id, sample);
                 }
             }
             st
@@ -5655,9 +5668,7 @@ fn sync_hwmon_from_gsp_reply(node: &mut Node, gpu_id: u32, cmd: u32, params: &[u
     }
     if sample.valid_mask != 0 {
         #[cfg(not(test))]
-        unsafe {
-            nv_rs_hwmon_update_sample(gpu_id, &sample);
-        }
+        crate::rmapi_node::publish_hwmon(gpu_id, &sample);
         let _ = (gpu_id, sample);
     }
 }

@@ -1076,9 +1076,17 @@ fn with_gpu(gpu_id: u32, mut update: impl FnMut(&mut Snapshot)) {
     }
 }
 
+#[cfg(not(nv_rs_unified))]
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_hwmon_update_sample(gpu_id: u32, sample: *const Sample) {
-    if let Some(sample) = unsafe { sample.as_ref() }.filter(|sample| sample.valid_mask != 0) {
+    // SAFETY: the standalone adapter provides a live sample or null.
+    if let Some(sample) = unsafe { sample.as_ref() } {
+        publish_sample(gpu_id, sample);
+    }
+}
+
+pub(crate) fn publish_sample(gpu_id: u32, sample: &Sample) {
+    if sample.valid_mask != 0 {
         with_gpu(gpu_id, |current| current.publish(sample, jiffies()));
     }
 }
@@ -1125,7 +1133,7 @@ pub(crate) extern "C" fn nv_rs_hwmon_update(
         sample.mem_mhz = mem_mhz.min(i32::MAX as u32);
         sample.valid_mask |= Metric::MemClock.bit();
     }
-    unsafe { nv_rs_hwmon_update_sample(gpu_id, &sample) };
+    publish_sample(gpu_id, &sample);
 }
 
 #[no_mangle]
@@ -1143,7 +1151,7 @@ pub(crate) extern "C" fn nv_rs_hwmon_set_limits(gpu_id: u32, power_cap_mw: u32, 
         sample.temp_crit_mc = (crit_c.min((i32::MAX / 1000) as u32) as i32).wrapping_mul(1000);
         sample.valid_mask |= Metric::TemperatureCrit.bit();
     }
-    unsafe { nv_rs_hwmon_update_sample(gpu_id, &sample) };
+    publish_sample(gpu_id, &sample);
 }
 
 
