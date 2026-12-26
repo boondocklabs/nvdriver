@@ -173,6 +173,8 @@ fn queue_fault_poll() {
 /// Called once during module initialization, before any use of the work items.
 pub(super) unsafe fn init() {
     unsafe {
+        #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range, nv_rs_folio_pgmap))]
+        super::hmm::device::pagemap::init();
         POLL_USERS.init();
         LEGACY.init();
     }

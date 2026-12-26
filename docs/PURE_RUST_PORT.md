@@ -15,7 +15,8 @@ core and Linux-facing layer on this one compiler version.
 
 ### GV100 control and pageable memory
 
-The integration through upstream `8293cef0` is partial. GV100 uses Rust
+The integration through upstream `202f2b44` is partial. The latest ports
+include the GP104 light-secure PMU startup helper and checked BAR2 ranges. GV100 uses Rust
 runtime hooks for fan startup, clock event reasons, HBM temperature and
 power capping. The worker can switch between 200 ms and 50 ms polling.
 The board's fan policy is enabled by default. The optional power balance
@@ -30,15 +31,27 @@ before releasing DMA mappings. Window loss blocks further register access.
 Tree retirement transfers the subscriptions to a worker that removes
 notifiers outside the driver locks.
 
+The migration worker can distinguish RAM from a local device PFN using
+registered pagemap ranges. It asks Linux to fault a remote GPU page back
+to RAM. The local path holds a page reference through GPU invalidation.
+A CPU fault retires aliases by PFN across trees before isolation and
+rechecks them under RM and UVM before the copy. An unconfirmed invalidate
+keeps its backing pinned. No driver lock is taken in the interval callback.
+
 Device-private destinations carry a reserved slot from a 2 MiB RM root.
-Linux returns the slot through the folio callback. The allocator checks
-GPU instance identity before freeing a root, including after PCI hotplug.
+The pagemap owns the PCI lease until Linux drains the page callbacks.
+The folio callback returns the slot. The allocator checks GPU generation
+before DMA submission and root release. Fork-shared and special VMAs stay
+in RAM. Live eviction uses Linux range migration and retries busy slots.
+A failed copy restores the source. A timeout retains the DMA endpoints
+until the GPU stops.
 
 Pageable fault handling remains disabled in `HMM_SUPPORT`. The driver
 still uses the cancel-only R620 service mode. GPU-directed pageable
-migration currently populates CPU pages. Enabling device-private residency
-requires connecting the pagemap to GPU startup and eviction, tracking
-aliases across GPU trees, and testing fault replay and recovery on hardware.
+migration currently populates CPU pages. The next steps are to connect
+the pagemap and root allocator to first use and GPU removal, handle
+lost hardware during eviction, route migration requests to the new
+page mover, and test fault replay and recovery on hardware.
 
 The merge from upstream `c777e5cc` adds the Blackwell core updates, EDID
 parsing and validation, NVKMS state tables, and 44 Stage 2 Rust FFI exports.

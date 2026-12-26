@@ -551,8 +551,45 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_open(pdev: *mut c_void, out: *mut *mut
     })())
 }
 
+/// Process-context owner for a device-private pagemap. The map drains
+/// Linux page callbacks before this reference can run PCI teardown.
+#[cfg(nv_rs_unified)]
+pub(crate) struct PageMapLease(core::ptr::NonNull<Lease>);
+
+#[cfg(nv_rs_unified)]
+impl PageMapLease {
+    /// # Safety
+    /// The live GPU record must hold the original reference through acquisition.
+    pub(crate) unsafe fn acquire(raw: *mut c_void) -> Option<Self> {
+        let lease = core::ptr::NonNull::new(raw.cast::<Lease>())?;
+        // SAFETY: The caller pins the original lease during the increment.
+        unsafe { lease_get(raw) }.then(|| Self(lease))
+    }
+
+    pub(crate) fn identity(&self) -> *mut c_void {
+        self.0.as_ptr().cast()
+    }
+
+    pub(crate) fn device(&self) -> *mut bindings::device {
+        // SAFETY: This reference keeps the PCI device alive.
+        unsafe { self.0.as_ref() }.dev()
+    }
+}
+
+#[cfg(nv_rs_unified)]
+impl Drop for PageMapLease {
+    fn drop(&mut self) {
+        // SAFETY: Release exactly the reference acquired above.
+        unsafe { lease_put(self.identity()) };
+    }
+}
+
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn nv_rs_pci_get(raw: *mut c_void) -> bool {
+    unsafe { lease_get(raw) }
+}
+
+unsafe fn lease_get(raw: *mut c_void) -> bool {
     let Ok(pci) = (unsafe { lease(raw) }) else {
         return false;
     };
@@ -575,6 +612,10 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_get(raw: *mut c_void) -> bool {
 
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn nv_rs_pci_put(raw: *mut c_void) {
+    unsafe { lease_put(raw) }
+}
+
+unsafe fn lease_put(raw: *mut c_void) {
     let Ok(pci) = (unsafe { lease(raw) }) else {
         return;
     };

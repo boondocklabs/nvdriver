@@ -8,6 +8,28 @@ pub const PAGE: u64 = 4096;
 pub const ROOT: u64 = 2 << 20;
 pub const PAGES: usize = (ROOT / PAGE) as usize;
 
+/// The VMA policy is a placement hint. Linux still has to isolate the
+/// exact page before we can move it. A child can retain ancestor chains
+/// even after its parent has exited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnonSharing {
+    Unlinked,
+    Linked { singular: bool, children: u64 },
+}
+
+impl AnonSharing {
+    pub fn allows_migration(self) -> bool {
+        matches!(
+            self,
+            Self::Unlinked
+                | Self::Linked {
+                    singular: true,
+                    children: 0..=1
+                }
+        )
+    }
+}
+
 /// CPU physical addresses reserved for ZONE_DEVICE descriptors. Linux may
 /// round the reservation up to a memory section. Padding is never VRAM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +130,16 @@ impl Root {
         self.used[i / 64].fetch_and(!bit, Ordering::Release) & bit != 0
     }
 
+    /// During teardown no new reservations are allowed. A concurrent
+    /// folio release can make a yielded offset stale, so the caller must
+    /// still isolate the page and recheck the bitmap after this pass.
+    pub fn occupied(&self) -> impl Iterator<Item = u64> + '_ {
+        (0..PAGES).filter_map(|index| {
+            let bits = self.used[index / 64].load(Ordering::Acquire);
+            (bits & (1 << (index % 64)) != 0).then_some(self.base + index as u64 * PAGE)
+        })
+    }
+
     /// The allocator owner excludes new reservations throughout this
     /// check and removal. Concurrent returns only clear bits.
     pub fn free_handle(&self) -> Option<u32> {
@@ -171,6 +203,23 @@ impl Drain {
             return pages.iter().all(Option::is_none);
         }
         retire(io, pages)
+    }
+
+    /// A device PFN can have aliases at different virtual addresses. Visit
+    /// every matching leaf even if an earlier invalidate was unconfirmed.
+    pub fn invalidate_matching<S, B>(
+        &self,
+        io: &impl Invalidate<S>,
+        pages: &mut [Option<Mapping<S, B>>],
+        matches: impl Fn(&B) -> bool,
+    ) -> bool {
+        let mut complete = true;
+        for page in pages {
+            if page.as_ref().is_some_and(|p| matches(p.backing())) {
+                complete &= self.invalidate(io, core::slice::from_mut(page));
+            }
+        }
+        complete
     }
 
     /// Make one attempt while the GPU and its page tables are still live.
@@ -298,6 +347,26 @@ mod tests {
     use core::cell::Cell;
 
     #[test]
+    fn fork_sharing_keeps_parent_and_child_in_ram() {
+        assert!(AnonSharing::Unlinked.allows_migration());
+        for children in [0, 1, 2, u64::MAX] {
+            assert!(!AnonSharing::Linked {
+                singular: false,
+                children
+            }
+            .allows_migration());
+            assert_eq!(
+                AnonSharing::Linked {
+                    singular: true,
+                    children
+                }
+                .allows_migration(),
+                children <= 1
+            );
+        }
+    }
+
+    #[test]
     fn device_range_excludes_section_padding_and_foreign_pfns() {
         let r = DeviceRange::new(ROOT, ROOT * 3 - 1, ROOT).unwrap();
         for i in 0..PAGES as u64 {
@@ -342,6 +411,25 @@ mod tests {
         ] {
             assert_eq!(cpu_fault(|| true, || outcome, || kept), expected);
         }
+    }
+
+    #[test]
+    fn drain_visits_sparse_slots_across_bitmap_words() {
+        let root = Root::new(ROOT, 7, ROOT * 2).unwrap();
+        let keep = [0, 63, 64, 129, PAGES - 1];
+        for _ in 0..PAGES {
+            root.reserve().unwrap();
+        }
+        for index in 0..PAGES {
+            if !keep.contains(&index) {
+                assert!(root.release(ROOT + index as u64 * PAGE));
+            }
+        }
+        assert!(root.occupied().eq(keep.map(|i| ROOT + i as u64 * PAGE)));
+        for offset in root.occupied() {
+            assert!(root.release(offset));
+        }
+        assert_eq!(root.free_handle(), Some(7));
     }
 
     #[test]
@@ -415,6 +503,26 @@ mod tests {
             self.flushes.set(self.flushes.get() + 1);
             !self.timeout.get()
         }
+    }
+
+    #[test]
+    fn alias_retirement_visits_later_aliases_and_preserves_unrelated_pages() {
+        let dev = Device {
+            clear: Cell::new(0),
+            denied: Cell::new(1),
+            flushes: Cell::new(0),
+            timeout: Cell::new(false),
+        };
+        let mut drain = Drain::default();
+        let mut pages =
+            [(1, 42), (2, 7), (4, 42)].map(|(slot, frame)| Some(Mapping::new(slot, frame)));
+        assert!(!drain.invalidate_matching(&dev, &mut pages, |p| *p == 42));
+        assert_eq!(dev.clear.replace(0), 5);
+        assert_eq!(pages.each_ref().map(Option::is_some), [true, true, false]);
+        drain.window_lost();
+        assert!(!drain.invalidate_matching(&dev, &mut pages, |p| *p == 42));
+        assert!(drain.invalidate_matching(&dev, &mut pages, |p| *p == 99));
+        assert_eq!(dev.clear.get(), 0);
     }
 
     #[test]

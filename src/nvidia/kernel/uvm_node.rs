@@ -283,6 +283,20 @@ pub(crate) unsafe fn hmm_subscriptions(token: u64) -> Option<*mut crate::uvm_dev
     find_tree_mut(token).map(|tree| ptr::addr_of_mut!(tree.subscriptions))
 }
 
+/// Retire a physical page across all trees, including those kept for teardown.
+///
+/// # Safety
+/// Hold RM then UVM and keep the Linux page pinned throughout this pass.
+#[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
+pub(crate) unsafe fn retire_hmm_aliases(frame: u64) -> bool {
+    let mut complete = true;
+    // SAFETY: UVM pins the array, including inactive trees awaiting detach.
+    for tree in unsafe { (*ptr::addr_of_mut!(PAGE_TREES)).as_mut_slice() } {
+        complete &= tree.subscriptions.retire_frame(frame);
+    }
+    complete
+}
+
 /// Detached leaf identity. The interval owner drains all callbacks before a
 /// tree, its DMA allocation or its BAR1 window can be reused.
 #[cfg(nv_rs_unified)]

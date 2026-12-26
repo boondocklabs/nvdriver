@@ -10229,6 +10229,13 @@ pub(crate) struct HmmGpu {
     generation: u32,
 }
 
+/// # Safety
+/// Hold RM while checking the instance and pinning its PCI lease.
+#[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
+pub(crate) unsafe fn hmm_instance_live(gpu: HmmGpu) -> bool {
+    unsafe { live_rmapi_node_mut() }.is_some_and(|node| node.gpus.instance_gen(gpu.id) == Some(gpu.generation))
+}
+
 /// One 2 MiB root of video memory for HMM device pages on `gpu_id`, anywhere in the GPU's client heap: its offset
 /// and the GPU instance and handle [`hmm_vram_root_free`] takes, or a negative errno (`-ENODEV` without an RM API node or GPU,
 /// `-ENOMEM` when the heap has no room).
