@@ -6,6 +6,60 @@ pub const PAGE: u64 = 4096;
 pub const ROOT: u64 = 2 << 20;
 pub const PAGES: usize = (ROOT / PAGE) as usize;
 
+/// CPU physical addresses reserved for ZONE_DEVICE descriptors. Linux may
+/// round the reservation up to a memory section. Padding is never VRAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceRange {
+    start: u64,
+    bytes: u64,
+}
+
+impl DeviceRange {
+    pub fn new(start: u64, inclusive_end: u64, bytes: u64) -> Option<Self> {
+        if bytes == 0
+            || !bytes.is_multiple_of(PAGE)
+            || !start.is_multiple_of(PAGE)
+            || start.checked_add(bytes - 1)? > inclusive_end
+        {
+            return None;
+        }
+        Some(Self { start, bytes })
+    }
+
+    pub fn pfn(self, offset: u64) -> Option<u64> {
+        (offset < self.bytes && offset.is_multiple_of(PAGE)).then(|| (self.start + offset) / PAGE)
+    }
+
+    pub fn offset(self, pfn: u64) -> Option<u64> {
+        let offset = pfn.checked_mul(PAGE)?.checked_sub(self.start)?;
+        (offset < self.bytes).then_some(offset)
+    }
+}
+
+/// A prior unconfirmed DMA may hold a device page indefinitely. In that
+/// case an isolation failure must not spin the CPU on the same fault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    Resolved,
+    Retry,
+    BusError,
+}
+
+pub fn cpu_fault(
+    retire: impl FnOnce() -> bool,
+    isolate_and_copy: impl FnOnce() -> Outcome,
+    held: impl FnOnce() -> bool,
+) -> Fault {
+    if !retire() {
+        return Fault::Retry;
+    }
+    match isolate_and_copy() {
+        Outcome::Moved => Fault::Resolved,
+        Outcome::Retry if !held() => Fault::Retry,
+        Outcome::Retry | Outcome::Held | Outcome::Rejected(_) => Fault::BusError,
+    }
+}
+
 /// One 2 MiB RM allocation. The allocator lock protects both the bitmap and
 /// the root's membership in the GPU's list. A destination is reserved before
 /// submission and returned by page_free or by an unsubmitted rollback.
@@ -191,6 +245,53 @@ pub fn migrate<M: Migration>(
 mod tests {
     use super::*;
     use core::cell::Cell;
+
+    #[test]
+    fn device_range_excludes_section_padding_and_foreign_pfns() {
+        let r = DeviceRange::new(ROOT, ROOT * 3 - 1, ROOT).unwrap();
+        for i in 0..PAGES as u64 {
+            let p = r.pfn(i * PAGE).unwrap();
+            assert_eq!(p, ROOT / PAGE + i);
+            assert_eq!(r.offset(p), Some(i * PAGE));
+        }
+        assert_eq!(r.pfn(ROOT), None);
+        assert_eq!(r.pfn(1), None);
+        assert_eq!(r.offset(ROOT / PAGE - 1), None);
+        assert_eq!(r.offset(ROOT * 2 / PAGE), None);
+        assert_eq!(r.offset(u64::MAX), None);
+        assert!(DeviceRange::new(ROOT, ROOT + PAGE - 2, PAGE).is_none());
+        assert!(DeviceRange::new(u64::MAX - PAGE + 1, u64::MAX, ROOT).is_none());
+        assert!(DeviceRange::new(0, ROOT, 0).is_none());
+        assert!(DeviceRange::new(1, ROOT, PAGE).is_none());
+    }
+
+    #[test]
+    fn cpu_fault_drops_mapping_before_isolation_and_handles_quarantine() {
+        assert_eq!(cpu_fault(|| false, || panic!(), || panic!()), Fault::Retry);
+        let retired = Cell::new(false);
+        assert_eq!(
+            cpu_fault(
+                || {
+                    retired.set(true);
+                    true
+                },
+                || {
+                    assert!(retired.get());
+                    Outcome::Moved
+                },
+                || panic!()
+            ),
+            Fault::Resolved
+        );
+        for (outcome, kept, expected) in [
+            (Outcome::Retry, false, Fault::Retry),
+            (Outcome::Retry, true, Fault::BusError),
+            (Outcome::Rejected(-5), false, Fault::BusError),
+            (Outcome::Held, false, Fault::BusError),
+        ] {
+            assert_eq!(cpu_fault(|| true, || outcome, || kept), expected);
+        }
+    }
 
     #[test]
     fn root_rejects_unaligned_or_busy_releases() {

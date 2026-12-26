@@ -617,4 +617,255 @@ pub(super) mod device {
             unsafe { crate::uvm_kchan::migrate_page(gpu, transfer) }
         }))
     }
+
+    #[cfg(nv_rs_folio_pgmap)]
+    pub(crate) mod pagemap {
+        use super::*;
+        // Linux passes this token through mmu_notifier_range.owner. All GPUs in
+        // the driver share it, but a PFN still has to belong to the right map.
+        static OWNER: u8 = 0;
+        pub(crate) fn owner() -> *mut c_void {
+            (&raw const OWNER).cast_mut().cast()
+        }
+
+        struct Region {
+            start: u64,
+            length: u64,
+        }
+        impl Drop for Region {
+            fn drop(&mut self) {
+                // SAFETY: This reservation belongs to us until after memunmap_pages.
+                unsafe { b::__release_region(&raw mut b::iomem_resource, self.start, self.length) }
+            }
+        }
+
+        /// A binding holds its VRAM slot, the PCI lease and all alias-tracking
+        /// state. Drop returns the slot, and must be safe in folio_free context.
+        ///
+        /// # Safety
+        /// The PCI identity and DMA device must remain valid for the binding's
+        /// lifetime. retire must cover every GPU alias without waiting on RM.
+        pub(crate) unsafe trait Binding: Send + Sync + 'static {
+            fn pci(&self) -> *mut c_void;
+            fn device(&self) -> *mut b::device;
+            fn retire(&self, address: u64) -> bool;
+        }
+
+        struct Ticket<T> {
+            gpu: u32,
+            offset: u64,
+            binding: T,
+        }
+
+        /// Process context only. Drop waits for page references, so first drain
+        /// every CPU and GPU mapping and drop the RM and UVM guards.
+        pub(crate) struct PageMap<T: Binding> {
+            raw: KBox<Opaque<b::dev_pagemap>>,
+            _region: Region,
+            range: hm::DeviceRange,
+            gpu: u32,
+            _binding: core::marker::PhantomData<T>,
+        }
+
+        impl<T: Binding> Drop for PageMap<T> {
+            fn drop(&mut self) {
+                // SAFETY: Successful registration, stable heap address and the
+                // reservation remains owned until after Linux drains the pgmap.
+                unsafe { b::memunmap_pages(self.raw.get()) };
+            }
+        }
+
+        impl<T: Binding> PageMap<T> {
+            const OPS: b::dev_pagemap_ops = b::dev_pagemap_ops {
+                folio_free: Some(Self::free),
+                migrate_to_ram: Some(Self::fault),
+                // SAFETY: Optional callback slots are nullable function pointers.
+                ..unsafe { core::mem::zeroed() }
+            };
+
+            pub(crate) fn register(gpu: u32, bytes: u64) -> Result<Self, i32> {
+                if bytes == 0
+                    || !bytes.is_multiple_of(PAGE)
+                    || kernel::page::PAGE_SIZE != PAGE as usize
+                {
+                    return Err(-(b::EINVAL as i32));
+                }
+                let raw = KBox::new(Opaque::<b::dev_pagemap>::zeroed(), GFP_KERNEL_ACCOUNT)
+                    .map_err(|_| -(b::ENOMEM as i32))?;
+                // SAFETY: Linux serializes resource tree updates. The resource name is static.
+                let res = kernel::error::from_err_ptr(unsafe {
+                    b::request_free_mem_region(
+                        &raw mut b::iomem_resource,
+                        bytes as _,
+                        c"nvidia-rs-hmm".as_ptr().cast(),
+                    )
+                })
+                .map_err(|e| e.to_errno())?;
+                // SAFETY: Success returns our live, exclusively reserved range.
+                let (start, end) = unsafe { ((*res).start, (*res).end) };
+                let region = Region {
+                    start,
+                    length: end - start + 1,
+                };
+                let range = hm::DeviceRange::new(start, end, bytes).ok_or(-(b::EINVAL as i32))?;
+                // SAFETY: Initialize the single range union arm before publication.
+                // The map and ops keep stable addresses through memunmap_pages.
+                let mapped = unsafe {
+                    let map = &mut *raw.get();
+                    map.type_ = b::memory_type_MEMORY_DEVICE_PRIVATE;
+                    map.nr_range = 1;
+                    *map.__bindgen_anon_1.range.as_mut() = b::range { start, end };
+                    map.owner = owner();
+                    map.ops = &Self::OPS;
+                    b::memremap_pages(raw.get(), -1)
+                };
+                kernel::error::from_err_ptr(mapped).map_err(|e| e.to_errno())?;
+                Ok(Self {
+                    raw,
+                    _region: region,
+                    range,
+                    gpu,
+                    _binding: core::marker::PhantomData,
+                })
+            }
+
+            /// # Safety
+            /// binding owns this exact unused offset on this GPU. Hand the
+            /// returned locked reference to migrate_vma or cancel it once.
+            pub(crate) unsafe fn destination(
+                &self,
+                offset: u64,
+                binding: T,
+            ) -> Result<*mut b::page, i32> {
+                let frame = self.range.pfn(offset).ok_or(-(b::EINVAL as i32))?;
+                let page = crate::uvm_page_native::page_layout::descriptor(frame as usize)
+                    .ok_or(-(b::EINVAL as i32))?;
+                if pfn(page) as u64 != frame
+                    || binding.device().is_null()
+                    || binding.pci().is_null()
+                {
+                    return Err(-(b::EINVAL as i32));
+                }
+                let ticket = KBox::new(
+                    Ticket {
+                        gpu: self.gpu,
+                        offset,
+                        binding,
+                    },
+                    GFP_KERNEL_ACCOUNT,
+                )
+                .map_err(|_| -(b::ENOMEM as i32))?;
+                // SAFETY: This order-zero PFN is reserved exclusively. Publish its
+                // ticket and module pin before the page can reach a CPU PTE.
+                unsafe {
+                    b::__module_get(&raw mut b::__this_module);
+                    b::zone_device_page_init(page, self.raw.get(), 0);
+                    (*page).__bindgen_anon_1.__bindgen_anon_4.zone_device_data =
+                        KBox::into_raw(ticket).cast();
+                }
+                Ok(page)
+            }
+
+            unsafe extern "C" fn free(folio: *mut b::folio) {
+                let page = folio.cast::<b::page>();
+                // SAFETY: Linux releases the last reference to an order-zero
+                // device page. Its ticket belongs to this exact ops instantiation.
+                unsafe {
+                    let data = &mut (*page).__bindgen_anon_1.__bindgen_anon_4.zone_device_data;
+                    let ticket = core::mem::replace(data, ptr::null_mut()).cast::<Ticket<T>>();
+                    if !ticket.is_null() {
+                        drop(KBox::from_raw(ticket));
+                        b::module_put(&raw mut b::__this_module);
+                    }
+                }
+            }
+
+            unsafe extern "C" fn fault(vmf: *mut b::vm_fault) -> b::vm_fault_t {
+                // SAFETY: Linux holds the VMA under mmap_lock and a reference to
+                // this device-private page throughout migrate_to_ram.
+                let (vma, address, page, ticket) = unsafe {
+                    let page = (*vmf).page;
+                    let data = (*page).__bindgen_anon_1.__bindgen_anon_4.zone_device_data;
+                    (
+                        kernel::mm::virt::VmaRef::from_raw((*vmf).__bindgen_anon_1.vma),
+                        (*vmf).__bindgen_anon_1.address as usize & !(PAGE as usize - 1),
+                        page,
+                        data.cast::<Ticket<T>>().as_ref(),
+                    )
+                };
+                let Some(ticket) = ticket else {
+                    return b::vm_fault_reason_VM_FAULT_SIGBUS;
+                };
+                let retire = || ticket.binding.retire(address as u64);
+                let mut oom = false;
+                let result = hm::cpu_fault(
+                    retire,
+                    || {
+                        let prepare = |source| {
+                            if source != Some(pfn(page)) {
+                                return None;
+                            }
+                            let Ok(ram) = kernel::page::Page::alloc_page(GFP_KERNEL_ACCOUNT) else {
+                                oom = true;
+                                return None;
+                            };
+                            let destination = ram.as_ptr();
+                            // SAFETY: New private order-zero page, no contenders or
+                            // waiters. Take PG_locked before transferring ownership.
+                            unsafe {
+                                let flags = &raw mut (*destination).flags.f;
+                                core::sync::atomic::AtomicUsize::from_ptr(flags)
+                                    .fetch_or(1 << b::pageflags_PG_locked, Ordering::Acquire);
+                            }
+                            core::mem::forget(ram);
+                            Some(Endpoints {
+                                pci: ticket.binding.pci(),
+                                dev: ticket.binding.device(),
+                                source: page,
+                                destination,
+                                vram: ticket.offset,
+                            })
+                        };
+                        // SAFETY: Linux keeps this fault page pinned. prepare checks
+                        // isolation selected it, and the binding retains the PCI lease.
+                        match unsafe {
+                            migrate_one(vma, address, ticket.gpu, owner(), page, prepare, retire)
+                        } {
+                            Ok(out) => out,
+                            Err(e) => {
+                                oom = e == -(b::ENOMEM as i32);
+                                hm::Outcome::Rejected(e)
+                            }
+                        }
+                    },
+                    || {
+                        let Some(_rm) = RmapiGuard::try_lock() else {
+                            return false;
+                        };
+                        // SAFETY: RM guards HELD. Compare identities without taking
+                        // any further locks under the mmap read guard.
+                        unsafe {
+                            let mut item = HELD;
+                            while !item.is_null() {
+                                if (*item).pages.source == page || (*item).pages.destination == page
+                                {
+                                    return true;
+                                }
+                                item = (*item).next;
+                            }
+                        }
+                        false
+                    },
+                );
+                if oom {
+                    return b::vm_fault_reason_VM_FAULT_OOM;
+                }
+                match result {
+                    hm::Fault::Resolved => 0,
+                    hm::Fault::Retry => b::vm_fault_reason_VM_FAULT_NOPAGE,
+                    hm::Fault::BusError => b::vm_fault_reason_VM_FAULT_SIGBUS,
+                }
+            }
+        }
+    }
 }

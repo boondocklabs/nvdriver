@@ -34,6 +34,12 @@ ifeq ($(shell grep -qs 'migrate_device_range' $(srctree)/include/linux/migrate.h
 ccflags-y += -DNV_RS_HAVE_MIGRATE_DEVICE_RANGE
 RUSTFLAGS_nvidia/driver_native.o += --cfg nv_rs_migrate_device_range
 endif
+# Order-zero device-private page API with folio release callbacks.
+NV_RS_MEMREMAP_H := $(srctree)/include/linux/memremap.h
+RUSTFLAGS_nvidia/driver_native.o += --check-cfg='cfg(nv_rs_folio_pgmap)'
+ifeq ($(shell grep -qs 'folio_free' $(NV_RS_MEMREMAP_H) && grep -Eqs 'zone_device_page_init\(struct page \*page[^)]*struct dev_pagemap' $(NV_RS_MEMREMAP_H) && echo y),y)
+RUSTFLAGS_nvidia/driver_native.o += --cfg nv_rs_folio_pgmap
+endif
 # pin_user_pages() lost its `vmas` argument in 6.5 (stock conftest: NV_PIN_USER_PAGES_HAS_ARGS_VMAS)
 ifeq ($(shell grep -A2 'long pin_user_pages.unsigned long start' $(srctree)/include/linux/mm.h 2>/dev/null | grep -q 'vm_area_struct' && echo y),y)
 ccflags-y += -DNV_RS_PIN_USER_PAGES_HAS_VMAS

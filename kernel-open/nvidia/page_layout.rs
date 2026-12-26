@@ -52,6 +52,16 @@ fn page_offset(page: *mut bindings::page) -> usize {
     index << PAGE_SHIFT
 }
 
+/// Inverse of physical() for a populated SPARSEMEM_VMEMMAP descriptor.
+/// The caller must own the PFN before dereferencing the resulting pointer.
+pub(crate) fn descriptor(frame: usize) -> Option<*mut bindings::page> {
+    let index = frame.checked_sub(direct_map_phys_base() >> PAGE_SHIFT)?;
+    let offset = index.checked_mul(size_of::<bindings::page>())?;
+    Some(ptr::with_exposed_provenance_mut(
+        vmemmap_base().wrapping_add(offset),
+    ))
+}
+
 pub(crate) fn physical(page: *mut bindings::page) -> usize {
     direct_map_phys_base().wrapping_add(page_offset(page))
 }
@@ -104,6 +114,7 @@ pub(super) fn page_for_direct(address: *const c_void) -> *mut bindings::page {
     let address = address.addr() | (0xffusize << 56); // Strip the KASAN top-byte tag.
     #[cfg(target_arch = "x86_64")]
     let address = address.addr();
-    let offset = (address.wrapping_sub(direct_map_base()) >> PAGE_SHIFT).wrapping_mul(size_of::<bindings::page>());
+    let offset = (address.wrapping_sub(direct_map_base()) >> PAGE_SHIFT)
+        .wrapping_mul(size_of::<bindings::page>());
     ptr::with_exposed_provenance_mut(vmemmap_base().wrapping_add(offset))
 }
