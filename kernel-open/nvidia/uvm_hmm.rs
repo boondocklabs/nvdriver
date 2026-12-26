@@ -76,7 +76,7 @@ impl<B: Send> Block<B> {
         if !own && range.flags & b::MMU_NOTIFIER_RANGE_BLOCKABLE == 0 {
             return false;
         }
-        let base = block.start & !(ROOT - 1);
+        let base = block.start;
         let affected = hm::overlap(
             base,
             block.start.max(range.start as u64),
@@ -97,7 +97,10 @@ impl<B: Send> Block<B> {
         let Some(indices) = affected else { return true };
         loop {
             let done = block.locked(|state| {
-                if hm::retire(&block.mmu, &mut state.pages[indices.clone()]) {
+                if state
+                    .drain
+                    .invalidate(&block.mmu, &mut state.pages[indices.clone()])
+                {
                     state.invalidating -= 1;
                     true
                 } else {
@@ -137,9 +140,10 @@ impl<B: Send> Interval<B> {
         {
             return Err(-(b::EINVAL as i32));
         }
+        let count = ((end - start) / PAGE) as usize;
         let mut pages =
-            KVVec::with_capacity(hm::PAGES, GFP_KERNEL_ACCOUNT).map_err(|_| -(b::ENOMEM as i32))?;
-        for _ in 0..hm::PAGES {
+            KVVec::with_capacity(count, GFP_KERNEL_ACCOUNT).map_err(|_| -(b::ENOMEM as i32))?;
+        for _ in 0..count {
             pages
                 .push_within_capacity(None)
                 .map_err(|_| -(b::ENOMEM as i32))?;
@@ -231,7 +235,7 @@ impl<B: Send> Interval<B> {
             {
                 return Err(backing);
             }
-            let entry = &mut state.pages[((address % ROOT) / PAGE) as usize];
+            let entry = &mut state.pages[((address - block.start) / PAGE) as usize];
             if entry.is_some() || !unsafe { crate::uvm_node::hmm_leaf_empty(token, address) } {
                 return Err(backing);
             }
@@ -250,8 +254,8 @@ impl<B: Send> Interval<B> {
         if address < block.start || address >= block.end {
             return true;
         }
-        let i = ((address % ROOT) / PAGE) as usize;
-        block.locked(|s| s.invalidating == 0 && hm::retire(&block.mmu, &mut s.pages[i..=i]))
+        let i = ((address - block.start) / PAGE) as usize;
+        block.locked(|s| s.invalidating == 0 && s.drain.invalidate(&block.mmu, &mut s.pages[i..=i]))
     }
 
     /// Call before withdrawing the GPU's invalidate path. On failure
@@ -308,10 +312,112 @@ pub(super) mod device {
     // process context, including a blockable MMU notifier callback.
     unsafe impl Send for SystemPage {}
 
-    /// Only the mm reference and the opaque request survive the unlocked
+    // Each tree owns its subscriptions, independently of the 64 reusable
+    // fault tickets. The UVM lock serializes the lists. Linux callbacks
+    // only see the separately pinned Block, never a list link or tree.
+    struct Record {
+        interval: Interval<SystemPage>,
+        next: *mut Record,
+    }
+
+    pub(crate) struct Subscriptions(*mut Record);
+    static mut RETIRED: Subscriptions = Subscriptions::EMPTY;
+
+    impl Subscriptions {
+        pub(crate) const EMPTY: Self = Self(ptr::null_mut());
+
+        fn push(&mut self, mut record: KBox<Record>) {
+            record.next = self.0;
+            self.0 = KBox::into_raw(record);
+        }
+
+        // SAFETY: callers hold UVM. Removal transfers the unique allocation.
+        fn pop(&mut self) -> Option<KBox<Record>> {
+            if self.0.is_null() {
+                return None;
+            }
+            let mut record = unsafe { KBox::from_raw(self.0) };
+            self.0 = record.next;
+            record.next = ptr::null_mut();
+            Some(record)
+        }
+
+        /// A write upgrade, or a replay after a lost answer, must retire
+        /// the old leaf before installing a new translation at this VA.
+        fn replace(&mut self, address: u64) -> bool {
+            let mut link = &mut self.0;
+            while !link.is_null() {
+                // SAFETY: UVM pins every record, callbacks use only Block.
+                let record = unsafe { &mut **link };
+                if record.interval.block.start != address {
+                    link = &mut record.next;
+                    continue;
+                }
+                if !record.interval.try_end() {
+                    return false;
+                }
+                let old = core::mem::replace(link, record.next);
+                // SAFETY: unlinked under UVM. Drop the notifier outside it.
+                unsafe { (*ptr::addr_of_mut!(RETIRED)).push(KBox::from_raw(old)) };
+                super::super::workers::schedule_deferred_drain();
+                break;
+            }
+            true
+        }
+
+        /// The window is going away. Serialize with the last BAR1 access.
+        /// Keep unconfirmed DMA pinned until the tree itself can retire.
+        pub(crate) fn window_lost(&mut self) {
+            let mut link = self.0;
+            while !link.is_null() {
+                // SAFETY: caller holds UVM until window loss is recorded.
+                let record = unsafe { &*link };
+                let block = &record.interval.block;
+                block.locked(|s| {
+                    // This is the final opportunity to flush before the BAR
+                    // disappears. Failed mappings stay pinned until detach.
+                    let _ = s.drain.begin(&block.mmu, &mut s.pages);
+                    s.drain.window_lost();
+                });
+                link = record.next;
+            }
+        }
+
+        /// # Safety
+        /// UVM held. The tree's root has been retired and invalidated or
+        /// GPU DMA has stopped. No callback may use a leaf after this point.
+        pub(crate) unsafe fn detach(&mut self) {
+            if self.0.is_null() {
+                return;
+            }
+            while let Some(record) = self.pop() {
+                // SAFETY: quiescence is established by tree destruction.
+                unsafe {
+                    record.interval.quiesced();
+                    (*ptr::addr_of_mut!(RETIRED)).push(record);
+                }
+            }
+            super::super::workers::schedule_deferred_drain();
+        }
+    }
+
+    pub(crate) fn drain_retired() {
+        let mut list = {
+            let _uvm = super::super::UvmGuard::lock();
+            // SAFETY: UVM serializes detach and the deferred worker.
+            unsafe { ptr::replace(ptr::addr_of_mut!(RETIRED), Subscriptions::EMPTY) }
+        };
+        // Notifier removal waits for callbacks. Hold no driver lock.
+        while let Some(record) = list.pop() {
+            drop(record);
+        }
+    }
+
+    /// Only the mm reference, opaque request and immutable register descriptor survive the unlocked
     /// phase. Never retain a UVM file or tree pointer across Linux faults.
     pub(crate) struct FaultWork {
         request: Resolution,
+        mmu: HostMmu,
         mm: kernel::sync::aref::ARef<MmWithUser>,
         pub(crate) migrations: bool,
     }
@@ -323,10 +429,16 @@ pub(super) mod device {
             while let Some((request, owner, migrations)) =
                 unsafe { crate::uvm_node::take_hmm_fault() }
             {
+                let Some(gpu) = crate::ga10x::get(request.key().gpu) else {
+                    // SAFETY: a missing GPU cannot service this ticket.
+                    unsafe { crate::uvm_node::finish_hmm_fault(request, Some(false)) };
+                    continue;
+                };
                 // SAFETY: the UVM guard keeps the file alive until the mm is pinned.
                 if let Some(mm) = unsafe { super::super::FileState::user(owner) } {
                     return Some(Self {
                         request,
+                        mmu: gpu.mem.host_mmu(),
                         mm,
                         migrations,
                     });
@@ -337,63 +449,95 @@ pub(super) mod device {
             None
         }
 
-        pub(crate) fn resolve<'a>(
-            &self,
-            interval: &'a Interval<SystemPage>,
-        ) -> Result<Pending<'a>, i32> {
-            interval.resolve(&self.mm, self.request)
+        fn subscribe(&self) -> Result<KBox<Record>, i32> {
+            let start = self.request.key().page;
+            let end = start.checked_add(PAGE).ok_or(-(b::EINVAL as i32))?;
+            // SAFETY: the empty subscription never touches registers. Only
+            // the revalidated, locked tree may install a leaf below.
+            let interval =
+                unsafe { Interval::insert(&self.mm, start, end, ptr::null_mut(), self.mmu) }?;
+            KBox::new(
+                Record {
+                    interval,
+                    next: ptr::null_mut(),
+                },
+                GFP_KERNEL_ACCOUNT,
+            )
+            .map_err(|_| -(b::ENOMEM as i32))
         }
 
-        /// Try-lock only. Teardown can wait for the worker with RM held.
-        /// Leave the ticket resolving on contention for the next pass to retry.
-        pub(crate) fn complete(&self, result: Result<Pending<'_>, i32>) -> bool {
+        /// Teardown may join the worker with RM held. Leave a contended
+        /// ticket resolving for the next pass and drop empty subscriptions
+        /// only after releasing both locks.
+        #[inline(never)]
+        pub(crate) fn run(self) {
+            let result = self.subscribe().and_then(|record| {
+                let page = record.interval.resolve(&self.mm, self.request)?;
+                Ok((record, page))
+            });
             let Some(_rm) = RmapiGuard::try_lock() else {
-                return false;
+                return;
             };
             let Some(_uvm) = super::super::UvmGuard::try_lock() else {
-                return false;
+                return;
             };
-            // SAFETY: both locks are held until after publication and reply.
             let answer = match result {
-                Ok(page) if page.request == self.request => {
+                Ok((record, page)) => {
+                    // SAFETY: RM and UVM stay locked through publication and handoff.
                     let Some((token, owner)) =
                         (unsafe { crate::uvm_node::resolving_hmm_owner(self.request) })
                     else {
-                        // SAFETY: stale attempts cannot answer a replacement ticket.
                         unsafe { crate::uvm_node::finish_hmm_fault(self.request, Some(false)) };
-                        return false;
+                        drop(_uvm);
+                        drop(_rm);
+                        return;
                     };
-                    // SAFETY: the ticket still names a live owner, borrowed
-                    // under UVM. The interval retains uncertain stores.
-                    match unsafe { page.publish(token, &*owner) } {
-                        Ok(confirmed) => Some(confirmed),
-                        Err(_) => None,
+                    // Never drop an unused notifier under RM or UVM.
+                    let mut unused = Some(record);
+                    let answer =
+                        unsafe { crate::uvm_node::hmm_subscriptions(token) }.and_then(|list| {
+                            // SAFETY: UVM serializes the list. Transfer the pinned
+                            // record to the tree before the first possible PTE write.
+                            let interval = unsafe {
+                                if !(*list).replace(self.request.key().page) {
+                                    return None;
+                                }
+                                (*list).push(unused.take()?);
+                                &(*(*list).0).interval
+                            };
+                            // The interval lives in a separate allocation. No
+                            // reference to the tree spans the page table walk.
+                            unsafe { page.publish(interval, token, &*owner) }.ok()
+                        });
+                    if let Some(unused) = unused {
+                        // SAFETY: UVM serializes the deferred list.
+                        unsafe { (*ptr::addr_of_mut!(RETIRED)).push(unused) };
+                        super::super::workers::schedule_deferred_drain();
                     }
+                    answer
                 }
-                Ok(_) => None,
                 Err(rc) if rc == -(b::EBUSY as i32) || rc == -(b::EAGAIN as i32) => None,
                 Err(_) => Some(false),
             };
             // SAFETY: UVM serializes the queue with all tree removals.
             unsafe { crate::uvm_node::finish_hmm_fault(self.request, answer) };
-            answer == Some(true)
         }
     }
 
-    pub(crate) struct Pending<'a> {
-        interval: &'a Interval<SystemPage>,
+    struct Pending {
         request: Resolution,
         seq: c_ulong,
         writable: bool,
         page: SystemPage,
     }
 
-    impl Pending<'_> {
+    impl Pending {
         /// # Safety
         /// RM and UVM must be held and the file and GPU pinned through the
         /// call. The worker must retain the interval even on uncertain writes.
-        pub(crate) unsafe fn publish(
+        unsafe fn publish(
             self,
+            interval: &Interval<SystemPage>,
             token: u64,
             file: &crate::uvm_node::UvmFile,
         ) -> Result<bool, SystemPage> {
@@ -401,7 +545,7 @@ pub(super) mod device {
             // SAFETY: the borrowed interval is exactly the one whose sequence
             // was sampled before the fault. Revalidation runs under its lock.
             unsafe {
-                self.interval.publish(
+                interval.publish(
                     self.seq,
                     self.request,
                     token,
@@ -417,11 +561,7 @@ pub(super) mod device {
     impl Interval<SystemPage> {
         /// Resolve one system page outside RM and UVM. Never hold the
         /// interval mutex across a Linux fault or DMA allocation.
-        pub(crate) fn resolve(
-            &self,
-            mm: &MmWithUser,
-            request: Resolution,
-        ) -> Result<Pending<'_>, i32> {
+        fn resolve(&self, mm: &MmWithUser, request: Resolution) -> Result<Pending, i32> {
             use linux::{
                 hmm_pfn_flags_HMM_PFN_ERROR as ERROR, hmm_pfn_flags_HMM_PFN_FLAGS as FLAGS,
                 hmm_pfn_flags_HMM_PFN_REQ_FAULT as FAULT,
@@ -502,7 +642,6 @@ pub(super) mod device {
             let mapped = PinnedSystemRoot::map(request.key().gpu, pin);
             let page = SystemPage(mapped.map_err(|_| -(b::EIO as i32))?);
             Ok(Pending {
-                interval: self,
                 request,
                 seq,
                 writable: write,

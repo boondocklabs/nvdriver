@@ -178,3 +178,24 @@ fn a_write_during_resolution_needs_another_attempt() {
     assert!(d.finish(write, true));
     assert_eq!(d.on_fault(K, true), Serviced::Mapped);
 }
+
+#[test]
+fn contended_resolution_cannot_starve_other_pages() {
+    let mut pages = DeferredPages::EMPTY;
+    let other = PageKey {
+        page: K.page + 4096,
+        ..K
+    };
+    pages.on_fault(K, false);
+    pages.on_fault(other, true);
+    let old = pages.take().unwrap();
+    assert_eq!(old.key(), K);
+    pages.requeue_resolving();
+    let next = pages.take().unwrap();
+    assert_eq!(next.key(), other);
+    assert!(pages.finish(next, true));
+    let retry = pages.take().unwrap();
+    assert_eq!(retry.key(), K);
+    assert!(!pages.finish(old, true));
+    assert!(pages.finish(retry, true));
+}

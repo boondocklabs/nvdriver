@@ -78,6 +78,7 @@ impl Resolution {
 #[derive(Clone, Copy, Debug)]
 pub struct DeferredPages {
     entries: [Option<Entry>; DEFERRED_PAGES],
+    cursor: usize,
     generation: u64,
 }
 
@@ -90,6 +91,7 @@ impl Default for DeferredPages {
 impl DeferredPages {
     pub const EMPTY: Self = Self {
         entries: [None; DEFERRED_PAGES],
+        cursor: 0,
         generation: 0,
     };
 
@@ -156,7 +158,11 @@ impl DeferredPages {
     /// Take a page for resolution outside the lock. Never recycle an
     /// attempt number, even when the page is retried in the same slot.
     pub fn take(&mut self) -> Option<Resolution> {
-        for (slot, entry) in self.entries.iter_mut().enumerate() {
+        // A contended page is requeued every pass. Give the next fault
+        // a turn even when the worker can service only one page per tick.
+        for offset in 0..DEFERRED_PAGES {
+            let slot = (self.cursor + offset) % DEFERRED_PAGES;
+            let entry = &mut self.entries[slot];
             let Some(e) = entry.as_mut().filter(|e| e.state == State::Queued) else {
                 continue;
             };
@@ -164,6 +170,7 @@ impl DeferredPages {
                 e.state = State::Failed;
                 continue;
             };
+            self.cursor = (slot + 1) % DEFERRED_PAGES;
             self.generation = generation;
             e.generation = generation;
             e.state = State::Resolving;

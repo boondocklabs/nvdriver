@@ -145,11 +145,30 @@ pub trait Invalidate<S> {
 #[derive(Default)]
 pub struct Drain {
     closing: bool,
+    offline: bool,
 }
 
 impl Drain {
     pub fn accepting(&self) -> bool {
         !self.closing
+    }
+
+    /// Serialize with the last possible register or BAR1 access. Linux
+    /// cannot recycle a mapped page until DMA stop has been confirmed.
+    pub fn window_lost(&mut self) {
+        self.closing = true;
+        self.offline = true;
+    }
+
+    pub fn invalidate<S, B>(
+        &self,
+        io: &impl Invalidate<S>,
+        pages: &mut [Option<Mapping<S, B>>],
+    ) -> bool {
+        if self.offline {
+            return pages.iter().all(Option::is_none);
+        }
+        retire(io, pages)
     }
 
     /// Make one attempt while the GPU and its page tables are still live.
@@ -160,12 +179,12 @@ impl Drain {
         pages: &mut [Option<Mapping<S, B>>],
     ) -> bool {
         self.closing = true;
-        retire(io, pages)
+        self.invalidate(io, pages)
     }
 
     /// Only after the caller has confirmed that hardware DMA stopped.
     pub fn quiesced<S, B>(&mut self, pages: &mut [Option<Mapping<S, B>>]) {
-        self.closing = true;
+        self.window_lost();
         pages.fill_with(|| None);
     }
 }
@@ -420,6 +439,27 @@ mod tests {
         assert!(drain.begin(&dev, &mut pages));
         assert!(pages.iter().all(Option::is_none));
         assert_eq!(dev.flushes.get(), 4);
+    }
+
+    #[test]
+    fn lost_window_blocks_mmio_without_releasing_a_page_early() {
+        let dev = Device {
+            clear: Cell::new(0),
+            denied: Cell::new(0),
+            flushes: Cell::new(0),
+            timeout: Cell::new(false),
+        };
+        let mut drain = Drain::default();
+        let mut pages = [Some(Mapping::new(1, 1)), None];
+        drain.window_lost();
+        assert!(!drain.accepting());
+        assert!(!drain.invalidate(&dev, &mut pages[..1]));
+        assert!(drain.invalidate(&dev, &mut pages[1..]));
+        assert!(!drain.begin(&dev, &mut pages));
+        assert!(pages[0].is_some());
+        drain.quiesced(&mut pages);
+        assert!(drain.begin(&dev, &mut pages));
+        assert_eq!((dev.clear.get(), dev.flushes.get()), (0, 0));
     }
 
     #[test]

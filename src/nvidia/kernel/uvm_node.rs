@@ -276,6 +276,13 @@ pub(crate) unsafe fn finish_hmm_fault(r: Resolution, mapped: Option<bool>) {
     }
 }
 
+/// # Safety
+/// Hold RM and UVM. Do not retain the address across tree array growth or removal.
+#[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
+pub(crate) unsafe fn hmm_subscriptions(token: u64) -> Option<*mut crate::uvm_device_native::Subscriptions> {
+    find_tree_mut(token).map(|tree| ptr::addr_of_mut!(tree.subscriptions))
+}
+
 /// Detached leaf identity. The interval owner drains all callbacks before a
 /// tree, its DMA allocation or its BAR1 window can be reused.
 #[cfg(nv_rs_unified)]
@@ -711,6 +718,8 @@ struct PendingOrphanClear {
 /// Dynamically scaled 5-level GV100 sysmem GPU page-table tree (PDE3 -> PDE2 -> PDE1 -> PDE0 -> 4K PTE). In MMU format
 /// version 3 (`v3`) a PDE4 page is the root.
 struct SysmemPageTree {
+    #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
+    subscriptions: crate::uvm_device_native::Subscriptions,
     active: bool,
     v3: bool,
     gsp_backed: bool,
@@ -782,6 +791,8 @@ impl SysmemPageTree {
     #[cfg(test)]
     const fn new() -> Self {
         Self {
+            #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
+            subscriptions: crate::uvm_device_native::Subscriptions::EMPTY,
             active: false,
             v3: false,
             gsp_backed: false,
@@ -830,6 +841,8 @@ impl SysmemPageTree {
         }
         // SAFETY: explicit writes initialize non-scalar fields regardless of representation.
         unsafe {
+            #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
+            ptr::write_volatile(ptr::addr_of_mut!((*dst).subscriptions), crate::uvm_device_native::Subscriptions::EMPTY);
             ptr::write_volatile(ptr::addr_of_mut!((*dst).hold), TreeHold::Normal);
             ptr::write_volatile(ptr::addr_of_mut!((*dst).vid), None);
             ptr::write_volatile(ptr::addr_of_mut!((*dst).pending_big_restore), None);
@@ -1244,6 +1257,11 @@ impl SysmemPageTree {
     }
 
     fn destroy(&mut self, pools: &mut SemaphorePoolTable) {
+        // SAFETY: the same retirement proof that permits freeing the leaf tables
+        // permits releasing DMA mappings. Synchronize before the first table free.
+        #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
+        unsafe { self.subscriptions.detach() };
+
         if self.active && !self.vid_lost && self.root_phys != 0 {
             // the GPU VA space's channels leave the fault handler's instance table with its tree
             r620_table::va_space_gone(self.gpu_id, self.va_space_key());
@@ -7516,6 +7534,9 @@ const HMM_SUPPORT: HmmSupport = HmmSupport {
     pageable_faults: false,
 };
 
+#[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
+pub(crate) const fn pageable_faults_enabled() -> bool { HMM_SUPPORT.pageable_faults }
+
 /// Called once by `nv_rs_uvm_node_init` before the device node exists: the `ModuleConfig` bits.
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_uvm_set_module_config(bits: u32) {
@@ -8475,7 +8496,18 @@ pub unsafe extern "C" fn nv_rs_uvm_vid_area_lost(gpu_id: u32) {
 }
 
 fn lose_vid_area(trees: &mut [SysmemPageTree], gpu_id: u32) {
-    for tree in trees.iter_mut().filter(|tree| tree.active && tree.gpu_id == gpu_id && tree.vid.is_some()) {
+    for tree in trees.iter_mut().filter(|tree| tree.active && tree.gpu_id == gpu_id) {
+        #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
+        {
+            // Even system-memory leaves use this GPU's invalidate registers.
+            tree.subscriptions.window_lost();
+            if tree.root_phys != 0 {
+                // SAFETY: video-area teardown holds UVM. A worker for the old
+                // register lease must never publish into a replacement GPU.
+                unsafe { (*ptr::addr_of_mut!(HMM_DEFERRED)).forget_va_space(gpu_id, tree.va_space_key()) };
+            }
+        }
+        if tree.vid.is_none() { continue; }
         tree.vid = None;
         if tree.vid_lost { continue; }
         // Retire this identity before a replacement tree can reuse its root.

@@ -29,6 +29,8 @@ static POLLING: AtomicBool = AtomicBool::new(false);
 const CPU_UNBOUND: i32 = bindings::wq_misc_consts_WORK_CPU_UNBOUND as i32;
 
 unsafe extern "C" fn drain_deferred(_: *mut bindings::work_struct) {
+    #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
+    super::hmm::device::drain_retired();
     let pending = drain_deferred_frees();
     #[cfg(not(nv_rs_edu_guest))]
     if pending {
@@ -114,9 +116,16 @@ unsafe extern "C" fn poll_faults(_: *mut bindings::work_struct) {
         }
         let Some(rmapi) = RmapiGuard::try_lock() else { break };
         let legacy = LEGACY.lock();
+        #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
+        let mut work = None;
         let batch = if let Some(_uvm) = UvmGuard::try_lock() {
             // SAFETY: RMAPI and UVM are both held, in that order.
-            unsafe { crate::uvm_node::nv_rs_uvm_service_replayable_faults(*legacy) }
+            let batch = unsafe { crate::uvm_node::nv_rs_uvm_service_replayable_faults(*legacy) };
+            #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
+            if crate::uvm_node::pageable_faults_enabled() {
+                work = super::hmm::device::FaultWork::take(&rmapi, &_uvm);
+            }
+            batch
         } else {
             crate::uvm_node::FaultBatch::default()
         };
@@ -127,6 +136,8 @@ unsafe extern "C" fn poll_faults(_: *mut bindings::work_struct) {
         });
         drop(legacy);
         drop(rmapi);
+        #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
+        if let Some(work) = work { work.run(); }
         if batch.raw != 0 {
             unsafe {
                 bindings::_printk(
@@ -204,9 +215,19 @@ pub(super) unsafe fn init() {
     }
 }
 
-/// Schedule the shared UVM deferred-free worker.
+#[cfg(not(nv_rs_unified))]
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_uvm_schedule_deferred_drain() {
+    schedule_deferred_drain()
+}
+
+#[cfg(nv_rs_unified)]
+pub(crate) fn nv_rs_uvm_schedule_deferred_drain() {
+    schedule_deferred_drain()
+}
+
+/// Schedule the shared UVM deferred-free worker.
+pub(crate) fn schedule_deferred_drain() {
     unsafe {
         bindings::queue_work_on(
             CPU_UNBOUND,
@@ -288,6 +309,8 @@ pub(crate) unsafe extern "C" fn nv_rs_uvm_node_exit() {
         unsafe { nv_rs_uvm_node_cleanup() };
     }
     crate::gpu_owner_native::nv_rs_rm_api_unlock();
+    #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
+    super::hmm::device::drain_retired();
     // Cleanup can enqueue a final deferred free, so join the work a second time.
     unsafe {
         bindings::cancel_work_sync(deferred);
