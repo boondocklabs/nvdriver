@@ -13,6 +13,30 @@ core and Linux-facing layer on this one compiler version.
 
 ## Upstream integration
 
+### Tracking upstream merges
+
+Use the second parent of each merge to identify the upstream commits
+reviewed together. After fetching both remotes, run these commands to
+find the shared commit, count pending commits and list the next batches
+in upstream order.
+
+```sh
+git merge-base origin/pure-rust upstream/master
+git rev-list --count origin/pure-rust..upstream/master
+git log --reverse --first-parent --oneline origin/pure-rust..upstream/master
+git log --first-parent --merges --format='%h %p %s' origin/pure-rust
+```
+
+Git tracks integration history. Keep unresolved behavior listed here or
+in [stock divergences](STOCK_DIVERGENCES.md) after resolving conflicts.
+A Rust port made ahead of the merge stays in the pending Git count until
+its upstream commit becomes an ancestor.
+
+| Upstream range (exclusive start) | Merge | Native coverage and open work |
+| --- | --- | --- |
+| `4720338e..6f41952c` | `67a54a3c` | R620 command translation, IRQ arming and DRM waits. **Partial** for `17fcd45e` (#1966). SD-99 tracks semaphore attachment, release on vblank and BAR1 revocation. |
+| `6f41952c..1980a846` | `79aa4688` | Peer DMA topology policy, per-output AUX serialization and deferred hotplug refresh. Retained Rust PTIMER seeding, PDE0 batching, mapper queue status, Turing invalidation and L2 eviction. Build and offline checks passed. Hardware verification remains open. |
+
 ### GV100 control and pageable memory
 
 The integration through upstream `202f2b44` is partial. The latest ports
