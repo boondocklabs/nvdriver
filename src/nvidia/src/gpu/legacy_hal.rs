@@ -1935,8 +1935,7 @@ pub mod fifo {
             if crate::gpu::bar0_poll::is_pri_fault_word(word) {
                 return None;
             }
-            if let Some(runlist) = ptop_runlist(word).filter(|_| word & 3 == 2)
-            {
+            if let Some(runlist) = ptop_runlist(word).filter(|_| word & 3 == 2) {
                 mask |= 1 << runlist;
             }
         }

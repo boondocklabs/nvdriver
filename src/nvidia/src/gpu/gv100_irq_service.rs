@@ -510,9 +510,10 @@ impl Gp100SmEcc {
 
 /// `owner`: the instance block of the context, and the stamp from before it was read.
 fn keep_sm_error(io: &mut impl RegisterIo, owner: Option<(u64, u64)>, tpc: u32, sm: Option<u32>) {
-    let Some((instance, stamp)) = owner else { return };
-    if let Some((sm, words)) = super::sm_errors::read(io, tpc, sm)
-    {
+    let Some((instance, stamp)) = owner else {
+        return;
+    };
+    if let Some((sm, words)) = super::sm_errors::read(io, tpc, sm) {
         io.sm_error(instance, &super::sm_errors::SmError::new(stamp, sm, words));
     }
 }
@@ -2202,11 +2203,13 @@ mod tests {
 
     impl RegisterIo for Gp100Ecc {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-            if let Some((_, answer)) = self.dead.filter(|(reg, _)| *reg == offset)
-            {
+            if let Some((_, answer)) = self.dead.filter(|(reg, _)| *reg == offset) {
                 return answer;
             }
-            if let Some(answer) = self.answers.get_mut(&offset).and_then(|answers| answers.pop_front())
+            if let Some(answer) = self
+                .answers
+                .get_mut(&offset)
+                .and_then(|answers| answers.pop_front())
             {
                 return answer;
             }

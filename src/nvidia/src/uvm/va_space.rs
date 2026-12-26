@@ -1300,9 +1300,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     // An unconfirmed invalidate keeps the pin: the GPU may still reach the memory. It goes with the
                     // page tree, whose end is a confirmed invalidate.
                     if let Some(error) = token.filter(|_| unpin).and_then(|token| {
-                        backend.defer_external_pin_on_va_space_destroy(token, map.pin).err()
-                    })
-                    {
+                        backend
+                            .defer_external_pin_on_va_space_destroy(token, map.pin)
+                            .err()
+                    }) {
                         self.remove_maps(first, index);
                         return Err(error);
                     }
