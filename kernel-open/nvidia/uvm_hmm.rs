@@ -3,12 +3,15 @@
 //! invalidate. Neither RM nor UVM may be acquired inside an invalidation.
 use super::{bindings as b, KBox, MmWithUser, Opaque, RmapiGuard, GFP_KERNEL_ACCOUNT};
 use crate::nv_rs_core::uvm::hmm_migration::{self as hm, Mapping, PAGE, ROOT};
-use crate::{ga10x_mem::HostMmu, uvm_node::HmmLeaf};
+use crate::{
+    ga10x_mem::HostMmu,
+    uvm_node::{HmmLeaf, HmmPublication},
+};
 use core::{cell::UnsafeCell, ffi::c_void, ptr, sync::atomic::Ordering};
 use kernel::{alloc::KVVec, static_lock_class};
 
 struct State<B> {
-    pages: KVVec<Option<Mapping<HmmLeaf, B>>>,
+    pages: KVVec<Option<Mapping<(HmmLeaf, HmmPublication), B>>>,
     invalidating: usize,
     drain: hm::Drain,
 }
@@ -196,13 +199,22 @@ impl<B: Send> Interval<B> {
     pub(super) unsafe fn publish(
         &self,
         seq: kernel::ffi::c_ulong,
-        key: crate::nv_rs_core::uvm::hmm_faults::PageKey,
+        request: crate::nv_rs_core::uvm::hmm_faults::Resolution,
         token: u64,
         file: &crate::uvm_node::UvmFile,
         target: crate::uvm_node::HmmTarget,
         writable: bool,
         backing: B,
     ) -> Result<bool, B> {
+        let key = request.key();
+        if request.write() && !writable {
+            return Err(backing);
+        }
+        // SAFETY: RM and UVM are held. Reject an old attempt before even
+        // preparing a table in a replacement address space.
+        let Some(publication) = (unsafe { crate::uvm_node::hmm_publication(request) }) else {
+            return Err(backing);
+        };
         let address = key.page;
         let block = &self.block;
         let Some(leaf) = (unsafe { crate::uvm_node::prepare_hmm_leaf(token, key, file) }) else {
@@ -223,7 +235,7 @@ impl<B: Send> Interval<B> {
             if entry.is_some() || !unsafe { crate::uvm_node::hmm_leaf_empty(token, address) } {
                 return Err(backing);
             }
-            *entry = Some(Mapping::new(leaf, backing));
+            *entry = Some(Mapping::new((leaf, publication), backing));
             // Publish ownership first: even an uncertain store needs retirement.
             let written =
                 unsafe { crate::uvm_node::publish_hmm_leaf(token, address, target, writable) };

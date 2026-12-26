@@ -263,6 +263,11 @@ impl ServiceIo for Hw<'_> {
         self.g.mem.regs.try_wr(VF_PAGE_FAULT_CTRL, value).is_ok()
     }
 
+    fn service_fault(&mut self, pdb: u64, f: &rf::Fault) -> rs::Serviced {
+        // SAFETY: only service_pass can offer faults, under RM and UVM.
+        unsafe { crate::uvm_node::r620_hmm_fault(self.g.gpu_id, pdb, f.fault_address, f.access) }
+    }
+
     fn now_ns(&mut self) -> u64 {
         ga10x_gsp::now_ns()
     }

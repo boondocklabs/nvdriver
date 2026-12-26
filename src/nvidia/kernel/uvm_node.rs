@@ -133,6 +133,123 @@ enum HugeMapResult {
 
 pub type UvmFile = KernelFile<MAX_RANGES, MAX_CHANNELS>;
 
+/// One queue for all GPUs, serialized by the UVM lock. Interval callbacks
+/// may only touch the atomic publication stamps, never this queue.
+static mut HMM_DEFERRED: nv_rs_core::uvm::hmm_faults::DeferredPages =
+    nv_rs_core::uvm::hmm_faults::DeferredPages::EMPTY;
+
+use nv_rs_core::uvm::hmm_faults::{PageKey, Resolution, DEFERRED_PAGES};
+use core::sync::atomic::{AtomicU64 as Stamp, Ordering as StampOrder};
+
+static HMM_LIVE: [Stamp; DEFERRED_PAGES] = [const { Stamp::new(0) }; DEFERRED_PAGES];
+
+/// Lives with the PTE, not the backing (which can outlive a cleared PTE
+/// while waiting for GPU TLB confirmation).
+pub(crate) struct HmmPublication(Resolution);
+
+impl HmmPublication {
+    fn new(r: Resolution) -> Self {
+        HMM_LIVE[r.slot()].store(r.generation(), StampOrder::Release);
+        Self(r)
+    }
+
+    fn live(r: Resolution) -> bool {
+        HMM_LIVE[r.slot()].load(StampOrder::Acquire) == r.generation()
+    }
+}
+
+impl Drop for HmmPublication {
+    fn drop(&mut self) {
+        // A queue slot can already name another mapping by the time the
+        // CPU invalidates this one. Never erase the successor's stamp.
+        let _ = HMM_LIVE[self.0.slot()].compare_exchange(
+            self.0.generation(), 0, StampOrder::AcqRel, StampOrder::Acquire,
+        );
+    }
+}
+
+/// # Safety
+/// Hold UVM throughout the lookup and all uses of the returned file.
+unsafe fn hmm_owner(gpu: u32, va_space: u64) -> Option<(u64, *mut UvmFile)> {
+    // SAFETY: tree registration and release hold the same UVM lock.
+    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+    let t = trees.iter().find(|t| t.active && !t.vid_lost && t.gpu_id == gpu
+        && t.root_phys != 0 && t.va_space_key() == va_space)?;
+    let file = t.owner as *mut UvmFile;
+    (t.owner != KEPT_OWNER && t.closed_owner == 0 && valid(file)
+        && t.hold.takes_new_mappings() && !t.removal_pending() && !t.is_quarantined())
+        .then_some((t.token, file))
+}
+
+/// # Safety
+/// Called only by the fault worker under RM and UVM.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn r620_hmm_fault(
+    gpu: u32, va_space: u64, address: u64, access: nv_rs_core::uvm::r620_faults::Access,
+) -> nv_rs_core::uvm::r620_service::Serviced {
+    use nv_rs_core::uvm::{r620_faults::Access, r620_service::Serviced};
+    // SAFETY: UVM is held and a live tree pins the owner until release.
+    let Some((_, file)) = (unsafe { hmm_owner(gpu, va_space) }) else {
+        return Serviced::Gone;
+    };
+    // SAFETY: the owner is live until the caller drops UVM.
+    let file = unsafe { &*file };
+    if access == Access::Prefetch || !file.pageable_fault(&environment(file), address) {
+        return Serviced::NotManaged;
+    }
+    let key = PageKey { gpu, va_space, page: address & !(PAGE_4K - 1) };
+    let write = matches!(access, Access::Write | Access::AtomicWeak | Access::AtomicStrong);
+    // SAFETY: the caller holds UVM. Notifiers only update HMM_LIVE.
+    let queue = unsafe { &mut *ptr::addr_of_mut!(HMM_DEFERRED) };
+    if queue.mapped(key).is_some_and(|r| !HmmPublication::live(r)) {
+        queue.invalidated(key);
+    }
+    queue.on_fault(key, write)
+}
+
+/// # Safety
+/// Hold UVM. Acquire an independent mm reference before dropping it.
+/// The raw file pointer must never travel with a pending resolution.
+pub(crate) unsafe fn take_hmm_fault() -> Option<(Resolution, *mut UvmFile, bool)> {
+    // SAFETY: serialized by UVM.
+    let queue = unsafe { &mut *ptr::addr_of_mut!(HMM_DEFERRED) };
+    while let Some(r) = queue.take() {
+        // SAFETY: the file cannot close while UVM is held.
+        if let Some((_, file)) = unsafe { hmm_owner(r.key().gpu, r.key().va_space) } {
+            // SAFETY: the active tree still has its original file.
+            let f = unsafe { &*file };
+            let env = environment(f);
+            if f.pageable_fault(&env, r.key().page) {
+                return Some((r, file, f.pageable_migrations(&env)));
+            }
+        }
+        queue.finish(r, false);
+    }
+    None
+}
+
+/// # Safety
+/// Hold RM and UVM. Recheck after reacquiring both locks, before any PTE store.
+pub(crate) unsafe fn hmm_publication(r: Resolution) -> Option<HmmPublication> {
+    // SAFETY: serialized by UVM.
+    let queue = unsafe { &*ptr::addr_of!(HMM_DEFERRED) };
+    queue.resolving(r).then(|| HmmPublication::new(r))
+}
+
+/// # Safety
+/// Hold UVM. None means the worker must retry after a notifier race.
+pub(crate) unsafe fn finish_hmm_fault(r: Resolution, mapped: Option<bool>) {
+    // SAFETY: serialized by UVM.
+    let queue = unsafe { &mut *ptr::addr_of_mut!(HMM_DEFERRED) };
+    if !queue.resolving(r) {
+        return;
+    }
+    match mapped {
+        None => queue.requeue(r.key()),
+        Some(success) => { queue.finish(r, success); }
+    }
+}
+
 /// Detached leaf identity. The interval owner drains all callbacks before a
 /// tree, its DMA allocation or its BAR1 window can be reused.
 #[cfg(nv_rs_unified)]
@@ -148,8 +265,8 @@ pub(crate) enum HmmLeaf {
 }
 
 #[cfg(nv_rs_unified)]
-impl nv_rs_core::uvm::hmm_migration::Invalidate<HmmLeaf> for crate::ga10x_mem::HostMmu {
-    fn clear(&self, leaf: &HmmLeaf) -> bool {
+impl nv_rs_core::uvm::hmm_migration::Invalidate<(HmmLeaf, HmmPublication)> for crate::ga10x_mem::HostMmu {
+    fn clear(&self, (leaf, _): &(HmmLeaf, HmmPublication)) -> bool {
         match leaf {
             HmmLeaf::System { dev, cpu, dma, coherent, offset } => {
                 // SAFETY: Captured from a live leaf, restricted to one aligned
@@ -1101,9 +1218,11 @@ impl SysmemPageTree {
     }
 
     fn destroy(&mut self, pools: &mut SemaphorePoolTable) {
-        if self.active && self.root_phys != 0 {
+        if self.active && !self.vid_lost && self.root_phys != 0 {
             // the GPU VA space's channels leave the fault handler's instance table with its tree
             r620_table::va_space_gone(self.gpu_id, self.va_space_key());
+            // SAFETY: the caller holds UVM through tree destruction.
+            unsafe { (*ptr::addr_of_mut!(HMM_DEFERRED)).forget_va_space(self.gpu_id, self.va_space_key()) };
         }
         self.release_reserved_pages();
         if !self.deferred_external_pins.is_empty() {
@@ -8328,6 +8447,11 @@ pub unsafe extern "C" fn nv_rs_uvm_vid_area_lost(gpu_id: u32) {
 fn lose_vid_area(trees: &mut [SysmemPageTree], gpu_id: u32) {
     for tree in trees.iter_mut().filter(|tree| tree.active && tree.gpu_id == gpu_id && tree.vid.is_some()) {
         tree.vid = None;
+        if tree.vid_lost { continue; }
+        // Retire this identity before a replacement tree can reuse its root.
+        r620_table::va_space_gone(tree.gpu_id, tree.va_space_key());
+        // SAFETY: video area teardown holds UVM.
+        unsafe { (*ptr::addr_of_mut!(HMM_DEFERRED)).forget_va_space(tree.gpu_id, tree.va_space_key()) };
         tree.vid_lost = true;
         #[cfg(not(nv_rs_edu_guest))]
         crate::ga10x_gsp::note(
@@ -9623,6 +9747,63 @@ mod tests {
         assert_eq!(unsafe { with_rmapi_lock(|| tree.alloc_page(0)) }, Some(0));
         tree.root_phys = tree.pages.as_slice()[0].phys;
         tree
+    }
+
+
+    /// A worker resolving a pageable page of a tree that loses its video memory: the loss drops the page's deferred
+    /// entry, so the completion finds no `Resolving` entry and writes nothing (`hmm_page_tree`). A newer tree that
+    /// gets the same root key afterwards keeps its own deferred page when the lost tree is destroyed.
+    #[test]
+    fn a_tree_losing_its_video_memory_drops_its_deferred_pages_and_its_destroy_leaves_the_key_alone() {
+        use nv_rs_core::uvm::hmm_faults::{PageKey, State};
+        const GPU: u32 = 0x3d;
+        let mut pools = SemaphorePoolTable::new();
+        let _vid = fake_vid_mem::install(GPU, 1, 16);
+        let mut tree = tree_with_root(GPU);
+        assert!(unsafe {
+            with_rmapi_lock(|| tree.map_page_4k(0x2_0000_0000, 0x1234_5000, false, Protection::ReadWriteAtomic, false))
+        });
+        let key = PageKey { gpu: GPU, va_space: tree.va_space_key(), page: 0x7f00_0000_0000 };
+        let resolving = |key: PageKey| {
+            // SAFETY: test only; the deferred pages of this GPU id are this test's own.
+            let deferred = unsafe { &mut *ptr::addr_of_mut!(HMM_DEFERRED) };
+            let _ = deferred.on_fault(key, false);
+            while let Some((k, _)) = deferred.next_queued() {
+                if k == key {
+                    break;
+                }
+            }
+            assert_eq!(deferred.state(&key), Some(State::Resolving));
+        };
+        // SAFETY: test only, as above.
+        let state = |key: &PageKey| unsafe { (*ptr::addr_of!(HMM_DEFERRED)).state(key) };
+        resolving(key);
+        unsafe { with_rmapi_lock(|| lose_vid_area(slice::from_mut(&mut tree), GPU)) };
+        assert!(tree.vid_lost);
+        assert_eq!(state(&key), None, "the completion must find no entry to write for");
+        // a newer tree with the same root key has a page resolving
+        resolving(key);
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+        assert_eq!(state(&key), Some(State::Resolving), "the lost tree's destroy must not drop the newer tree's page");
+        // SAFETY: test only, as above.
+        unsafe { (*ptr::addr_of_mut!(HMM_DEFERRED)).forget_va_space(GPU, key.va_space) };
+    }
+
+    #[test]
+    fn stale_interval_cannot_retire_a_reused_fault_slot() {
+        let mut d = nv_rs_core::uvm::hmm_faults::DeferredPages::EMPTY;
+        let key = PageKey { gpu: 1, va_space: 2, page: 4096 };
+        d.on_fault(key, false);
+        let first = d.take().unwrap();
+        let old = HmmPublication::new(first);
+        d.forget_va_space(1, 2);
+        d.on_fault(key, false);
+        let second = d.take().unwrap();
+        let live = HmmPublication::new(second);
+        drop(old);
+        assert!(HmmPublication::live(second));
+        drop(live);
+        assert!(!HmmPublication::live(second));
     }
 
     /// The PDE under `slot` of directory `parent` (a PD0 slot keeps it in its upper 8 bytes).

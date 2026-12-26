@@ -145,3 +145,36 @@ fn a_full_table_of_answered_pages_makes_room_for_a_new_one() {
     assert_eq!(busy.on_fault(key(1000), false), Serviced::Deferred);
     assert_eq!(busy.state(&key(1000)), None);
 }
+
+#[test]
+fn a_late_resolution_cannot_complete_a_successor_with_the_same_key() {
+    let mut d = DeferredPages::EMPTY;
+    d.on_fault(K, true);
+    let old = d.take().unwrap();
+    d.forget_va_space(K.gpu, K.va_space);
+    d.on_fault(K, true);
+    let next = d.take().unwrap();
+    assert_eq!(old.slot(), next.slot());
+    assert_ne!(old.generation(), next.generation());
+    assert!(!d.finish(old, true));
+    assert!(d.resolving(next));
+    d.requeue_resolving();
+    let retry = d.take().unwrap();
+    assert!(!d.finish(next, false));
+    assert!(d.finish(retry, true));
+    assert_eq!(d.mapped(K), Some(retry));
+}
+
+#[test]
+fn a_write_during_resolution_needs_another_attempt() {
+    let mut d = DeferredPages::EMPTY;
+    d.on_fault(K, false);
+    let read = d.take().unwrap();
+    d.on_fault(K, true);
+    assert!(d.finish(read, true));
+    assert_eq!(d.mapped(K), None);
+    let write = d.take().unwrap();
+    assert!(write.write());
+    assert!(d.finish(write, true));
+    assert_eq!(d.on_fault(K, true), Serviced::Mapped);
+}

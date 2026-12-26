@@ -44,12 +44,41 @@ struct Entry {
     key: PageKey,
     write: bool,
     state: State,
+    generation: u64,
+}
+
+/// Identity of one attempt, including when the same GPU root and page
+/// are queued again while a worker has dropped the UVM lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resolution {
+    key: PageKey,
+    write: bool,
+    slot: usize,
+    generation: u64,
+}
+
+impl Resolution {
+    pub fn key(self) -> PageKey {
+        self.key
+    }
+    pub fn write(self) -> bool {
+        self.write
+    }
+
+    pub fn slot(self) -> usize {
+        self.slot
+    }
+
+    pub fn generation(self) -> u64 {
+        self.generation
+    }
 }
 
 /// The deferred pages. Valid all-`None`.
 #[derive(Clone, Copy, Debug)]
 pub struct DeferredPages {
     entries: [Option<Entry>; DEFERRED_PAGES],
+    generation: u64,
 }
 
 impl Default for DeferredPages {
@@ -61,6 +90,7 @@ impl Default for DeferredPages {
 impl DeferredPages {
     pub const EMPTY: Self = Self {
         entries: [None; DEFERRED_PAGES],
+        generation: 0,
     };
 
     fn find(&self, key: &PageKey) -> Option<usize> {
@@ -112,6 +142,7 @@ impl DeferredPages {
                 key,
                 write,
                 state: State::Queued,
+                generation: 0,
             });
         }
         Serviced::Deferred
@@ -119,13 +150,58 @@ impl DeferredPages {
 
     /// The next queued page for the driver, now [`State::Resolving`], with whether it is resolved for a write.
     pub fn next_queued(&mut self) -> Option<(PageKey, bool)> {
-        let e = self
-            .entries
-            .iter_mut()
-            .flatten()
-            .find(|e| e.state == State::Queued)?;
-        e.state = State::Resolving;
-        Some((e.key, e.write))
+        self.take().map(|r| (r.key, r.write))
+    }
+
+    /// Take a page for resolution outside the lock. Never recycle an
+    /// attempt number, even when the page is retried in the same slot.
+    pub fn take(&mut self) -> Option<Resolution> {
+        for (slot, entry) in self.entries.iter_mut().enumerate() {
+            let Some(e) = entry.as_mut().filter(|e| e.state == State::Queued) else {
+                continue;
+            };
+            let Some(generation) = self.generation.checked_add(1) else {
+                e.state = State::Failed;
+                continue;
+            };
+            self.generation = generation;
+            e.generation = generation;
+            e.state = State::Resolving;
+            return Some(Resolution {
+                key: e.key,
+                write: e.write,
+                slot,
+                generation,
+            });
+        }
+        None
+    }
+
+    pub fn resolving(&self, r: Resolution) -> bool {
+        self.entries[r.slot].is_some_and(|e| {
+            e.key == r.key && e.state == State::Resolving && e.generation == r.generation
+        })
+    }
+
+    /// The interval can be invalidated without the UVM lock. The caller
+    /// checks this exact publication against the interval's live leaf.
+    pub fn mapped(&self, key: PageKey) -> Option<Resolution> {
+        let slot = self.find(&key)?;
+        let e = self.entries[slot]?;
+        (e.state == State::Mapped).then_some(Resolution {
+            key,
+            write: e.write,
+            slot,
+            generation: e.generation,
+        })
+    }
+
+    pub fn finish(&mut self, r: Resolution, mapped: bool) -> bool {
+        if !self.resolving(r) {
+            return false;
+        }
+        self.resolved(r.key, r.write, mapped);
+        true
     }
 
     /// The driver's outcome for a page it took: mapped (`true`) or failed. A page that went meanwhile
