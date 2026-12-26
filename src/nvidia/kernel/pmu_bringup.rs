@@ -3150,7 +3150,7 @@ fn run_runtime_engines(
                                             )
                                             .min(active_safety_ndiv_cap(
                                                 effective_pl_mw,
-                                                tick_aux.power_cap_gov.closed_loop_cap(),
+                                                tick_aux.power_cap_gov.ceiling(effective_pl_mw),
                                                 p0_state.restore.as_ref(),
                                             ));
                                             if runtime_pmu_volt_ensure_for_ndiv(
@@ -3208,7 +3208,7 @@ fn run_runtime_engines(
                                         // power and thermal headroom allow.
                                         let immediate_cap = active_safety_ndiv_cap(
                                             effective_pl_mw,
-                                            tick_aux.power_cap_gov.closed_loop_cap(),
+                                            tick_aux.power_cap_gov.ceiling(effective_pl_mw),
                                             p0_state.restore.as_ref(),
                                         );
                                         let safety_capped_up = new_req_gpc > immediate_cap;
@@ -3827,7 +3827,7 @@ fn run_runtime_engines(
                                         gpc_lock.clamp_idle_ndiv(base_idle_ndiv, vf_active);
                                     let wake_cap = active_safety_ndiv_cap(
                                         effective_pl_mw,
-                                        tick_aux.power_cap_gov.closed_loop_cap(),
+                                        tick_aux.power_cap_gov.ceiling(effective_pl_mw),
                                         p0_state.restore.as_ref(),
                                     );
                                     let active_ndiv_target = gpc_lock.clamp_active_ndiv(

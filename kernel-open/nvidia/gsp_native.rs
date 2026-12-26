@@ -738,7 +738,7 @@ fn read_link_registers(dev: *mut bindings::pci_dev) -> (u32, u32) {
 pub(crate) unsafe fn read_link_caps(pci: *mut c_void) -> nv_rs_core::gpu::cpu_rm_info::LinkCaps {
     use nv_rs_core::gpu::cpu_rm_info::LinkCaps;
 
-    let mut caps = LinkCaps { gpu: 0, root: 0, gpu_ctrl_status: 0, root_ctrl_status: 0, irq: 0 };
+    let mut caps = LinkCaps::default();
     unsafe {
         let dev = pdev(pci);
         if dev.is_null() || nv_rs_pci_is_removed(pci) {

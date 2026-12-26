@@ -64,7 +64,10 @@ use nv_rs_abi::NvStatus;
 static NEXT_TRANSPORT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// `RM_PMU_UNIT_FAN` (`0x12`; stock `580.178.04` `_nv013281rm`).
-const PMU_UNIT_FAN: u8 = 0x12;
+pub const PMU_UNIT_FAN: u8 = 0x12;
+/// Board object classes of `RM_PMU_UNIT_FAN` (`_nv027043rm`, `_nv027079rm`).
+const PMU_CLASS_FAN_COOLER: u8 = 0x16;
+const PMU_CLASS_FAN_POLICY: u8 = 0x17;
 /// `RM_PMU_RPC_ID_FAN_LOAD` (`0x01`; stock `580.178.04` `_nv013281rm`).
 const PMU_FUNC_FAN_LOAD: u8 = 0x01;
 /// Wire payload size (`0x14` bytes) of `RM_PMU_RPC_STRUCT_FAN_LOAD` (`_nv013281rm`).
@@ -98,8 +101,8 @@ pub const BUILD_FIELDS: [u32; 2] = [0x1_0624, 0x1_0634];
 pub const BUILD_FIELD_BYTES: usize = 0x10;
 pub const HPQ_HEAD: u32 = 0x10_a800;
 pub const LPQ_HEAD: u32 = 0x10_a804;
-const GP107_HPQ_HEAD: u32 = 0x10_a4a0;
-const GP107_LPQ_HEAD: u32 = 0x10_a4a4;
+pub const GP10X_HPQ_HEAD: u32 = 0x10_a4a0;
+pub const GP10X_LPQ_HEAD: u32 = 0x10_a4a4;
 pub const MSGQ_HEAD: u32 = 0x10_a4c8;
 pub const MSGQ_TAIL: u32 = 0x10_a4cc;
 pub const INIT_MESSAGE_BYTES: usize = 0x3c;
@@ -176,6 +179,10 @@ pub enum FixedSurface {
     ThermDeviceSet,
     /// `THERM_CHANNEL` `CMD_SET` (`0x394b0`, `0x3000` bytes).
     ThermChannelSet,
+    /// `FAN_COOLER` `CMD_SET` (`0x10650`, `0xa10` bytes).
+    FanCoolerSet,
+    /// `FAN_POLICY` `CMD_SET` (`0x11060`, `0xe10` bytes).
+    FanPolicySet,
     /// `VOLT_RAIL` `CMD_SET` (`0x1e5770`, `0xa20` bytes; stock divergence SD-36).
     VoltRailSet,
     /// Full GV100 `CLK_VF_POINT` `CMD_GET_STATUS` output window.
@@ -183,10 +190,20 @@ pub enum FixedSurface {
 }
 
 impl FixedSurface {
-    const RELEASE_BEFORE_RETIRE: [Self; 3] = [
+    const RELEASE_BEFORE_RETIRE: [Self; 5] = [
         Self::FanCoolerStatus,
         Self::ThermDeviceSet,
         Self::ThermChannelSet,
+        Self::FanCoolerSet,
+        Self::FanPolicySet,
+    ];
+    /// Group SETs whose cancelled owner only a clean late reply releases, in
+    /// addition to `VoltRailSet` (stock divergence SD-142).
+    const THERM_AND_FAN_SETS: [Self; 4] = [
+        Self::ThermDeviceSet,
+        Self::ThermChannelSet,
+        Self::FanCoolerSet,
+        Self::FanPolicySet,
     ];
     const RELEASE_AFTER_RETIRE: [Self; 3] = [
         Self::VoltRailStatus,
@@ -202,6 +219,23 @@ impl FixedSurface {
             Self::ThermChannelSet => 3,
             Self::VoltRailSet => 4,
             Self::ClkVfPointStatus => 5,
+            Self::FanCoolerSet => 6,
+            Self::FanPolicySet => 7,
+        }
+    }
+
+    /// The region that the `BOARDOBJ_GRP_CMD` SET of a group reads (stock
+    /// divergence SD-142). `None` for a group whose region is not tracked, such
+    /// as `VOLT_DEVICE` and `VOLT_POLICY`.
+    #[must_use]
+    pub const fn of_group_set(unit_id: u8, class_id: u8) -> Option<Self> {
+        match (unit_id, class_id) {
+            (pmu_volt::UNIT_VOLT, pmu_volt::CLASS_VOLT_RAIL) => Some(Self::VoltRailSet),
+            (pmu_volt::UNIT_THERM, pmu_volt::CLASS_THERM_DEVICE) => Some(Self::ThermDeviceSet),
+            (pmu_volt::UNIT_THERM, pmu_volt::CLASS_THERM_CHANNEL) => Some(Self::ThermChannelSet),
+            (PMU_UNIT_FAN, PMU_CLASS_FAN_COOLER) => Some(Self::FanCoolerSet),
+            (PMU_UNIT_FAN, PMU_CLASS_FAN_POLICY) => Some(Self::FanPolicySet),
+            _ => None,
         }
     }
 }
@@ -249,8 +283,8 @@ impl ExecuteOutcome {
     }
 }
 
-/// Fail-closed replacement classification of a `RM_PMU_RPC_ID_FAN_LOAD` result
-/// (stock divergence SD-28: stricter than stock `_nv052461rm`, which maps
+/// Fail-closed replacement classification of a `RM_PMU_RPC_ID_FAN_LOAD` or board
+/// object group SET result (stock divergence SD-28: stricter than stock `_nv052461rm`, which maps
 /// untouched caller `+5` without requiring full copy or clean MSGQ framing).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PmuFanLoadReply {
@@ -265,8 +299,20 @@ pub enum PmuFanLoadReply {
     Uncertain(u32),
 }
 
-/// Classifies one `RM_PMU_RPC_ID_FAN_LOAD` [`ExecuteOutcome`] under fail-closed
-/// replacement policy (stock divergence SD-28).
+impl PmuFanLoadReply {
+    /// 0 for an accepted command, else the code of the failure.
+    #[must_use]
+    pub const fn status(self) -> u32 {
+        match self {
+            Self::AckOk => 0,
+            Self::Rejected(st) | Self::Uncertain(st) => st,
+        }
+    }
+}
+
+/// Classifies one `RM_PMU_RPC_ID_FAN_LOAD` or board object group SET
+/// [`ExecuteOutcome`] under fail-closed replacement policy (stock divergences
+/// SD-28 and SD-142).
 #[must_use]
 pub const fn classify_pmu_fan_load_reply(
     outcome: ExecuteOutcome,
@@ -656,13 +702,9 @@ pub struct Transport {
     /// when that exact sequence retires cleanly in `receive` or on `shut_down`.
     cancelled_volt_set_mask: u64,
     /// Command-heap offset of each cancelled sequence, indexed by sequence
-    /// id like stock's 64 slots: every id that can be cancelled has a place
-    /// for its offset, so a late reply always returns the memory. An entry
-    /// means something only while its bit in `cancelled_mask` is set.
-    cancelled_off: [u16; SEQUENCES as usize],
-    /// The queue element of the same sequence (`Slot::element_byte`). Not a
-    /// `[Slot; 64]`: initialising that in place becomes a memcpy call.
-    cancelled_element: [u8; SEQUENCES as usize],
+    /// id like stock's 64 slots (`0..32` in `lo`, `32..64` in `hi`, separated by non-zero
+    /// `fixed_surface_owners` so LLVM never lowers initialization to `memcpy`/`memset`).
+    cancelled_off_lo: [u16; 32],
     /// Cancelled sequence that still owns each [`FixedSurface`] super-surface
     /// region: one byte per [`FixedSurface::index`] (`0..SEQUENCES` = owner,
     /// `0xff` = unowned). The scalar keeps `Transport::default()` free of
@@ -674,6 +716,10 @@ pub struct Transport {
     /// `receive_init`; does not mark generic `failed` and does not prove
     /// cross-session retirement on a newly constructed `Transport`.
     voltage_authority_lost: bool,
+    cancelled_off_hi: [u16; 32],
+    /// The queue element of the same sequence (`Slot::element_byte`). Not a
+    /// `[Slot; 64]`: initialising that in place becomes a memcpy call.
+    cancelled_element: [u8; SEQUENCES as usize],
     /// The elements of each command queue, indexed by `Queue`.
     elements: [Elements; 2],
     /// The region command was accepted (OBJACR+37d).
@@ -720,6 +766,7 @@ pub struct Transport {
 }
 
 impl Default for Transport {
+    #[inline(always)]
     fn default() -> Self {
         Self::with_command_heads([HPQ_HEAD, LPQ_HEAD])
     }
@@ -728,7 +775,7 @@ impl Default for Transport {
 impl Transport {
     /// NVIDIA's GP107 framebuffer queues use the Pascal command doorbells.
     pub fn for_gp107() -> Self {
-        Self::with_command_heads([GP107_HPQ_HEAD, GP107_LPQ_HEAD])
+        Self::for_pascal()
     }
 
     fn with_command_heads(command_heads: [u32; 2]) -> Self {
@@ -749,10 +796,11 @@ impl Transport {
             // An opaque zero: a constant fill this long sits next to the
             // other zeroed fields and the in-place initialiser would become
             // a memset call, which check_kernel_module.py refuses.
-            cancelled_off: [core::hint::black_box(0); SEQUENCES as usize],
-            cancelled_element: [core::hint::black_box(0); SEQUENCES as usize],
+            cancelled_off_lo: [core::hint::black_box(0); 32],
             fixed_surface_owners: u64::MAX,
             voltage_authority_lost: false,
+            cancelled_off_hi: [core::hint::black_box(0); 32],
+            cancelled_element: [core::hint::black_box(0); SEQUENCES as usize],
             elements: [Elements::default(); 2],
             region_sent: false,
             build: [[0; BUILD_FIELD_BYTES]; 2],
@@ -770,6 +818,20 @@ impl Transport {
             fan_cooling: TransportFanCooling::default(),
             in_poll: false,
         }
+    }
+
+    /// Sets Pascal (`GP10x`) framebuffer queue command head registers in place.
+    #[inline(always)]
+    pub fn set_pascal_command_heads(&mut self) {
+        self.command_heads = [GP10X_HPQ_HEAD, GP10X_LPQ_HEAD];
+    }
+
+    /// Pascal (GP10x) framebuffer queues use `0x10_a4a0` / `0x10_a4a4` command heads.
+    #[inline(always)]
+    pub fn for_pascal() -> Self {
+        let mut t = Self::default();
+        t.set_pascal_command_heads();
+        t
     }
 
     pub fn command_head(&self, queue: Queue) -> u32 {
@@ -960,6 +1022,13 @@ impl Transport {
         self.try_acquire_guarded(io, true, Self::has_unretired_voltage_mutation_or_rail_set)
     }
 
+    /// `Ok(NvStatus::OK)` once the PMU has answered every request that timed out: until its late
+    /// reply, such a request may still act. Like [`Self::try_acquire_fixed_surface`], it runs at
+    /// most one service pass, and sends nothing.
+    pub fn try_settle_timeouts<S: Io>(&mut self, io: &mut S) -> Result<NvStatus, NvStatus> {
+        self.try_acquire_guarded(io, false, |transport| transport.cancelled_mask != 0)
+    }
+
     /// Mask bit of a sequence id. A reply byte of 64 or more has no bit; the
     /// shift only runs once the range check has passed, so it can't overflow.
     fn cancelled_bit(sequence: u8) -> Option<u64> {
@@ -970,6 +1039,24 @@ impl Transport {
         }
     }
 
+    fn cancelled_off_at(&self, sequence: u8) -> Option<u16> {
+        let idx = usize::from(sequence);
+        if idx < 32 {
+            self.cancelled_off_lo.get(idx).copied()
+        } else {
+            self.cancelled_off_hi.get(idx - 32).copied()
+        }
+    }
+
+    fn cancelled_off_slot_mut(&mut self, sequence: u8) -> Option<&mut u16> {
+        let idx = usize::from(sequence);
+        if idx < 32 {
+            self.cancelled_off_lo.get_mut(idx)
+        } else {
+            self.cancelled_off_hi.get_mut(idx - 32)
+        }
+    }
+
     /// Command-heap offset still held for a sequence cancelled by a 0x65 wait.
     #[cfg(test)]
     fn cancelled_offset(&self, sequence: u8) -> Option<u16> {
@@ -977,7 +1064,7 @@ impl Transport {
         if self.cancelled_mask & bit == 0 {
             return None;
         }
-        self.cancelled_off.get(usize::from(sequence)).copied()
+        self.cancelled_off_at(sequence)
     }
 
     /// The transport's teardown at unload (_nv052443rm with the kernel-side
@@ -1178,9 +1265,15 @@ impl Transport {
                         self.fixed_surface_owner(FixedSurface::ClkVfPointStatus) == Some(sequence)
                     }
                 };
-                // Stock divergences SD-36 and SD-95: irregular replies cannot
-                // complete or retire these owners.
-                if mutating_voltage || vf_status {
+                // Only a late reply: an active one completes, and its outcome
+                // says that it was irregular.
+                let late_group_set = active.is_none()
+                    && FixedSurface::THERM_AND_FAN_SETS
+                        .iter()
+                        .any(|&surface| self.fixed_surface_owner(surface) == Some(sequence));
+                // Stock divergences SD-36, SD-107 and SD-142: irregular replies
+                // cannot complete or retire these owners.
+                if mutating_voltage || vf_status || late_group_set {
                     // A polling waiter can drain past an unrelated late reply.
                     // Active replies and direct service still report the refusal.
                     if active.is_none() && self.in_poll {
@@ -1578,7 +1671,6 @@ impl Transport {
         let published = self.publish(
             io,
             queue,
-            self.command_head(queue),
             reserved,
             sequence,
             request,
@@ -1695,17 +1787,17 @@ impl Transport {
         &mut self,
         io: &mut S,
         queue: Queue,
-        head: u32,
         reserved: u32,
         sequence: u8,
         request: &mut [u8],
         scratch_bytes: usize,
         timeout: &mut S::Timeout,
     ) -> Result<Option<Slot>, NvStatus> {
+        let head_reg = self.command_head(queue);
         let heap_offset = u16::try_from(reserved).map_err(|_| INVALID_STATE)?;
-        let index = io.read32(head)?;
-        io.read32(head)?;
-        io.read32(head)?;
+        let index = io.read32(head_reg)?;
+        io.read32(head_reg)?;
+        io.read32(head_reg)?;
         if index >= ELEMENTS {
             return Err(INVALID_STATE);
         }
@@ -1727,7 +1819,7 @@ impl Transport {
                 .ok_or(INVALID_STATE)?;
         io.surface_write_command(queue.offset() + index * COMMAND_ELEMENT, &header, request)?;
         io.bus_flush()?;
-        io.write32(head, (index + 1) % ELEMENTS)?;
+        io.write32(head_reg, (index + 1) % ELEMENTS)?;
         Ok(Some(Slot {
             queue,
             index,
@@ -1781,7 +1873,7 @@ impl Transport {
         if self.cancelled_mask & bit == 0 {
             return None;
         }
-        let offset = self.cancelled_off.get(usize::from(sequence)).copied()?;
+        let offset = self.cancelled_off_at(sequence)?;
         let element = self.cancelled_element.get(usize::from(sequence)).copied()?;
         self.cancelled_mask &= !bit;
         self.clear_fixed_surface_owner(sequence, &FixedSurface::RELEASE_BEFORE_RETIRE);
@@ -1801,15 +1893,19 @@ impl Transport {
     /// memory and queue element. The mask bit and the two entries are stored
     /// together or not at all.
     fn cancel_published(&mut self, pending: Pending) {
-        let (Some(bit), Some(offset), Some(element)) = (
+        let (Some(bit), Some(offset)) = (
             Self::cancelled_bit(pending.sequence),
-            self.cancelled_off.get_mut(usize::from(pending.sequence)),
-            self.cancelled_element
-                .get_mut(usize::from(pending.sequence)),
+            self.cancelled_off_slot_mut(pending.sequence),
         ) else {
             return;
         };
         *offset = pending.slot.heap_offset;
+        let Some(element) = self
+            .cancelled_element
+            .get_mut(usize::from(pending.sequence))
+        else {
+            return;
+        };
         *element = pending.slot.element_byte();
         self.cancelled_mask |= bit;
         if pending.live_voltage_set {
@@ -1981,4 +2077,4 @@ impl Transport {
 
 #[cfg(test)]
 #[path = "pmu_fbq_tests.rs"]
-mod tests;
+pub(super) mod tests;

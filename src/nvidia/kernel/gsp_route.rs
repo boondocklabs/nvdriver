@@ -2572,7 +2572,7 @@ fn answer_cpu_rm_entries(g: &Ga10xGpu, cmd: u32, v2: &mut [u8]) {
         0x2080_1823 => {
             cpu_rm_info::patch_bus_info_list(v2, 4, n, g.boot_id().arch_family(), || g.link_caps())
         }
-        0x2080_0102 => cpu_rm_info::patch_gpu_info_list(v2, 4, n),
+        0x2080_0102 => cpu_rm_info::patch_gpu_info_list(v2, 4, n, g.boot_id().arch_family()),
         _ => {}
     }
 }
@@ -2595,9 +2595,10 @@ fn try_get_info_cached(g: &mut Ga10xGpu, class: u32, cmd: u32, params: &mut [u8]
                     .or_else(|| cpu_rm_info::bus_gart_info(idx, family))
             })
         }
-        0x2080_0102 => g
-            .rm_ctrl_cache
-            .try_get_info(class, cmd, params, cpu_rm_info::gpu_info),
+        0x2080_0102 => {
+            let family = g.boot_id().arch_family();
+            g.rm_ctrl_cache.try_get_info(class, cmd, params, |idx| cpu_rm_info::gpu_info(idx, family))
+        }
         0x2080_1303 => g.rm_ctrl_cache.try_get_info(class, cmd, params, |idx| {
             matches!(idx, 0x09 | 0x12 | 0x16).then_some(0)
         }),

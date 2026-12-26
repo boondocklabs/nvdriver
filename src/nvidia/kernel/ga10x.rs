@@ -2372,6 +2372,7 @@ impl Ga10xGpu {
                 )
             };
             nv_rs_core::gpu::cpu_rm_info::LinkCaps {
+                gen_regs: None,
                 gpu,
                 root,
                 gpu_ctrl_status,

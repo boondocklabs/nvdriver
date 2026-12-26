@@ -3789,10 +3789,11 @@ unsafe fn apply_live_inforom_retired_pages(
         let mut regs = PciPromRegs { pci };
         let rd32 = |addr: u64| {
             use nv_rs_core::gpu::registers::RegisterIo;
-            regs.read32(addr as u32).unwrap_or(u32::MAX)
+            regs.read32(addr as u32).ok()
         };
-        if let Some(len) =
-            nv_rs_core::gpu::gp100_inforom::read_pbl_into(rd32, &mut scratch.obj_buf)
+        if let Some(len) = <&mut [u8; 1536]>::try_from(&mut scratch.obj_buf[..1536])
+            .ok()
+            .and_then(|buf| nv_rs_core::gpu::gp100_inforom::read_pbl_into(rd32, buf))
         {
             let _ = nv_rs_core::gpu::vbios_devinit::parse_inforom_pbl_entries_with_checksum(
                 &scratch.obj_buf[..len],
@@ -5160,10 +5161,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 // and is only written here.
                 if let Some(slot) = gp100_inforom_slot(gpu_id) {
                     let ir = &mut (*ptr::addr_of_mut!(GP100_INFOROM))[slot];
-                    // A failed PCI read gives a priv error word, which stops the reader,
-                    // instead of the zero `rd` would give.
-                    let inforom_rd = |off: u64| try_rd(off).unwrap_or(0xbad0_0000);
-                    if nv_rs_core::gpu::gp100_inforom::read_into(inforom_rd, ir) {
+                    if nv_rs_core::gpu::gp100_inforom::read_into(try_rd, ir) {
                         facts.gp100_inforom = Some(&*ir);
                     }
                 }

@@ -206,7 +206,7 @@ fn gp100_rom_inforom_file_system() {
         let prom = |addr: u64| {
             let at = (addr - 0x30_0000) as usize;
             rom.get(at..at + 4)
-                .map_or(u32::MAX, |w| u32::from_le_bytes(w.try_into().unwrap()))
+                .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
         };
         let mut ir = Gp100InfoRom::EMPTY;
         assert!(read_into(prom, &mut ir), "{card}: no InfoROM file system");

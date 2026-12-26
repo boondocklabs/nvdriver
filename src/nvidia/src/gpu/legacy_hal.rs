@@ -1919,6 +1919,30 @@ pub mod fifo {
         )
     }
 
+    const fn ptop_runlist(word: u32) -> Option<u8> {
+        if word & 16 != 0 {
+            Some((word >> 21 & 15) as u8)
+        } else {
+            None
+        }
+    }
+
+    /// One bit for each runlist that the card's PTOP device-info table names. `None`: a failed read,
+    /// or no runlist.
+    pub fn ptop_runlist_mask(words: impl IntoIterator<Item = u32>) -> Option<u32> {
+        let mut mask = 0;
+        for word in words {
+            if crate::gpu::bar0_poll::is_pri_fault_word(word) {
+                return None;
+            }
+            if let Some(runlist) = ptop_runlist(word).filter(|_| word & 3 == 2)
+            {
+                mask |= 1 << runlist;
+            }
+        }
+        (mask != 0).then_some(mask)
+    }
+
     /// Build a bitmask of runlists confirmed to host copy engines by the PTOP table.
     pub fn copy_runlist_mask(copy: [Option<u8>; 9]) -> u32 {
         copy.into_iter().flatten().fold(0, |mask, runlist| {
