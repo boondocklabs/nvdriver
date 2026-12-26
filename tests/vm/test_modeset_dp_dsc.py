@@ -4711,6 +4711,72 @@ int main(void) {
 
 
 class NativeR620(unittest.TestCase):
+    def test_output_resource_per_display(self):
+        import sys
+        sys.path.insert(0, str(ROOT / "tests/offline"))
+        from native_fixture import function, run_rust
+
+        folder = ROOT / "kernel-open/nvidia-modeset"
+        src = (folder / "modeset_connectors_native.rs").read_text()
+        run_rust(f'#![allow(dead_code)]\n#[path="{folder}/modeset_connector_abi.rs"] mod connector;\n'
+                 + r"""
+use core::{ffi::c_void, ptr};
+use connector::*;
+mod bindings {
+    pub const EINVAL: i32 = 22;
+    pub const ENODATA: i32 = 61;
+    pub const ENOMEM: i32 = 12;
+    pub unsafe fn msleep(_: u32) { panic!("unexpected retry"); }
+}
+""" + src[src.index("const EINVAL"):src.index("#[path")]
+            + src[src.index("impl Connector"):src.index('unsafe extern "C" {')]
+            + src[src.index("fn control<T>"):src.index("#[no_mangle]")]
+            + "unsafe " + function(src, "kms_query_connectors_native") + r"""
+unsafe fn nv_rs_modeset_virtual_display() -> bool { false }
+unsafe fn kms_rm_control(client: u32, object: u32, cmd: u32, data: *mut c_void, size: u32) -> u32 {
+    assert_eq!((client, object), (7, DISP_COMMON));
+    let words = unsafe { core::slice::from_raw_parts_mut(data.cast::<u32>(), size as usize / 4) };
+    match cmd {
+        GET_SUPPORTED => words[1] = 0x92,
+        GET_CONNECT_STATE => assert_eq!(words[2], 0x92),
+        GET_TYPE => words[2] = 2,
+        GET_CONNECTOR => {
+            words[4] = 1;
+            words[5] = 9;
+            words[6] = 0x46;
+            words[7] = 12;
+        }
+        0x0073_028b => {
+            assert_eq!(size, 56);
+            assert_eq!(words[0], 0);
+            words[3] = 2;
+            words[4] = match words[1] {
+                2 => 8, 16 => 1, 128 => return 1, _ => panic!("wrong display"),
+            };
+            words[7] = 1;
+        }
+        _ => panic!("unexpected control"),
+    }
+    0
+}
+fn main() {
+    let mut out = [Connector::default(); 3];
+    let (mut physical, mut count) = (false, 0);
+    let status = unsafe { kms_query_connectors_native(7, 1, 2, 4, true, true,
+        &mut physical, out.as_mut_ptr(), 3, &mut count) };
+    assert_eq!((status, physical, count), (0, true, 3));
+    for (i, c) in out.iter().enumerate() {
+        assert_eq!((c.dpy_id, c.physical_index, c.physical_location), ([2, 16, 128][i], 9, 12));
+        assert_eq!(c.output.protocol, [8, 1, u32::MAX][i]);
+        assert_eq!(c.output.location, [1, 1, 0][i]);
+        assert_eq!(c.output.kind, [2, 2, 0][i]);
+        assert_eq!(c.signal() as u32, [3, 2, 3][i]);
+        assert_eq!(c.ordinal(&out[..i], false), i as u32);
+        assert_eq!(c.boot_head_mask, 0);
+    }
+}
+""")
+
     def test_link_training_locks_output_before_reading_caps(self):
         from pathlib import Path
         folder = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset"

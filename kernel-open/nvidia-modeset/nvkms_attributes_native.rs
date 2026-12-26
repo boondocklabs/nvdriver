@@ -225,7 +225,7 @@ fn connector(file: &File, request: &Request) -> Status {
                 if !(0..=3).contains(value) {
                     return Err(EINVAL);
                 }
-                super::permissions::check_display_permission(file, device, false)?;
+                super::permissions::check_dpy(file, device, display, dpy)?;
                 if signal == 2 {
                     // DP requires DPCD D0/D3, not the TMDS power control.
                     return Err(super::EOPNOTSUPP);

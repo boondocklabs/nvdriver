@@ -6,7 +6,7 @@ use super::{
     crc::FrameCrc,
     kms_hw_commit_head_native,
     memory::{self, Inventory, Memory},
-    move_cursor_imm,
+    submit_control, HeadControl,
     session::{kms_display_close, kms_display_open, Display, GpuCaps},
     Commit, HeadState,
 };
@@ -23,9 +23,9 @@ use kernel::{
 #[cfg(not(nv_rs_modeset_unified))]
 #[allow(dead_code)]
 #[path = "modeset_connector_abi.rs"]
-mod connector;
+pub(super) mod connector;
 #[cfg(nv_rs_modeset_unified)]
-use crate::modeset_connectors_native::connector::{Connector, DP, DVI, EDP, HDMI, VGA};
+use crate::modeset_connectors_native::connector::{Connector, DP, EDP};
 #[cfg(nv_rs_modeset_unified)]
 use crate::modeset_semsurf_native::Semaphore;
 #[cfg(nv_rs_modeset_unified)]
@@ -33,7 +33,7 @@ use crate::modeset_vblank_native::Vblank;
 #[cfg(nv_rs_modeset_unified)]
 use crate::DrmCallbacks;
 #[cfg(not(nv_rs_modeset_unified))]
-use connector::{Connector, DP, DVI, EDP, HDMI, VGA};
+use connector::{Connector, DP, EDP};
 
 const EINVAL: i32 = -(bindings::EINVAL as i32);
 const ENOMEM: i32 = -(bindings::ENOMEM as i32);
@@ -404,6 +404,31 @@ impl StandaloneDisplay {
         super::pushbuffer::kms_set_monitor_power_native(device.display.h_client, dpy, on)
     }
 
+    // Callers hold owner then file. OPEN_LOCK pins the removal decision
+    // while KMS_LOCK serializes the route lookup and hardware submission.
+    pub(crate) fn control_head(
+        &self,
+        head: u32,
+        op: HeadControl,
+        authorize: impl FnOnce(u32) -> Result<(), i32>,
+    ) -> Result<u8, i32> {
+        // SAFETY: The file retains its device reference throughout the operation.
+        let device = unsafe { self.device.as_ref() }.ok_or(-(bindings::ENODEV as i32))?;
+        if head >= device.display.num_heads || head >= 4 {
+            return Err(EINVAL);
+        }
+        let _open = Guard::lock(Opaque::cast_into(&raw const OPEN_LOCK));
+        // SAFETY: begin_remove writes the flag only under OPEN_LOCK.
+        if unsafe { *device.removing.get() } {
+            return Err(-(bindings::ENODEV as i32));
+        }
+        let _kms = Guard::lock(Opaque::cast_into(&raw const KMS_LOCK));
+        // SAFETY: KMS_LOCK serializes updates to the bounded head slot.
+        let state = unsafe { &mut (*device.heads.get())[head as usize] };
+        authorize(state.display)?;
+        submit_control(&device.display, head, state, op)
+    }
+
     pub(crate) fn frame_crc(&self, head: u32) -> Result<FrameCrc, i32> {
         let device = unsafe { self.device.as_ref() }.ok_or(EINVAL)?;
         device.frame_crc(head)
@@ -543,40 +568,7 @@ unsafe extern "C" fn kms_standalone_connector_index(
     let Some(target) = connectors.get(index as usize) else {
         return 0;
     };
-    let group = |kind: u32| {
-        let class = match kind {
-            DP | EDP => 0,
-            VGA => 1,
-            DVI => 3,
-            HDMI => 6,
-            _ => 10,
-        };
-        if legacy {
-            u32::from(class == 1)
-        } else {
-            class
-        }
-    };
-    let target_group = group(target.connector_type);
-    let mut ordinal = 0;
-    for (i, prior) in connectors[..index as usize].iter().enumerate() {
-        if group(prior.connector_type) != target_group {
-            continue;
-        }
-        if prior.physical_index != u32::MAX {
-            if prior.physical_index == target.physical_index {
-                break;
-            }
-            if connectors[..i].iter().any(|earlier| {
-                earlier.physical_index == prior.physical_index
-                    && group(earlier.connector_type) == target_group
-            }) {
-                continue;
-            }
-        }
-        ordinal += 1;
-    }
-    ordinal
+    target.ordinal(&connectors[..index as usize], legacy)
 }
 
 #[no_mangle]
@@ -602,22 +594,6 @@ unsafe extern "C" fn kms_standalone_get_edid(
     length: *mut u32,
 ) -> i32 {
     unsafe { get_edid(raw, id, buffer, capacity, length) }
-}
-
-#[no_mangle]
-unsafe extern "C" fn kms_standalone_move_cursor(
-    raw: *const StandaloneDisplay,
-    head: u32,
-    x: i16,
-    y: i16,
-) -> i32 {
-    let device = unsafe { &*(*raw).device };
-    if head >= device.display.num_heads {
-        return EINVAL;
-    }
-    let _guard = Guard::lock(Opaque::cast_into(&raw const KMS_LOCK));
-    move_cursor_imm(&device.display, head as usize, i32::from(x), i32::from(y))
-        .map_or_else(|error| error, |()| 0)
 }
 
 #[no_mangle]
@@ -972,7 +948,7 @@ const _: () = assert!(core::mem::size_of::<Ops>() == 29 * core::mem::size_of::<u
 unsafe extern "C" fn nv_rs_kms_get_ops_v2(
     output: *mut Ops, version: u32, ops_size: usize, commit_size: usize,
 ) -> i32 {
-    if output.is_null() || version != 5 || ops_size != core::mem::size_of::<Ops>()
+    if output.is_null() || version != 6 || ops_size != core::mem::size_of::<Ops>()
         || commit_size != core::mem::size_of::<Commit>()
     {
         return EINVAL;

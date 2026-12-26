@@ -3,9 +3,10 @@
 //! Standalone NVKMS cursor, flip, and display status controls.
 
 use super::{
-    check, events::Display, owner_lock, permissions, queries, require_owner, File, Request, Status,
+    check, owner_lock, permissions, queries, require_owner, File, Request, Status,
     EINVAL, EOPNOTSUPP,
 };
+use crate::modeset_hw_commit_native::HeadControl;
 use core::mem::size_of;
 use kernel::transmute::FromBytes;
 
@@ -69,7 +70,6 @@ unsafe extern "C" {
         count: u32,
     ) -> i32;
     fn nv_rs_nvkms_surface_exists(file: u64, device: u32, surface: u32) -> u8;
-    fn kms_standalone_move_cursor(display: *const Display, head: u32, x: i16, y: i16) -> i32;
 }
 
 fn validate(
@@ -88,14 +88,51 @@ fn set_cursor_image(file: &File, request: &Request) -> Status {
         nv_rs_nvkms_validate_set_cursor_image,
         [handle, display, head],
     )?;
+    control(file, [handle, display, head], HeadControl::CursorOff, [surface, 0], false)?;
+    request.write(48, &0u32)
+}
+
+fn control(
+    file: &File,
+    [handle, display, head]: [u32; 3],
+    op: HeadControl,
+    surfaces: [u32; 2],
+    enabled: bool,
+) -> Status<u8> {
     let _owner = owner_lock();
     file.with_state(|state| {
-        queries::display_head(state, handle, display, head)?;
-        if surface != 0 && unsafe { nv_rs_nvkms_surface_exists(file.id(), handle, surface) } == 0 {
+        let device = queries::display_head(state, handle, display, head)?;
+        if head >= 4 {
             return Err(EINVAL);
         }
-        // The stock surface handle needs an NVKMS-to-hardware cursor backing mapping.
-        Err(EOPNOTSUPP)
+        let lut = matches!(op, HeadControl::LutOff);
+        if lut {
+            // Refuse unrelated clients before waiting on the commit lock.
+            if !permissions::head_allowed(file, device, display, head, u32::MAX, 1) {
+                return Err(super::EPERM);
+            }
+        } else if !matches!(op, HeadControl::LutNotifier) {
+            require_owner(state, file, handle)?;
+        }
+        // SAFETY: The file lock excludes release_device and pins the display.
+        let output = unsafe { device.display.as_ref() }.ok_or(-(kernel::bindings::ENODEV as i32))?;
+        output.control_head(head, op, |dpy| {
+            // A concurrent DRM commit may have rebound this head.
+            if lut && !permissions::head_allowed(file, device, display, head, dpy, 1) {
+                return Err(super::EPERM);
+            }
+            for surface in surfaces {
+                // SAFETY: The owner lock also serializes surface retirement.
+                if surface != 0 && unsafe { nv_rs_nvkms_surface_exists(file.id(), handle, surface) } == 0 {
+                    return Err(EINVAL);
+                }
+            }
+            // Active surfaces still require a DMA context binding.
+            if enabled || surfaces != [0, 0] {
+                return Err(-(kernel::bindings::ENODEV as i32));
+            }
+            Ok(())
+        })
     })
 }
 
@@ -110,23 +147,27 @@ fn move_cursor(file: &File, request: &Request) -> Status {
     let [x0, x1, y0, y1] = position.to_ne_bytes();
     let x = i16::from_ne_bytes([x0, x1]);
     let y = i16::from_ne_bytes([y0, y1]);
-    {
-        let _owner = owner_lock();
-        file.with_state(|state| {
-            let device = queries::display_head(state, handle, display, head)?;
-            require_owner(state, file, handle)?;
-            check(unsafe { kms_standalone_move_cursor(device.display, head, x, y) })
-        })?;
-    }
+    control(file, [handle, display, head], HeadControl::Move(x, y), [0, 0], false)?;
     request.write(16, &0_u32)
 }
 
-fn unsupported_lut(file: &File, request: &Request, size: u32, validator: Validator) -> Status {
-    request.exact(size)?;
-    let args @ [handle, display, head] = request.read::<[u32; 3]>()?;
-    validate(request, validator, args)?;
-    file.with_state(|state| queries::display_head(state, handle, display, head))?;
-    Err(EOPNOTSUPP)
+fn set_lut(file: &File, request: &Request) -> Status {
+    request.exact(72)?;
+    let words = request.read::<[u32; 17]>()?;
+    let args = [words[0], words[1], words[2]];
+    validate(request, nv_rs_nvkms_validate_set_lut, args)?;
+    // Input/output handles at byte 12/40 and enable bytes at 24/52.
+    let enabled = words[6].to_ne_bytes()[0] != 0 || words[13].to_ne_bytes()[0] != 0;
+    control(file, args, HeadControl::LutOff, [words[3], words[10]], enabled)?;
+    request.write(68, &0u32)
+}
+
+fn check_lut(file: &File, request: &Request) -> Status {
+    request.exact(20)?;
+    let args = request.read::<[u32; 3]>()?;
+    validate(request, nv_rs_nvkms_validate_check_lut_notifier, args)?;
+    let done = control(file, args, HeadControl::LutNotifier, [0, 0], false)?;
+    request.write(16, &done)
 }
 
 fn idle_base_channel(file: &File, request: &Request) -> Status {
@@ -215,8 +256,8 @@ pub(super) fn ioctl(file: &File, request: &Request) -> Status {
     match request.command {
         10 => set_cursor_image(file, request),
         11 => move_cursor(file, request),
-        12 => unsupported_lut(file, request, 72, nv_rs_nvkms_validate_set_lut),
-        13 => unsupported_lut(file, request, 20, nv_rs_nvkms_validate_check_lut_notifier),
+        12 => set_lut(file, request),
+        13 => check_lut(file, request),
         14 => idle_base_channel(file, request),
         15 => flip(file, request),
         16 => dynamic_interest(file, request),

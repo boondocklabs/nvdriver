@@ -7,6 +7,8 @@ mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 mount -t tracefs tracefs /trace
 insmod /nvidia_rs.ko
+insmod /nvidia_rs_modeset.ko
+/permissions
 cd /trace
 ls events/nvidia_rs
 cat events/nvidia_rs/semsurf/format
@@ -23,6 +25,7 @@ grep -q 'kms_flip: commit head=2 a=0x123 b=0x1 status=0' /events
 grep -q 'fail: nvidia_rs_drm force_complete value=-110 budget_ms=77' /events
 grep -q 'rm_op: client=0x1234 escape=0x2a id=0x20800101 status=0x' /events
 rmmod probe
+rmmod nvidia_rs_modeset
 rmmod nvidia_rs
 test ! -d events/nvidia_rs
 echo TRACE_GUEST_PASS

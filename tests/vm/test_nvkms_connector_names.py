@@ -5,100 +5,115 @@ import subprocess
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset"
-MOCK = r'''
-#include <assert.h>
-#include <stdint.h>
-#include <stdbool.h>
-#include <errno.h>
-#include <stdio.h>
-#include <string.h>
-#include <stdlib.h>
-typedef uint32_t u32;
-typedef uint16_t u16;
-typedef uint8_t u8;
-#define U32_MAX UINT32_MAX
-#define __user
-#define copy_from_user(d, s, n) (memcpy(d, s, n), 0)
-#define copy_to_user copy_from_user
-#define mutex_lock(l) ((void)0)
-#define mutex_unlock(l) ((void)0)
-#define nv_rs_nvkms_validate_query_dpy_dynamic_data(...) 0
-#define nv_rs_nvkms_validate_query_connector_static_data(...) 0
-#define kvzalloc(n,g) calloc(1,n)
-#define kzalloc kvzalloc
-#define kfree free
-#define kvfree free
-#define kms_dev_get(x) (x)
-#define kms_close_device(x) ((void)(x))
-#define kms_get_edid(...) 0
-#define strscpy(d,s,n) snprintf(d,n,"%s",s)
-#define NV_RS_KMS_EDID_MAX_BYTES 2048
-static size_t nv_rs_nvkms_edid_name(const u8 *edid, u32 len, u8 *name, size_t max) {
-    return len >= 128 && edid[57] == 0xfc
-        ? (size_t)snprintf((char *)name, max, "%.13s", (const char *)edid + 59) : 0;
-}
-'''
-FIXTURE = r'''
-struct nv_rs_kms_device {};
-struct nv_rs_kms_device_slot { u32 num_disps, num_conns; struct nv_rs_kms_device *kms_dev; struct nv_rs_kms_connector_info conns[8]; };
-struct nv_rs_modeset_file { struct nv_rs_kms_device_slot dev; };
-struct nv_rs_kms_ioctl_params { uintptr_t address; u32 size; };
-#define nv_rs_modeset_find_device_locked(f, h) ((h) == 1 ? &(f)->dev : NULL)
-'''
-CASES = r'''
-int main(void) {
-    struct nv_rs_modeset_file file = { .dev = { .num_disps = 1, .num_conns = 8 } };
-    const u32 types[] = {NV_RS_KMS_CONN_HDMI, NV_RS_KMS_CONN_DP, NV_RS_KMS_CONN_DP, NV_RS_KMS_CONN_VGA,
-                         NV_RS_KMS_CONN_EDP, NV_RS_KMS_CONN_DP, NV_RS_KMS_CONN_DVI, NV_RS_KMS_CONN_HDMI};
-    const u32 legacy[] = {0, 1, 2, 0, 3, 1, 4, 1}, index[] = {0, 0, 1, 0, 2, 0, 0, 1};
-    const u32 physical[] = {2, 9, U32_MAX, 8, 10, 9, 12, 9};
-    const char *names[] = {"HDMI-0", "DP-0", "DP-1", "VGA-0", "DP-2", "DP-0", "DVI-D-0", "HDMI-1"};
-    for (u32 i = 0; i < 8; i++) {
-        struct nv_rs_kms_connector_info *ci = &file.dev.conns[i];
-        ci->dpy_id = 1u << i; ci->physical_index = physical[i]; ci->type = types[i]; ci->connected = 1;
-    }
-    for (u32 i = 0; i < 8; i++) {
-        u32 static_buf[11] = {1, 1, i + 1};
-        struct nv_rs_kms_ioctl_params s = {(uintptr_t)static_buf, sizeof(static_buf)};
-        u8 dynamic_buf[37160] = {0}, *edid = dynamic_buf + 22;
-        struct nv_rs_kms_ioctl_params d = {(uintptr_t)dynamic_buf, sizeof(dynamic_buf)};
-        const char *name = (char *)dynamic_buf + 0x818;
-        dynamic_buf[0] = 1; dynamic_buf[4] = 1; dynamic_buf[8] = 1u << i;
-        assert(nv_rs_modeset_query_dpy_dynamic_data(&file, &d) == 0);
-        assert(strcmp(name, names[i]) == 0);
-        assert(nv_rs_modeset_query_connector_static_data(&file, &s) == 0);
-        assert(static_buf[5] == legacy[i] && static_buf[7] == index[i] && static_buf[9] == (physical[i] == U32_MAX ? i : physical[i]));
-        dynamic_buf[14] = 1; dynamic_buf[20] = 128;
-        memset(edid + 1, 0xff, 6); edid[57] = 0xfc;
-        memcpy(edid + 59, "ABCDEFGHIJKLM", 13);
-        for (u32 j = 0; j < 127; j++) edid[127] -= edid[j];
-        assert(nv_rs_modeset_query_dpy_dynamic_data(&file, &d) == 0);
-        char expected[32];
-        snprintf(expected, sizeof(expected), "ABCDEFGHIJKLM (%s)", names[i]);
-        assert(strcmp(name, expected) == 0);
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "offline"))
+from native_fixture import KERNEL, function, run_rust  # noqa: E402
+
+ROOT = KERNEL / "nvidia-modeset"
+
+
+def query_fixture():
+    queries = (ROOT / "nvkms_queries_native.rs").read_text()
+    backend = (ROOT / "modeset_backend_native.rs").read_text()
+    return (f'#![allow(dead_code, non_upper_case_globals)]\n#[path="{ROOT}/modeset_connector_abi.rs"] mod connector;\n'
+            + r"""
+use connector::*;
+use core::{cell::RefCell, mem::MaybeUninit};
+const HEADER_SIZE: usize = 12;
+const EINVAL: i32 = -22;
+type Status<T=()> = Result<T, i32>;
+struct StandaloneDisplay { connectors: Vec<Connector>, count: usize }
+#[derive(Clone, Copy)]
+struct Device { display: *const StandaloneDisplay }
+struct State(StandaloneDisplay);
+impl State {
+    fn device(&self, handle: u32) -> Option<Device> {
+        (handle == 1).then_some(Device { display: &self.0 })
     }
 }
-'''
+struct File(State);
+impl File {
+    fn new(connectors: Vec<Connector>) -> Self {
+        Self(State(StandaloneDisplay { count: connectors.len(), connectors }))
+    }
+    fn with_state<T>(&self, f: impl FnOnce(&State) -> T) -> T { f(&self.0) }
+}
+struct Request { size: u32, selector: u32, reply: RefCell<Vec<u32>> }
+impl Request {
+    fn new(size: u32, selector: u32) -> Self {
+        Self { size, selector, reply: RefCell::default() }
+    }
+    fn exact(&self, n: u32) -> Status { assert_eq!(self.size, n); Ok(()) }
+    fn read(&self) -> Status<[u32; 3]> { Ok([1, 1, self.selector]) }
+    fn write(&self, offset: usize, words: &[u32]) -> Status {
+        assert_eq!(offset, HEADER_SIZE);
+        assert_eq!(offset + size_of_val(words), self.size as usize);
+        *self.reply.borrow_mut() = words.to_vec();
+        Ok(())
+    }
+}
+const nv_rs_nvkms_validate_query_connector_static_data: u32 = 44;
+const nv_rs_nvkms_validate_query_dpy_static_data: u32 = 92;
+fn validate(request: &Request, size: u32, _: [u32; 3]) -> Status { request.exact(size) }
+"""
+            + "unsafe " + function(backend, "kms_standalone_connector")
+            + "unsafe " + function(backend, "kms_standalone_connector_index")
+            + "\n".join(function(queries, f) for f in (
+                "display_device", "lookup", "connector_static", "dpy_static", "display_name",
+                "connector_digital_signal",
+            )))
 
 
 class ConnectorNamesTests(unittest.TestCase):
     def test_connector_ordinal_and_display_name(self):
-        abi = (ROOT / "nv_rs_kms_abi.h").read_text()
-        start = abi.index("enum nv_rs_kms_connector_type {")
-        end = abi.index("};", abi.index("struct nv_rs_kms_connector_info {", start)) + 2
-        code = (ROOT / "nvidia_rs_modeset.c").read_text()
-        static_query = code.index("static long nv_rs_modeset_query_connector_static_data(")
-        helper = code.find("struct nv_rs_connector_class {")
-        dynamic_query = code.index("static long nv_rs_modeset_query_dpy_dynamic_data(")
-        parts = [MOCK, abi[start:end], FIXTURE, code[helper:static_query],
-                 code[static_query:code.index("\n}", static_query) + 2],
-                 code[dynamic_query:code.index("\n}", dynamic_query) + 2], CASES]
-        with tempfile.TemporaryDirectory() as tmp:
-            probe = Path(tmp) / "probe"
-            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
-                           input="\n".join(parts), text=True, check=True)
-            subprocess.run([probe], cwd=tmp, check=True)
+        run_rust(query_fixture() + r"""
+fn main() {
+    // A DP++ port has two display IDs. Each gets a separate DP ordinal,
+    // and only the display speaking DisplayPort has isDP set.
+    let kinds = [HDMI, DP, DP, VGA, EDP, DP, DVI, HDMI];
+    let physical = [2, 9, u32::MAX, 8, 10, 9, 12, 9];
+    let location = [3, 11, u32::MAX, 8, 10, 11, 12, 9];
+    let legacy = [0, 1, 2, 0, 3, 4, 5, 6];
+    let typed = [0, 0, 1, 0, 2, 3, 0, 1];
+    let names = ["HDMI-0", "DP-0", "DP-1", "VGA-0", "DP-2", "DP-3", "DVI-D-0", "HDMI-1"];
+    let signals = [2, 3, 3, 0, 3, 2, 2, 2];
+    let is_dp = [0, 1, 1, 0, 1, 0, 0, 0];
+    let mut file = File::new((0..8).map(|i| Connector {
+        dpy_id: 1 << i, physical_index: physical[i], physical_location: location[i],
+        connector_type: kinds[i], connected: 1, output: OutputResource {
+            kind: [2, 2, 0, 1, 2, 2, 2, 2][i],
+            protocol: [1, 8, u32::MAX, 0, 9, 1, 1, 1][i], location: 0,
+        }, ..Connector::default()
+    }).collect());
+    for i in 0..8 {
+        let request = Request::new(44, i as u32 + 1);
+        connector_static(&file, &request).unwrap();
+        let reply = request.reply.borrow();
+        assert_eq!(reply[0], 1 << i);
+        assert_eq!(reply[1].to_ne_bytes(), [is_dp[i], 0, 1, 0]);
+        assert_eq!((reply[2], reply[4], reply[5]), (legacy[i], typed[i], signals[i]));
+        assert_eq!(reply[6], if i == 2 { i as u32 } else {physical[i]});
+        assert_eq!(reply[7], if i == 2 { 0 } else {location[i]});
+        for monitor in ["", "ABCDEFGHIJKLM"] {
+            let mut name = [0u8; 128];
+            display_name(&mut name, kinds[i], reply[4], monitor.as_bytes());
+            let expected = if monitor.is_empty() { names[i].to_owned() }
+                else { format!("{monitor} ({})", names[i]) };
+            assert_eq!(&name[..=expected.len()], format!("{expected}\0").as_bytes());
+        }
+    }
+    assert_eq!(connector_digital_signal(&file.0, 1, 1, 1 << 5).unwrap().1, 1);
+    for (kind, signal) in [(2, 1), (3, 2), (5, 4)] {
+        file.0.0.connectors[0].output = OutputResource {kind, protocol: 0, location: 1};
+        let request = Request::new(44, 1);
+        connector_static(&file, &request).unwrap();
+        let reply = request.reply.borrow();
+        assert_eq!(reply[1].to_ne_bytes(), [0, u8::from(kind == 2), 0, 0]);
+        assert_eq!(reply[5], signal);
+    }
+}
+""")
 
 
 class NativeR620(unittest.TestCase):

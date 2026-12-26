@@ -42,8 +42,8 @@ impl File {
 }
 mod permissions {
     use super::*;
-    pub fn check_display_permission(file:&File,_: Device,flip:bool)->Result<(),i32>{
-        assert!(!flip);
+    pub fn check_dpy(file:&File,_: Device,display:u32,dpy:u32)->Result<(),i32>{
+        assert_eq!((display,dpy),(1,8));
         file.allowed.then_some(()).ok_or(-1)
     }
 }

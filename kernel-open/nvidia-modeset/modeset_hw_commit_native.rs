@@ -155,6 +155,7 @@ struct HeadState {
     window_off: bool,
     pending_off: Option<u32>,
     cursor: CursorState,
+    lut_sequence: u32,
 }
 
 const EBUSY: i32 = -(bindings::EBUSY as i32);
@@ -674,20 +675,78 @@ fn core_cursor(display: &Display, commit: &Commit, head_base: u32, stream: &mut 
             (hb(HEAD_SET_CTRL_CURSOR_COMP), 0x72ff),
         ]);
     } else {
-        if display.caps.core_channel_class < 0xc97d {
-            stream.emit(&[
-                (hb(HEAD_SET_CTX_CURSOR0), 0),
-                (hb(HEAD_SET_CTX_CURSOR1), 0),
-                (hb(HEAD_SET_OFF_CURSOR0), 0),
-                (hb(HEAD_SET_OFF_CURSOR1), 0),
-            ]);
-        }
-        stream.emit(&[(hb(HEAD_SET_CTRL_CURSOR_COMP), 0x72ff)]);
-        stream.emit(&[(
-            hb(HEAD_SET_CTRL_CURSOR),
-            cursor_control_disabled(display.caps.core_channel_class),
-        )]);
+        disable_cursor(display.caps.core_channel_class, head_base, stream);
     }
+}
+
+fn disable_cursor(class: u32, head_base: u32, stream: &mut Stream<'_>) {
+    let hb = |offset| head_base.wrapping_add(offset);
+    if class < 0xc97d {
+        stream.emit(&[
+            (hb(HEAD_SET_CTX_CURSOR0), 0),
+            (hb(HEAD_SET_CTX_CURSOR1), 0),
+            (hb(HEAD_SET_OFF_CURSOR0), 0),
+            (hb(HEAD_SET_OFF_CURSOR1), 0),
+        ]);
+    }
+    stream.emit(&[(hb(HEAD_SET_CTRL_CURSOR_COMP), 0x72ff)]);
+    stream.emit(&[(
+        hb(HEAD_SET_CTRL_CURSOR),
+        cursor_control_disabled(class),
+    )]);
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum HeadControl {
+    CursorOff,
+    Move(i16, i16),
+    LutOff,
+    LutNotifier,
+}
+
+// Called with the same KMS mutex used by DRM head commits.
+fn submit_control(display: &Display, head: u32, state: &mut HeadState, op: HeadControl) -> Result<u8, i32> {
+    let unavailable = -(bindings::ENODEV as i32);
+    if display.bar.is_null() || !display.hw_channels_ready {
+        return Err(unavailable);
+    }
+    match op {
+        HeadControl::Move(x, y) => {
+            move_cursor_imm(display, head as usize, x.into(), y.into())?;
+            return Ok(0);
+        }
+        HeadControl::LutNotifier => return Ok(u8::from(display.core_read(0) == display.core_read(4))),
+        HeadControl::CursorOff if !display.cursor_ready.get(head as usize).copied().unwrap_or(false) => {
+            return Err(unavailable);
+        }
+        _ => {}
+    }
+    if display.core_pb.cpu.is_null() {
+        return Err(unavailable);
+    }
+    let cursor = matches!(op, HeadControl::CursorOff);
+    let mut stream = Stream {
+        control: display.bar,
+        buffer: &display.core_pb,
+        // SAFETY: KMS_LOCK exclusively owns the core producer position.
+        put: unsafe { &mut *display.core_put.get() },
+    };
+    if !stream.reserve(if cursor { 64 } else { 8 }) {
+        return Err(EBUSY);
+    }
+    if cursor {
+        let class = display.caps.core_channel_class;
+        let stride = if class >= 0xc97d { 0x800 } else { 0x400 };
+        disable_cursor(class, CORE_HEAD_BASE + head * stride, &mut stream);
+    }
+    stream.emit(&[(CORE_UPDATE, 1)]);
+    stream.kickoff();
+    if cursor {
+        state.cursor = CursorState::default();
+    } else {
+        state.lut_sequence = state.lut_sequence.wrapping_add(1);
+    }
+    Ok(0)
 }
 
 fn move_cursor_imm(display: &Display, head: usize, x: i32, y: i32) -> Result<(), i32> {
@@ -913,6 +972,7 @@ fn kms_hw_commit_head_native(
             window_off: state.window_off,
             pending_off: state.pending_off,
             cursor: cursor_state,
+            lut_sequence: state.lut_sequence,
         };
     } else if state.cursor != cursor_state {
         let mut stream = Stream {

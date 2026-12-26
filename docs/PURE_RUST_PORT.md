@@ -36,7 +36,8 @@ its upstream commit becomes an ancestor.
 | --- | --- | --- |
 | `4720338e..6f41952c` | `67a54a3c` | R620 command translation, IRQ arming and DRM waits. **Partial** for `17fcd45e` (#1966). SD-99 tracks semaphore attachment, release on vblank and BAR1 revocation. |
 | `6f41952c..1980a846` | `79aa4688` | Peer DMA topology policy, per-output AUX serialization and deferred hotplug refresh. Retained Rust PTIMER seeding, PDE0 batching, mapper queue status, Turing invalidation and L2 eviction. Build and offline checks passed. Hardware verification remains open. |
-| `1980a846..e1e8e964` | through `e1e8e964` | GA10x context allocation, CE zeroing and sparse mappings, BAR1 pin revocation, flash InfoROM, pending MMU faults, group preemption and ioctl timing. See the tracefs scope below. |
+| `1980a846..e1e8e964` | `943d1c34` | GA10x context allocation, CE zeroing and sparse mappings, BAR1 pin revocation, flash InfoROM, pending MMU faults, group preemption and ioctl timing. See the tracefs scope below. |
+| `e1e8e964..9eaa31cd` | through `9eaa31cd` | Head-scoped permissions, KMS ABI v6 connector routing, block reads for sparse mappings, Blackwell firmware admission, retired-page status and live VBIOS thermal policy. The guest verifies permission delegation and revocation. Physical output and thermal behavior remain unverified. |
 
 ### Native trace events
 
@@ -51,6 +52,10 @@ Run `KERNEL_OUTPUT=/path/to/build bash tests/vm/trace_events/run.sh` on
 the Linux build host after building the modules. The isolated QEMU guest
 uses a real failed RM control call and a synthetic Rust display producer.
 It verifies filtering, the four payloads and event removal on unload.
+A second client opens the virtual modeset device, grants a subset of its
+display permissions and checks the effect of revocation. Cursor-off and
+disabled LUT operations have host packet tests. Active image and LUT
+surface binding still return `ENODEV`, matching upstream at `949aab19`.
 Direct perf and BPF attachments from upstream `ee093b96` remain open.
 The timeout event uses fixed strings. Trace context currently reports IRQ
 state and preempt depth, omitting reschedule and migration-disable flags.

@@ -118,8 +118,9 @@ mod nv_rs_core {
         pub struct DriverProfile;
         pub fn current() -> DriverProfile { DriverProfile }
         impl DriverProfile {
-            // every `BootId` here is a GA100, which no GMCAPI profile boots
-            pub fn boots(&self, _: &super::gpu::chip_arch::BootId) -> bool { false }
+            pub fn boots(&self, boot: &super::gpu::chip_arch::BootId) -> bool {
+                matches!(boot, super::gpu::chip_arch::BootId::Gb20x)
+            }
         }
     }
     pub mod rmapi {
@@ -135,11 +136,11 @@ mod nv_rs_core {
     }
     pub mod gpu {
         pub mod chip_arch {
-            pub struct BootId;
+            pub enum BootId { Ga100, Gb20x }
             impl BootId {
                 pub fn from_pmc_boot(boot0: u32, boot42: u32) -> Self {
                     assert_eq!((boot0, boot42), (0x1700_00a1, 0x1700_0000));
-                    Self
+                    Self::Ga100
                 }
             }
         }
@@ -158,7 +159,12 @@ mod nv_rs_core {
                 Gh100, Gb10x, Gb20x, Gb10y, Gb20y,
             }
             impl GspFirmwareChipFamily {
-                pub fn from_boot_id(_: &super::chip_arch::BootId) -> Self { Self::Ga100 }
+                pub fn from_boot_id(boot: &super::chip_arch::BootId) -> Self {
+                    match boot {
+                        super::chip_arch::BootId::Ga100 => Self::Ga100,
+                        super::chip_arch::BootId::Gb20x => Self::Gb20x,
+                    }
+                }
             }
         }
         pub mod gsp_image {
@@ -674,7 +680,7 @@ mod attach {
     @BOOT_ENTRY@
 
     #[test]
-    fn gmc_profile_refuses_a_non_ad10x_gpu_before_dma_and_bus_master() {
+    fn gmc_profile_admits_gb20x_and_refuses_ga100_before_dma_and_bus_master() {
         GMC.with(|g| g.set(true));
         let mut dev = Device::default();
         let failure = boot(alloc_state().unwrap(), (&raw mut dev).cast(), 0).err().unwrap();
@@ -684,6 +690,15 @@ mod attach {
         assert!(dev.bus_master.is_empty());
         assert!(dev.flush_writes.is_empty());
         assert!(!failure.dma_leaked && !failure.launch_reached && failure.retained.is_none());
+        assert_eq!(
+            gmc_family_check(
+                core::ptr::null_mut(),
+                true,
+                &BootId::Gb20x,
+                0x1b50_00a1,
+            ),
+            Ok(())
+        );
     }
 
     #[test]
@@ -1047,7 +1062,7 @@ def make_harness(source: str, image: str, core: str, pci: str, le: str, firmware
         "@FW_SPAN@": extract_item(core, r"^pub fn span\("),
         "@ALIGN_UP@": extract_item(core, r"^pub const fn align_up\("),
         "@FW_ERRNO@": extract_item(source, r"^fn fw_errno\("),
-        "@LE_GET@": extract_item(le, r"^pub\(crate\) mod get\b"),
+        "@LE_GET@": extract_item(le, r"^pub mod get\b"),
         "@REQUESTED@": extract_item(firmware, r"^pub\(crate\) struct Requested\b"),
         "@REQUEST_ALIAS@": alias.group().replace("use nv_rs_core::", "use crate::nv_rs_core::", 1),
         "@CONTAINER_DECLARATIONS@": "\n".join(containers),

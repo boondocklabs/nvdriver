@@ -103,6 +103,10 @@ struct nv_rs_kms_connector_info {
 	u8  is_dp_mst;
 	u8  internal;
 	u8  display_type;     /* NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_* */
+	u32 physical_location; /* GET_CONNECTOR_DATA data[0].location, or U32_MAX */
+	u32 or_type;          /* OR_GET_INFO type (NV0073_CTRL_SPECIFIC_OR_TYPE_*), 0 if unknown */
+	u32 or_protocol;      /* OR_GET_INFO protocol, U32_MAX if unknown */
+	u32 or_location;      /* OR_GET_INFO location (0 = chip) */
 	u32 boot_head_mask;   /* CA7D firmware DP connector, zero otherwise */
 };
 
@@ -310,7 +314,7 @@ struct nv_rs_kms_ops {
 	void (*release_issuer_permissions)(u64 issuer_id);
 };
 
-#define NV_RS_KMS_ABI_VERSION 5U
+#define NV_RS_KMS_ABI_VERSION 6U
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
                          size_t ops_size, size_t head_commit_size);
 u16 nv_rs_device_file_initial_mode(void);

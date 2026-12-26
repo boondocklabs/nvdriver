@@ -243,6 +243,9 @@ pub(crate) extern "C" fn nv_rs_gpu_owner_init_globals() {
     // SAFETY: called once, before any device or file operations are registered.
     #[cfg(nv_rs_unified)]
     unsafe { crate::entry_gate::init() };
+    #[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
+    // SAFETY: the GPU registry and all device entry points are still private.
+    unsafe { crate::rmapi_node::init_thermal_policy_pool() };
     runtime::init_globals();
 }
 

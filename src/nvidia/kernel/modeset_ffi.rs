@@ -3466,152 +3466,78 @@ pub extern "C" fn nv_rs_nvkms_event_interest_ok(address: u64, size: u32, mask: u
     }
 }
 
+// The modeset module holds its owner mutex across every call, including
+// grant lookup, acquisition and the shared state release paths. Both modules
+// are compiled together, so no C marshalling or pointer outputs are needed.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_perm_grant(
-    owner_file_id: u64,
-    owner_device_handle: u32,
-    rm_device_id: u32,
-    grant_file_id: u64,
-    perm_type: u32,
-    payload: *const u8,
-) -> i32 {
-    if payload.is_null() {
-        return nv_rs_core::nvkms::EINVAL;
-    }
-    let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) };
-    let pay = unsafe { &*(payload as *const [u8; nv_rs_core::nvkms::state::PERM_PAYLOAD_BYTES]) };
-    match tbl.grant(
-        owner_file_id,
-        owner_device_handle,
-        rm_device_id,
-        grant_file_id,
-        perm_type,
-        pay,
-    ) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+pub unsafe fn nv_rs_nvkms_perm_grant(
+    issuer: u64, device: u32, gpu: u32, grant: u64, kind: u32,
+    payload: &[u8; 128], delegated: bool,
+) -> Result<(), i32> {
+    // SAFETY: The owner mutex excludes all other accesses.
+    unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) }
+        .grant_with_authority(issuer, device, gpu, grant, kind, payload, delegated)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_perm_grant_rm_dev(
-    grant_file_id: u64,
-    out_rm_device_id: *mut u32,
-) -> i32 {
-    let tbl = unsafe { &*core::ptr::addr_of!(NVKMS_PERMS) };
-    match tbl.grant_rm_device(grant_file_id) {
-        Ok(id) => {
-            if !out_rm_device_id.is_null() {
-                unsafe { *out_rm_device_id = id };
-            }
-            0
-        }
-        Err(e) => e,
-    }
+pub unsafe fn nv_rs_nvkms_perm_grant_rm_dev(grant: u64) -> Result<u32, i32> {
+    // SAFETY: The owner mutex protects the grant lookup.
+    unsafe { &*core::ptr::addr_of!(NVKMS_PERMS) }.grant_rm_device(grant)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_perm_acquire(
-    acquirer_file_id: u64,
-    acquirer_device_handle: u32,
-    acquirer_rm_device_id: u32,
-    grant_file_id: u64,
-    out_perm_type: *mut u32,
-    out_payload: *mut u8,
-    out_pending_token: *mut u64,
-) -> i32 {
-    if out_payload.is_null() {
-        return nv_rs_core::nvkms::EINVAL;
-    }
-    let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) };
-    let out_pay =
-        unsafe { &mut *(out_payload as *mut [u8; nv_rs_core::nvkms::state::PERM_PAYLOAD_BYTES]) };
-    match tbl.acquire(
-        acquirer_file_id,
-        acquirer_device_handle,
-        acquirer_rm_device_id,
-        grant_file_id,
-        out_pay,
-    ) {
-        Ok((pt, tok)) => {
-            if !out_perm_type.is_null() {
-                unsafe { *out_perm_type = pt };
-            }
-            if !out_pending_token.is_null() {
-                unsafe { *out_pending_token = tok };
-            }
-            0
-        }
-        Err(e) => e,
-    }
+pub unsafe fn nv_rs_nvkms_perm_acquire(
+    file: u64, device: u32, gpu: u32, grant: u64, payload: &mut [u8; 128],
+) -> Result<(u32, u64), i32> {
+    // SAFETY: The owner mutex protects the pending token and its payload.
+    unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) }
+        .acquire(file, device, gpu, grant, payload)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_perm_commit(grant_file_id: u64, pending_token: u64) {
-    let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) };
-    tbl.commit_acquire(grant_file_id, pending_token);
+pub unsafe fn nv_rs_nvkms_perm_commit(grant: u64, token: u64) -> Result<(), i32> {
+    // SAFETY: Under the owner mutex, stale acquisitions cannot be republished.
+    unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) }
+        .commit_acquire(grant, token).then_some(()).ok_or(-2)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_perm_rollback(
-    acquirer_file_id: u64,
-    acquirer_device_handle: u32,
-    grant_file_id: u64,
-    pending_token: u64,
-) {
-    let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) };
-    tbl.rollback_acquire(
-        acquirer_file_id,
-        acquirer_device_handle,
-        grant_file_id,
-        pending_token,
-    );
+pub unsafe fn nv_rs_nvkms_perm_rollback(file: u64, device: u32, grant: u64, token: u64) {
+    // SAFETY: The owner mutex serializes rollback with revoke.
+    unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) }
+        .rollback_acquire(file, device, grant, token);
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_perm_revoke_expl(
-    owner_file_id: u64,
-    rm_device_id: u32,
-    perm_type: u32,
-    payload: *const u8,
-) -> i32 {
-    if payload.is_null() {
-        return nv_rs_core::nvkms::EINVAL;
-    }
-    let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) };
-    let pay = unsafe { &*(payload as *const [u8; nv_rs_core::nvkms::state::PERM_PAYLOAD_BYTES]) };
-    match tbl.revoke_explicit(owner_file_id, rm_device_id, perm_type, pay) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+pub unsafe fn nv_rs_nvkms_perm_revoke_expl(
+    issuer: u64, gpu: u32, kind: u32, payload: &[u8; 128],
+) -> Result<(), i32> {
+    // SAFETY: The owner mutex excludes all other accesses.
+    unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) }
+        .revoke_explicit(issuer, gpu, kind, payload)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_perm_revoke(
-    owner_file_id: u64,
-    rm_device_id: u32,
-    type_mask: u32,
-    dpy_mask: u32,
-) -> i32 {
-    let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) };
-    match tbl.revoke(owner_file_id, rm_device_id, type_mask, dpy_mask) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+pub unsafe fn nv_rs_nvkms_perm_revoke(
+    issuer: u64, gpu: u32, mask: u32, displays: u32,
+) -> Result<(), i32> {
+    // SAFETY: The owner mutex excludes all other accesses.
+    unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) }.revoke(issuer, gpu, mask, displays)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_perm_has(
-    file_id: u64,
-    rm_device_id: u32,
-    perm_type: u32,
-) -> u8 {
-    let tbl = unsafe { &*core::ptr::addr_of!(NVKMS_PERMS) };
-    if tbl.has_permission(file_id, rm_device_id, perm_type) {
-        1
-    } else {
-        0
-    }
+pub unsafe fn nv_rs_nvkms_perm_has(file: u64, gpu: u32, kind: u32) -> bool {
+    // SAFETY: The owner mutex protects the permission lookup.
+    unsafe { &*core::ptr::addr_of!(NVKMS_PERMS) }.has_permission(file, gpu, kind)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe fn nv_rs_nvkms_perm_has_head(
+    file: u64, gpu: u32, display: u32, head: u32, dpy: u32, layers: u8,
+) -> bool {
+    // SAFETY: The owner mutex protects the permission lookup.
+    unsafe { &*core::ptr::addr_of!(NVKMS_PERMS) }
+        .has_head_layer_permission(file, gpu, display, head, dpy, layers)
 }
 
 #[unsafe(no_mangle)]

@@ -11,8 +11,9 @@ mkdir -p "$out"/root/{dev,sys,proc,trace,bin}
 cp "$here/probe.rs" "$src/common/trace.rs" "$out"
 printf '%s\n' 'obj-m += probe.o' "RUSTFLAGS_probe.o += --check-cfg='cfg(nv_rs_unified)'" > "$out/Kbuild"
 make -C "$kernel" M="$out" KBUILD_EXTRA_SYMBOLS="$(realpath "$src/Module.symvers")" modules
-cp "$out/probe.ko" "$src/nvidia_rs.ko" "$out/root"
+cp "$out/probe.ko" "$src/nvidia_rs.ko" "$src/nvidia_rs_modeset.ko" "$out/root"
 rustc --edition 2024 -C target-feature=+crt-static "$here/client.rs" -o "$out/root/client"
+rustc --edition 2024 -C target-feature=+crt-static "$here/permissions.rs" -o "$out/root/permissions"
 cp "$here/init" "$out/root"
 cd "$out/root"
 chmod +x init

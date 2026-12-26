@@ -294,6 +294,7 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_write32_irq(raw: *mut c_void, offset: 
 }
 
 /// BAR1 diagnostic access through the retained register handle.
+#[cfg(nv_rs_unified)]
 impl crate::ga10x_gsp::Regs {
     pub(crate) fn map_bar1(&mut self, offset: u64, bytes: u64) -> Status {
         Window::Bar1.map(self.0, offset, bytes)
@@ -428,21 +429,64 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_bar1_wc_unmap(raw: *mut c_void) {
     }
 }
 
-fn wc_address(raw: *mut c_void, offset: u64, width: u64, count: u32) -> Status<*mut c_void> {
-    let pci = unsafe { lease(raw) }?;
+fn wc_mapping(pci: &Lease, offset: u64, width: u64) -> Status<Mapping> {
     if offset & (width.wrapping_sub(1)) != 0 {
         return Err(EINVAL);
     }
     if pci.removed() {
         return Err(ENODEV);
     }
-    // WC callers serialize mapping and unmapping with the owning GPU's
-    // context or fault path. They may run while sleeping is forbidden.
+    // SAFETY: WC callers serialize mapping and unmapping with the owning
+    // GPU's context or fault path. They may run while sleeping is forbidden.
     let mapping = unsafe { (&raw const (*pci.state.get()).windows.wc).read() };
     if mapping.base.is_null() {
         return Err(ENODEV);
     }
-    mapping.within(offset, u64::from(count).wrapping_mul(width))
+    Ok(mapping)
+}
+
+fn wc_address(raw: *mut c_void, offset: u64, width: u64, count: u32) -> Status<*mut c_void> {
+    // SAFETY: the context pins its PCI lease for the duration of the access.
+    let pci = unsafe { lease(raw) }?;
+    wc_mapping(pci, offset, width)?.within(offset, u64::from(count).wrapping_mul(width))
+}
+
+unsafe fn read_wc_word(address: *mut c_void) -> u64 {
+    // SAFETY: the caller checked the complete, aligned 8-byte window access.
+    unsafe {
+        let low = bindings::readl(address);
+        let high = bindings::readl(address.byte_add(4));
+        u64::from(low) | (u64::from(high) << 32)
+    }
+}
+
+/// Read a contiguous run of page table words. The caller retains the PCI
+/// lease and the WC mapping, and excludes other writers throughout the copy.
+pub(crate) unsafe fn read_ptes(
+    raw: *mut Lease,
+    offset: u64,
+    out: &mut [core::mem::MaybeUninit<u64>],
+) -> Status {
+    // SAFETY: the caller holds the lease until the copy has completed.
+    let pci = unsafe { lease(raw.cast()) }?;
+    let mapping = wc_mapping(pci, offset, 8)?;
+    if out.is_empty() {
+        return Ok(());
+    }
+    let bytes = core::mem::size_of_val(out);
+    let address = mapping.within(offset, bytes as u64)?;
+    #[cfg(not(nv_rs_pci_host))]
+    // SAFETY: the source range is live WC memory. The destination slice
+    // exclusively owns the full copy span, which is initialized synchronously.
+    unsafe {
+        bindings::memcpy_fromio(out.as_mut_ptr().cast(), address, bytes);
+    }
+    #[cfg(nv_rs_pci_host)]
+    for (index, word) in out.iter_mut().enumerate() {
+        // SAFETY: the entire range was checked above. Host MMIO models 32-bit reads.
+        word.write(unsafe { read_wc_word(address.byte_add(index * 8)) });
+    }
+    Ok(())
 }
 
 #[unsafe(no_mangle)]
@@ -452,11 +496,8 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_bar1_wc_read64(raw: *mut c_void, offse
             return Err(EINVAL);
         }
         let address = wc_address(raw, offset, 8, 1)?;
-        unsafe {
-            let low = bindings::readl(address);
-            let high = bindings::readl(address.cast::<u8>().add(4).cast());
-            out.write(u64::from(low) | (u64::from(high) << 32));
-        }
+        // SAFETY: wc_address checked this word and the caller provided a writable output.
+        unsafe { out.write(read_wc_word(address)) };
         Ok(())
     })())
 }
@@ -695,3 +736,31 @@ irq_lock!(
     nv_rs_pci_pmu_dmem_unlock,
     pmu_dmem_irq
 );
+
+#[cfg(all(test, nv_rs_pci_host))]
+#[test]
+fn block_and_scalar_access_require_their_own_mapped_windows() {
+    let _fixture = crate::host::start();
+    let mut dev = bindings::pci_dev::new();
+    let mut raw = ptr::null_mut();
+    let mut out = [core::mem::MaybeUninit::new(42u64); 8];
+    // SAFETY: the host model owns dev through the final put. The test
+    // serializes all accesses and retains the opened lease throughout.
+    unsafe {
+        assert_eq!(nv_rs_pci_open(dev.raw(), &mut raw), 0);
+        with_mmu_invalidate(raw, || {
+            write_bar0(raw, 8, 0x1234).unwrap();
+            assert_eq!(read_bar0_irq(raw, 8), Ok(0x1234));
+            write_bar0_irq(raw, 8, 0x5678).unwrap();
+            assert_eq!(read_bar0(raw, 8), Ok(0x5678));
+        });
+        // The live BAR0 does not authorize an unmapped BAR1 or BAR2.
+        assert_eq!(read_ptes(raw.cast(), 0, &mut out), Err(ENODEV));
+        assert!(out.iter().all(|word| word.assume_init() == 42));
+        assert_eq!(store_ptes(raw, 0, PteBatch::Zero(8)), Err(ENODEV));
+        assert_eq!(read_bar2(raw, 0), Err(ENXIO));
+        assert_eq!(write_bar2(raw, 0, 1), Err(ENXIO));
+        nv_rs_pci_put(raw);
+    }
+    assert!(dev.clean());
+}

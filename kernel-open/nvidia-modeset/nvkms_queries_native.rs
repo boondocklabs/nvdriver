@@ -13,9 +13,9 @@ use kernel::{
 #[path = "modeset_connector_abi.rs"]
 mod connector;
 #[cfg(nv_rs_modeset_unified)]
-use crate::modeset_connectors_native::connector::{Connector, DP, DVI, EDP, HDMI, VGA};
+use crate::modeset_connectors_native::connector::{Connector, Signal, DP, DVI, EDP, HDMI, VGA};
 #[cfg(not(nv_rs_modeset_unified))]
-use connector::{Connector, DP, DVI, EDP, HDMI, VGA};
+use connector::{Connector, Signal, DP, DVI, EDP, HDMI, VGA};
 
 const HEADER_SIZE: usize = 12;
 pub(super) const EDID_CAPACITY: usize = 2048;
@@ -110,10 +110,10 @@ pub(super) fn connector_digital_signal(
 ) -> Status<(Device, i64)> {
     let (device, _, connector) = lookup(state, [device, display, dpy], true)?;
     // 580 NvKmsDpyAttributeDigitalSignalValue.
-    let signal = match connector.connector_type {
-        HDMI | DVI => 1, // TMDS
-        VGA => 0,
-        _ => 2, // DisplayPort
+    let signal = match connector.signal() {
+        Signal::Tmds => 1,
+        Signal::Vga => 0,
+        _ => 2,
     };
     Ok((device, signal))
 }
@@ -134,7 +134,7 @@ fn connector_static(file: &File, request: &Request) -> Status {
         nv_rs_nvkms_validate_query_connector_static_data,
         header,
     )?;
-    let (mut info, type_index, legacy_index, index) = file.with_state(|state| {
+    let (info, type_index, legacy_index, index) = file.with_state(|state| {
         let (device, index, info) = lookup(state, header, false)?;
         Ok::<_, i32>((
             info,
@@ -143,32 +143,7 @@ fn connector_static(file: &File, request: &Request) -> Status {
             index,
         ))
     })?;
-    if info.physical_index == u32::MAX {
-        info.physical_index = index - 1;
-    }
-
-    // 580 NvKmsConnectorType and NvKmsConnectorSignalFormat.
-    let (kind, signal) = match info.connector_type {
-        HDMI => (6, 2),
-        DVI => (3, 2),
-        VGA => (1, 0),
-        DP | EDP => (0, 3),
-        _ => (10, 5),
-    };
-    let tags = u32::from_ne_bytes([u8::from(matches!(info.connector_type, DP | EDP)), 0, 1, 0]);
-    request.write(
-        HEADER_SIZE,
-        &[
-            info.dpy_id,
-            tags,
-            legacy_index,
-            kind,
-            type_index,
-            signal,
-            info.physical_index,
-            0,
-        ],
-    )
+    request.write(HEADER_SIZE, &info.static_reply(index - 1, type_index, legacy_index))
 }
 
 fn connector_dynamic(file: &File, request: &Request) -> Status {
@@ -227,6 +202,47 @@ impl EdidDevice {
 impl Drop for EdidDevice {
     fn drop(&mut self) {
         unsafe { kms_standalone_put_device(self.0) };
+    }
+}
+
+fn display_name(reply: &mut [u8], kind: u32, type_index: u32, monitor_name: &[u8]) {
+    let class = match kind {
+        DP | EDP => b"DP".as_slice(),
+        HDMI => b"HDMI",
+        DVI => b"DVI-D",
+        VGA => b"VGA",
+        _ => b"Unknown",
+    };
+    let mut name = monitor_name.len().min(13);
+    reply[..name].copy_from_slice(&monitor_name[..name]);
+    if name != 0 {
+        reply[name] = b' ';
+        name += 1;
+        reply[name] = b'(';
+        name += 1;
+    }
+    reply[name..name + class.len()].copy_from_slice(class);
+    name += class.len();
+    reply[name] = b'-';
+    name += 1;
+    let mut digits = [0u8; 10];
+    let mut value = type_index;
+    let mut count = 0;
+    loop {
+        digits[count] = b'0' + (value % 10) as u8;
+        count += 1;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    while count != 0 {
+        count -= 1;
+        reply[name] = digits[count];
+        name += 1;
+    }
+    if !monitor_name.is_empty() {
+        reply[name] = b')';
     }
 }
 
@@ -292,44 +308,8 @@ fn dpy_dynamic(file: &File, request: &Request, abi: super::wire::Abi) -> Status 
         reply[length + 2] = 1;
         reply[buffer..buffer + len as usize].copy_from_slice(&edid[..len as usize]);
     }
-    let class = match kind {
-        DP | EDP => b"DP".as_slice(),
-        HDMI => b"HDMI",
-        DVI => b"DVI-D",
-        VGA => b"VGA",
-        _ => b"Unknown",
-    };
-    let mut name = (name_len as usize).min(13);
-    reply[..name].copy_from_slice(&monitor_name[..name]);
-    if name != 0 {
-        reply[name] = b' ';
-        name += 1;
-        reply[name] = b'(';
-        name += 1;
-    }
-    reply[name..name + class.len()].copy_from_slice(class);
-    name += class.len();
-    reply[name] = b'-';
-    name += 1;
-    let mut digits = [0u8; 10];
-    let mut value = type_index;
-    let mut count = 0;
-    loop {
-        digits[count] = b'0' + (value % 10) as u8;
-        count += 1;
-        value /= 10;
-        if value == 0 {
-            break;
-        }
-    }
-    while count != 0 {
-        count -= 1;
-        reply[name] = digits[count];
-        name += 1;
-    }
-    if name_len != 0 {
-        reply[name] = b')';
-    }
+    let used = (name_len as usize).min(monitor_name.len());
+    display_name(&mut reply[..0x80], kind, type_index, &monitor_name[..used]);
     reply[0x80..0x84].copy_from_slice(&1_620_000_u32.to_ne_bytes());
     reply[0x84] = u8::from(connected);
     if reply[0x86] == 0 || reply[0x87] == 0 {

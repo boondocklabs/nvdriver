@@ -186,13 +186,13 @@ pub(super) fn kms_query_protocol(client: u32, display: u32, connector: u32, tmds
     if client == 0 || display == 0 {
         return fallback;
     }
-    let mut params = [0u32; 14];
-    params[1] = display;
-    if control(client, 0x0073_028b, &mut params) == 0
-        && params[3] == 2
-        && matches!(params[4], 1 | 2 | 5 | 8 | 9)
-    {
-        params[4]
+    #[cfg(nv_rs_modeset_unified)]
+    use crate::modeset_connectors_native::connector::OutputResource;
+    #[cfg(not(nv_rs_modeset_unified))]
+    use super::backend::connector::OutputResource;
+    let output = OutputResource::query(display, |command, params| control(client, command, params));
+    if output.kind == 2 && matches!(output.protocol, 1 | 2 | 5 | 8 | 9) {
+        output.protocol
     } else {
         fallback
     }

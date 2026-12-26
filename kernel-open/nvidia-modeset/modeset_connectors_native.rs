@@ -23,7 +23,7 @@ const EDID_CAPACITY: usize = 2048;
 
 #[path = "modeset_connector_abi.rs"]
 pub(crate) mod connector;
-use connector::{Connector, DP, DVI, EDP, HDMI, VGA};
+use connector::{Connector, OutputResource, DP, DVI, EDP, HDMI, VGA};
 
 static VIRTUAL_EDID: [u8; EDID_BLOCK] = [
     0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x3a, 0xd6, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00,
@@ -48,6 +48,8 @@ impl Connector {
             is_dp_mst: 0,
             internal: 0,
             display_type: 2,
+            physical_location: u32::MAX,
+            output: OutputResource::default(),
             boot_head_mask: 0,
         }
     }
@@ -197,6 +199,8 @@ pub(crate) unsafe extern "C" fn kms_query_connectors_native(
         let (kind, internal) = connector_type(if has_mapping { mapping.kind } else { 0 }, panel[2]);
         let connector = Connector {
             physical_index: if has_mapping { mapping.index } else { u32::MAX },
+            physical_location: if has_mapping { mapping.location } else { u32::MAX },
+            output: OutputResource::query(id, |command, params| control(client, command, params)),
             sor_index: count % sors,
             connected: u8::from(connected & id != 0),
             connector_type: kind,

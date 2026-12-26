@@ -165,6 +165,7 @@ export_modeset_symbol!(nv_rs_nvkms_perm_rollback);
 export_modeset_symbol!(nv_rs_nvkms_perm_revoke_expl);
 export_modeset_symbol!(nv_rs_nvkms_perm_revoke);
 export_modeset_symbol!(nv_rs_nvkms_perm_has);
+export_modeset_symbol!(nv_rs_nvkms_perm_has_head);
 export_modeset_symbol!(nv_rs_nvkms_fifo_register);
 export_modeset_symbol!(nv_rs_nvkms_fifo_unregister);
 export_modeset_symbol!(nv_rs_nvkms_sg_alloc);
