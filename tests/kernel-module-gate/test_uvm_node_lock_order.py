@@ -2,6 +2,8 @@
 
 import os
 import re
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -5235,6 +5237,76 @@ class TestNodeLockOrder(unittest.TestCase):
         self.assertTrue(
             probe_under_lock_errors(late_closed_block_prober_src),
             "late-discovered nested prober assigned inside a closed block must not be hidden by stale closed_block_cache entries",
+        )
+
+
+
+class NativeIoctlLocks(unittest.TestCase):
+    def test_lock_selection_escalation_and_interrupted_retry(self):
+        native = (ROOT / "kernel-open/nvidia/uvm_device_native.rs").read_text()
+        fixture = Path(__file__).with_name("uvm_ioctl_locks.rs").read_text()
+        for name in ("cmd_needs_rm_lock", "with_ioctl_locks", "with_node"):
+            start = native.index(f"fn {name}(")
+            fixture += native[start:native.index("\n}", start) + 2] + "\n"
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "locks.rs"
+            executable = source.with_suffix("")
+            source.write_text(fixture)
+            subprocess.run(["rustc", "--edition=2021", "--test", source, "-o", executable],
+                           check=True, timeout=60)
+            subprocess.run([executable], check=True, timeout=15)
+
+    def test_release_drops_node_mutex_before_alloc_put(self):
+        source = without_comments((ROOT / "kernel-open/nvidia/rmapi_file.rs").read_text())
+        release = dict(rust_functions(source))["release"]
+        take = release.index("let mapping = take_mapping(owner)")
+        unlock = release.index("drop(lock)")
+        self.assertLess(release.index("NodeLock::uninterruptible()"), take)
+        self.assertLess(take, unlock)
+        for method in ("nv_rs_rmapi_alloc_put(", "b::kvfree("):
+            self.assertLess(unlock, release.index(method))
+        self.assertNotIn("NodeLock::", release[unlock:])
+
+    def test_deferred_drain_ends_early_only_with_no_flush_and_no_range_pending(self):
+        uvm_rs = without_comments((ROOT / "src/nvidia/kernel/uvm_node.rs").read_text(encoding="utf-8"))
+        funcs = dict(rust_functions(uvm_rs.split("mod tests {", 1)[0]))
+        drain = funcs["drain_deferred_tlb_and_frees"]
+        # A range that waits only for a held page tree leaves TLB_FLUSH_PENDING clear, so the flag
+        # alone must not end the pass: nothing would free its pages once the hold is lifted.
+        self.assertRegex(
+            drain,
+            r"(?s)^(?:(?!\breturn\b).)*if\s+!tlb_pending\s*&&\s*!has_pending_free\s*\{\s*return;\s*\}"
+            r"(?:(?!\breturn\b).)*$",
+        )
+        publish = funcs["publish_and_schedule_deferred_tlb_drain"]
+        self.assertLess(
+            publish.index("TLB_FLUSH_PENDING.store(true"),
+            publish.index("arm_managed_flush_worker()"),
+        )
+        self.assertLess(
+            publish.index("arm_managed_flush_worker()"),
+            publish.index("schedule_deferred_drain()"),
+        )
+        free_slot = funcs["free_managed_range_slot"]
+        self.assertLess(
+            free_slot.index("slot.pending_free = true;"),
+            free_slot.index("publish_and_schedule_deferred_tlb_drain()"),
+            "slot.pending_free must be stored before publishing TLB_FLUSH_PENDING",
+        )
+        self.assertIn("publish_and_schedule_deferred_tlb_drain()", funcs["flush_eager_managed_trees_trylock"])
+        helper = funcs["drain_deferred_tlb_needs_escalation"]
+        self.assertRegex(
+            helper,
+            r"(?s)drain_deferred_tlb_and_frees\s*\(\s*rm_lock_held\s*\)\s*;.*?"
+            r"!\s*rm_lock_held\s*&&\s*owner_has_pending_deferred_flush\s*\(\s*owner\s*,\s*other_owner\s*\)",
+            "drain_deferred_tlb_needs_escalation must drain and escalate only for the calling owner's pending flush",
+        )
+        file_ioctl = funcs["file_ioctl"]
+        self.assertRegex(
+            file_ioctl,
+            r"(?s)if\s+drain_deferred_tlb_needs_escalation\s*\(\s*file\s+as\s+usize\s*,\s*other_owner\s*,\s*rm_lock_held\s*\)\s*\{\s*return\s+1\s*;\s*\}.*?"
+            r"try_ioctl_without_rm",
+            "file_ioctl must escalate (return 1) before try_ioctl_without_rm",
         )
 
 

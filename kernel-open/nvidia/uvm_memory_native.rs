@@ -30,7 +30,7 @@ pub extern "C" fn nv_rs_uvm_dev_get(gpu_id: u32) -> *mut c_void {
     get_device(gpu_id)
 }
 
-fn get_device(gpu_id: u32) -> *mut c_void {
+pub(crate) fn get_device(gpu_id: u32) -> *mut c_void {
     // SAFETY: The RM API lookup accepts any ID and returns an owned reference.
     let dev = unsafe { nv_rs_rmapi_gpu_device_get(gpu_id) };
     if !dev.is_null() {

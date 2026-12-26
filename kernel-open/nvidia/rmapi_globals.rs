@@ -109,6 +109,9 @@ pub(crate) fn with_node_lock<T>(f: impl FnOnce() -> T) -> T {
     result
 }
 
+// Keep the four entry points distinct so lock probes can pair each successful
+// acquisition with its release, including interrupted and failed attempts.
+#[inline(never)]
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_rmapi_node_lock() {
     lock_node()
@@ -120,6 +123,22 @@ fn lock_node() {
     super::rmapi_events::completion_irq::invalidate();
 }
 
+#[cfg(nv_rs_unified)]
+#[inline(never)]
+#[no_mangle]
+pub(crate) fn nv_rs_rmapi_node_lock_interruptible() -> i32 {
+    // Reuse the ioctl waiters counter and completion-cache invalidation.
+    match super::NodeLock::lock() {
+        Ok(guard) => {
+            // The caller's RmapiGuard now owns the matching node unlock.
+            mem::forget(guard);
+            0
+        }
+        Err(error) => error,
+    }
+}
+
+#[inline(never)]
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_rmapi_node_trylock() -> i32 {
     let acquired = unsafe { b::mutex_trylock(&raw mut nv_rs_rmapi_lock) };
@@ -130,6 +149,7 @@ pub(crate) extern "C" fn nv_rs_rmapi_node_trylock() -> i32 {
     acquired
 }
 
+#[inline(never)]
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_rmapi_node_unlock() {
     unsafe { unlock_node() }

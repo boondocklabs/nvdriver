@@ -5,7 +5,7 @@
 use core::{ffi::c_void, ptr, sync::atomic::{AtomicU32, AtomicU64, Ordering}};
 use kernel::bindings as b;
 
-use super::rmapi_file::nv_rs_rmapi_alloc_put;
+use super::rmapi_pins::nv_rs_rmapi_alloc_put;
 
 const INVALID_ARGUMENT: u32 = 0x1f;
 const NO_MEMORY: u32 = 0x51;
@@ -728,11 +728,11 @@ fn publish_context(
     };
     match status {
         1 => {
-            unsafe { nv_rs_rmapi_alloc_put(retained.cast()) };
+            unsafe { nv_rs_rmapi_alloc_put(retained) };
             STATE_IN_USE
         }
         status if status < 0 => {
-            unsafe { nv_rs_rmapi_alloc_put(retained.cast()) };
+            unsafe { nv_rs_rmapi_alloc_put(retained) };
             NO_MEMORY
         }
         _ => 0,

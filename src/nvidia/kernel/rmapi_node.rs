@@ -7310,6 +7310,44 @@ impl Drop for RmapiNodeLockGuard {
     }
 }
 
+// Host tests drive the same UVM call sites without a Linux device or workqueue.
+// Keep the injected failure and event counters local to each test thread.
+#[cfg(all(test, feature = "host"))]
+pub(crate) mod uvm_fixture {
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static DRAINS: Cell<u32> = const { Cell::new(0) };
+        static FAIL_RANGE: Cell<bool> = const { Cell::new(false) };
+        static RANGES: Cell<u32> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn device(_gpu_id: u32) -> *mut core::ffi::c_void {
+        core::ptr::null_mut()
+    }
+
+    pub(crate) fn schedule_drain() {
+        DRAINS.set(DRAINS.get() + 1);
+    }
+
+    pub(crate) fn drains_scheduled() -> u32 {
+        DRAINS.get()
+    }
+
+    pub(crate) fn fail_hmm_range_taken(fail: bool) {
+        FAIL_RANGE.set(fail);
+    }
+
+    pub(crate) fn hmm_ranges_taken() -> u32 {
+        RANGES.get()
+    }
+
+    pub(crate) fn hmm_range_taken() -> bool {
+        RANGES.set(RANGES.get() + 1);
+        !FAIL_RANGE.get()
+    }
+}
+
 #[cfg(all(test, not(nv_rs_edu_guest)))]
 pub(crate) mod test_locks {
     std::thread_local! {
@@ -14002,10 +14040,11 @@ mod build_versions {
         fn standalone_put_tgid(tgid: *mut c_void);
     }
 
-    // No Linux task exists in the host harness.
+    // The host harness models one process with a stable, non-null identity.
     #[cfg(all(test, feature = "host", not(nv_rs_unified)))]
     pub(super) fn nv_rs_rmapi_current_tgid(_retain: bool) -> *mut c_void {
-        ptr::null_mut()
+        static PROCESS: u8 = 0;
+        (&raw const PROCESS).cast_mut().cast()
     }
 
     #[derive(PartialEq, Eq)]

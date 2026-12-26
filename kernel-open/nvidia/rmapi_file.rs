@@ -5,6 +5,7 @@
 use core::{ffi::c_void, mem, ptr, sync::atomic::Ordering};
 use kernel::{bindings as b, static_lock_class};
 
+use super::rmapi_pins::nv_rs_rmapi_alloc_put;
 use super::{
     gpu_node, nv_rs_gpu_slot_is_live_gen, nv_rs_rmapi_ioctl, nv_rs_rmapi_poll,
     nv_rs_runtime_engines, FileContext, GpuNode, NodeLock, ENOMEM, MAX_GPUS,
@@ -49,7 +50,6 @@ unsafe extern "C" {
         count: u32,
     ) -> i32;
     fn nv_rs_file_map_take(owner: u64, mapping: *mut FileMapping) -> bool;
-    pub(super) fn nv_rs_rmapi_alloc_put(allocation: *mut c_void);
     fn nv_rs_rmapi_trim_page_pools_on_client_close();
     fn nv_rs_rmapi_mmap(file: *mut b::file, vma: *mut b::vm_area_struct) -> i32;
 }
@@ -331,16 +331,19 @@ unsafe extern "C" fn release(_: *mut b::inode, file: *mut b::file) -> i32 {
             let guard = super::rmapi_userd::UserdLock::lock();
             super::rmapi_userd::unlink(&guard, context);
         }
-        if let Some(mapping) = take_mapping(owner) {
+        // Detach the mapping while its owner is serialized. Its final put may
+        // unpin pages or release an external buffer, so run it outside both locks.
+        let mapping = take_mapping(owner);
+        drop(lock);
+        if let Some(mapping) = mapping {
             if !mapping.allocation.is_null() {
                 if mapping.is_io {
                     b::kvfree(mapping.allocation);
                 } else {
-                    nv_rs_rmapi_alloc_put(mapping.allocation);
+                    nv_rs_rmapi_alloc_put(mapping.allocation.cast());
                 }
             }
         }
-        drop(lock);
         for file in [(*context).control, (*context).userd_control] {
             if !file.is_null() {
                 b::fput(file);

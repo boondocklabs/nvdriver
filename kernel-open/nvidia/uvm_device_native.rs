@@ -32,6 +32,10 @@ pub(crate) mod procfs;
 #[path = "uvm_workers.rs"]
 pub(crate) mod workers;
 
+use crate::rmapi_ioctl_native::rmapi_globals::{
+    nv_rs_rmapi_node_lock, nv_rs_rmapi_node_lock_interruptible,
+    nv_rs_rmapi_node_trylock, nv_rs_rmapi_node_unlock,
+};
 use crate::uvm_node::ExternalMapDiagnostic;
 use crate::nv_rs_core::uvm::{ioctl as routes, status};
 use crate::nv_rs_abi::NvStatus;
@@ -166,9 +170,6 @@ unsafe extern "C" {
     fn nv_rs_vram_export_reply(reply: *mut VramReply, delivered: bool);
 
     fn nv_rs_uvm_file_release(state: *mut c_void);
-    fn nv_rs_rmapi_node_lock();
-    fn nv_rs_rmapi_node_trylock() -> i32;
-    fn nv_rs_rmapi_node_unlock();
     fn nv_rs_runtime_engines() -> bool;
 }
 
@@ -203,16 +204,17 @@ impl UvmGuard {
 // Acquire RM first but let other clients run if a long mmap holds UVM.
 // The final ordered acquisition bounds retries under sustained contention.
 fn with_node(interruptible: bool) -> Result<(UvmGuard, RmapiGuard), i32> {
+    let acquire_rm = || if interruptible { RmapiGuard::interruptible() } else { Ok(RmapiGuard::lock()) };
     let wait = || if interruptible { UvmGuard::interruptible() } else { Ok(UvmGuard::lock()) };
     for _ in 0..8 {
-        let rm = RmapiGuard::lock();
+        let rm = acquire_rm()?;
         if let Some(uvm) = UvmGuard::try_lock() {
             return Ok((uvm, rm));
         }
         drop(rm);
         drop(wait()?);
     }
-    let rm = RmapiGuard::lock();
+    let rm = acquire_rm()?;
     Ok((wait()?, rm))
 }
 
@@ -227,14 +229,21 @@ struct RmapiGuard;
 
 impl RmapiGuard {
     fn lock() -> Self {
-        // SAFETY: The RMAPI node is initialized before registering UVM. When
-        // both locks are needed, RMAPI is acquired first.
-        unsafe { nv_rs_rmapi_node_lock() };
+        // The RMAPI node is initialized before registering UVM. When both
+        // locks are needed, RMAPI is acquired first.
+        nv_rs_rmapi_node_lock();
         Self
     }
+
+    fn interruptible() -> Result<Self, i32> {
+        match nv_rs_rmapi_node_lock_interruptible() {
+            0 => Ok(Self),
+            error => Err(error),
+        }
+    }
+
     fn try_lock() -> Option<Self> {
-        // SAFETY: Workers start only after RMAPI initialization.
-        (unsafe { nv_rs_rmapi_node_trylock() } != 0).then(|| Self)
+        (nv_rs_rmapi_node_trylock() != 0).then(|| Self)
     }
 }
 
@@ -487,6 +496,55 @@ fn export_vram(handle: *mut Handle, arg: c_ulong) -> c_long {
     }
 }
 
+// Start under UVM alone for host metadata and queries, as well as the
+// two-phase range operations. Unknown commands and short blocks fail closed
+// to RM -> UVM. In particular, 0x46 consults RM's current GPU fault state.
+fn cmd_needs_rm_lock(command: u32, block: &[u8]) -> bool {
+    match command {
+        INITIALIZE | MM_INITIALIZE
+        | 0x01..=0x07 | 0x09..=0x14 // legacy VA, streams, tools and MPS
+        | 0x17 | 0x18 | 0x1f | 0x22 | 0x23 // range groups, free and mem map
+        | 0x27..=0x2d | 0x2f // pageable access and policy
+        | 0x36..=0x40 | 0x42 | 0x43 | 0x45 // atomics, tools, unmap and cleanup
+        | 0x47..=0x4a | 0x4c | 0x4d | 0x4f | 0x51 | 0x7ff => false,
+        // Only zero-length MIGRATE and DISCARD without UNMAP avoid GPU PTEs.
+        routes::UVM_MIGRATE => block.len() < 16 || routes::get64(block, 8) != 0,
+        routes::UVM_DISCARD => block.len() < 24 || routes::get64(block, 16) == 1,
+        _ => true,
+    }
+}
+
+// Dispatch reuses the same kernel copy. A return of 1 requests escalation
+// before any mutation, including when this owner owes a deferred TLB flush.
+fn with_ioctl_locks(
+    command: u32,
+    block: &mut [u8],
+    mut dispatch: impl FnMut(&mut [u8], bool) -> i32,
+) -> i32 {
+    if !cmd_needs_rm_lock(command, block) {
+        let _uvm = match UvmGuard::interruptible() {
+            Ok(guard) => guard,
+            Err(error) => return error,
+        };
+        let result = dispatch(block, false);
+        if result != 1 {
+            return result;
+        }
+        // Drop UVM before acquiring RM. No lock can span the restart.
+    }
+
+    let guards = match command {
+        #[cfg(all(nv_rs_unified, CONFIG_PROC_FS))]
+        routes::UVM_REGISTER_GPU => procfs::registration_guards(),
+        _ => with_node(true),
+    };
+    let _guards = match guards {
+        Ok(guards) => guards,
+        Err(error) => return error,
+    };
+    dispatch(block, true)
+}
+
 unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ulong) -> c_long {
     #[cfg(nv_rs_unified)]
     let _entry = match crate::entry_gate::enter() {
@@ -527,30 +585,6 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
         return -(bindings::EFAULT as c_long);
     }
 
-    if matches!(command, routes::UVM_FREE | routes::UVM_UNMAP_EXTERNAL | routes::UVM_SET_RANGE_GROUP) {
-        let local = {
-            let _uvm = match UvmGuard::interruptible() {
-                Ok(guard) => guard,
-                Err(error) => return error as c_long,
-            };
-            // SAFETY: The UVM lock protects the live file state. The exclusive
-            // parameter block is fully initialized by the preceding usercopy.
-            unsafe {
-                crate::uvm_node::try_local_ioctl(
-                    &mut *(*handle).state.0.cast(),
-                    command,
-                    core::slice::from_raw_parts_mut(data.cast::<u8>(), size),
-                )
-            }
-        };
-        // Drop UVM before copy-out or retry under RM -> UVM. Retry never
-        // rereads userspace, even if the caller has changed its arguments.
-        if let Some(result) = local {
-            unsafe { log_ioctl(route, result, data, &ExternalMapDiagnostic::default()) };
-            return unsafe { finish_ioctl(result, user, data, size) };
-        }
-    }
-
     let mut mm_same = false;
     let mut other_handle: *mut Handle = ptr::null_mut();
     let mut target = if command == MM_INITIALIZE && size >= size_of::<c_uint>() {
@@ -575,46 +609,45 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
     let mut deferred = None;
     let mut migration_mm = None;
     let mut register_mm = None;
-    let mut mm_user;
-    let result = {
-        let guards = match command {
-            #[cfg(all(nv_rs_unified, CONFIG_PROC_FS))]
-            routes::UVM_REGISTER_GPU => procfs::registration_guards(),
-            _ => with_node(true),
-        };
-        let _guards = match guards {
-            Ok(guard) => guard,
-            Err(error) => return error as c_long,
-        };
-        // SAFETY: Both file references and the copied argument remain live.
+    // Hold a successful mmget and the target file across escalation. Both
+    // references are dropped outside the locks unless the binding takes them.
+    let mut mm_user = None;
+    // SAFETY: copy_from_user initialized the exclusive kernel buffer.
+    let block = unsafe { core::slice::from_raw_parts_mut(data.cast::<u8>(), size) };
+    let result = with_ioctl_locks(command, block, |block, rm_lock_held| {
         let mut diagnostic = ExternalMapDiagnostic {
-            stage: ptr::null(),
             gpu_minor: -1,
-            mapped_bytes: 0,
+            ..ExternalMapDiagnostic::default()
         };
+        // SAFETY: UVM protects both file states. Recheck association flags on
+        // each pass because another ioctl may have bound the file between them.
         let result = unsafe {
             use crate::uvm_node::{file_is_mm, file_mm_enabled};
             let state = (*handle).state.0.cast();
             let was_mm = file_is_mm(state);
             let had_mm = file_mm_enabled(state);
             let mm_other = if other_handle.is_null() {
-                mm_user = None;
                 ptr::null_mut()
             } else {
-                mm_user = FileState::user((*other_handle).state.0.cast());
+                if mm_user.is_none() {
+                    mm_user = FileState::user((*other_handle).state.0.cast());
+                }
                 (*other_handle).state.0
             };
             let rc = crate::uvm_node::file_ioctl(
                 state,
                 command,
-                core::slice::from_raw_parts_mut(data.cast::<u8>(), size),
+                block,
                 mm_same,
                 mm_other.cast(),
                 mm_user.is_some(),
                 &mut diagnostic,
                 &mut deferred,
-                true,
+                rm_lock_held,
             );
+            if rc == 1 && !rm_lock_held {
+                return rc;
+            }
             if deferred.is_some() {
                 migration_mm = FileState::user(state);
             }
@@ -635,9 +668,9 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
             }
             rc
         };
-        unsafe { log_ioctl(route, result, data, &diagnostic) };
+        unsafe { log_ioctl(route, result, block.as_ptr().cast(), &diagnostic) };
         result
-    };
+    });
     drop(mm_user);
     drop(target);
     if let Some(mm) = register_mm {
@@ -682,8 +715,6 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
         } else {
             status
         };
-        // SAFETY: The initialized ioctl buffer is exclusively ours until copy-out.
-        let block = unsafe { core::slice::from_raw_parts_mut(data.cast::<u8>(), size) };
         routes::put32(block, route.status, status.0);
     }
     // User accesses must run outside both driver locks.

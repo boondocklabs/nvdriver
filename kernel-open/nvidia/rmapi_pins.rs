@@ -342,7 +342,7 @@ unsafe fn put_sources(allocation: *mut Allocation) {
     unsafe {
         let sources = (*allocation).sources;
         for index in (0..(*allocation).source_count as usize).rev() {
-            nv_rs_rmapi_alloc_put(sources.add(index).read().cast());
+            nv_rs_rmapi_alloc_put(sources.add(index).read());
         }
         b::kvfree(sources.cast());
     }
@@ -406,15 +406,17 @@ pub(super) unsafe extern "C" fn nv_rs_rmapi_alloc_destroy(allocation: *mut Alloc
     }
 }
 
-#[no_mangle]
-unsafe extern "C" fn nv_rs_rmapi_alloc_put(allocation: *mut c_void) {
+/// # Safety
+/// The caller transfers one registered allocation reference and must not hold
+/// the allocation lock. A final put may block while destroying the backing.
+pub(super) unsafe fn nv_rs_rmapi_alloc_put(allocation: *mut Allocation) {
     let mut charge = 0;
     let destroy = {
         let _lock = AllocLock::lock();
-        unsafe { nv_rs_alloc_reg_put_ptr(allocation, &mut charge) }
+        unsafe { nv_rs_alloc_reg_put_ptr(allocation.cast(), &mut charge) }
     };
     if destroy {
-        unsafe { nv_rs_rmapi_alloc_destroy(allocation.cast(), charge) };
+        unsafe { nv_rs_rmapi_alloc_destroy(allocation, charge) };
     }
 }
 

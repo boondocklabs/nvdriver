@@ -41,7 +41,8 @@ its upstream commit becomes an ancestor.
 | `9eaa31cd..6f7eae30` | `51f3898d` | R620 pageable fault service (H3), RM share lists, legacy share lookup and GP100 ACR image preparation. Mode 3 replay needs a hardware test. Device-private migration (H4) is separate. |
 | `6f7eae30..21aa5184` | `92912ca5` | Native UVM procfs, sparse page-table retirement, NVOS32 reply pinning and rollback, RM status tracing, C9 scanout, ECC handling and the memory spill test guest. SD-1191 tracks the idle-channel approximation. See the test scope below. |
 | `21aa5184..b7d6d642` | `27b00c23` | Pascal RI InfoROM, GV100 retired pages and clock records, GSP engine and RC queries, sparse unmap, BAR1 placement, ACR unload retention, nested control capture, matched desktop modules and HMM teardown. SD-269 tracks unconfirmed invalidation. |
-| `b7d6d642..4144b11c` | through `4144b11c` | H4 placement, Ampere copy engine selection, VBIOS boost and ECC, PCIe counters, legacy VRAM checks, GV100 power and fan controls. SD-114 tracks incomplete eviction. |
+| `b7d6d642..4144b11c` | `e4942aff` | H4 placement, Ampere copy engine selection, VBIOS boost and ECC, PCIe counters, legacy VRAM checks, GV100 power and fan controls. SD-114 tracks incomplete eviction. |
+| `4144b11c..5487da0e` | through `5487da0e` | Turing migration push, external sysmem L2 eviction, interruptible UVM lock escalation, mapping release and per-owner deferred flushes. See SD-92 for retry behavior. |
 
 The teardown fix in `8182bf30` includes the later fork-safety correction
 from `39fd9087`. That later commit is still pending in Git. An active GPU
