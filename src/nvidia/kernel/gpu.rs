@@ -3360,6 +3360,7 @@ mod pm_tests {
             max_gpc_ndiv: 190,
             cur_gpc_ndiv: 190,
             cur_vid_duty: 0x50,
+            fabric_pending: false,
             tier: nv_rs_core::gpu::gv100_p0_boost::ThermalTier::Full,
         };
         let saved_p0_b = nv_rs_core::gpu::gv100_p0_boost::SavedP0State {

@@ -4407,10 +4407,12 @@ fn run_runtime_engines(
                                                 eff_max = eff_max.min(tick_aux.applied_gpc_ndiv);
                                             }
                                             st.max_gpc_ndiv = eff_max;
-                                            let _ =
-                                                nv_rs_core::gpu::gv100_p0_boost::thermal_tick_gv100_p0(
+                                            p0_state.boost_dirty |=
+                                                nv_rs_core::gpu::gv100_p0_boost::thermal_tick_gv100_p0_on_rail(
                                                     regs,
                                                     st,
+                                                    volt_raised,
+                                                    tick_aux.live_volt_uv,
                                                     |us| unsafe { nv_rs_os_busy_us(us) },
                                                 );
                                             st.max_gpc_ndiv = saved_max;
@@ -4994,15 +4996,10 @@ fn runtime_startup_pmu_volt_and_pmgr(
         } else if !st.touched && st.pending_pmu_volt.is_none() {
             io.registers.release_clean_gv100_recovery_slot();
         }
-        (
-            outcome.raised,
-            pmu_volt::startup_hwmon_volt_uv(outcome.verified_uv, st.pending_pmu_volt.is_some()),
-        )
+        (outcome.raised, outcome.verified_uv)
     } else {
-        (
-            false,
-            pmu_volt::startup_hwmon_volt_uv(None, st.pending_pmu_volt.is_some()),
-        )
+        // No PMU reading is available. Do not report a nominal voltage as measured.
+        (false, None)
     };
     if unsafe { nv_rs_v100_pmu_power() } || !has_ina3221 {
         if let Some((mask, count, done)) = runtime_pmu_power_upload_groups(io) {
@@ -6332,6 +6329,10 @@ struct PmuVbios {
 }
 #[cfg(not(nv_rs_edu_guest))]
 impl PmuVbios {
+    fn tables(&self) -> Option<gv100_pmu_tables::Vbios<'_>> {
+        gv100_pmu_tables::Vbios::new(self.bytes(), self.bit, self.base, self.expansion)
+    }
+
     fn bytes(&self) -> &[u8] {
         // Exclusively owned. Return only the initialized part of the captured PROM
         // (matching `rom_bit::locate(buf, 0)`), not the PDE-truncated `self.len`, so
@@ -7383,7 +7384,12 @@ fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> 
     let mut rail_hdr = [0u8; pmu_volt::VOLT_RAIL_HDR_BYTES];
     pmu_volt::write_volt_rail_grp_hdr(&mut rail_hdr, 0x01, 0x01);
     let mut rail_ent = [0u8; pmu_volt::VOLT_RAIL_ENTRY_BYTES];
-    pmu_volt::write_volt_rail_logic_entry(&mut rail_ent, hw_boot_uv);
+    let equations = field!(io, pmu_vbios)
+        .as_ref()
+        .and_then(PmuVbios::tables)
+        .and_then(|vb| gv100_pmu_tables::volt_rail_equations(&vb))
+        .unwrap_or(pmu_volt::VoltRailEquations::NONE);
+    pmu_volt::write_volt_rail_logic_entry(&mut rail_ent, hw_boot_uv, &equations);
     if !pmu_stage_volt_group(
         io,
         pmu_volt::SS_OFF_VOLT_RAIL_SET,
