@@ -1798,3 +1798,18 @@ The hardware observations below come from upstream nvdriver. They describe the r
 - **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`FanSession`, `pmu_fan_group_set`, `teardown_gv100_pmu_fan`,
   `cleanup`), comments `stock divergence SD-135`.
 - **Status:** open. The Rust runtime now starts a fresh fan session at each open.
+
+### SD-323 — OS descriptors for I/O memory
+
+The native ioctl checks failed user pins before taking the RM node mutex.
+A range inside one VM_IO or VM_PFNMAP mapping returns NOT_SUPPORTED.
+Other unpinnable ranges return INVALID_ADDRESS. Stock can import contiguous
+I/O PFNs. This driver has no corresponding I/O backing object.
+See `rmapi_pins::descriptor_status` and `KernelOs::lookup_user_io`.
+
+### SD-3265 — CPU-RM performance boost
+
+CPU-RM validates PERF_BOOST commands and durations. The generic path
+accepts a valid request without driving a timed clock change. The GP107
+CUDA path keeps its existing boost implementation after validation.
+GSP-RM retains its own command routing.

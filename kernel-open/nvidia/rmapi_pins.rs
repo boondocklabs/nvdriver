@@ -346,6 +346,28 @@ pub(crate) extern "C" fn nv_rs_rmapi_os_unlock_user_pages(token: u64) {
     }
 }
 
+/// Classify failed NV_ESC_RM_ALLOC_MEMORY imports before taking RM.
+/// Only a whole range inside one I/O VMA is an unsupported descriptor.
+pub(super) fn descriptor_status(command: u32, status: u32, address: u64, count: u64) -> u32 {
+    const ALLOC_MEMORY: u32 = 0x27;
+    const NOT_SUPPORTED: u32 = 0x56;
+    if command != ALLOC_MEMORY || status != INVALID_ADDRESS || count == 0 {
+        return status;
+    }
+    let Ok(start) = usize::try_from(address) else { return status };
+    let task = kernel::current!();
+    let Some(mm) = task.mm() else { return status };
+    let guard = mm.mmap_read_lock();
+    let Some(vma) = guard.vma_lookup(start) else { return status };
+    if vma.flags() & (b::VM_IO | b::VM_PFNMAP) != 0
+        && count <= ((vma.end() - start) / PAGE_SIZE) as u64
+    {
+        NOT_SUPPORTED
+    } else {
+        status
+    }
+}
+
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_lock_user_pages(
     address: u64, count: u64, writable: bool, out: *mut u64,

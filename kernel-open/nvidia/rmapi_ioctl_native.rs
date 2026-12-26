@@ -855,6 +855,7 @@ fn transport(
             pin.status = rmapi_pins::nv_rs_rmapi_os_lock_user_pages(
                 pin.address, pin.pages, pin.writable, &mut pin.token,
             );
+            pin.status = rmapi_pins::descriptor_status(req.command, pin.status, pin.address, pin.pages);
             Some(PinnedDescriptor(pin))
         } else {
             None
