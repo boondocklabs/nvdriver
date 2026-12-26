@@ -266,6 +266,8 @@ impl Drop for FileRef {
 // The UVM lock serializes changes to the association. A bound mm file
 // keeps its VA file alive until shutdown, even if the original fd closes.
 struct Handle {
+    // Stable in the handle's KBox from open until the last VMA drops its file reference.
+    mapping: Opaque<bindings::address_space>,
     prot: Opaque<bindings::rw_semaphore>,
     state: Buffer,
     mm: Option<ARef<Mm>>,
@@ -281,7 +283,7 @@ unsafe extern "C" fn open(_: *mut bindings::inode, file: *mut bindings::file) ->
     let Some(state) = Buffer::uninitialized(size) else {
         return -(bindings::ENOMEM as i32);
     };
-    let Ok(handle) = KBox::new(Handle { state, mm: None, bound: None, prot: Opaque::uninit() }, GFP_KERNEL_ACCOUNT) else {
+    let Ok(handle) = KBox::new(Handle { mapping: Opaque::uninit(), state, mm: None, bound: None, prot: Opaque::uninit() }, GFP_KERNEL_ACCOUNT) else {
         return -(bindings::ENOMEM as i32);
     };
     // SAFETY: The private allocation has the size and alignment checked above.
@@ -294,11 +296,14 @@ unsafe extern "C" fn open(_: *mut bindings::inode, file: *mut bindings::file) ->
         unsafe { latch_file_version(state) };
     }
     // SAFETY: VFS supplies the newly opened file with exclusive initialization.
-    unsafe { (*file).private_data = KBox::into_raw(handle).cast() };
+    unsafe {
+        mappings::init_file_mapping(file, handle.mapping.get());
+        (*file).private_data = KBox::into_raw(handle).cast();
+    }
     0
 }
 
-unsafe extern "C" fn release(_: *mut bindings::inode, file: *mut bindings::file) -> c_int {
+unsafe extern "C" fn release(inode: *mut bindings::inode, file: *mut bindings::file) -> c_int {
     let handle = unsafe { (*file).private_data.cast::<Handle>() };
     if !handle.is_null() {
         // SAFETY: The VFS calls release once after the last file reference.
@@ -323,6 +328,11 @@ unsafe extern "C" fn release(_: *mut bindings::inode, file: *mut bindings::file)
         // then the VA file outside both locks.
         drop(mm);
         drop(bound);
+        // SAFETY: No VMA remains. Detach both pointers before freeing the handle.
+        unsafe {
+            (*file).f_mapping = (*inode).i_mapping;
+            (*file).private_data = ptr::null_mut();
+        }
     }
     0
 }

@@ -5,6 +5,21 @@ use super::{bindings as b, Handle, KBox, UvmGuard, GFP_KERNEL_ACCOUNT};
 use crate::uvm_node;
 use core::{ffi::c_int, mem::MaybeUninit, ptr};
 
+/// UVM offsets are virtual addresses. Two independent opens can map the same
+/// offset, so zapping the inode mapping would also remove unrelated live PTEs.
+///
+/// The caller owns the newly opened file and provides uninitialized, stable
+/// storage that outlives all VMAs and stays attached until file release.
+pub(super) unsafe fn init_file_mapping(file: *mut b::file, mapping: *mut b::address_space) {
+    unsafe {
+        let original = (*file).f_mapping;
+        b::address_space_init_once(mapping);
+        (*mapping).host = (*original).host;
+        (*mapping).a_ops = (*original).a_ops;
+        (*file).f_mapping = mapping;
+    }
+}
+
 type Vma = b::vm_area_struct;
 struct Context {
     owner: *mut Vma,

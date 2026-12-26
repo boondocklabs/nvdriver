@@ -64,9 +64,19 @@ mod bindings {
         pub vm_flags: u64,
     }
     #[derive(Default)]
+    pub struct address_space {
+        pub host: *mut u8,
+        pub a_ops: *const u8,
+        pub invalidated: Option<(i64, i64)>,
+    }
+    pub unsafe fn address_space_init_once(mapping: *mut address_space) {
+        unsafe { mapping.write(address_space::default()) };
+    }
+    pub type file = File;
+    #[derive(Default)]
     pub struct File {
         pub private_data: *mut c_void,
-        pub f_mapping: *mut u8,
+        pub f_mapping: *mut address_space,
     }
     #[derive(Clone, Copy, Default)]
     pub struct vm_area_struct {
@@ -88,9 +98,10 @@ mod bindings {
     pub fn atomic_read(p: *const i32) -> i32 {
         unsafe { *p }
     }
-    pub fn unmap_mapping_range(_: *mut u8, start: i64, len: i64, _: i32) {
+    pub unsafe fn unmap_mapping_range(mapping: *mut address_space, start: i64, len: i64, _: i32) {
         assert!(!LOCK.load(SeqCst));
         assert!(start >= 0 && len > 0);
+        unsafe { (*mapping).invalidated = Some((start, len)) };
         ZAPS.fetch_add(1, SeqCst);
     }
     #[derive(Default, Clone, Copy)]
@@ -169,10 +180,19 @@ fn main() {
         let mut h = Handle {
             state: Buffer(ptr::null_mut()),
         };
+        let mut inode_mapping = address_space {
+            host: ptr::dangling_mut(),
+            a_ops: ptr::dangling(),
+            ..Default::default()
+        };
+        let mut storage = std::mem::MaybeUninit::uninit();
         let mut file = File {
             private_data: (&raw mut h).cast(),
-            f_mapping: ptr::dangling_mut(),
+            f_mapping: &raw mut inode_mapping,
         };
+        mappings::init_file_mapping(&raw mut file, storage.as_mut_ptr());
+        assert_eq!((*file.f_mapping).host, inode_mapping.host);
+        assert_eq!((*file.f_mapping).a_ops, inode_mapping.a_ops);
         let mut mm = vm_area_struct::default();
         mm.__bindgen_anon_1.mm_users = 1;
         let mut orig = vm_area_struct {
@@ -241,5 +261,29 @@ fn main() {
         (*sem.vm_ops).open.unwrap()(&raw mut sem);
         assert!(orig.vm_private_data.is_null() && sem.vm_private_data.is_null());
         assert_eq!(CLOSED.load(SeqCst), 2);
+
+        // Independent opens can use identical virtual addresses and file offsets.
+        let mut other_storage = std::mem::MaybeUninit::uninit();
+        let mut other_handle = Handle {
+            state: Buffer(ptr::null_mut()),
+        };
+        let mut other_file = File {
+            private_data: (&raw mut other_handle).cast(),
+            f_mapping: &raw mut inode_mapping,
+        };
+        mappings::init_file_mapping(&raw mut other_file, other_storage.as_mut_ptr());
+        let mut other = orig;
+        other.vm_file = &raw mut other_file;
+        for v in [&raw mut orig, &raw mut other] {
+            mappings::prepare(v).unwrap();
+            mappings::finish(v, Ok(uvm_node::MappingKind::Eager));
+        }
+        (*file.f_mapping).invalidated = None;
+        ops.close.unwrap()(&raw mut other);
+        assert_eq!((*other_file.f_mapping).invalidated, Some((16384, 12288)));
+        assert_eq!((*file.f_mapping).invalidated, None);
+        assert_eq!(inode_mapping.invalidated, None);
+        ops.close.unwrap()(&raw mut orig);
+        assert_eq!((*file.f_mapping).invalidated, Some((16384, 12288)));
     }
 }
