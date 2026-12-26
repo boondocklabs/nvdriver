@@ -226,13 +226,14 @@ impl Entry {
     }
 
     pub(super) fn destroy(self: KBox<Self>, display: &Display) {
-        self.release_gpu(display);
+        // Drop the PAT reservation before the VRAM can be reused.
         self.unmap();
+        self.release_gpu(display);
     }
 
     pub(super) fn unmap(&self) {
         let memory = &self.memory;
-        let address = memory.kmap_addr.load(Ordering::Acquire);
+        let address = memory.kmap_addr.swap(core::ptr::null_mut(), Ordering::AcqRel);
         unsafe {
             if !address.is_null() {
                 if memory.is_vidmem != 0 {

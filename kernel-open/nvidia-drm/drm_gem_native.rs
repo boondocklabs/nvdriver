@@ -668,6 +668,16 @@ unsafe extern "C" fn gem_mmap(obj: *mut b::drm_gem_object, vma: *mut b::vm_area_
                         vma, 0, b::VM_IO | b::VM_PFNMAP | b::VM_DONTEXPAND | b::VM_DONTDUMP,
                     );
                     (*vma).vm_page_prot = wc_io_protection(flags).0;
+                    // x86 PAT can downgrade an unregistered PFN range to UC.
+                    // Reuse the NVKMS memory's atomic WC mapping across GEMs.
+                    // DeviceAccess excludes unplug until this mmap returns.
+                    #[cfg(target_arch = "x86_64")]
+                    if map_memory(memory).is_err() {
+                        static WARNED: AtomicBool = AtomicBool::new(false);
+                        if !WARNED.swap(true, Ordering::Relaxed) {
+                            kernel::pr_warn!("nvidia_rs_drm: BAR1 write combining unavailable, framebuffer writes may be slow\n");
+                        }
+                    }
                     (*vma).vm_ops = &raw const GEM_VM_OPS.0;
                     return 0;
                 }
