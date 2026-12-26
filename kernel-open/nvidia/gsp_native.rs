@@ -647,6 +647,10 @@ pub unsafe extern "C" fn nv_rs_ga10x_bar0_write_sysmem_ptes(
 /// Check the current Linux task's administrative capability.
 #[no_mangle]
 pub extern "C" fn nv_rs_os_capable_admin() -> bool {
+    capable_admin()
+}
+
+pub(crate) fn capable_admin() -> bool {
     unsafe { bindings::capable(bindings::CAP_SYS_ADMIN as _) }
 }
 

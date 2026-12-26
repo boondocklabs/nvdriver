@@ -1485,6 +1485,20 @@ impl GspRpcEngine {
             total,
             gsp_abi(),
         )?;
+        // GSP-RM's status for the control itself is in the reply's control header (`rpcRmApiControl_GSP`). A read of
+        // the RC error list needs it: a refusal must not reach the client as an empty list. It leaves `params` alone.
+        // The reply is complete here (`ContinuationAssembler::is_complete`); a shorter one ended in TIMEOUT above.
+        if nv_rs_core::rmapi::providers::kernel_rc::is_error_info_control(cmd) {
+            if rx_len < total {
+                return Ok(nv_rs_core::rmapi::status::INVALID_STATE);
+            }
+            let (header, body) = rx_buf[..total].split_at(RM_CONTROL_HEADER_BYTES);
+            let status = if st == NvStatus::OK { NvStatus(idx::u32(header, 12)) } else { st };
+            if status == NvStatus::OK {
+                idx::copy(params, body);
+            }
+            return Ok(status);
+        }
         copy_back_rm_control(rx_buf, rx_len, params);
         Ok(st)
     }

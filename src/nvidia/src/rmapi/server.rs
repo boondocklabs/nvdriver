@@ -2718,6 +2718,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     return status;
                 }
             }
+            // This path cannot verify MIG state. Only the live GSP route can
+            // grant access to a MIG monitor without administrative privileges.
+            if crate::rmapi::providers::kernel_rc::is_error_info_control(request.cmd)
+                && !caller.is_kernel()
+                && !caller.admin
+            {
+                return status::INSUFFICIENT_PERMISSIONS;
+            }
         }
         if object.internal_class != CLIENT_CLASS_ID {
             return objects.control(&object, method, params);
