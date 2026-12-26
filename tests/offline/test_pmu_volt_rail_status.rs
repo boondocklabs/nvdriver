@@ -31,8 +31,17 @@ mod clock {
     }
 }
 
+struct PmuVbios(Vec<u8>);
+
+impl PmuVbios {
+    fn tables(&self) -> Option<gv100_pmu_tables::Vbios<'_>> {
+        gv100_pmu_tables::Vbios::new(&self.0, 0, 0x400, 0)
+    }
+}
+
 #[derive(Default)]
 struct State {
+    pmu_vbios: RefCell<Option<PmuVbios>>,
     transport: RefCell<Transport>,
     budget: RefCell<Option<u64>>,
     volt_pacing: RefCell<pmu_volt::VoltAskPacing>,

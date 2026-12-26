@@ -2261,9 +2261,10 @@ fn init_locked(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>) -> boo
     // absent; dropped immediately after `runtime_ina3221_init` when not needed.
     #[cfg(not(nv_rs_edu_guest))]
     {
-        let cpuctl = io.registers.read32(0x0010_a100).unwrap_or(0);
-        let pmu_stopped = cpuctl == 0 || (cpuctl & 0x10) != 0;
-        if unsafe { nv_rs_v100_pmu_power() } || pmu_stopped {
+        // Even a forced power probe must never touch PROM while the PMU may run.
+        if io.registers.read32(nv_rs_core::gpu::acr_load::PMU_HALT_STATUS_REGISTER)
+            .is_ok_and(|word| word == 0 || flcn::cpuctl_is_halted(word))
+        {
             let captured = pmu_vbios_capture(&mut io);
             // Stage 1: VBIOS capture failed (error code, see `pmu_vbios_capture`); 2 = not a
             // GV100, which is expected and not logged.
