@@ -7,7 +7,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 use kernel::bindings as b;
 
-use crate::{drm_ext as d, gem, ops};
+use crate::{drm_ext as d, gem, ops, trace::{self, Flip}};
 
 #[repr(C)]
 pub(super) struct Crtc {
@@ -227,6 +227,19 @@ fn submit_head(kms: *mut c_void, commit: &d::nv_rs_kms_head_commit) {
             break;
         }
         unsafe { b::usleep_range_state(1000, 2000, b::TASK_UNINTERRUPTIBLE) };
+    }
+    if commit.enable != 0 {
+        let handle = if commit.primary_mem.is_null() {
+            0 // A foreign DMA-BUF has no KMS handle.
+        } else {
+            // SAFETY: the atomic flush pins the scanout backing through submission.
+            // Read only the immutable handle while the mapping can change.
+            unsafe { (*commit.primary_mem).handle_id }
+        };
+        trace::flip(
+            if status == 0 { Flip::Commit } else { Flip::Fail },
+            commit.head, handle, u64::from(commit.tearing), status,
+        );
     }
     let operation = if commit.enable == 0 {
         c"nv_rs_drm_disable"

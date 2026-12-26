@@ -12,12 +12,14 @@ use kernel::{bindings as b, static_lock_class};
 
 use crate::{
     gem::{self, FenceContextLock, Gem, FENCE_CTX, PRIME_FENCE_CTX},
-    nv_rs_drm_fence_workqueue, ops, registry,
+    nv_rs_drm_fence_workqueue, ops, registry, trace::{self, Sem},
 };
 
 const EINVAL: i32 = -(b::EINVAL as i32);
 const ENODEV: i32 = -(b::ENODEV as i32);
 const ENOMEM: i32 = -(b::ENOMEM as i32);
+const EALREADY: i32 = -(b::EALREADY as i32);
+const ECANCELED: i32 = -(b::ECANCELED as i32);
 const ETIMEDOUT: i32 = -(b::ETIMEDOUT as i32);
 pub(super) const MAX_TIMEOUT_MS: u32 = 5000;
 const UNBOUND_CPU: i32 = b::wq_misc_consts_WORK_CPU_UNBOUND as i32;
@@ -34,7 +36,9 @@ struct Fence {
     waiter: *mut c_void,
     timeout_work: b::delayed_work,
     release_work: b::work_struct,
-    threshold: u32,
+    sem_index: u64,
+    wait_value: u64,
+    timeout_ms: u32,
     deadline: usize,
     done: bool,
     timeout_armed: bool,
@@ -221,6 +225,7 @@ unsafe fn init_fence(fence: *mut Fence, context: u64, sequence: u64) {
 }
 
 unsafe fn setup(ctx: *mut Gem, sequence: u64, worker: b::work_func_t) -> Result<*mut Fence, i32> {
+    // SAFETY: the caller holds the GEM and we retain it before publishing the fence.
     unsafe {
         if !b::try_module_get(&raw mut b::__this_module) {
             return Err(ENODEV);
@@ -260,6 +265,8 @@ unsafe fn setup(ctx: *mut Gem, sequence: u64, worker: b::work_func_t) -> Result<
         b::refcount_inc(&raw mut (*ctx).base.refcount.refcount);
         (*fence).context = ctx;
         (*fence).semsurf = (*ctx).semsurf;
+        (*fence).sem_index = (*ctx).fence_sem_index;
+        (*fence).wait_value = sequence;
         init_fence(fence, (*ctx).fence_ctx_id, sequence);
         Ok(fence)
     }
@@ -298,7 +305,18 @@ unsafe fn signal_once(fence: *mut Fence, error: i32) {
     }
 }
 
+unsafe fn trace_fence(fence: *mut Fence, event: Sem, status: i32) {
+    // SAFETY: caller holds a reference. These fields are fixed before publication.
+    unsafe {
+        trace::semsurf(
+            event, (*fence).base.context, (*fence).sem_index,
+            (*fence).wait_value, (*fence).base.seqno, status,
+        );
+    }
+}
+
 unsafe extern "C" fn waiter_fired(context: *mut c_void) {
+    // SAFETY: registration retains a reference until this callback or successful cancellation.
     unsafe {
         let fence = context.cast::<Fence>();
         let (done, armed) = {
@@ -306,6 +324,7 @@ unsafe extern "C" fn waiter_fired(context: *mut c_void) {
             (*fence).waiter = ptr::null_mut();
             ((&raw mut (*fence).done).replace(true), (*fence).timeout_armed)
         };
+        trace_fence(fence, Sem::FenceSignal, if done { EALREADY } else { 0 });
         if !done {
             signal_once(fence, 0);
         }
@@ -316,9 +335,54 @@ unsafe extern "C" fn waiter_fired(context: *mut c_void) {
     }
 }
 
-unsafe extern "C" fn timeout_work(work: *mut b::work_struct) {
+unsafe fn report_timeout(fence: *mut Fence) {
+    // SAFETY: the timer reference pins the GEM and semaphore. The diagnostic
+    // read follows signaling and may fail when the RM locks are contended.
     unsafe {
-        let fence = from_timeout_work(work);
+        let mut value = 0;
+        let status = if (*fence).semsurf.is_null() {
+            ENODEV
+        } else {
+            (ops().semsurf_read)((*fence).semsurf, (*fence).sem_index, &mut value)
+        };
+        let held = (status == 0).then_some(value);
+        trace::semsurf(
+            Sem::FenceTimeout, (*fence).base.context, (*fence).sem_index,
+            (*fence).wait_value, held.unwrap_or(0), if status == 0 { ETIMEDOUT } else { status },
+        );
+        if b::__printk_ratelimit(c"nv_rs_semsurf_timeout".as_ptr().cast()) != 0 {
+            macro_rules! warn {
+                ($value:expr) => {
+                    kernel::pr_warn!(
+                        "nvidia_rs_drm: semaphore surface fence {}:{} timed out after {} ms (index {} reaching {}, holds {})\n",
+                        (*fence).base.context, (*fence).base.seqno, (*fence).timeout_ms,
+                        (*fence).sem_index, (*fence).wait_value, $value,
+                    )
+                };
+            }
+            match held {
+                Some(v) => warn!(v),
+                None => warn!("unknown"),
+            }
+        }
+        trace::timeout(i64::from(ETIMEDOUT), (*fence).timeout_ms);
+    }
+}
+
+enum Force {
+    Expired,
+    Canceled,
+}
+
+unsafe extern "C" fn timeout_work(work: *mut b::work_struct) {
+    // SAFETY: only the scheduled semaphore timer enters here with its timer reference.
+    unsafe { force_complete(from_timeout_work(work), Force::Expired) };
+}
+
+unsafe fn force_complete(fence: *mut Fence, reason: Force) {
+    // SAFETY: the worker or its successful canceller owns the timer reference.
+    // The fence lock gives exactly one path ownership of an outstanding waiter.
+    unsafe {
         let (already_done, waiter) = {
             let _locked = IrqGuard::lock(&raw mut (*fence).lock);
             let previous = (&raw mut (*fence).done).replace(true);
@@ -330,6 +394,10 @@ unsafe extern "C" fn timeout_work(work: *mut b::work_struct) {
                 fence_put(fence); // The modeset backend removed the waiter.
             }
             signal_once(fence, ETIMEDOUT);
+            match reason {
+                Force::Expired => report_timeout(fence),
+                Force::Canceled => trace_fence(fence, Sem::FenceSignal, ECANCELED),
+            }
         }
         fence_put(fence); // Timer reference.
     }
@@ -366,9 +434,10 @@ unsafe fn read_prime(context: *mut Gem) -> u32 {
 }
 
 unsafe extern "C" fn prime_poll(work: *mut b::work_struct) {
+    // SAFETY: the delayed work holds a reference to its enclosing PRIME fence.
     unsafe {
         let fence = from_timeout_work(work);
-        let reached = read_prime((*fence).context) >= (*fence).threshold;
+        let reached = u64::from(read_prime((*fence).context)) >= (*fence).wait_value;
         let expired = jiffies().wrapping_sub((*fence).deadline) as isize >= 0;
         let error = if reached { 0 } else { ETIMEDOUT };
         let signal = {
@@ -389,12 +458,16 @@ unsafe extern "C" fn prime_poll(work: *mut b::work_struct) {
         };
         if signal {
             signal_once(fence, error);
+            if !reached && !expired {
+                trace_fence(fence, Sem::FenceSignal, ECANCELED);
+            }
         }
         fence_put(fence);
     }
 }
 
 pub(super) unsafe fn create_prime_fence(ctx: *mut Gem, threshold: u32) -> *mut b::dma_fence {
+    // SAFETY: caller pins the GEM and the lifecycle lock covers registration.
     unsafe {
         if ctx.is_null()
             || (*ctx).kind != PRIME_FENCE_CTX
@@ -411,7 +484,6 @@ pub(super) unsafe fn create_prime_fence(ctx: *mut Gem, threshold: u32) -> *mut b
             Ok(fence) => fence,
             Err(ret) => return gem::err_ptr(ret),
         };
-        (*fence).threshold = threshold;
         (*fence).deadline = jiffies().wrapping_add(b::__msecs_to_jiffies(MAX_TIMEOUT_MS));
         if read_prime(ctx) >= threshold {
             (*fence).done = true;
@@ -420,7 +492,7 @@ pub(super) unsafe fn create_prime_fence(ctx: *mut Gem, threshold: u32) -> *mut b
             fence_get(fence);
             insert(fence);
             if !queue_timeout(fence, 1) {
-                timeout_work(&raw mut (*fence).timeout_work.work);
+                force_complete(fence, Force::Canceled);
             }
         }
         &raw mut (*fence).base
@@ -432,6 +504,7 @@ pub(super) unsafe fn create_semsurf_fence(
     target: u64,
     timeout: u32,
 ) -> *mut b::dma_fence {
+    // SAFETY: caller pins the GEM and the lifecycle lock covers waiter setup.
     unsafe {
         if ctx.is_null() || (*ctx).kind != FENCE_CTX || (*ctx).semsurf.is_null() {
             return gem::err_ptr(EINVAL);
@@ -458,6 +531,7 @@ pub(super) unsafe fn create_semsurf_fence(
             fence.cast(),
             &raw mut (*fence).waiter,
         );
+        trace_fence(fence, Sem::FenceCreate, ret);
         if ret != 0 {
             (*fence).done = true;
             if ret == 1 {
@@ -475,6 +549,7 @@ pub(super) unsafe fn create_semsurf_fence(
             } else {
                 timeout.min(MAX_TIMEOUT_MS)
             };
+            (*fence).timeout_ms = timeout;
             insert(fence);
             let done = {
                 // Registration may invoke the waiter before returning. Hold
@@ -489,7 +564,7 @@ pub(super) unsafe fn create_semsurf_fence(
             if done {
                 fence_put(fence);
             } else {
-                timeout_work(&raw mut (*fence).timeout_work.work);
+                force_complete(fence, Force::Canceled);
             }
         }
         &raw mut (*fence).base
@@ -523,9 +598,10 @@ pub(super) fn cancel_context(context: *mut Gem) {
         if next.is_null() {
             break;
         }
+        // SAFETY: try_fence_get holds this reference while cancellation synchronizes.
         unsafe {
             if b::cancel_delayed_work_sync(&raw mut (*next).timeout_work) {
-                timeout_work(&raw mut (*next).timeout_work.work);
+                force_complete(next, Force::Canceled);
             }
             fence_put(next);
         }

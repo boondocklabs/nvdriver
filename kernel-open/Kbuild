@@ -7,14 +7,14 @@ endif
 nvidia_rs_modeset-y := nvidia-modeset/modeset_driver_native.o
 RUSTFLAGS_nvidia-modeset/modeset_semsurf_native.o += --check-cfg='cfg(CONFIG_PREEMPT_RT)'
 RUSTFLAGS_nvidia-modeset/nvkms_device_native.o += --check-cfg='cfg(CONFIG_COMPAT)'
-RUSTFLAGS_nvidia-modeset/modeset_driver_native.o += $(RUSTFLAGS_nvidia-modeset/modeset_semsurf_native.o) $(RUSTFLAGS_nvidia-modeset/nvkms_device_native.o) --cfg nv_rs_modeset_unified --check-cfg='cfg(nv_rs_modeset_unified)'
+RUSTFLAGS_nvidia-modeset/modeset_driver_native.o += $(RUSTFLAGS_nvidia-modeset/modeset_semsurf_native.o) $(RUSTFLAGS_nvidia-modeset/nvkms_device_native.o) --cfg nv_rs_modeset_unified --check-cfg='cfg(nv_rs_modeset_unified, nv_rs_unified)'
 NV_RS_MODESET_STAMP := $(src)/../target/unified-modeset/stamp
 NV_RS_MODESET_INPUTS := $(shell find $(src)/nvidia-modeset -name '*.rs' -type f)
 $(NV_RS_MODESET_STAMP): $(src)/../tools/generate_unified_modeset.py $(NV_RS_MODESET_INPUTS) $(src)/../src/nvidia/src/nvkms/crc.rs
 	python3 $(src)/../tools/generate_unified_modeset.py --root $(src)/.. --out $(src)/../target/unified-modeset
 $(obj)/nvidia-modeset/modeset_driver_native.o: $(NV_RS_MODESET_STAMP)
 nvidia_rs_drm-y := nvidia-drm/drm_module_native.o
-RUSTFLAGS_nvidia-drm/drm_module_native.o += --check-cfg='cfg(nv_rs_dma_fence_init64, CONFIG_ARM64_LPA2, CONFIG_PER_VMA_LOCK, CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP, CONFIG_PCI_DOMAINS, CONFIG_PCI_DOMAINS_GENERIC, CONFIG_COMPAT, CONFIG_DRM_CLIENT_SETUP, CONFIG_DRM_FBDEV_EMULATION, MODULE)'
+RUSTFLAGS_nvidia-drm/drm_module_native.o += --check-cfg='cfg(nv_rs_unified, nv_rs_dma_fence_init64, CONFIG_ARM64_LPA2, CONFIG_PER_VMA_LOCK, CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP, CONFIG_PCI_DOMAINS, CONFIG_PCI_DOMAINS_GENERIC, CONFIG_COMPAT, CONFIG_DRM_CLIENT_SETUP, CONFIG_DRM_FBDEV_EMULATION, MODULE)'
 nvidia_rs_peermem-y := nvidia-peermem/peermem.o
 nvidia_rs-y := nvidia/driver_native.o
 ifeq ($(filter y m,$(CONFIG_HWMON)),)
@@ -72,6 +72,24 @@ $(obj)/nvidia/rust-core.o: $(src)/nvidia/nv-rust.o_binary $$(objtool_dep) $$(wil
 RUSTFLAGS_nvidia/rmapi_proc_native.o += --check-cfg='cfg(nv_rs_rmapi_edu)'
 RUSTFLAGS_nvidia/gpu_owner_native.o += --check-cfg='cfg(nv_rs_owner_edu, CONFIG_PCI_IOV)'
 
+# Generate tracefs metadata from the running kernel's configured layouts.
+ifeq ($(CONFIG_EVENT_TRACING),y)
+targets += trace_bindings.rs
+export NV_RS_TRACE_BINDINGS := $(abspath $(obj)/trace_bindings.rs)
+quiet_cmd_nv_trace_bindgen = TRACEBIND $@
+      cmd_nv_trace_bindgen = $(BINDGEN) $(srctree)/include/linux/trace_events.h \
+            --use-core --ctypes-prefix kernel::ffi --no-doc-comments --no-layout-tests \
+            --no-rustfmt-bindings --rust-target 1.85 --rust-edition 2024 --no-derive-debug --wrap-unsafe-ops --no-recursive-allowlist \
+            --allowlist-item '^(trace_event(_call|_functions|_class|_file|_buffer|_fields|_reg|_raw_init|_printf|_buffer_lock_reserve|_ignore_this_pid|_buffer_commit)?|ring_buffer_event_data|trace_raw_output_prep|trace_handle_return|trace_reg|print_line_t|trace_iterator|trace_seq|trace_entry|trace_print_func|EVENT_FILE_FL_.*|TRACE_EVENT_FL_.*|__trace_trigger_soft_disabled|trace_buffer|ring_buffer_event|tracer|array_buffer|ring_buffer_iter|seq_buf|event_filter|eventfs_inode|trace_subsystem_dir)$$' \
+            --depfile $(depfile) -o $@ -- \
+            $(LINUXINCLUDE) $(KBUILD_CPPFLAGS) -nostdinc -fshort-wchar -funsigned-char \
+            -include $(srctree)/include/linux/compiler_types.h -std=gnu11 -fms-extensions \
+            $(filter -DCC_USING_FENTRY,$(KBUILD_CFLAGS)) -fno-builtin -w --target=$(shell $(CC) -dumpmachine) -D__BINDGEN__ -DMODULE
+$(obj)/trace_bindings.rs: $(srctree)/include/linux/trace_events.h FORCE
+	$(call if_changed_dep,nv_trace_bindgen)
+$(obj)/nvidia/driver_native.o: $(obj)/trace_bindings.rs
+endif
+
 # The stock Rust bindings omit migrate_vma. Import the kernel's actual layout
 # and PFN encoding, sharing page and vm_area_struct with kernel::bindings.
 ifeq ($(CONFIG_HMM_MIRROR)$(CONFIG_DEVICE_PRIVATE)$(CONFIG_MIGRATION),yyy)
@@ -116,7 +134,7 @@ RUSTFLAGS_nvidia/rmapi_ioctl_native.o += $(NV_RS_PAGE_LAYOUT_RUST_FLAGS) --check
 
 RUSTFLAGS_nvidia/driver_native.o += $(RUSTFLAGS_nvidia/diagnostic_native.o) $(RUSTFLAGS_nvidia/rmapi_task_native.o) $(RUSTFLAGS_nvidia/rmapi_params_native.o) $(RUSTFLAGS_nvidia/rmapi_ioctl_native.o) $(RUSTFLAGS_nvidia/uvm_memory_native.o) $(RUSTFLAGS_nvidia/uvm_dma_native.o) $(RUSTFLAGS_nvidia/uvm_device_native.o) $(RUSTFLAGS_nvidia/uvm_exports.o) $(RUSTFLAGS_nvidia/modeset_dma.o) $(RUSTFLAGS_nvidia/modeset_exports.o) $(RUSTFLAGS_nvidia/pci_driver_native.o) $(RUSTFLAGS_nvidia/gpu_owner_native.o) $(RUSTFLAGS_nvidia/gsp_native.o) $(RUSTFLAGS_nvidia/dma_native.o) $(RUSTFLAGS_nvidia/dmabuf_native.o) $(RUSTFLAGS_nvidia/p2p_native.o) $(RUSTFLAGS_nvidia/irq_native.o) $(RUSTFLAGS_nvidia/clock_native.o) $(RUSTFLAGS_nvidia/clock_store_native.o) $(RUSTFLAGS_nvidia/registry_native.o) $(RUSTFLAGS_nvidia/software_manager_native.o) $(RUSTFLAGS_nvidia/nano_timer_native.o) $(RUSTFLAGS_nvidia/event_work_native.o) $(RUSTFLAGS_nvidia/thread_native.o) $(RUSTFLAGS_nvidia/thread_state_native.o) $(RUSTFLAGS_nvidia/rom_native.o) $(RUSTFLAGS_nvidia/rom_fw_native.o) $(RUSTFLAGS_nvidia/rom_acpi_native.o) $(RUSTFLAGS_nvidia/hwmon_stub.o) $(RUSTFLAGS_nvidia/hwmon_native.o) $(RUSTFLAGS_nvidia/platform_driver_native.o) $(RUSTFLAGS_nvidia/rmapi_proc_native.o) $(RUSTFLAGS_nvidia/rmapi_cpu_native.o) $(RUSTFLAGS_nvidia/pci_adapter_native.o) $(RUSTFLAGS_nvidia/scheduling_native.o) $(RUSTFLAGS_nvidia/uvm_page_native.o)
 
-RUSTFLAGS_nvidia/driver_native.o += --check-cfg='cfg(CONFIG_HWMON, CONFIG_COMMON_CLK, CONFIG_RESET_CONTROLLER, CONFIG_PM)' --cfg nv_rs_unified --check-cfg='cfg(nv_rs_unified, nv_rs_acpi_edu)'
+RUSTFLAGS_nvidia/driver_native.o += --check-cfg='cfg(CONFIG_HWMON, CONFIG_COMMON_CLK, CONFIG_RESET_CONTROLLER, CONFIG_PM)' --cfg nv_rs_unified --check-cfg='cfg(nv_rs_unified, nv_rs_acpi_edu, CONFIG_EVENT_TRACING)'
 RUSTFLAGS_nvidia/driver_native.o += $(shell python3 $(src)/../tools/timer-timeout-build-product.py) --check-cfg='cfg(nv_rs_build_product_resolved, nv_rs_vgx_dom0, nv_rs_vgx_kvm, nv_rs_vgx_device_vm)'
 RUSTFLAGS_nvidia/driver_native.o += -Cllvm-args=-max-store-memcpy=1024 -Cllvm-args=-max-store-memset=1024 -Cllvm-args=-disable-memcpy-idiom
 

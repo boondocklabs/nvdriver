@@ -22,6 +22,9 @@ mod drm_ext {
 #[path = "../../src/nvidia/src/drm/mod.rs"]
 mod policy;
 
+#[path = "../common/trace.rs"]
+mod trace;
+
 #[path = "drm_atomic_native.rs"]
 mod atomic;
 
@@ -93,7 +96,7 @@ struct KmsOps {
     semsurf_create: unsafe extern "C" fn(*mut c_void, u64) -> *mut c_void,
     semsurf_import: unsafe extern "C" fn(*mut c_void, u32, u32, u64) -> *mut c_void,
     semsurf_destroy: unsafe extern "C" fn(*mut c_void, *mut c_void),
-    semsurf_read: unsafe extern "C" fn(*mut c_void, u64) -> u64,
+    semsurf_read: unsafe extern "C" fn(*mut c_void, u64, *mut u64) -> i32,
     semsurf_signal: unsafe extern "C" fn(*mut c_void, u64, u64) -> i32,
     semsurf_register_waiter: unsafe extern "C" fn(
         *mut c_void,
@@ -261,9 +264,10 @@ impl kernel::Module for NvDrm {
     fn init(_module: &'static ThisModule) -> Result<Self> {
         registry::init();
         fence::init();
+        // SAFETY: the KMS module checks the ABI and both sizes before writing the table.
         let rc = unsafe {
             nv_rs_kms_get_ops_v2(
-                (&raw mut KMS_OPS).cast(), 4, core::mem::size_of::<KmsOps>(),
+                (&raw mut KMS_OPS).cast(), 5, core::mem::size_of::<KmsOps>(),
                 core::mem::size_of::<drm_ext::nv_rs_kms_head_commit>(),
             )
         };

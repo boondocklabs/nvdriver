@@ -2,6 +2,7 @@
 
 //! Semaphore value storage and explicit-sync waiter lifetime.
 
+use crate::trace::{semsurf, Sem};
 use core::{
     cell::UnsafeCell,
     ffi::c_void,
@@ -282,12 +283,31 @@ unsafe extern "C" fn kms_semsurf_destroy(device: *mut c_void, raw: *mut Semaphor
     }
 }
 
+unsafe extern "Rust" {
+    safe fn nv_rs_modeset_read_semsurf(client: u32, surface: u32, index: u64) -> Result<u64, i32>;
+}
+
+fn read_value(sem: &Semaphore, index: u64) -> Result<u64, i32> {
+    if sem.rm.client != 0 && sem.rm.surface != 0 {
+        return nv_rs_modeset_read_semsurf(sem.rm.client, sem.rm.surface, index);
+    }
+    let slot = usize::try_from(index).map_err(|_| EINVAL)?;
+    sem.with_state(|state| state.values.get(slot).copied().ok_or(EINVAL))
+}
+
 #[no_mangle]
-unsafe extern "C" fn kms_semsurf_read(raw: *mut Semaphore, index: u64) -> u64 {
-    let (Some(sem), Ok(index)) = (unsafe { raw.as_ref() }, usize::try_from(index)) else {
-        return 0;
+unsafe extern "C" fn kms_semsurf_read(raw: *mut Semaphore, index: u64, out: *mut u64) -> i32 {
+    // SAFETY: The fence retains the semaphore and provides a writable output slot.
+    let (Some(sem), Some(out)) = (unsafe { raw.as_ref() }, unsafe { out.as_mut() }) else {
+        return EINVAL;
     };
-    sem.with_state(|state| state.values.get(index).copied().unwrap_or(0))
+    match read_value(sem, index) {
+        Ok(value) => {
+            *out = value;
+            0
+        }
+        Err(error) => error,
+    }
 }
 
 #[no_mangle]
@@ -305,7 +325,10 @@ unsafe extern "C" fn kms_semsurf_signal(raw: *mut Semaphore, index: u64, value: 
     }) else {
         return EINVAL;
     };
+    let obj = u64::from(sem.rm.surface);
+    semsurf(Sem::SetValue, obj, index as u64, value, 0, 0);
     while let Some(waiter) = ready.pop() {
+        semsurf(Sem::WaiterFire, obj, index as u64, waiter.threshold, waiter.id as u64, 0);
         let callback = waiter.callback;
         let ctx = waiter.ctx;
         drop(waiter);
@@ -363,11 +386,13 @@ unsafe extern "C" fn kms_semsurf_register_waiter(
         state.waiters.append(waiter);
         Ok(None)
     });
-    match status {
+    let rc = match status {
         Ok(None) => 0,
         Ok(Some(_waiter)) => 1,
         Err(rc) => rc,
-    }
+    };
+    semsurf(Sem::WaiterRegister, u64::from(sem.rm.surface), index as u64, threshold, id as u64, rc);
+    rc
 }
 
 #[no_mangle]

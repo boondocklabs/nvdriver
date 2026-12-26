@@ -36,6 +36,25 @@ its upstream commit becomes an ancestor.
 | --- | --- | --- |
 | `4720338e..6f41952c` | `67a54a3c` | R620 command translation, IRQ arming and DRM waits. **Partial** for `17fcd45e` (#1966). SD-99 tracks semaphore attachment, release on vblank and BAR1 revocation. |
 | `6f41952c..1980a846` | `79aa4688` | Peer DMA topology policy, per-output AUX serialization and deferred hotplug refresh. Retained Rust PTIMER seeding, PDE0 batching, mapper queue status, Turing invalidation and L2 eviction. Build and offline checks passed. Hardware verification remains open. |
+| `1980a846..e1e8e964` | through `e1e8e964` | GA10x context allocation, CE zeroing and sparse mappings, BAR1 pin revocation, flash InfoROM, pending MMU faults, group preemption and ioctl timing. See the tracefs scope below. |
+
+### Native trace events
+
+The driver exposes the `nvidia_rs` tracefs system when event tracing is
+configured. Use `trace-cmd record -e nvidia_rs` to capture `rm_op`,
+`kms_flip`, `semsurf` and `fail`. The RM event uses the final status
+after nested copies and includes errors suppressed from runtime logging.
+KMS operations version 5 returns a read error separately from the semaphore
+value. A timeout records a busy RM lock as `-EBUSY`.
+
+Run `KERNEL_OUTPUT=/path/to/build bash tests/vm/trace_events/run.sh` on
+the Linux build host after building the modules. The isolated QEMU guest
+uses a real failed RM control call and a synthetic Rust display producer.
+It verifies filtering, the four payloads and event removal on unload.
+Direct perf and BPF attachments from upstream `ee093b96` remain open.
+The timeout event uses fixed strings. Trace context currently reports IRQ
+state and preempt depth, omitting reschedule and migration-disable flags.
+Live GPU fence and scanout timing still need hardware verification.
 
 ### GV100 control and pageable memory
 

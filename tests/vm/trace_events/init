@@ -1,0 +1,28 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+set -eu
+trap 'echo TRACE_GUEST_EXIT; poweroff -f' EXIT
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tracefs tracefs /trace
+insmod /nvidia_rs.ko
+cd /trace
+ls events/nvidia_rs
+cat events/nvidia_rs/semsurf/format
+echo 'kind == 5' > events/nvidia_rs/semsurf/filter
+echo 1 > events/nvidia_rs/enable
+insmod /probe.ko
+/client
+echo 0 > events/nvidia_rs/enable
+cat trace > /events
+cat /events
+grep -q 'semsurf: fence_timeout obj=0x2a index=1 a=281474976710656 b=0 status=-16' /events
+! grep -q 'waiter_register' /events || exit 1
+grep -q 'kms_flip: commit head=2 a=0x123 b=0x1 status=0' /events
+grep -q 'fail: nvidia_rs_drm force_complete value=-110 budget_ms=77' /events
+grep -q 'rm_op: client=0x1234 escape=0x2a id=0x20800101 status=0x' /events
+rmmod probe
+rmmod nvidia_rs
+test ! -d events/nvidia_rs
+echo TRACE_GUEST_PASS

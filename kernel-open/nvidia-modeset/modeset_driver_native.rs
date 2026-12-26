@@ -4,6 +4,8 @@
 
 #[path = "../../target/unified-modeset/nvkms_device_native.rs"]
 mod nvkms_device_native;
+#[path = "../common/trace.rs"]
+mod trace;
 #[path = "../../target/unified-modeset/modeset_rm_native.rs"]
 mod modeset_rm_native;
 #[path = "../../target/unified-modeset/modeset_semsurf_native.rs"]

@@ -52,13 +52,10 @@ unsafe fn qword(data: *const u8, offset: usize) -> u64 {
     unsafe { data.add(offset).cast::<u64>().read_unaligned() }
 }
 
-#[no_mangle]
-pub(crate) unsafe extern "C" fn nv_rs_rmapi_ioctl_trace(
-    command: u32,
-    data: *const u8,
-    size: usize,
-    result: i32,
-) {
+pub(super) fn runtime(command: u32, reply: &[u8], result: i32) {
+    let size = reply.len();
+    let data = reply.as_ptr();
+    // SAFETY: Each arm bounds the highest offset before reading a field.
     unsafe {
         if !nv_rs_runtime_engines() {
             return;
@@ -76,46 +73,38 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_ioctl_trace(
             }
             return;
         }
-        match command {
-            0x2b if size >= 0x20 => {
-                let class = word(data, 12);
-                let status = word(data, if size >= 0x30 { 40 } else { 28 });
-                // The repeated GT200_DEBUGGER probe should not consume the alloc log budget.
-                if status != 0 && (class, status) != (0x83de, 0x19) && !limited(1) {
+        if let Some((_, id, status)) = failure(command, reply) {
+            if command == 0x2b {
+                if (id, status) != (0x83de, 0x19) && !limited(1) {
                     b::_printk(
                         c"\x016nvidia_rs: rt RM_ALLOC class=0x%x status=0x%x\n"
                             .as_ptr()
                             .cast(),
-                        class,
+                        id,
                         status,
                     );
                 }
+            } else if report_control(id, status, word(data, 24)) && !limited(2) {
+                b::_printk(
+                    c"\x016nvidia_rs: rt RM_CONTROL cmd=0x%x status=0x%x size=%u\n"
+                        .as_ptr()
+                        .cast(),
+                    id,
+                    status,
+                    word(data, 24),
+                );
             }
-            0x2a if size >= 0x20 => {
-                let control = word(data, 8);
-                let status = word(data, 28);
-                if status != 0
-                    && !matches!(control, 0x2080182a | 0x00de0001 | 0x2080a637 | 0x20808165)
-                    && !limited(2)
-                {
-                    b::_printk(
-                        c"\x016nvidia_rs: rt RM_CONTROL cmd=0x%x status=0x%x\n"
-                            .as_ptr()
-                            .cast(),
-                        control,
-                        status,
-                    );
-                }
-            }
+            return;
+        }
+        match command {
             0x4e if size >= 0x38 => {
                 let status = word(data, 40);
                 if status != 0 && !limited(3) {
                     b::_printk(
-                        c"\x016nvidia_rs: rt RM_MAP_MEMORY handle=0x%x status=0x%x\n"
+                        c"\x016nvidia_rs: rt RM_MAP_MEMORY handle=0x%x off=0x%llx len=0x%llx fl=0x%x status=0x%x\n"
                             .as_ptr()
                             .cast(),
-                        word(data, 8),
-                        status,
+                        word(data, 8), qword(data, 16), qword(data, 24), word(data, 44), status,
                     );
                 }
             }
@@ -131,4 +120,31 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_ioctl_trace(
             _ => {}
         }
     }
+}
+
+/// Decode only complete reply blocks, including the extended allocation form.
+pub(super) fn failure(escape: u32, reply: &[u8]) -> Option<(u32, u32, u32)> {
+    let field = |offset: usize| {
+        let bytes = reply.get(offset..offset + 4)?;
+        Some(u32::from_ne_bytes(bytes.try_into().ok()?))
+    };
+    let (id, status) = match escape {
+        0x2b => (
+            field(12)?,
+            field(if reply.len() >= 0x30 { 40 } else { 28 })?,
+        ),
+        0x2a => (field(8)?, field(28)?),
+        _ => return None,
+    };
+    (status != 0).then_some((field(0)?, id, status))
+}
+
+fn report_control(id: u32, status: u32, size: u32) -> bool {
+    !matches!(
+        (id, status, size),
+        (0x2080182a | 0x00de0001 | 0x2080a637 | 0x20808165, _, _)
+            | (0x215, 0x1f, 128)
+            | (0x2080012f | 0x20808546, 0x56, _)
+            | (0x90960101 | 0x90960102 | 0x90960104 | 0x90960105, 0x80, _)
+    )
 }

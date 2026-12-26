@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! LD_PRELOAD capture of the calling process's NVIDIA and opt-in DRM ioctls.
+//! t_ns is the CLOCK_MONOTONIC start in nanoseconds, comparable across
+//! processes in the same time namespace during the same boot.
 //! Build: rustc --edition=2024 --crate-type=cdylib -O nv_ioctl_capture.rs -o nv_ioctl_capture.so
 
 use std::{
@@ -26,12 +28,33 @@ struct IoVec {
     len: usize,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct Timespec {
+    seconds: c_long,
+    nanos: c_long,
+}
+
+fn monotonic_ns() -> Option<u64> {
+    const CLOCK_MONOTONIC: c_int = 1;
+    let mut ts = Timespec::default();
+    // SAFETY: ts is writable for the duration of this Linux libc call.
+    if unsafe { clock_gettime(CLOCK_MONOTONIC, &mut ts) } != 0 {
+        return None;
+    }
+    u64::try_from(ts.seconds)
+        .ok()?
+        .checked_mul(1_000_000_000)?
+        .checked_add(u64::try_from(ts.nanos).ok()?)
+}
+
 #[link(name = "dl")]
 unsafe extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn __errno_location() -> *mut c_int;
     fn getpid() -> c_int;
     fn gettid() -> c_int;
+    fn clock_gettime(clock: c_int, ts: *mut Timespec) -> c_int;
     fn process_vm_readv(
         pid: c_int,
         local: *const IoVec,
@@ -283,7 +306,7 @@ fn record(
     dev: &[u8],
     request: &Request,
     (rc, errno, status): (c_int, c_int, Option<u32>),
-    duration: std::time::Duration,
+    (t_ns, dur_ns): (u64, u64),
     (before, after): (&[u8], &[u8]),
     nested: Option<&Parameters>,
 ) -> io::Result<()> {
@@ -293,10 +316,9 @@ fn record(
 
     let file = &mut output.file;
     let tid = unsafe { gettid() };
-    let dur_ns = duration.as_nanos();
     write!(
         file,
-        r#"{{"seq":{sequence},"tid":{tid},"dur_ns":{dur_ns},"dev":""#
+        r#"{{"seq":{sequence},"tid":{tid},"t_ns":{t_ns},"dur_ns":{dur_ns},"dev":""#
     )?;
     write_path(file, dev)?;
     write!(
@@ -365,11 +387,14 @@ pub unsafe extern "C" fn ioctl(fd: c_int, code: c_ulong, mut args: ...) -> c_int
         .nested(&before[..before_len])
         .map(|(address, bytes)| Parameters::capture(address, bytes));
 
-    let start = std::time::Instant::now();
+    let start = monotonic_ns();
     unsafe { errno.write(incoming_errno) };
     let rc = unsafe { real(fd, code, address) };
     let returned_errno = unsafe { errno.read() };
-    let duration = start.elapsed();
+    let duration = monotonic_ns()
+        .zip(start)
+        .and_then(|(end, begin)| end.checked_sub(begin))
+        .unwrap_or_default();
 
     let after_len = snapshot(address.addr(), &mut after[..cap]);
     if let Some(params) = &mut nested {
@@ -384,7 +409,7 @@ pub unsafe extern "C" fn ioctl(fd: c_int, code: c_ulong, mut args: ...) -> c_int
             if rc < 0 { returned_errno } else { 0 },
             uvm.and_then(|layout| layout.read_status(rc, &after[..after_len], address.addr())),
         ),
-        duration,
+        (start.unwrap_or_default(), duration),
         (&before[..before_len], &after[..after_len]),
         nested.as_ref(),
     );

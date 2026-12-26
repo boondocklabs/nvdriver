@@ -4214,6 +4214,11 @@ impl GpuFacts {
     pub fn c0e1_active_subp_mask(&self) -> u32 {
         self.known_live_ecc_subp_mask().unwrap_or(0)
     }
+    /// Boards that search the PROM window directly for the flash file system.
+    /// Other Pascal boards need a VBIOS RI record before using a located image.
+    pub fn has_flash_inforom(&self) -> bool {
+        is_gp100_recorded_board(self) || self.is_gv100()
+    }
     /// The InfoROM read from the flash file system, which answers the board-info, image and
     /// object-version queries on Pascal and GV100; `None` on other architectures, or when it was
     /// not found. Stock 580.178.04 runs the same handlers on GP100 and GV100 (chip HAL 0x1d and

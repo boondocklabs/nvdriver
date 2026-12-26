@@ -514,6 +514,18 @@ pub(crate) unsafe fn ga10x_forget_heap_zeroed(gpu_id: u32) {
     }
 }
 
+/// Gives back every chunk lent for `gpu_id`. The caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+fn spill_return_all(node: &mut Node, gpu_id: u32) {
+    for i in 0..8 * crate::ga10x_mem::SPILL_SLOTS {
+        // SAFETY: the caller holds the RM API node's lock, which guards SPILL_LENT.
+        let (gpu, handle) = unsafe { (*ptr::addr_of!(SPILL_LENT))[i] };
+        if gpu == gpu_id && handle != 0 {
+            spill_return(node, gpu_id, u64::from(handle));
+        }
+    }
+}
+
 /// The caller holds the RM API node's lock. Applies the destruct decision to the
 /// span table. A null node has nothing to release.
 #[cfg(not(nv_rs_edu_guest))]
@@ -1551,7 +1563,7 @@ pub(crate) fn bar1_static_prefix_end(gpu_id: u32) -> u64 {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn mark_dyn_bar1_ready(gpu_id: u32, static_end: u64) {
     // SAFETY: Caller does not hold `nv_rs_rmapi_node_lock`; `nv_rs_rmapi_dyn_bar1_ready` opens
-    // dynamic BAR1 admission and revokes any pre-activation raw BAR1 dma-bufs above `static_end`.
+    // dynamic BAR1 admission and revokes any pre-activation dma-bufs above `static_end`.
     #[cfg(nv_rs_unified)]
     crate::rmapi_ioctl_native::rmapi_bar1_dynamic::ready(gpu_id, true, static_end);
     #[cfg(not(nv_rs_unified))]
@@ -1561,7 +1573,7 @@ pub(crate) unsafe fn mark_dyn_bar1_ready(gpu_id: u32, static_end: u64) {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn mark_bar1_static_ready(gpu_id: u32, static_end: u64) {
     // SAFETY: Caller does not hold `nv_rs_rmapi_node_lock`; publishes the verified static BAR1
-    // extent without enabling dynamic BAR1 admission and revokes raw BAR1 dma-bufs above it.
+    // extent without enabling dynamic BAR1 admission and revokes dma-bufs above it.
     #[cfg(nv_rs_unified)]
     crate::rmapi_ioctl_native::rmapi_bar1_dynamic::ready(gpu_id, false, static_end);
     #[cfg(not(nv_rs_unified))]
@@ -1569,7 +1581,7 @@ pub(crate) unsafe fn mark_bar1_static_ready(gpu_id: u32, static_end: u64) {
 }
 
 /// Withdraws the static BAR1 ceiling published by [`mark_bar1_static_ready`] after a failed
-/// GPU open has restored the previous BAR1 root. The raw dma-bufs revoked above that ceiling
+/// GPU open has restored the previous BAR1 root. The dma-bufs revoked above that ceiling
 /// stay revoked; only the published limit (and dynamic admission) is cleared.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn clear_bar1_static_state(gpu_id: u32) {
@@ -2487,7 +2499,10 @@ pub(crate) unsafe fn uvm_pin_video(
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_unpin_video(pin: &DmabufPin) {
-    unsafe { nv_rs_rmapi_dmabuf_unpin(RMAPI_NODE_PTR, pin) };
+    // SAFETY: the caller holds the RM node lock and is releasing this pin exactly once.
+    if let Some(node) = unsafe { live_rmapi_node_mut() } {
+        unsafe { unpin_video(node, pin) };
+    }
 }
 
 /// Returns `Entry::instance` for `(client, handle)` from `RMAPI_NODE_PTR` (e.g. display
@@ -3196,6 +3211,8 @@ pub(crate) unsafe fn rollback_gsp_device_mirror(client: u32, object: u32) {
     }
 }
 
+/// The caller holds the RM API node's lock, and `gpu_id`'s GA10x session has ended with GSP-RM confirmed stopped (every
+/// path through `ga10x::end`: suspend, a runtime park, removal).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn on_ga10x_dma_quiesced(gpu_id: u32) {
     #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
@@ -3212,6 +3229,9 @@ pub(crate) unsafe fn on_ga10x_dma_quiesced(gpu_id: u32) {
             // An eviction copy that did not end in time.
             node.classes.release_stopped_evictions(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id);
             node.classes.forget_stopped_spaces(gpu_id);
+            // The client-heap chunks lent to its kernel-side area (#2489). After an unconfirmed stop they stay out of
+            // the heap, since GSP-RM may still write a context buffer in them, until the GPU is removed.
+            spill_return_all(node, gpu_id);
         }
     }
 }
@@ -3909,7 +3929,7 @@ pub(crate) fn pci_dma_retained_on_exit(gpu_id: u32) -> bool {
 static mut INFOROM_SCAN_SCRATCH: nv_rs_core::gpu::inforom_spi::InfoRomScanScratch =
     nv_rs_core::gpu::inforom_spi::InfoRomScanScratch::new();
 
-/// GP100 InfoROM per GPU (`gp100_inforom`), referenced from `GpuFacts`. A slot belongs to
+/// GP100 or GV100 InfoROM per GPU (`gp100_inforom`), referenced from `GpuFacts`. A slot belongs to
 /// the GPU id in `GP100_INFOROM_OWNER` (0 = free). Keyed by GPU id because the GPU instance
 /// is not assigned yet when the runtime is activated. Kept out of `GpuFacts` itself, which
 /// only holds a reference, so the 300-byte object is not copied with the facts.
@@ -4040,6 +4060,34 @@ unsafe fn gp100_inforom_slot(gpu_id: u32) -> Option<usize> {
     Some(slot)
 }
 
+/// Reads the InfoROM flash file system of a board that answers from it into the GPU's slot and
+/// publishes it in `facts`; without a file system `facts` holds none and the older answers stay.
+///
+/// # Safety
+/// The caller holds the RM API lock and the node lock, as every reader of the slot does.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn refresh_flash_inforom(
+    facts: &mut nv_rs_core::rmapi::gpu::GpuFacts,
+    gpu_id: u32,
+    try_rd: impl Fn(u64) -> Option<u32>,
+) {
+    if !facts.has_flash_inforom() {
+        return;
+    }
+    facts.gp100_inforom = None;
+    // SAFETY: the locks of the caller serialize the owner table.
+    let Some(slot) = (unsafe { gp100_inforom_slot(gpu_id) }) else {
+        return;
+    };
+    // SAFETY: a slot belongs to one GPU id and is written only here; the one reference to it, in
+    // that GPU's facts, was dropped above under the caller's locks.
+    let ir = unsafe { &mut (*ptr::addr_of_mut!(GP100_INFOROM))[slot] };
+    if nv_rs_core::gpu::gp100_inforom::read_into(try_rd, ir) {
+        facts.gp100_inforom = Some(&*ir);
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 struct PciPromRegs {
     pci: *mut core::ffi::c_void,
@@ -4104,12 +4152,23 @@ unsafe fn apply_live_inforom_retired_pages(
     try_gp100_block_fs: bool,
 ) -> Result<(), i32> {
     let scratch = unsafe { &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH) };
+    let mut regs = PciPromRegs { pci };
+    apply_retired_pages_from(node, gpu_id, ecc_enabled, scratch, try_gp100_block_fs, |addr| {
+        use nv_rs_core::gpu::registers::RegisterIo;
+        regs.read32(addr as u32).ok()
+    })
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn apply_retired_pages_from(
+    node: &mut Node,
+    gpu_id: u32,
+    ecc_enabled: bool,
+    scratch: &mut nv_rs_core::gpu::inforom_spi::InfoRomScanScratch,
+    try_gp100_block_fs: bool,
+    rd32: impl FnMut(u64) -> Option<u32>,
+) -> Result<(), i32> {
     if scratch.pbl.count == 0 && try_gp100_block_fs {
-        let mut regs = PciPromRegs { pci };
-        let rd32 = |addr: u64| {
-            use nv_rs_core::gpu::registers::RegisterIo;
-            regs.read32(addr as u32).ok()
-        };
         if let Some(len) = <&mut [u8; 1536]>::try_from(&mut scratch.obj_buf[..1536])
             .ok()
             .and_then(|buf| nv_rs_core::gpu::gp100_inforom::read_pbl_into(rd32, buf))
@@ -4145,6 +4204,95 @@ unsafe fn apply_live_inforom_retired_pages(
     }
     node.gpus.set_pbl_entries(gpu_id, &scratch.pbl);
     excluded
+}
+
+/// A V100 publishes its InfoROM only while the flash holds the file system and can be read; a board
+/// that does not answer from it is left alone.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn flash_inforom_is_published_only_for_a_file_system_that_was_read() {
+    let _pool = lock_test_engine_pool();
+    let test_node = test_rmapi_node();
+    let v100 = add_test_gpu(test_node.node, 0x5e, 0x1db5, 0x1400_00a1);
+    let p100_sxm2 = add_test_gpu(test_node.node, 0x5f, 0x15f9, 0x1300_00a1);
+    // An area without objects at a window offset seen on GV100; the rest of the flash is erased.
+    let area = |off: u64| match off {
+        0x34_0600 => Some(u32::from_le_bytes(*b"JFFS")),
+        0x34_0604 => Some(2),
+        0x34_0608 => Some(0xb000),
+        _ => Some(u32::MAX),
+    };
+    let failing = |off: u64| area(off).filter(|_| off < 0x34_1000);
+    let refresh = |gpu_id: u32, rd: &dyn Fn(u64) -> Option<u32>| {
+        // SAFETY: the test owns the node and, with the engine pool lock, the InfoROM slots.
+        unsafe {
+            let facts = (*test_node.node).gpus.facts_mut(gpu_id).unwrap();
+            refresh_flash_inforom(facts, gpu_id, rd);
+            facts.gp100_inforom.map(|ir| (ir.area, ir.area_size))
+        }
+    };
+    assert_eq!(refresh(v100, &area), Some((0x4_0600, 0xb000)));
+    // A later activation that finds no file system, or fails to read it, withdraws the first one.
+    assert_eq!(refresh(v100, &|_| Some(u32::MAX)), None);
+    assert_eq!(refresh(v100, &area), Some((0x4_0600, 0xb000)));
+    assert_eq!(refresh(v100, &failing), None);
+    assert_eq!(refresh(p100_sxm2, &area), None);
+}
+
+/// The retired-page list of the flash file system reaches the GPU also when flash words look like
+/// register errors. A failed PCI read gives no list, and neither does a size word that is not the
+/// size of the list's version, whether the block checksum covers it or state bit 3 waives the check.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn retired_pages_are_read_from_flash_words_that_look_like_register_errors() {
+    const ERROR_WORD: [u8; 4] = 0xbadb_9f99u32.to_le_bytes();
+    let _pool = lock_test_engine_pool();
+    let test_node = test_rmapi_node();
+    let gpu_id = add_test_gpu(test_node.node, 0x5d, 0x1db5, 0x1400_00a1);
+    // PBL v2.01 with one page (ECC-on 0x12345, ECC-off 0x23456).
+    let mut list = [0u8; 336];
+    list[..11].copy_from_slice(&[b'P', b'B', b'L', 2, 1, 0x50, 1, 0, 12, 1, 0]);
+    list[11..15].copy_from_slice(&0x1_2345u32.to_le_bytes());
+    list[171..175].copy_from_slice(&0x2_3456u32.to_le_bytes());
+    list[176..180].copy_from_slice(&ERROR_WORD);
+    // One such word is in the list, one where the search looks for the area at 0x1000.
+    let mut prom = std::vec![0u8; 0x1800];
+    prom[0x80..0x84].copy_from_slice(&ERROR_WORD);
+    prom[0x1000..0x100c].copy_from_slice(b"JFFS\x02\0\0\0\0\x08\0\0");
+    for (index, chunk) in list.chunks(0x70).enumerate() {
+        let block = &mut prom[0x1080 + index * 0x80..][..0x80];
+        block[..8].copy_from_slice(&[6, b'P', b'B', b'L', (index * 0x70) as u8, 0, 0x70, 1]);
+        block[16..].copy_from_slice(chunk);
+        block[8] = block.iter().fold(0u8, |sum, &b| sum.wrapping_sub(b));
+    }
+    // The size word of the list says 335 bytes instead of 336.
+    let mut short = prom.clone();
+    short[0x1095] -= 1;
+    let mut unchecked = short.clone();
+    short[0x1088] += 1;
+    unchecked[0x1080] |= 8;
+    let apply = |image: &[u8], fail_first: bool| {
+        // SAFETY: the test owns the node and the engine pool lock protects the scan scratch.
+        let (node, scratch) = unsafe {
+            (&mut *test_node.node, &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH))
+        };
+        scratch.pbl.count = 0;
+        let read = |addr: u64| {
+            let off = usize::try_from(addr.checked_sub(nv_rs_core::gpu::gp100_inforom::PROM_BASE)?).ok()?;
+            if fail_first && off == 0 {
+                return None;
+            }
+            Some(image.get(off..off + 4).map_or(u32::MAX, |bytes| {
+                u32::from_le_bytes(bytes.try_into().unwrap())
+            }))
+        };
+        assert_eq!(apply_retired_pages_from(node, gpu_id, true, scratch, true, read), Ok(()));
+        node.gpus.pbl_entries(gpu_id).map(|list| (list.count, list.ecc_on[0], list.ecc_off[0]))
+    };
+    assert_eq!(apply(&prom, false), Some((1, 0x1_2345, 0x2_3456)));
+    assert_eq!(apply(&short, false), None);
+    assert_eq!(apply(&unchecked, false), None);
+    assert_eq!(apply(&prom, true), None);
 }
 
 /// The pages that `FB_GET_OFFLINED_PAGES` lists are the pages that the allocator excludes: a list
@@ -4585,6 +4733,7 @@ unsafe fn finish_runtime_activation(
                 nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd);
             refresh_live_pcie_link_caps(f, pci);
             populate_live_inforom(pci, &mut f.props);
+            refresh_flash_inforom(f, gpu_id, try_rd);
             // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
             // before selecting ECC-on vs ECC-off InfoROM PBL retired PFNs (#1683).
             let ecc_ctl = rd(0x9a_050c);
@@ -5478,24 +5627,14 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 nv_rs_core::rmapi::nvml_ctrl::read_prom_chip_sku(&rd).unwrap_or([0; 4]);
             facts.vbios_tesla_clocks = None;
             if facts.has_tesla_clocks() || facts.is_gv100() {
-                // SAFETY: as for `GP100_INFOROM` below; the slot owner table is shared, one
+                // SAFETY: as in `refresh_flash_inforom`; the slot owner table is shared, one
                 // GPU id per index.
                 if let Some(slot) = gp100_inforom_slot(gpu_id) {
                     let tables = &mut (*ptr::addr_of_mut!(TESLA_CLOCKS))[slot];
                     facts.refresh_tesla_clocks(try_rd, tables);
                 }
             }
-            if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
-                facts.gp100_inforom = None;
-                // SAFETY: activation runs under the RM API lock; a slot belongs to one GPU id
-                // and is only written here.
-                if let Some(slot) = gp100_inforom_slot(gpu_id) {
-                    let ir = &mut (*ptr::addr_of_mut!(GP100_INFOROM))[slot];
-                    if nv_rs_core::gpu::gp100_inforom::read_into(try_rd, ir) {
-                        facts.gp100_inforom = Some(&*ir);
-                    }
-                }
-            }
+            refresh_flash_inforom(facts, gpu_id, try_rd);
             // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
             // for both Maxwell and Pascal so UVM receives the live ECC state at registration.
             let ecc_ctl = rd(0x9a_050c);
@@ -8722,6 +8861,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
             .classes
             .memory
             .remove_client_gpu(&mut KernelOs, MODESET_VRAM_CLIENT, gpu_id);
+        // and the client-heap chunks lent to its kernel-side area (#2489)
+        #[cfg(not(nv_rs_edu_guest))]
+        spill_return_all(&mut *node, gpu_id);
         // then the GPU's RUSD buffer, unless GSP-RM was not confirmed stopped and may still write it
         #[cfg(not(nv_rs_edu_guest))]
         (&mut *node).rusd_release(
@@ -10146,6 +10288,198 @@ unsafe fn kernel_vram_alloc(
         }
         Ok((granted, handle, gpu_gen))
     }
+}
+
+/// Owner of the client-heap chunks lent to a GA10x kernel-side area for context buffers (#2489).
+#[cfg(not(nv_rs_edu_guest))]
+const SPILL_CLIENT: u32 = nv_rs_core::gpu::kchan::kernel_client::KERNEL_SPILL;
+#[cfg(not(nv_rs_edu_guest))]
+static SPILL_NEXT_HANDLE: AtomicU32 = AtomicU32::new(1);
+/// Every chunk lent and not yet returned, as (GPU, handle); under the RM API node's lock. The session that holds
+/// them can end without the node (suspend, a runtime park), so `on_ga10x_dma_quiesced` finds them here.
+#[cfg(not(nv_rs_edu_guest))]
+static mut SPILL_LENT: [(u32, u32); 8 * crate::ga10x_mem::SPILL_SLOTS] = [(0, 0); 8 * crate::ga10x_mem::SPILL_SLOTS];
+/// The NV_MEMORY_ALLOCATION_PARAMS of [`spill_lend`], under the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+static mut SPILL_BLOCK: [u8; nv_rs_core::rmapi::memory::PARAMS] = [0; nv_rs_core::rmapi::memory::PARAMS];
+
+/// Lends `gpu_id`'s kernel-side area client-heap video memory until two context sets of `set` would be placed,
+/// and takes back empty chunks once the area alone would place four (stock divergence SD-102). Stock CPU-RM allocates those buffers from the whole FB
+/// heap (PMA), so a full area should not fail an allocation the heap can serve.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn spill_top_up(node: &mut Node, g: &mut crate::ga10x::Ga10xGpu, gpu_id: u32, set: [u64; 3]) {
+    // room for two context sets before the object, and a chunk goes back only once the area alone holds four
+    let two: [u64; 6] = core::array::from_fn(|i| set[i % 3]);
+    let want = two.iter().fold(0u64, |a, &b| a.saturating_add(b));
+    while g.mem.spill_wanted(&two) {
+        let (base, token) = match spill_lend(node, g, gpu_id) {
+            Ok(lent) => lent,
+            Err(why) => {
+                spill_refused(g, why, want);
+                break;
+            }
+        };
+        if !g.mem.spill_add(base, token) {
+            spill_return(node, gpu_id, token);
+            spill_refused(g, 7, want);
+            break;
+        }
+    }
+    spill_take_back(node, g, gpu_id, set);
+}
+
+/// Gives back `gpu_id`'s empty lent chunks once its area alone would place four context sets of `set`.
+#[cfg(not(nv_rs_edu_guest))]
+fn spill_take_back(node: &mut Node, g: &mut crate::ga10x::Ga10xGpu, gpu_id: u32, set: [u64; 3]) {
+    let four: [u64; 12] = core::array::from_fn(|i| set[i % 3]);
+    while let Some(token) = g.mem.spill_take_empty(&four) {
+        spill_return(node, gpu_id, token);
+    }
+}
+
+/// After a confirmed RM_FREE, which may have emptied a lent chunk: [`spill_take_back`] on every GA10x GPU with chunks
+/// lent, so an idle session does not keep them. The caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn spill_after_free(node: &mut Node) {
+    crate::ga10x::each_active(|g| {
+        if g.mem.any_lent() {
+            let (gpu_id, set) = (g.gpu_id, g.ctx_sizes());
+            spill_take_back(node, g, gpu_id, set);
+        }
+    });
+}
+
+/// Logs why a chunk could not be lent, once per reason in a row: 1 no client heap, 2 grant refused, 3 misaligned or
+/// short grant, 4 no handle, 5 insert failed, 6 no free lent slot, 7 the area refused the base.
+#[cfg(not(nv_rs_edu_guest))]
+fn spill_refused(g: &crate::ga10x::Ga10xGpu, why: u32, want: u64) {
+    static LAST: AtomicU32 = AtomicU32::new(0);
+    if LAST.swap(why, Ordering::Relaxed) != why {
+        crate::ga10x_gsp::error(
+            g.mem.regs.0,
+            b"kernel-side video memory: could not lend a client-heap chunk (reason, wanted, area free, heap base)\0",
+            u64::from(why),
+            want,
+            g.mem.int_free(),
+            g.mem.client_base,
+        );
+    }
+}
+
+/// One [`crate::ga10x_mem::SPILL_CHUNK`] of `gpu_id`'s client heap, 2 MiB aligned, preferably above the BAR1 window
+/// (BAR1-visible memory stays with the clients that map it), else anywhere in the heap; its base and token.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn spill_lend(node: &mut Node, g: &crate::ga10x::Ga10xGpu, gpu_id: u32) -> Result<(u64, u64), u32> {
+    const CHUNK: u64 = crate::ga10x_mem::SPILL_CHUNK;
+    const ALIGN: u64 = 0x20_0000;
+    let (base, last) = (g.mem.client_base, g.mem.client_last);
+    if base > last {
+        return Err(1);
+    }
+    let above = g.mem.bar1_mapped.next_multiple_of(ALIGN).max(base);
+    let region = nv_rs_core::rmapi::memory::VideoRegion {
+        base: if above <= last && last - above + 1 >= CHUNK { above } else { base },
+        last,
+    };
+    // SAFETY: the caller holds the RM API node's lock, the only user of SPILL_BLOCK.
+    let block = unsafe { &mut *ptr::addr_of_mut!(SPILL_BLOCK) };
+    let turing_plus = node.gpus.facts_mut(gpu_id).is_some_and(|f| ((f.boot0 >> 20) & 0x1ff) >= 0x160);
+    // SAFETY: the caller holds the RM API node's lock, which serializes every user of LIVE_ENGINES.
+    let engine = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
+    // A `Fallback` grant is not scrubbed; that is fine here: `ga10x_objects::alloc_ctx_zeroed` zeroes every context
+    // buffer placed in it.
+    // Above the BAR1 window first; when that part has no free chunk, anywhere in the heap. Any other refusal (a
+    // scrub fault, a hold) is final. The grant may write the block, so each try fills it afresh.
+    let regions = [region, nv_rs_core::rmapi::memory::VideoRegion { base, last }];
+    let tries = if region.base != base { 2 } else { 1 };
+    let mut video = None;
+    for r in &regions[..tries] {
+        contiguous_vram_params(block, SPILL_CLIENT, CHUNK, ALIGN);
+        match gpu::grant_client_video(&mut node.classes.memory, engine, gpu_id, block, r, turing_plus) {
+            Ok(nv_rs_core::rmapi::memory::ScrubGrant::Clean(v) | nv_rs_core::rmapi::memory::ScrubGrant::Fallback(v)) => {
+                video = Some(v);
+                break;
+            }
+            Err(st) if st == nv_rs_core::rmapi::status::NO_MEMORY => {}
+            Err(_) => return Err(2),
+        }
+    }
+    let Some(video) = video else {
+        return Err(2);
+    };
+    if video.offset & (ALIGN - 1) != 0 || video.size < CHUNK {
+        node.classes.memory.free_scatter_id(video.scatter_id);
+        return Err(3);
+    }
+    let handle = (0..64)
+        .map(|_| SPILL_NEXT_HANDLE.fetch_add(1, Ordering::Relaxed))
+        .find(|&h| h != 0 && node.classes.memory.find(SPILL_CLIENT, h).is_none());
+    let inserted = handle.is_some_and(|handle| {
+        node.classes
+            .memory
+            .insert(nv_rs_core::rmapi::memory::Object {
+                client: SPILL_CLIENT,
+                handle,
+                gpu: gpu_id,
+                size: video.size,
+                backing: nv_rs_core::rmapi::memory::Backing::Video {
+                    offset: video.offset,
+                    bytes: video.size,
+                    page: video.page,
+                    pte_kind: 0,
+                    scatter_id: video.scatter_id,
+                },
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            })
+            .is_ok()
+    });
+    // SAFETY: the caller holds the RM API node's lock, which guards SPILL_LENT.
+    let slot = unsafe { (*ptr::addr_of_mut!(SPILL_LENT)).iter_mut().find(|e| e.1 == 0) };
+    let (Some(slot), Some(h)) = (slot, handle.filter(|_| inserted)) else {
+        if inserted {
+            spill_return(node, gpu_id, u64::from(handle.unwrap_or(0)));
+            return Err(6);
+        }
+        node.classes.memory.free_scatter_id(video.scatter_id);
+        return Err(if handle.is_none() { 4 } else { 5 });
+    };
+    *slot = (gpu_id, h);
+    crate::ga10x_gsp::note(
+        g.pci,
+        b"kernel-side video memory: lent a client-heap chunk (base, size, area in use)\0",
+        video.offset,
+        video.size,
+        g.mem.int_used,
+        0,
+    );
+    Ok((video.offset, u64::from(h)))
+}
+
+/// Takes back a chunk [`spill_lend`] lent, once nothing in it is in use.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn spill_return(node: &mut Node, gpu_id: u32, token: u64) {
+    let Ok(handle) = u32::try_from(token) else {
+        return;
+    };
+    // SAFETY: the caller holds the RM API node's lock, which guards SPILL_LENT.
+    for e in unsafe { (*ptr::addr_of_mut!(SPILL_LENT)).iter_mut() } {
+        if *e == (gpu_id, handle) {
+            *e = (0, 0);
+        }
+    }
+    let Some(obj) = node.classes.memory.find(SPILL_CLIENT, handle) else {
+        return;
+    };
+    if obj.gpu != gpu_id {
+        return;
+    }
+    let backing = obj.backing;
+    // SAFETY: the caller holds the RM node lock, and the object above belongs to this GPU.
+    unsafe { kernel_vram_free(node, SPILL_CLIENT, handle, gpu_id, backing) };
 }
 
 /// Frees a VRAM scanout buffer previously allocated by [`modeset_vram_alloc`].
@@ -13795,38 +14129,42 @@ pub(crate) fn place_dmabuf(
 /// resolve and is dropped once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_dmabuf_unpin(node: *mut Node, pin: *const DmabufPin) {
-    // SAFETY: Caller upholds all pointer and lock preconditions documented on this extern.
-    unsafe {
-        use nv_rs_core::rmapi::memory::Backing;
-        if !valid(node) || pin.is_null() {
-            return;
-        }
-        let p = &*pin;
-        let backing = Backing::Video {
-            offset: p.offset,
-            bytes: p.bytes,
-            page: 0,
-            pte_kind: 0,
-            scatter_id: p.scatter_id,
-        };
-        let gpu = p.gpu;
-        #[cfg(not(nv_rs_edu_guest))]
-        if p.dyn_bar1_cookie != 0 {
-            bar1_dynamic_unmap(gpu, p.dyn_bar1_cookie);
-        }
-        let node = &mut *node;
-        node.classes.memory.unpin_export(gpu, backing);
-        #[cfg(not(nv_rs_edu_guest))]
-        nv_rs_core::rmapi::channel::release_video_if_unreferenced(
-            &mut node.classes.memory,
-            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
-            gpu,
-            backing,
-        );
-        #[cfg(nv_rs_edu_guest)]
-        if !node.classes.memory.has_backing_ref(gpu, backing) {
-            node.classes.memory.release_video_scatter(backing);
-        }
+    if !valid(node) || pin.is_null() {
+        return;
+    }
+    // SAFETY: the caller holds the RM node lock and supplied a live pin.
+    unsafe { unpin_video(&mut *node, &*pin) };
+}
+
+/// # Safety
+/// The RM node lock protects the live engines. The pin belongs to this node
+/// and must be released exactly once.
+unsafe fn unpin_video(node: &mut Node, p: &DmabufPin) {
+    use nv_rs_core::rmapi::memory::Backing;
+    let backing = Backing::Video {
+        offset: p.offset,
+        bytes: p.bytes,
+        page: 0,
+        pte_kind: 0,
+        scatter_id: p.scatter_id,
+    };
+    let gpu = p.gpu;
+    #[cfg(not(nv_rs_edu_guest))]
+    if p.dyn_bar1_cookie != 0 {
+        bar1_dynamic_unmap(gpu, p.dyn_bar1_cookie);
+    }
+    node.classes.memory.unpin_export(gpu, backing);
+    #[cfg(not(nv_rs_edu_guest))]
+    nv_rs_core::rmapi::channel::release_video_if_unreferenced(
+        &mut node.classes.memory,
+        // SAFETY: the caller holds the RM node lock.
+        unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) },
+        gpu,
+        backing,
+    );
+    #[cfg(nv_rs_edu_guest)]
+    if !node.classes.memory.has_backing_ref(gpu, backing) {
+        node.classes.memory.release_video_scatter(backing);
     }
 }
 

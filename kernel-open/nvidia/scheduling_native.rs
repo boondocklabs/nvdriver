@@ -176,3 +176,23 @@ pub(crate) extern "C" fn nv_rs_os_illegal_yield() {
         );
     }
 }
+
+/// Event context sampled before the ring buffer disables preemption.
+#[cfg(all(nv_rs_unified, CONFIG_EVENT_TRACING))]
+pub(crate) fn trace_context() -> u32 {
+    let count = preempt_count();
+    #[cfg(not(CONFIG_PREEMPT_RT))]
+    let softirq = count & SOFTIRQ_MASK;
+    #[cfg(CONFIG_PREEMPT_RT)]
+    // SAFETY: The current task is live while we sample its softirq state.
+    let softirq = unsafe {
+        ptr::read_volatile(&raw const (*kernel::task::Task::current_raw()).softirq_disable_cnt)
+            as u32 & SOFTIRQ_MASK
+    };
+    let flags = u32::from(irqs_disabled())
+        | (u32::from(count & HARDIRQ_MASK != 0) << 3)
+        | (u32::from(softirq & (1 << bindings::SOFTIRQ_SHIFT) != 0) << 4)
+        | (u32::from(count & NMI_MASK != 0) << 6)
+        | (u32::from(softirq >> (bindings::SOFTIRQ_SHIFT + 1) != 0) << 7);
+    (flags << 16) | (count & 0xff).min(15)
+}

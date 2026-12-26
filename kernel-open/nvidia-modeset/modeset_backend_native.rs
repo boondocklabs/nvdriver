@@ -183,7 +183,7 @@ unsafe extern "C" {
         size: u64,
     ) -> *mut Semaphore;
     fn kms_semsurf_destroy(device: *mut c_void, sem: *mut Semaphore);
-    fn kms_semsurf_read(sem: *mut Semaphore, index: u64) -> u64;
+    fn kms_semsurf_read(sem: *mut Semaphore, index: u64, value: *mut u64) -> i32;
     fn kms_semsurf_signal(sem: *mut Semaphore, index: u64, value: u64) -> i32;
     fn kms_semsurf_register_waiter(
         sem: *mut Semaphore,
@@ -950,7 +950,7 @@ struct Ops {
     semsurf_create: unsafe extern "C" fn(*mut KmsDevice, u64) -> *mut Semaphore,
     semsurf_import: unsafe extern "C" fn(*mut KmsDevice, u32, u32, u64) -> *mut Semaphore,
     semsurf_destroy: unsafe extern "C" fn(*mut KmsDevice, *mut Semaphore),
-    semsurf_read: unsafe extern "C" fn(*mut Semaphore, u64) -> u64,
+    semsurf_read: unsafe extern "C" fn(*mut Semaphore, u64, *mut u64) -> i32,
     semsurf_signal: unsafe extern "C" fn(*mut Semaphore, u64, u64) -> i32,
     semsurf_register_waiter: unsafe extern "C" fn(
         *mut Semaphore,
@@ -972,7 +972,7 @@ const _: () = assert!(core::mem::size_of::<Ops>() == 29 * core::mem::size_of::<u
 unsafe extern "C" fn nv_rs_kms_get_ops_v2(
     output: *mut Ops, version: u32, ops_size: usize, commit_size: usize,
 ) -> i32 {
-    if output.is_null() || version != 4 || ops_size != core::mem::size_of::<Ops>()
+    if output.is_null() || version != 5 || ops_size != core::mem::size_of::<Ops>()
         || commit_size != core::mem::size_of::<Commit>()
     {
         return EINVAL;

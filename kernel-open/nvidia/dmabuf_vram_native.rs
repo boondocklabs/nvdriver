@@ -10,7 +10,7 @@ mod abi;
 
 use self::abi::{Batch, Extent, Pin as MemoryPin, Removal, Table, MAX_EXTENTS, MAX_OBJECTS};
 use super::{err_ptr, is_err, SharedOps};
-use core::{ffi::c_void, pin::Pin, ptr, slice};
+use core::{pin::Pin, ptr, slice};
 use kernel::{
     alloc::{flags::GFP_KERNEL, KBox},
     bindings as b, static_lock_class,
@@ -28,11 +28,16 @@ const SEGMENT_LIMIT: u64 = 1 << 30;
 const CPU_UNBOUND: i32 = b::wq_misc_consts_WORK_CPU_UNBOUND as i32;
 const DMA_ATTR: u64 = b::DMA_ATTR_SKIP_CPU_SYNC as u64;
 
+#[cfg(not(nv_rs_unified))]
 unsafe extern "C" {
     fn nv_rs_rmapi_node_lock();
     fn nv_rs_rmapi_node_unlock();
-    fn nv_rs_rmapi_dmabuf_unpin(node: *mut c_void, pin: *const MemoryPin);
-    static mut nv_rs_rmapi_state: *mut c_void;
+}
+
+#[cfg(any(not(nv_rs_unified), nv_rs_edu_guest))]
+unsafe extern "C" {
+    fn nv_rs_rmapi_dmabuf_unpin(node: *mut core::ffi::c_void, pin: *const MemoryPin);
+    static mut nv_rs_rmapi_state: *mut core::ffi::c_void;
 }
 
 struct Export {
@@ -46,7 +51,6 @@ struct Export {
     total_size: u64,
     filled_size: u64,
     allow_mmap: bool,
-    raw_end: Option<u64>,
     #[cfg(nv_rs_unified)]
     power: Option<crate::pci_adapter_native::rtd3::Hold>,
     revoked: bool,
@@ -196,6 +200,10 @@ pub(crate) extern "C" fn nv_rs_vram_export_init() {
 
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_vram_export_flush() {
+    flush_unpins();
+}
+
+fn flush_unpins() {
     unsafe { b::flush_work(work()) };
 }
 
@@ -214,19 +222,37 @@ unsafe fn unlink(head: &mut *mut Export, export: *mut Export) {
     }
 }
 
+// The caller holds the RM node lock and has drained all importer mappings.
+unsafe fn drop_pins_locked(pins: &[MemoryPin], placement: Option<Placement>) {
+    drop(placement);
+    #[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
+    for pin in pins {
+        // SAFETY: the export transfers each pin once, under the RM node lock.
+        unsafe { crate::rmapi_node::uvm_unpin_video(pin) };
+    }
+    #[cfg(any(not(nv_rs_unified), nv_rs_edu_guest))]
+    unsafe {
+        let state = nv_rs_rmapi_state;
+        if !state.is_null() {
+            for pin in pins {
+                nv_rs_rmapi_dmabuf_unpin(state, pin);
+            }
+        }
+    }
+}
+
 unsafe fn drop_pins(pins: Table<MemoryPin>, placement: Option<Placement>) {
     if pins.is_empty() && placement.is_none() {
         return;
     }
+    #[cfg(nv_rs_unified)]
+    crate::rmapi_ioctl_native::rmapi_globals::with_node_lock(|| unsafe {
+        drop_pins_locked(pins.as_slice(), placement);
+    });
+    #[cfg(not(nv_rs_unified))]
     unsafe {
         nv_rs_rmapi_node_lock();
-        drop(placement);
-        let state = nv_rs_rmapi_state;
-        if !state.is_null() {
-            for pin in pins.iter() {
-                nv_rs_rmapi_dmabuf_unpin(state.cast(), pin);
-            }
-        }
+        drop_pins_locked(pins.as_slice(), placement);
         nv_rs_rmapi_node_unlock();
     }
 }
@@ -660,7 +686,7 @@ fn batch_size(extents: &[Extent], available: u64) -> Option<u64> {
 
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_vram_export_create(batch: *const Batch) -> *mut b::dma_buf {
-    unsafe { create(&*batch, None) }
+    unsafe { create(&*batch, false) }
 }
 
 #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
@@ -671,15 +697,15 @@ pub(super) unsafe fn export_raw(device: *mut b::pci_dev, base: u64, offset: u64,
         allow_mmap: false, extents: &extent, extent_count: 1,
         pins: ptr::NonNull::<MemoryPin>::dangling().as_ptr(), pin_count: 0,
     };
-    unsafe { create(&batch, Some(offset + size)) }
+    unsafe { create(&batch, true) }
 }
 
-unsafe fn create(batch: &Batch, raw_end: Option<u64>) -> *mut b::dma_buf {
+unsafe fn create(batch: &Batch, raw_export: bool) -> *mut b::dma_buf {
     let total_objects = batch.total_objects as usize;
     if batch.device.is_null()
-        || (total_objects == 0 && raw_end.is_none())
+        || (total_objects == 0 && !raw_export)
         || total_objects > MAX_OBJECTS
-        || (batch.pin_count == 0 && raw_end.is_none())
+        || (batch.pin_count == 0 && !raw_export)
         || batch.pin_count > total_objects
         || batch.extent_count == 0
         || batch.extent_count > MAX_EXTENTS
@@ -711,7 +737,6 @@ unsafe fn create(batch: &Batch, raw_end: Option<u64>) -> *mut b::dma_buf {
         total_size: batch.total_size,
         filled_size: size,
         allow_mmap: batch.allow_mmap,
-        raw_end,
         #[cfg(nv_rs_unified)]
         power: match crate::pci_adapter_native::rtd3::active(batch.device) {
             Ok(hold) => hold,
@@ -743,10 +768,13 @@ unsafe fn create(batch: &Batch, raw_end: Option<u64>) -> *mut b::dma_buf {
     #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
     {
         use crate::rmapi_ioctl_native::rmapi_bar1_dynamic as bar1;
-        if raw_end.zip(bar1::static_limit(batch.device)).is_some_and(|(end, limit)| end > limit)
-            || (pins.iter().any(abi::needs_dynamic) && !bar1::live(batch.gpu))
-        {
+        if pins.iter().any(abi::needs_dynamic) && !bar1::live(batch.gpu) {
             return err_ptr(ENODEV);
+        }
+        if raw_export && bar1::static_limit(batch.device)
+            .is_some_and(|limit| Scope::above(batch.device, limit).matches(&private))
+        {
+            return err_ptr(-(b::ERANGE as i32));
         }
     }
     let raw = KBox::into_raw(private);
@@ -841,21 +869,43 @@ pub(crate) unsafe extern "C" fn nv_rs_vram_export_remove(device: *mut b::pci_dev
 enum Scope {
     Removal(*mut Removal),
     Dynamic,
-    Above(u64),
+    Above { base: u64, limit: u64 },
 }
 
 impl Scope {
+    fn above(device: *mut b::pci_dev, limit: u64) -> Self {
+        // SAFETY: the caller holds a PCI reference through publication or revocation.
+        let base = unsafe {
+            let index = crate::pci_adapter_native::GpuBar::Video.resource_index(device);
+            (*device).resource[index].start as u64
+        };
+        Self::Above { base, limit }
+    }
+
+    // REGISTRY serializes map, unmap, VMA close and placement inspection. An
+    // idle deferred export has no bus addresses. A new placement may acquire
+    // a dynamic cookie even if all pins were static at export time.
     fn matches(&self, entry: &Export) -> bool {
-        match self {
+        let dynamic = || {
+            entry.placement.as_ref().is_some_and(|p| p.cookie != 0)
+                || entry.pins.iter().any(abi::needs_dynamic)
+        };
+        match *self {
             Self::Removal(_) => true,
-            Self::Dynamic => entry.pins.iter().any(abi::needs_dynamic),
-            Self::Above(limit) => entry.raw_end.is_some_and(|end| end > *limit),
+            Self::Dynamic => dynamic(),
+            Self::Above { base, limit } => {
+                !dynamic() && entry.mapped_extents().iter().any(|extent| {
+                    base == 0 || extent.physical.checked_sub(base).is_none_or(|offset| {
+                        offset >= limit || extent.size > limit - offset
+                    })
+                })
+            }
         }
     }
 }
 
 pub(crate) fn revoke_above(device: *mut b::pci_dev, limit: u64) {
-    unsafe { revoke(device, Scope::Above(limit)) };
+    unsafe { revoke(device, Scope::above(device, limit)) };
 }
 
 pub(crate) fn revoke_dynamic(device: *mut b::pci_dev) {
@@ -881,11 +931,7 @@ pub(crate) unsafe fn drop_revoked_pins(gpu: u32) {
                 let _registry = REGISTRY.lock();
                 (core::mem::take(&mut (*entry).pins), (*entry).placement.take())
             };
-            drop(placement);
-            let state = nv_rs_rmapi_state;
-            if !state.is_null() {
-                for pin in pins.iter() { nv_rs_rmapi_dmabuf_unpin(state.cast(), pin); }
-            }
+            drop_pins_locked(pins.as_slice(), placement);
             b::dma_buf_put((*entry).dmabuf);
         }
     }
@@ -1005,7 +1051,7 @@ unsafe fn revoke(device: *mut b::pci_dev, scope: Scope) {
         }
         unsafe { b::msleep(1) };
     }
-    nv_rs_vram_export_flush();
+    flush_unpins();
 }
 
 #[no_mangle]

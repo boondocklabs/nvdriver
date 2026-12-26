@@ -98,3 +98,7 @@ mod rmapi_proc_native;
 include!("../../target/unified-crate/driver_root.rs");
 
 const __LOG_PREFIX: &[u8] = b"nvidia_rs\0";
+
+#[path = "../common/trace.rs"]
+mod trace;
+mod trace_native;

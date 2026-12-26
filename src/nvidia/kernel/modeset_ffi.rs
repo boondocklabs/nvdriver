@@ -1770,31 +1770,35 @@ pub(crate) fn nv_rs_modeset_pin_system_pages(
 /// Reads slot `index` of a `0x00da` `NV_SEMAPHORE_SURFACE` handle owned by modeset client
 /// `h_client` directly from its retained RM backing.
 ///
+/// Best-effort: both RM locks are taken with trylock. Returns `-EBUSY` (`-16`) when
+/// either lock is held, so a timeout worker never waits on RM progress.
+///
 /// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_modeset_read_semsurf(
+pub fn nv_rs_modeset_read_semsurf(
     h_client: u32,
     h_semsurf: u32,
     index: u64,
-    out_value: *mut u64,
-) -> i32 {
-    unsafe {
-        if out_value.is_null() {
-            return -22;
+) -> Result<u64, i32> {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        // SAFETY: Take both live RM locks in the standard order. Each guard
+        // releases its lock even on a failed second trylock or invalid slot.
+        unsafe {
+            let _guard = LockGuard::try_acquire().ok_or(-16)?;
+            let _node_guard = RmapiNodeLockGuard::try_acquire().ok_or(-16)?;
+            let mut value = 0;
+            match crate::rmapi_node::read_modeset_semsurf_value(h_client, h_semsurf, index, &mut value) {
+                0 => Ok(value),
+                error => Err(error),
+            }
         }
-        #[cfg(not(nv_rs_edu_guest))]
-        {
-            let _guard = LockGuard::acquire();
-            let _node_guard = RmapiNodeLockGuard::acquire();
-            crate::rmapi_node::read_modeset_semsurf_value(h_client, h_semsurf, index, &mut *out_value)
-        }
-        #[cfg(nv_rs_edu_guest)]
-        {
-            let _ = (h_client, h_semsurf, index);
-            *out_value = 0;
-            -19
-        }
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (h_client, h_semsurf, index);
+        Err(-19)
     }
 }
 

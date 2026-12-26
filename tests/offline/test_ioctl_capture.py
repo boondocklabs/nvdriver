@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
@@ -795,10 +796,18 @@ int main(void) {
                 NV_CAPTURE_DRM="1",
                 NV_CAPTURE_TEST_FAIL_ALLOC="1",
             )
+            start_ns = time.monotonic_ns()
             subprocess.run([str(probe_bin)], env=env, check=True)
+            end_ns = time.monotonic_ns()
 
             recs = [json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines()]
             self.assertEqual(len(recs), 9)
+            # Every record has its start time, in call order on this single thread.
+            starts = [r["t_ns"] for r in recs]
+            self.assertGreaterEqual(starts[0], start_ns)
+            for record, limit in zip(recs, starts[1:] + [end_ns]):
+                self.assertGreaterEqual(record["dur_ns"], 0)
+                self.assertLessEqual(record["t_ns"] + record["dur_ns"], limit)
 
             # 1. Small 64 B control: whole, no truncation fields.
             r0 = recs[0]

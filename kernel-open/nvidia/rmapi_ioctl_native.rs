@@ -193,7 +193,6 @@ unsafe extern "C" {
     fn nv_rs_runtime_engines() -> bool;
     fn nv_rs_gpu_slot_set_numa(gpu: u32, status: i32) -> bool;
 
-    fn nv_rs_rmapi_ioctl_trace(command: u32, top: *const u8, len: usize, result: i32);
     fn nv_rs_unpriv_profiling() -> bool;
     fn nv_rs_gpu_nice_has_tracked(node: *mut c_void) -> bool;
     #[cfg(not(nv_rs_rmapi_edu))]
@@ -374,6 +373,15 @@ impl<'scratch> Buffer<'scratch> {
             return Err(EFAULT);
         }
         Ok(self)
+    }
+
+    fn reply(&self) -> &[u8] {
+        if self.data.is_null() {
+            return &[];
+        }
+        // SAFETY: The transport has initialized len bytes. Inline and
+        // heap-backed buffers both live for the duration of this borrow.
+        unsafe { core::slice::from_raw_parts(self.data, self.len) }
     }
 
     fn write(&self, address: u64) -> bool {
@@ -913,7 +921,7 @@ fn transport(
         #[cfg(not(nv_rs_rmapi_edu))]
         nv_rs_gpu_dispatch_pending_kcbs();
         nv_rs_gpu_nice_schedule_if_active(has_nice_tsgs);
-        nv_rs_rmapi_ioctl_trace(req.command, top.data, top.len, result);
+        rmapi_trace::runtime(req.command, top.reply(), result);
 
         let mut reply_copied = true;
         let copy_fault = || {
@@ -976,6 +984,14 @@ unsafe extern "C" fn nv_rs_rmapi_ioctl(file: *mut b::file, command: u32, argumen
         }
         let mut build_reply = None;
         let status = transport(file, &req, &top, &mut build_reply)?;
+        // Nested copy faults can replace the RM status. Trace the final
+        // reply independently of the optional rate-limited runtime log.
+        #[cfg(nv_rs_unified)]
+        if status == 0 {
+            if let Some((client, id, error)) = rmapi_trace::failure(req.command, top.reply()) {
+                crate::trace_native::rm_op(client, req.command, id, error);
+            }
+        }
         // Stock copies the top-level block back following dispatch even when
         // the operation returns an error. Transport failures skip this copy.
         let top_copied = top.write(req.pointer);

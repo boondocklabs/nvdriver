@@ -13,7 +13,7 @@ use kernel::{bindings as b, static_lock_class};
 use crate::{
     atomic, drm_ext as d, fence,
     gem::{self, copy_user, init_object, DeviceAccess, FenceContextLock, Gem, GemRef, FENCE_CTX, PRIME_FENCE_CTX},
-    nv_rs_drm_fence_workqueue, ops, registry,
+    nv_rs_drm_fence_workqueue, ops, registry, trace::{self, Sem},
 };
 
 const EAGAIN: i32 = -(b::EAGAIN as i32);
@@ -254,13 +254,18 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_semsurf_fence_attach(
     data: *mut c_void,
     file: *mut b::drm_file,
 ) -> i32 {
+    // SAFETY: DRM supplies a valid ioctl payload and lookups pin the objects.
     result((|| unsafe {
         let _access = DeviceAccess::enter(dev)?;
         let p = &*data.cast::<SemaphoreAttach>();
         let buffer = GemRef::lookup(file, p.handle)?;
         let context = GemRef::lookup(file, p.context)?;
         let fence = FenceRef::new(fence::create_semsurf_fence(context.0, p.value, p.timeout))?;
-        Ok(attach(&buffer, &fence, p.shared != 0))
+        let status = attach(&buffer, &fence, p.shared != 0);
+        trace::semsurf(
+            Sem::Attach, (*fence.0).context, u64::from(p.handle), p.value, (*fence.0).seqno, status,
+        );
+        Ok(status)
     })())
 }
 
@@ -355,28 +360,37 @@ unsafe fn release(completion: *mut Completion) {
     }
 }
 
-unsafe fn signal(completion: *mut Completion) -> i32 {
+unsafe fn signal(completion: *mut Completion, queued: bool) -> i32 {
+    // SAFETY: the caller owns the completion and its GEM until the signal finishes.
     unsafe {
         let context = (*completion).context;
         if (*context).fence_closing.load(Ordering::Acquire) {
             return 0;
         }
+        let mut status = EAGAIN;
         for _ in 0..20 {
-            let status = (ops().semsurf_signal)(
+            status = (ops().semsurf_signal)(
                 (*context).semsurf,
                 (*context).fence_sem_index,
                 (*completion).value,
             );
             if status != EAGAIN {
-                return status;
+                break;
             }
             b::usleep_range_state(100, 300, b::TASK_UNINTERRUPTIBLE);
         }
-        EAGAIN
+        if queued {
+            trace::semsurf(
+                Sem::WaitFire, (*context).fence_ctx_id, (*context).fence_sem_index,
+                (*completion).value, 0, status,
+            );
+        }
+        status
     }
 }
 
 unsafe fn drain_locked(queue: *mut SignalQueue) {
+    // SAFETY: the drain mutex serializes consumers and the FIFO owns each entry.
     unsafe {
         loop {
             let lock = (&raw mut (*queue).lock).cast();
@@ -392,7 +406,7 @@ unsafe fn drain_locked(queue: *mut SignalQueue) {
             if next.is_null() {
                 break;
             }
-            let status = signal(next);
+            let status = signal(next, true);
             if status < 0 {
                 let _ = (*queue).error.compare_exchange(0, status, Ordering::AcqRel, Ordering::Relaxed);
             }
@@ -487,6 +501,7 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_semsurf_fence_wait(
     data: *mut c_void,
     file: *mut b::drm_file,
 ) -> i32 {
+    // SAFETY: DRM pins the file and request. The completion takes its own GEM and fence references.
     result((|| unsafe {
         let p = &*data.cast::<WaitFence>();
         // R620 returns success before looking up the fence or queuing work.
@@ -514,6 +529,8 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_semsurf_fence_wait(
             return Err(ENOMEM);
         }
         (*completion).context = context.0;
+        // The callback may release input and completion before add_callback returns.
+        let awaited = ((*input.0).context << 32) | u64::from((*input.0).seqno as u32);
         (*completion).input = input.0;
         mem::forget(input);
         (*completion).value = p.after;
@@ -535,6 +552,10 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_semsurf_fence_wait(
         let ret = b::dma_fence_add_callback(
             (*completion).input, &raw mut (*completion).callback, Some(complete),
         );
+        trace::semsurf(
+            Sem::WaitArm, (*context.0).fence_ctx_id, (*context.0).fence_sem_index,
+            p.after, awaited, ret,
+        );
         if ret != 0 {
             let flags = b::_raw_spin_lock_irqsave(pending_lock);
             remove_pending(queue, completion);
@@ -546,7 +567,7 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_semsurf_fence_wait(
                 let queue = &raw mut (*context.0).signals;
                 b::mutex_lock(&raw mut (*queue).drain_lock);
                 drain_locked(queue);
-                let status = signal(completion);
+                let status = signal(completion, false);
                 let pending_error = SignalQueue::take_error(queue);
                 b::mutex_unlock(&raw mut (*queue).drain_lock);
                 release(completion);
