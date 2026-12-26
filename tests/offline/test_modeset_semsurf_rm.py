@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: MIT
 import unittest
 
-from native_fixture import KERNEL, function, run_rust
+from native_fixture import KERNEL, function, run_rust_case
 
 
 class ModesetSemSurfRmTests(unittest.TestCase):
     def test_rm_backed_and_local_semsurf_lifecycle(self):
         src = (KERNEL / "nvidia-modeset/modeset_semsurf_native.rs").read_text()
-        run_rust("""
+        run_rust_case("""
 use std::{ptr, ffi::c_void, sync::Mutex};
 type KBox<T> = Box<T>;
 const DEVICE:u32=1;
@@ -35,7 +35,7 @@ unsafe fn kms_rm_control(_:u32,_:u32,cmd:u32,out:*mut c_void,size:u32) -> i32 {
     unsafe { out.cast::<[u32;2]>().write([3,4]) };
     0
 }
-unsafe fn kms_rm_free(_:u32,parent:u32,obj:u32) { FREES.lock().unwrap().push((parent,obj)); }
+unsafe fn kms_rm_free(_:u32,parent:u32,obj:u32) -> bool { FREES.lock().unwrap().push((parent,obj)); true }
 """ + function(src, "kms_semsurf_import_client") + "unsafe " +
                  function(src, "kms_semsurf_destroy").replace("let sem =", "let mut sem =") + """
 fn main() {
@@ -47,4 +47,4 @@ fn main() {
     }
     assert_eq!(*FREES.lock().unwrap(),[(DEVICE,4),(DEVICE,3),(SUBDEVICE,0xb0009)]);
 }
-""")
+""", "modeset_rm_backed_and_local_semsurf_lifecycle")

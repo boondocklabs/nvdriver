@@ -1493,6 +1493,62 @@ unsafe fn modeset_op_locked(ops_cmd: *mut core::ffi::c_void, op_raw: u32, guard:
         }
         // Strict lock order: nv_rs_rm_api_lock (`_guard`) -> nv_rs_rmapi_lock (`_node_guard`).
         let _node_guard = RmapiNodeLockGuard::acquire();
+        dispatch_modeset_op(ops_cmd, op_raw, _guard, _node_guard, retire_client, free_client);
+    }
+}
+
+/// Retry a parked root while the API and node locks that validated its
+/// device instance are still held. Use the normal callback and object drain.
+///
+/// # Safety
+/// Caller has verified the GPU generation, modeset owner and device serial.
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn retry_modeset_free(
+    client: u32,
+    guard: LockGuard,
+    node_guard: RmapiNodeLockGuard,
+) -> bool {
+    // NVOS00 follows the command header in the RM dispatch packet.
+    #[repr(C)]
+    struct FreeRoot {
+        command: u32,
+        reserved: u32,
+        root: u32,
+        parent: u32,
+        object: u32,
+        status: u32,
+    }
+    const _: () = assert!(core::mem::offset_of!(FreeRoot, status) == 0x14);
+    let mut packet = FreeRoot {
+        command: RmKernelOp::Free as u32,
+        reserved: 0,
+        root: client,
+        parent: 0,
+        object: client,
+        status: u32::MAX,
+    };
+    let retire = if has_live_gsp_display() { 0 } else { client };
+    // SAFETY: the stack packet is valid until synchronous dispatch returns.
+    unsafe {
+        dispatch_modeset_op(
+            (&raw mut packet).cast(), packet.command, guard, node_guard, retire, Some((client, client)),
+        );
+    }
+    packet.status == NV_OK || packet.status == nv_rs_core::rmapi::status::OBJECT_NOT_FOUND.0
+}
+
+// Keep the node lock from validation through the RM operation, releasing it
+// before the vblank callbacks are reconciled and drained.
+#[inline(never)]
+unsafe fn dispatch_modeset_op(
+    ops_cmd: *mut core::ffi::c_void,
+    op_raw: u32,
+    _guard: LockGuard,
+    _node_guard: RmapiNodeLockGuard,
+    retire_client: u32,
+    free_client: Option<(u32, u32)>,
+) {
+    unsafe {
         // Unpublish any lock-decoupled `0x00da` fast entry and drain its in-flight
         // pins BEFORE RM frees the handle or its client root (both GA10x and GV100).
         #[cfg(not(nv_rs_edu_guest))]

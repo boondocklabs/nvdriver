@@ -23,12 +23,35 @@ struct ModesetDmaHandle {
     size: usize,
 }
 
+// Keep the ownership record in the core, where it survives modeset unload.
+// The record is allocated before registering the buffer with RM, so retaining
+// it after an unanswered FREE is infallible.
+enum Backing {
+    Coherent(ModesetDmaHandle),
+    #[cfg(nv_rs_unified)]
+    Video {
+        token: u64,
+        slot: u16,
+        pending: bool,
+    },
+}
+
+struct Scanout {
+    next: *mut Scanout,
+    gpu: u32,
+    client: u32,
+    // GPU generation and RM device instance. All zeros means no proof
+    // of ownership for a later attempt to free the root.
+    identity: (u32, u64),
+    backing: Backing,
+}
+
 /// Allocate page-aligned coherent DMA memory for a modeset GPU.
 ///
 /// # Safety
 /// `out` must be null or point to a writable `ModesetDmaBuf`. A successful
 /// allocation must be released exactly once with `nv_rs_modeset_dma_free`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_dma_alloc(
     gpu_id: u32,
     size: u64,
@@ -64,11 +87,17 @@ pub unsafe extern "C" fn nv_rs_modeset_dma_alloc(
         return -(bindings::ENODEV as c_int);
     }
     let mut handle = match KBox::new(
-        ModesetDmaHandle {
-            pdev,
-            cpu_va: core::ptr::null_mut(),
-            dma_addr: 0,
-            size: aligned as usize,
+        Scanout {
+            next: core::ptr::null_mut(),
+            gpu: gpu_id,
+            client: 0,
+            identity: (0, 0),
+            backing: Backing::Coherent(ModesetDmaHandle {
+                pdev,
+                cpu_va: core::ptr::null_mut(),
+                dma_addr: 0,
+                size: aligned as usize,
+            }),
         },
         GFP_KERNEL,
     ) {
@@ -97,8 +126,14 @@ pub unsafe extern "C" fn nv_rs_modeset_dma_alloc(
         unsafe { bindings::pci_dev_put(pdev) };
         return -(bindings::ENOMEM as c_int);
     }
-    handle.cpu_va = cpu_va;
-    handle.dma_addr = dma_addr;
+    match &mut handle.backing {
+        Backing::Coherent(dma) => {
+            dma.cpu_va = cpu_va;
+            dma.dma_addr = dma_addr;
+        }
+        #[cfg(nv_rs_unified)]
+        Backing::Video { .. } => unreachable!(),
+    }
     // SAFETY: The caller owns `out`; the raw handle remains valid until free.
     unsafe {
         (*out).cpu_va = cpu_va;
@@ -113,19 +148,19 @@ pub unsafe extern "C" fn nv_rs_modeset_dma_alloc(
 ///
 /// # Safety
 /// `buf` must be null or point to a buffer initialized by the matching alloc.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_dma_free(buf: *mut c_void) {
     if buf.is_null() {
         return;
     }
     let buf = buf.cast::<ModesetDmaBuf>();
     // SAFETY: The caller owns a writable ABI buffer.
-    let raw = unsafe { (*buf).os_handle.cast::<ModesetDmaHandle>() };
+    let raw = unsafe { (*buf).os_handle.cast::<Scanout>() };
     if raw.is_null() {
         return;
     }
     // SAFETY: `raw` was produced by KBox::into_raw in the successful alloc.
-    let mut handle = unsafe { KBox::from_raw(raw) };
+    let handle = unsafe { KBox::from_raw(raw) };
     // SAFETY: The caller owns a writable ABI buffer.
     unsafe {
         (*buf).os_handle = core::ptr::null_mut();
@@ -133,6 +168,14 @@ pub unsafe extern "C" fn nv_rs_modeset_dma_free(buf: *mut c_void) {
         (*buf).dma_addr = 0;
         (*buf).size = 0;
     }
+    match &handle.backing {
+        Backing::Coherent(dma) => free_coherent(dma),
+        #[cfg(nv_rs_unified)]
+        Backing::Video { .. } => unreachable!(),
+    }
+}
+
+fn free_coherent(handle: &ModesetDmaHandle) {
     if !handle.pdev.is_null() {
         if !handle.cpu_va.is_null() && handle.size != 0 {
             // SAFETY: This DMA allocation belongs to the held PCI device.
@@ -150,3 +193,13 @@ pub unsafe extern "C" fn nv_rs_modeset_dma_free(buf: *mut c_void) {
         unsafe { bindings::pci_dev_put(handle.pdev) };
     }
 }
+
+// SAFETY: all access to this list requires the RM node lock. The standalone
+// modeset module transfers ownership of a coherent handle only on failed root
+// free. Video entries join before registration, but cannot be released by
+// a stop or client teardown while the framebuffer itself is still live.
+#[cfg(nv_rs_unified)]
+#[path = "modeset_retained.rs"]
+pub(crate) mod retained;
+#[cfg(nv_rs_unified)]
+pub(crate) use retained::release_stopped;

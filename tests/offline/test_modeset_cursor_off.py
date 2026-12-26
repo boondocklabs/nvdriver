@@ -2,7 +2,7 @@
 """Exercise the native control submission and delegated head checks."""
 import unittest
 
-from native_fixture import KERNEL, function, run_rust
+from native_fixture import KERNEL, function, run_rust_case
 
 ROOT = KERNEL / "nvidia-modeset"
 
@@ -14,7 +14,7 @@ class TestModesetCursorOff(unittest.TestCase):
             "const CORE_HEAD_BASE:", "const CORE_UPDATE:", "const HEAD_SET_CTX_CURSOR",
             "const HEAD_SET_OFF_CURSOR", "const HEAD_SET_CTRL_CURSOR",
         )))
-        run_rust(constants + """
+        run_rust_case(constants + """
 use std::cell::UnsafeCell;
 use std::ptr;
 const EBUSY:i32=-16;
@@ -77,7 +77,7 @@ fn main(){
         assert_eq!(submit_control(&d,1,&mut state,HeadControl::LutNotifier),Ok(1));
     }
 }
-""")
+""", "modeset_cursor_off_updates_cached_state")
         self.assertIn("disable_cursor(", function(src, "core_cursor"))
         changed = src.index("else if state.cursor != cursor_state")
         emit = src.index("core_cursor(display, commit", changed)
@@ -86,7 +86,7 @@ fn main(){
     def test_masks_delegation_and_rebinding(self):
         src = (ROOT / "nvkms_permissions_native.rs").read_text()
         controls = (ROOT / "nvkms_display_controls_native.rs").read_text()
-        run_rust("""
+        run_rust_case("""
 const EINVAL:i32=-22;
 const EPERM:i32=-1;
 mod kernel {pub mod bindings { pub const ENODEV:u32=19; } }
@@ -141,4 +141,4 @@ fn main() {
     let rebound=File(2,State(Device{display:&Output(4),..d}));
     assert_eq!(submit(&rebound,HeadControl::LutOff,0),Err(EPERM));
 }
-""")
+""", "modeset_masks_delegation_and_rebinding")

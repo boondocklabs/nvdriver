@@ -1,14 +1,14 @@
 """Exercise RM-managed DisplayPort training without a GPU."""
 import unittest
 
-from native_fixture import KERNEL, run_rust, function
+from native_fixture import KERNEL, run_rust_case, function
 
 
 class SinkTests(unittest.TestCase):
     def test_probe_and_link(self):
         folder = KERNEL / "nvidia-modeset"
         source = (folder / "modeset_pushbuffer_native.rs").read_text()
-        run_rust(f'#[path = "{folder}/modeset_dp.rs"] mod dp;\n'
+        run_rust_case(f'#[path = "{folder}/modeset_dp.rs"] mod dp;\n'
                  + function(source, "aux_read") + "\n"
                  + function(source, "probe_sink").replace("super::dp", "crate::dp") + r"""
 mod bindings {
@@ -71,4 +71,4 @@ fn main(){
     assert!(!dp::train(0x604,true,None,|cmd,_|{commands.push(cmd);Err(0)},|_|panic!()));
     assert_eq!(commands,[0x83,0x4083]);
 }
-""")
+""", "dp_sink_caps")

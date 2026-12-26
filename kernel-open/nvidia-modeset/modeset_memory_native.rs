@@ -13,6 +13,9 @@ use kms_pages::KmsPages;
 use page_cache::PageCache;
 
 unsafe extern "Rust" {
+    safe fn nv_rs_modeset_scanout_slot_busy(gpu: u32, client: u32, slot: u16) -> bool;
+    safe fn nv_rs_modeset_track_vram(gpu: u32, client: u32, identity: (u32, u64), slot: u16, token: u64) -> bool;
+    fn nv_rs_modeset_retire_vram(gpu: u32, token: u64, confirmed: bool);
     fn nv_rs_modeset_import_rm_file(
         client: u32,
         file: &kernel::fs::LocalFile,
@@ -70,7 +73,7 @@ unsafe extern "C" {
         params: *mut c_void,
         size: u32,
     ) -> u32;
-    fn kms_rm_free(client: u32, parent: u32, handle: u32);
+    fn kms_rm_free(client: u32, parent: u32, handle: u32) -> bool;
     fn nv_rs_modeset_vram_alloc(
         gpu: u32,
         size: u64,
@@ -128,6 +131,9 @@ pub(super) struct Memory {
     // Private tail, beyond the shared DRM prefix. An imported handle may
     // request video memory before RM has actually supplied an offset.
     pub(super) vram_resolved: bool,
+    // A failed bind must leave rm_ctxdma_handle at zero, even if the
+    // subsequent FREE failed. Carry its outcome through C9 direct scanout.
+    context_unconfirmed: bool,
 }
 
 impl Memory {
@@ -151,6 +157,7 @@ impl Memory {
             kmap_addr: AtomicPtr::new(ptr::null_mut()),
             refcount: AtomicU32::new(1),
             vram_resolved: false,
+            context_unconfirmed: false,
         })
     }
 }
@@ -286,21 +293,39 @@ impl Entry {
     }
 
     pub(super) fn release_gpu(&self, display: &Display) {
-        let memory = &self.memory;
-        unsafe {
-            if display.h_client != 0 {
-                if memory.rm_ctxdma_handle != 0 {
-                    kms_rm_free(display.h_client, DEVICE, memory.rm_ctxdma_handle);
-                }
-                if memory.rm_mem_handle != 0 {
-                    kms_rm_free(display.h_client, DEVICE, memory.rm_mem_handle);
-                }
-            }
-            if memory.vram_token != 0 {
-                nv_rs_modeset_vram_free(display.gpu_id, memory.vram_token);
+        release_scanout(display, &self.memory);
+    }
+}
+
+fn release_scanout(display: &Display, memory: &Memory) {
+    let mut confirmed = !memory.context_unconfirmed;
+    // SAFETY: each handle belongs to this entry. Attempt both even if
+    // the first one fails. A 0x0040 RM allocation has no separate token.
+    unsafe {
+        for handle in [memory.rm_ctxdma_handle, memory.rm_mem_handle] {
+            if handle != 0 {
+                confirmed &= display.h_client != 0 && kms_rm_free(display.h_client, DEVICE, handle);
             }
         }
+        if memory.vram_token != 0 {
+            nv_rs_modeset_retire_vram(display.gpu_id, memory.vram_token, confirmed);
+        }
     }
+}
+
+// Handles use only the low 16 bits of the sequence. On wrap, skip slots
+// whose memory object or ContextDma might still be bound to this client.
+fn next_handle(display: &Display) -> Option<u64> {
+    for _ in 0..=u16::MAX {
+        // SAFETY: kms_next_handle only advances the global atomic counter.
+        let id = unsafe { kms_next_handle() };
+        if id <= u64::from(u16::MAX)
+            || !nv_rs_modeset_scanout_slot_busy(display.gpu_id, display.h_client, id as u16)
+        {
+            return Some(id);
+        }
+    }
+    None
 }
 
 pub(super) struct Inventory {
@@ -453,7 +478,7 @@ fn attach_ctxdma(display: &Display, memory: &mut Memory) -> bool {
         return false;
     }
     if !unsafe { kms_display_bind_ctxdma(display, context) } {
-        unsafe { kms_rm_free(client, DEVICE, context) };
+        memory.context_unconfirmed = !unsafe { kms_rm_free(client, DEVICE, context) };
         return false;
     }
     memory.rm_ctxdma_handle = context;
@@ -488,7 +513,7 @@ fn alloc_rm(
     tiled: u8,
     compressible: u8,
 ) -> Result<Option<Memory>, ()> {
-    let handle_id = unsafe { kms_next_handle() };
+    let handle_id = next_handle(display).ok_or(())?;
     let handle = MEMORY_BASE + (handle_id & 0xffff) as u32;
     let kind = if tiled == 0 {
         0
@@ -562,6 +587,7 @@ fn alloc_vram(
     tiled: u8,
     compressible: u8,
 ) -> Result<Option<Memory>, ()> {
+    let handle_id = next_handle(display).ok_or(())?;
     let mut vram = Vram::default();
     let flags = if tiled == 0 { 1 } else { 3 };
     let gpu = display.gpu_id;
@@ -569,13 +595,19 @@ fn alloc_vram(
         return Ok(None);
     }
     let Some(mut memory) =
-        Memory::new(unsafe { kms_next_handle() }, vram.size, tiled, compressible)
+        Memory::new(handle_id, vram.size, tiled, compressible)
             .filter(|mem| mem.size >= size)
     else {
         unsafe { nv_rs_modeset_vram_free(gpu, vram.token) };
         return Ok(None);
     };
     memory.is_vidmem = 1;
+    // Reserve the core's retention record before any RM registration.
+    if !nv_rs_modeset_track_vram(gpu, display.h_client, display.identity, handle_id as u16, vram.token) {
+        // SAFETY: no object has been registered yet, so this token is exclusively ours.
+        unsafe { nv_rs_modeset_vram_free(gpu, vram.token) };
+        return Err(());
+    }
     memory.vram_offset = vram.offset;
     memory.vram_resolved = true;
     memory.vram_token = vram.token;
@@ -585,12 +617,7 @@ fn alloc_vram(
         && !register_scanout(display, &mut memory, u32::from(vram.kind))
         && display.caps.window_channel_class < 0xc97e
     {
-        unsafe {
-            if memory.rm_mem_handle != 0 {
-                kms_rm_free(display.h_client, DEVICE, memory.rm_mem_handle);
-            }
-            nv_rs_modeset_vram_free(gpu, vram.token);
-        }
+        release_scanout(display, &memory);
         return Err(());
     }
     Ok(Some(memory))
@@ -673,7 +700,7 @@ pub(super) fn import_file(
     let Some(size) = align_size(size) else {
         return ptr::null_mut();
     };
-    let id = unsafe { kms_next_handle() };
+    let Some(id) = next_handle(display) else { return ptr::null_mut() };
     let handle = MEMORY_BASE.wrapping_add((id & 0xffff) as u32);
     let Some(mut memory) = Memory::new(id, size, 0, 0) else {
         return ptr::null_mut();
@@ -778,7 +805,8 @@ pub(super) fn export_external_sgt(
     if display.h_client == 0 || table.is_null() || size == 0 || size & (PAGE - 1) != 0 {
         return EINVAL;
     }
-    let handle = MEMORY_BASE + (unsafe { kms_next_handle() } as u32 & 0xffff);
+    let Some(id) = next_handle(display) else { return -(bindings::ENOMEM as i32) };
+    let handle = MEMORY_BASE + (id as u32 & 0xffff);
     let status = unsafe {
         nv_rs_rmapi_register_external_sgt(
             display.h_client, DEVICE, handle, display.gpu_id,

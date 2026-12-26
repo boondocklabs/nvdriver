@@ -36,6 +36,9 @@ class GuestModuleBuildTests(unittest.TestCase):
         )
         for name in ("abi", "kernel-open"):
             (checkout / name).symlink_to(ROOT / name, target_is_directory=True)
+        gate = checkout / "src/nvidia/kernel/entry_gate.rs"
+        gate.parent.mkdir(parents=True)
+        shutil.copyfile(ROOT / "src/nvidia/kernel/entry_gate.rs", gate)
         if with_src:
             (checkout / "tests/dma-mock").mkdir(parents=True)
             shutil.copyfile(
@@ -216,6 +219,9 @@ class GuestModuleBuildTests(unittest.TestCase):
             self.assertTrue((out / "build-product/config.json").is_file())
 
     def _check_staged_headers(self, out):
+        # Exercise the real admission gate in the same crate as EDU's file operations.
+        self.assertEqual((out / "entry_gate.rs").read_bytes(), (ROOT / "src/nvidia/kernel/entry_gate.rs").read_bytes())
+        self.assertIn("RUSTFLAGS_edu_module_native.o += --cfg nv_rs_edu_gate", (out / "Makefile").read_text())
         # Check the native RM adapter and its unconditional Rust modules.
         source = out / "rmapi_ioctl_native.rs"
         self.assertTrue(source.is_file())

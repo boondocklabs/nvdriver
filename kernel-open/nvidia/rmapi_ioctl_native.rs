@@ -1015,7 +1015,7 @@ fn transport(
 
 #[no_mangle]
 unsafe extern "C" fn nv_rs_rmapi_ioctl(file: *mut b::file, command: u32, argument: usize) -> isize {
-    #[cfg(nv_rs_unified)]
+    #[cfg(any(nv_rs_unified, nv_rs_edu_gate))]
     let _entry = match crate::entry_gate::enter() {
         Ok(entry) => entry,
         Err(error) => return error as isize,

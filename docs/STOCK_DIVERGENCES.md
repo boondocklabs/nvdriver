@@ -82,6 +82,9 @@ Existing entries keep their original numbers.
 - **Stock**: 580.178.04 `nv-kernel.o_binary` (SHA256 `5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b`) submits live `VOLT_SET_VOLTAGE` from `_nv060974rm` (`0x9c5fbc..0x9c5fef`) and the group SET from `_nv012207rm` (`0x941d00..0x941d62`, see SD-46) via synchronous queue-1 RPCs through `_nv052461rm`. The local upload path in `_nv060700rm` (`0x9d6cc0..0x9d6d9e`) dispatches device, rail and policy uploads without a combined outstanding-SET check or post-retirement PWM resample.
 - **nvdriver**: `runtime_pmu_volt_load` validates `VID0_PWM_0/1` before transport service. Admission checks unretired live `0x0e/0x02` SETs, unretired `VoltRailSet` commands and sticky same-session loss of voltage authority. A held mutation permits at most one nonblocking service pass. Successful acquisition after a held mutation requires a second valid register pair. The resulting period and floor-clamped boot voltage feed staging. Initial or fresh invalid PWM returns `(0x80, 0x80)`. Admission refusal keeps the first-rail diagnostic and performs no BAR2 staging writes or LPQ posts.
   - **Strict replies:** a live voltage SET (`0x0e/0x02`) or reading (`0x0e/0x04`) counts only from a published reply that was copied to the caller in full and had a regular message frame (`pmu_exec_volt_rpc_strict`). Stock takes the status byte of any matched reply (`_nv052461rm` `0xa065ab`): a short reply leaves that byte as sent (`_nv052433rm` `0xa07828..0xa07858`), and a wrong frame number or checksum is only logged (`_nv013403rm` `0x573608..0x5736e1`, `0x5737b0..0x573818`). Symptom: the PMU VOLT log line shows `get=0x40` or `set=0x40`.
+  - **Unretired SET:** while a voltage SET has no matched reply, runtime scaling uses no cached voltage and sends no second SET, and a loaded restore stays pending (`pmu_volt_transport_state`, `pmu_volt_cached_uv_eligible`). One nonblocking service pass may retire it when a late clean reply is there. A reply with a wrong frame number or checksum never retires it (SD-36), so this then lasts for the session. Symptom: clocks stay at the PWM fallback, the unload note `504d007b` appears, and the rail stays raised after unload.
+  - **Measured startup raise:** `runtime_pmu_volt_init_and_scale` reads `VID0_PWM_0/1` before and after each voltage reading (`runtime_pmu_volt_sample_verified_status`). It takes the boot voltage and the raised voltage only when both PWM reads are settled and equal and agree with the PMU within one 6,250 uV step, and it reports a raise only when the lower of the two values reaches the target. Once a SET went out, a startup voltage counts as confirmed only from such a reading after the last SET; an acknowledgment alone is not enough. Symptom: no raise is reported although the log line shows `set=0x0` and a higher PWM value.
+  - **Measured restore:** `runtime_pmu_volt_restore_to` takes a bracketed measurement before it sends a SET, in the same way as startup. If that one fails its check, it sends none. It takes a fresh measurement only when its SETs have reached the target, each one acknowledged, and the connection to the PMU is still usable; if no SET is needed, the first one decides. It reports success only when both values of the deciding measurement are less than one step from the target. Otherwise the retained record keeps the highest of its earlier value, the voltages sent and the valid PMU readings, also a reading whose check against the PWM fails. A PWM value counts only from a measurement that passed its check, and from the fresh one only if the connection is still usable after it. At startup, a reading is taken after the SETs only if every one was acknowledged and the connection is still usable; its PMU value then also counts if its check fails. A boot reading that fails its check is not recorded, and startup then sends no SET.
 - **Why**: Retiring a prior SET can change the live PWM while a retry is waiting. Early refusal protects both voltage mutation paths and prevents staging from using the earlier PWM sample.
 - **Stock's likely reason**: Stock may rely on outer perf/sequencer dependencies and PMU serialization. The cited local routines leave that ordering unresolved.
 - **Suspect it when**: A startup or unloaded restore retry returns `(0x63, 0x6300)` while a live SET is outstanding, or returns `(0x80, 0x80)` when a late reply retires the mutation but the fresh pair is invalid.
@@ -437,10 +440,10 @@ Existing entries keep their original numbers.
   the allocation is freed.
 
   Freed tables stay allocated until the caller has flushed FB and invalidated the TLB (`retire_detached_tables`).
-  When that fails they stay allocated until a later sparse reservation or free, unmap, or DMA map or unmap
-  (`sync_dma_vas`) of the same VA space flushes and invalidates successfully and calls `retire_detached_tables`, or
-  until the VA space is freed; until then they count as retained video memory. A context-buffer unmap
-  (`unmap_ctx_bufs`) invalidates without an FB flush and leaves the tables it detached to one of those.
+  When that fails they stay allocated until a later sparse reservation or free, unmap (also of a context buffer,
+  `unmap_ctx_bufs`), or DMA map or unmap (`sync_dma_vas`) of the same VA space flushes and invalidates successfully
+  and calls `retire_detached_tables`, or until the VA space is freed; until then they count as retained video memory.
+  The unmap of GR context buffers invalidates every VA space, so it settles the tables of all of them.
 - **Why:** knowing that a partly covered table is empty needs either its entries read back over BAR1 or a CPU copy
   of every entry's state. The read costs about 0.75 µs a word in a block: 384 µs for a Small page table or a PD0 table
   (512 words), 24 µs for a Big page table, against about 6 µs of reads for a 4 KiB unmap today; read at each partial
@@ -656,8 +659,10 @@ Existing entries keep their original numbers.
     `UVM_UNREGISTER_GPU_VASPACE`, `UVM_UNREGISTER_GPU`, `UVM_DISABLE_PEER_ACCESS`, `UVM_DESTROY_RANGE_GROUP`,
     `UVM_CLEAN_UP_ZOMBIE_RESOURCES`.
   - The refusal ends when every removal and invalidate the file owes is done, on all its GPUs, or the program has
-    unregistered the GPU VA spaces that owe them. The removal of such a space may still be retried then, and the pages
-    wait for it, but its channels have stopped, so nothing uses its stale translations.
+    unregistered the GPU VA spaces that owe them. If the channels of such a space have stopped, nothing uses its stale
+    translations. Its removal may still be retried then, and so may the PTE removals and the invalidate it owes; the
+    pages wait until those are done or the space is gone. If a channel stop was not confirmed, the channel may still
+    use them: the page tree is kept whole and counts as held (next point).
   - A range that waits only for a held page tree (a channel or the page directory's removal was not confirmed), or for
     one whose tables went with the GPU's video memory (after a system sleep, SD-48), refuses nothing: no retry can help.
     If another tree of the file still owes the range a PTE removal or an invalidate, that refuses as above.
@@ -733,6 +738,109 @@ a module reference. The data preservation gap remains open.
 See `pagemap::release_file`, `release_gpu` and `PageMap::fault` in
 `kernel-open/nvidia/uvm_hmm.rs`, `hmm_frame_busy` in
 `src/nvidia/kernel/uvm_node.rs`, and the invalidation rule in SD-269.
+
+### SD-172: `UVM_MIGRATE` over pageable memory runs after the ioctl's locks, and not to a GPU yet
+- **Stock:** `uvm_api_migrate` (`uvm_migrate.c:839-1066`, open-gpu-kernel-modules 615.71.09) holds the VA space's
+  mm (`mmap_lock`) and the VA space lock for the whole call. A range that no VA range covers is
+  `UVM_API_RANGE_TYPE_CDMM` (`uvm_policy.c:60-104`) and goes through `uvm_hmm_migrate_ranges` (`uvm_hmm.c:3464-3510`):
+  to the CPU, or to the GPU when pageable migrations are on, where the pages are moved into video memory
+  (`uvm_hmm_va_block_migrate_locked`, `uvm_hmm.c:3319-3462`). A page is made CPU-resident through `hmm_range_fault`,
+  which fails any fault with `-EFAULT`. The semaphore of an asynchronous call is released before the VA space lock is
+  dropped.
+- **nvdriver:** the checks under the RM API node lock and `nv_rs_uvm_lock` are stock's; the rest runs after both are
+  dropped, with the mm retained (`populate_pageable`). Three differences:
+  1. With `uvm_hmm_migration=1` and a GPU destination, the pages are not moved: the call checks each VMA as the CPU
+     side does (`populate_pageable`: a PROT_NONE, userfaultfd-armed or `/dev/nvidia-uvm` VMA gives
+     `NV_ERR_INVALID_ADDRESS`), populates nothing (a page already in the GPU's memory stays there) and returns
+     `NV_OK`; each page moves at its first GPU fault (HMM H4c), from whichever GPU faults on it. The semaphore of an
+     asynchronous call is released then, so it signals that the request was accepted, not that the pages are resident
+     on the GPU. A page that `uvm_hmm_must_use_sysmem` keeps in system memory (not anonymous, for example a readable
+     file-backed mapping; COW-shared after `fork()`; `VM_IO`, `VM_PFNMAP`, `VM_MIXEDMAP`, hugetlb or DAX) passes the
+     check and stays in system memory at that fault, where the GPU maps it remotely, as stock's own fault path does.
+     With migration off, or for a VA space initialized with `UVM_INIT_FLAGS_DISABLE_PAGEABLE_MIGRATIONS`, the
+     destination is the CPU, as stock's with `pageable.migrations_enabled` false (`uvm_migrate.c:984-987`,
+     `:992-995`); such a VA space's GPU faults also leave its pages in system memory (`uvm_hmm_must_use_sysmem`).
+  2. The CPU side populates each VMA as `uvm_populate_pageable_vma` does (`handle_mm_fault`, then
+     `get_user_pages_remote`), so a failed page gives that function's status (for example `NV_ERR_NO_MEMORY`) where
+     stock's `hmm_range_fault` gives `NV_ERR_INVALID_ADDRESS`.
+  3. Between the checks and the work no UVM lock is held. A semaphore pool freed meanwhile makes the release fail
+     with `NV_ERR_INVALID_ADDRESS`, also when the file has allocated another pool at the same address since: the
+     release writes only to the pool allocation the checks found (`DeferredMigration::serial`). A VA range
+     created over the span meanwhile no longer stops the population (a VMA of `/dev/nvidia-uvm` does: it fails with
+     `NV_ERR_INVALID_ADDRESS`).
+- **Why:** the RM API node lock and `nv_rs_uvm_lock` are taken under the `mmap_lock` elsewhere (`mmap`, `munmap`'s
+  `.close`), and a device page's `migrate_to_ram` needs the RM API node lock; the population has to run without them.
+  The GPU destination needs the H4c migration without a fault to answer (HMM H4f-2).
+- **Stock's likely reason:** its VA space lock is a rwsem below the `mmap_lock` (`uvm_va_space_mm.h`'s lock order).
+- **Suspect it when:** `cudaMemPrefetchAsync` of `malloc()` memory to a GPU leaves the first kernel slow with
+  `uvm_hmm_migration=1`, or a waiter on its semaphore expects the pages on the GPU already; a prefetch to the CPU
+  returns `NV_ERR_NO_MEMORY` where stock returns `NV_ERR_INVALID_ADDRESS`; a prefetch races a `cudaFree` of its
+  semaphore's pool or a mapping over the same span.
+- **Code:** `kernel-open/nvidia/uvm_device_native.rs` (`populate_pageable`, `populate_vma`),
+  `src/nvidia/kernel/uvm_node.rs` (`DeferredMigration::complete`) and
+  `src/nvidia/src/uvm/va_space.rs` (`VaSpace::migrate`).
+- **Status:** open (1 until HMM H4f-2).
+
+### SD-173: a push on the UVM kernel channel is waited for 4 s, not until it completes
+
+- **Stock:** `uvm_push_wait` waits in `uvm_tracker_wait` / `wait_for_entry_with_spin` (`uvm_tracker.c:301-360`,
+  open-gpu-kernel-modules 615.71.09) for as long as the entry takes. It stops early only on an error of the channel
+  (`uvm_channel_check_errors`, the RC notifier) or once a global fatal error is set (`uvm_global_set_fatal_error`,
+  `uvm_channel.c:2122`). The replayable buffer stays registered until `uvm_parent_gpu_fault_buffer_deinit`.
+- **nvdriver:** a push is waited for `PUSH_TIMEOUT_US` (4 s, `GPU_TIMEOUT_DEFAULT` in graphics mode) and then
+  fails with `ETIMEDOUT`: the channel's port takes no push any more (`ready` cleared, klog "uvm kchan: push not
+  completed"), the GPU's pageable-fault service is withdrawn (`uvm_r620::kchan_broken`), the R620 pass ends early,
+  and later passes skip the GPU. Its buffer stays registered until the GPU's teardown (`uvm_r620::unlink`).
+- **Why:** the wait holds the producer mutex and the fault service mutex (before #2071 step 2b also the RM API node
+  lock); an endless wait would stop every later push and pass, and the UVM kernel channel has no RC notifier here
+  that would end it.
+- **Stock's likely reason:** a hung channel is reported by RC, which then sets the channel error the wait checks.
+- **Suspect it when:** after "uvm kchan: push not completed" a GA10x/AD10x GPU's replayable faults are no longer
+  serviced (a faulting program waits, `UVM_PAGEABLE_MEM_ACCESS` reports 0 again) where stock would still be waiting.
+- **Code:** `src/nvidia/kernel/uvm_kchan.rs` (`PUSH_TIMEOUT_US`, `push_locked`, comment `stock divergence SD-173`);
+  `src/nvidia/kernel/uvm_r620.rs` (`kchan_broken`).
+- **Status:** open.
+
+### SD-174: a replayable fault buffer whose REGISTER got no answer keeps its pages
+
+- **Stock:** `kgmmuFaultBufferReplayableAllocate_IMPL` (`kern_gmmu.c:1284-1295`, open-gpu-kernel-modules 615.71.09)
+  frees the buffer's memory on any failure of the `NV2080_CTRL_CMD_INTERNAL_GMMU_REGISTER_FAULT_BUFFER` control,
+  a timeout included. It sends no UNREGISTER and does not check whether GSP-RM took the buffer.
+- **nvdriver:** a REGISTER that GSP-RM refused with its own status frees the pages as stock. One without an answer
+  (`RegisterFail::NoAnswer`: no control header, or `NV_ERR_TIMEOUT`) keeps them (`gsp_holds`): the GPU services no
+  fault in that GSP-RM session, its teardown sends the UNREGISTER (`uvm_r620::unlink`), and the pages go once
+  GSP-RM confirmed it, or once GSP-RM is confirmed stopped (`after_gsp_stop`); a GPU retired without that keeps them
+  allocated and DMA-mapped (`abandon`).
+- **Why:** without an answer GSP-RM may have taken the buffer; freeing pages it may still write lets it write into
+  memory the kernel has given to someone else.
+- **Stock's likely reason:** guess: a control that timed out is treated as one that failed everywhere in CPU-RM.
+- **Suspect it when:** klog has "uvm r620: REGISTER_FAULT_BUFFER failed (kind, value)" with kind 6 and the buffer's
+  system memory stays allocated until the GPU goes.
+- **Code:** `src/nvidia/kernel/uvm_r620.rs` (`link`, comment `stock divergence SD-174`; `unlink`, `after_gsp_stop`,
+  `abandon`).
+- **Status:** open.
+
+### SD-175: the R620 fault service is one mutex for all GPUs, and some passes keep the RM API node lock
+
+- **Stock:** each GPU's replayable bottom half takes that GPU's ISR lock (`uvm_parent_gpu_replayable_faults_isr_lock`,
+  `UVM_LOCK_ORDER_ISR`, open-gpu-kernel-modules 615.71.09) and no RM API lock; its pushes take the channel pool's
+  lock (`UVM_LOCK_ORDER_CHANNEL`) to submit and not while they wait.
+- **nvdriver:** every GPU's pass, the publication of its buffer and its instance table take one
+  `nv_rs_uvm_r620_fault_mutex` (`Lock::FaultService`), and a push holds the producer mutex across its wait
+  (#2071 steps 2a and 2b). The fault poll worker runs the pass without the RM API node lock, except for a GPU whose
+  UVM kernel channel has USERD in video memory (the sysmem USERD fell back, klog "uvm kchan: userd (in sysmem, addr,
+  reason)" with 0): its pushes write GP_PUT through the stateful BAR0 window, so its pass runs in the worker's part
+  under that lock. Until #2071 step 2c a GPU in mode 3 (`uvm_r620_faults=3`) is passed only when the worker gets
+  `nv_rs_uvm_lock` (tried, not waited for).
+- **Why:** the BAR0 window is the RM API node's; HMM's deferred pages and the page trees are under `nv_rs_uvm_lock`
+  until step 2c gives them their own lock; one mutex keeps the instance table and the slots simple.
+- **Stock's likely reason:** its bottom halves run per GPU on their own work items.
+- **Suspect it when:** one GPU's replayable faults are serviced late while another GPU's pass waits for a push;
+  mode 3 faults wait while UVM ioctls keep `nv_rs_uvm_lock` busy; RM API calls stall behind the fault worker on a
+  GPU whose USERD is in video memory.
+- **Code:** `src/nvidia/kernel/uvm_r620.rs` (module doc, comment `stock divergence SD-175`; `poll`);
+  `kernel-open/nvidia/uvm_workers.rs` (`poll_faults`, `poll_without_rm_lock`).
+- **Status:** open.
 
 ## GSP
 
@@ -814,6 +922,25 @@ See `pagemap::release_file`, `release_gpu` and `PageMap::fault` in
 - **Suspect it when**: a monitoring tool does not learn that GSP-RM died, or either registry key has no effect.
 - **Code**: `Ga10xGsp::rpc_timed_out` in `src/nvidia/kernel/ga10x_gsp.rs`.
 - **Status**: Open.
+
+### SD-180: a GPU whose DMA was revoked counts as gone for GSP-RM's RPCs
+
+- **Stock:** `_kgspRpcSanityCheck` (580.178.04 `kernel_gsp.c:281`) refuses an RPC, and ends the wait for a reply after
+  the status queue was drained (`:2458`), when the GPU is not attached or marked lost. It does not look at the GPU's
+  DMA: `gpuCheckSysmemAccess` always returns true (`gpu.c:6034`). The wait for the suspend at the unload
+  (`kgspWaitForProcessorSuspend_TU102`) ends early only when the GPU is in reset or not attached (`timeoutCheck`,
+  `gpu_timeout.c:451`, and `_threadNodeCheckTimeout`, `thread_state.c:408`).
+- **nvdriver:** both also end while the driver has the GPU's DMA revoked (`nv_rs_pci_revoke_bus_master_for_suspend`),
+  although its registers may still read. Nothing is sent to it either. Bus Master is off then because a suspend found
+  the GPU lost, or because a PCIe error came while its diagnostic node was being opened or the GPU was being suspended.
+  It stays off until a resume or a slot reset succeeds.
+- **Why:** GSP-RM reads its requests and writes its replies by DMA, so no reply can come. Each wait would only hold the
+  RM API lock for up to 10 s.
+- **Stock's likely reason:** guess: it has no such state. It marks the GPU itself lost (`gpu.c:5120`).
+- **Suspect it when:** an RM call that was waiting for GSP-RM when the GPU was lost ends at once with an error, while
+  the GPU's registers still read. Later calls do not get that far: the GPU's slot is quarantined by then.
+- **Code:** `Ga10xGsp::gpu_gone` in `src/nvidia/kernel/ga10x_gsp.rs`.
+- **Status:** open.
 
 ### SD-59: GSP-RM's `NOT_SUPPORTED` for the ECC status is remembered
 
@@ -1046,6 +1173,24 @@ See `pagemap::release_file`, `release_gpu` and `PageMap::fault` in
 
 ## System sleep and teardown
 
+### SD-39: system sleep waits at most 12 s for calls inside the driver, then refuses
+- **Stock:** suspend takes `nv_system_pm_lock` for writing (`nv.c`, `nv_set_system_power_state`, 620.73.04) and waits
+  for the tasks inside without a limit. Every file operation takes it for reading.
+- **nvdriver:** one gate covers RM and UVM operations. The wait ends after
+  `DRAIN_MS` (12 s, just above one GSP RPC timeout). GPUs that suspend in parallel share these 12 s.
+  The admission bit then clears without losing the outstanding user count. Suspend fails with
+  `-EBUSY`, before anything on the GPU was touched. The gate closes in the device's suspend callback, not in the
+  procfs interface nvidia-sleep.sh uses, which nvdriver does not have.
+  Once this wait ran out for one GPU, every GPU that closes the gate later in the same attempt refuses too, before it
+  is touched. Any other failure of a device that suspends in parallel does not stop them, as in stock.
+  Opening the control or the UVM node does not wait: both are misc devices, so a sleeper would hold the kernel's
+  `misc_mtx`, and these opens set up host memory only. Stock's nodes have their own major numbers.
+- **Why:** a GPU reset will close the same gate, and it must be able to give up when a call never returns.
+- **Stock's likely reason:** Guess: its lock is an rwsem, which has no bounded write wait.
+- **Suspect it when:** the machine fails to suspend and the kernel logs `entry gate close timed out`.
+- **Code:** `src/nvidia/kernel/entry_gate.rs`, `kernel-open/nvidia/pci_driver_native.rs` (`suspend_system`).
+- **Status:** open.
+
 ### SD-48: system sleep ends the programs' GPU work instead of saving it
 
 - **Stock**: `gpuPowerManagementEnter` (580.178.04 `gpu_suspend.c`) unloads the state with `GPU_STATE_FLAGS_PRESERVING`
@@ -1072,7 +1217,7 @@ See `pagemap::release_file`, `release_gpu` and `PageMap::fault` in
 - **nvdriver**: neither exists. By default a sleep ends the programs (SD-48). With `s2idle_keep_gpu=1` the GPU stays in D0
   with GSP-RM running, only if the system is on AC power when the sleep starts and a program has a GPU VA space in UVM.
   Unplugging it during the sleep changes nothing: the GPU then runs on the battery until the system wakes. Hibernation,
-  S3 and a sleep started on battery tear it down as before. At resume GSP-RM must still run, or the GPU is torn down.
+  S3 and a sleep started on battery tear it down as before. The entry gate (SD-39) is closed for this sleep too. At resume GSP-RM must still run, or the GPU is torn down.
   If the GPU does not answer at all then, its DMA cannot be confirmed stopped: it is quarantined, and a later resume does
   not bring it back, even if it answers again. That takes a reboot.
 - **Why**: suspend-to-idle does not cut the GPU's power, so its programs can go on without saving anything.
@@ -1310,6 +1455,25 @@ The native path translates R620 commands 59 through 61 to R580 commands
 BAR1 revocation from upstream `17fcd45e` remain open. The Rust dispatcher
 validates the request and returns EOPNOTSUPP. The callback policy and
 wire layout are covered by `tests/offline/test_modeset_vblank_sem.py`.
+
+### SD-73: memory stays allocated while GSP-RM has not confirmed the free
+- **Stock:** `FreeSurfaceEvoRm` ignores the status of `nvRmApiFree` for a surface's memory (580.178.04
+  `src/nvidia-modeset/src/nvkms-surface.c:146`), and RM only asserts GSP-RM's answer before it deletes its own object
+  (`clientFreeResource_IMPL`, `src/nvidia/src/libraries/resserv/src/rs_client.c:843-849`).
+- **nvdriver:** if the free of a framebuffer's memory object or context DMA is not confirmed, the display module keeps
+  the video memory it took with `nv_rs_modeset_vram_alloc`, or the system pages mapped for scanout. They are freed when
+  the free of the display's RM client is confirmed, or GSP-RM was confirmed stopped. If the display module is unloaded
+  before that, `nvidia_rs` takes them over and sends the client's free again when the display module next opens the GPU.
+  Not covered: the video memory of a framebuffer that is an RM object (class `0x0040`, the usual case). `nvidia_rs`
+  frees that before it asks GSP-RM.
+- **Why:** the display may still read the memory through the object that was not freed. If it were used again, the
+  screen would show another program's data.
+- **Stock's likely reason:** guess: a refused free is a bug in stock's own object tracking, hence the assertion.
+- **Suspect it when:** video memory stays in use after a framebuffer is gone and the kernel logs an RM free failure.
+- **Code:** `kernel-open/nvidia-modeset/modeset_memory_native.rs` (`release_scanout`),
+  `kernel-open/nvidia-modeset/modeset_display_session_native.rs` (`kms_display_close`) and
+  `kernel-open/nvidia/modeset_retained.rs` (`nv_rs_modeset_retire_vram`, `release_stopped`).
+- **Status:** open.
 
 ## DRM
 
@@ -1625,7 +1789,7 @@ wire layout are covered by `tests/offline/test_modeset_vblank_sem.py`.
   buffers separately. The reset verdict comes from `src/nvidia/src/gpu/ga10x_gsp.rs`.
 - **Status:** open.
 
-### SD-91: GR context buffers whose unmap or TLB invalidation failed are kept until the VA space retires
+### SD-91: context buffers whose unmap or TLB invalidation failed are kept until the VA space retires
 - **Stock:** the unmap has no result that the free could use. `shrkgrctxDetach_IMPL` unmaps the buffers when the channel
   goes (580.178.04 `kernel_graphics_context.c`, `kgrctxUnmapAssociatedCtxBuffers_IMPL`), through
   `kgraphicsUnmapCtxBuffer_IMPL` (`kernel_graphics.c:2018`) and, for the main buffer, `_kchannelClearVAList`
@@ -1633,13 +1797,16 @@ wire layout are covered by `tests/offline/test_modeset_vblank_sem.py`.
   of `vaspaceFree`. Below it `gvaspaceUnmap_IMPL` only asserts on a failed `mmuWalkUnmap` (`gpu_vaspace.c:2252`), and
   the void `kgmmuInvalidateTlb_GM107` gives up silently when the invalidation times out (`kern_gmmu_gm107.c:103`).
   `kgrctxFreeAssociatedCtxBuffers_IMPL` frees the main, PM and patch buffers with `memdescFree` once the context has no
-  objects left, whatever became of the unmap.
+  objects left, whatever became of the unmap. `kflcnFreeContext_IMPL` does the same with a falcon context buffer
+  (`kernel_falcon.c:332-335`).
 - **nvdriver:** `tsg_release` frees a group's main, PM and patch buffer only when the unmap and the TLB invalidation
   succeeded. Otherwise it records them with the root of their VA space, in a slot reserved before they were mapped; if
   there is none, they stay on the dead TSG slot, which is not reused. `retire_vas` frees them after a confirmed
   invalidation of the root and before the root's tables are freed. Buffers of a root that never retires wait for
   `release_all`, when the GSP-RM session ends. If a failed `gr_object_alloc` cannot take its mappings back, the live
   group keeps the buffers, and the next GR object in it gets `EBUSY`.
+  The falcon context buffer of a video channel is recorded the same way (`unmap_falcon`), at the channel's release or
+  when a failed `media_object_alloc` takes it back.
 - **Why:** after a failed unmap or invalidation the GPU may still reach the buffers through `root`, and their pages would
   go to the next allocation.
 - **Stock's likely reason:** guess: the channel is off the runlist by then, so nothing uses the context's mappings, and a
@@ -1647,7 +1814,7 @@ wire layout are covered by `tests/offline/test_modeset_vblank_sem.py`.
 - **Suspect it when:** after a failed unmap or TLB invalidation, the kernel-side video memory stays in use although the
   clients are gone (`kernel-side video memory full` in dmesg), or a new channel group or GR object is refused.
 - **Code:** `src/nvidia/kernel/ga10x_objects.rs` (`UnretiredGrBacking`, `record_unretired_gr_backing`,
-  `drain_unretired_gr_backing_for_root`, `Tsg::retain_gr_backing`, comments `stock divergence SD-91`).
+  `drain_unretired_gr_backing_for_root`, `unmap_falcon`, `Tsg::retain_gr_backing`, comments `stock divergence SD-91`).
 - **Status:** open. Tested on the host only.
 
 ### SD-102: GA10x context buffers that do not fit the kernel-side area come from 32 MiB chunks of the client heap
@@ -1884,6 +2051,23 @@ wire layout are covered by `tests/offline/test_modeset_vblank_sem.py`.
 - **Suspect it when:** `nvidia-smi -q` shows Auto Boost or Applications Clocks on a board where stock shows N/A.
 - **Code:** `read_prom_boost_caps` in `src/nvidia/src/rmapi/nvml_ctrl.rs`, `read_vbios_facts` in
   `src/nvidia/kernel/rmapi_node.rs`, `CMD_PERF_GET_CAPS` in `src/nvidia/src/rmapi/gpu.rs`.
+- **Status:** open.
+
+### SD-158: the clock steps of GV100 are fixed values, and an application clock is refused
+- **Stock:** `_nv057526rm` (`0x2080901a`) takes the top clock of each domain from the clock programs of the VBIOS
+  (`_nv012515rm`, `_nv012729rm`). `_nv058556rm` (`0x2080e0a6`) sets the clocks of a virtual P-state, which
+  `nvidia-smi -ac` and `-rac` use.
+- **nvdriver:** on GV100 the top is 1912 MHz for GPC, and 95, 93 and 90 % of it for XBAR, SYS and NVD. Only the memory
+  clock comes from the VBIOS of the board, with the factory offset if the VBIOS has one. Without VBIOS clocks the
+  answer is `NOT_SUPPORTED`. The domain at position 8 has steps on a Titan V (1, 2 and 3), but gets `NOT_SUPPORTED` on
+  every board. `0x2080e0a6` always gives `NOT_SUPPORTED`.
+- **Why:** all nine GV100 images that we have (V100, Titan V, Quadro GV100) hold the same four values. `0x20809019`
+  gives the clock domains of a V100 on every GV100 board, so position 8 has the V100 answer too. No program was found
+  that asks for it. Nothing in nvdriver applies an application clock, so OK would be false.
+- **Stock's likely reason:** not applicable.
+- **Suspect it when:** `nvidia-smi -q -d SUPPORTED_CLOCKS` differs from stock on a GV100 board with other clock
+  programs, or `nvidia-smi -ac` or `-rac` says that this is not supported on a V100.
+- **Code:** `src/nvidia/src/rmapi/gv100_clock_steps.rs`, `CMD_PERF_E0_E0A6` in `src/nvidia/src/rmapi/gpu.rs`.
 - **Status:** open.
 
 ### SD-151: the PMU table walk checks only the rows of the application it looks for
@@ -2871,8 +3055,8 @@ callback and `end_gpu` in `kernel-open/nvidia/uvm_hmm.rs`.
   the VBIOS image (1 MiB) in memory until `cleanup`, not only during start-up. `cleanup` forgets the session only if
   the ACR unload confirmed the PMU stop. A board whose ROM tables rule out a fan that we can drive gets no session
   and no register read.
-  `teardown_gv100_pmu_fan` sends stock's three commands before the PMU detach if a fan group was sent or the fan load
-  may be on, also after a GPU open that failed later. An unclean reply to FAN_LOAD(0) is a failure (SD-28): no SET
+  `teardown_gv100_pmu_fan` sends stock's three commands before the PMU detach if a fan group or FAN_LOAD(1) was sent,
+  accepted or not, also after a GPU open that failed later. An unclean reply to FAN_LOAD(0) is a failure (SD-28): no SET
   follows. A closing SET whose area the PMU may still read (SD-142) is not sent, nor is the policy SET if the PMU
   accepted no cooler SET; stock's close has no such check. No failure stops the detach or the PMU stop.
   The record ends with the bring-up in any case. A later open with a region still set only runs the ACR unload (SD-116).

@@ -48,12 +48,12 @@ class NativeScanout(unittest.TestCase):
     def test_flags_address_and_rollback(self):
         import sys
         sys.path.insert(0, str(REPO_ROOT / "tests/offline"))
-        from native_fixture import function, run_rust
+        from native_fixture import function, run_rust_case
         src = MODESET_SOURCE.with_name("modeset_memory_native.rs").read_text()
         ops = MODESET_SOURCE.with_name("modeset_rm_native.rs").read_text()
         packet = src[src.index("#[repr(C)]\nstruct RmAlloc"):src.index("const _: () =")]
         free = ops[ops.index("#[repr(C)]\nstruct Free"):ops.index("#[repr(C)]\nstruct Duplicate")]
-        run_rust(r"""
+        run_rust_case(r"""
 #![allow(dead_code,unused_unsafe)]
 use std::{ptr, ffi::c_void, cell::{Cell,RefCell}};
 const DEVICE:u32=1;
@@ -61,12 +61,17 @@ const SUBDEVICE:u32=2;
 const MEMORY_BASE:u32=0x90000;
 const CONTEXT_BASE:u32=0xa0000;
 const RM_VIDMEM:u32=0x40;
-const FREE:u32=0x29;
+const FREE:u32=0;
+const INITIAL_STATUS:u32=0xffff;
 thread_local! {
     static EVENTS: RefCell<Vec<u32>> = RefCell::new(Vec::new());
     static BIND_OK: Cell<bool> = Cell::new(true);
     static BAR: Cell<u64> = Cell::new(0x20000000);
     static STATUS: Cell<u32> = Cell::new(0);
+    static FAIL_HANDLE: Cell<u32> = Cell::new(0);
+    static TRACK: Cell<bool> = Cell::new(true);
+    static RETIRED: Cell<Option<bool>> = Cell::new(None);
+    static NEXT: Cell<u64> = Cell::new(4);
 }
 mod kernel {
     macro_rules! pr_warn { ($($arg:tt)*) => {{}} }
@@ -80,10 +85,10 @@ mod trace {
 fn event(v:u32) { EVENTS.with(|log|log.borrow_mut().push(v)); }
 fn events() -> Vec<u32> { EVENTS.with(|log|log.take()) }
 #[derive(Default)]
-struct Vram { bar1:u64 }
+struct Vram { bar1:u64, size:u64, offset:u64, token:u64, kind:u8 }
 #[derive(Default)]
 struct Memory {
-    handle_id:u64, size:u64, rm_mem_handle:u32, rm_ctxdma_handle:u32, is_vidmem:u8,
+    context_unconfirmed:bool, handle_id:u64, size:u64, rm_mem_handle:u32, rm_ctxdma_handle:u32, is_vidmem:u8,
     vram_offset:u64, vram_resolved:bool, bar1_phys:u64, vram_token:u64,
 }
 impl Memory {
@@ -91,13 +96,32 @@ impl Memory {
         Some(Self{handle_id,size,..Default::default()})
     }
 }
-struct Display { gpu_id:u32, h_client:u32, caps:Caps }
+struct Display { identity:(u32,u64), rm_disp_ready:bool, gpu_id:u32, h_client:u32, caps:Caps }
 struct Caps { generic_page_kind:u8, window_channel_class:u32 }
-fn kms_next_handle()->u64 { 4 }
+fn kms_next_handle()->u64 {
+    let id = NEXT.get();
+    if id > 0xffff { NEXT.set(id+1) }
+    id
+}
+fn nv_rs_modeset_scanout_slot_busy(_:u32,_:u32,slot:u16)->bool { slot == 4 }
+fn nv_rs_modeset_track_vram(gpu:u32,client:u32,identity:(u32,u64),slot:u16,token:u64)->bool {
+    assert_eq!((gpu,client,slot,token,identity),(7,1,4,23,(1,2)));
+    TRACK.get()
+}
+unsafe fn nv_rs_modeset_retire_vram(gpu:u32,token:u64,confirmed:bool) {
+    assert_eq!((gpu,token),(7,23));
+    assert!(RETIRED.replace(Some(confirmed)).is_none());
+}
+fn nv_rs_modeset_vram_alloc(_:u32,size:u64,_:u64,_:u32,v:&mut Vram)->i32 {
+    v.token=23; v.size=size; 0
+}
 unsafe fn nv_rs_modeset_op(_: *mut c_void, p:*mut c_void) {
     let p = unsafe { &mut *p.cast::<Free>() };
     event(p.handle);
-    p.status = STATUS.get();
+    assert_eq!(p.status, INITIAL_STATUS);
+    if STATUS.get() != INITIAL_STATUS {
+        p.status = if FAIL_HANDLE.get() == p.handle {0x40} else {STATUS.get()};
+    }
 }
 fn kms_rm_alloc_sized(_:u32,_:u32,_:u32,class:u32,p:*mut c_void,n:u32)->u32 {
     let p = unsafe { &mut *p.cast::<RmAlloc>() };
@@ -112,13 +136,13 @@ fn nv_rs_modeset_vram_bar1_info(_:u32,_:u64,_:u64,_:&mut u64)->i32 { -19 }
 fn nv_rs_modeset_gsp_register_mem(_:u32,_:u32,_:u32,_:u32,_:u32,_:u64,_:u64,_:u32,_:u32)->u32 { 0 }
 fn nv_rs_modeset_gsp_alloc_ctxdma(_:u32,_:u32,_:u32,_:u32,_:u32,_:u32,_:u32,_:u64,_:u64)->u32 { 0 }
 fn kms_display_bind_ctxdma(_:&Display,_:u32)->bool { BIND_OK.get() }
-fn nv_rs_modeset_vram_free(_:u32,_:u64) { panic!() }
+fn nv_rs_modeset_vram_free(gpu:u32,token:u64) { assert_eq!((gpu,token),(7,23));event(23) }
 struct Entry { memory: Memory }
 """ + free + packet + function(ops, "kms_rm_free") + "\n" +
-                 "\n".join(function(src, name) for name in ("attach_ctxdma","register_scanout","alloc_rm")) +
+                 "\n".join(function(src, name) for name in ("next_handle","attach_ctxdma","register_scanout","alloc_rm","alloc_vram","release_scanout")) +
                  "\nimpl Entry {\n" + function(src, "release_gpu", "    ") + "\n}\n" + r"""
 fn main() {
-    let mut d = Display { gpu_id:7,h_client:1,caps:Caps{generic_page_kind:6,window_channel_class:0xc57e} };
+    let mut d = Display { identity:(1,2),rm_disp_ready:true,gpu_id:7,h_client:1,caps:Caps{generic_page_kind:6,window_channel_class:0xc57e} };
     let memory = alloc_rm(&d, 65536, 0, 0).unwrap().unwrap();
     assert!(memory.vram_resolved && memory.vram_offset == 0 && memory.bar1_phys == BAR.get());
     Entry{memory}.release_gpu(&d);
@@ -135,13 +159,46 @@ fn main() {
     assert_eq!(memory.rm_ctxdma_handle,0);
     Entry{memory}.release_gpu(&d);
     assert_eq!(events(), [0xa0004,0x90004]);
-    for status in [0,0x57,0x40] {
+    for status in [0,0x57,0x40,INITIAL_STATUS] {
         STATUS.set(status);
-        kms_rm_free(1,2,3);
-        assert_eq!(events(), if status==0x40 {vec![3,status]} else {vec![3]});
+        let ok = kms_rm_free(1,2,3);
+        assert_eq!(ok, status == 0 || status == 0x57);
+        assert_eq!(events(), if ok {vec![3]} else {vec![3,status]});
     }
+    STATUS.set(0);
+    d.caps.window_channel_class=0xc57e;
+    for bind in [true,false] {
+        BIND_OK.set(bind);
+        for failed in [0xa0004,0x90004,0] {
+            FAIL_HANDLE.set(failed);
+            let result=alloc_vram(&d,65536,0,0);
+            if bind { Entry{memory:result.unwrap().unwrap()}.release_gpu(&d); }
+            else { assert!(result.is_err()); }
+            assert_eq!(RETIRED.take(),Some(failed==0));
+            assert_eq!(events().into_iter().filter(|&x|x!=0x40).collect::<Vec<_>>(),[0xa0004,0x90004]);
+        }
+    }
+    // C9 direct scanout survives an unbound context, but retains the backing if FREE failed.
+    d.caps.window_channel_class=0xca7e;
+    FAIL_HANDLE.set(0xa0004);
+    let memory=alloc_vram(&d,65536,0,0).unwrap().unwrap();
+    assert_eq!(memory.rm_ctxdma_handle,0);
+    Entry{memory}.release_gpu(&d);
+    assert_eq!(RETIRED.take(),Some(false));
+    events();
+    // Allocation of the retention record must precede publication to RM.
+    TRACK.set(false);
+    assert!(alloc_vram(&d,65536,0,0).is_err());
+    assert_eq!(events(),[23]);
+    // A normal 0x40 framebuffer has no kernel token to release or retain.
+    BIND_OK.set(true);
+    FAIL_HANDLE.set(0x90004);
+    Entry{memory:alloc_rm(&d,65536,0,0).unwrap().unwrap()}.release_gpu(&d);
+    assert_eq!(RETIRED.take(),None);
+    NEXT.set(0x1_0004);
+    assert_eq!(next_handle(&d),Some(0x1_0005));
 }
-""")
+""", "modeset_vram_free_and_rollback")
 
 
 @unittest.skipUnless(MODESET_SOURCE.exists(), "legacy C dynamic BAR1 fixture, see SD-99")

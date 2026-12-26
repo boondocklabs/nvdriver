@@ -5316,6 +5316,28 @@ class NativeIoctlLocks(unittest.TestCase):
 
 
 class PageableFaultLocks(unittest.TestCase):
+    def test_gate_covers_ioctl_and_release_but_never_sleeps_in_mmap(self):
+        directory = ROOT / "kernel-open/nvidia"
+        uvm = dict(rust_functions(without_comments((directory / "uvm_device_native.rs").read_text())))
+        rm = dict(rust_functions(without_comments((directory / "rmapi_file.rs").read_text())))
+        for operations in (uvm, rm):
+            release = operations["release"]
+            self.assertRegex(release, r"^\s*#\[cfg\((?:nv_rs_unified|any\(nv_rs_unified, nv_rs_edu_gate\))\)\]")
+            self.assertIn("let _entry = crate::entry_gate::enter_release();", release)
+        ioctl = uvm["ioctl"]
+        self.assertLess(ioctl.index("crate::entry_gate::enter()"), ioctl.index("with_ioctl_locks("))
+        self.assertNotIn("entry_gate::", uvm["mmap"])
+        self.assertIn("entry_gate::try_enter()", (directory / "rmapi_file.rs").read_text())
+
+    def test_replay_worker_drops_rm_before_the_system_memory_push(self):
+        source = without_comments((ROOT / "kernel-open/nvidia/uvm_workers.rs").read_text())
+        worker = dict(rust_functions(source))["poll_faults"]
+        service = worker.index("uvm_r620::poll_without_rm_lock(uvm.as_ref())")
+        self.assertLess(worker.index("drop(rmapi)"), service)
+        self.assertNotIn("RmapiGuard::", worker[worker.index("drop(rmapi)"):service])
+        self.assertLess(service, worker.index("resolve_pageable_faults()"))
+
+
     def test_worker_resolves_unlocked_then_revalidates(self):
         source = (ROOT / "kernel-open/nvidia/uvm_hmm.rs").read_text()
         work = source.split("pub(crate) fn run(self)", 1)[1].split("struct Pending", 1)[0]

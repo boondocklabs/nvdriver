@@ -447,6 +447,221 @@ fn root(fd: i32, handle: &mut u32, status: &mut u32) -> i32 {
     }
 }
 
+/// Exercise the driver's actual file operations in the EDU guest. These
+/// assertions are independent of the recorded RMAPI reply count.
+mod gate {
+    use super::*;
+    use std::{
+        fs::{self, OpenOptions},
+        io::{self, Read, Write},
+        os::fd::AsRawFd,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    const PARAM: &str = "/sys/module/nv_rs_edu_test/parameters/entry_gate_closed";
+    const TIMEOUT: Duration = Duration::from_secs(10);
+    const TICK: Duration = Duration::from_millis(5);
+    const SIGUSR1: c_int = 10;
+    const SIGKILL: c_int = 9;
+    const WNOHANG: c_int = 1;
+    const EINTR: c_int = 4;
+    const EAGAIN: c_int = 11;
+
+    unsafe extern "C" {
+        fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> usize;
+        fn siginterrupt(sig: c_int, interrupt: c_int) -> c_int;
+        fn kill(pid: c_int, sig: c_int) -> c_int;
+    }
+
+    extern "C" fn interrupt(_: c_int) {}
+
+    fn set(closed: bool) -> io::Result<()> {
+        OpenOptions::new()
+            .write(true)
+            .open(PARAM)?
+            .write_all(if closed { b"1\n" } else { b"0\n" })
+    }
+
+    fn version(fd: i32) -> i32 {
+        let mut v = Version::default();
+        v.text[..10].copy_from_slice(b"580.178.04");
+        unsafe { ioctl_value(fd, 0xd2, &mut v) }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Call {
+        GpuOpen,
+        Release,
+        Interrupt,
+        Ioctl,
+    }
+
+    fn child(call: Call, fd: i32, mut report: io::PipeWriter) -> bool {
+        // The guest is single threaded at fork. Use a distinct open file
+        // description for release, so its last close runs in this process.
+        unsafe {
+            let own = match call {
+                Call::Release => open(NODE.as_ptr(), O_RDWR | O_CLOEXEC),
+                Call::Interrupt => {
+                    if signal(SIGUSR1, interrupt) == usize::MAX || siginterrupt(SIGUSR1, 1) != 0 {
+                        return false;
+                    }
+                    fd
+                }
+                _ => fd,
+            };
+            if own < 0 || report.write_all(b"R").is_err() {
+                return false;
+            }
+            let passed = match call {
+                Call::GpuOpen => {
+                    open(GPU_NODE.as_ptr(), O_RDWR | O_CLOEXEC) == -1 && errno() == EAGAIN
+                }
+                Call::Release => close(own) == 0,
+                Call::Interrupt => version(fd) == -1 && errno() == EINTR,
+                Call::Ioctl => version(fd) == 0,
+            };
+            // Report before any close at exit can itself sleep in release.
+            if report.write_all(b"D").is_err() || !passed {
+                return false;
+            }
+            !matches!(call, Call::Ioctl) || (1..4000).all(|_| version(fd) == 0)
+        }
+    }
+
+    struct Workers(Vec<(i32, io::PipeReader)>);
+
+    impl Workers {
+        fn start(&mut self, call: Call, fd: i32) -> io::Result<i32> {
+            let (reader, writer) = io::pipe()?;
+            let pid = unsafe { fork() };
+            if pid < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if pid == 0 {
+                unsafe { _exit(i32::from(!child(call, fd, writer))) }
+            }
+            self.0.push((pid, reader));
+            drop(writer);
+            let reader = &self.0.last().unwrap().1;
+
+            let ready = |timeout| {
+                let mut p = PollFd {
+                    fd: reader.as_raw_fd(),
+                    events: POLLIN,
+                    revents: 0,
+                };
+                unsafe { poll(&mut p, 1, timeout) }
+            };
+            let mut marker = [0];
+            if ready(TIMEOUT.as_millis() as i32) != 1
+                || (&*reader).read_exact(&mut marker).is_err()
+                || marker != *b"R"
+            {
+                return Err(io::Error::other(format!(
+                    "{call:?} worker did not reach call"
+                )));
+            }
+            if matches!(call, Call::GpuOpen) {
+                return Ok(pid);
+            }
+
+            let deadline = Instant::now() + TIMEOUT;
+            let path = format!("/proc/{pid}/stat");
+            while Instant::now() < deadline {
+                let stat = fs::read_to_string(&path)?;
+                if ready(0) != 0 {
+                    return Err(io::Error::other(format!(
+                        "{call:?} returned through closed gate"
+                    )));
+                }
+                if matches!(
+                    stat.rsplit_once(") ")
+                        .and_then(|(_, rest)| rest.as_bytes().first()),
+                    Some(b'S' | b'D')
+                ) {
+                    return Ok(pid);
+                }
+                thread::sleep(TICK);
+            }
+            Err(io::Error::other(format!("{call:?} worker did not sleep")))
+        }
+
+        fn finish(&mut self, interrupt: bool) -> io::Result<()> {
+            let deadline = Instant::now() + TIMEOUT;
+            while let Some(&(pid, _)) = self.0.last() {
+                let mut status = 0;
+                match unsafe { waitpid(pid, &mut status, WNOHANG) } {
+                    -1 => return Err(io::Error::last_os_error()),
+                    0 if Instant::now() >= deadline => {
+                        return Err(io::Error::other("gate worker timed out"));
+                    }
+                    0 => {
+                        if interrupt {
+                            unsafe { kill(pid, SIGUSR1) };
+                        }
+                        thread::sleep(TICK);
+                    }
+                    _ => {
+                        self.0.pop();
+                        if status != 0 {
+                            return Err(io::Error::other(format!("gate worker failed ({status})")));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for Workers {
+        fn drop(&mut self) {
+            // Reopen first on every failure. An exiting process can wait in
+            // release uninterruptibly, even after receiving SIGKILL.
+            if set(false).is_err() {
+                eprintln!("NV_RS_VM_RMAPI_FAIL could not reopen entry gate");
+            }
+            for &(pid, _) in &self.0 {
+                unsafe { kill(pid, SIGKILL) };
+            }
+            while !self.0.is_empty() {
+                let before = self.0.len();
+                let _ = self.finish(false);
+                if before == self.0.len() {
+                    break;
+                }
+            }
+        }
+    }
+
+    pub(super) fn check() -> io::Result<()> {
+        let ctl = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(NODE.to_str().unwrap())?;
+        let fd = ctl.as_raw_fd();
+        let mut workers = Workers(Vec::new());
+        set(true)?;
+        workers.start(Call::GpuOpen, fd)?;
+        workers.finish(false)?;
+        workers.start(Call::Interrupt, fd)?;
+        workers.finish(true)?;
+        workers.start(Call::Release, fd)?;
+        for _ in 0..8 {
+            workers.start(Call::Ioctl, fd)?;
+        }
+        set(false)?;
+        for _ in 0..200 {
+            set(true)?;
+            set(false)?;
+        }
+        workers.finish(false)?;
+        println!("NV_RS_VM_ENTRY_GATE_PASS");
+        Ok(())
+    }
+}
+
 fn main() {
     std::process::exit(run());
 }
@@ -483,6 +698,10 @@ fn run() -> i32 {
     };
     #[cfg(not(target_arch = "x86_64"))]
     let virt_mode = 0;
+    if let Err(err) = gate::check() {
+        eprintln!("NV_RS_VM_RMAPI_FAIL entry gate: {err}");
+        return 1;
+    }
     let mut checks = 0;
     macro_rules! check {
         ($passed:expr) => {{

@@ -137,6 +137,7 @@ pub(crate) struct Display {
     pub(super) dp: super::dp::Cache,
     pub(super) dp_mask: core::sync::atomic::AtomicU32,
     aux: [kernel::types::Opaque<bindings::mutex>; 32],
+    pub(super) identity: (u32, u64),
 }
 
 #[repr(C)]
@@ -175,6 +176,13 @@ const _: () = {
     assert!(offset_of!(GpuCaps, os_device_ptr) == 80);
 };
 
+unsafe extern "Rust" {
+    safe fn nv_rs_modeset_client_identity(gpu: u32, client: u32) -> (u32, u64);
+    fn nv_rs_modeset_retry_scanout(gpu: u32);
+    fn nv_rs_modeset_park_dma(client: u32, identity: (u32, u64), owner: *mut c_void);
+    fn nv_rs_modeset_release_client(gpu: u32, client: u32, identity: (u32, u64));
+}
+
 unsafe extern "C" {
     #[cfg(not(nv_rs_modeset_unified))]
     fn nv_rs_modeset_virtual_heads() -> u32;
@@ -189,7 +197,7 @@ unsafe extern "C" {
         size: u32,
     ) -> u32;
     fn kms_rm_alloc_sized(client: u32, parent: u32, handle: u32, class: u32, params: *mut c_void, size: u32) -> u32;
-    fn kms_rm_free(client: u32, parent: u32, handle: u32);
+    fn kms_rm_free(client: u32, parent: u32, handle: u32) -> bool;
     fn nv_rs_modeset_query_gpu_caps(gpu: u32, caps: *mut GpuCaps) -> i32;
     fn nv_rs_modeset_open_gpu(gpu: u32, stack: *mut c_void) -> i32;
     fn nv_rs_modeset_close_gpu(gpu: u32, stack: *mut c_void);
@@ -430,6 +438,7 @@ impl Display {
             return;
         }
 
+        self.identity = nv_rs_modeset_client_identity(gpu, client);
         if let Err(status) = register_hotplug(client) {
             unsafe {
                 bindings::_printk(
@@ -614,6 +623,9 @@ pub(crate) fn kms_display_open(display: &mut Display, gpu: u32) -> Result<(), ()
         display.caps.fallback(gpu);
     } else if unsafe { nv_rs_modeset_open_gpu(gpu, ptr::null_mut()) } == 0 {
         display.rm_open = true;
+        // SAFETY: OPEN_LOCK excludes another open/close on this GPU. Retry
+        // the old root before allocating any handles for this session.
+        unsafe { nv_rs_modeset_retry_scanout(gpu) };
         display.setup_display();
     } else {
         // A query can race removal. Never map BARs without the RM open.
@@ -670,9 +682,12 @@ pub(crate) fn kms_display_close(display: &mut Display) {
         unsafe { bindings::iounmap(display.bar) };
         display.bar = ptr::null_mut();
     }
-    if display.h_client != 0 {
-        unsafe { kms_rm_free(display.h_client, 0, display.h_client) };
-        display.h_client = 0;
+    let client = core::mem::take(&mut display.h_client);
+    // SAFETY: this is the last display reference. Only a confirmed root
+    // release proves the client cannot read through a failed child FREE.
+    let confirmed = client == 0 || unsafe { kms_rm_free(client, 0, client) };
+    if client != 0 && confirmed {
+        unsafe { nv_rs_modeset_release_client(display.gpu_id, client, display.identity) };
     }
     for buffer in core::iter::once(&mut display.core_pb)
         .chain(core::iter::once(&mut display.core_notifier))
@@ -683,7 +698,14 @@ pub(crate) fn kms_display_close(display: &mut Display) {
         }))
     {
         if !buffer.owner.is_null() {
-            unsafe { nv_rs_modeset_dma_free(buffer) };
+            if confirmed {
+                unsafe { nv_rs_modeset_dma_free(buffer) };
+            } else {
+                let owner = core::mem::replace(&mut buffer.owner, ptr::null_mut());
+                // SAFETY: transfer the sole DMA owner to the core. It outlives
+                // the modeset module and waits for a confirmed GPU stop.
+                unsafe { nv_rs_modeset_park_dma(client, display.identity, owner) };
+            }
         }
     }
     if display.rm_open {

@@ -88,6 +88,24 @@ impl Pb<'_> {
     }
 }
 
+/// A port can outlive the borrow used to publish it. Unlike a `Pb`, the
+/// snapshot cannot access memory until its owner proves the mapping is live.
+pub(crate) struct PublishedPb {
+    cpu: *mut u32,
+    bytes: u32,
+}
+
+impl PublishedPb {
+    pub(crate) const NONE: Self = Self { cpu: ptr::null_mut(), bytes: 0 };
+
+    /// # Safety
+    /// The channel must keep the mapping live for this borrow. The UVM
+    /// producer mutex excludes port retirement and page release.
+    pub(crate) unsafe fn borrow(&self) -> Pb<'_> {
+        Pb { cpu: self.cpu, bytes: self.bytes, owner: core::marker::PhantomData }
+    }
+}
+
 /// One kernel copy-engine channel owned by `Ga10xGpu`. Valid all-zero (nothing allocated,
 /// nothing live in GSP-RM).
 pub(crate) struct KernelCeChannel {
@@ -153,6 +171,12 @@ impl KernelCeChannel {
             cpu: self.pb_cpu,
             bytes: self.pb_bytes,
         }
+    }
+
+    /// Snapshot the mapping for the port. Publication and retirement are
+    /// serialized by the UVM producer mutex.
+    pub(crate) fn published_pb(&self) -> PublishedPb {
+        PublishedPb { cpu: self.pb_cpu, bytes: self.pb_bytes }
     }
 
     /// Volatile 32-bit write into the channel buffer at 4-byte-aligned offset `off` with

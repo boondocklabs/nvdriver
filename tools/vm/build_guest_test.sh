@@ -83,6 +83,7 @@ cp "$ROOT/kernel-open/nvidia/rom_acpi_adapter.h" "$ROOT/kernel-open/nvidia/rom_a
 cp "$ROOT/tests/vm/uvm_guest_native.rs" "$OUT/"
 mkdir -p "$OUT/uvm_page_native"
 cp "$ROOT/kernel-open/nvidia/page_ref.rs" "$ROOT/kernel-open/nvidia/page_layout.rs" "$OUT/uvm_page_native/"
+cp "$ROOT/src/nvidia/kernel/entry_gate.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/modeset_dma.rs" "$ROOT/kernel-open/nvidia-modeset/nv_rs_kms_abi.h" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/p2p_native.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/gpu_bridge.h" "$ROOT/kernel-open/nvidia/system_memory_bridge.h" "$ROOT/tests/vm/gpu_close_fault_native.rs" "$OUT/"
@@ -284,6 +285,7 @@ RUSTFLAGS_rom_acpi_native.o += --check-cfg='cfg(nv_rs_rom_fw_host, CONFIG_ACPI)'
 RUSTFLAGS_rom_fw_native.o += --cfg nv_rs_rom_fw_vm_fixture --check-cfg='cfg(nv_rs_rom_fw_vm_fixture, nv_rs_rom_fw_host)' \
     --check-cfg='cfg(CONFIG_X86, CONFIG_HAS_DMA, CONFIG_DMA_NEED_SYNC, CONFIG_DMA_API_DEBUG)'
 # Keep adapters that share typed Rust state in the same crate as the EDU module.
+RUSTFLAGS_edu_module_native.o += --cfg nv_rs_edu_gate --check-cfg='cfg(nv_rs_edu_gate)'
 RUSTFLAGS_edu_module_native.o += $(RUSTFLAGS_hwmon_native.o)
 RUSTFLAGS_edu_module_native.o += $(RUSTFLAGS_pci_adapter_native.o)
 RUSTFLAGS_edu_module_native.o += $(RUSTFLAGS_gsp_native.o)

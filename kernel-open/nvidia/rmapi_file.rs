@@ -193,7 +193,7 @@ unsafe fn attach_gpu(minor: u32, lock: NodeLock, external: bool) -> Result<u32, 
 }
 
 unsafe extern "C" fn open_gpu(inode: *mut b::inode, file: *mut b::file) -> i32 {
-    #[cfg(nv_rs_unified)]
+    #[cfg(any(nv_rs_unified, nv_rs_edu_gate))]
     let _entry = {
         // SAFETY: the VFS retains the inode through open. Only the per-GPU
         // misc path runs under misc_mtx and must return without sleeping.
@@ -310,7 +310,7 @@ unsafe fn take_mapping(owner: u64) -> Option<FileMapping> {
 }
 
 unsafe extern "C" fn release(_: *mut b::inode, file: *mut b::file) -> i32 {
-    #[cfg(nv_rs_unified)]
+    #[cfg(any(nv_rs_unified, nv_rs_edu_gate))]
     let _entry = crate::entry_gate::enter_release();
     unsafe { super::rmapi_platform_mmap::release_file(file) };
     #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]

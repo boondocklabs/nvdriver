@@ -4,6 +4,9 @@
 
 // Use the same module paths as the native driver. These adapters share
 // typed PCI leases, runtime locks, registry parameters, and RMAPI state.
+#[cfg(nv_rs_edu_gate)]
+#[path = "entry_gate.rs"]
+mod entry_gate;
 #[path = "hwmon_native.rs"]
 mod hwmon_native;
 #[path = "pci_adapter_native.rs"]
@@ -72,6 +75,68 @@ pub unsafe extern "Rust" fn edu_release_capability(token: u64) {
     unsafe { rmapi_proc_native::release_capability(token) };
     #[cfg(not(CONFIG_PROC_FS))]
     let _ = token;
+}
+
+// Only the EDU module exposes a gate control. Refuse writes from the module
+// loader, which parses parameters before the gate and its wait queues exist.
+#[cfg(nv_rs_edu_gate)]
+mod gate_control {
+    use super::{b, entry_gate, AtomicBool, KernelParam, Ordering, DRIVER};
+
+    pub(super) static READY: AtomicBool = AtomicBool::new(false);
+
+    // The gate uses the stable address solely as the owner key, never as a
+    // device to dereference. The EDU fixture has a single PCI driver.
+    fn owner() -> *mut b::device {
+        (&raw mut DRIVER).cast()
+    }
+
+    pub(super) fn stop() {
+        READY.store(false, Ordering::Release);
+        entry_gate::open(owner());
+    }
+
+    unsafe extern "C" fn set(value: *const kernel::ffi::c_char, _: *const b::kernel_param) -> i32 {
+        if !READY.load(Ordering::Acquire) {
+            return -(b::ENODEV as i32);
+        }
+        let mut closed = 0;
+        // SAFETY: Linux passes a terminated string to this parameter setter.
+        let err = unsafe { b::kstrtoint(value, 10, &mut closed) };
+        if err != 0 {
+            return err;
+        }
+        match closed {
+            0 => entry_gate::open(owner()),
+            1 => {
+                entry_gate::prepare();
+                if let Err(err) = entry_gate::close(owner()) {
+                    return err;
+                }
+            }
+            _ => return -(b::EINVAL as i32),
+        }
+        0
+    }
+
+    static OPS: b::kernel_param_ops = b::kernel_param_ops {
+        flags: 0,
+        set: Some(set),
+        get: None,
+        free: None,
+    };
+
+    #[used(compiler)]
+    #[link_section = "__param"]
+    static CLOSED: KernelParam = KernelParam::new(b::kernel_param {
+        name: c"entry_gate_closed".as_ptr().cast(),
+        mod_: &raw mut b::__this_module,
+        ops: &OPS,
+        perm: 0o200,
+        level: -1,
+        flags: 0,
+        __bindgen_anon_1: b::kernel_param__bindgen_ty_1 { arg: core::ptr::null_mut() },
+    });
 }
 
 static PASSED: AtomicBool = AtomicBool::new(false);
@@ -155,6 +220,9 @@ struct EduModule {
 impl kernel::Module for EduModule {
     fn init(_: &'static ThisModule) -> Result<Self> {
         unsafe {
+            // Initialize once, before publishing PCI or RM file operations.
+            #[cfg(nv_rs_edu_gate)]
+            entry_gate::init();
             nv_rs_gpu_owner_init_globals();
             kernel::error::to_result(nv_rs_event_workqueue_init())?;
             let mut module = Self {
@@ -180,6 +248,8 @@ impl kernel::Module for EduModule {
             module.drain_dma = true;
             kernel::error::to_result(vm_rmapi_start())?;
             module.rmapi_ready = true;
+            #[cfg(nv_rs_edu_gate)]
+            gate_control::READY.store(true, Ordering::Release);
             Ok(module)
         }
     }
@@ -189,6 +259,8 @@ impl Drop for EduModule {
     fn drop(&mut self) {
         unsafe {
             if self.rmapi_ready {
+                #[cfg(nv_rs_edu_gate)]
+                gate_control::stop();
                 vm_rmapi_stop();
             }
             if self.drain_dma {

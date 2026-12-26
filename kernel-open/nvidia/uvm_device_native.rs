@@ -704,7 +704,7 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
             return -(bindings::EINVAL as c_long);
         }
         let status = match migration_mm.as_deref() {
-            Some(mm) => populate_pageable(mm, work.request.base, work.request.length),
+            Some(mm) => populate_pageable(mm, work.request),
             None => status::INVALID_ADDRESS,
         };
         drop(migration_mm);
@@ -737,11 +737,20 @@ unsafe fn finish_ioctl(result: i32, user: *mut c_void, data: *mut c_void, size: 
     result as c_long
 }
 
-/// Populate ordinary pageable memory with no driver locks held. Until device-private
-/// migration is available, a GPU destination also uses CPU-backed memory.
+/// No driver locks are held while walking VMAs. A GPU request with pageable
+/// migration enabled validates its range here. Its first GPU fault performs
+/// placement, so a device-private page already on that GPU stays there.
 #[inline(never)]
-fn populate_pageable(mm: &MmWithUser, base: u64, length: u64) -> NvStatus {
+fn populate_pageable(
+    mm: &MmWithUser,
+    request: crate::nv_rs_core::uvm::va_space::PageableMigration,
+) -> NvStatus {
+    use crate::nv_rs_core::uvm::va_space::ProcessorId;
     use kernel::page::PAGE_SIZE;
+    let (base, length) = (request.base, request.length);
+    // SAFETY: This read-only parameter is initialized before opens are allowed.
+    let migration_enabled = cfg!(nv_rs_folio_pgmap) && unsafe { UVM_HMM_MIGRATION };
+    let to_cpu = !migration_enabled || request.destination == ProcessorId::Cpu;
     let (Ok(start), Some(end)) = (
         usize::try_from(base),
         base.checked_add(length)
@@ -754,14 +763,14 @@ fn populate_pageable(mm: &MmWithUser, base: u64, length: u64) -> NvStatus {
     }
     let guard = mm.mmap_read_lock();
     // Check coverage before faulting the first page. A later hole must have no side effects.
-    for populate in [false, true] {
+    for validate in [false, true] {
         let mut addr = start;
         while addr < end {
             let Some(vma) = guard.vma_lookup(addr) else {
                 return status::INVALID_ADDRESS;
             };
             let stop = end.min(vma.end());
-            if populate {
+            if validate {
                 let flags = vma.flags();
                 // SAFETY: The mmap guard stabilizes the VMA and its backing file.
                 let file = unsafe { (*vma.as_ptr()).vm_file };
@@ -775,15 +784,41 @@ fn populate_pageable(mm: &MmWithUser, base: u64, length: u64) -> NvStatus {
                 if !unsafe { (*vma.as_ptr()).vm_userfaultfd_ctx.ctx }.is_null() {
                     return status::INVALID_ADDRESS;
                 }
-                let result = populate_vma(vma, addr, stop);
-                if result != status::OK {
-                    return result;
+                if to_cpu {
+                    let result = populate_vma(vma, addr, stop);
+                    if result != status::OK {
+                        return result;
+                    }
                 }
             }
             addr = stop;
         }
     }
     status::OK
+}
+
+/// UVM's errno_to_nv_status for remote page faults and GUP failures.
+fn migration_error(errno: u32) -> NvStatus {
+    use kernel::bindings as b;
+    match errno {
+        b::EINVAL | b::E2BIG => status::INVALID_ARGUMENT,
+        b::EACCES => status::INVALID_ACCESS_TYPE,
+        b::EADDRINUSE | b::EADDRNOTAVAIL => status::UVM_ADDRESS_IN_USE,
+        b::EFAULT => status::INVALID_ADDRESS,
+        b::EOVERFLOW => status::OUT_OF_RANGE,
+        b::EAGAIN | b::EBUSY | b::EINTR => status::BUSY_RETRY,
+        b::ENXIO | b::ENODEV => NvStatus(0x4b), // MODULE_LOAD_FAILED
+        b::ENOMEM => status::NO_MEMORY,
+        b::EPERM => status::INSUFFICIENT_PERMISSIONS,
+        b::ESRCH => NvStatus(0x5e), // PID_NOT_FOUND
+        b::ETIMEDOUT => crate::nv_rs_core::rmapi::status::TIMEOUT,
+        b::EEXIST => status::IN_USE,
+        b::ENOSYS | b::EOPNOTSUPP => status::NOT_SUPPORTED,
+        b::ENOENT => NvStatus(0x53), // NO_VALID_PATH
+        b::EIO => NvStatus(0x60), // RC_ERROR
+        b::ENODATA => status::OBJECT_NOT_FOUND,
+        _ => crate::nv_rs_core::rmapi::status::GENERIC,
+    }
 }
 
 #[inline(never)]
@@ -842,13 +877,7 @@ fn populate_vma(vma: &kernel::mm::virt::VmaRef, start: usize, end: usize) -> NvS
             )
         };
         if got < 0 {
-            return match -got as u32 {
-                b::ENOMEM => status::NO_MEMORY,
-                b::EACCES => status::INVALID_ACCESS_TYPE,
-                b::EAGAIN | b::EBUSY | b::EINTR => status::BUSY_RETRY,
-                b::EINVAL | b::E2BIG => status::INVALID_ARGUMENT,
-                _ => status::INVALID_ADDRESS,
-            };
+            return migration_error(got.unsigned_abs() as u32);
         }
         if got > 0 {
             // SAFETY: Release exactly the initialized prefix, including short batches.

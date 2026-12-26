@@ -23,7 +23,7 @@ static mut pm_suspend_target_state: i32 = 1;
 struct State {
     disabled: bool, on_battery: bool, unused: bool, inactive: bool,
     lost: bool, stopped: bool, suspended: bool, save_error: bool,
-    teardown_error: bool, detached: bool, gate: bool,
+    teardown_error: bool, detached: bool, gate: bool, gate_busy: bool,
     saves: u32, teardowns: u32, resumes: u32,
 }
 thread_local! {static STATE: RefCell<State> = RefCell::new(State::default());}
@@ -37,6 +37,7 @@ mod bindings {
 mod entry_gate {
     use super::*;
     pub fn close(_: *mut bindings::device) -> Result<(), i32> {
+        if state(|s| s.gate_busy) { return Err(EBUSY); }
         state(|s| {assert!(!s.gate); s.gate = true;});
         Ok(())
     }
@@ -122,6 +123,12 @@ fn exercise(before: impl FnOnce(&mut State), after: impl FnOnce(&mut State),
 }
 
 fn main() {
+    state(|s| s.gate_busy = true);
+    assert_eq!(suspend_system(ptr::dangling_mut(), STANDBY), EBUSY);
+    state(|s| {
+        assert!(!s.gate);
+        assert_eq!((s.saves, s.teardowns, s.resumes), (0, 0, 0));
+    });
     let unchanged = |_: &mut State| {};
     let ordinary = (0, 1, 1, 0);
     let kept = (1, 0, 0, 0);

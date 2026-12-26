@@ -26,6 +26,7 @@ use nv_rs_core::uvm::managed::InvalidateMembar;
 use nv_rs_core::uvm::mmu_v3;
 
 unsafe extern "C" {
+    #[cfg(not(nv_rs_unified))]
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
     fn nv_rs_pci_context_wc_flush();
     fn nv_rs_ga10x_bar0_fill32(pci: *mut c_void, offset: u64, value: u32, count: u32) -> i32;
@@ -344,6 +345,7 @@ impl PtWindow {
     }
 
     /// Contiguous 64-bit non-tearing PTE writes starting at `fb` with a single trailing WC flush.
+    #[cfg(not(test))]
     pub fn wr64_batch(&self, fb: u64, vals: &[u64]) -> bool {
         if vals.is_empty() {
             return true;
@@ -368,6 +370,7 @@ impl PtWindow {
     }
 
     /// Contiguous 64-bit non-tearing PTE clears starting at `fb` with a single trailing WC flush.
+    #[cfg(not(test))]
     pub fn zero64_batch(&self, fb: u64, count: u32) -> bool {
         if count == 0 {
             return true;
@@ -390,6 +393,7 @@ impl PtWindow {
 
     /// One 8-byte entry at FB address `fb`, through the same BAR1 window as [`Self::wr64`]. `None`: `fb` is
     /// unaligned or outside the area, or the read failed. A failed read is not a zero entry.
+    #[cfg(not(test))]
     pub fn rd64(&self, fb: u64) -> Option<u64> {
         let rel = self.check_range(fb, 1)?;
         let mut v = 0u64;
@@ -405,13 +409,34 @@ impl PtWindow {
     }
 }
 
+// The host fixture runs loss injection on a separate thread. BAR reads
+// remain available while the DMA lease is revoked.
+#[cfg(test)]
+pub(crate) static TEST_DMA_REVOKED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 /// The GPU behind `pci` is removed or its DMA was revoked (lost during a suspend, AER); null counts as removed.
 ///
 /// # Safety
 /// `pci` is null or a live PCI adapter handle.
 pub(crate) unsafe fn pci_gone(pci: *mut c_void) -> bool {
-    // SAFETY: the caller's contract; both accept null
+    #[cfg(test)]
+    if TEST_DMA_REVOKED.load(core::sync::atomic::Ordering::Acquire) {
+        return true;
+    }
+    #[cfg(nv_rs_unified)]
+    // SAFETY: The caller keeps the lease alive. Null is unavailable.
+    unsafe { crate::pci_adapter_native::dma_unavailable(pci) }
+    #[cfg(not(nv_rs_unified))]
+    // SAFETY: The standalone adapter accepts null for both queries.
     unsafe { nv_rs_pci_is_removed(pci) || crate::pci::nv_rs_pci_is_suspend_dma_revoked(pci) }
+}
+
+/// A revoked DMA lease can still read its registers. A removed one cannot.
+#[cfg(test)]
+pub(crate) unsafe fn fixture_removed(pci: *mut c_void) -> bool {
+    // SAFETY: Only the holder of a live DMA fixture lease calls this.
+    unsafe { nv_rs_pci_is_removed(pci) }
 }
 
 /// Immutable MMIO endpoint for a live PCI lease. The HMM notifier must not
@@ -2623,20 +2648,22 @@ impl Ga10xMem {
     /// Settles the tables [`Self::unsparsify_range`], [`Self::unmap4k_range_opt`] or [`Self::sparsify_range`]
     /// detached from `root`, after its caller flushed FB and invalidated the TLB (`invalidated`: both succeeded). Then
     /// every detached table of `root` is freed: the invalidation also drops any reference an earlier failed one left.
+    /// `root` 0, as for the invalidation, stands for every VA space.
     /// Otherwise the GPU may still hold their addresses, so they stay detached until a later call here that follows a
-    /// successful invalidation (a sparse reservation or free, an unmap, or any DMA map or unmap through
-    /// `sync_dma_vas`; a context-buffer unmap invalidates without an FB flush and does not call this), or until the VA
-    /// space is freed (`vas_release`).
+    /// successful invalidation (a sparse reservation or free, an unmap, also of a context buffer, or any DMA map or
+    /// unmap through `sync_dma_vas`), or until the VA space is freed (`vas_release`).
     #[inline(never)]
     pub fn retire_detached_tables(&mut self, root: u64, invalidated: bool) {
         if !invalidated {
             return;
         }
-        let Some(idx) = self.vas_pages.iter().position(|e| root != 0 && e.root == root) else {
-            return;
-        };
-        while let Some(page) = self.vas_pages.as_mut_slice()[idx].detached.pop() {
-            self.free(page, 0x1000);
+        for idx in 0..self.vas_pages.len() {
+            if root != 0 && self.vas_pages.as_slice()[idx].root != root {
+                continue;
+            }
+            while let Some(page) = self.vas_pages.as_mut_slice()[idx].detached.pop() {
+                self.free(page, 0x1000);
+            }
         }
     }
 

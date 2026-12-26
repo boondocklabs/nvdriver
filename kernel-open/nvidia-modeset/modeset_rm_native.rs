@@ -174,14 +174,14 @@ extern "C" fn kms_rm_control(
 }
 
 #[no_mangle]
-extern "C" fn kms_rm_free(root: u32, parent: u32, handle: u32) {
+extern "C" fn kms_rm_free(root: u32, parent: u32, handle: u32) -> bool {
     let mut packet = Free {
         op: FREE,
         reserved: 0,
         root,
         parent,
         handle,
-        status: 0,
+        status: INITIAL_STATUS,
     };
     unsafe { nv_rs_modeset_op(ptr::null_mut(), (&raw mut packet).cast()) };
     // NV_ERR_OBJECT_NOT_FOUND means the object has already gone away.
@@ -192,7 +192,9 @@ extern "C" fn kms_rm_free(root: u32, parent: u32, handle: u32) {
             kernel::pr_warn!("RM free of {:#x} under {:#x} failed with {:#x}\n",
             handle, parent, packet.status);
         }
+        return false;
     }
+    true
 }
 
 #[no_mangle]

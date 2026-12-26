@@ -113,10 +113,10 @@ impl Holders {
     }
 }
 
-#[cfg(nv_rs_unified)]
+#[cfg(any(nv_rs_unified, nv_rs_edu_gate))]
 pub(crate) use linux::*;
 
-#[cfg(nv_rs_unified)]
+#[cfg(any(nv_rs_unified, nv_rs_edu_gate))]
 mod linux {
     use super::{Gate, Holders, Refusal};
     use crate::gpu_owner_native::WaitQueue;
@@ -298,5 +298,54 @@ mod tests {
         });
         assert!(gate.drained());
         assert!(owners.release(&gate, 1));
+    }
+
+    #[test]
+    fn repeated_drains_wake_once_and_block_new_entries_until_the_last_gpu_resumes() {
+        use std::sync::{atomic::AtomicUsize, Barrier};
+        use std::time::{Duration, Instant};
+
+        const READERS: usize = 4;
+        const ROUNDS: usize = 128;
+        let gate = Gate::new();
+        let mut owners = Holders::new();
+        let ready = Barrier::new(READERS + 1);
+        let wakeups = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..READERS {
+                scope.spawn(|| {
+                    for _ in 0..ROUNDS {
+                        assert!(gate.enter());
+                        ready.wait();
+                        ready.wait();
+                        assert!(!gate.enter());
+                        if gate.leave() {
+                            wakeups.fetch_add(1, Ordering::Release);
+                        }
+                        ready.wait();
+                    }
+                });
+            }
+            for _ in 0..ROUNDS {
+                ready.wait();
+                owners.prepare();
+                owners
+                    .close(&gate, 1, || {
+                        ready.wait();
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while !gate.drained() {
+                            assert!(Instant::now() < deadline);
+                            std::thread::yield_now();
+                        }
+                    })
+                    .unwrap();
+                owners.close(&gate, 2, || unreachable!()).unwrap();
+                assert!(!owners.release(&gate, 1));
+                assert!(!gate.enter());
+                assert!(owners.release(&gate, 2));
+                ready.wait();
+            }
+        });
+        assert_eq!(wakeups.load(Ordering::Acquire), ROUNDS);
     }
 }

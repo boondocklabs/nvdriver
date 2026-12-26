@@ -731,6 +731,19 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_clear_suspend_dma_revoked(raw: *mut c_
     was_revoked
 }
 
+/// Whether the device can no longer answer a queued GSP request.
+///
+/// # Safety
+/// The caller retains the PCI lease through both checks.
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn dma_unavailable(raw: *mut c_void) -> bool {
+    // SAFETY: The caller retains the lease. Neither check waits for the
+    // device access mutex or accesses the card's register windows.
+    unsafe { lease(raw) }.map_or(true, |pci| {
+        pci.removed() || pci.suspend_dma_revoked.load(Ordering::Acquire)
+    })
+}
+
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn nv_rs_pci_is_suspend_dma_revoked(raw: *mut c_void) -> bool {
     unsafe { lease(raw) }.is_ok_and(|pci| pci.suspend_dma_revoked.load(Ordering::Acquire))

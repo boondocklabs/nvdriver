@@ -24,3 +24,15 @@ def run_rust(program, *, cfg=(), runner=None):
             return runner(binary, cwd=tmp, capture_output=True, text=True, timeout=10).stdout
         return subprocess.run([binary], check=True, capture_output=True, text=True,
                               timeout=10).stdout
+
+
+def run_rust_case(program, case_name, *, cfg=()):
+    """Run a compiled native adapter probe with a case-specific timeout failure."""
+    from functools import partial
+    import sys
+    vm = str(Path(__file__).resolve().parents[1] / "vm")
+    if vm not in sys.path:
+        sys.path.insert(0, vm)
+    from cc_helper import run_probe
+
+    return run_rust(program, cfg=cfg, runner=partial(run_probe, case_name=case_name))

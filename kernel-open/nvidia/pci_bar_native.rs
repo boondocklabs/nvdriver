@@ -242,15 +242,23 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_write32_unless_suspend_revoked(
     offset: u64,
     value: u32,
 ) -> i32 {
-    errno((|| {
-        let pci = unsafe { lease(raw) }?;
-        let access = Access32::Write(value);
-        access.validate(offset)?;
-        let locked = pci.lock();
-        locked.alive()?;
-        if pci.suspend_dma_revoked.load(Ordering::Relaxed) { return Err(EIO) }
-        access.run(pci.bar0, offset)
-    })())
+    // SAFETY: The adapter caller holds the PCI lease.
+    errno(unsafe { write_bar0_unless_revoked(raw, offset, value) })
+}
+
+/// # Safety
+/// The caller retains the PCI lease while publishing the command.
+pub(crate) unsafe fn write_bar0_unless_revoked(raw: *mut c_void, offset: u64, value: u32) -> Status {
+    // SAFETY: The owner retains the PCI mapping until this call returns.
+    let pci = unsafe { lease(raw) }?;
+    let access = Access32::Write(value);
+    access.validate(offset)?;
+    let locked = pci.lock();
+    locked.alive()?;
+    if pci.suspend_dma_revoked.load(Ordering::Relaxed) {
+        return Err(EIO);
+    }
+    access.run(pci.bar0, offset)
 }
 
 #[unsafe(no_mangle)]

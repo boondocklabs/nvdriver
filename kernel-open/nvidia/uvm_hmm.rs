@@ -1582,6 +1582,9 @@ pub(super) mod device {
                 if let Some(map) = active_map(gpu) {
                     return Some(map);
                 }
+                // The old device may have finished a CPU migration since
+                // its teardown. Return its empty roots before sizing a new map.
+                reclaim_empty_roots(&rm, Some(gpu.id));
                 PageMap::pin(gpu, &rm).ok()?
             };
             // Register before allocating any VRAM. Both memremap_pages and
@@ -1639,6 +1642,9 @@ pub(super) mod device {
             }
             // Do not hold MAPS across a call into RM. A failed registry
             // allocation gives the new handle back under this same guard.
+            // A previous generation may have returned its last page since
+            // this map was registered. Reclaim before requesting more VRAM.
+            reclaim_empty_roots(&rm, Some(map.gpu.id));
             let mut allocation = Allocation::new(map.gpu.id, mm, &rm).ok()?;
             let linked = allocation.instance() == map.gpu && {
                 let mut maps = MAPS.lock();
@@ -1829,30 +1835,46 @@ pub(super) mod device {
             }
         }
 
-        /// Release unused handles under RM, including empty roots after a
-        /// failed placement. Keep retired roots until DMA stop. Drop the
-        /// registry's final PCI lease only in unlocked process context.
-        pub(crate) fn reclaim(exit: bool) {
-            {
-                let rm = RmapiGuard::lock();
-                loop {
-                    let next = MAPS.lock().iter_mut().find_map(|entry| {
-                        if entry.state == State::Retired {
-                            return None;
-                        }
-                        let roots = &mut entry.roots;
-                        let i = roots.iter().position(|r| {
-                            !r.draining && r.allocation.pages.free_handle().is_some()
-                        })?;
-                        let last = roots.len() - 1;
-                        roots.swap(i, last);
-                        roots.pop()
-                    });
-                    let Some(root) = next else { break };
-                    // No reservations can race removal under RM.
-                    let _ = root.allocation.try_free(&rm);
-                }
+        /// Return empty RM handles without holding MAPS across the free.
+        /// The allocation path requests only this GPU's stopped devices.
+        /// The worker additionally reclaims empty roots from active maps.
+        /// Retired devices remain pinned until DMA stop has been confirmed.
+        fn reclaim_empty_roots(rm: &RmapiGuard, stopped_gpu: Option<u32>) {
+            let mut released = false;
+            loop {
+                let next = MAPS.lock().iter_mut().find_map(|entry| {
+                    if entry.state == State::Retired
+                        || stopped_gpu.is_some_and(|gpu| {
+                            entry.state != State::Stopped || entry.map.gpu.id != gpu
+                        })
+                    {
+                        return None;
+                    }
+                    let roots = &mut entry.roots;
+                    let i = roots.iter().position(|r| {
+                        !r.draining && r.allocation.pages.free_handle().is_some()
+                    })?;
+                    let last = roots.len() - 1;
+                    roots.swap(i, last);
+                    roots.pop()
+                });
+                let Some(root) = next else { break };
+                // RM excludes new reservations. The allocation retains the
+                // generation of the original GPU, even after hot removal.
+                let _ = root.allocation.try_free(rm);
+                released = true;
             }
+            if released && stopped_gpu.is_some() {
+                // Dropping the last pgmap may block on Linux callbacks. Let
+                // the worker do it with neither RM nor UVM held.
+                super::super::super::workers::schedule_deferred_drain();
+            }
+        }
+
+        /// Release handles under RM, and the registry's last PCI lease
+        /// in unlocked process context.
+        pub(crate) fn reclaim(exit: bool) {
+            reclaim_empty_roots(&RmapiGuard::lock(), None);
             loop {
                 let removed = {
                     let mut maps = MAPS.lock();

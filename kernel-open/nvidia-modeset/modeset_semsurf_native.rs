@@ -25,7 +25,7 @@ const SUBDEVICE: u32 = 0x00080002;
 type Callback = unsafe extern "C" fn(*mut c_void);
 
 unsafe extern "C" {
-    fn kms_rm_free(client: u32, parent: u32, handle: u32);
+    fn kms_rm_free(client: u32, parent: u32, handle: u32) -> bool;
     fn kms_rm_dup(
         client: u32,
         parent: u32,

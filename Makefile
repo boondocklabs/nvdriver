@@ -122,6 +122,8 @@ check:
 	cd $(ROOT) && python3 -m unittest discover -s tests/offline -p test_modeset_remove_native.py
 	cd $(ROOT) && python3 tests/vm/test_modeset_vblank_period.py
 	cd $(ROOT) && python3 tests/vm/test_modeset_dp_dsc.py
+	cd $(ROOT) && python3 tests/vm/test_modeset_unload_retained_backing.py
+	cd $(ROOT) && python3 -m unittest discover -s tests/offline -p test_modeset_disp_instmem_restore.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_boot_displays.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_connector_names.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_idle_base_channel.py
@@ -294,6 +296,7 @@ test-host-adapters:
 	cd $(ROOT) && sh tools/test_file_cleanup.sh
 	cd $(ROOT) && sh tools/test_native_compute.sh
 	cd $(ROOT) && src/nvidia/kernel/run-host-fixtures.sh
+	cd $(ROOT) && sh tools/test_entry_gate.sh
 	cd $(ROOT) && tools/test_dma_bridge.sh
 	cd $(ROOT) && tools/test_system_memory_bridge.sh
 	cd $(ROOT) && sh tools/test_rom_capture_bridge.sh

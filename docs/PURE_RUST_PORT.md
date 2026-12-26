@@ -43,7 +43,8 @@ its upstream commit becomes an ancestor.
 | `21aa5184..b7d6d642` | `27b00c23` | Pascal RI InfoROM, GV100 retired pages and clock records, GSP engine and RC queries, sparse unmap, BAR1 placement, ACR unload retention, nested control capture, matched desktop modules and HMM teardown. SD-269 tracks unconfirmed invalidation. |
 | `b7d6d642..4144b11c` | `e4942aff` | H4 placement, Ampere copy engine selection, VBIOS boost and ECC, PCIe counters, legacy VRAM checks, GV100 power and fan controls. SD-114 tracks incomplete eviction. |
 | `4144b11c..5487da0e` | `b4f206da` | Turing migration push, external sysmem L2 eviction, interruptible UVM lock escalation, mapping release and per-owner deferred flushes. See SD-92 for retry behavior. |
-| `5487da0e..db197c32` | through `db197c32` | 620 UVM layouts, GSP sleep self-test, suspend-to-idle policy, GP100 cold POST, GV100 fan handoff and voltage invalidation, Maxwell thermal limits, DisplayPort audio and Fedora packaging. |
+| `5487da0e..db197c32` | `163e73c1` | 620 UVM layouts, GSP sleep self-test, suspend-to-idle policy, GP100 cold POST, GV100 fan handoff and voltage invalidation, Maxwell thermal limits, DisplayPort audio and Fedora packaging. |
+| `db197c32..0b73bf0a` | through `0b73bf0a` | Per-tree managed unmaps, CPU migration and HMM root retirement, R620 replay, UVM channel serialization, system sleep admission, lost GSP sessions, scanout retention, per-context MMU faults and GV100 power. See SD-39, SD-73 and SD-172 through SD-175. |
 
 Build the main module and UVM bridge together with `make uvm-bridge TARGET_STOCK_ABI=620`
 for the 620 layouts. The default is 580. A versioned export passes a single

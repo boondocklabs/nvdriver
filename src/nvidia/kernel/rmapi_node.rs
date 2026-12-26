@@ -3230,6 +3230,10 @@ pub(crate) unsafe fn on_ga10x_dma_quiesced(gpu_id: u32) {
     #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
     // SAFETY: GA10x reported a confirmed stop while RM still owns the GPU.
     unsafe { crate::uvm_device_native::hmm_dma_quiesced(gpu_id) };
+    #[cfg(nv_rs_unified)]
+    // SAFETY: The session stopped and RM is held. No node reference can
+    // span this call as it may retire previously retained scanout memory.
+    unsafe { crate::modeset_dma::release_stopped(gpu_id) };
     unsafe {
         if let Some(node) = RMAPI_NODE_PTR.as_mut() {
             node.recover_mem_mapper_map_pins(
@@ -7104,7 +7108,7 @@ pub(crate) unsafe fn flush_gpu_tlb_completed(gpu_id: u32, pdb_phys: u64) -> bool
 /// `mmap_lock` and cannot acquire `nv_rs_rmapi_lock` blocking without AB-BA inversion.
 /// Returns `true` if the flush ran, or `false` if `nv_rs_rmapi_lock` was busy or the flush
 /// timed out ([`flush_gpu_tlb`]) (caller defers).
-#[cfg(not(nv_rs_edu_guest))]
+#[cfg(all(not(test), not(nv_rs_edu_guest)))]
 pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
     // SAFETY: The caller permits taking the node lock. A successful trylock guards the flush.
     unsafe {
@@ -10076,15 +10080,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         }
         #[cfg(not(nv_rs_edu_guest))]
         reconcile_gsp_clients(&mut *node, RETAINED_GSP_CLOSE_OWNER);
-        // Retire internal modeset VRAM objects bound to this GPU instance (already revoked
-        // and drained by `nv_rs_modeset_unregister_gpu` above) so surviving GEM objects cannot
-        // leak VRAM extents across removal + reprobe while deferred frees remain gated by
-        // GPU instance generation (#1525).
+        // Quarantined GSP clients can still reference scanout buffers.
+        // Keep their extents reserved until DMA has actually stopped.
         #[cfg(not(nv_rs_edu_guest))]
-        (&mut *node)
-            .classes
-            .memory
-            .remove_client_gpu(&mut KernelOs, MODESET_VRAM_CLIENT, gpu_id);
+        if !crate::ga10x::dma_quarantined(gpu_id) {
+            (&mut *node)
+                .classes
+                .memory
+                .remove_client_gpu(&mut KernelOs, MODESET_VRAM_CLIENT, gpu_id);
+        }
         // and the client-heap chunks lent to its kernel-side area (#2489)
         #[cfg(not(nv_rs_edu_guest))]
         spill_return_all(&mut *node, gpu_id);
@@ -12195,6 +12199,25 @@ pub(crate) unsafe fn modeset_bar1_unmap(gpu_id: u32, cookie: u64) {
         return;
     }
     bar1_dynamic_unmap(gpu_id, cookie);
+}
+
+/// A pending root free belongs to this GPU incarnation and this particular
+/// modeset device object. The numeric client and device handles can be reused.
+///
+/// # Safety
+/// Hold the RM node lock through the check and the subsequent free.
+#[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
+pub(crate) unsafe fn modeset_identity(gpu: u32, client: u32) -> Option<(u32, u64)> {
+    // DEVICE in modeset_display_session_native.rs.
+    const DEVICE: u32 = 0x0008_0001;
+    // SAFETY: The caller serializes node access during the lookup.
+    let node = unsafe { live_rmapi_node_ref() }?;
+    if node.server.client_owner(client) != Some(nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER)
+        || node.classes.find(client, DEVICE)?.gpu_id != gpu
+    {
+        return None;
+    }
+    Some((node.gpus.instance_gen(gpu)?, node.server.resource_instance_id(client, DEVICE)?))
 }
 
 /// Looks up the `gpu_id` associated with an RM object `(client, handle)` under `nv_rs_rmapi_lock`.

@@ -57,6 +57,7 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 | `pin_user_pages(..., vmas)` → without `vmas` | declaration in `mm.h` (**6.5**), as stock's `NV_PIN_USER_PAGES_HAS_ARGS_VMAS` | `rmapi_node.c` (via `NV_RS_PIN_USER_PAGES_HAS_VMAS` from `kernel-open/compat_probes.mk`) |
 | `migrate_device_range()` | declaration in `linux/migrate.h` | `nv_rs_migrate_device_range` in `kernel-open/compat_probes.mk` gates the typed UVM fault path |
 | `dev_pagemap_ops.folio_free` and `zone_device_page_init(page, pgmap, order)` | both declarations in `linux/memremap.h` | `nv_rs_folio_pgmap` enables device-private placement. Without these bindings the Rust driver keeps the system-memory path. |
+| Pageable migration to CPU | Rust `MmWithUser` and a validated VMA | `uvm_device_native.rs` faults pages through the target mm without passing a legacy VMA array. |
 | Device page to GPU lookup | Registered PFN range and RM instance generation | `uvm_hmm.rs` resolves a driver-owned ticket without accessing the kernel's `page->pgmap` layout. |
 | `MAX_ORDER` → `MAX_PAGE_ORDER` | `#if defined(MAX_PAGE_ORDER)` (**6.8**) | `rmapi_node.c`; `rom_fw_native.rs` uses the Rust `MAX_PAGE_ORDER` binding |
 | `dma_resv_reserve_shared` / `dma_resv_add_{shared,excl}_fence` → `dma_resv_reserve_fences` / `dma_resv_add_fence` | declarations in `dma-resv.h` (**5.19**; Ubuntu 5.15 backported `dma_resv_reserve_fences` independently) | `nvidia-drm/nvidia_rs_drm.c` (via `NV_RS_HAVE_DMA_RESV_RESERVE_FENCES` / `NV_RS_HAVE_DMA_RESV_ADD_FENCE` from `kernel-open/compat_probes.mk`) |

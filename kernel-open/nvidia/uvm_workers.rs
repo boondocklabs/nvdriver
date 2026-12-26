@@ -114,8 +114,8 @@ unsafe extern "C" fn poll_faults(_: *mut bindings::work_struct) {
     if POLLING.load(Ordering::Acquire) == 0 {
         return;
     }
-    // RMAPI may stop this worker while holding its lock. Neither lock can be
-    // acquired in blocking mode here, and RMAPI always precedes UVM.
+    // Legacy rings and BAR0-window USERD writes need RM followed by UVM.
+    // Neither lock may stall this worker during teardown.
     for _ in 0..16 {
         if POLLING.load(Ordering::Acquire) == 0 {
             break;
@@ -146,6 +146,21 @@ unsafe extern "C" fn poll_faults(_: *mut bindings::work_struct) {
         let Some((fault, recovery)) = recovered else { break };
         if recovery.retry { break; }
         fault.log(recovery);
+    }
+    // A replay push can wait seconds for its tracking semaphore. System
+    // USERD has a published push port, so do not hold RM across that wait.
+    // A contended UVM lock still permits cancel-only servicing.
+    #[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
+    if POLLING.load(Ordering::Acquire) & POLL_R620 != 0 {
+        let raw = {
+            let uvm = UvmGuard::try_lock();
+            crate::uvm_r620::poll_without_rm_lock(uvm.as_ref())
+        };
+        if raw != 0 {
+            kernel::pr_info!(
+                "nvidia_rs: UVM replayable fault batch serviced: raw={raw} mapped=0 replays=0\n"
+            );
+        }
     }
     #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
     if crate::uvm_node::pageable_faults_enabled() && POLLING.load(Ordering::Acquire) & POLL_R620 != 0 {
@@ -221,6 +236,9 @@ fn queue_fault_poll() {
 /// # Safety
 /// Called once during module initialization, before any use of the work items.
 pub(super) unsafe fn init() {
+    #[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
+    // SAFETY: Exactly once before this worker and the PCI driver are published.
+    unsafe { crate::uvm_r620::init() };
     unsafe {
         #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range, nv_rs_folio_pgmap))]
         super::hmm::device::pagemap::init();
