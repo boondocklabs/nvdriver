@@ -107,12 +107,15 @@ fn engine_reset<S: Io>(io: &mut S, hold: bool) -> Result<(), NvStatus> {
 pub fn detach<S: pmu_fbq::Io>(io: &mut S, transport: &mut Transport) -> Result<bool, NvStatus> {
     transport.detach_pending = true;
     let mut request = detach_request();
-    let status = transport.execute_on(io, Queue::High, &mut request)?;
+    let outcome = transport.execute_with_scratch_outcome(io, Queue::High, &mut request, 0, None);
+    let status = outcome.status?;
     if status == pmu_fbq::TIMEOUT {
         // The teardown releases the request that is still waiting.
         io.read32(transport.command_head(Queue::High))?;
     }
-    if status != NvStatus::OK {
+    // Stock divergence SD-240: the posted request also begins with zero
+    // status and wait bytes, so only a full clean reply can establish success.
+    if status != NvStatus::OK || !outcome.has_clean_caller_reply() {
         return Ok(false);
     }
     if request[DETACH_WAIT_OFFSET] == 0 {

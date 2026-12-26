@@ -149,10 +149,10 @@ fn quad(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
 }
 fn put(bytes: &mut [u8], offset: usize, value: u32) {
-    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u32(bytes, offset, value);
 }
 fn put_quad(bytes: &mut [u8], offset: usize, value: u64) {
-    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u64(bytes, offset, value);
 }
 
 /// The fields of `NV_MEMORY_ALLOCATION_PARAMS` the constructors read or write. The other
@@ -600,6 +600,23 @@ pub struct Extent {
 }
 
 pub(crate) fn heapsort_by_key<T, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K) {
+    heapsort_with(items, key, |items, a, b| items.swap(a, b));
+}
+
+/// [`heapsort_by_key`] for items of 65 to 128 bytes. LLVM makes a call of `memmove` of `swap` for them, which the kernel
+/// object must not have, and moves inline what does not come straight from the other item.
+pub(crate) fn heapsort_large_by_key<T: Copy, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K) {
+    use core::hint::black_box;
+    heapsort_with(items, key, |items, a, b| {
+        (items[a], items[b]) = (black_box(items[b]), black_box(items[a]));
+    });
+}
+
+fn heapsort_with<T, K: Ord>(
+    items: &mut [T],
+    key: impl Fn(&T) -> K,
+    swap: impl Fn(&mut [T], usize, usize),
+) {
     let n = items.len();
     let sift_down = |a: &mut [T], mut root: usize, end: usize| loop {
         let left = root * 2 + 1;
@@ -617,7 +634,7 @@ pub(crate) fn heapsort_by_key<T, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K)
         if largest == root {
             break;
         }
-        a.swap(root, largest);
+        swap(a, root, largest);
         root = largest;
     };
     let mut start = n / 2;
@@ -628,7 +645,7 @@ pub(crate) fn heapsort_by_key<T, K: Ord>(items: &mut [T], key: impl Fn(&T) -> K)
     let mut end = n;
     while end > 1 {
         end -= 1;
-        items.swap(0, end);
+        swap(items, 0, end);
         sift_down(items, 0, end);
     }
 }
@@ -647,6 +664,227 @@ fn span_hidden(hide: Option<u32>, seq: u32) -> bool {
 
 fn sort_extents_by_base(extents: &mut [Extent]) {
     heapsort_by_key(extents, |extent| extent.base);
+}
+
+/// Most monotone lanes [`sort_extents_for_merge`] deals its input into before it leaves the sort to the heapsort. The
+/// lanes (16 bytes each) are zeroed with stores the compiler keeps inline: past 128 bytes it calls `memset`, which the
+/// kernel object must not.
+const SORT_LANES: usize = 6;
+
+/// One lane of [`sort_extents_for_merge`]: the extents dealt to it so far keep their order and are monotone in `base`.
+#[derive(Clone, Copy)]
+struct SortLane {
+    /// Base of the last extent dealt to it.
+    last: u64,
+    len: u32,
+    /// 0 while it holds one extent, then 1 (non-decreasing) or -1 (non-increasing).
+    dir: i8,
+}
+
+impl SortLane {
+    const EMPTY: Self = Self {
+        last: 0,
+        len: 0,
+        dir: 0,
+    };
+}
+
+/// Deals the extent at `base` to the first of `lanes[..*used]` it keeps monotone, or to a new lane: its index, or
+/// `None` when all [`SORT_LANES`] are taken and none fits.
+#[inline(always)]
+fn deal_extent(lanes: &mut [SortLane; SORT_LANES], used: &mut usize, base: u64) -> Option<usize> {
+    for (i, lane) in lanes[..*used].iter_mut().enumerate() {
+        let fits = match lane.dir {
+            0 => true,
+            1 => base >= lane.last,
+            _ => base <= lane.last,
+        };
+        if fits {
+            if lane.dir == 0 {
+                lane.dir = if base >= lane.last { 1 } else { -1 };
+            }
+            lane.last = base;
+            lane.len += 1;
+            return Some(i);
+        }
+    }
+    if *used == SORT_LANES {
+        return None;
+    }
+    lanes[*used] = SortLane {
+        last: base,
+        len: 1,
+        dir: 0,
+    };
+    *used += 1;
+    Some(*used - 1)
+}
+
+/// Most natural runs [`sort_extents_for_merge`] merges as they come; more go through the lanes.
+const FEW_RUNS: usize = 8;
+
+/// Reverses the falling natural runs of `extents` in place, so all of them ascend, and returns how many there are.
+/// Past [`FEW_RUNS`] it puts back what it reversed and returns `FEW_RUNS + 1`.
+fn rise_extent_runs(extents: &mut [Extent]) -> usize {
+    let n = extents.len();
+    let (mut fall_start, mut fall_end) = ([0usize; FEW_RUNS], [0usize; FEW_RUNS]);
+    let mut falls = 0usize;
+    let mut runs = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        if runs == FEW_RUNS {
+            for k in 0..falls {
+                extents[fall_start[k]..fall_end[k]].reverse();
+            }
+            return FEW_RUNS + 1;
+        }
+        let start = i;
+        i += 1;
+        if i < n && extents[i].base < extents[i - 1].base {
+            while i < n && extents[i].base < extents[i - 1].base {
+                i += 1;
+            }
+            extents[start..i].reverse();
+            fall_start[falls] = start;
+            fall_end[falls] = i;
+            falls += 1;
+        } else {
+            while i < n && extents[i].base >= extents[i - 1].base {
+                i += 1;
+            }
+        }
+        runs += 1;
+    }
+    runs
+}
+
+/// Sorts `extents` by `base` for [`merge_sorted_extents`], whose result does not depend on the order of extents with
+/// the same base (any sort gives it the same extents). The extents of a VA space come from per-space index chains
+/// newest first, so each allocator direction gives one monotone sequence: bottom-up allocations fall, top-down ones
+/// (sparse reservations) rise. Up to [`FEW_RUNS`] natural runs (one index after another) are reversed in place where
+/// they fall and merged pairwise through `buf`. When the two directions interleave in one chain a run ends every few
+/// extents, and a natural merge sort costs O(n log n); the extents are then dealt, in order, into at most
+/// [`SORT_LANES`] monotone lanes laid out one after another in `buf`, the falling ones are reversed and the lanes are
+/// merged pairwise. Either is O(n) for the fixed bounds. [`sort_extents_by_base`]'s heapsort is O(n log n) on every
+/// input, and running it on each allocation of an address space made every allocation cost O(n log n) in the live
+/// ones. It still runs when the extents need more lanes or `buf` cannot grow to `extents.len()`, with the same merged
+/// result. Returns how many merge passes it made (none when one run, or the heapsort, sorted the extents).
+#[inline(never)]
+fn sort_extents_for_merge<A: RmAlloc>(
+    extents: &mut [Extent],
+    buf: &mut DynVec<Extent, A>,
+) -> usize {
+    let n = extents.len();
+    let runs = rise_extent_runs(extents);
+    if runs <= 1 {
+        return 0;
+    }
+    let mut lanes = [SortLane::EMPTY; SORT_LANES];
+    let mut used = 0usize;
+    if runs > FEW_RUNS {
+        if n > u32::MAX as usize {
+            sort_extents_by_base(extents);
+            return 0;
+        }
+        for ext in extents.iter() {
+            if deal_extent(&mut lanes, &mut used, ext.base).is_none() {
+                sort_extents_by_base(extents);
+                return 0;
+            }
+        }
+    }
+    if !buf.reserve_total(n) {
+        sort_extents_by_base(extents);
+        return 0;
+    }
+    while buf.len() < n {
+        if !buf.try_push(Extent { base: 0, last: 0 }) {
+            sort_extents_by_base(extents);
+            return 0;
+        }
+    }
+    let buf = &mut buf.as_mut_slice()[..n];
+    // where the ascending runs are: in `extents`, or one per lane in `buf`
+    let mut in_extents = used == 0;
+    if !in_extents {
+        // Each lane's place in `buf`; dealing again from no lanes (a new lane is written whole) deals every extent to
+        // the same lane.
+        let mut next = [0usize; SORT_LANES];
+        let mut at = 0usize;
+        for i in 0..used {
+            next[i] = at;
+            at += lanes[i].len as usize;
+        }
+        used = 0;
+        for ext in extents.iter() {
+            let Some(i) = deal_extent(&mut lanes, &mut used, ext.base) else {
+                return 0; // not reached: the first deal fitted every extent
+            };
+            buf[next[i]] = *ext;
+            next[i] += 1;
+        }
+        for i in 0..used {
+            let start = next[i] - lanes[i].len as usize;
+            if lanes[i].dir < 0 {
+                buf[start..next[i]].reverse();
+            }
+        }
+    }
+    let mut passes = 0usize;
+    loop {
+        passes += 1;
+        let runs = if in_extents {
+            merge_extent_runs(extents, buf)
+        } else {
+            merge_extent_runs(buf, extents)
+        };
+        in_extents = !in_extents;
+        if runs <= 1 {
+            break;
+        }
+    }
+    if !in_extents {
+        // Per-element copy so LLVM does not emit memcpy (same as the video-cache fill).
+        for k in 0..n {
+            extents[k] = core::hint::black_box(buf[k]);
+        }
+    }
+    passes
+}
+
+/// One pass of [`sort_extents_for_merge`]: merges each pair of adjacent ascending runs of `src` into `dst` (same
+/// length) and returns how many runs `dst` holds.
+fn merge_extent_runs(src: &[Extent], dst: &mut [Extent]) -> usize {
+    let n = src.len();
+    let mut runs = 0usize;
+    let mut a = 0usize;
+    while a < n {
+        let mut mid = a + 1;
+        while mid < n && src[mid].base >= src[mid - 1].base {
+            mid += 1;
+        }
+        let mut end = mid;
+        if end < n {
+            end += 1;
+            while end < n && src[end].base >= src[end - 1].base {
+                end += 1;
+            }
+        }
+        let (mut x, mut y) = (a, mid);
+        for out in &mut dst[a..end] {
+            // One loop with the choice in it (no tail copies) so LLVM does not emit memcpy.
+            if y >= end || (x < mid && src[x].base <= src[y].base) {
+                *out = src[x];
+                x += 1;
+            } else {
+                *out = src[y];
+                y += 1;
+            }
+        }
+        runs += 1;
+        a = end;
+    }
+    runs
 }
 
 /// In-place O(N) merge of adjacent, overlapping, or duplicate sorted `Extent`s.
@@ -719,6 +957,156 @@ impl<A: RmAlloc> VirtCacheSlot<A> {
             extents: DynVec::new(),
         }
     }
+}
+
+/// Number of [`SpaceUnionSlot`]s: the address spaces allocated in at the same time.
+const SPACE_UNION_SLOTS: usize = 8;
+
+/// The address space whose occupied extents a [`SpaceUnionSlot`] holds: with `with_objects`, what
+/// [`Table::virtual_alloc_reserved_indexed_for_geom`] collects for it without the reserved ranges it is given, the
+/// objects and reserving mappings [`Table::collect_matching_virtual_extents_indexed`] takes; with `with_dma_maps`, the
+/// DMA maps of the space (`gpu::GpuClasses` reports them through [`Table::space_unions_on_dma_map`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SpaceQuery {
+    gpu: u32,
+    explicit_new: bool,
+    space_pdb: u64,
+    space_id: u64,
+    with_objects: bool,
+    with_dma_maps: bool,
+}
+
+impl SpaceQuery {
+    const NONE: Self = Self {
+        gpu: 0,
+        explicit_new: false,
+        space_pdb: 0,
+        space_id: 0,
+        with_objects: false,
+        with_dma_maps: false,
+    };
+
+    /// Whether quarantined ranges count (they belong to a hardware root, which an explicit space without one has
+    /// not).
+    fn takes_quarantined(self) -> bool {
+        !(self.explicit_new && self.space_pdb == 0)
+    }
+
+    /// Whether [`Table::collect_matching_virtual_extents_indexed`] takes an object or reserving mapping stamped `st`:
+    /// the union of the index chains it walks for this query and of the conditions it puts on each. The tests check
+    /// every cached answer against a fresh collection.
+    fn takes_stamp(self, st: VirtRootStamp) -> bool {
+        if !(self.with_objects && st.stamped && st.valid && st.gpu == self.gpu) {
+            return false;
+        }
+        let (pdb, sid) = (self.space_pdb, self.space_id);
+        if self.explicit_new && pdb == 0 {
+            sid != 0 && st.space_id == sid
+        } else if pdb != 0 && sid != 0 {
+            st.space_id == sid || (st.space_id == 0 && st.space_pdb == pdb)
+        } else if pdb != 0 {
+            st.space_pdb == pdb
+        } else {
+            (!st.explicit_new && st.space_pdb == 0)
+                || (sid != 0 && st.space_id == sid && (st.explicit_new || st.space_pdb != 0))
+        }
+    }
+}
+
+/// The occupied extents of one [`SpaceQuery`], sorted and merged, kept up to date as objects, reserving mappings and
+/// DMA maps of the space come and go, so an allocation in a space with thousands of them need not collect, sort and
+/// merge them all again. `aliased` once two of them overlapped: a removal then cannot tell what else still covers its
+/// range, and the slot goes invalid until the next allocation collects again.
+struct SpaceUnionSlot<A: RmAlloc = DefaultAlloc> {
+    query: SpaceQuery,
+    valid: bool,
+    aliased: bool,
+    len: usize,
+    tick: u64,
+    extents: DynVec<Extent, A>,
+}
+
+impl<A: RmAlloc> SpaceUnionSlot<A> {
+    const fn new() -> Self {
+        Self {
+            query: SpaceQuery::NONE,
+            valid: false,
+            aliased: false,
+            len: 0,
+            tick: 0,
+            extents: DynVec::new(),
+        }
+    }
+}
+
+/// The occupied range of a virtual object as [`Table::collect_matching_virtual_extents_indexed`] takes it, and
+/// whether it is a quarantined one (taken only by some spaces, [`SpaceQuery::takes_quarantined`]).
+fn virt_object_extent(backing: &Backing) -> Option<(Extent, bool)> {
+    match *backing {
+        Backing::Virtual {
+            range: Some(ext), ..
+        } => Some((ext, false)),
+        Backing::QuarantinedVirtual { range, .. } => Some((range, true)),
+        _ => None,
+    }
+}
+
+/// Whether one of `merged` (sorted, disjoint) meets `[base, last]`.
+fn extents_meet(merged: &[Extent], base: u64, last: u64) -> bool {
+    let i = merged.partition_point(|e| e.last < base);
+    merged.get(i).is_some_and(|e| e.base <= last)
+}
+
+/// Whether two of the extents, sorted by base, overlap.
+fn sorted_extents_alias(extents: &[Extent]) -> bool {
+    let mut max_last = 0u64;
+    for (i, ext) in extents.iter().enumerate() {
+        if i > 0 && ext.base <= max_last {
+            return true;
+        }
+        if i == 0 || ext.last > max_last {
+            max_last = ext.last;
+        }
+    }
+    false
+}
+
+/// Keeps `merged`, the occupied extents of `query` sorted and merged (`aliased`: two of them overlapped before the
+/// merge), in the least recently used of `slots`, at `tick`. Nothing is kept when the slot cannot grow.
+fn space_union_fill<A: RmAlloc>(
+    slots: &mut [SpaceUnionSlot<A>],
+    tick: u64,
+    query: SpaceQuery,
+    aliased: bool,
+    merged: &[Extent],
+) {
+    let mut victim = 0usize;
+    let mut best_tick = u64::MAX;
+    for (i, slot) in slots.iter().enumerate() {
+        if !slot.valid {
+            victim = i;
+            break;
+        }
+        if slot.tick < best_tick {
+            best_tick = slot.tick;
+            victim = i;
+        }
+    }
+    let Some(slot) = slots.get_mut(victim) else {
+        return;
+    };
+    slot.valid = false;
+    slot.extents.clear();
+    for &ext in merged {
+        if !slot.extents.try_push(ext) {
+            return;
+        }
+    }
+    slot.query = query;
+    slot.len = merged.len();
+    slot.aliased = aliased;
+    slot.tick = tick;
+    slot.valid = true;
 }
 
 /// Inserts `ext` into the sorted, maximally-merged `cache[..*len]`.
@@ -920,6 +1308,21 @@ fn collect_backing_extent_or_scatter<A: RmAlloc>(
         }
     }
     Ok(())
+}
+
+/// Calls `f` for each 28-bit PFN in `lists`, in order. A PFN that came earlier is left out.
+fn for_each_unique_pfn(lists: &[&[u32]], mut f: impl FnMut(u32)) {
+    const PFN_MASK: u32 = 0x0fff_ffff;
+    for (list_idx, list) in lists.iter().enumerate() {
+        for (elem_idx, &raw_pfn) in list.iter().enumerate() {
+            let pfn = raw_pfn & PFN_MASK;
+            let earlier_lists = lists[..list_idx].iter().copied().flatten();
+            let mut earlier = earlier_lists.chain(&list[..elem_idx]);
+            if !earlier.any(|&prev| prev & PFN_MASK == pfn) {
+                f(pfn);
+            }
+        }
+    }
 }
 
 fn push_scatter_chain_extents<A: RmAlloc>(
@@ -1373,12 +1776,95 @@ struct ScrubSpan {
     pinned: bool,
 }
 
+impl ScrubSpan {
+    fn extent(&self) -> Extent {
+        Extent {
+            base: self.base,
+            last: self.last,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum SpanSelect {
     All,
     Parked,
     /// `None`: the channel was not sampled, so no span has been reached.
     Unreached(Option<u32>),
+}
+
+/// Every pending span of `gpu`, as extents sorted by base and merged. A burst of frees leaves thousands of spans with
+/// few gaps between them, and each placement has to keep clear of all of them.
+struct ScrubUnion<A: RmAlloc = DefaultAlloc> {
+    gpu: u32,
+    valid: bool,
+    /// Two spans overlap (a free parked over its own queued pieces): the list cannot tell what a span that goes away
+    /// leaves, so it goes invalid then.
+    aliased: bool,
+    len: usize,
+    extents: DynVec<Extent, A>,
+}
+
+impl<A: RmAlloc> ScrubUnion<A> {
+    const fn new() -> Self {
+        Self {
+            gpu: 0,
+            valid: false,
+            aliased: false,
+            len: 0,
+            extents: DynVec::new(),
+        }
+    }
+
+    fn as_slice(&self) -> &[Extent] {
+        &self.extents.as_slice()[..self.len]
+    }
+
+    fn insert(&mut self, gpu: u32, ext: Extent) {
+        if self.gpu == gpu {
+            video_cache_insert_extent(
+                &mut self.extents,
+                &mut self.len,
+                &mut self.valid,
+                &mut self.aliased,
+                ext,
+            );
+        }
+    }
+
+    /// Takes out `ext`, a whole span. That can move every extent behind it, so thousands of spans that end at once would
+    /// cost far more than a new list: they may move `moves` extents together, and past that the list goes invalid.
+    fn remove(&mut self, gpu: u32, ext: Extent, moves: &mut usize) {
+        if self.gpu != gpu {
+            return;
+        }
+        if *moves < self.len {
+            self.valid = false;
+            return;
+        }
+        *moves -= self.len;
+        video_cache_remove_extent(
+            &mut self.extents,
+            &mut self.len,
+            &mut self.valid,
+            self.aliased,
+            ext,
+        );
+    }
+}
+
+/// Appends the extents of those `spans` that `takes` accepts to `into`.
+fn push_span_extents<A: RmAlloc>(
+    spans: &Slab<ScrubSpan, 0, A>,
+    takes: impl Fn(&ScrubSpan) -> bool,
+    into: &mut DynVec<Extent, A>,
+) -> Result<(), NvStatus> {
+    for span in spans.iter().flatten() {
+        if takes(span) && !into.try_push(span.extent()) {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+    }
+    Ok(())
 }
 
 fn span_needs_zero(span: &ScrubSpan, gpu: u32, which: SpanSelect) -> bool {
@@ -1420,6 +1906,7 @@ pub fn video(
         None,
         false,
         PageGeometry::V2_DEFAULT,
+        0,
     );
     if result.is_ok() {
         params.write(block);
@@ -1470,6 +1957,7 @@ pub fn video_sorted_for_geom(
         None,
         turing_plus,
         geom,
+        0,
     );
     if result.is_ok() {
         params.write(block);
@@ -1490,7 +1978,7 @@ pub fn gtt_request(
         return Err(status::NO_MEMORY);
     }
     let grant =
-        video_request::<DefaultAlloc>(&mut params, region, None, None, None, turing_plus, geom)?;
+        video_request::<DefaultAlloc>(&mut params, region, None, None, None, turing_plus, geom, 0)?;
     // The spilled pages are mapped GPU-uncached: GPU_CACHEABLE (attr2 3:2) answers NO.
     params.attr2 = params.attr2 & !(3 << 2) | 2 << 2;
     params.write(block);
@@ -1518,6 +2006,83 @@ impl Params {
     }
 }
 
+/// Largest user VRAM allocation that is kept inside the static BAR1 identity window when one
+/// is smaller than the heap (see [`Table::set_bar1_mappable_end`]): CUDA context buffers, channel
+/// USERDs and other RAM objects it CPU-maps through `RM_MAP_MEMORY` are a few MiB; larger
+/// buffers are placed above the window first so they do not consume its limited VA.
+pub const BAR1_MAPPABLE_SMALL_MAX: u64 = 16 << 20;
+
+/// First/last fit of `bytes` (aligned to `align`) inside the inclusive `[first, last]`.
+fn place_contig(
+    first: u64,
+    last: u64,
+    bytes: u64,
+    align: u64,
+    reverse: bool,
+    sorted_used: Option<&[Extent]>,
+    used: Option<&dyn Fn(usize) -> Option<Extent>>,
+) -> Option<u64> {
+    if first > last {
+        return None;
+    }
+    if let Some(sorted) = sorted_used {
+        free_blocks_sorted(first, last, sorted, reverse, |low, high| {
+            if reverse {
+                let start = (high - low).checked_sub(bytes - 1)?.checked_add(low)? / align * align;
+                (start >= low).then_some(start)
+            } else {
+                let start = low.checked_add(align - 1)? / align * align;
+                let end = start.checked_add(bytes - 1)?;
+                (end <= high).then_some(start)
+            }
+        })
+    } else if let Some(used_fn) = used {
+        if reverse {
+            last_fit(first, last, bytes, align, used_fn)
+        } else {
+            first_fit(first, last, bytes, align, used_fn)
+        }
+    } else {
+        None
+    }
+}
+
+/// A single contiguous span for a NONCONTIGUOUS(1) request inside the inclusive `[first, last]`.
+fn place_single_span(
+    first: u64,
+    last: u64,
+    bytes: u64,
+    frame_page: u64,
+    reverse: bool,
+    sorted_used: Option<&[Extent]>,
+    used: Option<&dyn Fn(usize) -> Option<Extent>>,
+) -> Option<u64> {
+    if first > last {
+        return None;
+    }
+    if let Some(sorted) = sorted_used {
+        free_blocks_sorted(first, last, sorted, reverse, |low, high| {
+            let (start_min, span) = aligned_free_span(low, high, frame_page)?;
+            if span < bytes {
+                return None;
+            }
+            Some(if reverse {
+                start_min + (span - bytes)
+            } else {
+                start_min
+            })
+        })
+    } else if let Some(used_fn) = used {
+        if reverse {
+            last_fit(first, last, bytes, frame_page, used_fn)
+        } else {
+            first_fit(first, last, bytes, frame_page, used_fn)
+        }
+    } else {
+        None
+    }
+}
+
 fn video_request<A: RmAlloc>(
     params: &mut Params,
     region: &VideoRegion,
@@ -1526,6 +2091,7 @@ fn video_request<A: RmAlloc>(
     mut scatters: Option<&mut Slab<ScatterSegment, 0, A>>,
     turing_plus: bool,
     geom: PageGeometry,
+    mappable_end: u64,
 ) -> Result<Video, NvStatus> {
     validate(params)?;
     if params.location() != 0 || params.flags & FLAG_VIRTUAL != 0 {
@@ -1619,27 +2185,29 @@ fn video_request<A: RmAlloc>(
     let (first, last) = (first.max(region.base), last.min(region.last));
     let reverse = params.flags & FLAG_REVERSE != 0;
     let want_contig = req_physicality != 1;
+    // A static BAR1 identity window smaller than the heap splits the range: allocate small
+    // (CPU-mappable) objects in the low window first, and large ones above it first.
+    let split_window = mappable_end != 0
+        && !fixed
+        && params.flags & FLAG_USE_BEGIN_END == 0
+        && !reverse
+        && first < mappable_end
+        && mappable_end <= last;
+    let (win_last, upper_first) = if split_window {
+        (mappable_end - 1, mappable_end)
+    } else {
+        (last, first)
+    };
     let placed = if !want_contig || first > last {
         None
-    } else if let Some(sorted) = sorted_used {
-        free_blocks_sorted(first, last, sorted, reverse, |low, high| {
-            if reverse {
-                let start = (high - low).checked_sub(bytes - 1)?.checked_add(low)? / align * align;
-                (start >= low).then_some(start)
-            } else {
-                let start = low.checked_add(align - 1)? / align * align;
-                let end = start.checked_add(bytes - 1)?;
-                (end <= high).then_some(start)
-            }
-        })
-    } else if let Some(used_fn) = used {
-        if reverse {
-            last_fit(first, last, bytes, align, used_fn)
-        } else {
-            first_fit(first, last, bytes, align, used_fn)
-        }
+    } else if !split_window {
+        place_contig(first, last, bytes, align, reverse, sorted_used, used)
+    } else if bytes <= BAR1_MAPPABLE_SMALL_MAX {
+        place_contig(first, win_last, bytes, align, reverse, sorted_used, used)
+            .or_else(|| place_contig(first, last, bytes, align, reverse, sorted_used, used))
     } else {
-        None
+        place_contig(upper_first, last, bytes, align, reverse, sorted_used, used)
+            .or_else(|| place_contig(first, last, bytes, align, reverse, sorted_used, used))
     };
 
     let spill = sorted_used.is_none() && used.is_none();
@@ -1663,26 +2231,15 @@ fn video_request<A: RmAlloc>(
         // PMA's contiguous fast-path and allowing 1:1 BAR1 `RM_MAP_MEMORY` without dynamic
         // scatter remapping). Fall back to multi-segment scatter only if fragmented.
         let single_span = if !want_contig && first <= last {
-            if let Some(sorted) = sorted_used {
-                free_blocks_sorted(first, last, sorted, reverse, |low, high| {
-                    let (start_min, span) = aligned_free_span(low, high, frame_page)?;
-                    if span < bytes {
-                        return None;
-                    }
-                    Some(if reverse {
-                        start_min + (span - bytes)
-                    } else {
-                        start_min
-                    })
-                })
-            } else if let Some(used_fn) = used {
-                if reverse {
-                    last_fit(first, last, bytes, frame_page, used_fn)
-                } else {
-                    first_fit(first, last, bytes, frame_page, used_fn)
-                }
+            let place = |lo: u64, hi: u64| {
+                place_single_span(lo, hi, bytes, frame_page, reverse, sorted_used, used)
+            };
+            if !split_window {
+                place(first, last)
+            } else if bytes <= BAR1_MAPPABLE_SMALL_MAX {
+                place(first, win_last).or_else(|| place(first, last))
             } else {
-                None
+                place(upper_first, last).or_else(|| place(first, last))
             }
         } else {
             None
@@ -1719,7 +2276,7 @@ fn video_request<A: RmAlloc>(
             let mut tail_idx: Option<usize> = None;
             let mut next_slot_hint = 0usize;
             let mut alloc_err: Option<NvStatus> = None;
-            free_blocks_sorted(first, last, sorted, reverse, |low, high| -> Option<()> {
+            let mut take_free = |low: u64, high: u64| -> Option<()> {
                 let (start_min, span) = aligned_free_span(low, high, frame_page)?;
                 let take = span.min(remaining);
                 let seg_base = if reverse {
@@ -1764,7 +2321,19 @@ fn video_request<A: RmAlloc>(
                 logical_off += take;
                 remaining -= take;
                 (remaining == 0).then_some(())
-            });
+            };
+            // A large request takes the free space above the static BAR1 window before any
+            // inside it. The split is rounded up to the page, so the two walks together hold
+            // the same whole pages as one walk of the range.
+            let split = if split_window && bytes > BAR1_MAPPABLE_SMALL_MAX {
+                upper_first.next_multiple_of(frame_page)
+            } else {
+                first
+            };
+            let done = free_blocks_sorted(split, last, sorted, reverse, &mut take_free);
+            if done.is_none() && split > first {
+                free_blocks_sorted(first, split - 1, sorted, reverse, &mut take_free);
+            }
             if let Some(err) = alloc_err {
                 free_scatter_chain(scatters_ref, head_id);
                 return Err(err);
@@ -2323,21 +2892,69 @@ pub struct OsDescPin {
     pub status: u32,
     pub writable: bool,
     pub taken: bool,
+    /// Unique instance of the completed NVOS32 allocation, for failed copyout.
+    pub created_id: u64,
 }
 
 const _: () = {
     use core::mem::{offset_of, size_of};
-    assert!(size_of::<OsDescPin>() == 32);
+    assert!(size_of::<OsDescPin>() == 40);
     assert!(offset_of!(OsDescPin, address) == 0);
     assert!(offset_of!(OsDescPin, pages) == 8);
     assert!(offset_of!(OsDescPin, token) == 16);
     assert!(offset_of!(OsDescPin, status) == 24);
     assert!(offset_of!(OsDescPin, writable) == 28);
     assert!(offset_of!(OsDescPin, taken) == 29);
+    assert!(offset_of!(OsDescPin, created_id) == 32);
 };
+
+/// [`os_desc_prepin`] for a user ioctl: a request the dispatcher refuses (wrong node or
+/// size) never pins, as stock's `rm_ioctl` refuses it before `RmAllocOsDescriptor`.
+pub fn os_desc_prepin_ioctl(escape: u32, top: &[u8], control_node: bool) -> Option<OsDescriptor> {
+    match super::escape::route(escape, top.len(), control_node, 0) {
+        super::escape::Route::Fail(_) => None,
+        super::escape::Route::Accept { .. } => os_desc_prepin(escape, top),
+    }
+}
 
 /// Decodes the user range from the copied ioctl packet before the node mutex is acquired.
 pub fn os_desc_prepin(escape: u32, top: &[u8]) -> Option<OsDescriptor> {
+    // NVOS32 AllocOsDesc carries an application VA, not an OS page token.
+    // Only accept a complete virtual-address request for cached PCI memory.
+    if escape == super::escape::RM_VID_HEAP_CONTROL {
+        if top.len() != 0xb8 || word(top, 8) != 27 || word(top, 0x50) != 0 {
+            return None;
+        }
+        let attr = word(top, 0x34);
+        let attr2 = word(top, 0x38);
+        let address = quad(top, 0x40);
+        let limit = quad(top, 0x48);
+        if address == 0
+            || address & (PAGE_4K - 1) != 0
+            || limit == 0
+            || (attr >> 25) & 3 != 1
+            || !matches!(attr >> 29, 1 | 5)
+            || (attr >> 27) & 3 == 2
+        {
+            return None;
+        }
+        let pages = 1 + limit / PAGE_4K;
+        address.checked_add(pages.checked_mul(PAGE_4K)?)?;
+        // Pin for writing unless both CPU and GPU access are read-only.
+        let protection = (attr2 >> 22) & 3;
+        if protection == 1 {
+            return None;
+        }
+        return Some(OsDescriptor {
+            address,
+            pages,
+            writable: protection & 1 == 0,
+            gpu_cacheable: (attr2 >> 2) & 3 == 1,
+            unprotected: (attr2 >> 25) & 3 == 2,
+            pages_accepted: true,
+            empty: false,
+        });
+    }
     if escape != super::escape::RM_ALLOC_MEMORY
         || top.len() < 40
         || word(top, 12) != CLASS_OS_DESCRIPTOR
@@ -2393,6 +3010,11 @@ pub const CAP_MINOR_MIG_MONITOR: u32 = 2;
 /// The operating-system side of memory objects: the functions of the open kernel interface
 /// layer the original calls on these paths, plus the two hardware operations of this slice.
 pub trait OsMemory {
+    /// The effective uid of the calling process (`os_get_euid`), [`crate::rmapi::server::NO_EUID`] when not known.
+    fn current_euid(&self) -> u32 {
+        crate::rmapi::server::NO_EUID
+    }
+
     /// Physical CE migration cannot transfer ownership of bounce buffers.
     fn gtt_coherent(&self, _gpu: u32, _pages: OsToken) -> bool {
         false
@@ -2501,6 +3123,11 @@ pub trait OsMemory {
     /// sees it (`os_find_ns_pid`: `pid_vnr`), or 0 when that namespace cannot see it.
     fn caller_ns_pid(&self, pid: u32) -> u32 {
         pid
+    }
+    /// The calling task is in the init PID namespace (`os_is_init_ns`: `task_active_pid_ns(current) ==
+    /// &init_pid_ns`).
+    fn caller_in_init_pid_ns(&self) -> bool {
+        true
     }
     /// Validates and retains a `/dev/nvidia-caps` file descriptor for `minor`
     /// (`osRmCapAcquire` / `nv_cap_validate_and_dup_fd`, `os.c:4992-5073`, `nv-caps.c:506-559`).
@@ -3115,7 +3742,8 @@ pub struct Object {
     /// Bytes of the object (`Memory::Length`).
     pub size: u64,
     pub backing: Backing,
-    /// The ThirdPartyP2P object the video memory is registered with (0x503c0104).
+    /// The ThirdPartyP2P object the video memory is registered with (0x503c0104), 0 for none. A copy of the object
+    /// starts without a registration. The registered address is not kept (stock divergence SD-273).
     pub p2p: u32,
     /// True when allocated with `NVOS32_ATTR2_PROTECTION_DEVICE_READ_ONLY`.
     pub device_read_only: bool,
@@ -3298,6 +3926,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// O(1) chained hash index over live (`handle != 0`) `FLAG_SPARSE` ranged virtual objects.
     sparse_virt_index: HandleIndex<A>,
     sparse_virt_live: usize,
+    /// Live `Backing::QuarantinedVirtual` objects.
+    quarantined_live: usize,
     /// O(1) chained hash index over stamped `reserves_va` `dma_mappings` with `space_id != 0`.
     dma_va_by_sid: HandleIndex<A>,
     dma_va_sid_live: usize,
@@ -3336,6 +3966,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// Physical segment chains for non-contiguous video allocations (`scatter_id != 0`).
     scatter_segments: Slab<ScatterSegment, 0, A>,
     scratch: DynVec<Extent, A>,
+    /// Merge buffer of [`sort_extents_for_merge`] (as long as the longest `scratch` it sorted).
+    sort_buf: DynVec<Extent, A>,
     scatter_id_scratch: DynVec<u32, A>,
     /// Per-GPU retired 4 KiB physical VRAM page byte addresses (from InfoROM `PBL`, #1683).
     retired_pages: DynVec<(u32, u64), A>,
@@ -3343,7 +3975,6 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// When `video_cache_valid` is true, `video_cache[..video_cache_len]` matches the exact
     /// output of `collect_video_extents + sort_extents_by_base + merge_sorted_extents`.
     video_cache_gpu: u32,
-    video_epoch: u64,
     video_cache_valid: bool,
     video_cache_len: usize,
     video_cache: DynVec<Extent, A>,
@@ -3352,10 +3983,22 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     video_aliases: DynVec<Extent, A>,
     video_aliases_len: usize,
     video_aliases_overflow: bool,
+    /// Counts every change of any GPU's occupied video memory ([`Self::video_epoch`]).
+    video_epoch: u64,
     /// 4-slot LRU cache of sorted, disjoint, maximally-merged occupied virtual extents per
     /// `(client, space)` covering `Backing::Virtual` + `reserves_va` `dma_mappings`.
     virt_caches: [VirtCacheSlot<A>; VIRT_CACHE_SLOTS],
     virt_cache_tick: u64,
+    /// LRU slots of the occupied extents of the spaces allocated in through
+    /// [`Self::virtual_alloc_reserved_indexed_for_geom`].
+    space_unions: [SpaceUnionSlot<A>; SPACE_UNION_SLOTS],
+    space_union_tick: u64,
+    /// Kept occupied extents the tests checked against a fresh collection.
+    #[cfg(test)]
+    space_union_checks: usize,
+    /// Whether tests check kept occupied extents (not when they time allocations).
+    #[cfg(test)]
+    pub(crate) check_space_unions: bool,
     /// GPUs whose frees scrub on the CE. Stays set after the spans drain, so a clean grant
     /// does not fall back to an alloc-time zero.
     scrub_gpus: DynVec<u32, A>,
@@ -3379,18 +4022,29 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// The hold list could not record another gpu. Every video alloc fails closed.
     scrub_hold_overflow: bool,
     /// Frames with SCRUBBING set. A frame is allocatable only when this and the occupied
-    /// set are both clear (spec 5.2 lines 697-698).
+    /// set are both clear (spec 5.2 lines 697-698). Whatever changes a span changes `scrub_union` with it or makes it
+    /// invalid: a span that the union misses is granted while it is still dirty.
     scrub_spans: Slab<ScrubSpan, 0, A>,
+    scrub_union: ScrubUnion<A>,
+    /// Times `scrub_union` was made anew from the spans.
+    #[cfg(test)]
+    scrub_union_loads: usize,
     /// Occupied extents plus still-scrubbing frames, for one placement decision.
     scrub_block: DynVec<Extent, A>,
     scrub_block_len: usize,
     /// Probe: spans whose fence this value has reached are left out of `scrub_block`.
     scrub_hide: Option<u32>,
+    /// Placements [`Self::earliest_unblock`] tried.
+    #[cfg(test)]
+    scrub_probes: usize,
     /// VRAM ranges a live or quarantined dynamic BAR1 translation still reaches on
     /// `bar1_pins_gpu` (#1272), loaded by [`Self::load_bar1_pins`]. They are occupied for
     /// every placement on that gpu, Clean or Fallback, until the next load replaces them.
     bar1_pins: DynVec<Extent, A>,
     bar1_pins_gpu: u32,
+    /// Per-GPU exclusive end of the static 1:1 BAR1 identity window when it is smaller than
+    /// the client video heap (0: no restriction). See [`Table::set_bar1_mappable_end`].
+    bar1_mappable: DynVec<(u32, u64), A>,
     /// nvidia_rs: the last handle [`Table::pin_object`] gave (low 28 bits).
     next_pin: u32,
     #[cfg(test)]
@@ -3495,6 +4149,7 @@ impl<A: RmAlloc> Table<A> {
             virt_zero_sid_live: 0,
             sparse_virt_index: HandleIndex::new(),
             sparse_virt_live: 0,
+            quarantined_live: 0,
             dma_va_by_sid: HandleIndex::new(),
             dma_va_sid_live: 0,
             dma_va_by_pdb: HandleIndex::new(),
@@ -3516,15 +4171,16 @@ impl<A: RmAlloc> Table<A> {
             export_pins_live: 0,
             scatter_segments: Slab::new(),
             scratch: DynVec::new(),
+            sort_buf: DynVec::new(),
             scatter_id_scratch: DynVec::new(),
             retired_pages: DynVec::new(),
             video_cache_gpu: 0,
-            video_epoch: 0,
             video_cache_valid: false,
             video_cache_len: 0,
             video_cache: DynVec::new(),
             video_aliases: DynVec::new(),
             video_aliases_len: 0,
+            video_epoch: 0,
             video_aliases_overflow: false,
             virt_caches: [
                 VirtCacheSlot::new(),
@@ -3533,6 +4189,12 @@ impl<A: RmAlloc> Table<A> {
                 VirtCacheSlot::new(),
             ],
             virt_cache_tick: 0,
+            space_unions: [const { SpaceUnionSlot::new() }; SPACE_UNION_SLOTS],
+            space_union_tick: 0,
+            #[cfg(test)]
+            space_union_checks: 0,
+            #[cfg(test)]
+            check_space_unions: true,
             scrub_gpus: DynVec::new(),
             scrub_closed: DynVec::new(),
             scrub_dropped: DynVec::new(),
@@ -3541,11 +4203,17 @@ impl<A: RmAlloc> Table<A> {
             scrub_hold: DynVec::new(),
             scrub_hold_overflow: false,
             scrub_spans: Slab::new(),
+            scrub_union: ScrubUnion::new(),
+            #[cfg(test)]
+            scrub_union_loads: 0,
             scrub_block: DynVec::new(),
             scrub_block_len: 0,
             scrub_hide: None,
+            #[cfg(test)]
+            scrub_probes: 0,
             bar1_pins: DynVec::new(),
             bar1_pins_gpu: 0,
+            bar1_mappable: DynVec::new(),
             next_pin: 0,
             #[cfg(test)]
             pin_export_calls: 0,
@@ -3726,6 +4394,7 @@ impl<A: RmAlloc> Table<A> {
             self.export_pin_index.insert(k0, k1, idx);
             self.export_pins_live += 1;
         }
+        self.end_return(backing);
         self.video_cache_on_add(gpu, backing);
         true
     }
@@ -3741,6 +4410,7 @@ impl<A: RmAlloc> Table<A> {
     pub fn commit_cpu_map_pin(&mut self, slot: usize, owner: u64, gpu: u32, backing: Backing) {
         if let Some(entry) = self.cpu_map_pins.get_mut(slot) {
             *entry = Some((owner, gpu, backing));
+            self.end_return(backing);
             self.video_cache_on_add(gpu, backing);
         }
     }
@@ -3922,10 +4592,10 @@ impl<A: RmAlloc> Table<A> {
         );
     }
 
-    pub fn video_epoch(&self) -> u64 {
-        self.video_epoch
-    }
-
+    /// `backing`'s `(offset, bytes, scatter_id)` when it occupies video memory, which an object, export pin or CPU
+    /// map pin taking or giving it back changes: counted in [`Self::video_epoch`] whether or not `video_cache` holds
+    /// the GPU. `None` for system, register, user and virtual memory and an empty video range, which leave the
+    /// heap (and RUSD's `pmaMemoryInfo`) as it was.
     fn video_change(&mut self, backing: Backing) -> Option<(u64, u64, u32)> {
         let Backing::Video {
             offset,
@@ -3943,11 +4613,15 @@ impl<A: RmAlloc> Table<A> {
         Some((offset, bytes, scatter_id))
     }
 
-    fn video_cache_on_add(&mut self, gpu: u32, backing: Backing) {
-        // A system alias, export or CPU pin may outlive its RM handle.
+    /// A new user of `backing` other than the kernel's own pins ends the return of that memory: a system alias, export
+    /// or CPU pin may outlive its RM handle.
+    fn end_return(&mut self, backing: Backing) {
         if let Backing::System { pages, .. } = backing {
             self.forget_promotion(|_, token| token == pages);
         }
+    }
+
+    fn video_cache_on_add(&mut self, gpu: u32, backing: Backing) {
         let Some((offset, bytes, scatter_id)) = self.video_change(backing) else {
             return;
         };
@@ -4026,6 +4700,13 @@ impl<A: RmAlloc> Table<A> {
     /// Reserves storage before mutating the ledger so an OOM error leaves both the
     /// existing retired-page list and `video_cache` coherent.
     pub fn set_retired_pfns(&mut self, gpu: u32, pfns: &[u32]) -> Result<(), NvStatus> {
+        self.set_retired_pfn_lists(gpu, &[pfns])
+    }
+
+    /// Replaces the retired-page ledger for `gpu` with the deduplicated union of one or
+    /// more PFN slices (used when ECC mode is unknown and both ECC-on and ECC-off PFNs
+    /// must be excluded, stock divergence SD-237).
+    pub fn set_retired_pfn_lists(&mut self, gpu: u32, lists: &[&[u32]]) -> Result<(), NvStatus> {
         let mut kept = 0usize;
         for &(rgpu, _) in self.retired_pages.as_slice() {
             if rgpu != gpu {
@@ -4033,25 +4714,14 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         let mut add_count = 0usize;
-        for (idx, &raw_pfn) in pfns.iter().enumerate() {
-            let pfn = raw_pfn & 0x0fff_ffff;
-            let mut dup = false;
-            for &prev in &pfns[..idx] {
-                if (prev & 0x0fff_ffff) == pfn {
-                    dup = true;
-                    break;
-                }
-            }
-            if !dup {
-                add_count += 1;
-            }
-        }
+        for_each_unique_pfn(lists, |_| add_count += 1);
         if !self
             .retired_pages
             .reserve_total(kept.saturating_add(add_count))
         {
             return Err(status::NO_MEMORY);
         }
+        self.video_epoch = self.video_epoch.wrapping_add(1);
         if self.video_cache_gpu == gpu {
             self.video_cache_valid = false;
         }
@@ -4067,21 +4737,16 @@ impl<A: RmAlloc> Table<A> {
         while self.retired_pages.len() > write {
             let _ = self.retired_pages.pop();
         }
-        for (idx, &raw_pfn) in pfns.iter().enumerate() {
-            let pfn = raw_pfn & 0x0fff_ffff;
-            let mut dup = false;
-            for &prev in &pfns[..idx] {
-                if (prev & 0x0fff_ffff) == pfn {
-                    dup = true;
-                    break;
-                }
-            }
-            if !dup {
-                let base = u64::from(pfn) << 12;
-                let _ = self.retired_pages.try_push((gpu, base));
-            }
-        }
+        for_each_unique_pfn(lists, |pfn| {
+            let base = u64::from(pfn) << 12;
+            let _ = self.retired_pages.try_push((gpu, base));
+        });
         Ok(())
+    }
+
+    /// The retired pages of all GPUs as `(gpu, byte address)`.
+    pub fn retired_pages(&self) -> &[(u32, u64)] {
+        self.retired_pages.as_slice()
     }
 
     /// Collects all occupied video extents on `gpu` into `self.scratch`, walking each distinct
@@ -4231,7 +4896,7 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         self.append_video_pins(engine, gpu)?;
-        sort_extents_by_base(self.scratch.as_mut_slice());
+        sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
         Ok(merge_sorted_extents(self.scratch.as_mut_slice()))
     }
 
@@ -4242,16 +4907,11 @@ impl<A: RmAlloc> Table<A> {
     ) -> Result<(), NvStatus> {
         // A pinned span (a free under a pin, held until a grant releases it) occupies
         // after the pin itself has retired (R2 LOW-3).
-        for span in self.scrub_spans.iter().flatten() {
-            if span.gpu == gpu && span.pinned {
-                if !self.scratch.try_push(Extent {
-                    base: span.base,
-                    last: span.last,
-                }) {
-                    return Err(status::INSUFFICIENT_RESOURCES);
-                }
-            }
-        }
+        push_span_extents(
+            &self.scrub_spans,
+            |span| span.gpu == gpu && span.pinned,
+            &mut self.scratch,
+        )?;
         let scratch = &mut self.scratch;
         if !engine.visit_bar1_pinned_vram(gpu, &mut |base, bytes| {
             if bytes == 0 {
@@ -4390,9 +5050,10 @@ impl<A: RmAlloc> Table<A> {
         !self.promotions.is_empty()
     }
 
-    /// An object that [`Table::retarget_mapped`] took from video memory and whose place there is free again: the
-    /// object, that place, and in `pins` its mappings' pins. Any other user it got since then has ended its note.
-    /// `exclude` sees the object as it would be there.
+    /// A mapped object that [`Table::retarget_mapped`], or [`Table::commit_eviction`] before it was mapped, took from
+    /// video memory and whose place there is free again: the object, that place, and in `pins` its mappings' pins. Any
+    /// other user it got since then has ended its note. `exclude` sees the object as it would be there and refuses pins
+    /// that are not of mappings.
     pub(super) fn select_return(
         &mut self,
         engine: &dyn super::channel::Engine,
@@ -4415,11 +5076,10 @@ impl<A: RmAlloc> Table<A> {
                 backing: target,
                 ..source
             };
-            if pins.is_empty() || exclude(&returned, pins.as_slice()) {
-                continue;
-            }
-            if let Some(target) = self.free_place(engine, gpu, slot, target, heap) {
-                return Ok(Some((source, target)));
+            if !pins.is_empty() && !exclude(&returned, pins.as_slice()) {
+                if let Some(target) = self.free_place(engine, gpu, slot, target, heap) {
+                    return Ok(Some((source, target)));
+                }
             }
         }
         Ok(None)
@@ -4523,6 +5183,21 @@ impl<A: RmAlloc> Table<A> {
         exclude: impl Fn(&Object) -> bool,
     ) -> Result<Option<Object>, NvStatus> {
         self.oldest_video(engine, gpu, None, |source, _| exclude(source))
+    }
+
+    /// The bytes of every object that [`Self::select_mapped_victim`] could answer.
+    pub(super) fn mapped_victim_bytes(
+        &mut self,
+        engine: &dyn super::channel::Engine,
+        gpu: u32,
+        exclude: impl Fn(&Object, &[u32]) -> bool,
+    ) -> Result<u64, NvStatus> {
+        let (mut pins, mut sum) = (DynVec::new(), 0u64);
+        self.each_victim(engine, gpu, Some(&mut pins), exclude, |obj, _| {
+            sum = sum.saturating_add(obj.size);
+            u64::MAX
+        })?;
+        Ok(sum)
     }
 
     /// The oldest memory object that only its own handle and UVM's mappings use, and in `pins` those mappings'
@@ -4712,6 +5387,33 @@ impl<A: RmAlloc> Table<A> {
     ) -> Result<Video, NvStatus> {
         self.video_alloc_for_arch(gpu, block, region, false)
     }
+    /// Records the exclusive end of `gpu`'s static 1:1 BAR1 identity window when it is
+    /// smaller than the client video heap (`end == 0`: no restriction, the whole heap is
+    /// mappable or the GPU uses its own dynamic BAR1). While set, video placement keeps
+    /// allocations up to [`BAR1_MAPPABLE_SMALL_MAX`] inside `[region.base, end)` first so
+    /// they stay CPU-mappable through BAR1, and places larger ones above `end` first so they
+    /// do not consume that window.
+    pub fn set_bar1_mappable_end(&mut self, gpu: u32, end: u64) {
+        for entry in self.bar1_mappable.iter_mut() {
+            if entry.0 == gpu {
+                entry.1 = end;
+                return;
+            }
+        }
+        if end != 0 {
+            // Allocation failure only drops the placement preference; placement still works.
+            let _ = self.bar1_mappable.try_push((gpu, end));
+        }
+    }
+
+    #[inline]
+    fn bar1_mappable_end(&self, gpu: u32) -> u64 {
+        self.bar1_mappable
+            .iter()
+            .find(|entry| entry.0 == gpu)
+            .map_or(0, |entry| entry.1)
+    }
+
     /// Allocates a video-memory extent or scatter chain using the architecture's PTE kinds.
     pub fn video_alloc_for_arch(
         &mut self,
@@ -4737,6 +5439,7 @@ impl<A: RmAlloc> Table<A> {
         self.ensure_video_cache(gpu)?;
         let merged = self.rebuild_scrub_occupied(gpu)?;
         let mut params = Params::read(block);
+        let mappable_end = self.bar1_mappable_end(gpu);
         let result = if merged {
             video_request(
                 &mut params,
@@ -4746,6 +5449,7 @@ impl<A: RmAlloc> Table<A> {
                 Some(&mut self.scatter_segments),
                 turing_plus,
                 geom,
+                mappable_end,
             )
         } else {
             video_request(
@@ -4756,6 +5460,7 @@ impl<A: RmAlloc> Table<A> {
                 Some(&mut self.scatter_segments),
                 turing_plus,
                 geom,
+                mappable_end,
             )
         };
         if result.is_ok() {
@@ -4928,6 +5633,7 @@ impl<A: RmAlloc> Table<A> {
     /// it: the next boot may arm again. Stock does this after `scrubberDestruct`
     /// waits out pending work, then constructs the scrubber on the next load.
     pub fn drop_scrub_channel(&mut self, gpu: u32) {
+        self.scrub_union.valid = false;
         let mut i = 0;
         while i < self.scrub_spans.len() {
             // A pinned span is not a push on this channel. It stays dirty and occupied.
@@ -5052,6 +5758,7 @@ impl<A: RmAlloc> Table<A> {
         while i < self.scrub_spans.len() {
             let copied = self.scrub_spans[i].filter(|span| span_needs_zero(span, gpu, which));
             if let Some(span) = copied {
+                self.scrub_union.valid = false;
                 let len = span.last.saturating_sub(span.base).saturating_add(1);
                 let n = len.min(budget);
                 if n == 0 || !zero(span.base, n) {
@@ -5114,6 +5821,7 @@ impl<A: RmAlloc> Table<A> {
         let Some(last) = base.checked_add(len - 1) else {
             return false;
         };
+        self.scrub_union.insert(gpu, Extent { base, last });
         let mut i = 0;
         while i < self.scrub_spans.len() {
             if let Some(span) = self.scrub_spans[i].as_mut() {
@@ -5137,7 +5845,8 @@ impl<A: RmAlloc> Table<A> {
             }
             i += 1;
         }
-        self.scrub_spans
+        let recorded = self
+            .scrub_spans
             .insert(ScrubSpan {
                 gpu,
                 base,
@@ -5146,7 +5855,11 @@ impl<A: RmAlloc> Table<A> {
                 parked,
                 pinned,
             })
-            .is_some()
+            .is_some();
+        if !recorded {
+            self.scrub_union.valid = false;
+        }
+        recorded
     }
 
     /// The first pinned span of `gpu` at slot `from` or later, as `(slot, extent)`.
@@ -5154,13 +5867,7 @@ impl<A: RmAlloc> Table<A> {
         let mut i = from;
         while i < self.scrub_spans.len() {
             if let Some(span) = self.scrub_spans[i].filter(|s| s.gpu == gpu && s.pinned) {
-                return Some((
-                    i,
-                    Extent {
-                        base: span.base,
-                        last: span.last,
-                    },
-                ));
+                return Some((i, span.extent()));
             }
             i += 1;
         }
@@ -5169,6 +5876,7 @@ impl<A: RmAlloc> Table<A> {
 
     /// Forgets the span at `slot`. The caller zeros or frees its frames.
     pub fn clear_scrub_span(&mut self, slot: usize) {
+        self.scrub_union.valid = false;
         self.scrub_spans.clear_slot(slot);
     }
 
@@ -5342,17 +6050,22 @@ impl<A: RmAlloc> Table<A> {
 
     /// Drops spans whose seq `done` has reached. A free calls this before it adds
     /// another span, so a finished scrub does not sit in the table until the next alloc.
+    /// After a burst of frees the table shrinks again: each alloc and free scans it.
     pub fn collect_scrubbed(&mut self, gpu: u32, done: u32) {
+        // costs less than sorting all spans anew
+        let mut moves = self.scrub_spans.len().saturating_mul(16);
         let mut i = 0;
         while i < self.scrub_spans.len() {
-            let drop = self.scrub_spans[i].is_some_and(|span| {
+            let ended = self.scrub_spans[i].as_ref().filter(|span| {
                 span.gpu == gpu && !span.parked && !span.pinned && scrub_seq_reached(done, span.seq)
             });
-            if drop {
+            if let Some(ext) = ended.map(ScrubSpan::extent) {
                 self.scrub_spans.clear_slot(i);
+                self.scrub_union.remove(gpu, ext, &mut moves);
             }
             i += 1;
         }
+        self.scrub_spans.trim_end();
     }
 
     pub fn scrub_pending(&self, gpu: u32) -> usize {
@@ -5381,6 +6094,15 @@ impl<A: RmAlloc> Table<A> {
 
     /// Earliest pending seq such that treating every span that seq has reached as free
     /// lets this request fit. `None`: no pending scrub would free a fit.
+    ///
+    /// A later seq only frees more frames, so what fits at one seq fits at every later one: ever longer steps from
+    /// the oldest seq find one that fits, and halving the last step finds the first. A probe places the request
+    /// against every span, so with a full scrub ring one for each of its thousands of seqs costs more than the scrubs.
+    ///
+    /// A probe can also fail for lack of memory, for example when a later seq frees smaller runs and the place needs
+    /// more scatter records. The request then has its frames, so an earlier seq can still fit, and no later one is too
+    /// early. The error is returned when no earlier seq fits. A search through all seqs gives the same answer, unless
+    /// the memory for one probe is missing only for a moment.
     fn earliest_unblock(
         &mut self,
         gpu: u32,
@@ -5389,40 +6111,69 @@ impl<A: RmAlloc> Table<A> {
         turing_plus: bool,
         geom: PageGeometry,
     ) -> Result<Option<u32>, NvStatus> {
-        let mut after: Option<u32> = None;
-        let mut spins = self.scrub_spans.len().saturating_add(1);
-        while spins > 0 {
-            spins -= 1;
-            let Some(seq) = self.next_pending_seq(gpu, after) else {
+        let Some((mut seq, newest)) = self.pending_seqs(gpu) else {
+            return Ok(None);
+        };
+        // the latest seq that is known to be too early
+        let mut early = None;
+        let mut step = 1u32;
+        let mut probe = self.fits_after(seq, gpu, block, region, turing_plus, geom);
+        while probe == Ok(false) {
+            if seq == newest {
                 return Ok(None);
-            };
-            self.scrub_hide = Some(seq);
-            let fits = self.probe_fits(gpu, block, region, turing_plus, geom);
-            self.scrub_hide = None;
-            if fits? {
-                return Ok(Some(seq));
             }
-            after = Some(seq);
+            early = Some(seq);
+            seq = seq.wrapping_add(step.min(newest.wrapping_sub(seq)));
+            step = step.saturating_mul(2);
+            probe = self.fits_after(seq, gpu, block, region, turing_plus, geom);
         }
-        Ok(None)
+        while let Some(before) = early.filter(|&before| seq.wrapping_sub(before) > 1) {
+            let middle = before.wrapping_add(seq.wrapping_sub(before) / 2);
+            match self.fits_after(middle, gpu, block, region, turing_plus, geom) {
+                Ok(false) => early = Some(middle),
+                not_early => (seq, probe) = (middle, not_early),
+            }
+        }
+        probe.map(|_| Some(seq))
     }
 
-    fn next_pending_seq(&self, gpu: u32, after: Option<u32>) -> Option<u32> {
-        let mut best: Option<u32> = None;
+    /// The oldest and the newest seq a live span of `gpu` waits for.
+    fn pending_seqs(&self, gpu: u32) -> Option<(u32, u32)> {
+        let mut seqs: Option<(u32, u32)> = None;
         for span in self.scrub_spans.iter().flatten() {
             if span.gpu != gpu || span.parked || span.pinned {
                 continue;
             }
-            if after.is_some_and(|done| scrub_seq_reached(done, span.seq)) {
-                continue;
+            let (mut oldest, mut newest) = seqs.unwrap_or((span.seq, span.seq));
+            if scrub_seq_reached(oldest, span.seq) {
+                oldest = span.seq;
             }
-            best = Some(match best {
-                Some(prev) if span.seq != prev && scrub_seq_reached(prev, span.seq) => span.seq,
-                Some(prev) => prev,
-                None => span.seq,
-            });
+            if scrub_seq_reached(span.seq, newest) {
+                newest = span.seq;
+            }
+            seqs = Some((oldest, newest));
         }
-        best
+        seqs
+    }
+
+    /// [`Self::probe_fits`] with every span free that `seq` has reached.
+    fn fits_after(
+        &mut self,
+        seq: u32,
+        gpu: u32,
+        block: &[u8],
+        region: &VideoRegion,
+        turing_plus: bool,
+        geom: PageGeometry,
+    ) -> Result<bool, NvStatus> {
+        #[cfg(test)]
+        {
+            self.scrub_probes += 1;
+        }
+        self.scrub_hide = Some(seq);
+        let fits = self.probe_fits(gpu, block, region, turing_plus, geom);
+        self.scrub_hide = None;
+        fits
     }
 
     /// True when a copy of `block` places. A successful probe's scatter chain is freed;
@@ -5450,54 +6201,83 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    /// Makes `scrub_union` hold every pending span of `gpu`.
+    #[inline(never)]
+    fn load_scrub_union(&mut self, gpu: u32) -> Result<(), NvStatus> {
+        if self.scrub_union.valid && self.scrub_union.gpu == gpu {
+            #[cfg(test)]
+            assert_eq!(self.scrub_union.as_slice(), self.pending_by_sort(gpu));
+            return Ok(());
+        }
+        #[cfg(test)]
+        {
+            self.scrub_union_loads += 1;
+        }
+        let union = &mut self.scrub_union;
+        union.valid = false;
+        union.gpu = gpu;
+        union.extents.clear();
+        push_span_extents(
+            &self.scrub_spans,
+            |span| span.gpu == gpu,
+            &mut union.extents,
+        )?;
+        sort_extents_for_merge(union.extents.as_mut_slice(), &mut self.sort_buf);
+        union.aliased = sorted_extents_alias(union.extents.as_slice());
+        union.len = merge_sorted_extents(union.extents.as_mut_slice());
+        union.valid = true;
+        Ok(())
+    }
+
     /// Builds `scrub_block` as the occupied cache plus visible SCRUBBING spans.
     /// False: nothing scrubbing is visible, so the caller uses `video_cache` unchanged.
     #[inline(never)]
     fn rebuild_scrub_occupied(&mut self, gpu: u32) -> Result<bool, NvStatus> {
         let hide = self.scrub_hide;
-        let mut visible = self.bar1_pin_count(gpu) != 0;
-        for span in self.scrub_spans.iter().flatten() {
-            if visible {
-                break;
-            }
-            if span.gpu == gpu && span_occupies(span, hide) {
-                visible = true;
-            }
-        }
-        if !visible {
+        let pins = self.bar1_pin_count(gpu);
+        let visible = if hide.is_some() {
+            self.visible_span(gpu)
+        } else {
+            self.load_scrub_union(gpu)?;
+            self.scrub_union.len != 0
+        };
+        if !visible && pins == 0 {
             return Ok(false);
         }
         self.scrub_block.clear();
-        let occupied = self.video_cache_len;
-        let mut i = 0;
-        while i < occupied {
+        let occupied = &self.video_cache.as_slice()[..self.video_cache_len];
+        // A probe leaves spans out. It takes the others one by one, so that the union stays whole for the next placement.
+        let pending = if hide.is_some() {
+            &[]
+        } else {
+            self.scrub_union.as_slice()
+        };
+        // Both are sorted, so merge them.
+        let (mut i, mut j) = (0, 0);
+        while i < occupied.len() || j < pending.len() {
+            let from_occupied =
+                j == pending.len() || (i < occupied.len() && occupied[i].base <= pending[j].base);
+            let ext = if from_occupied {
+                i += 1;
+                occupied[i - 1]
+            } else {
+                j += 1;
+                pending[j - 1]
+            };
             // Per-element copy so LLVM does not emit memcpy (same as the video-cache fill).
-            let ext = core::hint::black_box(self.video_cache.as_slice()[i]);
-            if !self.scrub_block.try_push(ext) {
+            if !self.scrub_block.try_push(core::hint::black_box(ext)) {
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
-            i += 1;
         }
-        let slots = self.scrub_spans.len();
-        i = 0;
-        while i < slots {
-            let copied = self.scrub_spans[i];
-            if let Some(span) = copied {
-                if span.gpu == gpu && span_occupies(&span, hide) {
-                    let ext = Extent {
-                        base: span.base,
-                        last: span.last,
-                    };
-                    if !self.scrub_block.try_push(ext) {
-                        return Err(status::INSUFFICIENT_RESOURCES);
-                    }
-                }
-            }
-            i += 1;
+        if hide.is_some() {
+            push_span_extents(
+                &self.scrub_spans,
+                |span| span.gpu == gpu && span_occupies(span, hide),
+                &mut self.scrub_block,
+            )?;
         }
         // VRAM a dynamic BAR1 translation still reaches (#1272) is occupied as well.
         // Per-element copy, as above, so LLVM does not emit memcpy.
-        let pins = self.bar1_pin_count(gpu);
         i = 0;
         while i < pins {
             let ext = core::hint::black_box(self.bar1_pins.as_slice()[i]);
@@ -5506,7 +6286,9 @@ impl<A: RmAlloc> Table<A> {
             }
             i += 1;
         }
-        sort_extents_by_base(self.scrub_block.as_mut_slice());
+        if hide.is_some() || pins != 0 {
+            sort_extents_for_merge(self.scrub_block.as_mut_slice(), &mut self.sort_buf);
+        }
         self.scrub_block_len = merge_sorted_extents(self.scrub_block.as_mut_slice());
         Ok(true)
     }
@@ -5520,6 +6302,73 @@ impl<A: RmAlloc> Table<A> {
     ) -> Result<Option<Extent>, NvStatus> {
         self.virtual_alloc_reserved(client, space, block, heap, None)
     }
+    /// Keeps each valid [`SpaceUnionSlot`] whose query `takes` `ext` exact as `ext` joins (`add`) or leaves the
+    /// occupied extents.
+    fn space_unions_on_change(
+        &mut self,
+        ext: Extent,
+        add: bool,
+        takes: impl Fn(SpaceQuery) -> bool,
+    ) {
+        for slot in &mut self.space_unions {
+            if !slot.valid || !takes(slot.query) {
+                continue;
+            }
+            if add {
+                video_cache_insert_extent(
+                    &mut slot.extents,
+                    &mut slot.len,
+                    &mut slot.valid,
+                    &mut slot.aliased,
+                    ext,
+                );
+            } else {
+                video_cache_remove_extent(
+                    &mut slot.extents,
+                    &mut slot.len,
+                    &mut slot.valid,
+                    slot.aliased,
+                    ext,
+                );
+            }
+        }
+    }
+
+    /// An object (`ext` from [`virt_object_extent`]) or reserving mapping stamped `st` joins or leaves the
+    /// per-space indexes.
+    fn space_unions_on_stamp(&mut self, st: VirtRootStamp, ext: Option<(Extent, bool)>, add: bool) {
+        if let Some((ext, quarantined)) = ext {
+            self.space_unions_on_change(ext, add, |q| {
+                q.takes_stamp(st) && (!quarantined || q.takes_quarantined())
+            });
+        }
+    }
+
+    /// A DMA map at `ext` joins (`add`) or leaves the address spaces `(gpu, space_pdb, space_id)` for which
+    /// `in_space` holds.
+    pub(crate) fn space_unions_on_dma_map(
+        &mut self,
+        ext: Extent,
+        add: bool,
+        in_space: impl Fn(u32, u64, u64) -> bool,
+    ) {
+        self.space_unions_on_change(ext, add, |q| {
+            q.with_dma_maps && in_space(q.gpu, q.space_pdb, q.space_id)
+        });
+    }
+
+    /// The valid slot holding `query`'s occupied extents.
+    fn space_union_slot(&mut self, query: SpaceQuery) -> Option<usize> {
+        self.space_union_tick = self.space_union_tick.wrapping_add(1);
+        let tick = self.space_union_tick;
+        let i = self
+            .space_unions
+            .iter()
+            .position(|slot| slot.valid && slot.query == query)?;
+        self.space_unions[i].tick = tick;
+        Some(i)
+    }
+
     fn virt_cache_on_add(&mut self, client: u32, space: u32, ext: Extent) {
         for slot in &mut self.virt_caches {
             if slot.valid && slot.client == client && slot.space == space {
@@ -5598,16 +6447,7 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         sort_extents_by_base(self.scratch.as_mut_slice());
-        let mut aliased = false;
-        let mut max_last = 0u64;
-        for (i, &ext) in self.scratch.as_slice().iter().enumerate() {
-            if i > 0 && ext.base <= max_last {
-                aliased = true;
-            }
-            if i == 0 || ext.last > max_last {
-                max_last = ext.last;
-            }
-        }
+        let aliased = sorted_extents_alias(self.scratch.as_slice());
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
         let slot = &mut self.virt_caches[victim];
         while slot.extents.len() < merged_len {
@@ -5651,7 +6491,13 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    fn link_virt_stamp_indices(&mut self, slot: usize, st: VirtRootStamp) {
+    fn link_virt_stamp_indices(
+        &mut self,
+        slot: usize,
+        st: VirtRootStamp,
+        ext: Option<(Extent, bool)>,
+    ) {
+        self.space_unions_on_stamp(st, ext, true);
         if st.in_sid_index() {
             let (k0, k1) = space_sid_key(st.gpu, st.space_id);
             self.virt_by_sid.insert(k0, k1, slot);
@@ -5670,7 +6516,13 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    fn unlink_virt_stamp_indices(&mut self, slot: usize, st: VirtRootStamp) {
+    fn unlink_virt_stamp_indices(
+        &mut self,
+        slot: usize,
+        st: VirtRootStamp,
+        ext: Option<(Extent, bool)>,
+    ) {
+        self.space_unions_on_stamp(st, ext, false);
         if st.in_sid_index() {
             let (k0, k1) = space_sid_key(st.gpu, st.space_id);
             self.virt_by_sid.remove(k0, k1, slot);
@@ -5689,7 +6541,8 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    fn link_dma_va_stamp_indices(&mut self, slot: usize, st: VirtRootStamp) {
+    fn link_dma_va_stamp_indices(&mut self, slot: usize, st: VirtRootStamp, ext: Extent) {
+        self.space_unions_on_stamp(st, Some((ext, false)), true);
         if st.in_sid_index() {
             let (k0, k1) = space_sid_key(st.gpu, st.space_id);
             self.dma_va_by_sid.insert(k0, k1, slot);
@@ -5708,7 +6561,8 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    fn unlink_dma_va_stamp_indices(&mut self, slot: usize, st: VirtRootStamp) {
+    fn unlink_dma_va_stamp_indices(&mut self, slot: usize, st: VirtRootStamp, ext: Extent) {
+        self.space_unions_on_stamp(st, Some((ext, false)), false);
         if st.in_sid_index() {
             let (k0, k1) = space_sid_key(st.gpu, st.space_id);
             self.dma_va_by_sid.remove(k0, k1, slot);
@@ -5741,12 +6595,15 @@ impl<A: RmAlloc> Table<A> {
         if old == new_stamp {
             return;
         }
+        let ext = self.objects[slot]
+            .as_ref()
+            .and_then(|o| virt_object_extent(&o.backing));
         if old.stamped {
-            self.unlink_virt_stamp_indices(slot, old);
+            self.unlink_virt_stamp_indices(slot, old, ext);
         }
         self.virt_stamps[slot] = new_stamp;
         if new_stamp.stamped {
-            self.link_virt_stamp_indices(slot, new_stamp);
+            self.link_virt_stamp_indices(slot, new_stamp, ext);
         }
     }
 
@@ -5761,8 +6618,12 @@ impl<A: RmAlloc> Table<A> {
         if old == new_stamp {
             return;
         }
+        let ext = Extent {
+            base: m.base,
+            last: m.last,
+        };
         if old.stamped {
-            self.unlink_dma_va_stamp_indices(slot, old);
+            self.unlink_dma_va_stamp_indices(slot, old, ext);
         }
         m.gpu = new_stamp.gpu;
         m.space_id = new_stamp.space_id;
@@ -5772,7 +6633,7 @@ impl<A: RmAlloc> Table<A> {
         m.root_valid = new_stamp.valid;
         self.dma_mappings[slot] = Some(m);
         if new_stamp.stamped {
-            self.link_dma_va_stamp_indices(slot, new_stamp);
+            self.link_dma_va_stamp_indices(slot, new_stamp, ext);
         }
     }
 
@@ -6204,7 +7065,8 @@ impl<A: RmAlloc> Table<A> {
         } = self;
 
         let push_obj = |slot: usize, scratch: &mut DynVec<Extent, A>| -> bool {
-            let Some(obj) = objects[slot] else {
+            // By reference, not a copy of the whole object for each extent of the space.
+            let Some(obj) = &objects[slot] else {
                 return true;
             };
             let ext = match obj.backing {
@@ -6501,7 +7363,11 @@ impl<A: RmAlloc> Table<A> {
         }
         if m.reserves_va {
             if m.root_stamped {
-                self.link_dma_va_stamp_indices(slot, m.root_stamp());
+                let ext = Extent {
+                    base: m.base,
+                    last: m.last,
+                };
+                self.link_dma_va_stamp_indices(slot, m.root_stamp(), ext);
             } else if !self.dma_va_unstamped.try_push(slot as u32) {
                 self.dma_va_unstamped_overflow = true;
             }
@@ -6526,7 +7392,11 @@ impl<A: RmAlloc> Table<A> {
         }
         if m.reserves_va {
             if m.root_stamped {
-                self.unlink_dma_va_stamp_indices(slot, m.root_stamp());
+                let ext = Extent {
+                    base: m.base,
+                    last: m.last,
+                };
+                self.unlink_dma_va_stamp_indices(slot, m.root_stamp(), ext);
             }
             self.virt_cache_on_remove(
                 m.client,
@@ -6728,7 +7598,7 @@ impl<A: RmAlloc> Table<A> {
                 }
             }
         }
-        sort_extents_by_base(self.scratch.as_mut_slice());
+        sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
         virtual_memory_sorted_for_geom(
             block,
@@ -6769,12 +7639,16 @@ impl<A: RmAlloc> Table<A> {
             explicit_new,
             space_pdb,
             space_id,
+            None,
             push_pending,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
+    /// `cached`: `Some(with_dma_maps)` when `push_pending` pushes exactly the DMA maps of the space that
+    /// [`Self::space_unions_on_dma_map`] is told about (`with_dma_maps`) or nothing (`false`); the occupied extents of
+    /// the space are then kept between calls ([`SpaceUnionSlot`]). `None`: they are collected on every call.
     pub fn virtual_alloc_reserved_indexed_for_geom(
         &mut self,
         block: &mut [u8],
@@ -6787,45 +7661,179 @@ impl<A: RmAlloc> Table<A> {
         explicit_new: bool,
         space_pdb: u64,
         space_id: u64,
+        cached: Option<bool>,
         mut push_pending: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
     ) -> Result<Option<Extent>, NvStatus> {
+        let space = SpaceQuery {
+            gpu,
+            explicit_new,
+            space_pdb,
+            space_id,
+            with_objects: true,
+            with_dma_maps: false,
+        };
+        let query = cached.map(|with_dma_maps| SpaceQuery {
+            with_dma_maps,
+            ..space
+        });
+        let hit = query.and_then(|q| self.space_union_slot(q));
+        // The occupied extents of the space, sorted and merged, in `scratch[..len]`. Tests collect them again and check
+        // the kept ones.
+        let mut len = match hit {
+            Some(slot) if !self.checks_space_unions() => {
+                self.scratch.clear();
+                let union = &self.space_unions[slot];
+                for &ext in &union.extents.as_slice()[..union.len] {
+                    if !self.scratch.try_push(ext) {
+                        return Err(status::INSUFFICIENT_RESOURCES);
+                    }
+                }
+                union.len
+            }
+            _ => {
+                let (len, aliased) =
+                    self.collect_space_occupancy(space, query.is_some(), &mut push_pending)?;
+                match (hit, query) {
+                    #[cfg(test)]
+                    (Some(slot), _) => {
+                        self.space_union_checks += 1;
+                        let union = &self.space_unions[slot];
+                        assert_eq!(
+                            &union.extents.as_slice()[..union.len],
+                            &self.scratch.as_slice()[..len],
+                            "the occupied extents kept for gpu {gpu}, explicit {explicit_new}, pdb {space_pdb:#x}, \
+                             space id {space_id}, with DMA maps {cached:?}",
+                        );
+                    }
+                    (None, Some(q)) => space_union_fill(
+                        &mut self.space_unions,
+                        self.space_union_tick,
+                        q,
+                        aliased,
+                        &self.scratch.as_slice()[..len],
+                    ),
+                    _ => {}
+                }
+                len
+            }
+        };
+        // the reserved ranges join them
+        let (mut valid, mut overlap) = (true, false);
+        for ext in [reserved, extra_reserved].into_iter().flatten() {
+            video_cache_insert_extent(&mut self.scratch, &mut len, &mut valid, &mut overlap, ext);
+        }
+        if !valid {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        virtual_memory_sorted_for_geom(
+            block,
+            heap,
+            &self.scratch.as_slice()[..len],
+            reserved,
+            turing_plus,
+            geom,
+        )
+    }
+
+    /// Whether `[va, end)` may meet a DMA map of the address space `(gpu, space_pdb, space_id)`: `false` only when
+    /// their kept extents show it meets none. `collect` pushes the extents of those maps when they are not kept (what
+    /// [`Self::space_unions_on_dma_map`] is told about the space).
+    pub(crate) fn dma_maps_may_meet(
+        &mut self,
+        gpu: u32,
+        space_pdb: u64,
+        space_id: u64,
+        va: u64,
+        end: u64,
+        collect: impl FnOnce(&mut dyn FnMut(Extent) -> bool) -> bool,
+    ) -> bool {
+        if va >= end {
+            return false;
+        }
+        let query = SpaceQuery {
+            gpu,
+            explicit_new: false,
+            space_pdb,
+            space_id,
+            with_objects: false,
+            with_dma_maps: true,
+        };
+        let hit = self.space_union_slot(query);
+        let len = match hit {
+            Some(slot) if !self.checks_space_unions() => {
+                let union = &self.space_unions[slot];
+                return extents_meet(&union.extents.as_slice()[..union.len], va, end - 1);
+            }
+            _ => {
+                self.scratch.clear();
+                let scratch = &mut self.scratch;
+                if !collect(&mut |ext| scratch.try_push(ext)) {
+                    return true;
+                }
+                sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
+                let aliased = sorted_extents_alias(self.scratch.as_slice());
+                let len = merge_sorted_extents(self.scratch.as_mut_slice());
+                match hit {
+                    #[cfg(test)]
+                    Some(slot) => {
+                        self.space_union_checks += 1;
+                        let union = &self.space_unions[slot];
+                        assert_eq!(
+                            &union.extents.as_slice()[..union.len],
+                            &self.scratch.as_slice()[..len],
+                            "the DMA maps kept for gpu {gpu}, pdb {space_pdb:#x}, space id {space_id}",
+                        );
+                    }
+                    _ => space_union_fill(
+                        &mut self.space_unions,
+                        self.space_union_tick,
+                        query,
+                        aliased,
+                        &self.scratch.as_slice()[..len],
+                    ),
+                }
+                len
+            }
+        };
+        extents_meet(&self.scratch.as_slice()[..len], va, end - 1)
+    }
+
+    #[inline(always)]
+    fn checks_space_unions(&self) -> bool {
+        #[cfg(test)]
+        return self.check_space_unions;
+        #[cfg(not(test))]
+        false
+    }
+
+    /// Collects into `scratch` what `push_pending` pushes and the occupied extents of `space`
+    /// ([`Self::collect_matching_virtual_extents_indexed`]), sorted and merged: their number, and with `alias` whether
+    /// two of them overlapped (else `false`).
+    fn collect_space_occupancy(
+        &mut self,
+        space: SpaceQuery,
+        alias: bool,
+        push_pending: &mut impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
+    ) -> Result<(usize, bool), NvStatus> {
         self.scratch.clear();
-        if let Some(res) = reserved {
-            if !self.scratch.try_push(res) {
-                return Err(status::INSUFFICIENT_RESOURCES);
-            }
-        }
-        if let Some(extra) = extra_reserved {
-            if !self.scratch.try_push(extra) {
-                return Err(status::INSUFFICIENT_RESOURCES);
-            }
-        }
         {
             let scratch = &mut self.scratch;
             if !push_pending(&mut |ext| scratch.try_push(ext)) {
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
         }
-        let include_quarantined = !(explicit_new && space_pdb == 0);
         if !self.collect_matching_virtual_extents_indexed(
-            gpu,
-            explicit_new,
-            space_pdb,
-            space_id,
-            include_quarantined,
+            space.gpu,
+            space.explicit_new,
+            space.space_pdb,
+            space.space_id,
+            space.takes_quarantined(),
         ) {
             return Err(status::INSUFFICIENT_RESOURCES);
         }
-        sort_extents_by_base(self.scratch.as_mut_slice());
-        let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
-        virtual_memory_sorted_for_geom(
-            block,
-            heap,
-            &self.scratch.as_slice()[..merged_len],
-            reserved,
-            turing_plus,
-            geom,
-        )
+        sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
+        let aliased = alias && sorted_extents_alias(self.scratch.as_slice());
+        Ok((merge_sorted_extents(self.scratch.as_mut_slice()), aliased))
     }
     /// Allocates a guaranteed non-overlapping GPU VA range for `NV_ESC_RM_MAP_MEMORY_DMA`
     /// (`0x57`) on an un-ranged virtual memory handle (e.g. `0x70` `NV01_MEMORY_VIRTUAL`),
@@ -6939,7 +7947,7 @@ impl<A: RmAlloc> Table<A> {
                 return None;
             }
         }
-        sort_extents_by_base(self.scratch.as_mut_slice());
+        sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
         let base = free_blocks_sorted(
             DYN_VA_BASE,
@@ -7021,7 +8029,7 @@ impl<A: RmAlloc> Table<A> {
                 return None;
             }
         }
-        sort_extents_by_base(self.scratch.as_mut_slice());
+        sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
         let base = free_blocks_sorted(
             DYN_VA_BASE,
@@ -7315,6 +8323,15 @@ impl<A: RmAlloc> Table<A> {
         let slot = self.obj_slot(client, handle)?;
         self.objects[slot].as_mut()
     }
+    /// Ends every registration with the ThirdPartyP2P object `p2p` of `client`, which is being freed
+    /// (`thirdpartyp2pDestruct_IMPL`, 580.178.04 `third_party_p2p.c`).
+    pub(super) fn end_p2p_registrations(&mut self, client: u32, p2p: u32) {
+        for object in self.objects.iter_mut().flatten() {
+            if object.client == client && object.p2p == p2p {
+                object.p2p = 0;
+            }
+        }
+    }
     pub(super) fn object_id(&self, client: u32, handle: u32) -> Option<u64> {
         self.obj_slot(client, handle)
             .map(|slot| self.object_ids.get(slot))
@@ -7360,6 +8377,11 @@ impl<A: RmAlloc> Table<A> {
                 self.dma_refs[slot] = 0;
             }
         }
+        // The pins of UVM mappings move with the memory; any other pin of the kernel keeps it in place while it exists
+        // (`exclude` of [`Table::select_return`]).
+        if object.client != 0 {
+            self.end_return(object.backing);
+        }
         self.video_cache_on_add(object.gpu, object.backing);
         match object.backing {
             Backing::Virtual {
@@ -7390,6 +8412,7 @@ impl<A: RmAlloc> Table<A> {
                 space_id,
                 ..
             } => {
+                self.quarantined_live += 1;
                 self.set_virt_object_stamp(
                     slot,
                     VirtRootStamp::resolved(object.gpu, false, space_pdb, space_id),
@@ -7405,6 +8428,9 @@ impl<A: RmAlloc> Table<A> {
     }
 
     fn unlink_virt_object_slot(&mut self, slot: usize, removed: &Object) {
+        if matches!(removed.backing, Backing::QuarantinedVirtual { .. }) {
+            self.quarantined_live = self.quarantined_live.saturating_sub(1);
+        }
         if let Backing::Virtual {
             range: Some(ext),
             sparse: true,
@@ -7420,13 +8446,17 @@ impl<A: RmAlloc> Table<A> {
         if !self.virt_stamps_disabled && slot < self.virt_stamps.len() {
             let st = self.virt_stamps[slot];
             if st.stamped {
-                self.unlink_virt_stamp_indices(slot, st);
+                self.unlink_virt_stamp_indices(slot, st, virt_object_extent(&removed.backing));
             }
             self.virt_stamps[slot] = VirtRootStamp::UNSTAMPED;
         }
     }
     pub fn has_room(&self) -> bool {
         self.objects.has_room()
+    }
+    /// Whether a quarantined virtual range is live.
+    pub(crate) fn has_quarantined(&self) -> bool {
+        self.quarantined_live != 0
     }
     pub fn remove(&mut self, client: u32, handle: u32) -> Option<Object> {
         let obj_slot = self.obj_slot(client, handle);
@@ -7490,24 +8520,10 @@ impl<A: RmAlloc> Table<A> {
         let Some((k0, k1)) = backing_index_key(gpu, backing) else {
             return false;
         };
-        if self.backing_objects_live > 0 {
-            let hit = if self.backing_index.is_active() {
-                self.backing_index
-                    .find(k0, k1, |slot| {
-                        self.objects[slot].is_some_and(|obj| {
-                            backing_shares_resource(obj.gpu, obj.backing, gpu, backing)
-                        })
-                    })
-                    .is_some()
-            } else {
-                self.objects
-                    .iter()
-                    .flatten()
-                    .any(|obj| backing_shares_resource(obj.gpu, obj.backing, gpu, backing))
-            };
-            if hit {
-                return true;
-            }
+        if self.backing_objects_live > 0
+            && self.object_holds(&self.backing_index, gpu, backing, usize::MAX)
+        {
+            return true;
         }
         if self.export_pins_live > 0 {
             let hit = if self.export_pin_index.is_active() {
@@ -7531,6 +8547,29 @@ impl<A: RmAlloc> Table<A> {
             .iter()
             .flatten()
             .any(|&(_, g, b)| backing_shares_resource(g, b, gpu, backing))
+    }
+    /// Whether an object in another slot than `skip` holds the memory of `backing` on `gpu`. `index` is
+    /// `backing_index` or a substitute for it; the objects are scanned when it is not active.
+    fn object_holds(
+        &self,
+        index: &HandleIndex<A>,
+        gpu: u32,
+        backing: Backing,
+        skip: usize,
+    ) -> bool {
+        let Some((k0, k1)) = backing_index_key(gpu, backing) else {
+            return false;
+        };
+        let holds = |slot: usize| {
+            slot != skip
+                && self.objects[slot]
+                    .is_some_and(|obj| backing_shares_resource(obj.gpu, obj.backing, gpu, backing))
+        };
+        if index.is_active() {
+            index.find(k0, k1, holds).is_some()
+        } else {
+            (0..self.objects.len()).any(holds)
+        }
     }
     /// Returns `Some((other.client, other.handle))` for another live (non-orphan) memory handle
     /// besides `(client, handle)` holding a `FLAG_SPARSE` `Backing::Virtual` reservation on `gpu`
@@ -7796,6 +8835,12 @@ impl<A: RmAlloc> Table<A> {
             &self.scratch.as_slice()[..merged_len],
         ))
     }
+    /// A number that changes whenever an object, export pin or CPU map pin takes or gives back video memory on
+    /// any GPU, or a GPU's retired pages change: a caller that keeps [`Self::video_heap_stats`] results knows
+    /// they still hold while it reads the same number.
+    pub fn video_epoch(&self) -> u64 {
+        self.video_epoch
+    }
     /// Returns `(allocated_bytes, largest_free_bytes)` within `region` on `gpu` using the
     /// cached sorted merged occupied extents (duped or IPC-aliased handles, scatter segments,
     /// and export pins are counted once).
@@ -7843,56 +8888,56 @@ impl<A: RmAlloc> Table<A> {
             region,
         ))
     }
-    /// Calls `each(client, bytes, share)` for every video memory object on `gpu`: what
+    /// Calls `each(pid, bytes, share)` for every video memory object on `gpu`: what
     /// `_gpuCollectMemInfo` adds up for `NV2080_CTRL_CMD_GPU_GET_PID_INFO`. `bytes` is the
     /// object's length (`Memory::Length`). An object is shared when another object holds the
-    /// same memory (`pMemDesc->DupCount != 1`); found in O(N log N) using `self.scratch`.
+    /// same memory (`pMemDesc->DupCount != 1`); `share` looks that up when it is called, so the
+    /// objects of processes nobody asks about cost no lookup. `pid_of` gives the process of a client.
     pub fn video_usage(
-        &mut self,
+        &self,
         gpu: u32,
-        mut each: impl FnMut(u32, u64, VideoShare),
-    ) -> Result<(), NvStatus> {
-        self.scratch.clear();
-        for object in self.objects.iter().flatten() {
-            if let Backing::Video { offset, bytes, .. } = object.backing {
-                if object.gpu == gpu && bytes != 0 {
-                    let ext = Extent {
-                        base: offset,
-                        last: offset.saturating_add(bytes - 1),
-                    };
-                    if !self.scratch.try_push(ext) {
-                        return Err(status::INSUFFICIENT_RESOURCES);
-                    }
+        mut pid_of: impl FnMut(u32) -> u32,
+        mut each: impl FnMut(u32, u64, &dyn Fn() -> VideoShare),
+    ) {
+        // An index that could not grow once stays off. One made here keeps this call from a scan of all objects for
+        // each object; without memory for that, it is the scan.
+        let mut substitute = HandleIndex::new();
+        let index = if self.backing_index.is_active() {
+            &self.backing_index
+        } else {
+            for (slot, object) in self.objects.iter().enumerate() {
+                if let Some((k0, k1)) = object.and_then(|o| backing_index_key(o.gpu, o.backing)) {
+                    substitute.insert(k0, k1, slot);
                 }
             }
-        }
-        sort_extents_by_base(self.scratch.as_mut_slice());
-        let sorted = self.scratch.as_slice();
-        for object in self.objects.iter().flatten() {
-            let Backing::Video { offset, bytes, .. } = object.backing else {
+            &substitute
+        };
+        // Stock asks per client, not per object (`_gpuMatchClientPid`). The objects of a client need not lie together,
+        // so eight `(client, pid)` are kept, by the low bits of the handle. They start as client 0, the kernel's, which
+        // has no process.
+        let mut pids = [(0u32, 0u32); 8];
+        for (slot, object) in self.objects.iter().enumerate() {
+            let Some(object) = object else {
                 continue;
             };
-            if object.gpu != gpu || bytes == 0 {
+            if object.gpu != gpu || !matches!(object.backing, Backing::Video { bytes: 1.., .. }) {
                 continue;
             }
-            let last = offset.saturating_add(bytes - 1);
-            let first = sorted.partition_point(|e| e.base < offset);
-            let holders = sorted[first..]
-                .iter()
-                .take_while(|e| e.base == offset)
-                .filter(|e| e.last == last)
-                .take(2)
-                .count();
-            let share = if holders <= 1 {
-                VideoShare::Private
-            } else if object.duped {
-                VideoShare::Duped
-            } else {
-                VideoShare::Owned
+            let known = &mut pids[object.client as usize % 8];
+            if known.0 != object.client {
+                *known = (object.client, pid_of(object.client));
+            }
+            let share = || {
+                if !self.object_holds(index, gpu, object.backing, slot) {
+                    VideoShare::Private
+                } else if object.duped {
+                    VideoShare::Duped
+                } else {
+                    VideoShare::Owned
+                }
             };
-            each(object.client, object.size, share);
+            each(known.1, object.size, &share);
         }
-        Ok(())
     }
     /// The `index`-th physical range the allocator of `gpu` has handed out (expanding
     /// non-contiguous scatter allocations into their constituent physical extents).
@@ -8200,6 +9245,23 @@ pub fn map_flags_kernel(flags: u32) -> Result<u32, NvStatus> {
 /// The flags of a request the dispatcher has normalized, as a failing request returns them.
 pub fn map_flags_sent(flags: u32) -> u32 {
     flags & 0xfc7f_ffff | 0x300_0000
+}
+
+/// `NVOS33_FLAGS_CACHING_TYPE` (bits 25:23) of the 580 `nvos.h`.
+pub const MAP_FLAGS_CACHING_TYPE: u32 = 7 << 23;
+
+/// The NVOS33 flags `NV_ESC_RM_MAP_MEMORY` returns to an R620 or later caller, from the 580 flags
+/// this module returns (`returned`) and what the caller sent (`sent`).
+///
+/// 580.178.04 has `NVOS33_FLAGS_CACHING_TYPE` at 25:23 (`nvos.h:1823`); its dispatcher forces it to
+/// DEFAULT (`escape.c:529-530`) and a BAR1 map stores the caching type it used (`mapping_cpu.c:588`), so
+/// the caller reads them back. 620.85.02 removed the field (`nvos.h` defines nothing at 25:23), its
+/// dispatcher passes the flags through untouched (`escape.c:583-616`) and `mapping_cpu.c` no longer
+/// sets a caching type: those three bits come back as sent. Every other bit is the 580 answer (the
+/// MAPPING and ACCESS changes are the same in both). The caching type still selects the CPU mapping
+/// here; only the reply changes.
+pub const fn map_flags_returned_r620(returned: u32, sent: u32) -> u32 {
+    returned & !MAP_FLAGS_CACHING_TYPE | sent & MAP_FLAGS_CACHING_TYPE
 }
 
 /// Offset and length of a mapping against the object: an offset at or past the end is
@@ -8518,6 +9580,514 @@ mod tests {
     use super::*;
     use crate::rmapi::channel::NoEngine;
     extern crate std;
+
+    /// `video_epoch` moves with every change of occupied video memory, on any GPU, and with retired pages; reads,
+    /// system and virtual memory leave it alone (RUSD's `pmaMemoryInfo` is written again only when it moves).
+    #[test]
+    fn the_video_epoch_follows_video_memory_changes() {
+        let mut t: Table = Table::new();
+        let video = |handle, gpu| Object {
+            client: 1,
+            handle,
+            gpu,
+            size: 0x1_0000,
+            backing: Backing::Video {
+                offset: 0x10_0000 * u64::from(handle),
+                bytes: 0x1_0000,
+                page: 0x1000,
+                pte_kind: 0,
+                scatter_id: 0,
+            },
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        };
+        let e0 = t.video_epoch();
+        t.insert(video(1, 7)).unwrap();
+        let e1 = t.video_epoch();
+        assert_ne!(e1, e0);
+        let region = Extent {
+            base: 0,
+            last: 0x100_0000 - 1,
+        };
+        assert_eq!(t.video_heap_stats(7, region).map(|s| s.0), Ok(0x1_0000));
+        assert_eq!(t.video_epoch(), e1);
+        // another GPU's memory, which the cache does not hold, moves it too
+        t.insert(video(2, 8)).unwrap();
+        let e2 = t.video_epoch();
+        assert_ne!(e2, e1);
+        t.remove(1, 1).unwrap();
+        let e3 = t.video_epoch();
+        assert_ne!(e3, e2);
+        t.set_retired_pfns(7, &[0x1234]).unwrap();
+        let e4 = t.video_epoch();
+        assert_ne!(e4, e3);
+        // system and virtual memory, objects and pins alike, on the cached GPU or not, leave it alone
+        let other = |handle, backing| Object {
+            client: 1,
+            handle,
+            gpu: 7,
+            size: 0x1_0000,
+            backing,
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        };
+        let system = Backing::System {
+            pages: 0x77,
+            contiguous: false,
+            cache: 0,
+            gpu_cacheable: false,
+            kernel_mapped: false,
+            shared: false,
+            pte_kind: 0,
+            spilled: false,
+        };
+        let virt = Backing::Virtual {
+            space: 0,
+            range: None,
+            pte_kind: 0,
+            page_size: 0x1000,
+            sparse: false,
+        };
+        assert_eq!(t.video_heap_stats(7, region).map(|s| s.0), Ok(0));
+        t.insert(other(3, system)).unwrap();
+        t.insert(other(4, virt)).unwrap();
+        assert!(t.pin_export(9, system));
+        t.unpin_export(9, system);
+        t.remove(1, 3).unwrap();
+        t.remove(1, 4).unwrap();
+        assert_eq!(t.video_epoch(), e4);
+    }
+
+    /// Extents of `n` 64 KiB ranges in the orders the VA-space indexes yield them, and some others.
+    fn extent_orders(n: u64) -> std::vec::Vec<(&'static str, std::vec::Vec<Extent>)> {
+        let at = |i: u64| Extent {
+            base: 0x400_0000 + i * 0x1_0000,
+            last: 0x400_0000 + i * 0x1_0000 + 0xffff,
+        };
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut orders = std::vec::Vec::new();
+        orders.push(("ascending", (0..n).map(at).collect()));
+        orders.push(("descending", (0..n).rev().map(at).collect()));
+        // two reserved ranges, then one index's extents newest first, then another's oldest first
+        let mut runs = std::vec![at(n * 4), at(n * 4 + 7)];
+        runs.extend((0..n).rev().map(|i| at(2 * i)));
+        runs.extend((0..n).map(|i| at(2 * i + 1)));
+        orders.push(("runs", runs));
+        // newest first, a bottom-up allocation and two top-down ones each time (a Vulkan heap's virtual range and its
+        // sparse reservations): one falling and one rising lane, interleaved
+        let mut interleaved = std::vec![at(n * 4), at(n * 4 + 7)];
+        for i in (0..n).rev() {
+            interleaved.extend([at(3 * n - 2 * i - 1), at(3 * n - 2 * i), at(i)]);
+        }
+        orders.push(("interleaved", interleaved));
+        orders.push(("random", (0..n).map(|_| at(random() % (n + 1))).collect()));
+        // equal bases with different ends, overlaps and duplicates
+        orders.push((
+            "overlapping",
+            (0..n)
+                .map(|_| {
+                    let base = 0x1000 * (random() % 64);
+                    Extent {
+                        base,
+                        last: base + 0xfff + 0x1000 * (random() % 8),
+                    }
+                })
+                .collect(),
+        ));
+        orders
+    }
+
+    fn merged_by(extents: &[Extent], sort: impl FnOnce(&mut [Extent])) -> std::vec::Vec<Extent> {
+        let mut v = extents.to_vec();
+        sort(&mut v);
+        let len = merge_sorted_extents(&mut v);
+        v.truncate(len);
+        v
+    }
+
+    /// Random objects, quarantined ranges and reserving mappings come and go and change stamps in a few address
+    /// spaces, with allocations between them: every allocation that finds kept occupied extents also collects them
+    /// again and checks the two agree (the assertion in `virtual_alloc_reserved_indexed_for_geom`).
+    #[test]
+    fn kept_occupied_extents_follow_every_change_of_their_space() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        const PDBS: [u64; 3] = [0, 0x1_0000_0000, 0x2_0000_0000];
+        const SIDS: [u64; 3] = [0, 10, 11];
+        let stamp = |random: &mut dyn FnMut(u64) -> u64| {
+            let mut st = VirtRootStamp::resolved(
+                1 + random(2) as u32,
+                random(2) == 0,
+                PDBS[random(3) as usize],
+                SIDS[random(3) as usize],
+            );
+            st.valid = random(8) != 0;
+            st
+        };
+        // 64 KiB ranges on a grid of 256 slots, some overlapping two slots
+        let range = |random: &mut dyn FnMut(u64) -> u64| {
+            let base = 0x4000_0000 + random(256) * 0x1_0000;
+            Extent {
+                base,
+                last: base + 0xffff + 0x1_0000 * (random(4) == 0) as u64,
+            }
+        };
+        let heap = Heap {
+            start: 0x4000_0000,
+            limit: 0x4fff_ffff,
+            externally_owned: false,
+        };
+        // `tables[0]` checks kept extents against a fresh collection; `tables[1]` uses them as the driver does, and
+        // must place every range where the first one does
+        let mut tables: [Table; 2] = [Table::new(), Table::new()];
+        tables[1].check_space_unions = false;
+        let mut objects = std::vec::Vec::new();
+        let mut mappings = std::vec::Vec::new();
+        // DMA maps the test keeps for `dma_maps_may_meet`: `(gpu, space_pdb, space_id, extent)`
+        let mut dma_maps: std::vec::Vec<(u32, u64, u64, Extent)> = std::vec::Vec::new();
+        let mut next_handle = 0x100u32;
+        let (mut placed, mut met) = (0usize, 0usize);
+        for step in 0..8000 {
+            match random(13) {
+                0 | 1 => {
+                    let st = stamp(&mut random);
+                    let ext = range(&mut random);
+                    let quarantined = random(5) == 0;
+                    let sparse = random(3) == 0;
+                    let handle = if quarantined { 0 } else { next_handle };
+                    next_handle += 1;
+                    let backing = if quarantined {
+                        Backing::QuarantinedVirtual {
+                            space_pdb: st.space_pdb,
+                            space_id: st.space_id,
+                            range: ext,
+                        }
+                    } else {
+                        Backing::Virtual {
+                            space: 0,
+                            range: Some(ext),
+                            pte_kind: 0,
+                            page_size: PAGE_4K,
+                            sparse,
+                        }
+                    };
+                    let object = Object {
+                        client: if quarantined { 0 } else { 1 },
+                        handle,
+                        gpu: st.gpu,
+                        size: ext.last - ext.base + 1,
+                        backing,
+                        p2p: 0,
+                        device_read_only: false,
+                        duped: false,
+                    };
+                    let mut inserted = [false; 2];
+                    for (t, done) in tables.iter_mut().zip(&mut inserted) {
+                        *done = if quarantined {
+                            t.insert(object).is_ok()
+                        } else {
+                            t.insert_stamped(object, st).is_ok()
+                        };
+                    }
+                    assert_eq!(inserted[0], inserted[1]);
+                    if !quarantined && inserted[0] {
+                        objects.push(handle);
+                    }
+                }
+                2 => {
+                    let st = stamp(&mut random);
+                    let ext = range(&mut random);
+                    let m = DmaMapping {
+                        client: 1,
+                        space: 0,
+                        dma: 0x9000 + step,
+                        memory: 0x9000 + step,
+                        base: ext.base,
+                        last: ext.last,
+                        mapped_size: ext.last - ext.base + 1,
+                        reserves_va: true,
+                        shared_gpu: None,
+                        gpu: st.gpu,
+                        space_id: st.space_id,
+                        space_pdb: st.space_pdb,
+                        explicit_new: st.explicit_new,
+                        root_stamped: true,
+                        root_valid: st.valid,
+                    };
+                    let slots = tables.each_mut().map(|t| t.insert_dma_mapping(m));
+                    assert_eq!(slots[0], slots[1]);
+                    if let Some(slot) = slots[0] {
+                        mappings.push(slot);
+                    }
+                }
+                3 if !objects.is_empty() => {
+                    let handle = objects.swap_remove(random(objects.len() as u64) as usize);
+                    for t in &mut tables {
+                        assert!(t.remove(1, handle).is_some());
+                    }
+                }
+                4 if random(3) == 0 => {
+                    // a quarantined range goes (they all have handle 0)
+                    for t in &mut tables {
+                        let _ = t.remove(0, 0);
+                    }
+                }
+                5 if !mappings.is_empty() => {
+                    let slot = mappings.swap_remove(random(mappings.len() as u64) as usize);
+                    for t in &mut tables {
+                        assert!(t.remove_dma_mapping_at(slot).is_some());
+                    }
+                }
+                6 if !objects.is_empty() => {
+                    let handle = objects[random(objects.len() as u64) as usize];
+                    let st = stamp(&mut random);
+                    for t in &mut tables {
+                        let slot = t.obj_slot(1, handle).unwrap();
+                        t.set_virt_object_stamp(slot, st);
+                    }
+                }
+                7 if !mappings.is_empty() => {
+                    let slot = mappings[random(mappings.len() as u64) as usize];
+                    let st = stamp(&mut random);
+                    for t in &mut tables {
+                        t.set_dma_mapping_stamp(slot, st);
+                    }
+                }
+                8 => {
+                    let st = stamp(&mut random);
+                    let (gpu, pdb, sid) = if random(4) == 0 {
+                        (st.gpu, st.space_pdb, st.space_id)
+                    } else {
+                        (1, PDBS[1], SIDS[1])
+                    };
+                    let map = (gpu, pdb, sid, range(&mut random));
+                    dma_maps.push(map);
+                    for t in &mut tables {
+                        t.space_unions_on_dma_map(map.3, true, |g, p, i| {
+                            (g, p, i) == (map.0, map.1, map.2)
+                        });
+                    }
+                }
+                9 if !dma_maps.is_empty() && random(3) == 0 => {
+                    let map = dma_maps.swap_remove(random(dma_maps.len() as u64) as usize);
+                    for t in &mut tables {
+                        t.space_unions_on_dma_map(map.3, false, |g, p, i| {
+                            (g, p, i) == (map.0, map.1, map.2)
+                        });
+                    }
+                }
+                10 => {
+                    // whether a range meets a DMA map of its space, mostly in one space
+                    let (gpu, pdb, sid) = if random(4) == 0 {
+                        let st = stamp(&mut random);
+                        (st.gpu, st.space_pdb, st.space_id)
+                    } else {
+                        (1, PDBS[1], SIDS[1])
+                    };
+                    let ext = range(&mut random);
+                    let ext = Extent {
+                        base: ext.base + random(2) * 0x8000,
+                        last: ext.last - random(2) * 0x7fff,
+                    };
+                    let of_space =
+                        |&&(g, p, i, _): &&(u32, u64, u64, Extent)| (g, p, i) == (gpu, pdb, sid);
+                    let expected = dma_maps
+                        .iter()
+                        .filter(of_space)
+                        .any(|m| m.3.base <= ext.last && m.3.last >= ext.base);
+                    for t in &mut tables {
+                        let got =
+                            t.dma_maps_may_meet(gpu, pdb, sid, ext.base, ext.last + 1, |push| {
+                                dma_maps.iter().filter(of_space).all(|m| push(m.3))
+                            });
+                        assert_eq!(
+                            got, expected,
+                            "step {step}: {ext:x?} meets a DMA map of its space"
+                        );
+                    }
+                    met += expected as usize;
+                }
+                _ => {
+                    // mostly the same three spaces, so their extents stay kept; one of them (a new space by id alone)
+                    // does not take quarantined ranges
+                    let st = match random(8) {
+                        0 | 1 => stamp(&mut random),
+                        2 => VirtRootStamp::resolved(1, true, 0, SIDS[1]),
+                        _ => VirtRootStamp::resolved(1, random(2) == 0, PDBS[1], SIDS[1]),
+                    };
+                    let got = tables.each_mut().map(|t| {
+                        assert!(t.can_use_virt_root_index());
+                        let mut block = make_video_block(0x1_0000, 0, FLAG_VIRTUAL, 0x1_0000);
+                        t.virtual_alloc_reserved_indexed_for_geom(
+                            &mut block,
+                            &heap,
+                            None,
+                            None,
+                            true,
+                            PageGeometry::V2_DEFAULT,
+                            st.gpu,
+                            st.explicit_new,
+                            st.space_pdb,
+                            st.space_id,
+                            Some(false),
+                            |_| true,
+                        )
+                    });
+                    assert_eq!(got[0], got[1], "step {step}: where the range goes");
+                    placed += matches!(got[0], Ok(Some(_))) as usize;
+                }
+            }
+        }
+        assert!(
+            tables[0].space_union_checks > 500,
+            "{} checks",
+            tables[0].space_union_checks
+        );
+        assert!(placed > 500 && met > 100, "{placed} placed, {met} met");
+    }
+
+    /// `extents_meet` on a merged list: a range meets an extent that shares one byte with it.
+    #[test]
+    fn a_range_meets_the_merged_extents_it_shares_a_byte_with() {
+        let merged = [
+            Extent {
+                base: 0x1000,
+                last: 0x1fff,
+            },
+            Extent {
+                base: 0x4000,
+                last: 0x4fff,
+            },
+        ];
+        for (base, last, meets) in [
+            (0, 0xfff, false),
+            (0, 0x1000, true),
+            (0x1fff, 0x3fff, true),
+            (0x2000, 0x3fff, false),
+            (0x2000, 0x4000, true),
+            (0x4fff, 0x5000, true),
+            (0x5000, u64::MAX, false),
+            (0, u64::MAX, true),
+        ] {
+            assert_eq!(
+                extents_meet(&merged, base, last),
+                meets,
+                "{base:#x}..={last:#x}"
+            );
+        }
+        assert!(!extents_meet(&[], 0, u64::MAX));
+    }
+
+    #[test]
+    fn the_lane_sort_merges_to_what_the_heapsort_does() {
+        for n in [0u64, 1, 2, 3, 7, 64, 1000] {
+            for (name, extents) in extent_orders(n) {
+                let expected = merged_by(&extents, sort_extents_by_base);
+                let mut buf: DynVec<Extent> = DynVec::new();
+                let got = merged_by(&extents, |v| {
+                    sort_extents_for_merge(v, &mut buf);
+                });
+                assert_eq!(got, expected, "{name}, {n} extents");
+                let mut v = extents.clone();
+                // a pass merges pairs of ascending runs: the natural ones, up to FEW_RUNS, or one per lane
+                let runs = rise_extent_runs(&mut extents.clone());
+                let (mut lanes, mut used) = ([SortLane::EMPTY; SORT_LANES], 0usize);
+                let dealt = extents
+                    .iter()
+                    .all(|e| deal_extent(&mut lanes, &mut used, e.base).is_some());
+                let ascending = match runs {
+                    0 | 1 => 1,
+                    r if r <= FEW_RUNS => r,
+                    _ if dealt => used,
+                    _ => 1, // the heapsort
+                };
+                let passes = sort_extents_for_merge(&mut v, &mut buf);
+                assert_eq!(
+                    passes,
+                    ascending.next_power_of_two().trailing_zeros() as usize,
+                    "{name}, {n}: merge passes for {ascending} ascending runs"
+                );
+                assert!(
+                    v.windows(2).all(|w| w[0].base <= w[1].base),
+                    "{name}, {n}: sorted"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_lane_sort_falls_back_to_the_heapsort_without_a_buffer() {
+        for (name, extents) in extent_orders(300) {
+            let expected = merged_by(&extents, sort_extents_by_base);
+            let mut buf: DynVec<Extent> = DynVec::new();
+            crate::rmapi::slab::fail::set(Some("Extent"));
+            let got = merged_by(&extents, |v| {
+                sort_extents_for_merge(v, &mut buf);
+            });
+            let refused = crate::rmapi::slab::fail::hits();
+            crate::rmapi::slab::fail::set(None);
+            assert_eq!(got, expected, "{name}");
+            // the buffer is asked for when the extents come in two to FEW_RUNS runs, or in more that fit the lanes
+            let runs = rise_extent_runs(&mut extents.clone());
+            let (mut lanes, mut used) = ([SortLane::EMPTY; SORT_LANES], 0usize);
+            let dealt = extents
+                .iter()
+                .all(|e| deal_extent(&mut lanes, &mut used, e.base).is_some());
+            match name {
+                "runs" => assert!(runs > 1 && runs <= FEW_RUNS, "{name}: {runs} runs"),
+                "interleaved" => {
+                    assert!(runs > FEW_RUNS && dealt && used > 1, "{name}: {used} lanes")
+                }
+                "random" => assert!(runs > FEW_RUNS && !dealt, "{name}: {used} lanes"),
+                _ => {}
+            }
+            assert_eq!(
+                refused > 0,
+                runs > 1 && (runs <= FEW_RUNS || dealt),
+                "{name}: the buffer was asked for"
+            );
+            assert_eq!(buf.len(), 0, "{name}");
+        }
+    }
+
+    /// Up to FEW_RUNS runs all ascend afterwards; past that the extents are left as they came (the lanes deal them in
+    /// that order).
+    #[test]
+    fn rising_the_runs_puts_them_back_past_few_runs() {
+        let at = |base: u64| Extent {
+            base,
+            last: base + 0xfff,
+        };
+        for runs in 1..=FEW_RUNS + 3 {
+            // falling runs of three, each above the last
+            let extents: std::vec::Vec<Extent> = (0..runs as u64)
+                .flat_map(|r| (0..3u64).rev().map(move |k| at(0x1_0000 * (r * 3 + k))))
+                .collect();
+            let mut v = extents.clone();
+            let got = rise_extent_runs(&mut v);
+            if runs <= FEW_RUNS {
+                // the runs join into one ascending sequence
+                assert_eq!(got, runs, "{runs} runs");
+                assert!(v.windows(2).all(|w| w[0].base <= w[1].base), "{runs} runs");
+            } else {
+                assert_eq!(got, FEW_RUNS + 1, "{runs} runs");
+                assert_eq!(v, extents, "{runs} runs: put back");
+            }
+        }
+    }
 
     #[test]
     fn sysmem_mapping_takes_the_kind_a_depth_or_stencil_surface_resolves_to() {
@@ -8886,6 +10456,196 @@ mod tests {
     }
 
     #[test]
+    fn bar1_mappable_window_keeps_small_allocations_below_and_large_above() {
+        let region = VideoRegion {
+            base: 0x8f4_0000,
+            last: 0x5ec3_ffff,
+        };
+        let request = |size: u64| {
+            let mut block = [0u8; PARAMS];
+            put(&mut block, 0, 0xc1d0_0001);
+            put(&mut block, 8, 0x1_c101);
+            put(&mut block, 24, 0x1800_0000);
+            put_quad(&mut block, 64, size);
+            put_quad(&mut block, 72, 0x20_0000);
+            block
+        };
+        let mut handle = 0x100u32;
+        let mut insert = |table: &mut Table, granted: &Video| {
+            handle += 1;
+            table
+                .insert(Object {
+                    client: 0xc1d0_0001,
+                    handle,
+                    gpu: 5,
+                    size: granted.size,
+                    backing: Backing::Video {
+                        offset: granted.offset,
+                        bytes: granted.size,
+                        page: granted.page,
+                        pte_kind: 0,
+                        scatter_id: 0,
+                    },
+                    p2p: 0,
+                    device_read_only: false,
+                    duped: false,
+                })
+                .unwrap();
+        };
+
+        // Without a BAR1 window limit the first 64 MiB request takes the bottom of the heap.
+        let mut plain: Table = Table::new();
+        let mut block = request(0x400_0000);
+        let g = plain
+            .video_alloc_for_arch(5, &mut block, &region, true)
+            .unwrap();
+        assert_eq!((g.offset, g.size), (0x900_0000, 0x400_0000));
+
+        // With the 256 MiB static BAR1 identity window active: a large request goes above it,
+        // small (CPU-mappable) requests stay inside it.
+        let mut table: Table = Table::new();
+        table.set_bar1_mappable_end(5, 0x1000_0000);
+        let mut block = request(0x400_0000);
+        let g = table
+            .video_alloc_for_arch(5, &mut block, &region, true)
+            .unwrap();
+        assert_eq!((g.offset, g.size), (0x1000_0000, 0x400_0000));
+        insert(&mut table, &g);
+        let mut block = request(0x20_0000);
+        let g = table
+            .video_alloc_for_arch(5, &mut block, &region, true)
+            .unwrap();
+        assert_eq!((g.offset, g.size), (0x900_0000, 0x20_0000));
+        insert(&mut table, &g);
+
+        // Fill the remaining low window with 2 MiB requests; once it is full, small requests
+        // fall back above the window instead of failing.
+        let low_slots = (0x1000_0000u64 - 0x920_0000) / 0x20_0000;
+        for _ in 0..low_slots {
+            let mut block = request(0x20_0000);
+            let g = table
+                .video_alloc_for_arch(5, &mut block, &region, true)
+                .unwrap();
+            assert!(g.offset >= 0x920_0000 && g.offset + g.size <= 0x1000_0000);
+            insert(&mut table, &g);
+        }
+        let mut block = request(0x20_0000);
+        let g = table
+            .video_alloc_for_arch(5, &mut block, &region, true)
+            .unwrap();
+        assert_eq!(g.offset, 0x1400_0000);
+
+        // Clearing the limit restores plain first-fit placement: on an empty heap a large
+        // request takes the bottom again (with the window still set it would go above it).
+        let mut cleared: Table = Table::new();
+        cleared.set_bar1_mappable_end(5, 0x1000_0000);
+        cleared.set_bar1_mappable_end(5, 0);
+        let mut block = request(0x400_0000);
+        let g = cleared
+            .video_alloc_for_arch(5, &mut block, &region, true)
+            .unwrap();
+        assert_eq!((g.offset, g.size), (0x900_0000, 0x400_0000));
+    }
+
+    #[test]
+    fn bar1_mappable_window_scatter_takes_free_space_above_the_window_first() {
+        let region = VideoRegion {
+            base: 0x8f4_0000,
+            last: 0x5ec3_ffff,
+        };
+        // A heap whose only free space is `holes` (ascending `[base, end)`).
+        let heap = |window_end: u64, holes: &[(u64, u64)]| {
+            let mut table: Table = Table::new();
+            table.set_bar1_mappable_end(5, window_end);
+            let mut cursor = region.base;
+            let end = region.last + 1;
+            for (handle, &(base, limit)) in (0x100u32..).zip(holes.iter().chain(&[(end, end)])) {
+                table
+                    .insert(Object {
+                        client: 0xc1d0_0001,
+                        handle,
+                        gpu: 5,
+                        size: base - cursor,
+                        backing: Backing::Video {
+                            offset: cursor,
+                            bytes: base - cursor,
+                            page: PAGE_4K,
+                            pte_kind: 0,
+                            scatter_id: 0,
+                        },
+                        p2p: 0,
+                        device_read_only: false,
+                        duped: false,
+                    })
+                    .unwrap();
+                cursor = limit;
+            }
+            table
+        };
+        let alloc = |table: &mut Table, size: u64| {
+            let mut block = make_video_block(size, 3, 0, 0);
+            table
+                .video_alloc_for_arch(5, &mut block, &region, true)
+                .unwrap()
+        };
+        let phys = |table: &Table, granted: &Video, off: u64| {
+            let object = Object {
+                client: 0xc1d0_0001,
+                handle: 1,
+                gpu: 5,
+                size: granted.size,
+                backing: Backing::Video {
+                    offset: granted.offset,
+                    bytes: granted.size,
+                    page: granted.page,
+                    pte_kind: 0,
+                    scatter_id: granted.scatter_id,
+                },
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            };
+            table.video_phys_at(&object, off)
+        };
+
+        // 32 MiB free inside the window and two 32 MiB holes above it: 64 MiB fits no single
+        // hole and takes both upper ones, leaving the window free.
+        let holes = [
+            (0x0900_0000, 0x0b00_0000),
+            (0x1000_0000, 0x1200_0000),
+            (0x1400_0000, 0x1600_0000),
+        ];
+        let mut table = heap(0x1000_0000, &holes);
+        let g = alloc(&mut table, 0x400_0000);
+        assert_eq!(phys(&table, &g, 0), Some((0x1000_0000, 0x200_0000)));
+        assert_eq!(
+            phys(&table, &g, 0x200_0000),
+            Some((0x1400_0000, 0x200_0000))
+        );
+
+        // What the upper holes cannot hold still comes from inside the window.
+        let mut table = heap(0x1000_0000, &holes);
+        let g = alloc(&mut table, 0x600_0000);
+        assert_eq!(phys(&table, &g, 0), Some((0x1000_0000, 0x200_0000)));
+        assert_eq!(
+            phys(&table, &g, 0x200_0000),
+            Some((0x1400_0000, 0x200_0000))
+        );
+        assert_eq!(
+            phys(&table, &g, 0x400_0000),
+            Some((0x0900_0000, 0x200_0000))
+        );
+
+        // A window end inside a 2 MiB page must not lose the free page that holds it: the
+        // request needs every free page.
+        let holes = [(0x0f00_0000, 0x1100_0000), (0x1400_0000, 0x1600_0000)];
+        let mut table = heap(0x1000_1000, &holes);
+        let g = alloc(&mut table, 0x400_0000);
+        assert_eq!(g.size, 0x400_0000);
+        assert_eq!(table.scatter_segment_count(), 3);
+    }
+
+    #[test]
     fn workload_video_request() {
         // The first video memory request of the captured CUDA run.
         let mut block = [0u8; PARAMS];
@@ -9206,6 +10966,28 @@ mod tests {
     }
 
     #[test]
+    fn the_movable_bytes_are_those_of_every_possible_victim() {
+        let (mut table, a, b) = tracked_eviction_pair();
+        let bytes = |table: &mut Table, leave: u32| {
+            table
+                .mapped_victim_bytes(&crate::rmapi::channel::NoEngine, 7, |obj, _| {
+                    obj.client == leave
+                })
+                .unwrap()
+        };
+        assert_eq!(bytes(&mut table, 0), 0, "nothing is mapped");
+        table.pin_object(a.client, a.handle).unwrap();
+        assert_eq!(bytes(&mut table, 0), a.size);
+        table.pin_object(b.client, b.handle).unwrap();
+        assert_eq!(bytes(&mut table, 0), a.size + b.size);
+        assert_eq!(bytes(&mut table, a.client), b.size);
+        let (victim, pins) = mapped_victim(&mut table).unwrap();
+        let host = System::gtt(victim.size).backing(0x77, 0, true);
+        table.retarget_mapped(victim, host, &pins).unwrap();
+        assert_eq!(bytes(&mut table, 0), a.size + b.size - victim.size);
+    }
+
+    #[test]
     fn a_mapped_victim_with_any_other_user_stays() {
         for case in [
             "export",
@@ -9384,6 +11166,64 @@ mod tests {
             assert_eq!(return_target(&mut table, host), None, "{case}");
             assert_eq!(return_target(&mut table, other), Some(b.backing), "{case}");
         }
+    }
+
+    /// CUDA maps through UVM, which holds the memory by its own reference and not by an RM map.
+    #[test]
+    fn memory_that_moved_unmapped_can_return_after_uvm_maps_it() {
+        let (mut table, a, _) = displaced_pair();
+        let host = table.find(a.client, a.handle).unwrap();
+        let heap = VideoRegion {
+            base: 0,
+            last: 0xffff,
+        };
+        let select = |table: &mut Table| {
+            let mut pins = DynVec::new();
+            let found = table
+                .select_return(
+                    &crate::rmapi::channel::NoEngine,
+                    7,
+                    heap,
+                    &mut pins,
+                    |_, _| false,
+                )
+                .unwrap();
+            let mut pins = pins.as_slice().to_vec();
+            pins.sort_unstable();
+            found.map(|(source, target)| (source, target, pins))
+        };
+        assert_eq!(select(&mut table), None, "nothing is mapped");
+        let first = table.pin_object(a.client, a.handle).unwrap();
+        assert_eq!(
+            select(&mut table),
+            Some((host, a.backing, std::vec![first]))
+        );
+        let second = table.pin_object(0, first).unwrap();
+        let found = Some((host, a.backing, std::vec![first, second]));
+        assert_eq!(select(&mut table), found, "with every mapping");
+        assert_eq!(
+            return_target(&mut table, host),
+            None,
+            "not without the entries of the mappings"
+        );
+        table.remove(0, first).unwrap();
+        table.remove(0, second).unwrap();
+        assert_eq!(select(&mut table), None, "unmapped again");
+        assert_eq!(
+            return_target(&mut table, host),
+            Some(a.backing),
+            "an RM map brings it back then"
+        );
+        table.pin_object(a.client, a.handle).unwrap();
+        assert!(select(&mut table).is_some());
+        let alias = Object {
+            handle: 11,
+            duped: true,
+            ..host
+        };
+        table.insert(alias).unwrap();
+        table.remove(alias.client, alias.handle).unwrap();
+        assert_eq!(select(&mut table), None, "another user ends it");
     }
 
     #[test]
@@ -10129,27 +11969,182 @@ mod tests {
         ] {
             table.insert(o).unwrap();
         }
-        let mut seen = std::vec::Vec::new();
-        table
-            .video_usage(7, |client, bytes, share| seen.push((client, bytes, share)))
-            .unwrap();
-        seen.sort_by_key(|&(client, bytes, _)| (client, bytes));
+        let (mut seen, asked) = video_usage_of(&table, 7);
+        seen.sort_by_key(|&(pid, bytes, _)| (pid, bytes));
         assert_eq!(
             seen,
             [
-                (1, 0x0100_0000, VideoShare::Owned),
-                (1, 0x0400_0000, VideoShare::Private),
-                (2, 0x0010_0000, VideoShare::Private),
-                (2, 0x0100_0000, VideoShare::Duped),
+                (4101, 0x0100_0000, VideoShare::Owned),
+                (4101, 0x0400_0000, VideoShare::Private),
+                (4102, 0x0010_0000, VideoShare::Private),
+                (4102, 0x0100_0000, VideoShare::Duped),
             ]
         );
+        assert_eq!(asked, [1, 2]);
         // the owner frees its handle: the duplicate is then the only holder
         table.remove(1, 2).unwrap();
-        let mut seen = std::vec::Vec::new();
-        table
-            .video_usage(7, |client, bytes, share| seen.push((client, bytes, share)))
-            .unwrap();
-        assert!(seen.contains(&(2, 0x0100_0000, VideoShare::Private)));
+        let (seen, _) = video_usage_of(&table, 7);
+        assert!(seen.contains(&(4102, 0x0100_0000, VideoShare::Private)));
+    }
+
+    type VideoUsage = std::vec::Vec<(u32, u64, VideoShare)>;
+
+    /// The process of a client in the `video_usage` tests; the kernel's client 0 has none.
+    fn pid_of_client(client: u32) -> u32 {
+        match client {
+            0 => 0,
+            client => 4100 + client,
+        }
+    }
+
+    /// What [`Table::video_usage`] hands out, and the clients whose process it asked for.
+    fn video_usage_of(table: &Table, gpu: u32) -> (VideoUsage, std::vec::Vec<u32>) {
+        let (mut seen, mut asked) = (std::vec::Vec::new(), std::vec::Vec::new());
+        table.video_usage(
+            gpu,
+            |client| {
+                asked.push(client);
+                pid_of_client(client)
+            },
+            |pid, bytes, share| seen.push((pid, bytes, share())),
+        );
+        (seen, asked)
+    }
+
+    /// The same without the backing index: a sorted list of all extents, in which the holders of a memory are those with
+    /// its first and its last byte.
+    fn video_usage_by_sort(table: &Table, gpu: u32) -> VideoUsage {
+        let extent = |object: &Object| match object.backing {
+            Backing::Video { offset, bytes, .. } if object.gpu == gpu && bytes != 0 => {
+                Some(Extent {
+                    base: offset,
+                    last: offset + (bytes - 1),
+                })
+            }
+            _ => None,
+        };
+        let objects = || table.objects.iter().flatten();
+        let mut sorted: std::vec::Vec<Extent> = objects().filter_map(extent).collect();
+        sort_extents_by_base(&mut sorted);
+        objects()
+            .filter_map(|object| {
+                let own = extent(object)?;
+                let first = sorted.partition_point(|e| e.base < own.base);
+                let holders = sorted[first..]
+                    .iter()
+                    .take_while(|e| e.base == own.base)
+                    .filter(|e| e.last == own.last)
+                    .count();
+                let share = match (holders, object.duped) {
+                    (1, _) => VideoShare::Private,
+                    (_, true) => VideoShare::Duped,
+                    (_, false) => VideoShare::Owned,
+                };
+                Some((pid_of_client(object.client), object.size, share))
+            })
+            .collect()
+    }
+
+    /// Random allocations (whole and scattered), duplicates, kernel references, pins and frees on two GPUs:
+    /// `video_usage` gives what the sorted list gives, with the backing index, with one made for the call and without.
+    #[test]
+    fn video_usage_gives_what_a_sorted_list_of_the_extents_gives() {
+        for (clients, indexed) in [(7, true), (12, true), (12, false)] {
+            let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+            let mut random = |n: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % n
+            };
+            let mut table: Table = Table::new();
+            if !indexed {
+                crate::rmapi::slab::fail::set(Some("u32"));
+            }
+            table.insert(video_object(7, 1, 0, 0, 0)).unwrap(); // no memory
+            table.insert(video_object(8, 2, 0, 0x10_0000, 0)).unwrap();
+            crate::rmapi::slab::fail::set(None);
+            assert_eq!(table.backing_index.is_active(), indexed);
+            let region = VideoRegion {
+                base: 0,
+                last: 0x3ff_ffff,
+            };
+            let mut pins = std::vec::Vec::new();
+            let (mut scattered, mut shared) = (0, 0);
+            for handle in 0x100..0x700 {
+                let live = table.objects.iter().flatten().count() as u64;
+                let picked = table
+                    .objects
+                    .iter()
+                    .flatten()
+                    .nth(random(live) as usize)
+                    .copied()
+                    .unwrap();
+                let client = 1 + random(clients) as u32;
+                match random(10) {
+                    0..=3 => {
+                        let gpu = 7 + random(2) as u32;
+                        let size = 0x10_0000 * (1 + random(12));
+                        let mut block = make_video_block(size, 3, 0, 0);
+                        if let Ok(v) = table.video_alloc(gpu, &mut block, &region) {
+                            scattered += u32::from(v.scatter_id != 0);
+                            let object = video_object(gpu, handle, v.offset, v.size, v.scatter_id);
+                            table.insert(Object { client, ..object }).unwrap();
+                        }
+                    }
+                    4 => {
+                        let dup = Object {
+                            client,
+                            handle,
+                            duped: true,
+                            ..picked
+                        };
+                        table.insert(dup).unwrap();
+                    }
+                    5 if random(3) == 0 => {
+                        table.pin_object(picked.client, picked.handle).unwrap();
+                    }
+                    5 => {
+                        assert!(table.pin_export(picked.gpu, picked.backing));
+                        pins.push(picked);
+                    }
+                    _ if live > 2 => {
+                        let freed = if !pins.is_empty() && random(2) == 0 {
+                            let pin = pins.swap_remove(random(pins.len() as u64) as usize);
+                            table.unpin_export(pin.gpu, pin.backing);
+                            pin
+                        } else {
+                            table.remove(picked.client, picked.handle).unwrap()
+                        };
+                        if !table.has_backing_ref(freed.gpu, freed.backing) {
+                            table.release_video_scatter(freed.backing);
+                        }
+                    }
+                    _ => {}
+                }
+                for gpu in [7, 8] {
+                    // without the table's index, every other call has no memory for one of its own
+                    let scan = !indexed && handle % 2 == 0;
+                    crate::rmapi::slab::fail::set(scan.then_some("u32"));
+                    let (seen, mut asked) = video_usage_of(&table, gpu);
+                    assert_eq!(crate::rmapi::slab::fail::hits() != 0, scan);
+                    crate::rmapi::slab::fail::set(None);
+                    assert_eq!(seen, video_usage_by_sort(&table, gpu), "{handle:#x}, {gpu}");
+                    shared += seen.iter().filter(|s| s.2 == VideoShare::Owned).count();
+                    // `video_usage` has an entry for each of these seven clients and the kernel's
+                    if clients == 7 {
+                        let calls = asked.len();
+                        asked.sort();
+                        asked.dedup();
+                        assert_eq!(asked.len(), calls, "one question per client");
+                    }
+                }
+            }
+            assert!(
+                scattered > 50 && shared > 1000,
+                "{scattered} scattered, {shared} shared"
+            );
+        }
     }
 
     #[test]
@@ -10319,6 +12314,118 @@ mod tests {
         assert_eq!(granted.scatter_id, 0);
         assert_eq!(Params::read(&req).physicality(), 1);
         assert_eq!(table.scatter_segment_count(), 0);
+    }
+
+    /// The request of `dEQP-VK.ssbo.unsized_array_length.float_offset_explicit_size_64b_length64_2` as video memory
+    /// on a 24 GiB GA102 heap with a 256 MiB static BAR1 window: `NVOS32_ALLOC_FLAGS` 0x400d, attr NONCONTIGUOUS and
+    /// write-combined. 12, 18 and 23 GiB are granted on an empty heap, and on one fragmented by a 2 MiB object every
+    /// GiB they are granted as a chain of extents (one per hole, not one per page) that covers the size exactly.
+    #[test]
+    fn a_noncontiguous_video_request_of_most_of_a_24_gib_heap_is_granted_across_extents() {
+        const GIB: u64 = 1 << 30;
+        let region = VideoRegion {
+            base: 0x0090_0000,
+            last: 0x5_f000_0000 - 1,
+        };
+        let request = |size: u64| {
+            let mut block = make_video_block(size, 1, 0x400d, 0);
+            put(&mut block, 24, 0x4800_0000);
+            block
+        };
+        for (fragmented, size) in [
+            (false, 12),
+            (false, 18),
+            (false, 23),
+            (true, 12),
+            (true, 18),
+            (true, 23),
+        ] {
+            let mut table: Table = Table::new();
+            table.set_bar1_mappable_end(5, 0x1000_0000);
+            if fragmented {
+                for i in 1..24u64 {
+                    table
+                        .insert(Object {
+                            client: 1,
+                            handle: i as u32,
+                            gpu: 5,
+                            size: PAGE_2M,
+                            backing: Backing::Video {
+                                offset: i * GIB,
+                                bytes: PAGE_2M,
+                                page: PAGE_2M,
+                                pte_kind: 0x06,
+                                scatter_id: 0,
+                            },
+                            p2p: 0,
+                            device_read_only: false,
+                            duped: false,
+                        })
+                        .unwrap();
+                }
+            }
+            let mut block = request(size * GIB);
+            let granted = table
+                .video_alloc_for_arch(5, &mut block, &region, true)
+                .unwrap_or_else(|st| panic!("{size} GiB (fragmented {fragmented}): {st:?}"));
+            assert_eq!(granted.size, size * GIB);
+            assert_eq!(Params::read(&block).physicality(), 1);
+            let segments = table.scatter_segment_count();
+            if fragmented {
+                assert_ne!(granted.scatter_id, 0, "{size} GiB spans holes");
+                assert!(
+                    (2..=25).contains(&segments),
+                    "{size} GiB: {segments} segments"
+                );
+            } else {
+                assert_eq!(
+                    (granted.scatter_id, segments),
+                    (0, 0),
+                    "{size} GiB in one span"
+                );
+            }
+            let object = Object {
+                client: 1,
+                handle: 0x100,
+                gpu: 5,
+                size: granted.size,
+                backing: Backing::Video {
+                    offset: granted.offset,
+                    bytes: granted.size,
+                    page: granted.page,
+                    pte_kind: 0x06,
+                    scatter_id: granted.scatter_id,
+                },
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            };
+            for off in [0, size * GIB / 2, size * GIB - 0x1000] {
+                let (phys, _) = table.video_phys_at(&object, off).expect("backed");
+                assert!(phys >= region.base && phys <= region.last);
+            }
+        }
+    }
+
+    /// What that CTS case really asks for: attr 0x4a000000 is LOCATION PCI (26:25 = 1), NONCONTIGUOUS (28:27 = 1)
+    /// and WRITE_COMBINE (31:29 = 2), so `NV_ESC_RM_VID_HEAP_CONTROL` makes it class 0x3e, and the 18 GiB come
+    /// from the operating system as 4 KiB write-combined pages. They are refused only by the operating-system
+    /// budget (`nv_rs_rmapi_memory_max_pages`, stock divergence SD-162), not here.
+    #[test]
+    fn the_18_gib_host_visible_request_is_4k_write_combined_system_pages() {
+        let mut block = make_video_block(9 << 31, 1, 0x400d, 0);
+        put(&mut block, 24, 0x4a00_0000);
+        let request = system_for_arch(&mut block, true).expect("accepted");
+        assert_eq!(
+            (
+                request.size,
+                request.page,
+                request.contiguous,
+                request.cache
+            ),
+            (18 << 30, PAGE_4K, false, 2)
+        );
+        assert_eq!(Params::read(&block).physicality(), 1);
     }
 
     #[test]
@@ -10747,6 +12854,232 @@ mod tests {
         }
     }
 
+    impl<A: RmAlloc> Table<A> {
+        /// The pending spans of `gpu` that occupy at `hide`, sorted and merged anew with `others`.
+        fn occupied_by_sort(
+            &self,
+            gpu: u32,
+            hide: Option<u32>,
+            others: &[Extent],
+        ) -> std::vec::Vec<Extent> {
+            let mut extents = others.to_vec();
+            let spans = self.scrub_spans.iter().flatten();
+            extents.extend(
+                spans
+                    .filter(|span| span.gpu == gpu && span_occupies(span, hide))
+                    .map(ScrubSpan::extent),
+            );
+            merged_by(&extents, sort_extents_by_base)
+        }
+
+        /// What [`Table::load_scrub_union`] keeps.
+        pub(super) fn pending_by_sort(&self, gpu: u32) -> std::vec::Vec<Extent> {
+            self.occupied_by_sort(gpu, None, &[])
+        }
+    }
+
+    /// Whatever happens to the spans of two GPUs, a placement sees the occupied memory that a sort of all spans gives.
+    /// [`Table::load_scrub_union`] checks the list it keeps in the same way in every test.
+    #[test]
+    fn the_kept_pending_scrubs_follow_every_change_of_a_span() {
+        const FRAMES: u64 = 96;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut table: Table = Table::new();
+        for (handle, gpu) in [(1, 7), (2, 8), (3, 7)] {
+            let object = Object {
+                client: 1,
+                handle,
+                gpu,
+                size: PAGE_64K,
+                backing: Backing::Video {
+                    offset: u64::from(handle) * 20 * PAGE_64K,
+                    bytes: PAGE_64K,
+                    page: PAGE_64K,
+                    pte_kind: 0,
+                    scatter_id: 0,
+                },
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            };
+            table.insert(object).unwrap();
+        }
+        // across the wrap of the seq
+        let mut seq = u32::MAX - 900;
+        let (mut placements, mut hidden) = (0, 0);
+        for _ in 0..20_000 {
+            let gpu = 7 + random(2) as u32;
+            assert!(table.arm_scrub(gpu));
+            let base = random(FRAMES) * PAGE_64K;
+            let len = (1 + random(5)) * PAGE_64K;
+            match random(32) {
+                0..=13 => {
+                    // pieces of one free share a seq
+                    seq = seq.wrapping_add(random(3).min(1) as u32);
+                    assert!(table.mark_scrubbing(gpu, base, len, seq));
+                }
+                14 => assert!(table.mark_parked(gpu, base, len)),
+                15 => assert!(table.mark_pinned(gpu, base, len)),
+                16..=21 => table.collect_scrubbed(gpu, seq.wrapping_sub(random(12) as u32)),
+                22 => table.drop_scrub_channel(gpu),
+                23 | 24 => {
+                    let (mut left, budget) = (random(4), random(12) * PAGE_64K);
+                    table.sync_zero_pending(gpu, budget, &mut |_, _| {
+                        left = left.wrapping_sub(1);
+                        left != u64::MAX
+                    });
+                }
+                25 => {
+                    if let Some((slot, _)) = table.next_pinned_span(gpu, random(8) as usize) {
+                        table.clear_scrub_span(slot);
+                    }
+                }
+                _ => {}
+            }
+            // mostly the GPU of the last placement, as in a program
+            let gpu = 7 + u32::from(random(8) == 0);
+            let hide = (random(4) == 0).then(|| seq.wrapping_sub(random(12) as u32));
+            table.bar1_pins.clear();
+            table.bar1_pins_gpu = 7;
+            if random(4) == 0 {
+                let base = random(FRAMES) * PAGE_64K;
+                let last = base + PAGE_64K - 1;
+                assert!(table.bar1_pins.try_push(Extent { base, last }));
+            }
+            table.ensure_video_cache(gpu).unwrap();
+            table.scrub_hide = hide;
+            let merged = table.rebuild_scrub_occupied(gpu).unwrap();
+            table.scrub_hide = None;
+            let mut live = table.video_cache.as_slice()[..table.video_cache_len].to_vec();
+            if gpu == 7 {
+                live.extend_from_slice(table.bar1_pins.as_slice());
+            }
+            let expected = table.occupied_by_sort(gpu, hide, &live);
+            if merged {
+                assert_eq!(
+                    &table.scrub_block.as_slice()[..table.scrub_block_len],
+                    expected
+                );
+            } else {
+                assert_eq!(
+                    &table.video_cache.as_slice()[..table.video_cache_len],
+                    expected
+                );
+            }
+            placements += 1;
+            hidden += usize::from(hide.is_some());
+        }
+        // the list was kept for most placements, or this test shows little
+        let kept = placements - hidden - table.scrub_union_loads;
+        assert!(kept > 5000, "{kept} of {placements} placements");
+    }
+
+    /// Behind a burst of frees the pending spans are sorted once, not on every allocation, and not again after a probe
+    /// for an allocation that has to wait.
+    #[test]
+    fn a_burst_of_frees_is_sorted_once() {
+        const PIECES: u64 = 1000;
+        let mut table: Table = Table::new();
+        assert!(table.arm_scrub(7));
+        assert!(table.note_heap_zeroed(7));
+        let mut region = VideoRegion {
+            base: 0,
+            last: (PIECES + 1) * PAGE_2M - 1,
+        };
+        let mut seq = 0;
+        for i in 0..PIECES {
+            seq += 1;
+            assert!(table.mark_scrubbing(7, i * 7 % PIECES * PAGE_2M, PAGE_2M, seq));
+        }
+        let mut done = 0;
+        for _ in 0..100 {
+            let mut block = scrub_block(PAGE_2M);
+            let grant = table.alloc_video_scrubbed(7, &mut block, &region, false, &mut |wait| {
+                assert_eq!(wait, None);
+                Some(done)
+            });
+            let Ok(ScrubGrant::Clean(video)) = grant else {
+                panic!("{grant:?}");
+            };
+            seq += 1;
+            done += 1;
+            assert!(table.mark_scrubbing(7, video.offset, PAGE_2M, seq));
+        }
+        assert_eq!(table.scrub_union_loads, 1);
+        // no clean memory left
+        table.collect_scrubbed(7, seq);
+        region.last = PIECES * PAGE_2M - 1;
+        for i in 0..PIECES {
+            seq += 1;
+            assert!(table.mark_scrubbing(7, i * 7 % PIECES * PAGE_2M, PAGE_2M, seq));
+        }
+        done = seq - PIECES as u32;
+        table.scrub_union_loads = 0;
+        for _ in 0..20 {
+            let mut waits = 0;
+            let mut block = scrub_block(2 * PAGE_2M);
+            let grant = table.alloc_video_scrubbed(7, &mut block, &region, false, &mut |wait| {
+                waits += u32::from(wait.is_some());
+                done = wait.unwrap_or(done);
+                Some(done)
+            });
+            let Ok(ScrubGrant::Clean(video)) = grant else {
+                panic!("{grant:?}");
+            };
+            assert_eq!(waits, 1);
+            seq += 1;
+            assert!(table.mark_scrubbing(7, video.offset, 2 * PAGE_2M, seq));
+        }
+        assert!(
+            table.scrub_union_loads <= 1,
+            "{} loads",
+            table.scrub_union_loads
+        );
+    }
+
+    /// A span that the table could not record is not kept as occupied either: its caller zeros the frames.
+    #[test]
+    fn a_span_that_was_not_recorded_does_not_occupy() {
+        use crate::rmapi::slab::fail;
+        let mut table: Table = Table::new();
+        assert!(table.arm_scrub(7));
+        table.load_scrub_union(7).unwrap();
+        fail::set(Some("ScrubSpan"));
+        let recorded = table.mark_scrubbing(7, 0, PAGE_64K, 1);
+        fail::set(None);
+        assert!(!recorded);
+        table.load_scrub_union(7).unwrap();
+        assert_eq!(table.scrub_union.as_slice(), []);
+    }
+
+    /// Thousands of scattered scrubs that end at once are not taken out of the list one by one, each time with a move
+    /// of all others: past a limit the next placement makes the list anew.
+    #[test]
+    fn many_scrubs_that_end_at_once_make_the_list_anew() {
+        const SPANS: u32 = 4000;
+        let mut table: Table = Table::new();
+        assert!(table.arm_scrub(7));
+        for i in 0..SPANS {
+            assert!(table.mark_scrubbing(7, u64::from(i) * 2 * PAGE_64K, PAGE_64K, i + 1));
+        }
+        table.load_scrub_union(7).unwrap();
+        table.collect_scrubbed(7, 10);
+        table.load_scrub_union(7).unwrap();
+        assert_eq!(table.scrub_union_loads, 1);
+        table.collect_scrubbed(7, SPANS - 1);
+        table.load_scrub_union(7).unwrap();
+        assert_eq!(table.scrub_union_loads, 2);
+        let base = u64::from(SPANS - 1) * 2 * PAGE_64K;
+        let last = base + PAGE_64K - 1;
+        assert_eq!(table.scrub_union.as_slice(), [Extent { base, last }]);
+    }
+
     /// CE scrubber absent: frees do not become SCRUBBING, and alloc stays on the synchronous
     /// zero path (spec 5.3 step 3, line 760, `bScrubValid == false` -> STATE_FREE).
     #[test]
@@ -10890,6 +13223,132 @@ mod tests {
             ScrubGrant::Clean(video) => assert_eq!(video.offset, 0),
             other => panic!("expected a clean run after seq 2, got {other:?}"),
         }
+    }
+
+    /// With as many scrubs pending as the ring holds, a few placements find the first seq that frees a fit, whatever
+    /// the order of the frees and across the wrap of the seq.
+    #[test]
+    fn few_probes_find_the_first_fit_behind_a_full_scrub_ring() {
+        const PIECES: usize = 4064;
+        let region = VideoRegion {
+            base: 0,
+            last: PIECES as u64 * PAGE_2M - 1,
+        };
+        for (stride, first) in [(1, 1u32), (1493, 1), (1493, u32::MAX - 700)] {
+            let mut table: Table = Table::new();
+            assert!(table.arm_scrub(7));
+            assert!(table.note_heap_zeroed(7));
+            let mut seqs = std::vec![0u32; PIECES];
+            let mut seq = first;
+            for i in 0..PIECES {
+                let piece = i * stride % PIECES;
+                assert!(table.mark_scrubbing(7, piece as u64 * PAGE_2M, PAGE_2M, seq));
+                seqs[piece] = seq;
+                seq = seq.wrapping_add(1).max(1); // the seqs `ga10x_scrub` uses
+            }
+            for run in [1, 2, 7, 300, PIECES] {
+                let first_fit = seqs
+                    .windows(run)
+                    .map(|w| w.iter().map(|s| s.wrapping_sub(first)).max().unwrap())
+                    .min()
+                    .map(|n| first.wrapping_add(n));
+                let mut block = scrub_block(run as u64 * PAGE_2M);
+                table.scrub_probes = 0;
+                let mut waited = None;
+                let st = table.alloc_video_scrubbed(7, &mut block, &region, false, &mut |wait| {
+                    waited = waited.or(wait);
+                    // nothing ends, so that the spans stay for the next request
+                    Some(first.wrapping_sub(1))
+                });
+                assert_eq!(st, Err(status::NO_MEMORY));
+                assert_eq!(waited, first_fit, "{run} pieces, stride {stride}");
+                assert!(table.scrub_probes <= 25, "{} probes", table.scrub_probes);
+            }
+        }
+    }
+
+    /// Without memory for more scatter records, the search still gives what a probe of every seq in turn gives: the
+    /// first seq that is not too early, and the error of its probe if that has one.
+    #[test]
+    fn a_probe_without_scatter_records_does_not_hide_an_earlier_fit() {
+        use crate::rmapi::slab::fail;
+        const FRAMES: u64 = 24;
+        const SEQS: u32 = 16;
+        let region = VideoRegion {
+            base: 0,
+            last: FRAMES * PAGE_64K - 1,
+        };
+        let geom = PageGeometry::V2_DEFAULT;
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        // answers: a fit, an error; and fits where a later seq has no memory for its records
+        let (mut fits, mut errors, mut later_errors) = (0, 0, 0);
+        for round in 0..3000u32 {
+            let first = (u32::MAX - 8).wrapping_add(round % 16); // half of the rounds wrap
+            let mut table: Table = Table::new();
+            assert!(table.arm_scrub(7));
+            assert!(table.note_heap_zeroed(7));
+            for frame in 0..FRAMES {
+                let seq = first.wrapping_add(random(u64::from(SEQS)) as u32);
+                assert!(table.mark_scrubbing(7, frame * PAGE_64K, PAGE_64K, seq));
+            }
+            // room for so many scatter records, and no memory for more
+            for _ in 0..random(8) {
+                assert!(table
+                    .scatter_segments
+                    .insert(ScatterSegment {
+                        logical_offset: 0,
+                        extent: Extent { base: 0, last: 0 },
+                        next: 0,
+                    })
+                    .is_some());
+            }
+            for slot in table.scatter_segments.iter_mut() {
+                *slot = None;
+            }
+            let block = make_video_block((1 + random(8)) * PAGE_64K, 1, 0, PAGE_64K);
+            fail::set(Some("ScatterSegment"));
+            let probes: std::vec::Vec<_> = (0..SEQS)
+                .map(|i| table.fits_after(first.wrapping_add(i), 7, &block, &region, true, geom))
+                .collect();
+            let got = table.earliest_unblock(7, &block, &region, true, geom);
+            fail::set(None);
+            let at = probes.iter().position(|p| *p != Ok(false)).unwrap();
+            let want = probes[at].map(|_| Some(first.wrapping_add(at as u32)));
+            assert_eq!(got, want, "round {round}: {probes:?}");
+            match got {
+                Ok(_) => fits += 1,
+                Err(_) => errors += 1,
+            }
+            later_errors += u32::from(got.is_ok() && probes[at..].iter().any(Result::is_err));
+        }
+        assert!(
+            fits > 1000 && errors > 1000 && later_errors > 30,
+            "{fits} fits, {errors} errors, {later_errors} fits before an error"
+        );
+    }
+
+    /// The empty slots that a burst of frees leaves behind are not scanned by every later alloc and free.
+    #[test]
+    fn the_span_table_shrinks_when_the_scrubs_of_a_burst_have_ended() {
+        let mut table: Table = Table::new();
+        assert!(table.arm_scrub(7));
+        for i in 0..1000 {
+            assert!(table.mark_scrubbing(7, 2 * i * PAGE_64K, PAGE_64K, i as u32 + 1));
+        }
+        table.collect_scrubbed(7, 990);
+        assert_eq!(
+            (table.scrub_spans.len(), table.scrub_pending(7)),
+            (1000, 10)
+        );
+        assert!(table.mark_scrubbing(7, 0, PAGE_64K, 1001));
+        table.collect_scrubbed(7, 1000);
+        assert_eq!((table.scrub_spans.len(), table.scrub_pending(7)), (1, 1));
     }
 
     /// The same align over a live object, with no scrub span, stays `INVALID_ARGUMENT`.
@@ -12040,6 +14499,50 @@ mod tests {
         assert_eq!(table.video_cache_len, 0);
     }
 
+    /// Pages that a client holds when a list names them stay with that client. After the free they
+    /// are not handed out again.
+    #[test]
+    fn held_pages_that_become_retired_are_not_handed_out_after_the_free() {
+        let region = VideoRegion {
+            base: 0,
+            last: 0x3f_ffff,
+        };
+        let whole = Extent {
+            base: 0,
+            last: region.last,
+        };
+        // The retired page is all of the client's memory, its first page, one inside or its last.
+        for (bytes, retired) in [
+            (0x1000, 0),
+            (0x20_0000, 0),
+            (0x20_0000, 0x1_2000),
+            (0x20_0000, 0x1f_f000),
+        ] {
+            let mut table: Table = Table::new();
+            table.set_retired_pfns(7, &[]).unwrap();
+            let object = video_object(7, 1, 0, bytes, 0);
+            table.insert(object).unwrap();
+            assert_eq!(table.video_heap_stats(7, whole).unwrap().0, bytes);
+            table
+                .set_retired_pfns(7, &[(retired >> 12) as u32])
+                .unwrap();
+            assert_eq!(table.video_heap_stats(7, whole).unwrap().0, bytes);
+            assert_eq!(table.remove(1, 1), Some(object));
+            assert_eq!(table.video_heap_stats(7, whole).unwrap().0, 0x1000);
+            // Take everything that is left, in the 64 KiB blocks that a small request gets.
+            let mut handle = 2;
+            while let Ok(granted) =
+                table.video_alloc(7, &mut make_video_block(0x1000, 0, 0, 0), &region)
+            {
+                assert_ne!(granted.offset >> 16, retired >> 16);
+                let object = video_object(7, handle, granted.offset, granted.size, 0);
+                table.insert(object).unwrap();
+                handle += 1;
+            }
+            assert_eq!(handle, 2 + 63);
+        }
+    }
+
     #[test]
     fn maxwell_page_geometry_selects_chip_big_page_and_rejects_huge() {
         // GM10x (128 KiB big page, no 2 MiB huge pages): a default 64 MiB VRAM request
@@ -12259,6 +14762,7 @@ mod tests {
                 false,
                 0x1_0000_0000,
                 10,
+                None,
                 |_| true,
             )
             .unwrap()
@@ -12287,6 +14791,7 @@ mod tests {
                 false,
                 0x1_0000_0000,
                 10,
+                None,
                 |_| true,
             )
             .unwrap()
@@ -12320,6 +14825,7 @@ mod tests {
                 false,
                 0x1_0000_0000,
                 10,
+                None,
                 |_| true,
             ),
             Err(status::INVALID_STATE)

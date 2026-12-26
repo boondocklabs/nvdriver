@@ -297,6 +297,10 @@ pub unsafe extern "C" fn nv_rs_ga10x_text(
 /// Wait in process context using the previous short, medium, and long delay paths.
 #[no_mangle]
 pub extern "C" fn nv_rs_os_sleep_us(us: u32) {
+    delay_us(us)
+}
+
+pub(crate) fn delay_us(us: u32) {
     unsafe {
         if us < 10 {
             bindings::udelay(us as _);
@@ -744,6 +748,19 @@ fn read_link_registers(dev: *mut bindings::pci_dev) -> (u32, u32) {
         let ok = bindings::pcie_capability_read_word(dev, bindings::PCI_EXP_LNKCTL as i32, &mut control) == 0
             && bindings::pcie_capability_read_word(dev, bindings::PCI_EXP_LNKSTA as i32, &mut status) == 0;
         (cap, if ok { u32::from(control) | (u32::from(status) << 16) } else { 0 })
+    }
+}
+
+/// Read only the current interrupt number while the caller holds the PCI lease.
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn current_irq(pci: *mut c_void) -> Option<u32> {
+    // SAFETY: the engine retains the lease through this call. PCI recovery can replace the IRQ.
+    unsafe {
+        let dev = pdev(pci);
+        if dev.is_null() || nv_rs_pci_is_removed(pci) {
+            return None;
+        }
+        Some(core::ptr::read_volatile(core::ptr::addr_of!((*dev).irq)))
     }
 }
 

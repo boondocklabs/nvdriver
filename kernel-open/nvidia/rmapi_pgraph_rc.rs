@@ -402,17 +402,17 @@ unsafe extern "C" fn run(_: *mut b::work_struct) {
                     })
                 });
                 if !stale {
-                    unsafe { crate::rmapi_node::nv_rs_rmapi_rc_recover_pgraph_fault(
-                        gpu,
-                        fault.generation,
-                        fault.instance,
-                        fault.xid,
-                        &mut chid,
-                        &mut tsg,
-                        diagnostic.as_mut_ptr(),
-                        &mut stale,
-                        &mut retry,
-                    ) };
+                    // SAFETY: the node lock is held and the queued generation was checked above.
+                    let (result, retired) = unsafe {
+                        crate::rmapi_node::recover_deferred_fault(
+                            gpu, fault.generation, fault.instance, fault.xid, fault.warp_esr,
+                        )
+                    };
+                    chid = result.channel;
+                    tsg = result.tsg;
+                    diagnostic = result.diag;
+                    retry = result.retry;
+                    stale = retired;
                 }
             }
             if retry && request.retries < RETRIES {

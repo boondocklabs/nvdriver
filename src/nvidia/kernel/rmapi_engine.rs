@@ -1248,6 +1248,9 @@ const TSG_PREEMPT_REG: u64 = 0x2634;
 /// a hung group must reach the caller's recovery soon. A teardown waits once or more per channel;
 /// the total has to stay under the hardware's context-switch timeout (0x2a0c, 4.19 s).
 const PREEMPT_LIMIT_US: u32 = 100_000;
+const TSG_PREEMPT_PENDING: u32 = 1 << 20;
+const MAXWELL_PREEMPT_LIMIT_US: u32 = 4_000_000;
+const MAXWELL_PREEMPT_RETRY_US: u32 = 50_000;
 const RUNLIST_PREEMPT_REG: u64 = 0x2638;
 const MAX_RUNLISTS: usize = 16;
 const RUNLIST_BYTES: u64 = 0x2_0000;
@@ -1845,6 +1848,7 @@ pub struct LiveEngine {
     /// Per-TSG copies of the golden GR MAIN context buffer so concurrent processes/contexts
     /// never clobber each other's PGRAPH context state.
     pub tsg_gr_ctxs: KernelVec<TsgGrCtx>,
+    preempt_overdue: [u8; 4096 / 8],
     /// Freed 4 KiB arena blocks (instance blocks, method buffers) to hand out again.
     pub free_blocks: KernelVec<u64>,
     /// Backing VRAM physical addresses of the global GR circular buffers
@@ -2130,6 +2134,7 @@ impl LiveEngine {
             gr_ctx_vram: 0,
             gp107_graphics: None,
             tsg_gr_ctxs: KernelVec::new(),
+            preempt_overdue: [0; 4096 / 8],
             free_blocks: KernelVec::new(),
             bundle_cb_phys: 0,
             pagepool_phys: 0,
@@ -6431,9 +6436,14 @@ impl LiveEngine {
     /// The runlist of `group` when it is one whose TSGs are not preempted through
     /// `TSG_PREEMPT` ([`Engine::preempt_group`] cycles its scheduling instead).
     fn tsg_preempt_skipped_runlist(&mut self, group: u32) -> Option<u8> {
-        let rl_u8 = self.tsg_runlist_of(group)?;
+        let runlist = self.tsg_runlist_of(group)?;
+        self.runlist_skips_tsg_preempt(runlist).then_some(runlist)
+    }
+
+    /// Whether the TSGs of `runlist` are not preempted through `TSG_PREEMPT`.
+    fn runlist_skips_tsg_preempt(&mut self, runlist: u8) -> bool {
         let copy_runlist_mask =
-            if matches!(rl_u8, 1..=5) && matches!(self.arch_mode, EngineArchMode::Maxwell(_)) {
+            if matches!(runlist, 1..=5) && matches!(self.arch_mode, EngineArchMode::Maxwell(_)) {
                 self.maxwell_copy_runlist_mask()
             } else {
                 0
@@ -6441,10 +6451,9 @@ impl LiveEngine {
         legacy_fifo::skips_tsg_preempt(
             self.arch_mode.is_legacy_8b_runlist(),
             self.arch_mode.is_maxwell(),
-            rl_u8,
+            runlist,
             copy_runlist_mask,
         )
-        .then_some(rl_u8)
     }
 
     /// Enables (GV100 command bit) or disables `channel` in CCSR. A word that cannot be read (or
@@ -6504,28 +6513,31 @@ impl LiveEngine {
     /// INVALID_STATE when a status word cannot be read. Its channels must be disabled, or the host
     /// may load it again. Sleeps after the first millisecond (the callers hold mutexes only).
     fn gv100_wait_group_off(&self, group: u32, timeout_us: Option<u32>) -> NvStatus {
-        let start = crate::clock::LinuxClock.monotonic_ns();
-        let budget = u64::from(timeout_us.unwrap_or(PREEMPT_LIMIT_US));
-        loop {
-            match nv_rs_core::fifo::preempt::gv100_group_on_gpu(group, |reg| self.read_pri_register(reg)) {
-                None => return status::INVALID_STATE,
-                Some(false) => return status::OK,
-                Some(true) => {}
-            }
-            let waited = crate::clock::LinuxClock.monotonic_ns().saturating_sub(start) / 1_000;
-            if waited >= budget {
-                return NvStatus(0x65);
-            }
-            // SAFETY: both only delay the calling thread. It may sleep: the live engines are used
-            // under the RM node lock, a mutex, never in atomic context.
-            unsafe {
-                if waited < 1_000 {
-                    nv_rs_os_busy_us(1);
-                } else {
-                    nv_rs_os_schedule_tick();
-                }
-            }
+        wait_while(timeout_us.unwrap_or(PREEMPT_LIMIT_US), || {
+            nv_rs_core::fifo::preempt::gv100_group_on_gpu(group, |reg| self.read_pri_register(reg))
+        })
+    }
+
+    /// Waits until the preempt of `group` written to `TSG_PREEMPT` is done: TIMEOUT (0x65) after
+    /// `timeout_us`, by default [`MAXWELL_PREEMPT_LIMIT_US`]; INVALID_STATE when the register
+    /// cannot be read.
+    fn maxwell_wait_preempt(&mut self, group: u32, timeout_us: Option<u32>) -> NvStatus {
+        let (byte, bit) = Self::preempt_bit(group);
+        let overdue = self.preempt_overdue[byte] & bit != 0;
+        let default = if overdue { MAXWELL_PREEMPT_RETRY_US } else { MAXWELL_PREEMPT_LIMIT_US };
+        let st = wait_while(timeout_us.unwrap_or(default), || {
+            self.read_pri_register(TSG_PREEMPT_REG as u32).map(|word| word & TSG_PREEMPT_PENDING != 0)
+        });
+        if st == status::OK {
+            self.preempt_overdue[byte] &= !bit;
+        } else if st == status::TIMEOUT && timeout_us.is_none() {
+            self.preempt_overdue[byte] |= bit;
         }
+        st
+    }
+
+    fn preempt_bit(group: u32) -> (usize, u8) {
+        (((group & 0xfff) / 8) as usize, 1 << (group % 8))
     }
 
     /// [`Engine::preempt_group`] with a checked `TSG_PREEMPT` write, polled with checked reads,
@@ -6546,6 +6558,10 @@ impl LiveEngine {
         }
         if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
             let st = self.gv100_wait_group_off(group & 0xfff, None);
+            return if self.flush_bus_checked().is_ok() { st } else { status::INVALID_STATE };
+        }
+        if self.arch_mode.is_legacy_8b_runlist() {
+            let st = self.maxwell_wait_preempt(group, None);
             return if self.flush_bus_checked().is_ok() { st } else { status::INVALID_STATE };
         }
         let lost = core::cell::Cell::new(false);
@@ -9406,6 +9422,7 @@ impl LiveEngine {
         self.method_buf_bytes = 0x1000;
         self.method_bufs.clear_and_free();
         self.raw_method_bufs.clear_and_free();
+        nv_rs_core::le::idx::zero(&mut self.preempt_overdue);
         self.num_channels = profile.max_channels;
         let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(profile.id, vram_bytes);
         self.vram_floor = floor;
@@ -10395,6 +10412,27 @@ fn runlist_wait_loop(
     Err(status::TIMEOUT)
 }
 
+fn wait_while(budget_us: u32, mut busy: impl FnMut() -> Option<bool>) -> NvStatus {
+    let start = crate::clock::LinuxClock.monotonic_ns();
+    loop {
+        match busy() {
+            None => return status::INVALID_STATE,
+            Some(false) => return status::OK,
+            Some(true) => {}
+        }
+        let waited = crate::clock::LinuxClock.monotonic_ns().saturating_sub(start) / 1_000;
+        if waited >= u64::from(budget_us) {
+            return status::TIMEOUT;
+        }
+        let us = if waited < 1_000 { 1 } else { 1_000 };
+        #[cfg(nv_rs_unified)]
+        crate::gsp_native::delay_us(us);
+        #[cfg(not(nv_rs_unified))]
+        // SAFETY: the host fixture advances the simulated monotonic clock.
+        unsafe { nv_rs_os_busy_us(us) };
+    }
+}
+
 #[inline]
 fn preempt_wait_loop(
     timeout_us: Option<u32>,
@@ -11178,6 +11216,9 @@ impl Engine for LiveEngine {
     }
 
     fn method_buffers_free(&mut self, _gpu: u32, group: u32) {
+        // The id can go to a new group.
+        let (byte, bit) = Self::preempt_bit(group);
+        self.preempt_overdue[byte] &= !bit;
         for slot in self.tsg_gr_ctxs.iter_mut() {
             if slot.active && slot.group_id == group {
                 slot.active = false;
@@ -11673,10 +11714,20 @@ impl Engine for LiveEngine {
             self.flush_bus();
             return status::OK;
         }
-        self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff));
+        if self
+            .pci_write32_checked(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff))
+            .is_err()
+        {
+            return status::INVALID_STATE;
+        }
         if wait {
             if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
                 let st = self.gv100_wait_group_off(group & 0xfff, timeout_us);
+                self.flush_bus();
+                return st;
+            }
+            if self.arch_mode.is_legacy_8b_runlist() {
+                let st = self.maxwell_wait_preempt(group, timeout_us);
                 self.flush_bus();
                 return st;
             }
@@ -11689,6 +11740,21 @@ impl Engine for LiveEngine {
             return st;
         }
         status::OK
+    }
+
+    /// On Pascal a faulted group counts as one that used up its long wait: the RM node lock is held,
+    /// and the fault that may keep the group on the GPU is cleared only after this.
+    fn preempt_faulted_group(&mut self, gpu: u32, group: u32) -> NvStatus {
+        if self.arch_mode.is_pascal() {
+            let (byte, bit) = Self::preempt_bit(group);
+            self.preempt_overdue[byte] |= bit;
+        }
+        self.preempt_group(gpu, group, true, None)
+    }
+
+    /// The runlist decides, not the group: a group that is no longer tracked has no runlist.
+    fn confirms_preempt(&mut self, _gpu: u32, runlist: u32) -> bool {
+        u8::try_from(runlist).is_ok_and(|runlist| !self.runlist_skips_tsg_preempt(runlist))
     }
 
     fn gp107_has_gr_main(&self, gpu: u32, group: u32) -> Result<bool, NvStatus> {
@@ -14207,6 +14273,13 @@ impl Engine for LiveEnginePool {
         self.by_gpu_mut(gpu)?.dummy_page(gpu)
     }
 
+    #[cfg(nv_rs_unified)]
+    fn irq_line(&mut self, gpu: u32) -> Option<u32> {
+        let pci = self.by_gpu_mut(gpu)?.pci;
+        // SAFETY: the live engine keeps its PCI lease pinned while the pool is borrowed.
+        unsafe { crate::gsp_native::current_irq(pci) }
+    }
+
     fn pex_lane_counters(&mut self, gpu: u32, params: &mut [u8]) -> NvStatus {
         let Some(pci) = self.by_gpu_mut(gpu).map(|e| e.pci) else {
             return status::NOT_SUPPORTED;
@@ -14491,6 +14564,17 @@ impl Engine for LiveEnginePool {
             Some(e) => e.preempt_group(gpu, group, wait, timeout_us),
             None => status::INVALID_STATE,
         }
+    }
+
+    fn preempt_faulted_group(&mut self, gpu: u32, group: u32) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.preempt_faulted_group(gpu, group),
+            None => status::INVALID_STATE,
+        }
+    }
+
+    fn confirms_preempt(&mut self, gpu: u32, runlist: u32) -> bool {
+        self.by_gpu_mut(gpu).is_some_and(|e| e.confirms_preempt(gpu, runlist))
     }
 
     fn group_on_gpu(&mut self, gpu: u32, group: u32) -> bool {
@@ -17512,6 +17596,129 @@ mod tests {
 
     /// The limit is time on the clock, not a number of reads. A teardown waits several times for a
     /// group that never leaves; all of it stays under the hardware's 4.19 s context-switch timeout.
+    /// A running grid holds its group on Maxwell and Pascal, so the first wait lasts up to 4 s. A
+    /// group that is still there then costs each further wait of its teardown 50 ms.
+    #[test]
+    fn maxwell_preempt_waits_for_a_long_grid_but_only_once_for_a_hung_one() {
+        let _host_time = HostTimeStopped::new();
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let table = RmTable::new_in();
+        activate_gv100(&mut pool, &mock, &table);
+        let pending = 0x0100_0000 | TSG_PREEMPT_PENDING;
+        let ends_in = |ms: u64| {
+            let end = crate::clock::LinuxClock.monotonic_ns() + ms * 1_000_000;
+            mock.with(|m| m.busy_until.insert(TSG_PREEMPT_REG, (end, pending)));
+        };
+        let maxwell = EngineArchMode::Maxwell(ChipId::Gm107);
+        let pascal = EngineArchMode::Pascal(ChipId::Gp102);
+        for (mode, checked) in [(maxwell, false), (maxwell, true), (pascal, false), (pascal, true)] {
+            pool.engines[0].arch_mode = mode;
+            let mut wait = |group: u32| {
+                waited_us(|| match checked {
+                    false => pool.preempt_group(TSG_GPU, group, true, None),
+                    true => pool.engines[0].preempt_group_checked(TSG_GPU, group),
+                })
+            };
+            ends_in(3_000);
+            let (st, us) = wait(6);
+            assert_eq!(st, status::OK);
+            assert!((2_900_000..3_100_000).contains(&us), "{us}");
+
+            ends_in(100_000);
+            let (st, us) = wait(6);
+            assert_eq!(st, status::TIMEOUT);
+            assert!((4_000_000..4_100_000).contains(&us), "{us}");
+            for _ in 0..12 {
+                let (st, us) = wait(6);
+                assert_eq!(st, status::TIMEOUT);
+                assert!((50_000..60_000).contains(&us), "{us}");
+            }
+            // Once the group is gone, its id starts again with the full limit.
+            ends_in(0);
+            assert_eq!(wait(6).0, status::OK);
+            ends_in(1_000);
+            assert_eq!(wait(6).0, status::OK);
+
+            // Adjacent bits and the last id each get one long wait; high bits are not in the id.
+            ends_in(100_000);
+            for (group, long) in [(6, true), (7, true), (0xfff, true), (6, false), (7, false), (0x1fff, false)] {
+                assert_eq!(wait(group).1 >= 4_000_000, long, "{group}");
+            }
+            pool.engines[0].method_buffers_free(TSG_GPU, 6);
+            for (group, long) in [(7, false), (6, true)] {
+                let us = waited_us(|| pool.preempt_group(TSG_GPU, group, true, None)).1;
+                assert_eq!(us >= 4_000_000, long, "{group}");
+            }
+            for group in [6, 7, 0xfff] {
+                pool.engines[0].method_buffers_free(TSG_GPU, group);
+            }
+        }
+        // 0xa06c0105 with its own limit neither uses nor changes the shortened one.
+        ends_in(100_000);
+        let (st, us) = waited_us(|| pool.preempt_group(TSG_GPU, 6, true, Some(100)));
+        assert_eq!(st, status::TIMEOUT);
+        assert!(us < 50_000, "{us}");
+        assert!(pool.engines[0].preempt_overdue.iter().all(|&b| b == 0));
+        pool.clear_and_free();
+    }
+
+    /// The recovery after a GPU fault holds the RM node lock and clears the fault only later, so on
+    /// Pascal it does not wait 4 s. The teardown of a group that stays then has the short limit too.
+    #[test]
+    fn pascal_recovery_waits_50_ms_for_a_faulted_group() {
+        let _host_time = HostTimeStopped::new();
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let table = RmTable::new_in();
+        activate_gv100(&mut pool, &mock, &table);
+        let pending = 0x0100_0000 | TSG_PREEMPT_PENDING;
+        let maxwell = EngineArchMode::Maxwell(ChipId::Gm107);
+        let pascal = EngineArchMode::Pascal(ChipId::Gp107);
+        for (mode, limit_us) in [(pascal, 50_000), (maxwell, 4_000_000)] {
+            pool.engines[0].arch_mode = mode;
+            mock.with(|m| m.busy_until.insert(TSG_PREEMPT_REG, (u64::MAX, pending)));
+            let (st, us) = waited_us(|| pool.preempt_faulted_group(TSG_GPU, 6));
+            assert_eq!(st, status::TIMEOUT);
+            assert!((limit_us..limit_us + 100_000).contains(&us), "{us}");
+            let us = waited_us(|| pool.preempt_group(TSG_GPU, 6, true, None)).1;
+            assert!((50_000..60_000).contains(&us), "{us}");
+            // The group left: the next wait for its id has the full limit.
+            mock.with(|m| m.busy_until.insert(TSG_PREEMPT_REG, (0, pending)));
+            assert_eq!(pool.preempt_faulted_group(TSG_GPU, 6), status::OK);
+            assert_eq!(pool.engines[0].preempt_overdue[0], 0);
+        }
+        pool.clear_and_free();
+    }
+
+    /// A preempt request that did not reach a Pascal board is not reported as a stopped group, and
+    /// does not give a hung group its long wait back.
+    #[test]
+    fn pascal_preempt_reports_a_request_that_was_not_sent() {
+        let _host_time = HostTimeStopped::new();
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let table = RmTable::new_in();
+        activate_gv100(&mut pool, &mock, &table);
+        for chip in [ChipId::Gp100, ChipId::Gp102, ChipId::Gp107] {
+            pool.engines[0].arch_mode = EngineArchMode::Pascal(chip);
+            pool.engines[0].preempt_overdue[0] = 1 << 6;
+            mock.with(|m| m.fail_reg_writes.push(TSG_PREEMPT_REG));
+            for wait in [true, false] {
+                assert_eq!(pool.preempt_group(TSG_GPU, 6, wait, None), status::INVALID_STATE);
+            }
+            assert_eq!(pool.engines[0].preempt_group_checked(TSG_GPU, 6), status::INVALID_STATE);
+            assert_eq!(pool.engines[0].preempt_overdue[0], 1 << 6);
+
+            mock.with(|m| m.fail_reg_writes.clear());
+            for wait in [false, true] {
+                assert_eq!(pool.preempt_group(TSG_GPU, 6, wait, None), status::OK);
+            }
+            assert_eq!(pool.engines[0].preempt_overdue[0], 0);
+        }
+        pool.clear_and_free();
+    }
+
     #[test]
     fn gv100_preempt_wait_ends_on_the_clock() {
         let _host_time = HostTimeStopped::new();
@@ -28703,26 +28910,17 @@ mod tests {
                 m.plain_regs.insert(CE, copy);
             });
 
-            let (mut chid, mut tsg, mut diag) = (u32::MAX, u32::MAX, [0u32; 3]);
-            let (mut stale, mut retry) = (true, true);
-            // SAFETY: host test fixture, then the worker's entry with writable out pointers; the
-            // borrows of the node and the pool above are not used until it returns.
-            unsafe {
+            // SAFETY: host test fixture with exclusive access to the pool.
+            let (out, stale) = unsafe {
                 RESET_RC.set(Some(0));
                 RESET_CALLS.set(0);
-                crate::rmapi_node::nv_rs_rmapi_rc_recover_pgraph_fault(
-                    GPU,
-                    runtime_gen,
-                    inst,
-                    XID_FIFO_CTXSW_TIMEOUT,
-                    &mut chid,
-                    &mut tsg,
-                    diag.as_mut_ptr(),
-                    &mut stale,
-                    &mut retry,
+                let result = crate::rmapi_node::recover_deferred_fault(
+                    GPU, runtime_gen, inst, XID_FIFO_CTXSW_TIMEOUT, 0,
                 );
                 RESET_RC.set(None);
-            }
+                result
+            };
+            let (retry, tsg) = (out.retry, out.tsg);
             assert!(!stale && !retry, "{case}");
             // SAFETY: as above.
             let (pool, table) = unsafe {

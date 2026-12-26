@@ -263,6 +263,11 @@ unsafe fn add_gpu(address: &Address, gpu: &Gpu, registration: &Registration) -> 
         if (address.minor(&lock) as usize) < MAX_GPUS {
             return EEXIST;
         }
+        #[cfg(nv_rs_unified)]
+        let minor = crate::rmapi_node::register_gpu(
+            &mut *lock.state().cast::<crate::rmapi_node::Node>(), gpu, RESERVED.load(Ordering::Relaxed),
+        );
+        #[cfg(not(nv_rs_unified))]
         let minor = nv_rs_rmapi_gpu_add(lock.state().cast(), gpu);
         if minor < 0 {
             return minor;
@@ -283,19 +288,15 @@ unsafe fn add_gpu(address: &Address, gpu: &Gpu, registration: &Registration) -> 
         let status = b::misc_register(&raw mut (*node).misc);
         if status != 0 {
             let lock = NodeLock::uninterruptible();
-            (*node).generation = nv_rs_gpu_slot_deactivate(minor as u32);
-            {
-                let _device = DeviceLock::lock();
-                (*node).live = false;
-                (*node).pdev = ptr::null_mut();
-                (*node).device = ptr::null_mut();
-            }
-            #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
-            super::rmapi_pages::wb::observe(minor as u32, None);
-            (*node).read32 = None;
-            (*node).cookie = ptr::null_mut();
+            let retiring = Retiring::take(minor as u32, &lock);
             address.remove(&lock);
-            RESERVED.fetch_and(!(1 << minor), Ordering::Relaxed);
+            drop(lock);
+            // A runtime start can race publication even when misc registration fails.
+            // No misc device or proc entries were installed in this path.
+            if let Some(retiring) = retiring {
+                retiring.join_runtime(registration.device);
+                retiring.release_minor();
+            }
             return status;
         }
         let device = registration.device;
@@ -486,8 +487,17 @@ impl Retiring {
             if let Some(release) = self.release {
                 release(self.cookie);
             }
-            let _lock = NodeLock::uninterruptible();
-            RESERVED.fetch_and(!1u32.wrapping_shl(self.minor), Ordering::Relaxed);
+            self.release_minor();
+        }
+    }
+
+    unsafe fn release_minor(self) {
+        let _lock = NodeLock::uninterruptible();
+        // SAFETY: RESERVED pins the node and its identity until this point.
+        unsafe {
+            #[cfg(nv_rs_unified)]
+            crate::rmapi_node::release_gpu_telemetry((*self.node).gpu_id);
+            RESERVED.fetch_and(!(1u32 << self.minor), Ordering::Relaxed);
         }
     }
 }
