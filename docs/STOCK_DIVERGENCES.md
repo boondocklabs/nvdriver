@@ -7,8 +7,9 @@ often does a thing for a reason nobody wrote down: when a bug looks unexplained,
 Rules (AGENTS.md §1.4):
 - A divergence is any behaviour that differs from stock on purpose: a shortcut, a simplification, a different
   mechanism, a missing step. Unknown or accidental differences are bugs, not entries.
-- Each entry has an ID (`SD-<n>`, never reused). The code site says `stock divergence SD-<n>` in its comment, so
-  `rg 'SD-<n>\b'` finds both ends.
+- Each entry has a unique ID (`SD-<pr>`, or `SD-<pr>b`, `SD-<pr>c`, ... when one PR adds multiple entries; existing
+  sequential IDs `SD-1` through the 200s keep their numbers and are never reused). The code site says `stock divergence SD-<id>`
+  in its comment, so `rg 'SD-<id>\b'` finds both ends.
 - When a divergence is removed, mark the entry **Closed** with the commit instead of deleting it.
 - "Stock's likely reason" is a guess unless it cites a source; label it so.
 
@@ -16,9 +17,9 @@ Format: **Stock** (with source), **nvdriver**, **Why**, **Stock's likely reason*
 **Status**.
 
 Entries arrive with the change that introduces the divergence, filed under a section for its area (Memory and BAR1,
-Display, GSP, ...). IDs are handed out once and keep their number even when another change lands first, so the list
-may have gaps. SD-1 to SD-25 are taken by changes under review (SD-24 and SD-25 by the memory-ordering change);
-a new entry starts at SD-26.
+Display, GSP, ...). New entries use their GitHub PR number (`SD-<pr>`, with a lowercase letter suffix `b`, `c`, ... for
+additional entries in the same PR) so concurrent open PRs never collide on `test_stock_divergence_ids.py` (#2875).
+Existing entries keep their original numbers.
 
 ---
 
@@ -119,7 +120,7 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_channel_poll_mask`).
 - **Status**: Open. The full class 0x28 payload matches all three ROM-matched stock captures.
 
-### SD-95 — GV100 VF status copy requires clean command retirement
+### SD-107 — GV100 VF status copy requires clean command retirement
 
 - **Stock.** `_nv052433rm` reports a bad checksum or unexpected message number
   and can still finish the matched command. `_nv020035rm` describes the
@@ -501,6 +502,27 @@ a new entry starts at SD-26.
 - **Status**: Open.
 
 ## GSP
+
+### SD-285 — Process identities in GSP utilization samples
+
+- **Stock** CPU-RM sends the process ID and a counted kernel PID pointer to GSP-RM in
+  `NV0000_ALLOC_PARAMETERS.pOsPidInfo` (580.178.04 `rpc.h:67-76`, 620.85.02 `rpc.h:69-78`).
+  The firmware echoes the pointer in utilization samples. R620 resolves it for the caller's
+  PID namespace and clears it. R580 translates only outside the initial PID namespace.
+- **nvdriver** assigns a unique integer token to each user root and holds a Rust `ProcessRef`
+  until that root is retired. Kernel roots use zero. Lookup is scoped to the GPU. The negotiated
+  driver version determines how the caller sees a sample whose root has gone away.
+- **Why** R580 can expose the echoed value to userspace. An opaque token avoids exposing a
+  kernel address.
+- **Stock's likely reason** The PID pointer provides a direct way to translate a sample across
+  namespaces. This is a hypothesis.
+- **Suspect it when** A container sees an unknown process for a retired client, or R580 returns
+  a small integer in `pOsPidInfo`. If a different process creates a firmware root after the
+  original client's PID has been reused, lookup can capture the newer process at root creation.
+- **Code** See `kernel-open/nvidia/rmapi_task_native.rs` (`ProcessRef`),
+  `src/nvidia/kernel/gsp_route.rs` (`ensure_client`, `token_ns_pid`, `gpumon_samples_reply`)
+  and `src/nvidia/src/rmapi/util_log.rs` (`sanitize_pids`).
+- **Status** Open.
 
 ### SD-55: DMA buffers never start at an address that looks like a failed register read
 
@@ -1113,7 +1135,7 @@ and `tests/offline/test_modeset_disp_instmem_restore.py`.
 
 ## VBIOS thermal channel admission
 
-### SD-91 — Thermal ROM selection requires disjoint, complete table rows
+### SD-106 — Thermal ROM selection requires disjoint, complete table rows
 
 - **Stock**: 580.178.04 `_nv013051rm` normalizes short device strides to three bytes during the iteration. The extended channel and adjustment readers (`_nv000263rm`, `_nv000261rm`) advance by the declared stride and read their fixed formats individually.
 - **nvdriver**: Checks the complete declared extent against the owned ROM and rejects strides smaller than the fixed row formats.
