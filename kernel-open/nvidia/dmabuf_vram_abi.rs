@@ -27,6 +27,23 @@ pub(crate) struct Pin {
     pub dyn_bar1_cookie: u64,
 }
 
+/// Raw exports are always bus addresses. A deferred batch can contain both
+/// static and dynamic VRAM offsets, but never already translated addresses.
+pub(crate) fn deferred(pin: &Pin) -> bool {
+    #[cfg(nv_rs_unified)]
+    return pin.placement != crate::rmapi_node::ExportPlacement::BusAddress;
+    #[cfg(not(nv_rs_unified))]
+    { let _ = pin; false }
+}
+
+pub(crate) fn needs_dynamic(pin: &Pin) -> bool {
+    #[cfg(nv_rs_unified)]
+    if pin.placement == crate::rmapi_node::ExportPlacement::DynamicOffset {
+        return true;
+    }
+    pin.dyn_bar1_cookie != 0
+}
+
 #[repr(C)]
 pub(crate) struct Batch {
     pub(crate) device: *mut b::pci_dev,

@@ -51,11 +51,94 @@ struct Export {
     power: Option<crate::pci_adapter_native::rtd3::Hold>,
     revoked: bool,
     maps: usize,
+    vmas: usize,
+    deferred: bool,
+    placement: Option<Placement>,
     extents: Table<Extent>,
     pins: Table<MemoryPin>,
 }
 
+/// A translation is held by importer maps and CPU VMAs together. It is
+/// created and dropped under the RM node lock, including on partial failure.
+struct Placement {
+    gpu: u32,
+    cookie: u64,
+    extents: Table<Extent>,
+}
+
+impl Drop for Placement {
+    fn drop(&mut self) {
+        #[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
+        crate::rmapi_node::bar1_dynamic_unmap(self.gpu, self.cookie);
+    }
+}
+
+#[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
+fn place(entry: &Export) -> Result<Placement, i32> {
+    use crate::nv_rs_core::rmapi::status;
+    let device = entry.device;
+    if !unsafe { b::pci_device_is_present(device) } {
+        return Err(ENODEV);
+    }
+    let bar = unsafe { &(*device).resource[crate::pci_adapter_native::GpuBar::Video.resource_index(device)] };
+    let base = bar.start as u64;
+    let length = (bar.end as u64).checked_sub(base)
+        .and_then(|n| n.checked_add(1)).filter(|_| base != 0).ok_or(ENODEV)?;
+    let mut ranges = crate::kernel_vec::AutoKernelVec::new();
+    let cookie = crate::rmapi_node::place_dmabuf(
+        entry.gpu,
+        entry.extents.iter().map(|e| (e.physical, e.size)),
+        MAX_EXTENTS as u32,
+        &mut ranges.0,
+    ).map_err(|err| match err {
+        status::NO_MEMORY => ENOMEM,
+        status::INSUFFICIENT_RESOURCES => -(b::ENOSPC as i32),
+        status::NOT_SUPPORTED => ENODEV,
+        _ => EIO,
+    })?;
+    let mut placement = Placement { gpu: entry.gpu, cookie, extents: Table::new() };
+    placement.extents.reserve(ranges.0.len()).map_err(|_| ENOMEM)?;
+    for range in ranges.0.as_slice() {
+        let offset = range.bar1_offset;
+        if offset >= length || range.size > length - offset {
+            return Err(EIO);
+        }
+        placement.extents.push_within_capacity(Extent {
+            physical: base.checked_add(offset).ok_or(EIO)?,
+            size: range.size,
+        }).map_err(|_| ENOMEM)?;
+    }
+    if batch_size(placement.extents.as_slice(), entry.total_size) != Some(entry.total_size) {
+        return Err(EIO);
+    }
+    Ok(placement)
+}
+
 impl Export {
+    fn ensure_placed(&mut self) -> Result<(), i32> {
+        if self.deferred && self.placement.is_none() {
+            #[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
+            { self.placement = Some(place(self)?); }
+            #[cfg(not(all(nv_rs_unified, not(nv_rs_edu_guest))))]
+            return Err(EOPNOTSUPP);
+        }
+        Ok(())
+    }
+
+    fn mapped_extents(&self) -> &[Extent] {
+        match &self.placement {
+            Some(p) => p.extents.as_slice(),
+            None if self.deferred => &[],
+            None => self.extents.as_slice(),
+        }
+    }
+
+    fn release_idle(&mut self) {
+        if self.maps == 0 && self.vmas == 0 {
+            self.placement = None;
+        }
+    }
+
     fn complete(&self) -> bool {
         self.filled_size == self.total_size && self.pins.len() == self.total_objects
     }
@@ -131,12 +214,13 @@ unsafe fn unlink(head: &mut *mut Export, export: *mut Export) {
     }
 }
 
-unsafe fn drop_pins(pins: Table<MemoryPin>) {
-    if pins.is_empty() {
+unsafe fn drop_pins(pins: Table<MemoryPin>, placement: Option<Placement>) {
+    if pins.is_empty() && placement.is_none() {
         return;
     }
     unsafe {
         nv_rs_rmapi_node_lock();
+        drop(placement);
         let state = nv_rs_rmapi_state;
         if !state.is_null() {
             for pin in pins.iter() {
@@ -159,7 +243,7 @@ unsafe extern "C" fn unpin_work(_: *mut b::work_struct) {
             entry
         };
         let mut export = unsafe { KBox::from_raw(entry) };
-        unsafe { drop_pins(core::mem::take(&mut export.pins)) };
+        unsafe { drop_pins(core::mem::take(&mut export.pins), export.placement.take()) };
     }
 }
 
@@ -270,12 +354,38 @@ unsafe fn unmap_entries(
     }
 }
 
+/// The caller holds a dma-buf reference. For deferred exports acquire RM
+/// before the registry, rechecking revocation inside the operation.
+unsafe fn with_mapping<T>(raw: *mut Export, f: impl FnOnce(&mut Export) -> T) -> T {
+    let _registry = REGISTRY.lock();
+    #[cfg(nv_rs_unified)]
+    if unsafe { (*raw).deferred } {
+        drop(_registry);
+        return crate::rmapi_ioctl_native::rmapi_globals::with_node_lock(|| {
+            let _registry = REGISTRY.lock();
+            let entry = unsafe { &mut *raw };
+            let result = f(entry);
+            entry.release_idle();
+            result
+        });
+    }
+    f(unsafe { &mut *raw })
+}
+
 unsafe extern "C" fn map(
     attachment: *mut b::dma_buf_attachment,
     direction: b::dma_data_direction,
 ) -> *mut b::sg_table {
-    let _registry = REGISTRY.lock();
-    let entry = unsafe { &mut *address((*attachment).dmabuf) };
+    unsafe {
+        with_mapping(address((*attachment).dmabuf), |entry| map_locked(entry, attachment, direction))
+    }
+}
+
+unsafe fn map_locked(
+    entry: &mut Export,
+    attachment: *mut b::dma_buf_attachment,
+    direction: b::dma_data_direction,
+) -> *mut b::sg_table {
     if entry.revoked || !unsafe { b::pci_device_is_present(entry.device) } {
         return err_ptr(ENODEV);
     }
@@ -285,7 +395,10 @@ unsafe extern "C" fn map(
     let Some(maps) = entry.maps.checked_add(1) else {
         return err_ptr(EINVAL);
     };
-    let Some(total) = segments(entry.extents.as_slice()).try_fold(0u32, |n, _| n.checked_add(1))
+    if let Err(error) = entry.ensure_placed() {
+        return err_ptr(error);
+    }
+    let Some(total) = segments(entry.mapped_extents()).try_fold(0u32, |n, _| n.checked_add(1))
     else {
         return err_ptr(EINVAL);
     };
@@ -302,7 +415,7 @@ unsafe extern "C" fn map(
     let device = unsafe { (*attachment).dev };
     let mut sg = table.sgl;
     let mut mapped = 0u32;
-    for segment in segments(entry.extents.as_slice()) {
+    for segment in segments(entry.mapped_extents()) {
         let dma = unsafe {
             b::dma_map_resource(
                 device,
@@ -340,9 +453,9 @@ unsafe extern "C" fn unmap(
         unmap_entries((*attachment).dev, table, (*table).nents, direction);
         b::sg_free_table(table);
         drop(KBox::from_raw(table));
-        let _registry = REGISTRY.lock();
-        let entry = &mut *address((*attachment).dmabuf);
-        entry.maps = entry.maps.saturating_sub(1);
+        with_mapping(address((*attachment).dmabuf), |entry| {
+            entry.maps = entry.maps.saturating_sub(1);
+        });
     }
 }
 
@@ -353,7 +466,7 @@ unsafe extern "C" fn fault(vmf: *mut b::vm_fault) -> b::vm_fault_t {
     let entry = unsafe { &*(*vma).vm_private_data.cast::<Export>() };
     if !entry.revoked {
         let mut offset = (fault.pgoff as u64).wrapping_shl(b::PAGE_SHIFT);
-        for piece in entry.extents.iter() {
+        for piece in entry.mapped_extents() {
             if offset < piece.size {
                 return unsafe {
                     b::vmf_insert_pfn(
@@ -369,11 +482,30 @@ unsafe extern "C" fn fault(vmf: *mut b::vm_fault) -> b::vm_fault_t {
     b::vm_fault_reason_VM_FAULT_SIGBUS
 }
 
+// Linux calls open for clones and splits. The initial VMA is counted in mmap.
+unsafe extern "C" fn vma_open(vma: *mut b::vm_area_struct) {
+    let _registry = REGISTRY.lock();
+    let entry = unsafe { &mut *(*vma).vm_private_data.cast::<Export>() };
+    if entry.deferred {
+        entry.vmas = entry.vmas.saturating_add(1);
+    }
+}
+
+unsafe extern "C" fn vma_close(vma: *mut b::vm_area_struct) {
+    unsafe {
+        with_mapping((*vma).vm_private_data.cast(), |entry| {
+            entry.vmas = entry.vmas.saturating_sub(1);
+        });
+    }
+}
+
 struct VmaOps(b::vm_operations_struct);
 // The callback table is immutable.
 unsafe impl Sync for VmaOps {}
 static VMA_OPS: VmaOps = VmaOps(b::vm_operations_struct {
     fault: Some(fault),
+    open: Some(vma_open),
+    close: Some(vma_close),
     ..unsafe { core::mem::MaybeUninit::zeroed().assume_init() }
 });
 
@@ -397,9 +529,10 @@ fn writecombine(protection: b::pgprot_t) -> b::pgprot_t {
 }
 
 unsafe extern "C" fn mmap(dmabuf: *mut b::dma_buf, vma: *mut b::vm_area_struct) -> i32 {
-    let raw = address(dmabuf);
-    let _registry = REGISTRY.lock();
-    let entry = unsafe { &*raw };
+    unsafe { with_mapping(address(dmabuf), |entry| mmap_locked(entry, vma)) }
+}
+
+unsafe fn mmap_locked(entry: &mut Export, vma: *mut b::vm_area_struct) -> i32 {
     if !entry.allow_mmap {
         return EPERM;
     }
@@ -422,10 +555,16 @@ unsafe extern "C" fn mmap(dmabuf: *mut b::dma_buf, vma: *mut b::vm_area_struct) 
         {
             return EINVAL;
         }
+        if entry.deferred {
+            if let Err(error) = entry.ensure_placed() {
+                return error;
+            }
+            entry.vmas = entry.vmas.saturating_add(1);
+        }
         (*vma).vm_page_prot = writecombine((*vma).vm_page_prot);
         flags.write(current | b::VM_IO | b::VM_PFNMAP | b::VM_DONTEXPAND | b::VM_DONTDUMP);
         (*vma).vm_ops = &raw const VMA_OPS.0;
-        (*vma).vm_private_data = raw.cast();
+        (*vma).vm_private_data = (entry as *mut Export).cast();
     }
     0
 }
@@ -510,6 +649,10 @@ unsafe fn create(batch: &Batch, raw_end: Option<u64>) -> *mut b::dma_buf {
         return err_ptr(EINVAL);
     }
 
+    let deferred = pins.first().is_some_and(abi::deferred);
+    if pins.iter().any(|p| abi::deferred(p) != deferred) {
+        return err_ptr(EINVAL);
+    }
     let mut entry = Export {
         next: ptr::null_mut(),
         dmabuf: ptr::null_mut(),
@@ -532,6 +675,9 @@ unsafe fn create(batch: &Batch, raw_end: Option<u64>) -> *mut b::dma_buf {
         },
         revoked: false,
         maps: 0,
+        vmas: 0,
+        deferred,
+        placement: None,
         extents: Table::new(),
         pins: Table::new(),
     };
@@ -551,7 +697,7 @@ unsafe fn create(batch: &Batch, raw_end: Option<u64>) -> *mut b::dma_buf {
     {
         use crate::rmapi_ioctl_native::rmapi_bar1_dynamic as bar1;
         if raw_end.zip(bar1::static_limit(batch.device)).is_some_and(|(end, limit)| end > limit)
-            || (pins.iter().any(|p| p.dyn_bar1_cookie != 0) && !bar1::live(batch.gpu))
+            || (pins.iter().any(abi::needs_dynamic) && !bar1::live(batch.gpu))
         {
             return err_ptr(ENODEV);
         }
@@ -609,8 +755,11 @@ pub(crate) unsafe extern "C" fn nv_rs_vram_export_append(fd: i32, index: u32, ba
         }
         let extents = unsafe { slice::from_raw_parts(batch.extents, batch.extent_count) };
         let pins = unsafe { slice::from_raw_parts(batch.pins, batch.pin_count) };
+        if pins.iter().any(|p| abi::deferred(p) != entry.deferred) {
+            return Err(EINVAL);
+        }
         #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
-        if pins.iter().any(|p| p.dyn_bar1_cookie != 0)
+        if pins.iter().any(abi::needs_dynamic)
             && !crate::rmapi_ioctl_native::rmapi_bar1_dynamic::live(batch.gpu)
         {
             return Err(ENODEV);
@@ -652,7 +801,7 @@ impl Scope {
     fn matches(&self, entry: &Export) -> bool {
         match self {
             Self::Removal(_) => true,
-            Self::Dynamic => entry.pins.iter().any(|p| p.dyn_bar1_cookie != 0),
+            Self::Dynamic => entry.pins.iter().any(abi::needs_dynamic),
             Self::Above(limit) => entry.raw_end.is_some_and(|end| end > *limit),
         }
     }
@@ -681,7 +830,11 @@ pub(crate) unsafe fn drop_revoked_pins(gpu: u32) {
             cursor
         };
         unsafe {
-            let pins = core::mem::take(&mut (*entry).pins);
+            let (pins, placement) = {
+                let _registry = REGISTRY.lock();
+                (core::mem::take(&mut (*entry).pins), (*entry).placement.take())
+            };
+            drop(placement);
             let state = nv_rs_rmapi_state;
             if !state.is_null() {
                 for pin in pins.iter() { nv_rs_rmapi_dmabuf_unpin(state.cast(), pin); }
@@ -780,11 +933,11 @@ unsafe fn revoke(device: *mut b::pci_dev, scope: Scope) {
                 revoking = next;
                 continue;
             }
-            let pins = {
+            let (pins, placement) = {
                 let _registry = REGISTRY.lock();
-                core::mem::take(&mut (*revoking).pins)
+                (core::mem::take(&mut (*revoking).pins), (*revoking).placement.take())
             };
-            drop_pins(pins);
+            drop_pins(pins, placement);
             b::dma_buf_put(dmabuf);
             revoking = next;
         }

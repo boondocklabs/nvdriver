@@ -13,7 +13,9 @@ use super::{
     nv_rs_runtime_engines, Buffer, FileContext, NodeLock, EINVAL, EPERM, ERESTARTSYS,
     INVALID_ARGUMENT, MAX_GPUS,
 };
-use core::{ffi::c_void, mem::MaybeUninit, ptr};
+use core::{ffi::c_void, ptr};
+#[cfg(not(nv_rs_unified))]
+use core::mem::MaybeUninit;
 
 pub(super) const RM_EXPORT: u32 = 0xd9;
 const EXPORT_BYTES: usize = 2608;
@@ -26,8 +28,10 @@ const PAGE_MASK: u64 = b::PAGE_SIZE as u64 - 1;
 const INVALID_STATE: u32 = 0x40;
 const NO_MEMORY: u32 = 0x51;
 const NOT_SUPPORTED: u32 = 0x56;
+#[cfg(not(nv_rs_unified))]
 const BUFFER_TOO_SMALL: u32 = 0x02;
 
+#[cfg(not(nv_rs_unified))]
 #[repr(C)]
 struct Resolution {
     minor: u32,
@@ -37,21 +41,13 @@ struct Resolution {
     reserved: u32,
 }
 
+#[cfg(not(nv_rs_unified))]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Range {
-    offset: u64,
+    bar1_offset: u64,
     size: u64,
 }
-
-#[cfg(nv_rs_unified)]
-const _: () = {
-    use crate::rmapi_node::{DmabufRange, DmabufResolved};
-    assert!(core::mem::size_of::<Resolution>() == core::mem::size_of::<DmabufResolved>());
-    assert!(core::mem::align_of::<Resolution>() == core::mem::align_of::<DmabufResolved>());
-    assert!(core::mem::size_of::<Range>() == core::mem::size_of::<DmabufRange>());
-    assert!(core::mem::align_of::<Range>() == core::mem::align_of::<DmabufRange>());
-};
 
 #[repr(C)]
 pub(crate) struct Pending {
@@ -101,6 +97,7 @@ impl Drop for Pending {
 }
 
 unsafe extern "C" {
+    #[cfg(not(nv_rs_unified))]
     fn nv_rs_rmapi_resolve_dmabuf_object(
         state: *mut c_void,
         owner: u64,
@@ -176,6 +173,7 @@ struct ResolvedBatch<'lock> {
     gpu: u32,
     extents: Table<Extent>,
     pins: Table<Pin>,
+    #[cfg(not(nv_rs_unified))]
     scratch: Table<Range>,
     transferred: bool,
 }
@@ -189,6 +187,7 @@ impl<'lock> ResolvedBatch<'lock> {
             gpu: 0,
             extents: Table::new(),
             pins: Table::new(),
+            #[cfg(not(nv_rs_unified))]
             scratch: Table::new(),
             transferred: false,
         }
@@ -197,45 +196,75 @@ impl<'lock> ResolvedBatch<'lock> {
     fn resolve(&mut self, caller: &Caller, object: Object) -> Result<(), u32> {
         // Reserve before the RM pins the object so the pin can be recorded unconditionally.
         self.pins.reserve(1).map_err(|_| NO_MEMORY)?;
-        let mut output = MaybeUninit::<Resolution>::uninit();
-        let mut pin = MaybeUninit::<Pin>::uninit();
-        let resolution = loop {
-            let capacity = self.scratch.capacity().min(MAX_EXTENTS);
-            let rc = unsafe {
-                nv_rs_rmapi_resolve_dmabuf_object(
-                    self.lock.state().cast(),
-                    caller.owner,
-                    caller.control,
-                    caller.admin,
-                    caller.client,
-                    object.handle,
-                    object.offset,
-                    object.size,
-                    output.as_mut_ptr().cast(),
-                    self.scratch.as_mut_ptr().cast(),
-                    capacity as u32,
-                    pin.as_mut_ptr(),
-                )
+        #[cfg(nv_rs_unified)]
+        let export = {
+            use crate::rmapi_node::{resolve_export, ExportRequest, ExportResolution, Node};
+            let request = ExportRequest {
+                owner: caller.owner,
+                control_owner: caller.control,
+                admin: caller.admin,
+                h_client: caller.client,
+                h_memory: object.handle,
+                offset: object.offset,
+                size: object.size,
             };
-            if rc == 0 {
-                break unsafe { output.assume_init_read() };
+            // NodeLock keeps the state initialized and exclusively borrowed.
+            let node = unsafe { self.lock.state().cast::<Node>().as_mut() }.ok_or(INVALID_STATE)?;
+            match resolve_export(node, request, MAX_EXTENTS as u32).map_err(|e| e.0)? {
+                ExportResolution::Pinned(export) => export,
+                ExportResolution::NeedCapacity(_) => return Err(NOT_SUPPORTED),
             }
-            if rc != BUFFER_TOO_SMALL {
-                return Err(rc);
-            }
-            let needed = unsafe { (*output.as_ptr()).ranges } as usize;
-            if needed <= capacity || needed > MAX_EXTENTS {
-                return Err(NOT_SUPPORTED);
-            }
-            self.scratch.reserve(needed).map_err(|_| NO_MEMORY)?;
         };
-        let pin = unsafe { pin.assume_init() };
+        #[cfg(nv_rs_unified)]
+        let (pin, minor, owner, count) = (
+            export.pin, export.gpu_minor as usize, export.client_owner, export.ranges.0.len(),
+        );
+        #[cfg(not(nv_rs_unified))]
+        let (pin, minor, owner, count) = {
+            let mut output = MaybeUninit::<Resolution>::uninit();
+            let mut pin = MaybeUninit::<Pin>::uninit();
+            let resolution = loop {
+                let capacity = self.scratch.capacity().min(MAX_EXTENTS);
+                let rc = unsafe {
+                    nv_rs_rmapi_resolve_dmabuf_object(
+                        self.lock.state().cast(),
+                        caller.owner,
+                        caller.control,
+                        caller.admin,
+                        caller.client,
+                        object.handle,
+                        object.offset,
+                        object.size,
+                        output.as_mut_ptr().cast(),
+                        self.scratch.as_mut_ptr().cast(),
+                        capacity as u32,
+                        pin.as_mut_ptr(),
+                    )
+                };
+                if rc == 0 {
+                    break unsafe { output.assume_init_read() };
+                }
+                if rc != BUFFER_TOO_SMALL {
+                    return Err(rc);
+                }
+                let needed = unsafe { (*output.as_ptr()).ranges } as usize;
+                if needed <= capacity || needed > MAX_EXTENTS {
+                    return Err(NOT_SUPPORTED);
+                }
+                self.scratch.reserve(needed).map_err(|_| NO_MEMORY)?;
+            };
+            let pin = unsafe { pin.assume_init() };
+            (pin, resolution.minor as usize, resolution.owner, resolution.ranges as usize)
+        };
         if self.pins.push_within_capacity(pin).is_err() {
             unsafe { nv_rs_rmapi_dmabuf_unpin(self.lock.state().cast(), &pin) };
             return Err(NO_MEMORY);
         }
 
-        let minor = resolution.minor as usize;
+        let deferred = abi::deferred(&pin);
+        if self.pins.as_slice().first().is_some_and(|first| abi::deferred(first) != deferred) {
+            return Err(INVALID_ARGUMENT);
+        }
         if minor >= MAX_GPUS {
             return Err(INVALID_STATE);
         }
@@ -248,14 +277,12 @@ impl<'lock> ResolvedBatch<'lock> {
         }
         if !self.device.is_null()
             && (self.device != node.pdev
-                || self.gpu != resolution.gpu
-                || self.owner != resolution.owner)
+                || self.gpu != pin.gpu
+                || self.owner != owner)
         {
             return Err(INVALID_ARGUMENT);
         }
-        let count = resolution.ranges as usize;
         if count == 0
-            || count > self.scratch.capacity()
             || count > MAX_EXTENTS.saturating_sub(self.extents.len())
         {
             return Err(NOT_SUPPORTED);
@@ -269,16 +296,28 @@ impl<'lock> ResolvedBatch<'lock> {
         if start == 0 {
             return Err(NOT_SUPPORTED);
         }
-        let ranges = unsafe { core::slice::from_raw_parts(self.scratch.as_ptr(), count) };
+        #[cfg(nv_rs_unified)]
+        let ranges = export.ranges.0.as_slice();
+        #[cfg(not(nv_rs_unified))]
+        let ranges = {
+            if count > self.scratch.capacity() {
+                return Err(NOT_SUPPORTED);
+            }
+            unsafe { core::slice::from_raw_parts(self.scratch.as_ptr(), count) }
+        };
         self.extents.reserve(count).map_err(|_| NO_MEMORY)?;
         for range in ranges {
             if range.size == 0
-                || range.offset >= length
-                || range.size > length.wrapping_sub(range.offset)
+                || range.bar1_offset.checked_add(range.size).is_none()
+                || (!deferred && (range.bar1_offset >= length || range.size > length - range.bar1_offset))
             {
                 return Err(NOT_SUPPORTED);
             }
-            let physical = start.checked_add(range.offset).ok_or(NOT_SUPPORTED)?;
+            let physical = if deferred {
+                range.bar1_offset
+            } else {
+                start.checked_add(range.bar1_offset).ok_or(NOT_SUPPORTED)?
+            };
             self.extents
                 .push_within_capacity(Extent {
                     physical,
@@ -287,8 +326,8 @@ impl<'lock> ResolvedBatch<'lock> {
                 .map_err(|_| NO_MEMORY)?;
         }
         self.device = node.pdev;
-        self.gpu = resolution.gpu;
-        self.owner = resolution.owner;
+        self.gpu = pin.gpu;
+        self.owner = owner;
         Ok(())
     }
 
