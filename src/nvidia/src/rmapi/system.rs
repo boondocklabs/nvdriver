@@ -126,6 +126,9 @@ impl GpuTable {
         }
     }
     /// Appends a GPU; a GPU id and minor number may each be present only once.
+    // The freestanding guest links a separate core rlib. Inlining lets the
+    // compiler construct the GPU directly in its table slot, below the stack limit.
+    #[cfg_attr(target_os = "none", inline(always))]
     pub fn add(&mut self, gpu: Gpu) -> Result<usize, i32> {
         if self.gpus.iter().flatten().any(|entry| {
             entry.card.gpu_id == gpu.card.gpu_id || entry.card.minor_number == gpu.card.minor_number

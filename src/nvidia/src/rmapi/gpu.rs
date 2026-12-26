@@ -3545,6 +3545,9 @@ impl GpuFacts {
         (base_khz, boost_khz, 0)
     }
 
+    // The freestanding guest links a separate core rlib. Inlining lets the
+    // compiler construct the GPU directly in its table slot, below the stack limit.
+    #[cfg_attr(target_os = "none", inline(always))]
     pub fn new(boot0: u32, device_id: u32, subsystem_id: u32, revision: u8) -> Self {
         let arch = (((boot0 >> 3) & 0x20) | ((boot0 >> 24) & 0x1f)) << 4;
         let imp = (boot0 >> 20) & 0xf;

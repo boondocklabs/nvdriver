@@ -39,7 +39,7 @@ its upstream commit becomes an ancestor.
 | `1980a846..e1e8e964` | `943d1c34` | GA10x context allocation, CE zeroing and sparse mappings, BAR1 pin revocation, flash InfoROM, pending MMU faults, group preemption and ioctl timing. See the tracefs scope below. |
 | `e1e8e964..9eaa31cd` | `9d9450d4` | Head-scoped permissions, KMS ABI v6 connector routing, block reads for sparse mappings, Blackwell firmware admission, retired-page status and live VBIOS thermal policy. The guest verifies permission delegation and revocation. Physical output and thermal behavior remain unverified. |
 | `9eaa31cd..6f7eae30` | `51f3898d` | R620 pageable fault service (H3), RM share lists, legacy share lookup and GP100 ACR image preparation. Mode 3 replay needs a hardware test. Device-private migration (H4) is separate. |
-| `6f7eae30..21aa5184` | through `21aa5184` | Native UVM procfs, sparse page-table retirement, NVOS32 reply pinning and rollback, RM status tracing, C9 scanout, ECC handling and the memory spill test guest. SD-1191 tracks the idle-channel approximation. See the test scope below. |
+| `6f7eae30..21aa5184` | `92912ca5` | Native UVM procfs, sparse page-table retirement, NVOS32 reply pinning and rollback, RM status tracing, C9 scanout, ECC handling and the memory spill test guest. SD-1191 tracks the idle-channel approximation. See the test scope below. |
 
 ### Display and memory test scope
 
@@ -60,8 +60,10 @@ the branch's redaction and output handling. The user-space scanout and
 connector utilities follow the upstream toolchain.
 
 The Linux 7.3 module and CPU-only trace guest pass the native checks.
-The separate EDU test module links, but the guest stack check detected
-a large GPU registration frame. The memory-spill guest run is pending.
+The separate EDU test module passes its object checks with a maximum
+stack frame of 984 bytes. It detects the runtime paging depth on the
+Acer kernel. Its memory-spill run is still pending after an earlier
+cache-alias check stopped the guest.
 
 ### Native trace events
 

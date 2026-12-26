@@ -247,6 +247,9 @@ fi
 copy_if_changed "$ROOT/kernel-open/compat_probes.mk" "$OUT/compat_probes.mk"
 cat > "$OUT/Makefile.tmp.$$" <<'MAKEFILE'
 include $(src)/compat_probes.mk
+rustflags-y += --check-cfg='cfg(nv_rs_unified, nv_rs_edu_guest, test, MODULE)' \
+    --check-cfg='cfg(CONFIG_ACPI, CONFIG_COMMON_CLK, CONFIG_DEBUG_LOCK_ALLOC, CONFIG_DEBUG_SPINLOCK, CONFIG_EVENT_TRACING, CONFIG_HWMON, CONFIG_IOMMU_API, CONFIG_PREEMPT_RT, CONFIG_RESET_CONTROLLER, CONFIG_X86, CONFIG_X86_PAT)' \
+    --check-cfg='cfg(CONFIG_ARCH_HAS_SYNC_DMA_FOR_CPU, CONFIG_ARCH_HAS_SYNC_DMA_FOR_CPU_ALL, CONFIG_ARCH_HAS_SYNC_DMA_FOR_DEVICE, CONFIG_DMA_API_DEBUG, CONFIG_DMA_NEED_SYNC, CONFIG_SWIOTLB)'
 obj-m += nv_rs_edu_test.o
 nv_rs_edu_test-y := edu_module_native.o acpi_power_native.o edu_scheduling.o edu_pci_memory.o edu_fixtures.o edu_uvm_ledger.o edu_rmapi_memory.o dma_native.o irq_native.o clock_native.o modeset_dma.o nano_timer_native.o event_work_native.o rom_native.o rom_acpi_native.o uvm_guest_native.o rom_cpu_test_native.o scheduling_native.o thread_native.o rom_fw_native.o gpu_close_fault_native.o clock_store_native.o software_manager_native.o rmapi_params_native.o rust_backing.o page_table_oracle_native.o
 nv_rs_edu_test-y += rmapi_cpu_native.o
@@ -260,7 +263,8 @@ RUSTFLAGS_gpu_owner_native.o += --cfg nv_rs_owner_edu --check-cfg='cfg(nv_rs_own
 RUSTFLAGS_uvm_guest_native.o += $(NV_RS_PAGE_LAYOUT_RUST_FLAGS) --cfg nv_rs_typed_uvm_guest --check-cfg='cfg(nv_rs_typed_uvm_guest, CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP, CONFIG_DEBUG_PAGE_REF, CONFIG_DEBUG_VM, CONFIG_DEBUG_VIRTUAL, CONFIG_DEBUG_BUGVERBOSE, CONFIG_GENERIC_BUG, CONFIG_JUMP_LABEL)'
 RUSTFLAGS_pci_adapter_native.o += $(NV_RS_PCI_RUST_FLAGS) --cfg nv_rs_pci_edu --check-cfg='cfg(CONFIG_ACPI)'
 RUSTFLAGS_acpi_power_native.o += --cfg nv_rs_acpi_edu --check-cfg='cfg(nv_rs_acpi_edu)'
-RUSTFLAGS_gsp_native.o += --cfg nv_rs_gsp_edu --check-cfg='cfg(nv_rs_gsp_edu, CONFIG_X86_5LEVEL)'
+RUSTFLAGS_gsp_native.o += --cfg nv_rs_gsp_edu --check-cfg='cfg(nv_rs_gsp_edu)' \
+    --check-cfg='cfg(CONFIG_PGTABLE_LEVELS, values("4", "5"))'
 RUSTFLAGS_registry_native.o += --check-cfg='cfg(nv_rs_registry_host)'
 RUSTFLAGS_edu_pci_memory.o += --check-cfg='cfg(CONFIG_NEED_SG_DMA_LENGTH)'
 RUSTFLAGS_edu_uvm_ledger.o += --check-cfg='cfg(CONFIG_DEBUG_VIRTUAL)'

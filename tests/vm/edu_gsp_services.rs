@@ -2,7 +2,7 @@
 
 //! Check GSP service metadata on the EDU guest without using a NVIDIA GPU.
 
-use core::{ffi::c_void, ptr};
+use core::ffi::c_void;
 use kernel::{bindings as b, task::Task};
 
 use super::{
@@ -26,9 +26,11 @@ fn task_size() -> u64 {
                 0xc0000000
             };
         }
-        #[cfg(CONFIG_X86_5LEVEL)]
-        let bits = ptr::read_volatile(&raw const b::pgdir_shift) + 8;
-        #[cfg(not(CONFIG_X86_5LEVEL))]
+        // Kernels with dynamic paging depth expose pgdir_shift even after
+        // CONFIG_X86_5LEVEL disappeared. Its runtime value tracks LA57 use.
+        #[cfg(CONFIG_PGTABLE_LEVELS = "5")]
+        let bits = core::ptr::read_volatile(&raw const b::pgdir_shift) + 8;
+        #[cfg(not(CONFIG_PGTABLE_LEVELS = "5"))]
         let bits = 47;
 
         (1u64 << bits) - b::PAGE_SIZE as u64

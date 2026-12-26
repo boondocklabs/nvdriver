@@ -9319,19 +9319,6 @@ pub(crate) fn register_gpu(node: &mut Node, gpu: &RmapiGpu, reserved: u32) -> i3
             );
             facts.primary_device = gpu.reserved & 1 != 0;
             facts.pci_class = gpu.pci_class;
-            #[cfg(nv_rs_edu_guest)]
-            {
-                unsafe extern "Rust" {
-                    fn vm_small_video_heap() -> bool;
-                }
-                // SAFETY: EDU's test module exposes its immutable INTx selection.
-                if unsafe { vm_small_video_heap() } {
-                    facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
-                        base: 0x1000_0000,
-                        last: 0x1000_ffff,
-                    });
-                }
-            }
             #[cfg(not(nv_rs_edu_guest))]
             {
                 facts.props.unlock_nvenc_sessions = crate::gsp_route::unlock_nvenc_sessions();
@@ -9351,6 +9338,21 @@ pub(crate) fn register_gpu(node: &mut Node, gpu: &RmapiGpu, reserved: u32) -> i3
         opens: 0,
     }) {
         Ok(_) => {
+            #[cfg(nv_rs_edu_guest)]
+            {
+                unsafe extern "Rust" {
+                    fn vm_small_video_heap() -> bool;
+                }
+                // SAFETY: EDU's test module exposes its immutable INTx selection.
+                if unsafe { vm_small_video_heap() } {
+                    if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+                        facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
+                            base: 0x1000_0000,
+                            last: 0x1000_ffff,
+                        });
+                    }
+                }
+            }
             node.gpus
                 .set_translating_iommu(gpu_id, (gpu.reserved & 2) != 0);
             // Drop any retired pages from an earlier board at this PCI address (SD-111).
