@@ -359,6 +359,36 @@ pub(crate) unsafe extern "C" fn nv_rs_uvm_write64(cpu: *mut c_void, offset: u32,
 use crate::uvm_dma_native::nv_rs_uvm_unmap_cpu_dma;
 
 #[cfg(not(any(nv_rs_edu_guest, nv_rs_typed_uvm_guest)))]
+pub(crate) struct SystemPageRef(*mut bindings::page);
+
+#[cfg(not(any(nv_rs_edu_guest, nv_rs_typed_uvm_guest)))]
+impl SystemPageRef {
+    pub(crate) fn acquire(physical: u64) -> Result<Self, crate::nv_rs_abi::NvStatus> {
+        use crate::nv_rs_core::rmapi::status;
+        let physical = usize::try_from(physical).map_err(|_| status::INVALID_ADDRESS)?;
+        if physical % PAGE_SIZE != 0 || unsafe { bindings::page_is_ram(physical >> PAGE_SHIFT) } == 0 {
+            return Err(status::INVALID_ADDRESS);
+        }
+        let page = page_layout::descriptor(physical >> PAGE_SHIFT).ok_or(status::INVALID_ADDRESS)?;
+        // SAFETY: the caller keeps this RAM page stable through the reference increment.
+        let head = unsafe { compound_head(page) };
+        let refs = unsafe { folio_refcount(head) }.ok_or(status::INVALID_ADDRESS)?;
+        refs.try_update(Ordering::Relaxed, Ordering::Relaxed, |refs| {
+            (refs > 0 && refs < i32::MAX - 127).then(|| refs + 1)
+        }).map_err(|_| status::INVALID_ADDRESS)?;
+        Ok(Self(page))
+    }
+}
+
+#[cfg(not(any(nv_rs_edu_guest, nv_rs_typed_uvm_guest)))]
+impl Drop for SystemPageRef {
+    fn drop(&mut self) {
+        // SAFETY: acquire took one nonzero folio reference for this page.
+        unsafe { put_page_reference(self.0) };
+    }
+}
+
+#[cfg(not(any(nv_rs_edu_guest, nv_rs_typed_uvm_guest)))]
 pub(crate) struct PinnedSystemRoot {
     device: *mut bindings::device,
     page: *mut bindings::page,
@@ -371,26 +401,20 @@ impl PinnedSystemRoot {
     const ATTRS: usize = bindings::DMA_ATTR_SKIP_CPU_SYNC as usize;
 
     pub(crate) fn new(gpu: u32, physical: u64) -> Result<Self, crate::nv_rs_abi::NvStatus> {
+        Self::map(gpu, SystemPageRef::acquire(physical)?)
+    }
+
+    pub(crate) fn map(gpu: u32, pin: SystemPageRef) -> Result<Self, crate::nv_rs_abi::NvStatus> {
         use crate::nv_rs_core::rmapi::status;
-        let physical = usize::try_from(physical).map_err(|_| status::INVALID_ADDRESS)?;
-        if physical % PAGE_SIZE != 0 || unsafe { bindings::page_is_ram(physical >> PAGE_SHIFT) } == 0 {
-            return Err(status::INVALID_ADDRESS);
-        }
-        let offset = physical.checked_sub(direct_map_phys_base()).ok_or(status::INVALID_ADDRESS)?;
-        let page = ptr::with_exposed_provenance_mut(
-            vmemmap_base().wrapping_add((offset >> PAGE_SHIFT).wrapping_mul(size_of::<bindings::page>())),
-        );
-        let head = unsafe { compound_head(page) };
-        let refs = unsafe { folio_refcount(head) }.ok_or(status::INVALID_ADDRESS)?;
-        refs.try_update(Ordering::Relaxed, Ordering::Relaxed, |refs| {
-            (refs > 0 && refs < i32::MAX - 127).then(|| refs + 1)
-        }).map_err(|_| status::INVALID_ADDRESS)?;
+        let page = pin.0;
         let device = crate::rmapi_ioctl_native::rmapi_device_state::nv_rs_rmapi_gpu_device_get(gpu);
         if device.is_null() {
-            unsafe { nv_rs_uvm_dma_page_put(page.cast()) };
             return Err(status::INVALID_ADDRESS);
         }
         let dma = unsafe { bindings::dma_map_page_attrs(device, page, 0, PAGE_SIZE, Self::DIRECTION, Self::ATTRS) };
+        #[cfg(CONFIG_DMA_API_DEBUG)]
+        // SAFETY: the mapping result belongs to this live device.
+        unsafe { bindings::debug_dma_mapping_error(device, dma) };
         let result = if dma == bindings::dma_addr_t::MAX {
             Err(status::INVALID_ADDRESS)
         } else if unsafe { crate::rmapi_ioctl_native::rmapi_host_dma::address_needs_sync(device, dma, page) } {
@@ -398,10 +422,12 @@ impl PinnedSystemRoot {
             Err(status::NOT_SUPPORTED)
         } else {
             unsafe { bindings::__module_get(&raw mut bindings::__this_module) };
+            // Transfer the page reference to the DMA owner. Its Drop releases
+            // the page after unmapping and before dropping the module pin.
+            core::mem::forget(pin);
             return Ok(Self { device, page, dma });
         };
         unsafe {
-            nv_rs_uvm_dma_page_put(page.cast());
             bindings::put_device(device);
         }
         result
@@ -417,7 +443,7 @@ impl Drop for PinnedSystemRoot {
     fn drop(&mut self) {
         unsafe {
             bindings::dma_unmap_page_attrs(self.device, self.dma, PAGE_SIZE, Self::DIRECTION, Self::ATTRS);
-            nv_rs_uvm_dma_page_put(self.page.cast());
+            put_page_reference(self.page);
             bindings::put_device(self.device);
             bindings::module_put(&raw mut bindings::__this_module);
         }

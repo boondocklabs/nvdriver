@@ -293,8 +293,150 @@ pub(super) mod device {
 
     #[allow(non_camel_case_types)]
     mod linux {
-        use kernel::bindings::{page, vm_area_struct};
+        use kernel::bindings::{mmu_interval_notifier, page, vm_area_struct};
         include!(env!("NV_RS_HMM_BINDINGS"));
+    }
+
+    use crate::nv_rs_core::uvm::hmm_faults::Resolution;
+    use crate::uvm_page_native::{PinnedSystemRoot, SystemPageRef};
+
+    /// The page, coherent DMA mapping, device and module references travel
+    /// together until the interval confirms GPU retirement.
+    pub(crate) struct SystemPage(PinnedSystemRoot);
+
+    // SAFETY: only the owned DMA mapping moves. Its release is valid in any
+    // process context, including a blockable MMU notifier callback.
+    unsafe impl Send for SystemPage {}
+
+    pub(crate) struct Pending<'a> {
+        interval: &'a Interval<SystemPage>,
+        request: Resolution,
+        seq: c_ulong,
+        writable: bool,
+        page: SystemPage,
+    }
+
+    impl Pending<'_> {
+        /// # Safety
+        /// RM and UVM must be held and the file and GPU pinned through the
+        /// call. The worker must retain the interval even on uncertain writes.
+        pub(crate) unsafe fn publish(
+            self,
+            token: u64,
+            file: &crate::uvm_node::UvmFile,
+        ) -> Result<bool, SystemPage> {
+            let target = crate::uvm_node::HmmTarget::SystemDma(self.page.0.dma_address());
+            // SAFETY: the borrowed interval is exactly the one whose sequence
+            // was sampled before the fault. Revalidation runs under its lock.
+            unsafe {
+                self.interval.publish(
+                    self.seq,
+                    self.request,
+                    token,
+                    file,
+                    target,
+                    self.writable,
+                    self.page,
+                )
+            }
+        }
+    }
+
+    impl Interval<SystemPage> {
+        /// Resolve one system page outside RM and UVM. Never hold the
+        /// interval mutex across a Linux fault or DMA allocation.
+        pub(crate) fn resolve(
+            &self,
+            mm: &MmWithUser,
+            request: Resolution,
+        ) -> Result<Pending<'_>, i32> {
+            use linux::{
+                hmm_pfn_flags_HMM_PFN_ERROR as ERROR, hmm_pfn_flags_HMM_PFN_FLAGS as FLAGS,
+                hmm_pfn_flags_HMM_PFN_REQ_FAULT as FAULT,
+                hmm_pfn_flags_HMM_PFN_REQ_WRITE as WANT_WRITE,
+                hmm_pfn_flags_HMM_PFN_VALID as VALID, hmm_pfn_flags_HMM_PFN_WRITE as WRITE,
+            };
+            let block = &self.block;
+            let start = request.key().page;
+            let end = start.checked_add(PAGE).ok_or(-(b::EINVAL as i32))?;
+            let notifier = block.notifier.get();
+            // SAFETY: notifier remains registered for the borrowed interval.
+            if start < block.start
+                || end > block.end
+                || start & (PAGE - 1) != 0
+                || unsafe { (*notifier).mm } != mm.as_raw()
+            {
+                return Err(-(b::EINVAL as i32));
+            }
+            let guard = mm.mmap_read_lock();
+            let vma = guard
+                .vma_lookup(start as usize)
+                .ok_or(-(b::EFAULT as i32))?;
+            let flags = vma.flags();
+            // SAFETY: mmap_read_lock stabilizes vm_file and the VMA flags.
+            let file = unsafe { (*vma.as_ptr()).vm_file };
+            if flags & b::VM_READ == 0
+                || (request.write() && flags & b::VM_WRITE == 0)
+                || (!file.is_null() && unsafe { (*file).f_op == &raw const super::super::FOPS })
+            {
+                return Err(-(b::EFAULT as i32));
+            }
+            #[cfg(CONFIG_USERFAULTFD)]
+            // SAFETY: userfaultfd context changes require mmap_write_lock.
+            if !unsafe { (*vma.as_ptr()).vm_userfaultfd_ctx.ctx }.is_null() {
+                return Err(-(b::EFAULT as i32));
+            }
+            let write = request.write() || flags & b::VM_WRITE != 0;
+            let mut value: c_ulong = 0;
+            let seq = self.begin();
+            let mut range = linux::hmm_range {
+                notifier,
+                notifier_seq: seq,
+                start: start as _,
+                end: end as _,
+                hmm_pfns: &raw mut value,
+                default_flags: FAULT | if write { WANT_WRITE } else { 0 },
+                pfn_flags_mask: 0,
+                // A system fault asks Linux to bring a private page back.
+                dev_private_owner: ptr::null_mut(),
+            };
+            // SAFETY: one aligned page, one output, mmap_read_lock and a
+            // registered notifier of this mm until the call returns.
+            let rc = unsafe { linux::hmm_range_fault(&mut range) };
+            if rc != 0 {
+                return Err(rc);
+            }
+            if value & (VALID | ERROR) != VALID || (write && value & WRITE == 0) {
+                return Err(-(b::EFAULT as i32));
+            }
+            let frame = (value & !FLAGS) as usize;
+            let physical = (frame as u64)
+                .checked_mul(PAGE)
+                .ok_or(-(b::EFAULT as i32))?;
+            let pin = block.locked(|state| {
+                // SAFETY: compare under the same mutex as invalidate. Until
+                // it completes the PFN cannot be detached and reused.
+                if state.invalidating != 0
+                    || !state.drain.accepting()
+                    || unsafe { ptr::read_volatile(&raw const (*notifier).invalidate_seq) } != seq
+                {
+                    return Err(-(b::EBUSY as i32));
+                }
+                // The notifier protects this PFN through the reference
+                // increment. Release the interval before mapping it for DMA.
+                SystemPageRef::acquire(physical).map_err(|_| -(b::EFAULT as i32))
+            })?;
+            drop(guard);
+            let mapped = PinnedSystemRoot::map(request.key().gpu, pin);
+            let page = SystemPage(mapped.map_err(|_| -(b::EIO as i32))?);
+            Ok(Pending {
+                interval: self,
+                request,
+                seq,
+                writable: write,
+                page,
+            })
+        }
     }
 
     pub(crate) struct Allocation {

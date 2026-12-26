@@ -81,10 +81,10 @@ quiet_cmd_nv_hmm_bindgen = HMMBIND $@
       cmd_nv_hmm_bindgen = $(BINDGEN) $(srctree)/include/linux/migrate.h \
             --use-core --ctypes-prefix kernel::ffi --no-doc-comments --no-layout-tests \
             --no-rustfmt-bindings --rust-target 1.85 --rust-edition 2024 --no-recursive-allowlist \
-            --allowlist-item '^(migrate_vma|migrate_vma_(setup|pages|finalize)|MIGRATE_PFN_(VALID|MIGRATE|SHIFT))$$' \
+            --allowlist-item '^(hmm_range|hmm_range_fault|hmm_pfn_flags|migrate_vma|migrate_vma_(setup|pages|finalize)|MIGRATE_PFN_(VALID|MIGRATE|SHIFT))$$' \
             --depfile $(depfile) -o $@ -- \
             $(LINUXINCLUDE) $(KBUILD_CPPFLAGS) -nostdinc -fshort-wchar -funsigned-char \
-            -include $(srctree)/include/linux/compiler_types.h -include linux/mm.h -std=gnu11 -fms-extensions \
+            -include $(srctree)/include/linux/compiler_types.h -include linux/mm.h -include linux/hmm.h -std=gnu11 -fms-extensions \
             $(filter -DCC_USING_FENTRY,$(KBUILD_CFLAGS)) -fno-builtin -w --target=$(shell $(CC) -dumpmachine) -D__BINDGEN__ -DMODULE
 $(obj)/hmm_bindings.rs: $(srctree)/include/linux/migrate.h FORCE
 	$(call if_changed_dep,nv_hmm_bindgen)
