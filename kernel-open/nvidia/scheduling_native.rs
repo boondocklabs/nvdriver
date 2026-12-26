@@ -151,6 +151,11 @@ pub(crate) extern "C" fn nv_rs_os_busy_ms(ms: u32) {
 
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_os_busy_us(us: u32) {
+    busy_us(us)
+}
+
+pub(crate) fn busy_us(us: u32) {
+    // SAFETY: a scalar delay with no pointer arguments.
     unsafe { bindings::__udelay(us as _) };
 }
 

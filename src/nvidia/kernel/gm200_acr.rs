@@ -107,33 +107,117 @@ pub(super) fn readouts(guard: &mut LockedGpuRegisters) {
     }
 }
 
-/// Nouveau gm200_flcn_disable + gm200_flcn_enable for the GP100 PMU (gm200_pmu_flcn: reset_pmc,
-/// no reset_eng): stop the falcon, clear its interrupts, cycle its NV_PMC_ENABLE bit, wait for
-/// IMEM/DMEM scrubbing, hand it the chip id. The PMU arrives with the stale state of the previous
-/// driver (CPUCTL, SCTL and MAILBOX0 left by its ACR unload).
+/// Shared GP100 PMU reset for cold POST and the signed firmware path.
+/// Nouveau gm200_flcn_disable and gm200_flcn_enable use PMC bit 13.
 #[inline(never)]
 pub(crate) fn reset_pmu(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
-    masked_write(guard, PMU + 0x048, 3, 0)?;
-    guard.write(PMU + 0x014, u32::MAX)?;
-    masked_write(guard, PMC_ENABLE, PMC_ENABLE_PMU, 0)?;
-    let _ = guard.read(PMC_ENABLE)?;
-    masked_write(guard, PMC_ENABLE, PMC_ENABLE_PMU, PMC_ENABLE_PMU)?;
-    let _ = guard.read(PMC_ENABLE)?;
-    // gm200_flcn_reset_wait_mem_scrubbing: a no-op mask of MAILBOX0, then 10 ms for DMACTL[2:1].
-    masked_write(guard, PMU + 0x040, 0, 0)?;
-    let mut scrubbed = false;
-    for _ in 0..1000 {
-        if guard.read(PMU + 0x10c)? & 6 == 0 {
-            scrubbed = true;
-            break;
+    reset_falcon(guard)
+}
+
+trait ResetIo {
+    fn load(&mut self, reg: u32) -> Result<u32, i32>;
+    fn store(&mut self, reg: u32, value: u32) -> Result<(), i32>;
+    fn wait_scrub(&mut self);
+
+    fn checked(&mut self, reg: u32) -> Result<u32, i32> {
+        let word = self.load(reg)?;
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(word) {
+            return Err(-5);
         }
+        Ok(word)
+    }
+
+    fn update(&mut self, reg: u32, mask: u32, value: u32) -> Result<(), i32> {
+        let previous = self.checked(reg)?;
+        self.store(reg, (previous & !mask) | (value & mask))
+    }
+}
+
+impl ResetIo for LockedGpuRegisters {
+    fn load(&mut self, reg: u32) -> Result<u32, i32> {
+        self.read(reg)
+    }
+    fn store(&mut self, reg: u32, value: u32) -> Result<(), i32> {
+        self.write(reg, value)
+    }
+    fn wait_scrub(&mut self) {
+        #[cfg(nv_rs_unified)]
+        crate::scheduling_native::busy_us(10);
+        #[cfg(not(nv_rs_unified))]
+        // SAFETY: fixed ten-microsecond wait in the standalone fixture.
         unsafe { nv_rs_os_busy_us(10) };
     }
-    if !scrubbed {
-        return Err(-110);
+}
+
+fn reset_falcon(io: &mut impl ResetIo) -> Result<(), i32> {
+    io.update(PMU + 0x048, 3, 0)?;
+    io.store(PMU + 0x014, u32::MAX)?;
+    io.update(PMC_ENABLE, PMC_ENABLE_PMU, 0)?;
+    io.checked(PMC_ENABLE)?;
+    io.update(PMC_ENABLE, PMC_ENABLE_PMU, PMC_ENABLE_PMU)?;
+    io.checked(PMC_ENABLE)?;
+    // Touch MAILBOX0 before polling the IMEM/DMEM scrub bits for up to 10 ms.
+    io.update(PMU + 0x040, 0, 0)?;
+    for _ in 0..1000 {
+        if io.checked(PMU + 0x10c)? & 6 == 0 {
+            let boot0 = io.checked(0)?;
+            return io.store(PMU + 0x084, boot0);
+        }
+        io.wait_scrub();
     }
-    let boot0 = guard.read(0)?;
-    guard.write(PMU + 0x084, boot0)
+    Err(-110)
+}
+
+#[cfg(test)]
+mod reset_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Trace {
+        fail: Option<(usize, u32)>,
+        reads: usize,
+        writes: usize,
+        busy: bool,
+        waits: usize,
+        last: Option<(u32, u32)>,
+    }
+
+    impl ResetIo for Trace {
+        fn load(&mut self, reg: u32) -> Result<u32, i32> {
+            self.reads += 1;
+            if let Some((i, marker)) = self.fail {
+                if i == self.reads { return Ok(marker); }
+            }
+            Ok(if reg == PMU + 0x10c { if self.busy { 6 } else { 0 } } else { 0x1300_2003 })
+        }
+        fn store(&mut self, reg: u32, value: u32) -> Result<(), i32> {
+            self.writes += 1;
+            self.last = Some((reg, value));
+            Ok(())
+        }
+        fn wait_scrub(&mut self) { self.waits += 1; }
+    }
+
+    #[test]
+    fn reset_aborts_at_every_failed_read_before_any_following_write() {
+        for marker in [u32::MAX, 0xbad0_0000, 0xbad0_1234, 0xbadf_ffff] {
+            for (i, writes) in [0, 2, 3, 3, 4, 4, 5, 5].into_iter().enumerate() {
+                let mut t = Trace { fail: Some((i + 1, marker)), ..Trace::default() };
+                assert_eq!(reset_falcon(&mut t), Err(-5));
+                assert_eq!((t.reads, t.writes, t.waits), (i + 1, writes, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn reset_only_publishes_boot0_after_scrubbing() {
+        let mut t = Trace::default();
+        assert_eq!(reset_falcon(&mut t), Ok(()));
+        assert_eq!(t.last, Some((PMU + 0x084, 0x1300_2003)));
+        let mut t = Trace { busy: true, ..Trace::default() };
+        assert_eq!(reset_falcon(&mut t), Err(-110));
+        assert_eq!((t.waits, t.writes), (1000, 5));
+    }
 }
 
 /// gm200_pmu_flcn_bind_stat: the PMU reports its context-bind state through ICD register 0x30e

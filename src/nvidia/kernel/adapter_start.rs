@@ -2048,10 +2048,54 @@ const NOTE_KEPLER_VRAM_HI: u32 = 0x4c47_000a;
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
+#[cfg(not(nv_rs_edu_guest))]
+fn gp100_post_enabled() -> bool {
+    #[cfg(nv_rs_unified)]
+    { nv_rs_gp100_cold_post() }
+    #[cfg(not(nv_rs_unified))]
+    // SAFETY: read-only parameter in the standalone fixture.
+    unsafe { nv_rs_gp100_cold_post() }
+}
+
+fn acr_wait(
+    guard: &mut LockedGpuRegisters,
+    register: u32,
+    attempts: u32,
+    ready: impl Fn(u32) -> bool,
+) -> Result<(), i32> {
+    for _ in 0..attempts {
+        if ready(crate::gp107_firmware::read_pri_status(guard, register)?) {
+            return Ok(());
+        }
+        #[cfg(nv_rs_unified)]
+        crate::scheduling_native::busy_us(1);
+        #[cfg(not(nv_rs_unified))]
+        // SAFETY: bounded scalar delay in the standalone fixture.
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+    Err(-110)
+}
+
 struct LegacyAcrScratch {
     ws: nv_rs_core::gpu::firmware_unpack::Workspace,
     image: [u8; LEGACY_ACR_MAX_IMAGE],
     meta: [u8; 64],
+}
+
+/// The last IMEM/DMEM transfer always consumes a full little-endian word.
+fn acr_range_fits(start: usize, bytes: usize, image_len: usize) -> bool {
+    bytes.checked_next_multiple_of(4)
+        .and_then(|padded| start.checked_add(padded))
+        .is_some_and(|end| end <= image_len)
+}
+
+#[test]
+fn acr_rejects_truncated_last_words_and_wrapped_ranges() {
+    assert!(acr_range_fits(4, 1, 8));
+    assert!(acr_range_fits(8, 0, 8));
+    assert!(!acr_range_fits(4, 1, 7));
+    assert!(!acr_range_fits(usize::MAX, 4, 8));
+    assert!(!acr_range_fits(0, usize::MAX, usize::MAX));
 }
 
 /// Loads and runs the REA-verified Maxwell/Pascal ACR HS Falcon binary from the packed
@@ -2133,11 +2177,22 @@ fn run_legacy_acr_hs_falcon(
     let app_code_off = rd32(&scratch.meta, 20) as usize;
     let app_code_sz = rd32(&scratch.meta, 24) as usize;
 
+    // Validate every upload before disturbing PRE_OS or writing a Falcon register.
+    for (start, bytes) in [
+        (os_code_off, os_code_sz),
+        (app_code_off, app_code_sz),
+        (os_data_off, os_data_sz),
+    ] {
+        if !acr_range_fits(start, bytes, img_len) {
+            return Err(-22);
+        }
+    }
+
     // Patch 16-byte HS signature (prod tag 0x3d when SCP debug-mode bit is clear, else dbg 0x39).
     if let Some(loc_rec) = pack.tagged(sig_bundle, 0x3b) {
         if loc_rec.stored.len() >= 4 {
             let patch_loc = rd32(loc_rec.stored, 0) as usize;
-            let scp_ctl = guard.read(falcon_base + 0x1008).unwrap_or(0);
+            let scp_ctl = crate::gp107_firmware::read_pri_status(guard, falcon_base + 0x1008)?;
             let is_debug = (scp_ctl & (1 << 20)) != 0;
             let sig_rec = if is_debug {
                 pack.tagged(sig_bundle, 0x39)
@@ -2147,7 +2202,7 @@ fn run_legacy_acr_hs_falcon(
                     .or_else(|| pack.tagged(sig_bundle, 0x39))
             };
             if let Some(sig) = sig_rec {
-                if sig.stored.len() >= 16 && patch_loc + 16 <= img_len {
+                if sig.stored.len() >= 16 && acr_range_fits(patch_loc, 16, img_len) {
                     for i in 0..16 {
                         scratch.image[patch_loc + i] = sig.stored[i];
                     }
@@ -2156,21 +2211,19 @@ fn run_legacy_acr_hs_falcon(
         }
     }
 
-    // Wait for Falcon IMEM/DMEM scrubbing idle (`DMACTL` bits 2:1).
-    for _ in 0..10_000 {
-        let dma = guard.read(falcon_base + 0x10c)?;
-        if (dma & 0x6) == 0 {
-            break;
-        }
-        unsafe { nv_rs_os_busy_us(1) };
+    // Cold POST leaves PRE_OS on this same PMU. Stop it only once the
+    // packed records have been unpacked and checked.
+    #[cfg(not(nv_rs_edu_guest))]
+    if chip_id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 && gp100_post_enabled() {
+        crate::gp107_firmware::gm200_reset_pmu(guard)?;
     }
+
+    // Never upload after an unsuccessful scrub or a lost BAR0 read.
+    acr_wait(guard, falcon_base + 0x10c, 10_000, |v| v & 6 == 0)?;
 
     // Helper: upload a 4-byte aligned IMEM slice (with optional SEC bit for HS app code).
     let mut load_imem =
         |dst_off: usize, src_off: usize, len: usize, sec: bool| -> Result<(), i32> {
-            if src_off + len > img_len {
-                return Err(-22);
-            }
             let sec_bit = if sec { 1u32 << 28 } else { 0 };
             guard.write(
                 falcon_base + 0x180,
@@ -2192,9 +2245,6 @@ fn run_legacy_acr_hs_falcon(
     load_imem(app_code_off, app_code_off, app_code_sz, true)?;
 
     // Upload OS/app data into DMEM (`DMEMC` +0x1c0 auto-inc, `DMEMD` +0x1c4).
-    if os_data_off + os_data_sz > img_len {
-        return Err(-22);
-    }
     guard.write(falcon_base + 0x1c0, 1 << 24)?;
     let mut off = 0usize;
     while off < os_data_sz {
@@ -2207,14 +2257,8 @@ fn run_legacy_acr_hs_falcon(
     guard.write(falcon_base + 0x040, 0)?;
     guard.write(falcon_base + 0x104, 0)?;
     guard.write(falcon_base + 0x100, 0x2)?;
-    for _ in 0..200_000 {
-        let cpuctl = guard.read(falcon_base + 0x100)?;
-        if (cpuctl & 0x10) != 0 {
-            break;
-        }
-        unsafe { nv_rs_os_busy_us(1) };
-    }
-    guard.read(falcon_base + 0x040)
+    acr_wait(guard, falcon_base + 0x100, 200_000, |v| v & 0x10 != 0)?;
+    crate::gp107_firmware::read_pri_status(guard, falcon_base + 0x040)
 }
 
 /// Executes a slice of `legacy_hal::MmioOp` against a locked BAR0 register guard,
@@ -3147,7 +3191,7 @@ fn try_gp100_signed_runtime(
         // Opt-in cold POST of a never-started P100 from its own VBIOS (module parameter
         // gp100_cold_post, default off), before the PMU fuse and VRAM-size reads. Off: no call, no
         // register access.
-        if unsafe { nv_rs_gp100_cold_post() } {
+        if gp100_post_enabled() {
             crate::gp100_devinit::post_if_cold(&mut guard)?;
         }
         // The HS ACR runs on the PMU: take the debug/production signature choice from the PMU's
@@ -3635,7 +3679,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let mut guard = unsafe { lease.lock_register_io() }?;
     #[cfg(not(nv_rs_edu_guest))]
     if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100
-        && unsafe { nv_rs_gp100_cold_post() }
+        && gp100_post_enabled()
     {
         crate::gp100_devinit::post_if_cold(&mut guard)?;
     }

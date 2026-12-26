@@ -41,43 +41,12 @@ impl Io for KernelIo<'_> {
     }
 
     fn reset_pmu(&mut self) -> Result<(), i32> {
-        reset_gp100_pmu(self.guard)
+        crate::gp107_firmware::gm200_reset_pmu(self.guard)
     }
 
     fn note(&mut self, code: u32, value: u32) {
         unsafe { nv_rs_bringup_note(self.pci, code, value) };
     }
-}
-
-/// Nouveau gm200_flcn_disable + gm200_flcn_enable for the GP100 PMU.
-fn reset_gp100_pmu(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
-    const PMU: u32 = 0x10a000;
-    const PMC_ENABLE: u32 = 0x000200;
-    const PMC_ENABLE_PMU: u32 = 1 << 13;
-    fn masked_write(guard: &mut LockedGpuRegisters, reg: u32, mask: u32, value: u32) -> Result<(), i32> {
-        let old = guard.read(reg)?;
-        guard.write(reg, (old & !mask) | value)
-    }
-    masked_write(guard, PMU + 0x048, 3, 0)?;
-    guard.write(PMU + 0x014, u32::MAX)?;
-    masked_write(guard, PMC_ENABLE, PMC_ENABLE_PMU, 0)?;
-    let _ = guard.read(PMC_ENABLE)?;
-    masked_write(guard, PMC_ENABLE, PMC_ENABLE_PMU, PMC_ENABLE_PMU)?;
-    let _ = guard.read(PMC_ENABLE)?;
-    masked_write(guard, PMU + 0x040, 0, 0)?;
-    let mut scrubbed = false;
-    for _ in 0..1000 {
-        if guard.read(PMU + 0x10c)? & 6 == 0 {
-            scrubbed = true;
-            break;
-        }
-        unsafe { nv_rs_os_busy_us(10) };
-    }
-    if !scrubbed {
-        return Err(-110);
-    }
-    let boot0 = guard.read(0)?;
-    guard.write(PMU + 0x084, boot0)
 }
 
 /// Run the cold POST if the card is cold, do nothing if it is warm, refuse otherwise.
