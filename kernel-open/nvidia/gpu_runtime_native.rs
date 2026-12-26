@@ -567,7 +567,7 @@ fn stop_locked(runtime: &Runtime) -> i32 {
     runtime.error.load(Ordering::Acquire)
 }
 
-pub(super) fn drain_before_remove(owner: &Owner) -> i32 {
+pub(crate) fn drain_before_remove(owner: &Owner) -> i32 {
     let runtime = &owner.runtime;
     let _lock = MutexGuard::lock(runtime.lock.get());
     let error = stop_locked(runtime);

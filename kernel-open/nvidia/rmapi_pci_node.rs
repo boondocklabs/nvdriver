@@ -77,6 +77,7 @@ unsafe extern "C" {
     fn nv_rs_modeset_unregister_gpu(gpu: u32) -> bool;
     fn nv_rs_modeset_retire_gpu(gpu: u32) -> bool;
     fn nv_rs_rmapi_revoke_gpu_userd(minor: i32, generation: u32);
+    #[cfg(not(nv_rs_unified))]
     fn nv_rs_gpu_owner_runtime_join(owner: *mut c_void) -> i32;
     fn nv_rs_uvm_unmap_gpu_dev(device: *mut b::device);
     #[cfg(CONFIG_PROC_FS)]
@@ -401,6 +402,8 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_node_gpu_runtime(device: *mut b::pci
 }
 
 struct Retiring {
+    #[cfg(nv_rs_unified)]
+    function: u8,
     minor: u32,
     node: *mut GpuNode,
     generation: u32,
@@ -421,8 +424,16 @@ impl Retiring {
             if !(*node).live {
                 return None;
             }
+            #[cfg(nv_rs_unified)]
+            let function;
             let owner = {
                 let _device = DeviceLock::lock();
+                // Capture the function before detaching the PCI device. The RM
+                // id alone cannot distinguish two functions at the same slot.
+                #[cfg(nv_rs_unified)]
+                {
+                    function = (*node).pdev.as_ref().map_or(0, |dev| (dev.devfn & 7) as u8);
+                }
                 (*node).live = false;
                 (*node).pdev = ptr::null_mut();
                 (*node).device = ptr::null_mut();
@@ -433,6 +444,8 @@ impl Retiring {
             let generation = mem::replace(&mut (*node).generation, nv_rs_gpu_slot_deactivate(minor));
             (*node).read32 = None;
             Some(Self {
+                #[cfg(nv_rs_unified)]
+                function,
                 minor, node, generation, owner,
                 release: (*node).release.take(),
                 cookie: mem::replace(&mut (*node).cookie, ptr::null_mut()),
@@ -462,10 +475,29 @@ impl Retiring {
                 b::schedule();
             }
             b::finish_wait(queue, entry.as_mut_ptr());
-            if !self.owner.is_null() {
-                let error = nv_rs_gpu_owner_runtime_join(self.owner.cast());
-                if error != 0 && !device.is_null() {
-                    b::_dev_warn(device, c"runtime worker teardown reported error during remove (%d)\n".as_ptr().cast(), error);
+            #[cfg(nv_rs_unified)]
+            let error = self.owner.cast::<crate::gpu_owner_native::Owner>().as_ref()
+                .map_or(0, crate::gpu_owner_native::runtime::drain_before_remove);
+            #[cfg(not(nv_rs_unified))]
+            let error = nv_rs_gpu_owner_runtime_join(self.owner);
+            if error != 0 && !device.is_null() {
+                b::_dev_warn(device, c"runtime worker teardown reported error during remove (%d)\n".as_ptr().cast(), error);
+            }
+            #[cfg(nv_rs_unified)]
+            {
+                let lock = NodeLock::uninterruptible();
+                let gpu_id = (*self.node).gpu_id;
+                if let Some(state) = lock.state().cast::<crate::rmapi_node::Node>().as_ref() {
+                    // The unbounded join completes even when the worker reports
+                    // an error. Keep a replacement function's facts intact.
+                    if crate::rmapi_node::inforom::gp100_inforom_pci_function(state, gpu_id)
+                        != Some(self.function)
+                    {
+                        crate::rmapi_node::inforom::retire_inforom(gpu_id, self.function);
+                    }
+                    if error == 0 {
+                        crate::rmapi_node::reclaim_hbm_slot(state, gpu_id);
+                    }
                 }
             }
         }

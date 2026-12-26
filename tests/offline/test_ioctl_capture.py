@@ -143,6 +143,56 @@ fn main() {
 }
 """)
 
+    def test_nested_parameter_snapshot_requires_full_reads(self):
+        from native_fixture import run_rust
+
+        source = (ROOT / "tools/ioctl_capture/nv_ioctl_capture.rs").read_text()
+        request = source[source.index("struct Request {"):source.index("fn write_hex(")]
+        helpers = source[source.index("struct Parameters {"):source.index("#[derive(Clone, Copy)]\nstruct UvmLayout")]
+        helpers = helpers[:helpers.index("impl Parameters")]
+        complete = source[source.index("fn complete_list("):].split("\n}", 1)[0] + "\n}"
+        run_rust("""
+use std::ffi::c_ulong;
+const TOP_LIMIT: usize = 1024;
+""" + request + helpers + complete + """
+fn main() {
+    let request = Request::new((32 << 16) | (0x46 << 8) | 0x2a);
+    let mut top = [0u8;32];
+    let mut param = [0u8;24];
+    param[8..16].copy_from_slice(&42u64.to_le_bytes());
+    for abi in [None, Some("580"), Some("620")] {
+        for (cmd, limit580, limit620, stride) in [
+            (0x801104u32, 0x3au32, 0x3fu32, 8u64),
+            (0x20800101, 0x46, 0x49, 8),
+            (0x801102, 64, 64, 1), (0x801301, 64, 64, 1),
+            (0x801401, 64, 64, 1), (0x801701, 64, 64, 1)
+        ] {
+            top[8..12].copy_from_slice(&cmd.to_le_bytes());
+            let limit = if abi == Some("620") { limit620 } else { limit580 };
+            for count in [0, 1, limit, limit+1, u32::MAX] {
+                param[..4].copy_from_slice(&count.to_le_bytes());
+                let expected = (1..=limit).contains(&count).then_some((42,u64::from(count)*stride));
+                assert_eq!(request.control_list(&top,16,&param[..16],abi), expected);
+                assert_eq!(request.control_list(&top,16,&param[..15],abi), None);
+                assert_eq!(request.control_list(&top,24,&param,abi), None);
+                assert_eq!(request.control_list(&top[..11],16,&param[..16],abi), None);
+            }
+        }
+    }
+    param[..4].copy_from_slice(&1u32.to_le_bytes());
+    top[8..12].copy_from_slice(&0x801103u32.to_le_bytes());
+    assert_eq!(request.control_list(&top,16,&param[..16],None),None);
+    top[8..12].copy_from_slice(&0x801104u32.to_le_bytes());
+    param[8..16].fill(0);
+    assert_eq!(request.control_list(&top,16,&param[..16],None),None);
+    for (before,after) in [(0,0),(0,16),(16,0),(8,16),(16,8),(16,16)] {
+        let p = Parameters { address:42, requested:16,
+            before:vec![0x11;before], after:vec![0x22;after] };
+        assert_eq!(complete_list(&p),before == 16 && after == 16);
+    }
+}
+""")
+
     def test_multi_gpu_node_kind_and_step_decoding(self) -> None:
         self.assertEqual(replay_diff.node_kind("/dev/nvidiactl"), "ctl")
         self.assertEqual(replay_diff.node_kind("/dev/nvidia0"), "gpu")
@@ -454,7 +504,7 @@ unsafe extern "C" {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn readlink(path: *const i8, buf: *mut u8, size: usize) -> isize {
     let name: &[u8] = match unsafe { std::ffi::CStr::from_ptr(path) }.to_bytes() {
-        b"/proc/self/fd/123" => b"/dev/nvidiactl",
+        b"/proc/self/fd/123" | b"/proc/self/fd/125" => b"/dev/nvidiactl",
         b"/proc/self/fd/124" => b"/dev/nvidia-uvm",
         _ => return -1,
     };
@@ -464,7 +514,14 @@ pub unsafe extern "C" fn readlink(path: *const i8, buf: *mut u8, size: usize) ->
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ioctl(fd: c_int, req: c_ulong, _args: ...) -> c_int {
+pub unsafe extern "C" fn ioctl(fd: c_int, req: c_ulong, mut args: ...) -> c_int {
+    if fd == 125 {
+        let top = unsafe { args.next_arg::<*mut u64>() };
+        let params = unsafe { *top.add(2) as *const u64 };
+        let ptr = unsafe { *params.add(1) as *mut u8 };
+        if !ptr.is_null() { unsafe { ptr.write(0x22) }; }
+        return 0;
+    }
     if fd == 124 { return 0; }
     let errno = unsafe { __errno_location() };
     if req == 0x1234 {
@@ -528,6 +585,13 @@ fn main() {
             ioctl(124, 0x49, mapping.as_mut_ptr());
             ioctl(124, 0x21, mapping.as_mut_ptr());
             ioctl(124, 0x21, ptr::null_mut::<c_void>());
+            let mut list = [0x11u8;16];
+            let mut inner = [2u64,list.as_mut_ptr() as u64];
+            let mut top = [0u64,0x801104,inner.as_mut_ptr() as u64,16];
+            ioctl(125, 0xc020462a, top.as_mut_ptr());
+            inner[1] = 0;
+            top[2] = inner.as_mut_ptr() as u64;
+            ioctl(125, 0xc020462a, top.as_mut_ptr());
         }
         return;
     }
@@ -545,7 +609,7 @@ fn main() {
             subprocess.run([str(probe_bin)], env=env, check=True)
             self.assertFalse((root / "out.jsonl").exists())
             subprocess.run([str(probe_bin), "alloc"], env=dict(env, NV_CAPTURE_UVM_ABI="580"), check=True)
-            implicit, explicit, other, create, mapping, unreadable = map(
+            implicit, explicit, other, create, mapping, unreadable, full, null = map(
                 json.loads, (root / "out.jsonl").read_text().splitlines())
             self.assertEqual(implicit["pin"], "00" * 127 + "ab")
             self.assertEqual(implicit["pout"], implicit["pin"])
@@ -554,6 +618,10 @@ fn main() {
             self.assertEqual(replay_diff.step_of(create)["rm_status"], 0)
             self.assertEqual(replay_diff.step_of(mapping)["rm_status"], 0x56)
             self.assertNotIn("rm_status", unreadable)
+            self.assertEqual(full["pin2"], "11" * 16)
+            self.assertEqual(full["pout2"], "22" + "11" * 15)
+            self.assertNotIn("pin2", null)
+            self.assertNotIn("pout2", null)
 
     def test_golden_rejects_duplicate_workload_names_before_writing(self) -> None:
         with tempfile.TemporaryDirectory() as td:

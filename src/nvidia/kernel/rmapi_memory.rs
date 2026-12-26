@@ -557,6 +557,11 @@ unsafe extern "Rust" {
 }
 
 impl OsMemory for KernelOs {
+    #[cfg(nv_rs_unified)]
+    fn current_euid(&self) -> u32 {
+        crate::rmapi_task_native::current_euid()
+    }
+
     fn gp104_ce_config(&mut self, gpu: u32) -> Option<u32> {
         let mut value = 0;
         unsafe { nv_rs_rmapi_gp104_ce_config(gpu, &mut value) }.then_some(value)
@@ -2273,6 +2278,7 @@ impl SysmemPageAttrs for OsPages {
 }
 
 /// Caller exclusively owns all `count` kernel pages while changing the direct map.
+#[cfg_attr(nv_rs_edu_guest, unsafe(export_name = "edu_sysmem_make_noncached"))]
 pub(crate) unsafe fn sysmem_make_noncached(pages: *mut c_void, count: u64, wc: bool) -> i32 {
     match sysmem_make_uncached(&mut OsPages { pages, count, wc }) {
         SysmemUncached::Uncached => 0,

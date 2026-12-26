@@ -63,11 +63,12 @@ unsafe fn pte_cache_is(address: usize, mode: b::page_cache_mode) -> bool {
     value & CACHE_MASK == unsafe { b::cachemode2protval(mode) } & CACHE_MASK
 }
 
-unsafe fn page_cache_is(phys: u64, uncached: bool) -> bool {
-    let mode = if uncached {
-        b::page_cache_mode__PAGE_CACHE_MODE_UC_MINUS
-    } else {
-        b::page_cache_mode__PAGE_CACHE_MODE_WB
+unsafe fn page_cache_is(phys: u64, cache: u32) -> bool {
+    let mode = match cache {
+        0 => b::page_cache_mode__PAGE_CACHE_MODE_WB,
+        1 => UC_MINUS,
+        2 => WC,
+        _ => return false,
     };
     let linear_map = unsafe { ptr::read_volatile(&raw const b::page_offset_base) };
     let address = linear_map + (phys as usize & !(PAGE_SIZE - 1));
@@ -113,7 +114,7 @@ unsafe fn sysmem_check(device: *mut b::device, gpu_id: u32, cache: u32) -> i32 {
                 if dma != expected {
                     return Err(ERANGE);
                 }
-                if !page_cache_is(*phys, cache != 0) {
+                if !page_cache_is(*phys, cache) {
                     return Err(EPROTO);
                 }
             }
@@ -128,7 +129,7 @@ unsafe fn sysmem_check(device: *mut b::device, gpu_id: u32, cache: u32) -> i32 {
     if status.is_ok()
         && phys
             .iter()
-            .any(|&phys| !unsafe { page_cache_is(phys, false) })
+            .any(|&phys| !unsafe { page_cache_is(phys, 0) })
     {
         status = Err(EPROTO);
     }
@@ -499,10 +500,10 @@ fn kernel_cache_is(token: u64, mode: b::page_cache_mode) -> bool {
     address != 0 && (0..PAGES).all(|page| unsafe { pte_cache_is(address + page * PAGE_SIZE, mode) })
 }
 
-fn direct_cache_is(pages: &[u64; PAGES], uncached: bool) -> bool {
+fn direct_cache_is(pages: &[u64; PAGES], cache: u32) -> bool {
     pages
         .iter()
-        .all(|&phys| unsafe { page_cache_is(phys, uncached) })
+        .all(|&phys| unsafe { page_cache_is(phys, cache) })
 }
 
 fn write_byte(token: u64, offset: usize, byte: u8) -> Check {
@@ -529,14 +530,14 @@ fn check_memtype(cache: u32) -> Check {
     let phys = source.physical_pages()?;
     let other_phys = other.physical_pages()?;
     expect(
-        direct_cache_is(&phys, true) && direct_cache_is(&other_phys, true),
+        direct_cache_is(&phys, cache) && direct_cache_is(&other_phys, other_cache),
         EPROTO,
     )?;
     expect(
         unsafe { nv_rs_rmapi_os_kernel_map(source.0, BYTES as u64) } == 0,
         ENOMEM,
     )?;
-    expect(kernel_cache_is(source.0, UC), -(b::EBADMSG as i32))?;
+    expect(kernel_cache_is(source.0, kernel_mode), -(b::EBADMSG as i32))?;
 
     files.context(0, source.0, 0, cache)?;
     files.context(1, other.0, 0, other_cache)?;
@@ -574,11 +575,11 @@ fn check_memtype(cache: u32) -> Check {
     drop(base);
     drop(files);
     if cfg!(nv_rs_vm_sync_fput) {
-        expect(direct_cache_is(&other_phys, false), EUCLEAN)?;
-        expect(direct_cache_is(&phys, true), ESTALE)?;
+        expect(direct_cache_is(&other_phys, 0), EUCLEAN)?;
+        expect(direct_cache_is(&phys, cache), ESTALE)?;
         write_byte(pin.0, 15 * PAGE_SIZE, 0xa5)?;
         drop(pin);
-        expect(direct_cache_is(&phys, false), EPROTO)?;
+        expect(direct_cache_is(&phys, 0), EPROTO)?;
     } else {
         pr_info!("NV_RS_VM_NOTE rmapi pinned mapping (cache type {}): lifetime half skipped before 6.6\n", cache);
     }
@@ -619,9 +620,9 @@ fn check_split_pin() -> Check {
     drop(base);
     drop(files);
     if cfg!(nv_rs_vm_sync_fput) {
-        expect(direct_cache_is(&phys, true), ESTALE)?;
+        expect(direct_cache_is(&phys, 1), ESTALE)?;
         drop(first);
-        expect(direct_cache_is(&phys, false), EUCLEAN)?;
+        expect(direct_cache_is(&phys, 0), EUCLEAN)?;
     } else {
         pr_info!("NV_RS_VM_NOTE rmapi pinned split mapping: lifetime half skipped before 6.6\n");
     }

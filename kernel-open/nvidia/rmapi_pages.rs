@@ -44,7 +44,7 @@ unsafe extern "C" {
     fn nv_rs_sysmem_pool_release_storage();
     fn nv_rs_rmapi_total_max_pages() -> u64;
     fn nv_rs_rmapi_memory_max_pages() -> u64;
-    #[cfg(not(nv_rs_unified))]
+    #[cfg(not(any(nv_rs_unified, nv_rs_rmapi_edu)))]
     fn nv_rs_sysmem_make_uncached(pages: *mut *mut b::page, count: u64) -> i32;
     fn nv_rs_sysmem_may_release(pages: *mut *mut b::page, count: u64, uncached: bool) -> bool;
     #[cfg(target_arch = "x86_64")]
@@ -516,9 +516,9 @@ unsafe fn allocate_pages(count: u64, page: u64, contiguous: bool, cache: u32, ou
         (*raw).writable = true;
         (*raw).contiguous = contiguous;
         // Keep the direct map, pin provenance, and all CPU aliases consistent.
-        #[cfg(all(nv_rs_unified, target_arch = "x86_64", CONFIG_X86_PAT))]
+        #[cfg(all(any(nv_rs_unified, nv_rs_rmapi_edu), target_arch = "x86_64", CONFIG_X86_PAT))]
         let wc_supported = b::pat_enabled();
-        #[cfg(not(all(nv_rs_unified, target_arch = "x86_64", CONFIG_X86_PAT)))]
+        #[cfg(not(all(any(nv_rs_unified, nv_rs_rmapi_edu), target_arch = "x86_64", CONFIG_X86_PAT)))]
         let wc_supported = false;
         use super::page_cache::PageCache;
         let mode = PageCache::for_allocation(cache, wc_supported);
@@ -528,7 +528,16 @@ unsafe fn allocate_pages(count: u64, page: u64, contiguous: bool, cache: u32, ou
             let status = crate::rmapi_node::memory_os::sysmem_make_noncached(
                 allocation.pages().cast(), count, mode == PageCache::WriteCombined,
             );
-            #[cfg(not(nv_rs_unified))]
+            #[cfg(nv_rs_rmapi_edu)]
+            let status = {
+                unsafe extern "Rust" {
+                    fn edu_sysmem_make_noncached(pages: *mut c_void, count: u64, wc: bool) -> i32;
+                }
+                edu_sysmem_make_noncached(
+                    allocation.pages().cast(), count, mode == PageCache::WriteCombined,
+                )
+            };
+            #[cfg(not(any(nv_rs_unified, nv_rs_rmapi_edu)))]
             let status = nv_rs_sysmem_make_uncached(allocation.pages().cast(), count);
             if status < 0 {
                 log_uncached_leak(count);

@@ -23,7 +23,7 @@ use kernel::{
 mod hmm;
 
 #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
-pub(crate) use hmm::device::{quiesced as hmm_dma_quiesced, Subscriptions};
+pub(crate) use hmm::device::{end_gpu as hmm_end_gpu, quiesced as hmm_dma_quiesced, Subscriptions};
 
 #[cfg(all(nv_rs_unified, CONFIG_PROC_FS))]
 #[path = "uvm_procfs.rs"]
@@ -1024,6 +1024,8 @@ use crate::uvm_dma_native::nv_rs_uvm_dma_lock_init;
 
 pub(crate) unsafe fn nv_rs_uvm_vid_area_ending(gpu: u32) {
     let _guard = UvmGuard::lock();
+    // SAFETY: The caller holds RM. UVM now pins every tree until both the
+    // end-of-life invalidate and the last interval's window loss complete.
     unsafe { crate::uvm_node::nv_rs_uvm_vid_area_lost(gpu) };
 }
 

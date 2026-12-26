@@ -177,10 +177,16 @@ def c_pin_calls(source):
 
 
 def pin_call_error(source):
-    body = dict(rust_functions(source))["transport"]
-    calls = list(PIN_CALL.finditer(body))
+    functions = dict(rust_functions(source))
+    body = functions["transport"]
+    helper = functions["pin_descriptor"]
+    if len(PIN_CALL.findall(helper)) != 1 or len(PIN_CALL.findall(source)) != 1:
+        return f"Only pin_descriptor may call {PIN}, exactly once"
+    if "NodeLock::" in helper:
+        return "The descriptor pin must not take the node lock"
+    calls = list(re.finditer(r"\bpin_descriptor\s*\(", body))
     if len(calls) != 1:
-        return f"Expected exactly one call to {PIN} in transport"
+        return "Expected exactly one descriptor pin in transport"
     prepare = body.index("nv_rs_rmapi_prepare(")
     execute = body.index("nv_rs_rmapi_execute(")
     guards = list(re.finditer(NODE_GUARD, body))
@@ -512,7 +518,7 @@ class TestNodeLockOrder(unittest.TestCase):
         _, offenders = check_read_order(self.source.replace(body, mutated, 1))
         self.assertIn("dup_memory", offenders)
 
-    def test_ioctl_pins_before_first_node_lock(self):
+    def test_ioctl_pins_between_prepare_and_execute(self):
         self.assertIsNone(pin_call_error(self.rmapi))
         exempt = ROOT / "tests/vm/edu_adapter_test.c"
         for directory in (ROOT / "kernel-open", ROOT / "tests"):
@@ -564,12 +570,17 @@ class TestNodeLockOrder(unittest.TestCase):
     def test_moving_pin_after_mutex_is_detected(self):
         self.assertIsNone(pin_call_error(self.rmapi))
         body = dict(rust_functions(self.rmapi))["transport"]
-        call = re.search(rf"rmapi_pins::{PIN}\s*\([^;]*?\);", body)
+        call = re.search(r"\bpin_descriptor\s*\([^;]*?\)", body)
         self.assertIsNotNone(call)
-        moved = body[:call.start()] + "0;" + body[call.end():]
+        moved = body[:call.start()] + "None" + body[call.end():]
         insertion = moved.index("result = nv_rs_rmapi_execute(")
-        mutated = moved[:insertion] + call[0] + "\n" + moved[insertion:]
+        mutated = moved[:insertion] + call[0] + ";\n" + moved[insertion:]
         self.assertIn("precede the execute lock", pin_call_error(self.rmapi.replace(body, mutated, 1)) or "")
+
+    def test_descriptor_helper_cannot_take_node_lock_or_bypass_the_only_pin(self):
+        helper = dict(rust_functions(self.rmapi))["pin_descriptor"]
+        for prefix in ("let lock = NodeLock::lock()?;", f"rmapi_pins::{PIN}();"):
+            self.assertIsNotNone(pin_call_error(self.rmapi.replace(helper, prefix + helper, 1)))
 
     def test_reintroducing_pin_extern_is_detected(self):
         path = ROOT / "src/nvidia/kernel/rmapi_memory.rs"
@@ -607,7 +618,7 @@ class TestNodeLockOrder(unittest.TestCase):
                 self.assertIsNone(identity_error(name, args[2]))
 
     def test_ioctl_keeps_pin_status(self):
-        self.assertIsNone(pin_status_error(dict(rust_functions(self.rmapi))["transport"]))
+        self.assertIsNone(pin_status_error(dict(rust_functions(self.rmapi))["pin_descriptor"]))
 
     def test_s2_teardown_helper_splits_locks(self):
         dispatch = without_comments(DISPATCH.read_text(encoding="utf-8"))
@@ -5236,6 +5247,26 @@ class PageableFaultLocks(unittest.TestCase):
         offsets = [work.index(marker) for marker in ordered]
         self.assertEqual(offsets, sorted(offsets))
         self.assertIn("mmap_read_trylock()", source.split("fn resolve(", 1)[1])
+
+    def test_notifier_retries_without_rm_uvm_or_mutable_gpu_access(self):
+        source = (ROOT / "kernel-open/nvidia/uvm_hmm.rs").read_text()
+        callback = source.split('unsafe extern "C" fn invalidate(', 1)[1].split("\n    }", 1)[0]
+        self.assertIn("crate::ga10x::published(block.gpu)", callback)
+        self.assertIn("!state.drain.offline()", callback)
+        self.assertNotRegex(callback, r"(?:RmapiGuard|UvmGuard)::|ga10x::get(?:_hmm)?\(")
+        self.assertLess(callback.index("state.invalidating += 1"), callback.index("retry.again("))
+        self.assertLess(callback.index("retry.again("), callback.index("state.invalidating -= 1"))
+
+    def test_gpu_end_batches_before_losing_the_window(self):
+        source = (ROOT / "src/nvidia/kernel/uvm_node.rs").read_text()
+        ending = source.split("fn lose_vid_area(", 1)[1].split("\n}", 1)[0]
+        self.assertLess(ending.index("hmm_end_gpu("), ending.index(".window_lost()"))
+        self.assertLess(ending.index(".window_lost()"), ending.index("tree.vid.is_none()"))
+        source = (ROOT / "kernel-open/nvidia/uvm_hmm.rs").read_text()
+        batch = source.split("pub(crate) fn end_gpu", 1)[1].split("\n    }", 1)[0]
+        self.assertNotRegex(batch, r"ga10x::get(?:_hmm)?\(")
+        self.assertLess(batch.index("batch.collect("), batch.index("batch.confirm("))
+        self.assertLess(batch.index("batch.confirm("), batch.index("flush.release("))
 
     def test_leaked_gpu_does_not_wait_for_a_worker(self):
         source = (ROOT / "kernel-open/nvidia/uvm_workers.rs").read_text()

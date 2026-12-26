@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Interval tracking for one GPU VA block. Callback order is interval -> PCI
 //! invalidate. Neither RM nor UVM may be acquired inside an invalidation.
-use super::{bindings as b, KBox, MmWithUser, Opaque, RmapiGuard, GFP_KERNEL_ACCOUNT};
+use super::{GFP_KERNEL_ACCOUNT, KBox, MmWithUser, Opaque, RmapiGuard, bindings as b};
 use crate::nv_rs_core::uvm::hmm_migration::{self as hm, Mapping, PAGE, ROOT};
 use crate::{
     ga10x_mem::HostMmu,
@@ -9,6 +9,20 @@ use crate::{
 };
 use core::{cell::UnsafeCell, ffi::c_void, ptr, sync::atomic::Ordering};
 use kernel::{alloc::KVVec, static_lock_class};
+
+fn monotonic_ns() -> u64 {
+    // SAFETY: Invalidation and GPU removal run outside NMI context.
+    unsafe { b::ktime_get() as u64 }
+}
+
+fn held_until_dma_stop(gpu: u32) {
+    // SAFETY: Static, NUL-terminated identifier, no borrowed callback data.
+    if unsafe { b::__printk_ratelimit(c"nv_rs_uvm_hmm_end".as_ptr().cast()) } != 0 {
+        kernel::pr_err!(
+            "nvidia_rs: GPU {gpu:#x} HMM invalidate unconfirmed during removal, keeping pages until DMA stop\n"
+        );
+    }
+}
 
 struct State<B> {
     pages: KVVec<Option<Mapping<(HmmLeaf, HmmPublication), B>>>,
@@ -26,6 +40,7 @@ struct Block<B> {
     start: u64,
     end: u64,
     owner: *mut c_void,
+    gpu: u32,
     mmu: HostMmu,
 }
 
@@ -95,19 +110,30 @@ impl<B: Send> Block<B> {
             return true;
         }
         let Some(indices) = affected else { return true };
+        let mut retry = hm::EndRetry::default();
         loop {
-            let done = block.locked(|state| {
-                if state
+            let outcome = block.locked(|state| {
+                let start = monotonic_ns();
+                let done = state
                     .drain
-                    .invalidate(&block.mmu, &mut state.pages[indices.clone()])
+                    .invalidate(&block.mmu, &mut state.pages[indices.clone()]);
+                // The callback cannot take RM or UVM, nor borrow the mutable
+                // GPU record. Publication only controls retry timing. The
+                // block's own lease remains authoritative across ID reuse.
+                if !done
+                    && !state.drain.offline()
+                    && retry.again(start, monotonic_ns(), crate::ga10x::published(block.gpu))
                 {
-                    state.invalidating -= 1;
-                    true
-                } else {
-                    false
+                    return None;
                 }
+                state.invalidating -= 1;
+                Some(done)
             });
-            if done {
+            if let Some(done) = outcome {
+                if !done {
+                    // SD-269: the interval still owns the unconfirmed pages.
+                    held_until_dma_stop(block.gpu);
+                }
                 return true;
             }
             // SAFETY: Blockable notification. Never sleep holding the block mutex.
@@ -131,6 +157,7 @@ impl<B: Send> Interval<B> {
         start: u64,
         end: u64,
         owner: *mut c_void,
+        gpu: u32,
         mmu: HostMmu,
     ) -> Result<Self, i32> {
         if start >= end
@@ -160,6 +187,7 @@ impl<B: Send> Interval<B> {
                 start,
                 end,
                 owner,
+                gpu,
                 mmu,
             },
             GFP_KERNEL_ACCOUNT,
@@ -225,7 +253,8 @@ impl<B: Send> Interval<B> {
             return Err(backing);
         };
         block.locked(|state| {
-            if address < block.start
+            if key.gpu != block.gpu
+                || address < block.start
                 || address >= block.end
                 || address & (PAGE - 1) != 0
                 || state.invalidating != 0
@@ -393,22 +422,21 @@ pub(super) mod device {
             complete
         }
 
-        /// The window is going away. Serialize with the last BAR1 access.
-        /// Keep unconfirmed DMA pinned until the tree itself can retire.
-        pub(crate) fn window_lost(&mut self) {
+        fn for_each(&self, mut visit: impl FnMut(&Block<Resident>)) {
             let mut link = self.0;
             while !link.is_null() {
-                // SAFETY: caller holds UVM until window loss is recorded.
+                // SAFETY: UVM pins the list. Notifiers only access the
+                // individual Block under its own interval lock.
                 let record = unsafe { &*link };
-                let block = &record.interval.block;
-                block.locked(|s| {
-                    // This is the final opportunity to flush before the BAR
-                    // disappears. Failed mappings stay pinned until detach.
-                    let _ = s.drain.begin(&block.mmu, &mut s.pages);
-                    s.drain.window_lost();
-                });
+                visit(&record.interval.block);
                 link = record.next;
             }
+        }
+
+        /// Serialize window loss with the last BAR1 access. The GPU-wide
+        /// pass has already run. Keep unconfirmed mappings until detach.
+        pub(crate) fn window_lost(&mut self) {
+            self.for_each(|block| block.locked(|s| s.drain.window_lost()));
         }
 
         /// # Safety
@@ -426,6 +454,43 @@ pub(super) mod device {
                 }
             }
             super::super::workers::schedule_deferred_drain();
+        }
+    }
+
+    /// RM and UVM pin all trees on the ending GPU, including those kept
+    /// after a file closed. RETIRED contains only drained subscriptions.
+    /// Close every block before one system-scope invalidate per round.
+    pub(crate) fn end_gpu<'a>(gpu: u32, trees: impl Iterator<Item = &'a Subscriptions> + Clone) {
+        let mut retry = hm::EndRetry::default();
+        loop {
+            let start = monotonic_ns();
+            let mut batch = hm::EndBatch::default();
+            let mut endpoint = None;
+            for tree in trees.clone() {
+                tree.for_each(|block| {
+                    block.locked(|state| {
+                        if batch.collect(&mut state.drain, &block.mmu, &mut state.pages) {
+                            endpoint = Some(block.mmu);
+                        }
+                    });
+                });
+            }
+            if let Some(flush) = batch.confirm(|| endpoint.is_some_and(|mmu| mmu.retire_hmm())) {
+                for tree in trees.clone() {
+                    tree.for_each(|block| {
+                        block.locked(|state| flush.release(&state.drain, &mut state.pages));
+                    });
+                }
+                if flush.complete() {
+                    return;
+                }
+            }
+            if !retry.again(start, monotonic_ns(), false) {
+                held_until_dma_stop(gpu);
+                return;
+            }
+            // SAFETY: Sleepable teardown, all interval locks released.
+            unsafe { b::msleep(1) };
         }
     }
 
@@ -489,8 +554,16 @@ pub(super) mod device {
             let end = start.checked_add(PAGE).ok_or(-(b::EINVAL as i32))?;
             // SAFETY: the empty subscription never touches registers. Only
             // the revalidated, locked tree may install a leaf below.
-            let interval =
-                unsafe { Interval::insert(&self.mm, start, end, ptr::null_mut(), self.mmu) }?;
+            let interval = unsafe {
+                Interval::insert(
+                    &self.mm,
+                    start,
+                    end,
+                    ptr::null_mut(),
+                    self.request.key().gpu,
+                    self.mmu,
+                )
+            }?;
             KBox::new(
                 Record {
                     interval,

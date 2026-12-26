@@ -248,6 +248,20 @@ scalar!(
     0o400,
     "Opt-in cold GP100 VBIOS DEVINIT before VRAM discovery (default off; one attempt per device)"
 );
+#[cfg(nv_rs_unified)]
+static mut RI_INFOROM: bool = true;
+#[cfg(nv_rs_unified)]
+parameter!(
+    "ri_inforom", 0o444, &raw const bindings::param_ops_bool, (&raw mut RI_INFOROM).cast(),
+    "Mount the VBIOS RI InfoROM on Pascal except P100 PCIe 16 GB (default true)", "bool"
+);
+
+#[cfg(nv_rs_unified)]
+pub(crate) fn ri_inforom() -> bool {
+    // SAFETY: the parameter is read-only after module initialization.
+    unsafe { ptr::read_volatile(&raw const RI_INFOROM) }
+}
+
 scalar!(PASCAL_TLB_ACK, nv_rs_pascal_tlb_ack, "pascal_tlb_ack", u32, "uint", param_ops_uint, 1, 0o400, "Pascal MMU TLB invalidate: wait for PRI FIFO room and empty acknowledgement (default 1); 0 uses legacy idle-MMU timeout behavior");
 
 scalar!(

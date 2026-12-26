@@ -696,9 +696,10 @@ fn run() -> i32 {
         check!(control(fd, client, client, 0xd04, payload(&mut words), 12) == Ok(0));
         words[2] = 8;
         check!(control(fd, client, client, 0xd04, payload(&mut words), 12) == Ok(0x1f));
+        // R580 reports bits 0 and 3 when the default IMEX channel count is nonzero.
         words[0] = 0xa5a5a5a5;
         check!(
-            control(fd, client, client, 0x1f0, payload(&mut words), 4) == Ok(0) && words[0] == 1
+            control(fd, client, client, 0x1f0, payload(&mut words), 4) == Ok(0) && words[0] == 9
         );
         words.fill(u32::from_ne_bytes([0xa5; 4]));
         check!(control(fd, client, client, 0x214, payload(&mut words), 384) == Ok(0));
@@ -1148,14 +1149,14 @@ fn run() -> i32 {
                 && block[0x88] == 0xa5
                 && block[0x3d8] == 0
         );
-        /* Slice 3. The class list after the missing-engine sweep: the fixture's display fuse
-         * word says "no display", so the nine display classes are gone (99 of 108). */
+        // The EDU GV100 lacks display hardware and virtual heads. The sweep removes
+        // nine display classes and GRID_DISPLAYLESS (0xa083) from the 108 classes.
         list.fill(u32::from_ne_bytes([0xa5; 4]));
         check!(control(fd, client, hdev, 0x800292, payload(&mut list), 804) == Ok(0));
-        check!(list[0] == 99 && list[1] == 0xf && list[99] == 0xc361 && list[100] == 0xa5a5a5a5);
-        check!(list[1..=99]
+        check!(list[0] == 98 && list[1] == 0xf && list[98] == 0xc361 && list[99] == 0xa5a5a5a5);
+        check!(list[1..=98]
             .iter()
-            .all(|&class| class != 0x73 && class & 0xfff0 != 0xc370));
+            .all(|&class| !matches!(class, 0x73 | 0xa083) && class & 0xfff0 != 0xc370));
         check!(control(fd, client, hsub, 0x800292, payload(&mut list), 804) == Ok(0x56));
         /* Host capabilities (no NVIDIA host bridge), PCIe atomics words, RC watchdog requests. */
         block[..4].fill(0xa5);
@@ -1263,10 +1264,12 @@ fn run() -> i32 {
         /* Priority 2B information controls. */
         block[..564].fill(0);
         block[0] = 1;
+        // TESLA_GRID_VWS_CAPABILITY is false for this unbranded EDU fixture.
         block[4] = 0x11;
+        block[8..12].fill(0xa5);
         check!(
             control(fd, client, hsub, 0x20800102, payload(&mut block), 564) == Ok(0)
-                && block[8] == 1
+                && block[8..12] == [0; 4]
         );
         block[..420].fill(0);
         block[0] = 1;

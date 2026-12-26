@@ -56,15 +56,35 @@ use nv_rs_core::{
         firmware_unpack::Workspace,
         level_guard::{self, Reach, Regions, Release},
         lsfm_mask as lsfm, nvdec_hs_inputs as constructed, nvdec_hs_run as flcn, pmu_surface_size,
+        pmu_unload,
         registers::RegisterIo,
         wpr_blob,
     },
     mmu::{bar2_setup, engine_discovery::EngineRecord, engine_discovery::Topology, placement},
 };
 
-unsafe extern "C" {
-    fn nv_rs_os_busy_us(microseconds: u32);
-    fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
+#[cfg(nv_rs_unified)]
+use crate::{pci_adapter_native::bus_master, scheduling_native::busy_us};
+
+#[cfg(not(nv_rs_unified))]
+fn busy_us(microseconds: u32) {
+    unsafe extern "C" {
+        fn nv_rs_os_busy_us(microseconds: u32);
+    }
+    // SAFETY: the host fixture takes only the delay value.
+    unsafe { nv_rs_os_busy_us(microseconds) }
+}
+
+#[cfg(not(nv_rs_unified))]
+unsafe fn bus_master(pci: *mut c_void, enabled: bool) -> Result<(), i32> {
+    unsafe extern "C" {
+        fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
+    }
+    // SAFETY: the caller holds the test PCI lease for the duration of this call.
+    match unsafe { nv_rs_pci_bus_master(pci, enabled) } {
+        0 => Ok(()),
+        rc => Err(rc),
+    }
 }
 
 /// Note codes of this level. tools/run_hardware_first_open.py names them.
@@ -701,7 +721,7 @@ impl acr_load_bar2::Io for AcrIo<'_> {
         Ok(true)
     }
     fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus> {
-        unsafe { nv_rs_os_busy_us(microseconds) };
+        busy_us(microseconds);
         Ok(())
     }
     fn falcon_timeout_start(&mut self, microseconds: u32, _flags: u32) -> Result<u64, NvStatus> {
@@ -803,7 +823,7 @@ impl clock_gating::Services for AcrIo<'_> {
 impl flcn::Io for AcrIo<'_> {
     type Timeout = u64;
     fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus> {
-        unsafe { nv_rs_os_busy_us(microseconds) };
+        busy_us(microseconds);
         Ok(())
     }
     fn timeout_reset(&mut self) -> Result<(), NvStatus> {
@@ -883,16 +903,12 @@ impl acr_load::Services for AcrIo<'_> {
             .note(NOTE_IMAGE_BUS, (mapping.address >> 8) as u32);
         Ok(Ok(mapping.address))
     }
+    /// Stock frees the image here even after a failed halt wait. The PMU may
+    /// still fetch it then, so `unload_step` decides (stock divergence SD-116).
     fn descriptor_free(&mut self, _descriptor: usize) -> Result<(), NvStatus> {
-        if let Some(memory) = self.image.take() {
-            self.system_release(memory);
-        }
         Ok(())
     }
     fn descriptor_destroy(&mut self, _descriptor: usize) -> Result<(), NvStatus> {
-        if let Some(memory) = self.image.take() {
-            self.system_release(memory);
-        }
         Ok(())
     }
     fn map(&mut self, _descriptor: usize, _flags: u32) -> Result<bool, NvStatus> {
@@ -1870,21 +1886,28 @@ fn unload_step(
     }
     log_regions(io, NOTE_AFTER_UNLOAD);
     let stopped = state.stop_confirmed && result == Ok(NvStatus::OK);
+    // Stock divergence SD-116: the rule of the PMU mappings. The PMU may
+    // still fetch an image left here, so `cleanup` keeps it.
+    if !state.dma_addresses_published || pmu_unload::cleanup_may_release_mappings(stopped, false) {
+        if let Some(memory) = io.image.take() {
+            io.system_release(memory);
+        }
+    }
     (result, stopped)
 }
 
-/// The flush register, bus mastering as found, then the image if the unload
-/// left it and the flush page, then the DMA context. Returns the bits of
-/// `NOTE_CLEANUP`.
+/// The flush register, bus mastering as found, then the flush page, then the
+/// DMA context. Returns the bits of `NOTE_CLEANUP`.
 ///
-/// Order and rule (review finding F2): no system memory goes back to the
+/// Order and rule (review finding F2): the flush page does not go back to the
 /// kernel while the device could still write it. Bus mastering is turned off
-/// and read back first; memory is freed when that is confirmed, or when the
-/// PMU (the only Falcon given a bus address at this level) reads as halted.
-/// Otherwise it is kept and `NOTE_LEAKED` says so. A DMA context that still
-/// holds allocations is closed by force only with bus mastering confirmed
-/// off and no retained PMU mappings. A retained mapping still points at
-/// its backing when bus mastering is enabled again.
+/// and read back first; the page is freed when that is confirmed, or when the
+/// PMU reads as halted. Otherwise it is kept and `NOTE_LEAKED` says so.
+///
+/// Stock divergence SD-116: an unload image `unload_step` left and retained
+/// PMU mappings stay allocated even with bus mastering confirmed off, because
+/// the next open turns it on before it resets the PMU. A DMA context that
+/// holds either is never closed by force.
 #[inline(never)]
 fn cleanup(io: &mut AcrIo<'_>, command: u32, pmu_mappings_retained: bool) -> u32 {
     let pci = io.registers.pci_token();
@@ -1900,7 +1923,7 @@ fn cleanup(io: &mut AcrIo<'_>, command: u32, pmu_mappings_retained: bool) -> u32
     }
     let found_on = command & PCI_BUS_MASTER != 0;
     let mastering_off = !found_on
-        && unsafe { nv_rs_pci_bus_master(pci, false) } == 0
+        && unsafe { bus_master(pci, false) }.is_ok()
         && io
             .register_read(PCI_COMMAND)
             .is_ok_and(|value| value & PCI_BUS_MASTER == 0);
@@ -1912,18 +1935,12 @@ fn cleanup(io: &mut AcrIo<'_>, command: u32, pmu_mappings_retained: bool) -> u32
         falcons_stopped: io
             .register_read(PMU_CPUCTL)
             .is_ok_and(flcn::cpuctl_is_halted),
-        // The image is fetched by bus address; no Falcon mapping exists.
+        // No Falcon mapping of the flush page exists.
         unmapped: true,
     };
     let free = level_guard::dma_release(reach) == Release::Free;
-    let mut leaked = 0;
-    if let Some(memory) = io.image.take() {
-        if free {
-            io.system_release(memory);
-        } else {
-            leaked |= 1;
-        }
-    }
+    let image_kept = io.image.take().is_some();
+    let mut leaked = u32::from(image_kept);
     if let Some(memory) = io.flush.take() {
         // The register must no longer hold the page's address, unless
         // nothing can use the address any more.
@@ -1936,9 +1953,9 @@ fn cleanup(io: &mut AcrIo<'_>, command: u32, pmu_mappings_retained: bool) -> u32
     if let Some(mut dma) = io.dma.take() {
         if dma.close_in_place().is_ok() {
             done |= 4;
-        } else if mastering_off && !pmu_mappings_retained {
-            // Allocations are still held (kept above, or by the level
-            // above). With bus mastering off the device cannot reach them.
+        } else if mastering_off && !pmu_mappings_retained && !image_kept {
+            // Allocations are still held, none of them by the PMU. With bus
+            // mastering off the device cannot reach them.
             match unsafe { dma.force_close() } {
                 Ok(freed) => io.notes.note(NOTE_FORCED_CLOSE, freed),
                 Err(_) => leaked |= 4,
@@ -1996,7 +2013,7 @@ fn execute(
     // System memory and bus mastering for the unload, before anything is
     // started: the load must not run when the unload could not.
     let mut dma = unsafe { LinuxDma::from_owned_pci(pci, DMA_BITS) }.ok();
-    let mastering = dma.is_some() && unsafe { nv_rs_pci_bus_master(pci, true) } == 0;
+    let mastering = dma.is_some() && unsafe { bus_master(pci, true) }.is_ok();
     if let Ok(command) = guard.read(PCI_COMMAND) {
         notes.note(NOTE_PCI_MASTER, command);
     }
@@ -2006,7 +2023,7 @@ fn execute(
         // goes back to what it was in case the call changed it and failed.
         if let Some(mut unused) = dma.take() {
             if prepared.command & PCI_BUS_MASTER == 0 {
-                let _ = unsafe { nv_rs_pci_bus_master(pci, false) };
+                let _ = unsafe { bus_master(pci, false) };
             }
             if unused.close_in_place().is_err() {
                 notes.note(NOTE_LEAKED, 4);

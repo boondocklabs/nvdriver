@@ -244,6 +244,34 @@ impl Request {
         }
     }
 
+    /// Only follow known RM list layouts. The R580 limits also apply
+    /// when the caller has not selected an ABI.
+    fn control_list(
+        &self,
+        top: &[u8],
+        size: u64,
+        params: &[u8],
+        abi: Option<&str>,
+    ) -> Option<(usize, u64)> {
+        if (self.kind, self.number) != (b'F', 0x2a) || size != 16 || params.len() != 16 {
+            return None;
+        }
+        let command = u32::from_le_bytes(top.get(8..12)?.try_into().ok()?);
+        let count = u32::from_le_bytes(params[..4].try_into().ok()?);
+        let address = u64::from_le_bytes(params[8..].try_into().ok()?);
+        let (r580, r620, stride) = match command {
+            0x801104 => (0x3a, 0x3f, 8),
+            0x801102 | 0x801301 | 0x801401 | 0x801701 => (64, 64, 1),
+            0x20800101 => (0x46, 0x49, 8),
+            _ => return None,
+        };
+        let limit = if abi == Some("620") { r620 } else { r580 };
+        if address == 0 || !(1..=limit).contains(&count) {
+            return None;
+        }
+        Some((usize::try_from(address).ok()?, u64::from(count) * stride))
+    }
+
     fn nested(&self, args: &[u8]) -> Option<(usize, u64)> {
         let u32_at = |offset: usize| -> u64 {
             u32::from_le_bytes(
@@ -303,6 +331,10 @@ fn write_path(file: &mut impl Write, path: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+fn complete_list(p: &Parameters) -> bool {
+    p.before.len() as u64 == p.requested && p.after.len() as u64 == p.requested
+}
+
 fn record(
     output: &Mutex<Capture>,
     dev: &[u8],
@@ -310,7 +342,7 @@ fn record(
     (rc, errno, status): (c_int, c_int, Option<u32>),
     (t_ns, dur_ns): (u64, u64),
     (before, after): (&[u8], &[u8]),
-    nested: Option<&Parameters>,
+    (nested, list): (Option<&Parameters>, Option<&Parameters>),
 ) -> io::Result<()> {
     let mut output = output.lock().unwrap_or_else(|error| error.into_inner());
     let sequence = output.sequence;
@@ -347,6 +379,13 @@ fn record(
             )?;
         }
     }
+    if let Some(list) = list.filter(|p| complete_list(p)) {
+        file.write_all(br#","pin2":""#)?;
+        write_hex(file, &list.before)?;
+        file.write_all(br#"","pout2":""#)?;
+        write_hex(file, &list.after)?;
+        file.write_all(b"\"")?;
+    }
     if let Some(status) = status {
         write!(file, r#","rm_status":{status}"#)?;
     }
@@ -380,13 +419,26 @@ pub unsafe extern "C" fn ioctl(fd: c_int, code: c_ulong, mut args: ...) -> c_int
     };
 
     let request = Request::new(code);
-    let uvm = UvmLayout::for_request(&dev, env::var("NV_CAPTURE_UVM_ABI").ok().as_deref(), code);
+    let abi = env::var("NV_CAPTURE_UVM_ABI").ok();
+    let uvm = UvmLayout::for_request(&dev, abi.as_deref(), code);
     let cap = uvm.map_or_else(|| request.capture_size(), UvmLayout::cap);
     let mut before = [0; TOP_LIMIT];
     let mut after = [0; TOP_LIMIT];
     let before_len = snapshot(address.addr(), &mut before[..cap]);
     let mut nested = request
         .nested(&before[..before_len])
+        .map(|(address, bytes)| Parameters::capture(address, bytes));
+
+    let mut list = nested
+        .as_ref()
+        .and_then(|p| {
+            request.control_list(
+                &before[..before_len],
+                p.requested,
+                &p.before,
+                abi.as_deref(),
+            )
+        })
         .map(|(address, bytes)| Parameters::capture(address, bytes));
 
     let start = monotonic_ns();
@@ -402,6 +454,9 @@ pub unsafe extern "C" fn ioctl(fd: c_int, code: c_ulong, mut args: ...) -> c_int
     if let Some(params) = &mut nested {
         params.finish();
     }
+    if let Some(list) = &mut list {
+        list.finish();
+    }
     let _ = record(
         output,
         &dev,
@@ -413,7 +468,7 @@ pub unsafe extern "C" fn ioctl(fd: c_int, code: c_ulong, mut args: ...) -> c_int
         ),
         (start.unwrap_or_default(), duration),
         (&before[..before_len], &after[..after_len]),
-        nested.as_ref(),
+        (nested.as_ref(), list.as_ref()),
     );
     unsafe { errno.write(returned_errno) };
     rc

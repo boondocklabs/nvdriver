@@ -24,6 +24,11 @@ class ResultGate(unittest.TestCase):
             errors = validate_guest_results(results, serial, iommu)
             self.assertIn("expected two GTT DMA, cap and release checks", errors)
             self.assertIn("missing/incomplete RM API userspace checks", errors)
+            # These traces also predate testing both fault-ring sizes.
+            for index, result in enumerate(results):
+                self.assertIn(f"result {index}: expected 224 distinct assertions", errors)
+                self.assertEqual(result["checks"], 220)
+                result["checks"] = 224
             for mode, checks in ((2, 457), (4, 473)):
                 marker = f"NV_RS_VM_MODULE_LOADED_{mode}"
                 serial = serial.replace(marker, "NV_RS_VM_GTT_PASS\nNV_RS_VM_PAGE_BATCH_CAPABILITY 0\n" + marker, 1)
@@ -44,7 +49,7 @@ class ResultGate(unittest.TestCase):
 
         for field, value in (
             ("irq_mode", 2.0),
-            ("checks", 220.0),
+            ("checks", 224.0),
             ("thread_state_checks", 12.0),
             ("rom_fw_removed", True),
             ("rom_fw_uc_pages", 133.0),
@@ -64,7 +69,7 @@ class ResultGate(unittest.TestCase):
     def test_recorded_runs_and_tampered_evidence(self):
         for iommu in (False, True):
             results, serial = self.fixture(iommu)
-            for field, value in (("checks", 143), ("checks", 145), ("rust_backing_checks", 34),
+            for field, value in (("checks", 220), ("checks", 223), ("checks", 225), ("rust_backing_checks", 34),
                                  ("native_memory_checks", 0), ("native_memory_checks", None), ("native_memory_checks", 23), ("native_memory_checks", 25), ("native_memory_checks", 24.0),
                                  ("gpu_cleanup_retries", 0), ("gpu_cleanup_retries", None),
                                  ("gpu_register_checks", 0), ("gpu_register_checks", None),

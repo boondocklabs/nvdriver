@@ -4,6 +4,9 @@
 import json
 import re
 
+# edu_pci_memory::uvm_checks exercises two rejected ring sizes and three
+# properties each for the 512- and 4608-entry rings, replacing four checks.
+GUEST_CHECKS = 224
 # Assertions of tests/vm/rmapi_user_test.rs.
 RMAPI_USER_CHECKS = (457, 473)  # MSI without a heap, INTx with GTT spill and mmap lifetime checks
 RMAPI_BATCH_EXTRA_CHECKS = 0
@@ -25,8 +28,8 @@ def validate_guest_results(results, serial, iommu):
     for index, result in enumerate(results):
         # Fixed probe, transfer, cold-policy and GPU/event lifetime assertions.
         # Variable DMA polling reads are counted separately.
-        if not _exact_int(result, "checks", 220):
-            errors.append(f"result {index}: expected 220 distinct assertions")
+        if not _exact_int(result, "checks", GUEST_CHECKS):
+            errors.append(f"result {index}: expected {GUEST_CHECKS} distinct assertions")
         for field, minimum in (("rust_backing_checks", 35),
                                ("gpu_cleanup_retries", 1), ("gpu_register_checks", 11),
                                ("gpu_operation_checks", 22),

@@ -240,6 +240,18 @@ pub(crate) extern "C" fn nv_rs_current_nice() -> i32 {
     sample_current(|live| unsafe { nice(live) })
 }
 
+/// RM client security tokens use the effective kernel UID, before namespace mapping.
+#[cfg(nv_rs_unified)]
+pub(crate) fn current_euid() -> u32 {
+    let _rcu = Rcu::new();
+    // SAFETY: current is live and RCU protects its subjective credentials.
+    // An override can differ from real_cred and from the group leader.
+    unsafe {
+        let cred = rcu_pointer::<b::cred>((&raw const (*Task::current_raw()).cred).cast());
+        cred.as_ref().map_or(u32::MAX, |cred| cred.euid.val)
+    }
+}
+
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_current_uid() -> u32 {
     sample_current(|live| unsafe { uid(credentials(live), false) })

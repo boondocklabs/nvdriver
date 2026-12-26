@@ -153,14 +153,22 @@ impl Root {
 /// The caller owns the actual page reference and DMA mapping in B. Keep them
 /// together even after the PTE is gone. Never replay a clear on a reused slot.
 pub struct Mapping<S, B> {
-    slot: Option<S>,
+    slot: Slot<S>,
     backing: B,
+}
+
+enum Slot<S> {
+    Mapped(S),
+    Cleared,
+    // Cleared before this GPU's end-of-life invalidate was issued. An
+    // independent callback may clear other slots during or after that wait.
+    Batched,
 }
 
 impl<S, B> Mapping<S, B> {
     pub fn new(slot: S, backing: B) -> Self {
         Self {
-            slot: Some(slot),
+            slot: Slot::Mapped(slot),
             backing,
         }
     }
@@ -185,6 +193,11 @@ pub struct Drain {
 impl Drain {
     pub fn accepting(&self) -> bool {
         !self.closing
+    }
+
+    /// A replacement GPU can reuse an ID, never this block's MMIO lease.
+    pub fn offline(&self) -> bool {
+        self.offline
     }
 
     /// Serialize with the last possible register or BAR1 access. Linux
@@ -251,33 +264,131 @@ pub fn overlap(base: u64, start: u64, end: u64) -> Option<core::ops::Range<usize
     Some(((start - base) / PAGE) as usize..(end - base).div_ceil(PAGE) as usize)
 }
 
-/// Under the block lock. On failure retain the backing for every unconfirmed
-/// slot, including slots already cleared by an earlier attempt. No allocation,
-/// no waiting for the RM or UVM lock, one invalidate per affected GPU block.
-pub fn retire<S, B>(io: &impl Invalidate<S>, pages: &mut [Option<Mapping<S, B>>]) -> bool {
+/// A live GPU must confirm invalidation before a CPU mapping can change
+/// (in particular, fork can write-protect it). During removal the MMIO
+/// lease lasts only until window_lost. Include each attempt's poll time,
+/// starting with the first attempt that observes the end.
+#[derive(Default)]
+pub struct EndRetry {
+    since_ns: Option<u64>,
+}
+
+impl EndRetry {
+    pub fn again(&mut self, start_ns: u64, now_ns: u64, published: bool) -> bool {
+        if !published {
+            self.since_ns.get_or_insert(start_ns);
+        }
+        self.since_ns
+            .is_none_or(|since| now_ns.wrapping_sub(since) <= 1_000_000_000)
+    }
+}
+
+/// Under a single interval lock. Already cleared slots still require a
+/// flush. A callback may finish a batched page, but must not remove its
+/// batch mark if the callback's own flush fails.
+fn clear<S, B>(
+    io: &impl Invalidate<S>,
+    pages: &mut [Option<Mapping<S, B>>],
+    batch: bool,
+) -> (bool, bool) {
     let mut flush = false;
     let mut pending = false;
     for page in pages.iter_mut().flatten() {
-        if let Some(slot) = &page.slot {
+        if let Slot::Mapped(slot) = &page.slot {
             if !io.clear(slot) {
                 pending = true;
                 continue;
             }
-            page.slot = None;
+            page.slot = Slot::Cleared;
+        }
+        if batch {
+            page.slot = Slot::Batched;
         }
         flush = true;
     }
+    (flush, pending)
+}
+
+/// Under the block lock. On failure retain the backing for every unconfirmed
+/// slot, including slots already cleared by an earlier attempt. No allocation,
+/// no waiting for the RM or UVM lock, one invalidate per affected GPU block.
+pub fn retire<S, B>(io: &impl Invalidate<S>, pages: &mut [Option<Mapping<S, B>>]) -> bool {
+    let (flush, pending) = clear(io, pages, false);
     if flush {
         if !io.flush() {
             return false;
         }
         for page in pages {
-            if page.as_ref().is_some_and(|p| p.slot.is_none()) {
+            if page
+                .as_ref()
+                .is_some_and(|p| !matches!(p.slot, Slot::Mapped(_)))
+            {
                 *page = None;
             }
         }
     }
     !pending
+}
+
+/// One GPU, all its trees and closed files included. The UVM lock pins
+/// the subscriptions across both walks. CPU notifiers can run between
+/// the walks and need only the individual interval lock.
+#[derive(Default)]
+pub struct EndBatch {
+    flush: bool,
+    pending: bool,
+}
+
+impl EndBatch {
+    /// Close this block and stage its clears. True if this block can
+    /// supply the shared MMIO endpoint for the all-PDB invalidate.
+    pub fn collect<S, B>(
+        &mut self,
+        drain: &mut Drain,
+        io: &impl Invalidate<S>,
+        pages: &mut [Option<Mapping<S, B>>],
+    ) -> bool {
+        if drain.offline {
+            return false;
+        }
+        drain.closing = true;
+        let (flush, pending) = clear(io, pages, true);
+        self.flush |= flush;
+        self.pending |= pending;
+        flush
+    }
+
+    pub fn confirm(self, flush: impl FnOnce() -> bool) -> Option<EndFlush> {
+        (!self.flush || flush()).then_some(EndFlush {
+            pending: self.pending,
+        })
+    }
+}
+
+/// Only a confirmed pass can release backing. A failed PTE store needs
+/// another pass even if every other slot was retired.
+pub struct EndFlush {
+    pending: bool,
+}
+
+impl EndFlush {
+    pub fn complete(&self) -> bool {
+        !self.pending
+    }
+
+    pub fn release<S, B>(&self, drain: &Drain, pages: &mut [Option<Mapping<S, B>>]) {
+        if drain.offline {
+            return;
+        }
+        for page in pages {
+            if page
+                .as_ref()
+                .is_some_and(|p| matches!(p.slot, Slot::Batched))
+            {
+                *page = None;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -350,11 +461,13 @@ mod tests {
     fn fork_sharing_keeps_parent_and_child_in_ram() {
         assert!(AnonSharing::Unlinked.allows_migration());
         for children in [0, 1, 2, u64::MAX] {
-            assert!(!AnonSharing::Linked {
-                singular: false,
-                children
-            }
-            .allows_migration());
+            assert!(
+                !AnonSharing::Linked {
+                    singular: false,
+                    children
+                }
+                .allows_migration()
+            );
             assert_eq!(
                 AnonSharing::Linked {
                     singular: true,
@@ -503,6 +616,96 @@ mod tests {
             self.flushes.set(self.flushes.get() + 1);
             !self.timeout.get()
         }
+    }
+
+    #[test]
+    fn live_gpu_retries_without_limit_then_counts_first_ending_wait() {
+        let mut retry = EndRetry::default();
+        assert!(retry.again(0, 9_000_000_000, true));
+        assert!(retry.again(10_000_000_000, 10_900_000_000, false));
+        assert!(retry.again(10_910_000_000, 11_000_000_000, false));
+        assert!(!retry.again(11_000_000_000, 11_000_000_001, false));
+        // A new GPU at this ID cannot extend the old block's deadline.
+        assert!(!retry.again(11_000_000_002, 11_000_000_003, true));
+        assert!(!EndRetry::default().again(1, 1_000_000_002, false));
+    }
+
+    #[test]
+    fn gpu_end_batches_trees_and_retains_unconfirmed_pages_across_id_reuse() {
+        let dev = Device {
+            clear: Cell::new(0),
+            denied: Cell::new(0),
+            flushes: Cell::new(0),
+            timeout: Cell::new(true),
+        };
+        let mut active = Drain::default();
+        let mut kept = Drain::default();
+        let mut first = [Some(Mapping::new(1, 1))];
+        let mut second = [Some(Mapping::new(2, 2))];
+        let mut batch = EndBatch::default();
+        assert!(batch.collect(&mut active, &dev, &mut first));
+        assert!(batch.collect(&mut kept, &dev, &mut second));
+        assert!(!active.accepting() && !kept.accepting());
+        assert_eq!(dev.clear.replace(0), 3);
+        assert!(batch.confirm(|| dev.flush()).is_none());
+        assert_eq!(dev.flushes.get(), 1);
+        assert!(first[0].is_some() && second[0].is_some());
+
+        // An offline block from an earlier lease cannot join the flush or
+        // consume its success even when its clear previously succeeded.
+        kept.window_lost();
+        assert!(kept.offline());
+        dev.timeout.set(false);
+        let mut retry = EndBatch::default();
+        assert!(retry.collect(&mut active, &dev, &mut first));
+        assert!(!retry.collect(&mut kept, &dev, &mut second));
+        let confirmed = retry.confirm(|| dev.flush()).unwrap();
+        assert!(confirmed.complete());
+        confirmed.release(&active, &mut first);
+        confirmed.release(&kept, &mut second);
+        assert!(first[0].is_none() && second[0].is_some());
+        assert_eq!((dev.clear.get(), dev.flushes.get()), (0, 2));
+        kept.quiesced(&mut second);
+        assert!(second[0].is_none());
+    }
+
+    #[test]
+    fn gpu_end_does_not_release_a_callback_clear_after_the_flush() {
+        let dev = Device {
+            clear: Cell::new(0),
+            denied: Cell::new(2),
+            flushes: Cell::new(0),
+            timeout: Cell::new(false),
+        };
+        let mut drain = Drain::default();
+        let mut pages = [1, 2].map(|n| Some(Mapping::new(n, n)));
+        let mut batch = EndBatch::default();
+        assert!(batch.collect(&mut drain, &dev, &mut pages));
+        let flush = batch.confirm(|| dev.flush()).unwrap();
+        assert!(!flush.complete());
+
+        // The notifier has its own lock. It clears the other slot after
+        // the batch flush, but its own invalidate is not confirmed.
+        dev.denied.set(0);
+        dev.timeout.set(true);
+        assert!(!drain.invalidate(&dev, &mut pages));
+        flush.release(&drain, &mut pages);
+        assert!(pages[0].is_none() && pages[1].is_some());
+        let mut retry = EndBatch::default();
+        assert!(retry.collect(&mut drain, &dev, &mut pages));
+        dev.timeout.set(false);
+        let flush = retry.confirm(|| dev.flush()).unwrap();
+        assert!(flush.complete());
+        flush.release(&drain, &mut pages);
+        assert!(pages.iter().all(Option::is_none));
+        let mut empty = EndBatch::default();
+        assert!(!empty.collect(&mut drain, &dev, &mut pages));
+        assert!(
+            empty
+                .confirm(|| panic!("empty GPU flush"))
+                .unwrap()
+                .complete()
+        );
     }
 
     #[test]

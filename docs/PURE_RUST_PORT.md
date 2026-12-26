@@ -40,6 +40,13 @@ its upstream commit becomes an ancestor.
 | `e1e8e964..9eaa31cd` | `9d9450d4` | Head-scoped permissions, KMS ABI v6 connector routing, block reads for sparse mappings, Blackwell firmware admission, retired-page status and live VBIOS thermal policy. The guest verifies permission delegation and revocation. Physical output and thermal behavior remain unverified. |
 | `9eaa31cd..6f7eae30` | `51f3898d` | R620 pageable fault service (H3), RM share lists, legacy share lookup and GP100 ACR image preparation. Mode 3 replay needs a hardware test. Device-private migration (H4) is separate. |
 | `6f7eae30..21aa5184` | `92912ca5` | Native UVM procfs, sparse page-table retirement, NVOS32 reply pinning and rollback, RM status tracing, C9 scanout, ECC handling and the memory spill test guest. SD-1191 tracks the idle-channel approximation. See the test scope below. |
+| `21aa5184..b7d6d642` | through `b7d6d642` | Pascal RI InfoROM, GV100 retired pages and clock records, GSP engine and RC queries, sparse unmap, BAR1 placement, ACR unload retention, nested control capture, matched desktop modules and HMM teardown. SD-269 tracks unconfirmed invalidation. |
+
+The teardown fix in `8182bf30` includes the later fork-safety correction
+from `39fd9087`. That later commit is still pending in Git. An active GPU
+must acknowledge invalidation. While a GPU is ending, all trees share
+a flush and the driver retains the backing for unconfirmed translations.
+H4 migration into device-private memory and hardware testing remain open.
 
 ### Display and memory test scope
 
@@ -55,15 +62,18 @@ window fallback and revocation lifecycle. Keep this separate from the RM
 dynamic mapping tests and the SD-99 vblank work.
 
 The IOCTL capture shim recognizes the R580 48-byte class 0x40 allocation
-with no explicit parameter size. The field report collector preserves
+with no explicit parameter size. It also records nested RM control lists
+after checking the layout and R580 or R620 limits. The field report collector preserves
 the branch's redaction and output handling. The user-space scanout and
 connector utilities follow the upstream toolchain.
 
 The Linux 7.3 module and CPU-only trace guest pass the native checks.
 The separate EDU test module passes its object checks with a maximum
-stack frame of 984 bytes. It detects the runtime paging depth on the
-Acer kernel. Its memory-spill run is still pending after an earlier
-cache-alias check stopped the guest.
+stack frame of 984 bytes. It detects runtime paging depth and uses the
+same write-combining policy as the native module. The CPU-only QEMU runs
+with and without Intel IOMMU passed 224 kernel assertions per interrupt
+mode and 457 MSI and 473 INTx userspace checks. These runs exercise the
+EDU fixture and memory spill. They do not test physical GPU DMA or clocks.
 
 ### Native trace events
 

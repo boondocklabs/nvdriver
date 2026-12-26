@@ -2712,17 +2712,6 @@ fn gr_info_v2_cached(
     res
 }
 
-fn mig_is_on(g: &mut Ga10xGpu) -> bool {
-    let (client, subdevice) = (g.mem.info.client, g.mem.info.subdevice);
-    let v2 = scratch(gsp_param_size(0x2080_0102));
-    if v2.len() < 12 {
-        return false;
-    }
-    wr(v2, 0, 1);
-    wr(v2, 4, 0x2a);
-    info_v2(g, 0x2080, client, subdevice, 0x2080_0102, v2) == Ok(0) && matches!(rd(v2, 8), 1 | 4)
-}
-
 /// An inline info-list control to GSP-RM, its reply completed by [`answer_cpu_rm_entries`]. A success whose reply
 /// does not carry the whole parameter block is answered with `NV_ERR_INVALID_STATE`: `v2` then still holds the
 /// request, and its data fields would go back to the caller as GSP-RM's answer.
@@ -2751,6 +2740,19 @@ fn info_v2(
     r
 }
 
+/// Whether MIG is on now: GSP-RM's `NV2080_CTRL_GPU_INFO_INDEX_GPU_SMC_MODE` is ENABLED or DISABLE_PENDING (off only
+/// after the next GPU reset). Without an answer it counts as off.
+fn mig_is_on(g: &mut Ga10xGpu) -> bool {
+    let (client, subdevice) = (g.mem.info.client, g.mem.info.subdevice);
+    let v2 = scratch(gsp_param_size(0x2080_0102));
+    if v2.len() < 12 {
+        return false;
+    }
+    wr(v2, 0, 1);
+    wr(v2, 4, 0x2a);
+    info_v2(g, 0x2080, client, subdevice, 0x2080_0102, v2) == Ok(0) && matches!(rd(v2, 8), 1 | 4)
+}
+
 /// Executes `0x2080_0170` (`NV2080_CTRL_CMD_GPU_GET_ENGINES_V2`), serving from `g.rm_ctrl_cache`
 /// when warm and filtering/caching only after a complete copyback (`Ok((0, true))`).
 #[inline(never)]
@@ -2772,7 +2774,7 @@ fn gpu_engines_v2_cached(
     Ok(st)
 }
 
-/// Host-side `KernelWatchdog` controls (`0x2080_2205`, `0x2080_2209..=0x2080_220c`, `0x2080_2210`):
+/// Host-side `KernelWatchdog` controls (`0x2080_2209..=0x2080_220c`, `0x2080_2210`):
 /// handled 100% by CPU-RM `ControlNode`, never forwarded to GSP-RM or `gsp_bringup`.
 pub(crate) fn is_host_watchdog_control(cmd: u32) -> bool {
     nv_rs_core::rmapi::providers::kernel_rc::is_host_watchdog_control(cmd)
@@ -4641,7 +4643,8 @@ pub(crate) fn pre_for_file(
         }
     }
     // The info lists whose entries are completed below require a reply so the request's data fields
-    // cannot be returned as GSP-RM's answer (as `info_v2`).
+    // cannot be returned as GSP-RM's answer (as `info_v2`). A read of the RC error list without its data
+    // is no refusal of GSP-RM either.
     if matches!(r, Ok((0, false)))
         && (matches!(cmd, 0x2080_1823 | 0x2080_0102)
             || nv_rs_core::rmapi::providers::kernel_rc::is_error_info_control(cmd))
@@ -5403,7 +5406,8 @@ fn dev_gr_get_info_v1_gsp(
 }
 
 /// Translates v1 `NV2080_CTRL_CMD_GPU_GET_ENGINES` (`0x2080_0123`, 16 B + optional `u32[n]`)
-/// through GSP-RM `0x2080_0170` (`GPU_GET_ENGINES_V2`, 340 B) + `objs::kernel_view`.
+/// through GSP-RM `0x2080_0170` (`GPU_GET_ENGINES_V2`, 340 B) + `objs::kernel_view`. The reply
+/// follows the same rules as without GSP-RM ([`nv_rs_core::rmapi::providers::kernel_ce::engines_v1`]).
 #[inline(never)]
 fn gpu_get_engines_v1_gsp(
     g: &mut Ga10xGpu,
@@ -5413,6 +5417,11 @@ fn gpu_get_engines_v1_gsp(
     params: &mut [u8],
     nested: &mut [u8],
 ) -> Option<i32> {
+    let refused = nv_rs_core::rmapi::providers::kernel_ce::engines_v1_request(params);
+    if refused != nv_rs_core::rmapi::status::OK {
+        wr(top, 28, refused.0);
+        return Some(0);
+    }
     let v2 = scratch(340);
     let r = gpu_engines_v2_cached(g, client, object, v2);
     if r != Ok(0) {
@@ -5420,25 +5429,14 @@ fn gpu_get_engines_v1_gsp(
         return Some(0);
     }
     let total = (rd(v2, 0) as usize).min(84);
-    let ptr = u64::from(rd(params, 8)) | (u64::from(rd(params, 12)) << 32);
-    if ptr == 0 {
-        wr(params, 0, total as u32);
-        wr(top, 28, 0);
-    } else {
-        let cap = rd(params, 0) as usize;
-        let max_n = cap.min(nested.len() / 4);
-        let copy_n = total.min(max_n);
-        for i in 0..copy_n {
-            wr(nested, i * 4, rd(v2, 4 + i * 4));
-        }
-        wr(params, 0, copy_n as u32);
-        wr(top, 28, if total > max_n { 0x3a } else { 0 });
-    }
+    let types = (0..total).map(|i| rd(v2, 4 + i * 4));
+    let st = nv_rs_core::rmapi::providers::kernel_ce::engines_v1(types, params, nested);
+    wr(top, 28, st.0);
     trace(
-        b"control GPU_GET_ENGINES v1->v2 (object, count, has_list)\0",
+        b"control GPU_GET_ENGINES v1->v2 (object, count, status)\0",
         object,
         total as u32,
-        u32::from(ptr != 0),
+        st.0,
         0,
     );
     Some(0)
@@ -6975,12 +6973,14 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
         effective_sz,
     )?;
     if unmap_dma_ga10x_no_flush(g, &unmap).is_err() {
-        let _ = g.fb_flush();
-        let _ = g.mem.tlb_invalidate(unmap.root);
+        let flush_ok = g.fb_flush().is_ok();
+        let tlb_ok = g.mem.tlb_invalidate(unmap.root).is_ok();
+        // tables the unmap detached are reused only once the GPU's TLB has dropped them
+        g.mem.retire_detached_tables(unmap.root, flush_ok && tlb_ok);
         return Some(ST_NO_MEMORY);
     }
-    if g.fb_flush().is_err() || g.mem.tlb_invalidate(unmap.root).is_err() {
-        return Some(ST_TIMEOUT);
+    if let Err(st) = sync_dma_vas(g, unmap.root) {
+        return Some(st);
     }
     record_pre_unmapped_dma(gpu, unmap.root, space_id, va_aligned, effective_sz);
     None
@@ -7076,11 +7076,12 @@ fn post_alloc_mem_mapper(
 }
 
 #[inline(never)]
+/// Flushes FB and invalidates `root`'s TLB after its entries changed, and settles the tables an unmap detached
+/// (`Ga10xMem::retire_detached_tables`): freed when both succeeded.
 fn sync_dma_vas(g: &mut Ga10xGpu, root: u64) -> Result<(), u32> {
-    g
-        .fb_flush()
-        .and_then(|()| g.mem.tlb_invalidate(root))
-        .map_err(|_| ST_TIMEOUT)
+    let res = g.fb_flush().and_then(|()| g.mem.tlb_invalidate(root));
+    g.mem.retire_detached_tables(root, res.is_ok());
+    res.map_err(|_| ST_TIMEOUT)
 }
 
 /// Resolves the `NV_SEMAPHORE_SURFACE` backing record and slot count for a `MemMapper`.
@@ -7768,7 +7769,8 @@ fn post_alloc_virtual_sparse(
     let len = range.last.saturating_sub(range.base).saturating_add(1);
     let fail_st = if g.mem.sparsify_range(root, range.base, len).is_err() {
         Some(ST_NO_MEMORY)
-    } else if g.fb_flush().is_err() || g.mem.tlb_invalidate(root).is_err() {
+    } else if sync_dma_vas(g, root).is_err() {
+        // (a PD0 table the reservation emptied is freed once the invalidation has succeeded)
         Some(ST_INVALID_STATE)
     } else {
         None
@@ -7877,14 +7879,15 @@ fn pre_free_virtual_sparse(
         // GPU accesses continue to receive sparse zero-fill rather than faulting while the
         // reservation remains live awaiting a retry.
         let _ = g.mem.sparsify_range(root, range.base, len);
-        if flush_ok {
-            let _ = g.fb_flush();
+        let reflushed = if flush_ok {
+            g.fb_flush().is_ok()
         } else {
             g.mem.drain_bar1_wc();
-        }
-        if tlb_ok {
-            let _ = g.mem.tlb_invalidate(root);
-        }
+            false
+        };
+        let reinvalidated = tlb_ok && g.mem.tlb_invalidate(root).is_ok();
+        // the sparsify may have detached a PD0 table it found empty
+        g.mem.retire_detached_tables(root, reflushed && reinvalidated);
         Some(if res.is_err() {
             ST_NO_MEMORY
         } else {
@@ -17725,6 +17728,56 @@ mod tests {
         assert_eq!(res, Some(ST_NO_MEMORY));
     }
 
+    /// With GSP-RM, GET_ENGINES v1 answers by the rules of stock `_nv057801rm` as well.
+    #[test]
+    fn get_engines_v1_refuses_a_list_without_room_for_every_engine() {
+        const ENGINES: [u32; 4] = [0x1, 0x9, 0x13, 0x26];
+        const GPU: u32 = 1;
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let g = ga10x::get(GPU).unwrap();
+                // A bad request is refused without asking GSP-RM: the engines are not cached yet,
+                // and this test has no kernel call to ask for them.
+                for (count, list) in [(5, 0), (0, 0x1000), (0x4_0001, 0x1000)] {
+                    let (mut top, mut params) = ([0u8; 32], [0u8; 16]);
+                    wr(&mut params, 0, count);
+                    wr(&mut params, 8, list);
+                    let sent = gpu_get_engines_v1_gsp(g, 2, 3, &mut top, &mut params, &mut []);
+                    assert_eq!((sent, rd(&top, 28), rd(&params, 0)), (Some(0), 0x1f, count));
+                }
+                let mut v2 = [0u8; 340];
+                wr(&mut v2, 0, ENGINES.len() as u32);
+                for (i, engine) in ENGINES.into_iter().enumerate() {
+                    wr(&mut v2, 4 + 4 * i, engine);
+                }
+                let cache = &mut g.rm_ctrl_cache;
+                cache.note_answer(0x2080, 0x2080_0170, None, 0, Some(&mut v2));
+                // (count, list pointer) -> (status, count)
+                for (count, list, expected) in [
+                    (0, 0, (0, 4)),
+                    (5, 0, (0x1f, 5)),
+                    (0, 0x1000, (0x1f, 0)),
+                    (3, 0x1000, (0x2, 3)),
+                    (4, 0x1000, (0, 4)),
+                    (6, 0x1000, (0, 4)),
+                ] {
+                    let (mut top, mut params) = ([0u8; 32], [0u8; 16]);
+                    let mut nested = std::vec![0xa5u8; if list == 0 { 0 } else { 4 * count as usize }];
+                    wr(&mut params, 0, count);
+                    wr(&mut params, 8, list);
+                    let sent = gpu_get_engines_v1_gsp(g, 2, 3, &mut top, &mut params, &mut nested);
+                    assert_eq!(sent, Some(0));
+                    assert_eq!((rd(&top, 28), rd(&params, 0)), expected, "{count} {list:#x}");
+                    for i in 0..nested.len() / 4 {
+                        let written = expected.0 == 0 && i < ENGINES.len();
+                        let word = if written { ENGINES[i] } else { 0xa5a5_a5a5 };
+                        assert_eq!(rd(&nested, 4 * i), word, "{count} word {i}");
+                    }
+                }
+            })
+        });
+    }
+
     #[test]
     fn v1_pointer_controls_never_forward_flat_on_wrong_class_or_size() {
         use nv_rs_core::rmapi::channel::NoEngine;
@@ -23410,11 +23463,11 @@ mod tests {
                 for (va, pa) in mapped.into_iter().zip((PA..).step_by(HUGE as usize)) {
                     g().mem.map4k_range_vram(root, va, pa, 512, 0).expect("map 2 MiB");
                 }
+                // (0 for a region whose PD0 table the unmap freed)
                 let entries = || {
                     let g = g();
                     mapped.map(|va| {
-                        let pd0 = g.mem.test_find_pd0(root, va).expect("PD0");
-                        g.mem.rd64(pd0 + ((va >> 21) & 0xff) * 16)
+                        g.mem.test_find_pd0(root, va).map_or(0, |pd0| g.mem.rd64(pd0 + ((va >> 21) & 0xff) * 16))
                     })
                 };
                 let before = entries();
@@ -23440,6 +23493,10 @@ mod tests {
                 assert_eq!(unmap(), 0, "the repeated unmap");
                 let cleared = if restore_sparse { crate::ga10x_mem::SPARSE_PTE } else { 0 };
                 assert_eq!(entries(), [cleared, cleared, 0]);
+                // An unmap that leaves the regions it covers whole empty frees their PD0 tables; one that puts sparse
+                // entries back keeps them (stock divergence SD-108).
+                assert_eq!(g().mem.test_find_pd0(root, VA).is_some(), restore_sparse);
+                assert!(g().mem.test_find_pd0(root, CUT).is_some(), "the region the range ends in keeps its table");
                 assert_eq!(g().mem.probe4k(root, END - 0x1000).1, cleared);
                 assert_eq!((g().mem.probe4k(root, END).1 >> 8) << 12, PA + 3 * HUGE - 0x3000, "the rest of the cut page");
             });

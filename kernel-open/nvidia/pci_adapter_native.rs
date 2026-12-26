@@ -1192,13 +1192,18 @@ fn bus_master_locked(pci: &Lease, enable: bool) -> Status {
     Ok(())
 }
 
+/// The caller holds the PCI lease until the command completes.
+pub(crate) unsafe fn bus_master(raw: *mut c_void, enable: bool) -> Status {
+    // SAFETY: the caller keeps this lease live while its lock is held.
+    let pci = unsafe { lease(raw) }?;
+    let _locked = pci.lock();
+    bus_master_locked(pci, enable)
+}
+
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn nv_rs_pci_bus_master(raw: *mut c_void, enable: bool) -> i32 {
-    errno((|| {
-        let pci = unsafe { lease(raw) }?;
-        let _locked = pci.lock();
-        bus_master_locked(pci, enable)
-    })())
+    // SAFETY: the exported operation has the same lease requirement.
+    errno(unsafe { bus_master(raw, enable) })
 }
 
 #[unsafe(no_mangle)]
@@ -1508,6 +1513,16 @@ pub(crate) unsafe fn address(raw: *mut c_void) -> Option<Bdf> {
         slot: ((dev.devfn >> 3) & 31) as u8,
         function: (dev.devfn & 7) as u8,
     })
+}
+
+/// RM identifies a GPU by domain, bus and slot. Keep its function separately
+/// so distinct functions never share an InfoROM image.
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn gpu_identity(raw: *mut c_void) -> Option<(u32, u8)> {
+    // SAFETY: the caller holds a live PCI lease with its device and bus attached.
+    let bdf = unsafe { address(raw) }?;
+    let id = (u32::from(bdf.domain) << 16) | (u32::from(bdf.bus) << 8) | u32::from(bdf.slot);
+    Some((id, bdf.function))
 }
 
 fn domain_number(pci: &Lease) -> u32 {

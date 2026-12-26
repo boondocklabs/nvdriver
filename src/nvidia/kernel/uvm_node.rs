@@ -1499,6 +1499,12 @@ impl SysmemPageTree {
         Ok(())
     }
 
+    /// The tree lost its video memory ([`lose_vid_area`]) and the GPU was confirmed stopped: nothing walks its tables
+    /// any more, and the GSP-RM that knew its VA space is gone, so no UNSET or invalidate for it can be confirmed.
+    fn lost_and_stopped(&self) -> bool {
+        self.vid_lost && !gpu_dma_retained(self.gpu_id) && !gpu_dma_quarantined(self.gpu_id)
+    }
+
     fn finish_va_space_removal(
         &mut self,
         st: NvStatus,
@@ -1507,6 +1513,10 @@ impl SysmemPageTree {
         invalidate: impl FnOnce(u32, u64) -> Result<(), NvStatus>,
     ) {
         self.quarantine_unset_pending = false;
+        if self.lost_and_stopped() {
+            self.destroy(pools);
+            return;
+        }
         if st != status::OK {
             self.hold = TreeHold::PendingUnset;
             return;
@@ -1531,6 +1541,10 @@ impl SysmemPageTree {
         root_in_use: impl FnOnce(u64, u32, u64, bool) -> bool,
         invalidate: impl FnOnce(u32, u64) -> Result<(), NvStatus>,
     ) -> Result<(), NvStatus> {
+        if self.lost_and_stopped() {
+            self.destroy(pools);
+            return Ok(());
+        }
         if self.hold == TreeHold::PendingUnset {
             if gpu_dma_retained(self.gpu_id) {
                 return Err(status::BUSY_RETRY);
@@ -3738,6 +3752,16 @@ fn gpu_dma_retained(_gpu_id: u32) -> bool {
     false
 }
 
+/// Whether GSP-RM ended on `gpu_id` without a confirmed stop of the GPU's DMA.
+#[cfg(not(nv_rs_edu_guest))]
+fn gpu_dma_quarantined(gpu_id: u32) -> bool {
+    crate::ga10x::dma_quarantined(gpu_id)
+}
+#[cfg(nv_rs_edu_guest)]
+fn gpu_dma_quarantined(_gpu_id: u32) -> bool {
+    false
+}
+
 /// A tree that a mapping made for every GPU VA space of `owner` at once goes into, and its rollback comes out of: not a
 /// kept one, which the GPU may still walk as it was kept (`TreeHold::takes_new_mappings`), and not one that lost its
 /// video memory, which maps nothing more and would fail the mapping for the owner's other GPUs.
@@ -5332,7 +5356,7 @@ impl Backend for KernelUvmBackend {
         let handle = gpu_va_space as u32;
         let tree = find_tree_mut(gpu_va_space);
         let root_video = tree.as_ref().and_then(|tree| tree.pages.as_slice().first()).is_some_and(|root| root.vid());
-        let gsp_backed = tree.as_ref().is_some_and(|tree| tree.gsp_backed);
+        let gsp_backed = tree.as_ref().is_some_and(|tree| tree.gsp_backed && !tree.lost_and_stopped());
         let st = unsafe { rmapi_node::set_vaspace_page_directory_staged(client, handle, None, 512, !root_video, gsp_backed).status() };
         if let Some(tree) = tree {
             let pools = unsafe { &mut *ptr::addr_of_mut!(SEM_POOLS) };
@@ -5836,7 +5860,7 @@ impl Backend for KernelUvmBackend {
         base: u64,
         length: u64,
     ) -> Result<UnmapOutcome, Unavailable> {
-        if let Some(tree) = find_tree_mut(gpu_va_space) {
+        if let Some(tree) = find_tree_mut(gpu_va_space).filter(|tree| !tree.lost_and_stopped()) {
             // Split a 2 MiB or 64 KiB PTE that the range covers only in part before anything is
             // unmapped, so a split OOM or intermediate-invalidate timeout returns PreUnmapFailed
             // with every translation of the range still in place.
@@ -8621,8 +8645,8 @@ pub(crate) unsafe fn retire_gpu_page_trees(dev: *mut c_void) {
 /// # Safety
 /// Caller holds `nv_rs_rmapi_node_lock` and then `nv_rs_uvm_lock` (`nv_rs_uvm_vid_area_ending`), before the
 /// allocator and its BAR1 window go.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_vid_area_lost(gpu_id: u32) {
+pub(crate) unsafe fn nv_rs_uvm_vid_area_lost(gpu_id: u32) {
+    // SAFETY: The caller has exclusive access under RM and UVM.
     unsafe { lose_vid_area((*ptr::addr_of_mut!(PAGE_TREES)).as_mut_slice(), gpu_id) }
 }
 
@@ -8640,6 +8664,14 @@ pub(crate) unsafe fn quiesce_hmm_trees(gpu: u32) {
 }
 
 fn lose_vid_area(trees: &mut [SysmemPageTree], gpu_id: u32) {
+    // While the PCI lease is live, retire HMM on every tree of this GPU.
+    // A kept tree can outlive its file. A system-memory tree also needs
+    // the GPU's TLB even when it has no video-memory page tables.
+    #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
+    crate::uvm_device_native::hmm_end_gpu(
+        gpu_id,
+        trees.iter().filter(|tree| tree.active && tree.gpu_id == gpu_id).map(|tree| &tree.subscriptions),
+    );
     for tree in trees.iter_mut().filter(|tree| tree.active && tree.gpu_id == gpu_id) {
         #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
         {
@@ -15262,6 +15294,65 @@ mod tests {
         assert!(tree.tlb_rollback_pending);
         tree.pages.as_mut_slice()[big_pt].vid_gen = 0;
         assert_eq!(locked(|| tree.ensure_ready()), Err(status::INVALID_STATE), "an invalidate clears no PTE");
+    }
+
+    /// A client that exits after a system sleep: GSP-RM booted anew and does not know its VA space, so no UNSET is
+    /// ever confirmed. Its memory has to be given back all the same.
+    #[test]
+    fn a_tree_lost_in_a_confirmed_stop_gives_its_memory_back_without_an_unset() {
+        let _guard = crate::gsp_bringup::test_quarantine_lock();
+        crate::ga10x::reset_slots_for_test();
+        let page_trees = PageTreesTestGuard::lock();
+        const GPU: u32 = 0x13;
+        const TOKEN: u64 = 0xfeed_1004;
+        let mut pools = SemaphorePoolTable::new();
+        let lost_tree = || {
+            let mut tree = SysmemPageTree::new();
+            tree.active = true;
+            tree.token = TOKEN;
+            tree.gpu_id = GPU;
+            tree.gsp_backed = true;
+            assert_eq!(tree.alloc_page(0), Some(0));
+            tree.pages.as_mut_slice()[0].vid_gen = 99;
+            tree.vid_lost = true;
+            tree
+        };
+
+        page_trees.push(lost_tree());
+        let mut backend = KernelUvmBackend::default();
+        let unmap = |backend: &mut KernelUvmBackend| {
+            backend.unmap_external_checked(TOKEN, 0x2_0000_0000, PAGE_4K).unwrap()
+        };
+        assert_eq!(unmap(&mut backend), UnmapOutcome::Ok, "its pins go at once");
+
+        // the removal itself, and one that was pending when the GPU went to sleep
+        let mut tree = lost_tree();
+        tree.finish_va_space_removal(status::BUSY_RETRY, &mut pools, |_, _, _, _| unreachable!(), |_, _| unreachable!());
+        assert!(!tree.active);
+        let mut tree = lost_tree();
+        tree.hold = TreeHold::PendingUnset;
+        assert_eq!(
+            tree.retry_failed_removal(
+                &mut pools, |_| unreachable!(), |_| unreachable!(), |_, _, _, _| unreachable!(), |_, _| unreachable!(),
+            ),
+            Ok(()),
+        );
+        assert!(!tree.active);
+
+        // without a confirmed stop the GPU may still reach the memory: everything stays held
+        crate::ga10x::set_leaked_slot_for_test(GPU);
+        let mut tree = lost_tree();
+        tree.finish_va_space_removal(status::BUSY_RETRY, &mut pools, |_, _, _, _| unreachable!(), |_, _| unreachable!());
+        assert_eq!((tree.active, tree.hold), (true, TreeHold::PendingUnset));
+        assert_eq!(
+            tree.retry_failed_removal(
+                &mut pools, |_| None, |_| unreachable!(), |_, _, _, _| unreachable!(), |_, _| unreachable!(),
+            ),
+            Err(status::BUSY_RETRY),
+        );
+        assert!(tree.active);
+        crate::ga10x::reset_slots_for_test();
+        tree.destroy(&mut pools);
     }
 
     #[test]
