@@ -165,6 +165,7 @@ pub(crate) extern "C" fn nv_rs_rmapi_gpu_is_suspend_dma_revoked(gpu_id: u32) -> 
     revoked
 }
 
+#[cfg(not(nv_rs_unified))]
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_rmapi_update_power_telemetry(
     gpu_id: u32,
@@ -173,10 +174,20 @@ pub(crate) extern "C" fn nv_rs_rmapi_update_power_telemetry(
     idle_secs: u64,
     power_cap_mw: u32,
 ) {
+    update_power_telemetry(gpu_id, idle_mode != 0, transitions, idle_secs, power_cap_mw);
+}
+
+pub(crate) fn update_power_telemetry(
+    gpu_id: u32,
+    low_power: bool,
+    transitions: u64,
+    idle_secs: u64,
+    power_cap_mw: u32,
+) {
     let guard = DeviceLock::lock();
     if let Some(node) = guard.node(gpu_id) {
         unsafe {
-            (*node).idle_pstate_mode.store(i32::from(idle_mode != 0), Ordering::Relaxed);
+            (*node).idle_pstate_mode.store(i32::from(low_power), Ordering::Relaxed);
             (*node).idle_pstate_transitions.store(transitions as i64, Ordering::Relaxed);
             (*node).idle_pstate_total_secs.store(idle_secs as i64, Ordering::Relaxed);
             (*node).power_cap_mw.store(i64::from(power_cap_mw), Ordering::Relaxed);

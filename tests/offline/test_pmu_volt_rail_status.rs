@@ -652,7 +652,11 @@ fn nv_rs_idle_pstate_gpc_khz() -> u32 {
     ASKED.get().idle_khz
 }
 
-fn nv_rs_rmapi_update_power_telemetry(_: u32, _: u8, _: u64, _: u64, _: u32) {}
+fn nv_rs_v100_pmu_power() -> bool {
+    true
+}
+
+fn update_power_telemetry(_: u32, _: bool, _: u64, _: u64, _: u32) {}
 
 fn nv_rs_p0_boost_log(_: u32, _: u32, _: u32) {}
 

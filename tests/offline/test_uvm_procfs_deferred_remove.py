@@ -1,9 +1,18 @@
 """UVM procfs readers must never stall GPU registration or hold driver locks."""
 import unittest
+from pathlib import Path
 from uvm_procfs_fixture import run_procfs
 
 
 class DeferredRemoveTest(unittest.TestCase):
+    def test_pagemap_exit_after_cleanup_without_driver_locks(self):
+        workers = Path(__file__).resolve().parents[2] / "kernel-open/nvidia/uvm_workers.rs"
+        body = workers.read_text().split("fn nv_rs_uvm_node_exit()", 1)[1].split("\n}", 1)[0]
+        self.assertLess(body.index("nv_rs_uvm_node_cleanup()"), body.index("nv_rs_rm_api_unlock()"))
+        unlocked = body.split("nv_rs_rm_api_unlock()", 1)[1].split("pagemap::reclaim(true)", 1)
+        self.assertEqual(len(unlocked), 2)
+        self.assertNotRegex(unlocked[0], r"(?:RmapiGuard|UvmGuard)::|nv_rs_rm_api_lock\(")
+
     def test_proc_remove_runs_without_driver_locks(self):
         run_procfs("""
     CHANGE_GEN.store(true, SeqCst);

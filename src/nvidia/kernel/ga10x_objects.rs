@@ -223,6 +223,9 @@ struct Chan {
     in_subctx: bool,
     subctx: u32,
     activity: Activity,
+    /// `NVOS04_FLAGS_GROUP_CHANNEL_RUNQUEUE` (bit 4) of the allocation flags (`KernelChannel::runqueue`,
+    /// `kernel_channel.c:227`): which of its engine's PBDMAs the channel runs on.
+    runqueue: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -609,6 +612,13 @@ impl Objects {
         self.chan[slot].handle = handle;
         self.chan[slot].chid = chid;
         self.note_chan_used(slot);
+    }
+
+    /// A seeded channel's engine (`NV2080_ENGINE_TYPE`) and runqueue.
+    #[cfg(test)]
+    pub(crate) fn test_seed_chan_engine(&mut self, slot: usize, engine: u32, runqueue: u32) {
+        self.chan[slot].engine = engine;
+        self.chan[slot].runqueue = runqueue;
     }
 
     #[cfg(test)]
@@ -1650,6 +1660,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     c.err_ctxdma_id = 0;
     c.in_subctx = false;
     c.subctx = 0;
+    c.runqueue = 0;
     g.objs.chan_mem_remove(old_client, old_userd_mem);
     g.objs.chan_mem_remove(old_client, old_err_mem);
     g.objs.shrink_chan_end();
@@ -2183,6 +2194,7 @@ pub(crate) fn channel_alloc(
         c.activity = Activity::new(ga10x_gsp::now_ns());
         #[cfg(nv_rs_unified)]
         crate::rmapi_ioctl_native::rmapi_events::schedule_channel_sample();
+        c.runqueue = rq;
         g.objs.chan_mem_add(client, userd_mem);
         g.objs.chan_mem_add(client, bound_err_mem);
         g.objs.note_chan_used(slot);
@@ -3337,6 +3349,12 @@ pub(crate) fn channel_chid(g: &mut Ga10xGpu, client: u32, object: u32) -> Option
 pub(crate) fn channel_engine(g: &mut Ga10xGpu, client: u32, object: u32) -> Option<u32> {
     let c = g.objs.chan(client, object)?;
     Some(g.objs.chan[c].engine)
+}
+
+/// The channel's runqueue ([`Chan::runqueue`]).
+pub(crate) fn channel_runqueue(g: &mut Ga10xGpu, client: u32, object: u32) -> Option<u32> {
+    let c = g.objs.chan(client, object)?;
+    Some(g.objs.chan[c].runqueue)
 }
 
 /// Marks channel slot(s) whose host mirror was dropped after an unconfirmed GSP-RM free as

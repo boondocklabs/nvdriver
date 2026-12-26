@@ -72,6 +72,31 @@ static UVM_DISABLE_HMM_PARAM: KernelParam = KernelParam::new(bindings::kernel_pa
     },
 });
 
+// As upstream H4, placement is opt-in and independent of pageable access.
+// Kernels without the folio dev_pagemap API keep H3's system-memory path.
+static mut UVM_HMM_MIGRATION: bool = false;
+#[used(compiler)]
+#[link_section = "__param"]
+static UVM_HMM_MIGRATION_PARAM: KernelParam = KernelParam::new(bindings::kernel_param {
+    name: c"uvm_hmm_migration".as_ptr().cast(),
+    mod_: &raw mut bindings::__this_module,
+    ops: &raw const bindings::param_ops_bool,
+    perm: 0o444,
+    level: -1,
+    flags: 0,
+    __bindgen_anon_1: bindings::kernel_param__bindgen_ty_1 {
+        arg: (&raw mut UVM_HMM_MIGRATION).cast(),
+    },
+});
+
+#[used(compiler)]
+#[link_section = ".modinfo"]
+static UVM_HMM_MIGRATION_TYPE: [u8; b"parmtype=uvm_hmm_migration:bool\0".len()] =
+    *b"parmtype=uvm_hmm_migration:bool\0";
+#[used(compiler)]
+#[link_section = ".modinfo"]
+static UVM_HMM_MIGRATION_DESC: [u8; b"parm=uvm_hmm_migration:Try device-private migration for eligible R620 pageable faults (default off)\0".len()] =
+    *b"parm=uvm_hmm_migration:Try device-private migration for eligible R620 pageable faults (default off)\0";
 static mut UVM_SYSFS_COMPAT: bool = true;
 static mut SYSFS_NVIDIA_UVM_LINKED: bool = false;
 #[used(compiler)]
@@ -369,6 +394,18 @@ unsafe extern "C" fn release(inode: *mut bindings::inode, file: *mut bindings::f
                 mm
             }
         };
+        #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range, nv_rs_folio_pgmap))]
+        // The file identity is still unique. File release closed its trees
+        // under RM and UVM. Linux may now isolate PFNs without either lock.
+        {
+            let owner = if let Some((_, target)) = &bound {
+                // SAFETY: The bound FileRef pins the VA file and its handle.
+                unsafe { (*(*target.0).private_data.cast::<Handle>()).state.0 }
+            } else {
+                handle.state.0
+            };
+            hmm::device::pagemap::release_file(owner as usize);
+        }
         // mmput can close VMAs and re-enter UVM. Drop mm_count, mm_users,
         // then the VA file outside both locks.
         drop(mm);
@@ -1023,9 +1060,19 @@ use crate::uvm_memory_native::nv_rs_uvm_kvfree;
 use crate::uvm_dma_native::nv_rs_uvm_dma_lock_init;
 
 pub(crate) unsafe fn nv_rs_uvm_vid_area_ending(gpu: u32) {
+    #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
+    {
+        let _guard = UvmGuard::lock();
+        // SAFETY: RM has stopped fault service. UVM pins all trees while
+        // their intervals close before the first attempt to isolate a PFN.
+        unsafe { crate::uvm_node::unmap_hmm_gpu(gpu) };
+    }
+    #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range, nv_rs_folio_pgmap))]
+    // SAFETY: The caller owns RM and the ending GPU. Its CE is reachable
+    // through get_hmm until this call returns. Linux can reenter notifiers.
+    unsafe { hmm::device::pagemap::release_gpu(gpu) };
     let _guard = UvmGuard::lock();
-    // SAFETY: The caller holds RM. UVM now pins every tree until both the
-    // end-of-life invalidate and the last interval's window loss complete.
+    // SAFETY: RM and UVM pin the trees through the last BAR1 access.
     unsafe { crate::uvm_node::nv_rs_uvm_vid_area_lost(gpu) };
 }
 

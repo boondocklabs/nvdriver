@@ -529,9 +529,18 @@ scalar!(IDLE_PCIE_GEN, nv_rs_idle_pcie_gen, "idle_pcie_gen", bool, "bool", param
 
 static mut V100_P0_VOLT_UV: u32 = 0;
 parameter!("v100_p0_volt_uv", 0o444, &raw const bindings::param_ops_uint,
-    (&raw mut V100_P0_VOLT_UV).cast(), "Live GV100/V100 PMU VOLT LOGIC rail target voltage in uV (0=auto V/F curve, clamped to [800000, 1050000] uV)", "uint");
+    (&raw mut V100_P0_VOLT_UV).cast(), "Live GV100/V100 PMU VOLT LOGIC rail target voltage in uV (0=auto V/F curve, clamped to [800000, 1050000] uV and rounded up in 6250 uV steps)", "uint");
+
+#[cfg(not(nv_rs_unified))]
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_v100_p0_volt_uv() -> u32 {
+    v100_p0_volt_uv()
+}
+
+#[cfg(nv_rs_unified)]
+pub(crate) use self::v100_p0_volt_uv as nv_rs_v100_p0_volt_uv;
+
+pub(crate) fn v100_p0_volt_uv() -> u32 {
     let raw = unsafe { ptr::read_volatile(&raw const V100_P0_VOLT_UV) };
     if raw == 0 {
         0

@@ -90,6 +90,9 @@ pub struct Root {
     base: u64,
     handle: u32,
     used: [AtomicU64; PAGES / 64],
+    // A slot is reserved before mmap_lock. Only a successful Linux
+    // migration publishes its PFN to the eviction walker.
+    resident: [AtomicU64; PAGES / 64],
 }
 
 impl Root {
@@ -101,6 +104,7 @@ impl Root {
             base,
             handle,
             used: [const { AtomicU64::new(0) }; PAGES / 64],
+            resident: [const { AtomicU64::new(0) }; PAGES / 64],
         })
     }
 
@@ -118,16 +122,40 @@ impl Root {
         None
     }
 
-    pub fn release(&self, offset: u64) -> bool {
-        let Some(delta) = offset.checked_sub(self.base) else {
-            return false;
-        };
+    fn bit(&self, offset: u64) -> Option<(usize, u64)> {
+        let delta = offset.checked_sub(self.base)?;
         if delta >= ROOT || !delta.is_multiple_of(PAGE) {
-            return false;
+            return None;
         }
         let i = (delta / PAGE) as usize;
-        let bit = 1 << (i % 64);
-        self.used[i / 64].fetch_and(!bit, Ordering::Release) & bit != 0
+        Some((i / 64, 1 << (i % 64)))
+    }
+
+    /// The migration holds the locked, initialized device page until
+    /// finalize. No return or reuse can race this publication.
+    pub fn publish(&self, offset: u64) -> bool {
+        let Some((word, bit)) = self.bit(offset) else {
+            return false;
+        };
+        self.used[word].load(Ordering::Acquire) & bit != 0
+            && self.resident[word].fetch_or(bit, Ordering::Release) & bit == 0
+    }
+
+    pub fn release(&self, offset: u64) -> bool {
+        let Some((word, bit)) = self.bit(offset) else {
+            return false;
+        };
+        self.resident[word].fetch_and(!bit, Ordering::Release);
+        self.used[word].fetch_and(!bit, Ordering::Release) & bit != 0
+    }
+
+    /// A held copy owns its destination until a DMA stop, but Linux was
+    /// never given that PFN. Neither it nor a reserved slot can be evicted.
+    pub fn resident(&self) -> impl Iterator<Item = u64> + '_ {
+        self.occupied().filter(|&offset| {
+            self.bit(offset)
+                .is_some_and(|(word, bit)| self.resident[word].load(Ordering::Acquire) & bit != 0)
+        })
     }
 
     /// During teardown no new reservations are allowed. A concurrent
@@ -564,6 +592,27 @@ mod tests {
         for i in 0..PAGES {
             assert!(root.release(ROOT + i as u64 * PAGE))
         }
+        assert_eq!(root.free_handle(), Some(7));
+    }
+
+    #[test]
+    fn eviction_skips_reserved_and_quarantined_destinations() {
+        let root = Root::new(ROOT, 7, 2 * ROOT).unwrap();
+        let queued = root.reserve().unwrap();
+        let moved = root.reserve().unwrap();
+        let held = root.reserve().unwrap();
+        assert!(root.publish(moved));
+        assert!(!root.publish(moved));
+        assert!(!root.publish(ROOT + 3 * PAGE));
+        assert!(root.resident().eq([moved]));
+        assert!(root.release(moved));
+        assert!(root.resident().next().is_none());
+        assert_eq!(root.reserve(), Some(moved));
+        assert!(root.resident().next().is_none());
+        assert!(root.release(moved));
+        assert!(root.release(queued));
+        assert_eq!(root.free_handle(), None);
+        assert!(root.release(held));
         assert_eq!(root.free_handle(), Some(7));
     }
 

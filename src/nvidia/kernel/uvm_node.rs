@@ -292,6 +292,32 @@ pub(crate) unsafe fn hmm_subscriptions(token: u64) -> Option<*mut crate::uvm_dev
     find_tree_mut(token).map(|tree| ptr::addr_of_mut!(tree.subscriptions))
 }
 
+/// # Safety
+/// Hold UVM. Never enter migrate_device_range for a PFN whose GPU PTE
+/// or cached translation could not be retired before teardown.
+#[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range, nv_rs_folio_pgmap))]
+pub(crate) unsafe fn hmm_frame_busy(frame: u64, mm: usize, address: u64) -> bool {
+    // SAFETY: UVM pins all subscriptions, including retained trees.
+    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+    trees.iter().any(|tree| tree.subscriptions.frame_busy(frame, mm, address))
+}
+
+/// The driver's own migration advances the notifier sequence only. Retire
+/// every same-mm address explicitly, even for a hole with no source PFN.
+///
+/// # Safety
+/// Caller holds RM then UVM. The mmap guard retains the mm identity.
+#[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range, nv_rs_folio_pgmap))]
+pub(crate) unsafe fn retire_hmm_address(mm: usize, address: u64) -> bool {
+    // SAFETY: UVM pins the tree list, including retained files.
+    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+    let mut complete = true;
+    for tree in trees.iter() {
+        complete &= tree.subscriptions.retire_address(mm, address);
+    }
+    complete
+}
+
 /// Retire a physical page across all trees, including those kept for teardown.
 ///
 /// # Safety
@@ -7652,8 +7678,8 @@ static MODULE_CONFIG: core::sync::atomic::AtomicU32 = core::sync::atomic::Atomic
 ///   down through the native UVM device;
 /// - H3 (GPU faults on pageable addresses, H3d) while a GPU services its replayable faults in mode 3
 ///   (`uvm_r620_faults=3`, [`crate::uvm_r620::hmm_ready`]): without a service no GPU fault reaches nvidia_rs, and
-///   `UVM_PAGEABLE_MEM_ACCESS` stays 0 as on the 580 path. The pages are mapped where the CPU has them; migration to
-///   video memory is H4.
+///   `UVM_PAGEABLE_MEM_ACCESS` stays 0 as on the 580 path. H4 placement is a separate opt-in:
+///   `uvm_hmm_migration`, a migration-capable kernel, and a VA space allowing pageable migration.
 fn hmm_support() -> HmmSupport {
     HmmSupport {
         va_space_mm: true,
@@ -8304,6 +8330,12 @@ pub(crate) unsafe fn file_mm_shutdown(file: *mut UvmFile) {
             *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
             let mut backend = KernelUvmBackend::default();
             let _ = (&mut *file).mm_shutdown(&mut backend);
+            // A bound MM file may close before the owning VA file. Its
+            // channels have stopped. Retire HMM before evicting these roots.
+            #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
+            for tree in (*ptr::addr_of!(PAGE_TREES)).iter().filter(|t| t.active && t.owner == file as usize) {
+                tree.subscriptions.close_file();
+            }
             *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
         });
     }
@@ -8663,15 +8695,22 @@ pub(crate) unsafe fn quiesce_hmm_trees(gpu: u32) {
     }
 }
 
-fn lose_vid_area(trees: &mut [SysmemPageTree], gpu_id: u32) {
-    // While the PCI lease is live, retire HMM on every tree of this GPU.
-    // A kept tree can outlive its file. A system-memory tree also needs
-    // the GPU's TLB even when it has no video-memory page tables.
-    #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
+/// Close every subscription before device-private evacuation. A kept
+/// tree can outlive its file and a system-memory tree also needs the TLB.
+///
+/// # Safety
+/// RM and UVM held with the GPU's MMIO lease live and fault service stopped.
+#[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
+pub(crate) unsafe fn unmap_hmm_gpu(gpu_id: u32) {
+    // SAFETY: UVM excludes mutation of all subscriptions during both walks.
+    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
     crate::uvm_device_native::hmm_end_gpu(
         gpu_id,
         trees.iter().filter(|tree| tree.active && tree.gpu_id == gpu_id).map(|tree| &tree.subscriptions),
     );
+}
+
+fn lose_vid_area(trees: &mut [SysmemPageTree], gpu_id: u32) {
     for tree in trees.iter_mut().filter(|tree| tree.active && tree.gpu_id == gpu_id) {
         #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
         {

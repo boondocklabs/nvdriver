@@ -40,13 +40,14 @@ its upstream commit becomes an ancestor.
 | `e1e8e964..9eaa31cd` | `9d9450d4` | Head-scoped permissions, KMS ABI v6 connector routing, block reads for sparse mappings, Blackwell firmware admission, retired-page status and live VBIOS thermal policy. The guest verifies permission delegation and revocation. Physical output and thermal behavior remain unverified. |
 | `9eaa31cd..6f7eae30` | `51f3898d` | R620 pageable fault service (H3), RM share lists, legacy share lookup and GP100 ACR image preparation. Mode 3 replay needs a hardware test. Device-private migration (H4) is separate. |
 | `6f7eae30..21aa5184` | `92912ca5` | Native UVM procfs, sparse page-table retirement, NVOS32 reply pinning and rollback, RM status tracing, C9 scanout, ECC handling and the memory spill test guest. SD-1191 tracks the idle-channel approximation. See the test scope below. |
-| `21aa5184..b7d6d642` | through `b7d6d642` | Pascal RI InfoROM, GV100 retired pages and clock records, GSP engine and RC queries, sparse unmap, BAR1 placement, ACR unload retention, nested control capture, matched desktop modules and HMM teardown. SD-269 tracks unconfirmed invalidation. |
+| `21aa5184..b7d6d642` | `27b00c23` | Pascal RI InfoROM, GV100 retired pages and clock records, GSP engine and RC queries, sparse unmap, BAR1 placement, ACR unload retention, nested control capture, matched desktop modules and HMM teardown. SD-269 tracks unconfirmed invalidation. |
+| `b7d6d642..4144b11c` | through `4144b11c` | H4 placement, Ampere copy engine selection, VBIOS boost and ECC, PCIe counters, legacy VRAM checks, GV100 power and fan controls. SD-114 tracks incomplete eviction. |
 
 The teardown fix in `8182bf30` includes the later fork-safety correction
 from `39fd9087`. That later commit is still pending in Git. An active GPU
 must acknowledge invalidation. While a GPU is ending, all trees share
 a flush and the driver retains the backing for unconfirmed translations.
-H4 migration into device-private memory and hardware testing remain open.
+Device-private migration is opt-in. Hardware testing remains open.
 
 ### Display and memory test scope
 
@@ -137,11 +138,13 @@ R620 fault handling defaults to off. Mode 2 cancels faults. With
 MMIO flush path allow HMM faults on a supported 4 KiB kernel. UVM checks
 the profile and module switches as well as the individual GPU. Range
 reuse retires overlapping mappings and invalidates old tickets. A failed
-flush prevents reuse. GPU-directed pageable migration currently populates
-CPU pages. The next steps are to connect
-the pagemap and root allocator to first use and GPU removal, handle
-lost hardware during eviction, route migration requests to the new
-page mover, and test fault replay and recovery on hardware.
+flush prevents reuse. With `uvm_hmm_migration=1` the fault worker attempts
+device-private placement for eligible pages. It walks the result again
+before publishing the GPU mapping. File close and GPU removal attempt
+eviction. Device memory still held by the GPU stays reserved until DMA
+stop is confirmed. See SD-114 for recovery limits. The standalone
+migration ioctl, fault replay and hardware recovery require separate
+verification. The AD102 logs in `reports/hmm-rea` are upstream evidence.
 
 The merge from upstream `c777e5cc` adds the Blackwell core updates, EDID
 parsing and validation, NVKMS state tables, and 44 Stage 2 Rust FFI exports.

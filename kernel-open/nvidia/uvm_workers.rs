@@ -35,6 +35,8 @@ const CPU_UNBOUND: i32 = bindings::wq_misc_consts_WORK_CPU_UNBOUND as i32;
 unsafe extern "C" fn drain_deferred(_: *mut bindings::work_struct) {
     #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
     super::hmm::device::drain_retired();
+    #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range, nv_rs_folio_pgmap))]
+    super::hmm::device::pagemap::reclaim(false);
     let pending = drain_deferred_frees();
     #[cfg(not(nv_rs_edu_guest))]
     if pending {
@@ -313,10 +315,12 @@ fn update_polling(users: &PollUsers, legacy: bool) {
         }
     }
     POLLING.store(reasons, Ordering::Release);
+    // A stop can run under RM. A worker in hmm_range_fault may be
+    // faulting a private page back to RAM and need that same lock.
+    // A queued pass observes zero and exits. An in-flight pass takes
+    // references of its own and revalidates the ticket before publishing.
     if reasons != 0 {
         queue_fault_poll();
-    } else {
-        unsafe { bindings::cancel_delayed_work_sync(Opaque::cast_into(&raw const FAULT_WORK)) };
     }
 }
 
@@ -329,7 +333,7 @@ pub(crate) fn fault_poll_r620(on: bool) {
 
 /// Drop a DMA-leaked GPU's replay buffer reference without waiting for
 /// LEGACY or cancelling work. RM teardown may be needed to finish a pending
-/// invalidation. A normal stop or module exit still joins the worker.
+/// invalidation. Only module exit joins the worker.
 pub(crate) fn fault_poll_r620_abandon() {
     let mut users = POLL_USERS.lock();
     users.r620 = users.r620.saturating_sub(1);
@@ -348,6 +352,10 @@ fn shutdown_polling() {
     let mut users = POLL_USERS.lock();
     users.closed = true;
     update_polling(&users, false);
+    drop(users);
+    // SAFETY: only module shutdown joins the static work. No RM, UVM,
+    // legacy or poll lock is held and new requests cannot rearm polling.
+    unsafe { bindings::cancel_delayed_work_sync(Opaque::cast_into(&raw const FAULT_WORK)) };
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -383,6 +391,10 @@ pub(crate) unsafe extern "C" fn nv_rs_uvm_node_exit() {
     unsafe { super::procfs::shutdown() };
     #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
     super::hmm::device::drain_retired();
+    #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range, nv_rs_folio_pgmap))]
+    // No module-pinned PFNs or fault workers remain. Unregister the
+    // pagemaps with neither RM nor UVM held.
+    super::hmm::device::pagemap::reclaim(true);
     // Cleanup can enqueue a final deferred free, so join the work a second time.
     unsafe {
         bindings::cancel_work_sync(deferred);

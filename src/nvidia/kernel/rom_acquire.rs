@@ -317,6 +317,7 @@ pub(crate) mod acpi_chunk_tests {
         status: u32,
         fill: u8,
         image: Option<std::boxed::Box<[u8]>>,
+        fail_once: Option<u32>,
         stats: (u32, u32, u32, *mut c_void),
     }
 
@@ -335,6 +336,10 @@ pub(crate) mod acpi_chunk_tests {
             }
             if rom.status != 0 {
                 return Ok(rom.status);
+            }
+            if rom.fail_once == Some(offset) {
+                rom.fail_once = None;
+                return Ok(0xffff);
             }
             if let Some(image) = &rom.image {
                 let Some(bytes) = image.get(offset as usize..).and_then(|tail| tail.get(..dst.len())) else {
@@ -364,6 +369,11 @@ pub(crate) mod acpi_chunk_tests {
         pub(crate) fn install(image: &[u8]) -> Self {
             ROM.set(Fixture { image: Some(image.into()), ..Fixture::default() });
             Self(PhantomData)
+        }
+
+        /// Simulate a single failed firmware fetch without poisoning retries.
+        pub(crate) fn fail_once(&self, offset: u32) {
+            ROM.with_borrow_mut(|rom| rom.fail_once = Some(offset));
         }
     }
 

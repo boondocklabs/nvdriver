@@ -169,18 +169,24 @@ unsafe extern "C" {
         dbe_urgent: u32,
         streak: u32,
     );
-    fn nv_rs_v100_p0_gpc_ndiv() -> u32;
+    #[cfg(not(nv_rs_unified))]
+    safe fn nv_rs_v100_p0_gpc_ndiv() -> u32;
     fn nv_rs_v100_p0_gpc_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
-    fn nv_rs_v100_p0_volt_uv() -> u32;
+    #[cfg(not(nv_rs_unified))]
+    safe fn nv_rs_v100_p0_volt_uv() -> u32;
     #[cfg(not(nv_rs_unified))]
     fn nv_rs_v100_pmu_volt() -> bool;
-    fn nv_rs_idle_pstate() -> bool;
-    fn nv_rs_idle_pstate_delay_s() -> u32;
-    fn nv_rs_idle_pstate_gpc_khz() -> u32;
+    #[cfg(not(nv_rs_unified))]
+    safe fn nv_rs_idle_pstate() -> bool;
+    #[cfg(not(nv_rs_unified))]
+    safe fn nv_rs_idle_pstate_delay_s() -> u32;
+    #[cfg(not(nv_rs_unified))]
+    safe fn nv_rs_idle_pstate_gpc_khz() -> u32;
     #[cfg(not(nv_rs_unified))]
     fn nv_rs_idle_pcie_gen() -> bool;
     fn nv_rs_pci_upstream_max_gen(pci: *mut c_void) -> u32;
-    fn nv_rs_rmapi_update_power_telemetry(
+    #[cfg(not(nv_rs_unified))]
+    safe fn nv_rs_rmapi_update_power_telemetry(
         gpu_id: u32,
         idle_mode: u8,
         transitions: u64,
@@ -213,9 +219,11 @@ unsafe extern "C" {
         pwm_after: u32,
     );
     fn nv_rs_pmgr_power_log(gpu_id: u32, load_st: u32, poll_st: u32, ch0_mw: u32, ch7_mw: u32);
-    fn nv_rs_v100_pmu_power() -> bool;
+    #[cfg(not(nv_rs_unified))]
+    safe fn nv_rs_v100_pmu_power() -> bool;
     fn nv_rs_pmu_power_log(gpu_id: u32, stage: u32, a: u32, b: u32, c: u32);
-    fn nv_rs_nvlink_enabled() -> bool;
+    #[cfg(not(nv_rs_unified))]
+    safe fn nv_rs_nvlink_enabled() -> bool;
     fn nv_rs_nvlink_boot_log(
         gpu_id: u32,
         booted: bool,
@@ -230,7 +238,25 @@ unsafe extern "C" {
 
 
 #[cfg(nv_rs_unified)]
-use crate::gpu_owner_native::params::{nv_rs_v100_power_balance as v100_power_balance, nv_rs_v100_fan_control as v100_fan_control};
+use crate::gpu_owner_native::params::{
+    nv_rs_idle_pstate, nv_rs_idle_pstate_delay_s, nv_rs_idle_pstate_gpc_khz,
+    nv_rs_nvlink_enabled, nv_rs_v100_fan_control as v100_fan_control, nv_rs_v100_p0_gpc_ndiv,
+    nv_rs_v100_p0_volt_uv, nv_rs_v100_pmu_power, nv_rs_v100_power_balance as v100_power_balance,
+};
+#[cfg(nv_rs_unified)]
+use crate::rmapi_ioctl_native::rmapi_device_state::update_power_telemetry;
+
+#[cfg(not(nv_rs_unified))]
+fn update_power_telemetry(
+    gpu_id: u32,
+    low_power: bool,
+    transitions: u64,
+    idle_secs: u64,
+    cap_mw: u32,
+) {
+    nv_rs_rmapi_update_power_telemetry(gpu_id, u8::from(low_power), transitions, idle_secs, cap_mw);
+}
+
 #[cfg(not(nv_rs_unified))]
 fn v100_fan_control() -> bool { true }
 #[cfg(not(nv_rs_unified))]
@@ -2694,7 +2720,7 @@ fn runtime_nvenc_boot_one(
 #[inline(never)]
 fn runtime_nvlink_boot(regs: &mut LockedGpuRegisters, firmware: &LoadedPack) -> bool {
     use nv_rs_core::gpu::nvlink_gv100;
-    if !unsafe { nv_rs_nvlink_enabled() } {
+    if !nv_rs_nvlink_enabled() {
         return false;
     }
     if !nvlink_gv100::has_nvlink_ioctrl(regs) {
@@ -3173,10 +3199,7 @@ fn run_runtime_engines(
                                         pwm0, pwm1,
                                     )
                                 };
-                                // SAFETY: `nv_rs_v100_p0_volt_uv` takes no argument and only reads a
-                                // load-time module parameter.
-                                let override_uv =
-                                    pmu_volt::override_volt_uv(unsafe { nv_rs_v100_p0_volt_uv() });
+                                let override_uv = pmu_volt::override_volt_uv(nv_rs_v100_p0_volt_uv());
                                 #[cfg(nv_rs_unified)]
                                 let auto_volt_enabled = crate::gpu_owner_native::params::nv_rs_v100_pmu_volt();
                                 #[cfg(not(nv_rs_unified))]
@@ -4036,7 +4059,7 @@ fn run_runtime_engines(
                                     let vf_active = volt_raised && p0_state.pmu_volt_loaded;
                                     let (_, idle_vbios_vmax) = runtime_vbios_volt_bounds(parts_ptr);
                                     let base_idle_ndiv = pmu_pmgr::idle_gpc_ndiv_for_khz_with_vf(
-                                        unsafe { nv_rs_idle_pstate_gpc_khz() },
+                                        nv_rs_idle_pstate_gpc_khz(),
                                         vf_active,
                                     );
                                     // The parameter or a clock lock may ask for more than the cap
@@ -4098,7 +4121,7 @@ fn run_runtime_engines(
                                         .0
                                         .min(tick_aux.wake_fallback_cap)
                                     };
-                                    let idle_enabled = unsafe { nv_rs_idle_pstate() }
+                                    let idle_enabled = nv_rs_idle_pstate()
                                         && !gpc_lock.prevent_low_power_idle();
                                     if p0_state.restore.is_some() {
                                         let mut idle_applied: Option<(pmu_pmgr::IdlePstateMode, u16, u32)> = None;
@@ -4106,7 +4129,7 @@ fn run_runtime_engines(
                                         let mut idle_state_copy = p0_state.restore;
                                         let _ = tick_aux.idle_gov.tick_tracking_live_ndiv_paced(
                                             idle_enabled,
-                                            unsafe { nv_rs_idle_pstate_delay_s() },
+                                            nv_rs_idle_pstate_delay_s(),
                                             util_pct,
                                             activity_seen || tick_aux.wake_pending,
                                             idle_ndiv,
@@ -4834,18 +4857,13 @@ fn run_runtime_engines(
                                             reasons,
                                         );
                                     }
-                                    unsafe {
-                                        nv_rs_rmapi_update_power_telemetry(
-                                            this_gpu_id,
-                                            u8::from(
-                                                tick_aux.idle_gov.mode()
-                                                    == pmu_pmgr::IdlePstateMode::LowPower,
-                                            ),
-                                            tick_aux.idle_gov.transitions(),
-                                            tick_aux.idle_gov.total_idle_secs(),
-                                            reported_pl_mw,
-                                        );
-                                    }
+                                    update_power_telemetry(
+                                        this_gpu_id,
+                                        tick_aux.idle_gov.mode() == pmu_pmgr::IdlePstateMode::LowPower,
+                                        tick_aux.idle_gov.transitions(),
+                                        tick_aux.idle_gov.total_idle_secs(),
+                                        reported_pl_mw,
+                                    );
                                     if power_capping {
                                         let pl_gpc = power_cap.min(thermal_cap);
                                         if hw_power_mw.is_some() {
@@ -5463,8 +5481,7 @@ fn runtime_startup_pmu_volt_and_pmgr(
     // Before the optional power groups: their polls take seconds, and their failure must not cost the fan.
     let fan_ok = runtime_pmu_fan_start(io);
     let mut power = None;
-    // SAFETY: the parameter getter takes no arguments and only reads a flag.
-    if fan_ok && runtime_result.is_ok() && (unsafe { nv_rs_v100_pmu_power() } || !has_ina3221) {
+    if fan_ok && runtime_result.is_ok() && (nv_rs_v100_pmu_power() || !has_ina3221) {
         power = runtime_pmu_power_upload_groups(io);
     }
     log_card_rail(io, power.is_some());
@@ -5522,7 +5539,7 @@ fn runtime_prepare_ce_and_video(
             // fall through to normal teardown so clocks/SEC2 unwind.
             return false;
         }
-    } else if unsafe { nv_rs_nvlink_enabled() }
+    } else if nv_rs_nvlink_enabled()
         && !nv_rs_core::gpu::nvlink_gv100::nvlink_is_fused_off(io.registers)
     {
         // Clear any prebonded entry-4 map when NVLink boot did not
@@ -6858,7 +6875,7 @@ fn effective_v100_p0_gpc_ndiv(
                 mapped = Some(val);
             }
         }
-        mapped.unwrap_or_else(|| unsafe { nv_rs_v100_p0_gpc_ndiv() })
+        mapped.unwrap_or_else(|| nv_rs_v100_p0_gpc_ndiv())
     };
     if raw == u32::from(nv_rs_core::gpu::gv100_p0_boost::AUTO_VBIOS_GPC_NDIV) {
         // Cap automatic open-loop `SW_OVERRIDE_NDIV` boost at `AUTO_OPEN_LOOP_MAX_GPC_NDIV`

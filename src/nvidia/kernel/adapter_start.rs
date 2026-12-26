@@ -2045,6 +2045,7 @@ const NOTE_LEGACY_INA3221: u32 = 0x4c47_0024;
 /// and logged on the first-open refusal (low/high 32-bit halves; 0/0 = refused).
 const NOTE_KEPLER_VRAM_LO: u32 = 0x4c47_0009;
 const NOTE_KEPLER_VRAM_HI: u32 = 0x4c47_000a;
+const NOTE_LEGACY_NO_VRAM: u32 = 0x4c47_0020;
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
@@ -3571,6 +3572,14 @@ fn restore_retained_memory_baselines(
     }
 }
 
+fn pascal_post_unverified() -> bool {
+    #[cfg(nv_rs_unified)]
+    { crate::gpu_owner_native::params::nv_rs_pascal_cold_post_unverified() }
+    #[cfg(not(nv_rs_unified))]
+    // SAFETY: the standalone fixture returns a read-only option.
+    unsafe { nv_rs_pascal_cold_post_unverified() }
+}
+
 fn log_stopped_fecs(cpuctl: u32, acr: Option<Result<u32, i32>>) {
     #[cfg(nv_rs_unified)]
     kernel::pr_warn!("FECS is stopped (CPUCTL={:#x}, ACR={:?}). CUDA cannot run on this GPU.\n", cpuctl, acr);
@@ -3707,9 +3716,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp108
         )
     {
-        // SAFETY: nv_rs_pascal_cold_post_unverified (gpu_owner.c) takes no arguments and only
-        // returns a read-only (0400) module parameter that is fixed once the module is loaded.
-        let allow_unverified = unsafe { nv_rs_pascal_cold_post_unverified() };
+        let allow_unverified = pascal_post_unverified();
         crate::devinit_bringup::gp104_runtime_vram(
             &mut guard,
             lease.device()?,
@@ -3742,6 +3749,21 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         Ok(size) => size,
         Err(errno) => {
             restore_retained_memory_baselines(lease, pci, &mut guard);
+            let raw = guard.read(nv_rs_core::mmu::vram::LOCAL_MEMORY_RANGE).unwrap_or(u32::MAX);
+            // SAFETY: the GPU lease remains live until this activation returns.
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_NO_VRAM, raw) };
+            #[cfg(nv_rs_unified)]
+            {
+                let cold_post = if profile.id == ChipId::Gp100 {
+                    gp100_post_enabled()
+                } else {
+                    pascal_post_unverified()
+                };
+                let message = nv_rs_core::mmu::vram::no_vram_size_log(profile.id, pci_device, cold_post);
+                if let Ok(what) = core::ffi::CStr::from_bytes_with_nul(message) {
+                    crate::gpu_owner_native::log::legacy_firmware_request_failed(what, errno);
+                }
+            }
             return Err(errno);
         }
     };

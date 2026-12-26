@@ -21,7 +21,7 @@ Key module parameters:
 - `p100_hbm_ndiv=0` / `ga100_hbm_ndiv=0` *(opt-in, runtime-writable `0644`; plus `p100_hbm_ndiv_map` / `ga100_hbm_ndiv_map`)*: Multi-gen HBM2/HBM2e clock dividers for GP100 and GA100 (see `tools/hbm_gate.py`).
 - `gddr5x_timing_profile=0` *(opt-in, runtime-writable `0644`; plus `gddr5x_timing_map`)*: Runtime GDDR5X memory timing controller for Pascal GP102/GP104.
 - `v100_p0_gpc_ndiv=511` *(default, runtime-writable `0644`, auto from VBIOS VPSTATE, capped at `172` / `1290 MHz` while NAFLL runs rigid open-loop `SW_OVERRIDE_NDIV`)*: GV100 dynamic P0 GPC NAFLL divider; writable live via `/sys/module/nvidia_rs/parameters/v100_p0_gpc_ndiv` (plus `v100_p0_gpc_ndiv_map` for per-BDF overrides, or automatic per-card calibration via [`nvdriver-tune`](AUTO_TUNE.md)). Explicit overrides such as `190` (`1425 MHz`) or `204` (`1530 MHz`) use PMU VOLT V/F scaling when `v100_pmu_volt=1`. The parameter always reads back the requested value; when the boot-voltage cap lowers a request, `dmesg` shows a `GV100 P0 GPC NDIV request capped` line with the requested and applied NDIV/MHz once per distinct capped request on each GPU (an uncapped request in between re-arms it) ([Issue #367](https://github.com/QuixiAI/nvdriver/issues/367)).
-- `v100_pmu_volt=1` *(default)* / `v100_p0_volt_uv=0` *(default)*: Enables automatic PMU VOLT dynamic V/F scaling from VBIOS tables (`0` disables automatic V/F selection, keeping the boot rail and `1290 MHz` cap unless an explicit `v100_p0_volt_uv` target in `[800_000, 1_050_000] µV` is set).
+- `v100_pmu_volt=1` *(default)* / `v100_p0_volt_uv=0` *(default)*: Enables automatic PMU VOLT dynamic V/F scaling from VBIOS tables (`0` disables automatic V/F selection, keeping the boot rail and `1290 MHz` cap unless an explicit `v100_p0_volt_uv` target in `[800_000, 1_050_000] µV` is set). A target that is not a multiple of `6_250 µV` is rounded up to the next one, which is the voltage the card applies for it.
 - `unlock_nvenc_sessions=1` *(default)*: Removes the artificial 8-session concurrent NVENC limit on Pre-GSP and GSP-RM GPUs (`0x20808163`).
 - `disable_cuda_p2=0` *(opt-in)*: Ignores CUDA Force-P2 memory downclocking (`0x00801909`) on GSP-RM GPUs to keep full factory P0 memory clocks during CUDA compute.
 - `gpc_clk_offset_mhz=0` / `mem_clk_offset_mhz=0` *(opt-in)*: GSP-RM core and effective memory VF offsets in MHz, clamped to VBIOS safety bounds.
@@ -50,6 +50,16 @@ Key module parameters:
 - `system_memory_pool_retain_mb=0` *(default)*: Trims cached order-0 system-memory pages on client close so `MemAvailable` stays accurate.
 - `wb_highorder_pool_mb=-1` *(default, runtime-writable `0644`)*: Shrinker-backed high-order (orders 4–9) cached WB system-memory pool (`-1` auto = `256` MiB when only live GSP-RM GPUs (Turing+) are present and running an active R620+ release; `0` MiB whenever any pre-GSP GPU such as GV100 is present — including mixed hosts — or on R580/R615 GSP-RM paths such as default `ga10x_gsp=1, ga10x_gsp_rm=580`; `0` = disabled everywhere; `> 0` = explicit MiB cap everywhere). Retained high-order WB chunks are reclaimed under OS shrinker or RMAPI budget pressure, on cap reduction, or on module unload.
 
+
+### Pageable fault migration
+
+`uvm_hmm_migration=0` is the default. Set `uvm_hmm_migration=1` at
+module load to request placement of eligible pageable faults in GPU
+memory. The parameter is read-only after loading. This also requires
+R620 mode 3, a replay channel, a VA space that permits migration,
+and the kernel's device-private folio API. A rejected placement falls
+back to a fresh system-memory walk. See SD-114 and SD-269 for the
+limits during GPU removal.
 
 ## Live `/sys/class/hwmon` Telemetry & Runtime Clock Tuning
 Every GPU exposes a Linux `hwmon` sensor node (`name = nvdriver`) readable by `lm-sensors`, `btop`, `nvtop`, and Prometheus `node_exporter`. GV100 clocks can be adjusted live without reloading `nvidia_rs.ko`:

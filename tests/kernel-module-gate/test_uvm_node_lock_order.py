@@ -5259,14 +5259,49 @@ class PageableFaultLocks(unittest.TestCase):
 
     def test_gpu_end_batches_before_losing_the_window(self):
         source = (ROOT / "src/nvidia/kernel/uvm_node.rs").read_text()
+        unmap = source.split("fn unmap_hmm_gpu(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("hmm_end_gpu(", unmap)
         ending = source.split("fn lose_vid_area(", 1)[1].split("\n}", 1)[0]
-        self.assertLess(ending.index("hmm_end_gpu("), ending.index(".window_lost()"))
         self.assertLess(ending.index(".window_lost()"), ending.index("tree.vid.is_none()"))
+        adapter = (ROOT / "kernel-open/nvidia/uvm_device_native.rs").read_text()
+        sequence = adapter.split("fn nv_rs_uvm_vid_area_ending(", 1)[1].split("\n}", 1)[0]
+        self.assertLess(sequence.index("unmap_hmm_gpu("), sequence.index("release_gpu("))
+        self.assertLess(sequence.index("release_gpu("), sequence.index("nv_rs_uvm_vid_area_lost("))
         source = (ROOT / "kernel-open/nvidia/uvm_hmm.rs").read_text()
         batch = source.split("pub(crate) fn end_gpu", 1)[1].split("\n    }", 1)[0]
         self.assertNotRegex(batch, r"ga10x::get(?:_hmm)?\(")
         self.assertLess(batch.index("batch.collect("), batch.index("batch.confirm("))
         self.assertLess(batch.index("batch.confirm("), batch.index("flush.release("))
+
+    def test_h4_preallocates_and_rechecks_the_va_before_copy(self):
+        adapter = (ROOT / "kernel-open/nvidia/uvm_device_native.rs").read_text()
+        self.assertIn("static mut UVM_HMM_MIGRATION: bool = false", adapter)
+        self.assertIn('name: c"uvm_hmm_migration"', adapter)
+        source = (ROOT / "kernel-open/nvidia/uvm_hmm.rs").read_text()
+        work = source.split("pub(crate) fn run(self)", 1)[1].split("struct Pending", 1)[0]
+        self.assertLess(work.index("if self.migrations"), work.index("pagemap::place("))
+        self.assertLess(work.index("pagemap::place("), work.index(".resolve("))
+        place = source.split("pub(super) fn place(", 1)[1].split("\n        }", 1)[0]
+        self.assertLess(place.index("reserve(&map"), place.index("mmap_read_trylock("))
+        self.assertLess(place.index("mmap_read_trylock("), place.index("map.migrate_into("))
+        copy = source.split("fn copy_isolated(", 1)[1].split("\n    }", 1)[0]
+        ordered = ["RmapiGuard::try_lock", "UvmGuard::try_lock()", "pagemap::state(",
+                   "hmm_instance_live(", "Reservation::prepare(", "uvm_kchan::migrate_page("]
+        offsets = [copy.index(marker) for marker in ordered]
+        self.assertEqual(offsets, sorted(offsets))
+        migrate = source.split("fn migrate_into(", 1)[1].split("\n            }", 1)[0]
+        self.assertLess(migrate.index("placement_owner("), migrate.index("retire_hmm_aliases("))
+        self.assertIn("root.pages.resident()", source)
+
+    def test_only_module_shutdown_joins_the_fault_worker(self):
+        source = (ROOT / "kernel-open/nvidia/uvm_workers.rs").read_text()
+        bodies = dict(rust_functions(without_comments(source)))
+        joins = [name for name, body in bodies.items() if "cancel_delayed_work_sync(" in body]
+        self.assertEqual(joins, ["shutdown_polling"])
+        shutdown = bodies["shutdown_polling"]
+        self.assertLess(shutdown.index("users.closed = true"), shutdown.index("drop(users)"))
+        self.assertLess(shutdown.index("drop(users)"), shutdown.index("cancel_delayed_work_sync("))
+        self.assertNotRegex(shutdown, r"(?:RmapiGuard|UvmGuard)::")
 
     def test_leaked_gpu_does_not_wait_for_a_worker(self):
         source = (ROOT / "kernel-open/nvidia/uvm_workers.rs").read_text()
