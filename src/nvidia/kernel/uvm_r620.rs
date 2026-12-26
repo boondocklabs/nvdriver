@@ -529,7 +529,14 @@ pub(crate) fn channel_retained(g: &mut Ga10xGpu, client: u32, object: u32, va_sp
     // SAFETY: a non-null `svc` is this GPU's live `Service`, a heap allocation of its own (not borrowed through `g`);
     // UVM's registration runs under the RM API node lock, which the poll worker and teardown also hold, so this
     // borrow is unique.
-    let entered = unsafe { &mut (*svc).table }.insert(token, entry, gr);
+    let table = unsafe { &mut (*svc).table };
+    let replaced_gr = table.replaces_gr(token, &entry);
+    let entered = table.insert(token, entry, gr);
+    // A deferred release cannot find the displaced registration. Retire its
+    // fault packets now, or owe the flush before the next poll consumes any.
+    if replaced_gr {
+        flush_buffer(g, svc);
+    }
     if !entered {
         ga10x_gsp::error(
             g.pci,
