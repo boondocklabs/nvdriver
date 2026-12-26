@@ -308,6 +308,78 @@ pub(super) mod device {
     // process context, including a blockable MMU notifier callback.
     unsafe impl Send for SystemPage {}
 
+    /// Only the mm reference and the opaque request survive the unlocked
+    /// phase. Never retain a UVM file or tree pointer across Linux faults.
+    pub(crate) struct FaultWork {
+        request: Resolution,
+        mm: kernel::sync::aref::ARef<MmWithUser>,
+        pub(crate) migrations: bool,
+    }
+
+    impl FaultWork {
+        pub(crate) fn take(_rm: &RmapiGuard, _uvm: &super::super::UvmGuard) -> Option<Self> {
+            // SAFETY: RM then UVM are locked. Only active trees with a live
+            // FileState can yield a request.
+            while let Some((request, owner, migrations)) =
+                unsafe { crate::uvm_node::take_hmm_fault() }
+            {
+                // SAFETY: the UVM guard keeps the file alive until the mm is pinned.
+                if let Some(mm) = unsafe { super::super::FileState::user(owner) } {
+                    return Some(Self {
+                        request,
+                        mm,
+                        migrations,
+                    });
+                }
+                // SAFETY: an exiting mm cannot satisfy this request.
+                unsafe { crate::uvm_node::finish_hmm_fault(request, Some(false)) };
+            }
+            None
+        }
+
+        pub(crate) fn resolve<'a>(
+            &self,
+            interval: &'a Interval<SystemPage>,
+        ) -> Result<Pending<'a>, i32> {
+            interval.resolve(&self.mm, self.request)
+        }
+
+        /// Try-lock only. Teardown can wait for the worker with RM held.
+        /// Leave the ticket resolving on contention for the next pass to retry.
+        pub(crate) fn complete(&self, result: Result<Pending<'_>, i32>) -> bool {
+            let Some(_rm) = RmapiGuard::try_lock() else {
+                return false;
+            };
+            let Some(_uvm) = super::super::UvmGuard::try_lock() else {
+                return false;
+            };
+            // SAFETY: both locks are held until after publication and reply.
+            let answer = match result {
+                Ok(page) if page.request == self.request => {
+                    let Some((token, owner)) =
+                        (unsafe { crate::uvm_node::resolving_hmm_owner(self.request) })
+                    else {
+                        // SAFETY: stale attempts cannot answer a replacement ticket.
+                        unsafe { crate::uvm_node::finish_hmm_fault(self.request, Some(false)) };
+                        return false;
+                    };
+                    // SAFETY: the ticket still names a live owner, borrowed
+                    // under UVM. The interval retains uncertain stores.
+                    match unsafe { page.publish(token, &*owner) } {
+                        Ok(confirmed) => Some(confirmed),
+                        Err(_) => None,
+                    }
+                }
+                Ok(_) => None,
+                Err(rc) if rc == -(b::EBUSY as i32) || rc == -(b::EAGAIN as i32) => None,
+                Err(_) => Some(false),
+            };
+            // SAFETY: UVM serializes the queue with all tree removals.
+            unsafe { crate::uvm_node::finish_hmm_fault(self.request, answer) };
+            answer == Some(true)
+        }
+    }
+
     pub(crate) struct Pending<'a> {
         interval: &'a Interval<SystemPage>,
         request: Resolution,

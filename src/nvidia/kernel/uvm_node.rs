@@ -207,6 +207,17 @@ pub(crate) unsafe fn r620_hmm_fault(
     queue.on_fault(key, write)
 }
 
+/// Reclaim unfinished tickets from the previous poll. Only the single
+/// delayed-work item resolves faults. It has already dropped its pending
+/// DMA mappings before it starts a new pass.
+///
+/// # Safety
+/// The calling worker holds UVM, with no resolution running concurrently.
+unsafe fn begin_hmm_pass() {
+    // SAFETY: the worker and tree teardown both serialize on UVM.
+    unsafe { (*ptr::addr_of_mut!(HMM_DEFERRED)).requeue_resolving() };
+}
+
 /// # Safety
 /// Hold UVM. Acquire an independent mm reference before dropping it.
 /// The raw file pointer must never travel with a pending resolution.
@@ -226,6 +237,21 @@ pub(crate) unsafe fn take_hmm_fault() -> Option<(Resolution, *mut UvmFile, bool)
         queue.finish(r, false);
     }
     None
+}
+
+/// # Safety
+/// Hold RM and UVM through publication. A matching GPU root alone does
+/// not prove that a worker still owns this attempt.
+pub(crate) unsafe fn resolving_hmm_owner(r: Resolution) -> Option<(u64, *mut UvmFile)> {
+    // SAFETY: UVM serializes the deferred queue and tree ownership.
+    if !unsafe { &*ptr::addr_of!(HMM_DEFERRED) }.resolving(r) {
+        return None;
+    }
+    let key = r.key();
+    // SAFETY: active files remain pinned by the UVM lock.
+    let (token, owner) = unsafe { hmm_owner(key.gpu, key.va_space) }?;
+    let file = unsafe { &*owner };
+    file.pageable_fault(&environment(file), key.page).then_some((token, owner))
 }
 
 /// # Safety
@@ -7417,6 +7443,10 @@ pub(crate) struct FaultBatch {
 /// The worker holds RMAPI followed by UVM throughout this pass.
 #[inline(never)]
 pub(crate) unsafe fn nv_rs_uvm_service_replayable_faults(legacy: bool) -> FaultBatch {
+    if HMM_SUPPORT.pageable_faults {
+        // SAFETY: this is the sole replay worker, before it takes new tickets.
+        unsafe { begin_hmm_pass() };
+    }
     let mut batch = FaultBatch::default();
     if legacy {
         let mut mapper = ManagedFaultMapper { faulting_gpu_id: 0 };
@@ -9787,6 +9817,26 @@ mod tests {
         assert_eq!(state(&key), Some(State::Resolving), "the lost tree's destroy must not drop the newer tree's page");
         // SAFETY: test only, as above.
         unsafe { (*ptr::addr_of_mut!(HMM_DEFERRED)).forget_va_space(GPU, key.va_space) };
+    }
+
+    #[test]
+    fn a_busy_fault_worker_retries_without_reusing_the_previous_ticket() {
+        let key = PageKey { gpu: 0x39, va_space: 0x100, page: 0x1000 };
+        // SAFETY: the serial kernel harness owns the queue. End each
+        // borrow before calling a worker that accesses the queue.
+        unsafe {
+            let queue = ptr::addr_of_mut!(HMM_DEFERRED);
+            (*queue).on_fault(key, true);
+            let first = (*queue).take().unwrap();
+            begin_hmm_pass();
+            let retry = (*queue).take().unwrap();
+            assert_ne!(first, retry);
+            finish_hmm_fault(first, Some(true));
+            assert!((*queue).resolving(retry));
+            finish_hmm_fault(retry, Some(false));
+            assert_eq!((*queue).state(&key), Some(nv_rs_core::uvm::hmm_faults::State::Failed));
+            (*queue).forget_va_space(key.gpu, key.va_space);
+        }
     }
 
     #[test]

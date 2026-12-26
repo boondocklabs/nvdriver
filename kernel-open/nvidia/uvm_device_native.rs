@@ -254,6 +254,26 @@ impl Drop for FileRef {
     }
 }
 
+/// The VA owner recorded by page trees points at the start of this
+/// allocation. The mm_count reference stays beside the file, so an HMM
+/// worker can take mm_users under UVM without looking up a descriptor.
+/// No instance of this type crosses the kernel boundary.
+#[repr(C)]
+struct FileState {
+    file: MaybeUninit<crate::uvm_node::UvmFile>,
+    mm: Option<ARef<Mm>>,
+}
+
+impl FileState {
+    /// # Safety
+    /// The owner must be an active VA file allocated by open. UVM protects
+    /// the association until mmget_not_zero acquires an independent reference.
+    unsafe fn user(owner: *mut crate::uvm_node::UvmFile) -> Option<ARef<MmWithUser>> {
+        // SAFETY: file is the first field. Borrow only the adjacent mm slot.
+        unsafe { (*owner.cast::<Self>()).mm.as_deref().and_then(Mm::mmget_not_zero) }
+    }
+}
+
 // The UVM lock serializes changes to the association. A bound mm file
 // keeps its VA file alive until shutdown, even if the original fd closes.
 struct Handle {
@@ -263,13 +283,12 @@ struct Handle {
     state: Buffer,
     // Immutable after open. Usercopy must use the same ABI as dispatch.
     r615: bool,
-    mm: Option<ARef<Mm>>,
     bound: Option<(ARef<MmWithUser>, FileRef)>,
 }
 
 unsafe extern "C" fn open(_: *mut bindings::inode, file: *mut bindings::file) -> c_int {
-    use crate::uvm_node::{latch_file_version, prepare_file, UvmFile};
-    let (size, align) = (size_of::<UvmFile>(), core::mem::align_of::<UvmFile>());
+    use crate::uvm_node::{latch_file_version, prepare_file};
+    let (size, align) = (size_of::<FileState>(), core::mem::align_of::<FileState>());
     if align > bindings::ARCH_KMALLOC_MINALIGN || size > 4 * 1024 * 1024 {
         return -(bindings::EINVAL as i32);
     }
@@ -280,7 +299,6 @@ unsafe extern "C" fn open(_: *mut bindings::inode, file: *mut bindings::file) ->
         mapping: Opaque::uninit(),
         state,
         r615: false,
-        mm: None,
         bound: None,
         prot: Opaque::uninit(),
     }, GFP_KERNEL_ACCOUNT) else {
@@ -288,7 +306,11 @@ unsafe extern "C" fn open(_: *mut bindings::inode, file: *mut bindings::file) ->
     };
     // SAFETY: The private allocation has the size and alignment checked above.
     unsafe { bindings::__init_rwsem(handle.prot.get(), c"uvm_vma_prot".as_ptr().cast(), static_lock_class!().as_ptr()) };
-    let slot = unsafe { &mut *handle.state.0.cast::<MaybeUninit<UvmFile>>() };
+    let storage = handle.state.0.cast::<FileState>();
+    // SAFETY: initialize in place to avoid copying the large VA file onto
+    // the kernel stack. Release takes the mm out before freeing the buffer.
+    unsafe { ptr::addr_of_mut!((*storage).mm).write(None) };
+    let slot = unsafe { &mut (*storage).file };
     let state = prepare_file(slot);
     let version = crate::rmapi_ioctl_native::rmapi_pins::mapped_version();
     {
@@ -325,9 +347,9 @@ unsafe extern "C" fn release(inode: *mut bindings::inode, file: *mut bindings::f
                 let mm = if let Some((_, target)) = &bound {
                     let va = (*target.0).private_data.cast::<Handle>();
                     crate::uvm_node::file_mm_shutdown((*va).state.0.cast());
-                    (*va).mm.take()
+                    (*(*va).state.0.cast::<FileState>()).mm.take()
                 } else {
-                    handle.mm.take()
+                    (*handle.state.0.cast::<FileState>()).mm.take()
                 };
                 nv_rs_uvm_file_release(handle.state.0.cast());
                 mm
@@ -523,7 +545,7 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
                 mm_user = None;
                 ptr::null_mut()
             } else {
-                mm_user = (*other_handle).mm.as_deref().and_then(Mm::mmget_not_zero);
+                mm_user = FileState::user((*other_handle).state.0.cast());
                 (*other_handle).state.0
             };
             let rc = crate::uvm_node::file_ioctl(
@@ -538,7 +560,7 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
                 true,
             );
             if deferred.is_some() {
-                migration_mm = (*handle).mm.as_deref().and_then(Mm::mmget_not_zero);
+                migration_mm = FileState::user(state);
             }
             if command == MM_INITIALIZE && !was_mm && file_is_mm(state) {
                 if let Some(mm) = mm_user.take() {
@@ -547,9 +569,9 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
                 }
             }
             if command == INITIALIZE && !had_mm && file_mm_enabled(state) {
-                (*handle).mm = kernel::current!().mm().map(|mm| ARef::from(&**mm));
+                (*state.cast::<FileState>()).mm = kernel::current!().mm().map(|mm| ARef::from(&**mm));
                 if crate::uvm_node::needs_pageable_notifier(&*state) {
-                    register_mm = (*handle).mm.as_deref().and_then(Mm::mmget_not_zero);
+                    register_mm = FileState::user(state);
                     if register_mm.is_none() {
                         (*state).refuse_pageable();
                     }
@@ -850,7 +872,7 @@ unsafe extern "C" fn mmap(file: *mut bindings::file, vma: *mut bindings::vm_area
             if let Err(error) = mappings::prepare(vma) { return error; }
             let desc = crate::nv_rs_core::uvm::va_space::Vma {
                 start, end, offset, shared_rw,
-                same_mm: (*handle).mm.as_ref().is_some_and(|mm| {
+                same_mm: (*(*handle).state.0.cast::<FileState>()).mm.as_ref().is_some_and(|mm| {
                     kernel::current!().mm().is_some_and(|task_mm| task_mm.as_raw() == mm.as_raw())
                 }),
             };
