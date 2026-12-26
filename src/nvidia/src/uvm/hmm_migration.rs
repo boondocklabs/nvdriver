@@ -140,6 +140,36 @@ pub trait Invalidate<S> {
     fn flush(&self) -> bool;
 }
 
+/// Protected by the interval lock. Starting removal bars new mappings,
+/// but CPU notifiers must still invalidate while the GPU can issue DMA.
+#[derive(Default)]
+pub struct Drain {
+    closing: bool,
+}
+
+impl Drain {
+    pub fn accepting(&self) -> bool {
+        !self.closing
+    }
+
+    /// Make one attempt while the GPU and its page tables are still live.
+    /// Failure keeps the interval closed and the unconfirmed pages pinned.
+    pub fn begin<S, B>(
+        &mut self,
+        io: &impl Invalidate<S>,
+        pages: &mut [Option<Mapping<S, B>>],
+    ) -> bool {
+        self.closing = true;
+        retire(io, pages)
+    }
+
+    /// Only after the caller has confirmed that hardware DMA stopped.
+    pub fn quiesced<S, B>(&mut self, pages: &mut [Option<Mapping<S, B>>]) {
+        self.closing = true;
+        pages.fill_with(|| None);
+    }
+}
+
 /// Clip an exclusive MMU notifier interval to the pages of one aligned root.
 /// Unaligned endpoints touch both boundary pages.
 pub fn overlap(base: u64, start: u64, end: u64) -> Option<core::ops::Range<usize>> {
@@ -367,6 +397,47 @@ mod tests {
         assert_eq!(*pages[3].as_ref().unwrap().backing(), 8);
         assert!(retire(&dev, &mut pages[..3]));
         assert_eq!(dev.flushes.get(), 3);
+    }
+
+    #[test]
+    fn shutdown_does_not_acknowledge_a_failed_invalidate() {
+        let dev = Device {
+            clear: Cell::new(0),
+            denied: Cell::new(0),
+            flushes: Cell::new(0),
+            timeout: Cell::new(true),
+        };
+        let mut drain = Drain::default();
+        let mut pages = [1, 2].map(|n| Some(Mapping::new(n, n)));
+        assert!(drain.accepting());
+        assert!(!drain.begin(&dev, &mut pages));
+        assert!(!drain.accepting());
+        assert!(!retire(&dev, &mut pages[..1]));
+        assert!(pages.iter().all(Option::is_some));
+        dev.timeout.set(false);
+        assert!(retire(&dev, &mut pages[..1]));
+        assert!(pages[0].is_none() && pages[1].is_some());
+        assert!(drain.begin(&dev, &mut pages));
+        assert!(pages.iter().all(Option::is_none));
+        assert_eq!(dev.flushes.get(), 4);
+    }
+
+    #[test]
+    fn confirmed_dma_stop_drains_without_touching_an_offline_gpu() {
+        let dev = Device {
+            clear: Cell::new(0),
+            denied: Cell::new(1),
+            flushes: Cell::new(0),
+            timeout: Cell::new(true),
+        };
+        let mut drain = Drain::default();
+        let mut pages = [Some(Mapping::new(1, 1))];
+        drain.quiesced(&mut pages);
+        assert!(!drain.accepting());
+        assert!(retire(&dev, &mut pages));
+        assert!(drain.begin(&dev, &mut pages));
+        assert!(pages[0].is_none());
+        assert_eq!((dev.clear.get(), dev.flushes.get()), (0, 0));
     }
 
     struct Move<'a>(&'a Cell<&'static str>, bool);

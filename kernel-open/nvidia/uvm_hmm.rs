@@ -4,17 +4,13 @@
 use super::{bindings as b, KBox, MmWithUser, Opaque, RmapiGuard, GFP_KERNEL_ACCOUNT};
 use crate::nv_rs_core::uvm::hmm_migration::{self as hm, Mapping, PAGE, ROOT};
 use crate::{ga10x_mem::HostMmu, uvm_node::HmmLeaf};
-use core::{
-    cell::UnsafeCell,
-    ffi::c_void,
-    ptr,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use core::{cell::UnsafeCell, ffi::c_void, ptr, sync::atomic::Ordering};
 use kernel::{alloc::KVVec, static_lock_class};
 
 struct State<B> {
     pages: KVVec<Option<Mapping<HmmLeaf, B>>>,
     invalidating: usize,
+    drain: hm::Drain,
 }
 
 // First field is Linux's stable callback address. Opaque permits Linux to
@@ -28,7 +24,6 @@ struct Block<B> {
     end: u64,
     owner: *mut c_void,
     mmu: HostMmu,
-    ending: AtomicBool,
 }
 
 impl<B: Send> Block<B> {
@@ -99,9 +94,7 @@ impl<B: Send> Block<B> {
         let Some(indices) = affected else { return true };
         loop {
             let done = block.locked(|state| {
-                if block.ending.load(Ordering::Acquire)
-                    || hm::retire(&block.mmu, &mut state.pages[indices.clone()])
-                {
+                if hm::retire(&block.mmu, &mut state.pages[indices.clone()]) {
                     state.invalidating -= 1;
                     true
                 } else {
@@ -155,12 +148,12 @@ impl<B: Send> Interval<B> {
                 state: UnsafeCell::new(State {
                     pages,
                     invalidating: 0,
+                    drain: hm::Drain::default(),
                 }),
                 start,
                 end,
                 owner,
                 mmu,
-                ending: AtomicBool::new(false),
             },
             GFP_KERNEL_ACCOUNT,
         )
@@ -220,7 +213,7 @@ impl<B: Send> Interval<B> {
                 || address >= block.end
                 || address & (PAGE - 1) != 0
                 || state.invalidating != 0
-                || block.ending.load(Ordering::Acquire)
+                || !state.drain.accepting()
                 || unsafe { ptr::read_volatile(&raw const (*block.notifier.get()).invalidate_seq) }
                     != seq
             {
@@ -246,24 +239,21 @@ impl<B: Send> Interval<B> {
             return true;
         }
         let i = ((address % ROOT) / PAGE) as usize;
-        block.locked(|s| {
-            !block.ending.load(Ordering::Acquire)
-                && s.invalidating == 0
-                && hm::retire(&block.mmu, &mut s.pages[i..=i])
-        })
+        block.locked(|s| s.invalidating == 0 && hm::retire(&block.mmu, &mut s.pages[i..=i]))
     }
 
-    pub(super) fn ending(&self) {
+    /// Call before withdrawing the GPU's invalidate path. On failure
+    /// retain the interval and retry without holding RM or UVM.
+    #[must_use]
+    pub(super) fn try_end(&self) -> bool {
         self.block
-            .locked(|_| self.block.ending.store(true, Ordering::Release));
+            .locked(|s| s.drain.begin(&self.block.mmu, &mut s.pages))
     }
 
     /// # Safety
     /// Only after hardware confirms the GPU can no longer issue DMA.
     pub(super) unsafe fn quiesced(&self) {
-        self.ending();
-        self.block
-            .locked(|s| s.pages.iter_mut().for_each(|entry| *entry = None));
+        self.block.locked(|s| s.drain.quiesced(&mut s.pages));
     }
 }
 
@@ -272,28 +262,13 @@ impl<B: Send> Drop for Interval<B> {
         let block = &self.block;
         // Stop publication and drain GPU translations before removing the
         // notifier. Never recycle a page of a GPU without a confirmed stop.
-        while !block.locked(|s| {
-            if block.ending.load(Ordering::Acquire) {
-                return true;
-            }
-            if !hm::retire(&block.mmu, &mut s.pages) {
-                return false;
-            }
-            block.ending.store(true, Ordering::Release);
-            true
-        }) {
+        while !self.try_end() {
             // SAFETY: Subscription removal is a sleepable operation with no driver locks.
             unsafe { b::msleep(1) };
         }
         // SAFETY: Removal waits for in-flight callbacks. No driver lock held.
         unsafe { b::mmu_interval_notifier_remove(block.notifier.get()) };
-        block.locked(|s| {
-            for entry in s.pages.iter_mut() {
-                if let Some(held) = entry.take() {
-                    core::mem::forget(held)
-                }
-            }
-        });
+        // SAFETY: the subscription has drained, and try_end released every page.
         unsafe { b::mutex_destroy(block.lock.get()) };
     }
 }
