@@ -13,6 +13,33 @@ core and Linux-facing layer on this one compiler version.
 
 ## Upstream integration
 
+### GV100 control and pageable memory
+
+The integration through upstream `8293cef0` is partial. GV100 uses Rust
+runtime hooks for fan startup, clock event reasons, HBM temperature and
+power capping. The worker can switch between 200 ms and 50 ms polling.
+The board's fan policy is enabled by default. The optional power balance
+setup remains off. The offline PMU tests use simulated replies.
+
+The R620 fault worker resolves a system page with RM and UVM unlocked.
+It pins the originating mm and rechecks the fault ticket and active tree
+under both locks before publication. Each tree retains its own Linux
+interval subscriptions independently of the reusable fault queue. The
+notifier clears affected GPU entries and waits for a confirmed invalidate
+before releasing DMA mappings. Window loss blocks further register access.
+Tree retirement transfers the subscriptions to a worker that removes
+notifiers outside the driver locks.
+
+Device-private destinations carry a reserved slot from a 2 MiB RM root.
+Linux returns the slot through the folio callback. The allocator checks
+GPU instance identity before freeing a root, including after PCI hotplug.
+
+Pageable fault handling remains disabled in `HMM_SUPPORT`. The driver
+still uses the cancel-only R620 service mode. GPU-directed pageable
+migration currently populates CPU pages. Enabling device-private residency
+requires connecting the pagemap to GPU startup and eviction, tracking
+aliases across GPU trees, and testing fault replay and recovery on hardware.
+
 The merge from upstream `c777e5cc` adds the Blackwell core updates, EDID
 parsing and validation, NVKMS state tables, and 44 Stage 2 Rust FFI exports.
 Standalone NVKMS commands 40 through 42 and DRM grant/revoke now share the

@@ -651,35 +651,63 @@ pub(super) mod device {
     }
 
     pub(crate) struct Allocation {
-        gpu: u32,
-        pages: hm::Root,
+        gpu: rmapi_node::HmmGpu,
+        pages: kernel::sync::Arc<hm::Root>,
+    }
+
+    /// The sole right to use one PFN. On failure this stays local. On
+    /// success it travels with the Linux page until folio_free.
+    pub(crate) struct Slot {
+        gpu: rmapi_node::HmmGpu,
+        offset: u64,
+        root: kernel::sync::Arc<hm::Root>,
+    }
+
+    impl Slot {
+        pub(crate) fn offset(&self) -> u64 {
+            self.offset
+        }
+    }
+
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            let _ = self.root.release(self.offset);
+        }
     }
     impl Allocation {
         pub(crate) fn new(gpu: u32, _lock: &RmapiGuard) -> Result<Self, i32> {
             // SAFETY: Guard protects the RM allocator and live GPU record.
             let bytes = unsafe { rmapi_node::hmm_vram_bytes(gpu) };
-            let (offset, handle) = unsafe { rmapi_node::hmm_vram_root_alloc(gpu) }?;
+            let (offset, gpu, handle) = unsafe { rmapi_node::hmm_vram_root_alloc(gpu) }?;
             let Some(pages) = hm::Root::new(offset, handle, bytes) else {
                 unsafe { rmapi_node::hmm_vram_root_free(gpu, handle) };
                 return Err(-(b::EINVAL as i32));
             };
+            let Ok(pages) = kernel::sync::Arc::new(pages, GFP_KERNEL_ACCOUNT) else {
+                // SAFETY: no slot was issued and RM remains locked.
+                unsafe { rmapi_node::hmm_vram_root_free(gpu, handle) };
+                return Err(-(b::ENOMEM as i32));
+            };
             Ok(Self { gpu, pages })
         }
 
-        pub(crate) fn reserve(&mut self) -> Option<u64> {
-            self.pages.reserve()
+        pub(crate) fn instance(&self) -> rmapi_node::HmmGpu {
+            self.gpu
         }
 
-        pub(crate) fn release(&mut self, offset: u64) -> bool {
-            self.pages.release(offset)
+        pub(crate) fn reserve(&mut self) -> Option<Slot> {
+            Some(Slot {
+                gpu: self.gpu,
+                offset: self.pages.reserve()?,
+                root: self.pages.clone(),
+            })
         }
 
         pub(crate) fn try_free(self, _lock: &RmapiGuard) -> Result<(), Self> {
             let gpu = self.gpu;
-            let handle = self
-                .pages
-                .into_free_handle()
-                .map_err(|pages| Self { gpu, pages })?;
+            let Some(handle) = self.pages.free_handle() else {
+                return Err(self);
+            };
             // SAFETY: No page in the root remains in use and RM is locked.
             unsafe { rmapi_node::hmm_vram_root_free(gpu, handle) };
             Ok(())
@@ -979,8 +1007,8 @@ pub(super) mod device {
             }
         }
 
-        /// A binding holds its VRAM slot, the PCI lease and all alias-tracking
-        /// state. Drop returns the slot, and must be safe in folio_free context.
+        /// A binding holds the PCI lease and all alias-tracking
+        /// state. Drop must be safe in folio_free context.
         ///
         /// # Safety
         /// The PCI identity and DMA device must remain valid for the binding's
@@ -993,8 +1021,8 @@ pub(super) mod device {
 
         struct Ticket<T> {
             gpu: u32,
-            offset: u64,
             binding: T,
+            slot: Slot,
         }
 
         /// Process context only. Drop waits for page references, so first drain
@@ -1003,7 +1031,7 @@ pub(super) mod device {
             raw: KBox<Opaque<b::dev_pagemap>>,
             _region: Region,
             range: hm::DeviceRange,
-            gpu: u32,
+            gpu: rmapi_node::HmmGpu,
             _binding: core::marker::PhantomData<T>,
         }
 
@@ -1023,7 +1051,7 @@ pub(super) mod device {
                 ..unsafe { core::mem::zeroed() }
             };
 
-            pub(crate) fn register(gpu: u32, bytes: u64) -> Result<Self, i32> {
+            pub(crate) fn register(gpu: rmapi_node::HmmGpu, bytes: u64) -> Result<Self, i32> {
                 if bytes == 0
                     || !bytes.is_multiple_of(PAGE)
                     || kernel::page::PAGE_SIZE != PAGE as usize
@@ -1070,14 +1098,17 @@ pub(super) mod device {
             }
 
             /// # Safety
-            /// binding owns this exact unused offset on this GPU. Hand the
+            /// The binding pins the same live GPU generation as the slot. Hand the
             /// returned locked reference to migrate_vma or cancel it once.
             pub(crate) unsafe fn destination(
                 &self,
-                offset: u64,
+                slot: Slot,
                 binding: T,
             ) -> Result<*mut b::page, i32> {
-                let frame = self.range.pfn(offset).ok_or(-(b::EINVAL as i32))?;
+                if slot.gpu != self.gpu {
+                    return Err(-(b::EINVAL as i32));
+                }
+                let frame = self.range.pfn(slot.offset()).ok_or(-(b::EINVAL as i32))?;
                 let page = crate::uvm_page_native::page_layout::descriptor(frame as usize)
                     .ok_or(-(b::EINVAL as i32))?;
                 if pfn(page) as u64 != frame
@@ -1088,9 +1119,9 @@ pub(super) mod device {
                 }
                 let ticket = KBox::new(
                     Ticket {
-                        gpu: self.gpu,
-                        offset,
+                        gpu: self.gpu.id,
                         binding,
+                        slot,
                     },
                     GFP_KERNEL_ACCOUNT,
                 )
@@ -1163,7 +1194,7 @@ pub(super) mod device {
                                 dev: ticket.binding.device(),
                                 source: page,
                                 destination,
-                                vram: ticket.offset,
+                                vram: ticket.slot.offset(),
                             })
                         };
                         // SAFETY: Linux keeps this fault page pinned. prepare checks

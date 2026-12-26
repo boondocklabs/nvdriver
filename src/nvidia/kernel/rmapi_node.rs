@@ -10212,15 +10212,24 @@ static HMM_VRAM_NEXT_HANDLE: AtomicU32 = AtomicU32::new(1);
 #[cfg(not(nv_rs_edu_guest))]
 const HMM_VRAM_ROOT_BYTES: u64 = 2 << 20;
 
+/// A PCI address can name a replacement GPU after hot unplug. A VRAM
+/// handle is valid only in the RM instance which allocated it.
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HmmGpu {
+    pub(crate) id: u32,
+    generation: u32,
+}
+
 /// One 2 MiB root of video memory for HMM device pages on `gpu_id`, anywhere in the GPU's client heap: its offset
-/// and the handle [`hmm_vram_root_free`] takes, or a negative errno (`-ENODEV` without an RM API node or GPU,
+/// and the GPU instance and handle [`hmm_vram_root_free`] takes, or a negative errno (`-ENODEV` without an RM API node or GPU,
 /// `-ENOMEM` when the heap has no room).
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock`.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(crate) unsafe fn hmm_vram_root_alloc(gpu_id: u32) -> Result<(u64, u32), i32> {
+pub(crate) unsafe fn hmm_vram_root_alloc(gpu_id: u32) -> Result<(u64, HmmGpu, u32), i32> {
     unsafe {
         let Some(node) = live_rmapi_node_mut() else {
             return Err(-19); // -ENODEV
@@ -10236,7 +10245,7 @@ pub(crate) unsafe fn hmm_vram_root_alloc(gpu_id: u32) -> Result<(u64, u32), i32>
             base: heap_base,
             last: client_last,
         };
-        let (granted, handle, _) = kernel_vram_alloc(
+        let (granted, handle, generation) = kernel_vram_alloc(
             node,
             gpu_id,
             HMM_VRAM_CLIENT,
@@ -10248,7 +10257,7 @@ pub(crate) unsafe fn hmm_vram_root_alloc(gpu_id: u32) -> Result<(u64, u32), i32>
             is_turing_plus,
             page_geom,
         )?;
-        Ok((granted.offset, handle))
+        Ok((granted.offset, HmmGpu { id: gpu_id, generation }, handle))
     }
 }
 
@@ -10274,7 +10283,7 @@ pub(crate) unsafe fn hmm_vram_bytes(gpu_id: u32) -> u64 {
 /// Caller holds `nv_rs_rmapi_lock`.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(crate) unsafe fn hmm_vram_root_free(gpu_id: u32, handle: u32) {
+pub(crate) unsafe fn hmm_vram_root_free(gpu: HmmGpu, handle: u32) {
     unsafe {
         let Some(node) = live_rmapi_node_mut() else {
             return;
@@ -10282,9 +10291,9 @@ pub(crate) unsafe fn hmm_vram_root_free(gpu_id: u32, handle: u32) {
         let Some(obj) = node.classes.memory.find(HMM_VRAM_CLIENT, handle) else {
             return;
         };
-        if obj.gpu == gpu_id {
+        if obj.gpu == gpu.id && node.gpus.instance_gen(gpu.id) == Some(gpu.generation) {
             let backing = obj.backing;
-            kernel_vram_free(node, HMM_VRAM_CLIENT, handle, gpu_id, backing);
+            kernel_vram_free(node, HMM_VRAM_CLIENT, handle, gpu.id, backing);
         }
     }
 }

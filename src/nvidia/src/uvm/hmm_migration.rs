@@ -2,6 +2,8 @@
 //! the GPU can use a cached translation until the system-scope invalidate ends.
 #![forbid(unsafe_code)]
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 pub const PAGE: u64 = 4096;
 pub const ROOT: u64 = 2 << 20;
 pub const PAGES: usize = (ROOT / PAGE) as usize;
@@ -60,13 +62,12 @@ pub fn cpu_fault(
     }
 }
 
-/// One 2 MiB RM allocation. The allocator lock protects both the bitmap and
-/// the root's membership in the GPU's list. A destination is reserved before
-/// submission and returned by page_free or by an unsubmitted rollback.
+/// One 2 MiB RM allocation. Only its owner can reserve slots or retire
+/// the handle. Linux can return a slot from folio_free without taking RM.
 pub struct Root {
     base: u64,
     handle: u32,
-    used: [u64; PAGES / 64],
+    used: [AtomicU64; PAGES / 64],
 }
 
 impl Root {
@@ -77,22 +78,25 @@ impl Root {
         Some(Self {
             base,
             handle,
-            used: [0; PAGES / 64],
+            used: [const { AtomicU64::new(0) }; PAGES / 64],
         })
     }
 
-    pub fn reserve(&mut self) -> Option<u64> {
-        let (i, word) = self
-            .used
-            .iter_mut()
-            .enumerate()
-            .find(|(_, word)| **word != u64::MAX)?;
-        let bit = word.trailing_ones();
-        *word |= 1 << bit;
-        Some(self.base + (64 * i as u64 + u64::from(bit)) * PAGE)
+    pub fn reserve(&self) -> Option<u64> {
+        for (i, word) in self.used.iter().enumerate() {
+            // Pair reuse with the previous owner's final release. Another
+            // page in the same word can be returned during this operation.
+            if let Ok(old) = word.try_update(Ordering::Acquire, Ordering::Relaxed, |old| {
+                (old != u64::MAX).then(|| old | (old + 1))
+            }) {
+                let page = 64 * i as u64 + u64::from(old.trailing_ones());
+                return Some(self.base + page * PAGE);
+            }
+        }
+        None
     }
 
-    pub fn release(&mut self, offset: u64) -> bool {
+    pub fn release(&self, offset: u64) -> bool {
         let Some(delta) = offset.checked_sub(self.base) else {
             return false;
         };
@@ -101,18 +105,16 @@ impl Root {
         }
         let i = (delta / PAGE) as usize;
         let bit = 1 << (i % 64);
-        let word = &mut self.used[i / 64];
-        let allocated = *word & bit != 0;
-        *word &= !bit;
-        allocated
+        self.used[i / 64].fetch_and(!bit, Ordering::Release) & bit != 0
     }
 
-    pub fn into_free_handle(self) -> Result<u32, Self> {
-        if self.used.iter().all(|&w| w == 0) {
-            Ok(self.handle)
-        } else {
-            Err(self)
-        }
+    /// The allocator owner excludes new reservations throughout this
+    /// check and removal. Concurrent returns only clear bits.
+    pub fn free_handle(&self) -> Option<u32> {
+        self.used
+            .iter()
+            .all(|w| w.load(Ordering::Acquire) == 0)
+            .then_some(self.handle)
     }
 }
 
@@ -346,7 +348,7 @@ mod tests {
     fn root_rejects_unaligned_or_busy_releases() {
         assert!(Root::new(1, 7, 2 * ROOT).is_none());
         assert!(Root::new(ROOT, 7, 2 * ROOT - 1).is_none());
-        let mut root = Root::new(ROOT, 7, 2 * ROOT).unwrap();
+        let root = Root::new(ROOT, 7, 2 * ROOT).unwrap();
         for i in 0..PAGES {
             assert_eq!(root.reserve(), Some(ROOT + i as u64 * PAGE));
         }
@@ -357,11 +359,35 @@ mod tests {
         assert!(root.release(ROOT + 65 * PAGE));
         assert!(!root.release(ROOT + 65 * PAGE));
         assert_eq!(root.reserve(), Some(ROOT + 65 * PAGE));
-        let mut root = root.into_free_handle().err().unwrap();
+        assert_eq!(root.free_handle(), None);
         for i in 0..PAGES {
             assert!(root.release(ROOT + i as u64 * PAGE))
         }
-        assert_eq!(root.into_free_handle().ok(), Some(7));
+        assert_eq!(root.free_handle(), Some(7));
+    }
+
+    #[test]
+    fn concurrent_folio_returns_do_not_lose_slots() {
+        extern crate std;
+        let root = Root::new(0, 42, ROOT).unwrap();
+        for _ in 0..PAGES {
+            root.reserve().unwrap();
+        }
+        std::thread::scope(|scope| {
+            for lane in 0..4 {
+                let root = &root;
+                scope.spawn(move || {
+                    for i in (lane..PAGES).step_by(4) {
+                        assert!(root.release(i as u64 * PAGE));
+                    }
+                });
+            }
+        });
+        assert_eq!(root.free_handle(), Some(42));
+        for i in 0..PAGES {
+            assert_eq!(root.reserve(), Some(i as u64 * PAGE));
+        }
+        assert_eq!(root.reserve(), None);
     }
 
     #[test]
