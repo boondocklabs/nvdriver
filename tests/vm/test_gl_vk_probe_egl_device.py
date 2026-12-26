@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""--egl-device search of tools/ioctl_capture/desktop_gl_vk_probe.c against stub libEGL/libGLESv2 (no GPU, no device node).
+"""--egl-device search of tools/ioctl_capture/desktop_gl_vk_probe.rs against stub libEGL/libGLESv2 (no GPU, no device node).
 
 STUB_DEVICES lists the renderer of each EGL device, STUB_BAD the 1-based devices that read back wrong pixels."""
 import os
 import subprocess
 import tempfile
+
+if __package__:
+    from .cc_helper import cc_cmd
+else:
+    from cc_helper import cc_cmd
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -80,17 +85,18 @@ def main():
         for name, src in (("egl.c", EGL), ("gles.c", GLES), ("gbm.c", GBM)):
             with open(os.path.join(d, name), "w") as f:
                 f.write(src)
-        subprocess.run(["gcc", "-shared", "-fPIC", "-o", os.path.join(d, "libEGL.so.1"), os.path.join(d, "egl.c")], check=True)
-        subprocess.run(["gcc", "-shared", "-fPIC", "-o", os.path.join(d, "libGLESv2.so.2"), os.path.join(d, "gles.c"),
+        cc = cc_cmd()
+        subprocess.run([*cc, "-shared", "-fPIC", "-o", os.path.join(d, "libEGL.so.1"), os.path.join(d, "egl.c")], check=True)
+        subprocess.run([*cc, "-shared", "-fPIC", "-o", os.path.join(d, "libGLESv2.so.2"), os.path.join(d, "gles.c"),
                         os.path.join(d, "libEGL.so.1"), "-Xlinker", "-rpath", "-Xlinker", d], check=True)
-        subprocess.run(["gcc", "-shared", "-fPIC", "-o", os.path.join(d, "libgbm.so.1"), os.path.join(d, "gbm.c")], check=True)
+        subprocess.run([*cc, "-shared", "-fPIC", "-o", os.path.join(d, "libgbm.so.1"), os.path.join(d, "gbm.c")], check=True)
         exe = os.path.join(d, "probe")
-        subprocess.run(["gcc", "-O0", "-Wall", "-Wextra", "-Werror", "-o", exe,
-                        os.path.join(ROOT, "tools/ioctl_capture/desktop_gl_vk_probe.c"), "-ldl"], check=True)
+        subprocess.run([os.environ.get("RUSTC", "rustc"), "--edition=2024", "-Dwarnings", "-o", exe,
+                        os.path.join(ROOT, "tools/ioctl_capture/desktop_gl_vk_probe.rs")], check=True)
 
         def run(devices, bad, *args):
-            env = {"PATH": os.environ["PATH"], "LD_LIBRARY_PATH": d, "STUB_DEVICES": devices, "STUB_BAD": bad}
-            cp = subprocess.run([exe, "--egl-device", *args], capture_output=True, text=True, timeout=10, env=env)
+            env = {"PATH": os.environ["PATH"], "LD_LIBRARY_PATH": d, "DYLD_LIBRARY_PATH": d, "STUB_DEVICES": devices, "STUB_BAD": bad}
+            cp = subprocess.run([exe, "--egl-device", *args], capture_output=True, text=True, timeout=10, env=env, cwd=d)
             line = [x for x in cp.stdout.splitlines() if x.startswith("gles_result=")]
             return cp.returncode, (line[0] if line else "")
 
@@ -98,8 +104,8 @@ def main():
         node = os.path.join(d, "node"); open(node, "w").close()
 
         def gbm(**extra):
-            env = {"PATH": os.environ["PATH"], "LD_LIBRARY_PATH": d, "STUB_DEVICES": "NVIDIA A", "STUB_BAD": "", **extra}
-            cp = subprocess.run([exe, node, "--expect-renderer", "NVIDIA"], capture_output=True, text=True, timeout=10, env=env)
+            env = {"PATH": os.environ["PATH"], "LD_LIBRARY_PATH": d, "DYLD_LIBRARY_PATH": d, "STUB_DEVICES": "NVIDIA A", "STUB_BAD": "", **extra}
+            cp = subprocess.run([exe, node, "--expect-renderer", "NVIDIA"], capture_output=True, text=True, timeout=10, env=env, cwd=d)
             return cp.returncode, [x for x in cp.stdout.splitlines() if x.startswith("gles_result=")]
 
         must(gbm() == (0, ["gles_result=PASS renderer=NVIDIA A"]), f"gbm healthy: {gbm()}")
@@ -107,6 +113,8 @@ def main():
         must(gbm(STUB_FD_FAIL="1") == (10, ["gles_result=FAIL renderer=NVIDIA A"]), f"gbm fd fail: {gbm(STUB_FD_FAIL='1')}")
         # sanity: a healthy expected device passes
         must(run("NVIDIA A", "", "--expect-renderer", "NVIDIA") == (0, "gles_result=PASS renderer=NVIDIA A"), "healthy")
+        must(run("", "") == (1, "gles_result=FAIL renderer=none"), "no devices")
+        must(run(",".join(["A"] * 257), "") == (1, "gles_result=FAIL renderer=none"), "incomplete search")
         # F1 (a): two matching devices, the first reads back wrong pixels: final, later device cannot turn it into PASS
         r = run("NVIDIA A,NVIDIA B", "1", "--expect-renderer", "NVIDIA")
         must(r == (7, "gles_result=FAIL renderer=NVIDIA A"), f"two matching, first bad: {r}")

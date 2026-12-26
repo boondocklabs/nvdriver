@@ -49,7 +49,7 @@ unsafe extern "C" {
         address: *mut u64,
     ) -> u32;
     fn nv_rs_rmapi_os_match_offset(token: u64, address: u64, page_index: *mut u64) -> u32;
-    #[cfg(not(nv_rs_unified))]
+    #[cfg(not(any(nv_rs_unified, nv_rs_edu_guest)))]
     #[link_name = "nv_rs_rmapi_os_add_context"]
     fn standalone_add_context(descriptor: i32, protection: u32, token: u64, page: u64, caching: u32) -> u32;
     fn nv_rs_rmapi_os_map_register(
@@ -181,13 +181,13 @@ unsafe extern "C" {
     ) -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
-    #[cfg(not(nv_rs_unified))]
+    #[cfg(not(any(nv_rs_unified, nv_rs_edu_guest)))]
     #[link_name = "nv_rs_rmapi_os_ns_pid"]
     fn standalone_ns_pid(pid: u32) -> u32;
-    #[cfg(not(nv_rs_unified))]
+    #[cfg(not(any(nv_rs_unified, nv_rs_edu_guest)))]
     #[link_name = "nv_rs_rmapi_os_acquire_cap"]
     fn standalone_acquire_cap(expected_minor: u32, fd: i32, token_out: *mut u64) -> u32;
-    #[cfg(not(nv_rs_unified))]
+    #[cfg(not(any(nv_rs_unified, nv_rs_edu_guest)))]
     #[link_name = "nv_rs_rmapi_os_release_cap"]
     fn standalone_release_cap(token: u64);
     fn nv_rs_rmapi_os_pages_uc(pages: *mut c_void, count: u64) -> bool;
@@ -539,20 +539,45 @@ fn map_video_user_hybrid(
         .map(|(address, cookie)| (address, cookie, 0))
 }
 
+// The EDU VM links its Linux adapter as a separate Rust crate.
+#[cfg(nv_rs_edu_guest)]
+unsafe extern "Rust" {
+    fn edu_caller_ns_pid(pid: u32) -> u32;
+    fn edu_in_init_pid_namespace() -> bool;
+    fn edu_acquire_capability(minor: u32, fd: i32) -> Result<u64, u32>;
+    fn edu_release_capability(token: u64);
+    #[link_name = "nv_rs_rmapi_os_alloc_gtt"]
+    fn edu_os_alloc_gtt(gpu_id: u32, count: u64) -> Result<u64, u32>;
+    #[link_name = "nv_rs_rmapi_gtt_coherent"]
+    fn edu_gtt_coherent(gpu_id: u32, token: u64) -> bool;
+    #[link_name = "nv_rs_rmapi_os_add_context_edu"]
+    fn edu_os_add_context(
+        descriptor: i32, protection: u32, token: u64, page: u64, caching: u32, size: u64,
+    ) -> u32;
+}
+
 impl OsMemory for KernelOs {
     fn gp104_ce_config(&mut self, gpu: u32) -> Option<u32> {
         let mut value = 0;
         unsafe { nv_rs_rmapi_gp104_ce_config(gpu, &mut value) }.then_some(value)
     }
 
-    #[cfg(nv_rs_unified)]
+    #[cfg(any(nv_rs_unified, nv_rs_edu_guest))]
     fn gtt_coherent(&self, gpu: u32, pages: OsToken) -> bool {
-        crate::rmapi_ioctl_native::rmapi_host_dma::gtt_coherent(gpu, pages)
+        #[cfg(nv_rs_unified)]
+        return crate::rmapi_ioctl_native::rmapi_host_dma::gtt_coherent(gpu, pages);
+        // SAFETY: the EDU adapter checks both scalar IDs against the live registry.
+        #[cfg(nv_rs_edu_guest)]
+        unsafe { edu_gtt_coherent(gpu, pages) }
     }
 
-    #[cfg(nv_rs_unified)]
+    #[cfg(any(nv_rs_unified, nv_rs_edu_guest))]
     fn alloc_gtt_pages(&mut self, gpu: u32, count: u64) -> Result<OsToken, NvStatus> {
-        crate::rmapi_ioctl_native::rmapi_pages::alloc_gtt(gpu, count).map_err(NvStatus)
+        #[cfg(nv_rs_unified)]
+        return crate::rmapi_ioctl_native::rmapi_pages::alloc_gtt(gpu, count).map_err(NvStatus);
+        // SAFETY: the EDU adapter validates the count and returns an owned token.
+        #[cfg(nv_rs_edu_guest)]
+        unsafe { edu_os_alloc_gtt(gpu, count).map_err(NvStatus) }
     }
 
     /// One zeroed kernel page per 4 KiB page. Big and huge granules and contiguous runs of
@@ -658,7 +683,15 @@ impl OsMemory for KernelOs {
     fn add_context(&mut self, context: &MappingContext) -> NvStatus {
         #[cfg(nv_rs_unified)]
         return crate::rmapi_ioctl_native::rmapi_system_view::add_context(context);
-        #[cfg(not(nv_rs_unified))]
+        #[cfg(nv_rs_edu_guest)]
+        return NvStatus(unsafe {
+            // SAFETY: the EDU adapter checks the descriptor and allocation under the node lock.
+            edu_os_add_context(
+                context.descriptor, context.protection, context.pages, context.page_index,
+                context.caching, context.area_size,
+            )
+        });
+        #[cfg(not(any(nv_rs_unified, nv_rs_edu_guest)))]
         NvStatus(unsafe {
             standalone_add_context(context.descriptor, context.protection, context.pages,
                 context.page_index, context.caching)
@@ -726,7 +759,9 @@ impl OsMemory for KernelOs {
         // SAFETY: plain value; the C helper looks the pid up under RCU.
         #[cfg(nv_rs_unified)]
         { crate::rmapi_task_native::namespace_pid(pid) }
-        #[cfg(not(nv_rs_unified))]
+        #[cfg(nv_rs_edu_guest)]
+        unsafe { edu_caller_ns_pid(pid) }
+        #[cfg(not(any(nv_rs_unified, nv_rs_edu_guest)))]
         unsafe { standalone_ns_pid(pid) }
     }
     fn caller_in_init_pid_ns(&self) -> bool {
@@ -734,7 +769,9 @@ impl OsMemory for KernelOs {
         { crate::rmapi_task_native::in_init_pid_namespace() }
         #[cfg(all(test, not(nv_rs_unified)))]
         { !crate::gsp_route::OUTSIDE_INIT_NS.get() }
-        #[cfg(not(any(test, nv_rs_unified)))]
+        #[cfg(nv_rs_edu_guest)]
+        unsafe { edu_in_init_pid_namespace() }
+        #[cfg(not(any(test, nv_rs_unified, nv_rs_edu_guest)))]
         { true }
     }
     fn acquire_cap(&mut self, minor: u32, fd: i32) -> Result<u64, NvStatus> {
@@ -746,7 +783,9 @@ impl OsMemory for KernelOs {
             let _ = (minor, fd);
             Err(status::NOT_SUPPORTED)
         }
-        #[cfg(not(nv_rs_unified))]
+        #[cfg(nv_rs_edu_guest)]
+        unsafe { edu_acquire_capability(minor, fd).map_err(NvStatus) }
+        #[cfg(not(any(nv_rs_unified, nv_rs_edu_guest)))]
         {
             let mut token = 0;
             match unsafe { standalone_acquire_cap(minor, fd, &mut token) } {
@@ -761,7 +800,9 @@ impl OsMemory for KernelOs {
         unsafe { crate::rmapi_proc_native::release_capability(token) };
         #[cfg(all(nv_rs_unified, not(CONFIG_PROC_FS)))]
         let _ = token;
-        #[cfg(not(nv_rs_unified))]
+        #[cfg(nv_rs_edu_guest)]
+        unsafe { edu_release_capability(token) };
+        #[cfg(not(any(nv_rs_unified, nv_rs_edu_guest)))]
         if token != 0 {
             unsafe { standalone_release_cap(token) };
         }
@@ -1917,6 +1958,18 @@ pub(crate) unsafe fn insert_mapping(
     ))
 }
 
+/// # Safety
+/// The EDU ioctl adapter holds the allocation and node locks and passes a retained allocation.
+#[cfg(nv_rs_edu_guest)]
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn nv_rs_file_map_insert_alloc_edu(
+    owner: u64, allocation: usize, page_index: u64, protection: u32, caching: u32, size: u64,
+) -> i32 {
+    insert_file_map(|slots| FileMappingLedger::insert_alloc(
+        slots, owner, allocation, page_index, protection, caching, size,
+    ))
+}
+
 #[cfg(not(nv_rs_unified))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_file_map_insert_alloc(
@@ -2024,6 +2077,12 @@ pub unsafe extern "C" fn nv_rs_gpu_slot_deactivate(minor: u32) -> u32 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_slot_is_live_gen(minor: u32, generation: u32) -> bool {
+    unsafe { slot_live(minor, generation) }
+}
+
+/// # Safety
+/// The caller holds the node lock, serializing generation changes.
+pub(crate) unsafe fn slot_live(minor: u32, generation: u32) -> bool {
     let ledger = unsafe { &*ptr::addr_of!(GPU_SLOTS) };
     ledger.is_live_gen(minor as usize, generation)
 }

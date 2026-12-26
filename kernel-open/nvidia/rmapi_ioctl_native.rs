@@ -50,7 +50,7 @@ mod rmapi_proc_prio;
 pub(crate) mod rmapi_system_view;
 mod page_cache;
 pub(crate) mod kms_pages;
-mod rmapi_trace;
+pub(crate) mod rmapi_trace;
 pub(crate) mod rmapi_userd;
 use ioctl_envelope::Request;
 
@@ -83,6 +83,7 @@ struct OsDescPin {
     status: u32,
     writable: bool,
     taken: bool,
+    created_id: u64,
 }
 
 struct PinnedDescriptor(OsDescPin);
@@ -739,11 +740,67 @@ unsafe fn direct(file: *mut b::file, req: &Request, top: &Buffer<'_>) -> Option<
     }
 }
 
+/// The dispatch lock was released before copyout. Match the recorded object
+/// identity as well as the handle so a concurrent replacement survives.
+#[inline(never)]
+fn rollback_descriptor(top: &Buffer<'_>, created_id: u64) {
+    let lock = NodeLock::uninterruptible();
+    let client = top.word(0);
+    let handle = top.word(0x28);
+    // SAFETY: the lock owns the initialized node and serializes the engine table.
+    // Only a successful NVOS32 import can record a nonzero identity.
+    unsafe {
+        #[cfg(nv_rs_unified)]
+        if let Some(node) = lock.state().cast::<crate::rmapi_node::Node>().as_mut() {
+            crate::rmapi_node::rollback_os_descriptor(node, client, handle, created_id);
+        }
+        #[cfg(nv_rs_rmapi_edu)]
+        {
+            unsafe extern "Rust" {
+                #[link_name = "nv_rs_rmapi_rollback_os_desc"]
+                fn edu_rollback_os_desc(
+                    node: *mut c_void, client: u32, handle: u32, created_id: u64,
+                );
+            }
+            edu_rollback_os_desc(lock.state(), client, handle, created_id);
+        }
+    }
+}
+
+// GUP and the two-page reply pin are cold. Keep their scratch out of the
+// main ioctl frame and release mmap_lock before acquiring the node lock.
+#[inline(never)]
+fn pin_descriptor(
+    req: &Request, top: &Buffer<'_>, desc_reply: &mut Option<rmapi_pins::DescriptorReply>,
+) -> Option<PinnedDescriptor> {
+    // SAFETY: the ioctl owns the copied block. The decoder initializes the
+    // descriptor on success, and its token is released unless RM takes it.
+    unsafe {
+        let mut descriptor = MaybeUninit::uninit();
+        if nv_rs_rmapi_os_desc_request(
+            req.command, top.data, top.len, descriptor.as_mut_ptr(),
+        ) {
+            let mut pin = descriptor.assume_init();
+            pin.status = rmapi_pins::nv_rs_rmapi_os_lock_user_pages(
+                pin.address, pin.pages, pin.writable, &mut pin.token,
+            );
+            pin.status = rmapi_pins::descriptor_status(req.command, pin.status, pin.address, pin.pages);
+            *desc_reply = rmapi_pins::DescriptorReply::admit(
+                req.command, req.pointer, top.len, &mut pin.status,
+            );
+            Some(PinnedDescriptor(pin))
+        } else {
+            None
+        }
+    }
+}
+
 fn transport(
     file: *mut b::file,
     req: &Request,
     top: &Buffer<'_>,
     build_reply: &mut Option<(usize, u32, bool)>,
+    desc_reply: &mut Option<rmapi_pins::DescriptorReply>,
 ) -> Result<i32, i32> {
     unsafe {
         if let Some(result) = direct(file, req, top) {
@@ -768,10 +825,12 @@ fn transport(
         // Like control requests, they must use the ABI negotiated on this file.
         let owner_resolved = req.command == CONTROL || (req.command == ALLOC && length == 368);
         // Never acquire mmap_lock under NodeLock.
+        #[cfg(nv_rs_unified)]
         let hint = (req.command == CONTROL && top.len >= 12 && matches!(top.word(8), 0x101 | 0x13e))
             .then(rmapi_pins::mapped_version);
         let step = if owner_resolved {
             let lock = NodeLock::lock()?;
+            #[cfg(nv_rs_unified)]
             if let Some(version) = hint.filter(|v| !v.bytes().is_empty()) {
                 let node = lock.state().cast::<crate::rmapi_node::Node>().as_mut().ok_or(EINVAL)?;
                 let pid = (*Task::current_raw()).tgid as u32;
@@ -853,18 +912,8 @@ fn transport(
 
         let mut writes: [Write; 3] = mem::zeroed();
         let mut write_count = 0;
-        // Pin under mmap_lock before taking the RM node mutex. Drop the pin if
-        // dispatch is interrupted or the allocation never takes ownership.
-        let mut descriptor = MaybeUninit::uninit();
-        let mut descriptor = if nv_rs_rmapi_os_desc_request(
-            req.command, top.data, top.len, descriptor.as_mut_ptr(),
-        ) {
-            let mut pin = descriptor.assume_init();
-            pin.status = rmapi_pins::nv_rs_rmapi_os_lock_user_pages(
-                pin.address, pin.pages, pin.writable, &mut pin.token,
-            );
-            pin.status = rmapi_pins::descriptor_status(req.command, pin.status, pin.address, pin.pages);
-            Some(PinnedDescriptor(pin))
+        let mut descriptor = if matches!(req.command, 0x27 | 0x4a) {
+            pin_descriptor(req, top, desc_reply)
         } else {
             None
         };
@@ -915,6 +964,9 @@ fn transport(
             }
             scheduling && nv_rs_gpu_nice_has_tracked(lock.state().cast())
         };
+        if let (Some(reply), Some(pin)) = (desc_reply.as_mut(), descriptor.as_ref()) {
+            reply.created_id = pin.0.created_id;
+        }
         if reservation_failed {
             return Err(ENOMEM);
         }
@@ -983,7 +1035,8 @@ unsafe extern "C" fn nv_rs_rmapi_ioctl(file: *mut b::file, command: u32, argumen
             return Ok(status);
         }
         let mut build_reply = None;
-        let status = transport(file, &req, &top, &mut build_reply)?;
+        let mut desc_reply = None;
+        let status = transport(file, &req, &top, &mut build_reply, &mut desc_reply)?;
         // Nested copy faults can replace the RM status. Trace the final
         // reply independently of the optional rate-limited runtime log.
         #[cfg(nv_rs_unified)]
@@ -994,7 +1047,16 @@ unsafe extern "C" fn nv_rs_rmapi_ioctl(file: *mut b::file, command: u32, argumen
         }
         // Stock copies the top-level block back following dispatch even when
         // the operation returns an error. Transport failures skip this copy.
-        let top_copied = top.write(req.pointer);
+        let top_copied = if let Some(reply) = desc_reply {
+            let created_id = reply.created_id;
+            let copied = reply.copy(top.reply());
+            if !copied && created_id != 0 {
+                rollback_descriptor(&top, created_id);
+            }
+            copied
+        } else {
+            top.write(req.pointer)
+        };
         if let Some((reservation, major, copied)) = build_reply {
             let _lock = NodeLock::uninterruptible();
             unsafe {

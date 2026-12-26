@@ -1,152 +1,278 @@
-"""Exercise NVKMS_IOCTL_IDLE_BASE_CHANNEL: stock wire layout, inactive-head skip, 2 s timeout reporting."""
-
+"""Drive NVKMS IDLE_BASE_CHANNEL with simulated MMIO, time and file ownership."""
+import sys
 from pathlib import Path
-import subprocess
-import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset"
-MOCK = r'''
-#include <assert.h>
-#include <errno.h>
-#include <stdbool.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
-typedef uint32_t u32;
-typedef uint8_t u8;
-typedef uint64_t u64;
-typedef long long ktime_t;
-#define __user
-#define __iomem
-#define copy_from_user(d, s, n) (memcpy(d, s, n), 0)
-#define copy_to_user copy_from_user
-#define mutex_lock(l) assert((*(l))++ == 0)
-#define mutex_unlock(l) assert(--(*(l)) == 0)
-#define NV_UDISP_CHANNEL_STRIDE 0x1000U
-#define readl(a) (*(volatile u32 *)(a))
-static u32 *drain; /* channel control block that goes idle while the ioctl sleeps */
-static ktime_t now_us, step_us = 700000;
-static ktime_t ktime_get(void) { return now_us += step_us; } /* each poll "takes" 0.7 s */
-#define ktime_add_us(t, us) ((t) + (us))
-#define ktime_after(a, b) ((a) > (b))
-struct nv_rs_kms_head_state { bool active, hw_active; };
-struct nv_rs_kms_device { void *disp_bar0; bool hw_channels_ready; u32 num_heads; struct nv_rs_kms_head_state heads[4]; bool win_ready[4]; };
-struct nv_rs_kms_device_slot { u32 handle, rm_device_id; };
-struct nv_rs_modeset_file { struct nv_rs_kms_device *dev; bool owner; bool sub_owner; int lock; struct nv_rs_kms_device_slot slot; };
-static int nv_rs_modeset_owner_lock, nv_rs_kms_lock;
-static void usleep_range(int a, int b) { (void)a; (void)b; assert(!nv_rs_kms_lock); if (drain) drain[0] = drain[1]; }
-static bool freed; /* the handle goes away between the owner check and the lookup */
-static struct nv_rs_kms_device_slot *nv_rs_modeset_find_device_locked(struct nv_rs_modeset_file *f, u32 h) { assert(nv_rs_modeset_owner_lock && f->lock); return h == 1 ? &f->slot : NULL; }
-static bool nv_rs_modeset_is_owner_locked(const struct nv_rs_modeset_file *f, const struct nv_rs_kms_device_slot *d) { (void)d; assert(nv_rs_modeset_owner_lock && f->lock); return f->owner; }
-static u8 nv_rs_nvkms_perm_has(u64 file, u32 id, u32 type) { const struct nv_rs_modeset_file *f = (const void *)(uintptr_t)file; assert(nv_rs_modeset_owner_lock && f->lock); return id == 7 && type == 3u && f->sub_owner; }
-struct nv_rs_kms_ioctl_params { uintptr_t address; u32 size; };
-static int closes;
-/* the real one takes both locks */
-static void kms_close_device(struct nv_rs_kms_device *d) { (void)d; assert(!nv_rs_kms_lock && !nv_rs_modeset_owner_lock); closes++; }
-static bool nv_rs_modeset_get_device_info(struct nv_rs_modeset_file *f, u32 h, void *a, void *b, void *c,
-					  struct nv_rs_kms_device **out)
-{
-	(void)a; (void)b; (void)c;
-	if (h != 1 || freed) return false;
-	*out = f->dev;
-	return true;
-}
-static int valid_rc;
-static int nv_rs_nvkms_validate_idle_base_channel(u64 a, u32 size, u32 h) { (void)a; (void)h; (void)size; return valid_rc; }
-'''
-CASES = r'''
-static u32 *ctrl(struct nv_rs_kms_device *d, u32 head) { return (u32 *)((u8 *)d->disp_bar0 + 0x10000U + head * 0x1000U); }
-int main(void) {
-    static u8 bar[0x10000 + 4 * 0x1000];
-    struct nv_rs_kms_device dev = { .disp_bar0 = bar, .hw_channels_ready = true, .num_heads = 4, .win_ready = { true, true, true, true } };
-    struct nv_rs_modeset_file f = { .dev = &dev, .owner = true, .slot = { .handle = 1, .rm_device_id = 7 } };
-    u32 args[9];
-    struct nv_rs_kms_ioctl_params p = { (uintptr_t)args, sizeof(args) };
-    long rc;
-    assert(sizeof(args) == 36);
-#define RUN(h0, m0, m1) (memset(args, 0, sizeof(args)), args[0] = (h0), args[1] = (m0), args[2] = (m1), args[5] = args[6] = args[7] = args[8] = 0xaa, \
-                         rc = nv_rs_modeset_idle_base_channel(&f, &p))
-    /* inactive head with a busy channel: skipped, reported idle */
-    ctrl(&dev, 0)[0] = 0; ctrl(&dev, 0)[1] = 5;
-    now_us = 0; closes = 0;
-    RUN(1, 1, 0); assert(rc == 0 && args[5] == 0 && args[6] == 0 && closes == 1);
-    /* committed head, busy: succeeds at the timeout and reports it at +20 only */
-    dev.heads[0].active = true;
-    now_us = 0; RUN(1, 1, 0);
-    assert(rc == 0 && args[5] == 1 && args[6] == 0 && args[7] == 0 && args[8] == 0 && args[1] == 1);
-    assert(now_us >= 2000000LL && now_us <= 2800000LL);
-    /* a fine clock pins stock's 2 s */
-    step_us = 10000; now_us = 0; RUN(1, 1, 0); assert(args[5] == 1 && now_us >= 2000000LL && now_us <= 2050000LL); step_us = 700000;
-    /* busy on the first pass, drained on the second: idle, well before the timeout */
-    drain = ctrl(&dev, 0);
-    now_us = 0; RUN(1, 1, 0); assert(rc == 0 && args[5] == 0 && now_us < 2000000LL);
-    drain = 0; ctrl(&dev, 0)[0] = 0;
-    /* subdevice 1 only: no such subdevice here, not polled as subdevice 0 */
-    now_us = 0; RUN(1, 2, 0); assert(rc == 0 && args[5] == 0 && now_us < 2000000LL);
-    /* a head beyond num_heads is not polled */
-    dev.num_heads = 0; RUN(1, 1, 0); assert(rc == 0 && args[5] == 0); dev.num_heads = 4;
-    /* idle committed head */
-    ctrl(&dev, 0)[1] = 0;
-    now_us = 0; RUN(1, 1, 0); assert(rc == 0 && args[5] == 0 && now_us < 2000000LL);
-    /* all-ones is never idle */
-    ctrl(&dev, 0)[0] = ctrl(&dev, 0)[1] = ~0U;
-    now_us = 0; RUN(1, 1, 0); assert(rc == 0 && args[5] == 1);
-    ctrl(&dev, 0)[0] = ctrl(&dev, 0)[1] = 0;
-    /* stock keys on committed activeDpys only: hw_active alone is skipped */
-    dev.heads[1].hw_active = true; ctrl(&dev, 1)[0] = 0; ctrl(&dev, 1)[1] = 9;
-    now_us = 0; RUN(1, 0, 1); assert(rc == 0 && args[5] == 0 && args[6] == 0);
-    /* committed head: busy reported; request bit clear still skips */
-    dev.heads[1].active = true;
-    now_us = 0; RUN(1, 0, 1); assert(rc == 0 && args[5] == 0 && args[6] == 1);
-    now_us = 0; RUN(1, 0, 0); assert(rc == 0 && args[6] == 0);
-    /* active head without a window channel: nothing to wait on, skipped */
-    dev.win_ready[1] = false;
-    now_us = 0; RUN(1, 0, 1); assert(rc == 0 && args[6] == 0 && now_us < 2000000LL);
-    dev.win_ready[1] = true; dev.heads[1].active = false;
-    /* heads 2 and 3 are polled too; their request words are at +12 and +16 */
-    for (u32 h = 2; h < 4; h++) {
-        dev.heads[h].active = true; ctrl(&dev, h)[1] = 3;
-        memset(args, 0, sizeof(args)); args[0] = 1; args[1 + h] = 1;
-        now_us = 0; rc = nv_rs_modeset_idle_base_channel(&f, &p);
-        assert(rc == 0 && args[5] == 0 && args[6] == 0 && args[7] == (h == 2) && args[8] == (h == 3));
-        dev.heads[h].active = false; ctrl(&dev, h)[1] = 0;
-    }
-    /* errors */
-    p.size = 32; RUN(1, 1, 0); assert(rc == -EINVAL && args[5] == 0xaa); p.size = sizeof(args);
-    p.address = 0; RUN(1, 1, 0); assert(rc == -EINVAL); p.address = (uintptr_t)args;
-    valid_rc = -22; RUN(1, 1, 0); assert(rc == -22 && args[5] == 0xaa); valid_rc = 0;
-    freed = true; closes = 0; RUN(1, 1, 0); assert(rc == -EPERM && closes == 0); freed = false;
-    RUN(2, 1, 0); assert(rc == -EPERM); /* stock: unknown device handle returns FALSE -> -EPERM */
-    RUN(0, 1, 0); assert(rc == -EPERM); /* stock: handle 0 is never found -> FALSE -> -EPERM */
-    f.owner = false; closes = 0; RUN(1, 1, 0); assert(rc == -EPERM && closes == 0 && args[5] == 0xaa);
-    /* a committed SUB_OWNER grant is admitted (nvKmsOpenDevHasSubOwnerPermissionOrBetter) */
-    f.sub_owner = true; RUN(1, 1, 0); assert(rc == 0 && closes == 1); f.sub_owner = false; f.owner = true;
-    /* no display hardware to poll: stock succeeds with an empty reply */
-    dev.hw_channels_ready = false; closes = 0; ctrl(&dev, 0)[1] = 5; /* would be busy */
-    RUN(1, 1, 0); assert(rc == 0 && args[5] == 0 && args[6] == 0 && closes == 1);
-    ctrl(&dev, 0)[1] = 0; dev.hw_channels_ready = true; dev.disp_bar0 = NULL;
-    RUN(1, 1, 0); assert(rc == 0 && args[5] == 0);
-    /* device without display (no kms_dev): stock succeeds with a zeroed reply, nothing to close */
-    f.dev = 0; closes = 0;
-    RUN(1, 1, 0); assert(rc == 0 && args[5] == 0 && args[8] == 0 && closes == 0);
-    return 0;
-}
-'''
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "offline"))
+from native_fixture import KERNEL, function, run_rust  # noqa: E402
 
 
 class IdleBaseChannelTests(unittest.TestCase):
     def test_idle_base_channel(self):
-        code = (ROOT / 'nvidia_rs_modeset.c').read_text()
-        start = code.index('static bool nv_rs_modeset_file_is_owner(')
-        end = code.index('static long nv_rs_modeset_declare_dynamic_dpy_interest(')
-        handler = code[start:end]
-        with tempfile.TemporaryDirectory() as tmp:
-            probe = Path(tmp) / 'probe'
-            subprocess.run(['cc', '-std=c11', '-Wall', '-Werror', '-x', 'c', '-', '-o', str(probe)],
-                           input='\n'.join((MOCK, handler, CASES)), text=True, check=True)
-            subprocess.run([probe], cwd=tmp, check=True)
+        driver = KERNEL / "nvidia-modeset"
+        core = KERNEL.parent / "src/nvidia"
+        validation = (core / "src/nvkms/mod.rs").read_text()
+        sender = (core / "kernel/modeset_ffi.rs").read_text()
+        controls = (driver / "nvkms_display_controls_native.rs").read_text()
+        permissions = (driver / "nvkms_permissions_native.rs").read_text()
+        device = (driver / "nvkms_device_native.rs").read_text()
+        queries = (driver / "nvkms_queries_native.rs").read_text()
+        backend = (driver / "modeset_backend_native.rs").read_text()
+        session = (driver / "modeset_display_session_native.rs").read_text()
+        push = (driver / "modeset_pushbuffer_native.rs").read_text()
+        run_rust(r"""
+#![allow(dead_code)]
+use std::{cell::{Cell, UnsafeCell}, ffi::c_void, ptr};
+const EPERM: i32 = -1;
+const EINVAL: i32 = -22;
+type Status<T = ()> = Result<T, i32>;
+static OPEN_LOCK: u8 = 4;
+static KMS_LOCK: u8 = 8;
+thread_local! {
+    static LOCKS: Cell<u8> = const { Cell::new(0) };
+    static PINS: Cell<u32> = const { Cell::new(0) };
+    static TIME: Cell<i64> = const { Cell::new(0) };
+    static STEP: Cell<i64> = const { Cell::new(700_000_000) };
+    static DRAIN: Cell<*mut u32> = const { Cell::new(ptr::null_mut()) };
+    static GONE: Cell<bool> = const { Cell::new(false) };
+}
+struct Opaque;
+impl Opaque {
+    fn cast_into(lock: *const u8) -> u8 { unsafe { *lock } }
+}
+struct Guard(u8);
+impl Guard {
+    fn lock(bit: u8) -> Self {
+        assert_eq!(LOCKS.get(), match bit { 2 => 1, 8 => 4, _ => 0 });
+        LOCKS.set(LOCKS.get() | bit);
+        Self(bit)
+    }
+}
+impl Drop for Guard {
+    fn drop(&mut self) { LOCKS.set(LOCKS.get() & !self.0) }
+}
+fn owner_lock() -> Guard { Guard::lock(1) }
+mod kernel {
+    pub mod bindings {
+        use super::super::*;
+        pub const TASK_UNINTERRUPTIBLE: u32 = 2;
+        pub unsafe fn readl(addr: *mut c_void) -> u32 {
+            assert_eq!((LOCKS.get(), PINS.get()), (12, 1));
+            unsafe { addr.cast::<u32>().read_volatile() }
+        }
+        pub unsafe fn ktime_get() -> i64 {
+            assert_eq!(LOCKS.get(), 0);
+            TIME.set(TIME.get() + STEP.get());
+            TIME.get()
+        }
+        pub unsafe fn usleep_range_state(low: u32, high: u32, state: u32) {
+            assert_eq!((low, high, state), (100, 200, TASK_UNINTERRUPTIBLE));
+            assert_eq!((LOCKS.get(), PINS.get()), (0, 1));
+            let drain = DRAIN.replace(ptr::null_mut());
+            if !drain.is_null() { unsafe { drain.write(*drain.add(1)); } }
+        }
+    }
+}
+mod nv_rs_core {
+    pub mod nvkms {
+        use super::super::EINVAL;
+""" + function(validation, "check_addr_and_size")
+            + "pub " + function(validation, "validate_idle_base_channel") + """
+    }
+}
+unsafe """ + function(sender, "nv_rs_nvkms_validate_idle_base_channel") + """
+struct Request { address: u64, size: u32, args: [u32; 5], reply: Cell<[u32; 4]> }
+impl Request {
+""" + function(device, "exact", "    ") + """
+    fn read<T>(&self) -> Status<[u32; 5]> {
+        assert_eq!(size_of::<T>(), 20);
+        assert_eq!((LOCKS.get(), PINS.get()), (0, 0));
+        Ok(self.args)
+    }
+    fn write(&self, offset: usize, value: &[u32; 4]) -> Status {
+        assert_eq!((LOCKS.get(), PINS.get()), (0, 0));
+        assert_eq!(offset, 20);
+        self.reply.set(*value);
+        Ok(())
+    }
+}
+#[derive(Clone, Copy)]
+struct Device { handle: u32, gpu: u32, display: *mut backend::KmsDevice }
+struct State { devices: [Device; 1] }
+impl State {
+""" + function(device, "device", "    ") + """
+}
+struct File { id: u64, state: State }
+impl File {
+    fn id(&self) -> u64 { self.id }
+    fn with_state<T>(&self, f: impl FnOnce(&State) -> T) -> T {
+        let _guard = Guard::lock(2);
+        f(&self.state)
+    }
+}
+mod permissions {
+    use super::*;
+    const SUB_OWNER: u32 = 3;
+    const MODESET: u32 = 2;
+    unsafe fn nv_rs_nvkms_ownership_is_owner(gpu: u32, id: u64, h: u32) -> bool {
+        assert_eq!((LOCKS.get(), gpu, h), (3, 7, 1));
+        id == 1
+    }
+    unsafe fn nv_rs_nvkms_perm_has(id: u64, gpu: u32, kind: u32) -> bool {
+        assert_eq!((LOCKS.get(), gpu, kind), (3, 7, SUB_OWNER));
+        id == 2
+    }
+""" + function(permissions, "granting_device") + "pub(super) " + function(permissions, "require_sub_owner") + """
+}
+mod pushbuffer {
+    use super::{kernel::bindings, c_void};
+    const GET_OFFSET: usize = 4;
+    pub(super) """ + function(push, "read_get") + """
+}
+mod backend {
+    use super::{*, kernel::bindings};
+    pub const CHANNEL_STRIDE: usize = 4096;
+    pub struct Display {
+        pub bar: *mut c_void, pub num_heads: u32,
+        pub hw_channels_ready: bool, pub win_ready: [bool; 4],
+    }
+    impl Display {
+""" + function(session, "window_control", "    ") + """
+    }
+    #[derive(Clone,Copy,Default)]
+    pub struct Head { pub active: bool, pub hw_active: bool }
+    pub struct KmsDevice {
+        pub heads: UnsafeCell<[Head; 4]>, pub display: Display, pub removing: UnsafeCell<bool>,
+    }
+    impl KmsDevice {
+        pub(super) """ + function(backend, "busy_base_channels", "    ") + """
+    }
+}
+mod queries {
+    use super::*;
+    type Display = backend::KmsDevice;
+    pub(super) struct RetainedDevice(*mut Display);
+    unsafe fn kms_standalone_retain_device(raw: *const Display) -> *mut Display {
+        assert_eq!((LOCKS.get(), PINS.get()), (3, 0));
+        if GONE.get() { return ptr::null_mut(); }
+        PINS.set(1);
+        raw.cast_mut()
+    }
+    unsafe fn kms_standalone_put_device(_: *mut Display) {
+        assert_eq!((LOCKS.get(), PINS.replace(0)), (0, 1));
+    }
+    impl RetainedDevice {
+        pub(super) unsafe """ + function(queries, "retain", "    ")
+            + "pub(super) " + function(queries, "busy_base_channels", "    ") + """
+    }
+    impl Drop for RetainedDevice {
+""" + function(queries, "drop", "    ") + """
+    }
+}
+mod controls {
+    use super::*;
+    pub(super) """ + function(controls, "idle_base_channel") + function(controls, "wait_base_channels") + """
+}
+fn main() {
+    let mut bar = vec![0u32; 0x14000 / 4];
+    let ctrl = |head: usize| (0x10000 + head * 4096) / 4;
+    let mut device = backend::KmsDevice {
+        heads: UnsafeCell::new([backend::Head::default(); 4]),
+        display: backend::Display {
+            bar: bar.as_mut_ptr().cast(), num_heads: 4, hw_channels_ready: true, win_ready: [true; 4],
+        },
+        removing: UnsafeCell::new(false),
+    };
+    let mut file = File { id: 1, state: State { devices: [
+        Device { handle: 1, gpu: 7, display: &raw mut device }
+    ] } };
+    let mut req = Request { size: 36, address: 4096, args: [1, 1, 0, 0, 0], reply: Cell::new([0; 4]) };
+    let run = |file: &File, req: &Request, expected: Status, reply: [u32; 4]| {
+        TIME.set(0);
+        req.reply.set([0xaa; 4]);
+        assert_eq!(controls::idle_base_channel(file, req), expected);
+        assert_eq!(req.reply.get(), if expected.is_ok() { reply } else { [0xaa; 4] });
+        assert_eq!((LOCKS.get(), PINS.get()), (0, 0));
+    };
+    let idle = [0; 4];
+    let busy = [1, 0, 0, 0];
+    bar[ctrl(0) + 1] = 5;
+    run(&file, &req, Ok(()), idle);
+    device.heads.get_mut()[0].active = true;
+    run(&file, &req, Ok(()), busy);
+    assert_eq!(TIME.get(), 2_800_000_000);
+    STEP.set(10_000_000);
+    run(&file, &req, Ok(()), busy);
+    assert_eq!(TIME.get(), 2_020_000_000);
+    STEP.set(700_000_000);
+    DRAIN.set(&raw mut bar[ctrl(0)]);
+    run(&file, &req, Ok(()), idle);
+    assert!(TIME.get() < 2_000_000_000);
+    bar[ctrl(0)] = 0;
+    req.args[1] = 2;
+    run(&file, &req, Ok(()), idle);
+    req.args[1] = 1;
+    device.display.num_heads = 0;
+    run(&file, &req, Ok(()), idle);
+    device.display.num_heads = 4;
+    bar[ctrl(0) + 1] = 0;
+    run(&file, &req, Ok(()), idle);
+    bar[ctrl(0)] = u32::MAX;
+    bar[ctrl(0) + 1] = u32::MAX;
+    run(&file, &req, Ok(()), busy);
+    req.args[1] = 0;
+    for head in 1..4 {
+        bar[ctrl(head) + 1] = 9;
+        req.args[head + 1] = 1;
+        device.heads.get_mut()[head].hw_active = true;
+        run(&file, &req, Ok(()), idle);
+        device.heads.get_mut()[head].active = true;
+        let mut selected = idle;
+        selected[head] = 1;
+        run(&file, &req, Ok(()), selected);
+        device.display.win_ready[head] = false;
+        run(&file, &req, Ok(()), idle);
+        device.display.win_ready[head] = true;
+        req.args[head + 1] = 0;
+        run(&file, &req, Ok(()), idle);
+    }
+    req.args = [1; 5];
+    run(&file, &req, Ok(()), [1; 4]);
+    req.size = 32;
+    run(&file, &req, Err(EINVAL), idle);
+    req.size = 36;
+    for address in [0, u64::MAX] {
+        req.address = address;
+        run(&file, &req, Err(EINVAL), idle);
+    }
+    req.address = 4096;
+    for handle in [0, 2] {
+        req.args[0] = handle;
+        run(&file, &req, Err(EPERM), idle);
+    }
+    req.args[0] = 1;
+    GONE.set(true);
+    run(&file, &req, Err(EPERM), idle);
+    GONE.set(false);
+    file.id = 3;
+    run(&file, &req, Err(EPERM), idle);
+    file.id = 2;
+    run(&file, &req, Ok(()), [1; 4]);
+    device.display.hw_channels_ready = false;
+    run(&file, &req, Ok(()), idle);
+    device.display.hw_channels_ready = true;
+    *device.removing.get_mut() = true;
+    run(&file, &req, Ok(()), idle);
+    *device.removing.get_mut() = false;
+    device.display.bar = ptr::null_mut();
+    assert!(device.display.bar.is_null());
+    run(&file, &req, Ok(()), idle);
+    file.state.devices[0].display = ptr::null_mut();
+    run(&file, &req, Ok(()), idle);
+    assert_eq!(TIME.get(), 0);
+}
+""", cfg=("nv_rs_modeset_unified",))
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     unittest.main()

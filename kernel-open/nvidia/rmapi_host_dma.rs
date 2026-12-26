@@ -746,6 +746,12 @@ pub(super) fn prepare_gtt(gpu: u32, token: u64, count: u64) -> Result<(), u32> {
     if gtt_coherent(gpu, token) { Ok(()) } else { Err(NO_MEMORY) }
 }
 
+#[cfg(nv_rs_rmapi_edu)]
+#[no_mangle]
+pub extern "Rust" fn nv_rs_rmapi_gtt_coherent(gpu_id: u32, token: u64) -> bool {
+    gtt_coherent(gpu_id, token)
+}
+
 pub(crate) fn gtt_coherent(gpu: u32, token: u64) -> bool {
     // SAFETY: the device reference outlives the ledger lock, which protects
     // both the allocation and the mapping. A bounce buffer cannot migrate.
@@ -931,8 +937,7 @@ pub(super) extern "C" fn nv_rs_rmapi_alloc_unmap_dma(allocation: *mut c_void) {
     unmap_all(|| unsafe { nv_rs_dma_reg_pop_for_alloc(allocation).cast() });
 }
 
-#[no_mangle]
-pub(crate) extern "C" fn nv_rs_rmapi_allocs_unmap_dev(device: *mut b::device) {
+pub(super) fn unmap_device(device: *mut b::device) {
     if !device.is_null() {
         unmap_all(|| unsafe { nv_rs_dma_reg_pop_for_dev(device.cast()).cast() });
     }

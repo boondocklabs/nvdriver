@@ -12,7 +12,7 @@ insmod /nvidia_rs_modeset.ko
 cd /trace
 ls events/nvidia_rs
 cat events/nvidia_rs/semsurf/format
-echo 'kind == 5' > events/nvidia_rs/semsurf/filter
+echo 'kind == 5 || kind == 7' > events/nvidia_rs/semsurf/filter
 echo 1 > events/nvidia_rs/enable
 insmod /probe.ko
 /client
@@ -20,6 +20,8 @@ echo 0 > events/nvidia_rs/enable
 cat trace > /events
 cat /events
 grep -q 'semsurf: fence_timeout obj=0x2a index=1 a=281474976710656 b=0 status=-16' /events
+grep -q 'semsurf: wait_on obj=0x100000000009 index=2 a=11 b=4503599627370499 status=0' /events
+grep -q 'fail: nvidia_rs_modeset kms_rm_free value=64 budget_ms=0' /events
 ! grep -q 'waiter_register' /events || exit 1
 grep -q 'kms_flip: commit head=2 a=0x123 b=0x1 status=0' /events
 grep -q 'fail: nvidia_rs_drm force_complete value=-110 budget_ms=77' /events

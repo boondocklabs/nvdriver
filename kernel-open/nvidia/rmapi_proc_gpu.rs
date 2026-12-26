@@ -254,10 +254,17 @@ unsafe extern "C" fn nv_rs_proc_gpu_power_show(file: *mut b::seq_file, _: *mut c
 #[no_mangle]
 unsafe extern "C" fn nv_rs_proc_gpu_registry_show(file: *mut b::seq_file, _: *mut c_void) -> i32 {
     use crate::gpu_owner_native::params::{
-        nv_rs_disable_cuda_p2, overrides,
+        nv_rs_disable_cuda_p2,
         nv_rs_unlock_nvenc_sessions,
     };
-    let (_, clocks) = overrides::clock_targets(None);
+    #[cfg(nv_rs_unified)]
+    let (gpc_offset, mem_offset) = {
+        let (_, clocks) = crate::gpu_owner_native::params::overrides::clock_targets(None);
+        (clocks.gpc_offset_mhz, clocks.mem_offset_mhz)
+    };
+    // EDU has no GSP clock override worker.
+    #[cfg(not(nv_rs_unified))]
+    let (gpc_offset, mem_offset) = (0i32, 0i32);
     unsafe {
         b::seq_printf(
             file,
@@ -265,7 +272,7 @@ unsafe extern "C" fn nv_rs_proc_gpu_registry_show(file: *mut b::seq_file, _: *mu
             u32::from(nv_rs_runtime_engines()), u32::from(nv_rs_live_pci_irq()),
             u32::from(nv_rs_dyn_bar1_p2p()), u32::from(nv_rs_unlock_ada_tensor()),
             u32::from(nv_rs_unlock_nvenc_sessions()), u32::from(nv_rs_disable_cuda_p2()),
-            clocks.gpc_offset_mhz, clocks.mem_offset_mhz,
+            gpc_offset, mem_offset,
             u32::from(nv_rs_disable_ecc()), u32::from(nv_rs_unpriv_profiling()),
             u32::from(nv_rs_idle_pstate()), nv_rs_idle_pstate_delay_s(), nv_rs_idle_pstate_gpc_khz(),
         );

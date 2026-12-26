@@ -5,10 +5,14 @@ from __future__ import annotations
 
 import ctypes
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
 import unittest
+
+if __package__:
+    from .cc_helper import available_cc_cmds
+else:
+    from cc_helper import available_cc_cmds
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODESET_SOURCE = REPO_ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
@@ -40,6 +44,107 @@ def extract_function(source: str, signature_prefix: str) -> str:
         pos = close_paren + 1
 
 
+class NativeScanout(unittest.TestCase):
+    def test_flags_address_and_rollback(self):
+        import sys
+        sys.path.insert(0, str(REPO_ROOT / "tests/offline"))
+        from native_fixture import function, run_rust
+        src = MODESET_SOURCE.with_name("modeset_memory_native.rs").read_text()
+        ops = MODESET_SOURCE.with_name("modeset_rm_native.rs").read_text()
+        packet = src[src.index("#[repr(C)]\nstruct RmAlloc"):src.index("const _: () =")]
+        free = ops[ops.index("#[repr(C)]\nstruct Free"):ops.index("#[repr(C)]\nstruct Duplicate")]
+        run_rust(r"""
+#![allow(dead_code,unused_unsafe)]
+use std::{ptr, ffi::c_void, cell::{Cell,RefCell}};
+const DEVICE:u32=1;
+const SUBDEVICE:u32=2;
+const MEMORY_BASE:u32=0x90000;
+const CONTEXT_BASE:u32=0xa0000;
+const RM_VIDMEM:u32=0x40;
+const FREE:u32=0x29;
+thread_local! {
+    static EVENTS: RefCell<Vec<u32>> = RefCell::new(Vec::new());
+    static BIND_OK: Cell<bool> = Cell::new(true);
+    static BAR: Cell<u64> = Cell::new(0x20000000);
+    static STATUS: Cell<u32> = Cell::new(0);
+}
+mod kernel {
+    macro_rules! pr_warn { ($($arg:tt)*) => {{}} }
+    pub(crate) use pr_warn;
+    pub mod bindings { pub fn __printk_ratelimit(_: *const u8) -> i32 { 0 } }
+}
+mod trace {
+    pub enum Failure { RmFree }
+    pub fn failure(_:Failure, status:i64, _:u32) { super::event(status as u32); }
+}
+fn event(v:u32) { EVENTS.with(|log|log.borrow_mut().push(v)); }
+fn events() -> Vec<u32> { EVENTS.with(|log|log.take()) }
+#[derive(Default)]
+struct Vram { bar1:u64 }
+#[derive(Default)]
+struct Memory {
+    handle_id:u64, size:u64, rm_mem_handle:u32, rm_ctxdma_handle:u32, is_vidmem:u8,
+    vram_offset:u64, vram_resolved:bool, bar1_phys:u64, vram_token:u64,
+}
+impl Memory {
+    fn new(handle_id:u64,size:u64,_:u8,_:u8)->Option<Self>{
+        Some(Self{handle_id,size,..Default::default()})
+    }
+}
+struct Display { gpu_id:u32, h_client:u32, caps:Caps }
+struct Caps { generic_page_kind:u8, window_channel_class:u32 }
+fn kms_next_handle()->u64 { 4 }
+unsafe fn nv_rs_modeset_op(_: *mut c_void, p:*mut c_void) {
+    let p = unsafe { &mut *p.cast::<Free>() };
+    event(p.handle);
+    p.status = STATUS.get();
+}
+fn kms_rm_alloc_sized(_:u32,_:u32,_:u32,class:u32,p:*mut c_void,n:u32)->u32 {
+    let p = unsafe { &mut *p.cast::<RmAlloc>() };
+    assert_eq!((class,n,p.flags,p.alignment),(0x40,128,0,65536));
+    assert_eq!(std::mem::size_of::<RmAlloc>(),128);
+    assert_eq!(p.attributes, 2<<27);
+    p.offset = 0;
+    0
+}
+fn nv_rs_modeset_query_rm_mem(_:u32,_:u32,v:&mut Vram)->i32 { v.bar1 = BAR.get(); 0 }
+fn nv_rs_modeset_vram_bar1_info(_:u32,_:u64,_:u64,_:&mut u64)->i32 { -19 }
+fn nv_rs_modeset_gsp_register_mem(_:u32,_:u32,_:u32,_:u32,_:u32,_:u64,_:u64,_:u32,_:u32)->u32 { 0 }
+fn nv_rs_modeset_gsp_alloc_ctxdma(_:u32,_:u32,_:u32,_:u32,_:u32,_:u32,_:u32,_:u64,_:u64)->u32 { 0 }
+fn kms_display_bind_ctxdma(_:&Display,_:u32)->bool { BIND_OK.get() }
+fn nv_rs_modeset_vram_free(_:u32,_:u64) { panic!() }
+struct Entry { memory: Memory }
+""" + free + packet + function(ops, "kms_rm_free") + "\n" +
+                 "\n".join(function(src, name) for name in ("attach_ctxdma","register_scanout","alloc_rm")) +
+                 "\nimpl Entry {\n" + function(src, "release_gpu", "    ") + "\n}\n" + r"""
+fn main() {
+    let mut d = Display { gpu_id:7,h_client:1,caps:Caps{generic_page_kind:6,window_channel_class:0xc57e} };
+    let memory = alloc_rm(&d, 65536, 0, 0).unwrap().unwrap();
+    assert!(memory.vram_resolved && memory.vram_offset == 0 && memory.bar1_phys == BAR.get());
+    Entry{memory}.release_gpu(&d);
+    assert_eq!(events(), [0xa0004,0x90004]);
+    BAR.set(0);
+    assert!(alloc_rm(&d,65536,0,0).unwrap().is_none());
+    assert_eq!(events(), [0x90004]);
+    BAR.set(0x20000000);
+    BIND_OK.set(false);
+    assert!(alloc_rm(&d,65536,0,0).is_err());
+    assert_eq!(events(), [0xa0004,0x90004]);
+    d.caps.window_channel_class=0xca7e;
+    let memory = alloc_rm(&d,65536,1,0).unwrap().unwrap();
+    assert_eq!(memory.rm_ctxdma_handle,0);
+    Entry{memory}.release_gpu(&d);
+    assert_eq!(events(), [0xa0004,0x90004]);
+    for status in [0,0x57,0x40] {
+        STATUS.set(status);
+        kms_rm_free(1,2,3);
+        assert_eq!(events(), if status==0x40 {vec![3,status]} else {vec![3]});
+    }
+}
+""")
+
+
+@unittest.skipUnless(MODESET_SOURCE.exists(), "legacy C dynamic BAR1 fixture, see SD-99")
 class TestModeset0x40Nvos02Flags(unittest.TestCase):
     def test_modeset_0x0040_nvos02_flags_and_dyn_bar1_lifecycle(self) -> None:
         """kms_alloc_memory must pass valid NVOS02 flags accepted by memory::derive_attrs
@@ -68,6 +173,7 @@ class TestModeset0x40Nvos02Flags(unittest.TestCase):
 
         funcs = "\n".join(
             [
+                extract_function(source, "static bool kms_rm_free_done("),
                 extract_function(source, "static bool kms_rm_free_confirmed("),
                 extract_function(source, "static void kms_rm_free("),
                 extract_function(source, "static void kms_init_mem_entry_sync("),
@@ -112,6 +218,16 @@ typedef int64_t atomic64_t;
 #define NV_KMS_H_FB_MEM_BASE 0x80080U
 #define NV_KMS_H_FB_CTX_BASE 0x80090U
 #define READ_ONCE(x) (x)
+static int kms_fail_calls;
+static u32 kms_fail_rc;
+static int nv_rs_test_kms_fail(int rc, const char *fmt, ...)
+{
+    (void)fmt;
+    kms_fail_calls++;
+    kms_fail_rc = (u32)rc;
+    return rc;
+}
+#define kms_fail(rc, ...) nv_rs_test_kms_fail((rc), __VA_ARGS__)
 #define kzalloc(sz, fl) calloc(1, (sz))
 #define kvcalloc(n, sz, fl) calloc((n), (sz))
 #define kfree free
@@ -564,18 +680,26 @@ int run_tests(void) {
     if (!list_empty(&dev.mem_list) || !list_empty(&dev.retained_mem_list))
         return 37;
 
+    /* 8. A refused free reports its RM status; an object that is already absent is no failure. */
+    kms_fail_calls = 0;
+    mock_rm_free_mem_rc = 0x57U;
+    kms_rm_free(1U, NV_KMS_H_DEVICE, NV_KMS_H_FB_MEM_BASE);
+    if (kms_fail_calls != 0) return 38;
+    mock_rm_free_mem_rc = 0x40U;
+    kms_rm_free(1U, NV_KMS_H_DEVICE, NV_KMS_H_FB_MEM_BASE);
+    mock_rm_free_mem_rc = 0U;
+    if (kms_fail_calls != 1 || kms_fail_rc != 0x40U) return 39;
+
     return 0;
 }
 """
         )
-        compilers = [c for c in ("gcc", "clang") if shutil.which(c)]
-        self.assertTrue(compilers, "expected gcc or clang")
-        for idx, compiler in enumerate(compilers):
+        for idx, compiler in enumerate(available_cc_cmds()):
             with tempfile.TemporaryDirectory() as tmp:
                 lib_path = Path(tmp) / f"modeset_0x40_dyn_bar1_{idx}.so"
                 subprocess.run(
                     [
-                        compiler,
+                        *compiler,
                         "-shared",
                         "-fPIC",
                         "-Wall",

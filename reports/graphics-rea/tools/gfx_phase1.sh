@@ -58,8 +58,8 @@ STAMP=$(date '+%Y-%m-%d %H:%M:%S')
 [ -z "$(holders)" ] || { log "holders:"; holders; fail "processes hold nvidia nodes"; }
 mountpoint -q /dev/nvidiactl 2>/dev/null && REBIND=1
 for f in nvidia nvidia-uvm nvidia-modeset nvidia-drm; do [ -f "$KM/$f.ko" ] || fail "missing $KM/$f.ko"; done
-gcc -O2 -o $OUT/.build/vulkan_smoke tools/vm/vulkan_smoke.c -ldl || fail "build vulkan_smoke"
-gcc -O2 -o $OUT/.build/gl_vk_probe tools/ioctl_capture/desktop_gl_vk_probe.c -ldl || fail "build probe"
+"${RUSTC:-rustc}" --edition=2024 -O tools/vm/vulkan_smoke.rs -o "$OUT/.build/vulkan_smoke" || fail "build vulkan_smoke"
+"${RUSTC:-rustc}" --edition=2024 -O tools/ioctl_capture/desktop_gl_vk_probe.rs -o "$OUT/.build/gl_vk_probe" || fail "build probe"
 
 log "== unload nvidia_rs stack"
 STAGE=unloading

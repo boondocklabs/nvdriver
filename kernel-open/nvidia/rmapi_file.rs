@@ -413,7 +413,7 @@ pub(super) fn mapping_reference(fd: i32) -> Option<(super::FileRef, *mut FileCon
         }
         let context = (*file.0).private_data.cast::<FileContext>();
         if context.is_null() || (*context).owner != context.addr() as u64
-            || (*context).userd_file || ((*context).gpu >= 0) != (ops == &raw const nv_rs_rmapi_gpu_operations) {
+            || ((*context).gpu >= 0) != (ops == &raw const nv_rs_rmapi_gpu_operations) {
             return None;
         }
         Some((file, context))

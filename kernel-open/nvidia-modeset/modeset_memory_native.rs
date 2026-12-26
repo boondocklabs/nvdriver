@@ -125,6 +125,9 @@ pub(super) struct Memory {
     // DRM caches its vmap here; the final release owns the mapping.
     kmap_addr: AtomicPtr<c_void>,
     refcount: AtomicU32,
+    // Private tail, beyond the shared DRM prefix. An imported handle may
+    // request video memory before RM has actually supplied an offset.
+    pub(super) vram_resolved: bool,
 }
 
 impl Memory {
@@ -147,6 +150,7 @@ impl Memory {
             cpu_cache: PageCache::Cached,
             kmap_addr: AtomicPtr::new(ptr::null_mut()),
             refcount: AtomicU32::new(1),
+            vram_resolved: false,
         })
     }
 }
@@ -542,6 +546,7 @@ fn alloc_rm(
     };
     memory.is_vidmem = 1;
     memory.vram_offset = packet.offset;
+    memory.vram_resolved = true;
     memory.bar1_phys = bar1;
     memory.rm_mem_handle = handle;
     if !register_scanout(display, &mut memory, kind) && display.caps.window_channel_class < 0xc97e {
@@ -572,6 +577,7 @@ fn alloc_vram(
     };
     memory.is_vidmem = 1;
     memory.vram_offset = vram.offset;
+    memory.vram_resolved = true;
     memory.vram_token = vram.token;
     memory.bar1_phys = vram.bar1;
     if display.rm_disp_ready
@@ -693,6 +699,7 @@ pub(super) fn import_file(
         };
         imported.is_vidmem = 1;
         imported.vram_offset = info.offset;
+        imported.vram_resolved = true;
         imported.bar1_phys = info.bar1;
         imported.rm_mem_handle = handle;
         entry.memory = imported;

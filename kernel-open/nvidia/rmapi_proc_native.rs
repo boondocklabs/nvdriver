@@ -25,16 +25,16 @@ type Show = unsafe extern "C" fn(*mut SeqFile, *mut c_void) -> i32;
 // These procfs and namei APIs are exported by Linux but absent from the
 // kernel crate bindings on Debian 7.3.
 unsafe extern "C" {
-    fn kern_path(name: *const c_char, flags: u32, result: *mut c_void) -> i32;
+    fn kern_path(name: *const c_char, flags: u32, result: *mut bindings::path) -> i32;
     fn proc_mkdir(name: *const c_char, parent: *mut ProcDir) -> *mut ProcDir;
-    fn proc_create_single_data(
+    pub(crate) fn proc_create_single_data(
         name: *const c_char,
         mode: bindings::umode_t,
         parent: *mut ProcDir,
-        show: Option<Show>,
+        show: Show,
         data: *mut c_void,
     ) -> *mut ProcDir;
-    fn proc_remove(entry: *mut ProcDir);
+    pub(crate) fn proc_remove(entry: *mut ProcDir);
 }
 
 // Module startup and shutdown serialize these fields. The kernel owns open
@@ -184,7 +184,7 @@ fn add_file(parent: *mut ProcDir, name: &core::ffi::CStr, show: Show, minor: u32
             name.as_ptr().cast(),
             0o444,
             parent,
-            Some(show),
+            show,
             minor as usize as *mut c_void,
         );
     }
@@ -197,7 +197,7 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_caps_init(parent: *mut ProcDir) -> *
         kern_path(
             c"/proc/driver/nvidia-caps".as_ptr().cast(),
             LOOKUP_FOLLOW,
-            existing.as_mut_ptr().cast(),
+            existing.as_mut_ptr(),
         )
     } == 0
     {

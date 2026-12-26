@@ -28,9 +28,9 @@ class UserCopyBeforeKmsRefTests(unittest.TestCase):
     def test_dynamic_edid_override_never_retains_device(self):
         query = body("queries", "dpy_dynamic")
         guard = query.index("if connected && !ignore_edid && !override_edid {")
-        retain = query.index("EdidDevice::retain(")
+        retain = query.index("RetainedDevice::retain(")
         self.assertLess(guard, retain)
         self.assertLess(retain, query.index("} else {", guard))
-        self.assertEqual(query.count("EdidDevice::retain("), 1)
+        self.assertEqual(query.count("RetainedDevice::retain("), 1)
         self.assertLess(query.index("if connected && !ignore_edid && override_edid {"),
                         query.index(".read_slice(&mut edid"))

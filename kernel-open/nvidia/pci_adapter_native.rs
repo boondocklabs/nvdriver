@@ -1273,6 +1273,8 @@ pub(crate) unsafe fn quiesce_function(pdev: *mut bindings::pci_dev) -> Status {
             return Err(EIO);
         }
         if bindings::pci_wait_for_pending_transaction(pdev) == 0 {
+            #[cfg(nv_rs_unified)]
+            crate::trace_native::nv_rs_trace_failure(crate::trace::Failure::PciDma, -i64::from(bindings::ETIMEDOUT), 0);
             return Err(-(bindings::ETIMEDOUT as i32));
         }
         if bindings::pcie_capability_read_word(pdev, bindings::PCI_EXP_DEVSTA as i32, &mut status_word) != 0

@@ -345,6 +345,10 @@ fn aux_index(display: u32) -> usize {
 }
 
 impl Display {
+    pub(super) fn window_control(&self, index: usize) -> *mut c_void {
+        self.bar.wrapping_byte_add(0x10000 + index * CHANNEL_STRIDE)
+    }
+
     /// Keep retries, reply reads and link training within one sequence.
     /// The display is pinned in KmsDevice before the locks are initialized.
     pub(super) fn with_aux<T>(&self, id: u32, run: impl FnOnce() -> T) -> T {
@@ -435,11 +439,19 @@ impl Display {
             }
         }
 
-        if self.caps.disp_class != 0 {
-            self.alloc_display_object(DEVICE, NVDISPLAY, self.caps.disp_class);
-        }
-        if self.caps.sf_user_class != 0 {
-            self.alloc_display_object(SUBDEVICE, SF_USER, self.caps.sf_user_class);
+        for (parent, handle, class) in [
+            (DEVICE, NVDISPLAY, self.caps.disp_class),
+            (SUBDEVICE, SF_USER, self.caps.sf_user_class),
+        ] {
+            if class == 0 { continue; }
+            let status = self.alloc_display_object(parent, handle, class);
+            if status != 0 {
+                crate::trace::failure(crate::trace::Failure::DisplayAlloc, i64::from(status), 0);
+                // SAFETY: the log site name is a static NUL-terminated string.
+                if unsafe { kernel::bindings::__printk_ratelimit(c"nvidia_rs_modeset".as_ptr().cast()) } != 0 {
+                    kernel::pr_warn!("Display class {:#x} allocation failed with {:#x}\n", class, status);
+                }
+            }
         }
 
         let mut reply = [0u32; 3];
@@ -553,7 +565,7 @@ impl Display {
                 }
                 if c57d && !self.bar.is_null() {
                     let head = index as usize;
-                    let control = self.bar.wrapping_byte_add(0x10000 + head * CHANNEL_STRIDE);
+                    let control = self.window_control(head);
                     let get = pushbuffer::read_get(control);
                     if get < PUT_LIMIT && get.is_multiple_of(4) {
                         self.win_put.get_mut()[head] = get;
@@ -561,7 +573,9 @@ impl Display {
                         unsafe { pushbuffer::nvdisp_pb_kickoff(control, 0) };
                     }
                 }
-                self.crc_notifiers[index as usize].allocate(gpu, client, index);
+                if caps.core_channel_class < 0xc97d {
+                    self.crc_notifiers[index as usize].allocate(gpu, client, index);
+                }
             } else {
                 return Err(());
             }

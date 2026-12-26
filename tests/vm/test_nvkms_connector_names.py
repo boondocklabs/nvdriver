@@ -118,15 +118,15 @@ fn main() {
 
 class NativeR620(unittest.TestCase):
     def test_dynamic_reply_layout(self):
-        from pathlib import Path
-        root = Path(__file__).resolve().parents[2]
-        wire = root / "kernel-open/nvidia-modeset/nvkms_wire.rs"
+        wire = ROOT / "nvkms_wire.rs"
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "layout.rs"
             path.write_text(f'const EINVAL:i32 = -22; #[path="{wire}"] mod wire;')
             binary = path.with_suffix("")
             subprocess.run(["rustc", "--edition=2024", "--test", path, "-o", binary], check=True)
-            subprocess.run([binary, "wire_offsets_and_sizes_match_both_releases"], check=True)
+            result = subprocess.run([binary, "wire::tests::wire_offsets_and_sizes_match_both_releases",
+                                     "--exact"], check=True, capture_output=True, text=True)
+            self.assertIn("1 passed", result.stdout)
 
 
 if __name__ == "__main__":

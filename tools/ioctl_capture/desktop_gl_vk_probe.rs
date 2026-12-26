@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
-//! Standalone offscreen GBM, EGL and GLES2 probe for desktop driver parity.
+//! Offscreen GBM/EGL and GLES2 probe with optional Vulkan transfer and compute checks.
 //! Build: rustc --edition=2024 -O tools/ioctl_capture/desktop_gl_vk_probe.rs -o target/desktop-gl-vk-probe
 
 #[path = "../probe_library.rs"]
 mod probe_library;
+#[path = "../vm/vulkan_smoke.rs"]
+mod vulkan_smoke;
 
 use probe_library::Library;
 use std::{
@@ -29,6 +31,7 @@ const GBM_FORMAT_XRGB8888: u32 = 0x34325258;
 const GBM_BO_USE_SCANOUT: u32 = 1;
 const GBM_BO_USE_RENDERING: u32 = 1 << 2;
 const EGL_NONE: EglInt = 0x3038;
+const EGL_PLATFORM_DEVICE_EXT: u32 = 0x313F;
 const EGL_PLATFORM_GBM_KHR: u32 = 0x31D7;
 const EGL_OPENGL_ES_API: u32 = 0x30A0;
 const EGL_VENDOR: EglInt = 0x3053;
@@ -124,21 +127,17 @@ symbols! {
 }
 
 struct Api {
-    gbm: Gbm,
     egl: Egl,
     gl: Gles,
 }
 
 impl Api {
     fn load() -> Result<Self, String> {
-        let gbm = Library::open_path(c"libgbm.so.1", false)
-            .map_err(|err| format!("dlopen libgbm.so.1 failed: {err}"))?;
         let egl = Library::open_path(c"libEGL.so.1", false)
             .map_err(|err| format!("dlopen libEGL.so.1 failed: {err}"))?;
         let gl = Library::open_path(c"libGLESv2.so.2", false)
             .map_err(|err| format!("dlopen libGLESv2.so.2 failed: {err}"))?;
         Ok(Self {
-            gbm: Gbm::load(&gbm)?,
             egl: Egl::load(&egl)?,
             gl: Gles::load(&gl)?,
         })
@@ -243,7 +242,141 @@ fn native_fence(api: &Api, display: Handle) {
     }
 }
 
-fn run(api: &Api, path: &Path) -> Result<bool, u8> {
+/// Own a display after initialization, including partially built contexts.
+struct Session<'a> {
+    egl: &'a Egl,
+    display: Handle,
+    surface: Handle,
+    context: Handle,
+    current: bool,
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        // SAFETY: each non-null handle belongs to this initialized display.
+        unsafe {
+            if self.current {
+                (self.egl.make_current)(
+                    self.display,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                );
+            }
+            if !self.context.is_null() {
+                (self.egl.destroy_context)(self.display, self.context);
+            }
+            if !self.surface.is_null() {
+                (self.egl.destroy_surface)(self.display, self.surface);
+            }
+            (self.egl.terminate)(self.display);
+        }
+    }
+}
+
+fn draw(
+    api: &Api,
+    display: Handle,
+    expected: Option<&str>,
+    renderer: &mut String,
+) -> Result<(), u8> {
+    let (mut major, mut minor) = (0, 0);
+    if display.is_null() || unsafe { (api.egl.initialize)(display, &mut major, &mut minor) } == 0 {
+        return Err(4);
+    }
+    let mut session = Session {
+        egl: &api.egl,
+        display,
+        surface: ptr::null_mut(),
+        context: ptr::null_mut(),
+        current: false,
+    };
+    let vendor = unsafe { text((api.egl.query)(display, EGL_VENDOR), "(null)") };
+    println!("egl_version={major}.{minor} egl_vendor={vendor}");
+    let (mut config, mut count) = (ptr::null_mut(), 0);
+    // SAFETY: the initialized display outlives all objects and the attribute lists end in EGL_NONE.
+    unsafe {
+        if (api.egl.bind_api)(EGL_OPENGL_ES_API) == 0
+            || (api.egl.choose)(
+                display,
+                CONFIG_ATTRIBUTES.as_ptr(),
+                &mut config,
+                1,
+                &mut count,
+            ) == 0
+            || count < 1
+        {
+            return Err(5);
+        }
+        session.surface = (api.egl.surface)(display, config, PBUFFER_ATTRIBUTES.as_ptr());
+        session.context = (api.egl.context)(
+            display,
+            config,
+            ptr::null_mut(),
+            CONTEXT_ATTRIBUTES.as_ptr(),
+        );
+        if session.surface.is_null()
+            || session.context.is_null()
+            || (api.egl.make_current)(display, session.surface, session.surface, session.context)
+                == 0
+        {
+            return Err(6);
+        }
+        session.current = true;
+    }
+
+    let version = unsafe { text((api.gl.string)(GL_VERSION), "(null)") };
+    *renderer = unsafe { text((api.gl.string)(GL_RENDERER), "") };
+    println!("gl_renderer={renderer}\ngl_version={version}");
+    // SAFETY: the session has a current GLES context on a 64 x 64 pbuffer.
+    unsafe {
+        (api.gl.clear_color)(0.25, 0.50, 0.75, 1.0);
+        (api.gl.clear)(GL_COLOR_BUFFER_BIT);
+    }
+    native_fence(api, display);
+    let mut pixels = [[0u8; 4]; 64 * 64];
+    // SAFETY: one four-byte RGBA texel per pixel, including the final row.
+    unsafe {
+        (api.gl.finish)();
+        (api.gl.read)(
+            0,
+            0,
+            64,
+            64,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            pixels.as_mut_ptr().cast(),
+        );
+    }
+    let matched = pixels
+        .iter()
+        .filter(|[r, g, b, a]| {
+            (60..=68).contains(r) && (124..=132).contains(g) && (188..=196).contains(b) && *a >= 250
+        })
+        .count();
+    let [r, g, b, a] = pixels[32 * 64 + 32];
+    println!("gl_pixel={r},{g},{b},{a} gl_pixels_matched={matched}/4096");
+    if expected.is_some_and(|name| !renderer.contains(name)) {
+        return Err(8);
+    }
+    if matched != pixels.len() {
+        return Err(7);
+    }
+    Ok(())
+}
+
+fn probe_gbm(
+    api: &Api,
+    path: &Path,
+    expected: Option<&str>,
+    renderer: &mut String,
+) -> Result<(), u8> {
+    let gbm = Library::open_path(c"libgbm.so.1", false)
+        .and_then(|lib| Gbm::load(&lib))
+        .map_err(|err| {
+            eprintln!("{err}");
+            1u8
+        })?;
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -253,100 +386,201 @@ fn run(api: &Api, path: &Path) -> Result<bool, u8> {
             eprintln!("open drm: {}", unsafe { text(strerror(code), "(null)") });
             2u8
         })?;
-    let device = Device::open(&api.gbm, file.as_raw_fd(), path)?;
+    let device = Device::open(&gbm, file.as_raw_fd(), path)?;
+    // SAFETY: the GBM device lives until after the EGL display is terminated.
     let display = unsafe { (api.egl.display)(EGL_PLATFORM_GBM_KHR, device.device, ptr::null()) };
-    let (mut major, mut minor) = (0, 0);
-    if display.is_null() || unsafe { (api.egl.initialize)(display, &mut major, &mut minor) } == 0 {
-        eprintln!("eglInitialize failed");
-        return Err(4);
+    draw(api, display, expected, renderer)?;
+    if device.fd.is_none() {
+        eprintln!("GBM buffer or dma-buf export failed");
+        return Err(10);
     }
-    let vendor = unsafe { text((api.egl.query)(display, EGL_VENDOR), "(null)") };
-    println!("egl_version={major}.{minor} egl_vendor={vendor}");
-    unsafe { (api.egl.bind_api)(EGL_OPENGL_ES_API) };
+    Ok(())
+}
 
-    let (mut config, mut count) = (ptr::null_mut(), 0);
-    if unsafe {
-        (api.egl.choose)(
-            display,
-            CONFIG_ATTRIBUTES.as_ptr(),
-            &mut config,
-            1,
-            &mut count,
-        )
-    } == 0
-        || count < 1
-    {
-        eprintln!("eglChooseConfig failed");
-        // Match the probe's process-exit cleanup after an initialized display fails.
-        std::mem::forget(device);
-        return Err(5);
+fn probe_devices(api: &Api, expected: Option<&str>, renderer: &mut String) -> Result<(), u8> {
+    let get_proc = api.egl.get_proc.ok_or(1u8)?;
+    let symbol = unsafe { get_proc(c"eglQueryDevicesEXT".as_ptr()) };
+    if symbol.is_null() {
+        return Err(1);
     }
-    let surface = unsafe { (api.egl.surface)(display, config, PBUFFER_ATTRIBUTES.as_ptr()) };
-    let context = unsafe {
-        (api.egl.context)(
-            display,
-            config,
-            ptr::null_mut(),
-            CONTEXT_ATTRIBUTES.as_ptr(),
-        )
-    };
-    if surface.is_null()
-        || context.is_null()
-        || unsafe { (api.egl.make_current)(display, surface, surface, context) } == 0
-    {
-        eprintln!("eglMakeCurrent failed");
-        std::mem::forget(device);
-        return Err(6);
+    // SAFETY: EGL_EXT_device_enumeration defines this signature.
+    let query: unsafe extern "C" fn(EglInt, *mut Handle, *mut EglInt) -> EglBool =
+        unsafe { std::mem::transmute(symbol) };
+    let mut devices = [ptr::null_mut(); 256];
+    let mut count = 0;
+    // SAFETY: pass the array's actual capacity and check both returned counts.
+    unsafe {
+        if query(0, ptr::null_mut(), &mut count) == 0
+            || !(1..=256).contains(&count)
+            || query(devices.len() as i32, devices.as_mut_ptr(), &mut count) == 0
+            || !(1..=256).contains(&count)
+        {
+            return Err(1);
+        }
     }
+    let mut failure = None;
+    for &device in &devices[..count as usize] {
+        // SAFETY: device is from the same EGL implementation as display.
+        let display = unsafe { (api.egl.display)(EGL_PLATFORM_DEVICE_EXT, device, ptr::null()) };
+        let mut current = String::new();
+        match draw(api, display, expected, &mut current) {
+            // A pixel failure on a matching renderer is final. A renderer
+            // mismatch returns 8 before the pixel check, so search can continue.
+            result @ (Ok(()) | Err(7)) => {
+                *renderer = current;
+                return result;
+            }
+            Err(code) => {
+                if renderer.is_empty() {
+                    *renderer = current;
+                }
+                if matches!(failure, None | Some(8)) {
+                    failure = Some(code);
+                }
+            }
+        }
+    }
+    Err(failure.unwrap_or(1))
+}
 
-    let version = unsafe { text((api.gl.string)(GL_VERSION), "(null)") };
-    let renderer = unsafe { text((api.gl.string)(GL_RENDERER), "(null)") };
-    println!("gl_renderer={renderer}\ngl_version={version}");
-    unsafe {
-        (api.gl.clear_color)(0.25, 0.50, 0.75, 1.0);
-        (api.gl.clear)(GL_COLOR_BUFFER_BIT);
-    }
-    native_fence(api, display);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Gles,
+    Vulkan,
+    Both,
+}
 
-    let mut pixel = [0u8; 4];
-    unsafe {
-        (api.gl.finish)();
-        (api.gl.read)(
-            32,
-            32,
-            1,
-            1,
-            GL_RGBA,
-            GL_UNSIGNED_BYTE,
-            pixel.as_mut_ptr().cast(),
-        );
+struct Plan {
+    mode: Mode,
+    node: String,
+    device: bool,
+    expected: Option<String>,
+    dry_run: bool,
+}
+
+impl Plan {
+    fn parse() -> Result<Self, &'static str> {
+        let mut args = env::args().skip(1);
+        let (mut mode, mut node, mut expected) = (None, None, None);
+        let (mut device, mut dry_run) = (false, false);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--only-vk" | "--only-gles" | "--with-vk" => {
+                    if mode.is_some() {
+                        return Err("specify one probe mode");
+                    }
+                    mode = Some(match arg.as_str() {
+                        "--only-vk" => Mode::Vulkan,
+                        "--with-vk" => Mode::Both,
+                        _ => Mode::Gles,
+                    });
+                }
+                "--egl-device" => device = true,
+                "--dry-run" => dry_run = true,
+                value
+                    if value == "--expect-renderer" || value.starts_with("--expect-renderer=") =>
+                {
+                    if expected.is_some() {
+                        return Err("duplicate --expect-renderer");
+                    }
+                    let value = value
+                        .strip_prefix("--expect-renderer=")
+                        .map(str::to_owned)
+                        .or_else(|| args.next().filter(|v| !v.starts_with('-')));
+                    expected = Some(
+                        value
+                            .filter(|v| !v.is_empty())
+                            .ok_or("missing renderer substring")?,
+                    );
+                }
+                value if value.starts_with('-') => return Err("unknown option"),
+                _ if node.is_some() => return Err("unexpected second render node"),
+                _ => node = Some(arg),
+            }
+        }
+        let mode = mode.unwrap_or(Mode::Gles);
+        if device && mode == Mode::Vulkan {
+            return Err("--egl-device requires GLES");
+        }
+        if node.is_some() && (device || mode != Mode::Gles) {
+            return Err("a render node requires GBM GLES only");
+        }
+        let node = node.unwrap_or_else(|| {
+            if device || mode == Mode::Vulkan {
+                "-"
+            } else {
+                "/dev/dri/renderD128"
+            }
+            .into()
+        });
+        Ok(Self {
+            mode,
+            node,
+            device,
+            expected,
+            dry_run,
+        })
     }
-    let [r, g, b, a] = pixel;
-    println!("gl_pixel={r},{g},{b},{a}");
-    unsafe {
-        (api.egl.make_current)(display, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
-        (api.egl.destroy_context)(display, context);
-        (api.egl.destroy_surface)(display, surface);
-        (api.egl.terminate)(display);
-    }
-    drop(device);
-    Ok((60..=68).contains(&r) && (124..=132).contains(&g) && (188..=196).contains(&b))
 }
 
 fn main() -> ExitCode {
-    let drm_path = env::args_os()
-        .nth(1)
-        .unwrap_or_else(|| "/dev/dri/renderD128".into());
-    let api = match Api::load() {
-        Ok(api) => api,
+    let plan = match Plan::parse() {
+        Ok(plan) => plan,
         Err(error) => {
             eprintln!("{error}");
-            return 1.into();
+            return 2.into();
         }
     };
-    match run(&api, Path::new(&drm_path)) {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => 7.into(),
-        Err(code) => code.into(),
+    let gles = plan.mode != Mode::Vulkan;
+    let vk = plan.mode != Mode::Gles;
+    if plan.dry_run {
+        println!(
+            "plan: gles={} vk={} egl_device={} node={}",
+            u8::from(gles),
+            u8::from(vk),
+            u8::from(plan.device),
+            plan.node
+        );
+        return ExitCode::SUCCESS;
     }
+    let expected = plan.expected.as_deref();
+    if gles {
+        let mut renderer = String::new();
+        let result = Api::load()
+            .map_err(|err| {
+                eprintln!("{err}");
+                1u8
+            })
+            .and_then(|api| {
+                if plan.device {
+                    probe_devices(&api, expected, &mut renderer)
+                } else {
+                    probe_gbm(&api, Path::new(&plan.node), expected, &mut renderer)
+                }
+            });
+        let status = if result.is_ok() { "PASS" } else { "FAIL" };
+        let renderer = if renderer.is_empty() {
+            "none"
+        } else {
+            &renderer
+        };
+        println!("gles_result={status} renderer={renderer}");
+        if let Err(code) = result {
+            if vk {
+                println!("vk_result=SKIP reason=gles_failed");
+            }
+            return code.into();
+        }
+    }
+    if vk {
+        match vulkan_smoke::run_with_node(None, expected) {
+            Ok(name) => println!("vk_result=PASS device={name}"),
+            Err(error) => {
+                eprintln!("{error}");
+                println!("vk_result=FAIL device=none");
+                return 9.into();
+            }
+        }
+    }
+    ExitCode::SUCCESS
 }

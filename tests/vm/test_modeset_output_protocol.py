@@ -1,94 +1,170 @@
-"""Verify the standalone modeset's link selection against mocked OR_GET_INFO replies."""
+"""Run the native modeset's SOR query and commit dispatch against mock RM replies."""
 
+import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 
-SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
+MODESET = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset"
+
+# Keep the production OutputResource decoder and pushbuffer requests. The mock
+# verifies their command IDs and packet widths before supplying a response.
 MOCK = r'''
-#include <assert.h>
-#include <stdint.h>
-#include <stdbool.h>
-#include <string.h>
-typedef uint32_t u32;
-typedef uint64_t u64;
-typedef uint8_t u8;
-enum { NV_RS_KMS_CONN_DP=1, NV_RS_KMS_CONN_HDMI=2, NV_RS_KMS_CONN_EDP=3, NV_RS_KMS_CONN_DVI=4 };
-#define NV_KMS_H_DISP_COMMON 1
-#define NV0073_CMD_SPECIFIC_OR_GET_INFO 0x0073028bU
-struct nv_rs_kms_device { u32 h_client; };
-static bool dp_ok = true;
-static u32 protocol, query_rc, dp_calls, hdmi_calls, frl_calls;
-static u32 kms_rm_control(u32 client, u32 object, u32 cmd, u8 *p, u32 len) {
-    u32 sor_type = 2;
-    assert(client && object && cmd == NV0073_CMD_SPECIFIC_OR_GET_INFO && len == 56);
-    memcpy(p + 0x0c, &sor_type, 4);
-    memcpy(p + 0x10, &protocol, 4);
-    return query_rc;
+use std::cell::RefCell;
+use connector::{DP, DVI, EDP, HDMI};
+mod backend { pub(crate) use crate::connector; }
+#[cfg(nv_rs_modeset_unified)]
+use backend as modeset_connectors_native;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Call { Query, Enable, Frl(u32), Aux, Dp }
+use Call::*;
+
+#[derive(Default)]
+struct Mock {
+    protocol: u32,
+    query_error: bool,
+    train_error: bool,
+    calls: Vec<Call>,
 }
-#define kms_train_dp_link_gsp(...) (dp_calls++, dp_ok)
-#define kms_enable_hdmi_gsp(...) ((void)hdmi_calls++)
-#define kms_train_hdmi_frl_gsp(...) (frl_calls++, true)
-'''
-CASES = r'''
-int main(void) {
-    for (u32 port = NV_RS_KMS_CONN_DP; port <= NV_RS_KMS_CONN_EDP; port += 2) {
-        const u32 wire[] = {1, 2, 5, 8, 9}; /* single/dual TMDS, then DP A and B */
-        for (u32 i = 0; i < 5; i++) {
-            protocol = wire[i]; dp_calls = hdmi_calls = frl_calls = 0;
-            assert(setup_link(port, 148500000));
-            assert(dp_calls == (i >= 3) && hdmi_calls == 0 && frl_calls == 0);
+thread_local! { static RM: RefCell<Mock> = RefCell::default(); }
+
+fn control(client: u32, cmd: u32, params: &mut [u32]) -> u32 {
+    assert_eq!(client, 1);
+    RM.with_borrow_mut(|rm| match cmd {
+        0x0073_028b => {
+            assert_eq!(params.len(), 14);
+            assert_eq!(params[1], 4);
+            rm.calls.push(Query);
+            params[3] = 2;
+            params[4] = rm.protocol;
+            u32::from(rm.query_error)
+        }
+        0x0073_029a => {
+            assert_eq!(params, [0, 4, params[2], 0]);
+            rm.calls.push(Frl(params[2]));
+            u32::from(rm.train_error)
+        }
+        _ => panic!("unexpected RM control {cmd:#x}"),
+    })
+}
+
+const EIO: i32 = -5;
+struct Commit { display: u32, connector_type: u32, head: u32 }
+struct FirmwareHandover { other_heads_busy: bool }
+struct Display { dp: Sinks, caps: Caps }
+struct Caps;
+impl Caps { fn uses_gmc_abi(&self) -> bool { false } }
+struct Sinks;
+struct Sink;
+impl Sinks { fn load(&self, id: u32) -> Sink { assert_eq!(id, 4); Sink } }
+impl Display {
+    fn with_aux<T>(&self, id: u32, run: impl FnOnce() -> T) -> T {
+        assert_eq!(id, 4);
+        RM.with_borrow_mut(|rm| rm.calls.push(Aux));
+        run()
+    }
+}
+fn kms_enable_hdmi_native(client: u32, display: u32, enable: bool) {
+    assert_eq!((client, display, enable), (1, 4, true));
+    RM.with_borrow_mut(|rm| rm.calls.push(Enable));
+}
+fn kms_train_dp_native(
+    _: Sink, client: u32, display: u32, sor: u32, head: u32, pixel_clock: u32,
+    deep_color: bool, _: bool, _: Option<(&Display, bool)>,
+) -> Option<bool> {
+    assert_eq!((client, display, sor, head, pixel_clock), (1, 4, 2, 0, 148_500_000));
+    RM.with_borrow_mut(|rm| {
+        rm.calls.push(Dp);
+        (!rm.train_error).then_some(deep_color)
+    })
+}
+
+mod pushbuffer {
+    use super::control;
+    // INSERT_PUSHBUFFER
+}
+use pushbuffer::*;
+
+fn setup(port: u32, tmds_hz: u64) -> Result<(u32, bool), i32> {
+    let client = 1;
+    let display = &Display { dp: Sinks, caps: Caps };
+    let commit = &Commit { display: 4, connector_type: port, head: 0 };
+    let sor = 2;
+    let deep_color = false;
+    let pixel_clock = 148_500_000;
+    let handover: Option<FirmwareHandover> = None;
+    // INSERT_DISPATCH
+    Ok((protocol, deep_color))
+}
+
+fn exercise(port: u32, hz: u64, mock: Mock, result: Result<u32, i32>, calls: &[Call]) {
+    RM.replace(mock);
+    assert_eq!(setup(port, hz), result.map(|p| (p, false)));
+    RM.with_borrow(|rm| assert_eq!(rm.calls, calls));
+}
+
+#[test]
+fn dual_mode_ports_train_only_for_a_dp_wire_protocol() {
+    for port in [DP, EDP] {
+        for protocol in [1, 2, 5, 8, 9] {
+            let calls: &[Call] = if protocol >= 8 { &[Query, Aux, Dp] } else { &[Query] };
+            exercise(port, 148_500_000, Mock { protocol, ..Mock::default() }, Ok(protocol), calls);
         }
     }
-    const struct { u64 tmds_hz; u32 frl; } hdmi[] = {
-        {148500000, 0}, {600000000, 0}, {600000001, 1}, {800000000, 1},
-    };
-    protocol = 1;
-    for (u32 i = 0; i < sizeof(hdmi) / sizeof(hdmi[0]); i++) {
-        dp_calls = hdmi_calls = frl_calls = 0;
-        assert(setup_link(NV_RS_KMS_CONN_HDMI, hdmi[i].tmds_hz));
-        assert(hdmi_calls == 1 && frl_calls == hdmi[i].frl && dp_calls == 0);
+    exercise(DVI, 148_500_000, Mock { protocol: 1, ..Mock::default() }, Ok(1), &[Query]);
+}
+
+#[test]
+fn hdmi_uses_frl_only_above_the_tmds_limit() {
+    for hz in [148_500_000, 600_000_000] {
+        exercise(HDMI, hz, Mock { protocol: 1, ..Mock::default() }, Ok(1), &[Query, Enable]);
     }
-    assert(setup_link(NV_RS_KMS_CONN_DVI, 148500000) && dp_calls == 0);
-    dp_ok = false;
-    protocol = 8;
-    assert(!setup_link(NV_RS_KMS_CONN_DP, 148500000) && dp_calls == 1);
-    protocol = 1;
-    assert(setup_link(NV_RS_KMS_CONN_DP, 148500000) && dp_calls == 1);
-    dp_ok = true;
-    dp_calls = 0;
-    query_rc = 1;
-    assert(setup_link(NV_RS_KMS_CONN_DP, 148500000) && dp_calls == 1);
+    for (hz, rate) in [(600_000_001, 3), (800_000_000, 3), (880_000_001, 4),
+                       (1_180_000_001, 5), (1_480_000_001, 6)] {
+        exercise(HDMI, hz, Mock::default(), Ok(0xc), &[Enable, Frl(rate)]);
+    }
+    exercise(HDMI, 800_000_000, Mock { train_error: true, ..Mock::default() },
+             Err(EIO), &[Enable, Frl(3)]);
+}
+
+#[test]
+fn failed_training_aborts_and_missing_or_information_uses_the_connector() {
+    let hz = 148_500_000;
+    exercise(DP, hz, Mock { protocol: 8, train_error: true, ..Mock::default() },
+             Err(EIO), &[Query, Aux, Dp]);
+    exercise(DP, hz, Mock { protocol: 1, train_error: true, ..Mock::default() }, Ok(1), &[Query]);
+    exercise(DP, hz, Mock { protocol: 1, query_error: true, ..Mock::default() },
+             Ok(8), &[Query, Aux, Dp]);
+    exercise(EDP, hz, Mock { protocol: 0xff, ..Mock::default() }, Ok(8), &[Query, Aux, Dp]);
 }
 '''
 
 
 class OutputProtocolTests(unittest.TestCase):
     def test_selected_transport_controls_dp_training(self):
-        source = SOURCE.read_text()
-        def function(prefix):
-            start = source.index(prefix)
-            return source[start:source.index("\n}", start) + 2]
-        defines = "\n".join(line for line in source.splitlines() if line.startswith("#define NVDISP_SOR_PROTO_"))
-        # Mode validation also queries the SOR but does not train a link.
-        commit = function("static int kms_hw_commit_head(")
-        start = commit.index("sor_proto = kms_query_or_protocol_gsp(")
-        end = commit.index("if (!link_ok)", start)
-        dispatch = r'''
-static bool setup_link(u32 port, u64 tmds_hz) {
-    struct nv_rs_kms_device device = {1}, *dev = &device;
-    struct { u32 connector_type, dpy_id; } params = {port, 4}, *commit = &params;
-    u32 sor_proto;
-    bool link_ok = true;
-''' + commit[start:end] + "return link_ok; }"
-        parts = (MOCK, defines, function("static u32 kms_sor_protocol_for_conn("),
-                 function("static u32 kms_query_or_protocol_gsp("), dispatch, CASES)
+        push = (MODESET / "modeset_pushbuffer_native.rs").read_text()
+        commit = (MODESET / "modeset_hw_commit_native.rs").read_text()
+        start = push.index("pub(super) const HDMI_FRL:")
+        end = push.index("\n}", push.index("fn kms_train_hdmi_frl(", start)) + 2
+        fallback = push.index("pub(super) fn kms_sor_protocol_for_conn(")
+        protocol = push[start:end] + "\n" + push[fallback:push.index("\n}", fallback) + 2]
+        # Take only the link setup from the actual commit. The subsequent
+        # channel writes require a live display and do not select the link.
+        start = commit.index("let mut deep_color = deep_color;", commit.index("fn core_channel("))
+        end = commit.index("let wb = CORE_WIN_SET_CTRL_BASE", start)
+        abi = json.dumps(str(MODESET / "modeset_connector_abi.rs"))
+        program = f"#[allow(dead_code)] #[path = {abi}] mod connector;\n" + MOCK
+        program = program.replace("// INSERT_PUSHBUFFER", protocol).replace("// INSERT_DISPATCH", commit[start:end])
         with tempfile.TemporaryDirectory() as tmp:
-            probe = Path(tmp) / "probe"
-            subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
-                           input="\n".join(parts), text=True, check=True)
-            subprocess.run([probe], cwd=tmp, check=True)
+            binary = Path(tmp) / "protocol"
+            for flags in ([], ["--cfg", "nv_rs_modeset_unified"]):
+                with self.subTest(flags=flags):
+                    subprocess.run([os.environ.get("RUSTC", "rustc"), "--edition=2021", "--test", "-Dwarnings",
+                                    *flags, "-", "-o", binary], input=program, text=True, check=True)
+                    subprocess.run([binary], cwd=tmp, check=True, timeout=10)
 
 
 if __name__ == "__main__":

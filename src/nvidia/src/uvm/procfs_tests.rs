@@ -249,3 +249,184 @@ fn pending_lists_unpublished_gpus_in_slot_order() {
     assert_eq!(slots.pending(3), None);
     assert_eq!(slots.pending(usize::MAX), None);
 }
+
+#[derive(Default)]
+struct Entries {
+    skip: bool,
+    adds: usize,
+    removes: usize,
+    last_gpu_id: u32,
+    counts: [u64; super::gpu_slots::PARENT_SLOTS],
+}
+
+impl super::gpu_slots::Publication for Entries {
+    fn publish(&mut self, gpu: Pending, gpu_id: u32) -> bool {
+        self.adds += 1;
+        if self.skip {
+            return false;
+        }
+        assert_eq!(self.counts[gpu.slot], 0);
+        self.counts[gpu.slot] = gpu.count;
+        self.last_gpu_id = gpu_id;
+        true
+    }
+
+    fn set_retained(&mut self, slot: usize, count: u64) {
+        assert_ne!(self.counts[slot], 0);
+        self.counts[slot] = count;
+    }
+
+    fn remove(&mut self, slot: usize) {
+        self.set_retained(slot, 0);
+        self.removes += 1;
+    }
+}
+
+fn present(_: &[u8; 16]) -> Option<u32> {
+    Some(0)
+}
+
+#[test]
+fn failed_procfs_add_does_not_fail_the_registration() {
+    let mut slots = GpuSlots::new();
+    let mut tree = Entries {
+        skip: true,
+        ..Entries::default()
+    };
+    assert_eq!(
+        slots.retain_with_procfs(&mut tree, 0, &UUID, present),
+        Some(0)
+    );
+    assert_eq!((tree.adds, tree.removes), (1, 0));
+    tree.skip = false;
+    assert_eq!(
+        slots.retain_with_procfs(&mut tree, 0, &UUID, present),
+        Some(0)
+    );
+    assert_eq!((tree.adds, tree.removes, tree.counts[0]), (2, 0, 2));
+    slots.release_with_procfs(&mut tree, &UUID);
+    assert_eq!(tree.counts[0], 1);
+    slots.release_with_procfs(&mut tree, &UUID);
+    assert_eq!((tree.adds, tree.removes), (2, 1));
+}
+
+#[test]
+fn skipped_retains_are_published_after_the_foreign_tree_is_gone() {
+    let mut slots = GpuSlots::new();
+    let mut tree = Entries {
+        skip: true,
+        ..Entries::default()
+    };
+    for n in [1, 2] {
+        assert!(slots
+            .retain_with_procfs(&mut tree, 0, &[n; 16], present)
+            .is_some());
+    }
+    slots.release_with_procfs(&mut tree, &[2; 16]);
+    assert_eq!((tree.adds, tree.removes), (3, 0));
+    tree.skip = false;
+    assert_eq!(
+        slots.retain_with_procfs(&mut tree, 0, &[3; 16], present),
+        Some(1)
+    );
+    assert_eq!(tree.adds, 5);
+    for n in [1, 3] {
+        slots.release_with_procfs(&mut tree, &[n; 16]);
+    }
+    assert_eq!(tree.removes, 2);
+}
+
+#[test]
+fn deferred_publication_revalidates_the_device_by_uuid() {
+    let mut slots = GpuSlots::new();
+    let mut tree = Entries {
+        skip: true,
+        ..Entries::default()
+    };
+    let (old, new) = ([1; 16], [2; 16]);
+    assert_eq!(
+        slots.retain_with_procfs(&mut tree, 3, &old, present),
+        Some(0)
+    );
+    tree.skip = false;
+    assert_eq!(
+        slots.retain_with_procfs(&mut tree, 3, &new, |u| (*u == new).then_some(3)),
+        Some(1)
+    );
+    assert_eq!((tree.adds, tree.last_gpu_id), (2, 3));
+    let back = |u: &[u8; 16]| Some(if *u == old { 9 } else { 3 });
+    assert_eq!(slots.retain_with_procfs(&mut tree, 9, &old, back), Some(0));
+    assert_eq!((tree.adds, tree.last_gpu_id), (3, 9));
+    for u in [&old, &new, &old] {
+        slots.release_with_procfs(&mut tree, u);
+    }
+    assert_eq!(tree.removes, 2);
+}
+
+#[test]
+fn deferred_publication_carries_the_retained_count() {
+    let mut slots = GpuSlots::new();
+    let mut tree = Entries {
+        skip: true,
+        ..Entries::default()
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            slots.retain_with_procfs(&mut tree, 0, &UUID, present),
+            Some(0)
+        );
+    }
+    tree.skip = false;
+    assert_eq!(
+        slots.retain_with_procfs(&mut tree, 1, &[1; 16], present),
+        Some(1)
+    );
+    assert_eq!(&tree.counts[..2], &[2, 1]);
+}
+
+#[test]
+fn deferred_publication_resumes_at_the_first_gpu_put_off() {
+    let mut slots = GpuSlots::new();
+    let mut tree = Entries {
+        skip: true,
+        ..Entries::default()
+    };
+    for n in [0, 1] {
+        assert!(slots
+            .retain_with_procfs(&mut tree, 0, &[n; 16], present)
+            .is_some());
+    }
+    tree.skip = false;
+    slots.publish_pending(&mut tree, 1, present);
+    assert_eq!(&tree.counts[..2], &[0, 1]);
+    assert_eq!(
+        slots.retain_with_procfs(&mut tree, 1, &[1; 16], present),
+        Some(1)
+    );
+    assert_eq!(&tree.counts[..2], &[1, 2]);
+}
+
+#[test]
+fn full_parent_slot_table_refuses_a_new_gpu() {
+    use super::gpu_slots::PARENT_SLOTS;
+    let mut slots = GpuSlots::new();
+    let mut tree = Entries::default();
+    for slot in 0..PARENT_SLOTS {
+        assert_eq!(
+            slots.retain_with_procfs(&mut tree, 0, &[slot as u8; 16], present),
+            Some(slot)
+        );
+    }
+    assert_eq!(slots.retain_with_procfs(&mut tree, 0, &UUID, present), None);
+    assert_eq!(
+        slots.retain_with_procfs(&mut tree, 0, &[0; 16], present),
+        Some(0)
+    );
+    slots.release_with_procfs(&mut tree, &UUID);
+    slots.release_with_procfs(&mut tree, &[0; 16]);
+    assert_eq!((tree.adds, tree.removes), (PARENT_SLOTS, 0));
+    for n in 0..PARENT_SLOTS {
+        slots.release_with_procfs(&mut tree, &[n as u8; 16]);
+    }
+    assert_eq!(tree.removes, PARENT_SLOTS);
+}

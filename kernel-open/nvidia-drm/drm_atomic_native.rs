@@ -442,7 +442,7 @@ unsafe extern "C" fn connector_modes(connector: *mut d::drm_connector) -> i32 {
         let dev = device((*connector).dev);
         let access = KmsAccess::enter(dev);
         let kms = access.as_ref().map_or(ptr::null_mut(), KmsAccess::get);
-        let mut count = 0;
+        let mut edid = ptr::null();
         if !kms.is_null() {
             let bytes =
                 b::__kmalloc_noprof(MAX_EDID_BYTES, b::GFP_KERNEL | b::__GFP_ZERO).cast::<u8>();
@@ -455,21 +455,22 @@ unsafe extern "C" fn connector_modes(connector: *mut d::drm_connector) -> i32 {
                         bytes,
                         len: len as usize,
                     };
-                    let edid = d::drm_edid_read_custom(
+                    edid = d::drm_edid_read_custom(
                         connector,
                         Some(read_edid),
                         (&raw mut source).cast(),
                     );
-                    d::drm_edid_connector_update(connector, edid);
-                    if !edid.is_null() {
-                        count = d::drm_edid_connector_add_modes(connector);
-                        d::drm_edid_free(edid);
-                    }
-                } else {
-                    d::drm_edid_connector_update(connector, ptr::null());
                 }
                 b::kfree(bytes.cast());
             }
+        }
+        // Discard the previous probe's blob and audio capabilities even when
+        // allocation failed or unplug closed the KMS access gate.
+        d::drm_edid_connector_update(connector, edid);
+        let mut count = 0;
+        if !edid.is_null() {
+            count = d::drm_edid_connector_add_modes(connector);
+            d::drm_edid_free(edid);
         }
         if count == 0 {
             count = d::drm_add_modes_noedid(connector, 1920, 1080);

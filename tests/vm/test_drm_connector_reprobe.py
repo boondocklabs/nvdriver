@@ -1,73 +1,102 @@
-"""Exercise the DRM detect callback against independently changing KMS snapshots."""
+"""Exercise native Rust DRM connector detection with changing KMS snapshots."""
 
-from pathlib import Path
-import subprocess
-import tempfile
+import sys
 import unittest
+from pathlib import Path
 
-
-SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
-MOCK = r'''
-#include <assert.h>
-#include <stdbool.h>
-#include <stdlib.h>
-#include <string.h>
-typedef unsigned int u32;
-enum drm_connector_status { connector_status_connected, connector_status_disconnected };
-struct nv_rs_kms_connector_info { u32 dpy_id, connected, sor_index, type; };
-struct nv_rs_drm_device { void *kms_dev; };
-struct drm_connector { struct nv_rs_drm_device *dev; };
-struct nv_rs_drm_connector { struct drm_connector base; struct nv_rs_kms_connector_info info; };
-#define to_nv_conn(c) ((struct nv_rs_drm_connector *)(c))
-#define to_nv_drm_dev(d) (d)
-#define kcalloc(n, s, flags) calloc(n, s)
-#define kfree free
-#define NV_RS_KMS_MAX_CONNECTORS 2
-static struct nv_rs_kms_connector_info listed[NV_RS_KMS_MAX_CONNECTORS];
-static u32 count, calls;
-static int query_error;
-static int query(void *dev, struct nv_rs_kms_connector_info *out, u32 capacity, u32 *n) {
-    assert(dev && count <= capacity);
-    calls++;
-    memcpy(out, listed, count * sizeof(*out));
-    *n = count;
-    return query_error;
-}
-static const struct { __typeof__(&query) query_connectors; } nv_kms = { query };
-'''
-CASES = r'''
-int main(void) {
-    struct nv_rs_drm_device dev = { .kms_dev = &dev };
-    struct nv_rs_drm_connector conn = { .base.dev = &dev, .info = {8, 1, 0, 3} };
-    listed[0] = (struct nv_rs_kms_connector_info){4, 1, 1, 2};
-    count = 1;
-    assert(nv_rs_conn_detect(&conn.base, false) == connector_status_connected && calls == 0);
-    query_error = -1;
-    assert(nv_rs_conn_detect(&conn.base, true) == connector_status_connected);
-    query_error = 0;
-    count = NV_RS_KMS_MAX_CONNECTORS; /* A full snapshot can omit further displays. */
-    assert(nv_rs_conn_detect(&conn.base, true) == connector_status_connected);
-    count = 1;
-    assert(nv_rs_conn_detect(&conn.base, true) == connector_status_disconnected);
-    listed[0] = (struct nv_rs_kms_connector_info){8, 1, 3, 5};
-    assert(nv_rs_conn_detect(&conn.base, true) == connector_status_connected);
-    assert(conn.info.sor_index == 3 && conn.info.type == 5);
-    count = 0;
-    assert(nv_rs_conn_detect(&conn.base, true) == connector_status_disconnected);
-}
-'''
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "offline"))
+from native_fixture import KERNEL, function, run_rust
 
 
 class ConnectorReprobeTests(unittest.TestCase):
     def test_detect_reflects_completed_snapshots(self):
-        source = SOURCE.read_text()
-        start = source.index("static enum drm_connector_status nv_rs_conn_detect(")
-        callback = source[start:source.index("\n}", start) + 2]
-        with tempfile.TemporaryDirectory() as tmp:
-            probe = Path(tmp) / "probe"
-            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
-                           input="\n".join((MOCK, callback, CASES)), text=True, check=True)
-            subprocess.run([probe], cwd=tmp, check=True)
+        source = (KERNEL / "nvidia-drm/drm_atomic_native.rs").read_text()
+        gate = source[source.index("const CLOSED:"):source.index("impl Device {")]
+        callbacks = source[source.index("unsafe fn query_connectors("):source.index(
+            "ops_table!(", source.index("unsafe extern \"C\" fn connector_detect("))]
+        run_rust(MOCK + gate.replace("pub(super)", "pub(crate)") +
+                 function(source, "connection_status") + "\nunsafe " + function(source, "crtc_mask") +
+                 callbacks + CASES)
+
+
+MOCK = r"""
+#![allow(non_camel_case_types,non_upper_case_globals)]
+use core::{ffi::c_void,ptr,sync::atomic::{AtomicU32,Ordering}};
+const MAX_CONNECTORS: usize = 2;
+mod b { pub unsafe fn msleep(_:u32) { panic!("KMS reference leaked") } }
+mod d {
+    pub type drm_connector_status = bool;
+    pub const drm_connector_status_connector_status_connected: bool = true;
+    pub const drm_connector_status_connector_status_disconnected: bool = false;
+    #[derive(Default,Clone,Copy)]
+    pub struct nv_rs_kms_connector_info {
+        pub dpy_id:u32, pub connected:u8, pub sor_index:u32, pub type_:u32, pub possible_heads:u32,
+    }
+    pub struct drm_connector { pub dev: *mut super::Device }
+}
+use d::nv_rs_kms_connector_info as Info;
+struct CrtcBase { index:u32 }
+struct Crtc { base:CrtcBase }
+struct Device { kms:*mut c_void, kms_users:AtomicU32, heads:u32, crtcs:[Crtc;2] }
+fn device(dev:*mut Device)->*mut Device { dev }
+struct Encoder { possible_crtcs:u32 }
+#[repr(C)]
+struct Connector { base:d::drm_connector, encoder:Encoder, info:Info }
+#[derive(Default)]
+struct Kms { listed:[Info;MAX_CONNECTORS], count:u32, calls:u32, error:i32 }
+struct Ops { query_connectors: unsafe fn(*mut c_void,*mut Info,u32,*mut u32)->i32 }
+fn ops() -> Ops {
+    Ops { query_connectors: |kms, out, capacity, count| unsafe {
+        let state = &mut *kms.cast::<Kms>();
+        assert_eq!(capacity as usize, MAX_CONNECTORS);
+        state.calls += 1;
+        ptr::copy_nonoverlapping(state.listed.as_ptr(),out,state.count.min(capacity) as usize);
+        *count = state.count;
+        state.error
+    } }
+}
+"""
+
+CASES = r"""
+fn main() {
+    let mut kms = Kms::default();
+    let mut dev = Device {
+        kms: (&raw mut kms).cast(), kms_users:AtomicU32::new(0), heads:2,
+        crtcs:[3,1].map(|index| Crtc { base:CrtcBase { index } }),
+    };
+    let mut conn = Connector {
+        base:d::drm_connector { dev:&raw mut dev }, encoder:Encoder { possible_crtcs:0 },
+        info:Info { dpy_id:8, connected:1, ..Info::default() }
+    };
+    let raw = (&raw mut conn).cast();
+    let detect = |force| unsafe { connector_detect(raw,force) };
+    kms.listed[0] = Info { dpy_id:4, connected:1, ..Info::default() };
+    kms.count = 1;
+    assert!(detect(false) && kms.calls == 0);
+    kms.error = -1;
+    assert!(detect(true) && kms.calls == 1);
+    kms.error = 0;
+    for count in [MAX_CONNECTORS as u32, u32::MAX] {
+        kms.count = count;
+        assert!(detect(true), "a full snapshot can omit other displays");
+    }
+    kms.count = 1;
+    assert!(!detect(true));
+    kms.listed[0] = Info { dpy_id:8, connected:1, sor_index:3, type_:5, possible_heads:2 };
+    assert!(detect(true));
+    assert_eq!((conn.info.sor_index,conn.info.type_,conn.info.possible_heads), (3,5,2));
+    assert_eq!(conn.encoder.possible_crtcs,1 << 1);
+    kms.listed[0].possible_heads = 0;
+    assert!(detect(true));
+    assert_eq!(conn.encoder.possible_crtcs,(1 << 1) | (1 << 3));
+    kms.count = 0;
+    assert!(!detect(true));
+    unsafe { KmsAccess::drain(&raw mut dev); }
+    let calls = kms.calls;
+    kms.count = 1;
+    assert!(!detect(true) && kms.calls == calls);
+}
+"""
 
 
 if __name__ == "__main__":

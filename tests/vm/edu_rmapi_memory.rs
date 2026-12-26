@@ -204,14 +204,21 @@ const EBADE: i32 = -(b::EBADE as i32);
 const ESTALE: i32 = -(b::ESTALE as i32);
 const EUCLEAN: i32 = -(b::EUCLEAN as i32);
 
-unsafe extern "C" {
-    fn nv_rs_rmapi_os_add_context(
+// The guest links the RMAPI kernel adapter as a separate Rust crate.
+unsafe extern "Rust" {
+    fn nv_rs_rmapi_os_alloc_gtt(gpu_id: u32, count: u64) -> core::result::Result<u64, u32>;
+    fn nv_rs_rmapi_gtt_coherent(gpu_id: u32, token: u64) -> bool;
+    fn nv_rs_rmapi_os_add_context_edu(
         fd: i32,
         protection: u32,
         token: u64,
         page: u64,
         cache: u32,
+        length: u64,
     ) -> u32;
+}
+
+unsafe extern "C" {
     fn nv_rs_rmapi_os_kernel_map(token: u64, size: u64) -> u32;
     fn nv_rs_rmapi_os_kernel_address(token: u64) -> *mut c_void;
     fn nv_rs_rmapi_os_pinned_sources(token: u64, source: u64, hits: *mut u64) -> u64;
@@ -256,8 +263,12 @@ impl<const N: usize> Files<N> {
     }
 
     fn context(&self, index: usize, token: u64, page: u64, cache: u32) -> Check {
+        let length = (PAGES as u64).checked_sub(page).ok_or(EINVAL)? * PAGE_SIZE as u64;
         expect(
-            unsafe { nv_rs_rmapi_os_add_context(self.fds[index], 3, token, page, cache) } == 0,
+            // SAFETY: the fixture owns the open fd and all its 16-page allocations.
+            unsafe {
+                nv_rs_rmapi_os_add_context_edu(self.fds[index], 3, token, page, cache, length)
+            } == 0,
             EINVAL,
         )
     }
@@ -338,6 +349,11 @@ impl Drop for UserMapping {
 struct SystemAllocation(u64);
 
 impl SystemAllocation {
+    fn gtt(gpu_id: u32, pages: u64) -> core::result::Result<Self, u32> {
+        // SAFETY: the fixture keeps its GPU registered until this allocation drops.
+        unsafe { nv_rs_rmapi_os_alloc_gtt(gpu_id, pages) }.map(Self)
+    }
+
     fn new(cache: u32) -> Check<Self> {
         let mut allocation = Self(0);
         expect(
@@ -373,6 +389,36 @@ impl Drop for SystemAllocation {
             unsafe { nv_rs_rmapi_os_free_pages(self.0) };
         }
     }
+}
+
+/// Exhaust the guest's 1 MiB spill budget across two records. The final page
+/// must have a DMA address and the charge must follow the record lifetime.
+fn check_gtt(gpu_id: u32) -> Check {
+    let half = (0x80000 / PAGE_SIZE) as u64;
+    let first = SystemAllocation::gtt(gpu_id, half).map_err(|_| ENOMEM)?;
+    let second = SystemAllocation::gtt(gpu_id, half).map_err(|_| ENOMEM)?;
+    let mut dma = 0;
+    // SAFETY: second owns this record and the fixture keeps the GPU live.
+    expect(
+        unsafe {
+            nv_rs_rmapi_os_page_dma(gpu_id, second.0, half - 1, &mut dma) == 0
+                && nv_rs_rmapi_gtt_coherent(gpu_id, second.0)
+        },
+        EIO,
+    )?;
+    expect(
+        matches!(SystemAllocation::gtt(gpu_id, 1), Err(0x51)),
+        EINVAL,
+    )?;
+    let retired = first.0;
+    drop(first);
+    // SAFETY: the registry lookup accepts an absent token and never dereferences it.
+    expect(
+        !unsafe { nv_rs_rmapi_gtt_coherent(gpu_id, retired) },
+        EINVAL,
+    )?;
+    let _replacement = SystemAllocation::gtt(gpu_id, half).map_err(|_| ENOMEM)?;
+    Ok(())
 }
 
 struct Pinned(u64);
@@ -681,6 +727,10 @@ unsafe fn start_fixture() -> Check {
             ptr::null_mut(),
         ))?;
         linux_status(sysmem_check(device, gpu_id, 0))?;
+        linux_status(status_with_log(check_gtt(gpu_id), "GTT cap and release", 0))?;
+        pr_info!("NV_RS_VM_GTT_PASS\n");
+        // rmapi_mmap maps RAM with vm_insert_page, one page per call.
+        pr_info!("NV_RS_VM_PAGE_BATCH_CAPABILITY 0\n");
         linux_status(sysmem_check(device, gpu_id, 2))?;
         linux_status(anonymous_pin_check())?;
         linux_status(user_pages_memtype_check(1))?;

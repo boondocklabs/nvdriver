@@ -11,7 +11,10 @@ class DpAuxLockTests(unittest.TestCase):
     def test_sequences_hold_one_output(self):
         source = (MODESET / "modeset_display_session_native.rs").read_text()
         start = source.index("fn aux_index(")
-        end = source.index("    /// A hotplug worker", start)
+        # Keep this mock independent of the MMIO layout of adjacent methods.
+        helper = source[start:source.index("impl Display {", start)]
+        lock = source.index("    pub(super) fn with_aux", start)
+        end = source.index("\n    }", lock) + len("\n    }")
         fixture = """
 use core::sync::atomic::{AtomicBool, Ordering};
 struct Lock(AtomicBool);
@@ -30,7 +33,7 @@ mod bindings {
         assert!(unsafe { &*lock }.swap(false, Ordering::Release));
     }
 }
-""" + source[start:end].replace("pub(super) fn", "fn") + """
+""" + helper + "impl Display {\n" + source[lock:end].replace("pub(super) fn", "fn") + """
 }
 fn main() {
     let d = Display { aux: [const { Lock(AtomicBool::new(false)) }; 32] };

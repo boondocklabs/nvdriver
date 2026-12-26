@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Native Linux trace events shared by nvidia_rs, modeset and DRM.
 
-use crate::trace::{Flip, Sem};
+use crate::trace::{Failure, Flip, Sem};
 
 #[no_mangle]
 pub fn nv_rs_trace_semsurf(kind: Sem, obj: u64, index: u64, a: u64, b: u64, status: i32) {
@@ -21,10 +21,42 @@ pub fn nv_rs_trace_flip(kind: Flip, head: u32, a: u64, b: u64, status: i32) {
 
 #[no_mangle]
 pub fn nv_rs_trace_timeout(value: i64, budget_ms: u32) {
+    nv_rs_trace_failure(Failure::ForceComplete, value, budget_ms);
+}
+
+#[no_mangle]
+pub fn nv_rs_trace_failure(site: Failure, value: i64, budget_ms: u32) {
     #[cfg(CONFIG_EVENT_TRACING)]
-    events::fail::emit(*b"nvidia_rs_drm\0", *b"force_complete\0", value, budget_ms);
+    {
+        use Failure::*;
+        let (module, operation) = match site {
+            ForceComplete => const { (field("nvidia_rs_drm"), field("force_complete")) },
+            Hshub => const { (field("nvidia_rs"), field("hshub_update")) },
+            GrReset => const { (field("nvidia_rs"), field("gr_reset")) },
+            GrResetFinish => const { (field("nvidia_rs"), field("gr_reset_finish")) },
+            DiagnosticOpen => const { (field("nvidia_rs"), field("diagnostic_open")) },
+            PciDma => const { (field("nvidia_rs"), field("pci_quiesce_dma")) },
+            RmFree => const { (field("nvidia_rs_modeset"), field("kms_rm_free")) },
+            DisplayAlloc => const { (field("nvidia_rs_modeset"), field("display_alloc")) },
+            HdmiEnable => const { (field("nvidia_rs_modeset"), field("hdmi_enable")) },
+            WindowIdle => const { (field("nvidia_rs_modeset"), field("window_idle")) },
+        };
+        // Format every site at compile time. No variable-length string
+        // operations or allocator calls are permitted in a trace producer.
+        const fn field(text: &str) -> [u8; 24] {
+            assert!(text.len() < 24);
+            let mut bytes = [0; 24];
+            let mut i = 0;
+            while i < text.len() {
+                bytes[i] = text.as_bytes()[i];
+                i += 1;
+            }
+            bytes
+        }
+        events::fail::emit(module, operation, value, budget_ms);
+    }
     #[cfg(not(CONFIG_EVENT_TRACING))]
-    let _ = (value, budget_ms);
+    let _ = (site, value, budget_ms);
 }
 
 pub(crate) fn rm_op(client: u32, escape: u32, id: u32, status: u32) {

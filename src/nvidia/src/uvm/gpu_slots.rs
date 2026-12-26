@@ -26,6 +26,14 @@ pub struct Pending {
     pub count: u64,
 }
 
+/// The kernel owns the entries. A skipped or failed publication leaves a pending
+/// registration, and does not change whether the VA space can retain the GPU.
+pub trait Publication {
+    fn publish(&mut self, gpu: Pending, gpu_id: u32) -> bool;
+    fn set_retained(&mut self, slot: usize, count: u64);
+    fn remove(&mut self, slot: usize);
+}
+
 /// The parent indices assigned by `find_unused_gpu_id` (`uvm_gpu.c`). A slot belongs to the GPU
 /// (its UUID, as `uvm_gpu_get_by_uuid` finds it), not to the RM device minor: RM can retire a
 /// minor and give it to another GPU while a UVM file still holds the old registration, and the
@@ -110,6 +118,70 @@ impl GpuSlots {
     pub fn unpublish_all(&mut self) {
         for slot in &mut self.slots {
             slot.published = false;
+        }
+    }
+
+    /// Retry pending diagnostics in parent order. Revalidate each device by UUID:
+    /// an unrelated GPU may have taken the same PCI address since registration.
+    pub fn publish_pending(
+        &mut self,
+        tree: &mut impl Publication,
+        mut from: usize,
+        gpu_id_of: impl Fn(&[u8; 16]) -> Option<u32>,
+    ) {
+        while let Some(gpu) = self.pending(from) {
+            from = gpu.slot + 1;
+            if let Some(id) = gpu_id_of(&gpu.uuid) {
+                self.publish(tree, gpu, id);
+            }
+        }
+    }
+
+    fn publish(&mut self, tree: &mut impl Publication, gpu: Pending, gpu_id: u32) {
+        if tree.publish(gpu, gpu_id) {
+            self.set_published(gpu.slot);
+        }
+    }
+
+    /// First retain creates entries, later ones update the reader's count.
+    pub fn retain_with_procfs(
+        &mut self,
+        tree: &mut impl Publication,
+        gpu_id: u32,
+        uuid: &[u8; 16],
+        gpu_id_of: impl Fn(&[u8; 16]) -> Option<u32>,
+    ) -> Option<usize> {
+        self.publish_pending(tree, 0, gpu_id_of);
+        let slot = self.retain(uuid)?;
+        let count = self.retains(slot);
+        if count == 1 {
+            self.publish(
+                tree,
+                Pending {
+                    slot,
+                    uuid: *uuid,
+                    count,
+                },
+                gpu_id,
+            );
+        } else if self.is_published(slot) {
+            tree.set_retained(slot, count);
+        }
+        Some(slot)
+    }
+
+    /// A missing or never-published GPU has no entries to retire.
+    pub fn release_with_procfs(&mut self, tree: &mut impl Publication, uuid: &[u8; 16]) {
+        let Some(slot) = self.slot(uuid) else {
+            return;
+        };
+        let published = self.is_published(slot);
+        self.release(uuid);
+        if published {
+            match self.retains(slot) {
+                0 => tree.remove(slot),
+                count => tree.set_retained(slot, count),
+            }
         }
     }
 

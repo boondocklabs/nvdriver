@@ -1,13 +1,15 @@
 """Compiled-C regression tests for nvidia_rs_drm SEMSURF/PRIME fence & wait refcount lifetimes."""
 
 import ctypes
-import os
 from pathlib import Path
-import shlex
-import shutil
 import subprocess
 import tempfile
 import unittest
+
+if __package__:
+    from .cc_helper import available_cc_cmds, cc_cmd
+else:
+    from cc_helper import available_cc_cmds, cc_cmd
 
 
 DRM_SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
@@ -40,10 +42,19 @@ def extract_function(source: str, signature_prefix: str) -> str:
         pos = close_paren + 1
 
 
-def cc_cmd() -> list[str]:
-    return shlex.split(os.environ.get("CC", "cc")) or ["cc"]
+# The nv_rs_trace_emit.h interface the extracted functions call: no trace, NV_RS_WAIT_TIMEOUT yields its test.
+TRACE_STUBS = r"""
+enum {
+    NV_RS_SEMSURF_FENCE_CREATE, NV_RS_SEMSURF_FENCE_SIGNAL, NV_RS_SEMSURF_FENCE_TIMEOUT,
+    NV_RS_SEMSURF_WAIT_ARM, NV_RS_SEMSURF_WAIT_ON, NV_RS_SEMSURF_WAIT_FIRE, NV_RS_SEMSURF_ATTACH,
+};
+static inline void nv_rs_trace_semsurf(uint32_t kind, u64 obj, u64 index, u64 a, u64 b, int32_t status)
+{ (void)kind; (void)obj; (void)index; (void)a; (void)b; (void)status; }
+#define NV_RS_WAIT_TIMEOUT(module, expired, budget_ms, ...) ({ (void)(budget_ms); (expired); })
+"""
 
 
+@unittest.skipUnless(DRM_SOURCE.exists(), "legacy DRM adapter only, Rust uses NativeWaitQueue")
 class TestDrmSemsurfRefcount(unittest.TestCase):
     def test_drm_semsurf_wait_cb_fifo_and_atomic_safety(self) -> None:
         source = DRM_SOURCE.read_text(encoding="utf-8")
@@ -2117,12 +2128,14 @@ int main(void) {
             subprocess.run([str(exe)], check=True)
 
 
+@unittest.skipUnless(MODESET_SOURCE.exists(), "legacy C modeset adapter only")
 class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
     def test_lazy_ctxdma_prepare_scanout_and_ida_slots_compiled_c(self) -> None:
         """Verify lazy ContextDma in kms_import_memory_fd + kms_prepare_scanout + IDA slot reuse."""
         source = MODESET_SOURCE.read_text(encoding="utf-8")
         funcs = "\n".join(
             [
+                extract_function(source, "static bool kms_rm_free_done("),
                 extract_function(source, "static bool kms_rm_free_confirmed("),
                 extract_function(source, "static void kms_init_mem_entry_sync("),
                 extract_function(source, "static void kms_destroy_mem_entry_sync("),
@@ -2572,13 +2585,11 @@ int run_tests(void) {
     return 0;
 }
 """
-        compilers = [c for c in ("gcc", "clang") if shutil.which(c)]
-        self.assertTrue(compilers, "expected gcc or clang")
-        for idx, compiler in enumerate(compilers):
+        for idx, compiler in enumerate(available_cc_cmds()):
             with tempfile.TemporaryDirectory() as tmp:
                 lib_path = Path(tmp) / f"lazy_ctxdma_{idx}.so"
                 subprocess.run(
-                    [compiler, "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(lib_path)],
+                    [*compiler, "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(lib_path)],
                     input=harness,
                     text=True,
                     check=True,
@@ -2586,6 +2597,106 @@ int run_tests(void) {
                 lib = ctypes.CDLL(str(lib_path))
                 lib.run_tests.restype = ctypes.c_int
                 self.assertEqual(lib.run_tests(), 0, f"failed with {compiler}")
+
+
+class NativeWaitQueue(unittest.TestCase):
+    def test_callback_cancel_and_ordered_drain(self):
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "offline"))
+        from native_fixture import function, run_rust
+        sync = DRM_SOURCE.with_name("drm_sync_native.rs").read_text()
+        code = "\n".join("unsafe " + function(sync, name) for name in
+                         ("remove_pending", "drain_locked", "cancel_waits", "complete"))
+        run_rust(r"""
+#![allow(non_camel_case_types, non_upper_case_globals, dead_code)]
+use std::{ptr, sync::atomic::{AtomicBool, AtomicI32, Ordering}, cell::RefCell};
+mod b {
+    pub type dma_fence = bool;
+    pub type dma_fence_cb = u64;
+    pub const wq_misc_consts_WORK_CPU_UNBOUND: u32 = 0;
+    pub fn _raw_spin_lock_irqsave(_: *mut u8) -> u32 {
+        assert!(!super::LOCKED.swap(true, super::Ordering::SeqCst)); 1
+    }
+    pub fn _raw_spin_unlock_irqrestore(_: *mut u8, flags: u32) {
+        assert!(super::LOCKED.swap(false, super::Ordering::SeqCst)); assert_eq!(flags,1);
+    }
+    pub unsafe fn refcount_inc(n: *mut u32) { unsafe { *n += 1 } }
+    pub unsafe fn dma_fence_remove_callback(f: *mut bool, _: *mut u64) -> bool {
+        assert!(!super::LOCKED.load(super::Ordering::SeqCst)); unsafe { *f }
+    }
+    pub fn queue_work_on(_:i32, _:usize, _: *mut u32) -> bool {
+        assert!(super::LOCKED.load(super::Ordering::SeqCst)); true
+    }
+}
+static LOCKED: AtomicBool = AtomicBool::new(false);
+thread_local! { static SEEN: RefCell<Vec<u64>> = RefCell::new(Vec::new()); }
+#[derive(Default)]
+struct Gem { signals: SignalQueue, fence_closing: AtomicBool }
+#[derive(Default)]
+struct SignalQueue {
+    lock:u8, pending:*mut Completion, head:*mut Completion, tail:*mut Completion, error: AtomicI32,
+}
+#[derive(Default)]
+#[repr(C)]
+struct Completion {
+    callback:u64, work:u32, context:*mut Gem, value:u64, refs:u32,
+    next:*mut Completion, pending_next:*mut Completion, input:*mut bool,
+}
+fn nv_rs_drm_fence_workqueue() -> usize { 1 }
+unsafe fn signal(c:*mut Completion, queued:bool) -> i32 {
+    assert!(queued && !LOCKED.load(Ordering::SeqCst));
+    let value = unsafe { (*c).value };
+    SEEN.with(|events| events.borrow_mut().push(value));
+    -(value as i32)
+}
+unsafe fn release(c:*mut Completion) {
+    assert!(!LOCKED.load(Ordering::SeqCst));
+    unsafe { (*c).refs = (*c).refs.checked_sub(1).unwrap() }
+}
+""" + code + r"""
+fn main() {
+    for closing in [false,true] {
+        let mut g = Gem::default();
+        let mut pending = true;
+        let mut race = false;
+        let ctx = &raw mut g;
+        let mut a = Completion { context:ctx, value:9, refs:1, input:&mut race, ..Default::default() };
+        let mut b = Completion { context:ctx, value:5, refs:1, input:&mut pending, ..Default::default() };
+        let mut c = Completion { context:ctx, value:7, refs:1, input:&mut pending, ..Default::default() };
+        c.pending_next = &raw mut b;
+        b.pending_next = &raw mut a;
+        g.signals.pending = &raw mut c;
+        unsafe {
+            complete(ptr::null_mut(), &raw mut b.callback);
+            assert_eq!(c.pending_next, &raw mut a);
+            assert!(b.pending_next.is_null());
+            cancel_waits(ctx);
+            assert!(g.signals.pending.is_null());
+            assert_eq!((a.refs,b.refs,c.refs), (1,2,0));
+            g.fence_closing.store(closing, Ordering::Release);
+            complete(ptr::null_mut(), &raw mut a.callback);
+            drain_locked(&raw mut g.signals);
+            assert!(g.signals.head.is_null() && g.signals.tail.is_null());
+            assert_eq!(g.signals.error.load(Ordering::Acquire), -5);
+            assert_eq!((a.refs,b.refs), (1,1));
+            release(&raw mut a);
+            release(&raw mut b);
+            assert_eq!((a.refs,b.refs), (0,0));
+        }
+        let sequence = SEEN.with(|s| s.take());
+        assert_eq!(sequence, if closing { vec![5] } else { vec![5,9] });
+    }
+}
+""")
+
+    def test_wait_records_full_input_context_and_seqno_before_callback(self):
+        text = DRM_SOURCE.with_name("drm_sync_native.rs").read_text()
+        wait = text.split("fn nv_rs_ioctl_semsurf_fence_wait(", 1)[1]
+        arm = wait.index("dma_fence_add_callback(")
+        self.assertLess(wait.index("let awaited_context = (*input.0).context;"), arm)
+        self.assertLess(wait.index("let awaited = (*input.0).seqno;"), arm)
+        self.assertIn("Sem::WaitOn, awaited_context", wait[arm:])
+        self.assertEqual(wait[arm:].count("p.after, awaited, ret"), 2)
 
 
 class NativeR620(unittest.TestCase):

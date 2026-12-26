@@ -2,6 +2,32 @@
 
 //! Module registration and lifecycle for the EDU validation guest.
 
+// Use the same module paths as the native driver. These adapters share
+// typed PCI leases, runtime locks, registry parameters, and RMAPI state.
+#[path = "hwmon_native.rs"]
+mod hwmon_native;
+#[path = "pci_adapter_native.rs"]
+mod pci_adapter_native;
+#[path = "gsp_native.rs"]
+mod gsp_native;
+#[path = "p2p_native.rs"]
+mod p2p_native;
+#[path = "thread_state_native.rs"]
+mod thread_state_native;
+#[path = "gpu_owner_native.rs"]
+mod gpu_owner_native;
+#[path = "registry_native.rs"]
+mod registry_native;
+#[path = "dmabuf_native.rs"]
+mod dmabuf_native;
+#[path = "rmapi_task_native.rs"]
+mod rmapi_task_native;
+#[path = "rmapi_ioctl_native.rs"]
+mod rmapi_ioctl_native;
+#[cfg(CONFIG_PROC_FS)]
+#[path = "rmapi_proc_native.rs"]
+mod rmapi_proc_native;
+
 use core::{
     mem::MaybeUninit,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
@@ -13,6 +39,39 @@ module! {
     name: "nv_rs_edu_test",
     description: "Guest-only PCI/DMA/IRQ adapter validation on QEMU EDU",
     license: "Dual MIT/GPL",
+}
+
+// The freestanding EDU backing object uses the same task and capability
+// services as the unified driver, through Rust ABI at the crate boundary.
+#[no_mangle]
+pub extern "Rust" fn edu_caller_ns_pid(pid: u32) -> u32 {
+    rmapi_task_native::namespace_pid(pid)
+}
+
+#[no_mangle]
+pub extern "Rust" fn edu_in_init_pid_namespace() -> bool {
+    rmapi_task_native::in_init_pid_namespace()
+}
+
+#[no_mangle]
+pub extern "Rust" fn edu_acquire_capability(minor: u32, fd: i32) -> core::result::Result<u64, u32> {
+    #[cfg(CONFIG_PROC_FS)]
+    return rmapi_proc_native::acquire_capability(minor, fd);
+    #[cfg(not(CONFIG_PROC_FS))]
+    {
+        let _ = (minor, fd);
+        Err(0x56) // NOT_SUPPORTED
+    }
+}
+
+/// # Safety
+/// The caller transfers ownership of a token from edu_acquire_capability.
+#[no_mangle]
+pub unsafe extern "Rust" fn edu_release_capability(token: u64) {
+    #[cfg(CONFIG_PROC_FS)]
+    unsafe { rmapi_proc_native::release_capability(token) };
+    #[cfg(not(CONFIG_PROC_FS))]
+    let _ = token;
 }
 
 static PASSED: AtomicBool = AtomicBool::new(false);
@@ -41,6 +100,12 @@ static IRQ_ALLOWED_TYPE: [u8; b"parmtype=irq_allowed:uint\0".len()] =
 extern "C" fn vm_edu_irq_allowed() -> u32 {
     // The Linux uint parameter setter initializes this before module startup.
     unsafe { AtomicU32::from_ptr(&raw mut IRQ_ALLOWED) }.load(Ordering::Relaxed)
+}
+
+/// The second module load (INTx) gives RM a 64 KiB video heap to force GTT spill.
+#[no_mangle]
+pub extern "Rust" fn vm_small_video_heap() -> bool {
+    vm_edu_irq_allowed() == 4
 }
 
 #[no_mangle]

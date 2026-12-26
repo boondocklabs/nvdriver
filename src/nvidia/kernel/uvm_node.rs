@@ -1,4 +1,4 @@
-//! Kernel FFI for `/dev/nvidia-rs-uvm` (`kernel-open/nvidia/uvm_node.c`),
+//! Kernel backend for `/dev/nvidia-rs-uvm` (`kernel-open/nvidia/uvm_device_native.rs`),
 //! wrapping `nv_rs_core::uvm::va_space::KernelFile` and a 5-level GV100 sysmem
 //! GPU page-table walker (`SysmemPageTree`).
 use crate::kernel_vec::KernelVec;
@@ -4745,7 +4745,8 @@ fn release_semaphore(
 static mut SEM_POOLS: SemaphorePoolTable = SemaphorePoolTable::new();
 static mut CURRENT_MMAP_VMA: *mut c_void = ptr::null_mut();
 static mut CURRENT_UVM_FILE: usize = 0;
-/// Global UVM parent indices, protected by `nv_rs_uvm_lock`.
+/// Global UVM parent indices and which of their GPUs have `/proc/driver/nvidia-uvm` entries,
+/// protected by `nv_rs_uvm_lock`.
 static mut PARENT_GPU_SLOTS: GpuSlots = GpuSlots::new();
 
 /// Writes up to `count` contiguous 4 KiB VRAM (local or peer) PTEs within a single 2 MiB PDE0
@@ -4991,6 +4992,22 @@ fn external_object_bounds(
     Ok(backing)
 }
 
+/// # Safety
+/// The caller holds the RM node lock, which serializes GPU add and remove.
+#[cfg(all(nv_rs_unified, CONFIG_PROC_FS))]
+pub(crate) unsafe fn gpu_id_of_uuid(uuid: &[u8; 16]) -> Option<u32> {
+    // SAFETY: The RM node lock keeps the UUID to device mapping stable.
+    unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }.map(|(_, id)| id)
+}
+
+/// # Safety
+/// The caller holds the UVM lock and has no outstanding parent slot borrow.
+#[cfg(all(nv_rs_unified, CONFIG_PROC_FS))]
+pub(crate) unsafe fn with_parent_slots<R>(f: impl FnOnce(&mut GpuSlots) -> R) -> R {
+    // SAFETY: The UVM lock serializes every access to this table.
+    f(unsafe { &mut *ptr::addr_of_mut!(PARENT_GPU_SLOTS) })
+}
+
 /// Kernel UVM backend bridging `va_space::KernelFile` to the 5-level GV100 sysmem page tree
 /// and the RM API node.
 #[derive(Default)]
@@ -5208,13 +5225,27 @@ impl Backend for KernelUvmBackend {
                 return Ok(Err(st));
             }
         }
-        let Some((minor, _)) = (unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }) else {
+        let Some((minor, gpu_id)) = (unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }) else {
             return Ok(Err(NvStatus(0x12))); // NV_ERR_GPU_UUID_NOT_FOUND
         };
         let arch = unsafe { rmapi_node::gpu_arch_of_minor(minor) };
         let implementation = unsafe { rmapi_node::gpu_impl_of_minor(minor) };
-        let slots = unsafe { &mut *ptr::addr_of_mut!(PARENT_GPU_SLOTS) };
-        if slots.retain(uuid).is_none() {
+        // SAFETY: GPU registration holds RM then UVM through the lookup and publication.
+        #[cfg(all(nv_rs_unified, CONFIG_PROC_FS))]
+        let slot = unsafe {
+            with_parent_slots(|slots| {
+                crate::uvm_device_native::procfs::with_tree(|tree| {
+                    slots.retain_with_procfs(tree, gpu_id, uuid, |uuid| gpu_id_of_uuid(uuid))
+                })
+            })
+        };
+        #[cfg(not(all(nv_rs_unified, CONFIG_PROC_FS)))]
+        let slot = {
+            let _ = gpu_id;
+            // SAFETY: Registration holds the UVM lock.
+            unsafe { &mut *ptr::addr_of_mut!(PARENT_GPU_SLOTS) }.retain(uuid)
+        };
+        if slot.is_none() {
             return Ok(Err(status::INSUFFICIENT_RESOURCES));
         }
         let mut properties = GpuProperties::for_arch_impl(minor, *uuid, arch, implementation);
@@ -5223,6 +5254,17 @@ impl Backend for KernelUvmBackend {
     }
 
     fn release_gpu(&mut self, _gpu: u8, uuid: &[u8; 16]) -> Result<(), Unavailable> {
+        // SAFETY: Both explicit release and file teardown hold the UVM lock.
+        #[cfg(all(nv_rs_unified, CONFIG_PROC_FS))]
+        unsafe {
+            with_parent_slots(|slots| {
+                crate::uvm_device_native::procfs::with_tree(|tree| {
+                    slots.release_with_procfs(tree, uuid);
+                });
+            });
+        }
+        #[cfg(not(all(nv_rs_unified, CONFIG_PROC_FS)))]
+        // SAFETY: Release holds the UVM lock even without procfs.
         unsafe { &mut *ptr::addr_of_mut!(PARENT_GPU_SLOTS) }.release(uuid);
         Ok(())
     }

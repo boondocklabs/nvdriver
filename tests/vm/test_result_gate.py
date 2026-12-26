@@ -1,4 +1,4 @@
-"""Mutate real saved observations to check that incomplete runs fail closed."""
+"""Exercise the current gate and reject incomplete and pre-spill traces."""
 import copy
 import json
 from pathlib import Path
@@ -11,10 +11,33 @@ from guest_results import validate_guest_results
 
 
 class ResultGate(unittest.TestCase):
-    def test_incomplete_and_differently_typed_json_records_are_rejected(self):
-        report = json.loads((ROOT / "reports/vm-adapter-validation.json").read_text(encoding="utf-8"))
-        serial = (ROOT / "reports/vm-adapter-serial.log").read_text(encoding="utf-8")
+    def fixture(self, iommu):
+        suffix = "-iommu" if iommu else ""
+        report = json.loads((ROOT / f"reports/vm-adapter{suffix}-validation.json").read_text(encoding="utf-8"))
+        serial = (ROOT / f"reports/vm-adapter{suffix}-serial.log").read_text(encoding="utf-8")
         results = report["guest_results"]
+        # Older saved Rust runs predate the spill and page-mode probes. They
+        # must fail the production gate. Use a synthetic, in-memory fixture
+        # for the mutation tests until the next pair of guest runs is saved.
+        previous = 'NV_RS_VM_RMAPI_PASS {"checks":457,"gpus":1,"gpu_id":1}'
+        if serial.count(previous) == 2 and "NV_RS_VM_GTT_PASS" not in serial:
+            errors = validate_guest_results(results, serial, iommu)
+            self.assertIn("expected two GTT DMA, cap and release checks", errors)
+            self.assertIn("missing/incomplete RM API userspace checks", errors)
+            for mode, checks in ((2, 457), (4, 473)):
+                marker = f"NV_RS_VM_MODULE_LOADED_{mode}"
+                serial = serial.replace(marker, "NV_RS_VM_GTT_PASS\nNV_RS_VM_PAGE_BATCH_CAPABILITY 0\n" + marker, 1)
+                next_marker = f"NV_RS_VM_CLEAN_UNLOAD_{mode}"
+                at = serial.index(marker)
+                end = serial.index(next_marker, at)
+                segment = serial[at:end].replace(previous, "NV_RS_VM_PAGE_BATCH_USER_MODE 0\n"
+                                                 + previous.replace("457", str(checks)), 1)
+                serial = serial[:at] + segment + serial[end:]
+        self.assertEqual(validate_guest_results(results, serial, iommu), [])
+        return results, serial
+
+    def test_incomplete_and_differently_typed_json_records_are_rejected(self):
+        results, serial = self.fixture(False)
 
         with self.subTest(row=None):
             self.assertTrue(validate_guest_results([None, results[1]], serial, False))
@@ -39,12 +62,8 @@ class ResultGate(unittest.TestCase):
             self.assertTrue(validate_guest_results(results, modified_serial, False))
 
     def test_recorded_runs_and_tampered_evidence(self):
-        for iommu, suffix in ((False, ""), (True, "-iommu")):
-            report = json.loads((ROOT / f"reports/vm-adapter{suffix}-validation.json").read_text(encoding="utf-8"))
-            serial = (ROOT / f"reports/vm-adapter{suffix}-serial.log").read_text(encoding="utf-8")
-            results = report["guest_results"]
-            with self.subTest(iommu=iommu, mutation="unchanged"):
-                self.assertEqual(validate_guest_results(results, serial, iommu), [])
+        for iommu in (False, True):
+            results, serial = self.fixture(iommu)
             for field, value in (("checks", 143), ("checks", 145), ("rust_backing_checks", 34),
                                  ("native_memory_checks", 0), ("native_memory_checks", None), ("native_memory_checks", 23), ("native_memory_checks", 25), ("native_memory_checks", 24.0),
                                  ("gpu_cleanup_retries", 0), ("gpu_cleanup_retries", None),
@@ -77,6 +96,9 @@ class ResultGate(unittest.TestCase):
                                     serial.replace("NV_RS_VM_RMAPI_PASS", "missing", 1),
                                     serial + "\nNV_RS_VM_RMAPI_FAIL line 1 errno 0\n"]
             mutations.extend([
+                serial.replace("NV_RS_VM_GTT_PASS", "missing", 1),
+                serial.replace('NV_RS_VM_RMAPI_PASS {"checks":457', 'NV_RS_VM_RMAPI_PASS {"checks":456', 1),
+                serial.replace('NV_RS_VM_RMAPI_PASS {"checks":473', 'NV_RS_VM_RMAPI_PASS {"checks":457', 1),
                 serial.replace("NV_RS_VM_PAGE_BATCH_CAPABILITY", "missing", 1),
                 serial.replace("NV_RS_VM_PAGE_BATCH_USER_MODE", "missing", 1),
                 serial.replace("NV_RS_VM_PAGE_BATCH_USER_MODE 1", "NV_RS_VM_PAGE_BATCH_USER_MODE 0", 1)
@@ -90,12 +112,10 @@ class ResultGate(unittest.TestCase):
                     serial.replace("NV_RS_VM_BATCH_REFS_RESTORED", "missing", 1),
                     serial.replace("NV_RS_VM_PAGE_BATCH_PAIR", "missing", 1),
                     serial.replace('"maps":8', '"maps":7', 1),
-                    serial.replace('NV_RS_VM_RMAPI_PASS {"checks":462', 'NV_RS_VM_RMAPI_PASS {"checks":461', 1),
                 ])
             else:
                 mutations.extend([
                     serial + "\nNV_RS_VM_BATCH_PARTIAL_FAIL\n",
-                    serial.replace('NV_RS_VM_RMAPI_PASS {"checks":460', 'NV_RS_VM_RMAPI_PASS {"checks":459', 1),
                 ])
             for modified_serial in mutations:
                 self.assertNotEqual(modified_serial, serial)

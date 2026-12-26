@@ -271,6 +271,8 @@ impl Request {
         // paramsSize. Both allocation headers put the class at byte 12.
         let bytes = match (self.kind, self.number, bytes) {
             (b'F', 0x2b, 0) if matches!(u32_at(12), 0x05 | 0x79) => 24,
+            // R580 CUDA omits paramsSize for NV_MEMORY_ALLOCATION_PARAMS.
+            (b'F', 0x2b, 0) if self.bytes == 48 && u32_at(12) == 0x40 => 128,
             _ => bytes,
         };
         (address != 0 && bytes != 0).then_some((address as usize, bytes))

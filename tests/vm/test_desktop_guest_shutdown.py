@@ -12,10 +12,11 @@ class DesktopGuestShutdownTests(unittest.TestCase):
     def test_kernel_console_record_can_interrupt_a_guest_marker(self):
         serial = (
             "NV_RS_DESKTOP_VM[    0.901338]     TERM=linux\n_START\n"
-            "NV_RS_DESKTOP_MODULES_LOADED\nNV_RS_DESKTOP_SMOKE_OK\nNV_RS_DESKTOP_CLEAN_UNLOAD\n"
+            "NV_RS_DESKTOP_MODULES_LOADED\nNV_RS_VIRTUAL_VBLANK_OK\nNV_RS_DESKTOP_SMOKE_OK\nNV_RS_DESKTOP_CLEAN_UNLOAD\n"
         )
         self.assertEqual(validate_desktop_serial(serial), [])
         self.assertTrue(validate_desktop_serial(serial.replace("_START\n", "_STOP\n")))
+        self.assertTrue(validate_desktop_serial(serial.replace("NV_RS_VIRTUAL_VBLANK_OK", "")))
         self.assertTrue(validate_desktop_serial(serial.replace("TERM=linux", "Kernel panic")))
         self.assertTrue(validate_desktop_serial(serial + "NV_RS_DESKTOP_POW[    1.234567] message\nEROFF_FAIL\n"))
 

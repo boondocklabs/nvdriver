@@ -59,6 +59,7 @@ export_modeset_symbol!(nv_rs_modeset_read_semsurf);
 export_modeset_symbol!(nv_rs_trace_semsurf);
 export_modeset_symbol!(nv_rs_trace_flip);
 export_modeset_symbol!(nv_rs_trace_timeout);
+export_modeset_symbol!(nv_rs_trace_failure);
 export_modeset_symbol!(nv_rs_modeset_dma_alloc);
 export_modeset_symbol!(nv_rs_modeset_dma_free);
 export_modeset_symbol!(nv_rs_modeset_gsp_register_mem);

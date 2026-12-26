@@ -1,141 +1,171 @@
-"""Exercise the DRM connector's EDID reprobe callback with both kernel helper APIs."""
+"""Exercise the Rust DRM connector's custom EDID reader and hotplug fallback."""
 
-from pathlib import Path
-import subprocess
-import tempfile
+import sys
 import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "offline"))
+from native_fixture import KERNEL, run_rust
 
 
-DRM_SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
+class ConnectorEdidTests(unittest.TestCase):
+    def test_reprobe(self):
+        source = (KERNEL / "nvidia-drm/drm_atomic_native.rs").read_text()
+        gate = source[source.index("const CLOSED:"):source.index("impl Device {")]
+        limit = source[source.index("const MAX_EDID_BYTES:"):source.index("const MAX_CONNECTORS:")]
+        callbacks = source[source.index("struct Edid {"):source.index("unsafe fn query_connectors(")]
+        run_rust(MOCK + gate.replace("pub(super)", "pub(crate)") + limit + callbacks + CASES)
+
+
 MOCK = r"""
-#include <assert.h>
-#include <errno.h>
-#include <stdbool.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
-
-typedef uint8_t u8;
-typedef uint32_t u32;
-#define NV_RS_KMS_EDID_MAX_BYTES 256
-#define GFP_KERNEL 0
-struct nv_rs_drm_device { void *kms_dev; };
-struct drm_connector { struct nv_rs_drm_device *dev; int blob; };
-struct nv_rs_drm_connector {
-    struct drm_connector base;
-    struct { u32 dpy_id; } info;
-    bool edid_has_audio;
-};
-#define to_nv_conn(c) ((struct nv_rs_drm_connector *)(c))
-#define to_nv_drm_dev(d) (d)
-
-static int marker = 42, mode_count = 3, read_error, alloc_fails, preferred_fallback;
-enum {
-    EDID_BLOCK_BYTES = 128,
-    EDID_EXTENSION_COUNT = 0x7e,
-    CTA_TAG = 0x02,
-    CTA_FLAGS = EDID_BLOCK_BYTES + 3,
-    CTA_BASIC_AUDIO = 1 << 6,
-};
-static bool audio_edid = true;
-static u32 length = 2 * EDID_BLOCK_BYTES;
-#define kzalloc(n, flags) (alloc_fails ? NULL : calloc(1, (n)))
-#define kfree free
-static int get_edid(void *dev, u32 id, u8 *buf, u32 capacity, u32 *len)
-{
-    *len = length;
-    buf[0] = marker;
-    buf[EDID_EXTENSION_COUNT] = 1;
-    buf[EDID_BLOCK_BYTES] = CTA_TAG;
-    buf[CTA_FLAGS] = audio_edid ? CTA_BASIC_AUDIO : 0;
-    return read_error;
+#![allow(non_camel_case_types,non_upper_case_globals,non_snake_case)]
+use core::{ffi::c_void,ptr,sync::atomic::{AtomicU32,Ordering}};
+struct Device { kms:*mut c_void, kms_users:AtomicU32 }
+fn device(dev:*mut Device)->*mut Device { dev }
+struct Info { dpy_id:u32 }
+#[repr(C)]
+struct Connector { base:d::drm_connector, info:Info }
+struct Kms { marker:u8, audio:bool, len:u32, error:i32, calls:u32 }
+struct Ops { get_edid: unsafe fn(*mut c_void,u32,*mut u8,u32,*mut u32)->i32 }
+fn ops() -> Ops {
+    Ops { get_edid: |kms,id,out,capacity,len| unsafe {
+        let source = &mut *kms.cast::<Kms>();
+        assert_eq!((id, capacity as usize), (8,MAX_EDID_BYTES));
+        source.calls += 1;
+        *len = source.len;
+        *out = source.marker;
+        *out.add(0x7e) = 1;
+        *out.add(128) = 2;
+        *out.add(131) = if source.audio { 1 << 6 } else { 0 };
+        source.error
+    } }
 }
-static struct { int (*get_edid)(void *, u32, u8 *, u32, u32 *); } nv_kms = { get_edid };
-
-struct edid { u8 bytes[EDID_BLOCK_BYTES]; };
-static bool drm_detect_monitor_audio(const struct edid *edid)
-{
-    const u8 *bytes = (const u8 *)edid;
-    return bytes[EDID_EXTENSION_COUNT] > 0 && bytes[EDID_BLOCK_BYTES] == CTA_TAG &&
-           (bytes[CTA_FLAGS] & CTA_BASIC_AUDIO) != 0;
+mod b {
+    use super::*;
+    pub const ENODATA: u32 = 61;
+    pub const GFP_KERNEL:u32 = 1;
+    pub const __GFP_ZERO:u32 = 2;
+    pub static mut FAIL:bool = false;
+    pub static mut LIVE:bool = false;
+    pub unsafe fn msleep(_:u32) { panic!("KMS reference leaked") }
+    pub unsafe fn __kmalloc_noprof(n:usize,flags:u32)->*mut c_void {
+        unsafe {
+            assert!(!LIVE && n==MAX_EDID_BYTES && flags==GFP_KERNEL|__GFP_ZERO);
+            if FAIL { return ptr::null_mut(); }
+            LIVE=true;
+            Box::into_raw(Box::new([0u8; MAX_EDID_BYTES])).cast()
+        }
+    }
+    pub unsafe fn kfree(bytes:*mut c_void) {
+        unsafe {
+            assert!(LIVE);
+            LIVE=false;
+            drop(Box::from_raw(bytes.cast::<[u8; MAX_EDID_BYTES]>()));
+        }
+    }
 }
-
-#ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM
-struct drm_edid { u8 bytes[EDID_BLOCK_BYTES]; };
-static const struct drm_edid *drm_edid_read_custom(struct drm_connector *c,
-        int (*read_block)(void *, u8 *, unsigned int, size_t), void *ctx)
-{
-    static struct drm_edid edid;
-    return read_block(ctx, edid.bytes, 0, sizeof(edid.bytes)) ? NULL : &edid;
+mod d {
+    use super::*;
+    pub struct drm_connector {
+        pub dev:*mut Device, pub blob:u8, pub audio:bool, pub modes:i32, pub preferred:bool,
+        pub reject:bool, pub updates:u32,
+    }
+    pub struct Parsed { marker:u8, audio:bool }
+    pub unsafe fn drm_edid_read_custom(
+        connector:*mut drm_connector,
+        read:Option<unsafe extern "C" fn(*mut c_void,*mut u8,u32,usize)->i32>,
+        context:*mut c_void,
+    )->*const Parsed {
+        unsafe {
+            if (*connector).reject { return ptr::null(); }
+            let read = read.unwrap();
+            let mut base = [0u8;128];
+            let mut ext = [0u8;128];
+            assert_eq!(read(context,base.as_mut_ptr(),0,128),0);
+            let available = read(context,ext.as_mut_ptr(),1,128)==0;
+            assert_eq!(read(context,ext.as_mut_ptr(),u32::MAX,128),-61);
+            let audio = base[0x7e]>0 && available && ext[0]==2 && ext[3] & 0x40 != 0;
+            Box::into_raw(Box::new(Parsed { marker:base[0], audio }))
+        }
+    }
+    pub unsafe fn drm_edid_connector_update(connector:*mut drm_connector,edid:*const Parsed) {
+        unsafe {
+            (*connector).updates += 1;
+            (*connector).blob = edid.as_ref().map_or(0,|e| e.marker);
+            (*connector).audio = edid.as_ref().is_some_and(|e| e.audio);
+        }
+    }
+    pub unsafe fn drm_edid_connector_add_modes(connector:*mut drm_connector)->i32 {
+        unsafe { (*connector).modes }
+    }
+    pub unsafe fn drm_edid_free(edid:*const Parsed) {
+        unsafe { drop(Box::from_raw(edid.cast_mut())); }
+    }
+    pub fn drm_add_modes_noedid(_: *mut drm_connector,w:u32,h:u32)->i32 {
+        assert_eq!((w,h),(1920,1080));
+        2
+    }
+    pub unsafe fn drm_set_preferred_mode(c: *mut drm_connector,w:u32,h:u32) {
+        assert_eq!((w,h),(1920,1080));
+        unsafe { (*c).preferred = true; }
+    }
 }
-#define drm_edid_connector_update(c, e) ((c)->blob = (e) ? ((const struct drm_edid *)(e))->bytes[0] : 0)
-#define drm_edid_connector_add_modes(c) mode_count
-#define drm_edid_free(e) ((void)(e))
-#else
-#define drm_connector_update_edid_property(c, e) ((c)->blob = (e) ? ((const struct edid *)(e))->bytes[0] : 0)
-#define drm_add_edid_modes(c, e) mode_count
-#endif
-#define drm_add_modes_noedid(c, w, h) ((w) == 1920 && (h) == 1080 ? 2 : 0)
-#define drm_set_preferred_mode(c, w, h) (preferred_fallback = (w) == 1920 && (h) == 1080)
 """
 
 CASES = r"""
-static void check(struct drm_connector *c, int modes, int blob, int fallback, bool has_audio)
-{
-    preferred_fallback = 0;
-    assert(nv_rs_conn_get_modes(c) == modes);
-    assert(c->blob == blob);
-    assert(preferred_fallback == fallback);
-    assert(to_nv_conn(c)->edid_has_audio == has_audio);
+fn check(conn:&mut Connector, modes:i32, blob:u8, fallback:bool, audio:bool) {
+    let updates = conn.base.updates;
+    conn.base.preferred = false;
+    assert_eq!(unsafe { connector_modes(ptr::from_mut(conn).cast()) },modes);
+    assert_eq!(conn.base.updates,updates+1);
+    assert_eq!((conn.base.blob,conn.base.preferred,conn.base.audio),(blob,fallback,audio));
+    assert!(!unsafe { b::LIVE });
 }
 
-int main(void)
-{
-    struct nv_rs_drm_device dev = { .kms_dev = (void *)1 };
-    struct nv_rs_drm_connector out = { .base.dev = &dev };
-    struct drm_connector *c = &out.base;
-
-    check(c, 3, 42, 0, true);
-    audio_edid = false;
-    marker = 43;
-    check(c, 3, 43, 0, false);
-    audio_edid = true;
-    check(c, 3, 43, 0, true);
-    read_error = -EIO;
-    check(c, 2, 0, 1, false);
-    read_error = 0;
-    length = EDID_BLOCK_BYTES; /* The advertised CTA extension is outside the reported length. */
-    check(c, 3, 43, 0, false);
-    length = 64;
-    check(c, 2, 0, 1, false);
-    length = 2 * EDID_BLOCK_BYTES;
-    mode_count = 0; /* A real EDID may have no usable modes. */
-    check(c, 2, 43, 1, true);
-    alloc_fails = 1;
-    check(c, 2, 0, 1, false);
-    alloc_fails = 0;
-    mode_count = 3;
-    check(c, 3, 43, 0, true);
-    dev.kms_dev = NULL;
-    check(c, 2, 0, 1, false);
-    return 0;
+fn main() {
+    let mut kms = Kms { marker:42, audio:true, len:256, error:0, calls:0 };
+    let mut dev = Device { kms:(&raw mut kms).cast(), kms_users:AtomicU32::new(0) };
+    let mut conn = Connector {
+        base:d::drm_connector { dev:&raw mut dev, blob:0, audio:false, modes:3,
+                                preferred:false, reject:false, updates:0 },
+        info:Info { dpy_id:8 }
+    };
+    check(&mut conn,3,42,false,true);
+    kms.audio = false;
+    kms.marker = 43;
+    check(&mut conn,3,43,false,false);
+    kms.audio = true;
+    check(&mut conn,3,43,false,true);
+    kms.error = -5;
+    check(&mut conn,2,0,true,false);
+    kms.error = 0;
+    kms.len = 128; // Advertised extension is outside the reported length.
+    check(&mut conn,3,43,false,false);
+    for len in [64, MAX_EDID_BYTES as u32 + 1] {
+        kms.len = len;
+        check(&mut conn,2,0,true,false);
+    }
+    kms.len = 256;
+    conn.base.reject = true;
+    check(&mut conn,2,0,true,false);
+    conn.base.reject = false;
+    conn.base.modes = 0; // Valid blob with no usable modes.
+    check(&mut conn,2,43,true,true);
+    unsafe { b::FAIL = true; }
+    check(&mut conn,2,0,true,false);
+    unsafe { b::FAIL = false; }
+    conn.base.modes = 3;
+    check(&mut conn,3,43,false,true);
+    dev.kms = ptr::null_mut();
+    check(&mut conn,2,0,true,false);
+    dev.kms = (&raw mut kms).cast();
+    check(&mut conn,3,43,false,true);
+    unsafe { KmsAccess::drain(&raw mut dev); }
+    let calls = kms.calls;
+    check(&mut conn,2,0,true,false);
+    assert_eq!(kms.calls,calls);
 }
 """
-
-
-class ConnectorEdidTest(unittest.TestCase):
-    def test_reprobe(self):
-        source = DRM_SOURCE.read_text()
-        start = source.index("#ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM\nstruct nv_rs_edid_ctx")
-        end = source.index("\n}\n", source.index("static int nv_rs_conn_get_modes(", start)) + 3
-        with tempfile.TemporaryDirectory() as tmp:
-            probe = Path(tmp) / "probe"
-            for flags in ([], ["-DNV_RS_HAVE_DRM_EDID_READ_CUSTOM"]):
-                with self.subTest(flags=flags):
-                    subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", *flags,
-                                    "-x", "c", "-", "-o", str(probe)],
-                                   input=MOCK + source[start:end] + CASES, text=True, check=True)
-                    subprocess.run([probe], cwd=tmp, check=True)
 
 
 if __name__ == "__main__":

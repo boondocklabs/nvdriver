@@ -604,6 +604,10 @@ pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_wait_diagnostic_open(raw: *mut O
     );
     if acquired.load(Ordering::Relaxed) {
         unsafe { nv_rs_gpu_owner_unlock_diagnostic_open(raw) };
+    } else {
+        #[cfg(nv_rs_unified)]
+        crate::trace_native::nv_rs_trace_failure(crate::trace::Failure::DiagnosticOpen,
+            -i64::from(bindings::ETIMEDOUT), timeout_ms);
     }
     acquired.load(Ordering::Relaxed)
 }

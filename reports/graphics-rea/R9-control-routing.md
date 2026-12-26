@@ -62,7 +62,7 @@ Each control in the graphics delta (R0) was looked up in the exported-method tab
 
 ## Consequences for the gap list
 1. Parity risk for the 3D control surface is mostly in (a) the ~10 CPU-local handlers (data from GSP static info) and (b) RPC argument translation (R620-style translate path), not in re-deriving physical handlers: those exist only in GSP firmware.
-2. No prior hardware evidence of the 3D path in this tree: grep of `HANDOFF.md`, `docs/PARITY_AND_UNLOCKS.md` and `reports/` finds no vkcube/vulkaninfo/`0xc997` result outside the new graphics-rea reports. `tools/verify_desktop_acceptance.sh` and `tools/vm/desktop_gl_vk_probe.c` exist as the intended harness.
+2. No prior hardware evidence of the 3D path in this tree: grep of `HANDOFF.md`, `docs/PARITY_AND_UNLOCKS.md` and `reports/` finds no vkcube/vulkaninfo/`0xc997` result outside the new graphics-rea reports. `tools/verify_desktop_acceptance.sh` and `tools/ioctl_capture/desktop_gl_vk_probe.rs` exist as the intended harness.
 
 ## Next measurement (not run)
 Replaying the Phase 1 workloads against the loaded `nvidia_rs` stack needs userspace whose version string `nvidia_rs` accepts; installed userspace is 595.112.07 while the golden is 580. Decide first which version `nvidia_rs` reports before running (no swap is needed for that, but it touches `/dev/nvidia*`, so it needs the AGENTS.md health checks and your go-ahead).

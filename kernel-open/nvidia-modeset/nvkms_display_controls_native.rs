@@ -12,6 +12,10 @@ use kernel::transmute::FromBytes;
 
 type Validator = unsafe extern "C" fn(u64, u32, u32, u32, u32) -> i32;
 
+unsafe extern "Rust" {
+    fn nv_rs_nvkms_validate_idle_base_channel(address: u64, size: u32, handle: u32) -> Status;
+}
+
 unsafe extern "C" {
     fn nv_rs_nvkms_validate_set_cursor_image(
         address: u64,
@@ -40,13 +44,6 @@ unsafe extern "C" {
         handle: u32,
         display: u32,
         head: u32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_idle_base_channel(
-        address: u64,
-        size: u32,
-        handle: u32,
-        display: u32,
-        mask: u32,
     ) -> i32;
     fn nv_rs_nvkms_validate_declare_dynamic_dpy_interest(
         address: u64,
@@ -170,12 +167,56 @@ fn check_lut(file: &File, request: &Request) -> Status {
     request.write(16, &done)
 }
 
+// NvKmsIdleBaseChannelParams carries four subdevice masks, one per
+// hardware head. Only subdevice zero exists on a standalone display.
 fn idle_base_channel(file: &File, request: &Request) -> Status {
     request.exact(36)?;
-    let args @ [handle, display, _mask] = request.read::<[u32; 3]>()?;
-    validate(request, nv_rs_nvkms_validate_idle_base_channel, args)?;
-    file.with_state(|state| queries::display_slot(state, handle, display))?;
-    Err(EOPNOTSUPP)
+    let [handle, selected @ ..] = request.read::<[u32; 5]>()?;
+    // SAFETY: Both modules pass the same typed Rust scalars by value.
+    unsafe { nv_rs_nvkms_validate_idle_base_channel(request.address, request.size, handle) }?;
+    let pin = {
+        let _owner = owner_lock();
+        file.with_state(|state| {
+            let slot = permissions::require_sub_owner(state, file, handle)?;
+            if slot.display.is_null() {
+                return Ok(None);
+            }
+            // SAFETY: Keep the file lock from permission check through the
+            // independent device retain, excluding concurrent FREE_DEVICE.
+            unsafe { queries::RetainedDevice::retain(slot.display) }
+                .map(Some)
+                .ok_or(super::EPERM)
+        })?
+    };
+    #[cfg(nv_rs_modeset_unified)]
+    let busy = pin.map_or([0; 4], |device| wait_base_channels(&device, selected));
+    #[cfg(not(nv_rs_modeset_unified))]
+    let busy = {
+        let _ = selected;
+        if pin.is_some() {
+            return Err(EOPNOTSUPP);
+        }
+        [0u32; 4]
+    };
+    // User faults cannot keep the pinned device alive across hot unplug.
+    request.write(20, &busy)
+}
+
+#[cfg(nv_rs_modeset_unified)]
+fn wait_base_channels(device: &queries::RetainedDevice, selected: [u32; 4]) -> [u32; 4] {
+    use kernel::bindings;
+    // SAFETY: The ioctl runs in process context. No owner, file or KMS
+    // guard is held across a sleep. Each pass resamples all chosen heads.
+    unsafe {
+        let deadline = bindings::ktime_get().saturating_add(2_000_000_000);
+        loop {
+            let busy = device.busy_base_channels(selected);
+            if busy == [0; 4] || bindings::ktime_get() > deadline {
+                return busy;
+            }
+            bindings::usleep_range_state(100, 200, bindings::TASK_UNINTERRUPTIBLE);
+        }
+    }
 }
 
 #[repr(C)]

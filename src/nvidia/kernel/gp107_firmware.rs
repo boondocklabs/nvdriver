@@ -1299,13 +1299,7 @@ fn context_method(
     }
 }
 
-pub(super) fn read_pri_status(guard: &mut LockedGpuRegisters, register: u32) -> Result<u32, i32> {
-    let value = guard.read(register)?;
-    if value == u32::MAX || value & 0xfff0_0000 == 0xbad0_0000 {
-        return Err(-5);
-    }
-    Ok(value)
-}
+pub(super) use crate::gpu::read_pri_status;
 
 fn wait_register(
     guard: &mut LockedGpuRegisters,

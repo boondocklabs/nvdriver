@@ -435,12 +435,25 @@ pub(super) fn release_gtt(count: u64) {
     GTT_PAGES.fetch_sub(count, Ordering::Relaxed);
 }
 
+// EDU runs with a one MiB cap so its second half-sized charge fills the budget.
+#[cfg(nv_rs_rmapi_edu)]
+#[no_mangle]
+pub extern "Rust" fn nv_rs_rmapi_os_alloc_gtt(gpu_id: u32, count: u64) -> Result<u64, u32> {
+    alloc_gtt(gpu_id, count)
+}
+
 /// The charge follows the allocation through its final VMA and alias.
-#[cfg(nv_rs_unified)]
+#[cfg(any(nv_rs_unified, nv_rs_rmapi_edu))]
 pub(crate) fn alloc_gtt(gpu: u32, count: u64) -> Result<u64, u32> {
-    use crate::gpu_owner_native::params;
-    if PAGE_SIZE != 4096 || count == 0 || !params::gtt() { return Err(NO_MEMORY); }
-    let mib = u64::from(params::gtt_size());
+    if PAGE_SIZE != 4096 || count == 0 { return Err(NO_MEMORY); }
+    #[cfg(nv_rs_unified)]
+    let mib = {
+        use crate::gpu_owner_native::params;
+        if !params::gtt() { return Err(NO_MEMORY); }
+        u64::from(params::gtt_size())
+    };
+    #[cfg(nv_rs_rmapi_edu)]
+    let mib = 1u64;
     let limit = if mib == 0 { u64::MAX } else { mib << 8 };
     GTT_PAGES.try_update(Ordering::Relaxed, Ordering::Relaxed,
         |used| used.checked_add(count).filter(|&n| n <= limit)).map_err(|_| NO_MEMORY)?;

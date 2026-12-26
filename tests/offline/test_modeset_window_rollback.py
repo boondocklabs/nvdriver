@@ -15,10 +15,11 @@ class WindowRollback(unittest.TestCase):
         self.assertLess(rollback, opening.index("kms_vblank_register_irqs("))
         self.assertLess(rollback, opening.index("OPEN_DEVICES ="))
         self.assertIn("display.setup_channels(display.num_heads)?;", session)
-        setup = function(session, "setup_channels", "    ")
+        setup = function(session, "window_control", "    ") + function(session, "setup_channels", "    ")
         run_rust("""
 #![allow(dead_code)]
 use std::cell::UnsafeCell;
+use std::ffi::c_void;
 const CHANNEL_STRIDE:usize = 4096;
 const PUT_LIMIT:u32 = 4096;
 const CORE_CHANNEL:u32 = 1;
@@ -43,13 +44,14 @@ struct Caps { display_present:u32, core_channel_class:u32, window_channel_class:
 struct Display {
     gpu_id:u32, h_client:u32, caps:Caps, core_pb:Dma, core_notifier:Dma, win_pb:[Dma;4],
     cursor_ready:[bool;4], win_ready:[bool;4], hw_channels_ready:bool,
-    bar:*mut u8, win_put:UnsafeCell<[u32;4]>, crc_notifiers:[Dma;4], fail:u32,
+    bar:*mut c_void, win_put:UnsafeCell<[u32;4]>, crc_notifiers:[Dma;4], fail:u32,
 }
 fn alloc_dma_context(_:u32,_:u32,_:u32,_:u32,_:u32,_:u64,_:&mut Dma)->bool { true }
 unsafe fn nv_rs_modeset_gsp_bind_ctxdma(_:u32,_:u32,_:u32,_:u32)->i32 { 0 }
 mod pushbuffer {
-    pub fn read_get(_:*mut u8)->u32 { 0 }
-    pub unsafe fn nvdisp_pb_kickoff(_:*mut u8,_:u32) {}
+    use super::c_void;
+    pub fn read_get(_:*mut c_void)->u32 { 0 }
+    pub unsafe fn nvdisp_pb_kickoff(_:*mut c_void,_:u32) {}
 }
 impl Dma { fn allocate(&mut self,_:u32,_:u32,_:u32) {} }
 impl Display {

@@ -163,7 +163,7 @@ pub(super) fn kms_enable_hdmi_native(client: u32, display: u32, enable: bool) {
         enabled: u8,
         tail: [u8; 3],
     }
-    control(
+    let status = control(
         client,
         SET_HDMI,
         &mut Hdmi {
@@ -174,6 +174,13 @@ pub(super) fn kms_enable_hdmi_native(client: u32, display: u32, enable: bool) {
             tail: [0; 3],
         },
     );
+    if status != 0 {
+        crate::trace::failure(crate::trace::Failure::HdmiEnable, i64::from(status), 0);
+        // SAFETY: the log site name is a static NUL-terminated string.
+        if unsafe { kernel::bindings::__printk_ratelimit(c"nvidia_rs_modeset".as_ptr().cast()) } != 0 {
+            kernel::pr_warn!("HDMI update for {:#x} failed with {:#x}\n", display, status);
+        }
+    }
 }
 
 pub(super) const HDMI_FRL: u32 = 0xc;

@@ -34,6 +34,8 @@ unsafe extern "C" {
 
 /// Snapshot names before RM locks. The mmap read lock pins each VMA and
 /// file, while the snapshot protects the name against concurrent rename.
+#[cfg(nv_rs_unified)]
+#[inline(never)]
 pub(crate) fn mapped_version() -> crate::caller_version::CallerVersion {
     let mut version = crate::caller_version::CallerVersion::default();
     // SAFETY: current owns its mm throughout this syscall. Snapshots stay in
@@ -91,6 +93,89 @@ impl Drop for MapReadLock {
 
 unsafe fn pages(allocation: *mut Allocation) -> *mut *mut b::page {
     unsafe { (&raw mut (*allocation).pages).cast() }
+}
+
+/// Writable NVOS32 output pins. A fixed reply can cross one page boundary.
+/// The transport already read the same range with copy_from_user.
+pub(super) struct DescriptorReply {
+    pages: [*mut b::page; 2],
+    count: usize,
+    address: usize,
+    size: usize,
+    pub(super) created_id: u64,
+}
+
+impl DescriptorReply {
+    fn empty(address: usize, size: usize) -> Self {
+        Self { pages: [ptr::null_mut(); 2], count: 0, address, size, created_id: 0 }
+    }
+
+    fn pin(&mut self, _lock: &MapReadLock) -> bool {
+        let offset = self.address & (PAGE_SIZE - 1);
+        let required = (offset + self.size).div_ceil(PAGE_SIZE);
+        // SAFETY: size is in 1..=PAGE_SIZE, so the array covers every page.
+        // The caller holds current's mmap lock. Drop releases even a short pin.
+        let got = unsafe {
+            b::pin_user_pages(self.address - offset, required, b::FOLL_WRITE, self.pages.as_mut_ptr())
+        };
+        self.count = got.max(0) as usize;
+        self.count == required
+    }
+
+    /// Failed imports still report their status by ordinary copyout, even to
+    /// I/O mappings that cannot be pinned. Successful ones must pin before RM.
+    pub(super) fn admit(command: u32, address: u64, size: usize, status: &mut u32) -> Option<Self> {
+        if command != 0x4a || *status != 0 {
+            return None;
+        }
+        *status = INVALID_ADDRESS;
+        let address = usize::try_from(address).ok()?;
+        if address == 0 || size == 0 || size > PAGE_SIZE || address.checked_add(size).is_none() {
+            return None;
+        }
+        // SAFETY: the ioctl runs in the calling task throughout admission and copyout.
+        let mm = unsafe { (*Task::current_raw()).mm };
+        if mm.is_null() {
+            return None;
+        }
+        let mut reply = Self::empty(address, size);
+        if !reply.pin(&MapReadLock::lock(mm)) {
+            return None;
+        }
+        *status = 0;
+        Some(reply)
+    }
+
+    #[inline(never)]
+    pub(super) fn copy(self, source: &[u8]) -> bool {
+        if source.len() != self.size {
+            return false;
+        }
+        // SAFETY: same task and syscall as admission, with the same live mm.
+        let mm = unsafe { (*Task::current_raw()).mm };
+        let mut mapped = Self::empty(self.address, self.size);
+        // Declare the lock last so every unpin happens after mmap_read_unlock.
+        let lock = MapReadLock::lock(mm);
+        if !mapped.pin(&lock) || mapped.pages != self.pages {
+            return false;
+        }
+        // SAFETY: pins protect pages, not their VAs. Check both identities
+        // before copying and do not fault a discarded PTE back into existence.
+        unsafe {
+            b::copy_to_user_nofault(
+                ptr::without_provenance_mut(self.address), source.as_ptr().cast(), source.len(),
+            ) == 0
+        }
+    }
+}
+
+impl Drop for DescriptorReply {
+    fn drop(&mut self) {
+        if self.count != 0 {
+            // SAFETY: exactly count entries were pinned by GUP and remain owned.
+            unsafe { b::unpin_user_pages(self.pages.as_mut_ptr(), self.count) };
+        }
+    }
 }
 
 struct PinAttempt {

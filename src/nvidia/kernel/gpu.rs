@@ -1080,6 +1080,16 @@ impl LockedGpuRegisters {
         self.registers.write_unless_suspend_revoked(offset, value)
     }
 }
+
+/// Read a PRI status register, rejecting bus error replies before testing flags.
+pub(crate) fn read_pri_status(guard: &mut LockedGpuRegisters, register: u32) -> Result<u32, i32> {
+    let value = guard.read(register)?;
+    if value == u32::MAX || value & 0xfff0_0000 == 0xbad0_0000 {
+        return Err(-5);
+    }
+    Ok(value)
+}
+
 impl Drop for LockedGpuRegisters {
     fn drop(&mut self) {
         // Rust drops registers afterwards: release the embedded C mutex before

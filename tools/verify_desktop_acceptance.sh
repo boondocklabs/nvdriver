@@ -95,7 +95,7 @@ find_nvidia_drm_card() {
             card*-*) continue ;;
         esac
         vendor="$(cat "$card/device/vendor" 2>/dev/null || true)"
-        if [ "${vendor,,}" = "0x10de" ]; then
+        if [[ "${vendor}" == 0[xX]10[dD][eE] ]]; then
             [ -n "${first}" ] || first="${base}"
             if compgen -G "${card}/device/drm/renderD*" >/dev/null; then
                 printf '%s\n' "$base"
@@ -114,7 +114,7 @@ nvidia_card_count() {
         [ -e "$dev/vendor" ] || continue
         vendor="$(cat "$dev/vendor" 2>/dev/null || true)"
         class="$(cat "$dev/class" 2>/dev/null || true)"
-        if [ "${vendor,,}" = "0x10de" ] && [[ "${class,,}" == 0x03* ]]; then
+        if [[ "${vendor}" == 0[xX]10[dD][eE] && "${class}" == 0[xX]03* ]]; then
             n=$((n + 1))
         fi
     done
@@ -141,12 +141,12 @@ desktop_process_running() {
 
 run_hyprland_outputs() {
     local monitors
-    local args=()
+    local args=("${REPO_ROOT}/tools/check_hyprland_outputs.py")
     if [ -n "${EXPECTED_HYPRLAND_LAYOUT:-}" ]; then
-        args=(--expect "${EXPECTED_HYPRLAND_LAYOUT}")
+        args+=(--expect "${EXPECTED_HYPRLAND_LAYOUT}")
     fi
     monitors="$(timeout -k 2 5 hyprctl -j monitors)" || return $?
-    python3 "${REPO_ROOT}/tools/check_hyprland_outputs.py" "${args[@]}" <<<"${monitors}"
+    python3 "${args[@]}" <<<"${monitors}"
 }
 
 run_connected_mode_probe() {
@@ -299,7 +299,7 @@ PROBE="${REPO_ROOT}/target/desktop-gl-vk-probe"
 if [ -x "${PROBE}" ]; then
     check --gpu "gl_egl_gbm_probe" run_gl_egl_gbm_probe
 else
-    echo "SKIP: ${PROBE} not built (mkdir -p target && gcc -O2 -Wall -Wextra -o target/desktop-gl-vk-probe tools/ioctl_capture/desktop_gl_vk_probe.c -ldl)"
+    echo "SKIP: ${PROBE} not built (mkdir -p target && rustc --edition=2024 -O tools/ioctl_capture/desktop_gl_vk_probe.rs -o target/desktop-gl-vk-probe)"
 fi
 
 echo "=== 4b. OpenGL ES depth+stencil (S8Z24) clear & readback ==="

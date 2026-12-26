@@ -173,15 +173,21 @@ fn dpy_static(file: &File, request: &Request) -> Status {
 }
 
 #[cfg(not(nv_rs_modeset_unified))]
-pub(super) struct EdidDevice(*mut c_void);
+pub(super) struct RetainedDevice(*mut c_void);
 #[cfg(nv_rs_modeset_unified)]
-pub(super) struct EdidDevice(*mut crate::modeset_hw_commit_native::backend::KmsDevice);
+pub(super) struct RetainedDevice(*mut crate::modeset_hw_commit_native::backend::KmsDevice);
 
-impl EdidDevice {
+impl RetainedDevice {
     // The caller holds the file mutex and the display slot is live.
     pub(super) unsafe fn retain(display: *const Display) -> Option<Self> {
         let pin = unsafe { kms_standalone_retain_device(display) };
         (!pin.is_null()).then(|| Self(pin))
+    }
+
+    #[cfg(nv_rs_modeset_unified)]
+    pub(super) fn busy_base_channels(&self, selected: [u32; 4]) -> [u32; 4] {
+        // SAFETY: retain obtained a non-null device reference held until Drop.
+        unsafe { &*self.0 }.busy_base_channels(selected)
     }
 
     pub(super) fn read(&self, dpy: u32, buffer: &mut [u8]) -> u32 {
@@ -199,7 +205,7 @@ impl EdidDevice {
     }
 }
 
-impl Drop for EdidDevice {
+impl Drop for RetainedDevice {
     fn drop(&mut self) {
         unsafe { kms_standalone_put_device(self.0) };
     }
@@ -274,7 +280,7 @@ fn dpy_dynamic(file: &File, request: &Request, abi: super::wire::Abi) -> Status 
         let (slot, index, info) = lookup(state, selector, true)?;
         let connected = !force_disconnect && (force_connect || info.connected != 0);
         let device = if connected && !ignore_edid && !override_edid {
-            unsafe { EdidDevice::retain(slot.display) }
+            unsafe { RetainedDevice::retain(slot.display) }
         } else {
             None
         };

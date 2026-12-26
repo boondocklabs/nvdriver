@@ -57,6 +57,10 @@ const IOCTL: u32 = kernel::ioctl::_IOWR::<Request>(b'm' as u32, 0);
 const DEVICE_REPLY: usize = 624;
 const MAX_REQUEST: usize = 65_536;
 
+unsafe extern "Rust" {
+    fn nv_rs_nvkms_ownership_is_owner(gpu: u32, file: u64, device: u32) -> bool;
+}
+
 unsafe extern "C" {
     fn nv_rs_device_file_initial_mode() -> u16;
     fn nv_rs_nvkms_validate_alloc_device(address: u64, size: u32, gpu: u32, mig: u32) -> i32;
@@ -79,7 +83,6 @@ unsafe extern "C" {
     fn nv_rs_nvkms_validate_fbcon_disabled_userspace(address: u64, size: u32, exists: u8) -> i32;
     fn nv_rs_nvkms_ownership_grab(gpu: u32, file: u64, device: u32) -> i32;
     fn nv_rs_nvkms_ownership_release(gpu: u32, file: u64, device: u32) -> i32;
-    fn nv_rs_nvkms_ownership_is_owner(gpu: u32, file: u64, device: u32) -> u8;
     fn nv_rs_nvkms_ownership_release_device(file: u64, device: u32);
     fn nv_rs_nvkms_ownership_release_file(file: u64);
     fn nv_rs_nvkms_state_rel_dev(file: u64, device: u32);
@@ -384,7 +387,8 @@ fn ownership(file: &File, request: &Request, grab: bool) -> Status {
 
 fn require_owner(state: &State, file: &File, device: u32) -> Status {
     let dev = state.device(device).ok_or(EINVAL)?;
-    if unsafe { nv_rs_nvkms_ownership_is_owner(dev.gpu, file.id(), device) } == 0 {
+    // SAFETY: The caller holds the owner and file locks.
+    if !unsafe { nv_rs_nvkms_ownership_is_owner(dev.gpu, file.id(), device) } {
         return Err(EPERM);
     }
     Ok(())

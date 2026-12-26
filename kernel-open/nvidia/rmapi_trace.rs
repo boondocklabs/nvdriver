@@ -3,16 +3,59 @@
 //! Rate-limited RMAPI runtime status diagnostics.
 
 use core::mem;
+#[cfg(nv_rs_unified)]
+use core::pin::Pin;
 use kernel::bindings as b;
 
 use super::nv_rs_runtime_engines;
 
-static mut LIMITS: [b::ratelimit_state; 5] =
-    [const { unsafe { mem::MaybeUninit::zeroed().assume_init() } }; 5];
+#[cfg(nv_rs_unified)]
+kernel::sync::global_lock! {
+    // Initialized before the first RM device is made visible.
+    unsafe(uninit) static SEEN: SpinLockIrq<[(u32, u32, u32); 128]> = [(0, 0, 0); 128];
+}
+
+/// Report each distinct kernel-client failure once. Beyond the fixed table,
+/// rate-limit previously unseen failures without hiding already saved ones.
+#[cfg(nv_rs_unified)]
+pub(crate) fn kernel_status(escape: u32, id: u32, status: u32) {
+    let key = (escape, id, status);
+    let first = {
+        let mut seen = SEEN.lock();
+        if seen.contains(&key) {
+            return;
+        }
+        if let Some(slot) = seen.iter_mut().find(|slot| slot.2 == 0) {
+            *slot = key;
+            true
+        } else {
+            false
+        }
+    };
+    if !first && limited(5) {
+        return;
+    }
+    let suffix = if first { c" (first time)" } else { c"" };
+    // SAFETY: current is alive throughout the call. TASK_COMM_LEN bounds the task name.
+    unsafe {
+        let task = kernel::task::Task::current_raw();
+        b::_printk(
+            c"\x014nvidia_rs: kernel RM escape 0x%x (class/cmd 0x%x) by %.*s[%d]: status 0x%x%s\n"
+                .as_ptr().cast(),
+            escape, id, b::TASK_COMM_LEN as i32, (&raw const (*task).comm).cast::<core::ffi::c_void>(),
+            (*task).pid, status, suffix.as_ptr(),
+        );
+    }
+}
+
+static mut LIMITS: [b::ratelimit_state; 6] =
+    [const { unsafe { mem::MaybeUninit::zeroed().assume_init() } }; 6];
 
 pub(super) unsafe fn init() {
     unsafe {
-        for index in 0..5 {
+        #[cfg(nv_rs_unified)]
+        SEEN.init();
+        for index in 0..6 {
             let limit = (&raw mut LIMITS).cast::<b::ratelimit_state>().add(index);
             (*limit).interval = b::DEFAULT_RATELIMIT_INTERVAL as i32;
             (*limit).burst = b::DEFAULT_RATELIMIT_BURST as i32;

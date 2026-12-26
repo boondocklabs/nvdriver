@@ -17,7 +17,7 @@
 //! exist: creating them may fail or be skipped (a foreign tree owns the path), and the GPU
 //! then stays retained without entries and is offered for publication later.
 //! [`gpu_id_value`] follows `uvm_processors.h` for the resulting ID.
-//! `kernel-open/nvidia/uvm_node.c` creates the entries and prints `info` through
+//! `kernel-open/nvidia/uvm_procfs.rs` creates the entries and prints `info` through
 //! [`format_gpu_info`].
 //!
 //! nvdriver has no MIG, so every GPU is sub-processor 0 of its parent and its GPU-instance
@@ -41,9 +41,7 @@ pub const fn gpu_id_value(slot: u8) -> u32 {
     slot as u32 * MAX_SUB_PROCESSORS + SUB_PROCESSOR_INDEX + GPU0_ID_VALUE
 }
 
-/// The NUL-terminated names of one GPU's entries, laid out for `uvm_node.c`
-/// (`struct nv_rs_uvm_procfs_names`).
-#[repr(C)]
+/// The NUL-terminated names of one GPU's entries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EntryNames {
     /// `GPU-<uuid>` under `gpus` (`init_parent_procfs_dir`).

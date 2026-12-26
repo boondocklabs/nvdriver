@@ -25,6 +25,10 @@ mod hmm;
 #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
 pub(crate) use hmm::device::{quiesced as hmm_dma_quiesced, Subscriptions};
 
+#[cfg(all(nv_rs_unified, CONFIG_PROC_FS))]
+#[path = "uvm_procfs.rs"]
+pub(crate) mod procfs;
+
 #[path = "uvm_workers.rs"]
 pub(crate) mod workers;
 
@@ -536,7 +540,12 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
     let mut register_mm = None;
     let mut mm_user;
     let result = {
-        let _guards = match with_node(true) {
+        let guards = match command {
+            #[cfg(all(nv_rs_unified, CONFIG_PROC_FS))]
+            routes::UVM_REGISTER_GPU => procfs::registration_guards(),
+            _ => with_node(true),
+        };
+        let _guards = match guards {
             Ok(guard) => guard,
             Err(error) => return error as c_long,
         };
@@ -965,8 +974,12 @@ pub unsafe extern "C" fn nv_rs_uvm_node_init() -> i32 {
         workers::init();
         #[cfg(nv_rs_unified)]
         { DEVICE.mode = crate::gpu_owner_native::params::initial_mode(); }
+        #[cfg(all(nv_rs_unified, CONFIG_PROC_FS))]
+        procfs::init();
         let status = bindings::misc_register(&raw mut DEVICE);
         if status != 0 {
+            #[cfg(all(nv_rs_unified, CONFIG_PROC_FS))]
+            procfs::shutdown();
             #[cfg(not(nv_rs_edu_guest))]
             workers::stop_backing_reclaim();
             return status;

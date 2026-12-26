@@ -325,6 +325,8 @@ fn request(
     requested.store(true, Ordering::Release);
     runtime.wait.wake(1);
     if unsafe { bindings::wait_for_completion_timeout(done.get(), timeout(5000)) } == 0 {
+        #[cfg(nv_rs_unified)]
+        crate::trace_native::nv_rs_trace_failure(crate::trace::Failure::Hshub, i64::from(ETIMEDOUT), 5000);
         return ETIMEDOUT;
     }
     rc.load(Ordering::Relaxed)
@@ -390,6 +392,8 @@ pub(crate) unsafe extern "C" fn nv_rs_runtime_request_gr_reset(pci: *mut c_void)
         bindings::wait_for_completion_timeout(runtime.gr_done.get(), timeout(5000)) != 0
     };
     if !wait_done() {
+        #[cfg(nv_rs_unified)]
+        crate::trace_native::nv_rs_trace_failure(crate::trace::Failure::GrReset, i64::from(ETIMEDOUT), 5000);
         // Cancel only unclaimed work. A worker already running must publish
         // completion before the slot can be used for a subsequent request.
         if runtime
@@ -400,6 +404,8 @@ pub(crate) unsafe extern "C" fn nv_rs_runtime_request_gr_reset(pci: *mut c_void)
             return ETIMEDOUT;
         }
         if !wait_done() {
+            #[cfg(nv_rs_unified)]
+            crate::trace_native::nv_rs_trace_failure(crate::trace::Failure::GrResetFinish, i64::from(ETIMEDOUT), 5000);
             return EINPROGRESS;
         }
     }

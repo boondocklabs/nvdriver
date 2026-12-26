@@ -38,7 +38,30 @@ its upstream commit becomes an ancestor.
 | `6f41952c..1980a846` | `79aa4688` | Peer DMA topology policy, per-output AUX serialization and deferred hotplug refresh. Retained Rust PTIMER seeding, PDE0 batching, mapper queue status, Turing invalidation and L2 eviction. Build and offline checks passed. Hardware verification remains open. |
 | `1980a846..e1e8e964` | `943d1c34` | GA10x context allocation, CE zeroing and sparse mappings, BAR1 pin revocation, flash InfoROM, pending MMU faults, group preemption and ioctl timing. See the tracefs scope below. |
 | `e1e8e964..9eaa31cd` | `9d9450d4` | Head-scoped permissions, KMS ABI v6 connector routing, block reads for sparse mappings, Blackwell firmware admission, retired-page status and live VBIOS thermal policy. The guest verifies permission delegation and revocation. Physical output and thermal behavior remain unverified. |
-| `9eaa31cd..6f7eae30` | through `6f7eae30` | R620 pageable fault service (H3), RM share lists, legacy share lookup and GP100 ACR image preparation. Mode 3 replay needs a hardware test. Device-private migration (H4) is separate. |
+| `9eaa31cd..6f7eae30` | `51f3898d` | R620 pageable fault service (H3), RM share lists, legacy share lookup and GP100 ACR image preparation. Mode 3 replay needs a hardware test. Device-private migration (H4) is separate. |
+| `6f7eae30..21aa5184` | through `21aa5184` | Native UVM procfs, sparse page-table retirement, NVOS32 reply pinning and rollback, RM status tracing, C9 scanout, ECC handling and the memory spill test guest. SD-1191 tracks the idle-channel approximation. See the test scope below. |
+
+### Display and memory test scope
+
+The native C9 checks distinguish a resolved VRAM offset of zero from an
+unresolved import. A modeset leaves CRC capture disarmed to avoid writing
+past the notifier. Physical C9 scanout remains unverified. The Rust host
+tests cover fence handoff and cancellation, current RM allocation flags,
+static BAR1 rollback, and status reporting. Six tests for legacy C adapters
+do not run in this tree. The old tests also cover concurrent close and
+reopen, lazy context DMA setup and dynamic BAR1 revocation. The standalone
+modeset path still requires a mapped BAR1 address and lacks the dynamic
+window fallback and revocation lifecycle. Keep this separate from the RM
+dynamic mapping tests and the SD-99 vblank work.
+
+The IOCTL capture shim recognizes the R580 48-byte class 0x40 allocation
+with no explicit parameter size. The field report collector preserves
+the branch's redaction and output handling. The user-space scanout and
+connector utilities follow the upstream toolchain.
+
+The Linux 7.3 module and CPU-only trace guest pass the native checks.
+The separate EDU test module links, but the guest stack check detected
+a large GPU registration frame. The memory-spill guest run is pending.
 
 ### Native trace events
 
@@ -58,7 +81,9 @@ display permissions and checks the effect of revocation. Cursor-off and
 disabled LUT operations have host packet tests. Active image and LUT
 surface binding still return `ENODEV`, matching upstream at `949aab19`.
 Direct perf and BPF attachments from upstream `ee093b96` remain open.
-The timeout event uses fixed strings. Trace context currently reports IRQ
+The failure event selects fixed module and operation names in Rust.
+`wait_arm` and `wait_on` preserve both full fence contexts and the input
+sequence number. Trace context currently reports IRQ
 state and preempt depth, omitting reschedule and migration-disable flags.
 Live GPU fence and scanout timing still need hardware verification.
 

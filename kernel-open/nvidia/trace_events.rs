@@ -202,7 +202,7 @@ event!(rm_op, c"rm_op",
 }, |r| r.client,r.escape,r.id,r.status);
 
 event!(semsurf, c"semsurf",
-    c"\"%s obj=0x%llx index=%llu a=%llu b=%llu status=%d\", __print_symbolic(REC->kind, {0,\"waiter_register\"}, {1,\"waiter_fire\"}, {2,\"set_value\"}, {3,\"fence_create\"}, {4,\"fence_signal\"}, {5,\"fence_timeout\"}, {6,\"wait_arm\"}, {7,\"wait_fire\"}, {8,\"attach\"}), REC->obj, REC->index, REC->a, REC->b, REC->status",
+    c"\"%s obj=0x%llx index=%llu a=%llu b=%llu status=%d\", __print_symbolic(REC->kind, {0,\"waiter_register\"}, {1,\"waiter_fire\"}, {2,\"set_value\"}, {3,\"fence_create\"}, {4,\"fence_signal\"}, {5,\"fence_timeout\"}, {6,\"wait_arm\"}, {7,\"wait_on\"}, {8,\"wait_fire\"}, {9,\"attach\"}), REC->obj, REC->index, REC->a, REC->b, REC->status",
     c"%s obj=0x%llx index=%llu a=%llu b=%llu status=%d\n", {
     kind:u32 => (c"u32",c"kind",false,0),
     obj:u64 => (c"u64",c"obj",false,0),
@@ -212,8 +212,8 @@ event!(semsurf, c"semsurf",
     status:i32 => (c"s32",c"status",true,0)
 }, |r| match r.kind {
     0=>c"waiter_register",1=>c"waiter_fire",2=>c"set_value",3=>c"fence_create",
-    4=>c"fence_signal",5=>c"fence_timeout",6=>c"wait_arm",7=>c"wait_fire",
-    8=>c"attach",_=>c"unknown"
+    4=>c"fence_signal",5=>c"fence_timeout",6=>c"wait_arm",7=>c"wait_on",
+    8=>c"wait_fire",9=>c"attach",_=>c"unknown"
 }.as_ptr(),r.obj,r.index,r.a,r.b,r.status);
 
 event!(kms_flip, c"kms_flip",
@@ -229,8 +229,8 @@ event!(kms_flip, c"kms_flip",
 event!(fail, c"fail",
     c"\"%s %s value=%lld budget_ms=%u\", REC->module, REC->func, REC->value, REC->budget_ms",
     c"%s %s value=%lld budget_ms=%u\n", {
-    module:[u8;14] => (c"char[14]",c"module",true,14),
-    func:[u8;15] => (c"char[15]",c"func",true,15),
+    module:[u8;24] => (c"char[24]",c"module",true,24),
+    func:[u8;24] => (c"char[24]",c"func",true,24),
     value:i64 => (c"s64",c"value",true,0),
     budget_ms:u32 => (c"u32",c"budget_ms",false,0)
 }, |r| r.module.as_ptr(),r.func.as_ptr(),r.value,r.budget_ms);

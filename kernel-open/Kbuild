@@ -109,6 +109,24 @@ $(obj)/hmm_bindings.rs: $(srctree)/include/linux/migrate.h FORCE
 $(obj)/nvidia/driver_native.o: $(obj)/hmm_bindings.rs
 endif
 
+# Bind the configured fs_struct layout for the initial namespace procfs lookup.
+ifeq ($(CONFIG_PROC_FS),y)
+targets += fs_bindings.rs
+export NV_RS_FS_BINDINGS := $(abspath $(obj)/fs_bindings.rs)
+quiet_cmd_nv_fs_bindgen = FSBIND $@
+      cmd_nv_fs_bindgen = $(BINDGEN) $(srctree)/include/linux/fs_struct.h \
+            --use-core --ctypes-prefix kernel::ffi --no-doc-comments --no-layout-tests \
+            --no-rustfmt-bindings --rust-target 1.85 --rust-edition 2024 --no-derive-debug --no-derive-copy --no-recursive-allowlist \
+            --allowlist-type '^fs_struct$$' \
+            --depfile $(depfile) -o $@ -- \
+            $(LINUXINCLUDE) $(KBUILD_CPPFLAGS) -nostdinc -fshort-wchar -funsigned-char \
+            -include $(srctree)/include/linux/compiler_types.h -std=gnu11 -fms-extensions \
+            $(filter -DCC_USING_FENTRY,$(KBUILD_CFLAGS)) -fno-builtin -w --target=$(shell $(CC) -dumpmachine) -D__BINDGEN__ -DMODULE
+$(obj)/fs_bindings.rs: $(srctree)/include/linux/fs_struct.h FORCE
+	$(call if_changed_dep,nv_fs_bindgen)
+$(obj)/nvidia/driver_native.o: $(obj)/fs_bindings.rs
+endif
+
 # Linux Rust leaves some DRM structs opaque. Generate bindings for the active Kbuild ABI.
 ifneq ($(CONFIG_DRM),)
 targets += nvidia-drm/drm_bindings.rs
@@ -134,11 +152,11 @@ RUSTFLAGS_nvidia/rmapi_ioctl_native.o += $(NV_RS_PAGE_LAYOUT_RUST_FLAGS) --check
 
 RUSTFLAGS_nvidia/driver_native.o += $(RUSTFLAGS_nvidia/diagnostic_native.o) $(RUSTFLAGS_nvidia/rmapi_task_native.o) $(RUSTFLAGS_nvidia/rmapi_params_native.o) $(RUSTFLAGS_nvidia/rmapi_ioctl_native.o) $(RUSTFLAGS_nvidia/uvm_memory_native.o) $(RUSTFLAGS_nvidia/uvm_dma_native.o) $(RUSTFLAGS_nvidia/uvm_device_native.o) $(RUSTFLAGS_nvidia/uvm_exports.o) $(RUSTFLAGS_nvidia/modeset_dma.o) $(RUSTFLAGS_nvidia/modeset_exports.o) $(RUSTFLAGS_nvidia/pci_driver_native.o) $(RUSTFLAGS_nvidia/gpu_owner_native.o) $(RUSTFLAGS_nvidia/gsp_native.o) $(RUSTFLAGS_nvidia/dma_native.o) $(RUSTFLAGS_nvidia/dmabuf_native.o) $(RUSTFLAGS_nvidia/p2p_native.o) $(RUSTFLAGS_nvidia/irq_native.o) $(RUSTFLAGS_nvidia/clock_native.o) $(RUSTFLAGS_nvidia/clock_store_native.o) $(RUSTFLAGS_nvidia/registry_native.o) $(RUSTFLAGS_nvidia/software_manager_native.o) $(RUSTFLAGS_nvidia/nano_timer_native.o) $(RUSTFLAGS_nvidia/event_work_native.o) $(RUSTFLAGS_nvidia/thread_native.o) $(RUSTFLAGS_nvidia/thread_state_native.o) $(RUSTFLAGS_nvidia/rom_native.o) $(RUSTFLAGS_nvidia/rom_fw_native.o) $(RUSTFLAGS_nvidia/rom_acpi_native.o) $(RUSTFLAGS_nvidia/hwmon_stub.o) $(RUSTFLAGS_nvidia/hwmon_native.o) $(RUSTFLAGS_nvidia/platform_driver_native.o) $(RUSTFLAGS_nvidia/rmapi_proc_native.o) $(RUSTFLAGS_nvidia/rmapi_cpu_native.o) $(RUSTFLAGS_nvidia/pci_adapter_native.o) $(RUSTFLAGS_nvidia/scheduling_native.o) $(RUSTFLAGS_nvidia/uvm_page_native.o)
 
-RUSTFLAGS_nvidia/driver_native.o += --check-cfg='cfg(CONFIG_HWMON, CONFIG_COMMON_CLK, CONFIG_RESET_CONTROLLER, CONFIG_PM)' --cfg nv_rs_unified --check-cfg='cfg(nv_rs_unified, nv_rs_acpi_edu, CONFIG_EVENT_TRACING)'
+RUSTFLAGS_nvidia/driver_native.o += --check-cfg='cfg(CONFIG_HWMON, CONFIG_COMMON_CLK, CONFIG_RESET_CONTROLLER, CONFIG_PM, CONFIG_PROC_FS, CONFIG_NUMA, CONFIG_HAVE_MEMORYLESS_NODES)' --cfg nv_rs_unified --check-cfg='cfg(nv_rs_unified, nv_rs_acpi_edu, CONFIG_EVENT_TRACING)'
 RUSTFLAGS_nvidia/driver_native.o += $(shell python3 $(src)/../tools/timer-timeout-build-product.py) --check-cfg='cfg(nv_rs_build_product_resolved, nv_rs_vgx_dom0, nv_rs_vgx_kvm, nv_rs_vgx_device_vm)'
 RUSTFLAGS_nvidia/driver_native.o += -Cllvm-args=-max-store-memcpy=1024 -Cllvm-args=-max-store-memset=1024 -Cllvm-args=-disable-memcpy-idiom
 
-RUSTFLAGS_nvidia/driver_native.o += --check-cfg='cfg(nv_rs_uvm_abi_620, nv_rs_migrate_device_range, nv_rs_vm_insert_pages, CONFIG_MMU_NOTIFIER, CONFIG_HMM_MIRROR, CONFIG_DEVICE_PRIVATE)'
+RUSTFLAGS_nvidia/driver_native.o += --check-cfg='cfg(nv_rs_uvm_abi_620, nv_rs_migrate_device_range, nv_rs_vm_insert_pages, CONFIG_MMU_NOTIFIER, CONFIG_HMM_MIRROR, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION)'
 
 NV_RS_UNIFIED_STAMP := $(src)/../target/unified-crate/stamp
 NV_RS_UNIFIED_INPUTS := $(shell find $(src)/../src/nvidia/src $(src)/../src/nvidia/kernel $(src)/../src/common/abi/src -type f) $(shell find $(src)/nvidia -name '*.rs' -type f)

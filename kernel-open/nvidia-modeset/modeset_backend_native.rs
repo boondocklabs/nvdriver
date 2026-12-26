@@ -85,6 +85,36 @@ pub(crate) struct KmsDevice {
 }
 
 impl KmsDevice {
+    /// One snapshot of the committed heads. The caller holds a reference
+    /// but neither this lock nor the hot-unplug lock across a sleep.
+    #[cfg(nv_rs_modeset_unified)]
+    pub(crate) fn busy_base_channels(&self, selected: [u32; 4]) -> [u32; 4] {
+        let _open = Guard::lock(Opaque::cast_into(&raw const OPEN_LOCK));
+        let display = &self.display;
+        // SAFETY: begin_remove sets this flag under OPEN_LOCK and no new
+        // MMIO may begin after it has done so.
+        if unsafe { *self.removing.get() } || display.bar.is_null() || !display.hw_channels_ready {
+            return [0; 4];
+        }
+        let _kms = Guard::lock(Opaque::cast_into(&raw const KMS_LOCK));
+        // SAFETY: KMS_LOCK serializes committed state changes for all heads.
+        let heads = unsafe { &*self.heads.get() };
+        let mut busy = [0; 4];
+        for index in 0..heads.len().min(display.num_heads as usize) {
+            if selected[index] & 1 == 0 || !heads[index].active || !display.win_ready[index] {
+                continue;
+            }
+            // Stock uses RM GET_CHANNEL_INFO. The standalone window's
+            // PUT/GET pair reports queued work (stock divergence SD-1191).
+            let control = display.window_control(index);
+            // SAFETY: The committed window is mapped and pinned by the
+            // device reference and the hot-unplug guard.
+            let put = unsafe { bindings::readl(control) };
+            busy[index] = u32::from(put == u32::MAX || put != super::pushbuffer::read_get(control));
+        }
+        busy
+    }
+
     fn frame_crc(&self, head: u32) -> Result<FrameCrc, i32> {
         if head >= self.display.num_heads || head >= 4 {
             return Err(EINVAL);
@@ -772,6 +802,7 @@ unsafe extern "C" fn commit_head(raw: *mut KmsDevice, commit: *const Commit) -> 
     if let Some(window) = wait {
         drop(_guard);
         if !window.complete() {
+            crate::trace::failure(crate::trace::Failure::WindowIdle, -i64::from(bindings::ETIMEDOUT), 0);
             return -(bindings::ETIMEDOUT as i32);
         }
         if window.armed.is_some() {

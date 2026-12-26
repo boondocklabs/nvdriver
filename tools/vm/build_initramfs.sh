@@ -213,7 +213,8 @@ mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 # devtmpfs provides the real console even when the host stages an unprivileged archive.
 exec </dev/console >/dev/console 2>&1
-echo NV_RS_VM_START
+mark() { echo "$*" > /dev/kmsg; }
+mark NV_RS_VM_START
 for irq_mode in 2 4; do
     if [ "$irq_mode" -eq 2 ]; then
         set -- NVreg_EnableMSI=0 'NVreg_RegistryDwords=EnableMSI=1;Probe=0x100000013tail;Dup=1;dup=2;Bad=1=2'
@@ -221,11 +222,11 @@ for irq_mode in 2 4; do
         set -- NVreg_EnableMSI=1 'registry_dwords=Probe=0x100000013tail;Dup=1;dup=2;Bad=1=2' 'NVreg_RegistryDwordsPerDevice=pci=0000:00:01.0;EnableMSI=0'
     fi
     if insmod /test.ko irq_allowed=$irq_mode gsp_route_trace=Y hwmon_poll_ms=0 "$@"; then
-        echo NV_RS_VM_MODULE_LOADED_$irq_mode
+        mark NV_RS_VM_MODULE_LOADED_$irq_mode
         trace=/sys/module/nv_rs_edu_test/parameters/gsp_route_trace
         if [ "$(cat "$trace")" != Y ] || ! printf 'N\n' > "$trace" ||
            [ "$(cat "$trace")" != N ]; then
-            echo NV_RS_VM_FAIL GSP route parameter read/write
+            mark NV_RS_VM_FAIL GSP route parameter read/write
         fi
         # RM API control and device nodes from userspace (tests/vm/rmapi_user_test.rs).
         # Exercise the native hwmon callbacks through their sysfs ABI.
@@ -257,14 +258,14 @@ for irq_mode in 2 4; do
             echo 60000 > /sys/module/nv_rs_edu_test/parameters/hwmon_poll_ms || exit 1
             test "$(cat "$sensor/power1_average")" = 52000000
         ); then
-            echo NV_RS_VM_HWMON_OK_$irq_mode
+            mark NV_RS_VM_HWMON_OK_$irq_mode
         else
-            echo NV_RS_VM_FAIL hwmon sysfs
+            mark NV_RS_VM_FAIL hwmon sysfs
         fi
-        /rmapi_test || echo NV_RS_VM_RMAPI_FAIL exit $?
-        if rmmod nv_rs_edu_test; then echo NV_RS_VM_CLEAN_UNLOAD_$irq_mode; else echo NV_RS_VM_UNLOAD_FAIL_$irq_mode; fi
+        /rmapi_test "$irq_mode" > /dev/kmsg 2>&1 || mark NV_RS_VM_RMAPI_FAIL exit $?
+        if rmmod nv_rs_edu_test; then mark NV_RS_VM_CLEAN_UNLOAD_$irq_mode; else mark NV_RS_VM_UNLOAD_FAIL_$irq_mode; fi
     else
-        echo NV_RS_VM_MODULE_FAIL_$irq_mode
+        mark NV_RS_VM_MODULE_FAIL_$irq_mode
     fi
 done
 INIT

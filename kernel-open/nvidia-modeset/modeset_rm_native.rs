@@ -184,6 +184,15 @@ extern "C" fn kms_rm_free(root: u32, parent: u32, handle: u32) {
         status: 0,
     };
     unsafe { nv_rs_modeset_op(ptr::null_mut(), (&raw mut packet).cast()) };
+    // NV_ERR_OBJECT_NOT_FOUND means the object has already gone away.
+    if !matches!(packet.status, 0 | 0x57) {
+        crate::trace::failure(crate::trace::Failure::RmFree, i64::from(packet.status), 0);
+        // SAFETY: the log site name is a static NUL-terminated string.
+        if unsafe { kernel::bindings::__printk_ratelimit(c"nvidia_rs_modeset".as_ptr().cast()) } != 0 {
+            kernel::pr_warn!("RM free of {:#x} under {:#x} failed with {:#x}\n",
+            handle, parent, packet.status);
+        }
+    }
 }
 
 #[no_mangle]

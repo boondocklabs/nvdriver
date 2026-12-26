@@ -206,7 +206,7 @@ fn open_instance(vk: &Vulkan) -> Result<Instance<'_>, String> {
 fn select_device(
     instance: &Instance<'_>,
     drm: DrmTarget,
-) -> Result<(VkPhysicalDevice, u32), String> {
+) -> Result<(VkPhysicalDevice, u32, String), String> {
     let vk = instance.vk;
     unsafe {
         let mut candidates = None;
@@ -330,7 +330,7 @@ fn select_device(
             .take(count as usize)
             .position(|family| family.queueFlags & VK_QUEUE_COMPUTE_BIT != 0)
             .ok_or("No compute queue family")?;
-        Ok((physical, index as u32))
+        Ok((physical, index as u32, String::from_utf8_lossy(&name).into_owned()))
     }
 }
 
@@ -920,11 +920,15 @@ fn workload(vk: &Vulkan, dev: VkDevice, pd: VkPhysicalDevice, qf_idx: u32) -> Re
     Ok(())
 }
 
-fn run() -> Result<(), String> {
-    let drm = check_drm(env::args_os().nth(1).map(PathBuf::from))?;
+/// Run the same transfer and compute checks for the standalone and desktop probes.
+pub(crate) fn run_with_node(path: Option<PathBuf>, expected: Option<&str>) -> Result<String, String> {
+    let drm = check_drm(path)?;
     let vk = Vulkan::load()?;
     let instance = open_instance(&vk)?;
-    let (physical, queue_family) = select_device(&instance, drm)?;
+    let (physical, queue_family, name) = select_device(&instance, drm)?;
+    if expected.is_some_and(|pattern| !name.contains(pattern)) {
+        return Err(format!("Unexpected Vulkan renderer: {name}"));
+    }
     let device = make_device(&vk, physical, queue_family)?;
     if let Err(error) = workload(&vk, device, physical, queue_family) {
         // The process exits immediately. As in the original test, let the OS
@@ -936,12 +940,13 @@ fn run() -> Result<(), String> {
     unsafe { (vk.destroy_device)(device, null()) };
     drop(instance);
     println!("VK_SMOKE_PASS");
-    Ok(())
+    Ok(name)
 }
 
+#[allow(dead_code)] // Also imported by the desktop probe.
 fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
+    match run_with_node(env::args_os().nth(1).map(PathBuf::from), None) {
+        Ok(_) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");
             ExitCode::FAILURE

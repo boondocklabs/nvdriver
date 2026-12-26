@@ -78,7 +78,6 @@ unsafe extern "C" {
     fn nv_rs_modeset_retire_gpu(gpu: u32) -> bool;
     fn nv_rs_rmapi_revoke_gpu_userd(minor: i32, generation: u32);
     fn nv_rs_gpu_owner_runtime_join(owner: *mut c_void) -> i32;
-    fn nv_rs_rmapi_allocs_unmap_dev(device: *mut b::device);
     fn nv_rs_uvm_unmap_gpu_dev(device: *mut b::device);
     #[cfg(CONFIG_PROC_FS)]
     fn proc_remove(entry: *mut b::proc_dir_entry);
@@ -594,7 +593,7 @@ pub(super) unsafe fn retire_remaining() {
 }
 
 pub(crate) unsafe fn unmap_device_dma(device: *mut b::device) {
-    nv_rs_rmapi_allocs_unmap_dev(device);
+    super::rmapi_host_dma::unmap_device(device);
     unsafe { nv_rs_uvm_unmap_gpu_dev(device.cast()) };
 }
 
@@ -602,7 +601,7 @@ pub(crate) unsafe fn unmap_device_dma(device: *mut b::device) {
 pub(crate) unsafe fn retire_pci_dma(pci: *mut c_void) {
     use crate::pci_adapter_native::nv_rs_pci_device;
     let device = unsafe { nv_rs_pci_device(pci) };
-    nv_rs_rmapi_allocs_unmap_dev(device.cast());
+    super::rmapi_host_dma::unmap_device(device.cast());
     let _uvm = crate::uvm_device_native::UvmGuard::lock();
     unsafe {
         crate::uvm_node::retire_gpu_page_trees(device);

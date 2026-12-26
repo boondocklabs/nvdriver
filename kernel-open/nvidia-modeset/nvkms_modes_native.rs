@@ -255,7 +255,7 @@ fn index(file: &File, request: &Request, abi: super::wire::Abi) -> Status {
     let mode_index = if abi == super::wire::Abi::R620 { data._tail[3] } else { data.index };
     let pin = file.with_state(|state| {
         let display = queries::display_slot(state, device, display)?;
-        Ok::<_, i32>(unsafe { queries::EdidDevice::retain(display) })
+        Ok::<_, i32>(unsafe { queries::RetainedDevice::retain(display) })
     })?;
 
     let mut edid = KBox::<[u8; queries::EDID_CAPACITY]>::zeroed(GFP_KERNEL).map_err(|_| ENOMEM)?;

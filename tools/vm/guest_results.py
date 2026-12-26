@@ -5,7 +5,7 @@ import json
 import re
 
 # Assertions of tests/vm/rmapi_user_test.rs.
-RMAPI_USER_CHECKS = 457
+RMAPI_USER_CHECKS = (457, 473)  # MSI without a heap, INTx with GTT spill and mmap lifetime checks
 RMAPI_BATCH_EXTRA_CHECKS = 0
 
 
@@ -102,17 +102,19 @@ def validate_guest_results(results, serial, iommu):
             "NV_RS_VM_BATCH_RETRY_PASS", "NV_RS_VM_PAGE_BATCH_BEGIN",
             "NV_RS_VM_PAGE_BATCH_END", "NV_RS_VM_PAGE_BATCH_PAIR")):
         errors.append("unexpected batch evidence on scalar-only build")
+    if serial.count("NV_RS_VM_GTT_PASS") != 2:
+        errors.append("expected two GTT DMA, cap and release checks")
     # RM API control node driven from guest userspace, once per module load.
     rmapi = re.findall(r"NV_RS_VM_RMAPI_PASS (\{[^\n]*\})", serial)
     if len(rmapi) != 2:
         errors.append("expected two RM API userspace results")
-    for text in rmapi:
+    for text, checks in zip(rmapi, RMAPI_USER_CHECKS):
         try:
             record = json.loads(text)
         except ValueError:
             errors.append("unreadable RM API userspace result")
             continue
-        expected = {"checks": RMAPI_USER_CHECKS + (RMAPI_BATCH_EXTRA_CHECKS if batch_enabled else 0), "gpus": 1, "gpu_id": 1}
+        expected = {"checks": checks + (RMAPI_BATCH_EXTRA_CHECKS if batch_enabled else 0), "gpus": 1, "gpu_id": 1}
         if record != expected or any(type(value) is not int for value in record.values()):
             errors.append("missing/incomplete RM API userspace checks")
     if "NV_RS_VM_RMAPI_FAIL" in serial:

@@ -2064,7 +2064,7 @@ fn acr_wait(
     ready: impl Fn(u32) -> bool,
 ) -> Result<(), i32> {
     for _ in 0..attempts {
-        if ready(crate::gp107_firmware::read_pri_status(guard, register)?) {
+        if ready(crate::gpu::read_pri_status(guard, register)?) {
             return Ok(());
         }
         #[cfg(nv_rs_unified)]
@@ -2192,7 +2192,7 @@ fn run_legacy_acr_hs_falcon(
     if let Some(loc_rec) = pack.tagged(sig_bundle, 0x3b) {
         if loc_rec.stored.len() >= 4 {
             let patch_loc = rd32(loc_rec.stored, 0) as usize;
-            let scp_ctl = crate::gp107_firmware::read_pri_status(guard, falcon_base + 0x1008)?;
+            let scp_ctl = crate::gpu::read_pri_status(guard, falcon_base + 0x1008)?;
             let is_debug = (scp_ctl & (1 << 20)) != 0;
             let sig_rec = if is_debug {
                 pack.tagged(sig_bundle, 0x39)
@@ -2258,7 +2258,7 @@ fn run_legacy_acr_hs_falcon(
     guard.write(falcon_base + 0x104, 0)?;
     guard.write(falcon_base + 0x100, 0x2)?;
     acr_wait(guard, falcon_base + 0x100, 200_000, |v| v & 0x10 != 0)?;
-    crate::gp107_firmware::read_pri_status(guard, falcon_base + 0x040)
+    crate::gpu::read_pri_status(guard, falcon_base + 0x040)
 }
 
 /// Executes a slice of `legacy_hal::MmioOp` against a locked BAR0 register guard,

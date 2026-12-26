@@ -1309,10 +1309,18 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
     sp: *mut core::ffi::c_void,
     ops_cmd: *mut core::ffi::c_void,
 ) {
+    if ops_cmd.is_null() {
+        return;
+    }
     unsafe {
-        if ops_cmd.is_null() {
-            return;
-        }
+        modeset_op(sp, ops_cmd);
+        // After the locks: every path, including the display ops answered here, has its status.
+        crate::rmapi_node::note_kernel_op_status(ops_cmd);
+    }
+}
+
+unsafe fn modeset_op(sp: *mut core::ffi::c_void, ops_cmd: *mut core::ffi::c_void) {
+    unsafe {
         // Lock-decoupled `0x00da` SemaphoreSurface fast path (stock OGKM 620.73.04
         // `RMCTRL_FLAGS_NO_API_LOCK | RMCTRL_FLAGS_NO_GPUS_LOCK`): handle
         // `REGISTER_WAITER` (`0x00da0003`), `SET_VALUE` (`0x00da0004`), and
@@ -2221,13 +2229,12 @@ pub extern "C" fn nv_rs_nvkms_validate_check_lut_notifier(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_idle_base_channel(
+pub fn nv_rs_nvkms_validate_idle_base_channel(
     address: u64,
     size: u32,
     device_handle: u32,
-) -> i32 {
+) -> Result<(), i32> {
     nv_rs_core::nvkms::validate_idle_base_channel(address, size, device_handle)
-        .map_or_else(|e| e, |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -2906,13 +2913,13 @@ pub unsafe extern "C" fn nv_rs_nvkms_ownership_release(
 
 /// FFI entry point for `nvidia_rs_modeset.ko`: checks exclusive display ownership.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_ownership_is_owner(
+pub unsafe fn nv_rs_nvkms_ownership_is_owner(
     rm_device_id: u32,
     file_id: u64,
     device_handle: u32,
-) -> u8 {
+) -> bool {
     let tbl = unsafe { &*core::ptr::addr_of!(NVKMS_OWNERSHIP) };
-    u8::from(tbl.is_owner(rm_device_id, file_id, device_handle))
+    tbl.is_owner(rm_device_id, file_id, device_handle)
 }
 
 /// FFI entry point for `nvidia_rs_modeset.ko`: clears ownership for one device handle.

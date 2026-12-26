@@ -16,6 +16,7 @@ const NODE: &CStr = c"/dev/nvidia-rs-rmapi-ctl";
 const GPU_NODE: &CStr = c"/dev/nvidia-rs-rmapi-gpu0";
 const O_RDWR: c_int = 2;
 const O_CLOEXEC: c_int = 0x80000;
+const EACCES: c_int = 13;
 const EBUSY: c_int = 16;
 const EINVAL: c_int = 22;
 const ERANGE: c_int = 34;
@@ -43,6 +44,7 @@ unsafe extern "C" {
         offset: i64,
     ) -> *mut u8;
     fn munmap(address: *mut u8, len: usize) -> c_int;
+    fn mprotect(address: *mut u8, len: usize, prot: c_int) -> c_int;
     fn poll(fds: *mut PollFd, count: c_ulong, timeout: c_int) -> c_int;
     fn fork() -> c_int;
     fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
@@ -349,6 +351,22 @@ fn map(
     target: i32,
     request: &mut MapMemory,
 ) -> u32 {
+    map_flags(
+        fd, client, device, memory, offset, length, target, request, 0,
+    )
+}
+
+fn map_flags(
+    fd: i32,
+    client: u32,
+    device: u32,
+    memory: u32,
+    offset: u64,
+    length: u64,
+    target: i32,
+    request: &mut MapMemory,
+    flags: u32,
+) -> u32 {
     *request = MapMemory {
         client,
         device,
@@ -357,6 +375,7 @@ fn map(
         length,
         status: SENTINEL,
         fd: target,
+        flags,
         ..MapMemory::default()
     };
     if unsafe { ioctl(fd, esc(0x4e, size_of::<MapMemory>()), payload(request)) } != 0 {
@@ -449,6 +468,14 @@ fn edu_virt_mode() -> Option<u32> {
 }
 
 fn run() -> i32 {
+    let small_heap = match std::env::args().nth(1).as_deref() {
+        Some("2") => false,
+        Some("4") => true,
+        _ => {
+            eprintln!("NV_RS_VM_RMAPI_FAIL expected IRQ mode 2 or 4");
+            return 1;
+        }
+    };
     #[cfg(target_arch = "x86_64")]
     let Some(virt_mode) = edu_virt_mode() else {
         eprintln!("NV_RS_VM_RMAPI_FAIL expected KVM or TCG without Hyper-V leaves");
@@ -1554,14 +1581,63 @@ fn run() -> i32 {
         words[2] = 0xa5a5a5a5;
         check!(control(fd, client, client, 0xd01, payload(&mut words), 12) == Ok(0x1f));
         check!(map(fd, client, hdev, hvirt, 0, 0x1000, mfd3, &mut m2) == 0x56);
-        /* Video memory (0x40): this driver's first open builds no framebuffer heap. */
-        mem = Memory::default();
-        mem.owner = client;
-        mem.flags = 0x1c101;
-        mem.attr = 0x18000000;
-        mem.size = 0x280000;
-        mem.alignment = 0x200000;
-        check!(make(fd, client, hdev, 0x5c000024, 0x40, payload(&mut mem)) == 0x56);
+        if small_heap {
+            // INTx has a 64 KiB video heap. The spill consumes the full 1 MiB GTT budget.
+            const SPILL: u32 = 0x5c000024;
+            const SIZE: usize = 1 << 20;
+            let request = Memory {
+                owner: client,
+                size: SIZE as u64,
+                ..Memory::default()
+            };
+            mem = request;
+            check!(make(fd, client, hdev, SPILL, 0x40, payload(&mut mem)) == 0);
+            check!(map(fd, client, hdev, SPILL, 0, request.size, fd, &mut m) == 0x1f);
+
+            // A one-page, read-only grant cannot be widened or made writable.
+            mfd = open(GPU_NODE.as_ptr(), O_RDWR | O_CLOEXEC);
+            check!(mfd >= 0);
+            check!(map_flags(fd, client, hdev, SPILL, 4096, 4096, mfd, &mut m, 1) == 0);
+            check!(
+                mmap(null_mut(), 8192, PROT_READ, MAP_SHARED, mfd, 0) == MAP_FAILED
+                    && errno() == ERANGE
+            );
+            big = mmap(null_mut(), 4096, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+            check!(big != MAP_FAILED && big.read_volatile() == 0);
+            check!(mprotect(big, 4096, PROT_READ | PROT_WRITE) == -1 && errno() == EACCES);
+            check!(munmap(big, 4096) == 0 && close(mfd) == 0);
+            check!(unmap(fd, client, hdev, SPILL, m.address) == 0);
+
+            // The VMA retains the charge and data after the RM handle is freed.
+            mfd = open(GPU_NODE.as_ptr(), O_RDWR | O_CLOEXEC);
+            check!(mfd >= 0);
+            check!(map(fd, client, hdev, SPILL, 0, request.size, mfd, &mut m) == 0);
+            big = mmap(null_mut(), SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+            check!(big != MAP_FAILED && close(mfd) == 0);
+            big.add(SIZE - 1).write_volatile(0x73);
+            check!(unmap(fd, client, hdev, SPILL, m.address) == 0);
+            f = Free {
+                root: client,
+                object: SPILL,
+                status: SENTINEL,
+                ..Free::default()
+            };
+            check!(ioctl_value(fd, 0x29, &mut f) == 0 && f.status == 0);
+            mem = request;
+            check!(make(fd, client, hdev, SPILL, 0x40, payload(&mut mem)) == 0x51);
+            check!(big.add(SIZE - 1).read_volatile() == 0x73 && munmap(big, SIZE) == 0);
+            mem = request;
+            check!(make(fd, client, hdev, SPILL, 0x40, payload(&mut mem)) == 0);
+        } else {
+            // MSI has no framebuffer heap. Spill must not mask NOT_SUPPORTED.
+            mem = Memory::default();
+            mem.owner = client;
+            mem.flags = 0x1c101;
+            mem.attr = 0x18000000;
+            mem.size = 0x280000;
+            mem.alignment = 0x200000;
+            check!(make(fd, client, hdev, 0x5c000024, 0x40, payload(&mut mem)) == 0x56);
+        }
         /* The last close of the device node detaches the GPU and frees its devices, and with
          * them the notifier object; its mapping stays readable. */
         check!(close(gfd2) == 0);
@@ -1655,6 +1731,7 @@ fn run() -> i32 {
                 && note.add(5).read_volatile() == 0x5a
         );
     }
+    println!("NV_RS_VM_PAGE_BATCH_USER_MODE 0");
     println!(r#"NV_RS_VM_RMAPI_PASS {{"checks":{checks},"gpus":1,"gpu_id":{gpu}}}"#);
     0
 }

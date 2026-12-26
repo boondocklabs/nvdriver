@@ -303,11 +303,7 @@ fn window_stream(display: &Display, index: usize) -> Option<Stream<'_>> {
     }
     // The caller holds the KMS mutex for every pushbuffer update.
     let put = unsafe { &mut (*display.win_put.get())[index] };
-    let control = display
-        .bar
-        .cast::<u8>()
-        .wrapping_add(0x10000 + index * CHANNEL_STRIDE)
-        .cast();
+    let control = display.window_control(index);
     Some(Stream {
         control,
         buffer,
@@ -327,7 +323,19 @@ fn source_rect(commit: &Commit) -> Result<(u32, u32), i32> {
     Ok(((y << 16) | x, dimensions(w, h)))
 }
 
-fn window(display: &Display, commit: &Commit, stream: &mut Stream<'_>, crop: (u32, u32)) {
+// C9 and later encode a physical address directly. VRAM offset zero
+// is valid, while a zero DMA address cannot describe a system surface.
+fn window_address(class: u32, memory: Option<&Memory>, dma: u64, offset: u32) -> Result<Option<u64>, i32> {
+    let vidmem = memory.filter(|mem| mem.is_vidmem != 0);
+    if class >= 0xc97e && vidmem.is_some_and(|mem| !mem.vram_resolved) {
+        return Err(EIO);
+    }
+    let address = vidmem.map_or(dma, |mem| mem.vram_offset)
+        .checked_add(u64::from(offset)).ok_or(-22)?;
+    Ok((class < 0xc97e || vidmem.is_some() || address != 0).then_some(address))
+}
+
+fn window(display: &Display, commit: &Commit, stream: &mut Stream<'_>, crop: (u32, u32), addr: u64) {
     let primary = unsafe { commit.primary_mem.as_ref() };
     let class = display.caps.window_channel_class;
     let format = nvdisp_fourcc_to_hw_fmt(class, commit.fb_format);
@@ -338,9 +346,6 @@ fn window(display: &Display, commit: &Commit, stream: &mut Stream<'_>, crop: (u3
         _ => primary.is_some_and(|mem| mem.block_linear != 0),
     };
     let vidmem = primary.filter(|mem| mem.is_vidmem != 0);
-    let addr = vidmem
-        .map_or(commit.primary_dma_addr, |mem| mem.vram_offset)
-        .wrapping_add(u64::from(commit.fb_offset));
     let storage = if block_linear {
         if commit.fb_modifier >> 56 == 3 {
             (commit.fb_modifier & 15) as u32
@@ -628,13 +633,8 @@ fn core_channel(
         (hb(HEAD_SET_VP_SIZE_OUT), viewport),
     ]);
 
-    if let Some(context) = display.crc_context(commit.head as usize) {
-        stream.emit(&[
-            (hb(crc::SET_CONTEXT_DMA_CRC), context),
-            (hb(crc::SET_CRC_CONTROL), crc::control(protocol, sor, commit.head)),
-        ]);
-    }
-
+    // Leave CRC capture disarmed. At 32 bytes per frame an unbounded
+    // capture would exhaust a 4 KiB notifier after 128 frames.
     if class == 0xc57d {
         stream.emit(&[(hb(0x02d4), 0), (hb(0x02d8), 0)]);
     }
@@ -863,6 +863,13 @@ fn kms_hw_commit_head_native(
     };
     let have_surface = commit.fb_width != 0 && commit.fb_height != 0
         && (!commit.primary_mem.is_null() || commit.primary_dma_addr != 0);
+    let address = if have_surface {
+        // SAFETY: the commit holds its primary memory reference throughout.
+        window_address(display.caps.window_channel_class, unsafe { commit.primary_mem.as_ref() },
+            commit.primary_dma_addr, commit.fb_offset)?
+    } else {
+        None
+    };
     let deep_color = if have_surface {
         nvdisp_fourcc_is_10bpc(commit.fb_format) && !route.rgb8(commit.display, commit.connector_type)
     } else {
@@ -998,9 +1005,11 @@ fn kms_hw_commit_head_native(
         );
     }
     let mut wait = None;
-    if let Some(mut stream) = window_stream {
-        let armed = if let Some(crop) = crop {
-            window(display, commit, &mut stream, crop);
+    // A null DMA surface skips the window update. Preserve the previous
+    // latch state and still allow an immediate cursor move below.
+    if let Some(mut stream) = window_stream.filter(|_| !have_surface || address.is_some()) {
+        let armed = if let Some((crop, address)) = crop.zip(address) {
+            window(display, commit, &mut stream, crop, address);
             None
         } else {
             let (methods, offset) = window_off_methods(display.caps.window_channel_class);

@@ -93,7 +93,7 @@ pub(super) fn head_allowed(
     }
     // SAFETY: The caller holds the owner and file locks.
     unsafe {
-        nv_rs_nvkms_ownership_is_owner(device.gpu, file.id(), device.handle) != 0
+        nv_rs_nvkms_ownership_is_owner(device.gpu, file.id(), device.handle)
             || nv_rs_nvkms_perm_has_head(file.id(), device.gpu, display - 1, head, dpy, layers)
     }
 }
@@ -112,7 +112,8 @@ pub(super) fn check_dpy(file: &File, device: Device, display: u32, dpy: u32) -> 
 fn granting_device(state: &State, file: &File, handle: u32, kind: u32) -> Status<(Device, bool)> {
     let device = state.device(handle).ok_or(EINVAL)?;
     let id = file.id();
-    let owns = unsafe { nv_rs_nvkms_ownership_is_owner(device.gpu, id, handle) } != 0;
+    // SAFETY: The caller holds the owner and file locks for both lookups.
+    let owns = unsafe { nv_rs_nvkms_ownership_is_owner(device.gpu, id, handle) };
     let may_delegate =
         kind < SUB_OWNER && unsafe { nv_rs_nvkms_perm_has(id, device.gpu, SUB_OWNER) };
     if owns || may_delegate {
@@ -120,6 +121,14 @@ fn granting_device(state: &State, file: &File, handle: u32, kind: u32) -> Status
     } else {
         Err(EPERM)
     }
+}
+
+/// Only the owner or a committed SUB_OWNER may idle channels. This is
+/// the same authority required to grant MODESET, including delegation.
+pub(super) fn require_sub_owner(state: &State, file: &File, handle: u32) -> Status<Device> {
+    granting_device(state, file, handle, MODESET)
+        .map(|(device, _)| device)
+        .map_err(|_| EPERM)
 }
 
 pub(super) fn require_modeset(file: &File, handle: u32) -> Status {
@@ -145,8 +154,9 @@ pub(super) fn check_display_permission(
     allow_flipping: bool,
 ) -> Status {
     let id = file.id();
+    // SAFETY: Both ownership and grant records are protected by the owner lock.
     let allowed = unsafe {
-        nv_rs_nvkms_ownership_is_owner(device.gpu, id, device.handle) != 0
+        nv_rs_nvkms_ownership_is_owner(device.gpu, id, device.handle)
             || nv_rs_nvkms_perm_has(id, device.gpu, MODESET)
             || nv_rs_nvkms_perm_has(id, device.gpu, SUB_OWNER)
             || (allow_flipping && nv_rs_nvkms_perm_has(id, device.gpu, FLIPPING))

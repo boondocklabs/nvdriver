@@ -452,7 +452,20 @@ unsafe extern "C" {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ioctl(_fd: c_int, req: c_ulong, _args: ...) -> c_int {
+pub unsafe extern "C" fn readlink(path: *const i8, buf: *mut u8, size: usize) -> isize {
+    let name: &[u8] = match unsafe { std::ffi::CStr::from_ptr(path) }.to_bytes() {
+        b"/proc/self/fd/123" => b"/dev/nvidiactl",
+        b"/proc/self/fd/124" => b"/dev/nvidia-uvm",
+        _ => return -1,
+    };
+    if size < name.len() { return -1; }
+    unsafe { std::ptr::copy_nonoverlapping(name.as_ptr(), buf, name.len()) };
+    name.len() as isize
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ioctl(fd: c_int, req: c_ulong, _args: ...) -> c_int {
+    if fd == 124 { return 0; }
     let errno = unsafe { __errno_location() };
     if req == 0x1234 {
         let incoming = unsafe { errno.read() };
@@ -495,6 +508,29 @@ fn check(req: c_ulong, start_errno: c_int, expected: (c_int, c_int)) {
 }
 
 fn main() {
+    if std::env::args().len() > 1 {
+        let mut params = [0u8; 128];
+        params[127] = 0xab;
+        let mut alloc = [0u32; 12];
+        alloc[3] = 0x40;
+        let address = params.as_ptr() as u64;
+        alloc[4] = address as u32;
+        alloc[5] = (address >> 32) as u32;
+        let mut mapping = [0u32; 0x2430 / 4];
+        mapping[0x242c / 4] = 0x56;
+        unsafe {
+            ioctl(123, 0xc030462b, alloc.as_mut_ptr());
+            alloc[8] = 4;
+            ioctl(123, 0xc030462b, alloc.as_mut_ptr());
+            alloc[8] = 0;
+            alloc[3] = 0x41;
+            ioctl(123, 0xc030462b, alloc.as_mut_ptr());
+            ioctl(124, 0x49, mapping.as_mut_ptr());
+            ioctl(124, 0x21, mapping.as_mut_ptr());
+            ioctl(124, 0x21, ptr::null_mut::<c_void>());
+        }
+        return;
+    }
     check(0x1234, EACCES, (0, EACCES));
     check(0x5678, 0, (-1, ENOTTY));
 }
@@ -508,6 +544,16 @@ fn main() {
             )
             subprocess.run([str(probe_bin)], env=env, check=True)
             self.assertFalse((root / "out.jsonl").exists())
+            subprocess.run([str(probe_bin), "alloc"], env=dict(env, NV_CAPTURE_UVM_ABI="580"), check=True)
+            implicit, explicit, other, create, mapping, unreadable = map(
+                json.loads, (root / "out.jsonl").read_text().splitlines())
+            self.assertEqual(implicit["pin"], "00" * 127 + "ab")
+            self.assertEqual(implicit["pout"], implicit["pin"])
+            self.assertEqual(explicit["pin"], "00" * 4)
+            self.assertNotIn("pin", other)
+            self.assertEqual(replay_diff.step_of(create)["rm_status"], 0)
+            self.assertEqual(replay_diff.step_of(mapping)["rm_status"], 0x56)
+            self.assertNotIn("rm_status", unreadable)
 
     def test_golden_rejects_duplicate_workload_names_before_writing(self) -> None:
         with tempfile.TemporaryDirectory() as td:

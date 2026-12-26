@@ -530,7 +530,8 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_semsurf_fence_wait(
         }
         (*completion).context = context.0;
         // The callback may release input and completion before add_callback returns.
-        let awaited = ((*input.0).context << 32) | u64::from((*input.0).seqno as u32);
+        let awaited_context = (*input.0).context;
+        let awaited = (*input.0).seqno;
         (*completion).input = input.0;
         mem::forget(input);
         (*completion).value = p.after;
@@ -554,6 +555,10 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_semsurf_fence_wait(
         );
         trace::semsurf(
             Sem::WaitArm, (*context.0).fence_ctx_id, (*context.0).fence_sem_index,
+            p.after, awaited, ret,
+        );
+        trace::semsurf(
+            Sem::WaitOn, awaited_context, (*context.0).fence_sem_index,
             p.after, awaited, ret,
         );
         if ret != 0 {

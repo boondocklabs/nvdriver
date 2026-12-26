@@ -31,15 +31,18 @@ class MarkerChannelTests(unittest.TestCase):
         for line in script.splitlines():
             if "NV_RS_VM_" in line and "mark" not in line and not line.lstrip().startswith("#"):
                 self.fail("init writes a marker through the tty: " + line)
-        user = (ROOT / "tests/vm/rmapi_user_test.c").read_text(encoding="utf-8")
-        self.assertNotRegex(user, r'(?:puts|printf)\(\s*"NV_RS_VM_')
+        # Both output streams of the Rust probe are redirected before it starts.
+        self.assertIn('/rmapi_test "$irq_mode" > /dev/kmsg 2>&1 || mark NV_RS_VM_RMAPI_FAIL', script)
+        user = (ROOT / "tests/vm/rmapi_user_test.rs").read_text(encoding="utf-8")
+        self.assertIn("NV_RS_VM_RMAPI_PASS", user)
+        self.assertIn("NV_RS_VM_RMAPI_FAIL", user)
 
 
 class GuestReportTests(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
-        self.root = Path(scratch.name)
+        self.root = Path(scratch.name).resolve()
         self.runner = self.root / "tools/vm/run_guest.py"
         self.runner.parent.mkdir(parents=True)
         shutil.copyfile(MODULE, self.runner)

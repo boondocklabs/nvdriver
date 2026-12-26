@@ -17,11 +17,20 @@ static mut SYSFS_NVIDIA_UVM_LINKED: bool = false;
 fn arg(i: usize) -> i32 { std::env::args().nth(i).unwrap().parse().unwrap() }
 fn nv_rs_rmapi_owns_standard_nodes() -> bool { arg(1) != 0 }
 mod workers { pub fn stop_backing_reclaim() {} }
+mod procfs {
+    pub static mut WATCHING: bool = false;
+    pub unsafe fn init() { unsafe { WATCHING = true; } }
+    pub unsafe fn shutdown() { unsafe { assert!(WATCHING); WATCHING = false; } }
+}
 mod bindings {
     use super::*;
+    #[allow(non_upper_case_globals)]
     pub static mut __this_module: Module = Module { mkobj: Mkobj { kobj: Kobj { parent: ptr::null_mut() } } };
     pub static mut CALLS: i32 = 0;
-    pub fn misc_register(_: *mut u8) -> i32 { arg(4) }
+    pub fn misc_register(_: *mut u8) -> i32 {
+        assert!(unsafe { procfs::WATCHING });
+        arg(4)
+    }
     pub unsafe fn sysfs_create_link_nowarn(_: *mut Kobj, _: *mut Kobj, name: *const i8) -> i32 {
         unsafe {
             assert_eq!(std::ffi::CStr::from_ptr(name), c"nvidia_uvm");
@@ -36,6 +45,7 @@ fn main() {
         bindings::__this_module.mkobj.kobj.parent = &raw mut parent;
         if arg(2) != 0 { UVM_SYSFS_COMPAT = false; }
         let status = init();
+        assert_eq!(procfs::WATCHING as u8, (status == 0) as u8);
         println!("rc={} linked={} calls={} param={}", status, SYSFS_NVIDIA_UVM_LINKED as u8,
                  bindings::CALLS as i32, UVM_SYSFS_COMPAT as u8);
     }
@@ -51,12 +61,13 @@ class UvmSysfsCompatDefault(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.dir = Path(cls.tmp.name)
         src = cls.dir / "fixture.rs"
-        start = cls.source.index("let status = bindings::misc_register")
+        start = cls.source.index("procfs::init();")
         end = cls.source.index("\n}", start)
         default = next(line for line in cls.source.splitlines() if line.startswith("static mut UVM_SYSFS_COMPAT:"))
         src.write_text(default + "\n" + FIXTURE + cls.source[start:end] + "\n}")
         cls.binary = cls.dir / "fixture"
-        subprocess.run(["rustc", "--edition=2024", src, "-o", cls.binary], check=True)
+        subprocess.run(["rustc", "--edition=2024", "--cfg", "nv_rs_unified",
+                        "--cfg", "CONFIG_PROC_FS", src, "-o", cls.binary], check=True)
 
     @classmethod
     def tearDownClass(cls):

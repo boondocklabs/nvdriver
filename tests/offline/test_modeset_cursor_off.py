@@ -116,7 +116,7 @@ mod queries {
 mod permissions {
     use super::*;
     const MODESET:u32=2;
-    unsafe fn nv_rs_nvkms_ownership_is_owner(_:u32,id:u64,_:u32)->u8 { u8::from(id==1) }
+    unsafe fn nv_rs_nvkms_ownership_is_owner(_:u32,id:u64,_:u32)->bool { id==1 }
     unsafe fn nv_rs_nvkms_perm_has_head(_:u64,gpu:u32,disp:u32,head:u32,dpy:u32,layers:u8)->bool {
         gpu==3 && disp==0 && head==2 && dpy&8!=0 && layers<=1
     }

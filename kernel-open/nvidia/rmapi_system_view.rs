@@ -104,7 +104,7 @@ pub(crate) struct Allocation {
 #[allow(improper_ctypes)]
 unsafe extern "C" {
     static mut nv_rs_rmapi_alloc_lock: b::mutex;
-    #[cfg(not(nv_rs_unified))]
+    #[cfg(not(any(nv_rs_unified, nv_rs_rmapi_edu)))]
     fn nv_rs_file_map_insert_alloc(
         owner: u64, allocation: *mut Allocation, page: u64, protection: u32, caching: u32,
     ) -> i32;
@@ -647,18 +647,40 @@ pub(crate) fn add_context(request: &crate::nv_rs_core::rmapi::memory::MappingCon
 pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_add_context(
     descriptor: i32, protection: u32, token: u64, page: u64, caching: u32,
 ) -> u32 {
-    publish_context(descriptor, token, page, (protection, caching))
+    publish_context(descriptor, token, page, (protection, caching, 0))
+}
+
+#[cfg(nv_rs_rmapi_edu)]
+#[no_mangle]
+pub extern "Rust" fn nv_rs_rmapi_os_add_context_edu(
+    descriptor: i32, protection: u32, token: u64, page: u64, caching: u32, size: u64,
+) -> u32 {
+    publish_context(descriptor, token, page, (protection, caching, size))
 }
 
 fn publish_context(
     descriptor: i32, token: u64, page: u64,
     #[cfg(nv_rs_unified)] request: &crate::nv_rs_core::rmapi::memory::MappingContext,
-    #[cfg(not(nv_rs_unified))] request: (u32, u32),
+    #[cfg(not(nv_rs_unified))] request: (u32, u32, u64),
 ) -> u32 {
     const STATE_IN_USE: u32 = 0x63;
     let Some((_reference, context)) = super::rmapi_file::mapping_reference(descriptor) else {
         return INVALID_ARGUMENT;
     };
+    // SAFETY: mapping_reference retains this context. A revoked USERD
+    // mapping still owns its mmap dispatch, as does a dynamic BAR1 map.
+    if unsafe { (*context).gpu >= 0 } {
+        {
+            let _guard = super::rmapi_userd::UserdLock::lock();
+            if unsafe { (*context).userd_file } {
+                return STATE_IN_USE;
+            }
+        }
+        #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+        if super::rmapi_bar1_dynamic::occupied(_reference.0) {
+            return STATE_IN_USE;
+        }
+    }
     let (status, retained) = unsafe {
         let lock = AllocLock::lock();
         let Ok(allocation) = lock.find(token) else {
@@ -669,8 +691,12 @@ fn publish_context(
         }
         if (*allocation).gtt {
             let minor = (*context).gpu as usize;
+            #[cfg(nv_rs_unified)]
+            let live = crate::rmapi_node::memory_os::slot_live(minor as u32, (*context).generation);
+            #[cfg(not(nv_rs_unified))]
+            let live = super::nv_rs_gpu_slot_is_live_gen(minor as u32, (*context).generation);
             let guard = super::rmapi_device_state::DeviceLock::lock();
-            if minor >= super::MAX_GPUS || !guard.node((*allocation).gtt_gpu).is_some_and(|node|
+            if minor >= super::MAX_GPUS || !live || !guard.node((*allocation).gtt_gpu).is_some_and(|node|
                 node == super::gpu_node(minor) && (*node).generation == (*context).generation)
             {
                 return INVALID_ARGUMENT;
@@ -684,7 +710,19 @@ fn publish_context(
         };
         #[cfg(nv_rs_unified)]
         let rc = crate::rmapi_node::memory_os::insert_mapping((*context).owner, allocation, request);
-        #[cfg(not(nv_rs_unified))]
+        #[cfg(nv_rs_rmapi_edu)]
+        let rc = {
+            unsafe extern "Rust" {
+                #[link_name = "nv_rs_file_map_insert_alloc_edu"]
+                fn edu_file_map_insert_alloc(
+                    owner: u64, allocation: usize, page: u64, protection: u32, caching: u32, size: u64,
+                ) -> i32;
+            }
+            edu_file_map_insert_alloc(
+                (*context).owner, allocation.as_ptr().addr(), page, request.0, request.1, request.2,
+            )
+        };
+        #[cfg(not(any(nv_rs_unified, nv_rs_rmapi_edu)))]
         let rc = nv_rs_file_map_insert_alloc((*context).owner, allocation.as_ptr(), page, request.0, request.1);
         (rc, retained)
     };

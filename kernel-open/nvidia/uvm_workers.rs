@@ -377,6 +377,10 @@ pub(crate) unsafe extern "C" fn nv_rs_uvm_node_exit() {
         unsafe { nv_rs_uvm_node_cleanup() };
     }
     crate::gpu_owner_native::nv_rs_rm_api_unlock();
+    #[cfg(all(nv_rs_unified, CONFIG_PROC_FS))]
+    // SAFETY: Device and clients are gone. No driver locks are held while
+    // procfs waits for any readers or an in-flight stock module notification.
+    unsafe { super::procfs::shutdown() };
     #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
     super::hmm::device::drain_retired();
     // Cleanup can enqueue a final deferred free, so join the work a second time.

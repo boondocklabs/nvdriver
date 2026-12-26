@@ -1,61 +1,68 @@
-"""Exercise the two NVKMS frequency checks against stock-format range fields."""
+"""Exercise both NVKMS frequency checks with stock-format range fields."""
 
+import sys
 from pathlib import Path
-import subprocess
-import tempfile
 import unittest
 
-DRIVER = Path(__file__).resolve().parents[2] / 'kernel-open/nvidia-modeset/nvidia_rs_modeset.c'
-MOCK = r'''
-#include <assert.h>
-#include <stdbool.h>
-#include <stdint.h>
-#include <string.h>
-typedef uint32_t u32;
-typedef uint64_t u64;
-typedef uint8_t u8;
-#define div_u64(n, d) ((n) / (d))
-#define div64_u64(n, d) ((n) / (d))
-struct nv_rs_nvkms_mode_timing { u32 pixel_clock_khz, htotal, vtotal, flags, refresh_mhz; };
-#define nv_rs_nvkms_mode_validate(mt, w, h, clock) ((mt)->htotal && (mt)->pixel_clock_khz <= (clock) ? 0 : -1)
-struct ranges { u32 source, count; struct { u32 high, low; } range[8]; };
-struct params { u8 verbose[4]; u32 stereo, overrides, ignore_edid; struct ranges h, v; u32 dsc, bpp, rest[2]; };
-'''
-TEST = r'''
-int main(void) {
-    struct params p = {0};
-    struct nv_rs_nvkms_mode_timing m = { .pixel_clock_khz = 25175, .htotal = 800, .vtotal = 525, .refresh_mhz = 59940 };
-    p.h.count = 1; p.h.range[0].low = p.h.range[0].high = 31500;
-    p.v.count = 1; p.v.range[0].low = p.v.range[0].high = 60000;
-    assert(nv_rs_modeset_check_mode_validation((u8 *)&p, &m));
-    m.refresh_mhz = 59400; /* exactly at the exclusive 99% lower bound */
-    assert(!nv_rs_modeset_check_mode_validation((u8 *)&p, &m));
-    m.refresh_mhz = 59401;
-    assert(nv_rs_modeset_check_mode_validation((u8 *)&p, &m));
-    p.h.range[0].low = p.h.range[0].high = 50000;
-    assert(!nv_rs_modeset_check_mode_validation((u8 *)&p, &m));
-    p.overrides = 1u << 2; /* bypass H only */
-    assert(nv_rs_modeset_check_mode_validation((u8 *)&p, &m));
-    m.refresh_mhz = 30000;
-    assert(!nv_rs_modeset_check_mode_validation((u8 *)&p, &m));
-    p.overrides |= 1u << 3; /* bypass V as well */
-    assert(nv_rs_modeset_check_mode_validation((u8 *)&p, &m));
-    m.htotal = 0;
-    assert(!nv_rs_modeset_check_mode_validation((u8 *)&p, &m));
-}
-'''
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "offline"))
+from native_fixture import KERNEL, function, run_rust  # noqa: E402
 
 
 class FrequencyRangeTests(unittest.TestCase):
     def test_explicit_ranges_and_overrides(self):
-        c = DRIVER.read_text()
-        start = c.index('/* Validate stock 580 NvKmsModeValidationParams')
-        end = c.index('/* Encode nv_rs_nvkms_mode_timing', start)
-        with tempfile.TemporaryDirectory() as tmp:
-            probe = Path(tmp) / 'probe'
-            subprocess.run(['cc', '-std=c11', '-Wall', '-Werror', '-x', 'c', '-', '-o', str(probe)],
-                           input=MOCK + c[start:end] + TEST, text=True, check=True)
-            subprocess.run([probe], cwd=tmp, check=True)
+        source = (KERNEL / "nvidia-modeset/nvkms_modes_native.rs").read_text()
+        validation = source[source.index("#[repr(C)]\nstruct SyncRanges"):source.index("// NvModeTimings")]
+        core = KERNEL.parent / "src/nvidia/src/nvkms"
+        run_rust(f"""
+#![allow(dead_code)]
+#[path="{core}/mode_timing.rs"] mod timing;
+use timing::*;
+const EINVAL: i32 = -22;
+""" + function((core / "modes.rs").read_text(), "validate_mode_timing") + """
+unsafe fn nv_rs_nvkms_mode_validate(mode: &NvkmsModeTiming, width: u32, height: u32, clock: u32) -> i32 {
+    validate_mode_timing(mode, width, height, clock).map_or_else(|err| err, |()| 0)
+}
+""" + validation + """
+fn main() {
+    assert_eq!(size_of::<Validation>(), 176);
+    assert_eq!(std::mem::offset_of!(Validation, _reserved), 8);
+    assert_eq!(std::mem::offset_of!(Validation, horizontal), 16);
+    assert_eq!(std::mem::offset_of!(Validation, vertical), 88);
+    let mut params: Validation = unsafe { std::mem::zeroed() };
+    let mut mode = NvkmsModeTiming {
+        pixel_clock_khz: 25175, hdisplay: 640, hsync_start: 656, hsync_end: 752, htotal: 800,
+        vdisplay: 480, vsync_start: 490, vsync_end: 492, vtotal: 525, refresh_mhz: 59940,
+        ..Default::default()
+    };
+    assert!(params.accepts(&mode));
+    params.horizontal.count = 1;
+    params.horizontal.bounds[0] = [31500; 2];
+    params.vertical.count = 1;
+    params.vertical.bounds[0] = [60000; 2];
+    for (rate, expected) in [(59940, true), (59400, false), (59401, true),
+                             (60599, true), (60600, false)] {
+        mode.refresh_mhz = rate;
+        assert_eq!(params.accepts(&mode), expected, "frequency {rate}");
+    }
+    mode.refresh_mhz = 59401;
+    params.horizontal.bounds[0] = [50000; 2];
+    assert!(!params.accepts(&mode));
+    params.horizontal.count = 2;
+    params.horizontal.bounds[1] = [31500; 2];
+    assert!(params.accepts(&mode));
+    params.horizontal.count = 9;
+    assert!(!params.accepts(&mode));
+    params.horizontal.count = 1;
+    params._reserved = 1 << 2;
+    assert!(params.accepts(&mode));
+    mode.refresh_mhz = 30000;
+    assert!(!params.accepts(&mode));
+    params._reserved |= 1 << 3;
+    assert!(params.accepts(&mode));
+    mode.htotal = 0;
+    assert!(!params.accepts(&mode));
+}
+""")
 
 
 if __name__ == "__main__":
