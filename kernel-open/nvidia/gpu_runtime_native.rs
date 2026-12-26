@@ -54,6 +54,7 @@ pub(super) struct Runtime {
     task: AtomicPtr<bindings::task_struct>,
     started: AtomicBool,
     parked: AtomicBool,
+    short_wait: AtomicBool,
     pub(super) pm_parked: AtomicBool,
     stop_requested: AtomicBool,
     stopping: AtomicBool,
@@ -121,6 +122,7 @@ impl Runtime {
         );
         self.parked.store(false, Ordering::Relaxed);
         self.stop_requested.store(false, Ordering::Relaxed);
+        self.short_wait.store(false, Ordering::Relaxed);
         self.gr_state.store(Idle as u32, Ordering::Relaxed);
         self.hshub_requested.store(false, Ordering::Relaxed);
         self.gr_rc.store(0, Ordering::Relaxed);
@@ -226,6 +228,15 @@ fn timeout(ms: u32) -> c_ulong {
     unsafe { bindings::__msecs_to_jiffies(ms) }
 }
 
+/// Only the current runtime worker can change its polling period.
+pub(crate) fn set_short_wait(pci: *mut c_void, fast: bool) {
+    // SAFETY: the worker retains the owner throughout the parked runtime.
+    let Some(owner) = (unsafe { find_owner(pci).as_ref() }) else { return };
+    if owner.runtime.task.load(Ordering::Acquire) == kernel::task::Task::current_raw() {
+        owner.runtime.short_wait.store(fast, Ordering::Relaxed);
+    }
+}
+
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_runtime_park_wait(pci: *mut c_void) -> i32 {
     let raw = find_owner(pci);
@@ -246,7 +257,8 @@ pub(crate) unsafe extern "C" fn nv_rs_runtime_park_wait(pci: *mut c_void) -> i32
             unsafe { crate::pci_adapter_native::rtd3::park(pci.cast()) };
         }
     }
-    runtime.wait.wait(timeout(200) as kernel::ffi::c_long, bindings::TASK_IDLE, || {
+    let period = if runtime.short_wait.load(Ordering::Relaxed) { 50 } else { 200 };
+    runtime.wait.wait(timeout(period) as kernel::ffi::c_long, bindings::TASK_IDLE, || {
         runtime.stop_requested.load(Ordering::Acquire)
             || runtime.gr_state.load(Ordering::Acquire) == Pending as u32
             || runtime.hshub_requested.load(Ordering::Acquire)

@@ -1157,6 +1157,7 @@ pub(crate) fn run_runtime_hold(
     nvlink_ready: bool,
     golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
     on_gr_reset: &mut dyn FnMut(&mut LockedGpuRegisters) -> bool,
+    on_active: &dyn Fn(&mut LockedGpuRegisters) -> bool,
     on_tick: &mut dyn FnMut(&mut LockedGpuRegisters),
     on_hshub_update: &mut dyn FnMut(&mut LockedGpuRegisters, u32, u32, u32, u32) -> bool,
 ) -> Result<(), RuntimeHoldError> {
@@ -1247,6 +1248,12 @@ pub(crate) fn run_runtime_hold(
                 golden,
                 plan,
             )
+        };
+        // The first wait below lets the opener go on.
+        let startup = if startup.is_ok() && !on_active(io.registers) {
+            Err(-5)
+        } else {
+            startup
         };
         let startup = startup.and_then(|()| unsafe {
             loop {

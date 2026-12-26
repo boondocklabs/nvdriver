@@ -2707,7 +2707,12 @@ fn park_legacy_runtime(
                         let power_mw = telemetry.map(|(_, mw)| mw).or(pmgr_mw).or(power_mw);
                         // utilization.gpu and utilization.memory from the PMU idle counters
                         // (`gp100_util`).
-                        let util = hold.as_deref_mut().and_then(|hold| hold.utilization());
+                        let util = hold.as_deref_mut().and_then(|hold| hold.utilization())
+                            .map(|(gpu_pct, mem_pct)| nv_rs_core::gpu::pmu_pmgr::HwUtil {
+                                gpu_pct,
+                                mem_pct,
+                                video: Default::default(),
+                            });
                         if telemetry_active {
                             crate::rmapi_node::gp100_pmu_telemetry_state(pci, telemetry);
                         }

@@ -526,6 +526,8 @@ pub(crate) extern "C" fn nv_rs_v100_p0_volt_uv() -> u32 {
     }
 }
 
+scalar!(V100_FAN_CONTROL, nv_rs_v100_fan_control, "v100_fan_control", bool, "bool", param_ops_bool, true, 0o444, "GV100 PMU fan control using the board VBIOS curve");
+scalar!(V100_POWER_BALANCE, nv_rs_v100_power_balance, "v100_power_balance", bool, "bool", param_ops_bool, false, 0o444, "GV100 startup VOLT groups without a voltage increase and CLK groups 1 through 5");
 scalar!(V100_PMU_POWER, nv_rs_v100_pmu_power, "v100_pmu_power", bool, "bool", param_ops_bool, false, 0o444, "GV100: force PMU PERF/PMGR groups from VBIOS even when INA3221 is present; automatically fall back when it is absent (#136/#484)");
 
 scalar!(FORCE_PCIE_GEN, nv_rs_force_pcie_gen, "force_pcie_gen", u32, "uint", param_ops_uint, 0, 0o644, "Opt-in PCIe link-speed override (0=untouched default, 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s for CMP/P10x/legacy hosts, #168)");
