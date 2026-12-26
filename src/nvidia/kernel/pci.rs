@@ -30,6 +30,9 @@ pub(crate) unsafe fn store_for_suspend_generation(
     }
 }
 
+#[cfg(nv_rs_unified)]
+pub(crate) use crate::pci_adapter_native::nv_rs_pci_suspend_dma_gen;
+
 unsafe extern "C" {
     fn nv_rs_pci_open(pdev: *mut c_void, result: *mut *mut c_void) -> i32;
     fn nv_rs_pci_read_config32(
@@ -60,6 +63,7 @@ unsafe extern "C" {
     fn nv_rs_pci_negotiate_dma(pci: *mut c_void, bits: u32) -> i32;
     fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
     fn nv_rs_pci_bus_master_disable_for_gen(pci: *mut c_void, expected_gen: u64) -> i32;
+    #[cfg(not(nv_rs_unified))]
     pub(crate) fn nv_rs_pci_suspend_dma_gen(pci: *mut c_void) -> u64;
     #[cfg(not(nv_rs_unified))]
     #[link_name = "nv_rs_pci_store_u32_release_for_gen"]

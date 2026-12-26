@@ -5355,12 +5355,31 @@ class PageableFaultLocks(unittest.TestCase):
         self.assertLess(callback.index("state.invalidating += 1"), callback.index("retry.again("))
         self.assertLess(callback.index("retry.again("), callback.index("state.invalidating -= 1"))
 
+    def test_hmm_video_clear_serializes_writers_without_rm_or_uvm(self):
+        adapter = (ROOT / "kernel-open/nvidia/uvm_hmm.rs").read_text()
+        callback = adapter.split('unsafe extern "C" fn invalidate(', 1)[1].split("\n    }", 1)[0]
+        retry = callback.index("if range.flags & b::MMU_NOTIFIER_RANGE_BLOCKABLE == 0")
+        self.assertLess(retry, callback.index("return false;", retry))
+        self.assertLess(callback.index("return false;", retry), callback.index("block.locked("))
+        source = (ROOT / "src/nvidia/kernel/uvm_node.rs").read_text()
+        clear = source.split("fn clear(&self, (leaf, publication)", 1)[1].split("\n    }", 1)[0]
+        self.assertNotRegex(clear, r"RmapiGuard|UvmGuard|ga10x::get\(")
+        self.assertIn("HmmLeaf::Video { window, pa } => self.locked(", clear)
+        self.assertIn("vid_pte_clears(publication.0.key().gpu)", clear)
+        self.assertIn("tracked_vid_clear(clears, || vid_pt_wr64(window, *pa, 0))", clear)
+
     def test_gpu_end_batches_before_losing_the_window(self):
         source = (ROOT / "src/nvidia/kernel/uvm_node.rs").read_text()
         unmap = source.split("fn unmap_hmm_gpu(", 1)[1].split("\n}", 1)[0]
         self.assertIn("hmm_end_gpu(", unmap)
         ending = source.split("fn lose_vid_area(", 1)[1].split("\n}", 1)[0]
-        self.assertLess(ending.index(".window_lost()"), ending.index("tree.vid.is_none()"))
+        self.assertNotIn("tree.vid.is_none()", ending)
+        steps = [".window_lost()", "tree.vid = None", "if tree.vid_lost",
+                 "r620_table::va_space_gone(", "forget_va_space(",
+                 "tree.vid_lost = true", "tree.vid_loss ="]
+        offsets = [ending.index(step) for step in steps]
+        self.assertEqual(offsets, sorted(offsets))
+        self.assertEqual(ending.count("forget_va_space("), 1)
         adapter = (ROOT / "kernel-open/nvidia/uvm_device_native.rs").read_text()
         sequence = adapter.split("fn nv_rs_uvm_vid_area_ending(", 1)[1].split("\n}", 1)[0]
         self.assertLess(sequence.index("unmap_hmm_gpu("), sequence.index("release_gpu("))

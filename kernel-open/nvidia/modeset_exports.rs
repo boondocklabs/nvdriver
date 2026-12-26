@@ -79,6 +79,7 @@ export_modeset_symbol!(nv_rs_modeset_dma_free);
 export_modeset_symbol!(nv_rs_modeset_gsp_register_mem);
 export_modeset_symbol!(nv_rs_modeset_gsp_alloc_ctxdma);
 export_modeset_symbol!(nv_rs_modeset_gsp_bind_ctxdma);
+export_modeset_symbol!(nv_rs_modeset_gsp_detach_pushbuf);
 export_modeset_symbol!(nv_rs_nvkms_param_size_580);
 export_modeset_symbol!(nv_rs_nvkms_validate_alloc_device);
 export_modeset_symbol!(nv_rs_nvkms_validate_event_interest);

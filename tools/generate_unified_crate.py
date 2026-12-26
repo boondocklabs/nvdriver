@@ -60,6 +60,8 @@ RUST_ABI_INTRA = {
     "nv_rs_os_busy_us", "nv_rs_os_schedule_tick", "nv_rs_ga10x_error",
     "nv_rs_gpu_pm_runtime_suspend", "nv_rs_pci_power_get", "nv_rs_pci_power_put",
     "nv_rs_gpu_is_diagnostic_only",
+    "nv_rs_modeset_notify_suspend", "nv_rs_modeset_notify_resume", "nv_rs_gpu_owner_wait_diagnostic_open",
+    "nv_rs_irq_arm", "nv_rs_irq_quiesce", "nv_rs_pci_suspend_dma_gen",
     "nv_rs_gpu_pm_verify_alive", "nv_rs_gpu_pm_is_suspended", "nv_rs_gpu_owner_runtime_active",
     "nv_rs_gpu_owner_runtime_start", "nv_rs_gpu_owner_set_aer_recovering",
     "nv_rs_rmapi_os_page_dma_batch", "nv_rs_rmapi_os_page_dma",

@@ -119,6 +119,7 @@ pub(crate) struct Display {
     pub(crate) rm_open: bool,
     pub(crate) rm_disp_ready: bool,
     pub(crate) hw_channels_ready: bool,
+    core_ready: bool,
     has_physical_connectors: AtomicBool,
     pub(crate) caps: GpuCaps,
     pub(crate) bar: *mut c_void,
@@ -179,6 +180,7 @@ const _: () = {
 unsafe extern "Rust" {
     safe fn nv_rs_modeset_client_identity(gpu: u32, client: u32) -> (u32, u64);
     fn nv_rs_modeset_retry_scanout(gpu: u32);
+    fn nv_rs_modeset_gsp_detach_pushbuf(gpu: u32, client: u32, class: u32, instance: u32) -> u32;
     fn nv_rs_modeset_park_dma(client: u32, identity: (u32, u64), owner: *mut c_void);
     fn nv_rs_modeset_release_client(gpu: u32, client: u32, identity: (u32, u64));
 }
@@ -536,6 +538,7 @@ impl Display {
         if self.allocate_display_channel(CORE_CHANNEL, caps.core_channel_class, &mut core) != 0 {
             return Ok(());
         }
+        self.core_ready = true;
         if c57d && (unsafe { nv_rs_modeset_gsp_bind_ctxdma(gpu, client, CORE_CHANNEL, NOTIFIER_CONTEXT) } != 0
             || !self.initialise_c57d_core(NOTIFIER_CONTEXT))
         {
@@ -671,6 +674,46 @@ pub(crate) fn kms_display_open(display: &mut Display, gpu: u32) -> Result<(), ()
     Ok(())
 }
 
+// GSP needs the live FE to process both the detach control and the channel
+// destructors. Also handle a partially opened session with only a core or a
+// subset of the windows. A child failure never authorizes freeing its DMA.
+fn close_channels(display: &Display, client: u32) {
+    if client == 0 || !display.core_ready {
+        return;
+    }
+    // SAFETY: This module parameter is read-only after module initialization.
+    if display.caps.is_gsp_rm != 0 && unsafe { crate::DETACH_PUSHBUF } {
+        let detach = |class, instance| {
+            // SAFETY: The caller owns the display and its open RM client. The
+            // core takes its API and node locks around the GSP operation.
+            unsafe { nv_rs_modeset_gsp_detach_pushbuf(display.gpu_id, client, class, instance) };
+        };
+        detach(display.caps.core_channel_class, 0);
+        for (index, (&window, &cursor)) in display.win_ready.iter().zip(&display.cursor_ready).enumerate() {
+            if window {
+                detach(display.caps.window_channel_class, index as u32);
+            }
+            if cursor {
+                detach(display.caps.cursor_channel_class, index as u32);
+            }
+        }
+    }
+    let free = |handle| {
+        // SAFETY: These fixed handles were acquired under NVDISPLAY on this
+        // client. No other user can submit commands after the final close.
+        unsafe { kms_rm_free(client, NVDISPLAY, handle) };
+    };
+    for (index, (&window, &cursor)) in display.win_ready.iter().zip(&display.cursor_ready).enumerate() {
+        if cursor {
+            free(CURSOR_CHANNEL_BASE + index as u32);
+        }
+        if window {
+            free(WIN_CHANNEL_BASE + index as u32);
+        }
+    }
+    free(CORE_CHANNEL);
+}
+
 // RM owns the FE instance pointer across sessions. Release the channel tree
 // before its DMA buffers, leaving 0x610010 and 0x610014 intact for reopen.
 pub(crate) fn kms_display_close(display: &mut Display) {
@@ -683,6 +726,7 @@ pub(crate) fn kms_display_close(display: &mut Display) {
         display.bar = ptr::null_mut();
     }
     let client = core::mem::take(&mut display.h_client);
+    close_channels(display, client);
     // SAFETY: this is the last display reference. Only a confirmed root
     // release proves the client cannot read through a failed child FREE.
     let confirmed = client == 0 || unsafe { kms_rm_free(client, 0, client) };

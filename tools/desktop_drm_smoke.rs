@@ -1316,26 +1316,33 @@ fn check_nvkms_attributes(fd: RawFd, device: &ModesetDevice) -> Option<()> {
     get_display[2] = u32::MAX;
     expect(nvkms(fd, 26, &mut get_display), EINVAL as i32)?;
 
-    for (command, size) in [
-        (35, 32),
-        (36, 24),
-        (37, 1196),
-        (54, 24),
-        (55, 16),
-        (56, 12),
-        (57, 20),
-        (59, 20),
-        (60, 328),
-        (61, 32),
-        (62, 16),
-        (63, 16),
+    // 580 ABI: export VRR, sync objects, FlipLock and the unregistered
+    // vblank semaphore fail with EINVAL. Command 59 arms a real waiter below.
+    for (command, size, expected) in [
+        (35, 32, EOPNOTSUPP),
+        (36, 24, EOPNOTSUPP),
+        (37, 1196, EOPNOTSUPP),
+        (54, 24, EOPNOTSUPP),
+        (55, 16, EOPNOTSUPP),
+        (56, 12, EINVAL as i32),
+        (57, 20, EINVAL as i32),
+        (58, 20, EINVAL as i32),
+        (60, 328, EINVAL as i32),
+        (61, 32, EINVAL as i32),
+        (62, 16, EINVAL as i32),
+        (63, 16, EINVAL as i32), // A peer may not accelerate an owner's controls.
     ] {
         let mut payload = vec![0_u32; size / 4];
         payload[0] = handle;
-        payload[1] = display;
+        if command != 56 {
+            payload[1] = display;
+        }
+        if command == 60 {
+            payload[3] = 1; // group
+        }
         expect(
             nvkms_raw(fd, command, payload.as_mut_ptr().cast(), size),
-            EOPNOTSUPP,
+            expected,
         )?;
         payload[0] = 0;
         expect(
@@ -1343,11 +1350,14 @@ fn check_nvkms_attributes(fd: RawFd, device: &ModesetDevice) -> Option<()> {
             EINVAL as i32,
         )?;
     }
-    let mut mark = [handle, 255, u32::MAX];
-    nvkms(fd, 64, &mut mark).ok()?;
-    require(mark == [handle, 255, 0])?;
-    nvkms(fd, 64, &mut mark).ok()?;
-    expect(readonly_nvkms_ioctl(fd, 64, &mark)?, EFAULT)
+    nvkms(fd, 38, &mut [handle, 0]).ok()?;
+    let accel = nvkms(fd, 63, &mut [handle, display, 1, 0]);
+    nvkms(fd, 39, &mut [handle, 0]).ok()?;
+    accel.ok()?;
+    let mut signal = [handle, 7, u32::MAX];
+    nvkms(fd, 64, &mut signal).ok()?;
+    require(signal == [handle, 7, u32::MAX])?;
+    readonly_nvkms_ioctl(fd, 64, &signal)?.ok()
 }
 
 fn check_nvkms_modes(fd: RawFd, device: &ModesetDevice) -> Option<()> {
@@ -1503,7 +1513,7 @@ fn check_nvkms_events(owner: RawFd, path: &Path, gpu: u32, device: &ModesetDevic
     ready(event_fd, 0, false)?;
 
     let mut arm = notify(device, event_fd);
-    let error = readonly_nvkms_ioctl(owner, 58, &arm)?
+    let error = readonly_nvkms_ioctl(owner, 59, &arm)?
         .err()?
         .raw_os_error()?;
     require(error == EFAULT)?;
@@ -1511,7 +1521,7 @@ fn check_nvkms_events(owner: RawFd, path: &Path, gpu: u32, device: &ModesetDevic
     let error = nvkms(owner, 34, &mut clear).err()?.raw_os_error()?;
     require(error == EINVAL as i32)?;
 
-    nvkms(owner, 58, &mut arm).ok()?;
+    nvkms(owner, 59, &mut arm).ok()?;
     require(arm[4] == 0)?;
     ready(event_fd, 500, true)?;
     ready(event_fd, 0, true)?;
@@ -1533,11 +1543,11 @@ fn check_nvkms_events(owner: RawFd, path: &Path, gpu: u32, device: &ModesetDevic
     let other_event = open_device(path)?;
     nvkms(
         other_fd,
-        58,
+        59,
         &mut notify(&other_device, other_event.as_raw_fd()),
     )
     .ok()?;
-    nvkms(owner, 58, &mut notify(device, event_fd)).ok()?;
+    nvkms(owner, 59, &mut notify(device, event_fd)).ok()?;
     nvkms(other_fd, 1, &mut [other_device.handle, 0]).ok()?;
     nvkms(owner, 34, &mut [other_event.as_raw_fd() as u32, 0]).ok()?;
     ready(event_fd, 500, true)?;

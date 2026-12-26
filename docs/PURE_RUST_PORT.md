@@ -45,7 +45,8 @@ its upstream commit becomes an ancestor.
 | `4144b11c..5487da0e` | `b4f206da` | Turing migration push, external sysmem L2 eviction, interruptible UVM lock escalation, mapping release and per-owner deferred flushes. See SD-92 for retry behavior. |
 | `5487da0e..db197c32` | `163e73c1` | 620 UVM layouts, GSP sleep self-test, suspend-to-idle policy, GP100 cold POST, GV100 fan handoff and voltage invalidation, Maxwell thermal limits, DisplayPort audio and Fedora packaging. |
 | `db197c32..0b73bf0a` | `075d1d4e` | Per-tree managed unmaps, CPU migration and HMM root retirement, R620 replay, UVM channel serialization, system sleep admission, lost GSP sessions, scanout retention, per-context MMU faults and GV100 power. See SD-39, SD-73 and SD-172 through SD-175. |
-| `0b73bf0a..b038e3c9` | through `b038e3c9` | GP104 and GP106 LS-PMU power polling and recovery, GA10x page-table flush and BAR1 writes, RUSD memory sections, GV100 NVLink and power, VBIOS clocks and branding, memory budgets, profile firmware, DRM master close, EDID and the Rust offscreen Vulkan probe. See SD-162 through SD-165. |
+| `0b73bf0a..b038e3c9` | `f0482486` | GP104 and GP106 LS-PMU power polling and recovery, GA10x page-table flush and BAR1 writes, RUSD memory sections, GV100 NVLink and power, VBIOS clocks and branding, memory budgets, profile firmware, DRM master close, EDID and the Rust offscreen Vulkan probe. See SD-162 through SD-165. |
+| `b038e3c9..591b93b2` | through `591b93b2` | Sleep VRAM save and restore, BAR access pause and loss, stopped HMM roots, GP100 and Maxwell clock samples, GV100 fan and ECC, GSP quarantine, display pushbuffer detach, GEM flags and the 580 smoke controls. Valid vblank semaphore enable still requires a hardware backend. See SD-98, SD-168, SD-170, SD-182 and SD-190. |
 
 Build the main module and UVM bridge together with `make uvm-bridge TARGET_STOCK_ABI=620`
 for the 620 layouts. The default is 580. A versioned export passes a single

@@ -2,7 +2,7 @@
 
 //! Linux dma-buf export of GPU BAR1 apertures for GPUDirect P2P consumers.
 
-use core::ffi::c_int;
+use core::{ffi::c_int, sync::atomic::{AtomicUsize, Ordering}};
 use kernel::alloc::flags::GFP_KERNEL;
 use kernel::alloc::KBox;
 use kernel::bindings;
@@ -14,6 +14,22 @@ pub(crate) mod vram;
 #[used(compiler)]
 #[link_section = ".modinfo"]
 static DMA_BUF_NAMESPACE: [u8; 18] = *b"import_ns=DMA_BUF\0";
+
+// Include revoked dma-bufs until the last importer/file reference goes away.
+// Suspend may inspect this while holding RM, without taking the registry lock.
+static LIVE_EXPORTS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn any_live() -> bool {
+    LIVE_EXPORTS.load(Ordering::Acquire) != 0
+}
+
+fn exported() {
+    LIVE_EXPORTS.fetch_add(1, Ordering::Release);
+}
+
+fn released() {
+    LIVE_EXPORTS.fetch_sub(1, Ordering::Release);
+}
 
 struct DmaBufPriv {
     pdev: *mut bindings::pci_dev,
@@ -147,6 +163,7 @@ unsafe extern "C" fn release(dmabuf: *mut bindings::dma_buf) {
             let private = KBox::from_raw(priv_ptr);
             bindings::pci_dev_put(private.pdev);
         }
+        released();
     }
 }
 
@@ -218,6 +235,8 @@ pub unsafe extern "C" fn nv_rs_dmabuf_export_bar1(
             bindings::pci_dev_put(held);
             drop(KBox::from_raw(raw_private));
         }
+    } else {
+        exported();
     }
     dmabuf
     }

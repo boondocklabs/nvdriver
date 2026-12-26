@@ -36,6 +36,10 @@ pub(crate) mod rmapi_globals;
 pub(crate) mod rmapi_host_dma;
 pub(crate) mod rmapi_kernel_init;
 mod rmapi_mmap;
+#[cfg(nv_rs_unified)]
+mod rmapi_sleep_io;
+#[cfg(nv_rs_unified)]
+pub(crate) use rmapi_sleep_io::{fail_user_mappings, pause_user_mappings};
 pub(crate) mod rmapi_mmio;
 pub(crate) mod rmapi_nice;
 pub(crate) mod rmapi_pages;
@@ -124,6 +128,12 @@ struct FileContext {
     userd_block: u32,
     userd_map_refs: u32,
     userd_link: b::list_head,
+    #[cfg(nv_rs_unified)]
+    io_next: *mut FileContext,
+    #[cfg(nv_rs_unified)]
+    io_pgoff: usize,
+    #[cfg(nv_rs_unified)]
+    io_bytes: u64,
     wait: b::wait_queue_head,
     events: AtomicUsize,
     queue_lock: b::spinlock_t,
@@ -142,6 +152,8 @@ struct GpuNode {
     pascal_userd_gpu: bool,
     userd_runtime_live: bool,
     userd_pm_lost: bool,
+    #[cfg(nv_rs_unified)]
+    mapping_state: rmapi_sleep_io::State,
     #[cfg(nv_rs_unified)]
     dyn_bar1_live: bool,
     #[cfg(nv_rs_unified)]

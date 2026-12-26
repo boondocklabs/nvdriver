@@ -2,7 +2,7 @@
 
 //! Remaining standalone NVKMS control validation and device commands.
 
-use super::{check, queries, File, Request, Status, EINVAL, EOPNOTSUPP};
+use super::{check, owner_lock, permissions, queries, File, Request, Status, EINVAL, EOPNOTSUPP};
 
 unsafe extern "C" {
     fn nv_rs_nvkms_validate_set_framelock_attribute(
@@ -132,27 +132,62 @@ pub(super) fn ioctl(file: &File, request: &Request) -> Status {
             nv_rs_nvkms_validate_get_mux_state(device_handle, disp_handle),
             require_display(file, device_handle, disp_handle)
         ),
+        56..=58 | 60..=64 => return display_event_control(file, request),
+        _ => Err(EINVAL),
+    }?;
+    // No backend is registered for the control operations above.
+    Err(EOPNOTSUPP)
+}
+
+// Command 59 (one-shot NOTIFY_VBLANK) is handled by events::notify.
+fn display_event_control(file: &File, request: &Request) -> Status {
+    match request.command {
         56 | 64 => {
             request.exact(12)?;
             let [device, _arg] = read_words(request)?;
             require_device(file, device)?;
             // NVDisplay has no VRR semaphore surface to export. Signalling
             // that absent surface succeeds without touching the reply.
-            return if request.command == 56 { Err(EINVAL) } else { Ok(()) };
+            if request.command == 56 { Err(EINVAL) } else { Ok(()) }
         }
         57 | 58 => {
             request.exact(20)?;
-            let [device, display, head] = read_words(request)?;
-            require_head(file, device, display, head)
+            if request.command == 57 {
+                let _: [u32; 3] = read_words(request)?;
+            } else {
+                let _: [u32; 4] = read_words(request)?;
+            }
+            // Vblank sync objects require Tegra syncpoints.
+            Err(EINVAL)
         }
-        60..=63 => {
-            let bytes = match request.command { 60 => 328, 61 => 32, _ => 16 };
-            request.exact(bytes)?;
-            let [device, display] = read_words(request)?;
-            require_display(file, device, display)
+        60 => Err(EINVAL), // SET_FLIPLOCK_GROUP is unsupported (SD-15).
+        61 => {
+            request.exact(32)?;
+            let [device, display, surface, _pad, offset_lo, _offset_hi] = read_words(request)?;
+            require_display(file, device, display)?;
+            if surface == 0 || offset_lo & 7 != 0 {
+                return Err(EINVAL);
+            }
+            // No physical vblank-semaphore backend has been registered.
+            Err(EOPNOTSUPP)
+        }
+        62 => {
+            request.exact(16)?;
+            let _: [u32; 3] = read_words(request)?;
+            // No successful ENABLE has published a control handle.
+            Err(EINVAL)
+        }
+        63 => {
+            request.exact(16)?;
+            let [device, display, _head_mask] = read_words(request)?;
+            let _owner = owner_lock();
+            file.with_state(|state| {
+                queries::display_slot(state, device, display)?;
+                permissions::require_sub_owner(state, file, device).map_err(|_| EINVAL)?;
+                // Accelerating an empty list of enabled controls is a no-op.
+                Ok(())
+            })
         }
         _ => Err(EINVAL),
-    }?;
-    // No backend is registered for the control operations above.
-    Err(EOPNOTSUPP)
+    }
 }

@@ -724,8 +724,6 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
     #[cfg(not(nv_rs_edu_guest))]
-    fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
-    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_runtime_userd_ready(gpu_id: u32, verified_pm_resume: bool);
     #[cfg(not(any(nv_rs_edu_guest, all(test, feature = "host"))))]
     fn nv_rs_rmapi_revoke_runtime_userd(gpu_id: u32, pm_lost: bool);
@@ -4061,7 +4059,7 @@ static mut GP100_INFOROM: [nv_rs_core::gpu::gp100_inforom::Gp100InfoRom; GP100_I
     [nv_rs_core::gpu::gp100_inforom::Gp100InfoRom::EMPTY; GP100_INFOROM_SLOTS];
 #[cfg(not(nv_rs_edu_guest))]
 static mut GP100_INFOROM_OWNER: [u32; GP100_INFOROM_SLOTS] = [0; GP100_INFOROM_SLOTS];
-/// Tesla P40 VBIOS clock tables (`GpuFacts::vbios_tesla_clocks`), indexed like `GP100_INFOROM`.
+/// Tesla P40 and P4 VBIOS clock tables (`GpuFacts::vbios_tesla_clocks`), indexed like `GP100_INFOROM`.
 #[cfg(not(nv_rs_edu_guest))]
 static mut TESLA_CLOCKS: [nv_rs_core::rmapi::nvml_ctrl::VbiosTeslaClocks; GP100_INFOROM_SLOTS] =
     [nv_rs_core::rmapi::nvml_ctrl::VbiosTeslaClocks::EMPTY; GP100_INFOROM_SLOTS];
@@ -5666,6 +5664,9 @@ unsafe fn finish_runtime_activation(
                 });
             (uuid, pci_device_id, fault_ring_cpu, fault_ring_size, arch)
         });
+        if let Some(log) = node.gpus.clock_log_mut(gpu_id) {
+            log.clear();
+        }
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
             activate_live_fan_slot_locked(facts, gpu_id);
             // Activation has passed its last fallible step. Publish the limits
@@ -5755,6 +5756,8 @@ unsafe fn read_vbios_facts(
         // the final read imports it and keeps the BAR0 value only when `_ROM` had none.
         let mut acpi_chip_sku: Option<[u8; 4]> = None;
         let mut acpi_boost_caps = None;
+        let mut acpi_max_clocks = None;
+        let mut acpi_no_customer_boost = None;
         let mut acpi_no_pwr_limit = None;
         let [arch, implementation, _] = facts.arch();
         // Maxwell and Pascal only: the GV100 governor needs a limit, and it keeps the fallback.
@@ -5890,8 +5893,10 @@ unsafe fn read_vbios_facts(
                     } else {
                         acpi_oc
                     };
-                    let factory_oc = acpi_oc
-                        .or_else(|| nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_factory_oc(&rd));
+                    let factory_oc =
+                        nv_rs_core::rmapi::nvml_ctrl::acpi_factory_oc_or(acpi_oc, || {
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_factory_oc(&rd)
+                        });
                     facts.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::with_factory_oc(
                         facts.vbios_clocks,
                         factory_oc,
@@ -5931,9 +5936,9 @@ unsafe fn read_vbios_facts(
                             );
                     }
                     if thermal_policy.is_some() {
-                        // After the readers above on `acpi_cache`: clear any earlier page failure
-                        // before decoding, and clear any policy-page failure afterward so
-                        // subsequent cache users stay isolated.
+                        // After the readers above on `acpi_cache`, before the last reads below: clear any
+                        // earlier page failure before decoding, and clear any policy-page failure afterward
+                        // so subsequent cache users stay isolated.
                         acpi_cache.clear_failed_page();
                         if let Some(slot) = thermal_policy.as_deref_mut() {
                             *slot = decode_vbios_thermal_policy(|addr| {
@@ -5955,7 +5960,7 @@ unsafe fn read_vbios_facts(
                             try_rd,
                         );
                     if no_pwr_limit_applies && vbios_pwr.is_none() {
-                        // The last read of all on this page cache, with its own failure state: it changes
+                        // After the older reads on this page cache, with its own failure state: it changes
                         // neither the page nor the failure mark that a reader above sees.
                         acpi_cache.clear_failed_page();
                         acpi_no_pwr_limit =
@@ -5964,6 +5969,18 @@ unsafe fn read_vbios_facts(
                             );
                         acpi_cache.clear_failed_page();
                     }
+                    // The last reads of all on this page cache, each with its own failure state.
+                    acpi_cache.clear_failed_page();
+                    acpi_max_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_max_clocks(
+                        [arch, implementation],
+                        |addr| acpi_cache.read32_checked(addr, acpi_fetch),
+                    );
+                    acpi_cache.clear_failed_page();
+                    acpi_no_customer_boost =
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_no_customer_boost(
+                            [arch, implementation],
+                            |addr| acpi_cache.read32_checked(addr, acpi_fetch),
+                        );
                 }
             }
             if bios.is_none() {
@@ -6008,6 +6025,13 @@ unsafe fn read_vbios_facts(
         } else {
             None
         };
+        facts.vbios_max_clocks = acpi_max_clocks.or_else(|| {
+            nv_rs_core::rmapi::nvml_ctrl::read_prom_max_clocks([arch, implementation], try_rd)
+        });
+        let no_customer_boost = acpi_no_customer_boost.or_else(|| {
+            nv_rs_core::rmapi::nvml_ctrl::read_prom_no_customer_boost([arch, implementation], try_rd)
+        });
+        facts.vbios_no_customer_boost = no_customer_boost == Some(true);
         facts.vbios_pwr_limits_not_tgp = vbios_pwr.is_some_and(|policy| !policy.tgp);
         facts.vbios_no_pwr_limit = no_pwr_limit_applies
             && vbios_pwr.is_none()
@@ -6128,10 +6152,6 @@ fn refresh_live_pcie_link_caps(
 /// sensor publishes nothing, and hwmon then ages the last value out.
 pub(crate) unsafe fn publish_temperature_only(pci: *mut core::ffi::c_void) {
     unsafe {
-        unsafe extern "C" {
-            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
-            fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
-        }
         if pci.is_null() {
             return;
         }
@@ -6139,9 +6159,9 @@ pub(crate) unsafe fn publish_temperature_only(pci: *mut core::ffi::c_void) {
         if gpu_id == u32::MAX {
             return;
         }
-        // A failed read leaves 0, which is not a temperature.
-        let mut raw = 0u32;
-        let _ = nv_rs_pci_read32(pci, 0x2_0400, &mut raw);
+        let Ok(raw) = crate::rmapi_engine::pci_read32_checked(pci, 0x2_0400) else {
+            return;
+        };
         let Some(temp_c) = nv_rs_core::gpu::hwmon_telemetry::sensor_celsius(raw) else {
             return;
         };
@@ -6289,7 +6309,7 @@ pub(crate) unsafe fn update_live_telemetry(
         }) else {
             return;
         };
-        update_live_telemetry_locked(pci, mclk_khz, hw_util, hw_power_mw, hw_volt_uv, node_guard);
+        update_live_telemetry_locked(pci, mclk_khz, hw_util, hw_power_mw, hw_volt_uv, None, node_guard);
     }
 }
 
@@ -6303,6 +6323,7 @@ pub(crate) unsafe fn update_live_telemetry_locked(
     hw_util: Option<nv_rs_core::gpu::pmu_pmgr::HwUtil>,
     hw_power_mw: Option<u32>,
     hw_volt_uv: Option<u32>,
+    gp100_gpc_khz: Option<u32>,
     node_guard: RmapiNodeLockGuard,
 ) {
     unsafe {
@@ -6311,6 +6332,8 @@ pub(crate) unsafe fn update_live_telemetry_locked(
             return;
         }
         let gpu_id = nv_rs_pci_gpu_id(pci);
+        #[cfg(test)]
+        let gpu_id = test_locks::TELEMETRY_GPU.get().unwrap_or(gpu_id);
         if gpu_id == u32::MAX {
             return;
         }
@@ -6318,12 +6341,14 @@ pub(crate) unsafe fn update_live_telemetry_locked(
         let Some(f) = node.gpus.facts_mut(gpu_id) else {
             return;
         };
+        #[cfg(not(test))]
         refresh_live_pcie_link_caps(f, pci);
-        let rd = |off: u64| -> u32 {
-            let mut v = 0u32;
-            let _ = nv_rs_pci_read32(pci, off, &mut v);
-            v
-        };
+        #[cfg(test)]
+        if test_locks::TELEMETRY_GPU.get().is_none() {
+            refresh_live_pcie_link_caps(f, pci);
+        }
+        let try_rd = |off: u64| crate::rmapi_engine::pci_read32_checked(pci, off).ok();
+        let rd = |off| try_rd(off).unwrap_or(0);
         // Fail-safe (#141): no usable reading clears a stale temperature.
         let sensor = nv_rs_core::gpu::thermal_power::DieSensor::for_pmc_boot0(f.boot0);
         let temp_reading =
@@ -6332,14 +6357,9 @@ pub(crate) unsafe fn update_live_telemetry_locked(
             });
         let bar0_ok = temp_reading.is_some();
         f.temp_celsius = temp_reading.unwrap_or(0);
-        refresh_shared_pwm(f, |offset| {
-            crate::rmapi_engine::pci_read32_checked(pci, u64::from(offset)).ok()
-        });
+        refresh_shared_pwm(f, |offset| try_rd(u64::from(offset)));
         let cur_gpc_khz = if matches!(f.arch()[0], 0x110 | 0x120) {
-            let clocks = nv_rs_core::gpu::maxwell_clock::live_core_clocks_khz(|off| {
-                let mut v = 0;
-                (nv_rs_pci_read32(pci, u64::from(off), &mut v) == 0).then_some(v)
-            });
+            let clocks = nv_rs_core::gpu::maxwell_clock::live_core_clocks_khz(|off| try_rd(u64::from(off)));
             if let Some(khz) = clocks.gpc_khz {
                 f.live_gpc_khz = khz;
             }
@@ -6354,8 +6374,9 @@ pub(crate) unsafe fn update_live_telemetry_locked(
             }
             clocks.gpc_khz
         } else if f.is_gp100() {
-            // GP100 reports the PMU sample separately from the NAFLL path.
-            None
+            // The GP100 monitor supplies this tick's PMU counter sample.
+            // Never substitute a requested NAFLL or a previously held clock.
+            gp100_gpc_khz.filter(|&khz| khz != 0)
         } else {
             let read_nafll_khz = |reg: u64| -> Option<u32> {
                 nv_rs_core::gpu::nafll_clock::decode_nafll_khz(f.boot0, rd(reg))
@@ -6400,23 +6421,16 @@ pub(crate) unsafe fn update_live_telemetry_locked(
                 Some(id) if nv_rs_core::gpu::gm107_clock::uses_pll_mclk_readback(id) => (
                     true,
                     nv_rs_core::gpu::gm107_clock::live_mclk_khz_status(|off| {
-                        let mut v = 0;
-                        (nv_rs_pci_read32(pci, u64::from(off), &mut v) == 0)
-                            .then_some(v)
+                        try_rd(u64::from(off))
                             .ok_or(nv_rs_core::gpu::telemetry_validity::ReadFailure::Unreadable)
                     }),
                 ),
                 Some(ChipId::Gp100) => (
                     true,
                     // GP100 HBM2 PLL coefficient at FBPA site 2.
-                    {
-                        let mut coeff = 0;
-                        if nv_rs_pci_read32(pci, 0x90_9250, &mut coeff) != 0 {
-                            Err(nv_rs_core::gpu::telemetry_validity::ReadFailure::Unreadable)
-                        } else {
-                            nv_rs_core::gpu::hbm_clock::gp100_live_mclk_khz_status(coeff)
-                        }
-                    },
+                    try_rd(0x90_9250)
+                        .ok_or(nv_rs_core::gpu::telemetry_validity::ReadFailure::Unreadable)
+                        .and_then(nv_rs_core::gpu::hbm_clock::gp100_live_mclk_khz_status),
                 ),
                 _ => (false, Ok(None)),
             };
@@ -6494,7 +6508,7 @@ pub(crate) unsafe fn update_live_telemetry_locked(
         #[cfg(not(nv_rs_unified))]
         let _ = invalidate_hwmon_volt;
         #[cfg(test)]
-        let _ = (invalidate_hwmon_mem_clk, bar0_ok, cur_gpc_khz);
+        let _ = (invalidate_hwmon_mem_clk, bar0_ok);
         #[cfg(not(test))]
         let sample = {
             let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::from_optional_readings(
@@ -6525,6 +6539,16 @@ pub(crate) unsafe fn update_live_telemetry_locked(
         };
         #[cfg(all(nv_rs_unified, CONFIG_HWMON))]
         let fan_pwm = f.live_fan_pwm_fxp16.map(nv_rs_core::gpu::fan_cooler::fxp16_to_hwmon_pwm);
+        // Log only this tick's readings, never a seeded or stale clock.
+        let mclk = (mclk_state == nv_rs_core::gpu::telemetry_validity::State::Valid)
+            .then_some(f.live_mclk_khz);
+        if let (Some(gpc_khz), Some(mclk_khz)) = (cur_gpc_khz, mclk) {
+            if let Some(log) = node.gpus.clock_log_mut(gpu_id) {
+                log.note(gpc_khz, mclk_khz, || {
+                    nv_rs_core::rmapi::providers::tmr::time_ns(|reg| try_rd(u64::from(reg))).ok()
+                });
+            }
+        }
         drop(node_guard);
         #[cfg(all(nv_rs_unified, CONFIG_HWMON))]
         crate::hwmon_native::update_fan(gpu_id, fan_pwm, None);
@@ -6541,6 +6565,78 @@ pub(crate) unsafe fn update_live_telemetry_locked(
                 standalone_hwmon_invalidate_mem_clk(gpu_id);
             }
             publish_hwmon(gpu_id, &sample);
+        }
+    }
+}
+
+/// The live telemetry logs the clocks for `0x20809040` only when both were read now, with a time, and changed.
+#[cfg(test)]
+#[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn the_clock_log_takes_only_changed_clocks_that_were_read() {
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut core::ffi::c_void;
+        fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
+        fn fixture_mmio_enable();
+        fn fixture_mmio_disable();
+        fn fixture_mmio_set(offset: u64, value: u32);
+    }
+    struct Fixture(*mut core::ffi::c_void);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            test_locks::TELEMETRY_GPU.set(None);
+            // SAFETY: the fixture exclusively owns the active mock and handle.
+            unsafe {
+                fixture_mmio_disable();
+                let _ = fixture_pci_close(self.0);
+            }
+        }
+    }
+    const BAD: u32 = 0xbadf_5040;
+    let _lock = lock_test_engine_pool();
+    let test_node = test_rmapi_node();
+    let node = test_node.node;
+    // SAFETY: the serial kernel-unit test owns the node, the fixture and its PCI handle; no reference into the node
+    // is held across a call that borrows it.
+    unsafe {
+        let pci = fixture_pci_create();
+        assert!(!pci.is_null());
+        let _fixture = Fixture(pci);
+        let gpu_id = add_test_gpu(node, 4, 0x15f8, 0x1300_00a1);
+        test_locks::TELEMETRY_GPU.set(Some(gpu_id));
+        // GP100 PMU GPC sample, HBM coefficient, PTIMER low word, then the log position.
+        // Leave a valid but different NAFLL request in BAR0 even on missing PMU samples.
+        let ticks = [
+            (None, 0x1_3501, 0x20, 0),
+            (Some(1_265_625), BAD, 0x20, 0),
+            (Some(1_265_625), 0, 0x20, 0),
+            (Some(1_265_625), 0x1_3501, 0x21, 0),
+            (Some(1_265_625), 0x1_3501, 0x40, 1),
+            (Some(1_265_625), 0x1_3501, 0x60, 1),
+            (Some(1_265_625), 0x1_3e01, 0x80, 2),
+            (None, 0x1_3501, 0xa0, 2),
+            (Some(632_812), 0x1_3e01, 0xc0, 3),
+        ];
+        let mut reply = [0u8; 4808];
+        for (gpc, hbm, time, place) in ticks {
+            fixture_mmio_enable();
+            for (reg, word) in [(0x13_2a58, 72 << 4), (0x90_9250, hbm), (0x9400, time), (0x9410, 7)] {
+                fixture_mmio_set(reg, word);
+            }
+            let guard = RmapiNodeLockGuard::acquire();
+            update_live_telemetry_locked(pci, 0, None, None, None, gpc, guard);
+            let log = (*node).gpus.clock_log(gpu_id).unwrap();
+            assert_eq!(log.reply(1, 1, &mut reply).0, 0);
+            let word = nv_rs_core::le::idx::u32(&reply, 4);
+            assert_eq!(word, place * 0x30, "{gpc:?} {hbm:#x} {time:#x}");
+        }
+        for (at, record) in [
+            (0x08, [0x40, 7, 1_265_625, 715_500]),
+            (0x38, [0x80, 7, 1_265_625, 837_000]),
+            (0x68, [0xc0, 7, 632_812, 837_000]),
+        ] {
+            let words = [0, 4, 0x10, 0x24].map(|off| nv_rs_core::le::idx::u32(&reply, at + off));
+            assert_eq!(words, record);
         }
     }
 }
@@ -6842,6 +6938,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
             .is_some_and(|engine| engine.has_pascal_userd_bar1());
         if let Some(facts) = (retired_pages.is_ok()).then(|| node.gpus.facts_mut(gpu_id)).flatten() {
             activate_live_fan_slot_locked(facts, gpu_id);
+            if let Some(log) = node.gpus.clock_log_mut(gpu_id) {
+                log.clear();
+            }
         }
         drop(node_guard);
         if let Err(err) = retired_pages {
@@ -7515,6 +7614,7 @@ pub(crate) mod test_locks {
         pub(super) static AFTER_UNLOCK: core::cell::Cell<Option<fn()>> = const { core::cell::Cell::new(None) };
         pub(super) static LOCKS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
         pub(super) static DEPTH: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+        pub(super) static TELEMETRY_GPU: core::cell::Cell<Option<u32>> = const { core::cell::Cell::new(None) };
         pub(crate) static TRYLOCK_BUSY: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
         static UNLOCKS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
     }
@@ -10387,6 +10487,97 @@ fn add_test_gpu_with_function(
     u32::from(bus) << 8
 }
 
+/// SD-182: while a GPU whose GSP-RM is not confirmed stopped may still reach the memory of a client, a program gets
+/// `NV_ERR_INVALID_STATE` for a free or DMA unmap in it, and nothing goes. A client that did not use the GPU is not
+/// concerned.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn a_client_frees_nothing_while_a_gpu_may_still_reach_its_memory() {
+    use crate::gsp_bringup::{
+        mark_native_quarantine_for_test, reset_native_quarantine_for_test, test_quarantine_lock,
+    };
+    use nv_rs_core::le::idx::{put_u32, u32 as rd};
+    use nv_rs_core::rmapi::{channel::NoEngine, escape, memory::NoOs, status};
+
+    const SUB: u32 = 0x2080_0073;
+    const PROGRAM: u64 = 0xdead_0073;
+
+    let _engines = lock_test_engine_pool();
+    let _quarantine = test_quarantine_lock();
+    reset_native_quarantine_for_test();
+    let test = test_rmapi_node();
+    let gpus = [0x5b, 0x5c].map(|bus| add_test_gpu(test.node, bus, 0x1db5, 0x1400_00a1));
+    // An escape block: its size and the words that are not 0.
+    let block = |len: usize, words: &[(usize, u32)]| {
+        let mut top = std::vec![0u8; len];
+        for &(at, value) in words {
+            put_u32(&mut top, at, value);
+        }
+        top
+    };
+    let client_on = |gpu: usize| -> u32 {
+        // SAFETY: the test owns the node, and no other reference into it lives here.
+        let node = unsafe { &mut *test.node };
+        node.gpu_open(gpu as u32).unwrap();
+        let caller = Caller { owner: PROGRAM, pid: 0, admin: true, gpu_access: u32::MAX, pinned: false };
+        let call = Call { caller, escape: escape::RM_ALLOC, control_node: true };
+        let mut alloc = |words: &[(usize, u32)], params: &mut [u8]| {
+            let mut top = block(48, words);
+            put_u32(&mut top, 16, u32::from(!params.is_empty()));
+            let mut writes = UserWrites::default();
+            node.execute_full_kernel(&mut NoOs, &mut NoEngine, &call, &mut top, params, &mut [], &mut writes);
+            assert_eq!(rd(&top, 40), 0, "{words:x?}");
+            rd(&top, 8)
+        };
+        let client = alloc(&[(12, 0x41)], &mut []);
+        let device = client ^ 0x80_0000;
+        let mut params = block(56, &[(0, gpu as u32), (4, client), (48, 2)]);
+        alloc(&[(0, client), (4, client), (8, device), (12, 0x80)], &mut params);
+        alloc(&[(0, client), (4, device), (8, SUB), (12, 0x2080)], &mut [0; 4]);
+        client
+    };
+    let status_of = |owner: u64, escape: u32, mut top: std::vec::Vec<u8>, status_at: usize| {
+        put_u32(&mut top, status_at, 0xeeee_eeee);
+        // SAFETY: plain old data, for which all-zero is a valid value.
+        let mut writes: [RmapiWrite; 3] = unsafe { mem::zeroed() };
+        let (mut count, mut major) = (0, 0);
+        let (len, none) = (top.len(), ptr::null_mut());
+        // SAFETY: every pointer is null with length 0 or a live local of the stated length; the test owns the node.
+        unsafe {
+            execute(
+                test.node, owner, owner, false, true, u32::MAX, escape, top.as_mut_ptr(), len, none, 0, none, 0,
+                writes.as_mut_ptr(), &mut count, ptr::null_mut(), &mut major,
+            );
+        }
+        rd(&top, status_at)
+    };
+    let free = |owner, client, object| status_of(owner, escape::RM_FREE, block(16, &[(0, client), (8, object)]), 12);
+    // SAFETY: as in `client_on`; the reference ends with the call.
+    let exists = |client, handle| unsafe { (*test.node).server.object(client, handle).is_some() };
+
+    let refused = status::INVALID_STATE.0;
+    let (client, other) = (client_on(0), client_on(1));
+    mark_native_quarantine_for_test(gpus[0]);
+    for object in [SUB, client] {
+        assert_eq!(free(PROGRAM, client, object), refused, "{object:x}");
+    }
+    for (function, handle_at) in [(3, 0x2c), (20, 0x28)] {
+        let vid_heap = block(0xb8, &[(0, client), (8, function), (0x30, 1), (handle_at, SUB)]);
+        assert_eq!(status_of(PROGRAM, escape::RM_VID_HEAP_CONTROL, vid_heap, 0x14), refused, "{function}");
+    }
+    assert_eq!(status_of(PROGRAM, 0x58, block(0x30, &[(0, client)]), 0x28), refused);
+    assert!(exists(client, SUB));
+    assert_ne!(free(PROGRAM + 1, client, SUB), refused, "not the caller's client");
+
+    assert_eq!(free(PROGRAM, other, SUB), 0, "a client of the other GPU only");
+    assert!(!exists(other, SUB));
+
+    reset_native_quarantine_for_test();
+    assert_eq!(free(PROGRAM, client, client), 0);
+    assert!(!exists(client, SUB));
+    assert_eq!(free(PROGRAM, other, other), 0);
+}
+
 /// `NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS` (`0x20801816`) and
 /// `NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS` (`0x20801813`) through the real control path
 /// (`nv_rs_rmapi_execute`): a subdevice of a native pre-GSP GPU with a live engine
@@ -13153,6 +13344,10 @@ unsafe fn execute(
             }
         }
         #[cfg(not(nv_rs_edu_guest))]
+        if refuse_quarantined_free(&*node, owner, escape, top) {
+            return 0;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
         let _fast_sync_guard = FastNonstallSyncGuard::enter(node as *const Node, escape, top);
         #[cfg(not(nv_rs_edu_guest))]
         {
@@ -13785,6 +13980,36 @@ fn channel_dma_live(client: u32) -> bool {
     live
 }
 
+/// Whether memory of `client` may still be reached by a GPU whose GSP-RM is not confirmed stopped.
+#[cfg(not(nv_rs_edu_guest))]
+fn client_dma_quarantined(node: &Node, client: u32) -> bool {
+    crate::gsp_bringup::any_gsp_dma_quarantine(|gpu| gpu == 0 || node.client_has_gpu_dependency(client, gpu))
+}
+
+/// Answers `NV_ERR_INVALID_STATE` to a free or DMA unmap in a client of the program `owner` whose memory such a GPU may
+/// still reach ([`client_dma_quarantined`]): the native free would hand the pages out again (stock divergence SD-182).
+/// Returns whether it did.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn refuse_quarantined_free(node: &Node, owner: u64, escape: u32, top: &mut [u8]) -> bool {
+    use nv_rs_core::{le, rmapi};
+    const RM_UNMAP_MEMORY_DMA: u32 = 0x58;
+    let frees = match escape {
+        rmapi::escape::RM_FREE | RM_UNMAP_MEMORY_DMA => true,
+        rmapi::escape::RM_VID_HEAP_CONTROL => rmapi::node::vid_heap_free_handle(top).is_some(),
+        _ => false,
+    };
+    let Some(status_at) = rmapi::node::status_offset(escape, top.len()).filter(|_| frees) else {
+        return false;
+    };
+    let client = le::idx::u32(top, 0);
+    if node.server.client_owner(client) != Some(owner) || !client_dma_quarantined(node, client) {
+        return false;
+    }
+    le::idx::put_u32(top, status_at, rmapi::status::INVALID_STATE.0);
+    true
+}
+
 // Only the node lock holder may inspect the active slots or retire clients.
 // A different GPU may still reach the same client's USERD or notifier.
 #[cfg(not(nv_rs_edu_guest))]
@@ -13797,10 +14022,7 @@ fn reconcile_gsp_clients(node: &mut Node, owner: u64) {
             if pending.is_some() {
                 return;
             }
-            let busy = channel_dma_live(client)
-                || crate::gsp_bringup::any_gsp_dma_quarantine(|gpu| {
-                    gpu == 0 || node.client_has_gpu_dependency(client, gpu)
-                });
+            let busy = channel_dma_live(client) || client_dma_quarantined(node, client);
             if busy != reclaim {
                 pending = Some(client);
             }
@@ -15440,7 +15662,7 @@ pub(crate) fn resolve_export(
     #[cfg(not(nv_rs_edu_guest))]
     let (dyn_bar1_cookie, count, bar1_deferred) = {
         let Some(g) = crate::ga10x::get(obj.gpu) else {
-            return Err(status::NOT_SUPPORTED);
+            return Err(if crate::ga10x::asleep(obj.gpu) { status::BUSY_RETRY } else { status::NOT_SUPPORTED });
         };
         let static_end = g.mem.bar1_mapped;
         // What the ranges mean must not change within one export: `is_active` is fixed while the node lock is
@@ -17089,10 +17311,12 @@ fn read_vbios_facts_takes_the_auto_boost_flag() {
     assert_eq!(read(0x1620_00a1, &with, None, false), None);
 }
 
-/// The boost flag and the P0 memory clock are on the second page of the `_ROM` image, and the first
-/// fetch of that page fails. The flag is then unknown, but the clock is still read. A GPU that uses
-/// GSP-RM does not read the flag, so nothing fetches that page before its clock read.
-#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+/// The boost flag, the maximum clocks and the P0 memory clock are on the second page of the `_ROM`
+/// image, and the first fetch of that page fails. The flag is then unknown, but the clocks are still
+/// read. A GPU that uses GSP-RM does not read the flag, so nothing fetches that page before its clock
+/// read. The maximum clocks are read on GM107 only.
+#[cfg(test)]
+#[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
 #[test]
 fn read_vbios_facts_boost_flag_failure_does_not_cost_the_clocks() {
     use crate::rmapi_node::vbios_prom_test_support::{prom_token, put_u32};
@@ -17102,9 +17326,20 @@ fn read_vbios_facts_boost_flag_failure_does_not_cost_the_clocks() {
     prom_token(&mut rom, 0x10c, b'B', 0, 0, 0x200);
     // The flag byte 0x45 is at 0x1000; the bytes that the other readers use are before it.
     prom_token(&mut rom, 0x112, b'i', 2, 0x46, 0xfbb);
-    prom_token(&mut rom, 0x118, b'P', 2, 4, 0x300);
+    prom_token(&mut rom, 0x118, b'P', 2, 0x3c, 0x300);
     rom[0x10b] = rom[0x100..0x10b].iter().fold(0u8, |sum, &byte| sum.wrapping_sub(byte));
     put_u32(&mut rom, 0x200, 0x8200_0000);
+    // BOOST (limit 2613 MHz, video 90 %) and CSTEP (one step, 2587 MHz) with only their P0 rows.
+    put_u32(&mut rom, 0x330, 0x1200);
+    put_u32(&mut rom, 0x334, 0x1300);
+    rom[0x1200..0x1206].copy_from_slice(&[0x11, 6, 6, 6, 1, 1]);
+    rom[0x1206..0x1212].copy_from_slice(&[0xe0, 1, 14, 1, 0x35, 10, 4, 90, 0x38, 4, 0x35, 10]);
+    rom[0x1300..0x1307].copy_from_slice(&[0x10, 7, 8, 1, 5, 1, 0]);
+    rom[0x1307..0x1314].copy_from_slice(&[0xe0, 1, 0, 0, 0, 0, 0, 0, 0x1b, 10, 0, 1, 76]);
+    let max = Some((1_293_500, 1_164_150));
+    // A virtual P-state table with a header of 0x17 bytes: no "Max Customer Boost".
+    put_u32(&mut rom, 0x338, 0x1400);
+    rom[0x1400..0x1406].copy_from_slice(&[0x10, 0x17, 5, 2, 1, 1]);
     rom[0x1000] = 0x10;
     // P-state table 4.0 with one entry: P0, memory clock (domain 3) 2700 MHz.
     put_u32(&mut rom, 0x300, 0x1100);
@@ -17120,12 +17355,22 @@ fn read_vbios_facts_boost_flag_failure_does_not_cost_the_clocks() {
             }
             read_vbios_facts(ptr::null_mut(), &mut facts, |_| 0, |_| None, false, None, None);
         }
-        (facts.vbios_boost_caps, facts.vbios_clocks.map(|clocks| clocks.p0_mclk_khz))
+        assert_eq!(facts.vbios_no_customer_boost, boot0 == 0x1170_00a2);
+        (
+            facts.vbios_boost_caps,
+            facts.vbios_max_clocks.map(|clocks| (clocks.gpc_khz, clocks.video_khz)),
+            facts.vbios_clocks.map(|clocks| clocks.p0_mclk_khz),
+        )
     };
-    assert_eq!(read(0x1170_00a2, 0), (Some(0x0100_0001), Some(2_700_000)));
-    assert_eq!(read(0x1170_00a2, 0x1000), (None, Some(2_700_000)));
-    assert_eq!(read(0x1620_00a1, 0), (None, Some(2_700_000)));
-    assert_eq!(read(0x1620_00a1, 0x1000), (None, None), "the clock read is the first to fetch it");
+    assert_eq!(read(0x1170_00a2, 0), (Some(0x0100_0001), max, Some(2_700_000)));
+    assert_eq!(read(0x1170_00a2, 0x1000), (None, max, Some(2_700_000)));
+    assert_eq!(read(0x1240_00a1, 0), (Some(0x0100_0001), None, Some(2_700_000)));
+    assert_eq!(read(0x1620_00a1, 0), (None, None, Some(2_700_000)));
+    assert_eq!(
+        read(0x1620_00a1, 0x1000),
+        (None, None, None),
+        "the clock read is the first to fetch it"
+    );
 }
 
 /// The power policy table and the voltage rail table are on the second page of the `_ROM` image,
@@ -17193,7 +17438,7 @@ fn read_vbios_facts_no_power_limit_read_changes_no_older_read() {
 
 /// The rated and the boost clock of a Maxwell board whose version comes from the ACPI `_ROM` image,
 /// in both activation paths. Each clock falls back to the PROM window on its own, and a fetch that
-/// only the rated clock needs costs no other value.
+/// only the rated clock, the maximum clocks or "Max Customer Boost" needs costs no other value.
 #[cfg(test)]
 #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
 #[test]
@@ -17220,6 +17465,13 @@ fn acpi_rated_and_boost_clocks_do_not_cost_each_other() {
         for (at, mw) in [(2, 30_000), (6, 38_500), (10, 38_500)] {
             put_u32(&mut rom, policy + 0x0b + at, mw);
         }
+        // BOOST (limit 2613 MHz, video 90 %) and CSTEP (one step, 2587 MHz) with only their P0 rows.
+        put_u32(&mut rom, 0x330, 0x1200);
+        put_u32(&mut rom, 0x334, 0x1300);
+        rom[0x1200..0x1206].copy_from_slice(&[0x11, 6, 6, 6, 1, 1]);
+        rom[0x1206..0x1212].copy_from_slice(&[0xe0, 1, 14, 1, 0x35, 10, 4, 90, 0x38, 4, 0x35, 10]);
+        rom[0x1300..0x1307].copy_from_slice(&[0x10, 7, 8, 1, 5, 1, 0]);
+        rom[0x1307..0x1314].copy_from_slice(&[0xe0, 1, 0, 0, 0, 0, 0, 0, 0x1b, 10, 0, 1, 76]);
         rom[vpstate..vpstate + 6].copy_from_slice(&[0x10, 0x17, 5, 2, 1, 7]);
         (rom[vpstate + 15], rom[vpstate + 16]) = (rated, boost);
         let more = if version == 0 { 20 } else { 0 };
@@ -17232,7 +17484,8 @@ fn acpi_rated_and_boost_clocks_do_not_cost_each_other() {
         }
         rom
     };
-    // (rated MHz, boost MHz, memory MHz, power policy) and the number of `_ROM` reads.
+    // (rated MHz, boost MHz, memory MHz, power policy), then whether the maximum clocks and "no Max
+    // Customer Boost" were found, and the number of `_ROM` reads.
     let read = |gsp: bool, acpi: &[u8], fail_call: u32, prom: &[u8]| {
         let rd = |addr: u64| {
             let at = (addr - 0x30_0000) as usize;
@@ -17240,22 +17493,22 @@ fn acpi_rated_and_boost_clocks_do_not_cost_each_other() {
         };
         let calls;
         // SAFETY: no PCI handle is used; the `_ROM` image outlives its use by the reader.
-        let (clocks, policy) = unsafe {
+        let (clocks, policy, others) = unsafe {
             let image = AcpiImageGuard::install(acpi);
             image.fail_call(fail_call);
             let read = if gsp {
                 let facts = read_ga10x_vbios_facts_from(ptr::null_mut(), rd);
-                (facts.clocks, facts.pwr_limits)
+                (facts.clocks, facts.pwr_limits, [false; 2])
             } else {
                 let mut facts = GpuFacts::new(0x1170_00a2, 0x1380_10de, 0, 0xa1);
                 let (_, limits) = read_vbios_facts(ptr::null_mut(), &mut facts, rd, |at| Some(rd(at)), false, None, None);
-                (facts.vbios_clocks, limits)
+                (facts.vbios_clocks, limits, [facts.vbios_max_clocks.is_some(), facts.vbios_no_customer_boost])
             };
             calls = image.calls();
             read
         };
         let mhz = clocks.map(|c| [c.base_gpc_khz, c.boost_gpc_khz, c.p0_mclk_khz].map(|khz| khz / 1000));
-        ((mhz, policy.map(|limits| limits.max_mw)), calls)
+        ((mhz, policy.map(|limits| limits.max_mw)), others, calls)
     };
     const VERSION: u32 = 0x8200_0000;
     // Row 6 of a table at 0xfc0 is at 0x1001. A `_ROM` of one page cannot give that page.
@@ -17275,25 +17528,39 @@ fn acpi_rated_and_boost_clocks_do_not_cost_each_other() {
             ("no rated row in `_ROM`", 0x500, 0xff, 2, &prom, [1010, 1100]),
         ] {
             let acpi = image(VERSION, vpstate, 0x700, rated, boost);
-            let (got, _) = read(gsp, &acpi[..0x1000], 0, prom);
+            let (got, others, _) = read(gsp, &acpi[..0x1000], 0, prom);
             assert_eq!(got, (Some([want[0], want[1], 2700]), Some(38_500)), "{what}, gsp {gsp}");
+            // This `_ROM` has no table of the maximum clocks, and may lack the clock table's header.
+            let from_prom = !prom.is_empty();
+            let want = [from_prom, from_prom || what != "header"].map(|found| found && !gsp);
+            assert_eq!(others, want, "{what}, gsp {gsp}");
         }
 
-        // The power policy is on the page of the clock table. Whichever read of `_ROM` fails, the
-        // rated clock is lost only with one of the last reads, and then nothing else is.
+        // The usual board: the PROM window has the version, so `_ROM` is not read.
+        let (got, others, calls) = read(gsp, &none, 0, &image(VERSION, 0x500, 0x700, 3, 4));
+        assert_eq!((got.0, others, calls), (Some([1000, 1100, 2700]), [!gsp; 2], 0));
+
+        // The power policy is on the page of the clock tables. Whichever read of `_ROM` fails: the
+        // rated clock, the maximum clocks and "no Max Customer Boost" are lost only with one of the
+        // last reads, and then one of them alone.
         let acpi = image(VERSION, 0x1000, 0x1f00, 0, 1);
-        let (all, calls) = read(gsp, &acpi, 0, &none);
-        assert_eq!(all, (Some([1000, 1100, 2700]), Some(38_500)));
-        let lost: std::vec::Vec<u32> = (1..=calls)
-            .filter(|&call| {
-                let (got, _) = read(gsp, &acpi, call, &none);
-                let lost = got.0.is_some_and(|mhz| mhz[0] == 0);
-                assert!(!lost || got == (Some([0, 1100, 2700]), Some(38_500)), "read {call}: {got:?}");
-                lost
-            })
-            .collect();
-        let last: std::vec::Vec<u32> = (1..=calls).skip(calls as usize - lost.len()).collect();
-        assert!(!lost.is_empty() && lost == last, "{lost:?} of {calls}");
+        let (all, others, calls) = read(gsp, &acpi, 0, &none);
+        assert_eq!((all, others), ((Some([1000, 1100, 2700]), Some(38_500)), [!gsp; 2]));
+        let (mut last, mut rated_lost) = (false, false);
+        for call in 1..=calls {
+            let (got, found, _) = read(gsp, &acpi, call, &none);
+            let Some([rated, ..]) = got.0 else {
+                assert!(!last, "read {call} of {calls}: no version");
+                continue;
+            };
+            let rated = rated != 0;
+            let lost = u32::from(!rated) + u32::from(found[0] != others[0]) + u32::from(found[1] != others[1]);
+            last |= lost != 0;
+            rated_lost |= !rated;
+            let want = if rated { all } else { (Some([0, 1100, 2700]), Some(38_500)) };
+            assert!(!last || (lost == 1 && got == want), "read {call} of {calls}: {got:?} {found:?}");
+        }
+        assert!(rated_lost, "gsp {gsp}");
     }
 }
 

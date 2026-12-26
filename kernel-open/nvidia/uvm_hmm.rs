@@ -89,7 +89,9 @@ impl<B: Send> Block<B> {
                 b::mmu_notifier_event_MMU_NOTIFY_MIGRATE
                     | b::mmu_notifier_event_MMU_NOTIFY_EXCLUSIVE
             );
-        if !own && range.flags & b::MMU_NOTIFIER_RANGE_BLOCKABLE == 0 {
+        // Even a migration we initiated takes the interval mutex to
+        // advance invalidate_seq. Ask Linux for a blockable retry first.
+        if range.flags & b::MMU_NOTIFIER_RANGE_BLOCKABLE == 0 {
             return false;
         }
         let base = block.start;

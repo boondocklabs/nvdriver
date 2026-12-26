@@ -245,6 +245,7 @@ unsafe fn publish(node: *mut GpuNode, minor: u32, registration: &Registration, g
         (*node).userd_runtime_live = false;
         #[cfg(nv_rs_unified)]
         {
+            (*node).mapping_state = super::rmapi_sleep_io::State::Active;
             (*node).dyn_bar1_live = false;
             (*node).dyn_bar1_lost = false;
             (*node).static_bar1_end = None;

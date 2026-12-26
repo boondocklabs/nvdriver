@@ -34,6 +34,9 @@ mod pci_driver_native;
 #[cfg(nv_rs_unified)]
 #[path = "../../target/unified-crate/native/retained_native.rs"]
 mod retained_native;
+#[cfg(nv_rs_unified)]
+#[path = "../../target/unified-crate/native/sleep_buffer_native.rs"]
+mod sleep_buffer_native;
 #[path = "../../target/unified-crate/native/gpu_owner_native.rs"]
 mod gpu_owner_native;
 #[path = "../../target/unified-crate/native/gsp_native.rs"]

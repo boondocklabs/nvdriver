@@ -334,6 +334,8 @@ unsafe extern "C" fn release(_: *mut b::inode, file: *mut b::file) -> i32 {
         {
             let _revoke = super::rmapi_userd::RevokeLock::lock();
             let guard = super::rmapi_userd::UserdLock::lock();
+            #[cfg(nv_rs_unified)]
+            super::rmapi_sleep_io::unlink(&guard, context);
             super::rmapi_userd::unlink(&guard, context);
         }
         // Detach the mapping while its owner is serialized. Its final put may

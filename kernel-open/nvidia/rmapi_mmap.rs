@@ -22,17 +22,31 @@ const EOPNOTSUPP: i32 = -(b::EOPNOTSUPP as i32);
 const EAGAIN: i32 = -(b::EAGAIN as i32);
 const SIGBUS: b::vm_fault_t = b::vm_fault_reason_VM_FAULT_SIGBUS;
 
-const PAGE_SIZE: usize = 1 << b::PAGE_SHIFT;
+pub(super) const PAGE_SIZE: usize = 1 << b::PAGE_SHIFT;
 pub(super) const IO_FLAGS: b::vm_flags_t = b::VM_IO | b::VM_PFNMAP | b::VM_DONTEXPAND | b::VM_DONTDUMP;
 
+#[cfg(not(nv_rs_unified))]
 unsafe extern "C" {
     fn nv_rs_file_map_get(owner: u64, out: *mut FileMapping) -> bool;
 }
 
-fn lookup(_fault_lock: &UserdLock, owner: u64) -> Option<FileMapping> {
+pub(super) fn lookup(_fault_lock: &UserdLock, owner: u64) -> Option<FileMapping> {
     let _alloc = AllocLock::lock();
-    let mut mapping = mem::MaybeUninit::<FileMapping>::uninit();
-    unsafe { nv_rs_file_map_get(owner, mapping.as_mut_ptr().cast()).then(|| mapping.assume_init()) }
+    #[cfg(nv_rs_unified)]
+    {
+        // SAFETY: AllocLock excludes any mutation of the mapping ledger.
+        let m = unsafe { crate::rmapi_node::memory_os::file_mapping(owner) }?;
+        Some(FileMapping {
+            owner: m.owner, allocation: core::ptr::with_exposed_provenance_mut(m.alloc_ptr),
+            page_index: m.page_index, io_phys: m.io_phys, io_bytes: m.io_bytes,
+            protection: m.protection, caching: m.caching, is_io: m.is_io,
+        })
+    }
+    #[cfg(not(nv_rs_unified))]
+    {
+        let mut mapping = mem::MaybeUninit::<FileMapping>::uninit();
+        unsafe { nv_rs_file_map_get(owner, mapping.as_mut_ptr().cast()).then(|| mapping.assume_init()) }
+    }
 }
 
 pub(super) unsafe fn update_flags(
@@ -88,6 +102,30 @@ unsafe fn map_io(
         };
         apply_protection(vma, mapping.protection, if mapping.caching == 2 { 2 } else { 1 });
         update_flags(vma, 0, IO_FLAGS);
+        #[cfg(nv_rs_unified)]
+        {
+            use super::rmapi_sleep_io::{self, State};
+            // Serialize the initial insertion and registration with the pause.
+            let guard = UserdLock::lock();
+            let Some(first) = rmapi_sleep_io::track(&guard, context, mapping.io_bytes) else {
+                return ERANGE;
+            };
+            if rmapi_sleep_io::state(minor, generation) == State::Active {
+                let rc = insert_bar(vma, &mapping, start, size);
+                if rc != 0 { return rc; }
+            }
+            (*vma).vm_pgoff = first;
+            (*vma).vm_ops = &raw const rmapi_sleep_io::OPS;
+            0
+        }
+        #[cfg(not(nv_rs_unified))]
+        insert_bar(vma, &mapping, start, size)
+    }
+}
+
+unsafe fn insert_bar(vma: *mut b::vm_area_struct, mapping: &FileMapping, start: usize, size: usize) -> i32 {
+    // SAFETY: the caller holds the mapping lease and owns this unpublished VMA.
+    unsafe {
         let protection = (*vma).vm_page_prot;
         if mapping.allocation.is_null() {
             return b::remap_pfn_range(

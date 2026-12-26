@@ -1,0 +1,532 @@
+// SPDX-License-Identifier: MIT
+//! Run the native sleep-buffer owner with Linux allocation and DMA operations mocked.
+#![allow(non_camel_case_types, non_upper_case_globals)]
+
+extern crate self as kernel;
+use std::{cell::RefCell, ffi::c_void, ptr};
+
+#[path = "../../kernel-open/nvidia/sleep_buffer_native.rs"]
+mod sleep_buffer_native;
+use sleep_buffer_native::{abandon_pci, after_gsp_stop, SleepBuffer};
+
+#[derive(Default)]
+struct State {
+    attempts: Vec<u32>,
+    max_alloc: u32,
+    max_map: usize,
+    allocs: usize,
+    fail_after: Option<usize>,
+    maps: usize,
+    mapped: std::collections::HashMap<u64, (*mut u64, usize)>,
+    pci: usize,
+    retained: Vec<*mut sleep_buffer_native::Backing>,
+    cpu_syncs: usize,
+    gpu_syncs: usize,
+}
+thread_local! {static STATE: RefCell<State> = RefCell::new(State::default());}
+fn state<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    STATE.with_borrow_mut(f)
+}
+
+mod kernel_vec {
+    pub struct AutoKernelVec<T>(pub Vector<T>);
+    pub struct Vector<T>(Vec<T>);
+    impl<T> AutoKernelVec<T> {
+        pub fn new() -> Self {
+            Self(Vector(Vec::new()))
+        }
+    }
+    impl<T> Vector<T> {
+        pub fn reserve(&mut self, count: usize) -> bool {
+            self.0.try_reserve(count).is_ok()
+        }
+        pub fn push(&mut self, item: T) -> Option<usize> {
+            assert!(self.0.len() < self.0.capacity());
+            self.0.push(item);
+            Some(self.0.len() - 1)
+        }
+        pub fn iter(&self) -> std::slice::Iter<'_, T> {
+            self.0.iter()
+        }
+        pub fn as_slice(&self) -> &[T] {
+            self.0.as_slice()
+        }
+    }
+}
+
+mod alloc {
+    pub mod flags {
+        pub const GFP_KERNEL: u32 = 1;
+    }
+    pub struct KBox<T>(Box<T>);
+    impl<T> KBox<T> {
+        pub fn new(value: T, _: u32) -> Result<Self, ()> {
+            Ok(Self(Box::new(value)))
+        }
+        pub fn into_raw(value: Self) -> *mut T {
+            Box::into_raw(value.0)
+        }
+        pub unsafe fn from_raw(raw: *mut T) -> Self {
+            // SAFETY: callers only reconstruct boxes removed from an owning list.
+            Self(unsafe { Box::from_raw(raw) })
+        }
+    }
+    impl<T> std::ops::Deref for KBox<T> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            &self.0
+        }
+    }
+    impl<T> std::ops::DerefMut for KBox<T> {
+        fn deref_mut(&mut self) -> &mut T {
+            &mut self.0
+        }
+    }
+}
+
+mod pci_adapter_native {
+    use super::*;
+    pub unsafe fn nv_rs_pci_device(p: *mut c_void) -> *mut c_void {
+        p
+    }
+    pub unsafe fn nv_rs_pci_get(_: *mut c_void) -> bool {
+        state(|s| s.pci += 1);
+        true
+    }
+    pub unsafe fn nv_rs_pci_put(_: *mut c_void) {
+        state(|s| s.pci -= 1);
+    }
+}
+mod retained_native {
+    use super::*;
+    pub struct Link;
+    impl Link {
+        pub fn new() -> Self {
+            Self
+        }
+    }
+    pub enum Owner {
+        Sleep(*mut sleep_buffer_native::Backing),
+    }
+    pub unsafe fn retain(_: *mut Link, _: *mut bindings::device, Owner::Sleep(raw): Owner) {
+        state(|s| s.retained.push(raw));
+    }
+    pub fn reset() {
+        for raw in state(|s| std::mem::take(&mut s.retained)) {
+            // SAFETY: simulated FLR ended all DMA on these previously retained owners.
+            drop(unsafe { alloc::KBox::from_raw(raw) });
+        }
+    }
+}
+
+mod uvm_page_native {
+    pub mod page_layout {
+        pub fn direct_address(p: *mut super::super::bindings::page) -> *mut std::ffi::c_void {
+            p.cast()
+        }
+    }
+}
+mod bindings {
+    use super::*;
+    pub struct device;
+    pub type page = u64;
+    pub type dma_addr_t = u64;
+    #[derive(Clone, Copy)]
+    pub enum dma_data_direction {
+        DMA_BIDIRECTIONAL,
+    }
+    pub const PAGE_SHIFT: u32 = 12;
+    pub const PAGE_SIZE: usize = 1 << PAGE_SHIFT;
+    pub const GFP_KERNEL: u32 = 1;
+    pub const __GFP_NOWARN: u32 = 2;
+    pub const ___GFP_NORETRY_BIT: u32 = 2;
+    pub const ___GFP_COMP_BIT: u32 = 3;
+    pub const ___GFP_RETRY_MAYFAIL_BIT: u32 = 4;
+    pub const EINVAL: i32 = 22;
+    pub const ENODEV: i32 = 19;
+    pub const ENOMEM: i32 = 12;
+    pub unsafe fn __cond_resched() {}
+    pub unsafe fn alloc_pages_noprof(flags: u32, order: u32) -> *mut page {
+        assert_eq!(flags, 3 | if order == 0 { 16 } else { 12 });
+        state(|s| {
+            s.attempts.push(order);
+            if order > s.max_alloc || s.fail_after == Some(s.allocs) {
+                return ptr::null_mut();
+            }
+            s.allocs += 1;
+            Box::into_raw(vec![0u64; (PAGE_SIZE << order) / 8].into_boxed_slice()).cast()
+        })
+    }
+    pub unsafe fn __free_pages(p: *mut page, order: u32) {
+        state(|s| s.allocs -= 1);
+        let words = ptr::slice_from_raw_parts_mut(p, (PAGE_SIZE << order) / 8);
+        // SAFETY: the production owner pairs each allocation with its original order.
+        drop(unsafe { Box::from_raw(words) });
+    }
+    pub unsafe fn dma_map_page_attrs(
+        _: *mut device,
+        p: *mut page,
+        _: usize,
+        size: usize,
+        _: dma_data_direction,
+        _: u32,
+    ) -> u64 {
+        state(|s| {
+            if size > s.max_map {
+                return u64::MAX;
+            }
+            s.maps += 1;
+            let dma = p.addr() as u64;
+            assert!(s.mapped.insert(dma, (p, size)).is_none());
+            dma
+        })
+    }
+    pub unsafe fn dma_unmap_page_attrs(
+        _: *mut device,
+        dma: u64,
+        size: usize,
+        _: dma_data_direction,
+        _: u32,
+    ) {
+        state(|s| {
+            assert_eq!(s.mapped.remove(&dma).unwrap().1, size);
+            s.maps -= 1;
+        });
+    }
+    pub unsafe fn __dma_sync_single_for_device(
+        _: *mut device,
+        _: u64,
+        _: usize,
+        _: dma_data_direction,
+    ) {
+        state(|s| s.gpu_syncs += 1);
+    }
+    pub unsafe fn __dma_sync_single_for_cpu(
+        _: *mut device,
+        _: u64,
+        _: usize,
+        _: dma_data_direction,
+    ) {
+        state(|s| s.cpu_syncs += 1);
+    }
+}
+
+fn new(bytes: u64) -> Result<SleepBuffer, i32> {
+    // SAFETY: the mock lease is opaque and all operations use this thread.
+    unsafe { SleepBuffer::new(ptr::dangling_mut::<u64>().cast(), bytes) }
+}
+fn counts(n: usize, p: usize) {
+    state(|s| assert_eq!((s.allocs, s.maps, s.pci), (n, n, p)));
+}
+fn main() {
+    assert!(matches!(new(0), Err(-22)));
+    assert!(matches!(new(u64::MAX), Err(-22)));
+    assert!(matches!(new(4096), Err(-12)));
+    counts(0, 0);
+
+    state(|s| {
+        s.attempts.clear();
+        s.max_alloc = 8;
+        s.max_map = 1 << 19;
+    });
+    let bytes = (2 << 20) + 4096;
+    let mut b = new(bytes).unwrap();
+    counts(5, 1);
+    state(|s| assert_eq!(s.attempts, [9, 8, 7, 7, 7, 7, 0]));
+    assert_eq!(b.chunk(0).unwrap().1, 1 << 19);
+    assert_eq!(b.chunk(4).unwrap().1, 4096);
+    assert_eq!(b.chunk(5), None);
+    b.fill(u64::MAX);
+    b.sync(false);
+    b.sync(true);
+    state(|s| assert_eq!((s.cpu_syncs, s.gpu_syncs), (10, 5)));
+    assert_eq!(b.mismatches(u64::MAX), 0);
+    assert_eq!(b.mismatches(0), bytes / 8);
+    b.page(1 << 19).unwrap()[0] ^= 1;
+    b.page(2 << 20).unwrap()[1023] ^= 1;
+    assert_eq!(b.mismatches(u64::MAX), 2);
+    assert!(b.page(1).is_err());
+    assert!(b.page(bytes).is_err());
+    assert!(b.page(u64::MAX - 4095).is_err());
+    b.abandon(3);
+    new(4096).unwrap().abandon(4);
+    new(4096).unwrap().abandon(3);
+    counts(7, 3);
+    after_gsp_stop(4);
+    counts(6, 2);
+    abandon_pci(3);
+    counts(6, 0);
+    after_gsp_stop(3);
+    counts(6, 0);
+    retained_native::reset();
+    counts(0, 0);
+    state(|s| s.fail_after = Some(1));
+    assert!(matches!(new(bytes), Err(-12)));
+    counts(0, 0);
+    suspend_copy_tests();
+}
+
+// Run the real CE encoder and suspend sequence. Only the GPU operations are
+// simulated: the mock CE interprets the submitted physical copy and semaphore.
+#[allow(dead_code)]
+#[path = "../../src/nvidia/src/gpu/gv100_ce_scrub.rs"]
+mod ce;
+#[path = "../../src/nvidia/kernel/ga10x_scrub/sleep_copy.rs"]
+mod sleep_copy;
+mod fifo {
+    pub mod init {
+        pub fn clear_pending_pbdma_interrupts<T>(
+            _: &mut T,
+            _: Option<u32>,
+            _: impl Fn(&T, u32) -> u32,
+            _: impl Fn(&mut T, u32, u32),
+        ) -> Result<(), ()> {
+            unreachable!()
+        }
+    }
+}
+const EINVAL: i32 = -22;
+const EIO: i32 = -5;
+const SCRUB_SEM_VA: u64 = 0x1200_4000;
+const SCRUB_TIMEOUT_US: u64 = 2_000_000;
+static mut SCRUB_PB_WORDS: [u32; ce::MAX_PUSH_DWORDS] = [0; ce::MAX_PUSH_DWORDS];
+
+mod pci {
+    pub const ESTALE: i32 = -116;
+}
+mod ga10x {
+    use std::sync::atomic::AtomicU64;
+    pub fn vid_pte_clears(_: u32) -> &'static AtomicU64 {
+        static CLEARS: AtomicU64 = AtomicU64::new(0);
+        &CLEARS
+    }
+}
+mod ga10x_gsp {
+    use super::*;
+    pub const EBUSY: i32 = -16;
+    pub fn now_ns() -> u64 {
+        0
+    }
+    pub fn note(_: *mut c_void, _: &[u8], _: u64, _: u64, _: u64, _: u64) {}
+    pub use note as error;
+}
+mod ga10x_events {
+    use super::*;
+    pub fn sleep(g: &mut Ga10xGpu, stop: bool) -> Result<(), i32> {
+        assert_ne!(g.masked, stop);
+        g.masked = stop;
+        Ok(())
+    }
+}
+
+struct Memory {
+    vram: Vec<u32>,
+    client_base: u64,
+    client_last: u64,
+    int_floor: u64,
+    int_top: u64,
+    zero_fb: bool,
+    bar1: bool,
+}
+impl Memory {
+    fn any_lent(&self) -> bool {
+        false
+    }
+    fn used_page_from(&self, from: u64) -> Option<u64> {
+        [self.int_floor, self.int_top - 4096]
+            .into_iter()
+            .find(|&p| p >= from)
+    }
+    fn window_read_page(&self, page: u64, data: &mut [u32]) -> Result<(), i32> {
+        data.copy_from_slice(&self.vram[page as usize / 4..][..1024]);
+        Ok(())
+    }
+    fn window_write_page(&mut self, page: u64, data: &[u32]) -> Result<(), i32> {
+        self.vram[page as usize / 4..][..1024].copy_from_slice(data);
+        Ok(())
+    }
+    fn wr32_words(&mut self, page: u64, data: &[u32]) {
+        if self.bar1 {
+            self.window_write_page(page, data).unwrap();
+        }
+    }
+    fn try_rd32(&self, off: u64) -> Result<u32, i32> {
+        Ok(self.vram[off as usize / 4])
+    }
+    fn pt_window(&self) -> Option<()> {
+        Some(())
+    }
+    fn fb_flush(&self) -> Result<(), i32> {
+        Ok(())
+    }
+    fn tlb_invalidate(&self, _: u64) -> Result<(), i32> {
+        Ok(())
+    }
+}
+
+struct Scrub {
+    last_submit: u32,
+}
+struct Ga10xGpu {
+    pci: *mut c_void,
+    gpu_id: u32,
+    scrub: Scrub,
+    mem: Memory,
+    sleep_ready: bool,
+    masked: bool,
+    paused: bool,
+    timeout: bool,
+}
+impl Ga10xGpu {
+    fn new(gpu_id: u32) -> Self {
+        Self {
+            pci: ptr::dangling_mut::<u64>().cast(),
+            gpu_id,
+            scrub: Scrub { last_submit: 0 },
+            mem: Memory {
+                client_base: 0,
+                client_last: 8191,
+                int_floor: 8192,
+                int_top: 0x404000,
+                zero_fb: false,
+                bar1: true,
+                vram: vec![0xdeadbeef; 0x404000 / 4],
+            },
+            sleep_ready: true,
+            masked: false,
+            paused: false,
+            timeout: false,
+        }
+    }
+    fn pause_user_channels(&mut self, pause: bool) -> Result<(), i32> {
+        self.paused = pause;
+        Ok(())
+    }
+    fn sleep_register_now(&self) -> Result<(), i32> {
+        assert!(self.paused);
+        Ok(())
+    }
+    fn sleep_gsp(&mut self, stop: bool) -> Result<(), i32> {
+        assert!(self.paused && self.masked);
+        if stop {
+            self.mem.vram.fill(0);
+        }
+        Ok(())
+    }
+    fn sleep_kernel_channels(&mut self, stop: bool) -> Result<(), i32> {
+        if stop {
+            assert!(self.masked);
+            // Last context writeback occurs after the CE saved this page.
+            self.mem.vram[self.mem.int_floor as usize / 4] = 0xfeedba11;
+        }
+        Ok(())
+    }
+    fn sleep_powered_on(&self) {}
+    fn sleep_channel_pages(&self) -> [u64; 4] {
+        [self.mem.int_floor, 0, 0, 0]
+    }
+}
+fn is_active(_: &Ga10xGpu) -> bool {
+    true
+}
+fn drain_for(_: &mut Ga10xGpu, n: u32) -> Result<(), i32> {
+    assert_eq!(n, 1);
+    Ok(())
+}
+fn wait_seq(g: &mut Ga10xGpu, seq: u32, timeout: u64) -> Result<(), i32> {
+    assert_eq!((g.scrub.last_submit, timeout), (seq, SCRUB_TIMEOUT_US));
+    if g.timeout {
+        Err(-110)
+    } else {
+        Ok(())
+    }
+}
+fn submit_push(g: &mut Ga10xGpu, words: usize, seq: u32) -> Result<(), i32> {
+    // SAFETY: the single test thread owns the command buffer.
+    let w = unsafe { &*ptr::addr_of!(SCRUB_PB_WORDS) };
+    let addr = |i: usize| (u64::from(w[i]) << 32) | u64::from(w[i + 1]);
+    assert_eq!(words, 18);
+    assert_eq!((addr(13), w[15]), (SCRUB_SEM_VA, seq));
+    let (vram, dma, save) = match (w[1], w[2]) {
+        (0, 1) => (addr(4), addr(6), true),
+        (1, 0) => (addr(6), addr(4), false),
+        _ => panic!("unexpected physical memory modes"),
+    };
+    let bytes = w[9] as usize;
+    let (page, size) = state(|s| s.mapped[&dma]);
+    assert_eq!(bytes, size);
+    let video = &mut g.mem.vram[vram as usize / 4..][..bytes / 4];
+    // SAFETY: this fixture owns every mapped page and copies only the
+    // encoded, checked byte range while the CPU view is inaccessible.
+    let system = unsafe { std::slice::from_raw_parts_mut(page.cast::<u32>(), bytes / 4) };
+    if save {
+        system.copy_from_slice(video)
+    } else {
+        video.copy_from_slice(system)
+    }
+    g.scrub.last_submit = seq;
+    Ok(())
+}
+
+fn suspend_copy_tests() {
+    use std::sync::atomic::Ordering::SeqCst;
+    state(|s| {
+        s.fail_after = None;
+        s.max_alloc = 9;
+        s.max_map = 2 << 20;
+    });
+    for bar1 in [true, false] {
+        let mut g = Ga10xGpu::new(3);
+        g.mem.bar1 = bar1;
+        assert!(sleep_copy::selftest(&mut g, 0, 8192));
+        let before = g.mem.vram[..2048].to_vec();
+        sleep_copy::sleep(&mut g).unwrap();
+        assert!(g.masked && g.paused);
+        assert_eq!(sleep_copy::sleep(&mut Ga10xGpu::new(4)), Err(EINVAL));
+        assert_eq!(sleep_copy::wake(&mut Ga10xGpu::new(4), true), Err(EINVAL));
+        sleep_copy::discard(4);
+        assert_eq!(g.mem.vram[0], 0);
+        sleep_copy::wake(&mut g, true).unwrap();
+        assert!(!g.masked && !g.paused);
+        assert_eq!(g.mem.vram[..2048], before);
+        assert_eq!(g.mem.vram[2048], 0xfeedba11);
+        assert_eq!(*g.mem.vram.last().unwrap(), 0xdeadbeef);
+        counts(0, 0);
+    }
+    let mut g = Ga10xGpu::new(3);
+    g.sleep_ready = false;
+    assert_eq!(sleep_copy::sleep(&mut g), Err(-16));
+    g.sleep_ready = true;
+    let clears = ga10x::vid_pte_clears(3);
+    clears.store(1, SeqCst);
+    assert_eq!(sleep_copy::sleep(&mut g), Err(-16));
+    assert!(!g.paused);
+    counts(0, 0);
+    clears.store(2, SeqCst);
+    sleep_copy::sleep(&mut g).unwrap();
+    clears.store(4, SeqCst);
+    assert_eq!(sleep_copy::wake(&mut g, true), Err(pci::ESTALE));
+    assert!(g.paused);
+    counts(0, 0);
+
+    let mut g = Ga10xGpu::new(3);
+    g.timeout = true;
+    assert_eq!(sleep_copy::sleep(&mut g), Err(-110));
+    counts(4, 2);
+    after_gsp_stop(3);
+    counts(0, 0);
+    g.timeout = false;
+    sleep_copy::sleep(&mut g).unwrap();
+    g.timeout = true;
+    assert_eq!(sleep_copy::wake(&mut g, true), Err(-110));
+    counts(1, 1);
+    abandon_pci(3);
+    counts(1, 0);
+    retained_native::reset();
+    counts(0, 0);
+
+    let mut g = Ga10xGpu::new(3);
+    sleep_copy::sleep(&mut g).unwrap();
+    assert_eq!(sleep_copy::wake(&mut g, false), Err(EIO));
+    counts(0, 0);
+}

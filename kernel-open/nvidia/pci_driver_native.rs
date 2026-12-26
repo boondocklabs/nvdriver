@@ -379,6 +379,11 @@ unsafe extern "C" fn remove(pdev: *mut bindings::pci_dev) {
         let mut removal = MaybeUninit::<VramRemoval>::uninit();
         nv_rs_vram_export_remove(pdev, removal.as_mut_ptr());
         nv_rs_hwmon_unregister_dev(dev.dev().cast());
+        #[cfg(nv_rs_unified)]
+        if crate::ga10x::asleep(dev.gpu_id()) {
+            // Unpublish the image and expose the GPU to ordinary teardown.
+            let _ = crate::ga10x::sleep_restore(dev.gpu_id(), false);
+        }
         nv_rs_rmapi_node_gpu_remove(pdev.cast());
         #[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
         {
@@ -731,65 +736,309 @@ fn nv_rs_gpu_pm_suspend_begin(
         status(gpu.power_down(false))
     }
 
-    // Linux suspend_state_t is a bitwise int. Its PM_SUSPEND_TO_IDLE
-    // macro and the target state are absent from the Rust bindings.
-    #[cfg(all(nv_rs_unified, CONFIG_SUSPEND))]
-    fn suspend_to_idle() -> bool {
-        const PM_SUSPEND_TO_IDLE: i32 = 1;
-        unsafe extern "C" {
-            static pm_suspend_target_state: i32;
+    // PM_SUSPEND_ON during hibernation, PM_SUSPEND_TO_IDLE == 1.
+    #[cfg(nv_rs_unified)]
+    fn suspend_target() -> i32 {
+        #[cfg(CONFIG_SUSPEND)]
+        {
+            unsafe extern "C" { static pm_suspend_target_state: i32; }
+            // SAFETY: Linux keeps the target stable throughout the PM callbacks.
+            unsafe { ptr::read_volatile(&raw const pm_suspend_target_state) }
         }
-        // SAFETY: Linux keeps the target stable throughout the PM callbacks.
-        unsafe { ptr::read_volatile(&raw const pm_suspend_target_state) == PM_SUSPEND_TO_IDLE }
+        #[cfg(not(CONFIG_SUSPEND))]
+        0
+    }
+
+    #[cfg(nv_rs_unified)]
+    fn running(gpu: &BoundGpu) -> bool {
+        // SAFETY: PCI holds the bound GPU through the PM callback.
+        !unsafe { nv_rs_gpu_pm_is_suspended(gpu.state.cast()) }
+            && gpu.runtime_active() && !crate::ga10x::asleep(gpu.gpu_id())
     }
 
     #[cfg(nv_rs_unified)]
     fn session_alive(gpu: &BoundGpu) -> bool {
-        // SAFETY: PCI keeps the bound GPU state live through the PM callback.
-        // BAR0 may answer again after a reset even though GSP-RM has stopped.
-        (unsafe { nv_rs_gpu_pm_verify_alive(gpu.state.cast()) == 0 })
-            && crate::ga10x::gsp_alive(gpu.gpu_id())
+        // Check GSP first. The non-GSP runtime holds the operation mutex
+        // until shutdown, so verifying BAR0 first could deadlock the suspend.
+        crate::ga10x::gsp_alive(gpu.gpu_id())
+            // SAFETY: the owner holds the GPU state during this callback.
+            && unsafe { nv_rs_gpu_pm_verify_alive(gpu.state.cast()) == 0 }
     }
 
     // The Linux power supply core treats desktops without an AC adapter
-    // device as supplied. An absent subsystem or a failed query cannot
-    // establish that it is safe to keep the GPU powered.
-    #[cfg(all(nv_rs_unified, CONFIG_SUSPEND))]
+    // device as supplied. Without it, only explicit mode 2 keeps the GPU on.
+    #[cfg(nv_rs_unified)]
     fn system_supplied() -> bool {
         #[cfg(any(CONFIG_POWER_SUPPLY, CONFIG_POWER_SUPPLY_MODULE))]
         {
             unsafe extern "C" {
                 fn power_supply_is_system_supplied() -> i32;
             }
-            // SAFETY: the Linux power subsystem accepts this query in a sleepable PM callback.
+            // SAFETY: this PM callback is sleepable.
             unsafe { power_supply_is_system_supplied() > 0 }
         }
         #[cfg(not(any(CONFIG_POWER_SUPPLY, CONFIG_POWER_SUPPLY_MODULE)))]
         false
     }
 
-    #[cfg(all(nv_rs_unified, CONFIG_SUSPEND))]
-    fn save_for_idle(gpu: &BoundGpu) -> bool {
-        // SAFETY: PCI retains both state and device. Saving PCI state here
-        // leaves this device and its bridge in D0 while Linux enters s2idle.
-        crate::gpu_owner_native::params::s2idle_keep_gpu()
-            && suspend_to_idle()
-            && !unsafe { nv_rs_gpu_pm_is_suspended(gpu.state.cast()) }
-            && gpu.runtime_active()
-            && system_supplied()
+    #[cfg(nv_rs_unified)]
+    fn stays_on(gpu: &BoundGpu) -> bool {
+        let keep = crate::gpu_owner_native::params::s2idle_keep_gpu();
+        keep != 0 && suspend_target() == 1 && running(gpu)
+            && (keep == 2 || (system_supplied() && crate::uvm_device_native::gpu_in_use(gpu.gpu_id())))
+            && session_alive(gpu)
+    }
+
+    #[cfg(nv_rs_unified)]
+    fn save_config(gpu: &BoundGpu, preflight: bool) -> i32 {
+        // SAFETY: Linux serializes these PM phases. PCI sets state_saved
+        // before the fallible part. A failed or speculative save must not
+        // replay MSI state under a running GPU.
+        unsafe {
+            let rc = bindings::pci_save_state(gpu.pci.0);
+            if preflight || rc != 0 { (*gpu.pci.0).set_state_saved(0); }
+            rc
+        }
+    }
+
+    #[cfg(nv_rs_unified)]
+    unsafe extern "C" fn suspend_noirq(dev: *mut bindings::device) -> i32 {
+        // SAFETY: PCI retains this device until the noirq phase completes.
+        unsafe { BoundGpu::from_device(dev) }.filter(running)
+            .map_or(0, |gpu| save_config(&gpu, false))
+    }
+
+    #[cfg(nv_rs_unified)]
+    unsafe extern "C" fn resume_noirq(dev: *mut bindings::device) -> i32 {
+        // SAFETY: PCI retains this device until the noirq phase completes.
+        if let Some(gpu) = unsafe { BoundGpu::from_device(dev) }.filter(running) {
+            // SAFETY: suppress PCI config replay only for the GPU that stayed on.
+            unsafe { (*gpu.pci.0).set_state_saved(0) };
+        }
+        0
+    }
+
+    #[cfg(nv_rs_unified)]
+    fn can_save(gpu: &BoundGpu) -> bool {
+        crate::gpu_owner_native::params::sleep_save_vram()
+            && !crate::dmabuf_native::any_live()
+            && running(gpu)
             && crate::uvm_device_native::gpu_in_use(gpu.gpu_id())
             && session_alive(gpu)
-            && unsafe { bindings::pci_save_state(gpu.pci.0) == 0 }
+            && crate::ga10x::sleep_supported(gpu.gpu_id())
     }
+
+    #[cfg(nv_rs_unified)]
+    fn save_session(gpu: &BoundGpu) -> bool {
+        if !can_save(gpu) { return false; }
+        let id = gpu.gpu_id();
+        // SAFETY: the gate is drained, the bound owner remains live.
+        unsafe { nv_rs_modeset_notify_suspend(id) };
+        if let Err(error) = crate::ga10x::sleep_save(id) {
+            // SAFETY: balance the notification before normal teardown or rollback.
+            unsafe { nv_rs_modeset_notify_resume(id) };
+            kernel::pr_warn!("video memory save failed ({}), falling back to teardown\n", error);
+            return false;
+        }
+        true
+    }
+
+    #[cfg(nv_rs_unified)]
+    fn restore_saved(gpu: &BoundGpu) -> i32 {
+        let id = gpu.gpu_id();
+        if crate::ga10x::sleep_restore(id, true) == Ok(true) {
+            // SAFETY: the restored GPU's modeset state is still registered.
+            unsafe { nv_rs_modeset_notify_resume(id) };
+            return 0;
+        }
+        kernel::pr_err!("saved GPU state lost, restarting without its programs\n");
+        flush_runtime_error(gpu);
+        if prepare_system_suspend(gpu, STANDBY).is_err() { return EIO; }
+        resume_system(gpu)
+    }
+
+    #[cfg(nv_rs_unified)]
+    fn resume_saved(gpu: &BoundGpu) -> i32 {
+        if let Err(error) = gpu.restore_pci(gpu.gpu_id()) {
+            error.log(gpu.pci.dev());
+            return EIO; // Leave the session asleep for the second try in complete().
+        }
+        let rc = restore_saved(gpu);
+        if rc == 0 { crate::entry_gate::open(gpu.pci.dev()); }
+        rc
+    }
+
+    #[cfg(nv_rs_unified)]
+    unsafe extern "C" fn complete(dev: *mut bindings::device) {
+        // SAFETY: PM still owns the device and user tasks are frozen.
+        let Some(gpu) = (unsafe { BoundGpu::from_device(dev) }) else { return };
+        let id = gpu.gpu_id();
+        if crate::ga10x::asleep(id) && resume_saved(&gpu) != 0 && crate::ga10x::asleep(id) {
+            kernel::pr_err!("GPU did not power on, discarding the image and scheduling recovery\n");
+            crate::ga10x::sleep_discard(id);
+            crate::rmapi_ioctl_native::fail_user_mappings(id);
+            restart_later();
+        }
+        crate::entry_gate::open(dev);
+    }
+
+    #[cfg(nv_rs_unified)]
+    fn restart_blocked(gpu: &BoundGpu, wait: bool) -> bool {
+        if crate::ga10x::sleep_end(gpu.gpu_id()) { return true; }
+        // SAFETY: the caller holds the device lock and owner through this wait.
+        if wait && !unsafe { nv_rs_gpu_owner_wait_diagnostic_open(gpu.owner.cast(), 5000) } {
+            return false;
+        }
+        if crate::entry_gate::close(gpu.pci.dev()).is_err() { return false; }
+        flush_runtime_error(gpu);
+        if prepare_system_suspend(gpu, STANDBY).is_err() { return false; }
+        if resume_system(gpu) != 0 {
+            kernel::pr_err!("GPU did not restart after sleep\n");
+        }
+        true
+    }
+
+    #[cfg(nv_rs_unified)]
+    fn restart_asleep(gpu: &BoundGpu) -> bool {
+        if let Err(error) = gpu.restore_pci(gpu.gpu_id()) {
+            error.log(gpu.pci.dev());
+            return false;
+        }
+        if crate::entry_gate::close(gpu.pci.dev()).is_err() {
+            gpu.rollback_power(true);
+            return false;
+        }
+        restore_saved(gpu) == 0
+    }
+
+    #[cfg(all(nv_rs_unified, CONFIG_PM_SLEEP))]
+    use sleep_work::restart_later;
+    #[cfg(all(nv_rs_unified, not(CONFIG_PM_SLEEP)))]
+    fn restart_later() {}
+
+    #[cfg(all(nv_rs_unified, CONFIG_PM_SLEEP))]
+    mod sleep_work {
+        use super::*;
+        use kernel::bindings as b;
+
+        // SAFETY: these objects are initialized in register() before publication.
+        static mut RETRY: b::delayed_work = unsafe { MaybeUninit::zeroed().assume_init() };
+        static mut NOTIFIER: b::notifier_block = b::notifier_block {
+            notifier_call: Some(notify), next: ptr::null_mut(), priority: 0,
+        };
+
+        pub(super) fn restart_later() {
+            // SAFETY: unregister() joins retries before removing the driver.
+            unsafe {
+                b::queue_delayed_work_on(b::wq_misc_consts_WORK_CPU_UNBOUND as i32,
+                    b::system_freezable_wq, &raw mut RETRY, b::__msecs_to_jiffies(5000));
+            }
+        }
+
+        enum Phase {
+            Prepare,
+            Post,
+            Retry { blocked: bool },
+        }
+
+        unsafe extern "C" fn visit(dev: *mut b::device, data: *mut c_void) -> i32 {
+            // SAFETY: driver_for_each_device holds a device reference and
+            // passes the exclusive Phase borrow synchronously to each callback.
+            let phase = unsafe { &mut *data.cast::<Phase>() };
+            // SAFETY: with device_lock held removal cannot race owner access.
+            unsafe { b::mutex_lock(&raw mut (*dev).mutex) };
+            // SAFETY: the PCI device is still referenced and locked.
+            if let Some(gpu) = unsafe { BoundGpu::from_device(dev) } {
+                let id = gpu.gpu_id();
+                match phase {
+                    Phase::Prepare => {
+                        if can_save(&gpu) && !crate::ga10x::sleep_quiesce(id) {
+                            kernel::pr_warn!("GPU did not idle before the suspend freeze\n");
+                        }
+                    }
+                    Phase::Post => {
+                        if crate::ga10x::asleep(id) || !restart_blocked(&gpu, true) {
+                            restart_later();
+                        }
+                    }
+                    Phase::Retry { blocked } => {
+                        let ready = if crate::ga10x::asleep(id) {
+                            restart_asleep(&gpu)
+                        } else {
+                            restart_blocked(&gpu, false)
+                        };
+                        *blocked |= !ready;
+                    }
+                }
+            }
+            if !matches!(phase, Phase::Prepare) { crate::entry_gate::open(dev); }
+            // SAFETY: paired with device_lock above.
+            unsafe { b::mutex_unlock(&raw mut (*dev).mutex) };
+            0
+        }
+
+        fn visit_devices(phase: &mut Phase) -> i32 {
+            // SAFETY: DRIVER remains registered and the iterator does not
+            // retain the pointer to the local phase after the call.
+            unsafe {
+                b::driver_for_each_device(&raw mut DRIVER.driver, ptr::null_mut(),
+                    ptr::from_mut(phase).cast(), Some(visit))
+            }
+        }
+
+        unsafe extern "C" fn retry(_: *mut b::work_struct) {
+            let mut phase = Phase::Retry { blocked: false };
+            if visit_devices(&mut phase) != 0 || matches!(phase, Phase::Retry { blocked: true }) {
+                restart_later();
+            }
+        }
+
+        unsafe extern "C" fn notify(_: *mut b::notifier_block, event: kernel::ffi::c_ulong, _: *mut c_void) -> i32 {
+            let event = event as u32;
+            if matches!(event, b::PM_SUSPEND_PREPARE | b::PM_HIBERNATION_PREPARE) {
+                // SAFETY: RETRY was initialized before the notifier was registered.
+                unsafe { b::cancel_delayed_work_sync(&raw mut RETRY) };
+            }
+            let mut phase = match event {
+                b::PM_SUSPEND_PREPARE => Phase::Prepare,
+                b::PM_POST_HIBERNATION | b::PM_POST_SUSPEND => Phase::Post,
+                _ => return 0, // NOTIFY_DONE
+            };
+            // notifier_from_errno() in linux/notifier.h.
+            let rc = visit_devices(&mut phase);
+            if rc == 0 { 1 } else { 0x8000 | (1 - rc) }
+        }
+
+        pub(crate) unsafe fn register() -> i32 {
+            let name = c"nv_rs_pm_restart".as_ptr().cast();
+            // SAFETY: the PCI driver is registered, with module-lifetime
+            // storage for the timer, work and notifier.
+            unsafe {
+                b::init_work_with_key(&raw mut RETRY.work, Some(retry), false, name,
+                    static_lock_class!().as_ptr());
+                b::timer_init_key(&raw mut RETRY.timer, Some(b::delayed_work_timer_fn),
+                    b::TIMER_IRQSAFE, name, static_lock_class!().as_ptr());
+                b::register_pm_notifier(&raw mut NOTIFIER)
+            }
+        }
+
+        pub(crate) unsafe fn unregister() {
+            // SAFETY: called exactly once, before unregistering the driver.
+            unsafe {
+                b::unregister_pm_notifier(&raw mut NOTIFIER);
+                b::cancel_delayed_work_sync(&raw mut RETRY);
+            }
+        }
+    }
+
+    #[cfg(all(nv_rs_unified, CONFIG_PM_SLEEP))]
+    pub(super) use sleep_work::{register, unregister};
 
     #[cfg(nv_rs_unified)]
     fn recover_idle_session(gpu: &BoundGpu) -> Result<(), i32> {
         // SAFETY: The device stays bound throughout resume. Do not recheck
         // the parameter or AC power here. Either can change while asleep.
-        if !unsafe { nv_rs_gpu_pm_is_suspended(gpu.state.cast()) }
-            && gpu.runtime_active()
-            && !session_alive(gpu)
-        {
+        if running(gpu) && !session_alive(gpu) {
             kernel::pr_err!("GPU lost its session during suspend-to-idle\n");
             // The entry gate is still held. Run normal teardown exactly once,
             // without allowing another s2idle shortcut on the failed session.
@@ -808,10 +1057,24 @@ fn nv_rs_gpu_pm_suspend_begin(
             return error;
         }
         flush_runtime_error(&gpu);
-        #[cfg(all(nv_rs_unified, CONFIG_SUSPEND))]
-        if action == STANDBY && save_for_idle(&gpu) {
-            kernel::pr_info!("GPU in use by CUDA stays powered during suspend-to-idle\n");
-            return 0;
+        #[cfg(nv_rs_unified)]
+        {
+            if crate::ga10x::asleep(gpu.gpu_id()) {
+                // SAFETY: PCI still holds the powered-down device. Keep bus mastering off.
+                if unsafe { nv_rs_pci_save_state_master_disabled(gpu.pci.0) } != 0 {
+                    kernel::pr_warn!("could not save the PCI state of an unpowered GPU\n");
+                }
+                return 0;
+            }
+            if action == STANDBY && stays_on(&gpu) {
+                kernel::pr_info!("GPU stays powered during suspend-to-idle\n");
+                return 0;
+            }
+            if action == STANDBY && save_session(&gpu) {
+                let error = gpu.power_down(false);
+                if error != 0 { resume_saved(&gpu); }
+                return error;
+            }
         }
         if let Err(error) = prepare_system_suspend(&gpu, action) {
             if error != EBUSY { resume_system(&gpu); }
@@ -876,8 +1139,12 @@ fn nv_rs_gpu_pm_suspend_begin(
 
     fn resume_after_sleep(dev: *mut bindings::device, action: u32) -> i32 {
         // SAFETY: PCI retains the device for the entire PM callback.
-        let result = unsafe { BoundGpu::from_device(dev) }
-            .as_ref()
+        let bound = unsafe { BoundGpu::from_device(dev) };
+        #[cfg(nv_rs_unified)]
+        if let Some(gpu) = bound.as_ref().filter(|gpu| crate::ga10x::asleep(gpu.gpu_id())) {
+            return resume_saved(gpu);
+        }
+        let result = bound.as_ref()
             .map_or(0, |gpu| {
                 #[cfg(nv_rs_unified)]
                 {
@@ -915,6 +1182,8 @@ fn nv_rs_gpu_pm_suspend_begin(
         let Some(gpu) = (unsafe { BoundGpu::from_device(dev) }) else {
             return 0;
         };
+        #[cfg(nv_rs_unified)]
+        if crate::ga10x::asleep(gpu.gpu_id()) { return EBUSY; }
         if !unsafe { nv_rs_gpu_owner_trylock_diagnostic_open(gpu.owner.cast()) } { return EBUSY; }
         #[cfg(nv_rs_unified)]
         let parked = unsafe { crate::gpu_owner_native::pm_parked(&*gpu.owner.cast()) };
@@ -993,11 +1262,30 @@ fn nv_rs_gpu_pm_suspend_begin(
         #[cfg(nv_rs_unified)]
         crate::entry_gate::prepare();
         let Some(gpu) = (unsafe { BoundGpu::from_device(dev) }) else { return 1; };
+        #[cfg(nv_rs_unified)]
+        {
+            let keep = crate::gpu_owner_native::params::s2idle_keep_gpu();
+            if keep != 0 && running(&gpu) {
+                if keep == 2 && suspend_target() > 1 && session_alive(&gpu) {
+                    kernel::pr_warn!("s2idle_keep_gpu=2 requires suspend-to-idle, refusing deeper sleep\n");
+                    return EBUSY;
+                }
+                let rc = save_config(&gpu, true);
+                if rc != 0 { return rc; }
+            }
+        }
+        // SAFETY: the device is bound until the prepare callback returns.
         if unsafe { nv_rs_gpu_pm_has_resume_failed(gpu.state.cast()) || nv_rs_gpu_pm_is_suspended(gpu.state.cast()) } { 0 } else { 1 }
     }
 
     pub(super) static PM_OPS: bindings::dev_pm_ops = bindings::dev_pm_ops {
         prepare: Some(prepare),
+        #[cfg(nv_rs_unified)]
+        complete: Some(complete),
+        #[cfg(nv_rs_unified)]
+        suspend_noirq: Some(suspend_noirq),
+        #[cfg(nv_rs_unified)]
+        resume_noirq: Some(resume_noirq),
         suspend: Some(suspend),
         resume: Some(resume),
         freeze: Some(freeze),
@@ -1261,11 +1549,28 @@ pub(crate) extern "C" fn nv_rs_pci_driver_register() -> i32 {
             return rc;
         }
     }
+    #[cfg(all(nv_rs_unified, CONFIG_PM_SLEEP))]
+    // SAFETY: all device registration is complete. On failure unwind in reverse order.
+    unsafe {
+        let rc = power::register();
+        if rc != 0 {
+            crate::retained_native::unregister(&raw mut DRIVER.driver);
+            #[cfg(all(CONFIG_COMMON_CLK, CONFIG_RESET_CONTROLLER, CONFIG_PM))]
+            nv_rs_platform_driver_unregister();
+            bindings::pci_unregister_driver(&raw mut DRIVER);
+            crate::acpi_power_native::exit();
+            nv_rs_gpu_owner_queue_destroy();
+            return rc;
+        }
+    }
     0
 }
 
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_pci_driver_unregister() {
+    #[cfg(all(nv_rs_unified, CONFIG_PM_SLEEP))]
+    // SAFETY: PCI and the PM notifier are registered through this point.
+    unsafe { power::unregister() };
     #[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
     crate::uvm_device_native::workers::stop_backing_reclaim();
     unsafe {

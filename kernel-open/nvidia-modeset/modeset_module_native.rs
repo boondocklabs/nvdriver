@@ -97,6 +97,17 @@ macro_rules! param {
     };
 }
 
+static mut DETACH_PUSHBUF: bool = true;
+param!(
+    DETACH,
+    "detach_pushbuf",
+    DETACH_PUSHBUF,
+    param_ops_bool,
+    0o444,
+    "bool",
+    "Detach GSP display channels from their push buffers before RM teardown"
+);
+
 static mut CA_SST: bool = false;
 static mut CA_MULTI: bool = false;
 static mut CA_RGB8: bool = false;

@@ -238,20 +238,39 @@ scalar!(
 );
 
 #[cfg(nv_rs_unified)]
-static mut S2IDLE_KEEP_GPU: bool = false;
+static mut S2IDLE_KEEP_GPU: i32 = 0;
 #[cfg(nv_rs_unified)]
 parameter!(
-    "s2idle_keep_gpu", 0o644, &raw const bindings::param_ops_bool, (&raw mut S2IDLE_KEEP_GPU).cast(),
-    "Keep a GPU with an active CUDA VA space powered during suspend-to-idle on AC power (default off)", "bool"
+    "s2idle_keep_gpu", 0o644, &raw const bindings::param_ops_int, (&raw mut S2IDLE_KEEP_GPU).cast(),
+    "Keep GPU power during suspend-to-idle (0 off, 1 for CUDA users on AC, 2 always and refuse S3)", "int"
 );
-#[cfg(all(nv_rs_unified, CONFIG_PM, CONFIG_SUSPEND))]
-pub(crate) fn s2idle_keep_gpu() -> bool {
-    // SAFETY: Serialize with writes to the live sysfs parameter.
+#[cfg(nv_rs_unified)]
+static mut SLEEP_SAVE_VRAM: bool = false;
+#[cfg(nv_rs_unified)]
+parameter!(
+    "sleep_save_vram", 0o644, &raw const bindings::param_ops_bool, (&raw mut SLEEP_SAVE_VRAM).cast(),
+    "Save CUDA video memory and GSP state to system memory across suspend (GB20x, 580, experimental, default off)", "bool"
+);
+
+#[cfg(all(nv_rs_unified, CONFIG_PM))]
+pub(crate) fn s2idle_keep_gpu() -> i32 {
+    // SAFETY: the parameter lock serializes sysfs writes.
     unsafe {
         bindings::kernel_param_lock(&raw mut bindings::__this_module);
-        let enabled = ptr::read(&raw const S2IDLE_KEEP_GPU);
+        let keep = ptr::read(&raw const S2IDLE_KEEP_GPU);
         bindings::kernel_param_unlock(&raw mut bindings::__this_module);
-        enabled
+        keep
+    }
+}
+
+#[cfg(all(nv_rs_unified, CONFIG_PM))]
+pub(crate) fn sleep_save_vram() -> bool {
+    // SAFETY: the parameter lock serializes sysfs writes.
+    unsafe {
+        bindings::kernel_param_lock(&raw mut bindings::__this_module);
+        let save = ptr::read(&raw const SLEEP_SAVE_VRAM);
+        bindings::kernel_param_unlock(&raw mut bindings::__this_module);
+        save
     }
 }
 

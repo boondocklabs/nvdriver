@@ -11,6 +11,7 @@ use kernel::{alloc::KBox, bindings as b};
 pub(crate) enum Owner {
     Dma(*mut dma_native::Context),
     Image(*mut Radix3Image),
+    Sleep(*mut crate::sleep_buffer_native::Backing),
 }
 
 // Embedded in the owner so teardown never has to allocate memory.
@@ -134,6 +135,7 @@ unsafe fn dispose(mut p: *mut Link) {
             match (*p).owner.assume_init_read() {
                 Owner::Dma(ctx) => dma_native::release_retained(ctx),
                 Owner::Image(image) => drop(KBox::from_raw(image)),
+                Owner::Sleep(buffer) => drop(KBox::from_raw(buffer)),
             }
             b::put_device(dev);
             b::module_put(&raw mut b::__this_module);

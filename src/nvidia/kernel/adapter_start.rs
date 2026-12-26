@@ -2763,7 +2763,10 @@ fn park_legacy_runtime(
                         if telemetry_active {
                             crate::rmapi_node::gp100_pmu_telemetry_state(pci, telemetry);
                         }
-                        crate::rmapi_node::update_live_telemetry_locked(pci, 0, util, power_mw, None, node_guard);
+                        let gpc = telemetry.filter(|_| telemetry_active).map(|(gpc2, _)| gpc2 / 2);
+                        crate::rmapi_node::update_live_telemetry_locked(
+                            pci, 0, util, power_mw, None, gpc, node_guard,
+                        );
                     } else {
                         // An ioctl holds the node mutex (a CUDA program start holds it for
                         // seconds). The facts wait for the next tick, but hwmon serves a

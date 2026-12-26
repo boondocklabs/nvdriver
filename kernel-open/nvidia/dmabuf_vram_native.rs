@@ -282,6 +282,7 @@ unsafe extern "C" fn release(dmabuf: *mut b::dma_buf) {
     let mut registry = REGISTRY.lock();
     unsafe {
         unlink(&mut registry.live, entry);
+        super::released();
         if (*entry).pins.is_empty() {
             drop(registry);
             drop(KBox::from_raw(entry));
@@ -795,6 +796,7 @@ unsafe fn create(batch: &Batch, raw_export: bool) -> *mut b::dma_buf {
             (*raw).dmabuf = dmabuf;
             (*raw).next = registry.live;
         }
+        super::exported();
         registry.live = raw;
     }
     dmabuf

@@ -2024,10 +2024,16 @@ pub unsafe extern "C" fn nv_rs_file_map_insert_io_scatter(
     })
 }
 
+/// Caller holds the allocation lock for the lookup. The file must keep the
+/// referenced allocation live while the returned address is used.
+pub(crate) unsafe fn file_mapping(owner: u64) -> Option<FileMappingRecord> {
+    let slots = unsafe { &*ptr::addr_of!(FILE_MAP_SLOTS) };
+    FileMappingLedger::get(slots.as_slice(), owner)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_file_map_get(owner: u64, out: *mut FileMappingRecord) -> bool {
-    let slots = unsafe { &*ptr::addr_of!(FILE_MAP_SLOTS) };
-    match FileMappingLedger::get(slots.as_slice(), owner) {
+    match unsafe { file_mapping(owner) } {
         Some(rec) => {
             if !out.is_null() {
                 unsafe { *out = rec };

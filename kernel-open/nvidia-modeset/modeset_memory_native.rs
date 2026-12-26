@@ -137,14 +137,15 @@ pub(super) struct Memory {
 }
 
 impl Memory {
-    fn new(handle_id: u64, size: u64, block_linear: u8, compressible: u8) -> Option<Self> {
+    fn new(handle_id: u64, size: u64, block_linear: u8, _compressible: u8) -> Option<Self> {
         let page_count = u32::try_from(size / PAGE).ok()?;
         Some(Self {
             handle_id,
             size,
             page_count,
             block_linear,
-            compressible,
+            // All three allocators supply uncompressed backing, even when tiled.
+            compressible: 0,
             is_vidmem: 0,
             no_scanout: 0,
             vram_offset: 0,

@@ -926,7 +926,13 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_gem_alloc_nvkms_memory(
             p.compressible,
             p.flags,
         ))?;
-        Ok(gem.create_handle(file, &mut p.handle))
+        let ret = gem.create_handle(file, &mut p.handle);
+        if ret == 0 {
+            // The allocation owns a reference through the reply. Report the
+            // backing actually obtained, not the caller's compression hint.
+            p.compressible = (*gem.0).memory.as_ref().map_or(0, |memory| memory.compressible);
+        }
+        Ok(ret)
     })())
 }
 

@@ -371,9 +371,19 @@ pub(crate) enum HmmLeaf {
     Video { window: PtWindow, pa: u64 },
 }
 
+/// Writers are serialized by the PCI invalidate mutex. Sleep rejects a
+/// snapshot if this sequence is odd or changed across saving and restoring.
+#[cfg(any(nv_rs_unified, test))]
+fn tracked_vid_clear(clears: &Stamp, write: impl FnOnce() -> bool) -> bool {
+    clears.fetch_add(1, StampOrder::SeqCst);
+    let written = write();
+    clears.fetch_add(1, StampOrder::SeqCst);
+    written
+}
+
 #[cfg(nv_rs_unified)]
 impl nv_rs_core::uvm::hmm_migration::Invalidate<(HmmLeaf, HmmPublication)> for crate::ga10x_mem::HostMmu {
-    fn clear(&self, (leaf, _): &(HmmLeaf, HmmPublication)) -> bool {
+    fn clear(&self, (leaf, publication): &(HmmLeaf, HmmPublication)) -> bool {
         match leaf {
             HmmLeaf::System { dev, cpu, dma, coherent, offset } => {
                 // SAFETY: Captured from a live leaf, restricted to one aligned
@@ -385,7 +395,12 @@ impl nv_rs_core::uvm::hmm_migration::Invalidate<(HmmLeaf, HmmPublication)> for c
                 };
                 true
             }
-            HmmLeaf::Video { window, pa } => vid_pt_wr64(window, *pa, 0),
+            // Different intervals can invalidate concurrently. Serialize
+            // the odd/write/even sequence without acquiring RM or UVM.
+            HmmLeaf::Video { window, pa } => self.locked(|| {
+                let clears = crate::ga10x::vid_pte_clears(publication.0.key().gpu);
+                tracked_vid_clear(clears, || vid_pt_wr64(window, *pa, 0))
+            }),
         }
     }
 
@@ -808,8 +823,9 @@ struct SysmemPageTree {
     ga10x_leaf: bool,
     /// Where the tree's video memory tables are; `None`: it has none, or lost them.
     vid: Option<VidArea>,
-    /// The GPU's kernel-side video memory went with tables of this tree in it ([`nv_rs_uvm_vid_area_lost`]): those
-    /// tables are neither written nor freed again, and the tree maps nothing more.
+    /// The GPU ended ([`nv_rs_uvm_vid_area_lost`]), and its kernel-side video memory went: tables of this tree in it
+    /// are neither written nor freed again. The tree maps nothing more, also when all its tables are in system memory:
+    /// the GSP-RM that knew its VA space is gone.
     vid_lost: bool,
     /// Which loss that was, counted in [`VID_LOSSES`] from 1.
     vid_loss: u64,
@@ -9001,11 +9017,13 @@ pub(crate) unsafe fn retire_gpu_page_trees(dev: *mut c_void) {
     }
 }
 
-/// The kernel-side video memory of `gpu_id` goes (GA10x `end`): every tree with tables in it stops writing,
-/// freeing and mapping them, so no later write lands in a page a new allocator handed out, and maps fail. Stock does not
+/// The kernel-side video memory of `gpu_id` goes (GA10x `end`): every tree of the GPU stops writing and freeing its
+/// tables in it, so no later write lands in a page a new allocator handed out, and maps fail. Stock does not
 /// move page tables on suspend because RM keeps video memory (580.178.04 uvm_global.c:272-408); here GSP-RM boots cold
 /// with a new allocator, so the tree takes stock's lost-GPU path: leave the tables in place (uvm_mmu.c:1205-1216) and
-/// fail what comes after.
+/// fail what comes after. A tree with no table there (`uvm_page_table_location=sys`, or no room) goes the same way: if
+/// GSP-RM is then not confirmed stopped, no invalidate for the tree completes any more, and the program's `.mmap` and
+/// its closed ranges, which are for its other GPUs too, would wait for one.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_node_lock` and then `nv_rs_uvm_lock` (`nv_rs_uvm_vid_area_ending`), before the
@@ -9064,13 +9082,9 @@ fn lose_vid_area(trees: &mut [SysmemPageTree], gpu_id: u32) {
         {
             // Even system-memory leaves use this GPU's invalidate registers.
             tree.subscriptions.window_lost();
-            if tree.root_phys != 0 {
-                // SAFETY: video-area teardown holds UVM. A worker for the old
-                // register lease must never publish into a replacement GPU.
-                unsafe { (*ptr::addr_of_mut!(HMM_DEFERRED)).forget_va_space(gpu_id, tree.va_space_key()) };
-            }
         }
-        if tree.vid.is_none() { continue; }
+        // A lost tree can have acquired a new table during a split. Drop
+        // the aperture again, but never retire a recycled root key twice.
         tree.vid = None;
         if tree.vid_lost { continue; }
         // Retire this identity before a replacement tree can reuse its root.
@@ -9082,7 +9096,7 @@ fn lose_vid_area(trees: &mut [SysmemPageTree], gpu_id: u32) {
         #[cfg(not(nv_rs_edu_guest))]
         crate::ga10x_gsp::note(
             ptr::null_mut(),
-            b"UVM page tables lost with the GPU's video memory (gpu, root)\0",
+            b"UVM page tables lost with the GPU (gpu, root)\0",
             u64::from(gpu_id),
             tree.root_phys,
             0,
@@ -10411,6 +10425,8 @@ mod tests {
         assert_eq!(state(&key), None, "the completion must find no entry to write for");
         // a newer tree with the same root key has a page resolving
         resolving(key);
+        unsafe { with_rmapi_lock(|| lose_vid_area(slice::from_mut(&mut tree), GPU)) };
+        assert_eq!(state(&key), Some(State::Resolving), "repeated loss must leave the newer tree's page alone");
         unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
         assert_eq!(state(&key), Some(State::Resolving), "the lost tree's destroy must not drop the newer tree's page");
         // SAFETY: test only, as above.
@@ -10434,6 +10450,20 @@ mod tests {
             finish_hmm_fault(retry, Some(false));
             assert_eq!((*queue).state(&key), Some(nv_rs_core::uvm::hmm_faults::State::Failed));
             (*queue).forget_va_space(key.gpu, key.va_space);
+        }
+    }
+
+    #[test]
+    fn video_pte_clear_brackets_the_store_even_on_failure() {
+        let clears = Stamp::new(0);
+        for result in [true, false] {
+            let before = clears.load(StampOrder::SeqCst);
+            let written = tracked_vid_clear(&clears, || {
+                assert_eq!(clears.load(StampOrder::SeqCst), before + 1);
+                result
+            });
+            assert_eq!(written, result);
+            assert_eq!(clears.load(StampOrder::SeqCst), before + 2);
         }
     }
 
@@ -10927,28 +10957,41 @@ mod tests {
         }
         fake_vid_mem::with(|fake| assert_eq!(fake.frees, [fake_vid_mem::BASE]));
         assert!(tree.vid.is_none());
-        unsafe { with_rmapi_lock(|| lose_vid_area(slice::from_mut(&mut tree), GPU)) };
-        assert!(!tree.vid_lost);
         assert!(tree.map_page_4k(0x2_0000_0000, 0x1234_5000, false, Protection::ReadWriteAtomic, false));
         unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
     }
 
+    /// Also a tree with every table in system memory (no room for one in video memory).
     #[test]
     fn a_tree_that_lost_its_video_memory_is_left_out_of_owner_wide_mappings() {
         const GPU: u32 = 7;
-        let mut pools = SemaphorePoolTable::new();
-        let mut trees = {
-            let _vid = fake_vid_mem::install(GPU, 1, 8);
-            [tree_with_root(GPU), tree_with_root(GPU + 1)]
-        };
-        unsafe { with_rmapi_lock(|| lose_vid_area(&mut trees, GPU)) };
-        assert!(trees[0].vid_lost && !trees[1].vid_lost);
-        assert!(!takes_owner_mappings(&trees[0], 1));
-        assert!(takes_owner_mappings(&trees[1], 1));
-        // A request for the lost tree itself still fails.
-        assert!(!trees[0].map_page_4k(0x2_0000_0000, 0x1234_5000, false, Protection::ReadWriteAtomic, false));
-        for tree in &mut trees {
-            unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+        for tables in [8, 0] {
+            let mut pools = SemaphorePoolTable::new();
+            let mut trees = {
+                let _vid = fake_vid_mem::install(GPU, 1, tables);
+                [tree_with_root(GPU), tree_with_root(GPU + 1)]
+            };
+            let area = trees[0].vid;
+            assert_eq!(area.is_some(), tables != 0);
+            // SAFETY: single-threaded test, which stands in for the holder of both locks.
+            unsafe { with_rmapi_lock(|| lose_vid_area(&mut trees, GPU)) };
+            assert!(trees[0].vid_lost && !trees[1].vid_lost);
+            assert!(!takes_owner_mappings(&trees[0], 1));
+            assert!(takes_owner_mappings(&trees[1], 1));
+            // A request for the lost tree itself still fails.
+            assert!(!trees[0].map_page_4k(0x2_0000_0000, 0x1234_5000, false, Protection::ReadWriteAtomic, false));
+            // The GPU ends once more: a range made in between was never mapped in the lost tree, and a table that the
+            // tree got in between is lost too.
+            let between = ManagedRange { owner: 1, vid_losses: vid_losses(), ..ManagedRange::empty() };
+            trees[0].vid = area;
+            // SAFETY: as above.
+            unsafe { with_rmapi_lock(|| lose_vid_area(&mut trees, GPU)) };
+            assert!(!between.matches_tree(&trees[0]) && between.matches_tree(&trees[1]));
+            assert!(trees[0].vid.is_none());
+            for tree in &mut trees {
+                // SAFETY: as above.
+                unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+            }
         }
     }
 
@@ -12269,11 +12312,21 @@ mod tests {
     /// and one made since is freed at once.
     #[test]
     fn a_tree_that_lost_its_tables_does_not_refuse_its_files_ioctls() {
+        a_lost_tree_refuses_nothing(16);
+    }
+
+    /// The same for a tree with every table in system memory.
+    #[test]
+    fn a_tree_in_system_memory_whose_gpu_ended_does_not_refuse_its_files_ioctls() {
+        a_lost_tree_refuses_nothing(0);
+    }
+
+    fn a_lost_tree_refuses_nothing(video_tables: usize) {
         const LOST_GPU: u32 = 7;
         const GPU: u32 = 9;
         let ok = ((0, status::OK.0), false);
         let _guard = RealFlushGuard;
-        let _vid = fake_vid_mem::install(LOST_GPU, 1, 16);
+        let _vid = fake_vid_mem::install(LOST_GPU, 1, video_tables);
         let file = alloc_uvm_file();
         let owner = file.0 as usize;
         assert_eq!(

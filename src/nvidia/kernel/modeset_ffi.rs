@@ -1998,7 +1998,7 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_bind_ctxdma(
 /// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_modeset_gsp_detach_pushbuf(
+pub unsafe fn nv_rs_modeset_gsp_detach_pushbuf(
     gpu_id: u32,
     h_client: u32,
     h_class: u32,

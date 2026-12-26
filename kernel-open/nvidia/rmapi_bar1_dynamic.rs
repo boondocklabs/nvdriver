@@ -194,7 +194,7 @@ pub(super) unsafe fn register(
         return Err(IN_USE);
     }
     let next = registry.next_pgoff.checked_add(bytes / PAGE_SIZE)
-        .filter(|pgoff| *pgoff <= (i64::MAX as u64) >> PAGE_SHIFT)
+        .filter(|pgoff| *pgoff <= super::rmapi_sleep_io::FIRST_PAGE)
         .ok_or(NO_MEMORY)?;
     #[cfg(target_arch = "x86_64")]
     entry.register_wc();
@@ -267,6 +267,33 @@ fn revoke_locked(mut matches: impl FnMut(&Mapping) -> bool) {
             break;
         }
     }
+}
+
+/// Zap CPU PTEs without revoking the mapping. A resumed VMA retains the
+/// same cookie. REVOKE protects non-revoked entries across the unlocked zap.
+pub(super) fn pause(minor: u32, generation: u32) {
+    let _revoke = REVOKE.lock();
+    let mut registry = MAPPINGS.lock();
+    let mut entry = registry.head;
+    // SAFETY: release and revocation need REVOKE. close can unlink only a
+    // revoked entry, so read the next link only after taking MAPPINGS again.
+    unsafe {
+        while !entry.is_null() {
+            if !(*entry).revoked && (*entry).minor == minor && (*entry).generation == generation {
+                let file = b::get_file_active(&raw mut (*entry).file);
+                if !file.is_null() {
+                    let offset = ((*entry).pgoff << PAGE_SHIFT) as i64;
+                    let bytes = (*entry).bytes as i64;
+                    drop(registry);
+                    b::unmap_mapping_range((*file).f_mapping, offset, bytes, 1);
+                    b::fput(file);
+                    registry = MAPPINGS.lock();
+                }
+            }
+            entry = (*entry).next;
+        }
+    }
+    drop(registry);
 }
 
 pub(crate) fn revoke_cookie(gpu: u32, cookie: u64) {
@@ -352,6 +379,9 @@ unsafe extern "C" fn fault(fault: *mut b::vm_fault) -> b::vm_fault_t {
         let entry = &*(*input.vma).vm_private_data.cast::<Mapping>();
         if entry.revoked || !admitted(entry.minor, entry.generation) {
             return SIGBUS;
+        }
+        if let Some(result) = super::rmapi_sleep_io::state(entry.minor, entry.generation).fault() {
+            return result;
         }
         let Some(offset) = (input.pgoff as u64).checked_sub(entry.pgoff)
             .and_then(|page| page.checked_mul(PAGE_SIZE)).filter(|&offset| offset < entry.bytes)

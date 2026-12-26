@@ -43,7 +43,7 @@ struct Caps { display_present:u32, core_channel_class:u32, window_channel_class:
 #[derive(Default)]
 struct Display {
     gpu_id:u32, h_client:u32, caps:Caps, core_pb:Dma, core_notifier:Dma, win_pb:[Dma;4],
-    cursor_ready:[bool;4], win_ready:[bool;4], hw_channels_ready:bool,
+    cursor_ready:[bool;4], win_ready:[bool;4], hw_channels_ready:bool, core_ready:bool,
     bar:*mut c_void, win_put:UnsafeCell<[u32;4]>, crc_notifiers:[Dma;4], fail:u32,
 }
 fn alloc_dma_context(_:u32,_:u32,_:u32,_:u32,_:u32,_:u64,_:&mut Dma)->bool { true }
@@ -68,11 +68,12 @@ fn main() {
         d.caps = Caps { display_present:1, core_channel_class:0xc57d,
                         window_channel_class:1, cursor_channel_class:1 };
         assert_eq!(d.setup_channels(4).is_ok(), missing == 4);
+        assert!(d.core_ready);
         assert_eq!(d.hw_channels_ready, missing == 4);
         assert_eq!(d.win_ready, std::array::from_fn(|i| i < missing as usize));
     }
     let mut soft = Display::default();
     assert!(soft.setup_channels(4).is_ok());
-    assert!(!soft.hw_channels_ready);
+    assert!(!soft.core_ready && !soft.hw_channels_ready);
 }
 """)

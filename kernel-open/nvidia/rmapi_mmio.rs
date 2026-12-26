@@ -240,6 +240,16 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_map_video(
     })())
 }
 
+/// The allocation contains a complete, immutable header and segment array.
+/// Both the file-backed mapping and the dynamic registry own this same layout.
+pub(super) unsafe fn scatter_physical(header: *mut ScatterHeader, offset: u64) -> Option<u64> {
+    // SAFETY: the caller keeps the header and its contiguous segments alive.
+    let segments = unsafe { slice::from_raw_parts(header.add(1).cast::<Segment>(), (*header).count as usize) };
+    let segment = segments.get(segments.partition_point(|segment| segment.end <= offset))?;
+    let start = segment.end.checked_sub(segment.io_bytes)?;
+    segment.io_phys.checked_add(offset.checked_sub(start)?)
+}
+
 pub(super) struct Scatter(*mut ScatterHeader);
 
 impl Scatter {
@@ -262,9 +272,8 @@ impl Scatter {
     }
 
     pub(super) fn physical_at(&self, offset: u64) -> Option<u64> {
-        let segments = self.segments();
-        let segment = segments.get(segments.partition_point(|segment| segment.end <= offset))?;
-        segment.io_phys.checked_add(offset.checked_sub(segment.end - segment.io_bytes)?)
+        // SAFETY: Scatter owns the initialized segment array.
+        unsafe { scatter_physical(self.0, offset) }
     }
 
     fn write(&mut self, index: usize, segment: Segment) {
@@ -335,7 +344,7 @@ fn build_bar1_scatter(file: &MappingFile, bar1_base: u64, extents: &[Extent]) ->
 pub(crate) fn map_dynamic_video(
     gpu_id: u32, extents: &[Extent], read_only: bool, cookie: u64, descriptor: i32,
 ) -> Result<u64, u32> {
-    use super::{rmapi_file::FileMapping, rmapi_system_view::AllocLock, rmapi_userd::UserdLock};
+    use super::{rmapi_system_view::AllocLock, rmapi_userd::UserdLock};
 
     if cookie == 0 || !(1..=65536).contains(&extents.len()) {
         return Err(INVALID_ARGUMENT);
@@ -347,8 +356,8 @@ pub(crate) fn map_dynamic_video(
     }
     {
         let _alloc = AllocLock::lock();
-        let mut existing = mem::MaybeUninit::<FileMapping>::uninit();
-        if unsafe { crate::rmapi_node::memory_os::nv_rs_file_map_get(file.owner(), existing.as_mut_ptr().cast()) } {
+        // SAFETY: the allocation lock protects the mapping ledger.
+        if unsafe { crate::rmapi_node::memory_os::file_mapping(file.owner()) }.is_some() {
             return Err(STATE_IN_USE);
         }
     }
