@@ -1164,6 +1164,14 @@ impl OsMemory for KernelOs {
             error => Err(NvStatus(error)),
         }
     }
+    #[cfg(nv_rs_unified)]
+    fn page_structs(&mut self, pages: OsToken, out: u64, max: u32) -> Result<u32, NvStatus> {
+        let destination = core::ptr::NonNull::new(out as *mut _);
+        // SAFETY: the kernel-only control supplies space for max page pointers.
+        // The count query has no destination. The node lock pins the backing.
+        unsafe { crate::rmapi_ioctl_native::rmapi_system_view::surface_pages(pages, destination, max) }
+            .map_err(NvStatus)
+    }
     fn post_os_event_file(&mut self, file: u64) {
         if file != 0 {
             // SAFETY: caller holds `nv_rs_rmapi_lock` so `file` remains valid.

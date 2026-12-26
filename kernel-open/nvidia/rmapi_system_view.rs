@@ -137,6 +137,34 @@ pub(super) fn physical(page: *mut b::page) -> u64 {
     super::page_layout::physical(page) as u64
 }
 
+/// Copies borrowed page pointers while the allocation is locked.
+///
+/// # Safety
+/// A destination must be writable for max entries. The caller keeps the
+/// allocation alive while using any returned pointers.
+pub(crate) unsafe fn surface_pages(
+    token: u64,
+    destination: Option<core::ptr::NonNull<*mut b::page>>,
+    max: u32,
+) -> Result<u32, u32> {
+    const INVALID_STATE: u32 = 0x40;
+    let lock = AllocLock::lock();
+    let allocation = lock.find(token).map_err(|_| INVALID_STATE)?;
+    unsafe {
+        // An external DMA mapping has device addresses, not struct pages.
+        if !(*allocation).external.is_null() {
+            return Err(INVALID_STATE);
+        }
+        let count = (*allocation).count.min(u64::from(max)) as u32;
+        if let Some(out) = destination {
+            for index in 0..count {
+                out.as_ptr().add(index as usize).write(page_at(allocation, u64::from(index)));
+            }
+        }
+        Ok(count)
+    }
+}
+
 pub(super) unsafe fn page_at(allocation: *mut Allocation, index: u64) -> *mut b::page {
     unsafe { (&raw const (*allocation).pages).cast::<*mut b::page>().add(index as usize).read() }
 }

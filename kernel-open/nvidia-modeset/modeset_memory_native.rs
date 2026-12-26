@@ -148,7 +148,9 @@ struct RmAlloc {
     flags: u32,
     padding: [u32; 3],
     attributes: u32,
-    before_size: [u32; 9],
+    attributes2: u32,
+    pte_kind: u32,
+    before_size: [u32; 7],
     size: u64,
     alignment: u64,
     offset: u64,
@@ -157,6 +159,8 @@ struct RmAlloc {
 
 const _: () = {
     assert!(size_of::<RmAlloc>() == 128);
+    assert!(core::mem::offset_of!(RmAlloc, attributes2) == 0x1c);
+    assert!(core::mem::offset_of!(RmAlloc, pte_kind) == 0x20);
     assert!(core::mem::offset_of!(RmAlloc, size) == 0x40);
     assert!(core::mem::offset_of!(RmAlloc, offset) == 0x50);
     assert!(size_of::<Vram>() == 40);
@@ -453,16 +457,17 @@ fn alloc_rm(
     let mut packet = RmAlloc {
         owner: 0x4b4d_5300,
         reserved: 0,
-        flags: 0x8000,
+        flags: 0,
         padding: [0; 3],
-        attributes: (2 << 27) | (2 << 23),
-        before_size: [0; 9],
+        attributes: 2 << 27, // Contiguous video memory, automatic page size.
+        attributes2: 2 << 2, // GPU_CACHEABLE_NO
+        pte_kind: kind,
+        before_size: [0; 7],
         size,
         alignment: 65536,
         offset: 0,
         tail: [0; 40],
     };
-    packet.before_size[1] = kind; // NV_MEMORY_ALLOCATION_PARAMS::pteKind at 0x20.
     let client = display.h_client;
     if unsafe {
         kms_rm_alloc_sized(
