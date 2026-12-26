@@ -15,7 +15,7 @@ use std::{
 const RTLD_NEXT: *mut c_void = ptr::without_provenance_mut(usize::MAX);
 const ENOSYS: c_int = 38;
 const TOP_LIMIT: usize = 1024;
-const PARAM_LIMIT: usize = 1 << 16;
+const PARAM_LIMIT: usize = 16 << 20;
 const CAPTURE_GRANULE: usize = 4096;
 
 type RealIoctl = unsafe extern "C" fn(c_int, c_ulong, ...) -> c_int;
@@ -60,7 +60,7 @@ fn output() -> Option<&'static Mutex<Capture>> {
                 .open(path)
                 .ok()?;
             Some(Mutex::new(Capture {
-                file: BufWriter::with_capacity(PARAM_LIMIT, file),
+                file: BufWriter::with_capacity(64 << 10, file),
                 sequence: 0,
             }))
         })
@@ -112,14 +112,38 @@ fn snapshot(address: usize, dest: &mut [u8]) -> usize {
     done
 }
 
-fn nested_snapshot(address: usize, bytes: usize) -> Vec<u8> {
-    let mut data = Vec::new();
-    if data.try_reserve_exact(bytes).is_ok() {
-        data.resize(bytes, 0);
-        let read = snapshot(address, &mut data);
-        data.truncate(read);
+struct Parameters {
+    address: usize,
+    requested: u64,
+    before: Vec<u8>,
+    after: Vec<u8>,
+}
+
+impl Parameters {
+    fn capture(address: usize, requested: u64) -> Self {
+        let size = requested.min(PARAM_LIMIT as u64) as usize;
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        // Reserve both snapshots before forwarding the ioctl. Allocation
+        // failure records an empty pair without changing the call's errno.
+        if before.try_reserve_exact(size).is_ok() && after.try_reserve_exact(size).is_ok() {
+            before.resize(size, 0);
+            after.resize(size, 0);
+            let read = snapshot(address, &mut before);
+            before.truncate(read);
+        }
+        Self {
+            address,
+            requested,
+            before,
+            after,
+        }
     }
-    data
+
+    fn finish(&mut self) {
+        let read = snapshot(self.address, &mut self.after);
+        self.after.truncate(read);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -197,7 +221,7 @@ impl Request {
         }
     }
 
-    fn nested(&self, args: &[u8]) -> Option<(usize, usize)> {
+    fn nested(&self, args: &[u8]) -> Option<(usize, u64)> {
         let u32_at = |offset: usize| -> u64 {
             u32::from_le_bytes(
                 args[offset..offset + 4]
@@ -226,8 +250,7 @@ impl Request {
             (b'F', 0x2b, 0) if matches!(u32_at(12), 0x05 | 0x79) => 24,
             _ => bytes,
         };
-        (address != 0 && bytes != 0)
-            .then_some((address as usize, bytes.min(PARAM_LIMIT as u64) as usize))
+        (address != 0 && bytes != 0).then_some((address as usize, bytes))
     }
 }
 
@@ -262,7 +285,7 @@ fn record(
     (rc, errno, status): (c_int, c_int, Option<u32>),
     duration: std::time::Duration,
     (before, after): (&[u8], &[u8]),
-    nested: Option<(&[u8], &[u8])>,
+    nested: Option<&Parameters>,
 ) -> io::Result<()> {
     let mut output = output.lock().unwrap_or_else(|error| error.into_inner());
     let sequence = output.sequence;
@@ -271,7 +294,10 @@ fn record(
     let file = &mut output.file;
     let tid = unsafe { gettid() };
     let dur_ns = duration.as_nanos();
-    write!(file, r#"{{"seq":{sequence},"tid":{tid},"dur_ns":{dur_ns},"dev":""#)?;
+    write!(
+        file,
+        r#"{{"seq":{sequence},"tid":{tid},"dur_ns":{dur_ns},"dev":""#
+    )?;
     write_path(file, dev)?;
     write!(
         file,
@@ -281,13 +307,22 @@ fn record(
     write_hex(file, before)?;
     file.write_all(br#"","out":""#)?;
     write_hex(file, after)?;
-    if let Some((pin, pout)) = nested {
-        file.write_all(br#"","pin":""#)?;
-        write_hex(file, pin)?;
-        file.write_all(br#"","pout":""#)?;
-        write_hex(file, pout)?;
-    }
     file.write_all(b"\"")?;
+    if let Some(params) = nested {
+        file.write_all(br#","pin":""#)?;
+        write_hex(file, &params.before)?;
+        file.write_all(br#"","pout":""#)?;
+        write_hex(file, &params.after)?;
+        file.write_all(b"\"")?;
+        let requested = params.requested;
+        let (input, output) = (params.before.len(), params.after.len());
+        if input as u64 != requested || output as u64 != requested {
+            write!(
+                file,
+                r#","param_truncated":true,"param_size":{requested},"param_kept_in":{input},"param_kept_out":{output}"#
+            )?;
+        }
+    }
     if let Some(status) = status {
         write!(file, r#","rm_status":{status}"#)?;
     }
@@ -326,8 +361,9 @@ pub unsafe extern "C" fn ioctl(fd: c_int, code: c_ulong, mut args: ...) -> c_int
     let mut before = [0; TOP_LIMIT];
     let mut after = [0; TOP_LIMIT];
     let before_len = snapshot(address.addr(), &mut before[..cap]);
-    let nested = request.nested(&before[..before_len]);
-    let nested_before = nested.map(|(address, bytes)| nested_snapshot(address, bytes));
+    let mut nested = request
+        .nested(&before[..before_len])
+        .map(|(address, bytes)| Parameters::capture(address, bytes));
 
     let start = std::time::Instant::now();
     unsafe { errno.write(incoming_errno) };
@@ -336,7 +372,9 @@ pub unsafe extern "C" fn ioctl(fd: c_int, code: c_ulong, mut args: ...) -> c_int
     let duration = start.elapsed();
 
     let after_len = snapshot(address.addr(), &mut after[..cap]);
-    let nested_after = nested.map(|(address, bytes)| nested_snapshot(address, bytes));
+    if let Some(params) = &mut nested {
+        params.finish();
+    }
     let _ = record(
         output,
         &dev,
@@ -348,7 +386,7 @@ pub unsafe extern "C" fn ioctl(fd: c_int, code: c_ulong, mut args: ...) -> c_int
         ),
         duration,
         (&before[..before_len], &after[..after_len]),
-        nested_before.as_deref().zip(nested_after.as_deref()),
+        nested.as_ref(),
     );
     unsafe { errno.write(returned_errno) };
     rc
