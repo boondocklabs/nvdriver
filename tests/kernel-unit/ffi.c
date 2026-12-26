@@ -77,12 +77,22 @@ void nv_rs_gpu_registry_unlock(size_t flags)
         abort();
 }
 
-u64 nv_rs_clock_monotonic_ns(void)
+/* The waits of the code under test do not sleep; the clock counts them as if they had. */
+static u64 fixture_waited_ns;
+void fixture_clock_advance(u64 ns) { fixture_waited_ns += ns; }
+static u64 fixture_host_ns(void)
 {
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now))
         abort();
     return (u64)now.tv_sec * 1000000000 + (u64)now.tv_nsec;
+}
+/* For a test that measures its waits: while host time is stopped, a pause of the host does not count. */
+static u64 fixture_host_stopped_at;
+void fixture_clock_stop_host_time(bool stop) { fixture_host_stopped_at = stop ? fixture_host_ns() : 0; }
+u64 nv_rs_clock_monotonic_ns(void)
+{
+    return (fixture_host_stopped_at ? fixture_host_stopped_at : fixture_host_ns()) + fixture_waited_ns;
 }
 /* Host stand-in for clock_adapter.c: one 4 ms tick (HZ=250), the same order as a kernel jiffy. */
 u64 nv_rs_clock_tick_resolution_ns(void) { return 4000000; }
@@ -315,12 +325,6 @@ int nv_rs_rmapi_engine_events(u32, u32) { return 0; }
 void nv_rs_rmapi_engine_events_later(void) {}
 bool nv_rs_rmapi_lock_is_contended(void) { return false; }
 void nv_rs_rusd_schedule(u32 ms) { (void)ms; }
-int nv_rs_rom_acpi_read(void *pci, u32 offset, u32 bytes, void *dst, u32 *status)
-{
-    (void)pci; (void)offset; (void)bytes; (void)dst;
-    if (status) *status = 0xffff;
-    return -1;
-}
 void nv_rs_hwmon_set_limits(u32 gpu_id, u32 power_cap_mw, u32 temp_max_c, u32 temp_crit_c)
 {
     (void)gpu_id; (void)power_cap_mw; (void)temp_max_c; (void)temp_crit_c;

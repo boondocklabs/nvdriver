@@ -2,6 +2,7 @@
 use crate::{gpu::GpuLease, rom::OwnedCandidate, rom_cache::LinuxRomStorage};
 use core::ffi::c_void;
 use nv_rs_abi::NvStatus;
+#[cfg(not(nv_rs_unified))]
 unsafe extern "C" {
     fn nv_rs_rom_acpi_read(
         pci: *mut c_void,
@@ -11,27 +12,53 @@ unsafe extern "C" {
         status: *mut u32,
     ) -> i32;
 }
+
+/// Outcome of a single ACPI `_ROM` chunk read via [`read_acpi_rom_chunk`].
+#[allow(dead_code)] // unused in `tests/rom-fw-mock` which includes `rom_acquire.rs` directly
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AcpiRomReadError {
+    /// Transport or PCI device error (`rc != 0`, e.g. `-ENODEV` on removal).
+    Transport(i32),
+    /// ACPI `_ROM` returned a non-zero `NvStatus` (`0xffff` `NV_ERR_GENERIC` for
+    /// short reads / `_ROM` evaluation failures / malformed output per stock
+    /// `_nv049576rm`, `0x1f` missing handle / invalid argument, `0x3d` invalid
+    /// pointer, `0x56` unsupported or atomic context).
+    Status(u32),
+}
+
+/// Read one firmware chunk without losing the distinction between PCI and firmware errors.
+///
 /// # Safety
-/// The caller must hold a live PCI lease for the duration of the ROM read.
-pub(crate) unsafe fn read_page(
+/// `pci` must be a valid `nv_rs_pci` token owned by the caller (or null, which
+/// `nv_rs_rom_acpi_read` rejects with `-ENODEV`).
+#[allow(dead_code)] // unused in `tests/rom-fw-mock` which includes `rom_acquire.rs` directly
+pub(crate) unsafe fn read_acpi_rom_chunk(
     pci: *mut c_void,
     offset: u32,
-    destination: &mut [u8],
-) -> Result<NvStatus, NvStatus> {
-    let mut status = 0xffff;
-    let error = unsafe {
-        nv_rs_rom_acpi_read(
-            pci,
-            offset,
-            destination.len().try_into().map_err(|_| NvStatus(0x1f))?,
-            destination.as_mut_ptr().cast(),
-            &mut status,
-        )
-    };
-    if error != 0 {
-        return Err(NvStatus(0xffff));
+    dst: &mut [u8],
+) -> Result<(), AcpiRomReadError> {
+    let len = u32::try_from(dst.len()).map_err(|_| AcpiRomReadError::Transport(-22))?;
+    if len > 4096 {
+        return Err(AcpiRomReadError::Status(0x1f));
     }
-    Ok(NvStatus(status))
+    #[cfg(nv_rs_unified)]
+    let status = unsafe { crate::rom_acpi_native::read_chunk(pci, offset, dst) }
+        .map_err(AcpiRomReadError::Transport)?;
+    #[cfg(all(test, feature = "host"))]
+    let status = acpi_chunk_tests::read(pci, offset, dst)?;
+    #[cfg(not(any(nv_rs_unified, all(test, feature = "host"))))]
+    let status = {
+        let mut status = 0xffffu32;
+        let rc = unsafe { nv_rs_rom_acpi_read(pci, offset, len, dst.as_mut_ptr().cast(), &mut status) };
+        if rc != 0 {
+            return Err(AcpiRomReadError::Transport(rc));
+        }
+        status
+    };
+    if status != 0 {
+        return Err(AcpiRomReadError::Status(status));
+    }
+    Ok(())
 }
 struct Acpi<'a> {
     gpu: &'a GpuLease,
@@ -40,7 +67,11 @@ struct Acpi<'a> {
 impl nv_rs_core::gpu::rom_acpi::Read for Acpi<'_> {
     fn read(&mut self, offset: u32, destination: &mut [u8]) -> Result<NvStatus, NvStatus> {
         self.gpu.identity().map_err(|_| NvStatus(0xffff))?;
-        unsafe { read_page(self.pci, offset, destination) }
+        match unsafe { read_acpi_rom_chunk(self.pci, offset, destination) } {
+            Ok(()) => Ok(NvStatus(0)),
+            Err(AcpiRomReadError::Status(value)) => Ok(NvStatus(value)),
+            Err(AcpiRomReadError::Transport(_)) => Err(NvStatus(0xffff)),
+        }
     }
 }
 use nv_rs_core::gpu::{
@@ -273,3 +304,134 @@ unsafe impl OwnedCandidate for Candidate {
 
 // Retained source storage/GPU ownership must not be discarded to shrink errors.
 const _: () = assert!(core::mem::size_of::<Failure>() <= 256);
+
+#[cfg(all(test, feature = "host"))]
+pub(crate) mod acpi_chunk_tests {
+    use super::{read_acpi_rom_chunk, AcpiRomReadError};
+    use core::ffi::c_void;
+    use core::marker::PhantomData;
+
+    #[derive(Default)]
+    struct Fixture {
+        rc: i32,
+        status: u32,
+        fill: u8,
+        image: Option<std::boxed::Box<[u8]>>,
+        stats: (u32, u32, u32, *mut c_void),
+    }
+
+    std::thread_local! {
+        static ROM: std::cell::RefCell<Fixture> = std::cell::RefCell::new(Fixture {
+            status: 0x56,
+            ..Fixture::default()
+        });
+    }
+
+    pub(super) fn read(pci: *mut c_void, offset: u32, dst: &mut [u8]) -> Result<u32, AcpiRomReadError> {
+        ROM.with_borrow_mut(|rom| {
+            rom.stats = (rom.stats.0 + 1, offset, dst.len() as u32, pci);
+            if rom.rc != 0 {
+                return Err(AcpiRomReadError::Transport(rom.rc));
+            }
+            if rom.status != 0 {
+                return Ok(rom.status);
+            }
+            if let Some(image) = &rom.image {
+                let Some(bytes) = image.get(offset as usize..).and_then(|tail| tail.get(..dst.len())) else {
+                    return Ok(0xffff);
+                };
+                dst.copy_from_slice(bytes);
+            } else {
+                for (i, byte) in dst.iter_mut().enumerate() {
+                    *byte = rom.fill.wrapping_add(i as u8);
+                }
+            }
+            Ok(0)
+        })
+    }
+
+    fn configure(rc: i32, status: u32, fill: u8) {
+        ROM.set(Fixture { rc, status, fill, ..Fixture::default() });
+    }
+
+    fn stats() -> (u32, u32, u32, *mut c_void) {
+        ROM.with_borrow(|rom| rom.stats)
+    }
+
+    pub(crate) struct AcpiImageGuard(PhantomData<*const ()>);
+
+    impl AcpiImageGuard {
+        pub(crate) fn install(image: &[u8]) -> Self {
+            ROM.set(Fixture { image: Some(image.into()), ..Fixture::default() });
+            Self(PhantomData)
+        }
+    }
+
+    impl Drop for AcpiImageGuard {
+        fn drop(&mut self) {
+            configure(0, 0x56, 0);
+        }
+    }
+
+    #[test]
+    fn read_acpi_rom_chunk_succeeds_and_forwards_parameters() {
+        let _guard = AcpiImageGuard(PhantomData);
+        let fake_pci = 0x1234usize as *mut c_void;
+        configure(0, 0, 0x40);
+
+        let mut small = [0u8; 16];
+        // SAFETY: host test fixture treats `fake_pci` as an opaque token; `small` is writable.
+        let res = unsafe { read_acpi_rom_chunk(fake_pci, 0x1000, &mut small) };
+        assert_eq!(res, Ok(()));
+        assert_eq!(stats(), (1, 0x1000, 16, fake_pci));
+        for (i, b) in small.iter().enumerate() {
+            assert_eq!(*b, 0x40u8.wrapping_add(i as u8));
+        }
+
+        // Exact 4096-byte boundary must be admitted and copied cleanly.
+        configure(0, 0, 0xa5);
+        let mut full = [0u8; 4096];
+        // SAFETY: `full` is a writable 4096-byte buffer; host fixture never dereferences `fake_pci`.
+        let res_full = unsafe { read_acpi_rom_chunk(fake_pci, 0x2000, &mut full) };
+        assert_eq!(res_full, Ok(()));
+        assert_eq!(stats(), (1, 0x2000, 4096, fake_pci));
+        assert_eq!(full[0], 0xa5);
+        assert_eq!(full[4095], 0xa5u8.wrapping_add(255));
+    }
+
+    #[test]
+    fn read_acpi_rom_chunk_classifies_transport_failures_and_firmware_statuses() {
+        let _guard = AcpiImageGuard(PhantomData);
+        let mut buf = [0u8; 64];
+
+        // Transport errors (`rc != 0`) take precedence even when firmware status is 0 or nonzero.
+        for (rc, status) in [(-19i32, 0u32), (-5, 0xffff), (-22, 0x56)] {
+            configure(rc, status, 0);
+            // SAFETY: `buf` is writable; host fixture returns `rc` without dereferencing null.
+            let err = unsafe { read_acpi_rom_chunk(core::ptr::null_mut(), 0, &mut buf) };
+            assert_eq!(err, Err(AcpiRomReadError::Transport(rc)));
+            assert_eq!(stats().0, 1);
+        }
+
+        // Zero transport return with nonzero `NvStatus` maps to `AcpiRomReadError::Status`.
+        for status in [0xffffu32, 0x1f, 0x3d, 0x56] {
+            configure(0, status, 0);
+            // SAFETY: `buf` is writable; host fixture writes `status` and returns 0.
+            let err = unsafe { read_acpi_rom_chunk(core::ptr::null_mut(), 0x200, &mut buf) };
+            assert_eq!(err, Err(AcpiRomReadError::Status(status)));
+            assert_eq!(stats().0, 1);
+        }
+    }
+
+    #[test]
+    fn read_acpi_rom_chunk_rejects_oversized_requests_before_read() {
+        let _guard = AcpiImageGuard(PhantomData);
+        configure(0, 0, 0x11);
+
+        let mut oversized = [0u8; 4097];
+        // SAFETY: `oversized` is writable; wrapper rejects `> 4096` before invoking C FFI.
+        let err = unsafe { read_acpi_rom_chunk(core::ptr::null_mut(), 0, &mut oversized) };
+        assert_eq!(err, Err(AcpiRomReadError::Status(0x1f)));
+        assert_eq!(stats().0, 0, "oversized request must not reach the reader");
+    }
+}

@@ -52,29 +52,43 @@ pub unsafe extern "C" fn nv_rs_rom_acpi_read(
         unsafe { nv_status.write(0x1f) };
         return 0;
     }
-    // SAFETY: The caller holds the PCI operation guard.
+    // SAFETY: The caller supplies a writable output buffer of the checked length.
+    let dst = unsafe { core::slice::from_raw_parts_mut(destination.cast::<u8>(), bytes as usize) };
+    match unsafe { read_chunk(pci, offset, dst) } {
+        Ok(status) => {
+            unsafe { nv_status.write(status) };
+            0
+        }
+        Err(error) => error,
+    }
+}
+
+/// The caller holds a live PCI operation guard through the read.
+pub(crate) unsafe fn read_chunk(
+    pci: *mut c_void,
+    offset: u32,
+    dst: &mut [u8],
+) -> Result<u32, i32> {
+    if dst.len() > 4096 {
+        return Ok(0x1f);
+    }
+    let bytes = dst.len() as u32;
+    let destination = dst.as_mut_ptr().cast::<c_void>();
     if pci.is_null() || !unsafe { nv_rs_pci_get(pci) } {
-        return -(bindings::ENODEV as i32);
+        return Err(-(bindings::ENODEV as i32));
     }
     let owner = PciRef(pci);
     // SAFETY: The PCI object remains retained until function exit.
     if unsafe { nv_rs_pci_is_removed(owner.0) } {
-        return -(bindings::ENODEV as i32);
+        return Err(-(bindings::ENODEV as i32));
     }
     #[cfg(CONFIG_ACPI)]
-    // SAFETY: PCI and destination are live for the complete call.
-    let status = match unsafe { evaluate(&owner, offset, bytes, destination) } {
-        Ok(status) => status,
-        Err(error) => return error,
-    };
+    unsafe { evaluate(&owner, offset, bytes, destination) }
     #[cfg(not(CONFIG_ACPI))]
-    let status = {
-        let _ = offset;
-        0x56
-    };
-    // SAFETY: Non-null output pointer is writable by contract.
-    unsafe { nv_status.write(status) };
-    0
+    {
+        let _ = (offset, bytes, destination);
+        Ok(0x56)
+    }
 }
 
 #[cfg(CONFIG_ACPI)]

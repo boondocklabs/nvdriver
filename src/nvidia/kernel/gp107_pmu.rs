@@ -385,33 +385,11 @@ impl BoardGroups {
     }
 
     unsafe fn read_rom(pci: *mut c_void, offset: u32, bytes: &mut [u8]) -> Result<(), i32> {
-        unsafe {
-            unsafe extern "C" {
-                fn nv_rs_rom_acpi_read(
-                    pci: *mut c_void,
-                    offset: u32,
-                    bytes: u32,
-                    destination: *mut c_void,
-                    status: *mut u32,
-                ) -> i32;
-            }
-            let mut result = IO_ERROR.0;
-            let error = nv_rs_rom_acpi_read(
-                pci,
-                offset,
-                bytes.len() as u32,
-                bytes.as_mut_ptr().cast(),
-                &mut result,
-            );
-            if error != 0 {
-                return Err(error);
-            }
-            if result == NvStatus::OK.0 {
-                Ok(())
-            } else {
-                Err(errno(NvStatus(result)))
-            }
-        }
+        use crate::rom_acquire::{read_acpi_rom_chunk, AcpiRomReadError};
+        unsafe { read_acpi_rom_chunk(pci, offset, bytes) }.map_err(|error| match error {
+            AcpiRomReadError::Transport(rc) => rc,
+            AcpiRomReadError::Status(status) => errno(NvStatus(status)),
+        })
     }
 
     #[inline(never)]
