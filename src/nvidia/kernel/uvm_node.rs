@@ -48,7 +48,12 @@ unsafe extern "C" {
         first_dma: u64,
         count: u32,
     ) -> i32;
-    fn nv_rs_uvm_fault_poll_start();
+    #[cfg(not(nv_rs_unified))]
+    #[link_name = "nv_rs_uvm_fault_poll_start"]
+    fn standalone_poll_start();
+    #[cfg(not(nv_rs_unified))]
+    #[link_name = "nv_rs_uvm_fault_poll_stop"]
+    fn standalone_poll_stop();
     #[cfg(not(nv_rs_unified))]
     #[link_name = "nv_rs_uvm_fault_poll_r620"]
     fn standalone_uvm_fault_poll_r620(on: bool);
@@ -5498,7 +5503,7 @@ impl Backend for KernelUvmBackend {
             cpu_pages: ptr_array,
         };
         if any_on_demand {
-            unsafe { nv_rs_uvm_fault_poll_start() };
+            fault_poll_legacy(true);
         }
         Ok(status::OK)
     }
@@ -6677,6 +6682,19 @@ pub(crate) fn fault_poll_r620(on: bool) {
     crate::uvm_device_native::workers::fault_poll_r620(on);
     #[cfg(not(nv_rs_unified))]
     unsafe { standalone_uvm_fault_poll_r620(on) };
+}
+
+pub(crate) fn fault_poll_legacy(on: bool) {
+    #[cfg(nv_rs_unified)]
+    crate::uvm_device_native::workers::legacy_polling(on);
+    #[cfg(not(nv_rs_unified))]
+    unsafe {
+        if on {
+            standalone_poll_start();
+        } else {
+            standalone_poll_stop();
+        }
+    }
 }
 
 #[derive(Default)]

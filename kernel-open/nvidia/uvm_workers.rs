@@ -249,20 +249,10 @@ pub(crate) fn fault_poll_r620(on: bool) {
     update_polling(&users, legacy);
 }
 
-fn legacy_polling(active: bool) {
+pub(crate) fn legacy_polling(active: bool) {
     let users = POLL_USERS.lock();
     *LEGACY.lock() = active;
     update_polling(&users, active);
-}
-
-#[no_mangle]
-pub(crate) extern "C" fn nv_rs_uvm_fault_poll_start() {
-    legacy_polling(true);
-}
-
-#[no_mangle]
-pub(crate) extern "C" fn nv_rs_uvm_fault_poll_stop() {
-    legacy_polling(false);
 }
 
 fn shutdown_polling() {
