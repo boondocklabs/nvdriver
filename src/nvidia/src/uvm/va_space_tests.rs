@@ -46,6 +46,12 @@ struct Mock {
     channels: Vec<(u32, Option<u32>, Vec<ChannelResource>)>,
     /// Optional `NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_*` override (0 = Volta default).
     arch: u32,
+    /// GPUs (by UUID) that do not service pageable faults (`GpuProperties::pageable_faults`).
+    no_pageable: Vec<[u8; 16]>,
+    /// The ranges `pageable_range_taken` was told about (kept apart from `log`, which the call-order tests compare).
+    taken: Vec<(u64, u64)>,
+    /// Fault injection for `pageable_range_taken`: the takeover is not confirmed.
+    takeover_fails: Option<NvStatus>,
     /// `PMC_BOOT_0` implementation for `GpuProperties::for_arch_impl`. `0` matches `for_arch`.
     implementation: u32,
     /// Fault injection for `stop_channel`: the answers GSP-RM gives STOP_CHANNEL and the
@@ -55,6 +61,7 @@ struct Mock {
     stop_replies: Option<[Result<u32, i32>; 2]>,
     /// Injected flag simulating an unconfirmed rollback TLB invalidate after `map_external`.
     rollback_pending: bool,
+    rollback_settles: bool,
     /// Optional outcome override for `quarantine_uninvalidated_va_space` when `unbind_pdb` is true.
     unconfirmed_quarantine_unset: bool,
     /// Optional per-token failure for `map_external` (for multi-GPU rollback tests).
@@ -95,6 +102,9 @@ struct Mock {
     /// The live references `pin_external` gave (not logged).
     pins: Vec<u32>,
     next_pin: u32,
+    /// The memory mapped next is system memory that goes through the GPU's L2.
+    last_attributes: Option<MappingAttributes>,
+    cached_sysmem: bool,
     /// `VaSpace` tables allocated and not yet freed (not logged).
     tables: usize,
     /// When true, `table` has no memory.
@@ -201,17 +211,18 @@ impl Backend for Mock {
         if self.gpu_slots.retain(uuid).is_none() {
             return Ok(Err(status::INSUFFICIENT_RESOURCES));
         }
-        Ok(Ok(GpuProperties::for_arch_impl(
-            minor,
-            *uuid,
-            self.arch,
-            self.implementation,
-        )))
+        let mut properties =
+            GpuProperties::for_arch_impl(minor, *uuid, self.arch, self.implementation);
+        properties.pageable_faults = !self.no_pageable.contains(uuid);
+        Ok(Ok(properties))
     }
     fn release_gpu(&mut self, gpu: u8, uuid: &[u8; 16]) -> Result<(), Unavailable> {
         self.log.push(format!("release_gpu {gpu}"));
         self.gpu_slots.release(uuid);
         Ok(())
+    }
+    fn gpu_pageable_faults(&mut self, gpu: &GpuProperties) -> bool {
+        !self.no_pageable.contains(&gpu.uuid)
     }
     fn create_gpu_va_space(
         &mut self,
@@ -255,6 +266,10 @@ impl Backend for Mock {
             self.complete_deferred_destroy(token);
         }
         Ok(())
+    }
+    fn pageable_range_taken(&mut self, start: u64, end: u64) -> Result<(), NvStatus> {
+        self.taken.push((start, end));
+        self.takeover_fails.map_or(Ok(()), Err)
     }
     fn hold_gpu_va_space(&mut self, token: u64) -> Result<(), Unavailable> {
         self.log.push(format!("hold_gpu_va_space {token:x}"));
@@ -314,6 +329,7 @@ impl Backend for Mock {
         offset: u64,
         attributes: &MappingAttributes,
     ) -> Result<NvStatus, Unavailable> {
+        self.last_attributes = Some(*attributes);
         let mut result = self.step(
             "map_external",
             format!(
@@ -333,6 +349,14 @@ impl Backend for Mock {
             }
         }
         Ok(result)
+    }
+    fn last_map_cached_sysmem(&self) -> bool {
+        self.cached_sysmem
+    }
+    /// Logs the live references too: the mapping's own must still be there.
+    fn invalidate_l2_after_unmap(&mut self, token: u64) {
+        self.log
+            .push(format!("invalidate_l2 {token:x} pins {}", self.pins.len()));
     }
     fn prepare_unmap_external_split(
         &mut self,
@@ -702,6 +726,9 @@ impl Backend for Mock {
         }
         Ok(status::OK)
     }
+    fn defer_pageable_migrate(&mut self, to_gpu: bool) {
+        self.log.push(format!("defer_pageable_migrate {to_gpu}"));
+    }
     fn semaphore_pool_release(&mut self, addr: u64, payload: u32) -> Result<NvStatus, Unavailable> {
         Ok(self.step(
             "semaphore_pool_release",
@@ -726,7 +753,10 @@ impl Backend for Mock {
             .push(format!("flush_pending_external_rollback {token:x}"));
         Ok(match self.not_ready {
             Some((refused, st)) if refused == token => st,
-            _ => status::OK,
+            _ => {
+                self.rollback_pending &= !self.rollback_settles;
+                status::OK
+            }
         })
     }
     fn quarantine_uninvalidated_va_space(
@@ -1285,6 +1315,351 @@ fn kernel_mm_initialize_uses_the_target_files_environment() {
     );
     assert_eq!(ioctl::get32(&block2, 4), status::WARN_NOTHING_TO_DO.0);
     assert!(!second.is_mm());
+}
+
+/// HMM H3b: a GPU fault goes to HMM only outside every VA range of a VA space whose mm is bound and that has pageable
+/// access (`service_fault_batch_dispatch`, [OGKM 615] uvm_gpu_replayable_faults.c:1961-1974).
+#[test]
+fn a_pageable_fault_needs_the_mm_pageable_access_and_no_range() {
+    let mut mock = Mock::default();
+    let mut target = KernelFile::<16, 4>::new();
+    assert_eq!(kernel_initialize(&mut target, &mut mock, 0), 0);
+    const OUT: u64 = 0x5500_0000_0000;
+    // no mm bound yet
+    assert!(!target.pageable_fault(&MM_ENV, OUT));
+    let mut caller = KernelFile::<16, 4>::new();
+    let mut block = [9u8, 0, 0, 0, 0xee, 0xee, 0xee, 0xee];
+    assert_eq!(
+        caller.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_MM_INITIALIZE,
+            &mut block,
+            false,
+            Some(&mut target),
+            Some(&MM_ENV),
+            true
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&block, 4), 0);
+    assert!(target.pageable_fault(&MM_ENV, OUT));
+    // without pageable access (the 580 environment), and never for the mm file itself
+    assert!(!target.pageable_fault(&ENV, OUT));
+    assert!(!caller.pageable_fault(&MM_ENV, OUT));
+    // inside a range: the VA range's block service, not HMM
+    let mut range = [0u8; 0x18];
+    range[..8].copy_from_slice(&0x20_0000u64.to_le_bytes());
+    range[8..16].copy_from_slice(&0x40_0000u64.to_le_bytes());
+    assert_eq!(
+        target.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            &mut range,
+            false,
+            None,
+            None,
+            false
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&range, 16), 0);
+    assert!(!target.pageable_fault(&MM_ENV, 0x20_0000));
+    assert!(!target.pageable_fault(&MM_ENV, 0x5f_ffff));
+    assert!(target.pageable_fault(&MM_ENV, 0x60_0000));
+    // the mm released: no HMM any more
+    target.mm_shutdown(&mut mock).unwrap();
+    assert!(!target.pageable_fault(&MM_ENV, OUT));
+}
+
+fn pageable_migrate(
+    file: &mut KernelFile<16, 4>,
+    mock: &mut Mock,
+    env: &Environment,
+    block: &mut [u8],
+) -> u32 {
+    assert_eq!(
+        file.ioctl(
+            env,
+            mock,
+            ioctl::UVM_MIGRATE,
+            block,
+            false,
+            None,
+            None,
+            false
+        ),
+        Ok(0)
+    );
+    ioctl::get32(block, 0x48)
+}
+
+/// HMM H4f-1: `UVM_MIGRATE` over memory no VA range covers is `UVM_API_RANGE_TYPE_CDMM` with pageable access and the
+/// VA space's mm ([OGKM 615] `uvm_policy.c:60-104`), and goes to the kernel side, which finishes it after the locks;
+/// otherwise `NV_ERR_INVALID_ADDRESS`, as before. The semaphore is left to the kernel side.
+#[test]
+fn a_pageable_migrate_needs_the_mm_pageable_access_and_no_range() {
+    let mut mock = Mock::default();
+    let mut target = KernelFile::<16, 4>::new();
+    assert_eq!(kernel_initialize(&mut target, &mut mock, 0), 0);
+    const OUT: u64 = 0x5500_0000_0000;
+    let mut mig = [0u8; 0x50];
+    put64(&mut mig, 0, OUT);
+    put64(&mut mig, 8, 0x20_0000);
+    mig[16..32].copy_from_slice(&CPU_UUID);
+    // no mm bound yet
+    assert_eq!(
+        pageable_migrate(&mut target, &mut mock, &MM_ENV, &mut mig),
+        status::INVALID_ADDRESS.0
+    );
+    bind_mm(&mut target, &mut mock);
+    assert_eq!(
+        pageable_migrate(&mut target, &mut mock, &MM_ENV, &mut mig),
+        0
+    );
+    assert_eq!(mock.taken(), ["defer_pageable_migrate false"]);
+    // without pageable access (the 580 environment)
+    assert_eq!(
+        pageable_migrate(&mut target, &mut mock, &ENV, &mut mig),
+        status::INVALID_ADDRESS.0
+    );
+    assert!(mock.taken().is_empty());
+    // a span that a VA range overlaps without being managed
+    let mut range = [0u8; 0x18];
+    range[..8].copy_from_slice(&0x20_0000u64.to_le_bytes());
+    range[8..16].copy_from_slice(&0x40_0000u64.to_le_bytes());
+    assert_eq!(
+        target.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            &mut range,
+            false,
+            None,
+            None,
+            false
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&range, 16), 0);
+    mock.taken();
+    put64(&mut mig, 0, 0x40_0000);
+    put64(&mut mig, 8, 0x40_0000);
+    assert_eq!(
+        pageable_migrate(&mut target, &mut mock, &MM_ENV, &mut mig),
+        status::INVALID_ADDRESS.0
+    );
+    // just past it, asynchronously and without a semaphore: the kernel side again
+    put64(&mut mig, 0, 0x60_0000);
+    put32(&mut mig, 32, 1);
+    assert_eq!(
+        pageable_migrate(&mut target, &mut mock, &MM_ENV, &mut mig),
+        0
+    );
+    assert_eq!(mock.taken(), ["defer_pageable_migrate false"]);
+    // to a GPU with a VA space: the kernel side again, told that the destination is a GPU
+    register_gpu_a(&mut target, &mut mock);
+    mig[16..32].copy_from_slice(&UUID_A);
+    assert_eq!(
+        pageable_migrate(&mut target, &mut mock, &MM_ENV, &mut mig),
+        0
+    );
+    assert_eq!(mock.taken(), ["defer_pageable_migrate true"]);
+    mig[16..32].copy_from_slice(&CPU_UUID);
+    // the mm released: no HMM any more
+    target.mm_shutdown(&mut mock).unwrap();
+    mock.taken();
+    assert_eq!(
+        pageable_migrate(&mut target, &mut mock, &MM_ENV, &mut mig),
+        status::INVALID_ADDRESS.0
+    );
+    assert!(mock.taken().is_empty());
+}
+
+/// `UVM_MM_INITIALIZE` of `target` from another file (`MM_ENV`): the VA space has its mm.
+fn bind_mm(target: &mut KernelFile<16, 4>, mock: &mut Mock) {
+    let mut caller = KernelFile::<16, 4>::new();
+    let mut block = [9u8, 0, 0, 0, 0xee, 0xee, 0xee, 0xee];
+    assert_eq!(
+        caller.ioctl(
+            &MM_ENV,
+            mock,
+            ioctl::UVM_MM_INITIALIZE,
+            &mut block,
+            false,
+            Some(target),
+            Some(&MM_ENV),
+            true
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&block, 4), 0);
+    mock.taken();
+}
+
+/// GPU `UUID_A` registered in `target` with a GPU VA space.
+fn register_gpu_a(target: &mut KernelFile<16, 4>, mock: &mut Mock) {
+    let mut reg_gpu = [0u8; 0x28];
+    reg_gpu[0..16].copy_from_slice(&UUID_A);
+    put32(&mut reg_gpu, 0x18, 0xffff_ffff);
+    let mut reg_vas = [0u8; 0x20];
+    reg_vas[0..16].copy_from_slice(&UUID_A);
+    put32(&mut reg_vas, 0x10, 3);
+    put32(&mut reg_vas, 0x14, 0x10);
+    put32(&mut reg_vas, 0x18, 0x20);
+    for (command, block, status_at) in [
+        (ioctl::UVM_REGISTER_GPU, &mut reg_gpu[..], 0x24),
+        (ioctl::UVM_REGISTER_GPU_VASPACE, &mut reg_vas[..], 0x1c),
+    ] {
+        assert_eq!(
+            target.ioctl(&MM_ENV, mock, command, block, false, None, None, false),
+            Ok(0)
+        );
+        assert_eq!(ioctl::get32(block, status_at), 0);
+    }
+    mock.taken();
+}
+
+/// A VA space initialized with `UVM_INIT_FLAGS_DISABLE_PAGEABLE_MIGRATIONS` has a pageable migrate to a GPU done on the
+/// CPU (`uvm_migrate.c:984-987` and `:992-995`): the kernel side is told the destination is not a GPU.
+#[test]
+fn a_pageable_migrate_to_a_gpu_without_pageable_migrations_goes_to_the_cpu() {
+    let mut mock = Mock::default();
+    let mut target = KernelFile::<16, 4>::new();
+    assert_eq!(
+        kernel_initialize(
+            &mut target,
+            &mut mock,
+            ioctl::INIT_FLAGS_DISABLE_PAGEABLE_MIGRATIONS
+        ),
+        0
+    );
+    bind_mm(&mut target, &mut mock);
+    register_gpu_a(&mut target, &mut mock);
+    let mut mig = [0u8; 0x50];
+    put64(&mut mig, 0, 0x5500_0000_0000);
+    put64(&mut mig, 8, 0x20_0000);
+    mig[16..32].copy_from_slice(&UUID_A);
+    assert_eq!(
+        pageable_migrate(&mut target, &mut mock, &MM_ENV, &mut mig),
+        0
+    );
+    assert_eq!(mock.taken(), ["defer_pageable_migrate false"]);
+}
+
+/// nvidia_rs (HMM H3): a page deferred to the pageable-fault service, then covered by a 2 MiB external range before the
+/// worker commits it. The commit's recheck sees the address owned by the range (no pageable fault any more), and the
+/// range creation hands the addresses over first (`Backend::pageable_range_taken`), so a page HMM had already mapped
+/// gives its PTE up before the range maps its own.
+#[test]
+fn an_external_range_over_a_deferred_pageable_page_takes_the_page_over() {
+    let mut mock = Mock::default();
+    let mut target = KernelFile::<16, 4>::new();
+    assert_eq!(kernel_initialize(&mut target, &mut mock, 0), 0);
+    let mut caller = KernelFile::<16, 4>::new();
+    let mut block = [9u8, 0, 0, 0, 0xee, 0xee, 0xee, 0xee];
+    assert_eq!(
+        caller.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_MM_INITIALIZE,
+            &mut block,
+            false,
+            Some(&mut target),
+            Some(&MM_ENV),
+            true
+        ),
+        Ok(0)
+    );
+    const PAGE: u64 = 0x4012_3000;
+    // the GPU fault was deferred: the page is pageable when the fault is taken
+    assert!(target.pageable_fault(&MM_ENV, PAGE));
+    let mut range = [0u8; 0x18];
+    range[..8].copy_from_slice(&0x4000_0000u64.to_le_bytes());
+    range[8..16].copy_from_slice(&0x20_0000u64.to_le_bytes());
+    assert_eq!(
+        target.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            &mut range,
+            false,
+            None,
+            None,
+            false
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&range, 16), 0);
+    assert_eq!(mock.taken, [(0x4000_0000, 0x401f_ffff)]);
+    // the worker's commit: no longer a pageable page, so it writes no PTE
+    assert!(!target.pageable_fault(&MM_ENV, PAGE));
+    // past the range it still is one
+    assert!(target.pageable_fault(&MM_ENV, 0x4020_0000));
+}
+
+/// HMM (H3): when the backend cannot confirm that the pageable pages in a new range's span gave up their GPU PTEs
+/// (a PTE clear or TLB invalidate unanswered), the range is not created: a live pageable translation would otherwise
+/// share the address with it. The address stays a pageable one.
+#[test]
+fn an_unconfirmed_pageable_takeover_refuses_the_external_range() {
+    let mut mock = Mock::default();
+    let mut target = KernelFile::<16, 4>::new();
+    assert_eq!(kernel_initialize(&mut target, &mut mock, 0), 0);
+    let mut caller = KernelFile::<16, 4>::new();
+    let mut block = [9u8, 0, 0, 0, 0xee, 0xee, 0xee, 0xee];
+    assert_eq!(
+        caller.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_MM_INITIALIZE,
+            &mut block,
+            false,
+            Some(&mut target),
+            Some(&MM_ENV),
+            true
+        ),
+        Ok(0)
+    );
+    const PAGE: u64 = 0x4012_3000;
+    mock.takeover_fails = Some(crate::rmapi::status::TIMEOUT);
+    let mut range = [0u8; 0x18];
+    range[..8].copy_from_slice(&0x4000_0000u64.to_le_bytes());
+    range[8..16].copy_from_slice(&0x20_0000u64.to_le_bytes());
+    assert_eq!(
+        target.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            &mut range,
+            false,
+            None,
+            None,
+            false
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&range, 16), crate::rmapi::status::TIMEOUT.0);
+    assert_eq!(mock.taken, [(0x4000_0000, 0x401f_ffff)]);
+    assert!(target.pageable_fault(&MM_ENV, PAGE), "no range was created");
+    // once the retirement is confirmed, the same range is created
+    mock.takeover_fails = None;
+    assert_eq!(
+        target.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            &mut range,
+            false,
+            None,
+            None,
+            false
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&range, 16), 0);
+    assert!(!target.pageable_fault(&MM_ENV, PAGE));
 }
 
 /// `uvm_va_space_mm_shutdown` ([OGKM 615] `uvm_va_space_mm.c:328-427`): channels stopped, then detached; no
@@ -5552,6 +5927,98 @@ fn external_object_follows_a_split_mapping() {
     assert_eq!(mock.pins.len(), 0);
 }
 
+/// `uvm_ext_gpu_map_destroy` invalidates the GPU's L2 for a mapping with `need_l2_invalidate_at_unmap`, once per
+/// destroyed piece and before the memory can go; `uvm_ext_gpu_map_split` copies the flag to both pieces.
+#[test]
+fn cached_sysmem_mappings_invalidate_the_l2_before_their_memory_goes() {
+    let (mut file, mut mock) = ready();
+    let one = [attributes(&UUID_A, [0; 5])];
+    let base = 0x2_0000_0000u64;
+    let page = |n: u64| base + n * PAGE_SIZE;
+    let size = 16 * PAGE_SIZE;
+    let create = ioctl::UVM_CREATE_EXTERNAL_RANGE;
+    assert_eq!(range(&mut file, &mut mock, create, base, size), 0);
+    // [0, 8) is cached system memory, [8, 16) is not.
+    mock.cached_sysmem = true;
+    assert_eq!(map(&mut file, &mut mock, base, size / 2, &one, 1), 0);
+    mock.cached_sysmem = false;
+    assert_eq!(map(&mut file, &mut mock, page(8), size / 2, &one, 1), 0);
+    mock.taken();
+    // A hole: the memory keeps its reference and the piece after the hole takes another.
+    assert_eq!(
+        unmap_external(&mut file, &mut mock, page(2), PAGE_SIZE, &UUID_A),
+        0
+    );
+    assert_eq!(
+        mock.taken(),
+        [
+            "unmap_external 101 200002000 1000",
+            "invalidate_l2 101 pins 3"
+        ]
+    );
+    // The tail of the first piece, all of the second, the head of the uncached mapping.
+    assert_eq!(
+        unmap_external(&mut file, &mut mock, page(1), 8 * PAGE_SIZE, &UUID_A),
+        0
+    );
+    assert_eq!(
+        mock.taken(),
+        [
+            "unmap_external 101 200001000 1000",
+            "invalidate_l2 101 pins 3",
+            "unmap_external 101 200003000 5000",
+            "invalidate_l2 101 pins 3",
+            "unmap_external 101 200008000 1000"
+        ]
+    );
+    // UVM_FREE takes the rest.
+    assert_eq!(range(&mut file, &mut mock, ioctl::UVM_FREE, base, size), 0);
+    assert_eq!(
+        mock.taken(),
+        [
+            "unmap_external 101 200000000 1000",
+            "invalidate_l2 101 pins 2",
+            "unmap_external 101 200009000 7000"
+        ]
+    );
+    assert!(mock.pins.is_empty());
+
+    // The head of a cached mapping: the rest of it is still cached.
+    assert_eq!(range(&mut file, &mut mock, create, base, size), 0);
+    mock.cached_sysmem = true;
+    assert_eq!(map(&mut file, &mut mock, base, 2 * PAGE_SIZE, &one, 1), 0);
+    mock.taken();
+    for at in [base, page(1)] {
+        assert_eq!(
+            unmap_external(&mut file, &mut mock, at, PAGE_SIZE, &UUID_A),
+            0
+        );
+        let unmapped = format!("unmap_external 101 {at:x} 1000");
+        assert_eq!(mock.taken(), [&unmapped, "invalidate_l2 101 pins 1"]);
+    }
+    assert!(mock.pins.is_empty());
+
+    // A map that fails may have written some PTEs first.
+    mock.fail = Some(("map_external", status::NO_MEMORY));
+    assert_eq!(
+        map(&mut file, &mut mock, base, PAGE_SIZE, &one, 1),
+        status::NO_MEMORY.0
+    );
+    mock.fail = None;
+    assert_eq!(mock.taken().last().unwrap(), "invalidate_l2 101 pins 1");
+    assert!(mock.pins.is_empty());
+
+    // An unconfirmed unmap keeps the memory with the page tree.
+    assert_eq!(map(&mut file, &mut mock, base, PAGE_SIZE, &one, 1), 0);
+    mock.fail = Some(("unmap_external", crate::rmapi::status::TIMEOUT));
+    assert_eq!(
+        unmap_external(&mut file, &mut mock, base, PAGE_SIZE, &UUID_A),
+        crate::rmapi::status::TIMEOUT.0
+    );
+    assert!(!mock.taken().iter().any(|l| l.starts_with("invalidate_l2")));
+    assert_eq!(mock.pins.len(), 1);
+}
+
 /// Each external mapping holds a reference to its RM memory (the original's
 /// duped handle), so freeing the user's handle cannot free memory the GPU still maps. A split
 /// takes one more reference; an unmap, a free, a failed map and the GPU VA space teardown drop
@@ -5700,6 +6167,158 @@ fn kept_gpu_va_space_retains_its_external_memory_pin() {
     assert_eq!(mock.pins, [pin]);
 }
 
+/// Two mappings of moved memory and one of other memory on GPU A; returns the pins of the first two.
+fn remap_fixture(attrs: [u32; 5]) -> (TestFile, Mock, u64, Vec<u32>) {
+    let (mut file, mut mock) = ready();
+    let base = 0x2_0000_0000;
+    let attrs = [attributes(&UUID_A, attrs)];
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            0x60_0000
+        ),
+        0
+    );
+    for at in [0, 0x20_0000, 0x40_0000] {
+        assert_eq!(
+            map(&mut file, &mut mock, base + at, 0x20_0000, &attrs, 1),
+            0
+        );
+    }
+    let pins = mock.pins[..2].to_vec();
+    mock.log.clear();
+    mock.prepare_replace_calls.clear();
+    (file, mock, base, pins)
+}
+
+#[test]
+fn remap_writes_only_the_moved_mappings_with_their_attributes() {
+    let (mut file, mut mock, base, pins) = remap_fixture([3, 2, 1, 2, 0]);
+    let before = (checked_maps(&file), mock.pins.clone());
+    let attributes = mock.last_attributes.take();
+    let token = mock.trees[0].token;
+    let space = file.va_space_mut().unwrap();
+    assert!(matches!(
+        space.remap_pinned(&mut mock, &pins, usize::MAX),
+        Ok(Remap::Done)
+    ));
+    assert_eq!(mock.prepare_replace_calls.len(), 2);
+    assert!(attributes.is_some());
+    assert_eq!(mock.last_attributes, attributes);
+    let maps: Vec<_> = (mock.log.iter())
+        .filter(|line| line.starts_with("map_external"))
+        .cloned()
+        .collect();
+    let line =
+        |pin: u32, at: u64| format!("map_external {token:x} {pin:x} {:x} 200000 0 3", base + at);
+    assert_eq!(maps, [line(pins[0], 0), line(pins[1], 0x20_0000)]);
+    assert_eq!((checked_maps(&file), mock.pins.clone()), before);
+    let space = file.va_space().unwrap();
+    assert_eq!(space.space_of_pins(&pins), Some(token));
+    assert_eq!(space.space_of_pins(&[pins[0], 0xdead]), None);
+    assert_eq!(space.space_of_pins(&[]), None);
+}
+
+/// To system memory that the L2 caches, back to video memory, and away again: only the unmap of the cached pages evicts.
+#[test]
+fn a_remap_notes_whether_the_new_place_is_cached_sysmem() {
+    let (mut file, mut mock, _, pins) = remap_fixture([0; 5]);
+    let space = file.va_space_mut().unwrap();
+    for (cached, evictions) in [(true, 0), (false, 2), (true, 0)] {
+        mock.log.clear();
+        mock.cached_sysmem = cached;
+        assert!(matches!(
+            space.remap_pinned(&mut mock, &pins, usize::MAX),
+            Ok(Remap::Done)
+        ));
+        let lines = mock
+            .log
+            .iter()
+            .filter(|line| line.starts_with("invalidate_l2"));
+        assert_eq!(lines.count(), evictions);
+    }
+}
+
+#[test]
+fn a_failed_remap_can_be_undone_and_an_unconfirmed_one_quarantines() {
+    // No page table memory: nothing was unmapped.
+    let (mut file, mut mock, base, pins) = remap_fixture([0; 5]);
+    let quarantined = |mock: &Mock| mock.log.iter().any(|line| line.starts_with("quarantine"));
+    mock.fail = Some(("prepare_external_replace_tables", status::NO_MEMORY));
+    let space = file.va_space_mut().unwrap();
+    assert!(matches!(
+        space.remap_pinned(&mut mock, &pins, usize::MAX),
+        Ok(Remap::Unchanged(status::NO_MEMORY))
+    ));
+    assert!(!mock.log.iter().any(|line| line.starts_with("unmap")));
+
+    // None for the second mapping: its entries stay, those of the first are new.
+    let token = mock.trees[0].token;
+    let second = format!(
+        "prepare_external_replace_tables {token:x} {:x} 200000",
+        base + 0x20_0000
+    );
+    mock.fail = Some((second.leak(), status::NO_MEMORY));
+    assert!(matches!(
+        space.remap_pinned(&mut mock, &pins, usize::MAX),
+        Ok(Remap::Failed(status::NO_MEMORY, 1))
+    ));
+    // Going back needs none for the second one either.
+    assert!(matches!(
+        space.remap_pinned(&mut mock, &pins, 1),
+        Ok(Remap::Done)
+    ));
+    let unmaps = (mock.log.iter()).filter(|line| line.starts_with("unmap"));
+    assert_eq!(unmaps.count(), 2);
+
+    // The new entries fail after the old ones went: the second call puts them back.
+    mock.fail = None;
+    mock.fail_map_token = Some((token, status::NO_MEMORY));
+    assert!(matches!(
+        space.remap_pinned(&mut mock, &pins, usize::MAX),
+        Ok(Remap::Failed(status::NO_MEMORY, 1))
+    ));
+    mock.fail_map_token = None;
+    assert!(matches!(
+        space.remap_pinned(&mut mock, &pins, usize::MAX),
+        Ok(Remap::Done)
+    ));
+    assert!(!quarantined(&mock));
+    assert_eq!(mock.pins.len(), 3);
+
+    // The invalidate of the old entries is not confirmed.
+    mock.fail = Some(("unmap_external", crate::rmapi::status::TIMEOUT));
+    assert!(matches!(
+        space.remap_pinned(&mut mock, &pins, usize::MAX),
+        Ok(Remap::Unconfirmed(crate::rmapi::status::TIMEOUT))
+    ));
+    assert!(quarantined(&mock));
+    assert_eq!(mock.pins.len(), 3, "both backings stay held");
+}
+
+/// A failed step that leaves an entry to restore or an invalidate to repeat: the channels may run again only after that.
+#[test]
+fn a_failed_remap_settles_its_rollback_or_quarantines() {
+    for settles in [true, false] {
+        for step in ["prepare_external_replace_tables", "map_external"] {
+            let (mut file, mut mock, _, pins) = remap_fixture([0; 5]);
+            mock.fail = Some((step, status::NO_MEMORY));
+            mock.rollback_pending = true;
+            mock.rollback_settles = settles;
+            mock.rollback_flush_calls.clear();
+            let space = file.va_space_mut().unwrap();
+            let result = space.remap_pinned(&mut mock, &pins, usize::MAX);
+            assert_eq!(mock.rollback_flush_calls.len(), 1);
+            let quarantined = mock.log.iter().any(|line| line.starts_with("quarantine"));
+            assert_eq!(quarantined, !settles);
+            assert_eq!(matches!(result, Ok(Remap::Unconfirmed(_))), !settles);
+        }
+    }
+}
+
 /// The external mappings of `file`, checked: stored by `(gpu, start)` and disjoint on each GPU
 /// (`uvm_range_tree_t` order).
 fn checked_maps<const R: usize, const C: usize>(file: &File<R, C>) -> Vec<(u8, u64, u64, u64)> {
@@ -5765,7 +6384,11 @@ fn uvm_open_fills_the_file_state_before_it_takes_the_node_lock() {
     let lock = open.find("RmapiGuard::lock()").unwrap();
     assert!(open.find("prepare_file(slot)").unwrap() < lock);
     assert!(open.find("mapped_version()").unwrap() < lock);
-    assert!(lock < open.find("latch_file_version(state, version.bytes())").unwrap());
+    assert!(
+        lock < open
+            .find("latch_file_version(state, version.bytes())")
+            .unwrap()
+    );
 }
 
 /// Issue #412: the kernel file holds more than 4,096 external mappings, and still fits the
@@ -7154,6 +7777,144 @@ fn r610_disable_pageable_access_turns_pageable_mem_access_off() {
     }
 }
 
+/// nvidia_rs: `UVM_PAGEABLE_MEM_ACCESS_ON_GPU` also needs the GPU to service pageable faults itself
+/// (`GpuProperties::pageable_faults`, false for a GPU whose flush is a GSP-RM control). Stock answers from the VA space
+/// alone, as every GPU it serves faults on can.
+#[test]
+fn pageable_mem_access_on_gpu_follows_the_gpu_that_services_the_faults() {
+    let mut mock = Mock {
+        no_pageable: vec![UUID_B],
+        ..Mock::default()
+    };
+    let mut file = TestFile::open();
+    file.set_r615_uvm_free(true);
+    file.latch_init_flags_mask(Some(620));
+    assert_eq!(
+        call_in(
+            &MM_ENV,
+            &mut file,
+            &mut mock,
+            ioctl::UVM_INITIALIZE,
+            &[(0, &[0; 8])]
+        )
+        .0,
+        0
+    );
+    for uuid in [UUID_A, UUID_B] {
+        assert_eq!(register_gpu(&mut file, &mut mock, &uuid).0, 0);
+    }
+    for (uuid, expected) in [(UUID_A, 1u8), (UUID_B, 0)] {
+        let (result, block) = call_in(
+            &MM_ENV,
+            &mut file,
+            &mut mock,
+            ioctl::UVM_PAGEABLE_MEM_ACCESS_ON_GPU,
+            &[(0, &uuid), (16, &[0xff])],
+        );
+        assert_eq!((result, block[16]), (0, expected));
+    }
+}
+
+/// nvidia_rs HMM H3: `UVM_PAGEABLE_MEM_ACCESS_ON_GPU` asks the backend's live per-GPU capability, so revoking one
+/// GPU's pageable-fault service while another GPU stays ready turns only the revoked GPU's answer off.
+#[test]
+fn pageable_mem_access_on_gpu_reflects_a_revocation_while_another_gpu_stays_ready() {
+    let mut mock = Mock::default();
+    let mut file = TestFile::open();
+    file.set_r615_uvm_free(true);
+    file.latch_init_flags_mask(Some(620));
+    assert_eq!(
+        call_in(
+            &MM_ENV,
+            &mut file,
+            &mut mock,
+            ioctl::UVM_INITIALIZE,
+            &[(0, &[0; 8])]
+        )
+        .0,
+        0
+    );
+    for uuid in [UUID_A, UUID_C] {
+        assert_eq!(register_gpu(&mut file, &mut mock, &uuid).0, 0);
+    }
+    for uuid in [UUID_A, UUID_C] {
+        let (result, block) = call_in(
+            &MM_ENV,
+            &mut file,
+            &mut mock,
+            ioctl::UVM_PAGEABLE_MEM_ACCESS_ON_GPU,
+            &[(0, &uuid), (16, &[0xff])],
+        );
+        assert_eq!((result, block[16]), (0, 1));
+    }
+    mock.no_pageable.push(UUID_A);
+    for (uuid, expected) in [(UUID_A, 0u8), (UUID_C, 1)] {
+        let (result, block) = call_in(
+            &MM_ENV,
+            &mut file,
+            &mut mock,
+            ioctl::UVM_PAGEABLE_MEM_ACCESS_ON_GPU,
+            &[(0, &uuid), (16, &[0xff])],
+        );
+        assert_eq!((result, block[16]), (0, expected));
+    }
+}
+
+/// A VA space whose mm notifier the kernel side could not register (`KernelFile::refuse_pageable`) advertises and
+/// services no pageable access from then on.
+#[test]
+fn a_refused_notifier_registration_turns_pageable_access_off() {
+    let mut mock = Mock::default();
+    let mut file = KernelFile::<16, 4>::new();
+    let mut block = [0u8; 0x10];
+    let returned = file.ioctl(
+        &MM_ENV,
+        &mut mock,
+        ioctl::UVM_INITIALIZE,
+        &mut block,
+        false,
+        None,
+        None,
+        false,
+    );
+    assert_eq!((returned, ioctl::get32(&block, 8)), (Ok(0), 0));
+    // the mm is bound (UVM_MM_INITIALIZE from an mm file, mm live), so the address below is a pageable fault until
+    // the refusal: the last assertion depends on the refusal alone
+    let mut caller = KernelFile::<16, 4>::new();
+    let mut mm_block = [9u8, 0, 0, 0, 0xee, 0xee, 0xee, 0xee];
+    assert_eq!(
+        caller.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_MM_INITIALIZE,
+            &mut mm_block,
+            false,
+            Some(&mut file),
+            Some(&MM_ENV),
+            true
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&mm_block, 4), 0);
+    assert!(file.pageable_access(&MM_ENV));
+    assert!(file.pageable_fault(&MM_ENV, 0x7f00_0000_0000));
+    file.refuse_pageable();
+    assert!(!file.pageable_access(&MM_ENV));
+    let mut query = [0xffu8; 8];
+    let returned = file.ioctl(
+        &MM_ENV,
+        &mut mock,
+        ioctl::UVM_PAGEABLE_MEM_ACCESS,
+        &mut query,
+        false,
+        None,
+        None,
+        false,
+    );
+    assert_eq!((returned, query[0]), (Ok(0), 0));
+    assert!(!file.pageable_fault(&MM_ENV, 0x7f00_0000_0000));
+}
+
 /// `KernelFile::mmap` uses the same VMA rules as `File::mmap`; only the
 /// "is this a VA space" check differs.
 #[test]
@@ -7588,6 +8349,7 @@ mod policy_tests {
                 page_sizes: 0x20_1000,
                 scoped_atomics_supported: true,
                 replayable_faults_supported: true,
+                pageable_faults: true,
             }))
         }
         fn release_gpu(&mut self, _gpu: u8, _uuid: &[u8; 16]) -> Result<(), Unavailable> {

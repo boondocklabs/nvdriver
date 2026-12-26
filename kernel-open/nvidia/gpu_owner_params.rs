@@ -203,6 +203,10 @@ scalar!(BRINGUP, nv_rs_bringup_level, "bringup", u32, "uint", param_ops_uint, 0,
 
 scalar!(BRINGUP_BAR1, nv_rs_bringup_bar1, "bringup_bar1", bool, "bool", param_ops_bool, false, 0o400, "With bringup >= 4: during first-open stage::load while BAR2 is bound, run BAR1 KernelBus PostLoad setup, proof mapping, and unbind (notes 4231xxxx). Off: levels 1 to 9 make no BAR1 access");
 
+scalar!(GTT, gtt, "gtt", bool, "bool", param_ops_bool, false, 0o444, "Allow eligible allocations to spill to DMA-mapped system pages");
+scalar!(GTT_SIZE, gtt_size, "NVreg_GTTsize", u32, "uint", param_ops_uint, 0, 0o444, "GTT budget in MiB, zero uses the system allocation limits");
+scalar!(GTT_EVICT, gtt_evict, "gtt_evict", bool, "bool", param_ops_bool, false, 0o444, "Allow experimental eviction of unmapped VRAM with gtt");
+scalar!(GTT_MAPPED, gtt_evict_mapped, "gtt_evict_mapped", bool, "bool", param_ops_bool, false, 0o444, "Allow experimental migration of idle CUDA mappings with gtt_evict");
 scalar!(RUNTIME_ENGINES, nv_rs_runtime_engines, "runtime_engines", bool, "bool", param_ops_bool, !cfg!(nv_rs_owner_edu), 0o400, "Run faithful first-open stages through Level 9 + BAR1 and keep engines live across RM API / UVM sessions (default: 1); tears down on remove");
 
 scalar!(COMPLETION_HARDIRQ, nv_rs_completion_hardirq, "completion_hardirq", bool, "bool", param_ops_bool, true, 0o400, "Use hard IRQ delivery for eligible GSP GR0 completions (0=threaded)");

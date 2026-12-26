@@ -227,6 +227,36 @@ pub(crate) mod completion_irq {
 }
 
 static mut WORK: Opaque<b::delayed_work> = Opaque::uninit();
+static mut SAMPLE_WORK: Opaque<b::delayed_work> = Opaque::uninit();
+
+fn sample_work_ptr() -> *mut b::delayed_work {
+    Opaque::cast_into(&raw const SAMPLE_WORK)
+}
+
+pub(crate) fn schedule_channel_sample() {
+    if RUSD_STOPPING.load(Ordering::Acquire) || !super::rmapi_pages::mapped_eviction_enabled() {
+        return;
+    }
+    // SAFETY: initialized before device publication, drained synchronously at teardown.
+    unsafe {
+        b::queue_delayed_work_on(CPU_UNBOUND, b::system_percpu_wq, sample_work_ptr(),
+            b::__msecs_to_jiffies(1000));
+    }
+}
+
+unsafe extern "C" fn sample_channels(_: *mut b::work_struct) {
+    #[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
+    {
+        let lock = NodeLock::uninterruptible();
+        if lock.state().is_null() || RUSD_STOPPING.load(Ordering::Acquire) { return; }
+        let again = crate::ga10x::sample_channels();
+        // SAFETY: the node lock serializes RM and pins the state.
+        unsafe { crate::rmapi_node::return_active_mappings() };
+        drop(lock);
+        if again { schedule_channel_sample(); }
+    }
+}
+
 static mut RUSD_WORK: Opaque<b::delayed_work> = Opaque::uninit();
 static RUSD_STOPPING: AtomicBool = AtomicBool::new(false);
 
@@ -262,6 +292,21 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_events_init() {
             c"nv_rs_rmapi_events_timer".as_ptr().cast(),
             static_lock_class!().as_ptr(),
         );
+        let sample = sample_work_ptr();
+        b::init_work_with_key(
+            &raw mut (*sample).work,
+            Some(sample_channels),
+            false,
+            c"nv_rs_sample_channels".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
+        b::timer_init_key(
+            &raw mut (*sample).timer,
+            Some(b::delayed_work_timer_fn),
+            b::TIMER_IRQSAFE,
+            c"nv_rs_sample_timer".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
         let rusd = rusd_work_ptr();
         b::init_work_with_key(
             &raw mut (*rusd).work,
@@ -286,6 +331,7 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_events_stop() {
     #[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
     super::rmapi_pgraph_rc::stop();
     RUSD_STOPPING.store(true, Ordering::Release);
+    unsafe { b::cancel_delayed_work_sync(sample_work_ptr()) };
     unsafe { b::cancel_delayed_work_sync(rusd_work_ptr()) };
     unsafe { b::cancel_delayed_work_sync(work_ptr()) };
     #[cfg(all(nv_rs_unified, not(CONFIG_PREEMPT_RT)))]

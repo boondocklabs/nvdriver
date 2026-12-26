@@ -266,6 +266,9 @@ unsafe fn put_sources(allocation: *mut Allocation) {
 #[no_mangle]
 pub(super) unsafe extern "C" fn nv_rs_rmapi_alloc_destroy(allocation: *mut Allocation, charge: u64) {
     unsafe {
+        if (*allocation).gtt {
+            super::rmapi_pages::release_gtt((*allocation).count);
+        }
         super::rmapi_system_view::clear_atomic_pins(allocation);
         let user_pinned = (*allocation).user_pinned;
         let external = (*allocation).external;

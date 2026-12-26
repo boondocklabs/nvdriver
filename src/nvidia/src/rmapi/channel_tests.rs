@@ -542,7 +542,9 @@ impl OsMemory for TestOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::OK
     }
-    fn flush_gpu_cache(&mut self, _: u32) {}
+    fn flush_gpu_cache(&mut self, _: u32) -> Result<(), nv_rs_abi::NvStatus> {
+        Ok(())
+    }
     fn map_video(&mut self, _: u32, offset: u64, length: u64, _: i32) -> Result<u64, NvStatus> {
         self.video_maps.push((offset, length));
         Ok(0xd000_0000 + offset)
@@ -2801,6 +2803,7 @@ fn work_submit_token_writes_the_notifier() {
                 kernel_mapped: true,
                 shared: false,
                 pte_kind: 0,
+                spilled: false,
             },
         },
     };
@@ -4197,7 +4200,8 @@ fn modeset_video_uses_pre_turing_allocation_settings() {
     let node = include_str!("../../kernel/rmapi_node.rs");
     let window = fn_body(node, "modeset_vram_window");
     assert!(window.contains("f.page_geometry()"));
-    let alloc = fn_body(node, "modeset_vram_alloc");
+    assert!(fn_body(node, "modeset_vram_alloc").contains("kernel_vram_alloc("));
+    let alloc = fn_body(node, "kernel_vram_alloc");
     assert!(alloc.contains("gpu::grant_client_video_for_geom("));
     assert!(alloc.contains("zero_granted_video("));
 }
@@ -6750,6 +6754,7 @@ fn gv11b_sysmem_userd_fails_when_page_dma_is_unsupported() {
                 kernel_mapped: false,
                 shared: false,
                 pte_kind: 0,
+                spilled: false,
             },
         },
     };

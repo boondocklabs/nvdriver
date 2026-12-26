@@ -945,7 +945,11 @@ fn internal_client_handles_are_reserved() {
         let st = server.alloc(&CALLER, &mut request, false, &mut [], objects);
         (st, request.new)
     };
-    for reserved in [INTERNAL_CLIENT_GOLDEN, INTERNAL_CLIENT_MODESET_VRAM] {
+    for reserved in [
+        INTERNAL_CLIENT_GOLDEN,
+        INTERNAL_CLIENT_MODESET_VRAM,
+        INTERNAL_CLIENT_HMM_VRAM,
+    ] {
         assert_eq!(
             alloc(&mut server, &mut objects, reserved).0,
             status::INSERT_DUPLICATE_NAME,
@@ -2117,4 +2121,23 @@ fn constructor_internal_children_enforce_max_resource_depth() {
     assert!(pos(mid) < pos(depth6));
     assert!(pos(depth7) < pos(depth6));
     assert!(pos(depth6) < pos(client));
+}
+
+#[test]
+fn only_memory_from_after_the_context_creation_is_the_programs() {
+    let mut server: Server<4, 16> = Server::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let (ready, other) = (
+        client(&mut server, &mut objects),
+        client(&mut server, &mut objects),
+    );
+    assert!(!server.is_program_memory(ready, 0x5c00_008f), "still busy");
+    server.context_ready(ready, 0x5c00_008d);
+    assert!(!server.is_program_memory(ready, 0x5c00_000b));
+    assert!(!server.is_program_memory(ready, 0x5c00_008d));
+    assert!(server.is_program_memory(ready, 0x5c00_008f));
+    assert!(!server.is_program_memory(other, 0x5c00_008f));
+    assert!(!server.is_program_memory(0x1234, 0x5c00_008f), "no client");
 }

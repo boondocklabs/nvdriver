@@ -503,6 +503,8 @@ struct SysmemPageTree {
     /// True after one or more `map_channel_resource` PTE writes until the batched
     /// `flush_channel_resources` (or another confirmed full-tree TLB invalidate) succeeds.
     channel_tlb_dirty: bool,
+    /// [`evict_mapped_one`] left its channels stopped with uncertain entries: another move would start them.
+    move_uncertain: bool,
     /// Quarantine detached the RM/GSP-RM page directory (`UNSET` confirmed): require a confirmed
     /// `set_page_directory` rebind (or VA space replacement) even after TLB invalidation succeeds.
     pdb_detached: bool,
@@ -548,6 +550,7 @@ impl SysmemPageTree {
             pending_big_restore: None,
             pending_orphan_clear: None,
             channel_tlb_dirty: false,
+            move_uncertain: false,
             pdb_detached: false,
             quarantine_unset_pending: false,
             clear_refused: false,
@@ -989,6 +992,9 @@ impl SysmemPageTree {
             r620_table::va_space_gone(self.gpu_id, self.va_space_key());
         }
         self.release_reserved_pages();
+        if !self.deferred_external_pins.is_empty() {
+            invalidate_l2_after_unmap(self.gpu_id);
+        }
         for &pin in self.deferred_external_pins.iter() {
             unsafe { rmapi_node::uvm_unpin_memory(pin) };
         }
@@ -1023,6 +1029,7 @@ impl SysmemPageTree {
         self.pending_big_restore = None;
         self.pending_orphan_clear = None;
         self.channel_tlb_dirty = false;
+        self.move_uncertain = false;
         self.pdb_detached = false;
         self.quarantine_unset_pending = false;
         self.clear_refused = false;
@@ -2917,10 +2924,7 @@ impl SysmemPageTree {
     }
 
     fn is_quarantined(&self) -> bool {
-        self.rollback_pending()
-            || self.pdb_detached
-            || self.quarantine_unset_pending
-            || self.clear_refused
+        self.rollback_pending() || self.refuses_maps()
     }
 
     #[inline(never)]
@@ -3067,10 +3071,14 @@ impl SysmemPageTree {
 
     fn ensure_ready(&mut self) -> Result<(), NvStatus> {
         self.ensure_tlb_clean()?;
-        if self.pdb_detached || self.quarantine_unset_pending || self.clear_refused {
+        if self.refuses_maps() {
             return Err(status::INVALID_STATE);
         }
         Ok(())
+    }
+
+    fn refuses_maps(&self) -> bool {
+        self.pdb_detached || self.quarantine_unset_pending || self.clear_refused || self.move_uncertain
     }
 }
 
@@ -4553,6 +4561,16 @@ fn evict_cached_external_sysmem_l2_with(
     }
 }
 
+fn invalidate_l2_after_unmap(_gpu: u32) {
+    #[cfg(not(nv_rs_edu_guest))]
+    if let Some(g) = crate::ga10x::get(_gpu) {
+        use nv_rs_core::gpu::chip_arch::ArchFamily;
+        if matches!(g.boot_id().arch_family(), Some(ArchFamily::Ampere | ArchFamily::Ada)) {
+            let _ = g.evict_sysmem_from_l2();
+        }
+    }
+}
+
 fn finish_or_rollback_external_map(
     tree: &mut SysmemPageTree,
     base: u64,
@@ -4591,11 +4609,13 @@ fn external_object_bounds(
     length: u64,
     offset: u64,
 ) -> Result<rmapi_node::ExternalMemory, NvStatus> {
-    let st = unsafe {
-        rmapi_node::uvm_may_use_rm_object(memory.control_fd, memory.client, memory.object)
-    };
-    if st != status::OK {
-        return Err(st);
+    if !memory.kernel_pin {
+        let st = unsafe {
+            rmapi_node::uvm_may_use_rm_object(memory.control_fd, memory.client, memory.object)
+        };
+        if st != status::OK {
+            return Err(st);
+        }
     }
     let Some(backing) = (unsafe { rmapi_node::lookup_memory(memory.client, memory.object) }) else {
         return Err(status::INVALID_ARGUMENT);
@@ -4610,6 +4630,7 @@ fn external_object_bounds(
 /// and the RM API node.
 #[derive(Default)]
 struct KernelUvmBackend {
+    last_map_cached_sysmem: bool,
     diagnostic: ExternalMapDiagnostic,
     releasing_file: bool,
 }
@@ -5036,6 +5057,7 @@ impl Backend for KernelUvmBackend {
             };
             prot = mmu_v2::peer_protection(prot, has_nvlink);
         }
+        self.last_map_cached_sysmem = cached && !is_video;
         let kind = if is_peer_vram {
             // UVM's default kind, whatever the object recorded (stock divergence SD-52)
             mmu_v2::PTE_KIND_PITCH
@@ -5238,6 +5260,16 @@ impl Backend for KernelUvmBackend {
                 };
                 Ok(failure.status)
             }
+        }
+    }
+
+    fn last_map_cached_sysmem(&self) -> bool {
+        self.last_map_cached_sysmem
+    }
+
+    fn invalidate_l2_after_unmap(&mut self, token: u64) {
+        if let Some(tree) = find_tree(token) {
+            invalidate_l2_after_unmap(tree.gpu_id);
         }
     }
 
@@ -7851,6 +7883,142 @@ pub(crate) unsafe fn file_mm_shutdown(file: *mut UvmFile) {
             let _ = (&mut *file).mm_shutdown(&mut backend);
             *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
         });
+    }
+}
+
+/// Moves mapped memory of other programs to system pages, the oldest first, until `short.bytes` are free or nothing is
+/// left to move. Stock divergence SD-243: stock never moves external mappings.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock` and then `nv_rs_uvm_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn evict_mapped(short: nv_rs_core::rmapi::gpu::Shortfall) {
+    unsafe {
+        with_rmapi_lock(|| {
+            if short.bytes > rmapi_node::MAPPED_MOVE_MAX {
+                return;
+            }
+            let mut freed = 0u64;
+            for _ in 0..rmapi_node::MAPPED_MOVES_MAX {
+                let step = |pins: &mut rmapi_node::MappedPins, locate: &dyn Fn(&[u32]) -> Option<u64>| rmapi_node::move_mapped(short, pins, locate);
+                let Some(bytes) = move_mapped_one(short.gpu, step) else {
+                    break;
+                };
+                freed = freed.saturating_add(bytes);
+                if freed >= short.bytes {
+                    break;
+                }
+            }
+        })
+    }
+}
+
+/// After this many bytes the rest waits for the next second: a move holds the locks of every RM and UVM call. The last
+/// object may exceed it.
+#[cfg(not(nv_rs_edu_guest))]
+const MAPPED_RETURN_MAX: u64 = 256 << 20;
+
+/// Moves memory that [`evict_mapped`] took from programs in use back to its old place in video memory, where that is
+/// free. Nothing else moves for it, and only idle programs lose memory: two programs in use take none from each other.
+/// Stock divergence SD-243.
+///
+/// # Safety
+/// As [`evict_mapped`].
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn return_mapped(gpu: u32) {
+    unsafe {
+        with_rmapi_lock(|| {
+            let mut returned = 0u64;
+            while returned < MAPPED_RETURN_MAX {
+                let step = |pins: &mut rmapi_node::MappedPins, locate: &dyn Fn(&[u32]) -> Option<u64>| rmapi_node::return_mapped(gpu, pins, locate);
+                let Some(bytes) = move_mapped_one(gpu, step) else {
+                    break;
+                };
+                returned = returned.saturating_add(bytes);
+            }
+        })
+    }
+}
+
+/// The open file and the RM VA space of the GPU VA space whose mappings hold all of `pins`.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn space_of_pins(gpu: u32, pins: &[u32]) -> Option<(*mut UvmFile, u64)> {
+    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+    trees.iter().find_map(|tree| {
+        let usable = tree.active
+            && tree.hold.takes_new_mappings()
+            && tree.gpu_id == gpu
+            && !matches!(tree.owner, 0 | KEPT_OWNER)
+            && !tree.vid_lost
+            && tree.rm_space_id != 0
+            // `map_external` would refuse, after the old entries are gone.
+            && !tree.is_quarantined()
+            && !has_pending_unmap_overlap(tree.owner, 0, u64::MAX);
+        if !usable {
+            return None;
+        }
+        // SAFETY: a tree has its file as owner until the file's release, which holds both locks.
+        let file = tree.owner as *mut UvmFile;
+        (unsafe { &*file }.space_of_pins(pins) == Some(tree.token)).then_some((file, tree.rm_space_id))
+    })
+}
+
+/// One move that `step` begins, with the page table entries. The bytes moved; `None`: no memory to move, or it failed.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn move_mapped_one(
+    gpu: u32,
+    step: impl FnOnce(
+        &mut rmapi_node::MappedPins,
+        &dyn Fn(&[u32]) -> Option<u64>,
+    ) -> Option<nv_rs_core::rmapi::gpu::MappedMove>,
+) -> Option<u64> {
+    use nv_rs_core::uvm::va_space::Remap;
+    unsafe {
+        let mut pins = rmapi_node::MappedPins::default();
+        let locate = |pins: &[u32]| space_of_pins(gpu, pins).map(|(_, space)| space);
+        let moved = step(&mut pins, &locate)?;
+        // The channels are stopped. Every path to `finish_mapped` has the entries point to the current backing.
+        let file = space_of_pins(gpu, pins.as_slice()).map_or(ptr::null_mut(), |(file, _)| file);
+        let mut backend = KernelUvmBackend::default();
+        *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
+        let mut remap = |first| match file.as_mut() {
+            Some(file) => file.remap_pinned(&mut backend, pins.as_slice(), first),
+            None => Ok(Remap::Unconfirmed(status::INVALID_STATE)),
+        };
+        let result = remap(usize::MAX);
+        let settled = match result {
+            Ok(Remap::Done) => true,
+            Ok(Remap::Unchanged(_)) => rmapi_node::undo_mapped(&moved, &pins),
+            Ok(Remap::Failed(_, changed)) => {
+                rmapi_node::undo_mapped(&moved, &pins) && matches!(remap(changed), Ok(Remap::Done))
+            }
+            _ => false,
+        };
+        *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
+        if settled {
+            rmapi_node::finish_mapped(&moved);
+        } else {
+            let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+            for tree in trees.iter_mut().filter(|t| t.active && t.gpu_id == gpu && t.rm_space_id == moved.space) {
+                tree.move_uncertain = true;
+            }
+            crate::ga10x_gsp::error(
+                crate::ga10x::get(gpu).map_or(ptr::null_mut(), |g| g.pci),
+                b"moved mapped memory, but its page table entries are not certain: its channels stay stopped (space, bytes)\0",
+                moved.space,
+                moved.source.size,
+                0,
+                0,
+            );
+        }
+        if !matches!(result, Ok(Remap::Done)) {
+            return None;
+        }
+        #[cfg(nv_rs_unified)]
+        kernel::pr_info!("GTT migration gpu={:#x} bytes={} destination={}\n", gpu, moved.source.size,
+            if matches!(moved.target, nv_rs_core::rmapi::memory::Backing::Video { .. }) { "VRAM" } else { "system" });
+        Some(moved.source.size)
     }
 }
 
@@ -11646,6 +11814,7 @@ mod tests {
             control_fd: -1,
             client: 0,
             object: 0,
+            kernel_pin: false,
         };
         // OOM during preflight fails cleanly BEFORE clearing the 64 KiB translation.
         {
@@ -12087,7 +12256,7 @@ mod tests {
             tree.ga10x_leaf = ga10x_leaf(GPU);
             assert_eq!(tree.alloc_page(0), Some(0));
             page_trees.push(tree);
-            let memory = RmUserObject { control_fd: -1, client, object };
+            let memory = RmUserObject { control_fd: -1, client, object, kernel_pin: false };
             assert_eq!(
                 KernelUvmBackend::default().map_external(token, &memory, base, PAGE_4K, 0, &attrs),
                 Ok(status::OK)
@@ -12211,11 +12380,13 @@ mod tests {
             control_fd: -1,
             client,
             object: H_ALIGNED,
+            kernel_pin: false,
         };
         let unaligned_mem = RmUserObject {
             control_fd: -1,
             client,
             object: H_UNALIGNED,
+            kernel_pin: false,
         };
         let attrs = MappingAttributes {
             gpu_uuid: [0; 16],
@@ -12370,6 +12541,7 @@ mod tests {
             control_fd: -1,
             client: 0,
             object: 0,
+            kernel_pin: false,
         };
 
         // 1. A 64 KiB partial split invalidate timeout leaves `tlb_rollback_pending = true`.
@@ -13292,6 +13464,7 @@ mod tests {
             control_fd: -1,
             client,
             object: H_SYSMEM,
+            kernel_pin: false,
         };
         let mut backend = KernelUvmBackend::default();
 
@@ -13575,6 +13748,7 @@ mod tests {
             control_fd: -1,
             client,
             object: H_VRAM,
+            kernel_pin: false,
         };
         let mut backend = KernelUvmBackend::default();
 
@@ -13802,21 +13976,25 @@ mod tests {
             control_fd: -1,
             client,
             object: H_VRAM_2M,
+            kernel_pin: false,
         };
         let vram_span = RmUserObject {
             control_fd: -1,
             client,
             object: H_VRAM_SPAN,
+            kernel_pin: false,
         };
         let sysmem_64k = RmUserObject {
             control_fd: -1,
             client,
             object: H_SYSMEM_64K,
+            kernel_pin: false,
         };
         let sysmem_4m = RmUserObject {
             control_fd: -1,
             client,
             object: H_SYSMEM_4M,
+            kernel_pin: false,
         };
         let attrs = MappingAttributes {
             gpu_uuid: [0; 16],
@@ -20040,6 +20218,7 @@ mod tests {
             control_fd: -1,
             client,
             object: H_SYSMEM,
+            kernel_pin: false,
         };
         let attrs = MappingAttributes {
             gpu_uuid: [0; 16],

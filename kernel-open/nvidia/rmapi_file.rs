@@ -400,6 +400,26 @@ pub(crate) fn retained_owner(file: &kernel::fs::LocalFile) -> Option<u64> {
     Some(unsafe { (*context).owner })
 }
 
+/// Pin the fd through map publication. The allocation selects which node is legal.
+pub(super) fn mapping_reference(fd: i32) -> Option<(super::FileRef, *mut FileContext)> {
+    if fd < 0 { return None; }
+    // SAFETY: fget retains the context. Both operation tables belong to this module.
+    unsafe {
+        let file = super::FileRef(b::fget(fd as u32));
+        if file.0.is_null() { return None; }
+        let ops = (*file.0).f_op;
+        if ops != &raw const nv_rs_rmapi_operations && ops != &raw const nv_rs_rmapi_gpu_operations {
+            return None;
+        }
+        let context = (*file.0).private_data.cast::<FileContext>();
+        if context.is_null() || (*context).owner != context.addr() as u64
+            || (*context).userd_file || ((*context).gpu >= 0) != (ops == &raw const nv_rs_rmapi_gpu_operations) {
+            return None;
+        }
+        Some((file, context))
+    }
+}
+
 pub(super) fn control_reference(descriptor: i32) -> Option<(super::FileRef, *mut FileContext)> {
     if descriptor < 0 {
         return None;

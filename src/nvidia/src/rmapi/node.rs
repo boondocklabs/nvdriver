@@ -303,6 +303,17 @@ struct DynamicDmaVa {
     large_backing: bool,
 }
 
+struct DmaDestination {
+    dma_gpu: Option<u32>,
+    va_space_handle: u32,
+    virt_range: Option<memory::Extent>,
+    virt_kind: u8,
+    dma_sparse: bool,
+    space_dir_gpu: u32,
+    space_pdb: u64,
+    space_id: u64,
+}
+
 struct DmaMapExecPlan {
     client: u32,
     dma: u32,
@@ -1757,7 +1768,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return status::INSUFFICIENT_RESOURCES;
         }
         match object.backing {
-            Backing::System { pages, .. } => {
+            Backing::System { pages, spilled, .. } => {
+                // The client sees a spilled object as video memory, where REFLECTED is accepted: it maps DIRECT.
+                let flags = if spilled { flags & !(3 << 15) } else { flags };
                 let flags = match memory::map_direct(flags) {
                     Ok(flags) => flags,
                     Err(status) => return status,
@@ -1816,6 +1829,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let context_protection =
                     if is_user_shared_data || self.classes.rusd.is_buffer(object.gpu, pages) {
                         1
+                    } else if spilled {
+                        // A spill retains the original video mapping's access rights.
+                        protection
                     } else {
                         3
                     };
@@ -2135,6 +2151,91 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
+    // Resolve the virtual object before allocating the mapping transaction on the kernel stack.
+    #[inline(never)]
+    fn dma_destination(
+        &self,
+        client: u32,
+        dma: u32,
+        dev_handle: u32,
+    ) -> Result<DmaDestination, NvStatus> {
+        let explicit_dma_gpu = self
+            .classes
+            .memory
+            .find(client, dma)
+            .and_then(|m| (m.gpu != 0).then_some(m.gpu))
+            .or_else(|| {
+                self.classes
+                    .ancestor_device(client, dma)
+                    .and_then(|d| (d.gpu_id != 0).then_some(d.gpu_id))
+            });
+        let dev_gpu = self
+            .classes
+            .find(client, dev_handle)
+            .and_then(|e| (e.gpu_id != 0).then_some(e.gpu_id));
+        if let (Some(dg), Some(hg)) = (explicit_dma_gpu, dev_gpu) {
+            if dg != hg {
+                return Err(status::INVALID_ARGUMENT);
+            }
+        }
+        let dma_gpu = explicit_dma_gpu.or(dev_gpu);
+        let (va_space_handle, virt_range, virt_kind, dma_sparse) =
+            match self.classes.memory.find(client, dma).map(|m| m.backing) {
+                Some(Backing::Virtual {
+                    space,
+                    range,
+                    pte_kind,
+                    sparse,
+                    ..
+                }) => (space, range, pte_kind, sparse),
+                _ => (0, None, 0, false),
+            };
+        let (space_dir_gpu, space_pdb) = match self.classes.resolve_space_page_dir_checked_with_gpu(
+            client,
+            va_space_handle,
+            dev_handle,
+            dma,
+        ) {
+            Ok(Some((_, dir))) if dir.sysmem => return Err(status::NOT_SUPPORTED),
+            Ok(Some((dir_gpu, dir))) => (dir_gpu, dir.address),
+            Ok(None) => (0, 0),
+            Err(st) => return Err(st),
+        };
+        let space_id = self
+            .classes
+            .resolve_space_id(client, va_space_handle, dev_handle, dma);
+        Ok(DmaDestination {
+            dma_gpu,
+            va_space_handle,
+            virt_range,
+            virt_kind,
+            dma_sparse,
+            space_dir_gpu,
+            space_pdb,
+            space_id,
+        })
+    }
+
+    // Keep migration scratch out of the already large kernel DMA mapping frame.
+    #[inline(never)]
+    fn promote_dma_source(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        gpu: u32,
+        mem: &mut memory::Object,
+    ) {
+        let Some(heap) = self.gpus.facts(gpu).and_then(|f| f.video) else {
+            return;
+        };
+        let Some(ce) = engine.eviction_engine(gpu) else {
+            return;
+        };
+        if let Some(local) = self.classes.promote_before_map(os, ce, *mem, heap) {
+            mem.backing = local;
+        }
+    }
+
     /// `NV_ESC_RM_MAP_MEMORY_DMA` (`_nv000659rm`, NVOS46_PARAMETERS, 64 bytes, [`nvos46`]).
     fn map_memory_dma(
         &mut self,
@@ -2171,59 +2272,26 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         {
             return status::INVALID_ARGUMENT;
         }
-        let dev_handle = word(top, 4);
-        let explicit_dma_gpu = self
-            .classes
-            .memory
-            .find(client, dma)
-            .and_then(|m| (m.gpu != 0).then_some(m.gpu))
-            .or_else(|| {
-                self.classes
-                    .ancestor_device(client, dma)
-                    .and_then(|d| (d.gpu_id != 0).then_some(d.gpu_id))
-            });
-        let dev_gpu = self
-            .classes
-            .find(client, dev_handle)
-            .and_then(|e| (e.gpu_id != 0).then_some(e.gpu_id));
-        if let (Some(dg), Some(hg)) = (explicit_dma_gpu, dev_gpu) {
-            if dg != hg {
-                return status::INVALID_ARGUMENT;
-            }
-        }
-        let dma_gpu = explicit_dma_gpu.or(dev_gpu);
-        let (va_space_handle, virt_range, virt_kind, dma_sparse) =
-            match self.classes.memory.find(client, dma).map(|m| m.backing) {
-                Some(Backing::Virtual {
-                    space,
-                    range,
-                    pte_kind,
-                    sparse,
-                    ..
-                }) => (space, range, pte_kind, sparse),
-                _ => (0, None, 0, false),
-            };
-        let (space_dir_gpu, space_pdb) = match self.classes.resolve_space_page_dir_checked_with_gpu(
-            client,
+        let DmaDestination {
+            dma_gpu,
             va_space_handle,
-            dev_handle,
-            dma,
-        ) {
-            Ok(Some((_, dir))) if dir.sysmem => return status::NOT_SUPPORTED,
-            Ok(Some((dir_gpu, dir))) => (dir_gpu, dir.address),
-            Ok(None) => (0, 0),
+            virt_range,
+            virt_kind,
+            dma_sparse,
+            space_dir_gpu,
+            space_pdb,
+            space_id,
+        } = match self.dma_destination(client, dma, word(top, 4)) {
+            Ok(destination) => destination,
             Err(st) => return st,
         };
-        let space_id = self
-            .classes
-            .resolve_space_id(client, va_space_handle, dev_handle, dma);
         let (mem_h, ctx_off) = self.classes.resolve_memory_with_offset(client, handle);
         let Some(eff_offset) = mem_offset.checked_add(ctx_off) else {
             return status::INVALID_ARGUMENT;
         };
         let pte_adjust = eff_offset & 0xfff;
         let mem_off_aligned = eff_offset & !0xfff;
-        let Some(mem) = self
+        let Some(mut mem) = self
             .classes
             .memory
             .find(client, mem_h)
@@ -2231,7 +2299,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         else {
             return status::INVALID_OBJECT_HANDLE;
         };
-        let (phys_gpu, size, backing) = (mem.gpu, mem.size, mem.backing);
+        let (phys_gpu, size) = (mem.gpu, mem.size);
         // Mapping target: the GPU of the virtual (DMA) object; backing pins remain on `phys_gpu`.
         let gpu = dma_gpu.unwrap_or(phys_gpu);
         self.server.record_client_gpu(client, gpu);
@@ -2239,7 +2307,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if space_dir_gpu != 0 && space_dir_gpu != gpu {
             return status::INVALID_ARGUMENT;
         }
-        if matches!(backing, Backing::Video { .. }) && gpu != phys_gpu {
+        if matches!(mem.backing, Backing::Video { .. }) && gpu != phys_gpu {
             return status::NOT_SUPPORTED;
         }
         let Some(avail) = size.checked_sub(eff_offset) else {
@@ -2270,7 +2338,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return status::INVALID_ARGUMENT;
             }
         }
-        if let Err(st) = memory::dma_map_read_only(&backing, flags) {
+        if let Err(st) = memory::dma_map_read_only(&mem.backing, flags) {
             return st;
         }
         let req_map = if let Some(range) = virt_range {
@@ -2296,6 +2364,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             avail
         };
+        if req_map != 0
+            && gpu == phys_gpu
+            && handle == mem_h
+            && matches!(mem.backing, Backing::System { .. })
+        {
+            self.promote_dma_source(os, engine, gpu, &mut mem);
+        }
+        let backing = mem.backing;
         let Some(map_len) = req_map.checked_add(pte_adjust) else {
             return status::INVALID_ARGUMENT;
         };
@@ -7155,6 +7231,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             kernel_mapped: false,
             shared: false,
             pte_kind: 0,
+            spilled: false,
         };
         if !self.classes.memory.has_backing_ref(gpu, backing) {
             os.free_pages(gpu, b.pages, rusd::buffer_pages(b.shadow), true, 0);
@@ -8692,7 +8769,7 @@ mod version_negotiation_tests {
         fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus {
             NoOs.reserve_page_tables(gpu, base, size)
         }
-        fn flush_gpu_cache(&mut self, gpu: u32) {
+        fn flush_gpu_cache(&mut self, gpu: u32) -> Result<(), nv_rs_abi::NvStatus> {
             NoOs.flush_gpu_cache(gpu)
         }
         fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
@@ -9726,7 +9803,7 @@ mod version_negotiation_tests {
             fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus {
                 NoOs.reserve_page_tables(gpu, base, size)
             }
-            fn flush_gpu_cache(&mut self, gpu: u32) {
+            fn flush_gpu_cache(&mut self, gpu: u32) -> Result<(), nv_rs_abi::NvStatus> {
                 NoOs.flush_gpu_cache(gpu)
             }
             fn map_video(

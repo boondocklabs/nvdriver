@@ -35,14 +35,16 @@ pub const RESOURCE_HANDLE_COUNT: u32 = 0x0008_0000;
 pub const RESTRICTED_FIRST: u32 = 0xc9f0_0000;
 pub const RESTRICTED_LAST: u32 = 0xc9f7_ffff;
 /// Reserved range of internal client handles used by the driver outside the user handle
-/// allocator (`INTERNAL_CLIENT_MODESET_VRAM`, `INTERNAL_CLIENT_GOLDEN`, and future internal
+/// allocator (`INTERNAL_CLIENT_MODESET_VRAM`, `INTERNAL_CLIENT_GOLDEN`, `INTERNAL_CLIENT_HMM_VRAM`, and future internal
 /// clients). Non-kernel callers may never allocate or collide with any handle in this range.
 pub const INTERNAL_CLIENT_FIRST: u32 = 0xc1e0_f000;
 pub const INTERNAL_CLIENT_LAST: u32 = 0xc1e0_ffff;
 /// Client handles the driver uses outside this server: the GSP-RM golden-context client
-/// (`ga10x_objects`) and the owner of the modeset scanout records (`rmapi_node`).
+/// (`ga10x_objects`), the owner of the modeset scanout records and the owner of the HMM device-page roots
+/// (`rmapi_node`).
 pub const INTERNAL_CLIENT_GOLDEN: u32 = 0xc1e0_f001;
 pub const INTERNAL_CLIENT_MODESET_VRAM: u32 = 0xc1e0_f000;
+pub const INTERNAL_CLIENT_HMM_VRAM: u32 = 0xc1e0_f002;
 
 /// Returns `true` if `handle` falls in the driver's reserved internal client range (including
 /// the legacy `0xc1d0_f000` modeset handle).
@@ -291,6 +293,8 @@ struct Client {
     /// RsClient+0xb8: next generated resource index.
     generator: u32,
     share: ShareList,
+    /// See [`Server::context_ready`].
+    own_memory_last: u32,
     /// Sticky set of GPUs (`gpu_id != 0`) this client has touched via devices, allocations,
     /// DMA mappings, or GSP sessions (survives remote FREE and GPU teardown).
     gpus: [u32; MAX_CLIENT_GPUS],
@@ -897,6 +901,26 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let slot = self.client_slot(handle)?;
         self.clients[slot].map(|client| client.pid)
     }
+    /// libcuda has created a context: it ends with `gpu::CMD_PERF_SET_CUDA_LIMIT`. The memory objects of `client` up to
+    /// the handle `last` are libcuda's own. It counts its handles up, and shader local memory that grows keeps its handle.
+    /// shortcut: program memory from before a second context counts as libcuda's own; keep ranges when that matters.
+    pub fn context_ready(&mut self, client: u32, last: u32) {
+        if let Some(entry) = self
+            .client_slot(client)
+            .and_then(|slot| self.clients[slot].as_mut())
+        {
+            entry.own_memory_last = last;
+        }
+    }
+
+    /// Whether the memory `handle` of `client` belongs to the program and not to libcuda. False before the client's
+    /// first [`Self::context_ready`].
+    pub fn is_program_memory(&self, client: u32, handle: u32) -> bool {
+        self.client_slot(client)
+            .and_then(|slot| self.clients[slot])
+            .is_some_and(|entry| entry.own_memory_last != 0 && handle > entry.own_memory_last)
+    }
+
     /// Whether `caller` came through the file that allocated `handle`.
     pub fn client_owned_by(&self, handle: u32, caller: &Caller) -> bool {
         self.client_slot(handle)
@@ -1522,6 +1546,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             pid: caller.pid,
             generator: 0,
             share: ShareList::new(),
+            own_memory_last: 0,
             gpus: [0; MAX_CLIENT_GPUS],
             gpus_overflow: false,
         });

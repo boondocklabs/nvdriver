@@ -129,6 +129,9 @@ unsafe fn map_ram(vma: *mut b::vm_area_struct, mapping: FileMapping, start: usiz
         if allocation.is_null() || !(*allocation).external.is_null() || end > (*allocation).count {
             return ERANGE;
         }
+        if (*allocation).gtt && pages as u64 > (mapping.io_bytes >> b::PAGE_SHIFT) {
+            return ERANGE;
+        }
         let cache = (*allocation).page_cache() as u32;
         apply_protection(vma, mapping.protection, cache);
         update_flags(vma, 0, b::VM_DONTEXPAND | b::VM_DONTDUMP);

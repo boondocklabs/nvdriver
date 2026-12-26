@@ -1103,22 +1103,30 @@ impl VfTlbInvalidate {
 pub fn gb20x_evict_sysmem(
     mut read: impl FnMut(u32) -> Option<u32>,
     mut expired: impl FnMut() -> bool,
-) {
+) -> bool {
+    let mut completed = true;
     let mut read = |reg| read(reg).filter(|&value| value != u32::MAX);
     for request in [XAL_UFLUSH_FB_FLUSH, 0x10_f810, 0xb8_0f10] {
-        let Some(start) = read(request) else { return };
+        let Some(start) = read(request) else {
+            return false;
+        };
         let mut last = false;
         loop {
             let Some(done) = read(request + 4) else {
-                return;
+                return false;
             };
-            if xal_uflush_completed(start, done) || last {
+            if xal_uflush_completed(start, done) {
+                break;
+            }
+            if last {
+                completed = false;
                 break;
             }
             last = expired();
             core::hint::spin_loop();
         }
     }
+    completed
 }
 
 /// The L2 operations of `kmemsysCacheOp_GM200` for a GPU-cacheable system-memory free (`FB_CACHE_EVICT`),
@@ -4656,10 +4664,10 @@ mod tests {
     fn gb20x_evict_sysmem_stops_on_bus_loss() {
         for start in [u32::MAX, 201] {
             let mut reads = [start, u32::MAX].into_iter();
-            gb20x_evict_sysmem(
+            assert!(!gb20x_evict_sysmem(
                 |_| Some(reads.next().unwrap()),
                 || panic!("polled after bus loss"),
-            );
+            ));
             assert_eq!(reads.len(), usize::from(start == u32::MAX));
         }
     }
@@ -4674,11 +4682,11 @@ mod tests {
             (0x10_f814, 0x8000_0000), // newer token after wrap
             (0xb8_0f10, 7),
             (0xb8_0f14, 0x8000_0007),
-            (0xb8_0f14, 7), // final sample after timeout
+            (0xb8_0f14, 0x8000_0007), // final sample after timeout, still pending
         ]
         .into_iter();
         let mut timeouts = [false, true].into_iter();
-        gb20x_evict_sysmem(
+        let completed = gb20x_evict_sysmem(
             |reg| {
                 let (expected, value) = reads.next().unwrap();
                 assert_eq!(reg, expected);
@@ -4686,6 +4694,7 @@ mod tests {
             },
             || timeouts.next().unwrap(),
         );
+        assert!(!completed);
         assert_eq!((reads.len(), timeouts.len()), (0, 0));
     }
 
@@ -9808,18 +9817,22 @@ mod tests {
         assert!(!method.contains("Some(0)"));
     }
 
-    /// Modeset `Fallback` frames are zeroed before they can be mapped.
+    /// Modeset (and HMM root) `Fallback` frames are zeroed before they can be mapped: both allocate through
+    /// `kernel_vram_alloc`.
     #[test]
     fn modeset_fallback_frames_are_zeroed() {
         let src = include_str!("../../kernel/rmapi_node.rs");
-        let alloc = src.split_once("fn modeset_vram_alloc(").unwrap().1;
+        let modeset = src.split_once("fn modeset_vram_alloc(").unwrap().1;
+        let modeset = modeset.split_once("fn kernel_vram_alloc(").unwrap().0;
+        assert!(modeset.contains("kernel_vram_alloc("));
+        let alloc = src.split_once("fn kernel_vram_alloc(").unwrap().1;
         let alloc = alloc.split_once("fn modeset_vram_free(").unwrap().0;
         let fallback = alloc.split_once("ScrubGrant::Fallback(video)").unwrap().1;
-        let fallback = fallback.split_once("Err(").unwrap().0;
+        let fallback = fallback.split_once("Err(st)").unwrap().0;
         assert!(fallback.contains("zero_granted_video"));
         assert!(fallback.contains(".is_err()"));
         assert!(fallback.contains("free_scatter_id(video.scatter_id)"));
-        assert!(fallback.contains("return -12; // -ENOMEM"));
+        assert!(fallback.contains("return Err(-12); // -ENOMEM"));
         let zero_pos = alloc.find("zero_granted_video").unwrap();
         let insert_pos = alloc
             .find(".insert(nv_rs_core::rmapi::memory::Object")
@@ -9834,11 +9847,15 @@ mod tests {
         assert!(zero.contains("scrub_video_memory_for_kind"));
     }
 
-    /// A modeset free must not scrub a scanout a dup or an export pin still holds.
+    /// A modeset free must not scrub a scanout a dup or an export pin still holds: it frees through
+    /// `kernel_vram_free`, which releases the frames only when unreferenced.
     #[test]
     fn modeset_free_releases_only_unreferenced_video() {
         let src = include_str!("../../kernel/rmapi_node.rs");
-        let free = src.split_once("fn modeset_vram_free(").unwrap().1;
+        let modeset = src.split_once("fn modeset_vram_free(").unwrap().1;
+        let modeset = modeset.split_once("\n}\n").unwrap().0;
+        assert!(modeset.contains("kernel_vram_free("));
+        let free = src.split_once("fn kernel_vram_free(").unwrap().1;
         let free = free.split_once("\n}\n").unwrap().0;
         assert!(free.contains("channel::release_video_if_unreferenced("));
         assert!(!free.contains("release_video_final"));

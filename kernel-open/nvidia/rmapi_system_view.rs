@@ -95,6 +95,8 @@ pub(crate) struct Allocation {
     pub(super) atomic_pin_count: u64,
     pub(super) external: *mut super::rmapi_external::External,
     // Protected by AllocLock. Ledger retirement unlinks every mapping before its backing is freed.
+    pub(super) gtt: bool,
+    pub(super) gtt_gpu: u32,
     pub(super) dma_head: *mut super::rmapi_host_dma::Mapping,
     pub(super) pages: [*mut b::page; 0],
 }
@@ -102,6 +104,7 @@ pub(crate) struct Allocation {
 #[allow(improper_ctypes)]
 unsafe extern "C" {
     static mut nv_rs_rmapi_alloc_lock: b::mutex;
+    #[cfg(not(nv_rs_unified))]
     fn nv_rs_file_map_insert_alloc(
         owner: u64, allocation: *mut Allocation, page: u64, protection: u32, caching: u32,
     ) -> i32;
@@ -634,12 +637,26 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_match_offset(token: u64, address:
     })())
 }
 
+#[cfg(nv_rs_unified)]
+pub(crate) fn add_context(request: &crate::nv_rs_core::rmapi::memory::MappingContext) -> crate::nv_rs_abi::NvStatus {
+    crate::nv_rs_abi::NvStatus(publish_context(request.descriptor, request.pages, request.page_index, request))
+}
+
+#[cfg(not(nv_rs_unified))]
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_add_context(
     descriptor: i32, protection: u32, token: u64, page: u64, caching: u32,
 ) -> u32 {
+    publish_context(descriptor, token, page, (protection, caching))
+}
+
+fn publish_context(
+    descriptor: i32, token: u64, page: u64,
+    #[cfg(nv_rs_unified)] request: &crate::nv_rs_core::rmapi::memory::MappingContext,
+    #[cfg(not(nv_rs_unified))] request: (u32, u32),
+) -> u32 {
     const STATE_IN_USE: u32 = 0x63;
-    let Some((_reference, context)) = super::rmapi_file::control_reference(descriptor) else {
+    let Some((_reference, context)) = super::rmapi_file::mapping_reference(descriptor) else {
         return INVALID_ARGUMENT;
     };
     let (status, retained) = unsafe {
@@ -650,11 +667,26 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_add_context(
         if !(*allocation).external.is_null() || page >= (*allocation).count {
             return INVALID_ARGUMENT;
         }
-        let retained = nv_rs_alloc_reg_retain(token).cast::<Allocation>();
-        if retained.is_null() {
+        if (*allocation).gtt {
+            let minor = (*context).gpu as usize;
+            let guard = super::rmapi_device_state::DeviceLock::lock();
+            if minor >= super::MAX_GPUS || !guard.node((*allocation).gtt_gpu).is_some_and(|node|
+                node == super::gpu_node(minor) && (*node).generation == (*context).generation)
+            {
+                return INVALID_ARGUMENT;
+            }
+        } else if (*context).gpu >= 0 {
             return INVALID_ARGUMENT;
         }
-        (nv_rs_file_map_insert_alloc((*context).owner, retained.cast(), page, protection, caching), retained)
+        let retained = nv_rs_alloc_reg_retain(token).cast::<Allocation>();
+        let Some(allocation) = core::ptr::NonNull::new(retained) else {
+            return INVALID_ARGUMENT;
+        };
+        #[cfg(nv_rs_unified)]
+        let rc = crate::rmapi_node::memory_os::insert_mapping((*context).owner, allocation, request);
+        #[cfg(not(nv_rs_unified))]
+        let rc = nv_rs_file_map_insert_alloc((*context).owner, allocation.as_ptr(), page, request.0, request.1);
+        (rc, retained)
     };
     match status {
         1 => {

@@ -600,6 +600,10 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_is_removed(raw: *mut c_void) -> bool {
 
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn nv_rs_pci_is_suspended(raw: *mut c_void) -> bool {
+    unsafe { sampling_suspended(raw) }
+}
+
+pub(crate) unsafe fn sampling_suspended(raw: *mut c_void) -> bool {
     let Ok(pci) = (unsafe { lease(raw) }) else { return true };
     if pci.removed() || unsafe { ptr::read_volatile(&raw const (*pci.pdev).current_state) } != 0 { return true; }
     #[cfg(nv_rs_pci_host)]

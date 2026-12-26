@@ -163,7 +163,7 @@ impl UvmGuard {
         Self
     }
 
-    fn try_lock() -> Option<Self> {
+    pub(crate) fn try_lock() -> Option<Self> {
         // SAFETY: Workers start only after the UVM lock has been initialized.
         (unsafe { bindings::mutex_trylock(Opaque::cast_into(&raw const UVM_LOCK)) } != 0)
             .then(|| Self)

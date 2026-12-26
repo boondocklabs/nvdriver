@@ -732,6 +732,36 @@ unsafe fn map_pages(
     result.err().unwrap_or(0)
 }
 
+/// Allocate DMA addresses before publishing a spill record. The caller owns the token.
+pub(super) fn prepare_gtt(gpu: u32, token: u64, count: u64) -> Result<(), u32> {
+    let mut batch = [0u64; 32];
+    let mut start = 0;
+    while start < count {
+        let n = (count - start).min(batch.len() as u64);
+        // SAFETY: at most batch.len() entries are produced.
+        let status = unsafe { map_pages(gpu, token, start, n, batch.as_mut_ptr(), Lookup::Batch) };
+        if status != 0 { return Err(status); }
+        start += n;
+    }
+    if gtt_coherent(gpu, token) { Ok(()) } else { Err(NO_MEMORY) }
+}
+
+pub(crate) fn gtt_coherent(gpu: u32, token: u64) -> bool {
+    // SAFETY: the device reference outlives the ledger lock, which protects
+    // both the allocation and the mapping. A bounce buffer cannot migrate.
+    unsafe {
+        let device = DeviceRef(nv_rs_rmapi_gpu_device_get(gpu));
+        if device.0.is_null() { return false; }
+        let lock = AllocLock::lock();
+        let Ok(a) = lock.find(token) else { return false };
+        if !(*a).gtt || (*a).gtt_gpu != gpu || !nv_rs_rmapi_gpu_device_live(gpu, device.0) {
+            return false;
+        }
+        let map = nv_rs_dma_reg_find(a.cast(), gpu, device.0.cast()).cast::<Mapping>();
+        !map.is_null() && !(*map).needs_sync
+    }
+}
+
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page: u64, out: *mut u64) -> u32 {
     unsafe { map_pages(gpu_id, token, page, 1, out, Lookup::Page) }

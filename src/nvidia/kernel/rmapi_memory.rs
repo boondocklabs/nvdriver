@@ -49,13 +49,9 @@ unsafe extern "C" {
         address: *mut u64,
     ) -> u32;
     fn nv_rs_rmapi_os_match_offset(token: u64, address: u64, page_index: *mut u64) -> u32;
-    fn nv_rs_rmapi_os_add_context(
-        descriptor: i32,
-        protection: u32,
-        token: u64,
-        page_index: u64,
-        caching: u32,
-    ) -> u32;
+    #[cfg(not(nv_rs_unified))]
+    #[link_name = "nv_rs_rmapi_os_add_context"]
+    fn standalone_add_context(descriptor: i32, protection: u32, token: u64, page: u64, caching: u32) -> u32;
     fn nv_rs_rmapi_os_map_register(
         gpu_id: u32,
         offset: u64,
@@ -549,6 +545,16 @@ impl OsMemory for KernelOs {
         unsafe { nv_rs_rmapi_gp104_ce_config(gpu, &mut value) }.then_some(value)
     }
 
+    #[cfg(nv_rs_unified)]
+    fn gtt_coherent(&self, gpu: u32, pages: OsToken) -> bool {
+        crate::rmapi_ioctl_native::rmapi_host_dma::gtt_coherent(gpu, pages)
+    }
+
+    #[cfg(nv_rs_unified)]
+    fn alloc_gtt_pages(&mut self, gpu: u32, count: u64) -> Result<OsToken, NvStatus> {
+        crate::rmapi_ioctl_native::rmapi_pages::alloc_gtt(gpu, count).map_err(NvStatus)
+    }
+
     /// One zeroed kernel page per 4 KiB page. Big and huge granules and contiguous runs of
     /// more than one page are NOT_SUPPORTED; past the node's page budget NO_MEMORY (0x51).
     /// On x86, cache type 1 (uncached) gets an uncached (`UC-`) kernel mapping
@@ -648,18 +654,14 @@ impl OsMemory for KernelOs {
         // SAFETY: the out pointer is a live local; node mutex held.
         (unsafe { nv_rs_rmapi_os_match_offset(pages, address, &mut index) } == 0).then_some(index)
     }
-    /// Stores the context in the control file the descriptor names, for its mmap handler.
+    /// Publish an mmap context while the node mutex protects the file ledger.
     fn add_context(&mut self, context: &MappingContext) -> NvStatus {
-        // SAFETY: plain values; node mutex held; the C side takes and drops its own
-        // reference to the file.
+        #[cfg(nv_rs_unified)]
+        return crate::rmapi_ioctl_native::rmapi_system_view::add_context(context);
+        #[cfg(not(nv_rs_unified))]
         NvStatus(unsafe {
-            nv_rs_rmapi_os_add_context(
-                context.descriptor,
-                context.protection,
-                context.pages,
-                context.page_index,
-                context.caching,
-            )
+            standalone_add_context(context.descriptor, context.protection, context.pages,
+                context.page_index, context.caching)
         })
     }
     /// The ioctl supplies the descriptor's pin before acquiring the node mutex.
@@ -688,21 +690,28 @@ impl OsMemory for KernelOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::OK
     }
-    /// Write back cacheable sysmem before its last RM reference releases the pages.
-    fn flush_gpu_cache(&mut self, _gpu: u32) {
+    /// `memdescFlushGpuCaches` for a GPU-cacheable system-memory free: GB20x evicts through
+    /// `gb20x_evict_sysmem`; a GSP GPU before Hopper does the sysmembar then the L2 writeback and sysmem
+    /// invalidate of `kmemsysCacheOp_GM200`. Hopper and GB10x do nothing (stock divergence SD-25); the
+    /// native families evict in `Engine::evict_sysmem_from_l2` (SD-70). The node mutex keeps the published GPU alive until eviction completes.
+    fn flush_gpu_cache(&mut self, _gpu: u32) -> Result<(), NvStatus> {
         #[cfg(not(nv_rs_edu_guest))]
         if let Some(g) = crate::ga10x::get(_gpu) {
             if g.is_gb20x() {
                 use crate::ga10x_gsp::{GPU_TIMEOUT_US, now_ns};
                 let deadline = now_ns() + GPU_TIMEOUT_US * 1000;
-                nv_rs_core::gpu::ga10x_gsp::gb20x_evict_sysmem(
+                let completed = nv_rs_core::gpu::ga10x_gsp::gb20x_evict_sysmem(
                     |reg| g.mem.regs.try_rd(reg).ok(),
                     || now_ns() >= deadline,
                 );
+                if !completed {
+                    return Err(status::TIMEOUT);
+                }
             } else {
-                g.evict_sysmem_from_l2();
+                return g.evict_sysmem_from_l2();
             }
         }
+        Ok(())
     }
     fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
         // SAFETY: node mutex held; C helper validates fd via fget/fput.
@@ -1883,26 +1892,27 @@ fn insert_file_map(
     }
 }
 
-/// Inserts a system-memory file mapping context for `owner`.
-/// Returns 0 on success, 1 if `owner` already has a mapping (`STATE_IN_USE`), or -12 on OOM.
+/// Caller holds the allocation and node locks and transfers a retained allocation.
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn insert_mapping(
+    owner: u64,
+    allocation: core::ptr::NonNull<crate::rmapi_ioctl_native::rmapi_system_view::Allocation>,
+    request: &MappingContext,
+) -> i32 {
+    insert_file_map(|slots| FileMappingLedger::insert_alloc(
+        slots, owner, allocation.as_ptr().addr(), request.page_index, request.protection,
+        request.caching, request.area_size,
+    ))
+}
+
+#[cfg(not(nv_rs_unified))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_file_map_insert_alloc(
-    owner: u64,
-    alloc_ptr: *mut c_void,
-    page_index: u64,
-    protection: u32,
-    caching: u32,
+    owner: u64, alloc_ptr: *mut c_void, page_index: u64, protection: u32, caching: u32,
 ) -> i32 {
-    insert_file_map(|slots| {
-        FileMappingLedger::insert_alloc(
-            slots,
-            owner,
-            alloc_ptr as usize,
-            page_index,
-            protection,
-            caching,
-        )
-    })
+    insert_file_map(|slots| FileMappingLedger::insert_alloc(
+        slots, owner, alloc_ptr as usize, page_index, protection, caching, 0,
+    ))
 }
 
 /// Inserts a BAR0/BAR1 IO file mapping context for `owner`.

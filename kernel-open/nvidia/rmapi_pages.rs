@@ -415,10 +415,66 @@ pub(super) fn log_uncached_leak(count: u64) {
     }
 }
 
+static GTT_PAGES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn eviction_enabled() -> bool {
+    #[cfg(nv_rs_unified)]
+    { PAGE_SIZE == 4096 && crate::gpu_owner_native::params::gtt() && crate::gpu_owner_native::params::gtt_evict() }
+    #[cfg(not(nv_rs_unified))]
+    { false }
+}
+
+pub(crate) fn mapped_eviction_enabled() -> bool {
+    #[cfg(nv_rs_unified)]
+    { eviction_enabled() && crate::gpu_owner_native::params::gtt_evict_mapped() }
+    #[cfg(not(nv_rs_unified))]
+    { false }
+}
+
+pub(super) fn release_gtt(count: u64) {
+    GTT_PAGES.fetch_sub(count, Ordering::Relaxed);
+}
+
+/// The charge follows the allocation through its final VMA and alias.
+#[cfg(nv_rs_unified)]
+pub(crate) fn alloc_gtt(gpu: u32, count: u64) -> Result<u64, u32> {
+    use crate::gpu_owner_native::params;
+    if PAGE_SIZE != 4096 || count == 0 || !params::gtt() { return Err(NO_MEMORY); }
+    let mib = u64::from(params::gtt_size());
+    let limit = if mib == 0 { u64::MAX } else { mib << 8 };
+    GTT_PAGES.try_update(Ordering::Relaxed, Ordering::Relaxed,
+        |used| used.checked_add(count).filter(|&n| n <= limit)).map_err(|_| NO_MEMORY)?;
+    let mut token = 0;
+    // SAFETY: the output slot is live and the allocation is private until return.
+    let rc = unsafe { allocate_pages(count, PAGE_SIZE as u64, false, 0, &mut token) };
+    if rc != 0 { release_gtt(count); return Err(rc); }
+    let tagged = {
+        let lock = AllocLock::lock();
+        lock.find(token).map(|a| unsafe {
+            (*a).gtt = true;
+            (*a).gtt_gpu = gpu;
+        })
+    };
+    if let Err(rc) = tagged {
+        release_gtt(count);
+        free_pages(token);
+        return Err(rc);
+    }
+    if let Err(rc) = super::rmapi_host_dma::prepare_gtt(gpu, token, count) {
+        free_pages(token);
+        return Err(rc);
+    }
+    Ok(token)
+}
+
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_alloc_pages(
     count: u64, page: u64, contiguous: bool, cache: u32, out: *mut u64,
 ) -> u32 {
+    unsafe { allocate_pages(count, page, contiguous, cache, out) }
+}
+
+unsafe fn allocate_pages(count: u64, page: u64, contiguous: bool, cache: u32, out: *mut u64) -> u32 {
     let result = (|| unsafe {
         if count == 0 || cache > 2 || out.is_null() {
             return Err(INVALID_ARGUMENT);
@@ -493,6 +549,10 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_alloc_pages(
 
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_rmapi_os_free_pages(token: u64) {
+    free_pages(token)
+}
+
+fn free_pages(token: u64) {
     let mut allocation: *mut Allocation = ptr::null_mut();
     let mut charge = 0;
     let destroy = {
