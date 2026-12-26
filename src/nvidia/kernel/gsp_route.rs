@@ -24,6 +24,7 @@ use nv_rs_core::rmapi::memory::{Backing, OsMemory};
 use nv_rs_core::rmapi::node::nvos46;
 use nv_rs_core::rmapi::pid_info as pi;
 use nv_rs_core::rmapi::rusd;
+use nv_rs_core::uvm::managed::InvalidateMembar;
 
 unsafe extern "C" {
     fn nv_rs_ga10x_note(
@@ -13420,17 +13421,19 @@ pub(crate) fn ga10x_unmap_default_root(
     None
 }
 
-/// A leaf PTE for a GA10x GPU: the Volta kinds UVM uses mapped to Ampere's (GENERIC_16BX2 0xfe -> GENERIC_MEMORY 0x06,
-/// SMSKED_MESSAGE 0xca -> 0x0f; NVIDIA's Ampere `dev_mmu.h`), and from Hopper on (`v3`, [`mmu_v3`]) in MMU format
-/// version 3. It reads no GPU state: the UVM page tree, also under `.mmap` without the RM API lock, passes what it
-/// learned of the GPU ([`ga10x_gpu`]) when it was made. Stock leaves the 0xfe of a Volta's memory object as it is
-/// (stock divergence SD-52).
+/// A leaf PTE for a GPU run by GSP-RM (Turing and later): the Volta kinds UVM uses mapped to Turing's (PITCH 0x00 and
+/// GENERIC_16BX2 0xfe -> GENERIC_MEMORY 0x06, SMSKED_MESSAGE 0xca -> 0x0f; `make_pte_turing`, 580.178.04
+/// uvm_turing_mmu.c:106, :116; `make_pte_hopper`, uvm_hopper_mmu.c:200, :230), and from Hopper on (`v3`, [`mmu_v3`]) in
+/// MMU format version 3. An entry without the valid bit (unmapped, sparse) has no kind and stays as it is.
+/// It reads no GPU state: the UVM page tree, also under `.mmap` without the RM API lock, passes what it learned of the
+/// GPU ([`ga10x_gpu`]) when it was made. Stock leaves the 0xfe of a Volta's memory object as it is (stock divergence
+/// SD-52).
 pub(crate) fn ga10x_kind(pte: u64, v3: bool) -> u64 {
     if pte & 1 == 0 {
         return pte;
     }
     let kind = match (pte >> 56) & 0xff {
-        0xfe => 0x06,
+        0x00 | 0xfe => 0x06,
         0xca => 0x0f,
         k => k,
     };
@@ -13532,14 +13535,14 @@ pub(crate) fn turing_gpu(gpu: u32) -> Option<&'static mut ga10x::Ga10xGpu> {
 }
 
 /// TLB invalidate of a GA10x GPU (all PDBs). `None`: not one; `Some(false)`: the invalidate timed out.
-pub(crate) fn ga10x_flush(gpu: u32) -> Option<bool> {
+pub(crate) fn ga10x_flush(gpu: u32, membar: InvalidateMembar) -> Option<bool> {
     let g = ga10x::get(gpu)?;
     // Drain UVM's BAR1 WC table writes only when they occurred since the last
     // publication; RM's unrelated TLB invalidates need no extra FB flush.
     let ok = g
         .mem
         .publish_uvm_pt()
-        .and_then(|()| g.mem.tlb_invalidate(0))
+        .and_then(|()| g.mem.tlb_invalidate_with(0, membar))
         .is_ok();
     if !ok {
         crate::ga10x_gsp::error(g.pci, b"FB flush or TLB invalidate timed out\0", 0, 0, 0, 0);

@@ -382,7 +382,7 @@ impl PinnedSystemRoot {
         );
         let head = unsafe { compound_head(page) };
         let refs = unsafe { folio_refcount(head) }.ok_or(status::INVALID_ADDRESS)?;
-        refs.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |refs| {
+        refs.try_update(Ordering::Relaxed, Ordering::Relaxed, |refs| {
             (refs > 0 && refs < i32::MAX - 127).then(|| refs + 1)
         }).map_err(|_| status::INVALID_ADDRESS)?;
         let device = crate::rmapi_ioctl_native::rmapi_device_state::nv_rs_rmapi_gpu_device_get(gpu);

@@ -12,6 +12,7 @@ use nv_rs_core::rmapi::channel::PageDir;
 use nv_rs_core::uvm::gpu_ops::Unavailable;
 use nv_rs_core::uvm::gpu_slots::GpuSlots;
 use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
+use nv_rs_core::uvm::managed::InvalidateMembar;
 use nv_rs_core::uvm::pde0_split::{self, Pde0Entry, Split2m, Unmap4k, Write2m, Write4k};
 use nv_rs_core::uvm::range_cursor::RangeCursor;
 use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPageMapper};
@@ -1089,7 +1090,6 @@ impl SysmemPageTree {
         cached: bool,
         mut cpu_to_dma: impl FnMut(u32, *mut c_void) -> u64,
     ) -> NvStatus {
-        // pitch, also from Turing on (stock divergence SD-52)
         let tpl = self.sysmem_pte_template(protection, cached, mmu_v2::PTE_KIND_PITCH);
         let tree_v3 = self.v3;
         let total_pages = pool.pages.len();
@@ -2317,7 +2317,7 @@ impl SysmemPageTree {
         )
     }
 
-    /// Pitch kind, also from Turing on (stock divergence SD-52).
+    /// UVM's default kind: pitch, which [`crate::gsp_route::ga10x_kind`] makes GENERIC_MEMORY from Turing on.
     fn map_page_4k(
         &mut self,
         va: u64,
@@ -2671,6 +2671,13 @@ impl SysmemPageTree {
         }
     }
 
+    /// [`Self::clear_channel_range`] with a TLB invalidate of its own, for memory that is freed next. An invalidate
+    /// that does not complete stays owed ([`Self::flush_rollback_tlb`]).
+    fn clear_channel_range_and_invalidate(&mut self, va: u64, length: u64) {
+        self.clear_channel_range(va, length);
+        self.flush_rollback_tlb();
+    }
+
     /// PTEs that no caller clears again may still be valid (stock divergence SD-82).
     fn note_refused_clear(&mut self) {
         self.clear_refused = true;
@@ -2996,18 +3003,42 @@ impl SysmemPageTree {
         self.flush_tlb_checked()
     }
 
+    /// The invalidate that is right after any change of the tree.
     fn flush_tlb_checked(&mut self) -> Result<(), NvStatus> {
+        self.flush_tlb_with(InvalidateMembar::Sys)
+    }
+
+    /// The invalidate that ends a complete external map. It only added PTEs, so as in stock there is no access in
+    /// flight to wait for (`UVM_MEMBAR_NONE`, 580.178.04 `uvm_map_external.c:243-252`), unless the tree still owes an
+    /// invalidate for something it removed: this one settles that too ([`Self::flush_tlb_with`]).
+    fn flush_tlb_after_map(&mut self) -> Result<(), NvStatus> {
+        let owed = self.rollback_pending() || self.has_pending_splits || self.channel_tlb_dirty;
+        self.flush_tlb_with(if owed {
+            InvalidateMembar::Sys
+        } else {
+            InvalidateMembar::None
+        })
+    }
+
+    fn flush_tlb_with(&mut self, membar: InvalidateMembar) -> Result<(), NvStatus> {
+        let (gpu_id, root_phys) = (self.gpu_id, self.root_phys);
+        // SAFETY: the caller holds the RM API node lock, under which the live engines are used. `.mmap` gets here only
+        // after it could take that lock (`eager_trees_ready_trylock`); its own flushes and those of `vm_ops->close` go
+        // through `managed_tlb_flushed`, which only tries the lock. In a unit test the test thread stands in for the
+        // holder.
+        let flush = || unsafe { rmapi_node::flush_gpu_tlb_checked_with(gpu_id, root_phys, membar) };
         #[cfg(test)]
         let res = {
             tests::run_tlb_invalidate_hook();
+            tests::TLB_MEMBARS.with_borrow_mut(|membars| membars.push(membar));
             match tests::tlb_invalidate_result() {
                 Some(true) => Ok(()),
                 Some(false) => Err(nv_rs_core::rmapi::status::TIMEOUT),
-                None => unsafe { rmapi_node::flush_gpu_tlb_checked(self.gpu_id, self.root_phys) },
+                None => flush(),
             }
         };
         #[cfg(not(test))]
-        let res = unsafe { rmapi_node::flush_gpu_tlb_checked(self.gpu_id, self.root_phys) };
+        let res = flush();
         if res.is_ok() {
             self.clear_all_pending_splits();
             self.tlb_rollback_pending = false;
@@ -4075,9 +4106,10 @@ fn map_external_sysmem_runs(
 }
 
 /// UVM peer mapping into a GA10x pair's BAR1 window: system-memory-aperture PTEs to the owner's BAR1 bus address,
-/// uncached, without atomics (PCIe), pitch kind (stock divergence SD-52); 2 MiB PTEs where the VA, the bus address and
-/// the length allow (as nvdriver's own video-memory path and NVIDIA's UVM for external memory), 4 KiB at the edges. With
-/// 4 KiB tables for 20 GiB of peer memory the V100's stores into it ran at a quarter of the speed.
+/// uncached, without atomics (PCIe), UVM's default kind whatever the object recorded (stock divergence SD-52); 2 MiB
+/// PTEs where the VA, the bus address and the length allow (as nvdriver's own video-memory path and NVIDIA's UVM for
+/// external memory), 4 KiB at the edges. With 4 KiB tables for 20 GiB of peer memory the V100's stores into it ran at a
+/// quarter of the speed.
 /// Maps a contiguous peer BAR1 span into `tree`. On error returns `(written_bytes, status)` so
 /// the caller can unmap any published prefix through checked rollback and TLB invalidation. The prefix includes a
 /// 2 MiB PTE whose failed store may have landed.
@@ -4505,14 +4537,36 @@ fn bind_and_invalidate(gpu_va_space: u64, bind: impl FnOnce() -> NvStatus) -> Nv
     st
 }
 
+/// Evicts GPU L2 system-memory lines before writing GPU-cacheable external sysmem PTEs.
+/// Matches stock 580.178.04 `_nv046777rm` -> `_nv041642rm` (`!bIsVolatile && aperture in 2..=4`)
+/// -> `kmemsysCacheOp(FB_CACHE_SYSTEM_MEMORY, FB_CACHE_EVICT)` on Maxwell–Volta pre-GSP GPUs
+/// (`bNeedL2InvalidateAtUnmap` is unconditionally `0` via `_nv041643rm`).
+fn evict_cached_external_sysmem_l2_with(
+    cached: bool,
+    length: u64,
+    evict: impl FnOnce() -> Result<(), NvStatus>,
+) -> Result<(), NvStatus> {
+    if cached && length > 0 {
+        evict()
+    } else {
+        Ok(())
+    }
+}
+
 fn finish_or_rollback_external_map(
     tree: &mut SysmemPageTree,
     base: u64,
     mapped_bytes: u64,
     map_err: Option<NvStatus>,
 ) -> NvStatus {
+    // Only the first invalidate of a complete map follows nothing but new PTEs: after a failure they are removed again.
+    let mut mapped = map_err.is_none();
     finish_or_rollback_external_map_with(tree, base, mapped_bytes, map_err, |t| {
-        t.flush_tlb_checked()
+        if mem::take(&mut mapped) {
+            t.flush_tlb_after_map()
+        } else {
+            t.flush_tlb_checked()
+        }
     })
 }
 
@@ -4983,7 +5037,7 @@ impl Backend for KernelUvmBackend {
             prot = mmu_v2::peer_protection(prot, has_nvlink);
         }
         let kind = if is_peer_vram {
-            // whatever the object recorded (stock divergence SD-52)
+            // UVM's default kind, whatever the object recorded (stock divergence SD-52)
             mmu_v2::PTE_KIND_PITCH
         } else if attributes.format_type == 1 {
             mmu_v2::PTE_KIND_GENERIC_16BX2
@@ -5053,7 +5107,7 @@ impl Backend for KernelUvmBackend {
                     length,
                     |cur, seg_phys, seg_len| {
                         // a peer pair with a GA10x GPU: the owner's video memory through its BAR1 window,
-                        // system-memory PTEs (uncached, no atomics, pitch): a PCIe write to the peer's BAR; no mailbox
+                        // system-memory PTEs (uncached, no atomics): a PCIe write to the peer's BAR; no mailbox
                         #[cfg(not(nv_rs_edu_guest))]
                         if is_peer_vram {
                             if let Some(bus) = crate::gsp_route::ga10x_peer_bar1(
@@ -5126,6 +5180,25 @@ impl Backend for KernelUvmBackend {
         }
         let start_page = offset / PAGE_4K;
         let gpu_id = tree.gpu_id;
+        if let Err(st) = evict_cached_external_sysmem_l2_with(cached, length, || {
+            #[cfg(test)]
+            if let Some(res) = tests::l2_evict_override() {
+                return res;
+            }
+            // SAFETY: `map_external` runs under `nv_rs_rmapi_lock` with no active borrow of
+            // `LIVE_ENGINES`.
+            unsafe { rmapi_node::evict_sysmem_from_l2(gpu_id) }
+        }) {
+            self.diagnostic = ExternalMapDiagnostic {
+                stage: c"l2-evict".as_ptr(),
+                // SAFETY: `map_external` runs under `nv_rs_rmapi_lock`, which guards the GPU
+                // registry table read by `lookup_gpu_by_uuid`.
+                gpu_minor: unsafe { rmapi_node::lookup_gpu_by_uuid(&attributes.gpu_uuid) }
+                    .map_or(-1, |(minor, _)| i32::from(minor)),
+                mapped_bytes: 0,
+            };
+            return Ok(st);
+        }
         let result = map_external_sysmem_runs(
             tree,
             base,
@@ -5422,8 +5495,7 @@ impl Backend for KernelUvmBackend {
             mmu_v2::channel_resource_pte(resource.id, descriptor + i * PAGE_4K, video)
         }) {
             if mapped > 0 {
-                tree.clear_channel_range(va, mapped * PAGE_4K);
-                tree.flush_rollback_tlb();
+                tree.clear_channel_range_and_invalidate(va, mapped * PAGE_4K);
             }
             return Ok(status::NO_MEMORY);
         }
@@ -5454,7 +5526,9 @@ impl Backend for KernelUvmBackend {
         size: u64,
     ) -> Result<(), Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
-            tree.clear_channel_range(va, (size / PAGE_4K) * PAGE_4K);
+            // Stock clears these PTEs with an invalidate of their own, before RM frees the buffer
+            // (`uvm_va_range_destroy_channel`, 580.178.04 `uvm_va_range.c:537-541`).
+            tree.clear_channel_range_and_invalidate(va, (size / PAGE_4K) * PAGE_4K);
         }
         Ok(())
     }
@@ -5672,15 +5746,13 @@ impl Backend for KernelUvmBackend {
         for i in 0..pages {
             if !tree.map_sked_reflected_4k(base + i * PAGE_4K) {
                 if i > 0 {
-                    tree.clear_channel_range(base, i * PAGE_4K);
-                    tree.flush_rollback_tlb();
+                    tree.clear_channel_range_and_invalidate(base, i * PAGE_4K);
                 }
                 return Ok(status::NO_MEMORY);
             }
         }
         if let Err(st) = tree.flush_tlb_checked() {
-            tree.clear_channel_range(base, length);
-            tree.flush_rollback_tlb();
+            tree.clear_channel_range_and_invalidate(base, length);
             return Ok(st);
         }
         Ok(status::OK)
@@ -5693,8 +5765,7 @@ impl Backend for KernelUvmBackend {
         length: u64,
     ) -> Result<(), Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
-            tree.clear_channel_range(base, (length / PAGE_4K) * PAGE_4K);
-            tree.flush_rollback_tlb();
+            tree.clear_channel_range_and_invalidate(base, (length / PAGE_4K) * PAGE_4K);
         }
         Ok(())
     }
@@ -6941,7 +7012,6 @@ impl FaultPageMapper for ManagedFaultMapper {
                                     },
                                 );
                             if contiguous {
-                                // pitch, also from Turing on (stock divergence SD-52)
                                 let pte = mmu_v2::make_pte_4k_kind(
                                     base_dma,
                                     false,
@@ -8174,6 +8244,9 @@ mod tests {
         static TLB_INVALIDATE: core::cell::Cell<Option<bool>> = const { core::cell::Cell::new(None) };
         static TLB_INVALIDATE_HOOK: core::cell::RefCell<Option<Box<dyn FnMut()>>> =
             const { core::cell::RefCell::new(None) };
+        /// The membar of every [`SysmemPageTree::flush_tlb_with`].
+        pub(super) static TLB_MEMBARS: core::cell::RefCell<Vec<InvalidateMembar>> =
+            const { core::cell::RefCell::new(Vec::new()) };
         static PEEK_DMA_HOOK: core::cell::RefCell<Option<PeekDmaHook>> =
             const { core::cell::RefCell::new(None) };
         static EAGER_FAULT_BUF_OVERRIDE: core::cell::RefCell<Vec<(u32, bool)>> =
@@ -8269,6 +8342,30 @@ mod tests {
     impl Drop for TlbInvalidateGuard {
         fn drop(&mut self) {
             TLB_INVALIDATE.with(|cell| cell.set(self.0));
+        }
+    }
+
+    thread_local! {
+        static L2_EVICT_OVERRIDE: core::cell::Cell<Option<Result<(), NvStatus>>> =
+            const { core::cell::Cell::new(None) };
+    }
+
+    pub(super) fn l2_evict_override() -> Option<Result<(), NvStatus>> {
+        L2_EVICT_OVERRIDE.with(core::cell::Cell::get)
+    }
+
+    /// Forces external sysmem L2 eviction result in host `map_external` tests until dropped.
+    struct L2EvictGuard(Option<Result<(), NvStatus>>);
+
+    impl L2EvictGuard {
+        fn fails(st: NvStatus) -> Self {
+            Self(L2_EVICT_OVERRIDE.with(|cell| cell.replace(Some(Err(st)))))
+        }
+    }
+
+    impl Drop for L2EvictGuard {
+        fn drop(&mut self) {
+            L2_EVICT_OVERRIDE.with(|cell| cell.set(self.0));
         }
     }
 
@@ -11897,6 +11994,59 @@ mod tests {
             let tree = find_tree_mut(TOKEN).unwrap();
             let (p0, i0) = tree.pde0_of(base).unwrap();
             assert_eq!(tree.read64(tree.find_big_child(p0, i0).unwrap(), 0).unwrap(), expected_64k);
+        }
+    }
+
+    /// `make_pte_volta` writes PITCH, `make_pte_turing` and `make_pte_hopper` GENERIC_MEMORY, for every aperture.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn own_entries_have_the_default_kind_of_the_mmu() {
+        const RWA: Protection = Protection::ReadWriteAtomic;
+        for (leaf, v3, default, sked) in
+            [(false, false, 0x00, 0xca), (true, false, 0x06, 0x0f), (true, true, 0x06, 0x0f)]
+        {
+            let mut tree = SysmemPageTree::new();
+            tree.active = true;
+            tree.owner = 1;
+            tree.v3 = v3;
+            tree.ga10x_leaf = leaf;
+            assert_eq!(tree.alloc_page(0), Some(0));
+            let kind = |pte: u64| {
+                assert_eq!(pte & 1, 1);
+                if v3 { (pte >> 8) & 0xf } else { pte >> 56 }
+            };
+
+            let base = PAGE_2M;
+            let page = |i: u64| base + i * PAGE_4K;
+            assert!(tree.map_page_4k(page(0), 0x10_0000, false, RWA, false));
+            assert!(tree.map_page_4k(page(1), 0x10_1000, true, RWA, true));
+            assert!(tree.map_page_4k_in(page(2), 0x10_2000, RWA, false, SplitTlb::Unavailable));
+            assert_eq!(map_peer_bar1(&mut tree, page(3), 0x10_3000, PAGE_4K, RWA), Ok(()));
+            let pitch = mmu_v2::PTE_KIND_PITCH;
+            assert_eq!(map_vram_4k_run(&mut tree, page(4), 0x10_4000, 1, true, 2, RWA, false, pitch), Ok(1));
+            for i in 0..5 {
+                assert_eq!(kind(read_pte(&tree, page(i))), default, "leaf={leaf} v3={v3} page {i}");
+            }
+            assert_eq!(kind(tree.sysmem_pte_template(RWA, false, pitch)), default);
+
+            assert!(tree.map_sked_reflected_4k(page(5)));
+            assert_eq!(kind(read_pte(&tree, page(5))), sked);
+            assert!(tree.unmap_page_4k(page(0)));
+            assert_eq!(read_pte(&tree, page(0)), 0);
+
+            assert_eq!(tree.write_pte_2m(2 * PAGE_2M, pte_2m(PAGE_2M)), HugeMapResult::Mapped);
+            assert_eq!(map_peer_bar1(&mut tree, 3 * PAGE_2M, PAGE_2M, PAGE_2M, RWA), Ok(()));
+            for va in [2 * PAGE_2M, 3 * PAGE_2M] {
+                let (p0, i0) = tree.pde0_of(va).unwrap();
+                assert_eq!(kind(tree.pde0_low(p0, i0).unwrap()), default, "leaf={leaf} v3={v3} {va:#x}");
+            }
+
+            let mut pools = SemaphorePoolTable::new();
+            tree.destroy(&mut pools);
+            pools.pools.clear_and_free();
+        }
+        for (v3, sparse) in [(false, mmu_v2::make_sparse_pte()), (true, mmu_v3::make_sparse_pte())] {
+            assert_eq!(crate::gsp_route::ga10x_kind(sparse, v3), sparse);
         }
     }
 
@@ -17388,6 +17538,74 @@ mod tests {
         }
     }
 
+    /// Only the invalidate that ends a complete external map leaves the membar out, and only while the tree owes none.
+    #[test]
+    fn only_a_complete_external_map_of_a_settled_tree_is_invalidated_without_the_membar() {
+        const VA: u64 = 0x3_0000_0000;
+        let finish = |tree: &mut SysmemPageTree, err| {
+            TLB_MEMBARS.take();
+            let _ = finish_or_rollback_external_map(tree, VA, PAGE_4K, err);
+            TLB_MEMBARS.take()
+        };
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        let tlb = TlbInvalidateGuard::completes();
+        for owe in [
+            |t: &mut SysmemPageTree| t.tlb_rollback_pending = true,
+            |t: &mut SysmemPageTree| t.has_pending_splits = true,
+            |t: &mut SysmemPageTree| t.channel_tlb_dirty = true,
+        ] {
+            assert_eq!(finish(&mut tree, None), [InvalidateMembar::None]);
+            owe(&mut tree);
+            assert_eq!(finish(&mut tree, None), [InvalidateMembar::Sys]);
+        }
+        // A map that failed half way removes what it added.
+        assert_eq!(finish(&mut tree, Some(status::NO_MEMORY)), [InvalidateMembar::Sys]);
+        drop(tlb);
+        // So does one whose own invalidate did not complete.
+        let _tlb = TlbInvalidateGuard::fails();
+        assert_eq!(finish(&mut tree, None), [InvalidateMembar::None, InvalidateMembar::Sys]);
+        assert!(tree.tlb_rollback_pending);
+    }
+
+    /// The membar reaches the invalidate register of a GSP-RM GPU: only the invalidate after a pure map goes without
+    /// `SYS_MEMBAR` and `ACK_GLOBALLY` (SD-24).
+    #[test]
+    fn a_gsp_rm_gpu_is_invalidated_with_the_membar_of_the_caller() {
+        unsafe extern "C" {
+            fn fixture_gsp_regs(on: bool);
+        }
+        const GPU: u32 = 1;
+        // SAFETY (all three): the test thread stands in for the holder of the RM API node lock.
+        let with_membar: [fn(&mut SysmemPageTree) -> bool; 4] = [
+            |tree| tree.flush_tlb_checked().is_ok(),
+            |_| unsafe { rmapi_node::flush_gpu_tlb_checked(GPU, 0) }.is_ok(),
+            |_| unsafe { rmapi_node::flush_gpu_tlb(GPU, 0) },
+            |_| unsafe { rmapi_node::flush_gpu_tlb_completed(GPU, 0) },
+        ];
+        // SAFETY: a fixture switch without arguments; the kernel-unit tests run on one thread.
+        unsafe { fixture_gsp_regs(true) };
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(GPU, gsp, || {
+                // the fixture completes the invalidate: the trigger bit is clear again
+                let command = || {
+                    let regs = &crate::ga10x::get(GPU).unwrap().mem.regs;
+                    regs.rd(nv_rs_core::gpu::ga10x_gsp::VF_MMU_INVALIDATE)
+                };
+                let mut tree = SysmemPageTree::new();
+                tree.gpu_id = GPU;
+                for flush in with_membar {
+                    assert_eq!(tree.flush_tlb_after_map(), Ok(()));
+                    assert_eq!(command(), 0x03);
+                    assert!(flush(&mut tree));
+                    assert_eq!(command(), 0xc3);
+                }
+            });
+        });
+        // SAFETY: as above.
+        unsafe { fixture_gsp_regs(false) };
+    }
+
     /// The rollback of an external map whose clear is refused leaves PTEs that may be valid. With an unconfirmed channel
     /// stop the page directory stays attached, so an invalidate that completes must not open the VA space again.
     #[test]
@@ -19352,6 +19570,15 @@ mod tests {
         assert!(!find_tree_mut(TOKEN).unwrap().channel_tlb_dirty);
         assert_eq!(backend.flush_channel_resources(TOKEN), Ok(status::OK));
         assert_eq!(flushes.get(), 2);
+
+        // Each buffer goes with an invalidate of its own; one that does not complete stays owed.
+        assert_eq!(backend.unmap_channel_resource(TOKEN, 0x4_0000_0000, resources[0].size), Ok(()));
+        assert_eq!(flushes.get(), 3);
+        assert!(!find_tree_mut(TOKEN).unwrap().tlb_rollback_pending);
+        let _tlb_fail = TlbInvalidateGuard::fails();
+        assert_eq!(backend.unmap_channel_resource(TOKEN, 0x4_0010_0000, resources[1].size), Ok(()));
+        assert_eq!(flushes.get(), 4);
+        assert!(find_tree_mut(TOKEN).unwrap().tlb_rollback_pending);
     }
 
     #[test]
@@ -19681,5 +19908,158 @@ mod tests {
                 assert_eq!(tree.ensure_ready(), Err(status::INVALID_STATE), "case {case}");
             });
         }
+    }
+
+    #[test]
+    fn external_sysmem_map_evicts_l2_only_when_gpu_cacheable_and_nonempty() {
+        let mut evicted = 0usize;
+        assert_eq!(
+            evict_cached_external_sysmem_l2_with(true, PAGE_4K, || {
+                evicted += 1;
+                Ok(())
+            }),
+            Ok(())
+        );
+        assert_eq!(evicted, 1);
+
+        assert_eq!(
+            evict_cached_external_sysmem_l2_with(false, PAGE_4K, || {
+                evicted += 1;
+                Ok(())
+            }),
+            Ok(())
+        );
+        assert_eq!(evicted, 1, "uncached external sysmem must not evict L2");
+
+        assert_eq!(
+            evict_cached_external_sysmem_l2_with(true, 0, || {
+                evicted += 1;
+                Ok(())
+            }),
+            Ok(())
+        );
+        assert_eq!(evicted, 1, "zero-length external sysmem must not evict L2");
+
+        let err = evict_cached_external_sysmem_l2_with(true, PAGE_4K, || {
+            evicted += 1;
+            Err(nv_rs_core::rmapi::status::TIMEOUT)
+        });
+        assert_eq!(err, Err(nv_rs_core::rmapi::status::TIMEOUT));
+        assert_eq!(evicted, 2);
+
+        // Missing pre-GSP engine fails closed with INVALID_STATE (only GSP-RM GPUs bypass L2 evict);
+        // under `nv_rs_edu_guest`, `evict_sysmem_from_l2` is a no-op stub returning `Ok(())`.
+        // SAFETY: host unit test synchronized under the simulated RM API lock.
+        let missing = unsafe { with_rmapi_lock(|| rmapi_node::evict_sysmem_from_l2(0)) };
+        #[cfg(not(nv_rs_edu_guest))]
+        assert_eq!(missing, Err(status::INVALID_STATE));
+        #[cfg(nv_rs_edu_guest)]
+        assert_eq!(missing, Ok(()));
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn map_external_cached_sysmem_l2_evict_failure_writes_no_ptes() {
+        const GPU: u32 = 41;
+        const TOKEN: u64 = 0x4101;
+        const H_SYSMEM: u32 = 0x4102;
+        const OS_TOKEN: u64 = 0x9410;
+        let base = 0x6_0000_0000u64;
+        let _vid = fake_vid_mem::install(GPU, 1, 32);
+        let _tlb = TlbInvalidateGuard::completes();
+        let _l2 = L2EvictGuard::fails(nv_rs_core::rmapi::status::TIMEOUT);
+        let _rm_lock = rmapi_node::lock_test_engine_pool();
+        let rm_node = rmapi_node::test_rmapi_node();
+        let _page_trees = PageTreesTestGuard::lock();
+
+        let caller = nv_rs_core::rmapi::server::Caller {
+            owner: 1,
+            pid: std::process::id(),
+            admin: true,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let mut alloc = nv_rs_core::rmapi::server::Alloc {
+            root: 0,
+            parent: 0,
+            new: 0,
+            class: 0x41,
+            flags: 0,
+        };
+        let mut noop = NoOpObjects;
+        assert_eq!(
+            // SAFETY: serialized under `_rm_lock` with an exclusive test RM node.
+            unsafe {
+                (&mut *rm_node.node)
+                    .server
+                    .alloc(&caller, &mut alloc, false, &mut [], &mut noop)
+            },
+            status::OK
+        );
+        let client = alloc.new;
+        let mut device = 0x2000u32;
+        assert!(
+            // SAFETY: serialized under `_rm_lock` with an exclusive test RM node.
+            unsafe {
+                (&mut *rm_node.node).server.import_resource(
+                    &caller,
+                    client,
+                    client,
+                    &mut device,
+                    0x0080,
+                    0xe0ac20,
+                    false,
+                )
+            }
+            .is_ok()
+        );
+        assert_eq!(
+            // SAFETY: serialized under `_rm_lock` with an exclusive test RM node.
+            unsafe {
+                (&mut *rm_node.node).register_external_user_pages(
+                    client,
+                    device,
+                    H_SYSMEM,
+                    0,
+                    OS_TOKEN,
+                    PAGE_4K,
+                )
+            },
+            status::OK
+        );
+        let mut tree = tree_with_root(GPU);
+        tree.token = TOKEN;
+        tree.owner = 1;
+        // SAFETY: serialized under `_page_trees`.
+        unsafe { (*ptr::addr_of_mut!(PAGE_TREES)).push(tree) };
+
+        let writes_before = fake_vid_mem::with(|f| f.scalar_writes);
+        let mem = RmUserObject {
+            control_fd: -1,
+            client,
+            object: H_SYSMEM,
+        };
+        let attrs = MappingAttributes {
+            gpu_uuid: [0; 16],
+            mapping_type: 1, // ReadWriteAtomic
+            caching_type: 2, // ForceCached (GPU-cacheable sysmem)
+            format_type: 0,
+            element_bits: 0,
+            compression_type: 0,
+        };
+        let mut backend = KernelUvmBackend::default();
+        assert_eq!(
+            backend.map_external(TOKEN, &mem, base, PAGE_4K, 0, &attrs),
+            Ok(nv_rs_core::rmapi::status::TIMEOUT)
+        );
+        assert_eq!(backend.diagnostic.mapped_bytes, 0);
+        assert_eq!(
+            // SAFETY: `stage` is set to a static NUL-terminated C literal (`c"l2-evict"`).
+            unsafe { core::ffi::CStr::from_ptr(backend.diagnostic.stage) },
+            c"l2-evict"
+        );
+        assert_eq!(fake_vid_mem::with(|f| f.scalar_writes), writes_before);
+        let tree = find_tree_mut(TOKEN).unwrap();
+        assert!(tree.pde0_of(base).is_none());
     }
 }

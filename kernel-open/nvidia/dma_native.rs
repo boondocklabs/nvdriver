@@ -56,7 +56,7 @@ struct RetentionSlot;
 
 impl RetentionSlot {
     fn acquire() -> Result<Self, i32> {
-        PCI_CONTEXTS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+        PCI_CONTEXTS.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
             (count < MAX_PCI_CONTEXTS).then(|| count + 1)
         }).map_err(|_| err(bindings::EBUSY))?;
         Ok(Self)
