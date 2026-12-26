@@ -2889,6 +2889,9 @@ pub(crate) unsafe fn rollback_gsp_device_mirror(client: u32, object: u32) {
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn on_ga10x_dma_quiesced(gpu_id: u32) {
+    #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
+    // SAFETY: GA10x reported a confirmed stop while RM still owns the GPU.
+    unsafe { crate::uvm_device_native::hmm_dma_quiesced(gpu_id) };
     unsafe {
         if let Some(node) = RMAPI_NODE_PTR.as_mut() {
             node.recover_mem_mapper_map_pins(

@@ -241,3 +241,32 @@ pub(crate) fn tear_down(g: &mut Ga10xGpu) {
         kc::hold_until_gsp_stop(g, &CFG);
     }
 }
+
+/// One isolated device-private page. A lost tracking semaphore is a DMA
+/// hazard, even if the CPU no longer has a mapping of either page.
+///
+/// # Safety
+/// The caller holds RM, owns the isolated endpoints, and must keep both
+/// pinned until a confirmed stop if completion is uncertain.
+pub(crate) unsafe fn migrate_page(
+    gpu: u32,
+    transfer: nv_rs_core::uvm::hmm_migration::Transfer,
+) -> Result<(), nv_rs_core::uvm::hmm_migration::CopyError> {
+    use nv_rs_core::gpu::uvm_push::{Address, Aperture};
+    use nv_rs_core::uvm::hmm_migration::{CopyError, Transfer, PAGE};
+    let g = crate::ga10x::get_hmm(gpu).ok_or(CopyError::Rejected(-19))?;
+    let sys = |dma| Address::Physical(Aperture::Sys, dma);
+    let vid = |offset| Address::Physical(Aperture::Vid, offset);
+    let vram = match transfer {
+        Transfer::ToDevice { vram, .. } | Transfer::ToRam { vram, .. } | Transfer::Zero { vram } => vram,
+    };
+    if !vram.is_multiple_of(PAGE) {
+        return Err(CopyError::Rejected(EINVAL));
+    }
+    push_wait(g, |push| match transfer {
+        Transfer::ToDevice { dma, .. } => push.memcopy(vid(vram), sys(dma), PAGE),
+        Transfer::ToRam { dma, .. } => push.memcopy(sys(dma), vid(vram), PAGE),
+        Transfer::Zero { .. } => push.memset_8(vid(vram), 0, PAGE),
+    })
+    .map_err(|e| if e == ETIMEDOUT { CopyError::Unconfirmed } else { CopyError::Rejected(e) })
+}

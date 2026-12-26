@@ -52,7 +52,7 @@ fn page_offset(page: *mut bindings::page) -> usize {
     index << PAGE_SHIFT
 }
 
-pub(super) fn physical(page: *mut bindings::page) -> usize {
+pub(crate) fn physical(page: *mut bindings::page) -> usize {
     direct_map_phys_base().wrapping_add(page_offset(page))
 }
 

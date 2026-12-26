@@ -1,0 +1,620 @@
+// SPDX-License-Identifier: MIT
+//! Interval tracking for one GPU VA block. Callback order is interval -> PCI
+//! invalidate. Neither RM nor UVM may be acquired inside an invalidation.
+use super::{bindings as b, KBox, MmWithUser, Opaque, RmapiGuard, GFP_KERNEL_ACCOUNT};
+use crate::nv_rs_core::uvm::hmm_migration::{self as hm, Mapping, PAGE, ROOT};
+use crate::{ga10x_mem::HostMmu, uvm_node::HmmLeaf};
+use core::{
+    cell::UnsafeCell,
+    ffi::c_void,
+    ptr,
+    sync::atomic::{AtomicBool, Ordering},
+};
+use kernel::{alloc::KVVec, static_lock_class};
+
+struct State<B> {
+    pages: KVVec<Option<Mapping<HmmLeaf, B>>>,
+    invalidating: usize,
+}
+
+// First field is Linux's stable callback address. Opaque permits Linux to
+// update the notifier while we have shared access to the rest of the block.
+#[repr(C)]
+struct Block<B> {
+    notifier: Opaque<b::mmu_interval_notifier>,
+    lock: Opaque<b::mutex>,
+    state: UnsafeCell<State<B>>,
+    start: u64,
+    end: u64,
+    owner: *mut c_void,
+    mmu: HostMmu,
+    ending: AtomicBool,
+}
+
+impl<B: Send> Block<B> {
+    fn locked<T>(&self, f: impl FnOnce(&mut State<B>) -> T) -> T {
+        struct Unlock(*mut b::mutex);
+        impl Drop for Unlock {
+            fn drop(&mut self) {
+                // SAFETY: Paired with the acquisition below.
+                unsafe { b::mutex_unlock(self.0) }
+            }
+        }
+        // SAFETY: Initialized before publication. This is the only access to state.
+        unsafe { b::mutex_lock(self.lock.get()) };
+        let _unlock = Unlock(self.lock.get());
+        f(unsafe { &mut *self.state.get() })
+    }
+
+    const OPS: b::mmu_interval_notifier_ops = b::mmu_interval_notifier_ops {
+        invalidate: Some(Self::invalidate),
+        // The optional split callback fields differ between Linux versions.
+        ..unsafe { core::mem::zeroed() }
+    };
+
+    // Only the Linux callback boundary uses the kernel calling convention.
+    unsafe extern "C" fn invalidate(
+        notifier: *mut b::mmu_interval_notifier,
+        range: *const b::mmu_notifier_range,
+        seq: kernel::ffi::c_ulong,
+    ) -> bool {
+        // SAFETY: Linux pins the subscription through callback return. The
+        // notifier is the first field and range is live for this call.
+        let block = unsafe { &*notifier.cast::<Self>() };
+        let range = unsafe { &*range };
+        if matches!(
+            range.event,
+            b::mmu_notifier_event_MMU_NOTIFY_SOFT_DIRTY | b::mmu_notifier_event_MMU_NOTIFY_RELEASE
+        ) {
+            return true;
+        }
+        let own = !block.owner.is_null()
+            && range.owner == block.owner
+            && matches!(
+                range.event,
+                b::mmu_notifier_event_MMU_NOTIFY_MIGRATE
+                    | b::mmu_notifier_event_MMU_NOTIFY_EXCLUSIVE
+            );
+        if !own && range.flags & b::MMU_NOTIFIER_RANGE_BLOCKABLE == 0 {
+            return false;
+        }
+        let base = block.start & !(ROOT - 1);
+        let affected = hm::overlap(
+            base,
+            block.start.max(range.start as u64),
+            block.end.min(range.end as u64),
+        );
+        block.locked(|state| {
+            // SAFETY: mmu_interval_set_seq under the same lock as publish.
+            unsafe { ptr::write_volatile(&raw mut (*notifier).invalidate_seq, seq) };
+            if !own && affected.is_some() {
+                state.invalidating += 1;
+            }
+        });
+        // Our own migration already retires all aliases. Still advance the
+        // sequence so a concurrent resolver cannot publish the old PFN.
+        if own {
+            return true;
+        }
+        let Some(indices) = affected else { return true };
+        loop {
+            let done = block.locked(|state| {
+                if block.ending.load(Ordering::Acquire)
+                    || hm::retire(&block.mmu, &mut state.pages[indices.clone()])
+                {
+                    state.invalidating -= 1;
+                    true
+                } else {
+                    false
+                }
+            });
+            if done {
+                return true;
+            }
+            // SAFETY: Blockable notification. Never sleep holding the block mutex.
+            unsafe { b::msleep(1) };
+        }
+    }
+}
+
+/// Holds a pinned subscription and its page references. B owns a page and
+/// any DMA mapping. Its destructor may not acquire RM or UVM.
+pub(super) struct Interval<B: Send> {
+    block: KBox<Block<B>>,
+}
+
+impl<B: Send> Interval<B> {
+    /// # Safety
+    /// Register outside RM/UVM. Keep the PCI lease and every published leaf live
+    /// until callbacks drain. Owner is null or the pagemap's stable owner token.
+    pub(super) unsafe fn insert(
+        mm: &MmWithUser,
+        start: u64,
+        end: u64,
+        owner: *mut c_void,
+        mmu: HostMmu,
+    ) -> Result<Self, i32> {
+        if start >= end
+            || (start | end) & (PAGE - 1) != 0
+            || start / ROOT != (end - 1) / ROOT
+            || kernel::page::PAGE_SIZE != PAGE as usize
+        {
+            return Err(-(b::EINVAL as i32));
+        }
+        let mut pages =
+            KVVec::with_capacity(hm::PAGES, GFP_KERNEL_ACCOUNT).map_err(|_| -(b::ENOMEM as i32))?;
+        for _ in 0..hm::PAGES {
+            pages
+                .push_within_capacity(None)
+                .map_err(|_| -(b::ENOMEM as i32))?;
+        }
+        let block = KBox::new(
+            Block {
+                notifier: Opaque::uninit(),
+                lock: Opaque::uninit(),
+                state: UnsafeCell::new(State {
+                    pages,
+                    invalidating: 0,
+                }),
+                start,
+                end,
+                owner,
+                mmu,
+                ending: AtomicBool::new(false),
+            },
+            GFP_KERNEL_ACCOUNT,
+        )
+        .map_err(|_| -(b::ENOMEM as i32))?;
+        // SAFETY: KBox provides a stable address. The mutex and empty block
+        // are initialized before Linux can publish this subscription.
+        unsafe {
+            b::__mutex_init(
+                block.lock.get(),
+                c"nv_rs_hmm_interval".as_ptr().cast(),
+                static_lock_class!().as_ptr(),
+            );
+            let rc = b::mmu_interval_notifier_insert(
+                block.notifier.get(),
+                mm.as_raw(),
+                start as _,
+                (end - start) as _,
+                &Block::<B>::OPS,
+            );
+            if rc != 0 {
+                b::mutex_destroy(block.lock.get());
+                return Err(rc);
+            }
+        }
+        Ok(Self { block })
+    }
+
+    pub(super) fn begin(&self) -> kernel::ffi::c_ulong {
+        // SAFETY: Self pins the registered notifier. No driver locks here.
+        unsafe { b::mmu_interval_read_begin(self.block.notifier.get()) }
+    }
+
+    /// Recheck the PFN's sequence before the first PTE store. Record the
+    /// backing even if installation fails partway through publishing it.
+    ///
+    /// # Safety
+    /// The caller holds RM and UVM, owns the resolving fault and only supplies
+    /// a target backed by B in this GPU's address space. The tree and its leaf
+    /// remain live through removal of this interval.
+    pub(super) unsafe fn publish(
+        &self,
+        seq: kernel::ffi::c_ulong,
+        key: crate::nv_rs_core::uvm::hmm_faults::PageKey,
+        token: u64,
+        file: &crate::uvm_node::UvmFile,
+        target: crate::uvm_node::HmmTarget,
+        writable: bool,
+        backing: B,
+    ) -> Result<bool, B> {
+        let address = key.page;
+        let block = &self.block;
+        let Some(leaf) = (unsafe { crate::uvm_node::prepare_hmm_leaf(token, key, file) }) else {
+            return Err(backing);
+        };
+        block.locked(|state| {
+            if address < block.start
+                || address >= block.end
+                || address & (PAGE - 1) != 0
+                || state.invalidating != 0
+                || block.ending.load(Ordering::Acquire)
+                || unsafe { ptr::read_volatile(&raw const (*block.notifier.get()).invalidate_seq) }
+                    != seq
+            {
+                return Err(backing);
+            }
+            let entry = &mut state.pages[((address % ROOT) / PAGE) as usize];
+            if entry.is_some() || !unsafe { crate::uvm_node::hmm_leaf_empty(token, address) } {
+                return Err(backing);
+            }
+            *entry = Some(Mapping::new(leaf, backing));
+            // Publish ownership first: even an uncertain store needs retirement.
+            let written =
+                unsafe { crate::uvm_node::publish_hmm_leaf(token, address, target, writable) };
+            Ok(written && block.mmu.retire_hmm())
+        })
+    }
+
+    /// One pass for a device-private CPU fault. Retry before copying when
+    /// a different invalidation is active or GPU completion is uncertain.
+    pub(super) fn retire_page(&self, address: u64) -> bool {
+        let block = &self.block;
+        if address < block.start || address >= block.end {
+            return true;
+        }
+        let i = ((address % ROOT) / PAGE) as usize;
+        block.locked(|s| {
+            !block.ending.load(Ordering::Acquire)
+                && s.invalidating == 0
+                && hm::retire(&block.mmu, &mut s.pages[i..=i])
+        })
+    }
+
+    pub(super) fn ending(&self) {
+        self.block
+            .locked(|_| self.block.ending.store(true, Ordering::Release));
+    }
+
+    /// # Safety
+    /// Only after hardware confirms the GPU can no longer issue DMA.
+    pub(super) unsafe fn quiesced(&self) {
+        self.ending();
+        self.block
+            .locked(|s| s.pages.iter_mut().for_each(|entry| *entry = None));
+    }
+}
+
+impl<B: Send> Drop for Interval<B> {
+    fn drop(&mut self) {
+        let block = &self.block;
+        // Stop publication and drain GPU translations before removing the
+        // notifier. Never recycle a page of a GPU without a confirmed stop.
+        while !block.locked(|s| {
+            if block.ending.load(Ordering::Acquire) {
+                return true;
+            }
+            if !hm::retire(&block.mmu, &mut s.pages) {
+                return false;
+            }
+            block.ending.store(true, Ordering::Release);
+            true
+        }) {
+            // SAFETY: Subscription removal is a sleepable operation with no driver locks.
+            unsafe { b::msleep(1) };
+        }
+        // SAFETY: Removal waits for in-flight callbacks. No driver lock held.
+        unsafe { b::mmu_interval_notifier_remove(block.notifier.get()) };
+        block.locked(|s| {
+            for entry in s.pages.iter_mut() {
+                if let Some(held) = entry.take() {
+                    core::mem::forget(held)
+                }
+            }
+        });
+        unsafe { b::mutex_destroy(block.lock.get()) };
+    }
+}
+
+#[cfg(all(CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
+pub(super) mod device {
+    use super::*;
+    use crate::rmapi_node;
+    use kernel::ffi::c_ulong;
+
+    #[allow(non_camel_case_types)]
+    mod linux {
+        use kernel::bindings::{page, vm_area_struct};
+        include!(env!("NV_RS_HMM_BINDINGS"));
+    }
+
+    pub(crate) struct Allocation {
+        gpu: u32,
+        pages: hm::Root,
+    }
+    impl Allocation {
+        pub(crate) fn new(gpu: u32, _lock: &RmapiGuard) -> Result<Self, i32> {
+            // SAFETY: Guard protects the RM allocator and live GPU record.
+            let bytes = unsafe { rmapi_node::hmm_vram_bytes(gpu) };
+            let (offset, handle) = unsafe { rmapi_node::hmm_vram_root_alloc(gpu) }?;
+            let Some(pages) = hm::Root::new(offset, handle, bytes) else {
+                unsafe { rmapi_node::hmm_vram_root_free(gpu, handle) };
+                return Err(-(b::EINVAL as i32));
+            };
+            Ok(Self { gpu, pages })
+        }
+
+        pub(crate) fn reserve(&mut self) -> Option<u64> {
+            self.pages.reserve()
+        }
+
+        pub(crate) fn release(&mut self, offset: u64) -> bool {
+            self.pages.release(offset)
+        }
+
+        pub(crate) fn try_free(self, _lock: &RmapiGuard) -> Result<(), Self> {
+            let gpu = self.gpu;
+            let handle = self
+                .pages
+                .into_free_handle()
+                .map_err(|pages| Self { gpu, pages })?;
+            // SAFETY: No page in the root remains in use and RM is locked.
+            unsafe { rmapi_node::hmm_vram_root_free(gpu, handle) };
+            Ok(())
+        }
+    }
+
+    struct Setup(linux::migrate_vma);
+    impl Drop for Setup {
+        fn drop(&mut self) {
+            // SAFETY: Only built after successful setup. Both PFN words and the
+            // locked VMA live in the enclosing call through this finalization.
+            unsafe { linux::migrate_vma_finalize(&mut self.0) }
+        }
+    }
+
+    const BIDIRECTIONAL: b::dma_data_direction = b::dma_data_direction::DMA_BIDIRECTIONAL;
+
+    /// Prepared only after migrate_vma_setup has isolated the source. The
+    /// destination owns one locked Linux page, including its pagemap pin
+    /// for a device page. The owner checks that the source belongs to it.
+    pub(crate) struct Endpoints {
+        pub(crate) pci: *mut c_void,
+        pub(crate) dev: *mut b::device,
+        pub(crate) source: *mut b::page,
+        pub(crate) destination: *mut b::page,
+        pub(crate) vram: u64,
+    }
+
+    fn pfn(page: *mut b::page) -> c_ulong {
+        (crate::uvm_page_native::page_layout::physical(page) >> b::PAGE_SHIFT) as c_ulong
+    }
+
+    fn put(mut page: *mut b::page) {
+        // SAFETY: Each caller transfers a live reference. Linux handles
+        // ZONE_DEVICE and compound pages through the page's own release path.
+        unsafe {
+            b::release_pages(
+                b::release_pages_arg {
+                    pages: &raw mut page,
+                },
+                1,
+            )
+        }
+    }
+
+    impl Endpoints {
+        fn cancel(self) {
+            // SAFETY: The locked destination has not been handed to Linux.
+            unsafe { b::unlock_page(self.destination) };
+            put(self.destination);
+        }
+    }
+
+    struct Reservation {
+        gpu: u32,
+        pages: Endpoints,
+        transfer: hm::Transfer,
+        next: *mut Reservation,
+    }
+
+    // Under RM. Reserve the list node before submitting any CE command.
+    static mut HELD: *mut Reservation = ptr::null_mut();
+
+    impl Reservation {
+        fn prepare(gpu: u32, pages: Endpoints, to_ram: bool) -> Result<KBox<Self>, i32> {
+            let storage = match KBox::<Self>::new_uninit(GFP_KERNEL_ACCOUNT) {
+                Ok(storage) => storage,
+                Err(_) => {
+                    pages.cancel();
+                    return Err(-(b::ENOMEM as i32));
+                }
+            };
+            let vram = pages.vram;
+            let system = if to_ram {
+                pages.destination
+            } else {
+                pages.source
+            };
+            let transfer = if system.is_null() {
+                hm::Transfer::Zero { vram }
+            } else {
+                // SAFETY: Source and destination stay locked through the copy.
+                let dma = unsafe {
+                    b::dma_map_page_attrs(pages.dev, system, 0, PAGE as usize, BIDIRECTIONAL, 0)
+                };
+                #[cfg(CONFIG_DMA_API_DEBUG)]
+                unsafe {
+                    b::debug_dma_mapping_error(pages.dev, dma)
+                };
+                if dma == b::dma_addr_t::MAX {
+                    pages.cancel();
+                    return Err(-(b::EIO as i32));
+                }
+                if to_ram {
+                    hm::Transfer::ToRam { vram, dma }
+                } else {
+                    hm::Transfer::ToDevice { dma, vram }
+                }
+            };
+            Ok(storage.write(Self {
+                gpu,
+                pages,
+                transfer,
+                next: ptr::null_mut(),
+            }))
+        }
+
+        fn unmap(&self) {
+            let dma = match self.transfer {
+                hm::Transfer::ToDevice { dma, .. } | hm::Transfer::ToRam { dma, .. } => dma,
+                hm::Transfer::Zero { .. } => return,
+            };
+            // SAFETY: Exactly one unmap per successful map, after the
+            // semaphore wait or DMA stop, before releasing either page.
+            unsafe {
+                b::dma_unmap_page_attrs(self.pages.dev, dma, PAGE as usize, BIDIRECTIONAL, 0)
+            };
+        }
+    }
+
+    /// # Safety
+    /// Called under RM only after DMA stop is confirmed, before PCI removal.
+    pub(crate) unsafe fn quiesced(gpu: u32) {
+        let mut link = &raw mut HELD;
+        // SAFETY: RM serializes all accesses. Detach before dropping the box.
+        unsafe {
+            while !(*link).is_null() {
+                let item = *link;
+                if (*item).gpu != gpu {
+                    link = &raw mut (*item).next;
+                    continue;
+                }
+                *link = (*item).next;
+                let held = KBox::from_raw(item);
+                held.unmap();
+                b::put_device(held.pages.dev);
+                if !held.pages.source.is_null() {
+                    put(held.pages.source)
+                }
+                put(held.pages.destination);
+            }
+        }
+    }
+
+    struct Move<'a> {
+        setup: &'a mut Setup,
+        reserved: KBox<Reservation>,
+        dst: c_ulong,
+    }
+
+    impl hm::Migration for Move<'_> {
+        fn transfer(&self) -> hm::Transfer {
+            self.reserved.transfer
+        }
+        fn commit(self) -> bool {
+            self.reserved.unmap();
+            // SAFETY: Only now hand the locked destination to Linux.
+            // Finalize releases the destination if Linux declines the move.
+            unsafe {
+                self.setup.0.dst.write(self.dst);
+                linux::migrate_vma_pages(&mut self.setup.0);
+                self.setup.0.src.read() & linux::MIGRATE_PFN_MIGRATE as c_ulong != 0
+            }
+        }
+        fn rollback(self) {
+            self.reserved.unmap();
+            let reservation = KBox::into_inner(self.reserved);
+            reservation.pages.cancel();
+        }
+        fn quarantine(mut self) {
+            let held = &mut self.reserved;
+            // SAFETY: Still under RM. Keep the destination's original reference
+            // and take an extra source reference before Linux finalizes it.
+            unsafe {
+                if !held.pages.source.is_null() {
+                    crate::uvm_page_native::get_page_reference(held.pages.source);
+                }
+                b::get_device(held.pages.dev);
+                b::unlock_page(held.pages.destination);
+                held.next = HELD;
+                HELD = KBox::into_raw(self.reserved);
+            }
+        }
+    }
+
+    /// One locked VMA page. The fault path passes the device source in
+    /// fault_page. A demand-zero anonymous source has no PFN.
+    ///
+    /// # Safety
+    /// Hold mmap_read_lock and no driver locks. owner must be the live pgmap
+    /// owner. prepare must reject foreign pages, pin both endpoints, reserve
+    /// timeout storage and provide a locked destination. retire must retire
+    /// the mappings of this page on every GPU before copying.
+    pub(crate) unsafe fn migrate_one(
+        vma: &kernel::mm::virt::VmaRef,
+        address: usize,
+        gpu: u32,
+        owner: *mut c_void,
+        fault_page: *mut b::page,
+        prepare: impl FnOnce(Option<c_ulong>) -> Option<Endpoints>,
+        retire: impl FnOnce() -> bool,
+    ) -> Result<hm::Outcome, i32> {
+        if kernel::page::PAGE_SIZE != PAGE as usize
+            || address & (PAGE as usize - 1) != 0
+            || address < vma.start()
+            || address >= vma.end()
+            || owner.is_null()
+        {
+            return Err(-(b::EINVAL as i32));
+        }
+        let mut src = 0;
+        let mut dst = 0;
+        // SAFETY: Kernel requires zeroed counters and optional fields.
+        let mut args: linux::migrate_vma = unsafe { core::mem::zeroed() };
+        args.vma = vma.as_ptr();
+        args.start = address as _;
+        args.end = (address + PAGE as usize) as _;
+        args.src = &raw mut src;
+        args.dst = &raw mut dst;
+        args.pgmap_owner = owner;
+        args.fault_page = fault_page;
+        // migrate_to_ram selects only device-private pages. The GPU path
+        // also accepts system memory and checks for pre-existing device pages.
+        args.flags = if fault_page.is_null() { 1 | 2 | 4 } else { 2 };
+        // SAFETY: The range is one aligned page within the locked VMA.
+        let rc = unsafe { linux::migrate_vma_setup(&mut args) };
+        if rc < 0 {
+            return Err(rc);
+        }
+        let mut setup = Setup(args);
+        if src & linux::MIGRATE_PFN_MIGRATE as c_ulong == 0 {
+            return Ok(hm::Outcome::Retry);
+        }
+        let source = (src & linux::MIGRATE_PFN_VALID as c_ulong != 0)
+            .then_some(src >> linux::MIGRATE_PFN_SHIFT);
+        let Some(pages) = prepare(source) else {
+            return Ok(hm::Outcome::Retry);
+        };
+        let destination = pfn(pages.destination);
+        let to_ram = !fault_page.is_null();
+        if destination > c_ulong::MAX >> linux::MIGRATE_PFN_SHIFT
+            || source != (!pages.source.is_null()).then(|| pfn(pages.source))
+            || (to_ram && pages.source != fault_page)
+            || pages.source == pages.destination
+            || pages.vram & (PAGE - 1) != 0
+        {
+            pages.cancel();
+            return Err(-(b::EINVAL as i32));
+        }
+        let pci = pages.pci;
+        let reserved = Reservation::prepare(gpu, pages, to_ram)?;
+        let transaction = Move {
+            setup: &mut setup,
+            reserved,
+            dst: (destination << linux::MIGRATE_PFN_SHIFT) | linux::MIGRATE_PFN_VALID as c_ulong,
+        };
+        // No blocking driver locks under mmap_lock. RM must cover both
+        // submission and timeout quarantine, including the GPU identity check.
+        use hm::Migration;
+        let Some(_rm) = RmapiGuard::try_lock() else {
+            transaction.rollback();
+            return Ok(hm::Outcome::Retry);
+        };
+        let Some(_uvm) = super::super::UvmGuard::try_lock() else {
+            transaction.rollback();
+            return Ok(hm::Outcome::Retry);
+        };
+        if !crate::ga10x::get_hmm(gpu).is_some_and(|g| g.pci == pci) {
+            transaction.rollback();
+            return Ok(hm::Outcome::Retry);
+        }
+        Ok(hm::migrate(transaction, retire, |transfer| {
+            // SAFETY: Both driver locks and the isolated endpoints stay live
+            // through the wait, commit or quarantine.
+            unsafe { crate::uvm_kchan::migrate_page(gpu, transfer) }
+        }))
+    }
+}

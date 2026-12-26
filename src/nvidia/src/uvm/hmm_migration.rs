@@ -1,0 +1,331 @@
+//! HMM mapping lifetime and physical copies. A leaf clear is not a completion:
+//! the GPU can use a cached translation until the system-scope invalidate ends.
+#![forbid(unsafe_code)]
+
+pub const PAGE: u64 = 4096;
+pub const ROOT: u64 = 2 << 20;
+pub const PAGES: usize = (ROOT / PAGE) as usize;
+
+/// One 2 MiB RM allocation. The allocator lock protects both the bitmap and
+/// the root's membership in the GPU's list. A destination is reserved before
+/// submission and returned by page_free or by an unsubmitted rollback.
+pub struct Root {
+    base: u64,
+    handle: u32,
+    used: [u64; PAGES / 64],
+}
+
+impl Root {
+    pub fn new(base: u64, handle: u32, bytes: u64) -> Option<Self> {
+        if !base.is_multiple_of(ROOT) || base.checked_add(ROOT)? > bytes {
+            return None;
+        }
+        Some(Self {
+            base,
+            handle,
+            used: [0; PAGES / 64],
+        })
+    }
+
+    pub fn reserve(&mut self) -> Option<u64> {
+        let (i, word) = self
+            .used
+            .iter_mut()
+            .enumerate()
+            .find(|(_, word)| **word != u64::MAX)?;
+        let bit = word.trailing_ones();
+        *word |= 1 << bit;
+        Some(self.base + (64 * i as u64 + u64::from(bit)) * PAGE)
+    }
+
+    pub fn release(&mut self, offset: u64) -> bool {
+        let Some(delta) = offset.checked_sub(self.base) else {
+            return false;
+        };
+        if delta >= ROOT || !delta.is_multiple_of(PAGE) {
+            return false;
+        }
+        let i = (delta / PAGE) as usize;
+        let bit = 1 << (i % 64);
+        let word = &mut self.used[i / 64];
+        let allocated = *word & bit != 0;
+        *word &= !bit;
+        allocated
+    }
+
+    pub fn into_free_handle(self) -> Result<u32, Self> {
+        if self.used.iter().all(|&w| w == 0) {
+            Ok(self.handle)
+        } else {
+            Err(self)
+        }
+    }
+}
+
+/// The caller owns the actual page reference and DMA mapping in B. Keep them
+/// together even after the PTE is gone. Never replay a clear on a reused slot.
+pub struct Mapping<S, B> {
+    slot: Option<S>,
+    backing: B,
+}
+
+impl<S, B> Mapping<S, B> {
+    pub fn new(slot: S, backing: B) -> Self {
+        Self {
+            slot: Some(slot),
+            backing,
+        }
+    }
+    pub fn backing(&self) -> &B {
+        &self.backing
+    }
+}
+
+pub trait Invalidate<S> {
+    fn clear(&self, slot: &S) -> bool;
+    fn flush(&self) -> bool;
+}
+
+/// Clip an exclusive MMU notifier interval to the pages of one aligned root.
+/// Unaligned endpoints touch both boundary pages.
+pub fn overlap(base: u64, start: u64, end: u64) -> Option<core::ops::Range<usize>> {
+    let start = start.max(base);
+    let end = end.min(base.checked_add(ROOT)?);
+    if start >= end {
+        return None;
+    }
+    Some(((start - base) / PAGE) as usize..(end - base).div_ceil(PAGE) as usize)
+}
+
+/// Under the block lock. On failure retain the backing for every unconfirmed
+/// slot, including slots already cleared by an earlier attempt. No allocation,
+/// no waiting for the RM or UVM lock, one invalidate per affected GPU block.
+pub fn retire<S, B>(io: &impl Invalidate<S>, pages: &mut [Option<Mapping<S, B>>]) -> bool {
+    let mut flush = false;
+    let mut pending = false;
+    for page in pages.iter_mut().flatten() {
+        if let Some(slot) = &page.slot {
+            if !io.clear(slot) {
+                pending = true;
+                continue;
+            }
+            page.slot = None;
+        }
+        flush = true;
+    }
+    if flush {
+        if !io.flush() {
+            return false;
+        }
+        for page in pages {
+            if page.as_ref().is_some_and(|p| p.slot.is_none()) {
+                *page = None;
+            }
+        }
+    }
+    !pending
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transfer {
+    ToDevice { dma: u64, vram: u64 },
+    ToRam { vram: u64, dma: u64 },
+    Zero { vram: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyError {
+    Rejected(i32),
+    Unconfirmed,
+}
+
+/// Resources for one migrate_vma transaction. Both pages and the DMA
+/// mapping must be reserved before the copy. On a timeout quarantine them
+/// together before Linux can unlock or recycle either page.
+pub trait Migration {
+    fn transfer(&self) -> Transfer;
+    fn commit(self) -> bool;
+    fn rollback(self);
+    fn quarantine(self);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Moved,
+    Retry,
+    Rejected(i32),
+    Held,
+}
+
+/// The caller holds the page isolated. Retire all aliases before a CPU
+/// fault copies back, including aliases of a tree retained at teardown.
+pub fn migrate<M: Migration>(
+    transaction: M,
+    retire_aliases: impl FnOnce() -> bool,
+    copy: impl FnOnce(Transfer) -> Result<(), CopyError>,
+) -> Outcome {
+    if !retire_aliases() {
+        transaction.rollback();
+        return Outcome::Retry;
+    }
+    match copy(transaction.transfer()) {
+        Ok(()) => {
+            if transaction.commit() {
+                Outcome::Moved
+            } else {
+                Outcome::Retry
+            }
+        }
+        Err(CopyError::Rejected(errno)) => {
+            transaction.rollback();
+            Outcome::Rejected(errno)
+        }
+        Err(CopyError::Unconfirmed) => {
+            transaction.quarantine();
+            Outcome::Held
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::cell::Cell;
+
+    #[test]
+    fn root_rejects_unaligned_or_busy_releases() {
+        assert!(Root::new(1, 7, 2 * ROOT).is_none());
+        assert!(Root::new(ROOT, 7, 2 * ROOT - 1).is_none());
+        let mut root = Root::new(ROOT, 7, 2 * ROOT).unwrap();
+        for i in 0..PAGES {
+            assert_eq!(root.reserve(), Some(ROOT + i as u64 * PAGE));
+        }
+        assert_eq!(root.reserve(), None);
+        assert!(!root.release(0));
+        assert!(!root.release(ROOT + 1));
+        assert!(!root.release(2 * ROOT));
+        assert!(root.release(ROOT + 65 * PAGE));
+        assert!(!root.release(ROOT + 65 * PAGE));
+        assert_eq!(root.reserve(), Some(ROOT + 65 * PAGE));
+        let mut root = root.into_free_handle().err().unwrap();
+        for i in 0..PAGES {
+            assert!(root.release(ROOT + i as u64 * PAGE))
+        }
+        assert_eq!(root.into_free_handle().ok(), Some(7));
+    }
+
+    #[test]
+    fn invalidation_clips_exclusive_endpoints() {
+        assert_eq!(overlap(ROOT, 0, ROOT), None);
+        assert_eq!(overlap(ROOT, ROOT, ROOT), None);
+        assert_eq!(overlap(ROOT, 0, ROOT + PAGE), Some(0..1));
+        assert_eq!(overlap(ROOT, ROOT + PAGE - 1, ROOT + PAGE + 1), Some(0..2));
+        assert_eq!(overlap(ROOT, 2 * ROOT - 1, u64::MAX), Some(511..512));
+        assert_eq!(overlap(ROOT, 2 * ROOT, u64::MAX), None);
+    }
+
+    struct Device {
+        clear: Cell<u8>,
+        denied: Cell<u8>,
+        flushes: Cell<u8>,
+        timeout: Cell<bool>,
+    }
+    impl Invalidate<u8> for Device {
+        fn clear(&self, slot: &u8) -> bool {
+            self.clear.set(self.clear.get() | *slot);
+            self.denied.get() & *slot == 0
+        }
+        fn flush(&self) -> bool {
+            self.flushes.set(self.flushes.get() + 1);
+            !self.timeout.get()
+        }
+    }
+
+    #[test]
+    fn only_confirmed_pages_drop_and_cleared_slots_are_not_rewritten() {
+        let dev = Device {
+            clear: Cell::new(0),
+            denied: Cell::new(2),
+            flushes: Cell::new(0),
+            timeout: Cell::new(true),
+        };
+        let mut pages = [1, 2, 4, 8].map(|n| Some(Mapping::new(n, n)));
+        assert!(!retire(&dev, &mut pages[..3]));
+        assert_eq!(dev.clear.replace(0), 7);
+        assert!(pages.iter().all(Option::is_some));
+        dev.timeout.set(false);
+        assert!(!retire(&dev, &mut pages[..3]));
+        assert_eq!(dev.clear.replace(0), 2);
+        assert_eq!(
+            pages.each_ref().map(Option::is_some),
+            [false, true, false, true]
+        );
+        dev.denied.set(0);
+        assert!(retire(&dev, &mut pages[..3]));
+        assert_eq!(dev.clear.get(), 2);
+        assert_eq!(*pages[3].as_ref().unwrap().backing(), 8);
+        assert!(retire(&dev, &mut pages[..3]));
+        assert_eq!(dev.flushes.get(), 3);
+    }
+
+    struct Move<'a>(&'a Cell<&'static str>, bool);
+    impl Migration for Move<'_> {
+        fn transfer(&self) -> Transfer {
+            Transfer::ToRam {
+                vram: PAGE,
+                dma: 2 * PAGE,
+            }
+        }
+        fn commit(self) -> bool {
+            self.0.set("commit");
+            self.1
+        }
+        fn rollback(self) {
+            self.0.set("rollback")
+        }
+        fn quarantine(self) {
+            self.0.set("held")
+        }
+    }
+    #[test]
+    fn device_fault_never_reads_before_retire_or_commits_an_uncertain_copy() {
+        let state = Cell::new("");
+        assert_eq!(
+            migrate(Move(&state, true), || false, |_| panic!()),
+            Outcome::Retry
+        );
+        assert_eq!(state.get(), "rollback");
+        for (copy, accepted, expected, resource) in [
+            (Ok(()), true, Outcome::Moved, "commit"),
+            (Ok(()), false, Outcome::Retry, "commit"),
+            (
+                Err(CopyError::Rejected(-5)),
+                true,
+                Outcome::Rejected(-5),
+                "rollback",
+            ),
+            (Err(CopyError::Unconfirmed), true, Outcome::Held, "held"),
+        ] {
+            let actual = migrate(
+                Move(&state, accepted),
+                || {
+                    state.set("retired");
+                    true
+                },
+                |direction| {
+                    assert_eq!(state.get(), "retired");
+                    assert_eq!(
+                        direction,
+                        Transfer::ToRam {
+                            vram: PAGE,
+                            dma: 2 * PAGE
+                        }
+                    );
+                    state.set("submitted");
+                    copy
+                },
+            );
+            assert_eq!((actual, state.get()), (expected, resource));
+        }
+    }
+}

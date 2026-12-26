@@ -353,6 +353,101 @@ pub(crate) unsafe fn pci_gone(pci: *mut c_void) -> bool {
     unsafe { nv_rs_pci_is_removed(pci) || crate::pci::nv_rs_pci_is_suspend_dma_revoked(pci) }
 }
 
+/// Immutable MMIO endpoint for a live PCI lease. The HMM notifier must not
+/// borrow the mutable GPU record while the RM path is updating it.
+#[derive(Clone, Copy)]
+pub(crate) struct HostMmu {
+    regs: Regs,
+    zero_fb: bool,
+    pt_wc: bool,
+    flush_mode: fw::SysmembarFlush,
+}
+
+impl HostMmu {
+    fn locked<T>(&self, issue: impl FnOnce() -> T) -> T {
+        #[cfg(nv_rs_unified)]
+        // SAFETY: Boot, RM and interval callers keep the lease live until
+        // the last invalidate completes. Register polling runs in task context.
+        unsafe { crate::pci_adapter_native::with_mmu_invalidate(self.regs.0, issue) }
+        #[cfg(not(nv_rs_unified))]
+        issue()
+    }
+
+    fn issue(&self, command: VfTlbInvalidate) -> Result<(), i32> {
+        self.locked(|| command.issue(
+            || self.invalidate_wait(),
+            |reg, value| self.regs.wr(reg, value),
+        ))
+    }
+
+    /// Completion must cover page-table publication AND all in-flight accesses.
+    pub(crate) fn retire_hmm(&self) -> bool {
+        let published = self.fb_flush().is_ok();
+        self.issue(VfTlbInvalidate::AllPdbs(true)).is_ok() && published
+    }
+
+    fn invalidate_wait(&self) -> Result<(), i32> {
+        if crate::ga10x_gsp::poll_busy(200_000, || {
+            self.regs.rd(fw::VF_MMU_INVALIDATE) & (1 << 31) == 0
+        }) {
+            Ok(())
+        } else {
+            Err(ETIMEDOUT)
+        }
+    }
+
+    /// Drains any posted BAR1 WC page-table writes (matching `kbusFlushSingle_GV100` BAR1 readback)
+    /// or orders CPU stores to the coherent `ZERO_FB` system-memory pool before MMIO flushes.
+    pub fn drain_bar1_wc(&self) {
+        if self.zero_fb {
+            // Match the ARM64 DMA adapter's full-system mb() before MMIO.
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: DSB SY is a barrier with no operands or stack access.
+            unsafe {
+                core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            return;
+        }
+        if self.pt_wc {
+            let mut dummy = 0u64;
+            let _ = unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, 0, &mut dummy) };
+        }
+    }
+
+    /// Drains any posted BAR1 WC page-table writes and pulses the direct-MMIO sysmembar flush
+    /// (`NV_XAL_EP_ZB_UFLUSH_FB_FLUSH` `0x10f800`/`0x10f804` for [`fw::SysmembarFlush::XalUflush`]
+    /// or `NV_UFLUSH_FB_FLUSH` `0x70000` for [`fw::SysmembarFlush::LegacyUflush`]). Chips that
+    /// require GSP control `0x2080_0a70` ([`fw::SysmembarFlush::GspControl`], GH100/GB100/GB102)
+    /// must call [`crate::ga10x::Ga10x::fb_flush`] and fail closed here with `EOPNOTSUPP`.
+    pub fn fb_flush(&self) -> Result<(), i32> {
+        self.drain_bar1_wc();
+        let ok = match self.flush_mode {
+            fw::SysmembarFlush::XalUflush => {
+                let start = self.regs.rd(fw::XAL_UFLUSH_FB_FLUSH);
+                fw::xal_fb_flush_wait(
+                    start,
+                    || self.regs.rd(fw::XAL_UFLUSH_FB_FLUSH_COMPLETED),
+                    crate::ga10x_gsp::now_ns,
+                    || crate::ga10x_gsp::busy_us(1),
+                )
+            }
+            fw::SysmembarFlush::LegacyUflush => {
+                self.regs.wr(fw::UFLUSH_FB_FLUSH, 1);
+                fw::fb_flush_wait(
+                    || self.regs.rd(fw::UFLUSH_FB_FLUSH),
+                    crate::ga10x_gsp::now_ns,
+                    || crate::ga10x_gsp::busy_us(1),
+                )
+            }
+            fw::SysmembarFlush::GspControl => return Err(-95), // -EOPNOTSUPP
+        };
+        if ok { Ok(()) } else { Err(ETIMEDOUT) }
+    }
+
+}
+
 impl Ga10xMem {
     /// The stock CPU-RM's `HEAP_SIZE` (CUDA's total memory); 0 when no modeled region table is available.
     /// On the 580 Turing path the region table is not decoded: derive the total from the static-info heap
@@ -812,54 +907,12 @@ impl Ga10xMem {
         }
     }
 
-    /// Drains any posted BAR1 WC page-table writes (matching `kbusFlushSingle_GV100` BAR1 readback)
-    /// or orders CPU stores to the coherent `ZERO_FB` system-memory pool before MMIO flushes.
     pub fn drain_bar1_wc(&self) {
-        if self.zero_fb {
-            // Match the ARM64 DMA adapter's full-system mb() before MMIO.
-            #[cfg(target_arch = "aarch64")]
-            // SAFETY: DSB SY is a barrier with no operands or stack access.
-            unsafe {
-                core::arch::asm!("dsb sy", options(nostack, preserves_flags));
-            }
-            #[cfg(not(target_arch = "aarch64"))]
-            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-            return;
-        }
-        if self.pt_wc {
-            let mut dummy = 0u64;
-            let _ = unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, 0, &mut dummy) };
-        }
+        self.host_mmu().drain_bar1_wc()
     }
 
-    /// Drains any posted BAR1 WC page-table writes and pulses the direct-MMIO sysmembar flush
-    /// (`NV_XAL_EP_ZB_UFLUSH_FB_FLUSH` `0x10f800`/`0x10f804` for [`fw::SysmembarFlush::XalUflush`]
-    /// or `NV_UFLUSH_FB_FLUSH` `0x70000` for [`fw::SysmembarFlush::LegacyUflush`]). Chips that
-    /// require GSP control `0x2080_0a70` ([`fw::SysmembarFlush::GspControl`], GH100/GB100/GB102)
-    /// must call [`crate::ga10x::Ga10x::fb_flush`] and fail closed here with `EOPNOTSUPP`.
     pub fn fb_flush(&self) -> Result<(), i32> {
-        self.drain_bar1_wc();
-        let ok = match self.flush_mode {
-            fw::SysmembarFlush::XalUflush => {
-                let start = self.regs.rd(fw::XAL_UFLUSH_FB_FLUSH);
-                fw::xal_fb_flush_wait(
-                    start,
-                    || self.regs.rd(fw::XAL_UFLUSH_FB_FLUSH_COMPLETED),
-                    crate::ga10x_gsp::now_ns,
-                    || crate::ga10x_gsp::busy_us(1),
-                )
-            }
-            fw::SysmembarFlush::LegacyUflush => {
-                self.regs.wr(fw::UFLUSH_FB_FLUSH, 1);
-                fw::fb_flush_wait(
-                    || self.regs.rd(fw::UFLUSH_FB_FLUSH),
-                    crate::ga10x_gsp::now_ns,
-                    || crate::ga10x_gsp::busy_us(1),
-                )
-            }
-            fw::SysmembarFlush::GspControl => return Err(-95), // -EOPNOTSUPP
-        };
-        if ok { Ok(()) } else { Err(ETIMEDOUT) }
+        self.host_mmu().fb_flush()
     }
 
     /// Publish CPU BAR1/BAR0 writes to UVM's VRAM page tables before an MMU
@@ -1403,14 +1456,17 @@ impl Ga10xMem {
 
     // ---- TLB ----
 
-    fn invalidate_wait(&self) -> Result<(), i32> {
-        if crate::ga10x_gsp::poll_busy(200_000, || {
-            self.regs.rd(fw::VF_MMU_INVALIDATE) & (1 << 31) == 0
-        }) {
-            Ok(())
-        } else {
-            Err(ETIMEDOUT)
+    pub(crate) fn host_mmu(&self) -> HostMmu {
+        HostMmu {
+            regs: self.regs,
+            zero_fb: self.zero_fb,
+            pt_wc: self.pt_wc,
+            flush_mode: self.flush_mode,
         }
+    }
+
+    fn invalidate_wait(&self) -> Result<(), i32> {
+        self.host_mmu().invalidate_wait()
     }
 
     /// TLB invalidate of `pdb` (0 = every PDB) that also waits for the accesses in flight: right after any change
@@ -1431,18 +1487,12 @@ impl Ga10xMem {
         } else {
             VfTlbInvalidate::VideoPdb(pdb, war)
         };
-        command.issue(
-            || self.invalidate_wait(),
-            |reg, value| self.regs.wr(reg, value),
-        )
+        self.host_mmu().issue(command)
     }
 
     /// Order GPU accesses to unmapped pages before releasing their backing.
     pub fn tlb_invalidate_system(&self) -> Result<(), i32> {
-        VfTlbInvalidate::AllPdbs(true).issue(
-            || self.invalidate_wait(),
-            |reg, value| self.regs.wr(reg, value),
-        )
+        self.host_mmu().issue(VfTlbInvalidate::AllPdbs(true))
     }
 
     fn update_bar1_root(&self, root: u64, entry: u64, turing: bool) -> Result<(), i32> {
@@ -1456,10 +1506,7 @@ impl Ga10xMem {
         if self.rd64(root) != entry {
             return Err(EIO);
         }
-        VfTlbInvalidate::TuringBar1(root).issue(
-            || self.invalidate_wait(),
-            |reg, value| self.regs.wr(reg, value),
-        )
+        self.host_mmu().issue(VfTlbInvalidate::TuringBar1(root))
     }
 
     // ---- page-table entries ----
@@ -1748,7 +1795,7 @@ impl Ga10xMem {
                     fb += 2 << 20;
                 }
                 let restored_hw =
-                    writes_ok && self.fb_flush().is_ok() && kind.issue(self, root).is_ok();
+                    writes_ok && self.fb_flush().is_ok() && self.host_mmu().locked(|| kind.issue(self, root)).is_ok();
                 if restored_hw {
                     let upper_probe_ok = fw::bar1_static_fallback_probe_va(
                         self.client_base,
@@ -3173,7 +3220,7 @@ impl crate::bar1_dynamic_hw::DynBar1Io for Ga10xMem {
             }
         };
         self.fb_flush().map_err(map_err)?;
-        self.bar1_invalidate.issue(self, pde3).map_err(map_err)?;
+        self.host_mmu().locked(|| self.bar1_invalidate.issue(self, pde3)).map_err(map_err)?;
         self.fb_flush().map_err(map_err)?;
         Ok(())
     }

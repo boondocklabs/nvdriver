@@ -70,6 +70,8 @@ pub(crate) struct Lease {
     // The BAR0 mapping is immutable once the PCI lease is published.
     bar0: Mapping,
     access: Opaque<bindings::mutex>,
+    // Independent of BAR access. HMM callbacks do not own the RM node lock.
+    invalidate: Opaque<bindings::mutex>,
     #[cfg(nv_rs_unified)]
     irq_admission: Opaque<bindings::mutex>,
     #[cfg(nv_rs_unified)]
@@ -199,6 +201,26 @@ impl Drop for Locked<'_> {
     fn drop(&mut self) {
         unsafe { bindings::mutex_unlock(self.0.access.get()) };
     }
+}
+
+/// Serialize a complete register transaction, including both waits. Never
+/// acquire RM or UVM inside the transaction.
+///
+/// # Safety
+/// The caller pins the PCI lease for this call and can sleep.
+pub(crate) unsafe fn with_mmu_invalidate<T>(raw: *mut c_void, issue: impl FnOnce() -> T) -> T {
+    struct Guard<'a>(&'a Lease);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            // SAFETY: Constructed immediately after acquiring this mutex.
+            unsafe { bindings::mutex_unlock(self.0.invalidate.get()) };
+        }
+    }
+    // SAFETY: The device lease outlives this transaction.
+    let pci = unsafe { &*raw.cast::<Lease>() };
+    unsafe { bindings::mutex_lock(pci.invalidate.get()) };
+    let _guard = Guard(pci);
+    issue()
 }
 
 impl Lease {
@@ -470,6 +492,11 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_open(pdev: *mut c_void, out: *mut *mut
             (*pci.state.get()).dma_bits = 32;
             bindings::dma_set_max_seg_size(pci.dev(), u32::MAX);
             bindings::__mutex_init(
+                pci.invalidate.get(),
+                c"nv_rs_pci_mmu_invalidate".as_ptr().cast(),
+                static_lock_class!().as_ptr(),
+            );
+            bindings::__mutex_init(
                 pci.access.get(),
                 c"nv_rs_pci_access".as_ptr().cast(),
                 static_lock_class!().as_ptr(),
@@ -570,6 +597,7 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_put(raw: *mut c_void) {
                 remove_retained(pci);
             }
             bindings::pci_dev_put(pci.pdev);
+            bindings::mutex_destroy(pci.invalidate.get());
             bindings::mutex_destroy(pci.access.get());
             #[cfg(nv_rs_unified)]
             bindings::mutex_destroy(pci.irq_admission.get());

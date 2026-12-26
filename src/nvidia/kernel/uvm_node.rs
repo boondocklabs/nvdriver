@@ -133,6 +133,121 @@ enum HugeMapResult {
 
 pub type UvmFile = KernelFile<MAX_RANGES, MAX_CHANNELS>;
 
+/// Detached leaf identity. The interval owner drains all callbacks before a
+/// tree, its DMA allocation or its BAR1 window can be reused.
+#[cfg(nv_rs_unified)]
+pub(crate) enum HmmLeaf {
+    System {
+        dev: *mut c_void,
+        cpu: *mut c_void,
+        dma: u64,
+        coherent: bool,
+        offset: u32,
+    },
+    Video { window: PtWindow, pa: u64 },
+}
+
+#[cfg(nv_rs_unified)]
+impl nv_rs_core::uvm::hmm_migration::Invalidate<HmmLeaf> for crate::ga10x_mem::HostMmu {
+    fn clear(&self, leaf: &HmmLeaf) -> bool {
+        match leaf {
+            HmmLeaf::System { dev, cpu, dma, coherent, offset } => {
+                // SAFETY: Captured from a live leaf, restricted to one aligned
+                // word. The block's notifier owns the slot until retirement.
+                unsafe {
+                    crate::uvm_memory_native::store_page_batch(
+                        *dev, *cpu, *dma, *coherent, *offset, 1, |_| 0,
+                    )
+                };
+                true
+            }
+            HmmLeaf::Video { window, pa } => vid_pt_wr64(window, *pa, 0),
+        }
+    }
+
+    fn flush(&self) -> bool {
+        self.retire_hmm()
+    }
+}
+
+#[cfg(nv_rs_unified)]
+pub(crate) enum HmmTarget {
+    SystemDma(u64),
+    DeviceOffset(u64),
+}
+
+/// # Safety
+/// Hold RM and UVM. The caller pins the initiating VA file and its GPU
+/// through publication and drains the notifier before retiring the tree.
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn prepare_hmm_leaf(
+    token: u64,
+    key: nv_rs_core::uvm::hmm_faults::PageKey,
+    owner: &UvmFile,
+) -> Option<HmmLeaf> {
+    let address = key.page;
+    let tree = find_tree_mut(token)?;
+    if tree.gpu_id != key.gpu || tree.va_space_key() != key.va_space ||
+        tree.owner != core::ptr::from_ref(owner).addr() || tree.closed_owner != 0 ||
+        tree.vid_lost || tree.removal_pending() || tree.is_quarantined() ||
+        address & (PAGE_4K - 1) != 0 || !owner.pageable_fault(&environment(owner), address) {
+        return None;
+    }
+    // Allocation and splitting may reclaim memory and trigger an interval
+    // invalidation. Do both before acquiring the interval lock.
+    let (pt, offset) = unsafe { with_rmapi_lock(|| tree.pte_slot_4k(address, SplitTlb::Locked)) }?;
+    let page = tree.pages.as_slice().get(pt)?;
+    if page.vid() {
+        let area = tree.vid_write_area(page, offset, 1)?;
+        Some(HmmLeaf::Video {
+            window: area.window,
+            pa: page.phys.checked_add(u64::from(offset))?,
+        })
+    } else if !page.cpu.is_null() && SysmemPageTree::table_batch_range_valid(offset, 1) {
+        Some(HmmLeaf::System {
+            dev: tree.dev,
+            cpu: page.cpu,
+            dma: page.phys,
+            coherent: page.coherent,
+            offset,
+        })
+    } else {
+        None
+    }
+}
+
+/// # Safety
+/// Called under the interval, UVM and RM locks after preparing the leaf.
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn hmm_leaf_empty(token: u64, address: u64) -> bool {
+    let Some(tree) = find_tree(token) else { return false };
+    let Some((p0, i0)) = tree.pde0_of(address) else { return false };
+    let Some(pt) = tree.find_child(p0, i0) else { return false };
+    tree.read64(pt, u32::from(tree.indices(address).4) * 8) == Some(0)
+}
+
+/// # Safety
+/// RM and UVM stayed locked since prepare_hmm_leaf. Also hold the interval
+/// lock and own the previously empty entry for this address.
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn publish_hmm_leaf(
+    token: u64, address: u64, target: HmmTarget, writable: bool,
+) -> bool {
+    let Some(tree) = find_tree_mut(token) else { return false };
+    let Some((p0, i0)) = tree.pde0_of(address) else { return false };
+    let Some(pt) = tree.find_child(p0, i0) else { return false };
+    let offset = u32::from(tree.indices(address).4) * 8;
+    let (phys, video) = match target {
+        HmmTarget::DeviceOffset(addr) => (addr, true),
+        HmmTarget::SystemDma(addr) => (addr, false),
+    };
+    let prot = if writable { Protection::ReadWriteAtomic } else { Protection::ReadOnly };
+    let pte = tree.convert_leaf_pte(mmu_v2::make_pte_4k(phys, video, prot, video));
+    // Use the tree writer to maintain its nonzero bitmap. Callback clears
+    // may leave a conservative set bit, never a false indication of emptiness.
+    unsafe { with_rmapi_lock(|| tree.write64(pt, offset, pte)) }
+}
+
 static EMPTY: UvmFile = UvmFile::new();
 
 const EINVAL: i32 = -22;

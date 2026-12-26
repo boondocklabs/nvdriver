@@ -26,6 +26,7 @@ pub mod gpu_ops;
 pub mod gpu_slots;
 pub mod hmm;
 pub mod hmm_faults;
+pub mod hmm_migration;
 pub mod interface_abi;
 pub mod interface_dispatch;
 pub mod ioctl;

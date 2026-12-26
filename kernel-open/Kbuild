@@ -72,6 +72,25 @@ $(obj)/nvidia/rust-core.o: $(src)/nvidia/nv-rust.o_binary $$(objtool_dep) $$(wil
 RUSTFLAGS_nvidia/rmapi_proc_native.o += --check-cfg='cfg(nv_rs_rmapi_edu)'
 RUSTFLAGS_nvidia/gpu_owner_native.o += --check-cfg='cfg(nv_rs_owner_edu, CONFIG_PCI_IOV)'
 
+# The stock Rust bindings omit migrate_vma. Import the kernel's actual layout
+# and PFN encoding, sharing page and vm_area_struct with kernel::bindings.
+ifeq ($(CONFIG_HMM_MIRROR)$(CONFIG_DEVICE_PRIVATE)$(CONFIG_MIGRATION),yyy)
+targets += hmm_bindings.rs
+export NV_RS_HMM_BINDINGS := $(abspath $(obj)/hmm_bindings.rs)
+quiet_cmd_nv_hmm_bindgen = HMMBIND $@
+      cmd_nv_hmm_bindgen = $(BINDGEN) $(srctree)/include/linux/migrate.h \
+            --use-core --ctypes-prefix kernel::ffi --no-doc-comments --no-layout-tests \
+            --no-rustfmt-bindings --rust-target 1.85 --rust-edition 2024 --no-recursive-allowlist \
+            --allowlist-item '^(migrate_vma|migrate_vma_(setup|pages|finalize)|MIGRATE_PFN_(VALID|MIGRATE|SHIFT))$$' \
+            --depfile $(depfile) -o $@ -- \
+            $(LINUXINCLUDE) $(KBUILD_CPPFLAGS) -nostdinc -fshort-wchar -funsigned-char \
+            -include $(srctree)/include/linux/compiler_types.h -include linux/mm.h -std=gnu11 -fms-extensions \
+            $(filter -DCC_USING_FENTRY,$(KBUILD_CFLAGS)) -fno-builtin -w --target=$(shell $(CC) -dumpmachine) -D__BINDGEN__ -DMODULE
+$(obj)/hmm_bindings.rs: $(srctree)/include/linux/migrate.h FORCE
+	$(call if_changed_dep,nv_hmm_bindgen)
+$(obj)/nvidia/driver_native.o: $(obj)/hmm_bindings.rs
+endif
+
 # Linux Rust leaves some DRM structs opaque. Generate bindings for the active Kbuild ABI.
 ifneq ($(CONFIG_DRM),)
 targets += nvidia-drm/drm_bindings.rs

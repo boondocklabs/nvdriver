@@ -32,6 +32,7 @@ NESTED_NATIVE_PATHS = {
     "rmapi_file.rs": "rmapi_ioctl_native::rmapi_file",
     "rmapi_userd.rs": "rmapi_ioctl_native::rmapi_userd",
     "rmapi_pins.rs": "rmapi_ioctl_native::rmapi_pins",
+    "uvm_hmm.rs": "uvm_device_native::hmm",
     "uvm_workers.rs": "uvm_device_native::workers",
     "registry_params.rs": "registry_native::params",
     "rmapi_nice.rs": "rmapi_ioctl_native::rmapi_nice",

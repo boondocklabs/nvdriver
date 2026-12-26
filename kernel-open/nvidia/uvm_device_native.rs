@@ -18,6 +18,13 @@ use kernel::{
     types::Opaque,
 };
 
+#[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER))]
+#[path = "uvm_hmm.rs"]
+mod hmm;
+
+#[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
+pub(crate) use hmm::device::quiesced as hmm_dma_quiesced;
+
 #[path = "uvm_workers.rs"]
 pub(crate) mod workers;
 
