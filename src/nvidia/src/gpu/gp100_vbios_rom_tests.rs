@@ -1,39 +1,36 @@
 //! Checks of the GP100 table parsers against the two real P100 ROMs on the
 //! build machine. The ROMs never enter the repository: each test reads
 //! `$HOME/nvdriver-test/vbios/gp100-<card>.rom` (a 1 MiB PROM-window dump,
-//! image 0 at offset 0) and passes without checking anything when the file
-//! is missing. The tests print table shapes and counts only.
+//! image 0 at offset 0) and prints `skipped: ...` without checking anything
+//! when the file is missing. The tests print table shapes and counts only.
 
 extern crate std;
 
 use super::{
+    gp100_clock_plan::ClockPlan,
     gp100_clock_tables as clock,
     gp100_vbios_tables::{Gp100Rom, Gp100Tables},
-    gp100_voltage as volt, gp107_clock_domains, gp107_clock_programs, gp107_clock_pstate,
-    gp107_clock_thermal, gp107_clock_vfe,
+    gp100_voltage as volt,
 };
-use std::{format, println, string::String, vec::Vec};
+use std::{format, println, vec::Vec};
+
+fn report_missing(card: &str, test: &str) {
+    println!("skipped: {test}: $HOME/nvdriver-test/vbios/gp100-{card}.rom not found");
+}
 
 fn read_rom(card: &str) -> Option<Vec<u8>> {
-    let home = std::env::var("HOME").ok()?;
-    let rom = std::fs::read(format!("{home}/nvdriver-test/vbios/gp100-{card}.rom")).ok()?;
+    let home = std::env::var_os("HOME").expect("HOME must be set to locate the GP100 ROM fixtures");
+    let path = std::path::PathBuf::from(home).join(format!("nvdriver-test/vbios/gp100-{card}.rom"));
+    let rom = match std::fs::read(&path) {
+        Ok(rom) => rom,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => panic!("{card}: read {}: {err}", path.display()),
+    };
     assert!(
         rom.len() >= 0x10000 && rom[..2] == [0x55, 0xaa],
         "{card}: not a ROM image"
     );
     Some(rom)
-}
-
-/// Which GP107 parsers accept the ROM as they are (`from_rom` only).
-fn gp107_acceptance(rom: &[u8]) -> String {
-    format!(
-        "domains {} programs {} pstate {} vfe {} thermal {}",
-        gp107_clock_domains::ClockDomains::from_rom(rom).is_ok(),
-        gp107_clock_programs::ClockPrograms::from_rom(rom).is_ok(),
-        gp107_clock_pstate::ClockPstates::from_rom(rom).is_ok(),
-        gp107_clock_vfe::ClockVfe::from_rom(rom).is_ok(),
-        gp107_clock_thermal::ClockThermal::from_rom(rom).is_ok(),
-    )
 }
 
 /// Every parser succeeds and the facts known for both cards hold. Returns
@@ -150,13 +147,13 @@ fn check(card: &str, rom: &[u8]) -> (u8, u8) {
         tables.thermal.channel_rows(),
         voltage.device_count(),
     );
-    println!("{card}: GP107 parsers accept: {}", gp107_acceptance(rom));
     (clocks.controllers.stride, tables.base_clocks.header_size)
 }
 
 #[test]
 fn gp100_rom_card_0a_parses() {
     let Some(rom) = read_rom("0a") else {
+        report_missing("0a", "gp100_rom_card_0a_parses");
         return;
     };
     // BIOS 86.00.41.00.06: 34-byte controllers, 0x10-byte base-clock header.
@@ -166,6 +163,7 @@ fn gp100_rom_card_0a_parses() {
 #[test]
 fn gp100_rom_card_09_parses() {
     let Some(rom) = read_rom("09") else {
+        report_missing("09", "gp100_rom_card_09_parses");
         return;
     };
     // BIOS 86.00.4d.00.01: 42-byte controllers, 0x12-byte base-clock header.
@@ -178,6 +176,7 @@ fn gp100_rom_card_09_parses() {
 fn gp100_rom_chip_sku_is_892() {
     for card in ["0a", "09"] {
         let Some(rom) = read_rom(card) else {
+            report_missing(card, "gp100_rom_chip_sku_is_892");
             continue;
         };
         let prom = |addr: u64| {
@@ -201,6 +200,7 @@ fn gp100_rom_inforom_file_system() {
     use super::gp100_inforom::{read_into, Gp100InfoRom};
     for card in ["0a", "09"] {
         let Some(rom) = read_rom(card) else {
+            report_missing(card, "gp100_rom_inforom_file_system");
             continue;
         };
         let prom = |addr: u64| {
@@ -232,12 +232,13 @@ fn gp100_rom_inforom_file_system() {
 }
 
 /// "Max Clocks: Graphics" is the P0 GPC maximum of the P-state table: domain 0 stores
-/// GPC2CLK 2657 MHz on both cards, half of it is 1328.5 MHz, and NVIDIA's driver prints
-/// 1328 MHz. The PROM-window reader and the table parser agree.
+/// GPC2CLK 2657 MHz (the 2x clock) on both cards, half of it is 1328.5 MHz, and NVIDIA's
+/// driver prints 1328 MHz.
 #[test]
 fn gp100_rom_p0_gpc_max_is_1328_mhz() {
     for card in ["0a", "09"] {
         let Some(rom) = read_rom(card) else {
+            report_missing(card, "gp100_rom_p0_gpc_max_is_1328_mhz");
             continue;
         };
         let image = Gp100Rom::new(&rom).unwrap();
@@ -251,22 +252,28 @@ fn gp100_rom_p0_gpc_max_is_1328_mhz() {
             (1670, 2657),
             "{card}"
         );
-        let prom = |addr: u64| {
-            let at = (addr - 0x30_0000) as usize;
-            u32::from_le_bytes(rom[at..at + 4].try_into().unwrap())
+    }
+}
+
+/// The points of `gp100_clock_plan` from the real tables: the lowest and the highest one NVIDIA's
+/// driver sent to these two cards, and one in between with all four clocks above their P0 nominal.
+#[test]
+fn gp100_rom_clock_plan_gives_recorded_points() {
+    for card in ["0a", "09"] {
+        let Some(rom) = read_rom(card) else {
+            report_missing(card, "gp100_rom_clock_plan_gives_recorded_points");
+            continue;
         };
-        assert_eq!(
-            crate::rmapi::nvml_ctrl::read_prom_gp100_gpc_max_khz(prom),
-            Some(1_328_500),
-            "{card}"
-        );
-        assert_eq!(
-            crate::rmapi::nvml_ctrl::read_prom_gp100_p0_max_khz(
-                prom,
-                crate::rmapi::nvml_ctrl::GP100_VIDEO_DOMAIN
-            ),
-            Some(1_328_500),
-            "{card}"
-        );
+        let image = Gp100Rom::new(&rom).unwrap();
+        let tables = Gp100Tables::from_rom(&image).unwrap();
+        let plan = ClockPlan::from_tables(&tables.clocks, &tables.pstates)
+            .unwrap_or_else(|e| panic!("{card}: {e:?}"));
+        for (wanted_khz, point) in [
+            (0, [810_000, 1_544_000, 1_544_000, 1_670_000]),
+            (2_151_000, [2_151_000, 2_126_000, 2_075_000, 1_923_000]),
+            (u32::MAX, [2_657_000, 2_607_000, 2_556_000, 2_379_000]),
+        ] {
+            assert_eq!(plan.point_khz(wanted_khz), point, "{card}");
+        }
     }
 }

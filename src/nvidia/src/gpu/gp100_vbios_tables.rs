@@ -62,15 +62,15 @@ pub enum Error {
 pub type Result<T> = core::result::Result<T, Error>;
 
 pub(super) fn u16_at(bytes: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([bytes[at], bytes[at + 1]])
+    crate::le::idx::u16(bytes, at)
 }
 
 pub(super) fn u24_at(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], 0])
+    u32::from(crate::le::idx::u16(bytes, at)) | (u32::from(bytes[at + 2]) << 16)
 }
 
 pub(super) fn u32_at(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+    crate::le::idx::u32(bytes, at)
 }
 
 /// The BIT tokens the GP100 performance tables hang from.
@@ -85,12 +85,11 @@ pub struct Gp100Rom<'a> {
 impl<'a> Gp100Rom<'a> {
     /// Locate BIT and its `C` v2, `P` v2 and `V` v1 tokens.
     pub fn new(rom: &'a [u8]) -> Result<Self> {
-        let bit = rom_bit::locate(rom, 0).map_err(|_| Error::NoBit)?;
-        if bit.status != nv_rs_abi::NvStatus::OK {
-            return Err(Error::NoBit);
-        }
+        let offset = rom_bit::locate_validated(rom)
+            .and_then(|offset| u32::try_from(offset).ok())
+            .ok_or(Error::NoBit)?;
         let token = |id: rom_bit::BitTokenId, version: u8, min: u16| -> Result<&'a [u8]> {
-            let entry = rom_bit::find_bit_token(rom, bit.offset, id)
+            let entry = rom_bit::find_bit_token(rom, offset, id)
                 .map_err(|_| Error::NoBit)?
                 .ok_or(Error::MissingToken(id as u8))?;
             if entry.data_version != version || entry.data_size < min {
@@ -148,7 +147,10 @@ impl<'a> Gp100Rom<'a> {
             .get(..12)
             .ok_or(Error::Truncated(Table::Gpio))?;
         // DCB 4.1 with its signature; the GPIO pointer is at DCB+0x0a.
-        if header[0] != 0x41 || header[1] < 12 || header[6..10] != [0xcb, 0xbd, 0xdc, 0x4e] {
+        if header[0] != 0x41
+            || header[1] < 12
+            || !crate::le::idx::eq(&header[6..10], &[0xcb, 0xbd, 0xdc, 0x4e])
+        {
             return Err(Error::Header(Table::Gpio));
         }
         self.at(Table::Gpio, usize::from(u16_at(header, 10)))
@@ -182,7 +184,8 @@ impl<'a> Gp100Tables<'a> {
         let base_clocks = perf::BaseClocks::from_rom(rom, &pstates)?;
         let thermal = perf::Thermal::from_rom(rom)?;
         let vfe = perf::Vfe::from_rom(rom, &thermal)?;
-        vfe.check_references(Table::VoltRail, voltage.vfe_equations())?;
+        vfe.check_references(Table::VoltRail, voltage.rail_vfe_equations())?;
+        vfe.check_references(Table::VoltPolicy, voltage.policy_vfe_equations())?;
         vfe.check_references(Table::ClockPrograms, clocks.programs.vfe_equations())?;
         vfe.check_references(Table::Fll, clocks.flls.vfe_equations())?;
         Ok(Self {
@@ -337,6 +340,13 @@ mod tests {
             Gp100Rom::new(&image.rom).err(),
             Some(Error::TokenVersion(b'P', 1))
         );
+    }
+
+    #[test]
+    fn gp100_rom_skips_malformed_bit_signature() {
+        let mut image = Image::new();
+        image.rom[0x20..0x26].copy_from_slice(b"\xff\xb8BIT\0");
+        assert!(Gp100Rom::new(&image.rom).is_ok());
     }
 
     #[test]

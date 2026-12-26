@@ -338,9 +338,9 @@ impl Backend for Mock {
                 memory.object, attributes.mapping_type
             ),
         );
-        if result == status::OK
-            && let Some((fail_token, fail_status)) = self.fail_map_token
-            && fail_token == token
+        if let Some((_, fail_status)) = self
+            .fail_map_token
+            .filter(|(t, _)| result == status::OK && *t == token)
         {
             result = fail_status;
         }
@@ -426,9 +426,7 @@ impl Backend for Mock {
         );
         // NO_MEMORY: a boundary split had no memory and nothing was unmapped; any other status:
         // the PTEs went, only the TLB invalidate was not confirmed
-        if result != status::NO_MEMORY
-            && let Some(tree) = self.tree(token)
-        {
+        if let Some(tree) = self.tree(token).filter(|_| result != status::NO_MEMORY) {
             tree.subtract_mapped(base, length);
         }
         Ok(result)

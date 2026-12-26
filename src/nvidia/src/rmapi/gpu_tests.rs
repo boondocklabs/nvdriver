@@ -13805,11 +13805,6 @@ fn nvlink_caps_and_status_without_kernel_nvlink_on_pre_gsp_chips() {
         assert!(status.iter().all(|&b| b == 0), "boot0 {boot0:#x}");
     }
 
-    // GV100 keeps its KernelNvlink child: the existing reply (6-link mask 0x3f) is unchanged.
-    let (st, caps) = subdevice_control_on(0x1400_00a1, 0x1db5, CMD_NVLINK_CAPS, std::vec![0; 48]);
-    assert_eq!(st, 0);
-    assert_eq!(word(&caps, 0x00), 0x111f);
-    assert_eq!(word(&caps, 0x0c), 0x3f);
     let (st, status) =
         subdevice_control_on(0x1400_00a1, 0x1db5, CMD_NVLINK_STATUS, std::vec![0; 13344]);
     assert_eq!(st, 0);
@@ -15738,7 +15733,7 @@ fn part_number_takes_the_chip_sku_from_the_vbios() {
     let mut rom = std::vec![0u8; 0x1000];
     rom[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0]);
     rom[0x108..0x10b].copy_from_slice(&[12, 6, 1]);
-    rom[0x10c..0x112].copy_from_slice(&[b'i', 2, 0x3c, 0, 0x00, 0x02]);
+    rom[0x10c..0x112].copy_from_slice(&[b'i', 2, 0x41, 0, 0x00, 0x02]);
     rom[0x230..0x23c].copy_from_slice(b"892\0\0\0\0\0\0\0\0\0");
     let read = |rom: &[u8]| {
         crate::rmapi::nvml_ctrl::read_prom_chip_sku(|addr: u64| {
@@ -15752,7 +15747,7 @@ fn part_number_takes_the_chip_sku_from_the_vbios() {
     blank[0x230..0x233].fill(0xff);
     assert_eq!(read(&blank), None);
     let mut short = rom.clone();
-    short[0x10e] = 0x32;
+    short[0x10e] = 0x40;
     assert_eq!(read(&short), None);
     let mut v1 = rom.clone();
     v1[0x10d] = 1;
@@ -15762,17 +15757,25 @@ fn part_number_takes_the_chip_sku_from_the_vbios() {
     let mut two = rom.clone();
     two[0x10a] = 2;
     two[0x10c..0x112].copy_from_slice(&[b'i', 2, 0x20, 0, 0x00, 0x03]);
-    two[0x112..0x118].copy_from_slice(&[b'i', 2, 0x3c, 0, 0x00, 0x02]);
+    two[0x112..0x118].copy_from_slice(&[b'i', 2, 0x41, 0, 0x00, 0x02]);
     assert_eq!(read(&two), Some(*b"892\0"));
-    // 8-byte tokens: a field that ends on the last PROM byte is read, one byte further is not.
+    // 8-byte tokens: a 0x41-byte token ending on the last PROM byte is read, one byte further is not.
     let mut end = std::vec![0u8; 0x10_0000];
     end[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0]);
     end[0x108..0x10b].copy_from_slice(&[12, 8, 1]);
-    end[0x10c..0x114].copy_from_slice(&[b'i', 2, 0x33, 0, 0xcd, 0xff, 0x0f, 0]);
-    end[0xf_fffd..].copy_from_slice(b"892");
+    end[0x10c..0x114].copy_from_slice(&[b'i', 2, 0x41, 0, 0xbf, 0xff, 0x0f, 0]);
+    end[0xf_ffef..0xf_fff2].copy_from_slice(b"892");
     assert_eq!(read(&end), Some(*b"892\0"));
-    end[0x110] = 0xce;
+    end[0x110] = 0xc0;
     assert_eq!(read(&end), None);
+    // Nor is a longer one whose name is inside but whose end is not, although a complete one comes before it.
+    end[0x10a] = 2;
+    end[0x10c..0x114].copy_from_slice(&[b'i', 2, 0x41, 0, 0, 2, 0, 0]);
+    end[0x230..0x233].copy_from_slice(b"893");
+    for (size, want) in [(0x41, Some(*b"892\0")), (0x42, None), (0x60, None)] {
+        end[0x114..0x11c].copy_from_slice(&[b'i', 2, size, 0, 0xbf, 0xff, 0x0f, 0]);
+        assert_eq!(read(&end), want, "{size:#x}");
+    }
 
     let part = |sub: &mut Gp100Subdevice| {
         let mut params = std::vec![0u8; 16];
@@ -30479,14 +30482,6 @@ fn tu102_nvlink_caps_and_status_match_stock_without_a_bridge() {
     complete_nvlink_status(&tu104, 0xb300, &mut other);
     assert!(other.iter().all(|&b| b == 0));
 
-    // GV100 keeps its six NVLink 2.0 links.
-    let (st, caps) = subdevice_control_on(0x1400_00a1, 0x1db5, CMD_NVLINK_CAPS, std::vec![0; 48]);
-    assert_eq!(st, 0);
-    assert_eq!(
-        [word(&caps, 0x00), word(&caps, 0x04)],
-        [0x111f, 0x0202_0202]
-    );
-    assert_eq!(word(&caps, 0x0c), 0x3f);
     let (st, status) =
         subdevice_control_on(0x1400_00a1, 0x1db5, CMD_NVLINK_STATUS, std::vec![0; 13344]);
     assert_eq!(st, 0);
@@ -31143,4 +31138,86 @@ fn tesla_clock_scope_leaves_every_other_board_unchanged() {
     let mut sub = tesla_subdevice(P40_IDS.0, P40_IDS.1, &rom);
     sub.facts().refresh_tesla_clocks(|_| Some(0), tesla_slot());
     assert!(sub.facts().tesla_clocks().is_none());
+}
+
+#[test]
+fn gv100_reports_the_graphics_and_memory_clock_offset_domains() {
+    use crate::gpu::gsp_clk_offset::{parse_prog_domains, CONTROL_BYTES, GET_INFO_BYTES};
+    use crate::rmapi::ctrl_ext4::{CMD_CLK_9029, CMD_CLK_9030};
+
+    let mut sub = Gp100Subdevice::with_chip(0x1400_00a1, 0x1dba_10de);
+    let mut info = std::vec![0xa5; GET_INFO_BYTES];
+    assert_eq!(sub.control(CMD_CLK_9029, &mut info), status::OK.0);
+    assert_eq!(&info[..4], &[0xff, 0xa5, 0xa5, 0xa5]);
+    let domains = parse_prog_domains(&info).unwrap();
+    assert_eq!(domains.prog_mask, 3);
+    for (index, range) in [domains.gpc, domains.mclk].into_iter().enumerate() {
+        let range = range.unwrap();
+        assert_eq!(range.index as usize, index);
+        assert_eq!((range.min_khz, range.max_khz), (0, 0));
+        let base = 8 + index * 28;
+        assert_eq!(&info[base..base + 2], &[1, 1]);
+        assert_eq!(word(&info, base + 8), [1, 4][index]);
+        assert_eq!(&info[base + 2..base + 4], &[0xa5; 2]);
+        assert_eq!(&info[base + 12..base + 16], &[0xa5; 4]);
+        assert_eq!(&info[base + 24..base + 28], &[0xff, 0xff, 0xa5, 0xa5]);
+    }
+    assert!(info[64..].iter().all(|&byte| byte == 0xa5));
+
+    for mask in [0, 1, 2, 3] {
+        let mut control = std::vec![0xa5; CONTROL_BYTES];
+        control[4..8].copy_from_slice(&u32::to_le_bytes(mask));
+        assert_eq!(sub.control(CMD_CLK_9030, &mut control), status::OK.0);
+        assert_eq!(&control[..4], &[0xff, 0xa5, 0xa5, 0xa5]);
+        assert_eq!(word(&control, 4), mask);
+        for index in 0..2 {
+            let base = 8 + index * 48;
+            let mut expected = [0xa5; 48];
+            if mask & (1 << index) != 0 {
+                expected[..2].fill(1);
+                expected[4..12].fill(0);
+            }
+            assert_eq!(&control[base..base + 48], &expected);
+        }
+        assert!(control[104..].iter().all(|&byte| byte == 0xa5));
+    }
+
+    let mut invalid = std::vec![0; CONTROL_BYTES];
+    invalid[4..8].copy_from_slice(&4u32.to_le_bytes());
+    assert_eq!(
+        sub.control(CMD_CLK_9030, &mut invalid),
+        status::INVALID_DATA.0
+    );
+    let mut other = Gp100Subdevice::new();
+    assert_eq!(
+        other.control(CMD_CLK_9029, &mut info),
+        status::INVALID_STATE.0
+    );
+}
+
+#[test]
+fn gv100_nvlink_caps_do_not_invent_links_without_discovery() {
+    let mut sub = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db1_10de);
+    sub.facts().gv100_nvlink_caps = Some(Default::default());
+    let mut caps = std::vec![0xa5; crate::gpu::nvlink::CAPS_PARAMS_BYTES];
+    assert_eq!(sub.control(CMD_NVLINK_CAPS, &mut caps), status::OK.0);
+    assert_eq!(&caps[..8], &[0xa5; 8]);
+    assert!(caps[8..].iter().all(|&byte| byte == 0));
+
+    sub.facts().gv100_nvlink_caps = Some(crate::gpu::nvlink_gv100::Gv100NvlinkCaps {
+        discovered: 0xf,
+        enabled: 0,
+        bridge_sensable: 0x3,
+        bridged: 0x1,
+    });
+    assert_eq!(sub.control(CMD_NVLINK_CAPS, &mut caps), status::OK.0);
+    assert_eq!((word(&caps, 8), word(&caps, 12)), (0xf, 0));
+    assert_eq!([0x10, 0x20].map(|at| word(&caps, at)), [1, 1]);
+    assert_eq!(crate::le::idx::u64(&caps, 0x18), 0xf);
+    assert_eq!(crate::le::idx::u64(&caps, 0x28), 0);
+    assert_eq!(&caps[2..4], &[0xa5, 0xa5]);
+    assert_eq!(caps[0] & 0xc0, 0xc0);
+    sub.facts().gv100_nvlink_caps = None;
+    assert_eq!(sub.control(CMD_NVLINK_CAPS, &mut caps), status::OK.0);
+    assert!(caps.iter().all(|&byte| byte == 0));
 }

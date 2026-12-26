@@ -141,7 +141,7 @@ pub fn gpio_voltage(rom: &Gp100Rom<'_>) -> Result<GpioVoltage> {
             || lines & (1 << entry.line) != 0
             || entry.select != 0
             || row[3] != 0
-            || entry.log != [0, 1]
+            || !crate::le::idx::eq(&entry.log, &[0, 1])
         {
             return Err(bad);
         }
@@ -201,18 +201,27 @@ impl VoltageDevice {
         )
     }
 
-    /// PSV: the largest duty whose voltage stays at or below `max_uv`.
+    /// PSV: the largest duty (at most `period`) whose voltage stays at or below `max_uv`.
     pub fn pwm_duty_for(&self, max_uv: u32, period: u32) -> Option<u32> {
-        if self.kind != DEVICE_PSV || self.scale_uv <= 0 || max_uv < self.base_uv {
+        if self.kind != DEVICE_PSV || self.scale_uv <= 0 || max_uv < self.base_uv || period == 0 {
             return None;
         }
-        let duty = (u64::from(max_uv - self.base_uv) * u64::from(period)) / self.scale_uv as u64;
+        // floor(scale * duty / period) <= max_uv - base_uv
+        //   <=> duty <= floor(((max_uv - base_uv + 1) * period - 1) / scale).
+        // A PWM duty cannot exceed 100 %, so clamp even when max_uv lies above
+        // the device's full-scale voltage.
+        let span = u64::from(max_uv - self.base_uv) + 1;
+        let duty = ((span.checked_mul(u64::from(period))? - 1) / self.scale_uv as u64)
+            .min(u64::from(period));
         u32::try_from(duty).ok()
     }
 
     /// PWM period in VID PWM counts. Only for PSV devices.
     pub fn pwm_period(&self) -> Option<u32> {
-        (self.kind == DEVICE_PSV).then(|| VID_PWM_SOURCE_HZ / self.frequency_hz)
+        if self.kind != DEVICE_PSV {
+            return None;
+        }
+        VID_PWM_SOURCE_HZ.checked_div(self.frequency_hz)
     }
 
     /// The (period, duty) register pair of the THERM VID PWM channel nvgpu
@@ -385,7 +394,7 @@ impl VoltageTables {
         if record[0] != POLICY_SPLIT_RAIL_MULTI_STEP
             || record[1] != DOMAIN_LOGIC
             || record[2] != DOMAIN_SRAM
-            || record[7..9] != [0, 0]
+            || !crate::le::idx::eq(&record[7..9], &[0, 0])
         {
             return Err(Error::Record(Table::VoltPolicy, 0));
         }
@@ -439,17 +448,24 @@ impl VoltageTables {
         &self.rails
     }
 
-    /// Every VFE equation index the voltage tables name, for the check
-    /// against the VFE table.
-    pub fn vfe_equations(&self) -> impl Iterator<Item = u8> + '_ {
+    /// Every VFE equation index the voltage rails name, for the check
+    /// against the VFE table (`0xff` means none and is skipped).
+    pub fn rail_vfe_equations(&self) -> impl Iterator<Item = u8> + '_ {
         self.rails
             .iter()
             .flat_map(|rail| rail.vfe_equations)
-            .chain([
-                self.policy.delta_min_equation,
-                self.policy.delta_max_equation,
-            ])
             .filter(|index| *index != u8::MAX)
+    }
+
+    /// Every VFE equation index the voltage policy names, for the check
+    /// against the VFE table (`0xff` means none and is skipped).
+    pub fn policy_vfe_equations(&self) -> impl Iterator<Item = u8> + '_ {
+        [
+            self.policy.delta_min_equation,
+            self.policy.delta_max_equation,
+        ]
+        .into_iter()
+        .filter(|index| *index != u8::MAX)
     }
 }
 
@@ -544,6 +560,27 @@ pub(super) mod tests {
         assert_eq!(sram.pwm_uv(80, 160), Some(800_000));
         assert_eq!(sram.pwm_duty_for(800_000, 160), Some(80));
         assert_eq!(sram.pwm_duty_for(800_999, 160), Some(80));
+        // Largest duty inside the ceiling, not just the next duty: at a
+        // 108-count period duty 1 reaches 309_259 uV and duty 2 exceeds it.
+        let mut exact = *sram;
+        exact.frequency_hz = 0;
+        assert_eq!(exact.pwm_period(), None);
+        exact.frequency_hz = VID_PWM_SOURCE_HZ / 108;
+        assert_eq!(exact.pwm_period(), Some(108));
+        assert_eq!(exact.pwm_uv(1, 108), Some(309_259));
+        assert_eq!(exact.pwm_duty_for(309_259, 108), Some(1));
+        assert_eq!(exact.pwm_duty_for(309_258, 108), Some(0));
+        // With a 1 uV step at the base voltage, duties 0..9 all stay at base.
+        let mut fine = *sram;
+        fine.scale_uv = 1;
+        fine.max_uv = fine.base_uv;
+        assert_eq!(fine.pwm_uv(9, 10), Some(i64::from(fine.base_uv)));
+        assert_eq!(fine.pwm_duty_for(fine.base_uv, 10), Some(9));
+        assert_eq!(exact.pwm_duty_for(800_000, 0), None);
+        // A ceiling above full scale cannot ask for a duty above 100 %.
+        let mut wide = *sram;
+        wide.max_uv = 2_000_000;
+        assert_eq!(wide.pwm_duty_for(2_000_000, 160), Some(160));
         assert_eq!(sram.gpio_vid_uv(0), None);
         let logic = tables.device_for_domain(DOMAIN_LOGIC).unwrap();
         assert_eq!((logic.kind, logic.pwm_period()), (DEVICE_TYPE_1, None));
@@ -557,8 +594,12 @@ pub(super) mod tests {
         assert_eq!(tables.policy.slave_domain, DOMAIN_SRAM);
         assert_eq!(tables.policy.settle_time_intermediate_us, 0x80);
         assert_eq!(
-            tables.vfe_equations().collect::<std::vec::Vec<_>>(),
-            [0, 1, 0, 1, 2, 3, 2, 3, 0, 1]
+            tables.rail_vfe_equations().collect::<std::vec::Vec<_>>(),
+            [0, 1, 0, 1, 2, 3, 2, 3]
+        );
+        assert_eq!(
+            tables.policy_vfe_equations().collect::<std::vec::Vec<_>>(),
+            [0, 1]
         );
         let gpio = gpio_voltage(&Gp100Rom::new(&image.rom).unwrap()).unwrap();
         assert_eq!((gpio.vid_mask, gpio.vid_lines()), (0b11, 2));

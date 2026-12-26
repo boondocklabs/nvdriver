@@ -124,12 +124,7 @@ impl GspFwWprMeta {
         if out.len() < 256 {
             return None;
         }
-        let put64 = |buf: &mut [u8], off: usize, v: u64| {
-            buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
-        };
-        let put32 = |buf: &mut [u8], off: usize, v: u32| {
-            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
-        };
+        use crate::le::idx::{put_u16, put_u32 as put32, put_u64 as put64};
         put64(out, 0x00, self.magic);
         put64(out, 0x08, self.revision);
         put64(out, 0x10, self.sysmem_addr_of_radix3_elf);
@@ -165,7 +160,7 @@ impl GspFwWprMeta {
         put32(out, 0xec, self.ls_ucode_version);
         out[0xf0] = self.gsp_fw_heap_vf_partition_count;
         out[0xf1] = self.flags;
-        out[0xf2..0xf4].copy_from_slice(&self.paging_config.to_le_bytes());
+        put_u16(out, 0xf2, self.paging_config);
         put32(out, 0xf4, self.pmu_reserved_size);
         put64(out, 0xf8, self.verified);
         Some(256)
@@ -941,7 +936,7 @@ impl GspRadix3Layout {
                     .checked_add((first + i) * 0x1000)?
             };
             let at = (i as usize) * 8;
-            out[at..at + 8].copy_from_slice(&addr.to_le_bytes());
+            crate::le::idx::put_u64(out, at, addr);
         }
         Some(())
     }
@@ -2638,50 +2633,6 @@ pub fn format_libos_record(fmt: &[u8], args: &[u64], out: &mut [u8]) -> usize {
         }
     }
     w
-}
-
-/// GSP Suspend/Resume (`SR`) metadata (`GspFwSRMeta`, REA `_nv041438rm` `param_3 == 1` and
-/// `_nv041223rm`). Preserves WPR2 state across S3/RTD3 suspend/resume so Booter Reload
-/// restores the existing WPR2 image instead of cold-booting GSP-RM.
-pub const GSP_FW_SR_META_MAGIC: u64 = 0x8a3b_b9e6_c6c3_9d93;
-pub const GSP_FW_SR_META_REVISION: u64 = 2;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GspSrMeta {
-    pub magic: u64,
-    pub revision: u64,
-    pub sysmem_addr_of_suspend_resume_data: u64,
-    pub size_of_suspend_resume_data: u64,
-    pub hmac: [u32; 8],
-    pub flags: u32,
-    pub is_suspend_resume: bool,
-}
-
-impl GspSrMeta {
-    /// Builds a `GspFwSRMeta` record for S3/RTD3 suspend/resume (`_nv041438rm`).
-    pub const fn new(sr_data_dma: u64, sr_data_bytes: u64) -> Self {
-        Self {
-            magic: GSP_FW_SR_META_MAGIC,
-            revision: GSP_FW_SR_META_REVISION,
-            sysmem_addr_of_suspend_resume_data: sr_data_dma,
-            size_of_suspend_resume_data: sr_data_bytes,
-            hmac: [0; 8],
-            flags: 0,
-            is_suspend_resume: true,
-        }
-    }
-
-    /// Serializes the leading 32-byte `GspFwSRMeta` header in little-endian wire order.
-    pub fn write_header_le(&self, out: &mut [u8]) -> Option<usize> {
-        if out.len() < 32 {
-            return None;
-        }
-        out[0..8].copy_from_slice(&self.magic.to_le_bytes());
-        out[8..16].copy_from_slice(&self.revision.to_le_bytes());
-        out[16..24].copy_from_slice(&self.sysmem_addr_of_suspend_resume_data.to_le_bytes());
-        out[24..32].copy_from_slice(&self.size_of_suspend_resume_data.to_le_bytes());
-        Some(32)
-    }
 }
 
 #[cfg(test)]

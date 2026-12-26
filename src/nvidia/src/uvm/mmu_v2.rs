@@ -1063,11 +1063,19 @@ mod tests {
                 lost < end.find("s.gpu.swap(").unwrap() && lost < end.find(teardown).unwrap(),
                 "{f}"
             );
+            // HMM reaches the ending GPU from before its slot leaves ACTIVE (ga10x::get_hmm); a slot that was not
+            // ACTIVE clears the mark after the ending branch
+            let begins = end.find("hmm_end_begins(gpu_id);").unwrap();
+            let cas = end.find(".compare_exchange(ACTIVE, ENDING,").unwrap();
+            let abandoned = end.find("hmm_end_abandoned();").unwrap();
+            assert!(begins < cas && cas < lost && lost < abandoned, "{f}");
         }
         // the wrapper both teardowns call: HMM keeps the ending GPU only for its duration (ga10x::get_hmm)
         let ending = body(ga10x, "fn vid_area_ending(");
         let hook = ending.find("nv_rs_uvm_vid_area_ending(gpu_id)").unwrap();
-        assert!(ending.find("HMM_AREA_ENDING.store((1 << 32)").unwrap() < hook);
+        let begin = body(ga10x, "fn hmm_end_begins(");
+        assert!(begin.contains("HMM_AREA_ENDING.store((1 << 32)"));
+        assert!(body(ga10x, "fn hmm_end_abandoned(").contains("HMM_AREA_ENDING.store(0,"));
         assert!(hook < ending.find("HMM_AREA_ENDING.store(0,").unwrap());
 
         let route = include_str!("../../kernel/gsp_route.rs");

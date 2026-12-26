@@ -123,6 +123,7 @@ GP100_WPR_DESCRIPTORS = (
     0x1153898, 0x11538b0, 0x11538f8,  # SEC2
 )
 FAMILY_DESCRIPTORS = {
+    "gm20x": (0x1147e08,),  # GM107 GR netlist, including FECS and GPCCS
     "gp100": GP100_WPR_DESCRIPTORS,
     "gp104-runtime": GP104_WPR_DESCRIPTORS,
 }

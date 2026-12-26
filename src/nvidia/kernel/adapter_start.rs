@@ -2782,10 +2782,11 @@ fn serve_gp107_runtime(
 
     unsafe {
         let _api = ApiGuard::acquire();
-        if let Err(error) = crate::rmapi_node::activate_legacy_runtime(
+        if let Err(failure) = crate::rmapi_node::activate_legacy_runtime(
             pci, profile, resources.template_bytes, fb_bytes, true, Some(resources),
         ) {
-            return if crate::rmapi_node::legacy_bar1_retained(pci) {
+            let error = failure.error;
+            return if failure.retirement.is_err() || crate::rmapi_node::legacy_bar1_retained(pci) {
                 Err(Gp107RuntimeError::Uncertain(error))
             } else {
                 Err(Gp107RuntimeError::Clean(error))
@@ -2926,7 +2927,7 @@ fn try_gp107_signed_runtime(
         return Err(-19);
     }
     let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
-    let (_, runtime_floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(fb_bytes);
+    let (_, runtime_floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(profile.id, fb_bytes);
     if shadow <= runtime_floor {
         return Ok(false);
     }
@@ -3170,7 +3171,7 @@ fn try_gp100_signed_runtime(
         return Err(-19);
     }
     let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
-    let (_, runtime_floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(fb_bytes);
+    let (_, runtime_floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(profile.id, fb_bytes);
     if shadow <= runtime_floor {
         let mib = |bytes: u64| (bytes >> 20) as u32;
         return gp100_runtime_fallback(
@@ -3356,6 +3357,178 @@ fn poll_legacy_ina3221(
     }
 }
 
+const NOTE_LEGACY_GR_UNLOAD_FAIL: u32 = 0x4c47_000b;
+
+/// Decoded GM107 GR netlist (`0x1147e08`, `_nv032796rm`) held in heap storage so
+/// `boot_maxwell_pascal_pre_gsp_inner` keeps its stack frame small.
+struct Gm107NetlistStorage {
+    storage: nvdec_bringup::Storage,
+    bytes: usize,
+}
+
+impl Gm107NetlistStorage {
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: `self.storage` is exclusively owned, valid for `GM107_GR_NETLIST_MAX_BYTES`,
+        // and `self.bytes <= GM107_GR_NETLIST_MAX_BYTES` bytes were initialized by `unpack`.
+        unsafe {
+            core::slice::from_raw_parts(self.storage.pointer.cast::<u8>().as_ptr(), self.bytes)
+        }
+    }
+}
+
+/// Decodes GM107's GR netlist (`0x1147e08`) from `gm20x.fw` in sleepable context before BAR0
+/// is locked. Returns `None` if `gm20x.fw` is absent or predates `0x1147e08`, keeping older
+/// firmware packs non-breaking.
+#[inline(never)]
+fn prepare_gm107_netlist(
+    firmware: &Result<LoadedPack, firmware_pack::Error>,
+) -> Option<Gm107NetlistStorage> {
+    use nv_rs_core::gpu::{firmware_unpack, legacy_hal::pre_gsp_boot};
+
+    let pack = firmware.as_ref().ok()?.pack().ok()?;
+    let record = pack.descriptor(pre_gsp_boot::GM107_GR_NETLIST_DESCRIPTOR)?;
+    let bytes = record.header.decoded_size as usize;
+    if bytes == 0 || bytes > pre_gsp_boot::GM107_GR_NETLIST_MAX_BYTES {
+        return None;
+    }
+    let storage = nvdec_bringup::Storage::zeroed(pre_gsp_boot::GM107_GR_NETLIST_MAX_BYTES)?;
+    let workspace =
+        nvdec_bringup::Storage::zeroed(core::mem::size_of::<firmware_unpack::Workspace>())
+            .filter(|w| w.aligned_for::<firmware_unpack::Workspace>())?;
+    // SAFETY: `storage` and `workspace` are freshly zeroed, exclusively owned, and aligned
+    // (`bytes <= GM107_GR_NETLIST_MAX_BYTES`; `workspace` checked via `aligned_for`).
+    let (output, work) = unsafe {
+        (
+            core::slice::from_raw_parts_mut(storage.pointer.cast::<u8>().as_ptr(), bytes),
+            &mut *workspace
+                .pointer
+                .cast::<firmware_unpack::Workspace>()
+                .as_ptr(),
+        )
+    };
+    firmware_unpack::unpack(
+        record.header,
+        record.stored,
+        output,
+        work,
+        firmware_unpack::Limits {
+            max_output: bytes,
+            max_blocks: 4096,
+            max_symbols: 1 << 24,
+        },
+    )
+    .ok()?;
+    pre_gsp_boot::extract_gm107_fecs_images(output).ok()?;
+    drop(workspace);
+    Some(Gm107NetlistStorage { storage, bytes })
+}
+
+#[inline(never)]
+fn boot_gm107_netlist_fecs(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+    netlist: &Gm107NetlistStorage,
+) -> Result<Option<u64>, i32> {
+    use nv_rs_core::gpu::legacy_hal::{
+        chip::ChipId,
+        pre_gsp_boot::{self, Gm107FecsError},
+    };
+
+    let Ok(images) = pre_gsp_boot::extract_gm107_fecs_images(netlist.bytes()) else {
+        return Ok(None);
+    };
+    let result = pre_gsp_boot::boot_gm107_fecs_gpccs(
+        ChipId::Gm107,
+        &images,
+        &mut McRegisters(guard),
+        &mut |us| {
+            // SAFETY: `nv_rs_os_busy_us` is a pure busy-delay helper safe in register-lock context.
+            unsafe { nv_rs_os_busy_us(us) }
+        },
+    );
+    let errno = |err| match err {
+        Gm107FecsError::ScrubTimeout
+        | Gm107FecsError::ReadyTimeout
+        | Gm107FecsError::QueryTimeout => -110,
+        Gm107FecsError::Register(st) => status_errno(st),
+        Gm107FecsError::BusLost
+        | Gm107FecsError::ResetFailed
+        | Gm107FecsError::VerifyMismatch
+        | Gm107FecsError::MailboxNotCleared => -5,
+        Gm107FecsError::UnsupportedChip
+        | Gm107FecsError::NetlistInvalid
+        | Gm107FecsError::InvalidSize => -22,
+    };
+    pre_gsp_boot::gm107_netlist_step4_outcome(result, |err| {
+        // SAFETY: the caller's lease keeps `pci` live.
+        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_GR_UNLOAD_FAIL, errno(err) as u32) }
+    })
+    .map_err(errno)
+}
+
+/// Unloads GM107's netlist Falcons if this start `booted` them and the engines are `retired`.
+/// Falcons left loaded are logged, because the caller may have an earlier error to return.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn unload_gm107_netlist_fecs(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    booted: bool,
+    retired: bool,
+) -> Result<(), i32> {
+    use nv_rs_core::gpu::legacy_hal::{chip::ChipId, pre_gsp_boot};
+
+    pre_gsp_boot::unload_booted_gm107_netlist(
+        booted,
+        retired,
+        || {
+            // SAFETY: Caller holds the runtime stop or activation-failure path with no active
+            // register lock guard on this lease.
+            let mut guard = unsafe { lease.lock_register_io() }?;
+            let ok = pre_gsp_boot::unload_gm107_fecs_gpccs(
+                ChipId::Gm107,
+                &mut McRegisters(&mut guard),
+                &mut |us| {
+                    // SAFETY: `nv_rs_os_busy_us` is a pure busy-delay helper safe in register-lock context.
+                    unsafe { nv_rs_os_busy_us(us) }
+                },
+            );
+            if ok {
+                Ok(())
+            } else {
+                Err(-5)
+            }
+        },
+        // SAFETY: `lease` keeps `pci` live, and the register lock is released by now.
+        |err| unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_GR_UNLOAD_FAIL, err as u32) },
+    )
+}
+
+#[inline(never)]
+fn restore_retained_memory_baselines(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+) {
+    if let Some(base) = lease.gp100_hbm_baseline() {
+        if restore_gp100_hbm_baseline(pci, guard, base) {
+            lease.clear_gp100_hbm_baseline();
+        }
+    }
+    if let Some(snap) = load_retained_gddr5x_baseline(pci) {
+        if nv_rs_core::gpu::gddr5x_timings::restore_baseline(guard, &snap).is_ok() {
+            clear_retained_gddr5x_baseline(pci);
+        }
+    }
+}
+
+fn log_stopped_fecs(cpuctl: u32, acr: Option<Result<u32, i32>>) {
+    #[cfg(nv_rs_unified)]
+    kernel::pr_warn!("FECS is stopped (CPUCTL={:#x}, ACR={:?}). CUDA cannot run on this GPU.\n", cpuctl, acr);
+    #[cfg(not(nv_rs_unified))]
+    let _ = (cpuctl, acr);
+}
+
 #[inline(never)]
 fn boot_maxwell_pascal_pre_gsp_inner(
     lease: &GpuLease,
@@ -3448,6 +3621,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
     }
 
+    let gm107_netlist = if cfg!(not(nv_rs_edu_guest)) && runtime && profile.id == ChipId::Gm107 {
+        prepare_gm107_netlist(&legacy_fw)
+    } else {
+        None
+    };
+
     let mut guard = unsafe { lease.lock_register_io() }?;
     #[cfg(not(nv_rs_edu_guest))]
     if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100
@@ -3503,45 +3682,23 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // initial hardware quiescence. The configured vram_limit_mb clamp is
     // applied after admission, so a probed board with a small administrative
     // limit stays admitted and is clamped, never rejected.
-    let probed = probed_vram_bytes.is_some();
-    // Tesla M60 / P40 are gated like GP100 (no synthetic 16 GiB admission without a physical probe).
     let pci_device = lease.device()?;
     let vram_bytes = match nv_rs_core::mmu::vram::legacy_runtime_capacity(
         profile.id,
         pci_device,
-        probed,
-        probed_vram_bytes.unwrap_or(0),
+        probed_vram_bytes,
         effective_vram_limit_mb(pci),
+        runtime,
     ) {
-        Some(bytes) => bytes,
-        None => {
-            // No NEW obligation exists yet, but a retained HBM baseline from
-            // an earlier session still belongs to this board: attempt its
-            // restore so repeated failed opens cannot leave it dangling.
-            // Tuning and initialization stay refused.
-            if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
-                if let Some(pending) = lease.gp100_hbm_baseline() {
-                    if restore_gp100_hbm_baseline(pci, &mut guard, pending) {
-                        lease.clear_gp100_hbm_baseline();
-                    }
-                }
-            }
-            return Err(-5);
+        Ok(size) => size,
+        Err(errno) => {
+            restore_retained_memory_baselines(lease, pci, &mut guard);
+            return Err(errno);
         }
     };
-    // USERD-BAR1 eligibility keeps the base semantics for every legacy chip
-    // (physically probed and clamped to at least 256 MiB); it is deliberately
-    // independent of the GP100 admission gate above.
-    // USERD eligibility uses the base pre-promotion computation: the
-    // probed value (or the absent-probe fallback) clamped by the limit.
-    // A small measured probe must NOT be promoted by the RM fallback when
-    // deciding whether USERD BAR1 setup may run.
-    let eligible_bytes = nv_rs_core::mmu::vram::clamp_vram_bytes(
-        probed_vram_bytes.unwrap_or(16 * 1024 * 1024 * 1024),
-        effective_vram_limit_mb(pci),
+    let userd_eligible = nv_rs_core::mmu::vram::legacy_userd_eligible(
+        vram_bytes.is_some(), vram_bytes.unwrap_or(0),
     );
-    let userd_eligible =
-        nv_rs_core::mmu::vram::legacy_userd_eligible(probed_vram_bytes.is_some(), eligible_bytes);
     // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
     let _ = apply_opt_in_pcie_gen_override(
         pci,
@@ -3582,7 +3739,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
     }
 
-    let init_res: Result<u64, i32> = (|| {
+    let mut acr = None;
+    let init_res: Result<(u64, bool), i32> = (|| {
         let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
         let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
         // CE0 serves runlist 4 and CE2 shares runlist 0 with GR0 on the GTX 750 Ti, the Quadro
@@ -3614,12 +3772,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
                 if let Ok(loaded) = &legacy_fw {
                     if let Ok(pack) = loaded.pack() {
-                        if let Ok(mb0) = run_legacy_acr_hs_falcon(
+                        acr = Some(run_legacy_acr_hs_falcon(
                             &mut guard,
                             &pack,
                             profile.id,
                             plan.falcon_base,
-                        ) {
+                        ));
+                        if let Some(Ok(mb0)) = acr {
                             unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0) };
                         }
                     }
@@ -3649,31 +3808,36 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
 
         // 4. FECS golden context size discovery (`FECS_METHOD_DISCOVER_IMAGE_SIZE = 0x10`).
-        let main_ctx_size =
-            pre_gsp_boot::discover_fecs_ctx_size(|ops| exec_legacy_mmio_ops(&mut guard, ops))?;
+        let netlist_ctx_size = if let Some(netlist) = gm107_netlist.as_ref() {
+            boot_gm107_netlist_fecs(pci, &mut guard, netlist)?
+        } else {
+            None
+        };
+        let main_ctx_size = if let Some(sz) = netlist_ctx_size {
+            sz
+        } else {
+            pre_gsp_boot::discover_fecs_ctx_size(|ops| exec_legacy_mmio_ops(&mut guard, ops))?
+        };
         unsafe {
             nv_rs_bringup_note(pci, NOTE_LEGACY_FECS_SZ, main_ctx_size as u32);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 2);
         }
-        Ok(main_ctx_size)
+        Ok((main_ctx_size, netlist_ctx_size.is_some()))
     })();
-    let main_ctx_size = match init_res {
-        Ok(sz) => sz,
+    let (main_ctx_size, gm107_netlist_booted) = match init_res {
+        Ok(pair) => pair,
         Err(err) => {
-            if let Some(base) = lease.gp100_hbm_baseline() {
-                if restore_gp100_hbm_baseline(pci, &mut guard, base) {
-                    lease.clear_gp100_hbm_baseline();
-                }
-            }
-            if let Some(snap) = load_retained_gddr5x_baseline(pci) {
-                if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut guard, &snap).is_ok() {
-                    clear_retained_gddr5x_baseline(pci);
-                }
-            }
+            restore_retained_memory_baselines(lease, pci, &mut guard);
             return Err(err);
         }
     };
 
+    if runtime && profile.id.no_compute_log().is_none() {
+        let cpuctl = guard.read(pre_gsp_boot::NV_PGRAPH_PRI_FECS_CPUCTL).unwrap_or(u32::MAX);
+        if pre_gsp_boot::fecs_is_stopped(cpuctl) {
+            log_stopped_fecs(cpuctl, acr);
+        }
+    }
     drop(guard);
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -3691,14 +3855,22 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // deactivate, as the GV100 path (`ApiGuard`) and `ga10x::open` do. Without
             // it this thread exits holding the lock and the next remove deadlocks.
             let _api = ApiGuard::acquire();
-            crate::rmapi_node::activate_legacy_runtime(
+            if let Err(failure) = crate::rmapi_node::activate_legacy_runtime(
                 pci,
                 profile,
                 main_ctx_size,
-                vram_bytes,
+                vram_bytes.ok_or(-5)?,
                 userd_eligible,
                 None,
-            )?;
+            ) {
+                if let Ok(mut guard) = lease.lock_register_io() {
+                    restore_retained_memory_baselines(lease, pci, &mut guard);
+                }
+                let _ = unload_gm107_netlist_fecs(
+                    lease, pci, gm107_netlist_booted, failure.retirement.is_ok(),
+                );
+                return Err(failure.error);
+            }
             let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
             let init_power_mw = match legacy_ina3221 {
                 None => {
@@ -3808,7 +3980,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 }
             }
             let retired = crate::rmapi_node::deactivate_runtime(pci);
-            return restore_err.or(park_err).map_or(retired, Err);
+            let unloaded = unload_gm107_netlist_fecs(
+                lease, pci, gm107_netlist_booted, retired.is_ok(),
+            );
+            return restore_err.or(park_err).map_or(retired.and(unloaded), Err);
         }
     }
 
@@ -4395,6 +4570,10 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_verify_alive(storage: *mut crate::gpu::Ker
                     NOTE_PM_ALIVE,
                     if devinit_done { observed } else { observed | 1 },
                 );
+                if let Ok(identity) = lease.pci_identity() {
+                    nv_rs_core::gpu::gp100_cold_post::DeviceLatch::new(identity.domain_bus_device())
+                        .retire_if_started(|register| guard.read(register));
+                }
                 0
             }
             Err(err) => {

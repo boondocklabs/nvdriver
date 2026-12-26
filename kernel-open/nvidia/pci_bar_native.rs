@@ -279,6 +279,25 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_write32_irq(raw: *mut c_void, offset: 
     errno(irq_access32(raw, offset, Access32::Write(value)))
 }
 
+/// BAR1 diagnostic access through the retained register handle.
+impl crate::ga10x_gsp::Regs {
+    pub(crate) fn map_bar1(&mut self, offset: u64, bytes: u64) -> Status {
+        Window::Bar1.map(self.0, offset, bytes)
+    }
+
+    pub(crate) fn unmap_bar1(&mut self) {
+        Window::Bar1.unmap(self.0);
+    }
+
+    pub(crate) fn read_bar1(&self, offset: u64, out: &mut u32) -> Status {
+        access32(self.0, Some(Window::Bar1), offset, Access32::Read(out))
+    }
+
+    pub(crate) fn write_bar1(&mut self, offset: u64, value: u32) -> Status {
+        access32(self.0, Some(Window::Bar1), offset, Access32::Write(value))
+    }
+}
+
 macro_rules! aperture {
     ($window:ident, $unmap:ident, $read:ident, $write:ident) => {
         #[unsafe(no_mangle)]

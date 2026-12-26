@@ -1,8 +1,9 @@
 //! Voltage regulators and rails of the two real P100 ROMs, read through the
 //! GP100 parsers on the build machine (see `gp100_vbios_rom_tests` for how
-//! the ROMs are found). Prints table facts only: types, domains, voltages,
-//! GPIO lines, VFE equation shapes and coefficients. No identifiers and no
-//! fuse words (the ROM holds only the fuse defaults).
+//! the ROMs are found; the tests print `skipped: ...` when a ROM is absent).
+//! Prints table facts only: types, domains, voltages, GPIO lines, VFE
+//! equation shapes and coefficients. No identifiers and no fuse words (the
+//! ROM holds only the fuse defaults).
 //!
 //! The VFE evaluation here is test-only and partly inferred: nvgpu passes
 //! the coefficients to the PMU as raw words. Type 1 (quadratic) is read as
@@ -20,8 +21,13 @@ use super::{
 use std::{format, string::String, vec::Vec};
 
 fn read_rom(card: &str) -> Option<Vec<u8>> {
-    let home = std::env::var("HOME").ok()?;
-    std::fs::read(format!("{home}/nvdriver-test/vbios/gp100-{card}.rom")).ok()
+    let home = std::env::var_os("HOME").expect("HOME must be set to locate the GP100 ROM fixtures");
+    let path = std::path::PathBuf::from(home).join(format!("nvdriver-test/vbios/gp100-{card}.rom"));
+    match std::fs::read(&path) {
+        Ok(rom) => Some(rom),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => panic!("{card}: read {}: {err}", path.display()),
+    }
 }
 
 fn word(bytes: &[u8], at: usize) -> u32 {
@@ -441,14 +447,20 @@ fn check(card: &str, rom: &[u8]) {
 
 #[test]
 fn gp100_rom_rails_0a() {
-    if let Some(rom) = read_rom("0a") {
-        check("0a", &rom);
+    match read_rom("0a") {
+        Some(rom) => check("0a", &rom),
+        None => std::println!(
+            "skipped: gp100_rom_rails_0a: $HOME/nvdriver-test/vbios/gp100-0a.rom not found"
+        ),
     }
 }
 
 #[test]
 fn gp100_rom_rails_09() {
-    if let Some(rom) = read_rom("09") {
-        check("09", &rom);
+    match read_rom("09") {
+        Some(rom) => check("09", &rom),
+        None => std::println!(
+            "skipped: gp100_rom_rails_09: $HOME/nvdriver-test/vbios/gp100-09.rom not found"
+        ),
     }
 }

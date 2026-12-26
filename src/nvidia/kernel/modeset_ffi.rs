@@ -2434,6 +2434,7 @@ pub extern "C" fn nv_rs_nvkms_validate_query_dpy_dynamic_data(
     nv_rs_core::nvkms::validate_query_dpy_dynamic_data(
         address,
         size,
+        false,
         device_handle,
         disp_handle,
         dpy_id,
@@ -2449,7 +2450,7 @@ pub extern "C" fn nv_rs_nvkms_validate_mode_index(
     disp_handle: u32,
     dpy_id: u32,
 ) -> i32 {
-    nv_rs_core::nvkms::validate_mode_index(address, size, device_handle, disp_handle, dpy_id)
+    nv_rs_core::nvkms::validate_mode_index(address, size, false, device_handle, disp_handle, dpy_id)
         .map_or_else(|e| e, |()| 0)
 }
 

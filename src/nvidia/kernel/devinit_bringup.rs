@@ -649,6 +649,7 @@ pub(crate) fn cold_post_if_needed(
         byte_28c4: false,
     };
     let mut pmu_state = acr_unload::PmuState {
+        descriptor_written: false,
         saved_mailbox: None,
         byte_42f: false,
         word_f60: acr_unload::NO_IMAGE,

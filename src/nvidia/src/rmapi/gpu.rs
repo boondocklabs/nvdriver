@@ -2736,6 +2736,7 @@ pub struct GpuFacts {
     /// Active GV100 NVLink link bitmask from `NV_PNVL_LINK_STATE` (`0xa10000 + 0x8000 * i`,
     /// bits `[7:0] == 3` ACTIVE). 0 on single-GPU VFIO / PCIe; 0x3f on 8-GPU SXM2 NVLink.
     pub active_nvlink_mask: u32,
+    pub gv100_nvlink_caps: Option<crate::gpu::nvlink_gv100::Gv100NvlinkCaps>,
     /// Per-link live GV100 NVLink 2.0 topology (`active`, `remote_gpu_id`, `remote_link`).
     pub nvlink_links: [crate::gpu::nvlink::NvlinkLiveLinkInfo; 6],
     /// GPU core temperature in whole degrees Celsius, 0 when unknown
@@ -3147,6 +3148,7 @@ impl GpuFacts {
             fb_geo: None,
             ecc_enabled: false,
             active_nvlink_mask: 0,
+            gv100_nvlink_caps: None,
             nvlink_links: [crate::gpu::nvlink::NvlinkLiveLinkInfo {
                 active: false,
                 remote_gpu_id: 0,
@@ -3388,6 +3390,10 @@ impl GpuFacts {
         )?;
         (!profile.id.is_kepler()).then_some(profile)
     }
+    fn is_physical(&self) -> bool {
+        !self.props.is_virtual && !self.props.simulation[3] && !self.props.simulation[4]
+    }
+
     /// The chip the commands of this module were established for (`GV100`, `0x140:0`).
     pub fn is_gv100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
@@ -14690,6 +14696,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_CLK_DOMAINS_GET_INFO if gpu.is_gp100() => {
                 crate::rmapi::nvml_ctrl::clk_domains_info_gp100(params)
             }
+            ctrl_ext4::CMD_CLK_9029 if gpu.is_gv100() && gpu.is_physical() => {
+                crate::gpu::gsp_clk_offset::gv100_clk_domains_info(params)
+            }
+            ctrl_ext4::CMD_CLK_9030 if gpu.is_gv100() && gpu.is_physical() => {
+                crate::gpu::gsp_clk_offset::gv100_clk_domains_control(params)
+            }
             CMD_CLK_DOMAINS_GET_INFO => crate::rmapi::nvml_ctrl::clk_domains_info(params),
             CMD_PERF_GET_PERF_DECREASE_INFO_A014 => {
                 crate::rmapi::nvml_ctrl::perf_get_perf_decrease_info_a014(params)
@@ -15016,6 +15028,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if physical_pre_gsp_without_kernel_nvlink(gpu) =>
             {
                 status::NOT_SUPPORTED
+            }
+            CMD_NVLINK_CAPS if gpu.is_gv100() && gpu.is_physical() => {
+                crate::gpu::nvlink::encode_caps_gv100(gpu.gv100_nvlink_caps, params)
             }
             CMD_NVLINK_CAPS => {
                 use crate::gpu::chip_arch::ArchFamily;
@@ -17551,4 +17566,30 @@ mod lowest_indexed_slot_tests {
         ));
         assert_eq!(extents_root_a.len(), 1);
     }
+}
+
+/// Writes `prefix` and the 36-character text form of `uuid` to the start of `out`, without
+/// a terminating NUL: lower-case hex digits with a dash before bytes 4, 6, 8 and 10. This is
+/// RM's `GPU-` string of `NV2080_CTRL_CMD_GPU_GET_GID_INFO` and UVM's `uvm_uuid_string`
+/// (`uvm_common.c`). Returns the bytes written; output stops at `out.len()`.
+pub fn write_uuid_text(out: &mut [u8], prefix: &[u8], uuid: &[u8; 16]) -> usize {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    fn push(out: &mut [u8], pos: &mut usize, b: u8) {
+        if let Some(slot) = out.get_mut(*pos) {
+            *slot = b;
+            *pos += 1;
+        }
+    }
+    let mut pos = 0usize;
+    for &b in prefix {
+        push(out, &mut pos, b);
+    }
+    for (i, &b) in uuid.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            push(out, &mut pos, b'-');
+        }
+        push(out, &mut pos, HEX[(b >> 4) as usize]);
+        push(out, &mut pos, HEX[(b & 0xf) as usize]);
+    }
+    pos
 }

@@ -3911,6 +3911,7 @@ pub(crate) fn apply_gpu_nice_sync(
                                 &action.policy,
                             );
                         gpu_nice.record_channel_preempt_result(
+                            session.gpu_id,
                             action.client,
                             ch.channel_handle,
                             gfx_res,
@@ -3935,6 +3936,7 @@ pub(crate) fn apply_gpu_nice_sync(
 // Keep the control RPC call frames separate from allocation and teardown.
 #[inline(never)]
 fn forward_control(
+    gpu_id: u32,
     engine: &mut GspRpcEngine,
     host: &mut GspPciHost<'_>,
     ws: &mut GspWorkspace,
@@ -4111,6 +4113,7 @@ fn forward_control(
                     );
                 unsafe {
                     crate::rmapi_node::on_gsp_observe_channel_preempt_ioctl(
+                        gpu_id,
                         client,
                         h_channel,
                         obs_gfx,
@@ -4124,6 +4127,7 @@ fn forward_control(
                     ((flags & 1) != 0).then_some(ChannelModeWriteResult::Unknown);
                 unsafe {
                     crate::rmapi_node::on_gsp_channel_preempt_result(
+                        gpu_id,
                         client,
                         h_channel,
                         gfx_res,
@@ -4264,7 +4268,7 @@ pub fn forward_escape(
         }
         // NV_ESC_RM_CONTROL (0x2a, 0x20 bytes: hClient, hObject, cmd, flags, params_ptr, params_size, status)
         0x2a if top.len() >= 0x20 => {
-            let st = forward_control(&mut session.engine, &mut host, ws, top, params, &mut needs_nice_drain);
+            let st = forward_control(session.gpu_id, &mut session.engine, &mut host, ws, top, params, &mut needs_nice_drain);
             Some(st)
         }
         // NV_ESC_RM_ALLOC (0x2b, 0x20 or 0x30 bytes: hRoot, hObjectParent, hObjectNew, hClass, ...)
@@ -4471,6 +4475,7 @@ pub fn forward_escape(
                                     );
                                 unsafe {
                                     crate::rmapi_node::on_gsp_channel_preempt_result(
+                                        gpu_id,
                                         client,
                                         chan,
                                         gfx_res,

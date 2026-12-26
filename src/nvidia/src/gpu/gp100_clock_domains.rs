@@ -320,7 +320,7 @@ pub fn pstates_a060(out: &mut [u8]) -> bool {
     if out.len() < 28 {
         return false;
     }
-    zero(out);
+    crate::le::idx::zero(out);
     put_words(out, &PSTATES_A060_WORDS);
     true
 }
@@ -360,7 +360,7 @@ pub fn units_info(out: &mut [u8]) -> bool {
     if out.len() < UNITS_BYTES {
         return false;
     }
-    zero(out);
+    crate::le::idx::zero(out);
     put_words(out, &UNITS_HEADER);
     for (index, unit) in UNITS.iter().enumerate() {
         let at = UNITS_FIRST + index * UNIT_STRIDE;

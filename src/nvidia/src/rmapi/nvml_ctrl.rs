@@ -424,37 +424,45 @@ pub fn chip_sku_from_bit_i(info: &[u8]) -> Option<[u8; 4]> {
     Some([sku[0], sku[1], sku[2], 0])
 }
 
-/// Reads the chip SKU ([`chip_sku_from_bit_i`]) through the PROM window: the first BIT `'i'`
-/// token with data version 2 and at least 0x33 data bytes.
+/// Reads the chip SKU ([`chip_sku_from_bit_i`]) through the PROM window: the last supported BIT `'i'`
+/// token must have data version 2 and at least 0x41 bytes.
 #[inline(never)]
 pub fn read_prom_chip_sku(mut rd32: impl FnMut(u64) -> u32) -> Option<[u8; 4]> {
-    const TOKEN_INFO: u8 = 0x69;
+    const MIN_INFO_BYTES: u32 = 0x41;
     const SKU_END: u32 = 0x33;
-    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header(&mut rd32)?;
-    let mut i = 0u32;
-    while i < tok_cnt {
-        let p = bit_off + hdr_sz + i * tok_sz;
-        i += 1;
-        if prom_u8(&mut rd32, p) != TOKEN_INFO || prom_u8(&mut rd32, p + 1) != 2 {
-            continue;
-        }
-        let size = u32::from(prom_u16(&mut rd32, p + 2));
-        let dptr = prom_bit_token_pointer(&mut rd32, p, tok_sz);
-        if size < SKU_END {
-            continue;
-        }
-        if dptr == 0 || dptr > PROM_BYTES - SKU_END {
-            return None;
-        }
-        let mut info = [0u8; SKU_END as usize];
-        let mut j = 0x30u32;
-        while j < SKU_END {
-            info[j as usize] = prom_u8(&mut rd32, dptr + j);
-            j += 1;
-        }
-        return chip_sku_from_bit_i(&info);
+    let (size, dptr) = prom_last_bit_info(&mut rd32)?;
+    // All of the data that the token declares must be inside the PROM.
+    if size < MIN_INFO_BYTES || dptr == 0 || dptr > PROM_BYTES - size {
+        return None;
     }
-    None
+    let mut info = [0u8; SKU_END as usize];
+    let mut j = 0x30u32;
+    while j < SKU_END {
+        info[j as usize] = prom_u8(&mut rd32, dptr + j);
+        j += 1;
+    }
+    chip_sku_from_bit_i(&info)
+}
+
+/// Size and data of the BIT `'i'` token that stock 580.178.04 uses. `_nv037435rm` goes over all tokens
+/// and stores the fields of each `'i'` token of version 0 to 2, so the last one counts, not the first.
+/// The size is 0 below version 2, where stock clears the fields that only version 2 has.
+fn prom_last_bit_info(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32)> {
+    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header(rd32)?;
+    let mut last = None;
+    for i in 0..tok_cnt {
+        let p = bit_off + hdr_sz + i * tok_sz;
+        if prom_u8(rd32, p) != b'i' {
+            continue;
+        }
+        let size = match prom_u8(rd32, p + 1) {
+            0 | 1 => 0,
+            2 => u32::from(prom_u16(rd32, p + 2)),
+            _ => continue,
+        };
+        last = Some((size, prom_bit_token_pointer(rd32, p, tok_sz)));
+    }
+    last
 }
 
 #[cfg(test)]
@@ -5741,6 +5749,100 @@ pub fn read_prom_vbios_ina3221(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbios
     None
 }
 
+/// GV100 NVLink links disabled by the board's BIT 'I' v1 configuration
+/// (`_nv037435rm`, `_nv000240rm`, `_nv047178rm`).
+#[inline(never)]
+pub fn read_prom_gv100_nvlink_disable_mask(read: impl FnMut(u64) -> Option<u32>) -> Option<u8> {
+    let mut status = PromReadStatus::default();
+    let mut rd = status.reader(read);
+    let mask = (|| {
+        let header = prom_bit_scan(&mut rd, true)?;
+        let Some((init, _)) = prom_token_in_header(&mut rd, header, (BitTokenId::Init, 1), 0x1e)
+        else {
+            return Some(0);
+        };
+        let raw = u32::from(prom_u16(&mut rd, init + 0x1c));
+        if raw == 0 {
+            return Some(0);
+        }
+        let (end, delta) = prom_expansion_rom_delta(&mut rd);
+        let table = adjust_prom_ptr(raw, end, delta)?;
+        if table > PROM_BYTES - 8 || prom_u8(&mut rd, table) != 1 {
+            return None;
+        }
+        let len = u32::from(prom_u8(&mut rd, table + 1));
+        if len < 0x10 || table + len > PROM_BYTES {
+            return None;
+        }
+        Some(prom_u32(&mut rd, table + 4) as u8 & crate::gpu::nvlink_gv100::GV100_LINK_MASK)
+    })();
+    drop(rd);
+    status.finish(mask)
+}
+
+/// GV100 NVLink discovery, VBIOS exclusions and bridge sense (`_nv047224rm`,
+/// `_nv047178rm`, `_nv041969rm` and `_nv041968rm`).
+#[inline(never)]
+pub fn read_gv100_nvlink_caps(
+    read: impl Fn(u64) -> Option<u32>,
+) -> Option<crate::gpu::nvlink_gv100::Gv100NvlinkCaps> {
+    use crate::gpu::{
+        bar0_poll::is_pri_fault_word,
+        dcb_gpio::{find_dcb41_gpio_by_func_with, find_dcb41_gpio_table_with},
+        nvlink_gv100::{gv100_ioctrl_link_mask, Gv100NvlinkCaps},
+    };
+
+    let checked = |addr| read(addr).filter(|&word| !is_pri_fault_word(word));
+    // An all-ones word can be valid PROM padding or a successful GPIO sample.
+    let data = |addr| read(addr).filter(|&word| word == u32::MAX || !is_pri_fault_word(word));
+    // The stock registry strip mask is absent here (stock divergence SD-235).
+    let discovered = gv100_ioctrl_link_mask(|addr| checked(u64::from(addr)))?
+        & !read_prom_gv100_nvlink_disable_mask(&data)?;
+    let mut caps = Gv100NvlinkCaps {
+        discovered,
+        enabled: discovered,
+        ..Gv100NvlinkCaps::default()
+    };
+    let mut sensed = discovered;
+    let len = PROM_BYTES as usize;
+    let mut byte =
+        |at: usize| data(PROM_BASE + (at as u64 & !3)).map(|word| (word >> (8 * (at & 3))) as u8);
+    if let Some(Some(table)) = find_dcb41_gpio_table_with(len, &mut byte) {
+        for (function, pair) in [(0xcd, 0x30), (0xc3, 0x03), (0xc4, 0x0c)] {
+            // An absent pin permits the pair to commit; a failed DCB read must stop it.
+            let mut failed = false;
+            let pin = find_dcb41_gpio_by_func_with(table, len, function, &mut |at| {
+                let value = byte(at);
+                failed |= value.is_none();
+                value
+            });
+            if failed {
+                return Some(caps);
+            }
+            if let Some(pin) = pin {
+                caps.bridge_sensable |= pair;
+                // Direct input uses bit 14, even for all ones (_nv030091rm). Other inputs fail (SD-235).
+                if pin.input_mux != 0 {
+                    return Some(caps);
+                }
+                let Some(word) = data(0xd610 + 4 * u64::from(pin.pin)) else {
+                    return Some(caps);
+                };
+                if (word & (1 << 14) != 0) != pin.active_low {
+                    caps.bridged |= pair;
+                } else {
+                    sensed &= !pair;
+                }
+            }
+            // _nv041969rm commits 0xcd alone; _nv041968rm commits 0xc3 and 0xc4 together.
+            if function != 0xc3 {
+                caps.enabled &= sensed;
+            }
+        }
+    }
+    Some(caps)
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -9997,5 +10099,81 @@ mod tests {
         put(&mut request, 20, u32::MAX);
         thermal_system_execute_v2_clear_executed(&mut request);
         thermal_system_execute_v2_clear_executed(&mut [0xff; 24]);
+    }
+
+    #[test]
+    fn gv100_nvlink_bridge_sweep_preserves_committed_pairs_after_a_read_failure() {
+        use crate::gpu::legacy_hal::mmu_v1::NV_PTOP_DEVICE_INFO_BASE as PTOP;
+        use crate::gpu::nvlink_gv100::IOCTRL_BASE;
+        const IOCTRL: u64 = IOCTRL_BASE as u64;
+        let mut prom = [0u8; 0x500];
+        bit_header_at(&mut prom, 0x1b0, 12, 6, 1, true);
+        prom[0x1bc..0x1c2].copy_from_slice(&[b'I', 1, 0x1e, 0, 0, 2]);
+        prom[0x21c..0x21e].copy_from_slice(&0x400u16.to_le_bytes());
+        prom[0x400..0x406].copy_from_slice(&[1, 0x10, 0, 0, 0x20, 0]);
+        prom[0x36] = 0x40;
+        prom[0x40..0x42].copy_from_slice(&[0x41, 35]);
+        prom[0x46..0x4c].copy_from_slice(&[0xcb, 0xbd, 0xdc, 0x4e, 0, 3]);
+        prom[0x300..0x304].copy_from_slice(&[0x41, 6, 3, 5]);
+        for (pin, function) in [0xcd, 0xc3, 0xc4].into_iter().enumerate() {
+            let row = 0x306 + 5 * pin;
+            prom[row..row + 5].copy_from_slice(&[pin as u8, function, 0, 0, 0x40]);
+        }
+
+        let words: std::vec::Vec<_> =
+            include_str!("../../../../tests/oracles/gv100-nvlink-discovery.txt")
+                .split_ascii_whitespace()
+                .map(|s| u32::from_str_radix(s, 16).unwrap())
+                .collect();
+        let caps = |prom: &[u8], failed| {
+            let sampled_c3 = core::cell::Cell::new(false);
+            read_gv100_nvlink_caps(|addr| match addr {
+                addr if addr == failed && addr == u64::from(PTOP) => Some(u32::MAX),
+                0xd610 if failed == 0xd610 => None,
+                // Lose the GPIO table while resolving 0xc4, after sampling 0xc3 low.
+                addr if addr == PROM_BASE + 0x300 && addr == failed && !sampled_c3.get() => {
+                    Some(prom_reader(prom)(addr))
+                }
+                addr if addr == failed => Some(0xbad0_ffff),
+                0xd610 => Some(0),
+                0xd614 => {
+                    sampled_c3.set(true);
+                    Some(0)
+                }
+                0xd618 => Some(u32::MAX), // successful raw GPIO read is high
+                addr if addr == u64::from(PTOP) + 0xa0 => Some(words[0]),
+                addr if addr == u64::from(PTOP) + 0xa4 => Some(words[1]),
+                addr if (u64::from(PTOP)..u64::from(PTOP) + 0xa0).contains(&addr) => Some(0),
+                addr if (IOCTRL..IOCTRL + 0xdc).contains(&addr) => {
+                    words.get(2 + ((addr - IOCTRL) / 4) as usize).copied()
+                }
+                addr => Some(prom_reader(prom)(addr)),
+            })
+        };
+        for (failed, expected) in [
+            (0, [0x1f, 0x0c, 0x3f, 0x0c]),
+            (PROM_BASE + 0x300, [0x1f, 0x0f, 0x33, 0]),
+            (0xd618, [0x1f, 0x0f, 0x3f, 0]),
+            (0xd610, [0x1f, 0x1f, 0x30, 0]),
+        ] {
+            let c = caps(&prom, failed).unwrap();
+            assert_eq!(
+                [c.discovered, c.enabled, c.bridge_sensable, c.bridged],
+                expected
+            );
+        }
+        assert!(caps(&prom, PROM_BASE + 0x404).is_none());
+        assert!(caps(&prom, u64::from(PTOP)).is_none());
+        assert_eq!(caps(&prom, PROM_BASE + 0x304).unwrap().bridge_sensable, 0);
+        let expected = caps(&prom, 0);
+        let mut no_c4 = prom;
+        no_c4[0x302] = 2;
+        assert_eq!(caps(&no_c4, 0).unwrap().enabled, 0x0c);
+        for (rows, padding) in [(3, 0x100..0x104), (5, 0x315..0x31f)] {
+            let mut padded = prom;
+            padded[0x302] = rows;
+            padded[padding].fill(0xff);
+            assert_eq!(caps(&padded, 0), expected);
+        }
     }
 }

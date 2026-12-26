@@ -381,7 +381,9 @@ impl ClockPrograms {
     /// The source of the programs of `domain` when they all agree.
     pub fn domain_source(&self, domain: &ClockDomain) -> Option<u8> {
         let (first, last) = domain.programs?;
-        let sources = &self.programs()[usize::from(first)..=usize::from(last)];
+        let sources = self
+            .programs()
+            .get(usize::from(first)..=usize::from(last))?;
         let source = sources.first()?.source;
         sources.iter().all(|p| p.source == source).then_some(source)
     }
@@ -475,7 +477,7 @@ impl FllTable {
             let index = index as u8;
             let bad = Error::Record(table, index);
             if record[0] == 0 {
-                if record != BLANK_FLL {
+                if !crate::le::idx::eq(record, &BLANK_FLL) {
                     return Err(bad);
                 }
                 continue;
@@ -669,7 +671,7 @@ impl FreqControllers {
             }
             let mut extra = [0u8; 8];
             if stride == 42 {
-                extra.copy_from_slice(&record[34..42]);
+                crate::le::idx::copy(&mut extra, &record[34..42]);
             }
             controllers[index] = Some(FreqController {
                 index: index as u8,
@@ -870,6 +872,9 @@ pub(super) mod tests {
             assert_eq!(domains.get(5).unwrap().master, Some(8));
             assert_eq!(domains.get(3).unwrap().fixed_mhz, Some(0xcb));
             assert_eq!(tables.programs.programs().len(), 11);
+            let mut other = *domains.get(0).unwrap();
+            other.programs = Some((0, 11));
+            assert_eq!(tables.programs.domain_source(&other), None);
             assert_eq!(
                 tables.programs.domain_source(domains.get(0).unwrap()),
                 Some(SOURCE_FLL)
@@ -901,7 +906,8 @@ pub(super) mod tests {
         }
     }
 
-    fn pointer(image: &Image, at: usize) -> usize {
+    /// Address of the table that BIT `C` points to at `at`.
+    pub fn pointer(image: &Image, at: usize) -> usize {
         let c = super::super::gp100_vbios_tables::fixture::CLOCK + at;
         u32::from_le_bytes(image.rom[c..c + 4].try_into().unwrap()) as usize
     }

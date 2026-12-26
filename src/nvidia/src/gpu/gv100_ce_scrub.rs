@@ -24,7 +24,8 @@ pub const METHOD_SET_SRC_PHYS_MODE: u32 = 0x0260;
 pub const METHOD_SET_DST_PHYS_MODE: u32 = 0x0264;
 /// `NVC3B5_SET_*_PHYS_MODE_TARGET_LOCAL_FB` (`0x0`).
 pub const PHYS_MODE_LOCAL_FB: u32 = 0x0;
-pub const PHYS_MODE_COHERENT_SYSMEM: u32 = 1;
+/// `NVC3B5_SET_*_PHYS_MODE_TARGET_COHERENT_SYSMEM` (`0x1`).
+pub const PHYS_MODE_COHERENT_SYSMEM: u32 = 0x1;
 /// `NVC3B5_LAUNCH_DMA` (`clc3b5.h:68`).
 pub const METHOD_LAUNCH_DMA: u32 = 0x0300;
 /// `NVC3B5_OFFSET_IN_UPPER/LOWER` & `OFFSET_OUT_UPPER/LOWER` (`clc3b5.h:135-142`).
@@ -190,6 +191,16 @@ impl Default for CleanVideoRanges {
         Self::new()
     }
 }
+/// Launches of [`MAX_CHUNK_BYTES`] in one push.
+const PUSH_CHUNKS: usize = (MAX_PUSH_BYTES / MAX_CHUNK_BYTES) as usize;
+
+/// Dwords of the longest push of [`encode_phys_memset_zero_push_pipelined`]: `SET_DST_PHYS_MODE`, the remap constants, a
+/// push of 8-byte elements in [`PUSH_CHUNKS`] launches, the 1-byte tail (its constants and one launch) and the semaphore.
+pub const LONGEST_PIPELINED_PUSH_DWORDS: usize = 2 + 4 + 7 * PUSH_CHUNKS + (3 + 7) + 4;
+
+/// The same for [`encode_memcopy_push`] and [`encode_vram_sysmem_copy_push`]: `SET_SRC_PHYS_MODE` and
+/// `SET_DST_PHYS_MODE`, the launches and the semaphore release.
+pub const LONGEST_COPY_PUSH_DWORDS: usize = 3 + 9 * PUSH_CHUNKS + 6;
 
 /// Encodes a Type-1 incrementing method header (`UVM_METHOD_INC`, `uvm_push_macros.h:129-133`, `clb06f.h:193-208`).
 #[inline]
@@ -1972,6 +1983,69 @@ mod tests {
         assert_eq!(buf[11], LAUNCH_DMA_PHYS_MEMCOPY_FLUSH);
         assert_eq!(buf[15], 42);
         assert_eq!(buf[17], LAUNCH_DMA_SEMAPHORE_RELEASE_SYS);
+    }
+
+    /// `ga10x_scrub` cuts its pushbuffer into slots of these sizes.
+    #[test]
+    fn the_longest_pushes_have_the_stated_length() {
+        let mut buf = [0u32; MAX_PUSH_DWORDS];
+        let lengths = [
+            1,
+            8,
+            16,
+            0x20_0000,
+            MAX_CHUNK_BYTES + 1,
+            MAX_PUSH_BYTES - 1,
+            MAX_PUSH_BYTES,
+            u64::MAX >> 16,
+        ];
+        let mut longest = (encode_init_push(0x2000, 1, &mut buf).unwrap(), 0);
+        for bytes in lengths {
+            for at in [0u64, 1, 8] {
+                let dst = 0x2_0000_0000 + at;
+                let (zero, _) = encode_phys_memset_zero_push_pipelined(
+                    dst, bytes, 0x2000, 1, true, true, &mut buf,
+                )
+                .unwrap();
+                let (copy, _) =
+                    encode_vram_sysmem_copy_push(dst, 0x1000, true, bytes, 0x2000, 1, &mut buf)
+                        .unwrap();
+                longest = (longest.0.max(zero), longest.1.max(copy));
+            }
+        }
+        assert_eq!(
+            longest,
+            (LONGEST_PIPELINED_PUSH_DWORDS, LONGEST_COPY_PUSH_DWORDS)
+        );
+    }
+
+    #[test]
+    fn a_sleep_copy_differs_from_a_vram_copy_only_in_the_sysmem_target() {
+        const VRAM: u64 = 0x3_e000_0000;
+        const SYSMEM: u64 = 0x12_3460_0000;
+        const BYTES: u64 = 0x20_0000;
+        let mut vram_copy = [0u32; MAX_PUSH_DWORDS];
+        let mut sleep = [0u32; MAX_PUSH_DWORDS];
+        for (to_sysmem, dst, src) in [(true, SYSMEM, VRAM), (false, VRAM, SYSMEM)] {
+            let want = encode_memcopy_push(dst, src, BYTES, 0x1_0000_2000, 7, &mut vram_copy);
+            let got = encode_vram_sysmem_copy_push(
+                VRAM,
+                SYSMEM,
+                to_sysmem,
+                BYTES,
+                0x1_0000_2000,
+                7,
+                &mut sleep,
+            );
+            assert_eq!(got, want);
+            assert_eq!(got.unwrap().1, BYTES);
+            assert_eq!(
+                [sleep[1], sleep[2]],
+                if to_sysmem { [0, 1] } else { [1, 0] }
+            );
+            (sleep[1], sleep[2]) = (0, 0);
+            assert_eq!(sleep, vram_copy);
+        }
     }
 
     #[test]

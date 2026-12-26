@@ -793,7 +793,21 @@ fn nv_rs_gpu_pm_suspend_begin(
         // SAFETY: PCI retains the device for the entire PM callback.
         let result = unsafe { BoundGpu::from_device(dev) }
             .as_ref()
-            .map_or(0, resume_system);
+            .map_or(0, |gpu| {
+                #[cfg(nv_rs_unified)]
+                {
+                    // SAFETY: The bound device retains this state across S3/S4 resume.
+                    // Failed suspend rollback calls resume_system directly and never rearms POST.
+                    if let Ok(lease) = unsafe { crate::gpu::GpuLease::acquire_pinned(gpu.state.cast()) } {
+                        if let Ok(identity) = lease.pci_identity() {
+                            crate::nv_rs_core::gpu::gp100_cold_post::DeviceLatch::new(
+                                identity.domain_bus_device(),
+                            ).system_resume();
+                        }
+                    }
+                }
+                resume_system(gpu)
+            });
         #[cfg(nv_rs_unified)]
         crate::entry_gate::open(dev);
         result
