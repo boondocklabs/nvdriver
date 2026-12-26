@@ -29,7 +29,7 @@ const GET_BOOT_DISPLAYS: u32 = 0x0073_011e;
 const DEVICE: u32 = 0x0008_0001;
 const SUBDEVICE: u32 = 0x0008_0002;
 const DISP_COMMON: u32 = 0x0008_0003;
-const NVDISPLAY: u32 = 0x0008_0004;
+pub(crate) const NVDISPLAY: u32 = 0x0008_0004;
 const SF_USER: u32 = 0x0008_0005;
 const HOTPLUG_EVENT: u32 = 0x0008_0006;
 const CORE_PB_MEM: u32 = 0x0008_0008;
@@ -49,7 +49,7 @@ pub(crate) struct GpuCaps {
     boot0: u32,
     arch_family: u32,
     pub(crate) display_present: u8,
-    is_gsp_rm: u8,
+    pub(super) is_gsp_rm: u8,
     pub(crate) max_heads: u8,
     pub(crate) max_sors: u8,
     pub(crate) max_windows: u8,

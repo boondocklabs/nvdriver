@@ -118,10 +118,14 @@ unsafe extern "C" {
 }
 
 pub(super) fn control<T>(client: u32, command: u32, params: &mut T) -> u32 {
+    object_control(client, DISP_COMMON, command, params)
+}
+
+pub(super) fn object_control<T>(client: u32, object: u32, command: u32, params: &mut T) -> u32 {
     unsafe {
         kms_rm_control(
             client,
-            DISP_COMMON,
+            object,
             command,
             ptr::from_mut(params).cast(),
             size_of::<T>() as u32,

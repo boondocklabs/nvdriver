@@ -11,6 +11,28 @@ unsafe extern "C" {
         status: *mut u32,
     ) -> i32;
 }
+/// # Safety
+/// The caller must hold a live PCI lease for the duration of the ROM read.
+pub(crate) unsafe fn read_page(
+    pci: *mut c_void,
+    offset: u32,
+    destination: &mut [u8],
+) -> Result<NvStatus, NvStatus> {
+    let mut status = 0xffff;
+    let error = unsafe {
+        nv_rs_rom_acpi_read(
+            pci,
+            offset,
+            destination.len().try_into().map_err(|_| NvStatus(0x1f))?,
+            destination.as_mut_ptr().cast(),
+            &mut status,
+        )
+    };
+    if error != 0 {
+        return Err(NvStatus(0xffff));
+    }
+    Ok(NvStatus(status))
+}
 struct Acpi<'a> {
     gpu: &'a GpuLease,
     pci: *mut c_void,
@@ -18,20 +40,7 @@ struct Acpi<'a> {
 impl nv_rs_core::gpu::rom_acpi::Read for Acpi<'_> {
     fn read(&mut self, offset: u32, destination: &mut [u8]) -> Result<NvStatus, NvStatus> {
         self.gpu.identity().map_err(|_| NvStatus(0xffff))?;
-        let mut status = 0xffff;
-        let error = unsafe {
-            nv_rs_rom_acpi_read(
-                self.pci,
-                offset,
-                destination.len().try_into().map_err(|_| NvStatus(0x1f))?,
-                destination.as_mut_ptr().cast(),
-                &mut status,
-            )
-        };
-        if error != 0 {
-            return Err(NvStatus(0xffff));
-        }
-        Ok(NvStatus(status))
+        unsafe { read_page(self.pci, offset, destination) }
     }
 }
 use nv_rs_core::gpu::{

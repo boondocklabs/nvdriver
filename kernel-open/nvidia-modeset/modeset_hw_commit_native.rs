@@ -11,6 +11,8 @@ mod audio;
 mod dp;
 #[path = "modeset_hda.rs"]
 mod hda;
+#[path = "modeset_hdmi.rs"]
+mod hdmi;
 #[path = "modeset_pushbuffer_native.rs"]
 mod pushbuffer;
 #[path = "modeset_route.rs"]
@@ -885,6 +887,17 @@ fn kms_hw_commit_head_native(
                 return Err(status);
             }
         };
+        // The Core update must reach the SOR before packets or audio are sent.
+        // Cursor-only updates and flips do not change the HDMI route.
+        if commit.connector_type == HDMI && display.caps.is_gsp_rm != 0 {
+            let (avi, gcp) = hdmi::send(
+                display.h_client, display.caps.core_channel_class, commit.display, commit.head,
+            );
+            if avi != 0 || gcp != 0 {
+                kernel::pr_warn!("nvidia_rs_modeset: head {} HDMI packets failed (avi={:#x} gcp={:#x})\n",
+                    commit.head, avi, gcp);
+            }
+        }
         // SOR_SET_CTRL assigned this output exclusively to the new head.
         for other in before.iter_mut().chain(after) {
             if other.sor == Some(sor) {
