@@ -208,18 +208,33 @@ pub(crate) unsafe extern "C" fn nv_rs_uvm_free_pt_page(cpu: *mut c_void) {
     }
 }
 
-// Set the dirty bit only on writable x86 PTEs, never on a shadow stack.
-unsafe fn preset_dirty(vma: *mut bindings::vm_area_struct) {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        let prot = &raw mut (*vma).vm_page_prot.pgprot;
-        let old = prot.read_volatile();
-        if (*vma).__bindgen_anon_2.vm_flags & 2 != 0 && old & 2 != 0 && old & 64 == 0 {
-            prot.write_volatile(old | 64);
-        }
+// Hold the per-file read lock through insertion. Recompute protections after
+// mprotect instead of carrying an x86 writable PTE's dirty bit into a read-only mapping.
+struct Protection(*mut bindings::rw_semaphore);
+
+impl Drop for Protection {
+    fn drop(&mut self) {
+        if !self.0.is_null() { unsafe { bindings::up_read(self.0) }; }
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = vma;
+}
+
+unsafe fn protection(vma: *mut bindings::vm_area_struct) -> Protection {
+    unsafe {
+        let lock = crate::uvm_device_native::protection_lock(vma);
+        if lock.is_null() { return Protection(lock); }
+        let mut target = bindings::vm_get_page_prot((*vma).__bindgen_anon_2.vm_flags);
+        #[cfg(target_arch = "x86_64")]
+        if target.pgprot & 2 != 0 { target.pgprot |= 64; }
+        let prot = &raw mut (*vma).vm_page_prot;
+        bindings::down_read(lock);
+        if (*prot).pgprot != target.pgprot {
+            bindings::up_read(lock);
+            bindings::down_write(lock);
+            if (*prot).pgprot != target.pgprot { prot.write(target); }
+            bindings::downgrade_write(lock);
+        }
+        Protection(lock)
+    }
 }
 
 /// Every published page remains owned by the caller, even after partial insertion.
@@ -260,7 +275,7 @@ pub(crate) unsafe extern "C" fn nv_rs_uvm_alloc_insert_pages(
                 done += 1;
             }
         }
-        preset_dirty(vma);
+        let _protection = protection(vma);
         #[cfg(nv_rs_vm_insert_pages)]
         {
             let mut remaining = count as _;
@@ -282,7 +297,7 @@ pub(crate) unsafe extern "C" fn nv_rs_uvm_insert_page(vma: *mut c_void, addr: u6
     if vma.is_null() || cpu.is_null() {
         return -(bindings::EINVAL as i32);
     }
-    unsafe { preset_dirty(vma.cast()) };
+    let _protection = unsafe { protection(vma.cast()) };
     unsafe { bindings::vm_insert_page(vma.cast(), addr as _, direct_page(cpu)) }
 }
 

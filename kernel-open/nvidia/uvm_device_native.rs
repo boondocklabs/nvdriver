@@ -146,16 +146,6 @@ unsafe extern "C" {
         diagnostic: *mut ExternalMapDiagnostic,
         rm_lock_held: bool,
     ) -> i32;
-    fn nv_rs_uvm_file_mmap(
-        state: *mut c_void,
-        vma: *mut c_void,
-        start: u64,
-        end: u64,
-        offset: u64,
-        shared_rw: bool,
-        same_mm: bool,
-    ) -> i32;
-
     fn nv_rs_rmapi_node_lock();
     fn nv_rs_rmapi_node_trylock() -> i32;
     fn nv_rs_rmapi_node_unlock();
@@ -276,6 +266,7 @@ impl Drop for FileRef {
 // The UVM lock serializes changes to the association. A bound mm file
 // keeps its VA file alive until shutdown, even if the original fd closes.
 struct Handle {
+    prot: Opaque<bindings::rw_semaphore>,
     state: Buffer,
     mm: Option<ARef<Mm>>,
     bound: Option<(ARef<MmWithUser>, FileRef)>,
@@ -290,10 +281,11 @@ unsafe extern "C" fn open(_: *mut bindings::inode, file: *mut bindings::file) ->
     let Some(state) = Buffer::uninitialized(size) else {
         return -(bindings::ENOMEM as i32);
     };
-    let Ok(handle) = KBox::new(Handle { state, mm: None, bound: None }, GFP_KERNEL_ACCOUNT) else {
+    let Ok(handle) = KBox::new(Handle { state, mm: None, bound: None, prot: Opaque::uninit() }, GFP_KERNEL_ACCOUNT) else {
         return -(bindings::ENOMEM as i32);
     };
     // SAFETY: The private allocation has the size and alignment checked above.
+    unsafe { bindings::__init_rwsem(handle.prot.get(), c"uvm_vma_prot".as_ptr().cast(), static_lock_class!().as_ptr()) };
     let slot = unsafe { &mut *handle.state.0.cast::<MaybeUninit<UvmFile>>() };
     let state = prepare_file(slot);
     {
@@ -591,28 +583,16 @@ unsafe extern "C" fn compat_ioctl(
     unsafe { ioctl(file, command, compat_arg) }
 }
 
-unsafe extern "C" fn vma_close(vma: *mut bindings::vm_area_struct) {
-    if vma.is_null() {
-        return;
-    }
-    let file = unsafe { (*vma).vm_file };
-    if file.is_null() {
-        return;
-    }
-    let handle = unsafe { (*file).private_data.cast::<Handle>() };
-    if !handle.is_null() {
-        // SAFETY: The VMA close callback retains the file under mmap teardown.
-        let start = unsafe { (*vma).__bindgen_anon_1.__bindgen_anon_1.vm_start };
-        let _guard = UvmGuard::lock();
-        // exit_mmap runs after the last mm user drops. Keep managed pages
-        // until file release in that case, while channels can still be live.
-        // SAFETY: The VMA retains its mm during the close callback.
-        let mm = unsafe { (*vma).vm_mm };
-        let exiting = unsafe { bindings::atomic_read(&raw const (*mm).__bindgen_anon_1.mm_users) == 0 };
-        // SAFETY: The file handle owns initialized UvmFile storage under UVM_LOCK.
-        unsafe {
-            crate::uvm_node::nv_rs_uvm_file_vma_closed((*handle).state.0.cast(), start as u64, exiting)
-        };
+#[path = "uvm_vma.rs"]
+mod mappings;
+
+pub(crate) unsafe fn protection_lock(vma: *mut bindings::vm_area_struct) -> *mut bindings::rw_semaphore {
+    unsafe {
+        let file = (*vma).vm_file;
+        if file.is_null() {return ptr::null_mut();}
+        let handle = (*file).private_data.cast::<Handle>();
+        if handle.is_null() {return ptr::null_mut();}
+        (*handle).prot.get()
     }
 }
 
@@ -629,26 +609,24 @@ unsafe extern "C" fn mmap(file: *mut bindings::file, vma: *mut bindings::vm_area
     new.set_dontcopy();
     let (start, end) = (new.start() as u64, new.end() as u64);
     let offset = unsafe { (*vma).vm_pgoff as u64 }.wrapping_shl(bindings::PAGE_SHIFT);
-    unsafe { (*vma).vm_ops = &raw const VM_OPS };
     let result = {
         let _guard = match UvmGuard::interruptible() {
             Ok(guard) => guard,
             Err(error) => return error,
         };
         unsafe {
-            nv_rs_uvm_file_mmap(
-                (*handle).state.0.cast(),
-                vma.cast(),
-                start,
-                end,
-                offset,
-                shared_rw,
-                (*handle).mm.as_ref().is_some_and(|mm| {
+            if let Err(error) = mappings::prepare(vma) { return error; }
+            let desc = crate::nv_rs_core::uvm::va_space::Vma {
+                start, end, offset, shared_rw,
+                same_mm: (*handle).mm.as_ref().is_some_and(|mm| {
                     kernel::current!().mm().is_some_and(|task_mm| task_mm.as_raw() == mm.as_raw())
                 }),
-            )
+            };
+            crate::uvm_node::map_vma((*handle).state.0.cast(), vma.cast(), desc)
         }
     };
+    unsafe { mappings::finish(vma, result) };
+    let result = result.err().unwrap_or(0);
     if result != 0 && unsafe { nv_rs_runtime_engines() } {
         unsafe {
             bindings::_printk(
@@ -667,10 +645,6 @@ unsafe extern "C" fn mmap(file: *mut bindings::file, vma: *mut bindings::vm_area
 
 // C operation tables allow null function pointers in all unused slots.
 // These tables are immutable after initialization and have stable addresses.
-static mut VM_OPS: bindings::vm_operations_struct = bindings::vm_operations_struct {
-    close: Some(vma_close),
-    ..unsafe { MaybeUninit::zeroed().assume_init() }
-};
 static mut FOPS: bindings::file_operations = bindings::file_operations {
     owner: &raw mut bindings::__this_module,
     open: Some(open),

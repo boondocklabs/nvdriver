@@ -68,6 +68,11 @@ struct Tlb {
 /// as hardware writes, and both injected read failures remain active.
 #[derive(Default)]
 struct Devinit {
+    fail_nth: Option<(u64, u32)>,
+    changes: [Option<(u64, u32, u32)>; 2],
+    seen: [u32; 2],
+    halt: Option<(u64, u32)>,
+    fail_written: Option<(u64, bool)>,
     values: std::collections::BTreeMap<u64, u32>,
     failures: [Option<u64>; 2],
     writes: u32,
@@ -111,13 +116,21 @@ extern "C" fn fixture_mmio_writes() -> u32 {
 // Host equivalent of the PCI owner's diagnostic sink.
 #[unsafe(no_mangle)]
 extern "C" fn nv_rs_xid_like_log(
-    _: *mut c_void, kind: u32, a: u32, b: u32, c: u32, d: u32, e: u32, f: u32,
+    _: *mut c_void,
+    kind: u32,
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+    e: u32,
+    f: u32,
 ) {
     eprintln!("Xid kind {kind}: {a:x} {b:x} {c:x} {d:x} {e:x} {f:x}");
 }
 
 #[derive(Default)]
 struct Registers {
+    prom: Vec<u8>,
     devinit: Option<Devinit>,
     calls: u32,
     value: u32,
@@ -131,7 +144,36 @@ static REGISTERS: LazyLock<Mutex<Registers>> = LazyLock::new(|| Mutex::new(Regis
 
 impl Registers {
     fn read(&mut self, offset: u64) -> Result<u32, i32> {
-        if let Some(d) = &self.devinit {
+        if let Some(d) = &mut self.devinit {
+            if d.fail_written == Some((offset, true)) {
+                d.fail_written = None;
+                return Err(IO);
+            }
+            for (i, change) in d.changes.iter_mut().enumerate() {
+                if let Some((addr, n, value)) = *change {
+                    if addr == offset {
+                        d.seen[i] += 1;
+                        if d.seen[i] >= n {
+                            d.values.insert(offset, value);
+                            *change = None;
+                        }
+                    }
+                }
+            }
+            if let Some((addr, n)) = d.fail_nth {
+                if addr == offset {
+                    if n == 1 {
+                        d.fail_nth = None;
+                        return Err(IO);
+                    }
+                    d.fail_nth = Some((addr, n.saturating_sub(1)));
+                }
+            }
+            if let Some(at) = offset.checked_sub(0x300000) {
+                if let Some(bytes) = self.prom.get(at as usize..).and_then(|b| b.first_chunk()) {
+                    return Ok(u32::from_le_bytes(*bytes));
+                }
+            }
             if d.failures.contains(&Some(offset)) {
                 return Err(IO);
             }
@@ -185,7 +227,11 @@ impl Registers {
                 return Err(-28);
             }
             d.writes += 1;
-            d.values.insert(offset, value);
+            let mask = d.halt.filter(|h| h.0 == offset).map_or(0, |h| h.1);
+            if d.fail_written == Some((offset, false)) {
+                d.fail_written = Some((offset, true));
+            }
+            d.values.insert(offset, value | mask);
             return Ok(());
         }
         if self.vram.enabled {
@@ -411,7 +457,9 @@ extern "C" fn fixture_tlb_set_ack(ack: u32) {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_pci_write32_unless_suspend_revoked(
-    pci: *mut c_void, offset: u64, value: u32,
+    pci: *mut c_void,
+    offset: u64,
+    value: u32,
 ) -> i32 {
     unsafe { nv_rs_pci_write32(pci, offset, value) }
 }
@@ -466,4 +514,47 @@ extern "C" fn fixture_vram_window_value() -> u32 {
 #[unsafe(no_mangle)]
 extern "C" fn fixture_vram_word(physical: u64) -> u32 {
     REGISTERS.lock().unwrap().vram.word(physical)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fixture_mmio_get(off: u64) -> u32 {
+    with_devinit(|d| d.values.get(&off).copied().unwrap_or(0))
+}
+#[unsafe(no_mangle)]
+extern "C" fn fixture_mmio_fail_read_nth(off: u64, n: u32) {
+    with_devinit(|d| d.fail_nth = Some((off, n)))
+}
+#[unsafe(no_mangle)]
+extern "C" fn fixture_mmio_after_reads(off: u64, n: u32, v: u32) {
+    with_devinit(|d| {
+        d.changes[0] = Some((off, n, v));
+        d.seen[0] = 0;
+    })
+}
+#[unsafe(no_mangle)]
+extern "C" fn fixture_mmio_after_reads_second(off: u64, n: u32, v: u32) {
+    with_devinit(|d| {
+        d.changes[1] = Some((off, n, v));
+        d.seen[1] = 0;
+    })
+}
+#[unsafe(no_mangle)]
+extern "C" fn fixture_mmio_after_reads_seen_count() -> u32 {
+    with_devinit(|d| d.seen[0])
+}
+#[unsafe(no_mangle)]
+extern "C" fn fixture_mmio_halt_on_write(off: u64, mask: u32) {
+    with_devinit(|d| d.halt = Some((off, mask)))
+}
+#[unsafe(no_mangle)]
+extern "C" fn fixture_mmio_fail_after_write(off: u64) {
+    with_devinit(|d| d.fail_written = Some((off, false)))
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fixture_prom_set(data: *const u8, len: usize) {
+    REGISTERS.lock().unwrap().prom = if data.is_null() {
+        Vec::new()
+    } else {
+        unsafe { slice::from_raw_parts(data, len) }.to_vec()
+    };
 }

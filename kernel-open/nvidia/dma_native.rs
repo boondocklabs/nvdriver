@@ -743,6 +743,8 @@ pub unsafe extern "C" fn nv_rs_dma_unmap(
     b: *const Backing,
     m: *const Mapping,
 ) -> i32 {
+    #[cfg(nv_rs_dma_host)]
+    host::unmap();
     let Some(ctx) = (unsafe { ctx.cast::<Context>().as_ref() }) else {
         return err(bindings::EINVAL);
     };
@@ -763,6 +765,8 @@ pub unsafe extern "C" fn nv_rs_dma_unmap(
 /// Any non-null pointers must be live and the caller must have removed GPU access.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_release(ctx: *mut c_void, b: *const Backing) -> i32 {
+    #[cfg(nv_rs_dma_host)]
+    host::release();
     let Some(ctx) = (unsafe { ctx.cast::<Context>().as_ref() }) else {
         return err(bindings::EINVAL);
     };

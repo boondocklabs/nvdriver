@@ -79,13 +79,23 @@ pub(super) mod bindings {
     }
 
     pub(in super::super) unsafe fn get_device(dev: *mut device) -> *mut device {
-        unsafe { (*dev).refs.fetch_add(1, core::sync::atomic::Ordering::Relaxed) };
+        unsafe {
+            (*dev)
+                .refs
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+        };
         dev
     }
 
     pub(in super::super) unsafe fn put_device(dev: *mut device) {
         if !dev.is_null() {
-            assert!(unsafe { (*dev).refs.fetch_sub(1, core::sync::atomic::Ordering::Relaxed) } > 0);
+            assert!(
+                unsafe {
+                    (*dev)
+                        .refs
+                        .fetch_sub(1, core::sync::atomic::Ordering::Relaxed)
+                } > 0
+            );
         }
     }
 
@@ -147,6 +157,7 @@ extern "C" fn fixture_fail_context_closes(count: u32) {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_dma_context_close(context: *mut c_void) -> i32 {
+    CLOSES.fetch_add(1, Ordering::Relaxed);
     if consume_failure(&CLOSE_FAILURES) {
         return -16;
     }
@@ -183,4 +194,36 @@ extern "C" fn nv_rs_gpu_module_put() {
 #[unsafe(no_mangle)]
 extern "C" fn nv_rs_is_runtime_kthread() -> bool {
     false
+}
+
+static CLOSES: AtomicU32 = AtomicU32::new(0);
+static UNMAPS: AtomicU32 = AtomicU32::new(0);
+static RELEASES: AtomicU32 = AtomicU32::new(0);
+pub(super) fn unmap() {
+    UNMAPS.fetch_add(1, Ordering::Relaxed);
+}
+pub(super) fn release() {
+    RELEASES.fetch_add(1, Ordering::Relaxed);
+}
+#[unsafe(no_mangle)]
+extern "C" fn fixture_dma_counts_reset() {
+    for counter in [&CLOSES, &UNMAPS, &RELEASES] {
+        counter.store(0, Ordering::Relaxed);
+    }
+}
+#[unsafe(no_mangle)]
+extern "C" fn fixture_dma_unmap_count() -> u32 {
+    UNMAPS.load(Ordering::Relaxed)
+}
+#[unsafe(no_mangle)]
+extern "C" fn fixture_dma_release_count() -> u32 {
+    RELEASES.load(Ordering::Relaxed)
+}
+#[unsafe(no_mangle)]
+extern "C" fn fixture_dma_close_count() -> u32 {
+    CLOSES.load(Ordering::Relaxed)
+}
+#[unsafe(no_mangle)]
+extern "C" fn nv_rs_gpu_module_init_committed() -> bool {
+    true
 }
