@@ -51,6 +51,10 @@ struct Bridge;
 
 impl kernel::Module for Bridge {
     fn init(_: &'static ThisModule) -> Result<Self> {
+        if !uvm_gpu::core_abi_ok() {
+            pr_err!("UVM bridge and driver require matching stock ABI layouts\n");
+            return Err(EINVAL);
+        }
         uvm_memory::init();
         uvm_gpu::init();
         uvm_channel::init();

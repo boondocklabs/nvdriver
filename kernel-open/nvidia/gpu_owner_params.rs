@@ -237,6 +237,37 @@ scalar!(
     "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)"
 );
 
+#[cfg(nv_rs_unified)]
+static mut S2IDLE_KEEP_GPU: bool = false;
+#[cfg(nv_rs_unified)]
+parameter!(
+    "s2idle_keep_gpu", 0o644, &raw const bindings::param_ops_bool, (&raw mut S2IDLE_KEEP_GPU).cast(),
+    "Keep a GPU with an active CUDA VA space powered during suspend-to-idle on AC power (default off)", "bool"
+);
+#[cfg(all(nv_rs_unified, CONFIG_PM, CONFIG_SUSPEND))]
+pub(crate) fn s2idle_keep_gpu() -> bool {
+    // SAFETY: Serialize with writes to the live sysfs parameter.
+    unsafe {
+        bindings::kernel_param_lock(&raw mut bindings::__this_module);
+        let enabled = ptr::read(&raw const S2IDLE_KEEP_GPU);
+        bindings::kernel_param_unlock(&raw mut bindings::__this_module);
+        enabled
+    }
+}
+
+#[cfg(nv_rs_unified)]
+static mut GSP_SLEEP_SELFTEST: bool = false;
+#[cfg(nv_rs_unified)]
+parameter!(
+    "gsp_sleep_selftest", 0o444, &raw const bindings::param_ops_bool, (&raw mut GSP_SLEEP_SELFTEST).cast(),
+    "After boot, save and resume GSP-RM for a development self-test (GB20x, 580, default off)", "bool"
+);
+#[cfg(nv_rs_unified)]
+pub(crate) fn gsp_sleep_selftest() -> bool {
+    // SAFETY: The parameter is immutable after module initialization.
+    unsafe { ptr::read_volatile(&raw const GSP_SLEEP_SELFTEST) }
+}
+
 scalar!(
     GP100_COLD_POST,
     nv_rs_gp100_cold_post,
@@ -273,7 +304,7 @@ scalar!(
     param_ops_uint,
     7,
     0o400,
-    "GP100 runtime parameter"
+    "P100 FBPA groups after cold POST on 10de:15f8 (1, 2, 4, default 7, 0 disables, 0x80 reads only)"
 );
 scalar!(
     GP100_GATING,

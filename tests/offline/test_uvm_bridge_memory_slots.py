@@ -67,3 +67,78 @@ fn main() {
     assert_eq!(DROPS.load(Relaxed),1);
 }
 """)
+
+    def test_access_bits_uses_the_driver_and_preserves_a_failed_free(self):
+        source = (KERNEL / "uvm_bridge/uvm_mapping.rs").read_text()
+        functions = "\n".join(function(source, "nvUvmInterfaceAccessBits" + name, "    ")
+                              for name in ("BufAlloc", "BufFree", "Dump"))
+        run_rust("""
+#![allow(non_snake_case, non_camel_case_types)]
+use std::ptr;
+type NV_STATUS = u32;
+type uvmGpuDeviceHandle = *mut u8;
+const NV_OK: u32 = 0;
+const NV_ERR_INVALID_ARGUMENT: u32 = 31;
+const NV_RS_UVM_ACCESS_BITS_DUMP_MODE_CURRENT: u32 = 2;
+struct UVM_ACCESS_BITS_DUMP_MODE(u32);
+struct UvmGpuAccessBitsBufferAlloc {
+    accessBitsBufferHandle: u32,
+    bDirtyBits: u8,
+    granularity: u32,
+    enabledMask: [u64; 64],
+    currentBits: [u64; 64],
+}
+fn handle(device: uvmGpuDeviceHandle) -> u64 { device.addr() as u64 }
+
+unsafe fn nv_rs_uvm_iface_access_bits_buf_alloc(
+    d: u64, buffer: *mut u64, dirty: *mut u8, gran: *mut u32, enabled: *mut u64,
+) -> u32 {
+    assert!(d == 1 || d == 2);
+    if d == 2 { return 99; }
+    unsafe {
+        *buffer = u32::MAX.into();
+        *dirty = 1;
+        *gran = 7;
+        *enabled.add(63) = 0xabc;
+    }
+    NV_OK
+}
+unsafe fn nv_rs_uvm_iface_access_bits_buf_dump(
+    d: u64, h: u64, mode: u32, out: *mut u64, count: *mut u32,
+) -> u32 {
+    assert_eq!((d, h), (1, u64::from(u32::MAX)));
+    assert!(mode <= 2 && count.is_null());
+    unsafe { *out.add(63) = u64::from(mode) + 1; }
+    NV_OK
+}
+unsafe fn nv_rs_uvm_iface_access_bits_buf_free(d: u64, h: u64) -> u32 {
+    assert_eq!(h, u64::from(u32::MAX));
+    if d == 1 { NV_OK } else { 91 }
+}
+""" + functions + """
+fn main() {
+    let dev = ptr::without_provenance_mut(1);
+    let fail = ptr::without_provenance_mut(2);
+    let mut info = UvmGpuAccessBitsBufferAlloc {
+        accessBitsBufferHandle: 17, bDirtyBits: 0, granularity: 0,
+        enabledMask: [0; 64], currentBits: [9; 64],
+    };
+    assert_eq!(nvUvmInterfaceAccessBitsBufAlloc(ptr::null_mut(), &mut info), 31);
+    assert_eq!(nvUvmInterfaceAccessBitsBufAlloc(dev, ptr::null_mut()), 31);
+    assert_eq!(nvUvmInterfaceAccessBitsBufAlloc(fail, &mut info), 99);
+    assert_eq!((info.accessBitsBufferHandle, info.currentBits[63]), (0, 9));
+    assert_eq!(nvUvmInterfaceAccessBitsBufAlloc(dev, &mut info), NV_OK);
+    assert_eq!((info.accessBitsBufferHandle, info.bDirtyBits, info.granularity), (u32::MAX, 1, 7));
+    assert_eq!(info.enabledMask[63], 0xabc);
+    assert_eq!(info.currentBits, [0; 64]);
+    for mode in 0..=2 {
+        assert_eq!(nvUvmInterfaceAccessBitsDump(dev, &mut info, UVM_ACCESS_BITS_DUMP_MODE(mode)), NV_OK);
+        assert_eq!(info.currentBits[63], u64::from(mode) + 1);
+    }
+    assert_eq!(nvUvmInterfaceAccessBitsDump(dev, &mut info, UVM_ACCESS_BITS_DUMP_MODE(3)), 31);
+    assert_eq!(nvUvmInterfaceAccessBitsBufFree(fail, &mut info), 91);
+    assert_eq!(info.accessBitsBufferHandle, u32::MAX);
+    assert_eq!(nvUvmInterfaceAccessBitsBufFree(dev, &mut info), NV_OK);
+    assert_eq!(info.accessBitsBufferHandle, 0);
+}
+""")

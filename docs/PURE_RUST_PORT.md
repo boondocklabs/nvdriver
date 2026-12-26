@@ -42,7 +42,17 @@ its upstream commit becomes an ancestor.
 | `6f7eae30..21aa5184` | `92912ca5` | Native UVM procfs, sparse page-table retirement, NVOS32 reply pinning and rollback, RM status tracing, C9 scanout, ECC handling and the memory spill test guest. SD-1191 tracks the idle-channel approximation. See the test scope below. |
 | `21aa5184..b7d6d642` | `27b00c23` | Pascal RI InfoROM, GV100 retired pages and clock records, GSP engine and RC queries, sparse unmap, BAR1 placement, ACR unload retention, nested control capture, matched desktop modules and HMM teardown. SD-269 tracks unconfirmed invalidation. |
 | `b7d6d642..4144b11c` | `e4942aff` | H4 placement, Ampere copy engine selection, VBIOS boost and ECC, PCIe counters, legacy VRAM checks, GV100 power and fan controls. SD-114 tracks incomplete eviction. |
-| `4144b11c..5487da0e` | through `5487da0e` | Turing migration push, external sysmem L2 eviction, interruptible UVM lock escalation, mapping release and per-owner deferred flushes. See SD-92 for retry behavior. |
+| `4144b11c..5487da0e` | `b4f206da` | Turing migration push, external sysmem L2 eviction, interruptible UVM lock escalation, mapping release and per-owner deferred flushes. See SD-92 for retry behavior. |
+| `5487da0e..db197c32` | through `db197c32` | 620 UVM layouts, GSP sleep self-test, suspend-to-idle policy, GP100 cold POST, GV100 fan handoff and voltage invalidation, Maxwell thermal limits, DisplayPort audio and Fedora packaging. |
+
+Build the main module and UVM bridge together with `make uvm-bridge TARGET_STOCK_ABI=620`
+for the 620 layouts. The default is 580. A versioned export passes a single
+channel instance record between the modules. An ABI mismatch prevents the
+bridge from registering callbacks. The allocation, dump and free operations for
+access bits use the driver's registry and GSP session. Both bridge builds
+resolve all 83 internal imports. The 580 export checks used stock 580.178.04
+on a kernel without module versioning. The 620 check covered layout, imports
+and exports. Live stock UVM client testing remains open for both layouts.
 
 The teardown fix in `8182bf30` includes the later fork-safety correction
 from `39fd9087`. That later commit is still pending in Git. An active GPU

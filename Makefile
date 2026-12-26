@@ -3,16 +3,18 @@ include $(ROOT)/version.mk
 include $(ROOT)/utils.mk
 # TARGET_STOCK_ABI=580|620|<release> (or NV_RS_TARGET_STOCK_ABI) selects the stock release the bridge checks conform to.
 TARGET_STOCK_ABI_ARG := $(if $(TARGET_STOCK_ABI),--target-stock-abi $(TARGET_STOCK_ABI))
+# NV_RS_UVM_ABI_620 (620 bridge layouts) is derived once in utils.mk from this
+# same selection plus NV_RS_TARGET_STOCK_ABI, validated by tools/stock_abi.py.
 .PHONY: all modules uvm-bridge modeset-bridge modules_install clean help
 all: modules
 modules:
 	@test "$(NV_KERNEL_MODULES)" = "" -o "$(NV_KERNEL_MODULES)" = "nvidia_rs" || { echo "modules builds nvidia_rs only; use uvm-bridge or modeset-bridge for those bridges"; exit 2; }
-	$(MAKE) -C $(KERNEL_OUTPUT) $(if $(LLVM),LLVM=$(LLVM)) M=$(ROOT)/kernel-open $(if $(BINDGEN),BINDGEN=$(call nv_rs_shell_quote,$(BINDGEN))) modules
+	$(MAKE) -C $(KERNEL_OUTPUT) $(if $(LLVM),LLVM=$(LLVM)) M=$(ROOT)/kernel-open NV_RS_UVM_ABI_620=$(NV_RS_UVM_ABI_620) $(if $(BINDGEN),BINDGEN=$(call nv_rs_shell_quote,$(BINDGEN))) modules
 	cd $(ROOT) && \
 		KERNEL_OUTPUT=$(call nv_rs_shell_quote,$(realpath $(KERNEL_OUTPUT))) \
 		python3 tools/check_kernel_module.py
 uvm-bridge: modules
-	$(MAKE) -C $(KERNEL_OUTPUT) $(if $(LLVM),LLVM=$(LLVM)) M=$(ROOT)/kernel-open/uvm_bridge KBUILD_EXTRA_SYMBOLS=$(ROOT)/kernel-open/Module.symvers $(if $(BINDGEN),BINDGEN=$(call nv_rs_shell_quote,$(BINDGEN))) modules
+	$(MAKE) -C $(KERNEL_OUTPUT) $(if $(LLVM),LLVM=$(LLVM)) M=$(ROOT)/kernel-open/uvm_bridge NV_RS_UVM_ABI_620=$(NV_RS_UVM_ABI_620) KBUILD_EXTRA_SYMBOLS=$(ROOT)/kernel-open/Module.symvers $(if $(BINDGEN),BINDGEN=$(call nv_rs_shell_quote,$(BINDGEN))) modules
 	cd $(ROOT) && python3 tools/check_uvm_symbol_conformance.py $(TARGET_STOCK_ABI_ARG) $(UVM_CONFORMANCE_ARGS)
 # NV_RS_MODESET_RELEASE: release of the stock nvidia-modeset.ko the bridge serves (580.x or a driver profile's).
 # Unset, the target stock ABI decides: a full release is used as given; the 580 major gives REFERENCE_DRIVER_VERSION,
@@ -43,6 +45,7 @@ help:
 	@echo "make modeset-bridge [NV_RS_MODESET_RELEASE=615.71.09]: build nvidia_rs and the nvidia_rs_modeset_bridge module"
 	@echo "make uvm-bridge|modeset-bridge TARGET_STOCK_ABI=580|620|<release>: conform to that stock release (default: the installed one); modeset-bridge builds for it unless NV_RS_MODESET_RELEASE is set"
 	@echo "make test: run the Rust workspace tests on the host"
+	@echo "make test-620: run the Rust workspace tests and clippy with the 620.73.04 UVM layouts"
 	@echo "make modules_install INSTALL_MOD_PATH=/absolute/staging: stage only"
 	@echo "make clean; override KERNEL_UNAME/KERNEL_SOURCES/KERNEL_OUTPUT as needed"
 
@@ -55,6 +58,10 @@ RMAPI_CAPTURES ?= $(RMAPI_CAPTURE_DIR)/cuda-compute-exact-allocation-ioctl-paylo
 # Run from repository root so rustup selects the pinned toolchain.
 test:
 	cd $(ROOT) && $(CARGO) test --workspace
+.PHONY: test-620
+test-620:
+	cd $(ROOT) && RUSTFLAGS="--cfg nv_rs_uvm_abi_620" $(CARGO) test --workspace
+	cd $(ROOT) && RUSTFLAGS="--cfg nv_rs_uvm_abi_620" $(CARGO) clippy --workspace --all-targets -- -D warnings
 .PHONY: native-hello test-native-hello
 native-hello: $(ROOT)/target/hardware-hello/native-hello $(ROOT)/target/hardware-hello/native_hello.sm70.cubin
 $(ROOT)/target/hardware-hello/native-hello: $(ROOT)/tests/hardware/native_hello.rs
@@ -86,6 +93,7 @@ check:
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_rmapi_pin_flags.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_rmapi_map_video_owner.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_symbol_conformance.py
+	cd $(ROOT) && python3 -m unittest discover -s tests/offline -p test_uvm_bridge_memory_slots.py
 	cd $(ROOT) && python3 tests/offline/test_ensure_host_rlibs.py
 	cd $(ROOT) && python3 tests/offline/test_vbios_clock_offset_range.py
 	cd $(ROOT) && python3 tests/vm/test_cc_helper.py
@@ -113,6 +121,7 @@ check:
 	cd $(ROOT) && python3 tests/vm/test_modeset_output_protocol.py
 	cd $(ROOT) && python3 -m unittest discover -s tests/offline -p test_modeset_remove_native.py
 	cd $(ROOT) && python3 tests/vm/test_modeset_vblank_period.py
+	cd $(ROOT) && python3 tests/vm/test_modeset_dp_dsc.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_boot_displays.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_connector_names.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_idle_base_channel.py

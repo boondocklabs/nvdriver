@@ -6,6 +6,11 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .cc_helper import run_probe
+else:
+    from cc_helper import run_probe
+
 SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset/modeset_vblank_native.rs"
 
 
@@ -33,7 +38,7 @@ class VblankPeriodTests(unittest.TestCase):
             program = source[start:end] + "fn main() {" + "\n".join(checks) + "}"
             subprocess.run(["rustc", "--edition=2024", "-", "-o", binary], input=program,
                            text=True, check=True)
-            subprocess.run([binary], check=True)
+            run_probe(binary, "modeset_vblank_period", cwd=tmp)
 
 
 if __name__ == "__main__":

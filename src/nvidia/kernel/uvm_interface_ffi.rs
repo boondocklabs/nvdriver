@@ -986,6 +986,20 @@ fn dma_addressable_limit_for_bits(bits: u32) -> Option<u64> {
     Some(u64::MAX >> (64 - bits))
 }
 
+/// ABI word shared with the kernel bridge: 1 when this core was built with
+/// the 620.73.04 UVM layouts (cfg `nv_rs_uvm_abi_620`), else 0. The bridge
+/// refuses to load on a mismatch, so a core rebuilt at one ABI can never be
+/// paired with a bridge built at the other.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_uvm_iface_abi_word() -> u32 {
+    if cfg!(nv_rs_uvm_abi_620) {
+        1
+    } else {
+        0
+    }
+}
+
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_register_uvm_callbacks(ops_cookie: usize) -> u32 {
@@ -2654,103 +2668,139 @@ fn duped_handle_checked(
     Ok(info)
 }
 
-#[unsafe(no_mangle)]
+#[path = "uvm_channel_instance.rs"]
+mod uvm_channel_instance;
+use uvm_channel_instance::RetainedChannelInstance;
+
+/// Retain one channel and describe its hardware instance. A successful
+/// retain pins both the channel instance and its work-submit token until
+/// release, even if the application drops or reuses its RM handles.
+///
+/// # Safety
+/// The caller is the UVM bridge with a live driver and the stock VA space
+/// locked. It must release the returned handle once it stops using it.
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
+pub(crate) unsafe fn retain_channel_instance(
     va_space: u64,
     user_client: u32,
     user_channel: u32,
-    retained_out: *mut u64,
-    inst_base_out: *mut u64,
-    runlist_out: *mut u32,
-    chid_out: *mut u32,
-    tsg_id_out: *mut u32,
-    engine_type_out: *mut u32,
-    ctx_vram_out: *mut u64,
-    ctx_size_out: *mut u64,
-    uuid_out: *mut u8,
-) -> u32 {
+) -> Result<RetainedChannelInstance, NvStatus> {
+    // SAFETY: The bridge lock serializes access to the live registry. Only
+    // try the node lock in this order. It protects the owner check, lookup,
+    // submission values and all RM/GSP pins, including rollback.
     unsafe {
-        if retained_out.is_null() {
-            return NvStatus::INVALID_ARGUMENT.0;
-        }
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
-        // Stock UVM holds its VA space lock here. Under the bridge lock, take the node
-        // mutex by trylock only and keep it through the owner check, lookup and pin.
         #[cfg(not(nv_rs_edu_guest))]
-        let Some(_node) = NodeTryGuard::acquire() else {
-            return nv_rs_core::uvm::status::BUSY_RETRY.0;
+        let _node = NodeTryGuard::acquire().ok_or(nv_rs_core::uvm::status::BUSY_RETRY)?;
+        let gpu_id = iface.vas_hw_info(va_space).map_or(0, |(id, _, _, _)| id);
+        #[cfg(not(nv_rs_edu_guest))]
+        let owner = crate::rmapi_node::uvm_bridge_owner(user_client, user_channel, gpu_id)?;
+        #[cfg(nv_rs_edu_guest)]
+        let owner = BridgeOwner::default();
+        let retained = iface.retain_channel(va_space, user_client, user_channel, owner)?;
+        let mut instance = RetainedChannelInstance {
+            retained,
+            uuid: iface.gpu_uuid_by_id(gpu_id).unwrap_or([0; 16]),
+            engine: 1,
+            tsg_max_subctx: 64,
+            ..Default::default()
         };
         #[cfg(not(nv_rs_edu_guest))]
-        let owner = {
-            let gpu_id = iface.vas_hw_info(va_space).map_or(0, |(id, _, _, _)| id);
-            match crate::rmapi_node::uvm_bridge_owner(user_client, user_channel, gpu_id) {
-                Ok(owner) => owner,
-                Err(st) => return st.0,
+        let submission = {
+            let channel = match crate::rmapi_node::lookup_channel(user_client, user_channel) {
+                Ok(info) => Some(info),
+                Err(st) if st == NvStatus(0x65) || st == status::NO_MEMORY => {
+                    let _ = iface.release_channel(retained);
+                    return Err(st);
+                }
+                Err(_) => None,
+            };
+            let st = crate::rmapi_node::uvm_pin_channel(retained, user_client, user_channel);
+            if st != NvStatus::OK {
+                let _ = iface.release_channel(retained);
+                return Err(st);
+            }
+            if let Some((runlist, group, chid, base, graphics, context, size)) = channel {
+                instance.runlist = runlist;
+                instance.tsg = group;
+                instance.chid = chid;
+                instance.base = base;
+                instance.engine = if graphics { 1 } else { 2 };
+                instance.context = context;
+                instance.context_size = size;
+                instance.doorbell_offset =
+                    crate::rmapi_node::channel_doorbell_offset(user_client, user_channel).unwrap_or(0);
+                Some(crate::rmapi_node::channel_work_submit_token(user_client, user_channel).unwrap_or(chid))
+            } else if let Some((token, entry, graphics)) =
+                crate::rmapi_node::gsp_channel_submission(gpu_id, retained, user_client, user_channel)
+            {
+                // GSP registers its pin through its own object table. The
+                // ordinary unpin path retires both kinds of pin by handle.
+                instance.runlist = entry.runlist;
+                instance.tsg = entry.tsg_id;
+                instance.chid = entry.chid;
+                instance.base = entry.inst_ptr;
+                instance.engine = if graphics { 1 } else { 2 };
+                instance.sysmem =
+                    u8::from(entry.aperture == nv_rs_core::uvm::r620_faults::Aperture::Sys);
+                instance.in_subctx = u8::from(entry.in_subctx);
+                instance.subctx_id = entry.subctx_id;
+                if entry.tsg_max_subctx != 0 {
+                    instance.tsg_max_subctx = entry.tsg_max_subctx;
+                }
+                instance.doorbell_offset = 0xbb0090;
+                Some(token)
+            } else {
+                None
             }
         };
         #[cfg(nv_rs_edu_guest)]
-        let owner = BridgeOwner::default();
-        match iface.retain_channel(va_space, user_client, user_channel, owner) {
-            Ok(h) => {
-                *retained_out = h;
-                #[cfg(not(nv_rs_edu_guest))]
-                let ch_lookup = match crate::rmapi_node::lookup_channel(user_client, user_channel) {
-                    Ok(v) => Some(v),
-                    Err(st)
-                        if st == NvStatus(0x65) || st == nv_rs_core::rmapi::status::NO_MEMORY =>
-                    {
-                        let _ = iface.release_channel(h);
-                        *retained_out = 0;
-                        return st.0;
-                    }
-                    Err(_) => None,
-                };
-                #[cfg(not(nv_rs_edu_guest))]
-                {
-                    let st = crate::rmapi_node::uvm_pin_channel(h, user_client, user_channel);
-                    if st != NvStatus::OK {
-                        let _ = iface.release_channel(h);
-                        *retained_out = 0;
-                        return st.0;
-                    }
-                }
-                #[cfg(nv_rs_edu_guest)]
-                let ch_lookup: Option<(u32, u32, u32, u64, bool, u64, u64)> = None;
-                let (runlist_id, group_id, chid, inst_addr, graphics, ctx_vram, ctx_size) =
-                    ch_lookup.unwrap_or((0, 0, 0, 0, true, 0, 0));
-                let engine_type = if graphics { 1u32 } else { 2u32 };
-                if !inst_base_out.is_null() {
-                    *inst_base_out = inst_addr;
-                }
-                if !runlist_out.is_null() {
-                    *runlist_out = runlist_id;
-                }
-                if !chid_out.is_null() {
-                    *chid_out = chid;
-                }
-                if !tsg_id_out.is_null() {
-                    *tsg_id_out = group_id;
-                }
-                if !engine_type_out.is_null() {
-                    *engine_type_out = engine_type;
-                }
-                if !ctx_vram_out.is_null() {
-                    *ctx_vram_out = ctx_vram;
-                }
-                if !ctx_size_out.is_null() {
-                    *ctx_size_out = ctx_size;
-                }
-                if !uuid_out.is_null() {
-                    let uuid = iface
-                        .vas_hw_info(va_space)
-                        .and_then(|(gid, _, _, _)| iface.gpu_uuid_by_id(gid))
-                        .unwrap_or([0u8; 16]);
-                    for (i, &b) in uuid.iter().enumerate() {
-                        *uuid_out.add(i) = b;
-                    }
-                }
+        let submission = Some(0);
+        if let Some((bar0, cell)) =
+            submission.and_then(|token| iface.retained_channel_submission(retained, token))
+        {
+            instance.bar0 = bar0;
+            instance.work_token = cell;
+        }
+        if cfg!(nv_rs_uvm_abi_620)
+            && (instance.work_token.is_null() || (instance.bar0 == 0 && !cfg!(nv_rs_edu_guest)))
+        {
+            // The 620 caller would have no usable doorbell. The EDU guest
+            // alone intentionally publishes a token cell with no BAR0.
+            let _ = iface.release_channel(retained);
+            #[cfg(not(nv_rs_edu_guest))]
+            crate::rmapi_node::uvm_unpin_channel(retained);
+            return Err(if submission.is_none() {
+                status::INVALID_CHANNEL
+            } else {
+                status::INVALID_STATE
+            });
+        }
+        Ok(instance)
+    }
+}
+
+/// Stable, versioned module boundary for the independently compiled bridge.
+///
+/// # Safety
+/// The bridge supplies writable storage for one v1 record and satisfies
+/// the lifetime requirements of `retain_channel_instance`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel_instance_v1(
+    va_space: u64,
+    user_client: u32,
+    user_channel: u32,
+    out: *mut RetainedChannelInstance,
+) -> u32 {
+    if out.is_null() {
+        return NvStatus::INVALID_ARGUMENT.0;
+    }
+    // SAFETY: The caller holds its VA space and owns the output slot.
+    unsafe {
+        match retain_channel_instance(va_space, user_client, user_channel) {
+            Ok(instance) => {
+                out.write(instance);
                 NvStatus::OK.0
             }
             Err(st) => st.0,

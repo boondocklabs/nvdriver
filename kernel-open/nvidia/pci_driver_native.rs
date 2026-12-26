@@ -28,7 +28,7 @@ pub(crate) extern "C" fn nv_rs_pci_notify_boot_ended() {
 }
 
 #[cfg(nv_rs_unified)]
-use crate::gpu_owner_native::ProbeInfo;
+use crate::{adapter_start::nv_rs_gpu_pm_verify_alive, gpu_owner_native::ProbeInfo};
 #[cfg(not(nv_rs_unified))]
 #[repr(C)]
 struct ProbeInfo {
@@ -92,6 +92,7 @@ unsafe extern "C" {
     fn nv_rs_gpu_pm_quarantine_state(gpu_id: u32) -> u32;
     fn nv_rs_gpu_pm_retry_retained_cleanup(gpu_id: u32) -> i32;
     fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32);
+    #[cfg(not(nv_rs_unified))]
     fn nv_rs_gpu_pm_verify_alive(gpu: *mut c_void) -> i32;
     fn nv_rs_pci_revoke_bus_master_for_suspend(lease: *mut c_void);
     fn nv_rs_pci_is_suspend_dma_revoked(lease: *mut c_void) -> bool;
@@ -416,10 +417,13 @@ mod power {
     const PCI_D0: bindings::pci_power_t = 0;
     const PCI_D3HOT: bindings::pci_power_t = 3;
 
-    unsafe extern "C" {
-fn nv_rs_gpu_owner_runtime_active(owner: *mut c_void) -> bool;
+    #[cfg(nv_rs_unified)]
+    use crate::{gpu::nv_rs_gpu_pm_is_suspended, gpu_owner_native::runtime::nv_rs_gpu_owner_runtime_active};
 
-fn nv_rs_runtime_engines() -> bool;
+    unsafe extern "C" {
+        #[cfg(not(nv_rs_unified))]
+        fn nv_rs_gpu_owner_runtime_active(owner: *mut c_void) -> bool;
+        fn nv_rs_runtime_engines() -> bool;
         fn nv_rs_gpu_owner_runtime_start(owner: *mut c_void) -> i32;
 
 
@@ -445,6 +449,7 @@ fn nv_rs_gpu_pm_suspend_begin(
         fn nv_rs_gpu_pm_suspend_cleanup(gpu_id: u32, removing: bool) -> i32;
         fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32);
         fn nv_rs_gpu_pm_has_resume_failed(gpu: *mut c_void) -> bool;
+        #[cfg(not(nv_rs_unified))]
         fn nv_rs_gpu_pm_is_suspended(gpu: *mut c_void) -> bool;
         fn nv_rs_gpu_pm_is_runtime_suspended(gpu: *mut c_void) -> bool;
         fn nv_rs_rmapi_engine_events_later();
@@ -465,7 +470,6 @@ fn nv_rs_gpu_pm_suspend_begin(
         fn nv_rs_pci_pm_runtime_err_flush(lease: *mut c_void);
         fn nv_rs_gpu_pm_runtime_suspend(gpu: *mut c_void, runtime_active: bool, parked: &core::sync::atomic::AtomicBool) -> i32;
         fn nv_rs_gpu_pm_runtime_resume(gpu: *mut c_void, flags: *mut u32) -> i32;
-        fn nv_rs_gpu_pm_verify_alive(gpu: *mut c_void) -> i32;
         fn nv_rs_modeset_notify_suspend(gpu_id: u32);
         fn nv_rs_modeset_notify_resume(gpu_id: u32);
         fn nv_rs_rmapi_revoke_runtime_userd(gpu_id: u32, pm_lost: bool);
@@ -727,6 +731,57 @@ fn nv_rs_gpu_pm_suspend_begin(
         status(gpu.power_down(false))
     }
 
+    // Linux suspend_state_t is a bitwise int. Its PM_SUSPEND_TO_IDLE
+    // macro and the target state are absent from the Rust bindings.
+    #[cfg(all(nv_rs_unified, CONFIG_SUSPEND))]
+    fn suspend_to_idle() -> bool {
+        const PM_SUSPEND_TO_IDLE: i32 = 1;
+        unsafe extern "C" {
+            static pm_suspend_target_state: i32;
+        }
+        // SAFETY: Linux keeps the target stable throughout the PM callbacks.
+        unsafe { ptr::read_volatile(&raw const pm_suspend_target_state) == PM_SUSPEND_TO_IDLE }
+    }
+
+    #[cfg(nv_rs_unified)]
+    fn session_alive(gpu: &BoundGpu) -> bool {
+        // SAFETY: PCI keeps the bound GPU state live through the PM callback.
+        // BAR0 may answer again after a reset even though GSP-RM has stopped.
+        (unsafe { nv_rs_gpu_pm_verify_alive(gpu.state.cast()) == 0 })
+            && crate::ga10x::gsp_alive(gpu.gpu_id())
+    }
+
+    #[cfg(all(nv_rs_unified, CONFIG_SUSPEND))]
+    fn save_for_idle(gpu: &BoundGpu) -> bool {
+        // SAFETY: PCI retains both state and device. Saving PCI state here
+        // leaves this device and its bridge in D0 while Linux enters s2idle.
+        crate::gpu_owner_native::params::s2idle_keep_gpu()
+            && suspend_to_idle()
+            && !unsafe { nv_rs_gpu_pm_is_suspended(gpu.state.cast()) }
+            && gpu.runtime_active()
+            && crate::acpi_power_native::online()
+            && crate::uvm_device_native::gpu_in_use(gpu.gpu_id())
+            && session_alive(gpu)
+            && unsafe { bindings::pci_save_state(gpu.pci.0) == 0 }
+    }
+
+    #[cfg(nv_rs_unified)]
+    fn recover_idle_session(gpu: &BoundGpu) -> Result<(), i32> {
+        // SAFETY: The device stays bound throughout resume. Do not recheck
+        // the parameter or AC power here. Either can change while asleep.
+        if !unsafe { nv_rs_gpu_pm_is_suspended(gpu.state.cast()) }
+            && gpu.runtime_active()
+            && !session_alive(gpu)
+        {
+            kernel::pr_err!("GPU lost its session during suspend-to-idle\n");
+            // The entry gate is still held. Run normal teardown exactly once,
+            // without allowing another s2idle shortcut on the failed session.
+            flush_runtime_error(gpu);
+            prepare_system_suspend(gpu, STANDBY).map_err(|_| EIO)?;
+        }
+        Ok(())
+    }
+
     fn suspend_system(dev: *mut bindings::device, action: u32) -> i32 {
         let Some(gpu) = (unsafe { BoundGpu::from_device(dev) }) else {
             return 0;
@@ -736,6 +791,11 @@ fn nv_rs_gpu_pm_suspend_begin(
             return error;
         }
         flush_runtime_error(&gpu);
+        #[cfg(all(nv_rs_unified, CONFIG_SUSPEND))]
+        if action == STANDBY && save_for_idle(&gpu) {
+            kernel::pr_info!("GPU in use by CUDA stays powered during suspend-to-idle\n");
+            return 0;
+        }
         if let Err(error) = prepare_system_suspend(&gpu, action) {
             if error != EBUSY { resume_system(&gpu); }
             #[cfg(nv_rs_unified)]
@@ -790,12 +850,23 @@ fn nv_rs_gpu_pm_suspend_begin(
     }
 
     unsafe extern "C" fn resume(dev: *mut bindings::device) -> i32 {
+        resume_after_sleep(dev, STANDBY)
+    }
+
+    unsafe extern "C" fn restore(dev: *mut bindings::device) -> i32 {
+        resume_after_sleep(dev, HIBERNATE)
+    }
+
+    fn resume_after_sleep(dev: *mut bindings::device, action: u32) -> i32 {
         // SAFETY: PCI retains the device for the entire PM callback.
         let result = unsafe { BoundGpu::from_device(dev) }
             .as_ref()
             .map_or(0, |gpu| {
                 #[cfg(nv_rs_unified)]
                 {
+                    if action == STANDBY && recover_idle_session(gpu).is_err() {
+                        return EIO;
+                    }
                     // SAFETY: The bound device retains this state across S3/S4 resume.
                     // Failed suspend rollback calls resume_system directly and never rearms POST.
                     if let Ok(lease) = unsafe { crate::gpu::GpuLease::acquire_pinned(gpu.state.cast()) } {
@@ -915,7 +986,7 @@ fn nv_rs_gpu_pm_suspend_begin(
         freeze: Some(freeze),
         thaw: Some(thaw),
         poweroff: Some(noop),
-        restore: Some(resume),
+        restore: Some(restore),
         runtime_suspend: Some(runtime_suspend),
         runtime_resume: Some(runtime_resume),
         ..unsafe { MaybeUninit::zeroed().assume_init() }

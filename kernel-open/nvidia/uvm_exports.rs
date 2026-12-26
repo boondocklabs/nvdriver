@@ -24,6 +24,7 @@ macro_rules! export_uvm_symbol {
     };
 }
 
+export_uvm_symbol!(nv_rs_uvm_iface_abi_word);
 export_uvm_symbol!(nv_rs_uvm_iface_register_uvm_callbacks);
 export_uvm_symbol!(nv_rs_uvm_iface_deregister_uvm_ops);
 export_uvm_symbol!(nv_rs_uvm_iface_register_gpu);
@@ -72,7 +73,7 @@ export_uvm_symbol!(nv_rs_uvm_iface_dup_memory);
 export_uvm_symbol!(nv_rs_uvm_iface_free_duped_handle);
 export_uvm_symbol!(nv_rs_uvm_iface_memory_cpu_map);
 export_uvm_symbol!(nv_rs_uvm_iface_memory_cpu_unmap);
-export_uvm_symbol!(nv_rs_uvm_iface_retain_channel);
+export_uvm_symbol!(nv_rs_uvm_iface_retain_channel_instance_v1);
 export_uvm_symbol!(nv_rs_uvm_iface_bind_channel_resources);
 export_uvm_symbol!(nv_rs_uvm_iface_stop_channel);
 export_uvm_symbol!(nv_rs_uvm_iface_release_channel);

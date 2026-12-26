@@ -140,10 +140,14 @@ pub(super) fn matches(id: u64, target: *const c_void) -> bool {
             core::ptr::eq(target, uvm_leaf::nvUvmInterfacePmaAllocPages as *const ())
         }
         0x7e04_a0fb_7ad8_bcd5 => {
+            #[cfg(not(nv_rs_uvm_abi_620))]
+            if core::ptr::eq(target, uvm_gpu::nvUvmInterfaceDeRegisterUvmOps as *const ()) {
+                return true;
+            }
             core::ptr::eq(
                 target,
                 uvm_gpu::nvUvmInterfaceDeRegisterUvmEvents as *const (),
-            ) || core::ptr::eq(target, uvm_gpu::nvUvmInterfaceDeRegisterUvmOps as *const ())
+            )
                 || core::ptr::eq(target, uvm_module::cleanup_module as *const ())
         }
         0x80ed_62cb_d853_fc69 => {
@@ -165,6 +169,7 @@ pub(super) fn matches(id: u64, target: *const c_void) -> bool {
         0x880e_c862_3450_53ad => {
             core::ptr::eq(target, uvm_leaf::nvUvmInterfaceGetNvlinkInfo as *const ())
         }
+        #[cfg(not(nv_rs_uvm_abi_620))]
         0x8aa2_532e_9507_85be => core::ptr::eq(
             target,
             uvm_gpu::nvUvmInterfaceRegisterUvmCallbacks as *const (),

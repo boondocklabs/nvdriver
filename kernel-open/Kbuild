@@ -17,6 +17,9 @@ nvidia_rs_drm-y := nvidia-drm/drm_module_native.o
 RUSTFLAGS_nvidia-drm/drm_module_native.o += --check-cfg='cfg(nv_rs_unified, nv_rs_dma_fence_init64, CONFIG_ARM64_LPA2, CONFIG_PER_VMA_LOCK, CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP, CONFIG_PCI_DOMAINS, CONFIG_PCI_DOMAINS_GENERIC, CONFIG_COMPAT, CONFIG_DRM_CLIENT_SETUP, CONFIG_DRM_FBDEV_EMULATION, MODULE)'
 nvidia_rs_peermem-y := nvidia-peermem/peermem.o
 nvidia_rs-y := nvidia/driver_native.o
+ifeq ($(NV_RS_UVM_ABI_620),1)
+RUSTFLAGS_nvidia/driver_native.o += --cfg nv_rs_uvm_abi_620
+endif
 ifeq ($(filter y m,$(CONFIG_HWMON)),)
 
 else

@@ -1090,6 +1090,13 @@ use crate::uvm_memory_native::nv_rs_uvm_kvfree;
 #[cfg(nv_rs_unified)]
 use crate::uvm_dma_native::nv_rs_uvm_dma_lock_init;
 
+/// Check UVM activity under the same lock that publishes GPU VA spaces.
+pub(crate) fn gpu_in_use(gpu_id: u32) -> bool {
+    let _guard = UvmGuard::lock();
+    // SAFETY: UVM owns the page tree table for the duration of the check.
+    unsafe { crate::uvm_node::has_live_va_space(gpu_id) }
+}
+
 pub(crate) unsafe fn nv_rs_uvm_vid_area_ending(gpu: u32) {
     #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
     {

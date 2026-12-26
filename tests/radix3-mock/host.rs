@@ -17,7 +17,7 @@ struct Tracker {
     attempt: usize,
     fail: usize,
     pages: HashMap<usize, bool>,
-    streaming: HashMap<u64, usize>,
+    streaming: HashMap<u64, (usize, bindings::dma_data_direction)>,
     tables: HashMap<usize, usize>,
     pci_refs: usize,
     device_refs: usize,
@@ -74,9 +74,10 @@ mod bindings {
     pub const EIO: u32 = 5;
     pub const EFBIG: u32 = 27;
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum dma_data_direction {
         DMA_TO_DEVICE,
+        DMA_BIDIRECTIONAL,
     }
 
     fn layout(bytes: usize) -> Layout {
@@ -117,7 +118,7 @@ mod bindings {
         page: *mut page,
         off: usize,
         size: usize,
-        _: dma_data_direction,
+        direction: dma_data_direction,
         _: u32,
     ) -> u64 {
         assert_eq!((off, size), (0, PAGE_SIZE));
@@ -125,7 +126,7 @@ mod bindings {
             return u64::MAX;
         }
         let dma = page.expose_provenance() as u64;
-        TRACK.with_borrow_mut(|t| assert_eq!(t.streaming.insert(dma, size), None));
+        TRACK.with_borrow_mut(|t| assert_eq!(t.streaming.insert(dma, (size, direction)), None));
         dma
     }
 
@@ -133,10 +134,10 @@ mod bindings {
         _: *mut device,
         dma: u64,
         size: usize,
-        _: dma_data_direction,
+        direction: dma_data_direction,
         _: u32,
     ) {
-        TRACK.with_borrow_mut(|t| assert_eq!(t.streaming.remove(&dma), Some(size)));
+        TRACK.with_borrow_mut(|t| assert_eq!(t.streaming.remove(&dma), Some((size, direction))));
     }
 
     pub unsafe fn dma_alloc_attrs(
@@ -217,7 +218,7 @@ mod uvm_page_native {
     }
 }
 
-fn exercise(bytes: usize, fail_at: usize) -> usize {
+fn exercise(bytes: usize, fail_at: usize, save: bool) -> usize {
     TRACK.with_borrow_mut(|t| {
         *t = Tracker {
             fail: fail_at,
@@ -225,11 +226,17 @@ fn exercise(bytes: usize, fail_at: usize) -> usize {
         }
     });
     let blob: Vec<_> = (0..bytes).map(|i| ((i >> 8) ^ i) as u8).collect();
-    let image = unsafe { radix3::Radix3Image::load(ptr::dangling_mut(), &blob) };
+    let image = if save {
+        unsafe { radix3::Radix3Image::save_area(ptr::dangling_mut(), bytes) }
+    } else {
+        unsafe { radix3::Radix3Image::load(ptr::dangling_mut(), &blob) }
+    };
     if fail_at == 0 {
         let image = image.unwrap();
         let count = bytes.div_ceil(4096);
         assert_eq!(image.page_count(), count as u64);
+        assert_eq!(image.page(count), None);
+        assert_eq!(image.page(usize::MAX), None);
         let entry = |base: u64, index| unsafe {
             u64::from_le(*ptr::with_exposed_provenance::<u64>(base as usize).add(index))
         };
@@ -237,17 +244,24 @@ fn exercise(bytes: usize, fail_at: usize) -> usize {
         for i in 0..count {
             let leaf = entry(middle, i / 512);
             let phys = entry(leaf, i % 512);
+            assert_eq!(image.page(i), Some(phys));
             let actual: &[u8] = unsafe {
                 std::slice::from_raw_parts(ptr::with_exposed_provenance(phys as usize), 4096)
             };
-            let want = &blob[i * 4096..bytes.min((i + 1) * 4096)];
+            let want = if save { &[][..] } else { &blob[i * 4096..bytes.min((i + 1) * 4096)] };
             assert_eq!(&actual[..want.len()], want);
             assert!(actual[want.len()..].iter().all(|&byte| byte == 0));
         }
         TRACK.with_borrow(|t| {
+            use bindings::dma_data_direction::{DMA_BIDIRECTIONAL, DMA_TO_DEVICE};
+            assert_eq!(t.streaming.len(), bytes.div_ceil(bindings::PAGE_SIZE));
+            for &(size, direction) in t.streaming.values() {
+                assert_eq!(size, bindings::PAGE_SIZE);
+                assert_eq!(direction, if save { DMA_BIDIRECTIONAL } else { DMA_TO_DEVICE });
+            }
             for (i, &flags) in t.payload_flags.iter().enumerate() {
                 let full = (i + 1) * bindings::PAGE_SIZE <= bytes;
-                assert_eq!(flags & bindings::__GFP_ZERO == 0, full);
+                assert_eq!(flags & bindings::__GFP_ZERO == 0, full && !save);
             }
         });
         drop(image);
@@ -271,10 +285,16 @@ fn main() {
         bindings::PAGE_SIZE + 1,
         2 * 1024 * 1024 + 7,
     ] {
-        exercise(size, 0);
+        exercise(size, 0, false);
+        exercise(size, 0, true);
     }
     let size = 2 * bindings::PAGE_SIZE + 7;
-    for step in 1..=exercise(size, 0) {
-        exercise(size, step);
+    for save in [false, true] {
+        for step in 1..=exercise(size, 0, save) {
+            exercise(size, step, save);
+        }
+    }
+    for bytes in [0, usize::MAX] {
+        assert!(unsafe { radix3::Radix3Image::save_area(ptr::dangling_mut(), bytes) }.is_err());
     }
 }

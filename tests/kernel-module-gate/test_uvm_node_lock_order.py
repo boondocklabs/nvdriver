@@ -141,7 +141,11 @@ def block_body_clean(source, start):
 
 
 def function_bodies(source):
-    return {m[1]: block_body(source, m.end()) for m in SIGNATURE.finditer(source)}
+    bodies = {m[1]: block_body(source, m.end()) for m in SIGNATURE.finditer(source)}
+    # The exported wrapper delegates all RM reads to this typed Rust helper.
+    for match in re.finditer(r"\bfn\s+(retain_channel_instance)\s*\([^{}]*\)[^{}]*\{", source):
+        bodies[match[1]] = block_body(source, match.end())
+    return bodies
 
 
 def guard_covers(body, binding, call):
@@ -229,6 +233,7 @@ def check_read_order(source):
 
 
 NODE_GUARDS = (
+    r"\blet\s+(\w+)\s*=\s*NodeTryGuard::acquire\(\)\.ok_or\(nv_rs_core::uvm::status::BUSY_RETRY\)\?\s*;",
     r"\blet\s+Some\((\w+)\)\s*=\s*" + BUSY_GUARD.pattern + r"\s*;",
     r"\blet\s+(\w+)\s*=\s*(?:unsafe\s*\{\s*)?(?:crate::rmapi_node::)?RmapiNodeLockGuard::acquire\(\)\s*\}?\s*;",
 )
@@ -482,7 +487,7 @@ class TestNodeLockOrder(unittest.TestCase):
     def test_a_guard_before_rm_read(self):
         checked, offenders = check_read_order(self.source)
         required = set(SETUP) | {
-            "dup_memory", "retain_channel", "get_external_alloc_ptes",
+            "dup_memory", "retain_channel_instance", "get_external_alloc_ptes",
             "get_external_alloc_phys_addrs",
         }
         self.assertFalse(required - checked, f"Missing RM reads in {sorted(required - checked)}")

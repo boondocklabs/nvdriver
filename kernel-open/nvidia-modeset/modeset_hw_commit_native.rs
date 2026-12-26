@@ -472,6 +472,10 @@ struct FirmwareHandover {
     other_heads_busy: bool,
 }
 
+fn needs_core_idle(gsp: bool, connector: u32, eld_present: bool) -> bool {
+    gsp && (connector == HDMI || (connector == DP && eld_present))
+}
+
 fn core_channel(
     display: &Display,
     commit: &Commit,
@@ -644,6 +648,11 @@ fn core_channel(
     }
     stream.emit(&[(CORE_UPDATE, u32::from(class == 0xc57d))]);
     stream.kickoff();
+    // GSP matches audio and packet controls against the armed head and SOR.
+    // Keep the bounded wait best effort, as a timeout cannot undo UPDATE.
+    if needs_core_idle(display.caps.is_gsp_rm != 0, commit.connector_type, commit.audio_eld[0] != 0) {
+        let _ = wait_idle(stream.control, *stream.put);
+    }
     Ok(sor)
 }
 

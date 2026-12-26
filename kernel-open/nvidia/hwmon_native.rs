@@ -1156,14 +1156,21 @@ pub(crate) extern "C" fn nv_rs_hwmon_set_limits(gpu_id: u32, power_cap_mw: u32, 
 
 
 /// Clear a stale live reading and invalidate polls that raced the change.
-pub(crate) fn invalidate_mem_clock(gpu: u32) {
+fn invalidate_live(gpu: u32, metric: Metric) {
     with_gpu(gpu, |current| {
-        let metric = Metric::MemClock;
         current.valid &= !metric.bit();
         current.values[metric as usize] = 0;
         let publication = &mut current.publications[metric as usize];
         *publication = publication.wrapping_add(1);
     });
+}
+
+pub(crate) fn invalidate_mem_clock(gpu: u32) {
+    invalidate_live(gpu, Metric::MemClock);
+}
+
+pub(crate) fn invalidate_voltage(gpu: u32) {
+    invalidate_live(gpu, Metric::Voltage);
 }
 
 pub(crate) fn bound_source(gpu_id: u32) -> u8 {

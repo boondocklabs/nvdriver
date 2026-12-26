@@ -808,8 +808,12 @@ mod radix3 {
     const GSP_PAGE: usize = 4096;
     const HOST_PAGE: usize = b::PAGE_SIZE;
     const ENTRIES: usize = GSP_PAGE / size_of::<u64>();
-    const TO_DEVICE: b::dma_data_direction = b::dma_data_direction::DMA_TO_DEVICE;
     const _: () = assert!(HOST_PAGE >= GSP_PAGE && HOST_PAGE % GSP_PAGE == 0);
+
+    enum Payload<'a> {
+        Firmware(&'a [u8]),
+        SaveArea(usize),
+    }
 
     struct PayloadPage {
         page: NonNull<b::page>,
@@ -834,6 +838,7 @@ mod radix3 {
         pub(crate) retained: crate::retained_native::Link,
         pci: Option<NonNull<c_void>>,
         pub(crate) device: NonNull<b::device>,
+        direction: b::dma_data_direction,
         payload: AutoKernelVec<PayloadPage>,
         tables: AutoKernelVec<TablePage>,
         page_count: usize,
@@ -844,7 +849,25 @@ mod radix3 {
         /// The caller holds a live PCI lease for the duration of this call.
         #[inline(never)]
         pub(crate) unsafe fn load(pci: *mut c_void, bytes: &[u8]) -> Result<KBox<Self>, i32> {
-            let page_count = bytes.len().div_ceil(GSP_PAGE);
+            // SAFETY: The caller holds a PCI lease through allocation.
+            unsafe { Self::allocate(pci, Payload::Firmware(bytes)) }
+        }
+
+        /// # Safety
+        /// The caller holds a live PCI lease for the duration of this call.
+        pub(crate) unsafe fn save_area(pci: *mut c_void, bytes: usize) -> Result<KBox<Self>, i32> {
+            // SAFETY: The caller holds a PCI lease through allocation.
+            unsafe { Self::allocate(pci, Payload::SaveArea(bytes)) }
+        }
+
+        #[inline(never)]
+        unsafe fn allocate(pci: *mut c_void, payload: Payload<'_>) -> Result<KBox<Self>, i32> {
+            use b::dma_data_direction as Direction;
+            let (len, data, direction) = match payload {
+                Payload::Firmware(bytes) => (bytes.len(), bytes, Direction::DMA_TO_DEVICE),
+                Payload::SaveArea(len) => (len, &[][..], Direction::DMA_BIDIRECTIONAL),
+            };
+            let page_count = len.div_ceil(GSP_PAGE);
             let level2 = page_count.div_ceil(ENTRIES);
             let level1 = level2.div_ceil(ENTRIES);
             if level1 == 0 {
@@ -870,17 +893,19 @@ mod radix3 {
                 retained: crate::retained_native::Link::new(),
                 pci: Some(pci),
                 device,
+                direction,
                 payload: AutoKernelVec::new(),
                 tables: AutoKernelVec::new(),
                 page_count,
             };
             let table_count = level2 + level1 + 1;
-            if !image.payload.0.reserve(bytes.len().div_ceil(HOST_PAGE))
+            let host_pages = len.div_ceil(HOST_PAGE);
+            if !image.payload.0.reserve(host_pages)
                 || !image.tables.0.reserve(table_count)
             {
                 return Err(-(b::ENOMEM as i32));
             }
-            image.map_payload(bytes)?;
+            image.map_payload(host_pages, data)?;
             for _ in 0..table_count {
                 let mut dma = 0;
                 let cpu = NonNull::new(unsafe {
@@ -894,8 +919,12 @@ mod radix3 {
         }
 
         #[inline(never)]
-        fn map_payload(&mut self, bytes: &[u8]) -> Result<(), i32> {
-            for chunk in bytes.chunks(HOST_PAGE) {
+        fn map_payload(&mut self, host_pages: usize, bytes: &[u8]) -> Result<(), i32> {
+            let mut chunks = bytes.chunks(HOST_PAGE);
+            for _ in 0..host_pages {
+                // The save area has no image. Zero each page before making it
+                // accessible to GSP-RM, including unused bytes in the last page.
+                let chunk = chunks.next().unwrap_or_default();
                 let flags = if chunk.len() == HOST_PAGE {
                     b::GFP_KERNEL
                 } else {
@@ -913,7 +942,7 @@ mod radix3 {
                 for (index, byte) in tail.iter().copied().enumerate() {
                     unsafe { cpu.add(chunk.len() - tail.len() + index).write_volatile(byte) };
                 }
-                let dma = unsafe { b::dma_map_page_attrs(self.device.as_ptr(), page.as_ptr(), 0, HOST_PAGE, TO_DEVICE, 0) };
+                let dma = unsafe { b::dma_map_page_attrs(self.device.as_ptr(), page.as_ptr(), 0, HOST_PAGE, self.direction, 0) };
                 if dma == b::dma_addr_t::MAX {
                     unsafe { b::__free_pages(page.as_ptr(), 0) };
                     return Err(-(b::EIO as i32));
@@ -943,6 +972,16 @@ mod radix3 {
             unsafe { b::dma_wmb() };
         }
 
+        /// Bus address of a 4 KiB GSP page. Do not expose host-page padding.
+        pub(crate) fn page(&self, index: usize) -> Option<u64> {
+            if index >= self.page_count {
+                return None;
+            }
+            let offset = index.checked_mul(GSP_PAGE)?;
+            let payload = self.payload.0.as_slice().get(offset / HOST_PAGE)?;
+            (payload.dma as u64).checked_add((offset % HOST_PAGE) as u64)
+        }
+
         pub(crate) fn address(&self) -> u64 {
             self.tables.0.as_slice().last().map_or(0, |table| table.dma as u64)
         }
@@ -970,7 +1009,7 @@ mod radix3 {
                     b::dma_free_attrs(dev, GSP_PAGE, table.cpu.as_ptr(), table.dma, 0);
                 }
                 for page in self.payload.0.as_slice() {
-                    b::dma_unmap_page_attrs(dev, page.dma, HOST_PAGE, TO_DEVICE, 0);
+                    b::dma_unmap_page_attrs(dev, page.dma, HOST_PAGE, self.direction, 0);
                     b::__free_pages(page.page.as_ptr(), 0);
                 }
                 b::put_device(dev);

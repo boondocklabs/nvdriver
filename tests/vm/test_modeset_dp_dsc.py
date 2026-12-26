@@ -1,9 +1,15 @@
 """Compiled-C end-to-end tests for DP 1.4a DSC link training, teardown, rollback, Core EVO3/EVO4 pushbuffer emission, and DRM 31-bit clock validation."""
 
+from functools import partial
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+
+if __package__:
+    from .cc_helper import cc_cmd, run_probe
+else:
+    from cc_helper import cc_cmd, run_probe
 
 ROOT = Path(__file__).resolve().parents[2]
 MODESET_SOURCE = ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
@@ -1952,6 +1958,7 @@ static void nv_rs_modeset_dma_release_client(u32 gpu, u32 client) {
     ))
 
 
+@unittest.skipUnless(MODESET_SOURCE.exists() and DRM_SOURCE.exists(), "legacy C adapters only")
 class ModesetDpDscTests(unittest.TestCase):
     def test_dp14_dsc_link_training_teardown_rollback_and_core_push(self):
         source = MODESET_SOURCE.read_text()
@@ -2037,7 +2044,7 @@ fn main() {{
             probe_obj = tmp_path / "probe.o"
             probe = tmp_path / "dp_dsc_probe"
             subprocess.run(
-                ["cc", "-std=c11", "-Wall", "-Werror", "-fPIC", "-c", "-x", "c", "-", "-o", probe_obj],
+                [*cc_cmd(), "-std=c11", "-Wall", "-Werror", "-fPIC", "-c", "-x", "c", "-", "-o", probe_obj],
                 input=program,
                 text=True,
                 check=True,
@@ -2055,7 +2062,7 @@ fn main() {{
                 cwd=ROOT,
                 check=True,
             )
-            subprocess.run([probe], cwd=tmp, check=True, timeout=15)
+            run_probe(probe, "dp14_dsc_link_training", cwd=tmp)
 
     def test_drm_atomic_check_31bit_single_head_pclk_limit(self):
         drm_source = DRM_SOURCE.read_text()
@@ -2082,12 +2089,12 @@ fn main() {{
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "drm_clock_probe"
             subprocess.run(
-                ["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                [*cc_cmd(), "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                 input=program,
                 text=True,
                 check=True,
             )
-            subprocess.run([probe], cwd=tmp, check=True)
+            run_probe(probe, "drm_atomic_check_31bit_pclk_limit", cwd=tmp)
 
     def test_head_disable_preserves_detach_before_dsc_teardown_and_forces_reattach(self):
         source = MODESET_SOURCE.read_text()
@@ -2343,12 +2350,12 @@ int main(void) {{
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "disable_order_probe"
             subprocess.run(
-                ["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                [*cc_cmd(), "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                 input=harness,
                 text=True,
                 check=True,
             )
-            subprocess.run([probe], cwd=tmp, check=True)
+            run_probe(probe, "head_disable_detach_before_dsc_teardown", cwd=tmp)
 
     def test_close_device_quiesces_core_before_dsc_teardown(self):
         source = MODESET_SOURCE.read_text()
@@ -2764,12 +2771,12 @@ int main(void) {{
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "close_quiesce_probe"
             subprocess.run(
-                ["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                 input=harness,
                 text=True,
                 check=True,
             )
-            subprocess.run([probe], cwd=tmp, check=True)
+            run_probe(probe, "close_device_quiesces_core_before_dsc_teardown", cwd=tmp)
 
     def test_disconnect_probe_generation_guards_new_dsc_cleanup(self):
         source = MODESET_SOURCE.read_text()
@@ -3032,12 +3039,12 @@ int main(void) {{
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "disconnect_gen_probe"
             subprocess.run(
-                ["cc", "-std=gnu11", "-Wall", "-Werror", "-pthread", "-x", "c", "-", "-o", probe],
+                [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-pthread", "-x", "c", "-", "-o", probe],
                 input=harness,
                 text=True,
                 check=True,
             )
-            subprocess.run([probe], cwd=tmp, check=True, timeout=15)
+            run_probe(probe, "disconnect_probe_generation_guards_new_dsc_cleanup", cwd=tmp)
 
     def test_open_device_waits_for_final_close_dsc_teardown(self):
         source = MODESET_SOURCE.read_text()
@@ -3555,12 +3562,12 @@ int main(void) {{
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "open_close_sync_probe"
             subprocess.run(
-                ["cc", "-std=gnu11", "-Wall", "-Werror", "-pthread", "-x", "c", "-", "-o", probe],
+                [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-pthread", "-x", "c", "-", "-o", probe],
                 input=harness,
                 text=True,
                 check=True,
             )
-            subprocess.run([probe], cwd=tmp, check=True, timeout=15)
+            run_probe(probe, "open_device_waits_for_final_close_dsc_teardown", cwd=tmp)
 
     def test_rebind_preserves_old_head_cleanup_until_handoff(self):
         source = MODESET_SOURCE.read_text()
@@ -4110,12 +4117,12 @@ int main(void) {{
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "commit_rebind_probe"
             subprocess.run(
-                ["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                [*cc_cmd(), "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                 input=harness,
                 text=True,
                 check=True,
             )
-            subprocess.run([probe], cwd=tmp, check=True, timeout=15)
+            run_probe(probe, "rebind_preserves_old_head_cleanup_until_handoff", cwd=tmp)
 
     def test_validate_mode_rejects_unavailable_dsc_before_commit(self):
         source = MODESET_SOURCE.read_text()
@@ -4483,12 +4490,12 @@ int main(void) {{
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "validate_mode_probe"
             subprocess.run(
-                ["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                [*cc_cmd(), "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                 input=harness,
                 text=True,
                 check=True,
             )
-            subprocess.run([probe], cwd=tmp, check=True, timeout=15)
+            run_probe(probe, "validate_mode_rejects_unavailable_dsc", cwd=tmp)
 
     def test_alloc_device_propagates_open_error_and_retiring_predicate_lockfree(self):
         """CodeRabbit PRRT_kwDOV-kH5s7DBS6I + PRRT_kwDOV-kH5s7DBS6L:
@@ -4646,12 +4653,12 @@ int main(void) {{
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "alloc_dev_probe"
             subprocess.run(
-                ["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                [*cc_cmd(), "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                 input=harness,
                 text=True,
                 check=True,
             )
-            subprocess.run([probe], cwd=tmp, check=True, timeout=15)
+            run_probe(probe, "alloc_device_propagates_open_error", cwd=tmp)
 
 
     def test_side_modeset_waits_for_boot_hardware(self):
@@ -4706,8 +4713,8 @@ int main(void) {
 '''
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / 'probe'
-            subprocess.run(['cc', '-std=c11', '-Wall', '-Werror', '-x', 'c', '-', '-o', str(exe)], input=harness+helper+main, text=True, check=True)
-            subprocess.run([str(exe)], check=True)
+            subprocess.run([*cc_cmd(), '-std=c11', '-Wall', '-Werror', '-x', 'c', '-', '-o', str(exe)], input=harness+helper+main, text=True, check=True)
+            run_probe(exe, "side_modeset_waits_for_boot_hardware", cwd=tmp)
 
 
 class NativeR620(unittest.TestCase):
@@ -4775,7 +4782,7 @@ fn main() {
         assert_eq!(c.boot_head_mask, 0);
     }
 }
-""")
+""", runner=partial(run_probe, case_name="output_resource_per_display"))
 
     def test_link_training_locks_output_before_reading_caps(self):
         from pathlib import Path
@@ -4795,7 +4802,8 @@ fn main() {
             path.write_text(f'const EINVAL:i32 = -22; #[path="{wire}"] mod wire;')
             binary = path.with_suffix("")
             subprocess.run(["rustc", "--edition=2024", "--test", path, "-o", binary], check=True)
-            subprocess.run([binary, "failed_allocations", "mixed_completion"], check=True)
+            run_probe(binary, "abi_reply_rollback", cwd=tmp,
+                      args=("failed_allocations", "mixed_completion"))
 
 
 if __name__ == "__main__":

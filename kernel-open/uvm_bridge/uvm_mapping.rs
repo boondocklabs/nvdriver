@@ -7,6 +7,10 @@ use super::{
 };
 use core::{ffi::c_void, ptr};
 
+#[path = "../../src/nvidia/kernel/uvm_channel_instance.rs"]
+mod uvm_channel_instance;
+use uvm_channel_instance::RetainedChannelInstance;
+
 unsafe extern "C" {
     fn nv_rs_uvm_iface_set_page_directory(
         space: u64,
@@ -74,19 +78,11 @@ unsafe extern "C" {
         written: *mut u64,
         remaining: *mut u64,
     ) -> u32;
-    fn nv_rs_uvm_iface_retain_channel(
+    fn nv_rs_uvm_iface_retain_channel_instance_v1(
         space: u64,
         client: u32,
         channel: u32,
-        retained: *mut u64,
-        base: *mut u64,
-        runlist: *mut u32,
-        chid: *mut u32,
-        tsg: *mut u32,
-        engine: *mut u32,
-        context: *mut u64,
-        context_size: *mut u64,
-        uuid: *mut u8,
+        instance: *mut RetainedChannelInstance,
     ) -> u32;
     fn nv_rs_uvm_iface_bind_channel_resources(
         retained: u64,
@@ -176,34 +172,85 @@ uvm_abi! {
     }
 }
 
-fn access_bits_status(
-    device: uvmGpuDeviceHandle,
-    info: *mut UvmGpuAccessBitsBufferAlloc,
-) -> NV_STATUS {
-    if device.is_null() || info.is_null() {
-        return NV_ERR_INVALID_ARGUMENT;
-    }
-    NV_ERR_NOT_SUPPORTED
+// Only the independently linked driver/bridge boundary needs the exported
+// calling convention. Never duplicate the registry or GSP lifetime in the bridge.
+unsafe extern "C" {
+    fn nv_rs_uvm_iface_access_bits_buf_alloc(
+        device: u64,
+        buffer: *mut u64,
+        dirty: *mut u8,
+        granularity: *mut u32,
+        enabled: *mut u64,
+    ) -> u32;
+    fn nv_rs_uvm_iface_access_bits_buf_free(device: u64, buffer: u64) -> u32;
+    fn nv_rs_uvm_iface_access_bits_buf_dump(
+        device: u64,
+        buffer: u64,
+        mode: u32,
+        current: *mut u64,
+        count: *mut u32,
+    ) -> u32;
 }
 
 uvm_abi! {
     fn nvUvmInterfaceAccessBitsBufAlloc(device: uvmGpuDeviceHandle, info: *mut UvmGpuAccessBitsBufferAlloc) -> NV_STATUS {
-        access_bits_status(device, info)
+        if device.is_null() || info.is_null() {
+            return NV_ERR_INVALID_ARGUMENT;
+        }
+        let mut buffer = 0;
+        let mut dirty = 0;
+        let mut granularity = 0;
+        // SAFETY: Stock UVM supplies an exclusive output record. Use raw
+        // projections until its fields have been initialized by the owner.
+        unsafe {
+            (*info).accessBitsBufferHandle = 0;
+            let enabled: *mut [u64; 64] = &raw mut (*info).enabledMask;
+            let status = nv_rs_uvm_iface_access_bits_buf_alloc(
+                handle(device), &mut buffer, &mut dirty, &mut granularity, enabled.cast(),
+            );
+            if status == NV_OK {
+                // The registry rejects handles above NvHandle::MAX before reserving a slot.
+                (*info).accessBitsBufferHandle = buffer as u32;
+                (*info).bDirtyBits = dirty;
+                (*info).granularity = granularity;
+                (*info).currentBits = [0; 64];
+            }
+            status
+        }
     }
 }
 
 uvm_abi! {
     fn nvUvmInterfaceAccessBitsBufFree(device: uvmGpuDeviceHandle, info: *mut UvmGpuAccessBitsBufferAlloc) -> NV_STATUS {
-        access_bits_status(device, info)
+        if device.is_null() || info.is_null() {
+            return NV_ERR_INVALID_ARGUMENT;
+        }
+        // SAFETY: The owner keeps the allocation record live through free.
+        unsafe {
+            let status = nv_rs_uvm_iface_access_bits_buf_free(
+                handle(device), u64::from((*info).accessBitsBufferHandle),
+            );
+            if status == NV_OK {
+                (*info).accessBitsBufferHandle = 0;
+            }
+            status
+        }
     }
 }
 
 uvm_abi! {
     fn nvUvmInterfaceAccessBitsDump(device: uvmGpuDeviceHandle, info: *mut UvmGpuAccessBitsBufferAlloc, mode: UVM_ACCESS_BITS_DUMP_MODE) -> NV_STATUS {
-        if mode.0 > NV_RS_UVM_ACCESS_BITS_DUMP_MODE_CURRENT {
+        if device.is_null() || info.is_null() || mode.0 > NV_RS_UVM_ACCESS_BITS_DUMP_MODE_CURRENT {
             return NV_ERR_INVALID_ARGUMENT;
         }
-        access_bits_status(device, info)
+        // SAFETY: The caller owns this record and the handler fills at most 64 words.
+        unsafe {
+            let current: *mut [u64; 64] = &raw mut (*info).currentBits;
+            nv_rs_uvm_iface_access_bits_buf_dump(
+                handle(device), u64::from((*info).accessBitsBufferHandle),
+                mode.0, current.cast(), ptr::null_mut(),
+            )
+        }
     }
 }
 
@@ -319,46 +366,75 @@ uvm_abi! {
         if retained.is_null() || info.is_null() {
             return NV_ERR_INVALID_ARGUMENT;
         }
-        let mut id = 0;
-        let mut base = 0;
-        let mut context = 0;
-        let mut context_size = 0;
-        let mut runlist = 0;
-        let mut chid = 0;
-        let mut tsg = 0;
-        let mut engine = 1;
-        let mut uuid = [0; 16];
+        if !super::uvm_gpu::consumer_abi_ok() { return NV_ERR_INVALID_STATE; }
         let space = handle(space);
-        let status = unsafe { nv_rs_uvm_iface_retain_channel(space, client, channel, &mut id, &mut base, &mut runlist,
-            &mut chid, &mut tsg, &mut engine, &mut context, &mut context_size, uuid.as_mut_ptr()) };
-        if status == NV_OK {
-            unsafe {
-                retained.write(pointer(id));
-                info.write_bytes(0, 1);
-                (*info).base = base;
-                (*info).runlistId = runlist;
-                (*info).chId = chid;
-                (*info).bTsgChannel = 1;
-                (*info).tsgId = tsg;
-                (*info).tsgMaxSubctxCount = 64;
-                (*info).channelEngineType = engine;
-                if context != 0 && context_size != 0 {
-                    let resource = ptr::addr_of_mut!((*info).resourceInfo).cast::<UvmGpuChannelResourceInfo>();
-                    (*resource).resourceDescriptor = pointer(context);
-                    (*resource).alignment = 4096;
-                    (*resource).resourceInfo.deviceDescendant = 1;
-                    (*resource).resourceInfo.pageSize = 4096;
-                    (*resource).resourceInfo.contig = 1;
-                    (*resource).resourceInfo.physAddr = context;
-                    (*resource).resourceInfo.size = context_size;
-                    (*resource).resourceInfo.uuid.uuid = uuid;
-                    (*info).resourceCount = 1;
-                }
-            }
-        }
+        let mut instance = RetainedChannelInstance::default();
+        // SAFETY: We own the record and the caller holds the stock VA space.
+        let status = unsafe {
+            nv_rs_uvm_iface_retain_channel_instance_v1(space, client, channel, &mut instance)
+        };
         trace_abi!("RetainChannel(vas=0x%llx, cli=0x%x, ch=0x%x) -> st=0x%x h=0x%llx inst=0x%llx rl=%u chid=%u ctx=0x%llx/0x%llx",
-            space, client, channel, status, id, base, runlist, chid, context, context_size);
-        status
+            space, client, channel, status, instance.retained, instance.base, instance.runlist,
+            instance.chid, instance.context, instance.context_size);
+        if status != NV_OK {
+            return status;
+        }
+        #[cfg(nv_rs_uvm_abi_620)]
+        let doorbell = {
+            let offset = if instance.doorbell_offset == 0 { 0x810090 } else { instance.doorbell_offset };
+            let address = if instance.bar0 != 0 {
+                instance.bar0.checked_add(u64::from(offset)).map(pointer::<u32>)
+            } else if instance.doorbell_offset == 0 {
+                // Only the EDU guest can retain without BAR0 on this ABI.
+                Some(instance.work_token)
+            } else {
+                None
+            };
+            let Some(doorbell) = address.filter(|_| !instance.work_token.is_null()) else {
+                // SAFETY: No handle has been published, so we own this reference.
+                unsafe {
+                    super::uvm_leaf::nv_rs_uvm_iface_release_channel(instance.retained);
+                    retained.write(ptr::null_mut());
+                }
+                return NV_ERR_INVALID_STATE;
+            };
+            doorbell
+        };
+        // SAFETY: The consumer ABI matches and the caller owns both checked
+        // output slots. The token and BAR0 mapping are valid until release.
+        unsafe {
+            info.write_bytes(0, 1);
+            (*info).base = instance.base;
+            (*info).sysmem = instance.sysmem;
+            (*info).runlistId = instance.runlist;
+            (*info).chId = instance.chid;
+            (*info).bInSubctx = instance.in_subctx;
+            (*info).subctxId = instance.subctx_id;
+            (*info).bTsgChannel = 1;
+            (*info).tsgId = instance.tsg;
+            (*info).tsgMaxSubctxCount = instance.tsg_max_subctx;
+            (*info).channelEngineType = instance.engine;
+            #[cfg(nv_rs_uvm_abi_620)]
+            {
+                (*info).workSubmissionOffset = doorbell;
+                (*info).workSubmissionToken = instance.work_token.read_volatile();
+                (*info).pWorkSubmissionToken = instance.work_token;
+            }
+            if instance.context != 0 && instance.context_size != 0 {
+                let resource = ptr::addr_of_mut!((*info).resourceInfo).cast::<UvmGpuChannelResourceInfo>();
+                (*resource).resourceDescriptor = pointer(instance.context);
+                (*resource).alignment = 4096;
+                (*resource).resourceInfo.deviceDescendant = 1;
+                (*resource).resourceInfo.pageSize = 4096;
+                (*resource).resourceInfo.contig = 1;
+                (*resource).resourceInfo.physAddr = instance.context;
+                (*resource).resourceInfo.size = instance.context_size;
+                (*resource).resourceInfo.uuid.uuid = instance.uuid;
+                (*info).resourceCount = 1;
+            }
+            retained.write(pointer(instance.retained));
+        }
+        NV_OK
     }
 }
 

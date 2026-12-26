@@ -2515,9 +2515,10 @@ impl Ga10xGpu {
     /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): returns `(rm_status, copied_back)` where
     /// `copied_back` is `true` only when `rm_status == 0`, `params` is non-empty, and the GSP reply
     /// carried at least `h + params.len()` bytes. Note that `copied_back` indicates a full
-    /// successful reply and does not track every mutation of `params`: complete AUX replies
-    /// (`NV0073_CTRL_CMD_DP_AUXCH_CTRL` `0x0073_1341` on `NV_ERR_BUSY_RETRY` / `NV_ERR_TIMEOUT_RETRY`)
-    /// also copy their retry parameters into `params` while returning `(rm_status, false)`.
+    /// successful reply and does not track every mutation of `params`: controls matched by
+    /// `fw::control_copies_params_on_error(cmd, rm_status)` (`0x0073_0108`, `0x0073_1341`,
+    /// `0x0073_1343`, `0x0073_1383`) also copy their error/retry output fields into `params`
+    /// while returning `(rm_status, false)`.
     #[inline(never)]
     pub fn rm_control_with_copyback(
         &mut self,
@@ -2567,10 +2568,8 @@ impl Ga10xGpu {
     }
 
     /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): returns the RM status. Parameters are copied
-    /// back on success (`rm_status == 0` with a full payload), and complete AUX retry replies
-    /// (`NV0073_CTRL_CMD_DP_AUXCH_CTRL` `0x0073_1341` on `NV_ERR_BUSY_RETRY` / `NV_ERR_TIMEOUT_RETRY`)
-    /// also update `params` on error with `retryTimeMs` / `replyType`; other errors leave `params`
-    /// unchanged.
+    /// back on success (`rm_status == 0` with a full payload), and complete error replies of the controls
+    /// matched by `fw::control_copies_params_on_error` update `params` too; other errors leave `params` unchanged.
     #[inline(never)]
     /// Architecture-matched sysmembar flush (`kbusSendSysmembarSingle`):
     /// - GH100 / GB100 / GB102 (`SysmembarFlush::GspControl`): GSP internal control
@@ -3955,6 +3954,12 @@ impl Ga10xGpu {
         let mut s =
             fw::parse_static_info_for_zero_fb(&b[..fw::static_info::BYTES], zero_fb_allowed)
                 .map_err(|_| EIO)?;
+        if !self.gsp.is_null() {
+            use fw::static_info::{FRTS_OFFSET, NON_WPR_HEAP_OFFSET};
+            let offsets = [NON_WPR_HEAP_OFFSET, FRTS_OFFSET].map(|at| fw::rd64(b, at).unwrap_or(0));
+            // SAFETY: the GSP state lives as long as `self`, and no reference to it is held here.
+            unsafe { (*self.gsp).wpr_offsets = offsets };
+        }
         if !self.is_gb20x() {
             s.pma = Default::default();
         }
@@ -4326,9 +4331,91 @@ impl Ga10xGpu {
             hi | u64::from(hubs & 0xff) << 48 | u64::from(gen4) << 63,
         );
     }
+    /// GSP-RM saves itself and boots from the save area, before the kernel side has any object in it.
+    #[inline(never)]
+    fn sleep_selftest(&mut self, info: &fw::StaticInfo) -> Result<(), i32> {
+        use nv_rs_core::gpu::gsp_sleep;
+        const MEMORY: u32 = 0xcaf0_0510;
+        // registered before the save and freed after it: GSP-RM knows it only if it restored its objects
+        const KEPT: u32 = MEMORY + 1;
+        // NV0080_CTRL_CMD_FB_GET_COMPBIT_STORE_INFO, `Size` first; stock saves the store when GCOFF is supported
+        let mut store = [0u8; 80];
+        let comptags = if info.gcx.gcoff_rtd3 {
+            match self.rm_control_with_copyback(info.client, info.device, 0x0080_1306, &mut store) {
+                Ok((0, false)) => Err(EIO), // no size came back
+                other => other.map(|(status, _)| status),
+            }
+        } else {
+            Ok(0)
+        };
+        let comptag_bytes = fw::rd64(&store, 0).unwrap_or(0);
+        let code = |r: Result<u32, i32>| r.map_or_else(|e| e as u64, u64::from);
+        ga10x_gsp::note(
+            self.pci,
+            b"sleep self-test: GCOFF supported, compression store (status or errno, bytes)\0",
+            u64::from(info.gcx.gcoff_rtd3),
+            code(comptags),
+            comptag_bytes,
+            0,
+        );
+        if comptags != Ok(0) || comptag_bytes >= 1 << 30 {
+            return Ok(());
+        }
+        // SAFETY: `boot_rm` runs with a live GSP; no other reference to it is held across these calls.
+        let gsp = unsafe { &mut *self.gsp };
+        if let Err(e) = gsp.sleep_prepare(info, comptag_bytes) {
+            ga10x_gsp::error(self.pci, b"sleep self-test: no save area, skipped (errno)\0", e as u64, 0, 0, 0);
+            return Ok(());
+        }
+        let registered = gsp.sleep_register_heap(info.client, info.subdevice, MEMORY);
+        let kept = gsp.sleep_register_heap(info.client, info.subdevice, KEPT);
+        let meta = gsp.sleep_meta();
+        let mut params = gsp_sleep::fbsr_init_params(info.client, MEMORY, false, meta);
+        let init = match registered {
+            Ok(0) => self.rm_control(info.client, info.subdevice, gsp_sleep::CMD_FBSR_INIT, &mut params),
+            other => other,
+        };
+        // GSP-RM holds its own reference from here (`_fbsrInitGsp` frees the object too)
+        let released = self.rm_free(info.client, info.subdevice, MEMORY);
+        ga10x_gsp::note(
+            self.pci,
+            b"sleep self-test: register memory, second object, FBSR_INIT, free (status or errno)\0",
+            code(registered),
+            code(kept),
+            code(init),
+            code(released),
+        );
+        if (kept, init) != (Ok(0), Ok(0)) {
+            // skipped: a boot without the self-test's object goes on
+            let clean = kept != Ok(0) || self.rm_free(info.client, info.subdevice, KEPT) == Ok(0);
+            return if clean { Ok(()) } else { Err(EIO) };
+        }
+        // SAFETY: as above
+        let gsp = unsafe { &mut *self.gsp };
+        gsp.sleep_unload()?;
+        gsp.sleep_resume()?;
+        let after = self.static_info()?;
+        let same = (after.client, after.device, after.subdevice, after.heap_base, after.heap_limit)
+            == (info.client, info.device, info.subdevice, info.heap_base, info.heap_limit);
+        let freed = self.rm_free(info.client, info.subdevice, KEPT);
+        ga10x_gsp::note(
+            self.pci,
+            b"sleep self-test: PASSED if 1, 0 (same static info, free of the object made before it)\0",
+            u64::from(same),
+            code(freed),
+            0,
+            0,
+        );
+        if same && freed == Ok(0) { Ok(()) } else { Err(EIO) }
+    }
+
     #[inline(never)]
     fn boot_rm(&mut self) -> Result<(), i32> {
         let info = self.static_info()?;
+        #[cfg(nv_rs_unified)]
+        if crate::gpu_owner_native::params::gsp_sleep_selftest() {
+            self.sleep_selftest(&info)?;
+        }
         let mut pci = PciInfo::default();
         unsafe { ga10x_gsp::read_pci_info(self.pci, &mut pci) }?;
         self.host_page_size = pci.page_size;
@@ -5964,6 +6051,16 @@ pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
     None
 }
 
+/// Whether the GSP-RM that the driver booted on `gpu_id` still runs. A GPU that lost its power or was reset meanwhile
+/// answers on BAR0 again, but its GSP core is stopped until the driver boots it.
+#[cfg(all(nv_rs_unified, CONFIG_PM))]
+pub(crate) fn gsp_alive(gpu_id: u32) -> bool {
+    #[cfg(not(test))]
+    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    // SAFETY: `gsp` is live while the slot is published, which the lock keeps so.
+    get(gpu_id).is_some_and(|g| !g.gsp.is_null() && unsafe { (*g.gsp).still_runs() })
+}
+
 /// Whether `gpu_id` is published, as [`get`] finds it: false from the moment its end begins (`ENDING`, before its
 /// video memory and its record go), so a caller learns that without taking a reference to the record.
 #[cfg(not(nv_rs_edu_guest))]
@@ -7252,6 +7349,29 @@ mod tests {
         let mut params = [0; 8];
         assert_eq!(rm_control_reply(0, &reply, 0x2080_0a48, &mut params, ControlHeader::Optional), Ok((0x40, false)));
         assert_eq!(params, [0; 8]);
+    }
+
+    #[test]
+    fn error_reply_of_a_copyout_on_error_control_reaches_the_caller() {
+        let mut reply = [0u8; RM_CONTROL_HEADER_BYTES + 28];
+        reply[RM_CONTROL_HEADER_BYTES..].fill(0xa5);
+        let (dp_ctrl, generic) = (0x0073_1343, nv_rs_core::rmapi::status::GENERIC.0);
+        let unsupported = nv_rs_core::rmapi::status::NOT_SUPPORTED.0;
+        // (command, status, reply bytes, copied)
+        for (cmd, st, bytes, copied) in [
+            (dp_ctrl, generic, reply.len(), true),
+            (dp_ctrl, generic, reply.len() - 1, false),
+            (dp_ctrl, unsupported, reply.len(), false),
+            (0x0073_1365, generic, reply.len(), false),
+        ] {
+            reply[12..16].copy_from_slice(&st.to_le_bytes());
+            let mut params = [0x11u8; 28];
+            assert_eq!(
+                rm_control_reply(0, &reply[..bytes], cmd, &mut params, ControlHeader::Optional),
+                Ok((st, false))
+            );
+            assert_eq!(params, [if copied { 0xa5 } else { 0x11 }; 28], "{cmd:#x} {st:#x} {bytes}");
+        }
     }
 
     #[test]

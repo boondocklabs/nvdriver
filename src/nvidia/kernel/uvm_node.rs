@@ -2487,6 +2487,7 @@ impl SysmemPageTree {
     }
 
     /// The PDE0 directory of `va`, if the tree has it.
+    #[cfg(test)]
     fn find_dir0(&self, va: u64) -> Option<usize> {
         let (i3, i2, i1, _, _) = self.indices(va);
         let p2 = self.find_child(self.pde3(va)?, i3)?;
@@ -8931,6 +8932,21 @@ pub(crate) unsafe fn unmap_hmm_gpu(gpu_id: u32) {
         gpu_id,
         trees.iter().filter(|tree| tree.active && tree.gpu_id == gpu_id).map(|tree| &tree.subscriptions),
     );
+}
+
+/// Whether a program has a working UVM VA space on this GPU.
+///
+/// # Safety
+/// The caller holds the UVM lock, excluding all tree updates.
+pub(crate) unsafe fn has_live_va_space(gpu_id: u32) -> bool {
+    // SAFETY: The UVM guard pins the table for this read.
+    unsafe { gpu_has_va_space((*ptr::addr_of!(PAGE_TREES)).as_slice(), gpu_id) }
+}
+
+fn gpu_has_va_space(trees: &[SysmemPageTree], gpu_id: u32) -> bool {
+    trees
+        .iter()
+        .any(|tree| tree.gpu_id == gpu_id && tree.owner != KEPT_OWNER && takes_owner_mappings(tree, tree.owner))
 }
 
 fn lose_vid_area(trees: &mut [SysmemPageTree], gpu_id: u32) {
@@ -17302,6 +17318,28 @@ mod tests {
         assert!(tree.active);
         crate::ga10x::reset_slots_for_test();
         tree.destroy(&mut pools);
+    }
+
+    #[test]
+    fn a_gpu_is_in_use_while_an_open_file_has_a_live_tree_on_it() {
+        let mut tree = SysmemPageTree::new();
+        tree.gpu_id = 0x100;
+        assert!(!gpu_has_va_space(slice::from_ref(&tree), 0x100));
+        tree.active = true;
+        tree.owner = 1;
+        assert!(gpu_has_va_space(slice::from_ref(&tree), 0x100));
+        assert!(!gpu_has_va_space(slice::from_ref(&tree), 0x200));
+        tree.owner = KEPT_OWNER;
+        assert!(!gpu_has_va_space(slice::from_ref(&tree), 0x100), "its program is gone");
+        tree.owner = 1;
+        for hold in [TreeHold::Kept, TreeHold::PendingRootRetirement, TreeHold::PendingInvalidation] {
+            tree.hold = hold;
+            assert!(!gpu_has_va_space(slice::from_ref(&tree), 0x100), "its VA space was unregistered");
+        }
+        tree.hold = TreeHold::default();
+        tree.vid_lost = true;
+        assert!(!gpu_has_va_space(slice::from_ref(&tree), 0x100), "an earlier sleep ended its program");
+        tree.vid_lost = false;
     }
 
     #[test]

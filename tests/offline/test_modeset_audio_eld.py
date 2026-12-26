@@ -23,3 +23,26 @@ class ModesetAudioEldTests(unittest.TestCase):
         self.assertEqual(commit.count("hdmi::send("), 1)
         fixture = Path(__file__).with_name("native_display") / "hdmi.rs"
         run_rust(f'#[path = "{directory}/modeset_hdmi.rs"] mod hdmi;\n' + fixture.read_text())
+
+    def test_core_update_precedes_gsp_dp_audio_and_hdmi_packets(self):
+        source = (KERNEL / "nvidia-modeset/modeset_hw_commit_native.rs").read_text()
+        core = source.split("fn core_channel(", 1)[1].split("\n}", 1)[0]
+        steps = ["stream.kickoff();", "if needs_core_idle(display.caps.is_gsp_rm != 0, "
+                 "commit.connector_type, commit.audio_eld[0] != 0)",
+                 "wait_idle(stream.control, *stream.put)", "Ok(sor)"]
+        order = [core.index(step) for step in steps]
+        self.assertEqual(order, sorted(order))
+        policy = source[source.index("fn needs_core_idle("):source.index("fn core_channel(")]
+        run_rust(policy + """
+const HDMI: u32 = 2;
+const DP: u32 = 1;
+fn main() {
+    for eld in [true, false] {
+        assert!(needs_core_idle(true, HDMI, eld));
+        assert_eq!(needs_core_idle(true, DP, eld), eld);
+        assert!(!needs_core_idle(true, 99, eld));
+        assert!(!needs_core_idle(false, HDMI, eld));
+        assert!(!needs_core_idle(false, DP, eld));
+    }
+}
+""")

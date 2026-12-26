@@ -113,6 +113,7 @@ typedef NvU32  NV_STATUS;
 #define NV_ERR_IN_USE            0x00000017U
 #define NV_ERR_INVALID_ARGUMENT  0x0000001fU
 #define NV_ERR_NOT_SUPPORTED     0x00000056U
+#define NV_ERR_INVALID_STATE     0x00000040U
 
 #define NV_UUID_LEN 16
 typedef struct nv_uuid {
@@ -176,6 +177,10 @@ typedef enum {
 	UvmGpuCompressionTypeCount = 2
 } UvmGpuCompressionType;
 
+#ifdef NV_RS_UVM_ABI_620
+#define UVM_PMA_MAX_LOCALIZED_REGION_COUNT 2
+#endif
+
 typedef struct UvmPmaStatistics_tag {
 	volatile NvU64 numPages2m;
 	volatile NvU64 numFreePages64k;
@@ -183,6 +188,11 @@ typedef struct UvmPmaStatistics_tag {
 	volatile NvU64 numPages2mProtected;
 	volatile NvU64 numFreePages64kProtected;
 	volatile NvU64 numFreePages2mProtected;
+#ifdef NV_RS_UVM_ABI_620
+	volatile NvU64 numPages2mLocalizable[UVM_PMA_MAX_LOCALIZED_REGION_COUNT];
+	volatile NvU64 numFreePages64kLocalizable[UVM_PMA_MAX_LOCALIZED_REGION_COUNT];
+	volatile NvU64 numFreePages2mLocalizable[UVM_PMA_MAX_LOCALIZED_REGION_COUNT];
+#endif
 } UvmPmaStatistics;
 
 typedef enum {
@@ -205,6 +215,9 @@ typedef struct UvmGpuMemoryInfo_tag {
 	NvU32 kind;
 	NvBool sysmem;
 	NvBool egm;
+#ifdef NV_RS_UVM_ABI_620
+	NvBool fabricmem;
+#endif
 	NvBool deviceDescendant;
 	NvU64 pageSize;
 	NvBool contig;
@@ -230,7 +243,11 @@ typedef enum {
 	UVM_GPU_CHANNEL_ENGINE_TYPE_SEC2 = 3,
 } UVM_GPU_CHANNEL_ENGINE_TYPE;
 
+#ifdef NV_RS_UVM_ABI_620
+#define UVM_GPU_CHANNEL_MAX_RESOURCES 14
+#else
 #define UVM_GPU_CHANNEL_MAX_RESOURCES 13
+#endif
 typedef struct UvmGpuChannelInstanceInfo_tag {
 	NvU64 base;
 	NvBool sysmem;
@@ -246,7 +263,13 @@ typedef struct UvmGpuChannelInstanceInfo_tag {
 	NvU32 channelEngineType;
 	NvU32 clearFaultedToken;
 	volatile NvU32 *pChramChannelRegister;
+#ifdef NV_RS_UVM_ABI_620
+	volatile NvU32 *workSubmissionOffset;
+	NvU32 workSubmissionToken;
+	volatile NvU32 *pWorkSubmissionToken;
+#else
 	volatile NvU32 *pRunlistPRIBaseRegister;
+#endif
 	NvU32 smcEngineId;
 	NvU32 smcEngineVeIdOffset;
 } UvmGpuChannelInstanceInfo;
@@ -308,6 +331,9 @@ typedef struct {
 	NvBool nvlinkP2p:1;
 	NvBool p2p:1;
 	NvBool secure:1;
+#ifdef NV_RS_UVM_ABI_620
+	NvBool scrub:1;
+#endif
 	NvU32 cePceMask;
 } UvmGpuCopyEngineCaps;
 
@@ -385,11 +411,21 @@ typedef struct UvmGpuP2PCapsParams_tag {
 	NvU32 totalLinkLineRateMBps;
 	NvU64 bar1DmaAddress[2];
 	NvU64 bar1DmaSize[2];
+#ifdef NV_RS_UVM_ABI_620
+	NvBool bar1PcieAtomics[2];
+#endif
 } UvmGpuP2PCapsParams;
 
 typedef struct UvmPlatformInfo_tag {
 	NvBool atsSupported;
+#ifdef NV_RS_UVM_ABI_620
+	NvBool nonAtsDevicePresent;
+#endif
 	NvBool confComputingEnabled;
+#ifdef NV_RS_UVM_ABI_620
+	NvBool tdispEnabled;
+	NvBool cdmmEnabled;
+#endif
 } UvmPlatformInfo;
 
 typedef struct UvmGpuClientInfo_tag {
@@ -400,6 +436,9 @@ typedef struct UvmGpuClientInfo_tag {
 typedef struct UvmGpuConfComputeCaps_tag {
 	NvBool bConfComputingEnabled;
 	NvBool bKeyRotationEnabled;
+#ifdef NV_RS_UVM_ABI_620
+	NvBool bmsaiEnabled;
+#endif
 } UvmGpuConfComputeCaps;
 
 #define UVM_GPU_NAME_LENGTH 0x40
@@ -439,6 +478,16 @@ typedef struct UvmGpuInfo_tag {
 	NvBool cdmmEnabled;
 	NvBool nvlDirectConnect;
 	NvU64 nvlDirectConnectMemoryWindowStart;
+#ifdef NV_RS_UVM_ABI_620
+	NvBool gpuArchIsZeroFb;
+	struct {
+		NvBool bSupported;
+		NvU64 flaStart;
+		NvU64 flaSize;
+		NvU64 dmaAddrBase;
+		NvBool bIdentityDmaMap;
+	} flaWindowForCpuMemNode;
+#endif
 } UvmGpuInfo;
 
 typedef struct UvmGpuFbInfo_tag {
@@ -611,6 +660,12 @@ typedef enum UvmCslOperation {
 	UVM_CSL_OPERATION_DECRYPT
 } UvmCslOperation;
 
+#if defined(NV_RS_UVM_ABI_620) && !defined(NV_RS_UVM_BINDGEN)
+/* Load-bearing for the 620 CRC gate, not incidental: without this include
+ * UvmGpuPlatformInfo expands differently and nvUvmInterfaceRegisterGpu
+ * misses its stock CRC (0xefd57386 against stock 0x75043c30 on 7.3.0-15). */
+#include <linux/irq.h>
+#endif
 typedef struct {
 	struct pci_dev *pci_dev;
 	NvU64 dma_addressable_start;

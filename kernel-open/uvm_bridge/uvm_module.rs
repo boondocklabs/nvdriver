@@ -39,7 +39,7 @@ modinfo!(LICENSE, b"license=Dual MIT/GPL\0");
 modinfo!(AUTHOR, b"author=nvidia-driver-rs\0");
 modinfo!(
     DESCRIPTION,
-    b"description=RM<->UVM nvUvmInterface* 580.178.04 symbol bridge for nvidia_rs.ko\0"
+    b"description=RM<->UVM nvUvmInterface* symbol bridge for nvidia_rs.ko\0"
 );
 modinfo!(TRACE_TYPE, b"parmtype=debug_trace:bool\0");
 
@@ -51,6 +51,9 @@ type CInt = i32;
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".init.text")]
 pub(super) extern "C" fn init_module() -> CInt {
+    if !super::uvm_gpu::core_abi_ok() {
+        return (-22i32).into(); // -EINVAL
+    }
     init_resources();
     0.into()
 }

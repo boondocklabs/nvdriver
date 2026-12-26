@@ -5,7 +5,7 @@ use super::{
     abi::{self, *},
     handle, pointer,
 };
-use core::ffi::c_void;
+use core::{ffi::c_void, sync::atomic::{AtomicU8, Ordering}};
 #[cfg(not(nv_rs_uvm_gpu_standalone))]
 use core::pin::Pin;
 #[cfg(not(nv_rs_uvm_gpu_standalone))]
@@ -21,6 +21,7 @@ const PBDMA_DEVICE_INTR: u32 = 0x0080_0000;
 const REPLAYABLE_FAULT_INTR: u32 = 0x0800_0000;
 
 unsafe extern "C" {
+    fn nv_rs_uvm_iface_abi_word() -> u32;
     fn nv_rs_uvm_iface_register_uvm_callbacks(cookie: usize) -> u32;
     fn nv_rs_uvm_iface_deregister_uvm_ops();
     fn nv_rs_uvm_iface_register_gpu(uuid: *const u8, info: *mut c_void) -> u32;
@@ -371,9 +372,32 @@ pub(super) unsafe extern "C" fn poll(_: *mut b::work_struct) {
     }
 }
 
-fn register_callbacks(isr_top_half: uvmEventIsrTopHalf_t, cookie: usize) -> NV_STATUS {
+/// The separately compiled modules must agree before either creates resources.
+pub(super) fn core_abi_ok() -> bool {
+    // SAFETY: The linked module exports this constant-valued query with no preconditions.
+    let core_abi = unsafe { nv_rs_uvm_iface_abi_word() };
+    core_abi == u32::from(cfg!(nv_rs_uvm_abi_620))
+}
+
+// Only 620 registers events. Registration and reset serialize under EVENTS.
+// Readers also cover consumers which open a session before registration.
+const UNSEEN: u8 = 0;
+const ABI_580: u8 = 1;
+const ABI_620: u8 = 2;
+static CONSUMER: AtomicU8 = AtomicU8::new(UNSEEN);
+
+pub(super) fn consumer_abi_ok() -> bool {
+    let consumer = CONSUMER.load(Ordering::Acquire);
+    let expected = if cfg!(nv_rs_uvm_abi_620) { ABI_620 } else { ABI_580 };
+    consumer == UNSEEN || consumer == expected
+}
+
+fn register_callbacks(isr_top_half: uvmEventIsrTopHalf_t, cookie: usize, abi: u8) -> NV_STATUS {
     let status = unsafe { nv_rs_uvm_iface_register_uvm_callbacks(cookie) };
     if status == NV_OK {
+        if abi == ABI_620 || CONSUMER.load(Ordering::Relaxed) == UNSEEN {
+            CONSUMER.store(abi, Ordering::Release);
+        }
         REGISTRY.lock().isr_top_half = isr_top_half;
     }
     status
@@ -383,8 +407,10 @@ fn deregister_callbacks() {
     REGISTRY.lock().isr_top_half = None;
     stop_poll();
     unsafe { nv_rs_uvm_iface_deregister_uvm_ops() };
+    CONSUMER.store(UNSEEN, Ordering::Release);
 }
 
+#[cfg(not(nv_rs_uvm_abi_620))]
 uvm_abi! {
     fn nvUvmInterfaceRegisterUvmCallbacks(ops: *mut UvmOpsUvmEvents) -> NV_STATUS {
         if ops.is_null() { return NV_ERR_INVALID_ARGUMENT; }
@@ -397,10 +423,11 @@ uvm_abi! {
         };
         #[cfg(not(nv_rs_uvm_gcc_randstruct))]
         let callback = unsafe { (&raw const (*ops).isrTopHalf).read() };
-        register_callbacks(callback, ops.expose_provenance())
+        register_callbacks(callback, ops.expose_provenance(), ABI_580)
     }
 }
 
+#[cfg(not(nv_rs_uvm_abi_620))]
 uvm_abi! {
     fn nvUvmInterfaceDeRegisterUvmOps() {
         let _registration = EVENTS.lock();
@@ -421,7 +448,7 @@ uvm_abi! {
         };
         #[cfg(not(nv_rs_uvm_gcc_randstruct))]
         let callback = unsafe { (&raw const (*events).isrTopHalf).read() };
-        let status = register_callbacks(callback, events.expose_provenance());
+        let status = register_callbacks(callback, events.expose_provenance(), ABI_620);
         if status == NV_OK { *registered = true; }
         status
     }
@@ -438,6 +465,7 @@ uvm_abi! {
 uvm_abi! {
     fn nvUvmInterfaceRegisterGpu(uuid: *const NvProcessorUuid, info: *mut UvmGpuPlatformInfo) -> NV_STATUS {
         if uuid.is_null() || info.is_null() { return NV_ERR_INVALID_ARGUMENT; }
+        if !consumer_abi_ok() { return NV_ERR_INVALID_STATE; }
         let status = unsafe { nv_rs_uvm_iface_register_gpu((&raw const (*uuid).uuid).cast(), info.cast()) };
         if status == NV_OK {
             unsafe {

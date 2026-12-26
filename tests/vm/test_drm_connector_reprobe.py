@@ -2,7 +2,13 @@
 
 import sys
 import unittest
+from functools import partial
 from pathlib import Path
+
+if __package__:
+    from .cc_helper import run_probe
+else:
+    from cc_helper import run_probe
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "offline"))
 from native_fixture import KERNEL, function, run_rust
@@ -16,7 +22,7 @@ class ConnectorReprobeTests(unittest.TestCase):
             "ops_table!(", source.index("unsafe extern \"C\" fn connector_detect("))]
         run_rust(MOCK + gate.replace("pub(super)", "pub(crate)") +
                  function(source, "connection_status") + "\nunsafe " + function(source, "crtc_mask") +
-                 callbacks + CASES)
+                 callbacks + CASES, runner=partial(run_probe, case_name="drm_connector_reprobe"))
 
 
 MOCK = r"""

@@ -677,6 +677,7 @@ unsafe extern "C" {
         sample: *const nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
     );
     fn nv_rs_hwmon_set_limits(gpu_id: u32, power_cap_mw: u32, temp_max_c: u32, temp_crit_c: u32);
+    #[cfg(not(test))]
     fn nv_rs_hwmon_mark_polled(gpu_id: u32);
     #[cfg(all(not(test), not(nv_rs_edu_guest), not(nv_rs_unified)))]
     #[link_name = "nv_rs_hwmon_invalidate_mem_clk"]
@@ -3677,6 +3678,86 @@ pub(crate) unsafe fn lookup_channel(
     }
 }
 
+/// The work-submit token RM publishes for a `0xc36f` channel, as the
+/// `GET_WORK_SUBMIT_TOKEN` ctrl returns it: the HAL encoder
+/// (`kfifoGenerateWorkSubmitTokenHal_*`) over the channel's runlist and
+/// hardware chid, with bit 30 set on Blackwell2 boots. Legacy (non-GSP)
+/// arch modes keep the plain chid token.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn channel_work_submit_token(client: u32, handle: u32) -> Option<u32> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        let node = &*ptr;
+        let info = node.classes.channels.channel_info(client, handle)?;
+        let mode = (*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(info.gpu)
+            .map(|e| e.arch_mode);
+        match mode {
+            Some(
+                crate::rmapi_engine::EngineArchMode::Maxwell(_)
+                | crate::rmapi_engine::EngineArchMode::Pascal(_)
+                | crate::rmapi_engine::EngineArchMode::VoltaGv100,
+            ) => Some(info.id & 0xfff),
+            _ => {
+                let gb20x = matches!(
+                    mode,
+                    Some(crate::rmapi_engine::EngineArchMode::GspRm(
+                        nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2
+                    ))
+                );
+                Some(
+                    nv_rs_core::gpu::kchan::work_submit_token(info.runlist, info.id, 0, gb20x)
+                        .0,
+                )
+            }
+        }
+    }
+}
+
+/// BAR0 offset of the usermode doorbell for the channel's GPU
+/// (`kfifoGetUsermodeMapInfo`: `0xbb0000` base on GSP-RM GPUs, `0x810000`
+/// on Volta), plus the `0x90` doorbell register. Other arch modes keep
+/// the Volta offset the bridge published before.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn channel_doorbell_offset(client: u32, handle: u32) -> Option<u32> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        let node = &*ptr;
+        let info = node.classes.channels.channel_info(client, handle)?;
+        let mode = (*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(info.gpu)
+            .map(|e| e.arch_mode);
+        Some(match mode {
+            Some(crate::rmapi_engine::EngineArchMode::GspRm(_)) => 0xbb0090,
+            _ => 0x810090,
+        })
+    }
+}
+
+/// Submission values for a GSP-hosted (`0xc96f`) channel, which has no
+/// RMAPI channel-table record: its token, identity and whether it runs on
+/// GR from the GSP object table, with the token encoded exactly as the
+/// `GET_WORK_SUBMIT_TOKEN` ctrl computes it. Pinning `retained` defers
+/// the channel's instance/ChID recycling until the matching unpin, so
+/// the returned instance stays valid while retained. The caller holds
+/// the RM API node's lock, as `ga10x::get` requires.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gsp_channel_submission(
+    gpu_id: u32,
+    retained: u64,
+    client: u32,
+    handle: u32,
+) -> Option<(u32, nv_rs_core::uvm::r620_faults::InstanceEntry, bool)> {
+    let g = crate::ga10x::get(gpu_id)?;
+    crate::ga10x_objects::pin_retained_channel(g, retained, gpu_id, client, handle)
+}
+
 /// Pins the channel's instance block while nvidia-uvm retains the channel, so RM
 /// free does not hand it to another channel (decision in `channel::Table::uvm_pin`).
 #[cfg(not(nv_rs_edu_guest))]
@@ -3707,6 +3788,10 @@ pub(crate) unsafe fn uvm_unpin_channel(retained: u64) {
                 .channels
                 .uvm_unpin_with_engine(engines, retained);
         }
+        // GSP-hosted retains pin through the GSP object table instead;
+        // dropping that pin here completes any deferred channel release.
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::ga10x_objects::unpin_gsp_retained(retained);
     }
 }
 
@@ -6176,13 +6261,11 @@ pub(crate) unsafe fn update_live_telemetry_locked(
         refresh_shared_pwm(f, |offset| {
             crate::rmapi_engine::pci_read32_checked(pci, u64::from(offset)).ok()
         });
-        let mut cur_gpc_khz = None;
-        if matches!(f.arch()[0], 0x110 | 0x120) {
+        let cur_gpc_khz = if matches!(f.arch()[0], 0x110 | 0x120) {
             let clocks = nv_rs_core::gpu::maxwell_clock::live_core_clocks_khz(|off| {
                 let mut v = 0;
                 (nv_rs_pci_read32(pci, u64::from(off), &mut v) == 0).then_some(v)
             });
-            cur_gpc_khz = clocks.gpc_khz;
             if let Some(khz) = clocks.gpc_khz {
                 f.live_gpc_khz = khz;
             }
@@ -6195,12 +6278,16 @@ pub(crate) unsafe fn update_live_telemetry_locked(
             if let Some(khz) = clocks.nvd_khz {
                 f.live_nvd_khz = khz;
             }
-        } else if !f.is_gp100() {
+            clocks.gpc_khz
+        } else if f.is_gp100() {
+            // GP100 reports the PMU sample separately from the NAFLL path.
+            None
+        } else {
             let read_nafll_khz = |reg: u64| -> Option<u32> {
                 nv_rs_core::gpu::nafll_clock::decode_nafll_khz(f.boot0, rd(reg))
             };
-            cur_gpc_khz = read_nafll_khz(0x13_2a58);
-            if let Some(khz) = cur_gpc_khz {
+            let gpc_khz = read_nafll_khz(0x13_2a58);
+            if let Some(khz) = gpc_khz {
                 f.live_gpc_khz = khz;
             }
             if let Some(khz) = read_nafll_khz(0x13_6458) {
@@ -6221,7 +6308,8 @@ pub(crate) unsafe fn update_live_telemetry_locked(
                     f.live_nvd_khz = khz;
                 }
             }
-        }
+            gpc_khz
+        };
         let mut mclk_state = nv_rs_core::gpu::telemetry_validity::State::Unread;
         let mut invalidate_hwmon_mem_clk = false;
         if mclk_khz >= 400_000 {
@@ -6294,15 +6382,7 @@ pub(crate) unsafe fn update_live_telemetry_locked(
             mclk_khz,
             mclk_state,
         );
-        if let Some(uv) = hw_volt_uv {
-            if (500_000..=1_500_000).contains(&uv) {
-                f.live_volt_uv = uv;
-            }
-        } else if let Some(vp) = f.vbios_volt_pwm {
-            if let Some(uv) = vp.live_volt_uv(&rd) {
-                f.live_volt_uv = uv;
-            }
-        }
+        let invalidate_hwmon_volt = f.update_live_volt_uv(hw_volt_uv, &rd);
         // GP100 (`gp100_util`): the counters' utilization also goes into the GPUMON samples
         // (`0x20802096`); without it the samples are emptied (that control: NOT_SUPPORTED).
         if f.is_gp100() {
@@ -6337,8 +6417,10 @@ pub(crate) unsafe fn update_live_telemetry_locked(
         } else {
             f.live_power_mw = 0;
         }
+        #[cfg(not(nv_rs_unified))]
+        let _ = invalidate_hwmon_volt;
         #[cfg(test)]
-        let _ = invalidate_hwmon_mem_clk;
+        let _ = (invalidate_hwmon_mem_clk, bar0_ok, cur_gpc_khz);
         #[cfg(not(test))]
         let sample = {
             let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::from_optional_readings(
@@ -6374,6 +6456,10 @@ pub(crate) unsafe fn update_live_telemetry_locked(
         crate::hwmon_native::update_fan(gpu_id, fan_pwm, None);
         #[cfg(not(test))]
         {
+            #[cfg(nv_rs_unified)]
+            if invalidate_hwmon_volt {
+                crate::hwmon_impl::invalidate_voltage(gpu_id);
+            }
             if invalidate_hwmon_mem_clk {
                 #[cfg(nv_rs_unified)]
                 crate::hwmon_impl::invalidate_mem_clock(gpu_id);
@@ -6665,6 +6751,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
             } else {
                 None
             };
+            facts.maxwell_thermal_limits =
+                nv_rs_core::rmapi::maxwell_therm::MaxwellThermalLimits::read(
+                    facts.arch()[0],
+                    try_rd,
+                );
             refresh_live_pcie_link_caps(facts, pci);
             populate_live_inforom(pci, &mut facts.props);
             legacy_uuid = facts.uuid;
@@ -6893,6 +6984,7 @@ pub(crate) unsafe fn deactivate_runtime_checked(
                 facts.gv100_gr_static_info_loaded = false;
                 facts.video = None;
                 facts.gp104_topology = None;
+                facts.maxwell_thermal_limits = None;
             }
             clear_live_fan_slot(facts, gpu_id);
             nv_rs_rmapi_node_unlock();

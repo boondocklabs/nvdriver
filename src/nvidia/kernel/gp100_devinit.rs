@@ -8,11 +8,16 @@
 use core::ffi::c_void;
 
 use nv_rs_core::gpu::gp100_cold_devinit_pio::Io;
+use nv_rs_core::gpu::gp100_cold_fb;
 use nv_rs_core::gpu::gp100_cold_post::{self as cold, DeviceLatch, Outcome, PROM_BYTES};
 
 use crate::devinit_bringup::HeapBuf;
 use crate::gpu::LockedGpuRegisters;
 
+#[cfg(nv_rs_unified)]
+use crate::gpu_owner_native::nv_rs_bringup_note;
+
+#[cfg(not(nv_rs_unified))]
 unsafe extern "C" {
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
@@ -37,6 +42,10 @@ impl Io for KernelIo<'_> {
     }
 
     fn wait_one_ms(&mut self) {
+        #[cfg(nv_rs_unified)]
+        crate::scheduling_native::busy_us(1000);
+        #[cfg(not(nv_rs_unified))]
+        // SAFETY: the standalone fixture takes a fixed delay.
         unsafe { nv_rs_os_busy_us(1000) };
     }
 
@@ -46,6 +55,20 @@ impl Io for KernelIo<'_> {
 
     fn note(&mut self, code: u32, value: u32) {
         unsafe { nv_rs_bringup_note(self.pci, code, value) };
+    }
+}
+
+impl gp100_cold_fb::FbIo for KernelIo<'_> {
+    fn read32(&mut self, register: u32) -> Result<u32, i32> {
+        Io::read32(self, register)
+    }
+
+    fn write32(&mut self, register: u32, value: u32) -> Result<(), i32> {
+        Io::write32(self, register, value)
+    }
+
+    fn note(&mut self, code: u32, value: u32) {
+        Io::note(self, code, value);
     }
 }
 
@@ -69,7 +92,18 @@ pub(crate) fn post_if_cold(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
     let rom = buffer.as_mut().map(|b| b.as_mut_slice());
     let mut io = KernelIo { guard, pci };
     match cold::post_if_cold(&mut io, rom, &mut latch) {
-        Ok(Outcome::Warm) | Ok(Outcome::Posted { .. }) => Ok(()),
+        Ok(Outcome::Warm) => Ok(()),
+        Ok(Outcome::Posted { .. }) => {
+            // Only a card we just POSTed needs the FBPA programming. A refusal
+            // leaves a bootable card and is recorded in the cold FB notes.
+            #[cfg(nv_rs_unified)]
+            let bits = crate::gpu_owner_native::params::nv_rs_gp100_cold_fb();
+            #[cfg(not(nv_rs_unified))]
+            // The standalone fixture has no module parameters. Use the default.
+            let bits = gp100_cold_fb::GROUP_RAM | gp100_cold_fb::GROUP_450 | gp100_cold_fb::GROUP_388;
+            let _ = gp100_cold_fb::apply(&mut io, bits);
+            Ok(())
+        }
         Err(_) => Err(REFUSED),
     }
 }

@@ -45,7 +45,7 @@ unsafe extern "C" {
     fn nv_rs_uvm_iface_get_nvlink_info(device: u64, out_info: *mut c_void) -> u32;
     fn nv_rs_uvm_iface_p2p_object_create(dev1: u64, dev2: u64, p2p_handle_out: *mut u32) -> u32;
     fn nv_rs_uvm_iface_p2p_object_destroy(session: u64, p2p_handle: u32) -> u32;
-    fn nv_rs_uvm_iface_release_channel(retained_channel: u64) -> u32;
+    pub(super) fn nv_rs_uvm_iface_release_channel(retained_channel: u64) -> u32;
     fn nv_rs_uvm_iface_stop_channel(retained_channel: u64, immediate: bool) -> u32;
     fn nv_rs_uvm_iface_report_non_replayable_fault(device: u64) -> u32;
     fn nv_rs_uvm_iface_paging_channel_destroy(channel: u64) -> u32;
@@ -78,6 +78,7 @@ uvm_abi! {
         device2: uvmGpuDeviceHandle,
         p2p_caps_params: *mut UvmGpuP2PCapsParams,
     ) -> NV_STATUS {
+        if !super::uvm_gpu::consumer_abi_ok() { return NV_ERR_INVALID_STATE; }
         unsafe {
             nv_rs_uvm_iface_get_p2p_caps(handle(device1), handle(device2), p2p_caps_params.cast())
         }
@@ -180,6 +181,7 @@ uvm_abi! {
         device: uvmGpuDeviceHandle,
         caps: *mut UvmGpuCopyEnginesCaps,
     ) -> NV_STATUS {
+        if !super::uvm_gpu::consumer_abi_ok() { return NV_ERR_INVALID_STATE; }
         unsafe { nv_rs_uvm_iface_query_copy_engines_caps(handle(device), caps.cast()) }
     }
 }
@@ -438,6 +440,7 @@ uvm_abi! {
         if session.is_null() || platform.is_null() {
             return NV_ERR_INVALID_ARGUMENT;
         }
+        if !super::uvm_gpu::consumer_abi_ok() { return NV_ERR_INVALID_STATE; }
         let mut id = 0;
         let status = unsafe { nv_rs_uvm_iface_session_create(&mut id, platform.cast()) };
         if status == NV_OK {
@@ -452,6 +455,7 @@ uvm_abi! {
         if uuid.is_null() || client.is_null() || info.is_null() {
             return NV_ERR_INVALID_ARGUMENT;
         }
+        if !super::uvm_gpu::consumer_abi_ok() { return NV_ERR_INVALID_STATE; }
         unsafe { nv_rs_uvm_iface_get_gpu_info((&raw const (*uuid).uuid).cast(), client.cast(), info.cast()) }
     }
 }
@@ -463,6 +467,12 @@ static PMA_STATS: UvmPmaStatistics = UvmPmaStatistics {
     numPages2mProtected: 0,
     numFreePages64kProtected: 0,
     numFreePages2mProtected: 0,
+    #[cfg(nv_rs_uvm_abi_620)]
+    numPages2mLocalizable: [0; 2],
+    #[cfg(nv_rs_uvm_abi_620)]
+    numFreePages64kLocalizable: [0; 2],
+    #[cfg(nv_rs_uvm_abi_620)]
+    numFreePages2mLocalizable: [0; 2],
 };
 
 uvm_abi! {

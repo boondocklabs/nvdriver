@@ -40,5 +40,6 @@ pub(crate) fn poll_ms() -> u32 { 0 }
 pub(crate) fn pins_mode() -> u32 { 0 }
 
 pub(crate) fn invalidate_mem_clock(_: u32) {}
+pub(crate) fn invalidate_voltage(_: u32) {}
 
 pub(crate) fn update_fan(_: u32, _: Option<u32>, _: Option<u32>) {}
