@@ -1986,7 +1986,7 @@ pub mod fifo {
             fields |= 1 << tag;
             match tag {
                 1 => instance = Some(((word >> 26) & 15) as usize),
-                2 if word & 16 != 0 => runlist = Some(((word >> 21) & 15) as u8),
+                2 => runlist = ptop_runlist(word).or(runlist),
                 3 => engine_type = Some((word & 0x7fff_fffc) >> 2),
                 _ => {}
             }

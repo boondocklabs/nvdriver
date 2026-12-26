@@ -6237,19 +6237,57 @@ pub(crate) unsafe fn update_live_ecc(
     pci: *mut core::ffi::c_void,
     snap: &nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot,
 ) {
+    // SAFETY: the runtime tick retains the PCI device.
+    update_ecc_for_gpu(unsafe { nv_rs_pci_gpu_id(pci) }, snap);
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn update_ecc_for_gpu(gpu_id: u32, snap: &nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot) {
+    if gpu_id == u32::MAX { return; }
+    // SAFETY: the guard protects node publication and all accesses to its facts.
+    // A busy poll can be skipped because hardware retains the running counts.
     unsafe {
-        let node_ptr = RMAPI_NODE_PTR;
-        if node_ptr.is_null() {
-            return;
-        }
-        let gpu_id = nv_rs_pci_gpu_id(pci);
-        if gpu_id == u32::MAX {
-            return;
-        }
-        if let Some(f) = (&mut *node_ptr).gpus.facts_mut(gpu_id) {
-            f.update_live_ecc_snapshot(&snap.per_fbpa_sbe, &snap.per_fbpa_dbe);
+        let Some(_guard) = RmapiNodeLockGuard::try_acquire() else { return };
+        if let Some(facts) = live_rmapi_node_mut().and_then(|node| node.gpus.facts_mut(gpu_id)) {
+            facts.update_live_ecc_snapshot(snap);
         }
     }
+}
+
+/// The counts are stored before the node lock is released, and a poll that finds the lock busy stores nothing.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn live_ecc_counts_are_stored_under_the_node_lock() {
+    use core::cell::Cell;
+    std::thread_local! {
+        static GPU: Cell<u32> = const { Cell::new(0) };
+        static AT_UNLOCK: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+    fn count() -> u64 {
+        // SAFETY: the test node is live while the test runs, and nothing else borrows it here.
+        unsafe { (*RMAPI_NODE_PTR).gpus.facts(GPU.get()) }.expect("facts").live_ecc_dram_sbe
+    }
+    let _lock = lock_test_engine_pool();
+    let node = test_rmapi_node();
+    let poll = |sbe: u64, busy: bool| {
+        let mut snap = nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot::zero();
+        snap.valid_subp_mask = 3;
+        snap.per_fbpa_sbe[0] = sbe;
+        test_locks::TRYLOCK_BUSY.set(busy);
+        if !busy {
+            test_after_next_node_unlock(|| AT_UNLOCK.set(Some(count())));
+        }
+        update_ecc_for_gpu(GPU.get(), &snap);
+        assert_eq!(AT_UNLOCK.take(), (!busy).then(count), "stored before the unlock");
+        count()
+    };
+    GPU.set(add_test_gpu(node.node, 1, 0x1db5, 0x1400_00a1));
+    // Start value, one error, one error during a skipped poll, and the next poll with both.
+    assert_eq!([poll(5, false), poll(6, false), poll(7, true), poll(7, false)], [0, 1, 1, 2]);
+
+    // Lock busy at the first poll: the start value is taken at the next one, so the error in between is not counted.
+    GPU.set(add_test_gpu(node.node, 2, 0x1db5, 0x1400_00a1));
+    assert_eq!([poll(5, true), poll(6, false), poll(7, false)], [0, 0, 1]);
 }
 
 /// Per-GPU monotonic instability counters incremented on genuine memory-subsystem instability

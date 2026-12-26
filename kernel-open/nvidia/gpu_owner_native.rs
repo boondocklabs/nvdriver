@@ -1031,6 +1031,7 @@ pub(crate) extern "C" fn nv_rs_hbm_clock_outcome_log(outcome: u32, requested_ndi
         7 => unsafe { bindings::_printk(c"\x014nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=%u ignored, an earlier survey or lock failure disabled HBM2 clock changes until the next bring-up\n".as_ptr().cast(), requested_ndiv); },
         8 => unsafe { bindings::_printk(c"\x013nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=%u did not lock or read back and was rolled back, but the survey after the rollback failed (%s); live HBM2 clock unknown, further changes ignored until the next bring-up\n".as_ptr().cast(), requested_ndiv, fault.as_ptr()); },
         9 => unsafe { bindings::_printk(c"\x014nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=%u not applied (%s); left at %u.%u MHz\n".as_ptr().cast(), requested_ndiv, fault.as_ptr(), mhz, mhz_tenth); },
+        10 => kernel::pr_warn!("GV100 HBM2 clock: PMU did not confirm precharge time. Ignoring v100_hbm_ndiv={} until the next bring-up\n", requested_ndiv),
         _ => unsafe { bindings::_printk(c"\x014nvidia_rs: GV100 HBM2 clock: unexpected outcome %u (v100_hbm_ndiv=%u)\n".as_ptr().cast(), outcome, requested_ndiv); },
     }
 }
