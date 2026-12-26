@@ -8,8 +8,8 @@ class CompactRetry(unittest.TestCase):
         src = (KERNEL / "nvidia/rmapi_pages.rs").read_text()
         start = src.index("const ALLOC_FLAGS:")
         retry = src[start:src.index("\n}", src.index("fn fresh_pages", start)) + 2]
-        start = src.index("let mut max_order =")
-        loop = src[start:src.index("\n        }\n        Ok(())", start)]
+        start = src.index("    fn allocate(&mut self")
+        loop = src[start:src.index("    fn leak_pages", start)]
         run_rust("""
 mod b {
     #[allow(non_camel_case_types)]
@@ -22,7 +22,11 @@ mod b {
     pub const MAX_PAGE_ORDER:u32=10;
     pub static mut COMPACTIONS:u32=0;
     pub static mut SUCCEED:bool=false;
-    static mut PAGES:[u8;512]=[0;512];
+    static mut PAGES:[u8;2048]=[0;2048];
+    pub static mut BUDGET:usize=2048;
+    pub unsafe fn __free_pages(_: *mut u8, order:u32) {
+        unsafe { BUDGET += 1 << order; }
+    }
     pub unsafe fn alloc_pages_noprof(flags:u32,order:u32)->*mut u8 {
         unsafe {
             assert_eq!(flags & 3,3);
@@ -30,36 +34,63 @@ mod b {
                 COMPACTIONS+=1;
                 if !SUCCEED {return std::ptr::null_mut();}
             } else if order==9 {return std::ptr::null_mut();}
-            &raw mut PAGES[0]
+            if order == 0 { assert_eq!(flags,23); }
+            if BUDGET < 1<<order { return std::ptr::null_mut(); }
+            BUDGET -= 1<<order;
+            &raw mut PAGES[BUDGET]
         }
     }
     pub unsafe fn split_page(_: *mut u8,_:u32){}
 }
 const NO_MEMORY:u32=1;
 """ + retry + """
-struct Allocation { initialized: usize }
+static mut POOL:usize=0;
+fn pooled_pages()->u64 { unsafe { POOL as u64 } }
+struct Allocation { initialized:usize, slots:[*mut u8;2048] }
 impl Allocation {
-    fn push(&mut self, _: *mut u8){self.initialized+=1;}
-    fn fill(&mut self,count:usize)->Result<(),u32>{
-""" + loop + """
-        Ok(())
+    fn pages(&mut self)->*mut *mut u8 { self.slots.as_mut_ptr() }
+    fn push(&mut self, page:*mut u8){self.slots[self.initialized]=page;self.initialized+=1;}
+    fn scrub_range(&self, start:usize,end:usize){assert!(start<=end && end<=self.initialized);}
+    fn take_tail(&mut self,count:usize)->(usize,usize) {
+        let start=self.initialized;
+        unsafe {
+            while count-self.initialized>=256 && POOL>=256 {
+                for i in 0..256 {self.push((POOL+i) as *mut u8);}
+                POOL-=256;
+            }
+        }
+        (self.initialized-start,0)
     }
+""" + loop + """
 }
+fn new()->Allocation {Allocation{initialized:0,slots:[std::ptr::null_mut();2048]}}
 fn main() {
     for order in [0,4,8,9] {
         let mut attempts=Vec::new();
         fresh_pages(order,|f|{attempts.push(f);Some(1)}).unwrap();
-        assert_eq!(attempts, [if order==0 {3} else {15}]);
+        assert_eq!(attempts, [if order==0 {23} else {15}]);
         attempts.clear();
         assert!(fresh_pages::<()>(order,|f|{attempts.push(f);None}).is_none());
         if order==9 {assert_eq!(attempts,[15,23]);} else {assert_eq!(attempts.len(),1);}
     }
     for succeed in [true,false] {
-        unsafe {b::COMPACTIONS=0; b::SUCCEED=succeed;}
-        let mut alloc=Allocation{initialized:12};
-        alloc.fill(12+3*512+1).unwrap();
-        assert_eq!(alloc.initialized,1549);
+        unsafe {b::COMPACTIONS=0; b::SUCCEED=succeed;b::BUDGET=2048;}
+        let mut alloc=new();
+        alloc.allocate(1537,false,true).unwrap();
+        assert_eq!(alloc.initialized,1537);
         assert_eq!(unsafe {b::COMPACTIONS},if succeed {3} else {1});
+    }
+    for (budget,pool,expected) in [(512,512,Ok((512,0))),(520,512,Ok((512,0))),
+            (528,512,Ok((0,0))),(512,0,Err(NO_MEMORY)),(16,512,Ok((512,0)))] {
+        unsafe {b::BUDGET=budget;b::SUCCEED=true;POOL=pool;}
+        let mut a=new();
+        assert_eq!(a.allocate(528,false,true),expected);
+        if expected.is_ok(){
+            assert_eq!(a.initialized,528);
+            let mut owned=a.slots[..528].to_vec();
+            owned.sort();owned.dedup();assert_eq!(owned.len(),528);
+            assert_eq!(unsafe { b::BUDGET+POOL },budget+pool-528);
+        }
     }
 }
 """)

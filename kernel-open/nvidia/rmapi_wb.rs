@@ -81,8 +81,8 @@ impl Pool {
             0
         }
     }
-    fn take(&mut self, limit: usize) -> Option<(KBox<Chunk>, usize)> {
-        for order in (policy::MIN..=policy::MAX).rev() {
+    fn take(&mut self, limit: usize, min_order: usize) -> Option<(KBox<Chunk>, usize)> {
+        for order in (min_order..=policy::MAX).rev() {
             let count = 1usize << order;
             let slot = &mut self.heads[order];
             if count <= limit && !slot.is_null() {
@@ -184,9 +184,18 @@ pub(crate) unsafe fn retain(input: &mut [*mut b::page]) -> usize {
 /// Transfer ownership into an unpublished allocation. The caller must scrub
 /// the full returned prefix before making the allocation visible.
 pub(super) unsafe fn pop(out: *mut *mut b::page, limit: usize) -> usize {
+    unsafe { pop_from(out, limit, policy::MIN) }
+}
+
+/// Only take complete 2 MiB runs before attempting fresh order-9 allocations.
+pub(super) unsafe fn pop_large(out: *mut *mut b::page, limit: usize) -> usize {
+    unsafe { pop_from(out, limit, policy::MAX) }
+}
+
+unsafe fn pop_from(out: *mut *mut b::page, limit: usize, min_order: usize) -> usize {
     let mut used = 0;
-    while limit - used >= 1 << policy::MIN && pages() != 0 {
-        let Some((item, count)) = locked(PoolLock::lock(), |pool| pool.take(limit - used)) else {
+    while limit - used >= 1 << min_order && pages() != 0 {
+        let Some((item, count)) = locked(PoolLock::lock(), |pool| pool.take(limit - used, min_order)) else {
             break;
         };
         for j in 0..count {
@@ -208,7 +217,7 @@ pub(super) fn trim(target: u64) {
     while pages() > target {
         let Some((item, count)) = locked(PoolLock::lock(), |pool| {
             if pages() > target {
-                pool.take(usize::MAX)
+                pool.take(usize::MAX, policy::MIN)
             } else {
                 None
             }
@@ -260,7 +269,7 @@ unsafe extern "C" fn scan(_: *mut b::shrinker, sc: *mut b::shrink_control) -> us
                 freed
             };
         }
-        let Some((item, n)) = locked(PoolLock, |pool| pool.take(usize::MAX)) else {
+        let Some((item, n)) = locked(PoolLock, |pool| pool.take(usize::MAX, policy::MIN)) else {
             break;
         };
         release(item, n);

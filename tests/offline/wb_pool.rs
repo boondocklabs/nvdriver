@@ -202,7 +202,7 @@ mod pages {
                 }
             );
             assert_eq!(wb::pop(input.as_mut_ptr(), 511), 0);
-            assert_eq!(wb::pop(input.as_mut_ptr(), 512), 512);
+            assert_eq!(wb::pop_large(input.as_mut_ptr(), 512), 512);
             assert_eq!(input[..512], original[512..]);
             let s = REGISTERED;
             let scan = (*s).scan_objects.unwrap();

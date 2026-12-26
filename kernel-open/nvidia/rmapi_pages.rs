@@ -22,7 +22,7 @@ const ALLOC_FLAGS: b::gfp_t = b::GFP_KERNEL_ACCOUNT | b::__GFP_ZERO;
 // the caller lowers max_order for the rest of this allocation.
 fn fresh_pages<T>(order: u32, mut alloc: impl FnMut(b::gfp_t) -> Option<T>) -> Option<T> {
     if order == 0 {
-        return alloc(ALLOC_FLAGS);
+        return alloc(ALLOC_FLAGS | b::__GFP_NOWARN | (1 << b::___GFP_RETRY_MAYFAIL_BIT));
     }
     let flags = ALLOC_FLAGS | b::__GFP_NOWARN;
     let quick = alloc(flags | (1 << b::___GFP_NORETRY_BIT));
@@ -219,7 +219,7 @@ impl Reservation {
         let high = cached.map_or(0, |a| a.take_cached(count as usize, &lock));
         for attempt in 0..2 {
             let pool = pooled_pages();
-            // All reusable pages have been detached. Charge the full allocation
+            // Only complete order-9 chunks have been detached. Charge the allocation
             // against the remaining pool, including any too-large chunks.
             if unsafe { nv_rs_alloc_reg_reserve(count, pinned, false, pool, total, scoped) } {
                 return Ok((Self { count, pinned }, high));
@@ -273,11 +273,18 @@ impl NewAllocation {
         self.initialized = self.initialized.wrapping_add(1);
     }
 
-    // The allocation ledger serializes removal and reservation. No pages
-    // remain claimed in either pool while fresh allocation can sleep.
+    // Smaller runs stay reclaimable while the buddy allocator tries compaction.
     fn take_cached(&mut self, count: usize, _lock: &AllocLock) -> usize {
         #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
-        { self.initialized = unsafe { wb::pop(self.pages(), count) }; }
+        { self.initialized = unsafe { wb::pop_large(self.pages(), count) }; }
+        self.initialized
+    }
+
+    fn take_tail(&mut self, count: usize) -> (usize, usize) {
+        let _lock = AllocLock::lock();
+        let start = self.initialized;
+        #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+        { self.initialized += unsafe { wb::pop(self.pages().add(start), count - start) }; }
         let high = self.initialized;
         while self.initialized < count {
             let limit = (count - self.initialized).min(32) as u32;
@@ -287,11 +294,11 @@ impl NewAllocation {
             self.initialized += pooled as usize;
             if pooled != limit { break; }
         }
-        high
+        (high - start, self.initialized - high)
     }
 
-    fn scrub_cached(&self) {
-        for index in 0..self.initialized {
+    fn scrub_range(&self, start: usize, end: usize) {
+        for index in start..end {
             // SAFETY: each page is exclusively owned and restored to WB.
             unsafe {
                 let page = self.pages().add(index).read();
@@ -300,7 +307,7 @@ impl NewAllocation {
         }
     }
 
-    fn allocate(&mut self, count: usize, contiguous: bool) -> Result<(), u32> {
+    fn allocate(&mut self, count: usize, contiguous: bool, pool: bool) -> Result<(usize, usize), u32> {
         if contiguous {
             let order = usize::BITS - count.wrapping_sub(1).leading_zeros();
             if order > b::MAX_PAGE_ORDER {
@@ -319,33 +326,62 @@ impl NewAllocation {
                     b::__free_pages(head.add(index), 0);
                 }
             }
-        } else {
-            let mut max_order = b::MAX_PAGE_ORDER.min(9);
-            while self.initialized < count {
-                let remaining = count - self.initialized;
-                let mut order = (usize::BITS - 1 - remaining.leading_zeros()).min(max_order);
-                loop {
-                    if order < 4 { order = 0; }
-                    if let Some(head) = fresh_pages(order, |flags| {
-                        // SAFETY: the order is bounded by MAX_PAGE_ORDER and the
-                        // successful allocation is immediately owned by self.
-                        core::ptr::NonNull::new(unsafe { b::alloc_pages_noprof(flags, order) })
-                    }) {
-                        let head = head.as_ptr();
-                        if order != 0 {
-                            unsafe { b::split_page(head, order) };
-                        }
-                        for i in 0..1usize << order {
-                            self.push(unsafe { head.add(i) });
-                        }
-                        break;
-                    }
-                    if order == 0 {
-                        return Err(NO_MEMORY);
-                    }
-                    order -= 1;
-                    max_order = order;
-                }
+            return Ok((0, 0));
+        }
+        let large_cached = self.initialized;
+        while b::MAX_PAGE_ORDER >= 9 && count - self.initialized >= 512 && self.try_run(9) {}
+        let fresh_end = self.initialized;
+        let (high, low) = if pool { self.take_tail(count) } else { (0, 0) };
+        // Every retained page must be cleared before publication. Fresh pages were
+        // zeroed by the buddy allocator and need no second pass.
+        self.scrub_range(0, large_cached);
+        self.scrub_range(fresh_end, self.initialized);
+        if self.fill_tail(count).is_ok() {
+            return Ok((large_cached + high, low));
+        }
+        if !pool || fresh_end == large_cached || pooled_pages() == 0 {
+            return Err(NO_MEMORY);
+        }
+        // Reclaim can skip a contended pool. Exchange just the last fresh
+        // order-9 run, preserving all earlier aligned runs and the owned tail.
+        let hole = fresh_end - 512;
+        unsafe {
+            for i in hole..fresh_end {
+                b::__free_pages(self.pages().add(i).read(), 0);
+            }
+            for i in fresh_end..self.initialized {
+                self.pages().add(i - 512).write(self.pages().add(i).read());
+            }
+        }
+        self.initialized -= 512;
+        let start = self.initialized;
+        let (extra_high, extra_low) = self.take_tail(count);
+        self.scrub_range(start, self.initialized);
+        self.fill_tail(count)?;
+        Ok((large_cached + high + extra_high, low + extra_low))
+    }
+
+    fn try_run(&mut self, order: u32) -> bool {
+        let Some(head) = fresh_pages(order, |flags| {
+            core::ptr::NonNull::new(unsafe { b::alloc_pages_noprof(flags, order) })
+        }) else { return false };
+        let head = head.as_ptr();
+        // SAFETY: every caller bounds the run by the remaining page slots.
+        unsafe {
+            if order != 0 { b::split_page(head, order); }
+            for i in 0..1usize << order { self.push(head.add(i)); }
+        }
+        true
+    }
+
+    fn fill_tail(&mut self, count: usize) -> Result<(), u32> {
+        let mut max_order = b::MAX_PAGE_ORDER.min(8);
+        while self.initialized < count {
+            let order = (usize::BITS - 1 - (count - self.initialized).leading_zeros()).min(max_order);
+            let order = if order < 4 { 0 } else { order };
+            if !self.try_run(order) {
+                if order == 0 { return Err(NO_MEMORY); }
+                max_order = order - 1;
             }
         }
         Ok(())
@@ -391,7 +427,7 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_alloc_pages(
             return Err(NOT_SUPPORTED);
         }
         let contiguous = contiguous && count > 1;
-        let use_pool = cache == 0 && !contiguous;
+        let use_pool = !contiguous && matches!(cache, 0 | 2);
         let total = nv_rs_rmapi_total_max_pages();
         let scoped = nv_rs_rmapi_memory_max_pages();
         {
@@ -402,12 +438,10 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_alloc_pages(
         }
         let pages = usize::try_from(count).map_err(|_| NO_MEMORY)?;
         let mut allocation = NewAllocation::new(pages)?;
-        let (reservation, high) = Reservation::acquire(
+        let (reservation, _) = Reservation::acquire(
             count, false, use_pool.then_some(&mut allocation),
         )?;
-        let reused = allocation.initialized;
-        allocation.scrub_cached();
-        allocation.allocate(pages, contiguous)?;
+        let (high, low) = allocation.allocate(pages, contiguous, use_pool)?;
         let raw = allocation.raw;
         (*raw).count = count;
         (*raw).writable = true;
@@ -448,7 +482,7 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_alloc_pages(
         reservation.registered();
         #[cfg(nv_rs_unified)]
         kernel::pr_debug!("os_alloc_pages count={} cache={} contig={} ho_pooled={} o0_pooled={} fresh={}\n",
-            count, cache, contiguous, high, reused - high, pages - reused);
+            count, cache, contiguous, high, low, pages - high - low);
         (*raw).token = token;
         out.write(token);
         mem::forget(allocation);

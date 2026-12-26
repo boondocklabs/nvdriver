@@ -15,7 +15,7 @@ class HighOrderPool(unittest.TestCase):
     def test_admission_rollback_and_scrub(self):
         source = (KERNEL / "nvidia/rmapi_pages.rs").read_text()
         guard = source[source.index("pub(super) struct Reservation"):source.index("struct NewAllocation")]
-        scrub = source[source.index("    fn scrub_cached"):source.index("    fn allocate(&mut self")]
+        scrub = source[source.index("    fn scrub_range"):source.index("    fn allocate(&mut self")]
         run_rust(r"""
 use std::{ptr,mem};
 use std::sync::atomic::{AtomicBool,AtomicU64,Ordering::*};
@@ -65,11 +65,11 @@ fn main(){
     assert_eq!(RESERVED.load(Relaxed),48);
     let mut data=[0xaa;8192];
     let mut a=NewAllocation{initialized:1,pages:[data.as_mut_ptr(),data[4096..].as_mut_ptr()]};
-    a.scrub_cached();
+    a.scrub_range(0, a.initialized);
     assert!(data[..4096].iter().all(|&v|v==0));
     assert!(data[4096..].iter().all(|&v|v==0xaa));
     a.initialized=2;
-    a.scrub_cached();
+    a.scrub_range(0, a.initialized);
     assert!(data.iter().all(|&v|v==0));
 }
 """)
