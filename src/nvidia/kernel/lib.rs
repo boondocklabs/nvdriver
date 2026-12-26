@@ -16,6 +16,8 @@ mod codegen_audit;
 #[allow(dead_code)]
 mod device_software;
 #[cfg(any(test, nv_rs_unified))]
+mod caller_version;
+#[cfg(any(test, nv_rs_unified))]
 mod entry_gate;
 #[cfg(not(nv_rs_edu_guest))]
 mod devinit_bringup;

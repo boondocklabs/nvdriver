@@ -759,8 +759,19 @@ fn transport(
         // R620 channel allocations can grow beyond the stateless R580 size.
         // Like control requests, they must use the ABI negotiated on this file.
         let owner_resolved = req.command == CONTROL || (req.command == ALLOC && length == 368);
+        // Never acquire mmap_lock under NodeLock.
+        let hint = (req.command == CONTROL && top.len >= 12 && matches!(top.word(8), 0x101 | 0x13e))
+            .then(rmapi_pins::mapped_version);
         let step = if owner_resolved {
             let lock = NodeLock::lock()?;
+            if let Some(version) = hint.filter(|v| !v.bytes().is_empty()) {
+                let node = lock.state().cast::<crate::rmapi_node::Node>().as_mut().ok_or(EINVAL)?;
+                let pid = (*Task::current_raw()).tgid as u32;
+                let rc = crate::rmapi_node::hint_caller_version(node, file_owner, pid, version.bytes());
+                if rc < 0 {
+                    return Err(rc);
+                }
+            }
             let registered = (*context).control;
             if !registered.is_null() {
                 owner = (*(*registered).private_data.cast::<FileContext>()).owner;

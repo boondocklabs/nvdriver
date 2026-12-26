@@ -5764,7 +5764,8 @@ fn uvm_open_fills_the_file_state_before_it_takes_the_node_lock() {
         .unwrap();
     let lock = open.find("RmapiGuard::lock()").unwrap();
     assert!(open.find("prepare_file(slot)").unwrap() < lock);
-    assert!(lock < open.find("latch_file_version(state)").unwrap());
+    assert!(open.find("mapped_version()").unwrap() < lock);
+    assert!(lock < open.find("latch_file_version(state, version.bytes())").unwrap());
 }
 
 /// Issue #412: the kernel file holds more than 4,096 external mappings, and still fits the

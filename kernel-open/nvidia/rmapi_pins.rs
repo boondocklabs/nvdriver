@@ -32,6 +32,48 @@ unsafe extern "C" {
     ) -> bool;
 }
 
+/// Snapshot names before RM locks. The mmap read lock pins each VMA and
+/// file, while the snapshot protects the name against concurrent rename.
+pub(crate) fn mapped_version() -> crate::caller_version::CallerVersion {
+    let mut version = crate::caller_version::CallerVersion::default();
+    // SAFETY: current owns its mm throughout this syscall. Snapshots stay in
+    // place (the name may point inside them) and are released before advancing.
+    unsafe {
+        let mm = (*Task::current_raw()).mm;
+        if mm.is_null() {
+            return version;
+        }
+        let lock = MapReadLock::lock(mm);
+        let mut start = 0;
+        loop {
+            let vma = b::find_vma(lock.0, start);
+            if vma.is_null() {
+                break;
+            }
+            start = (*vma).__bindgen_anon_1.__bindgen_anon_1.vm_end;
+            let file = (*vma).vm_file;
+            if (*vma).__bindgen_anon_2.vm_flags & b::VM_EXEC == 0 || file.is_null() {
+                continue;
+            }
+            let dentry = (*file).__bindgen_anon_1.f_path.dentry;
+            if dentry.is_null() || (*(*file).f_inode).i_mode as u32 & b::S_IFMT != b::S_IFREG {
+                continue;
+            }
+            let mut snapshot = core::mem::MaybeUninit::<b::name_snapshot>::uninit();
+            let ptr = snapshot.as_mut_ptr();
+            b::take_dentry_name_snapshot(ptr, dentry);
+            let name = (*ptr).name;
+            let len = name.__bindgen_anon_1.__bindgen_anon_1.len as usize;
+            let keep = version.observe(core::slice::from_raw_parts(name.name, len));
+            b::release_dentry_name_snapshot(ptr);
+            if !keep {
+                break;
+            }
+        }
+    }
+    version
+}
+
 struct MapReadLock(*mut b::mm_struct);
 
 impl MapReadLock {

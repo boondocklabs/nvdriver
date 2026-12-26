@@ -7227,24 +7227,26 @@ pub unsafe extern "C" fn nv_rs_uvm_file_init(file: *mut UvmFile) -> i32 {
         return EINVAL;
     }
     let state = prepare_file(unsafe { &mut *file.cast::<mem::MaybeUninit<UvmFile>>() });
-    unsafe { latch_file_version(state) };
+    unsafe { latch_file_version(state, &[]) };
     0
 }
 
 /// # Safety
 /// The caller holds the RM node lock for the process version lookup.
-pub(crate) unsafe fn latch_file_version(file: &mut UvmFile) {
+pub(crate) unsafe fn latch_file_version(file: &mut UvmFile, version: &[u8]) {
     unsafe {
-        #[cfg(not(nv_rs_edu_guest))]
+        #[cfg(nv_rs_unified)]
+        let pid = (*kernel::task::Task::current_raw()).tgid as u32;
+        #[cfg(all(not(nv_rs_unified), not(nv_rs_edu_guest)))]
         let pid = {
             unsafe extern "C" {
                 fn nv_rs_os_tgid() -> u32;
             }
             nv_rs_os_tgid()
         };
-        #[cfg(nv_rs_edu_guest)]
+        #[cfg(all(not(nv_rs_unified), nv_rs_edu_guest))]
         let pid = 0u32;
-        let negotiated_major = crate::rmapi_node::negotiated_major_for_pid(pid);
+        let negotiated_major = crate::rmapi_node::negotiated_major_for_pid(pid, version);
         // R595+ (595.112.07) and R615+ both use the shortened UVM_FREE (16 B)
         // and UVM_UNREGISTER_CHANNEL (12 B) layouts.
         if negotiated_major.is_some_and(|m| m >= 590) {

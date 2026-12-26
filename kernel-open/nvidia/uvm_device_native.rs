@@ -290,10 +290,16 @@ unsafe extern "C" fn open(_: *mut bindings::inode, file: *mut bindings::file) ->
     unsafe { bindings::__init_rwsem(handle.prot.get(), c"uvm_vma_prot".as_ptr().cast(), static_lock_class!().as_ptr()) };
     let slot = unsafe { &mut *handle.state.0.cast::<MaybeUninit<UvmFile>>() };
     let state = prepare_file(slot);
+    let version = crate::rmapi_ioctl_native::rmapi_pins::mapped_version();
     {
         let _rmapi = RmapiGuard::lock();
         // SAFETY: The RM guard protects the version lookup until it is latched.
-        unsafe { latch_file_version(state) };
+        unsafe { latch_file_version(state, version.bytes()) };
+    }
+    if unsafe { nv_rs_runtime_engines() } {
+        let release = core::str::from_utf8(version.bytes()).unwrap_or_default();
+        kernel::pr_info!("UVM open caller_libcuda={} open_module={}\n",
+            if release.is_empty() { "-" } else { release }, u8::from(state.open_module()));
     }
     // SAFETY: VFS supplies the newly opened file with exclusive initialization.
     unsafe {

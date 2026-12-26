@@ -11705,6 +11705,7 @@ mod build_versions {
     use nv_rs_core::rmapi::build_versions::BuildVersions;
 
     unsafe extern "C" {
+        #[cfg(not(all(test, feature = "host")))]
         fn nv_rs_rmapi_current_tgid(retain: bool) -> *mut c_void;
         fn nv_rs_rmapi_tgid_alive(tgid: *mut c_void) -> bool;
         #[cfg(nv_rs_unified)]
@@ -11712,6 +11713,12 @@ mod build_versions {
         #[cfg(not(nv_rs_unified))]
         #[link_name = "nv_rs_rmapi_put_tgid"]
         fn standalone_put_tgid(tgid: *mut c_void);
+    }
+
+    // No Linux task exists in the host harness.
+    #[cfg(all(test, feature = "host", not(nv_rs_unified)))]
+    pub(super) fn nv_rs_rmapi_current_tgid(_retain: bool) -> *mut c_void {
+        ptr::null_mut()
     }
 
     #[derive(PartialEq, Eq)]
@@ -11784,7 +11791,7 @@ fn current_build_major() -> Option<u32> {
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_node_lock()`.
-pub(crate) unsafe fn negotiated_major_for_pid(pid: u32) -> Option<u32> {
+pub(crate) unsafe fn negotiated_major_for_pid(pid: u32, version: &[u8]) -> Option<u32> {
     #[cfg(not(nv_rs_edu_guest))]
     {
         if pid == 0 {
@@ -11795,12 +11802,15 @@ pub(crate) unsafe fn negotiated_major_for_pid(pid: u32) -> Option<u32> {
             if node.is_null() {
                 return None;
             }
-            (&*node).negotiated_major_for_pid(pid, current_build_major())
+            let node = &*node;
+            // Conflicting process records must still suppress both fallbacks.
+            let fallback = node.caller_lib_version_major(version).or_else(current_build_major);
+            node.negotiated_major_for_pid(pid, fallback)
         }
     }
     #[cfg(nv_rs_edu_guest)]
     {
-        let _ = pid;
+        let _ = (pid, version);
         None
     }
 }
@@ -11887,26 +11897,15 @@ pub extern "C" fn nv_rs_rmapi_driver_version_supported() -> bool {
 /// Returns `0` when recorded or safely ignored, or `-ENOMEM` (`-12`) when an
 /// eligible hint cannot be stored.
 ///
-/// # Safety
-/// `node` must be a valid initialized `Node` pointer held under `nv_rs_rmapi_lock`.
-/// `version` must be valid for `len` bytes when `len != 0`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_rmapi_hint_caller_version(
-    node: *mut Node,
+#[cfg(nv_rs_unified)]
+pub(crate) fn hint_caller_version(
+    node: &mut Node,
     file_owner: u64,
     pid: u32,
-    version: *const u8,
-    len: usize,
+    version: &[u8],
 ) -> i32 {
-    unsafe {
-        if !valid(node) || version.is_null() || len == 0 {
-            return 0;
-        }
-        let s = slice::from_raw_parts(version, len.min(63));
-        let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
-        let _ver_guard = VersionLockGuard::acquire();
-        (&mut *node).hint_caller_build_version(file_owner, pid, &s[..end])
-    }
+    let _ver_guard = VersionLockGuard::acquire();
+    node.hint_caller_build_version(file_owner, pid, version)
 }
 
 /// Publishes a driver-version configuration update while holding [`VersionLockGuard`],
@@ -13861,6 +13860,30 @@ mod version_lock_tests {
         assert_eq!(crate::gsp_bringup::gsp_abi(), GspAbiVersion::R620);
         assert!(nv_rs_core::rmapi::client::is_auto_driver_version());
         assert_eq!(get_version_vec(), b"620.85.02");
+    }
+
+    #[test]
+    fn uvm_open_reads_the_callers_610_libcuda_when_no_negotiation_arrived() {
+        // A 610.43.03 libcuda can open /dev/nvidia-uvm before its 0x101 probe (or without one):
+        // with driver_version=auto and strict off, the UVM file open must take 610 from the
+        // caller's mapped libcuda.so.<ver> instead of the booted fallback.
+        let _guard = VersionTestGuard::enter();
+        let _node = test_rmapi_node();
+        set_version_bytes(b"auto");
+        assert!(nv_rs_core::rmapi::client::is_auto_driver_version());
+        assert!(!nv_rs_core::rmapi::client::global_version_store().is_strict_check());
+        let ver = b"610.43.03";
+        let other = b"595.44.02";
+        unsafe {
+            nv_rs_rmapi_node_lock();
+            let caller = negotiated_major_for_pid(4242, ver);
+            let unsupported = negotiated_major_for_pid(4242, other);
+            let fallback = negotiated_major_for_pid(4242, &[]);
+            nv_rs_rmapi_node_unlock();
+            assert_eq!(caller, Some(610));
+            assert_eq!(unsupported, fallback);
+            assert_ne!(fallback, Some(610));
+        }
     }
 
     #[test]
