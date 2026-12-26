@@ -1,25 +1,15 @@
-//! Class descriptor list of a GP100: (external class, engine descriptor).
+//! GP100 class descriptors: (class, engine descriptor).
 //!
-//! The order of the classes is the one NVIDIA's 580.178.04 answers to
-//! `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` (0x00800292) on both Tesla P100 PCIe cards
-//! (control recording of 2026-12-05, 97 classes, display fused off). The engine descriptor
-//! of each class is the one the GV100 list (`class_db_gv100`) gives the same class or its
-//! Volta counterpart (`0xc0e0`/`0xa0e0` take `0xc3e0`'s, `0xc0e1`/`0xa0e1` take `0xc3e1`'s,
-//! `0xc1b0` takes `0xc3b0`'s NVDEC, `0xc1b7` takes `0xc3b7`'s three NVENCs, the four arch
-//! classes take what `map_class_for_arch` mapped them from).
+//! Classes and order: the reply of the stock 580.178.04 driver to `0x00800292` on two Tesla P100 PCIe
+//! boards (`tests/oracles/gp100-class-list.txt`), which have no display engine.
+//! Engine descriptors: those of the same class in `class_db_gp104` and `class_db_gv100`. `0xc1b0` and
+//! `0xc1b7` take those of the other chips' decoder and three encoders, `0xc0e0` that of `0xa0e0`.
 //!
-//! Compared with the GV100 list mapped to Pascal, NVIDIA's GP100 list has no `0xc365`
-//! (access-counter buffer, Volta+), `0xb6b9` (SEC2), `0xa083`, `0xc3b0`/`0xc3b7` (Volta
-//! NVDEC/NVENC) and `0xc3e0`/`0xc3e1`; it has `0xa0e0`/`0xa0e1`/`0xc0e0`/`0xc0e1` before
-//! `0xc076`, `0xc1b0`/`0xc1b7` (Pascal NVDEC/NVENC), and the graphics, channel, compute and
-//! copy classes before `0xc572` and `0xde`.
-//!
-//! Not recorded: the display classes of a GP100 with display (Quadro GP100). Their records
-//! (engine `ENGINE_KERNEL_DISPLAY`, removed by the sweep on a P100) keep the GV100 classes and
-//! places, as before this table existed.
+//! Not from a recording: the display classes (engine `0x55952e00`). They are the GV100 ones that this
+//! driver listed for a GP100 before it had this table; a P100 loses them in the engine sweep.
 
 #[rustfmt::skip]
-pub static DESCRIPTORS: [(u32, u32); 116] = [
+pub(super) static DESCRIPTORS: &[(u32, u32)] = &[
     (0xf, 0x7ef3cb00),
     (0x906f, 0x7ef3cb00),
     (0x90cc, 0x7ef3cb00),

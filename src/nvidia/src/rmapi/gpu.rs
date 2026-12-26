@@ -2708,6 +2708,8 @@ pub struct GpuFacts {
     pub swept: bool,
     /// The copy-engine topology (`providers::kernel_ce`).
     pub ce: CeState,
+    /// Register mask used to construct the published copy engine map.
+    pub ce_words: u32,
     /// GP104 copy engines discovered from the live P4 FIFO table.
     pub gp104_topology: Option<kernel_ce::Gp104Topology>,
     /// The framebuffer range the physical memory allocator manages, once the memory
@@ -3136,6 +3138,7 @@ impl GpuFacts {
             display_fuse: None,
             swept: false,
             ce: CeState::NotLoaded,
+            ce_words: 0,
             gp104_topology: None,
             video: None,
             vram_total_bytes: 0,
@@ -3546,6 +3549,11 @@ impl GpuFacts {
         } else {
             fallback.default_mw
         };
+    }
+    /// Publishes the copy-engine map that `words` gave.
+    pub fn publish_ce(&mut self, mapping: CeMapping, words: &[u32; kernel_ce::REGISTERS.len()]) {
+        self.ce_words = CeMapping::words_read(self.arch(), words);
+        self.ce = CeState::Loaded(mapping);
     }
     /// Any pre-GSP GPU (Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100, Xavier GV11B).
     pub fn is_pre_gsp(&self) -> bool {
@@ -15003,6 +15011,33 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 status::OK
             }
+            // 0x20803050 `_nv057753rm`: the error counters of the links. 580 layout only.
+            ctrl_ext3::CMD_NVLINK_3050
+                if entry.kind == Kind::Subdevice
+                    && gpu.is_gv100()
+                    && params.len() == crate::rmapi::providers::nvlink::COUNTERS_PARAMS =>
+            {
+                let links = gpu.nvlink_links;
+                crate::rmapi::providers::nvlink::counters_gv100(
+                    |link| links.get(link).is_some_and(|l| l.active),
+                    |register| self.engine.read_bar0(entry.gpu_id, register),
+                    params,
+                )
+            }
+            // 0x20803051 `_nv057508rm`: clears the error counters of the links. 580 layout only.
+            ctrl_ext3::CMD_NVLINK_3051
+                if entry.kind == Kind::Subdevice
+                    && gpu.is_gv100()
+                    && params.len() == crate::rmapi::providers::nvlink::CLEAR_PARAMS =>
+            {
+                let links = gpu.nvlink_links;
+                crate::rmapi::providers::nvlink::clear_counters_gv100(
+                    self.engine,
+                    entry.gpu_id,
+                    |link| links[link].active,
+                    params,
+                )
+            }
             // 0x20803001 `_nv057428rm` -> Subdevice+0x1d0 (`_nv057429rm` on PF_MONOLITHIC,
             // `_nv006046rm`) -> `_nv047202rm` [A]: no KernelNvlink child, no link masks.
             // VF gets `_nv057430rm` instead (not modelled here: prior path).
@@ -15307,6 +15342,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // 0x20800406 `_nv058659rm` [A]: NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO
             // (264 bytes). `source` at +0 (u8), `count` at +1 (u8 <= 16), pairs `(cpu, gpu)` at
             // +0x08 + 16*i and +0x10 + 16*i.
+            CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO if gpu.is_pre_gsp() => {
+                crate::rmapi::providers::tmr::time_correlation(
+                    &mut *self.engine,
+                    entry.gpu_id,
+                    params,
+                )
+            }
             CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO => {
                 if params.len() < 264 {
                     return status::INVALID_PARAM_STRUCT;

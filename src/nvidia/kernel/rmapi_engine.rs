@@ -14085,6 +14085,20 @@ impl nv_rs_core::rmapi::gpu::EvictionEngine for LiveEnginePool {
 }
 
 impl Engine for LiveEnginePool {
+    #[cfg(nv_rs_unified)]
+    fn cpu_clock(&mut self, clock: u8) -> Option<u64> {
+        crate::gsp_native::cpu_clock(clock)
+    }
+
+    fn read_bar0(&mut self, gpu: u32, register: u32) -> Result<u32, NvStatus> {
+        let engine = self.by_gpu_mut(gpu).ok_or(status::NOT_SUPPORTED)?;
+        pci_read32_checked(engine.pci, u64::from(register))
+    }
+
+    fn write_bar0(&mut self, gpu: u32, register: u32, value: u32) -> Result<(), NvStatus> {
+        let engine = self.by_gpu_mut(gpu).ok_or(status::NOT_SUPPORTED)?;
+        pci_write32_checked(engine.pci, u64::from(register), value)
+    }
     #[cfg(not(nv_rs_edu_guest))]
     fn eviction_engine(
         &mut self,

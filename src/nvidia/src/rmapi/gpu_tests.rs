@@ -31221,3 +31221,376 @@ fn gv100_nvlink_caps_do_not_invent_links_without_discovery() {
     assert_eq!(sub.control(CMD_NVLINK_CAPS, &mut caps), status::OK.0);
     assert!(caps.iter().all(|&byte| byte == 0));
 }
+
+/// Samples, order of the clock reads and statuses of stock 580.178.04 `_nv058659rm`, executed
+/// offline for GM107 with the same clock values.
+#[test]
+fn time_correlation_pairs_the_cpu_and_gpu_time_like_stock() {
+    use super::channel_tests::RecordingEngine;
+    use crate::gpu::stage::GPU_IS_LOST;
+
+    const KEPT: u64 = 0xa5a5_a5a5_a5a5_a5a5;
+    let ask = |sub: &mut Gp100Subdevice, engine: &mut RecordingEngine, clock: u8, count: u8| {
+        let mut params = [0xa5u8; 264];
+        (params[0], params[1]) = (clock, count);
+        let call = Call {
+            caller: sub.who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let handles = [sub.client, sub.subdevice];
+        let cmd = CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO;
+        let result = capability_control(
+            &mut sub.node,
+            engine,
+            &call,
+            handles,
+            cmd,
+            &mut params,
+            &mut [],
+        );
+        assert_eq!(
+            params[..8],
+            [clock, count, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5]
+        );
+        let mut pairs: Vec<_> = params[8..]
+            .chunks(16)
+            .map(|pair| (crate::le::idx::u64(pair, 0), crate::le::idx::u64(pair, 8)))
+            .collect();
+        while pairs.last() == Some(&(KEPT, KEPT)) {
+            pairs.pop();
+        }
+        (result, pairs)
+    };
+    // CPU time, then three times the GPU time and the CPU time after this gap.
+    let reads = |clock: u8, start: u64, gaps: [u64; 3]| {
+        let mut cpu = start;
+        let mut reads = std::vec![(clock, cpu)];
+        for (gap, gpu) in gaps.into_iter().zip([G1, G2, G3]) {
+            cpu += gap;
+            reads.extend([(0, gpu), (clock, cpu)]);
+        }
+        reads
+    };
+    const G1: u64 = 0x1234_5678_0000_1000;
+    const G2: u64 = 0x1234_5678_0000_2000;
+    const G3: u64 = 0x1234_5678_0000_3000;
+    const NS: u64 = 5_000_000_001;
+    const TSC: u64 = 0x0123_4567_89ab;
+    let wall = [
+        (1, 1_766_580_000_123_456),
+        (0, G1),
+        (1, 1_766_580_000_123_999),
+        (0, G2),
+    ];
+    let two = [reads(2, 100, [9, 4, 7]), reads(2, 1000, [3, 4, 7])].concat();
+    let cases = [
+        (
+            1,
+            2,
+            wall.to_vec(),
+            std::vec![(0x6_46b1_f55f_ea40, G1), (0x6_46b1_f55f_ec5f, G2)],
+        ),
+        (
+            3,
+            1,
+            reads(3, NS, [900, 401, 700]),
+            std::vec![(0x1_2a05_f64d, G2)],
+        ),
+        (
+            3,
+            1,
+            reads(3, NS, [300, 401, 700]),
+            std::vec![(0x1_2a05_f297, G1)],
+        ),
+        (
+            3,
+            1,
+            reads(3, NS, [900, 700, 401]),
+            std::vec![(0x1_2a05_f909, G3)],
+        ),
+        (
+            3,
+            1,
+            reads(3, NS, [500, 500, 500]),
+            std::vec![(0x1_2a05_f2fb, G1)],
+        ),
+        (
+            3,
+            1,
+            reads(3, NS, [900, 500, 500]),
+            std::vec![(0x1_2a05_f67f, G2)],
+        ),
+        (
+            2,
+            1,
+            reads(2, TSC, [900, 401, 700]),
+            std::vec![(0x123_4567_8df7, G2)],
+        ),
+        // Clock 3 fills one sample, whatever the number is.
+        (3, 0, reads(3, 100, [9, 4, 7]), std::vec![(0x6f, G2)]),
+        (3, 5, reads(3, 100, [9, 4, 7]), std::vec![(0x6f, G2)]),
+        (2, 2, two, std::vec![(0x6f, G2), (0x3e9, G1)]),
+        (1, 0, std::vec![], std::vec![]),
+        (2, 0, std::vec![], std::vec![]),
+    ];
+    for (boot0, pci) in [
+        (0x1170_00a2, 0x1380_10de),
+        (0x1320_00a1, 0x1b38_10de),
+        (0x1400_00a1, 0x1db4_10de),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let mut engine = RecordingEngine::default();
+        for (clock, count, clocks, pairs) in &cases {
+            engine.clocks = clocks.iter().copied().collect();
+            let got = ask(&mut sub, &mut engine, *clock, *count);
+            assert_eq!(got, (0, pairs.clone()), "{boot0:#x} {clock} {count}");
+            assert!(engine.clocks.is_empty());
+        }
+        for (clock, count, result) in [
+            (1, 17, 0x1f),
+            (3, 255, 0x1f),
+            (0x20, 1, 0x1f),
+            (0xf3, 1, 0x1f),
+            (0x13, 17, 0x1f),
+            (0, 1, 0x56),
+            (4, 1, 0x56),
+            (15, 1, 0x56),
+            (0x10, 1, 0x56),
+            (0x13, 1, 0x56),
+        ] {
+            let got = ask(&mut sub, &mut engine, clock, count);
+            assert_eq!(got, (result, std::vec![]), "{clock:#x} {count}");
+        }
+        // No such CPU clock. Then no engine, no clean GPU time and a lost GPU (SD-71).
+        let zero = (0, std::vec![(0, 0)]);
+        assert_eq!(ask(&mut sub, &mut engine, 2, 1), zero);
+        for failure in [status::NOT_SUPPORTED, status::INVALID_STATE, GPU_IS_LOST] {
+            engine.ptimer_error = Some(failure);
+            for clock in 1..=3 {
+                engine.clocks = [(clock, 1)].into();
+                assert_eq!(ask(&mut sub, &mut engine, clock, 1), zero);
+            }
+        }
+    }
+}
+
+/// NVML asks each GPU in turn for five samples of clock 1. `nvmlInit` and `nvmlDeviceGetCount` of
+/// 580.178.04 stop at the first GPU that gives an error, so a lost GPU answers OK with 0 (SD-71).
+#[test]
+fn a_lost_gpu_does_not_stop_the_time_correlation_of_the_next_gpu() {
+    use super::channel_tests::RecordingEngine;
+
+    for lost in 0..2 {
+        let mut node = shared_dir_node(2, false);
+        let who = caller(21, true, 3);
+        let client = root(&mut node, &who);
+        let mut engine = RecordingEngine::default();
+        engine.lost_gpu = Some(0xb300 + 0x100 * lost);
+        for gpu in 0..2 {
+            let mut block = device_block(client);
+            block[0] = gpu as u8;
+            let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+            assert_eq!(st, 0);
+            let (st, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+            assert_eq!(st, 0);
+            let read = |i: u64| (1_766_580_000_000_000 + i, 0x1234_0000 + 0x20 * i);
+            engine.clocks = (0..5)
+                .flat_map(|i| [(1, read(i).0), (0, read(i).1)])
+                .filter(|&(clock, _)| gpu != lost || clock == 1)
+                .collect();
+            let mut params = [0; 264];
+            (params[0], params[1]) = (1, 5);
+            let call = Call {
+                caller: who,
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            };
+            let result = capability_control(
+                &mut node,
+                &mut engine,
+                &call,
+                [client, subdevice],
+                CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO,
+                &mut params,
+                &mut [],
+            );
+            assert_eq!(result, 0, "GPU {gpu}, lost {lost}");
+            assert!(engine.clocks.is_empty());
+            for i in 0..5 {
+                let at = 8 + 16 * i as usize;
+                let pair = (
+                    crate::le::idx::u64(&params, at),
+                    crate::le::idx::u64(&params, at + 8),
+                );
+                assert_eq!(pair, if gpu == lost { (0, 0) } else { read(i) });
+            }
+        }
+    }
+}
+/// `0x20803050` through the control path on GV100, as NVML asks for the replay counter of one link.
+#[test]
+fn nvlink_error_counters_come_from_the_link() {
+    use super::{channel::NoEngine, channel_tests::RecordingEngine};
+    const CMD: u32 = crate::rmapi::ctrl_ext3::CMD_NVLINK_3050;
+    let request = |links: u8| {
+        let mut params = std::vec![0u8; 28_712];
+        (params[8], params[0x10], params[0x1a]) = (1, links, 2);
+        params
+    };
+    let (mut node, call, owner, _, subdevice) = pre_gsp_caps_node(0x1400_00a1, 0x1db5_10de);
+    let facts = node.gpus.facts_mut(v100(0).card.gpu_id).unwrap();
+    facts.nvlink_links[1].active = true;
+    let mut engine = RecordingEngine::default();
+    engine.bar0 = [(0xa1_2288, 7 << 16), (0xa1_a288, 0x4321_f00d)].into();
+    let at = [owner, subdevice];
+    // link 1 is active, link 0 is not
+    for (links, status, count) in [(2, 0, [0x21, 0x43]), (1, 0x56, [0, 0])] {
+        let (mut params, mut expected) = (request(links), request(links));
+        expected[0x300..0x302].copy_from_slice(&count);
+        let rc = capability_control(&mut node, &mut engine, &call, at, CMD, &mut params, &mut []);
+        assert!((rc, params) == (status, expected), "{links}");
+    }
+    let mut params = request(2);
+    let rc = capability_control(
+        &mut node,
+        &mut NoEngine,
+        &call,
+        at,
+        CMD,
+        &mut params,
+        &mut [],
+    );
+    assert!((rc, params) == (0x56, request(2)));
+}
+
+/// `0x20803051` through the control path on GV100: the register writes of stock 580.178.04, run offline with the same
+/// register values.
+#[test]
+fn nvlink_error_counters_are_cleared_as_in_stock() {
+    use super::{channel::NoEngine, channel_tests::RecordingEngine};
+    const CMD: u32 = crate::rmapi::ctrl_ext3::CMD_NVLINK_3051;
+    /// The counters that NVML clears.
+    const NVML: u64 = 0x13_ff00;
+    let (mut node, mut call, owner, _, subdevice) = pre_gsp_caps_node(0x1400_00a1, 0x1db5_10de);
+    let facts = node.gpus.facts_mut(v100(0).card.gpu_id).unwrap();
+    for link in [1, 2, 3, 5] {
+        facts.nvlink_links[link].active = true;
+    }
+    let mut clear = |admin, engine: &mut RecordingEngine, links: (u8, u64), mask: (u64, u8)| {
+        call.caller.admin = admin;
+        let mut params = [0u8; 40];
+        (params[0], params[8], params[0x20]) = (links.0, 1, mask.1);
+        params[0x10..0x18].copy_from_slice(&links.1.to_le_bytes());
+        params[0x18..0x20].copy_from_slice(&mask.0.to_le_bytes());
+        let sent = params;
+        let at = [owner, subdevice];
+        let rc = capability_control(&mut node, engine, &call, at, CMD, &mut params, &mut []);
+        assert_eq!(params, sent);
+        rc
+    };
+    let registers = |fault: Option<u32>| {
+        let mut engine = RecordingEngine::default();
+        for link in 0..6 {
+            let base = 0xa1_0000 + link * 0x8000;
+            let words = [
+                (0x80, 0x0102_0000 + link),
+                (0x2280, 0x40 + link),
+                (0x3280, 0x5000 + link * 16),
+            ];
+            engine
+                .bar0
+                .extend(words.map(|(r, word)| (base + r, fault.unwrap_or(word))));
+        }
+        engine
+    };
+    let link2 = [
+        (0xa2_3280, 0x5026),
+        (0xa2_3280, 0x5025),
+        (0xa2_2280, 0x142),
+        (0xa2_0080, 0x0102_0006),
+    ];
+    let link1 = [
+        (0xa1_b280, 0x5016),
+        (0xa1_b280, 0x5015),
+        (0xa1_a280, 0x141),
+        (0xa1_8080, 0x0102_0005),
+    ];
+    let link5 = [
+        (0xa3_b280, 0x5056),
+        (0xa3_b280, 0x5055),
+        (0xa3_a280, 0x145),
+        (0xa3_8080, 0x0102_0005),
+    ];
+    let two = [link1, link5].concat();
+    let both_masks = [(0xa1_a280, 0x141), (0xa2_a280, 0x143)];
+    for (links, mask, status, writes) in [
+        ((0, 4), (NVML, 0), 0, &link2[..]),
+        ((0, 0x22), (NVML, 0), 0, &two),
+        ((2, 8), (1 << 17, 0), 0, &both_masks),
+        ((0, 4), (1 << 8, 0), 0, &link2[..1]),
+        ((0, 4), (1 << 15, 0), 0, &link2[..1]),
+        ((0, 4), (1 << 20, 0), 0, &link2[1..2]),
+        ((0, 4), (1 << 16, 0), 0, &link2[3..]),
+        // nothing to clear: counters or links that GV100 does not have, or none
+        ((0, 4), (0x0c_00f0, 0), 0, &[]),
+        ((0, 0x40), (NVML, 0), 0, &[]),
+        ((0, 0), (NVML, 0), 0, &[]),
+        ((0, 1), (1 << 22, 0), 0, &[]),
+        // refused by stock
+        ((0, 0x7f), (NVML, 0), 0x1f, &[]),
+        ((0, 0x7f), (0, 0), 0x1f, &[]),
+        ((0, 4), (NVML | 1 << 22, 0), 0x1f, &[]),
+        ((0, 4), (NVML, 1), 0x1f, &[]),
+        // SD-154: link 0 is not active, and counters that nvdriver does not clear
+        ((0, 5), (NVML, 0), 0x56, &[]),
+        ((0, 4), (NVML | 2, 0), 0x56, &[]),
+        ((0, 4), (1 << 21, 0), 0x56, &[]),
+    ] {
+        let mut engine = registers(None);
+        let rc = clear(true, &mut engine, links, mask);
+        let writes = writes
+            .iter()
+            .map(|(r, word)| std::format!("bar0 {r:#x} = {word:#x}"));
+        assert_eq!(
+            (rc, engine.log),
+            (status, writes.collect()),
+            "{links:x?} {mask:x?}"
+        );
+    }
+    // a register that cannot be read is not written, only an administrator may clear, and no engine runs
+    for (admin, fault, status) in [
+        (true, Some(0xbadf_1100), 0x56),
+        (true, Some(!0), 0x56),
+        (false, None, 0x1b),
+    ] {
+        let mut engine = registers(fault);
+        assert_eq!(clear(admin, &mut engine, (0, 4), (NVML, 0)), status);
+        assert!(engine.log.is_empty());
+    }
+    // one register of link 2 cannot be read: the ones before it are cleared, it is not written, and nothing after it
+    for (register, before) in [(0xa2_3280, 0), (0xa2_2280, 2), (0xa2_0080, 3)] {
+        for fault in [0xbadf_1100, !0] {
+            let mut engine = registers(None);
+            engine.bar0.insert(register, fault);
+            let rc = clear(true, &mut engine, (0, 0x24), (NVML, 0));
+            let writes = link2[..before].iter();
+            let writes = writes.map(|(r, word)| std::format!("bar0 {r:#x} = {word:#x}"));
+            assert_eq!((rc, engine.log), (0x56, writes.collect()), "{register:#x}");
+        }
+    }
+    call.caller.admin = true;
+    let mut params = [0u8; 40];
+    (params[8], params[0x10], params[0x1a]) = (1, 4, 2);
+    let at = [owner, subdevice];
+    let rc = capability_control(
+        &mut node,
+        &mut NoEngine,
+        &call,
+        at,
+        CMD,
+        &mut params,
+        &mut [],
+    );
+    assert_eq!(rc, 0x56);
+}

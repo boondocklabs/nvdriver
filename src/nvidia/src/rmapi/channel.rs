@@ -324,6 +324,23 @@ pub struct ContextBuffer {
 ///
 /// Unless a method says otherwise a failure status is returned to the client as it is.
 pub trait Engine {
+    /// A clock of the CPU by its `NV2080_TIMER_GPU_CPU_TIME_CPU_CLK_ID_*`: 1 = OS time (us since the
+    /// epoch), 2 = TSC, 3 = monotonic raw time (ns). `None` when there is no such clock.
+    fn cpu_clock(&mut self, _clock: u8) -> Option<u64> {
+        None
+    }
+
+    /// A BAR0 register of `gpu` for a control that answers from it. Defaults to `NOT_SUPPORTED`, the answer when no
+    /// engine is active for `gpu`.
+    fn read_bar0(&mut self, _gpu: u32, _register: u32) -> Result<u32, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+
+    /// Writes a BAR0 register of `gpu` for a control that sets it. Defaults to `NOT_SUPPORTED`, the answer when no
+    /// engine is active for `gpu`.
+    fn write_bar0(&mut self, _gpu: u32, _register: u32, _value: u32) -> Result<(), NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
     fn eviction_engine(&mut self, _gpu: u32) -> Option<&mut dyn super::gpu::EvictionEngine> {
         None
     }

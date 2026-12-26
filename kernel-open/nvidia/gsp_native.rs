@@ -677,7 +677,11 @@ fn ordered_tsc() -> u64 {
 /// Return wall-clock microseconds, ordered TSC cycles, or raw monotonic nanoseconds.
 #[no_mangle]
 pub extern "C" fn nv_rs_os_cpu_clock(which: u32) -> u64 {
-    match which {
+    u8::try_from(which).ok().and_then(cpu_clock).unwrap_or(0)
+}
+
+pub(crate) fn cpu_clock(which: u8) -> Option<u64> {
+    let value = match which {
         1 => {
             (unsafe { bindings::ktime_get_with_offset(bindings::tk_offsets_TK_OFFS_REAL) } as u64)
                 / 1000
@@ -685,8 +689,9 @@ pub extern "C" fn nv_rs_os_cpu_clock(which: u32) -> u64 {
         #[cfg(CONFIG_X86)]
         2 => ordered_tsc(),
         3 => unsafe { bindings::ktime_get_raw() as u64 },
-        _ => 0,
-    }
+        _ => return None,
+    };
+    (value != 0).then_some(value)
 }
 
 // Direct same-crate calls to native Rust modules.

@@ -7128,10 +7128,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             CeMapping::from_registers_for_arch(arch, &words)
         };
-        facts.ce = match mapping {
-            Some(mapping) => CeState::Loaded(mapping),
-            None => CeState::Unknown,
-        };
+        if let Some(mapping) = mapping {
+            facts.publish_ce(mapping, &words);
+        } else {
+            facts.ce = CeState::Unknown;
+            facts.ce_words = 0;
+        }
         // ATTACH_REGISTERS[29] is NV_THERM_I2CS_SENSOR_00 (0x20400): integer °C in bits [8:0].
         // `gpu_attach_register` reads the chip's die sensor there instead when it is modelled
         // (`DieSensor`). No reading is unknown (0), never a stale or low value.

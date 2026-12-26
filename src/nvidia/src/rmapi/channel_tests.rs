@@ -54,6 +54,9 @@ pub(super) struct RecordingEngine {
     pub time: u64,
     /// When set, [`Engine::read_ptimer_checked`] fails with it instead of returning `time`.
     pub ptimer_error: Option<NvStatus>,
+    pub lost_gpu: Option<u32>,
+    pub clocks: std::collections::VecDeque<(u8, u64)>,
+    pub bar0: BTreeMap<u32, u32>,
     pub log: Vec<String>,
     /// Words of each instance block, by (address, offset).
     pub words: BTreeMap<(u64, u32), u32>,
@@ -98,6 +101,9 @@ impl Default for RecordingEngine {
             },
             time: 0x1122_3344_5566_7788,
             ptimer_error: None,
+            lost_gpu: None,
+            clocks: Default::default(),
+            bar0: BTreeMap::new(),
             log: Vec::new(),
             words: BTreeMap::new(),
             buffers: Vec::new(),
@@ -175,12 +181,32 @@ impl Engine for RecordingEngine {
     fn timestamp(&mut self, _: u32) -> [u32; 2] {
         [(self.time >> 32) as u32, self.time as u32]
     }
-    fn read_ptimer_checked(&mut self, _: u32) -> Result<u64, NvStatus> {
+    fn read_bar0(&mut self, _: u32, register: u32) -> Result<u32, NvStatus> {
+        self.bar0
+            .get(&register)
+            .copied()
+            .ok_or(status::NOT_SUPPORTED)
+    }
+    fn write_bar0(&mut self, _: u32, register: u32, value: u32) -> Result<(), NvStatus> {
+        self.log.push(format!("bar0 {register:#x} = {value:#x}"));
+        Ok(())
+    }
+    fn cpu_clock(&mut self, clock: u8) -> Option<u64> {
+        let (next, time) = self.clocks.pop_front()?;
+        assert_eq!(clock, next);
+        Some(time)
+    }
+    fn read_ptimer_checked(&mut self, gpu: u32) -> Result<u64, NvStatus> {
         match self.ptimer_error {
+            _ if self.lost_gpu == Some(gpu) => Err(crate::gpu::stage::GPU_IS_LOST),
             Some(st) => Err(st),
-            None => Ok(self.time),
+            None => Ok(self.clocks.pop_front().map_or(self.time, |(clock, time)| {
+                assert_eq!(clock, 0, "a CPU clock is next");
+                time
+            })),
         }
     }
+
     fn map_default_sysmem(
         &mut self,
         _: u32,
