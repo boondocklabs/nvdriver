@@ -541,9 +541,6 @@ fn core_channel(
             handover.map(|state| (display, state.other_heads_busy)),
         ).ok_or(EIO)?;
     }
-    if !matches!(commit.connector_type, DP | EDP) {
-        kms_set_monitor_power_native(client, commit.display, true);
-    }
     let wb = CORE_WIN_SET_CTRL_BASE.wrapping_add(commit.head.wrapping_mul(0x80));
     let hb = |offset| head_base.wrapping_add(offset);
     let mut stream = Stream {
@@ -789,9 +786,6 @@ fn kms_hw_commit_head_native(
         if display.route.id != 0 && !wait_idle(stream.control, *stream.put) {
             state.detach_pending = true;
             return Err(EBUSY);
-        }
-        if state.display != 0 && !state.dp_link {
-            kms_set_monitor_power_native(display.h_client, state.display, false);
         }
         *state = HeadState { window_off: state.window_off, pending_off: state.pending_off, ..HeadState::default() };
         return Ok(None);

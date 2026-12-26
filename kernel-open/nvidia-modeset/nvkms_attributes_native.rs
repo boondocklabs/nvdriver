@@ -6,6 +6,7 @@ use super::{check, owner_lock, queries, File, Request, State, Status, EINVAL};
 use kernel::transmute::FromBytes;
 
 const DIGITAL_SIGNAL: u32 = 19;
+const DPMS: u32 = 29;
 
 #[repr(C)]
 #[derive(Default)]
@@ -215,6 +216,34 @@ fn connector(file: &File, request: &Request) -> Status {
         Action::ValidValues => nv_rs_nvkms_validate_get_dpy_attribute_valid_values,
     };
     check(unsafe { validate(request.address, request.size, handle, display, dpy) })?;
+    if let (DPMS, Action::Set(value)) = (attr, &action) {
+        // Owner -> file -> KMS. Never publish an attribute for a failed command.
+        {
+            let _owner = owner_lock();
+            file.with_state(|state| {
+                let (device, signal) = queries::connector_digital_signal(state, handle, display, dpy)?;
+                if !(0..=3).contains(value) {
+                    return Err(EINVAL);
+                }
+                super::permissions::check_display_permission(file, device, false)?;
+                if signal == 2 {
+                    // DP requires DPCD D0/D3, not the TMDS power control.
+                    return Err(super::EOPNOTSUPP);
+                }
+                #[cfg(nv_rs_modeset_unified)]
+                {
+                    let output = unsafe { device.display.as_ref() }
+                        .ok_or(-(kernel::bindings::ENODEV as i32))?;
+                    output.set_monitor_power(dpy, *value == 0)?;
+                    Attribute { gpu: device.gpu, target: Target::Connector { dpy, signal }, attr }
+                        .set(*value)
+                }
+                #[cfg(not(nv_rs_modeset_unified))]
+                Err(super::EOPNOTSUPP)
+            })?;
+        }
+        return request.write(24, &0_u32);
+    }
     apply(file, request, action, |state| {
         let (device, signal) = queries::connector_digital_signal(state, handle, display, dpy)?;
         Ok(Attribute {

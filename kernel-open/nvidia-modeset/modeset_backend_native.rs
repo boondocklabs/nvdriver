@@ -390,6 +390,13 @@ impl StandaloneDisplay {
         unsafe { (*self.device).display.gpu_id }
     }
 
+    pub(crate) fn set_monitor_power(&self, dpy: u32, on: bool) -> Result<(), i32> {
+        // The file owns this display throughout the attribute transaction.
+        let device = unsafe { self.device.as_ref() }.ok_or(-(bindings::ENODEV as i32))?;
+        let _guard = Guard::lock(Opaque::cast_into(&raw const KMS_LOCK));
+        super::pushbuffer::kms_set_monitor_power_native(device.display.h_client, dpy, on)
+    }
+
     pub(crate) fn frame_crc(&self, head: u32) -> Result<FrameCrc, i32> {
         let device = unsafe { self.device.as_ref() }.ok_or(EINVAL)?;
         device.frame_crc(head)

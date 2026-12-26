@@ -340,15 +340,18 @@ pub(super) fn nvdisp_fourcc_is_10bpc(format: u32) -> bool {
     matches!(&format.to_le_bytes(), b"AB30" | b"XB30" | b"AB4H" | b"XB4H")
 }
 
-pub(super) fn kms_set_monitor_power_native(client: u32, display: u32, on: bool) {
+// RM can reject ON before the Core update. Only explicit non-DP DPMS
+// requests send this command, never head enable or detach.
+pub(super) fn kms_set_monitor_power_native(client: u32, display: u32, on: bool) -> Result<(), i32> {
     if client == 0 || display == 0 {
-        return;
+        return Err(-(bindings::ENODEV as i32));
     }
-    control(
+    let status = control(
         client,
         MONITOR_POWER,
         &mut [0u32, display, u32::from(on), 0, 0],
     );
+    if status == 0 { Ok(()) } else { Err(-(bindings::EIO as i32)) }
 }
 
 pub(super) fn nvdisp_cursor_size_code(width: u32) -> u32 {

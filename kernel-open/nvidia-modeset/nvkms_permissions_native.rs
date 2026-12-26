@@ -79,19 +79,24 @@ fn require_display_permission(file: &File, handle: u32, allow_flipping: bool) ->
     let _owner = owner_lock();
     file.with_state(|state| {
         let device = state.device(handle).ok_or(EINVAL)?;
-        let id = file.id();
-        let allowed = unsafe {
-            nv_rs_nvkms_ownership_is_owner(device.gpu, id, handle) != 0
-                || nv_rs_nvkms_perm_has(id, device.gpu, MODESET) != 0
-                || nv_rs_nvkms_perm_has(id, device.gpu, SUB_OWNER) != 0
-                || (allow_flipping && nv_rs_nvkms_perm_has(id, device.gpu, FLIPPING) != 0)
-        };
-        if allowed {
-            Ok(())
-        } else {
-            Err(EPERM)
-        }
+        check_display_permission(file, device, allow_flipping)
     })
+}
+
+// Caller holds the ownership and file locks through the hardware operation.
+pub(super) fn check_display_permission(file: &File, device: Device, allow_flipping: bool) -> Status {
+    let id = file.id();
+    let allowed = unsafe {
+        nv_rs_nvkms_ownership_is_owner(device.gpu, id, device.handle) != 0
+            || nv_rs_nvkms_perm_has(id, device.gpu, MODESET) != 0
+            || nv_rs_nvkms_perm_has(id, device.gpu, SUB_OWNER) != 0
+            || (allow_flipping && nv_rs_nvkms_perm_has(id, device.gpu, FLIPPING) != 0)
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(EPERM)
+    }
 }
 
 pub(super) fn grant(file: &File, request: &Request) -> Status {
