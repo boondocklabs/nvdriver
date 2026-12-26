@@ -3074,6 +3074,23 @@ pub(crate) fn pre(
     params: &mut [u8],
     nested: &mut [u8],
 ) -> Option<i32> {
+    pre_for_file(node, engine, owner, owner, control_node, escape, top, params, nested)
+}
+
+/// [`pre`] for an ioctl of the file `file_owner` (the issuing fd, which may be registered to `owner`'s control
+/// file): the R620 reply translations follow that file's own negotiation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pre_for_file(
+    node: &mut Node,
+    engine: &mut dyn Engine,
+    owner: u64,
+    file_owner: u64,
+    control_node: bool,
+    escape: u32,
+    top: &mut [u8],
+    params: &mut [u8],
+    nested: &mut [u8],
+) -> Option<i32> {
     clear_pre_unmapped_dma();
     if escape == 0x29 && top.len() >= 16 {
         // NVOS00: hRoot, hObjectParent, hObjectOld, status
@@ -3573,6 +3590,19 @@ pub(crate) fn pre(
             wr(top, 28, 0);
             return Some(0);
         }
+        // NV2080_CTRL_CMD_GPU_GET_GID_INFO (268 B): 620 CPU-RM's MODE check for a caller served R620 or later
+        c if c == nv_rs_core::rmapi::r620_translate::CMD_GPU_GET_GID_INFO
+            && m.class == 0x2080
+            && !g.gmc() =>
+        {
+            let arch = g.boot_id().arch_family();
+            if let Some(st) =
+                gid_info_r620_on_580(|| node.negotiated_major(file_owner), arch, params)
+            {
+                wr(top, 28, st);
+                return Some(0);
+            }
+        }
         // NV2080_CTRL_CMD_GPU_ACQUIRE_COMPUTE_MODE_RESERVATION (0 bytes):
         // `subdeviceCtrlCmdGpuAcquireComputeModeReservation_IMPL` (`subdevice_ctrl_gpu_kernel.c:2190-2257`).
         0x2080_0145 if m.class == 0x2080 => {
@@ -3734,6 +3764,13 @@ pub(crate) fn pre(
             let st = disp_instmem_update(g, client, object, params);
             wr(top, 28, st);
             return Some(0);
+        }
+        // NV2080_CTRL_CMD_BIF_GET_DATA (268 B): 620 CPU-RM's `paramSize` check for a caller served R620 or later
+        c if c == nv_rs_core::rmapi::r620_translate::CMD_BIF_GET_DATA && m.class == 0x2080 && !g.gmc() => {
+            if let Some(st) = bif_get_data_r620_on_580(|| node.negotiated_major(file_owner), params) {
+                wr(top, 28, st);
+                return Some(0);
+            }
         }
         // Host-side OS_UNIX controls (580.178.04 `subdeviceCtrlCmdOsUnix*` / `deviceCtrlCmdOsUnix*`):
         // never handled by GSP-RM; answer directly on the host matching exact 580.178.04 status rules.
@@ -4277,13 +4314,17 @@ pub(crate) fn pre(
             );
         }
     }
+    // a kept answer gives `numSm`, `numTpc` and the valid entries only; the rest keeps this caller's bytes
     if cmd == 0x2080_121b
         && m.class == 0x2080
         && tail_route_is_default(params, 20)
         && g.gr_sm_order_cached
         && params.len() == g.gr_sm_order_len as usize
+        && nv_rs_core::rmapi::r620_translate::global_sm_order_copy_answer(
+            &g.gr_sm_order_buf[..params.len()],
+            params,
+        )
     {
-        fw::copy(params, &g.gr_sm_order_buf[..params.len()]);
         wr(top, 28, 0);
         return Some(0);
     }
@@ -4292,6 +4333,7 @@ pub(crate) fn pre(
         return Some(0);
     }
     let Some(cache_key_before) = answer_from_cache(&g.rm_ctrl_cache, m.class, cmd, top, params) else {
+        r620_reply_on_580(node, file_owner, owner, g, m.class, cmd, top, params);
         return Some(0);
     };
     if try_get_info_cached(g, m.class, cmd, params) {
@@ -4646,6 +4688,9 @@ pub(crate) fn pre(
         }
     }
     if copied_back {
+        if cmd == nv_rs_core::rmapi::ctrl_ext5::CMD_MC_0808 && m.class == 0x2080 && !g.gmc() {
+            bios_sku_info_r620_on_580(|| node.negotiated_major(file_owner), params);
+        }
         answer_cpu_rm_entries(g, cmd, params);
         g.rm_ctrl_cache
             .note_answer(m.class, cmd, cache_key_before, 0, Some(params));
@@ -4683,7 +4728,79 @@ pub(crate) fn pre(
         }
     }
     wr(top, 28, 0);
+    r620_reply_on_580(node, file_owner, owner, g, m.class, cmd, top, params);
     Some(0)
+}
+
+/// A reply of 580 GSP-RM (cached or fresh, cache entries keep the 580 answer) to a control whose
+/// answer 620 GSP-RM computes differently, rewritten for a caller that negotiated R620 or later.
+/// Only `0x9096_0106` (`r620_translate::zbc_table_size_reply_r620`, stock divergence SD-127); a failed control is
+/// left alone. The version is the issuing file's explicit negotiation (`file_owner` first, then a registered
+/// target `owner`), never the driver's advertised one, so an unnegotiated caller keeps the 580 answer.
+#[allow(clippy::too_many_arguments)]
+fn r620_reply_on_580(
+    node: &Node,
+    file_owner: u64,
+    owner: u64,
+    g: &Ga10xGpu,
+    class: u32,
+    cmd: u32,
+    top: &[u8],
+    params: &mut [u8],
+) {
+    let r620_caller = || node.userspace_from_r620_for(file_owner, owner);
+    rewrite_r620_reply_on_580(r620_caller, g.gmc(), class, cmd, top, params);
+}
+
+/// [`r620_reply_on_580`] with the caller's version asked only for a control it rewrites.
+fn rewrite_r620_reply_on_580(
+    r620_caller: impl FnOnce() -> bool,
+    gmc: bool,
+    class: u32,
+    cmd: u32,
+    top: &[u8],
+    params: &mut [u8],
+) {
+    use nv_rs_core::rmapi::r620_translate as r620;
+    if gmc || class != 0x9096 || cmd != r620::CMD_GET_ZBC_CLEAR_TABLE_SIZE || rd(top, 28) != 0 {
+        return;
+    }
+    if r620_caller() {
+        r620::zbc_table_size_reply_r620(params);
+    }
+}
+
+/// `NV2080_CTRL_CMD_BIOS_GET_SKU_INFO` as 580 GSP-RM answered it, rewritten for a caller whose release
+/// (`userspace_major`: the issuing file's negotiated version, else the driver's, as `0x101` reports) is R620 or later:
+/// stock 620 copies its zeroed static info, so the padding is 0 (`r620_translate::bios_sku_info_reply_r620`). Every
+/// other caller keeps 580 GSP-RM's answer: stock 580 copies 580 GSP-RM's own static info, whose padding is not known
+/// here.
+fn bios_sku_info_r620_on_580(userspace_major: impl FnOnce() -> Option<u32>, params: &mut [u8]) {
+    if userspace_major().is_some_and(|major| major >= 620) {
+        nv_rs_core::rmapi::r620_translate::bios_sku_info_reply_r620(params);
+    }
+}
+
+/// The status `NV2080_CTRL_CMD_GPU_GET_GID_INFO` is answered with on the 580 firmware instead of 580 GSP-RM's
+/// answer: stock 620's MODE check (`r620_translate::gid_info_r620_status`) for a caller whose release
+/// (`userspace_major`: the issuing file's negotiated version, else the driver's, as `0x101` reports) is R620 or later.
+/// `None` for every other caller, which keeps 580's answer (580.178.04 does not read MODE), and for a request whose
+/// 620 answer is 580's; the release is asked only for a request whose answers differ. A UGPU request on a Blackwell or
+/// Rubin GPU keeps 580 GSP-RM's answer (stock divergence SD-248).
+fn gid_info_r620_on_580(
+    userspace_major: impl FnOnce() -> Option<u32>,
+    arch: Option<nv_rs_core::gpu::chip_arch::ArchFamily>,
+    params: &[u8],
+) -> Option<u32> {
+    use nv_rs_core::gpu::chip_arch::ArchFamily;
+    let ugid_hal = matches!(
+        arch,
+        Some(ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin)
+    );
+    let st = nv_rs_core::rmapi::r620_translate::gid_info_r620_status(params, ugid_hal)?;
+    userspace_major()
+        .is_some_and(|major| major >= 620)
+        .then_some(st)
 }
 
 /// Translates R620-sized RM controls accepted by `validate()` into R580 parameter layouts
@@ -4968,6 +5085,18 @@ fn fb_get_info_v1_gsp(
         0,
     );
     Some(0)
+}
+
+/// The status `NV2080_CTRL_CMD_BIF_GET_DATA` is answered with on the 580 firmware instead of 580 GSP-RM's answer: 620
+/// CPU-RM's `paramSize` check (`r620_translate::bif_get_data_r620_status`) for a caller whose release
+/// (`userspace_major`: the issuing file's negotiated version, else the driver's, as `0x101` reports) is R620 or later.
+/// `None` for every other caller and for a request that passes the check, which go to 580 GSP-RM (stock divergence
+/// SD-249). The release is asked only for a request that fails the check.
+fn bif_get_data_r620_on_580(userspace_major: impl FnOnce() -> Option<u32>, params: &[u8]) -> Option<u32> {
+    let st = nv_rs_core::rmapi::r620_translate::bif_get_data_r620_status(params)?;
+    userspace_major()
+        .is_some_and(|major| major >= 620)
+        .then_some(st)
 }
 
 /// Translates v1 `NV0080_CTRL_CMD_GPU_GET_CLASSLIST` (`0x0080_0201`, 16 B + nested `u32[]`)
@@ -21332,6 +21461,215 @@ mod tests {
         let mut engine = nv_rs_core::rmapi::channel::NoEngine;
         let handled = pre(node, &mut engine, owner, true, 0x2a, &mut top, params, nested);
         (handled, rd(&top, 28))
+    }
+
+    /// BIOS_GET_SKU_INFO from 580 GSP-RM: an R620+ caller gets stock 620's zero padding (bytes 18..20, 42..44) and its
+    /// fields untouched; an R580 caller, or one with no release, keeps 580 GSP-RM's answer with its own padding.
+    #[test]
+    fn bios_sku_info_padding_follows_the_caller_release() {
+        let reply = {
+            let mut p = [0xa5u8; 48];
+            for (i, b) in p.iter_mut().enumerate() {
+                if !(18..20).contains(&i) && !(42..44).contains(&i) {
+                    *b = i as u8;
+                }
+            }
+            p
+        };
+        for major in [Some(620), Some(630)] {
+            let mut p = reply;
+            bios_sku_info_r620_on_580(|| major, &mut p);
+            let mut expected = reply;
+            expected[18..20].fill(0);
+            expected[42..44].fill(0);
+            assert_eq!(p, expected, "{major:?}");
+        }
+        for major in [Some(580), Some(615), None] {
+            let mut p = reply;
+            bios_sku_info_r620_on_580(|| major, &mut p);
+            assert_eq!(p, reply, "{major:?}");
+        }
+    }
+
+    /// 580 GSP-RM's `0x9096_0106` answer is rewritten to 620 GSP-RM's only for an R620 caller on the 580 firmware, only
+    /// for a successful reply of the ZBC class, and the caller's version is not looked up for any other control.
+    #[test]
+    fn zbc_table_size_is_rewritten_for_r620_callers_on_580_gsp_rm_only() {
+        const SIZE: u32 = nv_rs_core::rmapi::r620_translate::CMD_GET_ZBC_CLEAR_TABLE_SIZE;
+        // 580 GSP-RM's answer for a table type
+        let reply = |table: u32| {
+            let mut p = [0u8; 12];
+            wr(&mut p, 0, 1);
+            wr(&mut p, 4, if table == 1 { 30 } else { 15 });
+            wr(&mut p, 8, table);
+            p
+        };
+        let ok = [0u8; 32];
+        let mut failed = [0u8; 32];
+        wr(&mut failed, 28, ST_INVALID_ARGUMENT);
+        let run = |r620: bool, gmc: bool, class: u32, cmd: u32, top: &[u8], table: u32| {
+            let mut p = reply(table);
+            rewrite_r620_reply_on_580(|| r620, gmc, class, cmd, top, &mut p);
+            (rd(&p, 0), rd(&p, 4), rd(&p, 8))
+        };
+        // stock 620.85.02 on a GA102: COLOR (1, 30), DEPTH (1, 2), STENCIL (1, 15); an unknown type (0, 0)
+        assert_eq!(run(true, false, 0x9096, SIZE, &ok, 1), (1, 30, 1));
+        assert_eq!(run(true, false, 0x9096, SIZE, &ok, 2), (1, 2, 2));
+        assert_eq!(run(true, false, 0x9096, SIZE, &ok, 3), (1, 15, 3));
+        assert_eq!(run(true, false, 0x9096, SIZE, &ok, 0), (0, 0, 0));
+        assert_eq!(run(true, false, 0x9096, SIZE, &ok, 4), (0, 0, 4));
+        // left as 580 GSP-RM answered: a 580 caller, the 615/620 firmware, a failed reply, another class or control
+        assert_eq!(run(false, false, 0x9096, SIZE, &ok, 2), (1, 15, 2));
+        assert_eq!(run(true, true, 0x9096, SIZE, &ok, 2), (1, 15, 2));
+        assert_eq!(run(true, false, 0x9096, SIZE, &failed, 2), (1, 15, 2));
+        assert_eq!(run(true, false, 0x2080, SIZE, &ok, 2), (1, 15, 2));
+        assert_eq!(run(true, false, 0x9096, 0x9096_0107, &ok, 2), (1, 15, 2));
+        let mut p = reply(2);
+        rewrite_r620_reply_on_580(|| panic!("version looked up"), false, 0x2080, 0x2080_0102, &ok, &mut p);
+    }
+
+    /// `GPU_GET_GID_INFO` on the 580 firmware: a caller served R620 or later gets stock 620's MODE check (620.85.02
+    /// `subdevice_ctrl_gpu_kernel.c:3727-3738`) without a GSP-RM control and with its block untouched; a 580 caller's
+    /// request goes to 580 GSP-RM, which does not read MODE, as before.
+    #[test]
+    fn gid_info_mode_check_follows_the_caller_release_on_580_gsp_rm() {
+        use nv_rs_core::gpu::chip_arch::ArchFamily;
+        let with_flags = |flags: u32| {
+            let mut p = [0u8; 268];
+            wr(&mut p, 4, flags);
+            p
+        };
+        let ga102 = Some(ArchFamily::Ampere);
+        let r620 = || Some(620);
+        // MODE GPU: 620 answers as 580 (GSP-RM's GID); the release is not asked
+        for flags in [0, 2, 4, 0xffff_ffc7] {
+            let p = with_flags(flags);
+            assert_eq!(gid_info_r620_on_580(|| panic!("release asked"), ga102, &p), None);
+        }
+        // MODE UGPU: INVALID_FLAGS for a TYPE other than SHA1, else NOT_SUPPORTED below Blackwell
+        assert_eq!(gid_info_r620_on_580(r620, ga102, &with_flags(0x0c)), Some(0x29));
+        assert_eq!(gid_info_r620_on_580(r620, ga102, &with_flags(0x08)), Some(0x56));
+        assert_eq!(gid_info_r620_on_580(r620, ga102, &with_flags(0x0a)), Some(0x56));
+        assert_eq!(gid_info_r620_on_580(r620, Some(ArchFamily::Turing), &with_flags(0x08)), Some(0x56));
+        assert_eq!(gid_info_r620_on_580(r620, Some(ArchFamily::Blackwell2), &with_flags(0x08)), None);
+        assert_eq!(gid_info_r620_on_580(r620, Some(ArchFamily::Blackwell2), &with_flags(0x0c)), Some(0x29));
+        // any other MODE: INVALID_PARAMETER, the sweep's all-0xa5 block (MODE 4) included
+        for mode in 2..8u32 {
+            assert_eq!(gid_info_r620_on_580(r620, ga102, &with_flags(mode << 3)), Some(0x3b));
+        }
+        assert_eq!(gid_info_r620_on_580(|| Some(630), ga102, &[0xa5; 268]), Some(0x3b));
+        // a 580 caller, an unknown release and one between 580 and 620 keep 580 GSP-RM's answer
+        for major in [Some(580), None, Some(595), Some(615)] {
+            assert_eq!(gid_info_r620_on_580(|| major, ga102, &[0xa5; 268]), None);
+        }
+
+        // through `pre`: the 620 file's request is answered without GSP-RM, the 580 file's reaches the RPC (which
+        // fails with ENODEV here, so `pre` returns `None`)
+        let (gpu, client, subdev) = (0x0007_0f14u32, 0xc1e0_0f14u32, 0x2080_0f14u32);
+        let negotiate = |node: &mut Node, owner: u64, version: &[u8]| {
+            let mut request = [0u8; 72];
+            request[8..8 + version.len()].copy_from_slice(version);
+            assert_eq!(node.check_version_str(owner, &mut request), 0);
+        };
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut node = Node::new();
+                for (owner, version, expected) in [
+                    (0x7914_0620u64, &b"620.85.02"[..], (Some(0), 0x3b)),
+                    (0x7914_0580u64, &b"580.178.04"[..], (None, 0)),
+                ] {
+                    let client = client + owner as u32 % 2;
+                    let subdev = subdev + owner as u32 % 2;
+                    assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: subdev,
+                        class: 0x2080,
+                        ..EMPTY
+                    }));
+                    negotiate(&mut node, owner, version);
+                    let mut p = [0xa5u8; 268];
+                    let got = control_through_pre(
+                        &mut node,
+                        (client, owner),
+                        subdev,
+                        nv_rs_core::rmapi::r620_translate::CMD_GPU_GET_GID_INFO,
+                        &mut p,
+                        &mut [],
+                    );
+                    assert_eq!(got, expected, "{}", core::str::from_utf8(version).unwrap());
+                    if got.0.is_some() {
+                        assert!(p.iter().all(|&b| b == 0xa5), "the block is not copied back");
+                    }
+                    drop_client(gpu, client);
+                }
+            })
+        });
+    }
+
+    /// `BIF_GET_DATA` on the 580 firmware: a caller served R620 or later gets 620 CPU-RM's `paramSize` check
+    /// (620.85.02 `kernel_bif.c:1769-1772`) without a GSP-RM control and with its block untouched; a request that passes
+    /// it, and every request of a 580 caller, goes to 580 GSP-RM as before.
+    #[test]
+    fn bif_get_data_param_size_check_follows_the_caller_release_on_580_gsp_rm() {
+        let with_size = |size: u32| {
+            let mut p = [0xa5u8; 268];
+            wr(&mut p, 264, size);
+            p
+        };
+        assert_eq!(bif_get_data_r620_on_580(|| Some(620), &[0xa5; 268]), Some(0x1f));
+        assert_eq!(bif_get_data_r620_on_580(|| Some(630), &with_size(33)), Some(0x1f));
+        for major in [Some(580), None, Some(595), Some(615)] {
+            assert_eq!(bif_get_data_r620_on_580(|| major, &[0xa5; 268]), None);
+        }
+        assert_eq!(bif_get_data_r620_on_580(|| panic!("release asked"), &with_size(32)), None);
+
+        // through `pre`: the 620 file's request is answered without GSP-RM, the 580 file's reaches the RPC (which
+        // fails with ENODEV here, so `pre` returns `None`)
+        let (gpu, client, subdev) = (0x0007_3b01u32, 0xc1e0_3b01u32, 0x2080_3b01u32);
+        let negotiate = |node: &mut Node, owner: u64, version: &[u8]| {
+            let mut request = [0u8; 72];
+            request[8..8 + version.len()].copy_from_slice(version);
+            assert_eq!(node.check_version_str(owner, &mut request), 0);
+        };
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut node = Node::new();
+                for (owner, version, expected) in [
+                    (0x73b0_0620u64, &b"620.85.02"[..], (Some(0), 0x1f)),
+                    (0x73b0_0580u64, &b"580.178.04"[..], (None, 0)),
+                ] {
+                    assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: subdev,
+                        class: 0x2080,
+                        ..EMPTY
+                    }));
+                    negotiate(&mut node, owner, version);
+                    let mut p = [0xa5u8; 268];
+                    let got = control_through_pre(
+                        &mut node,
+                        (client, owner),
+                        subdev,
+                        nv_rs_core::rmapi::r620_translate::CMD_BIF_GET_DATA,
+                        &mut p,
+                        &mut [],
+                    );
+                    assert_eq!(got, expected, "{}", core::str::from_utf8(version).unwrap());
+                    if got.0.is_some() {
+                        assert!(p.iter().all(|&b| b == 0xa5), "the block is not copied back");
+                    }
+                    drop_client(gpu, client);
+                }
+            })
+        });
     }
 
     /// Two clients ask for GR information before anybody has asked for the MIG mode: each gets GSP-RM's answer for its
