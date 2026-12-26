@@ -350,22 +350,29 @@ pub(super) mod device {
         /// A write upgrade, or a replay after a lost answer, must retire
         /// the old leaf before installing a new translation at this VA.
         fn replace(&mut self, address: u64) -> bool {
+            self.retire_range(address, address)
+        }
+
+        /// Retire all overlapping leaves before a UVM ioctl claims an
+        /// inclusive VA range. The notifier interval is half open.
+        pub(crate) fn retire_range(&mut self, start: u64, end: u64) -> bool {
             let mut link = &mut self.0;
             while !link.is_null() {
-                // SAFETY: UVM pins every record, callbacks use only Block.
+                // SAFETY: UVM pins every record. Callbacks use only Block.
                 let record = unsafe { &mut **link };
-                if record.interval.block.start != address {
+                let block = &record.interval.block;
+                if block.start > end || block.end <= start {
                     link = &mut record.next;
                     continue;
                 }
                 if !record.interval.try_end() {
+                    // The unconfirmed mapping and its backing stay pinned.
                     return false;
                 }
                 let old = core::mem::replace(link, record.next);
                 // SAFETY: unlinked under UVM. Drop the notifier outside it.
                 unsafe { (*ptr::addr_of_mut!(RETIRED)).push(KBox::from_raw(old)) };
                 super::super::workers::schedule_deferred_drain();
-                break;
             }
             true
         }
@@ -450,6 +457,13 @@ pub(super) mod device {
             while let Some((request, owner, migrations)) =
                 unsafe { crate::uvm_node::take_hmm_fault() }
             {
+                // INITIALIZE registers outside both locks. Defer a racing
+                // ticket until the mm has interval tracking enabled.
+                // SAFETY: the UVM guard pins this active VA file.
+                if !unsafe { (*owner.cast::<super::super::FileState>()).intervals_ready } {
+                    unsafe { crate::uvm_node::finish_hmm_fault(request, None) };
+                    return None;
+                }
                 let Some(gpu) = crate::ga10x::get(request.key().gpu) else {
                     // SAFETY: a missing GPU cannot service this ticket.
                     unsafe { crate::uvm_node::finish_hmm_fault(request, Some(false)) };
@@ -627,7 +641,9 @@ pub(super) mod device {
             {
                 return Err(-(b::EINVAL as i32));
             }
-            let guard = mm.mmap_read_lock();
+            // A CPU invalidation can hold mmap_lock while waiting for a GPU
+            // whose teardown must join this worker. Retry on the next poll.
+            let guard = mm.mmap_read_trylock().ok_or(-(b::EBUSY as i32))?;
             let vma = guard
                 .vma_lookup(start as usize)
                 .ok_or(-(b::EFAULT as i32))?;
@@ -635,6 +651,7 @@ pub(super) mod device {
             // SAFETY: mmap_read_lock stabilizes vm_file and the VMA flags.
             let file = unsafe { (*vma.as_ptr()).vm_file };
             if flags & b::VM_READ == 0
+                || flags & (b::VM_IO | b::VM_PFNMAP) != 0
                 || (request.write() && flags & b::VM_WRITE == 0)
                 || (!file.is_null() && unsafe { (*file).f_op == &raw const super::super::FOPS })
             {
@@ -645,16 +662,16 @@ pub(super) mod device {
             if !unsafe { (*vma.as_ptr()).vm_userfaultfd_ctx.ctx }.is_null() {
                 return Err(-(b::EFAULT as i32));
             }
-            let write = request.write() || flags & b::VM_WRITE != 0;
+            // Ask for write access only on write/atomic faults. A read of a
+            // writable private VMA may still refer to a shared COW page.
             let mut value: c_ulong = 0;
-            let seq = self.begin();
             let mut range = linux::hmm_range {
                 notifier,
-                notifier_seq: seq,
+                notifier_seq: self.begin(),
                 start: start as _,
                 end: end as _,
                 hmm_pfns: &raw mut value,
-                default_flags: FAULT | if write { WANT_WRITE } else { 0 },
+                default_flags: FAULT | if request.write() { WANT_WRITE } else { 0 },
                 pfn_flags_mask: 0,
                 // Only the migration path may consume an owned device PFN.
                 #[cfg(nv_rs_folio_pgmap)]
@@ -672,7 +689,9 @@ pub(super) mod device {
             if rc != 0 {
                 return Err(rc);
             }
-            if value & (VALID | ERROR) != VALID || (write && value & WRITE == 0) {
+            let seq = range.notifier_seq;
+            let writable = value & WRITE != 0 && flags & b::VM_WRITE != 0;
+            if value & (VALID | ERROR) != VALID || (request.write() && !writable) {
                 return Err(-(b::EFAULT as i32));
             }
             let frame = (value & !FLAGS) as usize;
@@ -719,7 +738,7 @@ pub(super) mod device {
             Ok(Pending {
                 request,
                 seq,
-                writable: write,
+                writable,
                 page,
             })
         }
@@ -906,6 +925,11 @@ pub(super) mod device {
     /// # Safety
     /// Called under RM only after DMA stop is confirmed, before PCI removal.
     pub(crate) unsafe fn quiesced(gpu: u32) {
+        {
+            let _uvm = super::super::UvmGuard::lock();
+            // SAFETY: DMA has stopped and UVM now excludes tree removal.
+            unsafe { crate::uvm_node::quiesce_hmm_trees(gpu) };
+        }
         let mut link = &raw mut HELD;
         // SAFETY: RM serializes all accesses. Detach before dropping the box.
         unsafe {

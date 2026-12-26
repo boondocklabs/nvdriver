@@ -67,8 +67,9 @@ unsafe extern "C" {
     fn nv_rs_rmapi_node_unlock();
     fn nv_rs_acpi_sync_initial(pci: *mut c_void);
     fn nv_rs_acpi_invalidate_gpu(gpu_id: u32);
-    // Retires the UVM page tables in the GPU's kernel-side video memory (uvm_node.c); before `mem.fini`.
-    fn nv_rs_uvm_vid_area_ending(gpu_id: u32);
+    #[cfg(not(nv_rs_unified))]
+    #[link_name = "nv_rs_uvm_vid_area_ending"]
+    fn standalone_vid_area_ending(gpu_id: u32);
     fn nv_rs_acpi_request_dnotifier(pci: *mut c_void);
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_gpu_module_init_committed() -> bool;
@@ -5899,41 +5900,34 @@ pub(crate) fn first_gpu_id() -> Option<u32> {
         .min()
 }
 
-/// The GPU whose end HMM can still reach (bit 32 set, its `gpu_id` below), else 0: set before its slot leaves `ACTIVE`
-/// ([`hmm_end_begins`]) and cleared once `nv_rs_uvm_vid_area_ending` retired its HMM mappings and moved its device
-/// pages back ([`vid_area_ending`]). Written under the RM API node lock, by the teardown that holds it.
+/// The GPU still reachable for HMM copies during teardown. Bit 32 marks a
+/// live slot. The low bits hold its GPU ID. Only the RM node lock owner writes it.
 static HMM_AREA_ENDING: AtomicU64 = AtomicU64::new(0);
 
-/// `gpu_id`'s end is about to mark its slot `ENDING`: [`get_hmm`] keeps returning the GPU across the mark, so an HMM
-/// invalidation never finds it unreachable while it may still hold translations HMM wrote (the callback goes on
-/// trying while it is reachable, `nv_rs_uvm_hmm_gpu_flushable`). The caller holds the RM API node lock, and clears it
-/// with [`vid_area_ending`], or with [`hmm_end_abandoned`] when the slot did not become `ENDING`.
+/// Keep device pages reachable for eviction while the slot leaves ACTIVE.
 fn hmm_end_begins(gpu_id: u32) {
     HMM_AREA_ENDING.store((1 << 32) | u64::from(gpu_id), Ordering::Release);
 }
 
-/// [`hmm_end_begins`] for a slot that did not leave `ACTIVE`.
 fn hmm_end_abandoned() {
     HMM_AREA_ENDING.store(0, Ordering::Release);
 }
 
-/// `nv_rs_uvm_vid_area_ending(gpu_id)` for a slot just marked `ENDING`, with [`get_hmm`] still returning its GPU
-/// ([`hmm_end_begins`]), so the GPU's HMM mappings are retired with a confirmed TLB invalidate and its device pages
-/// copied back while the GPU can; afterwards HMM no longer reaches it. Caller holds the RM API node lock, and the slot
-/// still holds its `Ga10xGpu`.
+/// Retire the window before unpublishing the GPU. Native invalidations hold
+/// only an immutable HostMmu and serialize with window_lost on each block.
+/// Returning from that drain excludes subsequent MMIO by those callbacks.
 fn vid_area_ending(gpu_id: u32) {
-    // SAFETY: under the RM API node lock, as the caller holds.
-    unsafe { nv_rs_uvm_vid_area_ending(gpu_id) };
-    HMM_AREA_ENDING.store(0, Ordering::Release);
+    #[cfg(nv_rs_unified)]
+    // SAFETY: the caller holds RM and the ENDING slot still owns its GPU.
+    unsafe { crate::uvm_device_native::nv_rs_uvm_vid_area_ending(gpu_id) };
+    #[cfg(not(nv_rs_unified))]
+    // SAFETY: the standalone fixture takes the GPU ID by value.
+    unsafe { standalone_vid_area_ending(gpu_id) };
+    hmm_end_abandoned();
 }
 
-
-/// The GA10x GPU `gpu_id` for HMM's copies and TLB invalidates (`hmm_push`, `nv_rs_uvm_hmm_tlb_invalidate`): as
-/// [`get`], and also while its teardown evicts its device pages ([`vid_area_ending`]), as stock's
-/// `uvm_hmm_unregister_gpu` copies them back before the GPU goes. Its `Ga10xGpu` is dropped only after that, and an
-/// invalidation that got it is waited for first (`nv_rs_uvm_gpu_unpublished`). Not a GPU whose hardware is gone
-/// (`hw_gone`: removed, or its DMA revoked by a lost suspend or AER, whose teardown is skipped): no register access or
-/// copy is made on it, and its device pages cannot be copied back.
+/// Resolve a GPU for a copy under the RM lock, including an ENDING slot
+/// while its video area still exists. A lost device cannot service a copy.
 pub(crate) fn get_hmm(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
     if let Some(g) = get(gpu_id) {
         return Some(g);
@@ -5945,8 +5939,7 @@ pub(crate) fn get_hmm(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
         if s.state.load(Ordering::Acquire) == ENDING && s.gpu_id.load(Ordering::Relaxed) == gpu_id {
             let p = s.gpu.load(Ordering::Relaxed);
             if !p.is_null() {
-                // SAFETY: the slot's `Ga10xGpu`, which teardown drops only after `vid_area_ending` returned and
-                // `nv_rs_uvm_gpu_unpublished` waited for the invalidations that got it.
+                // SAFETY: the RM lock pins the slot until vid_area_ending returns.
                 let g = unsafe { &mut *p };
                 return (!g.mem.hw_gone()).then_some(g);
             }
@@ -6834,20 +6827,34 @@ fn end_with_restore(
             let mut dsn = 0u64;
             let mut gmc = false;
             let mut stopped = false;
+            let mut poll_on = false;
             if let Some(mut h) = unsafe { Heap::from_raw(p) } {
                 pci_raw = h.get().pci;
                 gmc = h.get().gmc();
                 dsn = unsafe { nv_rs_pci_dsn(pci_raw) };
                 (dma_leaked, pending_hbm) = h.get().teardown();
                 stopped = true;
+                poll_on = crate::uvm_r620::take_fault_poll(h.get());
                 if dma_leaked {
                     s.retire_gpu(h.into_raw());
                 }
             }
             dma_leaked |= s.dma_leaked.load(Ordering::Acquire);
             unsafe { nv_rs_acpi_invalidate_gpu(gpu_id) };
-            if stopped && !dma_leaked {
+            let quiesced = stopped && !dma_leaked;
+            if quiesced {
+                // SAFETY: RM is held and DMA is confirmed stopped. This also
+                // releases retained HMM pages under the native UVM lock.
                 unsafe { crate::rmapi_node::on_ga10x_dma_quiesced(gpu_id) };
+            }
+            // A fault worker can wait for a notifier that needs DMA quiescence.
+            // Never synchronously cancel it before that notification.
+            if poll_on {
+                if quiesced {
+                    crate::uvm_node::fault_poll_r620(false);
+                } else {
+                    crate::uvm_node::fault_poll_r620_abandon();
+                }
             }
             if !dma_leaked && pending_hbm != 0 && !pci_raw.is_null() {
                 // One final direct BAR0 retry before releasing the device; clear quarantine if verified.

@@ -5227,5 +5227,23 @@ class TestNodeLockOrder(unittest.TestCase):
         )
 
 
+class PageableFaultLocks(unittest.TestCase):
+    def test_worker_resolves_unlocked_then_revalidates(self):
+        source = (ROOT / "kernel-open/nvidia/uvm_hmm.rs").read_text()
+        work = source.split("pub(crate) fn run(self)", 1)[1].split("struct Pending", 1)[0]
+        ordered = [".resolve(", "RmapiGuard::try_lock()", "UvmGuard::try_lock()",
+                   "resolving_hmm_owner(", "(*list).replace(", "page.publish("]
+        offsets = [work.index(marker) for marker in ordered]
+        self.assertEqual(offsets, sorted(offsets))
+        self.assertIn("mmap_read_trylock()", source.split("fn resolve(", 1)[1])
+
+    def test_leaked_gpu_does_not_wait_for_a_worker(self):
+        source = (ROOT / "kernel-open/nvidia/uvm_workers.rs").read_text()
+        abandon = source.split("fn fault_poll_r620_abandon()", 1)[1].split("\n}", 1)[0]
+        self.assertIn("!POLL_R620", abandon)
+        self.assertNotIn("cancel_delayed_work_sync", abandon)
+        self.assertNotIn("LEGACY.lock()", abandon)
+
+
 if __name__ == "__main__":
     unittest.main()

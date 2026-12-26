@@ -262,6 +262,8 @@ impl Drop for FileRef {
 struct FileState {
     file: MaybeUninit<crate::uvm_node::UvmFile>,
     mm: Option<ARef<Mm>>,
+    /// UVM protects publication after interval tracking is ready on this mm.
+    intervals_ready: bool,
 }
 
 impl FileState {
@@ -271,6 +273,11 @@ impl FileState {
     unsafe fn user(owner: *mut crate::uvm_node::UvmFile) -> Option<ARef<MmWithUser>> {
         // SAFETY: file is the first field. Borrow only the adjacent mm slot.
         unsafe { (*owner.cast::<Self>()).mm.as_deref().and_then(Mm::mmget_not_zero) }
+    }
+
+    fn detach_mm(&mut self) -> Option<ARef<Mm>> {
+        self.intervals_ready = false;
+        self.mm.take()
     }
 }
 
@@ -309,7 +316,10 @@ unsafe extern "C" fn open(_: *mut bindings::inode, file: *mut bindings::file) ->
     let storage = handle.state.0.cast::<FileState>();
     // SAFETY: initialize in place to avoid copying the large VA file onto
     // the kernel stack. Release takes the mm out before freeing the buffer.
-    unsafe { ptr::addr_of_mut!((*storage).mm).write(None) };
+    unsafe {
+        ptr::addr_of_mut!((*storage).mm).write(None);
+        ptr::addr_of_mut!((*storage).intervals_ready).write(false);
+    }
     let slot = unsafe { &mut (*storage).file };
     let state = prepare_file(slot);
     let version = crate::rmapi_ioctl_native::rmapi_pins::mapped_version();
@@ -347,9 +357,9 @@ unsafe extern "C" fn release(inode: *mut bindings::inode, file: *mut bindings::f
                 let mm = if let Some((_, target)) = &bound {
                     let va = (*target.0).private_data.cast::<Handle>();
                     crate::uvm_node::file_mm_shutdown((*va).state.0.cast());
-                    (*(*va).state.0.cast::<FileState>()).mm.take()
+                    (*(*va).state.0.cast::<FileState>()).detach_mm()
                 } else {
-                    (*handle.state.0.cast::<FileState>()).mm.take()
+                    (*handle.state.0.cast::<FileState>()).detach_mm()
                 };
                 nv_rs_uvm_file_release(handle.state.0.cast());
                 mm
@@ -592,10 +602,20 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
         let rc = unsafe { bindings::mmu_notifier_register(ptr::null_mut(), mm.as_raw()) };
         #[cfg(not(all(CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER)))]
         let rc = -(bindings::EOPNOTSUPP as i32);
-        if rc != 0 {
+        {
             let _guard = UvmGuard::lock();
-            // SAFETY: This file is pinned by the ioctl and serialized by UVM.
-            unsafe { (*(*handle).state.0.cast::<crate::uvm_node::UvmFile>()).refuse_pageable() };
+            // SAFETY: The ioctl pins the initialized file. Its mm file may
+            // have closed while registration ran outside the driver locks.
+            let state = unsafe { &mut *(*handle).state.0.cast::<FileState>() };
+            if state.mm.as_ref().is_some_and(|bound| bound.as_raw() == mm.as_raw()) {
+                state.intervals_ready = rc == 0;
+                if rc != 0 {
+                    // SAFETY: open initialized file before publishing the handle.
+                    unsafe { state.file.assume_init_mut() }.refuse_pageable();
+                }
+            }
+        }
+        if rc != 0 {
             kernel::pr_warn!("UVM notifier registration failed ({})\n", rc);
         }
         drop(mm);
@@ -917,12 +937,14 @@ static mut DEVICE: bindings::miscdevice = bindings::miscdevice {
     ..unsafe { MaybeUninit::zeroed().assume_init() }
 };
 
-fn module_config(enable: i32, disable: bool) -> (u32, bool) {
-    let bits = u32::from(cfg!(CONFIG_MMU_NOTIFIER))
-        | (u32::from(cfg!(all(CONFIG_HMM_MIRROR, CONFIG_DEVICE_PRIVATE, nv_rs_migrate_device_range))) << 1)
+fn module_config(enable: i32, disable: bool) -> u32 {
+    // Each pageable fault installs one 4 KiB GPU PTE for a host page.
+    let hmm = kernel::page::PAGE_SIZE == 4096
+        && cfg!(all(CONFIG_HMM_MIRROR, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range));
+    u32::from(cfg!(CONFIG_MMU_NOTIFIER))
+        | (u32::from(hmm) << 1)
         | (u32::from(enable != 0) << 2)
-        | (u32::from(disable) << 3);
-    (bits, disable)
+        | (u32::from(disable) << 3)
 }
 
 /// Initialize the UVM lock and publish the character device.
@@ -938,11 +960,8 @@ pub unsafe extern "C" fn nv_rs_uvm_node_init() -> i32 {
         );
         nv_rs_uvm_dma_lock_init();
         // Read-only module parameters. HMM capabilities remain gated by the core.
-        let (bits, changed) = module_config(UVM_ENABLE_VA_SPACE_MM, UVM_DISABLE_HMM);
-        crate::uvm_node::nv_rs_uvm_set_module_config(bits);
-        if changed {
-            bindings::_printk(c"\x015nvidia_rs: uvm_disable_hmm accepted, pageable HMM faults are not yet active\n".as_ptr().cast());
-        }
+        let bits = module_config(UVM_ENABLE_VA_SPACE_MM, UVM_DISABLE_HMM);
+        crate::uvm_node::set_module_config(bits);
         workers::init();
         #[cfg(nv_rs_unified)]
         { DEVICE.mode = crate::gpu_owner_native::params::initial_mode(); }

@@ -1076,7 +1076,7 @@ mod tests {
         let begin = body(ga10x, "fn hmm_end_begins(");
         assert!(begin.contains("HMM_AREA_ENDING.store((1 << 32)"));
         assert!(body(ga10x, "fn hmm_end_abandoned(").contains("HMM_AREA_ENDING.store(0,"));
-        assert!(hook < ending.find("HMM_AREA_ENDING.store(0,").unwrap());
+        assert!(hook < ending.find("hmm_end_abandoned();").unwrap());
 
         let route = include_str!("../../kernel/gsp_route.rs");
         for f in [

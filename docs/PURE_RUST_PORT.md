@@ -37,7 +37,8 @@ its upstream commit becomes an ancestor.
 | `4720338e..6f41952c` | `67a54a3c` | R620 command translation, IRQ arming and DRM waits. **Partial** for `17fcd45e` (#1966). SD-99 tracks semaphore attachment, release on vblank and BAR1 revocation. |
 | `6f41952c..1980a846` | `79aa4688` | Peer DMA topology policy, per-output AUX serialization and deferred hotplug refresh. Retained Rust PTIMER seeding, PDE0 batching, mapper queue status, Turing invalidation and L2 eviction. Build and offline checks passed. Hardware verification remains open. |
 | `1980a846..e1e8e964` | `943d1c34` | GA10x context allocation, CE zeroing and sparse mappings, BAR1 pin revocation, flash InfoROM, pending MMU faults, group preemption and ioctl timing. See the tracefs scope below. |
-| `e1e8e964..9eaa31cd` | through `9eaa31cd` | Head-scoped permissions, KMS ABI v6 connector routing, block reads for sparse mappings, Blackwell firmware admission, retired-page status and live VBIOS thermal policy. The guest verifies permission delegation and revocation. Physical output and thermal behavior remain unverified. |
+| `e1e8e964..9eaa31cd` | `9d9450d4` | Head-scoped permissions, KMS ABI v6 connector routing, block reads for sparse mappings, Blackwell firmware admission, retired-page status and live VBIOS thermal policy. The guest verifies permission delegation and revocation. Physical output and thermal behavior remain unverified. |
+| `9eaa31cd..6f7eae30` | through `6f7eae30` | R620 pageable fault service (H3), RM share lists, legacy share lookup and GP100 ACR image preparation. Mode 3 replay needs a hardware test. Device-private migration (H4) is separate. |
 
 ### Native trace events
 
@@ -94,9 +95,13 @@ in RAM. Live eviction uses Linux range migration and retries busy slots.
 A failed copy restores the source. A timeout retains the DMA endpoints
 until the GPU stops.
 
-Pageable fault handling remains disabled in `HMM_SUPPORT`. The driver
-still uses the cancel-only R620 service mode. GPU-directed pageable
-migration currently populates CPU pages. The next steps are to connect
+R620 fault handling defaults to off. Mode 2 cancels faults. With
+`uvm_kchan=1 uvm_r620_faults=3`, a ready replay channel and a direct
+MMIO flush path allow HMM faults on a supported 4 KiB kernel. UVM checks
+the profile and module switches as well as the individual GPU. Range
+reuse retires overlapping mappings and invalidates old tickets. A failed
+flush prevents reuse. GPU-directed pageable migration currently populates
+CPU pages. The next steps are to connect
 the pagemap and root allocator to first use and GPU removal, handle
 lost hardware during eviction, route migration requests to the new
 page mover, and test fault replay and recovery on hardware.

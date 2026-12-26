@@ -225,6 +225,11 @@ pub(crate) unsafe fn take_hmm_fault() -> Option<(Resolution, *mut UvmFile, bool)
     // SAFETY: serialized by UVM.
     let queue = unsafe { &mut *ptr::addr_of_mut!(HMM_DEFERRED) };
     while let Some(r) = queue.take() {
+        #[cfg(not(nv_rs_edu_guest))]
+        if !crate::uvm_r620::gpu_hmm(r.key().gpu) {
+            queue.finish(r, false);
+            continue;
+        }
         // SAFETY: the file cannot close while UVM is held.
         if let Some((_, file)) = unsafe { hmm_owner(r.key().gpu, r.key().va_space) } {
             // SAFETY: the active tree still has its original file.
@@ -248,6 +253,10 @@ pub(crate) unsafe fn resolving_hmm_owner(r: Resolution) -> Option<(u64, *mut Uvm
         return None;
     }
     let key = r.key();
+    #[cfg(not(nv_rs_edu_guest))]
+    if !crate::uvm_r620::gpu_hmm(key.gpu) {
+        return None;
+    }
     // SAFETY: active files remain pinned by the UVM lock.
     let (token, owner) = unsafe { hmm_owner(key.gpu, key.va_space) }?;
     let file = unsafe { &*owner };
@@ -5208,17 +5217,18 @@ impl Backend for KernelUvmBackend {
         if slots.retain(uuid).is_none() {
             return Ok(Err(status::INSUFFICIENT_RESOURCES));
         }
-        Ok(Ok(GpuProperties::for_arch_impl(
-            minor,
-            *uuid,
-            arch,
-            implementation,
-        )))
+        let mut properties = GpuProperties::for_arch_impl(minor, *uuid, arch, implementation);
+        properties.pageable_faults = gpu_services_pageable_faults(uuid);
+        Ok(Ok(properties))
     }
 
     fn release_gpu(&mut self, _gpu: u8, uuid: &[u8; 16]) -> Result<(), Unavailable> {
         unsafe { &mut *ptr::addr_of_mut!(PARENT_GPU_SLOTS) }.release(uuid);
         Ok(())
+    }
+
+    fn gpu_pageable_faults(&mut self, gpu: &GpuProperties) -> bool {
+        gpu_services_pageable_faults(&gpu.uuid)
     }
 
     fn create_gpu_va_space(
@@ -5298,6 +5308,31 @@ impl Backend for KernelUvmBackend {
         Ok(())
     }
 
+    fn pageable_range_taken(&mut self, start: u64, end: u64) -> Result<(), NvStatus> {
+        // Both locks are held. A new range cannot inherit a previous
+        // pageable PTE, or a fault ticket that could reinstall it later.
+        // SAFETY: the ioctl sets CURRENT_UVM_FILE under UVM.
+        let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+        if owner == 0 {
+            return Ok(());
+        }
+        // SAFETY: UVM serializes the tree array and fault queue.
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        for tree in trees.iter_mut().filter(|t| t.active && t.owner == owner
+            && t.hold != TreeHold::Kept && !t.vid_lost && t.root_phys != 0)
+        {
+            #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
+            if !tree.subscriptions.retire_range(start, end) {
+                return Err(nv_rs_core::rmapi::status::TIMEOUT);
+            }
+            // SAFETY: a worker returning from Linux must acquire UVM again.
+            unsafe {
+                (*ptr::addr_of_mut!(HMM_DEFERRED)).forget_range(tree.gpu_id, tree.va_space_key(), start, end);
+            }
+        }
+        Ok(())
+    }
+
     fn hold_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
         // A channel with an unconfirmed stop may still reach this tree's semaphore pools.
         if let Some(tree) = find_tree_mut(gpu_va_space) {
@@ -5313,6 +5348,8 @@ impl Backend for KernelUvmBackend {
         // UNSET, unmap or free, as for a failed UNSET above. Token 0 (no RM client handle is 0) keeps any later
         // lookup or `alloc_tree` from finding it again; `Kept` prevents changes to its mappings.
         if let Some(tree) = find_tree_mut(gpu_va_space) {
+            // The tree keeps its interval subscriptions. CPU invalidation
+            // still retires their leaves even while normal updates are barred.
             tree.token = 0;
             tree.hold = TreeHold::Kept;
             tree.quarantine_unset_pending = false;
@@ -7450,6 +7487,14 @@ pub(crate) fn fault_poll_r620(on: bool) {
     unsafe { standalone_uvm_fault_poll_r620(on) };
 }
 
+/// A GPU with unconfirmed DMA stop must not join a blocked notifier.
+pub(crate) fn fault_poll_r620_abandon() {
+    #[cfg(nv_rs_unified)]
+    crate::uvm_device_native::workers::fault_poll_r620_abandon();
+    #[cfg(not(nv_rs_unified))]
+    fault_poll_r620(false);
+}
+
 pub(crate) fn fault_poll_legacy(on: bool) {
     #[cfg(nv_rs_unified)]
     crate::uvm_device_native::workers::legacy_polling(on);
@@ -7475,7 +7520,7 @@ pub(crate) struct FaultBatch {
 /// The worker holds RMAPI followed by UVM throughout this pass.
 #[inline(never)]
 pub(crate) unsafe fn nv_rs_uvm_service_replayable_faults(legacy: bool) -> FaultBatch {
-    if HMM_SUPPORT.pageable_faults {
+    if hmm_support().pageable_faults {
         // SAFETY: this is the sole replay worker, before it takes new tickets.
         unsafe { begin_hmm_pass() };
     }
@@ -7531,29 +7576,53 @@ mod r620_table {
     pub(super) fn va_space_gone(_: u32, _: u64) {}
 }
 
-/// The kernel configuration and stock module parameters `uvm_node.c` reported at load
+/// The kernel configuration and stock module parameters the native UVM device reported at load
 /// ([`ModuleConfig::from_bits`]); 0 until then.
 static MODULE_CONFIG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// The HMM steps of `reports/hmm-rea/README.md` §6 this kernel side implements. H2 is here: a VA space
-/// of a 6xx profile on a kernel with MMU notifiers takes a reference on its mm at `UVM_INITIALIZE`,
-/// `UVM_MM_INITIALIZE` binds it (`NV_OK` as stock, not `NV_WARN_NOTHING_TO_DO`), and closing that file
-/// shuts the VA space down ([`file_mm_shutdown`], `uvm_node.c`). H3 (GPU faults on pageable
-/// addresses) is not, so `UVM_PAGEABLE_MEM_ACCESS` stays 0 whatever the profile and kernel would give
-/// stock. Of the stock switches (parameters of nvidia_rs, set as `options nvidia_rs`; an `options nvidia_uvm` line
-/// does not reach them), `uvm_enable_va_space_mm` now counts; `uvm_disable_hmm` has no effect until H3, which
-/// `uvm_node.c` reports for a non-default value.
-const HMM_SUPPORT: HmmSupport = HmmSupport {
-    va_space_mm: true,
-    pageable_faults: false,
-};
+/// The HMM steps of `reports/hmm-rea/README.md` §6 and §12 this kernel side implements:
+/// - H2 always: a VA space of a 6xx profile on a kernel with MMU notifiers takes a reference on its mm at
+///   `UVM_INITIALIZE`, `UVM_MM_INITIALIZE` binds it (`NV_OK` as stock), and closing that file shuts the VA space
+///   down through the native UVM device;
+/// - H3 (GPU faults on pageable addresses, H3d) while a GPU services its replayable faults in mode 3
+///   (`uvm_r620_faults=3`, [`crate::uvm_r620::hmm_ready`]): without a service no GPU fault reaches nvidia_rs, and
+///   `UVM_PAGEABLE_MEM_ACCESS` stays 0 as on the 580 path. The pages are mapped where the CPU has them; migration to
+///   video memory is H4.
+fn hmm_support() -> HmmSupport {
+    HmmSupport {
+        va_space_mm: true,
+        pageable_faults: r620_hmm_ready(),
+    }
+}
+
+/// Whether the GPU of `uuid` services faults on pageable addresses itself (HMM H3: mode 3 and a flush the
+/// invalidation callback can issue, [`crate::uvm_r620::gpu_hmm`]).
+#[cfg(not(nv_rs_edu_guest))]
+fn gpu_services_pageable_faults(uuid: &[u8; 16]) -> bool {
+    // SAFETY: the RM API node lock is held by the UVM ioctl that registers the GPU.
+    unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }.is_some_and(|(_, gpu_id)| crate::uvm_r620::gpu_hmm(gpu_id))
+}
+
+#[cfg(nv_rs_edu_guest)]
+fn gpu_services_pageable_faults(_uuid: &[u8; 16]) -> bool {
+    false
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn r620_hmm_ready() -> bool {
+    crate::uvm_r620::hmm_ready()
+}
+
+#[cfg(nv_rs_edu_guest)]
+fn r620_hmm_ready() -> bool {
+    false
+}
 
 #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
-pub(crate) const fn pageable_faults_enabled() -> bool { HMM_SUPPORT.pageable_faults }
+pub(crate) fn pageable_faults_enabled() -> bool { hmm_support().pageable_faults }
 
 /// Called once by `nv_rs_uvm_node_init` before the device node exists: the `ModuleConfig` bits.
-#[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_uvm_set_module_config(bits: u32) {
+pub(crate) fn set_module_config(bits: u32) {
     MODULE_CONFIG.store(bits, core::sync::atomic::Ordering::Release);
 }
 
@@ -7562,14 +7631,18 @@ pub extern "C" fn nv_rs_uvm_set_module_config(bits: u32) {
 /// is open-module when a 6xx driver profile is active, or when the process negotiated RM major
 /// >= 610 ([`KernelFile::open_module`]; stock 610+ ships the open nvidia-uvm with HMM) - the
 /// latter covers Turing's 580 GSP-RM path with 610 userspace. No major negotiated yet: 580.178.04
-/// (proprietary) behaviour. Limited to [`HMM_SUPPORT`].
+/// (proprietary) behaviour. Limited to [`hmm_support`].
 fn environment(file: &UvmFile) -> Environment {
+    stock_environment(file).limited_to(hmm_support())
+}
+
+fn stock_environment(file: &UvmFile) -> Environment {
     let open = nv_rs_core::profile::active().is_some() || file.open_module();
     let config = ModuleConfig::from_bits(
         MODULE_CONFIG.load(core::sync::atomic::Ordering::Acquire),
         open,
     );
-    Environment::stock(config).limited_to(HMM_SUPPORT)
+    Environment::stock(config)
 }
 
 #[unsafe(no_mangle)]
@@ -7663,7 +7736,9 @@ pub(crate) unsafe fn try_local_ioctl(file: &mut UvmFile, command: u32, block: &m
 }
 
 pub(crate) fn needs_pageable_notifier(file: &UvmFile) -> bool {
-    file.pageable_access(&environment(file))
+    // A service may come online after INITIALIZE. Set up interval
+    // tracking now so a worker never needs mmap_write_lock to insert.
+    file.pageable_access(&stock_environment(file))
 }
 
 /// `mm_live` (`UVM_MM_INITIALIZE` only): the Linux adapter took a user reference (`mmget_not_zero`) on the
@@ -8509,6 +8584,19 @@ pub unsafe extern "C" fn nv_rs_uvm_vid_area_lost(gpu_id: u32) {
     unsafe { lose_vid_area((*ptr::addr_of_mut!(PAGE_TREES)).as_mut_slice(), gpu_id) }
 }
 
+/// # Safety
+/// The caller holds UVM and has confirmed DMA stop under RM or exclusive
+/// shutdown ownership. Notifier removal runs later without either lock.
+#[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
+pub(crate) unsafe fn quiesce_hmm_trees(gpu: u32) {
+    // SAFETY: UVM excludes tree removal and new fault publication.
+    let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+    for tree in trees.iter_mut().filter(|t| t.active && t.gpu_id == gpu) {
+        // SAFETY: DMA is stopped even for trees with unconfirmed invalidation.
+        unsafe { tree.subscriptions.detach() };
+    }
+}
+
 fn lose_vid_area(trees: &mut [SysmemPageTree], gpu_id: u32) {
     for tree in trees.iter_mut().filter(|tree| tree.active && tree.gpu_id == gpu_id) {
         #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
@@ -8624,21 +8712,21 @@ fn retire_page_trees(
 mod tests {
     use super::*;
 
-    /// HMM end to end: whatever `uvm_node.c` reports (every ModuleConfig bit, `nv_rs_uvm_set_module_config`) and
+    /// HMM end to end: whatever the native device reports (every ModuleConfig bit, `set_module_config`) and
     /// whether a driver profile is active, [`environment`] is the stock mapping limited to the implemented steps: since
     /// H2 the VA space's mm follows the open module (profile, MMU notifiers, `uvm_enable_va_space_mm`), and pageable
-    /// access stays off until H3.
+    /// access stays off while no GPU services its faults in mode 3 (H3d, [`hmm_support`]), as here.
     #[test]
     fn environment_follows_the_stock_mapping_limited_to_the_implemented_steps() {
         let file = UvmFile::new();
         for profile in [None, Some(0)] {
             nv_rs_core::profile::select(profile);
             for bits in 0..16 {
-                nv_rs_uvm_set_module_config(bits);
+                set_module_config(bits);
                 let env = environment(&file);
                 let open = nv_rs_core::profile::active().is_some() || file.open_module();
                 let config = ModuleConfig::from_bits(bits, open);
-                assert_eq!(env, Environment::stock(config).limited_to(HMM_SUPPORT), "bits {bits:#x}");
+                assert_eq!(env, Environment::stock(config).limited_to(hmm_support()), "bits {bits:#x}");
                 let mm = open
                     && bits & ModuleConfig::MMU_NOTIFIERS != 0
                     && bits & ModuleConfig::ENABLE_VA_SPACE_MM != 0;
@@ -8647,7 +8735,7 @@ mod tests {
             }
         }
         nv_rs_core::profile::select(None);
-        nv_rs_uvm_set_module_config(0);
+        set_module_config(0);
     }
 
     /// A process that negotiated RM major >= 610 latches `INIT_FLAGS_MASK_R610` and expects the
@@ -8655,7 +8743,7 @@ mod tests {
     #[test]
     fn environment_is_open_module_for_rm610_userspace_without_a_profile() {
         nv_rs_core::profile::select(None);
-        nv_rs_uvm_set_module_config(0xf);
+        set_module_config(0xf);
         for (major, open) in [
             (None, false),
             (Some(580), false),
@@ -8670,12 +8758,12 @@ mod tests {
             let config = ModuleConfig::from_bits(0xf, open);
             assert_eq!(
                 environment(&file),
-                Environment::stock(config).limited_to(HMM_SUPPORT),
+                Environment::stock(config).limited_to(hmm_support()),
                 "major {major:?}"
             );
             assert_eq!(environment(&file).va_space_mm, open, "major {major:?}");
         }
-        nv_rs_uvm_set_module_config(0);
+        set_module_config(0);
     }
 
     std::thread_local! {
@@ -10120,6 +10208,59 @@ mod tests {
             assert!(fake.frees.is_empty());
             assert!(fake.words.iter().all(|&word| word == SENTINEL));
         });
+    }
+
+    /// The review's scenario end to end: a completion resolving a page of a tree pauses, the tree loses its video
+    /// memory, a successor tree gets the same root (a new allocator hands out the same pages), and the old completion
+    /// then runs. It finds no `Resolving` entry, so it writes nothing: the successor's tables are unchanged.
+    #[test]
+    fn an_old_completion_after_video_memory_loss_does_not_write_into_a_successor_with_the_same_root() {
+        use nv_rs_core::uvm::hmm_faults::{PageKey, State};
+        const GPU: u32 = 0x3e;
+        const PAGE: u64 = 0x7f00_0000_0000;
+        let mut pools = SemaphorePoolTable::new();
+        let (mut old, ticket) = {
+            let _vid = fake_vid_mem::install(GPU, 1, 16);
+            let mut old = tree_with_root(GPU);
+            assert!(unsafe {
+                with_rmapi_lock(|| old.map_page_4k(PAGE, 0x1234_5000, false, Protection::ReadWriteAtomic, false))
+            });
+            // the worker took the page and paused (dropped the UVM lock to resolve it)
+            // SAFETY: test only; the deferred pages of this GPU id are this test's own.
+            let deferred = unsafe { &mut *ptr::addr_of_mut!(HMM_DEFERRED) };
+            let key = PageKey { gpu: GPU, va_space: old.va_space_key(), page: PAGE };
+            let _ = deferred.on_fault(key, true);
+            let ticket = deferred.take().unwrap();
+            assert_eq!(ticket.key(), key);
+            assert_eq!(deferred.state(&key), Some(State::Resolving));
+            unsafe { with_rmapi_lock(|| lose_vid_area(slice::from_mut(&mut old), GPU)) };
+            (old, ticket)
+        };
+        // a new allocator hands the same pages to a successor tree: same root, same key
+        let _vid = fake_vid_mem::install(GPU, 2, 16);
+        let mut successor = tree_with_root(GPU);
+        let key = successor.va_space_key();
+        assert_eq!(key, old.va_space_key(), "the successor reuses the lost tree's root");
+        assert!(unsafe {
+            with_rmapi_lock(|| successor.map_page_4k(PAGE, 0x2468_a000, false, Protection::ReadWriteAtomic, false))
+        });
+        // SAFETY: test only; the trees are this test's own and the table is empty around it.
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        assert!(trees.is_empty());
+        assert_eq!(trees.push(successor), Some(0));
+        let before = fake_vid_mem::with(|fake| fake.words.clone());
+        // what stops it: the loss dropped the old page's entry, so no `Resolving` entry is left under the shared key
+        // (`hmm_page_tree`'s first check; the host fixture's tree owner would also fail the later file check)
+        let old_key = PageKey { gpu: GPU, va_space: key, page: PAGE };
+        // SAFETY: test only, as above.
+        assert_eq!(unsafe { (*ptr::addr_of!(HMM_DEFERRED)).state(&old_key) }, None);
+        // The worker must reject the stale ticket before touching a PTE.
+        assert!(unsafe { hmm_publication(ticket) }.is_none());
+        assert!(unsafe { resolving_hmm_owner(ticket) }.is_none());
+        fake_vid_mem::with(|fake| assert!(fake.words == before, "the successor's tables must be unchanged"));
+        unsafe { with_rmapi_lock(|| trees.as_mut_slice()[0].destroy(&mut pools)) };
+        trees.clear_and_free();
+        unsafe { with_rmapi_lock(|| old.destroy(&mut pools)) };
     }
 
     #[test]
@@ -15649,7 +15790,7 @@ mod tests {
 
             // A VA space with an mm, as `nv_rs_uvm_ioctl` sees it.
             nv_rs_core::profile::select(profile);
-            nv_rs_uvm_set_module_config(ModuleConfig::MMU_NOTIFIERS | ModuleConfig::ENABLE_VA_SPACE_MM);
+            set_module_config(ModuleConfig::MMU_NOTIFIERS | ModuleConfig::ENABLE_VA_SPACE_MM);
             // SAFETY: `file` is initialized and serialized under `PageTreesTestGuard`.
             assert!(unsafe { file_mm_enabled(file) });
             if !confirmed {
@@ -15677,7 +15818,7 @@ mod tests {
                     &mut kind,
                 )
             };
-            nv_rs_uvm_set_module_config(0);
+            set_module_config(0);
             nv_rs_core::profile::select(None);
             assert_eq!((rc, kind), (EOPNOTSUPP, 0xff));
             assert_eq!(live(), [(base, 4), (at(4), 2)]);

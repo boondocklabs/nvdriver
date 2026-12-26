@@ -5,7 +5,7 @@
 use core::{
     ffi::c_void,
     pin::Pin,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
 };
 use kernel::{bindings, static_lock_class, task::Task, types::Opaque};
 
@@ -24,7 +24,11 @@ static mut FAULT_WORK: Opaque<bindings::delayed_work> = Opaque::uninit();
 static mut BACKING_WORK: Opaque<bindings::delayed_work> = Opaque::uninit();
 #[cfg(not(nv_rs_edu_guest))]
 static BACKING_LIVE: AtomicBool = AtomicBool::new(false);
-static POLLING: AtomicBool = AtomicBool::new(false);
+// Independent reasons let teardown withdraw only the leaked GPU's R620
+// reference without joining a worker that could be waiting on that GPU.
+const POLL_LEGACY: u8 = 1;
+const POLL_R620: u8 = 2;
+static POLLING: AtomicU8 = AtomicU8::new(0);
 
 const CPU_UNBOUND: i32 = bindings::wq_misc_consts_WORK_CPU_UNBOUND as i32;
 
@@ -105,27 +109,20 @@ impl CancelledFault {
 }
 
 unsafe extern "C" fn poll_faults(_: *mut bindings::work_struct) {
-    if !POLLING.load(Ordering::Acquire) {
+    if POLLING.load(Ordering::Acquire) == 0 {
         return;
     }
     // RMAPI may stop this worker while holding its lock. Neither lock can be
     // acquired in blocking mode here, and RMAPI always precedes UVM.
     for _ in 0..16 {
-        if !POLLING.load(Ordering::Acquire) {
+        if POLLING.load(Ordering::Acquire) == 0 {
             break;
         }
         let Some(rmapi) = RmapiGuard::try_lock() else { break };
         let legacy = LEGACY.lock();
-        #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
-        let mut work = None;
         let batch = if let Some(_uvm) = UvmGuard::try_lock() {
             // SAFETY: RMAPI and UVM are both held, in that order.
-            let batch = unsafe { crate::uvm_node::nv_rs_uvm_service_replayable_faults(*legacy) };
-            #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
-            if crate::uvm_node::pageable_faults_enabled() {
-                work = super::hmm::device::FaultWork::take(&rmapi, &_uvm);
-            }
-            batch
+            unsafe { crate::uvm_node::nv_rs_uvm_service_replayable_faults(*legacy) }
         } else {
             crate::uvm_node::FaultBatch::default()
         };
@@ -136,8 +133,6 @@ unsafe extern "C" fn poll_faults(_: *mut bindings::work_struct) {
         });
         drop(legacy);
         drop(rmapi);
-        #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
-        if let Some(work) = work { work.run(); }
         if batch.raw != 0 {
             unsafe {
                 bindings::_printk(
@@ -150,8 +145,60 @@ unsafe extern "C" fn poll_faults(_: *mut bindings::work_struct) {
         if recovery.retry { break; }
         fault.log(recovery);
     }
-    if POLLING.load(Ordering::Acquire) {
+    #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
+    if crate::uvm_node::pageable_faults_enabled() && POLLING.load(Ordering::Acquire) & POLL_R620 != 0 {
+        resolve_pageable_faults();
+    }
+    if POLLING.load(Ordering::Acquire) != 0 {
         queue_fault_poll();
+    }
+}
+
+/// Snapshot the queue once after cancelled-fault recovery, before resolving
+/// any page. Otherwise a page requeued by a racing notifier can consume the
+/// whole budget. Collect only owned mm references and resolution tickets.
+#[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
+#[inline(never)]
+fn resolve_pageable_faults() {
+    use crate::nv_rs_core::uvm::hmm_faults::DEFERRED_PAGES;
+    use super::hmm::device::FaultWork;
+    use kernel::alloc::KVVec;
+
+    // No allocation on an idle poll. A failed allocation still allows the
+    // first page to progress, with the queue cursor rotating on each take.
+    let first = {
+        let Some(rm) = RmapiGuard::try_lock() else { return };
+        let Some(uvm) = UvmGuard::try_lock() else { return };
+        let Some(first) = FaultWork::take(&rm, &uvm) else { return };
+        first
+    };
+    // A full queue will not fit on the kernel stack. Allocate outside both
+    // locks, and never release an mm reference while holding either lock.
+    fn collect(rest: &mut KVVec<FaultWork>) {
+        let Some(rm) = RmapiGuard::try_lock() else { return };
+        let Some(uvm) = UvmGuard::try_lock() else { return };
+        for _ in 1..DEFERRED_PAGES {
+            let Some(work) = FaultWork::take(&rm, &uvm) else { break };
+            // Capacity was reserved for exactly this many entries.
+            let _ = rest.push_within_capacity(work);
+        }
+    }
+    let mut rest = KVVec::with_capacity(DEFERRED_PAGES - 1, super::GFP_KERNEL_ACCOUNT).ok();
+    if let Some(rest) = rest.as_mut() {
+        collect(rest);
+    }
+    // run() resolves unlocked, then tries RM followed by UVM and validates
+    // the ticket again. Unfinished tickets are reclaimed by begin_hmm_pass.
+    if POLLING.load(Ordering::Acquire) & POLL_R620 != 0 {
+        first.run();
+    }
+    if let Some(rest) = rest {
+        for work in rest {
+            if POLLING.load(Ordering::Acquire) & POLL_R620 == 0 {
+                break;
+            }
+            work.run();
+        }
     }
 }
 
@@ -256,9 +303,17 @@ kernel::sync::global_lock! {
 }
 
 fn update_polling(users: &PollUsers, legacy: bool) {
-    let active = !users.closed && (legacy || users.r620 != 0);
-    POLLING.store(active, Ordering::Release);
-    if active {
+    let mut reasons = 0;
+    if !users.closed {
+        if legacy {
+            reasons |= POLL_LEGACY;
+        }
+        if users.r620 != 0 {
+            reasons |= POLL_R620;
+        }
+    }
+    POLLING.store(reasons, Ordering::Release);
+    if reasons != 0 {
         queue_fault_poll();
     } else {
         unsafe { bindings::cancel_delayed_work_sync(Opaque::cast_into(&raw const FAULT_WORK)) };
@@ -270,6 +325,17 @@ pub(crate) fn fault_poll_r620(on: bool) {
     users.r620 = if on { users.r620.saturating_add(1) } else { users.r620.saturating_sub(1) };
     let legacy = *LEGACY.lock();
     update_polling(&users, legacy);
+}
+
+/// Drop a DMA-leaked GPU's replay buffer reference without waiting for
+/// LEGACY or cancelling work. RM teardown may be needed to finish a pending
+/// invalidation. A normal stop or module exit still joins the worker.
+pub(crate) fn fault_poll_r620_abandon() {
+    let mut users = POLL_USERS.lock();
+    users.r620 = users.r620.saturating_sub(1);
+    if users.r620 == 0 {
+        POLLING.fetch_and(!POLL_R620, Ordering::Release);
+    }
 }
 
 pub(crate) fn legacy_polling(active: bool) {

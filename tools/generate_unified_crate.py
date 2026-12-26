@@ -69,7 +69,7 @@ RUST_ABI_INTRA = {
     "nv_rs_rmapi_total_max_pages", "nv_rs_rmapi_memory_max_pages",
     "nv_rs_uvm_file_release", "nv_rs_uvm_file_mmap",
     "nv_rs_uvm_file_tools_copy",
-    "nv_rs_uvm_insert_page", "nv_rs_uvm_alloc_insert_pages", "nv_rs_uvm_set_module_config",
+    "nv_rs_uvm_insert_page", "nv_rs_uvm_alloc_insert_pages",
     "nv_rs_rmapi_os_kernel_address", "nv_rs_clock_store_process_context", "nv_rs_bringup_note",
     "nv_rs_uvm_file_vma_split", "nv_rs_uvm_file_vma_unsplit", "nv_rs_uvm_file_vma_remap_cpu",
     "nv_rs_uvm_file_vma_closed", "nv_rs_rmapi_requeue_replayable_cancelled",

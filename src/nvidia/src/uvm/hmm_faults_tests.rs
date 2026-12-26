@@ -199,3 +199,63 @@ fn contended_resolution_cannot_starve_other_pages() {
     assert!(!pages.finish(old, true));
     assert!(pages.finish(retry, true));
 }
+
+#[test]
+fn range_takeover_forgets_all_states_only_on_its_gpu_and_tree() {
+    let mut d = DeferredPages::EMPTY;
+    let page = |n: u64| PageKey { page: n << 12, ..K };
+    let other_gpu = PageKey {
+        gpu: K.gpu + 1,
+        ..page(2)
+    };
+    let other_tree = PageKey {
+        va_space: K.va_space + 0x1000,
+        ..page(2)
+    };
+    for key in [
+        page(1),
+        page(2),
+        page(3),
+        page(4),
+        page(0),
+        page(5),
+        other_gpu,
+        other_tree,
+    ] {
+        d.on_fault(key, true);
+    }
+    let mapped = d.take().unwrap();
+    let failed = d.take().unwrap();
+    let resolving = d.take().unwrap();
+    assert!(d.finish(mapped, true));
+    assert!(d.finish(failed, false));
+    // Last byte of page 1 through the first byte of page 4, inclusive.
+    d.forget_range(K.gpu, K.va_space, 0x1fff, 0x4000);
+    assert!(!d.finish(resolving, true));
+    for n in 1..=4 {
+        assert_eq!(d.state(&page(n)), None);
+    }
+    for key in [page(0), page(5), other_gpu, other_tree] {
+        assert_eq!(d.state(&key), Some(State::Queued));
+    }
+}
+
+#[test]
+fn a_range_takeover_cancels_the_exact_resolution_even_at_the_last_byte() {
+    let mut d = DeferredPages::EMPTY;
+    let last = PageKey { page: !0xfff, ..K };
+    d.on_fault(last, true);
+    let old = d.take().unwrap();
+    d.forget_range(K.gpu, K.va_space, u64::MAX, u64::MAX - 1);
+    assert!(d.resolving(old));
+    d.forget_range(K.gpu, K.va_space, u64::MAX, u64::MAX);
+    assert_eq!(d.state(&last), None);
+    d.on_fault(last, true);
+    let next = d.take().unwrap();
+    assert_eq!(next.slot(), old.slot());
+    assert_ne!(next.generation(), old.generation());
+    assert!(!d.finish(old, true));
+    assert!(d.finish(next, true));
+    d.forget_va_space(K.gpu, K.va_space);
+    assert_eq!(d.mapped(last), None);
+}

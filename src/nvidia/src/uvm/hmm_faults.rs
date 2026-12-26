@@ -265,13 +265,29 @@ impl DeferredPages {
         }
     }
 
-    /// Every page of the GPU VA space `va_space` on `gpu` goes: its tree is gone.
-    pub fn forget_va_space(&mut self, gpu: u32, va_space: u64) {
-        for e in self.entries.iter_mut() {
-            if e.is_some_and(|e| e.key.gpu == gpu && e.key.va_space == va_space) {
-                *e = None;
+    /// A UVM range takes over every 4 KiB page touching the inclusive byte
+    /// span `[start, end]`. Discard pending attempts as well as cached answers.
+    /// Preserve the generation counter so a late worker cannot publish after
+    /// the same page and queue slot are reused.
+    pub fn forget_range(&mut self, gpu: u32, va_space: u64, start: u64, end: u64) {
+        if start > end {
+            return;
+        }
+        let first = start & !(super::mmu_v2::PAGE_4K - 1);
+        for slot in &mut self.entries {
+            if slot.is_some_and(|e| {
+                e.key.gpu == gpu
+                    && e.key.va_space == va_space
+                    && (first..=end).contains(&e.key.page)
+            }) {
+                *slot = None;
             }
         }
+    }
+
+    /// Every page of the GPU VA space `va_space` on `gpu` goes: its tree is gone.
+    pub fn forget_va_space(&mut self, gpu: u32, va_space: u64) {
+        self.forget_range(gpu, va_space, 0, u64::MAX);
     }
 
     /// Whether any page waits for the driver.
