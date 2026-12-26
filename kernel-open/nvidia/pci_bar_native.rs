@@ -312,6 +312,20 @@ impl crate::ga10x_gsp::Regs {
     }
 }
 
+/// # Safety
+/// The caller pins the PCI lease through the read.
+pub(crate) unsafe fn read_bar2(raw: *mut c_void, offset: u32) -> Status<u32> {
+    let mut value = 0;
+    access32(raw, Some(Window::Bar2), u64::from(offset), Access32::Read(&mut value))?;
+    Ok(value)
+}
+
+/// # Safety
+/// The caller pins the PCI lease through the write.
+pub(crate) unsafe fn write_bar2(raw: *mut c_void, offset: u32, value: u32) -> Status {
+    access32(raw, Some(Window::Bar2), u64::from(offset), Access32::Write(value))
+}
+
 macro_rules! aperture {
     ($window:ident, $unmap:ident, $read:ident, $write:ident) => {
         #[unsafe(no_mangle)]

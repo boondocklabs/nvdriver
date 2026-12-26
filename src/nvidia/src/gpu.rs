@@ -141,6 +141,7 @@ pub mod gp104_memory_clock;
 pub mod gp104_memory_reclock;
 pub mod gp104_pmu_buffer;
 pub mod gp104_pmu_image;
+pub mod gp104_pmu_init;
 pub mod gp104_sec2;
 pub mod gp106_acr;
 pub mod gp106_acr_verify;
