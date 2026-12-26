@@ -1295,8 +1295,35 @@ const MAX_ROOTS: usize = MAX_MIRRORS;
 // hash chains store `slot_index + 1` in a u16
 const _: () = assert!(MAX_MIRRORS < u16::MAX as usize);
 
-#[derive(Clone, Copy)]
+#[cfg(nv_rs_unified)]
+use crate::rmapi_task_native::ProcessRef;
+
+#[cfg(all(test, not(nv_rs_unified)))]
+std::thread_local! {
+    static PID_REFS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    pub(crate) static OUTSIDE_INIT_NS: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+#[cfg(not(nv_rs_unified))]
+struct ProcessRef(u32);
+#[cfg(not(nv_rs_unified))]
+impl ProcessRef {
+    fn retain(pid: u32) -> Option<Self> {
+        #[cfg(test)]
+        PID_REFS.set(PID_REFS.get() + 1);
+        Some(Self(pid))
+    }
+
+    fn visible_number(&self) -> u32 { ns_pid(self.0) }
+}
+#[cfg(all(test, not(nv_rs_unified)))]
+impl Drop for ProcessRef {
+    fn drop(&mut self) { PID_REFS.set(PID_REFS.get() - 1); }
+}
+
 struct RootSlot {
+    pid_token: u64,
+    process: Option<ProcessRef>,
     used: bool,
     /// Sticky marker latched when a mutated `0x9096` mirror under this root was dropped
     /// without firmware confirming its individual free, so root teardown still evicts the
@@ -1312,6 +1339,8 @@ struct RootSlot {
 }
 
 const EMPTY_ROOT: RootSlot = RootSlot {
+    pid_token: 0,
+    process: None,
     used: false,
     zbc_unconfirmed: false,
     zbc_mutated_count: 0,
@@ -1321,13 +1350,25 @@ const EMPTY_ROOT: RootSlot = RootSlot {
     owner: 0,
 };
 
+// Firmware receives an opaque token, never a kernel address. Exhaustion
+// fails the allocation rather than aliasing a sample from a retired root.
+static PID_TOKENS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn token_ns_pid(gpu: u32, token: u64) -> u32 {
+    if token == 0 { return 0; }
+    active_roots().iter()
+        .find(|r| r.used && r.gpu == gpu && r.pid_token == token)
+        .and_then(|r| r.process.as_ref())
+        .map_or(0, ProcessRef::visible_number)
+}
+
 static mut MIRRORS: [Mirror; MAX_MIRRORS] = [EMPTY; MAX_MIRRORS];
 /// Hash buckets for non-root mirrors (`0` = empty, else `slot_index + 1`).
 static mut MIRROR_BUCKETS: [u16; MIRROR_BUCKETS_LEN] = [0; MIRROR_BUCKETS_LEN];
 static mut MIRROR_HI: usize = 0;
 /// Compact table of live `CLASS_ROOT` mirrors so root lookups and `free_memory_users` run in
 /// O(live clients) rather than scanning `0..MIRROR_HI` (up to 16,384 slots).
-static mut ROOTS: [RootSlot; MAX_ROOTS] = [EMPTY_ROOT; MAX_ROOTS];
+static mut ROOTS: [RootSlot; MAX_ROOTS] = [const { EMPTY_ROOT }; MAX_ROOTS];
 static mut ROOTS_HI: usize = 0;
 
 static GPU_NICE_FULL_NOTED: core::sync::atomic::AtomicBool =
@@ -1797,7 +1838,7 @@ fn find_parent(node: &Node, client: u32, parent: u32, object: u32, owner: u64) -
 
 fn find_root(gpu: u32, client: u32) -> Option<Mirror> {
     let i = find_root_slot(gpu, client)?;
-    let r = active_roots()[i];
+    let r = &active_roots()[i];
     Some(table()[r.mirror_idx as usize])
 }
 
@@ -1843,6 +1884,8 @@ fn add(m: Mirror) -> bool {
     } else {
         if let Some(ri) = root_slot {
             roots_table()[ri] = RootSlot {
+                pid_token: 0,
+                process: None,
                 used: true,
                 zbc_unconfirmed: false,
                 zbc_mutated_count: 0,
@@ -2226,8 +2269,27 @@ pub(crate) fn free_firmware_clients(g: &mut Ga10xGpu) {
     }
 }
 
+/// The `processID` of the root that GSP-RM gets for `client` when `owner` allocates under it
+/// (`NV_RM_RPC_ALLOC_SHARE_DEVICE_FWCLIENT`, `rpc.h:67-76` of 580.178.04, `rpc.h:69-78` of 620.85.02):
+/// `KERNEL_PID` for a kernel caller, else the client's `ProcID`, the process that made the client. GSP-RM names the
+/// process of its utilisation samples (`0x20802096`) by it; a root of `KERNEL_PID` gives samples without one. The
+/// root's `pOsPidInfo` is a token, not stock's kernel pointer (stock divergence SD-285, [`ensure_client`]).
+fn root_process_id(node: &Node, client: u32, owner: u64) -> u32 {
+    match node.server.client_pid(client) {
+        Some(pid @ 1..) if owner != KERNEL_MODESET_OWNER => pid,
+        _ => nv_rs_core::gpu::kchan::KERNEL_PID,
+    }
+}
+
+/// Makes the firmware root of `client` (`NV0000_ALLOC_PARAMETERS` with `process_id`, see [`root_process_id`]) unless
+/// it has one; false when it cannot, or when the root belongs to another owner.
+///
+/// A root with a process gets a fresh token as `pOsPidInfo`, where stock gives the client's counted `struct pid *`
+/// (`NV_RM_RPC_ALLOC_SHARE_DEVICE_FWCLIENT`, 580.178.04 `rpc.h:76`): GSP-RM gives it back in the samples of the root's
+/// work, and [`token_ns_pid`] finds the process through the `struct pid` the slot keeps (stock divergence SD-285). The
+/// `struct pid` is that of the process `process_id` names now: the caller's own when it made the client, as in stock.
 #[inline(never)]
-fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
+fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64, process_id: u32) -> bool {
     if let Some(root) = find_root(g.gpu_id, client) {
         // A root whose firmware free was refused keeps its mirror after the native object is gone,
         // and native RM is free to hand the same number to another file.  Approving the new file's
@@ -2241,11 +2303,22 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
     if !has_mirror_capacity_for_owner(owner) || !roots_table().iter().any(|r| !r.used) {
         return false;
     }
+    let (pid_token, process) = match process_id {
+        nv_rs_core::gpu::kchan::KERNEL_PID => (0, None),
+        pid => {
+            use core::sync::atomic::Ordering::Relaxed;
+            let Ok(last) = PID_TOKENS.try_update(Relaxed, Relaxed, |v| v.checked_add(1)) else {
+                return false;
+            };
+            (last + 1, ProcessRef::retain(pid))
+        }
+    };
     // NV0000_ALLOC_PARAMETERS: hClient, processID, processName[100], pOsPidInfo (8-aligned): 120 bytes
     let p = scratch(120);
     wr(p, 0, client);
-    wr(p, 4, u32::MAX);
+    wr(p, 4, process_id);
     fw::copy(&mut p[8..17], b"nvidia_rs");
+    wr64(p, ROOT_OS_PID_INFO, pid_token);
     let r = g.rm_alloc(client, 0, client, CLASS_ROOT, p);
     trace(
         b"alloc client (client, status)\0",
@@ -2273,11 +2346,18 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
         next: 0,
     };
     if add(root) {
-        return true;
+        if let Some(i) = find_root_slot(g.gpu_id, client) {
+            let slot = &mut roots_table()[i];
+            (slot.pid_token, slot.process) = (pid_token, process);
+            return true;
+        }
     }
     let _ = g.rm_free(client, 0, client);
     false
 }
+
+/// `NV0000_ALLOC_PARAMETERS.pOsPidInfo` (`cl0000.h:51`): after `hClient`, `processID` and `processName[100]`, 8-aligned.
+const ROOT_OS_PID_INFO: usize = 112;
 
 /// Applies post-control cache invalidations for mutating subdevice (`0x2080`) controls.
 #[inline]
@@ -4636,6 +4716,12 @@ pub(crate) fn pre_for_file(
     if cmd == 0x2080_0170 || cmd == 0x2080_2a0a {
         // answers NVIDIA's kernel side shapes from GSP-RM's (the engines it exposes, CE roles)
         objs::kernel_view(g, cmd, params);
+    } else if copied_back && cmd == nv_rs_core::rmapi::ctrl_ext6::CMD_PERF20_2096 && m.class == 0x2080 {
+        let st = gpumon_samples_reply(m.gpu, || node.negotiated_major_for(file_owner, owner), params);
+        if st != 0 {
+            wr(top, 28, st);
+            return Some(0);
+        }
     } else if cmd == 0x2080_1303 && params.len() >= 4 {
         // NV2080_CTRL_CMD_FB_GET_INFO_V2: client VRAM lives in the kernel-side heap
         // (`subdeviceCtrlCmdFbGetInfoV2_IMPL` 0x273ea0 / 0x274748), so HEAP_SIZE (0x09),
@@ -5396,6 +5482,19 @@ fn ns_pid(pid: u32) -> u32 {
     crate::rmapi_node::memory_os::KernelOs.caller_ns_pid(pid)
 }
 
+/// `NV2080_CTRL_CMD_PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_V2` as GSP-RM answered it on `gpu`: the processes of the
+/// samples as the caller's PID namespace sees them, found by the token of their root ([`token_ns_pid`]), by the rule
+/// of the CPU-RM release the caller's file negotiated ([`nv_rs_core::rmapi::util_log::sanitize_pids`]). The status for
+/// the caller.
+fn gpumon_samples_reply(gpu: u32, userspace_major: impl FnOnce() -> Option<u32>, params: &mut [u8]) -> u32 {
+    use nv_rs_core::rmapi::util_log::{sanitize_pids, PidRule};
+    let os = crate::rmapi_node::memory_os::KernelOs;
+    let rule = match userspace_major() {
+        Some(major) if major >= 620 => PidRule::R620,
+        _ => PidRule::R580,
+    };
+    sanitize_pids(params, rule, os.caller_in_init_pid_ns(), |token| token_ns_pid(gpu, token)).0
+}
 /// `NV2080_CTRL_CMD_GPU_GET_PIDS`: the processes whose clients hold the asked object on this GPU
 /// (`gpuGetProcWithObject_IMPL`). The mirrors are the objects user clients have on it: a subdevice for
 /// `NV20_SUBDEVICE_0`, else an object of the asked class under one of the GPU's channels (a `ChannelDescendant`).
@@ -5934,7 +6033,7 @@ fn post_dup_object(
         node.drop_failed_alloc(os, owner, dst_client, dst_handle);
         return Some(ST_NO_MEMORY);
     }
-    if !ensure_client(g, dst_client, owner) {
+    if !ensure_client(g, dst_client, owner, root_process_id(node, dst_client, owner)) {
         node.drop_failed_alloc(os, owner, dst_client, dst_handle);
         return Some(ST_INVALID_STATE);
     }
@@ -7829,7 +7928,7 @@ fn post_alloc(
             if !has_mirror_slots(need) {
                 return Some(ST_NO_MEMORY);
             }
-            if !ensure_client(g, client, owner) {
+            if !ensure_client(g, client, owner, root_process_id(node, client, owner)) {
                 return Some(ST_INVALID_STATE);
             }
             // NV0080_ALLOC_PARAMETERS (56 bytes): GSP-RM has one device (deviceId = 0).
@@ -14399,7 +14498,7 @@ pub(crate) fn modeset_gsp_register_mem(
     if h_client == 0 || h_device == 0 || h_memory == 0 || size == 0 {
         return ST_INVALID_ARGUMENT;
     }
-    if !ensure_client(g, h_client, KERNEL_MODESET_OWNER) {
+    if !ensure_client(g, h_client, KERNEL_MODESET_OWNER, nv_rs_core::gpu::kchan::KERNEL_PID) {
         return ST_INVALID_STATE;
     }
     // Map standard RM memory classes (`0x0040` / `0x003e`) to GSP-RM's `NV01_MEMORY_LIST_FBMEM`
@@ -14524,7 +14623,7 @@ pub(crate) fn modeset_gsp_alloc_ctxdma(
     if h_client == 0 || h_device == 0 || h_ctxdma == 0 || h_memory == 0 {
         return ST_INVALID_ARGUMENT;
     }
-    if !ensure_client(g, h_client, KERNEL_MODESET_OWNER) {
+    if !ensure_client(g, h_client, KERNEL_MODESET_OWNER, nv_rs_core::gpu::kchan::KERNEL_PID) {
         return ST_INVALID_STATE;
     }
     // `NV01_CONTEXT_DMA` (`0x0002`) is 100% host-side in 580.x open-RM (`ctxdmaConstruct_IMPL`);
@@ -15249,17 +15348,6 @@ mod tests {
     fn timer_get_time_stays_host_side_and_timer_schedule_is_refused() {
         use nv_rs_core::rmapi::channel::NoEngine;
 
-        unsafe extern "C" {
-            fn fixture_gsp_regs(on: bool);
-        }
-        struct RegsFixture;
-        impl Drop for RegsFixture {
-            fn drop(&mut self) {
-                // SAFETY: test-only register fixture state, read only inside this test.
-                unsafe { fixture_gsp_regs(false) };
-            }
-        }
-
         let gpu = 0x0007_0e03u32;
         let client = 0xc1e0_0e03u32;
         let subdev = 0x2080_0e03u32;
@@ -15285,9 +15373,7 @@ mod tests {
                     class: 0x2080,
                     ..EMPTY
                 }));
-                // SAFETY: test-only register fixture, reset by `_fixture`.
-                unsafe { fixture_gsp_regs(true) };
-                let _fixture = RegsFixture;
+                let _fixture = RegsFixture::on();
                 let g = ga10x::get(gpu).expect("test gpu");
                 let mut get_time = |node: &mut Node, params: &mut [u8; 8]| {
                     let mut top = [0u8; 32];
@@ -15604,6 +15690,171 @@ mod tests {
         assert!(!skyline_cache_get(0xb00, &mut sky_out));
     }
 
+    /// The root client a process allocates.
+    fn client_of(node: &mut Node, pid: u32) -> u32 {
+        use nv_rs_core::rmapi::server::{Alloc, Caller, NoObjects};
+        let caller = Caller {
+            owner: u64::from(pid),
+            pid,
+            admin: false,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let mut root = Alloc { root: 0, parent: 0, new: 0, class: 0x41, flags: 0 };
+        let st = node.server.alloc(&caller, &mut root, false, &mut [], &mut NoObjects);
+        assert_eq!(st.0, 0);
+        root.new
+    }
+    unsafe extern "C" {
+        fn fixture_gsp_regs(on: bool);
+    }
+
+    struct RegsFixture(bool);
+
+    impl RegsFixture {
+        fn on() -> Self {
+            // SAFETY: kernel unit tests run serially and Drop restores the mock.
+            unsafe { fixture_gsp_regs(true) };
+            Self(OUTSIDE_INIT_NS.get())
+        }
+    }
+
+    impl Drop for RegsFixture {
+        fn drop(&mut self) {
+            OUTSIDE_INIT_NS.set(self.0);
+            // SAFETY: paired with on() on this test thread.
+            unsafe { fixture_gsp_regs(false) };
+        }
+    }
+
+    /// The root GSP-RM gets for a client names the process that made it, as stock's
+    /// `NV_RM_RPC_ALLOC_SHARE_DEVICE_FWCLIENT` does: GSP-RM names the process of its utilisation samples by it. A
+    /// client of the kernel (modeset) or one without a process has `KERNEL_PID`. The `pOsPidInfo` of a user client's
+    /// root is a token whose `struct pid` the driver holds while the root lives; a kernel root has none.
+    #[test]
+    fn a_firmware_root_carries_the_process_of_its_client() {
+        use nv_rs_core::gpu::kchan::KERNEL_PID;
+        const H: usize = nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES;
+        let gpu = 0xd1e0;
+        let mut node = Node::new();
+        let user = client_of(&mut node, 4242);
+        let no_process = client_of(&mut node, 0);
+        let modeset = 0xc1d0_00e1;
+        let owner = node.server.client_owner(user).unwrap();
+        assert_eq!(root_process_id(&node, user, owner), 4242);
+        assert_eq!(root_process_id(&node, user, KERNEL_MODESET_OWNER), KERNEL_PID);
+        assert_eq!(root_process_id(&node, no_process, 0), KERNEL_PID);
+        assert_eq!(root_process_id(&node, modeset, KERNEL_MODESET_OWNER), KERNEL_PID);
+        let ok = [0u8; H + nv_rs_core::gpu::kchan::CLIENT_PARAMS];
+        let replies: [(u32, &[u8]); 2] = [(fw::function::GSP_RM_ALLOC, &ok), (fw::function::GSP_RM_ALLOC, &ok)];
+        let _fixture = RegsFixture::on();
+        let refs = || PID_REFS.get();
+        let before = refs();
+        let mut token = 0;
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).unwrap();
+                assert!(ensure_client(g, user, owner, root_process_id(&node, user, owner)));
+                // a client that GSP-RM has already: no second root, no second reference
+                assert!(ensure_client(g, user, owner, root_process_id(&node, user, owner)));
+                assert!(ensure_client(g, modeset, KERNEL_MODESET_OWNER, KERNEL_PID));
+                assert_eq!(refs(), before + 1);
+                token = find_root_slot(gpu, user).map(|i| roots_table()[i].pid_token).unwrap();
+                assert_ne!(token, 0);
+                // the fixture's namespace sees a process by its init-namespace number
+                assert_eq!(token_ns_pid(gpu, token), 4242);
+                assert_eq!(token_ns_pid(gpu + 1, token), 0);
+                assert_eq!(token_ns_pid(gpu, 0), 0);
+                drop_client(gpu, user);
+                drop_client(gpu, modeset);
+                // the root is gone: its reference is dropped and its token names nothing
+                assert_eq!(refs(), before);
+                assert_eq!(token_ns_pid(gpu, token), 0);
+            });
+            assert_eq!(gsp.test_cmdq_writes(), 2);
+            for (page, client, pid, pid_info) in [(0, user, 4242, token), (1, modeset, KERNEL_PID, 0)] {
+                let sent = gsp.test_cmdq_payload(page, H + 120);
+                // hClient, hParent, hObject, hClass, then NV0000_ALLOC_PARAMETERS: hClient, processID
+                let words = [0, 4, 8, 12, H, H + 4].map(|at| rd(&sent, at));
+                assert_eq!(words, [client, 0, client, CLASS_ROOT, client, pid]);
+                assert_eq!(rd64(&sent, H + ROOT_OS_PID_INFO), pid_info);
+            }
+        });
+    }
+
+    /// GSP-RM's utilisation samples go to the caller by the CPU-RM rule of the release its file negotiated: 620 returns
+    /// no token, 580 leaves the reply of a caller in the init PID namespace (the fixture's) as it is.
+    #[test]
+    fn gpumon_samples_follow_the_negotiated_release() {
+        const BYTES: usize = 55_888;
+        // sample 0, GR: share, scale, process, process in a vGPU, name, then the token at +120
+        const GR: usize = 16 + 8 + 128;
+        const TOKEN: u64 = 0x7e57;
+        let reply = || {
+            let mut params = std::vec![0u8; BYTES];
+            params[0] = 2;
+            wr(&mut params, 4, (BYTES - 16) as u32);
+            wr(&mut params, GR, 4200);
+            wr(&mut params, GR + 8, 4242);
+            wr64(&mut params, GR + 120, TOKEN);
+            params
+        };
+        for (major, token) in [(Some(620), 0), (Some(630), 0), (Some(580), TOKEN), (None, TOKEN)] {
+            let mut params = reply();
+            assert_eq!(gpumon_samples_reply(0xd1e1, || major, &mut params), 0, "{major:?}");
+            assert_eq!((rd(&params, GR + 8), rd64(&params, GR + 120)), (4242, token), "{major:?}");
+        }
+        let mut params = reply();
+        wr(&mut params, 4, (BYTES - 16 + 776) as u32);
+        assert_eq!(
+            gpumon_samples_reply(0xd1e1, || Some(620), &mut params),
+            nv_rs_core::rmapi::status::BUFFER_TOO_SMALL.0
+        );
+    }
+
+    /// For a caller outside the init PID namespace a sample names the process of its root's token, not of its number:
+    /// while the root lives the number GSP-RM gives does not matter, and once the root is freed the sample names no
+    /// process (620) even though its number may be in use again.
+    #[test]
+    fn a_gpumon_sample_names_the_process_of_its_root() {
+        const H: usize = nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES;
+        const BYTES: usize = 55_888;
+        const GR: usize = 16 + 8 + 128;
+        let gpu = 0xd1e2;
+        let mut node = Node::new();
+        let user = client_of(&mut node, 4242);
+        let owner = node.server.client_owner(user).unwrap();
+        let reply = |token: u64| {
+            let mut params = std::vec![0u8; BYTES];
+            params[0] = 2;
+            wr(&mut params, 4, (BYTES - 16) as u32);
+            wr(&mut params, GR + 8, 9999);
+            wr64(&mut params, GR + 120, token);
+            params
+        };
+        let ok = [0u8; H + nv_rs_core::gpu::kchan::CLIENT_PARAMS];
+        let replies: [(u32, &[u8]); 1] = [(fw::function::GSP_RM_ALLOC, &ok)];
+        let _fixture = RegsFixture::on();
+        OUTSIDE_INIT_NS.set(true);
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).unwrap();
+                assert!(ensure_client(g, user, owner, root_process_id(&node, user, owner)));
+                let token = find_root_slot(gpu, user).map(|i| roots_table()[i].pid_token).unwrap();
+                let mut params = reply(token);
+                assert_eq!(gpumon_samples_reply(gpu, || Some(620), &mut params), 0);
+                assert_eq!((rd(&params, GR + 8), rd64(&params, GR + 120)), (4242, 0));
+                drop_client(gpu, user);
+                let mut params = reply(token);
+                assert_eq!(gpumon_samples_reply(gpu, || Some(620), &mut params), 0);
+                assert_eq!((rd(&params, GR + 8), rd(&params, GR + 12), rd64(&params, GR + 120)), (u32::MAX, u32::MAX, 0));
+                // 580 keeps the number of a process it cannot name
+                let mut params = reply(token);
+                assert_eq!(gpumon_samples_reply(gpu, || Some(580), &mut params), 0);
+                assert_eq!((rd(&params, GR + 8), rd64(&params, GR + 120)), (9999, token));
+            });
+        });
+    }
     #[test]
     fn host_watchdog_controls_match_expected_commands() {
         for cmd in [

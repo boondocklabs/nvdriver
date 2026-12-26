@@ -725,6 +725,14 @@ impl OsMemory for KernelOs {
         #[cfg(not(nv_rs_unified))]
         unsafe { standalone_ns_pid(pid) }
     }
+    fn caller_in_init_pid_ns(&self) -> bool {
+        #[cfg(nv_rs_unified)]
+        { crate::rmapi_task_native::in_init_pid_namespace() }
+        #[cfg(all(test, not(nv_rs_unified)))]
+        { !crate::gsp_route::OUTSIDE_INIT_NS.get() }
+        #[cfg(not(any(test, nv_rs_unified)))]
+        { true }
+    }
     fn acquire_cap(&mut self, minor: u32, fd: i32) -> Result<u64, NvStatus> {
         #[cfg(all(nv_rs_unified, CONFIG_PROC_FS))]
         return crate::rmapi_proc_native::acquire_capability(minor, fd)

@@ -311,3 +311,43 @@ pub(crate) fn namespace_pid(pid: u32) -> u32 {
         b::pid_vnr(target).max(0) as u32
     }
 }
+
+/// One kernel PID reference for a firmware client. Keeping the object alive
+/// prevents a later user of the same numeric TGID from inheriting its samples.
+pub(crate) struct ProcessRef(ptr::NonNull<b::pid>);
+
+impl ProcessRef {
+    pub(crate) fn retain(tgid: u32) -> Option<Self> {
+        let nr = i32::try_from(tgid).ok().filter(|&n| n > 0)?;
+        let _guard = Rcu::new();
+        // SAFETY: RCU protects the namespace lookup and group leader until
+        // get_task_pid obtains the independent reference owned by Self.
+        unsafe {
+            let current = Task::current_raw();
+            let task = if (*current).tgid == nr {
+                current
+            } else {
+                let id = ptr::NonNull::new(b::find_pid_ns(nr, &raw mut b::init_pid_ns))?;
+                ptr::NonNull::new(b::pid_task(id.as_ptr(), b::pid_type_PIDTYPE_TGID))?.as_ptr()
+            };
+            ptr::NonNull::new(b::get_task_pid(task, b::pid_type_PIDTYPE_TGID)).map(Self)
+        }
+    }
+
+    pub(crate) fn visible_number(&self) -> u32 {
+        // SAFETY: the reference is retained until Drop.
+        unsafe { b::pid_vnr(self.0.as_ptr()).max(0) as u32 }
+    }
+}
+
+impl Drop for ProcessRef {
+    fn drop(&mut self) {
+        // SAFETY: the single reference from get_task_pid cannot be copied.
+        unsafe { b::put_pid(self.0.as_ptr()) }
+    }
+}
+
+pub(crate) fn in_init_pid_namespace() -> bool {
+    // SAFETY: current is live and the initial namespace is static.
+    unsafe { b::task_active_pid_ns(Task::current_raw()) == &raw mut b::init_pid_ns }
+}
