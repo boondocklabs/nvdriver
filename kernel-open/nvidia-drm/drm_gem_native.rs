@@ -58,7 +58,6 @@ pub(super) struct Gem {
     pub(super) semsurf: *mut c_void,
     pub(super) fence_ctx_id: u64,
     pub(super) fence_sem_index: u64,
-    pub(super) fence_seqno: b::atomic64_t,
     pub(super) signals: super::sync::SignalQueue,
     fence_lifecycle: b::mutex,
     open_fence_handles: u32,

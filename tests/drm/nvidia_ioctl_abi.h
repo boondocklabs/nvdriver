@@ -268,3 +268,24 @@ struct drm_nvidia_get_drm_file_unique_id_params {
 #define DRM_IOCTL_NVIDIA_GET_DRM_FILE_UNIQUE_ID \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_NVIDIA_GET_DRM_FILE_UNIQUE_ID, \
 		 struct drm_nvidia_get_drm_file_unique_id_params)
+
+/* 620 explicit synchronization userspace layouts. */
+#define DRM_NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT 0x1d
+#define DRM_NVIDIA_SYNCOBJ_GET_SYNCFD 0x1e
+struct drm_nvidia_semsurf_export_to_syncobj_point_params {
+    __u32 fence_context_handle;
+    __u32 syncobj_handle;
+    __u64 wait_value;
+    __u64 syncobj_point;
+};
+struct drm_nvidia_syncobj_get_syncfd_params {
+    __u32 syncobj_handle;
+    __s32 fd;
+    __u64 syncobj_point;
+};
+#define DRM_IOCTL_NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT \
+    DRM_IOW(DRM_COMMAND_BASE + DRM_NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT, \
+            struct drm_nvidia_semsurf_export_to_syncobj_point_params)
+#define DRM_IOCTL_NVIDIA_SYNCOBJ_GET_SYNCFD \
+    DRM_IOWR(DRM_COMMAND_BASE + DRM_NVIDIA_SYNCOBJ_GET_SYNCFD, \
+             struct drm_nvidia_syncobj_get_syncfd_params)

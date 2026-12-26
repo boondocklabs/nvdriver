@@ -22,3 +22,5 @@
 #include <drm/drm_managed.h>
 #include <drm/drm_fbdev_ttm.h>
 #include <linux/sync_file.h>
+#include <linux/dma-fence-chain.h>
+#include <drm/drm_syncobj.h>

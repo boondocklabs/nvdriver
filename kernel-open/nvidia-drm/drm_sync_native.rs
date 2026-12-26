@@ -272,16 +272,8 @@ impl Drop for FileDescriptor {
     }
 }
 
-pub(super) unsafe extern "C" fn nv_rs_ioctl_semsurf_fence_create(
-    dev: *mut b::drm_device,
-    data: *mut c_void,
-    file: *mut b::drm_file,
-) -> i32 {
-    result((|| unsafe {
-        let _access = DeviceAccess::enter(dev)?;
-        let p = &mut *data.cast::<CreateFence>();
-        let context = GemRef::lookup(file, p.context)?;
-        let fence = FenceRef::new(fence::create_semsurf_fence(context.0, p.value, p.timeout))?;
+fn sync_file_fd(fence: &FenceRef) -> Result<i32, i32> {
+    unsafe {
         let fd = b::get_unused_fd_flags(b::O_CLOEXEC);
         if fd < 0 {
             return Err(fd);
@@ -293,7 +285,21 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_semsurf_fence_create(
         }
         b::fd_install(descriptor.0, (*sync).file);
         mem::forget(descriptor);
-        p.fd = fd;
+        Ok(fd)
+    }
+}
+
+pub(super) unsafe extern "C" fn nv_rs_ioctl_semsurf_fence_create(
+    dev: *mut b::drm_device,
+    data: *mut c_void,
+    file: *mut b::drm_file,
+) -> i32 {
+    result((|| unsafe {
+        let _access = DeviceAccess::enter(dev)?;
+        let p = &mut *data.cast::<CreateFence>();
+        let context = GemRef::lookup(file, p.context)?;
+        let fence = FenceRef::new(fence::create_semsurf_fence(context.0, p.value, p.timeout))?;
+        p.fd = sync_file_fd(&fence)?;
         Ok(0)
     })())
 }
@@ -553,5 +559,132 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_semsurf_fence_wait(
                 Err(ret)
             }
         }
+    })())
+}
+
+#[repr(C)]
+struct ExportPoint {
+    fence_context_handle: u32,
+    syncobj_handle: u32,
+    wait_value: u64,
+    syncobj_point: u64,
+}
+
+#[repr(C)]
+struct SyncFd {
+    syncobj_handle: u32,
+    fd: i32,
+    syncobj_point: u64,
+}
+
+const _: () = {
+    assert!(mem::size_of::<ExportPoint>() == 24);
+    assert!(offset_of!(ExportPoint, wait_value) == 8);
+    assert!(offset_of!(ExportPoint, syncobj_point) == 16);
+    assert!(mem::size_of::<SyncFd>() == 16);
+    assert!(offset_of!(SyncFd, fd) == 4);
+    assert!(offset_of!(SyncFd, syncobj_point) == 8);
+};
+
+struct SyncObject(*mut d::drm_syncobj);
+
+impl SyncObject {
+    unsafe fn find(file: *mut b::drm_file, handle: u32) -> Option<Self> {
+        let raw = unsafe { d::drm_syncobj_find(file, handle) };
+        if raw.is_null() { None } else { Some(Self(raw)) }
+    }
+}
+
+impl Drop for SyncObject {
+    fn drop(&mut self) {
+        // drm_syncobj_put is an inline kref_put in the kernel headers.
+        unsafe {
+            let refs = &raw mut (*self.0).refcount;
+            if b::refcount_dec_and_test(&raw mut (*refs).refcount) {
+                d::drm_syncobj_free(refs);
+            }
+        }
+    }
+}
+
+struct PendingChain(*mut d::dma_fence_chain);
+
+impl PendingChain {
+    fn allocate() -> Result<Self, i32> {
+        let size = mem::size_of::<d::dma_fence_chain>();
+        let raw = unsafe { b::__kmalloc_noprof(size, b::GFP_KERNEL) };
+        if raw.is_null() { Err(ENOMEM) } else { Ok(Self(raw.cast())) }
+    }
+
+    fn publish(self, object: &SyncObject, fence: &FenceRef, point: u64) {
+        // DRM takes the chain and acquires its own fence reference, even at point zero.
+        unsafe { d::drm_syncobj_add_point(object.0, self.0, fence.0, point) };
+        mem::forget(self);
+    }
+}
+
+impl Drop for PendingChain {
+    fn drop(&mut self) {
+        unsafe { b::kfree(self.0.cast()) };
+    }
+}
+
+unsafe fn export_point(file: *mut b::drm_file, p: &ExportPoint, enabled: bool) -> Result<i32, i32> {
+    unsafe {
+        let context = GemRef::lookup(file, p.fence_context_handle).ok();
+        let kind = context.as_ref().and_then(|ctx| {
+            ((*ctx.0).kind == FENCE_CTX).then_some(crate::policy::GemObjectType::SemSurf)
+        });
+        let object = SyncObject::find(file, p.syncobj_handle);
+        crate::policy::validate_semsurf_export_to_syncobj_point(enabled, kind, object.is_some())?;
+        let context = context.ok_or(EINVAL)?;
+        let object = object.ok_or(ENOENT)?;
+        let chain = PendingChain::allocate()?;
+        let fence = FenceRef::new(fence::create_semsurf_fence(
+            context.0, p.wait_value, fence::MAX_TIMEOUT_MS,
+        ))?;
+        chain.publish(&object, &fence, p.syncobj_point);
+        Ok(0)
+    }
+}
+
+unsafe fn get_syncfd(file: *mut b::drm_file, p: &mut SyncFd, enabled: bool) -> Result<i32, i32> {
+    unsafe {
+        let object = SyncObject::find(file, p.syncobj_handle);
+        crate::policy::validate_syncobj_get_syncfd(enabled, object.is_some())?;
+        let mut raw = ptr::null_mut();
+        let rc = d::drm_syncobj_find_fence(file, p.syncobj_handle, p.syncobj_point, 0, &mut raw);
+        if rc != 0 {
+            return Err(rc);
+        }
+        // A completed timeline point can have no remaining fence.
+        if raw.is_null() {
+            raw = b::dma_fence_get_stub();
+        }
+        let fence = FenceRef::new(raw)?;
+        p.fd = sync_file_fd(&fence)?;
+        Ok(0)
+    }
+}
+
+pub(super) unsafe extern "C" fn nv_rs_ioctl_semsurf_export_to_syncobj_point(
+    dev: *mut b::drm_device,
+    data: *mut c_void,
+    file: *mut b::drm_file,
+) -> i32 {
+    result((|| unsafe {
+        let _access = DeviceAccess::enter(dev)?;
+        export_point(file, &*data.cast::<ExportPoint>(), atomic::kms_for_ioctls(dev).is_ok())
+    })())
+}
+
+pub(super) unsafe extern "C" fn nv_rs_ioctl_syncobj_get_syncfd(
+    dev: *mut b::drm_device,
+    data: *mut c_void,
+    file: *mut b::drm_file,
+) -> i32 {
+    result((|| unsafe {
+        let _access = DeviceAccess::enter(dev)?;
+        get_syncfd(file, &mut *data.cast::<SyncFd>(), atomic::kms_for_ioctls(dev).is_ok())
     })())
 }

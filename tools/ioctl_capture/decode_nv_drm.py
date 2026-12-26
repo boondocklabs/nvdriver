@@ -6,7 +6,7 @@
 Core DRM names come from the kernel UAPI headers (<drm/drm.h>), the NVIDIA driver-private ones
 (DRM_COMMAND_BASE + index) from the UAPI block of nvidia_rs_drm.c through
 tools/check_drm_ioctl_abi.py, and the 620 ioctls we do not implement from the 620 header when
-installed. Field offsets and sizes are compiled, never typed: a gcc probe prints them and the
+installed. Field offsets and sizes are compiled, never typed: a Rust probe prints them and the
 result is cached in target/ioctl_capture/, keyed by the hashes of the headers it read.
 
 Captures carry no timestamp, only seq (per process) and dur_ns, so each file is printed in seq
@@ -30,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import check_drm_ioctl_abi as abi  # noqa: E402
 
 DRM_INCLUDE = Path("/usr/include/drm")
-NV620_HEADER = Path("/usr/src/nvidia-620.73.04/nvidia-drm/nv_drm_common_ioctl.h")
+NV620_HEADER = abi.STOCK_620_DRM_IOCTL_H
 CACHE = abi.ROOT / "target" / "ioctl_capture" / "nv_drm_layout.json"
 DRM_COMMAND_BASE, DRM_COMMAND_END = 0x40, 0xA0
 
@@ -75,21 +75,21 @@ def _nv620_names() -> dict[int, str]:
 
 
 def _probe_core(structs: list[tuple[str, list[str]]]) -> dict:
-    lines = ["int main(void) {", '    printf("{\\n");']
-    for i, (name, fields) in enumerate(structs):
-        lines.append(f'    printf("    \\"{name}\\": {{\\n");')
-        lines += abi.struct_layout_printf(name, fields)
-        lines.append(f'    printf("    }}{"," if i + 1 < len(structs) else ""}\\n");')
-    lines += ['    printf("}\\n");', "    return 0;", "}"]
-    head = "#include <stdio.h>\n#include <stddef.h>\n#include <drm/drm.h>\n\n"
-    probe = abi.compile_and_run_c(head + "\n".join(lines) + "\n", [], "core_drm_layout")
-    # Second pass: element size of the array fields (the only >8-byte fields in CORE_DECODED).
-    arrays = [(s, f) for s, e in probe.items() for f, lay in e["fields"].items() if lay["size"] > 8]
-    elems = ", ".join(f"sizeof(((struct {s} *)0)->{f}[0])" for s, f in arrays)
-    fmt = ",".join(["%zu"] * len(arrays))
-    src = f'{head}int main(void) {{\n    printf("[{fmt}]\\n"{", " if arrays else ""}{elems});\n    return 0;\n}}\n'
-    for (s, f), elem in zip(arrays, abi.compile_and_run_c(src, [], "core_drm_elems")):
-        probe[s]["fields"][f]["elem"] = elem
+    layouts = {s: abi.struct_measurements(s, fields) for s, fields in structs}
+    args = dict(headers=["drm/drm.h"], types=list(layouts))
+    probe = abi.measure(layouts, **args)
+    arrays = {}
+    for name, layout in probe.items():
+        for field, info in layout["fields"].items():
+            if info["size"] > 8:
+                member = "type_" if field == "type" else field
+                arrays.setdefault(name, {})[field] = (
+                    f"field_size(|p: *const {name}| unsafe {{ addr_of!((*p).{member}[0]) }})"
+                )
+    if arrays:
+        for name, fields in abi.measure(arrays, **args).items():
+            for field, size in fields.items():
+                probe[name]["fields"][field]["elem"] = size
     return probe
 
 
@@ -129,7 +129,7 @@ def _publish_cache(text: str) -> None:
 
 def load_layout() -> dict:
     """{"core": {nr: {name, struct, size, fields}}, "nv": {index: {...}}}, from cache or gcc."""
-    sources = [abi.RS_DRM_C, DRM_INCLUDE / "drm.h", DRM_INCLUDE / "drm_mode.h", Path(__file__), Path(abi.__file__)]
+    sources = [abi.RS_DRM_ABI_H, DRM_INCLUDE / "drm.h", DRM_INCLUDE / "drm_mode.h", Path(__file__), Path(abi.__file__)]
     nv620 = abi.sha256_file(NV620_HEADER) if NV620_HEADER.exists() else "no-620-header"
     key = hashlib.sha256(("".join(abi.sha256_file(p) for p in sources) + nv620).encode()).hexdigest()
     cached = _cached_layout(key)
@@ -143,7 +143,8 @@ def load_layout() -> dict:
         lay = core_probe.get(struct, {})
         core[nr] = {"name": name, "struct": struct, "size": lay.get("struct_size"), "fields": lay.get("fields", {})}
     specs = abi.DRM_IOCTL_SPECS + abi.DRM_IOCTL_SPECS_620
-    nv_probe = abi.compile_and_run_c(abi.rs_drm_probe_source(specs), [], "nv_drm_layout")["ioctls"]
+    measurements, args = abi.drm_probe(abi.RS_DRM_ABI_H, stock=False, specs=specs)
+    nv_probe = abi.measure(measurements, **args)["ioctls"]
     nv = {nr: {"name": f"NVIDIA_{name}", "struct": None, "size": None, "fields": {}} for nr, name in _nv620_names().items()}
     for suffix, _idx, _st, _f in specs:
         e = nv_probe[suffix]

@@ -159,6 +159,7 @@ endif
 
 NV_RS_DMA_FENCE_H := $(srctree)/include/linux/dma-fence.h
 ifeq ($(shell grep -q 'dma_fence_init64' $(NV_RS_DMA_FENCE_H) 2>/dev/null && echo y),y)
+RUSTFLAGS_nvidia-drm/drm_module_native.o += --cfg nv_rs_dma_fence_init64
 ccflags-y += -DNV_RS_HAVE_DMA_FENCE_INIT64
 endif
 

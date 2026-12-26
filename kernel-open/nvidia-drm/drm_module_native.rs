@@ -18,6 +18,10 @@ mod drm_ext {
     include!(env!("NV_RS_DRM_BINDINGS"));
 }
 
+#[allow(dead_code)]
+#[path = "../../src/nvidia/src/drm/mod.rs"]
+mod policy;
+
 #[path = "drm_atomic_native.rs"]
 mod atomic;
 

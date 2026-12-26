@@ -6,7 +6,7 @@ use core::{
     ffi::c_void,
     mem::{self, offset_of, MaybeUninit},
     ptr,
-    sync::atomic::{AtomicI32, AtomicI64, Ordering},
+    sync::atomic::{AtomicI32, Ordering},
 };
 use kernel::{bindings as b, static_lock_class};
 
@@ -19,7 +19,7 @@ const EINVAL: i32 = -(b::EINVAL as i32);
 const ENODEV: i32 = -(b::ENODEV as i32);
 const ENOMEM: i32 = -(b::ENOMEM as i32);
 const ETIMEDOUT: i32 = -(b::ETIMEDOUT as i32);
-const MAX_TIMEOUT_MS: u32 = 5000;
+pub(super) const MAX_TIMEOUT_MS: u32 = 5000;
 const UNBOUND_CPU: i32 = b::wq_misc_consts_WORK_CPU_UNBOUND as i32;
 
 #[repr(C)]
@@ -49,6 +49,8 @@ static FENCE_OPS: FenceOps = FenceOps(b::dma_fence_ops {
     get_driver_name: Some(driver_name),
     get_timeline_name: Some(timeline_name),
     release: Some(release),
+    #[cfg(not(nv_rs_dma_fence_init64))]
+    use_64bit_seqno: true,
     ..unsafe { mem::zeroed() }
 });
 
@@ -200,7 +202,25 @@ unsafe extern "C" fn release(base: *mut b::dma_fence) {
     }
 }
 
-unsafe fn setup(ctx: *mut Gem, worker: b::work_func_t) -> Result<*mut Fence, i32> {
+// DRM keeps only the greatest sequence on a timeline when merging fences.
+// The semaphore target determines completion order, regardless of creation order.
+unsafe fn init_fence(fence: *mut Fence, context: u64, sequence: u64) {
+    unsafe {
+        #[cfg(nv_rs_dma_fence_init64)]
+        let init = b::dma_fence_init64;
+        #[cfg(not(nv_rs_dma_fence_init64))]
+        let init = b::dma_fence_init;
+        init(
+            &raw mut (*fence).base,
+            &raw const FENCE_OPS.0,
+            &raw mut (*fence).lock,
+            context,
+            sequence,
+        );
+    }
+}
+
+unsafe fn setup(ctx: *mut Gem, sequence: u64, worker: b::work_func_t) -> Result<*mut Fence, i32> {
     unsafe {
         if !b::try_module_get(&raw mut b::__this_module) {
             return Err(ENODEV);
@@ -240,16 +260,7 @@ unsafe fn setup(ctx: *mut Gem, worker: b::work_func_t) -> Result<*mut Fence, i32
         b::refcount_inc(&raw mut (*ctx).base.refcount.refcount);
         (*fence).context = ctx;
         (*fence).semsurf = (*ctx).semsurf;
-        let sequence = AtomicI64::from_ptr(&raw mut (*ctx).fence_seqno.counter)
-            .fetch_add(1, Ordering::SeqCst)
-            .wrapping_add(1) as u64;
-        b::dma_fence_init(
-            &raw mut (*fence).base,
-            &raw const FENCE_OPS.0,
-            &raw mut (*fence).lock,
-            (*ctx).fence_ctx_id,
-            sequence,
-        );
+        init_fence(fence, (*ctx).fence_ctx_id, sequence);
         Ok(fence)
     }
 }
@@ -396,7 +407,7 @@ pub(super) unsafe fn create_prime_fence(ctx: *mut Gem, threshold: u32) -> *mut b
             Ok(guard) => guard,
             Err(error) => return gem::err_ptr(error),
         };
-        let fence = match setup(ctx, Some(prime_poll)) {
+        let fence = match setup(ctx, u64::from(threshold), Some(prime_poll)) {
             Ok(fence) => fence,
             Err(ret) => return gem::err_ptr(ret),
         };
@@ -433,7 +444,7 @@ pub(super) unsafe fn create_semsurf_fence(
         if signal_error < 0 {
             return gem::err_ptr(signal_error);
         }
-        let fence = match setup(ctx, Some(timeout_work)) {
+        let fence = match setup(ctx, target, Some(timeout_work)) {
             Ok(fence) => fence,
             Err(ret) => return gem::err_ptr(ret),
         };

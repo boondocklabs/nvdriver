@@ -14,7 +14,7 @@ const RENDER: u32 = b::drm_ioctl_flags_DRM_RENDER_ALLOW;
 const MASTER: u32 = b::drm_ioctl_flags_DRM_MASTER;
 
 #[repr(transparent)]
-pub(super) struct Ioctls(pub(super) [b::drm_ioctl_desc; 25]);
+pub(super) struct Ioctls(pub(super) [b::drm_ioctl_desc; 31]);
 
 // Linux only reads the ioctl descriptors.
 unsafe impl Sync for Ioctls {}
@@ -233,5 +233,26 @@ pub(super) static DRM_IOCTLS: Ioctls = Ioctls([
         RENDER,
         c"NVIDIA_GET_DRM_FILE_UNIQUE_ID",
         file::nv_rs_ioctl_get_drm_file_unique_id
+    ),
+    // 0x19..=0x1c are reserved for other 620 commands.
+    EMPTY,
+    EMPTY,
+    EMPTY,
+    EMPTY,
+    ioctl!(
+        0x1d,
+        WRITE,
+        24,
+        RENDER,
+        c"NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT",
+        sync::nv_rs_ioctl_semsurf_export_to_syncobj_point
+    ),
+    ioctl!(
+        0x1e,
+        READ_WRITE,
+        16,
+        RENDER,
+        c"NVIDIA_SYNCOBJ_GET_SYNCFD",
+        sync::nv_rs_ioctl_syncobj_get_syncfd
     ),
 ]);

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check all NVIDIA 580.178.04 DRM and NVKMS ioctl layouts.
+"""Check NVIDIA 580 DRM and NVKMS ioctl layouts and 620 explicit sync.
 
 Rust probes measure ioctl numbers, constants, sizes, alignment and field
 layouts using bindings generated independently from NVIDIA and nvdriver ABI
@@ -236,8 +236,28 @@ def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+DRM_IOCTL_SPECS_620: tuple[tuple[str, int, str | None, tuple[str, ...]], ...] = (
+    (
+        "SEMSURF_EXPORT_TO_SYNCOBJ_POINT",
+        0x1D,
+        "drm_nvidia_semsurf_export_to_syncobj_point_params",
+        ("fence_context_handle", "syncobj_handle", "wait_value", "syncobj_point"),
+    ),
+    (
+        "SYNCOBJ_GET_SYNCFD",
+        0x1E,
+        "drm_nvidia_syncobj_get_syncfd_params",
+        ("syncobj_handle", "fd", "syncobj_point"),
+    ),
+)
+
+STOCK_620_NVIDIA_SRC = Path(os.environ.get("STOCK_620_NVIDIA_SRC", "/usr/src/nvidia-620.73.04"))
+STOCK_620_DRM_IOCTL_H = STOCK_620_NVIDIA_SRC / "nvidia-drm" / "nv_drm_common_ioctl.h"
+
+
 def read_rust_ioctl_table() -> dict[str, tuple[int, str, int, str]]:
     source = RS_DRM_IOCTLS_RS.read_text(encoding="utf-8")
+    source = re.sub(r"/\*.*?\*/|//[^\n]*", "", source, flags=re.S)
     entries = re.findall(
         r'ioctl!\(\s*(0x[0-9a-f]+),\s*(\w+),\s*(\d+),\s*(\w+),\s*c"NVIDIA_([A-Z0-9_]+)"',
         source,
@@ -360,11 +380,11 @@ def measure(measurements, **kwargs):
     return result
 
 
-def drm_probe(header, *, stock):
+def drm_probe(header, *, stock, specs=DRM_IOCTL_SPECS):
     constants = list(DRM_CONSTANTS)
     structures = [structure for structure, _ in DRM_HELPER_STRUCTS]
     ioctls = {}
-    for suffix, _, structure, fields in DRM_IOCTL_SPECS:
+    for suffix, _, structure, fields in specs:
         cmd, ioctl_nr = f"DRM_NVIDIA_{suffix}", f"DRM_IOCTL_NVIDIA_{suffix}"
         constants.extend([cmd, ioctl_nr])
         entry = {"cmd_index": f"NV_RS_ABI_{cmd} as u64", "ioctl_nr": f"NV_RS_ABI_{ioctl_nr} as u64"}
@@ -467,12 +487,14 @@ def verify_drm_ioctl_abi() -> dict:
                 "extra_in_spec": sorted(spec_structs - stock_structs),
             }
         )
-    if rs_table_suffixes != spec_suffixes:
+    all_specs = DRM_IOCTL_SPECS + DRM_IOCTL_SPECS_620
+    expected_table = {spec[0] for spec in all_specs}
+    if rs_table_suffixes != expected_table:
         completeness_diffs.append(
             {
                 "check": "nvidia_rs_drm_ioctl_table_registration",
-                "missing_in_table": sorted(spec_suffixes - rs_table_suffixes),
-                "extra_in_table": sorted(rs_table_suffixes - spec_suffixes),
+                "missing_in_table": sorted(expected_table - rs_table_suffixes),
+                "extra_in_table": sorted(rs_table_suffixes - expected_table),
             }
         )
 
@@ -519,14 +541,24 @@ def verify_drm_ioctl_abi() -> dict:
             )
 
     stock_measurements, stock_args = drm_probe(STOCK_DRM_IOCTL_H, stock=True)
-    fixture_measurements, fixture_args = drm_probe(RS_DRM_ABI_H, stock=False)
+    fixture_measurements, fixture_args = drm_probe(RS_DRM_ABI_H, stock=False, specs=all_specs)
     stock_data = measure(stock_measurements, **stock_args)
     rs_data = measure(fixture_measurements, **fixture_args)
 
     diffs: list[dict] = list(completeness_diffs)
     ioctl_results: list[dict] = []
 
-    for suffix, expected_idx, struct_name, fields in DRM_IOCTL_SPECS:
+    # 580 lacks explicit sync. When 620 headers are unavailable verify its
+    # encoded command numbers against the documented Linux UAPI.
+    if STOCK_620_DRM_IOCTL_H.is_file():
+        measurements, args = drm_probe(STOCK_620_DRM_IOCTL_H, stock=True, specs=DRM_IOCTL_SPECS_620)
+        stock_data["ioctls"].update(measure(measurements, **args)["ioctls"])
+    else:
+        for spec, number in zip(DRM_IOCTL_SPECS_620, (0x4018645D, 0xC010645E), strict=True):
+            name = spec[0]
+            stock_data["ioctls"][name] = dict(rs_data["ioctls"][name], ioctl_nr=number)
+
+    for suffix, expected_idx, struct_name, fields in all_specs:
         s_entry = stock_data["ioctls"][suffix]
         r_entry = rs_data["ioctls"][suffix]
         entry_diffs: list[dict] = []
@@ -594,6 +626,7 @@ def verify_drm_ioctl_abi() -> dict:
         ioctl_results.append(
             {
                 "name": f"DRM_IOCTL_NVIDIA_{suffix}",
+                "stock_header_checked": suffix in spec_suffixes or STOCK_620_DRM_IOCTL_H.is_file(),
                 "cmd_index": r_entry["cmd_index"],
                 "ioctl_nr": r_entry["ioctl_nr"],
                 "struct_name": struct_name,
@@ -878,7 +911,7 @@ def main() -> int:
     )
     print(
         f"\nSUMMARY: {'PASS' if overall_passed else 'FAIL'} "
-        f"(24/24 DRM ioctls, {total_drm_fields} DRM fields, "
+        f"({len(drm_res['ioctls'])} DRM ioctls, {total_drm_fields} DRM fields, "
         f"NVKMS ioctl + 3 fields, NvRsKmsGpuCaps + {caps_res['field_count']} C/Rust fields)"
     )
     return 0 if overall_passed else 1
