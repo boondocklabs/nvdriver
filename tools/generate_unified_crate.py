@@ -173,7 +173,7 @@ def direct_import(text: str, symbol: str, path: str) -> str:
     """Move a Rust-to-Rust declaration and its cfg onto a direct import."""
     if f"fn {symbol}(" not in text:
         return text
-    pattern = rf"(?m)(?<!\]\n)(?P<cfg>^[ \t]*#\[cfg\([^\n]*\)\]\n)?^[ \t]*fn {symbol}\([^;]*?\)(?:\s*->\s*[^;]+)?;"
+    pattern = rf"(?m)(?<!\]\n)(?P<cfg>^[ \t]*#\[cfg\([^\n]*\)\]\n)?^[ \t]*fn {symbol}\([^;{{}}]*?\)(?:\s*->\s*[^;{{}}]+)?;"
     imports: list[str] = []
 
     def remove(match: re.Match[str]) -> str:

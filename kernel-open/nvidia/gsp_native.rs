@@ -704,18 +704,23 @@ use crate::pci_adapter_native::nv_rs_pci_gsp_task_size;
 use crate::pci_adapter_native::nv_rs_pci_pdev;
 
 
-#[no_mangle]
-pub extern "C" fn nv_rs_ga10x_gsp_rm() -> *const c_char {
-    unsafe { if GSP { GSP_RM } else { GSP_RM_580.as_ptr().cast() } }
+pub(crate) fn nv_rs_ga10x_gsp_rm() -> &'static core::ffi::CStr {
+    // SAFETY: charp is read-only after module init and owned by this module.
+    unsafe {
+        if GSP && !GSP_RM.is_null() {
+            core::ffi::CStr::from_ptr(GSP_RM.cast())
+        } else {
+            c"580"
+        }
+    }
 }
 
 /// Probe through the firmware loader, including its configured compressed-file paths.
-#[no_mangle]
-pub unsafe extern "C" fn nv_rs_firmware_installed(name: *const u8) -> bool {
-    if name.is_null() || unsafe { name.read() } == 0 { return false; }
+pub(crate) fn nv_rs_firmware_installed(name: &core::ffi::CStr) -> bool {
+    if name.to_bytes().is_empty() { return false; }
     let mut firmware: *const bindings::firmware = ptr::null();
     let found = unsafe {
-        bindings::request_firmware_direct(&mut firmware, name.cast(), ptr::null_mut()) == 0
+        bindings::request_firmware_direct(&mut firmware, name.as_ptr().cast(), ptr::null_mut()) == 0
     };
     if !firmware.is_null() {
         unsafe { bindings::release_firmware(firmware) };

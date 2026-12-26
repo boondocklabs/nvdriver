@@ -230,16 +230,13 @@ unsafe fn configure(state: *mut c_void) {
         #[cfg(not(nv_rs_rmapi_edu))]
         {
             let want = crate::gsp_native::nv_rs_ga10x_gsp_rm();
-            let want = CStr::from_ptr(want.cast());
-            let mut open_items = 0;
-            let selected = crate::rmapi_node::nv_rs_profile_select(
-                want.as_ptr().cast(),
-                want.to_bytes().len(),
-                (&raw mut PROFILE_VERSION).cast(),
-                32,
-                &mut open_items,
-            );
-            if selected == 1 || selected == 2 {
+            if let Some(selected) = crate::rmapi_node::nv_rs_profile_select(want.to_bytes()) {
+                let version = &mut *(&raw mut PROFILE_VERSION);
+                let len = selected.version.len().min(version.len() - 1);
+                for (slot, &byte) in version.iter_mut().zip(selected.version.as_bytes()).take(len) {
+                    ptr::write_volatile(slot, byte);
+                }
+                version[len] = 0;
                 b::_printk(
                     c"\x016nvidia_rs: ga10x_gsp_rm=%s: driver profile %s\n"
                         .as_ptr()
@@ -247,23 +244,26 @@ unsafe fn configure(state: *mut c_void) {
                     want.as_ptr(),
                     (&raw const PROFILE_VERSION).cast::<c_char>(),
                 );
-            }
-            if selected == 2 {
-                b::_printk(
-                    c"\x014nvidia_rs: selected driver profile firmware is not installed\n"
-                        .as_ptr()
-                        .cast(),
-                );
-            }
-            if (selected == 1 || selected == 2) && open_items != 0 {
-                b::_printk(
-                    c"\x014nvidia_rs: driver profile %s has %u open items including inherited items. See reports/driver-profiles or run tools/driver_profile.py report %s\n"
-                        .as_ptr()
-                        .cast(),
-                    (&raw const PROFILE_VERSION).cast::<c_char>(),
-                    open_items,
-                    (&raw const PROFILE_VERSION).cast::<c_char>(),
-                );
+                if !selected.ga10x_installed {
+                    b::_printk(
+                        c"\x014nvidia_rs: selected driver profile firmware is not installed\n"
+                            .as_ptr()
+                            .cast(),
+                    );
+                }
+                if selected.gb20x_missing {
+                    kernel::pr_warn!("selected driver profile lacks installed GB20x FMC and bootloader files in nvidia/gb202/gsp/\n");
+                }
+                if selected.open_items != 0 {
+                    b::_printk(
+                        c"\x014nvidia_rs: driver profile %s has %u open items including inherited items. See reports/driver-profiles or run tools/driver_profile.py report %s\n"
+                            .as_ptr()
+                            .cast(),
+                        (&raw const PROFILE_VERSION).cast::<c_char>(),
+                        selected.open_items,
+                        (&raw const PROFILE_VERSION).cast::<c_char>(),
+                    );
+                }
             }
         }
         nv_rs_rmapi_set_strict_version_check(ptr::read(&raw const nv_rs_rmapi_strict_version));

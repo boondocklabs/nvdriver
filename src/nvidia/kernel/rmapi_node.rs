@@ -11588,20 +11588,18 @@ fn auto_default_version_for_abi(abi: nv_rs_core::gpu::gsp_rpc::GspAbiVersion) ->
             // and `gsprm_load` does not emit a spurious -ENOENT trying 580.178.04 first.
             // Probe both the stock `nvidia/` and private `nvdriver/` firmware namespaces
             // (matching `nv_rs_request_gsp_firmware` in `firmware_store.h`).
-            // SAFETY: Each argument is a static NUL-terminated C string literal.
-            let has_178 = unsafe {
-                nv_rs_firmware_installed(b"nvidia/580.178.04/gsp_ga10x.bin\0".as_ptr())
-                    || nv_rs_firmware_installed(b"nvdriver/580.178.04/gsp_ga10x.bin\0".as_ptr())
-                    || nv_rs_firmware_installed(b"nvidia/580.178.04/gsp_tu10x.bin\0".as_ptr())
-                    || nv_rs_firmware_installed(b"nvdriver/580.178.04/gsp_tu10x.bin\0".as_ptr())
+            let has_178 = {
+                nv_rs_firmware_installed(c"nvidia/580.178.04/gsp_ga10x.bin")
+                    || nv_rs_firmware_installed(c"nvdriver/580.178.04/gsp_ga10x.bin")
+                    || nv_rs_firmware_installed(c"nvidia/580.178.04/gsp_tu10x.bin")
+                    || nv_rs_firmware_installed(c"nvdriver/580.178.04/gsp_tu10x.bin")
             };
             if !has_178 {
-                // SAFETY: Each argument is a static NUL-terminated C string literal.
-                let has_196 = unsafe {
-                    nv_rs_firmware_installed(b"nvidia/580.196.07/gsp_ga10x.bin\0".as_ptr())
-                        || nv_rs_firmware_installed(b"nvdriver/580.196.07/gsp_ga10x.bin\0".as_ptr())
-                        || nv_rs_firmware_installed(b"nvidia/580.196.07/gsp_tu10x.bin\0".as_ptr())
-                        || nv_rs_firmware_installed(b"nvdriver/580.196.07/gsp_tu10x.bin\0".as_ptr())
+                let has_196 = {
+                    nv_rs_firmware_installed(c"nvidia/580.196.07/gsp_ga10x.bin")
+                        || nv_rs_firmware_installed(c"nvdriver/580.196.07/gsp_ga10x.bin")
+                        || nv_rs_firmware_installed(c"nvidia/580.196.07/gsp_tu10x.bin")
+                        || nv_rs_firmware_installed(c"nvdriver/580.196.07/gsp_tu10x.bin")
                 };
                 if has_196 {
                     return b"580.196.07";
@@ -11763,9 +11761,12 @@ pub(crate) unsafe fn negotiated_major_for_pid(pid: u32) -> Option<u32> {
     }
 }
 
-#[cfg(all(not(nv_rs_edu_guest), not(test)))]
-unsafe extern "C" {
-    fn nv_rs_firmware_installed(name: *const u8) -> bool;
+#[cfg(all(not(nv_rs_edu_guest), not(test), nv_rs_unified))]
+use crate::gsp_native::nv_rs_firmware_installed;
+
+#[cfg(all(not(nv_rs_edu_guest), not(test), not(nv_rs_unified)))]
+pub(crate) fn nv_rs_firmware_installed(_: &core::ffi::CStr) -> bool {
+    false // Standalone host builds have no Linux firmware loader.
 }
 
 #[cfg(all(not(nv_rs_edu_guest), test))]
@@ -11773,80 +11774,55 @@ static TEST_FIRMWARE_PROBES: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(all(not(nv_rs_edu_guest), test))]
-unsafe fn nv_rs_firmware_installed(name: *const u8) -> bool {
+pub(crate) fn nv_rs_firmware_installed(name: &core::ffi::CStr) -> bool {
     assert!(
         !TEST_VERSION_LOCK_HELD.with(|held| held.get()),
         "nv_rs_firmware_installed must not run while nv_rs_version_lock_mtx is held"
     );
     TEST_FIRMWARE_PROBES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    if TEST_FW_196_ONLY.load(core::sync::atomic::Ordering::Acquire) && !name.is_null() {
-        // SAFETY: Test callers always pass a valid NUL-terminated static C string literal.
-        let path = unsafe { core::ffi::CStr::from_ptr(name.cast()) }.to_bytes();
+    if TEST_FW_196_ONLY.load(core::sync::atomic::Ordering::Acquire) {
+        let path = name.to_bytes();
         return path.windows(b"580.196.07".len()).any(|w| w == b"580.196.07");
     }
     false
 }
 
-/// Selects the driver profile from `ga10x_gsp_rm` (`nv_rs_core::profile::request`): `580` keeps the 580.178.04 path,
-/// `<release>` / `<major>` a compiled-in profile, `auto` the newest profile whose GSP firmware is installed. Writes
-/// the selected release (NUL-terminated) to `version` and its open report items to `open_items`. Returns 1 with a
-/// profile, 2 with an explicitly requested profile whose firmware is not installed (selected all the same: the
-/// firmware is loaded at the first open, so the operator may still install it; the caller warns), 0 for the 580 path,
-/// -1 for a release no profile covers, -2 for `auto` without installed firmware (both keep the 580 path). Called once during module init, before `nv_rs_rmapi_set_driver_version` (whose `auto` default
-/// follows the interface) and before the device nodes are registered.
-///
-/// # Safety
-/// `value` is `len` readable bytes (or null with `len` 0); `version` is `version_len` writable bytes or null;
-/// `open_items` is null or writable.
-/// Not in the EDU guest build (no GA10x adapter there; the guest keeps the 580 interface).
 #[cfg(not(nv_rs_edu_guest))]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_profile_select(
-    value: *const u8,
-    len: usize,
-    version: *mut u8,
-    version_len: usize,
-    open_items: *mut u32,
-) -> i32 {
+pub(crate) struct SelectedProfile {
+    pub version: &'static str,
+    pub open_items: u32,
+    pub ga10x_installed: bool,
+    pub gb20x_missing: bool,
+}
+
+/// Select before registering devices. Auto requires both GA10x containers.
+/// An explicit release may be installed after module load, before first open.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn nv_rs_profile_select(value: &[u8]) -> Option<SelectedProfile> {
     use nv_rs_core::profile::{self, Request, PROFILES};
-    let value = if value.is_null() || len == 0 {
-        &[][..]
-    } else {
-        unsafe { core::slice::from_raw_parts(value, len) }
+    let installed = |name: &[u8]| {
+        core::ffi::CStr::from_bytes_with_nul(name).is_ok_and(nv_rs_firmware_installed)
     };
-    // the whole firmware set the AD10x/GA10x boot loads (GSP-RM image and the boot ucodes): a partial install
-    // would commit the release's userspace interface and then fail at the first open
-    let installed = |i: usize| {
+    let ga10x = |i: usize| {
         let fw = &PROFILES[i].firmware;
-        unsafe {
-            nv_rs_firmware_installed(fw.gsp_ga10x.as_ptr())
-                && nv_rs_firmware_installed(fw.ucodes_ga10x.as_ptr())
-        }
+        installed(fw.gsp_ga10x) && installed(fw.ucodes_ga10x)
     };
-    let (index, result) = match profile::request(value) {
-        Request::R580 => (None, 0),
-        Request::Unknown => (None, -1),
-        Request::Profile(i) => (Some(i), if installed(i) { 1 } else { 2 }),
-        Request::Auto => match profile::newest_first().find(|&i| installed(i)) {
-            Some(i) => (Some(i), 1),
-            None => (None, -2),
-        },
+    let (index, ga10x_installed) = match profile::request(value) {
+        Request::R580 | Request::Unknown => (None, false),
+        Request::Profile(i) => (Some(i), ga10x(i)),
+        Request::Auto => (profile::newest_first().find(|&i| ga10x(i)), true),
     };
     profile::select(index);
-    if let Some(i) = index {
-        let p = PROFILES[i];
-        if !version.is_null() && version_len > 0 {
-            let n = p.version.len().min(version_len - 1);
-            for (k, &b) in p.version.as_bytes()[..n].iter().enumerate() {
-                unsafe { version.add(k).write_volatile(b) };
-            }
-            unsafe { version.add(n).write_volatile(0) };
-        }
-        if !open_items.is_null() {
-            unsafe { open_items.write(p.open_items) };
-        }
-    }
-    result
+    let p = PROFILES[index?];
+    let fw = &p.firmware;
+    Some(SelectedProfile {
+        version: p.version,
+        open_items: p.open_items,
+        ga10x_installed,
+        gb20x_missing: !fw.gsp_fmc_gb20x.is_empty()
+            && !fw.gsp_bootloader_gb20x.is_empty()
+            && !(installed(fw.gsp_fmc_gb20x) && installed(fw.gsp_bootloader_gb20x)),
+    })
 }
 
 /// Whether the module-configured `driver_version` names a userspace major this build

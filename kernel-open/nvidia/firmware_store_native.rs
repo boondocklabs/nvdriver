@@ -48,6 +48,7 @@ mod tests {
         let mut output = [0u8; 256];
         for (stock, expected) in [
             (c"nvidia/580.178.04/gsp_tu10x.bin", c"nvdriver/580.178.04/gsp_tu10x.bin"),
+            (c"nvidia/620.73.04/gsp_ga10x.bin", c"nvdriver/620.73.04/gsp_ga10x.bin"),
             (c"nvidia/620.85.02/gsp_ga10x.bin", c"nvdriver/620.85.02/gsp_ga10x.bin"),
         ] {
             assert_eq!(retained_name(stock, &mut output), Ok(Some(expected)));

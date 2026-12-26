@@ -132,6 +132,15 @@ param!(
 );
 param!(GSP_ABI, "gsp_abi", nv_rs_rmapi_gsp_abi, &raw const b::param_ops_uint, 0o444, "uint";
     "GSP-RM wire protocol ABI for Turing-Blackwell-Rubin (620=620.70.06/620.73.04 MCTP+NVDM default, 580=580.178.04); independent of driver_version");
+static mut GSP_STRICT_ENABLED: bool = false;
+param!(GSP_STRICT, "gsp_strict", GSP_STRICT_ENABLED, &raw const b::param_ops_bool, 0o444, "bool";
+    "Fail GMCAPI boot if the GSP OOM report region cannot be set up (default 0)");
+
+pub(crate) fn gsp_strict_enabled() -> bool {
+    // SAFETY: the read-only module parameter is fixed before device initialization.
+    unsafe { GSP_STRICT_ENABLED }
+}
+
 param!(COMPAT_MAJOR, "compat_chardev_major", nv_rs_rmapi_compat_chardev, &raw const b::param_ops_bool, 0o444, "bool";
     "Register stock major-195 /dev/nvidiactl (195:255) and /dev/nvidia<N> (195:N) nodes (default 0)");
 
