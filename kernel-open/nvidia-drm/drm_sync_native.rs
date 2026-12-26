@@ -488,8 +488,12 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_semsurf_fence_wait(
     file: *mut b::drm_file,
 ) -> i32 {
     result((|| unsafe {
-        let _access = DeviceAccess::enter(dev)?;
         let p = &*data.cast::<WaitFence>();
+        // R620 returns success before looking up the fence or queuing work.
+        if p.before >= p.after {
+            return Ok(0);
+        }
+        let _access = DeviceAccess::enter(dev)?;
         let context = GemRef::lookup(file, p.context)?;
         if (*context.0).kind != FENCE_CTX || (*context.0).semsurf.is_null() {
             return Err(EINVAL);

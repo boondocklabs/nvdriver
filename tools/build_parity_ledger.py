@@ -642,15 +642,15 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
         53: "NVKMS_IOCTL_RELEASE_SWAP_GROUP",
         54: "NVKMS_IOCTL_SWITCH_MUX",
         55: "NVKMS_IOCTL_GET_MUX_STATE",
-        56: "NVKMS_IOCTL_ENABLE_VBLANK_SYNC_OBJECT",
-        57: "NVKMS_IOCTL_DISABLE_VBLANK_SYNC_OBJECT",
-        58: "NVKMS_IOCTL_NOTIFY_VBLANK",
-        59: "NVKMS_IOCTL_SET_FLIPLOCK_GROUP",
-        60: "NVKMS_IOCTL_ENABLE_VBLANK_SEM_CONTROL",
-        61: "NVKMS_IOCTL_DISABLE_VBLANK_SEM_CONTROL",
-        62: "NVKMS_IOCTL_ACCEL_VBLANK_SEM_CONTROLS",
-        63: "NVKMS_IOCTL_580_CMD_63",
-        64: "NVKMS_IOCTL_580_CMD_64",
+        56: "NVKMS_IOCTL_EXPORT_VRR_SEMAPHORE_SURFACE",
+        57: "NVKMS_IOCTL_ENABLE_VBLANK_SYNC_OBJECT",
+        58: "NVKMS_IOCTL_DISABLE_VBLANK_SYNC_OBJECT",
+        59: "NVKMS_IOCTL_NOTIFY_VBLANK",
+        60: "NVKMS_IOCTL_SET_FLIPLOCK_GROUP",
+        61: "NVKMS_IOCTL_ENABLE_VBLANK_SEM_CONTROL",
+        62: "NVKMS_IOCTL_DISABLE_VBLANK_SEM_CONTROL",
+        63: "NVKMS_IOCTL_ACCEL_VBLANK_SEM_CONTROLS",
+        64: "NVKMS_IOCTL_VRR_SIGNAL_SEMAPHORE",
         65: "NVKMS_IOCTL_FRAMEBUFFER_CONSOLE_DISABLED",
     }
 
@@ -731,15 +731,14 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
         53: ("nv_rs_nvkms_sg_release(", "test_release_swap_group"),
         54: ("nv_rs_nvkms_validate_switch_mux(", "test_switch_mux"),
         55: ("nv_rs_nvkms_validate_get_mux_state(", "test_get_mux_state"),
-        56: ("nv_rs_nvkms_validate_enable_vblank_sync_object(", "test_enable_vblank_sync_object"),
-        57: ("nv_rs_nvkms_validate_disable_vblank_sync_object(", "test_disable_vblank_sync_object"),
-        58: ("nv_rs_nvkms_validate_notify_vblank(", "test_notify_vblank"),
-        59: ("nv_rs_nvkms_fliplock_set(", "test_set_fliplock_group"),
-        60: ("nv_rs_nvkms_validate_enable_vblank_sem_control(", "test_enable_vblank_sem_control"),
-        61: ("nv_rs_nvkms_validate_disable_vblank_sem_control(", "test_disable_vblank_sem_control"),
-        62: ("nv_rs_nvkms_validate_accel_vblank_sem_controls(", "test_accel_vblank_sem_controls"),
-        63: ("nv_rs_nvkms_validate_580_cmd_63(", "test_580_cmd_63"),
-        64: ("nv_rs_nvkms_cmd64_mark(", "test_580_cmd_64"),
+        56: ("kms_vrr_semaphore_request(", "test_vrr_semaphore_request"),
+        57: ("nv_rs_nvkms_validate_enable_vblank_sync_object(", "test_enable_vblank_sync_object"),
+        58: ("nv_rs_nvkms_validate_disable_vblank_sync_object(", "test_disable_vblank_sync_object"),
+        59: ("nv_rs_nvkms_validate_notify_vblank(", "test_notify_vblank"),
+        61: ("nv_rs_nvkms_vblank_sem_offset_ok(", "vblank_sem_offset_matches_stock_validate"),
+        62: ("kms_vblank_sem_request(", "vblank_sem_control_validation_uses_stock_sizes"),
+        63: ("kms_vblank_sem_request(", "vblank_sem_control_validation_uses_stock_sizes"),
+        64: ("kms_vrr_semaphore_request(", "test_vrr_semaphore_request"),
         65: ("nv_rs_nvkms_validate_fbcon_disabled_userspace(", "test_fbcon_disabled_userspace"),
     }
 
@@ -749,8 +748,10 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
         ffi_pair = verified_ffi_tests.get(idx)
         if 17 <= idx <= 21:
             handler_path = surface_path
-        elif idx in (2, 34, 58):
+        elif idx in (2, 34, 59):
             handler_path = events_path
+        elif idx in (56, 57, 58, 60, 61, 62, 63, 64):
+            handler_path = "kernel-open/nvidia-modeset/nvkms_controls_native.rs"
         elif 40 <= idx <= 42:
             handler_path = permissions_path
         else:
@@ -772,6 +773,8 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
             status = "PARTIAL"
             verif = None
             note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz} in the Rust dispatcher (display/surface backend or per-command test pending)"
+            if idx in (61, 62, 63):
+                note = f"cmd={idx} wire layout and callback rules tested. Live semaphore surface attachment pending (17fcd45e)."
         else:
             status = "MISSING"
             verif = None
@@ -785,7 +788,7 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
                 "rust_location": (
                     "src/nvidia/src/nvkms/mod.rs + " + handler_path
                     if status == "PORTED"
-                    else device_path if status == "PARTIAL" else None
+                    else handler_path if status == "PARTIAL" else None
                 ),
                 "verification": verif,
                 "note": note,

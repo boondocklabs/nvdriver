@@ -90,6 +90,24 @@ class RelocatedNvKmsTableTest(unittest.TestCase):
         mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
         return mod
 
+    def test_native_vblank_command_numbers_keep_unwired_surfaces_partial(self):
+        import tempfile
+        from unittest.mock import patch
+
+        mod = self.load_generator()
+        sizes = [0] * 56 + [12, 20, 20, 20, 328, 32, 16, 16, 12, 8]
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = pathlib.Path(tmp)
+            (directory / "nvidia-modeset.ko").touch()
+            with patch.object(mod, "nvkms_param_sizes", return_value=sizes):
+                rows = mod.audit_nvkms(directory, directory)
+        self.assertEqual(rows[59]["id"], "59:NVKMS_IOCTL_NOTIFY_VBLANK")
+        for cmd, verb in enumerate(("ENABLE", "DISABLE", "ACCEL"), 61):
+            self.assertTrue(rows[cmd]["id"].startswith(f"{cmd}:NVKMS_IOCTL_{verb}_VBLANK_SEM_CONTROL"))
+            self.assertEqual(rows[cmd]["status"], "PARTIAL")
+            self.assertIn("nvkms_controls_native.rs", rows[cmd]["rust_location"])
+            self.assertIn("17fcd45e", rows[cmd]["note"])
+
     def test_table_follows_elf_symbol_not_link_layout(self):
         import tempfile
         mod=self.load_generator()

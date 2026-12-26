@@ -83,6 +83,7 @@ step test_uninstall_unbind_order python3 tests/offline/test_uninstall_unbind_ord
 step board_reference python3 tests/offline/test_board_reference.py
 step dev_health_module_state python3 tests/offline/test_dev_health_module_state.py
 step generation_integration env NV_RS_VERIFY_GENERATION=1 python3 tests/offline/test_generation_integration.py
+step generation_readiness python3 tools/verify_generation_readiness.py
 step startup_provenance python3 tests/offline/test_startup_provenance.py
 step test_bind_dev_nodes python3 tests/offline/test_dev_loop_and_fw_extractor.py TestBindDevNodesArguments
 step ga10x_firmware_request python3 tools/test_ga10x_firmware_request.py src/nvidia/kernel/ga10x_gsp.rs src/nvidia/src/gpu/gsp_image.rs

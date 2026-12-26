@@ -950,6 +950,26 @@ before freeing the channel buffers. There is no cached address to replay after
 a GPU reset. See `kms_display_close` in `modeset_display_session_native.rs`
 and `tests/offline/test_modeset_disp_instmem_restore.py`.
 
+### SD-15 — Fliplock groups
+
+The native dispatcher checks the R580 request size and display handle.
+Hardware fliplock is still unsupported. The R620 layout has no translation
+in `kernel-open/nvidia-modeset/nvkms_wire.rs`.
+
+### SD-33 — R620 NVKMS events
+
+The R620 event reply layout is still unsupported. The per-file command
+translator refuses both event subscription and retrieval so a client
+cannot create an unreadable notification queue.
+
+### SD-99 — Vblank semaphore surfaces
+
+The native path translates R620 commands 59 through 61 to R580 commands
+61 through 63. Live semaphore surface attachment, release on vblank and
+BAR1 revocation from upstream `17fcd45e` remain open. The Rust dispatcher
+validates the request and returns EOPNOTSUPP. The callback policy and
+wire layout are covered by `tests/offline/test_modeset_vblank_sem.py`.
+
 ## DRM
 
 ### SD-14: the 620 explicit-sync ioctls clean up after a failed fence and accept a missing one

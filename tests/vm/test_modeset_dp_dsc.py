@@ -4710,5 +4710,18 @@ int main(void) {
             subprocess.run([str(exe)], check=True)
 
 
+class NativeR620(unittest.TestCase):
+    def test_abi_reply_rollback(self):
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[2]
+        wire = root / "kernel-open/nvidia-modeset/nvkms_wire.rs"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "alloc.rs"
+            path.write_text(f'const EINVAL:i32 = -22; #[path="{wire}"] mod wire;')
+            binary = path.with_suffix("")
+            subprocess.run(["rustc", "--edition=2024", "--test", path, "-o", binary], check=True)
+            subprocess.run([binary, "failed_allocations", "mixed_completion"], check=True)
+
+
 if __name__ == "__main__":
     unittest.main()

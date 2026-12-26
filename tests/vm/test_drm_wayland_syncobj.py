@@ -2588,5 +2588,16 @@ int run_tests(void) {
                 self.assertEqual(lib.run_tests(), 0, f"failed with {compiler}")
 
 
+class NativeR620(unittest.TestCase):
+    def test_nonmonotonic_wait(self):
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[2]
+        sync = (root / "kernel-open/nvidia-drm/drm_sync_native.rs").read_text()
+        wait = sync.split("fn nv_rs_ioctl_semsurf_fence_wait(", 1)[1]
+        early = wait.index("if p.before >= p.after")
+        self.assertLess(early, wait.index("DeviceAccess::enter("))
+        self.assertLess(wait.index("return Ok(0)", early), wait.index("GemRef::lookup("))
+
+
 if __name__ == "__main__":
     unittest.main()

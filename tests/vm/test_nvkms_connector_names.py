@@ -101,5 +101,18 @@ class ConnectorNamesTests(unittest.TestCase):
             subprocess.run([probe], cwd=tmp, check=True)
 
 
+class NativeR620(unittest.TestCase):
+    def test_dynamic_reply_layout(self):
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[2]
+        wire = root / "kernel-open/nvidia-modeset/nvkms_wire.rs"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "layout.rs"
+            path.write_text(f'const EINVAL:i32 = -22; #[path="{wire}"] mod wire;')
+            binary = path.with_suffix("")
+            subprocess.run(["rustc", "--edition=2024", "--test", path, "-o", binary], check=True)
+            subprocess.run([binary, "wire_offsets_and_sizes_match_both_releases"], check=True)
+
+
 if __name__ == "__main__":
     unittest.main()

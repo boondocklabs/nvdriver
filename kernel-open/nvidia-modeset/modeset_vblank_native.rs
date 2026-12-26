@@ -37,6 +37,7 @@ unsafe extern "C" {
         line: u32,
         callback: c_ulong,
         data: c_ulong,
+        armed: *mut bool,
     ) -> i32;
     fn nv_rs_modeset_unregister_irq_callback(slot: u32) -> bool;
 }
@@ -100,6 +101,7 @@ struct Head {
     enabled: AtomicBool,
     hardware_seen: AtomicBool,
     irq_slot: AtomicI32,
+    irq_armed: AtomicBool,
     frame_jiffies: AtomicUsize,
     display: AtomicU32,
     sequence: AtomicU32,
@@ -344,10 +346,12 @@ unsafe extern "C" fn kms_vblank_register_irqs(raw: *mut Vblank, gpu: u32, count:
             0,
             hotplug_irq as *const () as c_ulong,
             gpu as c_ulong,
+            ptr::null_mut(),
         )
     };
     state.hotplug_irq.store(slot, Ordering::Relaxed);
     for head in state.heads.iter().take(count as usize) {
+        let mut armed = false;
         let slot = unsafe {
             nv_rs_modeset_register_irq_callback(
                 2,
@@ -356,9 +360,11 @@ unsafe extern "C" fn kms_vblank_register_irqs(raw: *mut Vblank, gpu: u32, count:
                 0,
                 vblank_irq as *const () as c_ulong,
                 ptr::from_ref(head) as c_ulong,
+                &mut armed,
             )
         };
         head.irq_slot.store(slot, Ordering::Relaxed);
+        head.irq_armed.store(slot >= 0 && armed, Ordering::Release);
     }
 }
 
@@ -405,7 +411,7 @@ unsafe extern "C" fn kms_vblank_arm_event(
     let Some(head) = (unsafe { &*raw }).head(index) else {
         return EINVAL;
     };
-    if hardware && head.irq_slot.load(Ordering::Relaxed) < 0 {
+    if hardware && !head.irq_armed.load(Ordering::Acquire) {
         return EOPNOTSUPP;
     }
     let Ok(mut waiter) = KBox::new(

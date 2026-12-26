@@ -352,7 +352,7 @@ pub const fn validate_semsurf_fence_wait(
         return Err(EOPNOTSUPP);
     }
     if pre_wait_value >= post_wait_value {
-        return Err(EINVAL);
+        return Ok(());
     }
     if fd < 0 || !matches!(ctx_type, Some(GemObjectType::SemSurf)) {
         return Err(EINVAL);
@@ -574,7 +574,11 @@ mod tests {
         );
         assert_eq!(
             validate_semsurf_fence_wait(true, 5, 10, 10, Some(GemObjectType::SemSurf)),
-            Err(EINVAL)
+            Ok(())
+        );
+        assert_eq!(
+            validate_semsurf_fence_wait(true, -1, 2, 1, None),
+            Ok(())
         );
         assert_eq!(
             validate_semsurf_fence_wait(true, -1, 1, 2, Some(GemObjectType::SemSurf)),

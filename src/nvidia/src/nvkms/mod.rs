@@ -2660,6 +2660,7 @@ mod tests {
 
     #[test]
     fn vblank_sem_offset_matches_stock_validate() {
+        assert!(!vblank_sem_offset_ok(u64::MAX - 7, u64::MAX));
         // stock 620 kmscube: 512 KiB surface, data at 0x7fe00
         assert!(vblank_sem_offset_ok(0x7fe00, 0x80000));
         assert!(vblank_sem_offset_ok(0x80000 - 96, 0x80000));
