@@ -6948,6 +6948,7 @@ mod tests {
 
     #[test]
     fn pre_hopper_evict_sysmem_order_and_timeout() {
+        assert_eq!(VfTlbInvalidate::MEMBAR_WAR, 0xc0);
         let log = core::cell::RefCell::new(std::vec::Vec::new());
         let mut reads = [1u32, 2, 0, 0].into_iter();
         let r = pre_hopper_evict_sysmem(

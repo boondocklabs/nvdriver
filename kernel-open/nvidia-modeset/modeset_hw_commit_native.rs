@@ -25,7 +25,8 @@ mod backend;
 #[path = "modeset_memory_native.rs"]
 mod memory;
 use memory::Memory;
-use session::{Display, Dma};
+pub(crate) use session::Display;
+use session::Dma;
 
 #[cfg(nv_rs_modeset_unified)]
 pub(crate) use crate::crc;
@@ -529,17 +530,19 @@ fn core_channel(
             return Err(EIO);
         }
     } else if matches!(commit.connector_type, DP | EDP) && matches!(protocol, 8 | 9) {
-        deep_color = kms_train_dp_native(
-            display.dp.load(commit.display),
-            client,
-            commit.display,
-            sor,
-            commit.head,
-            pixel_clock,
-            deep_color,
-            display.caps.uses_gmc_abi(),
-            handover.map(|state| (display, state.other_heads_busy)),
-        ).ok_or(EIO)?;
+        deep_color = display.with_aux(commit.display, || {
+            kms_train_dp_native(
+                display.dp.load(commit.display),
+                client,
+                commit.display,
+                sor,
+                commit.head,
+                pixel_clock,
+                deep_color,
+                display.caps.uses_gmc_abi(),
+                handover.map(|state| (display, state.other_heads_busy)),
+            )
+        }).ok_or(EIO)?;
     }
     let wb = CORE_WIN_SET_CTRL_BASE.wrapping_add(commit.head.wrapping_mul(0x80));
     let hb = |offset| head_base.wrapping_add(offset);

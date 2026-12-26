@@ -39,6 +39,7 @@ mod gpu_owner_native {
                 _ => 0o666,
             }
         }
+        pub fn p2p_topology() -> u32 { u32::from(option() == "options") }
         pub fn ro_mode() -> u32 { u32::from(option() == "options") }
         pub fn nv_rs_nvlink_enabled() -> bool { option() != "options" }
     }

@@ -267,6 +267,10 @@ unsafe extern "C" fn show_params(seq: *mut SeqFile, _: *mut c_void) -> i32 {
         v.saturating_mul(10).saturating_add(u32::from(*b - b'0'))
     });
     let modern = major >= 615;
+    #[cfg(nv_rs_unified)]
+    let topology = crate::gpu_owner_native::params::p2p_topology();
+    #[cfg(not(nv_rs_unified))]
+    let topology = 0u32;
     let mut global = ptr::null();
     let mut per_device = ptr::null();
     #[cfg(nv_rs_unified)]
@@ -356,7 +360,13 @@ unsafe extern "C" fn show_params(seq: *mut SeqFile, _: *mut c_void) -> i32 {
             u32::from(resize), if gpu_firmware { 18u32 } else { 0u32 },
             if modern {
                 c"EnableSystemMemoryPools: 529\nOsEnableCxlSupport: 1\nEnableDebuggerInterface: 0\nGpuInitOnProbe: 2\nCoherentGPUMemoryMode: \"driver\"\n"
-            } else { c"GrdmaPciTopoCheckOverride: 0\nCoherentGPUMemoryMode: \"\"\n" }.as_ptr(),
+            } else {
+                match topology {
+                    1 => c"GrdmaPciTopoCheckOverride: 1\nCoherentGPUMemoryMode: \"\"\n",
+                    2 => c"GrdmaPciTopoCheckOverride: 2\nCoherentGPUMemoryMode: \"\"\n",
+                    _ => c"GrdmaPciTopoCheckOverride: 0\nCoherentGPUMemoryMode: \"\"\n",
+                }
+            }.as_ptr(),
             if global.is_null() { empty } else { global },
             if per_device.is_null() {
                 empty

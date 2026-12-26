@@ -241,11 +241,23 @@ impl Head {
 }
 
 pub(crate) struct Vblank {
+    #[cfg(nv_rs_modeset_unified)]
+    display: *const crate::modeset_hw_commit_native::Display,
     hotplug_irq: AtomicI32,
+    hotplug_mask: AtomicU32,
+    hotplug_work: Opaque<bindings::work_struct>,
     heads: [Head; HEADS],
 }
 
 impl Vblank {
+    /// # Safety
+    /// Before IRQ registration only. The display must stay pinned until
+    /// kms_vblank_destroy returns, including throughout cancel_work_sync.
+    #[cfg(nv_rs_modeset_unified)]
+    pub(crate) unsafe fn bind_display(&mut self, display: &crate::modeset_hw_commit_native::Display) {
+        self.display = ptr::from_ref(display);
+    }
+
     fn head(&self, index: u32) -> Option<&Head> {
         self.heads.get(index as usize)
     }
@@ -314,7 +326,27 @@ unsafe extern "C" fn vblank_irq(data: c_ulong, index: u32) {
 }
 
 unsafe extern "C" fn hotplug_irq(data: c_ulong, mask: u32) {
-    unsafe { nv_rs_modeset_notify_hotplug(data as u32, mask) };
+    // SAFETY: unregister joins the callback before cancellation and free.
+    let state = unsafe { &*(data as *const Vblank) };
+    state.hotplug_mask.fetch_or(mask, Ordering::Release);
+    // Requeue even if work is currently running. Linux coalesces pending
+    // requests. A probe waiting on AUX must never delay IRQ dispatch.
+    unsafe {
+        bindings::queue_work_on(UNBOUND, bindings::system_freezable_wq, state.hotplug_work.get());
+    }
+}
+
+unsafe extern "C" fn hotplug_worker(work: *mut bindings::work_struct) {
+    // SAFETY: Vblank owns this embedded work until cancel_work_sync returns.
+    let state = unsafe { &*work.cast::<u8>().sub(offset_of!(Vblank, hotplug_work)).cast::<Vblank>() };
+    let mask = state.hotplug_mask.swap(0, Ordering::Acquire);
+    // SAFETY: bind_display pins the session through cancellation. Publish
+    // fresh capabilities before DRM gets the event, including a zero-mask rescan.
+    #[cfg(nv_rs_modeset_unified)]
+    if let Some(display) = unsafe { state.display.as_ref() } {
+        display.refresh_hotplug(mask);
+    }
+    unsafe { nv_rs_modeset_notify_hotplug(state.heads[0].gpu, mask) };
 }
 
 #[no_mangle]
@@ -327,6 +359,10 @@ extern "C" fn kms_vblank_alloc(gpu: u32) -> *mut Vblank {
         let raw = state.as_mut_ptr();
         raw.write_bytes(0, 1);
         (*raw).hotplug_irq.store(-1, Ordering::Relaxed);
+        bindings::init_work_with_key(
+            (*raw).hotplug_work.get(), Some(hotplug_worker), false,
+            c"nv_rs_hotplug".as_ptr().cast(), static_lock_class!().as_ptr(),
+        );
         let heads = (&raw mut (*raw).heads).cast::<Head>();
         for index in 0..HEADS {
             Head::init(heads.add(index), gpu, index as u32);
@@ -345,7 +381,7 @@ unsafe extern "C" fn kms_vblank_register_irqs(raw: *mut Vblank, gpu: u32, count:
             u32::MAX,
             0,
             hotplug_irq as *const () as c_ulong,
-            gpu as c_ulong,
+            raw as c_ulong,
             ptr::null_mut(),
         )
     };
@@ -384,6 +420,8 @@ unsafe extern "C" fn kms_vblank_destroy(raw: *mut Vblank) {
     if slot >= 0 {
         unsafe { nv_rs_modeset_unregister_irq_callback(slot as u32) };
     }
+    // No new work can be submitted after the hotplug callback has joined.
+    unsafe { bindings::cancel_work_sync(state.hotplug_work.get()) };
     for head in &state.heads {
         if head.gpu == 0 {
             head.update_clock(|clock, _| { clock.deadline = 0; true });

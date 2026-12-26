@@ -4711,6 +4711,15 @@ int main(void) {
 
 
 class NativeR620(unittest.TestCase):
+    def test_link_training_locks_output_before_reading_caps(self):
+        from pathlib import Path
+        folder = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset"
+        commit = (folder / "modeset_hw_commit_native.rs").read_text()
+        lock = commit.index("display.with_aux(commit.display")
+        train = commit.index("kms_train_dp_native(", lock)
+        self.assertLess(train, commit.index("display.dp.load(commit.display)", lock))
+        self.assertIn("}).ok_or(EIO)?", commit[train:train + 700])
+
     def test_abi_reply_rollback(self):
         from pathlib import Path
         root = Path(__file__).resolve().parents[2]

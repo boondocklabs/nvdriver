@@ -245,6 +245,10 @@ unsafe extern "C" fn open_device(gpu: u32, output: *mut *mut KmsDevice) -> i32 {
             return -(bindings::EIO as i32);
         }
         if (*raw).display.rm_open {
+            // The display has its final address. Close joins all hotplug work
+            // before it borrows the display exclusively or releases its memory.
+            #[cfg(nv_rs_modeset_unified)]
+            (*vblank).bind_display(&(*raw).display);
             kms_vblank_register_irqs(vblank, gpu, (*raw).display.num_heads);
         }
         OPEN_DEVICES = KBox::into_raw(owner.assume_init());
@@ -327,9 +331,12 @@ unsafe extern "C" fn query_connectors(
         if physical && !output.is_null() && !count.is_null() {
             let len = unsafe { *count }.min(capacity) as usize;
             let connectors = unsafe { core::slice::from_raw_parts_mut(output, len) };
+            let dp_mask = connectors.iter().filter(|c| matches!(c.connector_type, DP | EDP))
+                .fold(0, |mask, c| mask | c.dpy_id);
+            display.dp_mask.store(dp_mask, core::sync::atomic::Ordering::Release);
             for c in connectors.iter() {
                 let sink = if c.connected != 0 && matches!(c.connector_type, DP | EDP) {
-                    super::pushbuffer::probe_sink(display.h_client, c.dpy_id)
+                    display.with_aux(c.dpy_id, || super::pushbuffer::probe_sink(display.h_client, c.dpy_id))
                 } else {
                     None
                 };
@@ -642,7 +649,7 @@ unsafe extern "C" fn get_edid(
         return EINVAL;
     };
     let display = &device.display;
-    unsafe {
+    display.with_aux(id, || unsafe {
         kms_get_edid_native(
             display.h_client,
             display.rm_disp_ready && display.has_physical_connectors(),
@@ -652,7 +659,7 @@ unsafe extern "C" fn get_edid(
             capacity,
             length,
         )
-    }
+    })
 }
 
 unsafe extern "C" fn alloc_memory(

@@ -650,6 +650,8 @@ parameter!("NVreg_EnablePCIERelaxedOrderingMode", 0o444, &MODE_OPS, (&raw mut RO
 pub(crate) fn pins_mode() -> u32 { unsafe { PINS } }
 pub(crate) fn ro_mode() -> u32 { unsafe { RO } }
 
+scalar!(P2P_TOPOLOGY, p2p_topology, "NVreg_GrdmaPciTopoCheckOverride", u32, "uint", param_ops_uint, 0, 0o444,
+    "PCI topology check for dma-buf importers (0 warn, 1 allow silently, 2 refuse)");
 scalar!(DYNAMIC_IMPORT, dynamic_import, "dmabuf_p2p_dynamic", bool, "bool", param_ops_bool, false, 0o444, "Allow verified unpinned P2P importers that drain on invalidation");
 
 scalar!(PASCAL_UNVERIFIED, nv_rs_pascal_cold_post_unverified, "pascal_cold_post_unverified", bool, "bool", param_ops_bool, false, 0o400, "Opt in to cold POST on unverified Pascal GP102-GP108 boards");

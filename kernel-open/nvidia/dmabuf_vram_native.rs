@@ -282,6 +282,44 @@ unsafe fn allow_dynamic(attachment: *mut b::dma_buf_attachment) -> bool {
     { let _ = attachment; false }
 }
 
+#[cfg(nv_rs_unified)]
+fn topology_allowed(mode: u32, check: impl FnOnce()) -> bool {
+    match mode {
+        1 => true,
+        2 => false,
+        _ => {
+            check();
+            true
+        }
+    }
+}
+
+/// # Safety
+/// Both devices remain referenced throughout dma_buf_attach.
+#[cfg(all(nv_rs_unified, CONFIG_PCI_P2PDMA))]
+unsafe fn check_topology(gpu: *mut b::pci_dev, mut client: *mut b::device) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let bit = b::X86_FEATURE_HYPERVISOR as usize;
+        // SAFETY: Boot CPU features are initialized before module load.
+        if unsafe { b::boot_cpu_data.__bindgen_anon_3.x86_capability[bit / 32] } & (1 << (bit % 32)) != 0 {
+            return;
+        }
+    }
+    // The distance list is incomplete. Warn without changing admission.
+    // SAFETY: The importer is pinned and the client array has one entry.
+    unsafe {
+        if (*client).bus == &raw const b::pci_bus_type
+            && b::pci_p2pdma_distance_many(gpu, &mut client, 1, false) < 0
+            && b::__printk_ratelimit(c"nv_rs_dmabuf_topology".as_ptr().cast()) != 0
+        {
+            b::_dev_warn(&raw mut (*gpu).dev,
+                c"dma-buf: PCIe peer DMA path to %s is unverified and transfers may fail (NVreg_GrdmaPciTopoCheckOverride=1 silences this)\n".as_ptr().cast(),
+                (*client).kobj.name);
+        }
+    }
+}
+
 unsafe extern "C" fn attach(
     dmabuf: *mut b::dma_buf,
     attachment: *mut b::dma_buf_attachment,
@@ -290,6 +328,15 @@ unsafe extern "C" fn attach(
         return EINVAL;
     }
     if !unsafe { (*attachment).peer2peer && (b::dma_buf_attach_revocable(attachment) || allow_dynamic(attachment)) } {
+        return EOPNOTSUPP;
+    }
+    #[cfg(nv_rs_unified)]
+    if !topology_allowed(crate::gpu_owner_native::params::p2p_topology(), || {
+        #[cfg(CONFIG_PCI_P2PDMA)]
+        // SAFETY: The attachment retains its device and the export owns
+        // the GPU reference independently of BAR1 revocation.
+        unsafe { check_topology((*address(dmabuf)).device, (*attachment).dev) };
+    }) {
         return EOPNOTSUPP;
     }
     let _registry = REGISTRY.lock();

@@ -135,6 +135,8 @@ pub(crate) struct Display {
     pub(super) route: super::route::Route,
     pub(super) boot_connected: AtomicBool,
     pub(super) dp: super::dp::Cache,
+    pub(super) dp_mask: core::sync::atomic::AtomicU32,
+    aux: [kernel::types::Opaque<bindings::mutex>; 32],
 }
 
 #[repr(C)]
@@ -336,7 +338,47 @@ fn register_hotplug(client: u32) -> Result<(), u32> {
     if result == 0 { Ok(()) } else { Err(result) }
 }
 
+/// One AUX transaction per output. A missing display ID uses the
+/// first lane, as does a request naming the first bit of a mask.
+fn aux_index(display: u32) -> usize {
+    if display == 0 { 0 } else { display.trailing_zeros() as usize }
+}
+
 impl Display {
+    /// Keep retries, reply reads and link training within one sequence.
+    /// The display is pinned in KmsDevice before the locks are initialized.
+    pub(super) fn with_aux<T>(&self, id: u32, run: impl FnOnce() -> T) -> T {
+        struct Unlock(*mut bindings::mutex);
+        impl Drop for Unlock {
+            fn drop(&mut self) {
+                // SAFETY: Only constructed after locking this exact output.
+                unsafe { bindings::mutex_unlock(self.0) };
+            }
+        }
+        let lock = self.aux[aux_index(id)].get();
+        // SAFETY: The display lease prevents close until the callback returns.
+        unsafe { bindings::mutex_lock(lock) };
+        let _guard = Unlock(lock);
+        run()
+    }
+
+    /// A hotplug worker holds a live display until IRQ removal joins it.
+    /// Ignore known non-DP outputs. An initial event can precede enumeration.
+    pub(crate) fn refresh_hotplug(&self, mask: u32) {
+        if self.h_client == 0 || !self.rm_disp_ready {
+            return;
+        }
+        let known = self.dp_mask.load(Ordering::Acquire);
+        let mut remaining = if known == 0 { mask } else { mask & known };
+        while remaining != 0 {
+            let id = 1u32 << remaining.trailing_zeros();
+            remaining &= remaining - 1;
+            let generation = self.dp.begin();
+            let sink = self.with_aux(id, || pushbuffer::probe_sink(self.h_client, id));
+            self.dp.publish(id, generation, sink);
+        }
+    }
+
     pub(crate) fn crc_context(&self, head: usize) -> Option<u32> {
         let context = self.crc_notifiers.get(head)?.context;
         (context != 0).then_some(context)
@@ -547,6 +589,12 @@ impl Display {
 }
 
 pub(crate) fn kms_display_open(display: &mut Display, gpu: u32) -> Result<(), ()> {
+    // SAFETY: The caller allocated the final KmsDevice on the heap.
+    // Initialize before any failure path can call kms_display_close.
+    for lock in &display.aux {
+        unsafe { bindings::__mutex_init(lock.get(), c"nv_rs_dp_aux".as_ptr().cast(),
+            kernel::static_lock_class!().as_ptr()) };
+    }
     display.gpu_id = gpu;
     if gpu == 0 || unsafe { nv_rs_modeset_query_gpu_caps(gpu, &mut display.caps) } != 0 {
         display.caps.fallback(gpu);
@@ -600,6 +648,10 @@ pub(crate) fn kms_display_open(display: &mut Display, gpu: u32) -> Result<(), ()
 // RM owns the FE instance pointer across sessions. Release the channel tree
 // before its DMA buffers, leaving 0x610010 and 0x610014 intact for reopen.
 pub(crate) fn kms_display_close(display: &mut Display) {
+    // SAFETY: Failed open or last display reference after callbacks drain.
+    for lock in &display.aux {
+        unsafe { bindings::mutex_destroy(lock.get()) };
+    }
     if !display.bar.is_null() {
         unsafe { bindings::iounmap(display.bar) };
         display.bar = ptr::null_mut();
