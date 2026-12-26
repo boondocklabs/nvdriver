@@ -304,6 +304,8 @@ unsafe extern "C" fn open(_: *mut bindings::inode, file: *mut bindings::file) ->
 }
 
 unsafe extern "C" fn release(inode: *mut bindings::inode, file: *mut bindings::file) -> c_int {
+    #[cfg(nv_rs_unified)]
+    let _entry = crate::entry_gate::enter_release();
     let handle = unsafe { (*file).private_data.cast::<Handle>() };
     if !handle.is_null() {
         // SAFETY: The VFS calls release once after the last file reference.
@@ -406,6 +408,11 @@ fn export_vram(handle: *mut Handle, arg: c_ulong) -> c_long {
 }
 
 unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ulong) -> c_long {
+    #[cfg(nv_rs_unified)]
+    let _entry = match crate::entry_gate::enter() {
+        Ok(entry) => entry,
+        Err(error) => return error as c_long,
+    };
     // SAFETY: The VFS holds a reference to file through this call.
     let handle = unsafe { (*file).private_data.cast::<Handle>() };
     if handle.is_null() {

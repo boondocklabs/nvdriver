@@ -15,6 +15,8 @@ mod clock_store;
 mod codegen_audit;
 #[allow(dead_code)]
 mod device_software;
+#[cfg(any(test, nv_rs_unified))]
+mod entry_gate;
 #[cfg(not(nv_rs_edu_guest))]
 mod devinit_bringup;
 #[cfg(not(nv_rs_edu_guest))]

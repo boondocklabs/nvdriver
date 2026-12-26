@@ -312,6 +312,11 @@ unsafe fn print_row(file: *mut b::seq_file, row: &Row, number: u32, live: bool) 
 }
 
 unsafe extern "C" fn show(file: *mut b::seq_file, _: *mut c_void) -> i32 {
+    #[cfg(nv_rs_unified)]
+    let _entry = match crate::entry_gate::enter() {
+        Ok(entry) => entry,
+        Err(error) => return error,
+    };
     let lock = NodeLock::uninterruptible();
     let state = lock.state();
     unsafe {
@@ -703,6 +708,11 @@ unsafe extern "C" fn write(
     count: usize,
     _: *mut b::loff_t,
 ) -> isize {
+    #[cfg(nv_rs_unified)]
+    let _entry = match crate::entry_gate::enter() {
+        Ok(entry) => entry,
+        Err(error) => return error as isize,
+    };
     if NodeLock::uninterruptible().state().is_null() {
         return ENODEV as isize;
     }

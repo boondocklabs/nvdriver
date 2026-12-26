@@ -365,6 +365,8 @@ unsafe extern "C" fn probe(pdev: *mut bindings::pci_dev, _: *const bindings::pci
 
 unsafe extern "C" fn remove(pdev: *mut bindings::pci_dev) {
     let dev = Device(pdev);
+    #[cfg(nv_rs_unified)]
+    crate::entry_gate::open(dev.dev());
     let owner = dev.owner();
     if owner.is_null() {
         return;
@@ -729,9 +731,15 @@ fn nv_rs_gpu_pm_suspend_begin(
         let Some(gpu) = (unsafe { BoundGpu::from_device(dev) }) else {
             return 0;
         };
+        #[cfg(nv_rs_unified)]
+        if let Err(error) = crate::entry_gate::close(dev) {
+            return error;
+        }
         flush_runtime_error(&gpu);
         if let Err(error) = prepare_system_suspend(&gpu, action) {
             if error != EBUSY { resume_system(&gpu); }
+            #[cfg(nv_rs_unified)]
+            crate::entry_gate::open(dev);
             return error;
         }
         0
@@ -782,9 +790,19 @@ fn nv_rs_gpu_pm_suspend_begin(
     }
 
     unsafe extern "C" fn resume(dev: *mut bindings::device) -> i32 {
-        unsafe { BoundGpu::from_device(dev) }
+        // SAFETY: PCI retains the device for the entire PM callback.
+        let result = unsafe { BoundGpu::from_device(dev) }
             .as_ref()
-            .map_or(0, resume_system)
+            .map_or(0, resume_system);
+        #[cfg(nv_rs_unified)]
+        crate::entry_gate::open(dev);
+        result
+    }
+
+    unsafe extern "C" fn thaw(dev: *mut bindings::device) -> i32 {
+        #[cfg(nv_rs_unified)]
+        crate::entry_gate::open(dev);
+        0
     }
 
     unsafe extern "C" fn noop(_: *mut bindings::device) -> i32 {
@@ -870,6 +888,8 @@ fn nv_rs_gpu_pm_suspend_begin(
     }
 
     unsafe extern "C" fn prepare(dev: *mut bindings::device) -> i32 {
+        #[cfg(nv_rs_unified)]
+        crate::entry_gate::prepare();
         let Some(gpu) = (unsafe { BoundGpu::from_device(dev) }) else { return 1; };
         if unsafe { nv_rs_gpu_pm_has_resume_failed(gpu.state.cast()) || nv_rs_gpu_pm_is_suspended(gpu.state.cast()) } { 0 } else { 1 }
     }
@@ -879,7 +899,7 @@ fn nv_rs_gpu_pm_suspend_begin(
         suspend: Some(suspend),
         resume: Some(resume),
         freeze: Some(freeze),
-        thaw: Some(noop),
+        thaw: Some(thaw),
         poweroff: Some(noop),
         restore: Some(resume),
         runtime_suspend: Some(runtime_suspend),

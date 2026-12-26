@@ -193,6 +193,17 @@ unsafe fn attach_gpu(minor: u32, lock: NodeLock, external: bool) -> Result<u32, 
 }
 
 unsafe extern "C" fn open_gpu(inode: *mut b::inode, file: *mut b::file) -> i32 {
+    #[cfg(nv_rs_unified)]
+    let _entry = {
+        // SAFETY: the VFS retains the inode through open. Only the per-GPU
+        // misc path runs under misc_mtx and must return without sleeping.
+        let is_cdev = unsafe { (*inode).i_rdev } >> b::MINORBITS == COMPAT_MAJOR;
+        let result = if is_cdev { crate::entry_gate::enter() } else { crate::entry_gate::try_enter() };
+        match result {
+            Ok(entry) => entry,
+            Err(error) => return error,
+        }
+    };
     #[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
     if !crate::rmapi_node::nv_rs_rmapi_driver_version_supported() {
         return -(b::EPROTO as i32);
@@ -299,6 +310,8 @@ unsafe fn take_mapping(owner: u64) -> Option<FileMapping> {
 }
 
 unsafe extern "C" fn release(_: *mut b::inode, file: *mut b::file) -> i32 {
+    #[cfg(nv_rs_unified)]
+    let _entry = crate::entry_gate::enter_release();
     unsafe { super::rmapi_platform_mmap::release_file(file) };
     #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
     super::rmapi_bar1_dynamic::release(file);

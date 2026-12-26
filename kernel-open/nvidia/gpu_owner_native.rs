@@ -140,42 +140,46 @@ impl Drop for MutexGuard {
     }
 }
 
-struct WaitQueue(Opaque<bindings::wait_queue_head>);
+pub(crate) struct WaitQueue(Opaque<bindings::wait_queue_head>);
 
 impl WaitQueue {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self(Opaque::uninit())
     }
 
-    fn init(&self, name: *const c_char, key: *mut bindings::lock_class_key) {
+    pub(crate) fn init(&self, name: *const c_char, key: *mut bindings::lock_class_key) {
         unsafe { bindings::__init_waitqueue_head(self.0.get(), name, key) };
     }
 
-    fn wait(&self, mut remaining: kernel::ffi::c_long, state: u32, ready: impl Fn() -> bool) {
+    /// False only if an interruptible wait was interrupted. A caller with a
+    /// deadline checks its own predicate again to distinguish a timeout.
+    pub(crate) fn wait(&self, mut remaining: kernel::ffi::c_long, state: u32, ready: impl Fn() -> bool) -> bool {
         if ready() {
-            return;
+            return true;
         }
         let mut entry = MaybeUninit::<bindings::wait_queue_entry>::uninit();
         let entry = entry.as_mut_ptr();
         let queue = self.0.get();
+        // SAFETY: the initialized queue outlives the wait. The stack entry
+        // stays at a fixed address through finish_wait on every exit.
         unsafe {
             bindings::init_wait_entry(entry, 0);
-            loop {
-                bindings::prepare_to_wait_event(
-                    queue,
-                    entry,
-                    state as i32,
-                );
+            let completed = loop {
+                let signal = bindings::prepare_to_wait_event(queue, entry, state as i32);
                 if ready() || remaining == 0 {
-                    break;
+                    break true;
+                }
+                if signal != 0 {
+                    break false;
                 }
                 remaining = bindings::schedule_timeout(remaining);
-            }
+            };
             bindings::finish_wait(queue, entry);
+            completed
         }
     }
 
-    fn wake(&self, nr: i32) {
+    pub(crate) fn wake(&self, nr: i32) {
         unsafe {
             bindings::__wake_up(
                 self.0.get(),
@@ -236,6 +240,9 @@ pub(crate) extern "C" fn nv_rs_gpu_owner_init_globals() {
         c"nv_rs_gpu_owner_wait".as_ptr().cast(),
         static_lock_class!().as_ptr(),
     );
+    // SAFETY: called once, before any device or file operations are registered.
+    #[cfg(nv_rs_unified)]
+    unsafe { crate::entry_gate::init() };
     runtime::init_globals();
 }
 

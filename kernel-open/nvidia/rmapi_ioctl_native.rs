@@ -943,6 +943,11 @@ fn transport(
 
 #[no_mangle]
 unsafe extern "C" fn nv_rs_rmapi_ioctl(file: *mut b::file, command: u32, argument: usize) -> isize {
+    #[cfg(nv_rs_unified)]
+    let _entry = match crate::entry_gate::enter() {
+        Ok(entry) => entry,
+        Err(error) => return error as isize,
+    };
     let result = (|| {
         let req = request(command, argument)?;
         let mut inline = MaybeUninit::uninit();
