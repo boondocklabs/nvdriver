@@ -2,7 +2,7 @@
 
 import unittest
 
-from native_fixture import KERNEL, run_rust
+from native_fixture import KERNEL, run_rust_case
 
 
 class DescriptorReply(unittest.TestCase):
@@ -26,7 +26,8 @@ class DescriptorReply(unittest.TestCase):
         text = (KERNEL / "nvidia/rmapi_pins.rs").read_text()
         start = text.index("pub(super) struct DescriptorReply")
         helpers = text[start:text.index("struct PinAttempt", start)]
-        run_rust(FIXTURE.replace("HELPERS", helpers.replace("pub(super)", "pub(crate)")))
+        program = FIXTURE.replace("HELPERS", helpers.replace("pub(super)", "pub(crate)"))
+        run_rust_case(program, "nvos32_reply_copy")
 
 
 FIXTURE = r"""

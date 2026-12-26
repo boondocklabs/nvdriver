@@ -1,7 +1,7 @@
 """Check kernel fence ordering with both Linux sequence APIs."""
 import unittest
 
-from native_fixture import KERNEL, function, run_rust
+from native_fixture import KERNEL, function, run_rust_case
 
 
 class FenceSequence(unittest.TestCase):
@@ -31,7 +31,7 @@ fn main() {
 }
 """
         for cfg in [(), ("nv_rs_dma_fence_init64",)]:
-            run_rust(program, cfg=cfg)
+            run_rust_case(program, f"drm_fence_seqno ({cfg or 'default'})", cfg=cfg)
 
     def test_forced_and_expired_fences(self):
         src = (KERNEL / "nvidia-drm/drm_fence_native.rs").read_text()
@@ -110,7 +110,7 @@ fn main() {
     }
 }
 """
-        lines = run_rust(program).splitlines()
+        lines = run_rust_case(program, "drm_fence_seqno (forced and expired)").splitlines()
         self.assertEqual(lines[:3], ["signal -110", "FenceSignal 17 -125", "FenceSignal 17 -114"])
         self.assertEqual(len(lines), 15)
         for start, expected, held in [(3, "41 -110", "41"), (9, "0 -16", "unknown")]:

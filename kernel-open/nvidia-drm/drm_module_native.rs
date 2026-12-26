@@ -373,6 +373,7 @@ static mut DRM_DRIVER: bindings::drm_driver = bindings::drm_driver {
         | bindings::drm_driver_feature_DRIVER_SYNCOBJ_TIMELINE,
     open: Some(file::nv_rs_drm_open),
     postclose: Some(file::nv_rs_drm_postclose),
+    master_drop: Some(file::nv_rs_drm_master_drop),
     fops: &raw const DRM_FOPS.0,
     ioctls: (&raw const ioctls::DRM_IOCTLS.0).cast(),
     num_ioctls: ioctls::DRM_IOCTLS.0.len() as i32,

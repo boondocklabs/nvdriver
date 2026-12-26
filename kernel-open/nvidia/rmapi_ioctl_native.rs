@@ -480,7 +480,10 @@ fn profiling_request(command: u32, top: &Buffer<'_>) -> bool {
     match command {
         CONTROL if top.len >= 12 => {
             let ctrl = top.word(8);
-            matches!(ctrl >> 8, 0x208020 | 0x208030) || profiling_class(ctrl >> 16)
+            // Clearing NVLink counters requires an administrator, even when
+            // unprivileged profiling is enabled.
+            ctrl != 0x2080_3051
+                && (matches!(ctrl >> 8, 0x208020 | 0x208030) || profiling_class(ctrl >> 16))
         }
         ALLOC if top.len >= 16 => profiling_class(top.word(12)),
         _ => false,

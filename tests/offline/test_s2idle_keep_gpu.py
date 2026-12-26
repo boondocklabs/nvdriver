@@ -1,6 +1,6 @@
 """Exercise the Rust PCI suspend and resume paths with mock Linux PM callbacks."""
 import unittest
-from native_fixture import KERNEL, function, run_rust
+from native_fixture import KERNEL, function, run_rust_case
 
 
 PRELUDE = r"""
@@ -21,7 +21,7 @@ static mut pm_suspend_target_state: i32 = 1;
 
 #[derive(Default)]
 struct State {
-    disabled: bool, on_battery: bool, unused: bool, inactive: bool,
+    disabled: bool, supply: Option<i32>, unused: bool, inactive: bool,
     lost: bool, stopped: bool, suspended: bool, save_error: bool,
     teardown_error: bool, detached: bool, gate: bool, gate_busy: bool,
     saves: u32, teardowns: u32, resumes: u32,
@@ -48,8 +48,9 @@ mod gpu_owner_native {
         pub fn s2idle_keep_gpu() -> bool { crate::state(|s| !s.disabled) }
     }
 }
-mod acpi_power_native {
-    pub fn online() -> bool { crate::state(|s| !s.on_battery) }
+#[unsafe(no_mangle)]
+extern "C" fn power_supply_is_system_supplied() -> i32 {
+    state(|s| {assert!(s.gate); s.supply.unwrap_or(1)})
 }
 mod ga10x {
     pub fn gsp_alive(id: u32) -> bool {
@@ -133,10 +134,10 @@ fn main() {
     let ordinary = (0, 1, 1, 0);
     let kept = (1, 0, 0, 0);
     exercise(unchanged, unchanged, STANDBY, kept);
-    exercise(unchanged, |s| {s.on_battery = true; s.disabled = true}, STANDBY, kept);
+    exercise(unchanged, |s| {s.supply = Some(0); s.disabled = true}, STANDBY, kept);
     for change in [
         (|s: &mut State| s.disabled = true) as fn(&mut State),
-        |s| s.inactive = true, |s| s.on_battery = true, |s| s.unused = true,
+        |s| s.inactive = true, |s| s.supply = Some(0), |s| s.supply = Some(-38), |s| s.unused = true,
         |s| s.lost = true, |s| s.stopped = true, |s| s.suspended = true,
     ] { exercise(change, unchanged, STANDBY, ordinary); }
     exercise(|s| s.save_error = true, unchanged, STANDBY, (1, 1, 1, 0));
@@ -154,10 +155,20 @@ fn main() {
 class S2idleKeepGpu(unittest.TestCase):
     def test_decision_and_resume(self):
         source = (KERNEL / "nvidia/pci_driver_native.rs").read_text()
-        funcs = ("suspend_to_idle", "session_alive", "save_for_idle",
+        funcs = ("suspend_to_idle", "session_alive", "system_supplied", "save_for_idle",
                  "recover_idle_session", "suspend_system", "resume_after_sleep")
         body = "\n".join(function(source, name, "    ") for name in funcs)
-        run_rust(PRELUDE + body + MAIN, cfg=("nv_rs_unified", "CONFIG_SUSPEND"))
+        cfg = ("nv_rs_unified", "CONFIG_SUSPEND")
+        run_rust_case(PRELUDE + body + MAIN, "s2idle_keep_gpu", cfg=cfg + ("CONFIG_POWER_SUPPLY",))
+        run_rust_case(PRELUDE + body + MAIN, "s2idle_keep_gpu modular", cfg=cfg + ("CONFIG_POWER_SUPPLY_MODULE",))
+        absent = """
+fn main() {
+    exercise(|_| {}, |_| {}, STANDBY, (0, 1, 1, 0));
+    exercise(|_| {}, |_| {}, HIBERNATE, (0, 1, 1, 0));
+}
+"""
+        run_rust_case(PRELUDE + body + MAIN.split("fn main()")[0] + absent,
+                      "s2idle_keep_gpu unavailable", cfg=cfg)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 import unittest
-from native_fixture import KERNEL, run_rust
+from native_fixture import KERNEL, run_rust_case
 
 
 class BarWrites(unittest.TestCase):
@@ -8,7 +8,7 @@ class BarWrites(unittest.TestCase):
         src = (KERNEL / "nvidia/pci_bar_native.rs").read_text()
         start = src.index("pub(crate) enum PteBatch")
         writes = src[start:src.index("#[unsafe(no_mangle)]", start)]
-        run_rust("""
+        run_rust_case("""
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32,Ordering};
 static FLUSH: AtomicU32 = AtomicU32::new(0);
@@ -44,6 +44,9 @@ fn main() {
         store_ptes(raw, 8, PteBatch::Zero(3)).unwrap();
         assert_eq!(words, [7,0,0,0]);
         assert_eq!(FLUSH.load(Ordering::Relaxed),2);
+        wc_write(raw, 24, input[1]).unwrap();
+        assert_eq!(words, [7,0,0,input[1]]);
+        assert_eq!(FLUSH.load(Ordering::Relaxed),3);
     }
 }
-""")
+""", "pci_bar1_wc_write64_batch")

@@ -4,7 +4,7 @@ from pathlib import Path
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "offline"))
-from native_fixture import KERNEL, function, run_rust  # noqa: E402
+from native_fixture import KERNEL, function, run_rust_case  # noqa: E402
 
 
 class IdleBaseChannelTests(unittest.TestCase):
@@ -20,7 +20,7 @@ class IdleBaseChannelTests(unittest.TestCase):
         backend = (driver / "modeset_backend_native.rs").read_text()
         session = (driver / "modeset_display_session_native.rs").read_text()
         push = (driver / "modeset_pushbuffer_native.rs").read_text()
-        run_rust(r"""
+        run_rust_case(r"""
 #![allow(dead_code)]
 use std::{cell::{Cell, UnsafeCell}, ffi::c_void, ptr};
 const EPERM: i32 = -1;
@@ -271,7 +271,7 @@ fn main() {
     run(&file, &req, Ok(()), idle);
     assert_eq!(TIME.get(), 0);
 }
-""", cfg=("nv_rs_modeset_unified",))
+""", "idle_base_channel", cfg=("nv_rs_modeset_unified",))
 
 
 if __name__ == "__main__":

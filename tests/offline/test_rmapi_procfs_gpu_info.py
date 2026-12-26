@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 import unittest
 
-from native_fixture import KERNEL, function, run_rust
+from native_fixture import KERNEL, function, run_rust_case
 
 
 class ProcfsGpuInfoTests(unittest.TestCase):
@@ -9,7 +9,7 @@ class ProcfsGpuInfoTests(unittest.TestCase):
         src = (KERNEL / "nvidia/rmapi_proc_gpu.rs").read_text()
         self.assertIn("if let Some(uuid) = data.uuid()", src)
         self.assertIn("GPU-????????-????-????-????-????????????", src)
-        run_rust("""
+        run_rust_case("""
 use std::ffi::c_void;
 struct NodeLock;
 impl NodeLock {
@@ -29,4 +29,4 @@ fn main() {
     assert_eq!(Snapshot { gpu_id:1, present:false }.uuid(), None);
     assert_eq!(Snapshot { gpu_id:1, present:true }.uuid(), Some([0xab;16]));
 }
-""")
+""", "rmapi_procfs_gpu_info")

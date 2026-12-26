@@ -1,6 +1,6 @@
 """Exercise registration, partial rollback and final release in the Rust BAR1 adapter."""
 import unittest
-from native_fixture import KERNEL, function, run_rust
+from native_fixture import KERNEL, function, run_rust_case
 
 
 class DynamicBar1(unittest.TestCase):
@@ -8,7 +8,7 @@ class DynamicBar1(unittest.TestCase):
         src = (KERNEL / "nvidia/rmapi_bar1_dynamic.rs").read_text()
         register = function(src, "register")
         self.assertLess(register.index("entry.register_wc()"), register.index("KBox::into_raw(entry)"))
-        run_rust("""
+        run_rust_case("""
 use std::sync::Mutex;
 static EVENTS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
 static FAIL: Mutex<u64> = Mutex::new(0);
@@ -46,7 +46,7 @@ fn main() {
         assert_eq!(std::mem::take(&mut *EVENTS.lock().unwrap()),expected);
     }
 }
-""")
+""", "rmapi_dyn_bar1_write_combined")
 
 
 if __name__ == "__main__":

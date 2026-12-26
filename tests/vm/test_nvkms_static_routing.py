@@ -4,12 +4,12 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_nvkms_connector_names import query_fixture, run_rust  # noqa: E402
+from test_nvkms_connector_names import query_fixture, run_rust_case  # noqa: E402
 
 
 class StaticRoutingTests(unittest.TestCase):
     def test_return_cached_display_routing(self):
-        run_rust(query_fixture() + r"""
+        run_rust_case(query_fixture() + r"""
 fn main() {
     // ABI v6 plus the pure Rust CA7D boot route.
     assert_eq!(size_of::<Connector>(), 44);
@@ -32,11 +32,7 @@ fn main() {
     assert_eq!((reply[18], reply[19]), (0x100, 2));
     assert_eq!(dpy_static(&file, &Request::new(92, 8)), Err(EINVAL));
 }
-""")
-
-
-if __name__ == "__main__":
-    unittest.main()
+""", "return_cached_display_routing")
 
 
 if __name__ == "__main__":

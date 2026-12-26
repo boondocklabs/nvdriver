@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! Vulkan 1.4 DRM hardware smoke test with transfer and compute readback.
+//! Vulkan 1.4 DRM hardware smoke test with transfer, compute and color/depth readback.
+//! Usage: vulkan_smoke [--no-kms] [/dev/dri/NODE]
 //! Build: rustc --edition=2024 -O tools/vm/vulkan_smoke.rs -o target/vk/vulkan_smoke
 
 #[allow(dead_code)]
@@ -46,7 +47,23 @@ struct DrmTarget {
     parent: Option<(u64, u64)>,
 }
 
-fn check_drm(explicit: Option<PathBuf>) -> Result<DrmTarget, String> {
+fn options(mut args: impl Iterator<Item = std::ffi::OsString>) -> (Option<PathBuf>, bool) {
+    let first = args.next();
+    if first.as_deref() == Some(std::ffi::OsStr::new("--no-kms")) {
+        (args.next().map(PathBuf::from), true)
+    } else {
+        (first.map(PathBuf::from), false)
+    }
+}
+
+fn capability_ok(error: i32, no_kms: bool) -> bool {
+    const EOPNOTSUPP: i32 = 95;
+    const EINVAL: i32 = 22;
+    // With modeset=0, stock rejects just these two capabilities with EINVAL.
+    matches!(error, 0 | EOPNOTSUPP) || (no_kms && error == EINVAL)
+}
+
+fn check_drm(explicit: Option<PathBuf>, no_kms: bool) -> Result<DrmTarget, String> {
     let probe = |path: PathBuf| open_nvidia_node(&path).map(|file| (path, file));
     let (path, file) = match explicit {
         Some(path) => probe(path),
@@ -101,11 +118,10 @@ fn check_drm(explicit: Option<PathBuf>) -> Result<DrmTarget, String> {
         "DRM_OK node={shown} dev={major}:{minor} driver=nvidia-drm gpu_id=0x{:x} primary={} alloc={} fence_err={fence_error} dmabuf_err={dmabuf_error} cap1_rc={cap_rc} cap1_err={cap_error} cap1={}",
         info.gpu_id, info.primary_index, info.supports_alloc, cap.value,
     );
-    const EOPNOTSUPP: i32 = 95;
     if info.gpu_id == 0
         || !cap_ok
-        || !matches!(fence_error, 0 | EOPNOTSUPP)
-        || !matches!(dmabuf_error, 0 | EOPNOTSUPP)
+        || !capability_ok(fence_error, no_kms)
+        || !capability_ok(dmabuf_error, no_kms)
     {
         return Err("DRM: unexpected UAPI values".into());
     }
@@ -121,6 +137,32 @@ macro_rules! vk_check {
             return Err(format!("FAIL {} -> {result}", stringify!($call)));
         }
     }};
+}
+
+mod vulkan_graphics;
+
+struct QueueFamily {
+    index: u32,
+    graphics: bool,
+}
+
+fn choose_queue(families: &[VkQueueFamilyProperties]) -> Option<QueueFamily> {
+    let mut fallback = None;
+    for (index, family) in families.iter().enumerate() {
+        if family.queueCount == 0 || family.queueFlags & VK_QUEUE_COMPUTE_BIT == 0 {
+            continue;
+        }
+        let graphics = family.queueFlags & VK_QUEUE_GRAPHICS_BIT != 0;
+        let queue = QueueFamily {
+            index: index as u32,
+            graphics,
+        };
+        if graphics {
+            return Some(queue);
+        }
+        fallback.get_or_insert(queue);
+    }
+    fallback
 }
 
 fn version_parts(version: u32) -> (u32, u32, u32) {
@@ -145,17 +187,65 @@ fn choose_identity<T: Copy>(items: &[(T, bool, bool, bool)]) -> Option<(T, bool)
 
 #[cfg(test)]
 mod identity_tests {
-    use super::choose_identity;
+    use super::*;
+
+    #[test]
+    fn no_kms_is_opt_in_with_or_without_a_node() {
+        let node = "/dev/dri/renderD128";
+        assert_eq!(options(std::iter::empty()), (None, false));
+        assert_eq!(
+            options([node.into()].into_iter()),
+            (Some(node.into()), false)
+        );
+        assert_eq!(options(["--no-kms".into()].into_iter()), (None, true));
+        assert_eq!(
+            options(["--no-kms".into(), node.into()].into_iter()),
+            (Some(node.into()), true)
+        );
+        for no_kms in [false, true] {
+            assert!(capability_ok(0, no_kms) && capability_ok(95, no_kms));
+            assert_eq!(capability_ok(22, no_kms), no_kms);
+            assert!(!capability_ok(13, no_kms));
+        }
+    }
+
+    #[test]
+    fn prefer_graphics_plus_compute_without_losing_compute_only_support() {
+        let families = [
+            VK_QUEUE_GRAPHICS_BIT,
+            VK_QUEUE_COMPUTE_BIT,
+            VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT,
+        ]
+        .map(|flags| VkQueueFamilyProperties {
+            queueFlags: flags,
+            queueCount: 1,
+            ..Default::default()
+        });
+        assert!(choose_queue(&families[..1]).is_none());
+        let compute = choose_queue(&families[..2]).unwrap();
+        assert_eq!((compute.index, compute.graphics), (1, false));
+        let draw = choose_queue(&families).unwrap();
+        assert_eq!((draw.index, draw.graphics), (2, true));
+    }
 
     #[test]
     fn exact_drm_wins_over_pci() {
-        assert_eq!(choose_identity(&[(1, false, true, false), (2, true, false, true)]), Some((2, false)));
+        assert_eq!(
+            choose_identity(&[(1, false, true, false), (2, true, false, true)]),
+            Some((2, false))
+        );
     }
 
     #[test]
     fn pci_requires_unique_match_without_contradictory_drm() {
-        assert_eq!(choose_identity(&[(1, false, true, false), (2, false, false, false)]), Some((1, true)));
-        assert_eq!(choose_identity(&[(1, false, true, false), (2, false, true, false)]), None);
+        assert_eq!(
+            choose_identity(&[(1, false, true, false), (2, false, false, false)]),
+            Some((1, true))
+        );
+        assert_eq!(
+            choose_identity(&[(1, false, true, false), (2, false, true, false)]),
+            None
+        );
         assert_eq!(choose_identity(&[(1, false, true, true)]), None);
     }
 
@@ -206,7 +296,7 @@ fn open_instance(vk: &Vulkan) -> Result<Instance<'_>, String> {
 fn select_device(
     instance: &Instance<'_>,
     drm: DrmTarget,
-) -> Result<(VkPhysicalDevice, u32, String), String> {
+) -> Result<(VkPhysicalDevice, QueueFamily, String), String> {
     let vk = instance.vk;
     unsafe {
         let mut candidates = None;
@@ -325,12 +415,8 @@ fn select_device(
             &mut count,
             families.as_mut_ptr(),
         );
-        let index = families
-            .iter()
-            .take(count as usize)
-            .position(|family| family.queueFlags & VK_QUEUE_COMPUTE_BIT != 0)
-            .ok_or("No compute queue family")?;
-        Ok((physical, index as u32, String::from_utf8_lossy(&name).into_owned()))
+        let queue = choose_queue(&families[..count as usize]).ok_or("No compute queue family")?;
+        Ok((physical, queue, String::from_utf8_lossy(&name).into_owned()))
     }
 }
 
@@ -546,7 +632,13 @@ fn make_device(vk: &Vulkan, pd: VkPhysicalDevice, qf_idx: u32) -> Result<VkDevic
     Ok(dev)
 }
 
-fn workload(vk: &Vulkan, dev: VkDevice, pd: VkPhysicalDevice, qf_idx: u32) -> Result<(), String> {
+fn workload(
+    vk: &Vulkan,
+    dev: VkDevice,
+    pd: VkPhysicalDevice,
+    family: QueueFamily,
+) -> Result<(), String> {
+    let qf_idx = family.index;
     // Vulkan writes output handles and reads create-info pointers during these calls.
     // All borrowed storage remains live through the corresponding call and fence.
     unsafe {
@@ -558,18 +650,31 @@ fn workload(vk: &Vulkan, dev: VkDevice, pd: VkPhysicalDevice, qf_idx: u32) -> Re
 
         let buf_bytes = u64::from(N) * size_of::<u32>() as u64;
 
+        // The draw reuses both buffers after the compute fence. The host
+        // mapping holds a whole image, while the device buffer holds vertices.
+        let host_bytes = if family.graphics {
+            vulkan_graphics::IMAGE_BYTES as u64
+        } else {
+            buf_bytes
+        };
+        let vertex_usage = if family.graphics {
+            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
+        } else {
+            0
+        };
         let bci_dev = VkBufferCreateInfo {
             sType: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
             size: buf_bytes,
             usage: VK_BUFFER_USAGE_TRANSFER_SRC_BIT
                 | VK_BUFFER_USAGE_TRANSFER_DST_BIT
-                | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                | vertex_usage,
             sharingMode: VK_SHARING_MODE_EXCLUSIVE,
             ..Default::default()
         };
         let bci_host = VkBufferCreateInfo {
             sType: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-            size: buf_bytes,
+            size: host_bytes,
             usage: VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             sharingMode: VK_SHARING_MODE_EXCLUSIVE,
             ..Default::default()
@@ -629,10 +734,10 @@ fn workload(vk: &Vulkan, dev: VkDevice, pd: VkPhysicalDevice, qf_idx: u32) -> Re
             sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
             commandPool: pool,
             level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-            commandBufferCount: 2,
+            commandBufferCount: if family.graphics { 3 } else { 2 },
             ..Default::default()
         };
-        let mut cbs = [null_mut(); 2];
+        let mut cbs = [null_mut(); 3];
         vk_check!((vk.allocate_command_buffers)(dev, &cbai, cbs.as_mut_ptr()));
 
         let fci = VkFenceCreateInfo {
@@ -706,7 +811,7 @@ fn workload(vk: &Vulkan, dev: VkDevice, pd: VkPhysicalDevice, qf_idx: u32) -> Re
         vk_check!((vk.reset_fences)(dev, 1, &fence));
 
         let mut mapped: *mut c_void = null_mut();
-        vk_check!((vk.map_memory)(dev, host_mem, 0, buf_bytes, 0, &mut mapped));
+        vk_check!((vk.map_memory)(dev, host_mem, 0, host_bytes, 0, &mut mapped));
         let mapped = mapped.cast::<u32>();
         let fill_bad = check_words(mapped, |_| 0xdeadbeef, "FILL");
         if fill_bad != 0 {
@@ -904,6 +1009,25 @@ fn workload(vk: &Vulkan, dev: VkDevice, pd: VkPhysicalDevice, qf_idx: u32) -> Re
         let last = mapped.add((N - 1) as usize).read();
         println!("VK_COMPUTE_OK dwords={N} sample0={first} sample255={last}");
 
+        if family.graphics {
+            vulkan_graphics::run(
+                vk,
+                &mp,
+                vulkan_graphics::Submission {
+                    device: dev,
+                    physical: pd,
+                    queue,
+                    command: cbs[2],
+                    fence,
+                    host: host_buf,
+                    vertex: dev_buf,
+                    mapped: mapped.cast(),
+                },
+            )?;
+        } else {
+            println!("VK_GRAPHICS_SKIP reason=no_graphics_queue");
+        }
+
         (vk.unmap_memory)(dev, host_mem);
         (vk.destroy_descriptor_pool)(dev, dpool, null());
         (vk.destroy_pipeline)(dev, pipe, null());
@@ -920,16 +1044,24 @@ fn workload(vk: &Vulkan, dev: VkDevice, pd: VkPhysicalDevice, qf_idx: u32) -> Re
     Ok(())
 }
 
-/// Run the same transfer and compute checks for the standalone and desktop probes.
-pub(crate) fn run_with_node(path: Option<PathBuf>, expected: Option<&str>) -> Result<String, String> {
-    let drm = check_drm(path)?;
+/// The desktop probe always expects KMS capabilities.
+#[allow(dead_code)]
+pub(crate) fn run_with_node(
+    path: Option<PathBuf>,
+    expected: Option<&str>,
+) -> Result<String, String> {
+    run(path, expected, false)
+}
+
+fn run(path: Option<PathBuf>, expected: Option<&str>, no_kms: bool) -> Result<String, String> {
+    let drm = check_drm(path, no_kms)?;
     let vk = Vulkan::load()?;
     let instance = open_instance(&vk)?;
     let (physical, queue_family, name) = select_device(&instance, drm)?;
     if expected.is_some_and(|pattern| !name.contains(pattern)) {
         return Err(format!("Unexpected Vulkan renderer: {name}"));
     }
-    let device = make_device(&vk, physical, queue_family)?;
+    let device = make_device(&vk, physical, queue_family.index)?;
     if let Err(error) = workload(&vk, device, physical, queue_family) {
         // The process exits immediately. As in the original test, let the OS
         // reclaim resources after a failed call or unsignaled fence.
@@ -945,7 +1077,8 @@ pub(crate) fn run_with_node(path: Option<PathBuf>, expected: Option<&str>) -> Re
 
 #[allow(dead_code)] // Also imported by the desktop probe.
 fn main() -> ExitCode {
-    match run_with_node(env::args_os().nth(1).map(PathBuf::from), None) {
+    let (path, no_kms) = options(env::args_os().skip(1));
+    match run(path, None, no_kms) {
         Ok(_) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");

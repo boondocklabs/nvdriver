@@ -3,12 +3,16 @@
 from pathlib import Path
 import subprocess
 import tempfile
+import sys
 import unittest
 
-import sys
+if __package__:
+    from .cc_helper import run_probe
+else:
+    from cc_helper import run_probe
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "offline"))
-from native_fixture import KERNEL, function, run_rust  # noqa: E402
+from native_fixture import KERNEL, function, run_rust_case  # noqa: E402
 
 ROOT = KERNEL / "nvidia-modeset"
 
@@ -67,7 +71,7 @@ fn validate(request: &Request, size: u32, _: [u32; 3]) -> Status { request.exact
 
 class ConnectorNamesTests(unittest.TestCase):
     def test_connector_ordinal_and_display_name(self):
-        run_rust(query_fixture() + r"""
+        run_rust_case(query_fixture() + r"""
 fn main() {
     // A DP++ port has two display IDs. Each gets a separate DP ordinal,
     // and only the display speaking DisplayPort has isDP set.
@@ -113,7 +117,7 @@ fn main() {
         assert_eq!(reply[5], signal);
     }
 }
-""")
+""", "connector_ordinal_and_display_name")
 
 
 class NativeR620(unittest.TestCase):
@@ -124,8 +128,11 @@ class NativeR620(unittest.TestCase):
             path.write_text(f'const EINVAL:i32 = -22; #[path="{wire}"] mod wire;')
             binary = path.with_suffix("")
             subprocess.run(["rustc", "--edition=2024", "--test", path, "-o", binary], check=True)
-            result = subprocess.run([binary, "wire::tests::wire_offsets_and_sizes_match_both_releases",
-                                     "--exact"], check=True, capture_output=True, text=True)
+            result = run_probe(
+                binary, "connector_dynamic_reply_layout",
+                args=("wire::tests::wire_offsets_and_sizes_match_both_releases", "--exact"),
+                capture_output=True, text=True,
+            )
             self.assertIn("1 passed", result.stdout)
 
 

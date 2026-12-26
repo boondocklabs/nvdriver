@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 import unittest
 
-from native_fixture import KERNEL, function, run_rust
+from native_fixture import KERNEL, function, run_rust_case
 
 
 class TestDrmMasterLifecycle(unittest.TestCase):
@@ -17,6 +17,69 @@ class TestDrmMasterLifecycle(unittest.TestCase):
         release = close.index("release_issuer_permissions")
         self.assertLess(clear, release)
         self.assertLess(release, close.index("drop(KBox::from_raw(id))"))
+
+    def test_master_drop_quiesces_outputs_without_console(self):
+        drm = KERNEL / "nvidia-drm"
+        driver = (drm / "drm_module_native.rs").read_text()
+        self.assertIn("master_drop: Some(file::nv_rs_drm_master_drop)", driver)
+        source = (drm / "drm_file_native.rs").read_text()
+        gem = (drm / "drm_gem_native.rs").read_text()
+        gate = gem[gem.index("pub(super) struct DeviceAccess"):gem.index("pub(super) struct GemRef")]
+        run_rust_case(r"""
+#![allow(non_camel_case_types)]
+use core::cell::Cell;
+const ENODEV: i32 = -19;
+thread_local! {
+    static MODESET: Cell<bool> = const { Cell::new(false) };
+    static FBDEV: Cell<bool> = const { Cell::new(false) };
+    static ENTERED: Cell<bool> = const { Cell::new(false) };
+}
+fn nv_rs_drm_modeset_enabled() -> bool { MODESET.get() }
+fn nv_rs_drm_fbdev_enabled() -> bool { FBDEV.get() }
+mod b {
+    use super::*;
+    pub struct drm_file;
+    pub struct drm_device { pub unplugged: bool, pub enters: u32, pub shutdowns: u32 }
+    pub unsafe fn drm_dev_enter(dev: *mut drm_device, idx: &mut i32) -> bool {
+        // SAFETY: The fixture supplies the same device throughout the callback.
+        let dev = unsafe { &mut *dev };
+        dev.enters += 1;
+        if dev.unplugged { return false; }
+        assert!(!ENTERED.replace(true));
+        *idx = 7;
+        true
+    }
+    pub unsafe fn drm_dev_exit(index: i32) {
+        assert_eq!(index, 7);
+        assert!(ENTERED.replace(false));
+    }
+}
+mod drm_ext {
+    use super::*;
+    pub unsafe fn drm_atomic_helper_shutdown(dev: *mut b::drm_device) {
+        assert!(ENTERED.get());
+        // SAFETY: The successful enter keeps the device alive.
+        unsafe { (*dev).shutdowns += 1 };
+    }
+}
+""" + gate.replace("pub(super)", "pub(crate)") + 'unsafe extern "C" ' + function(
+            source, "nv_rs_drm_master_drop"
+        ) + """
+fn main() {
+    for (modeset, fbdev, unplugged, enters, shutdowns) in [
+        (true, false, false, 1, 1), (false, false, false, 0, 0),
+        (true, true, false, 0, 0), (true, false, true, 1, 0),
+    ] {
+        MODESET.set(modeset);
+        FBDEV.set(fbdev);
+        let mut dev = b::drm_device { unplugged, enters: 0, shutdowns: 0 };
+        // SAFETY: Both fixture objects live through the synchronous callback.
+        unsafe { nv_rs_drm_master_drop(&mut dev, &mut b::drm_file) };
+        assert_eq!((dev.enters, dev.shutdowns), (enters, shutdowns));
+        assert!(!ENTERED.get());
+    }
+}
+""", "drm_master_lifecycle (master drop)")
 
     def test_master_permission_checks(self):
         src = (KERNEL / "nvidia-drm/drm_ioctls_native.rs").read_text()
@@ -35,7 +98,7 @@ class TestDrmMasterLifecycle(unittest.TestCase):
         path = KERNEL / "nvidia-modeset"
         src = (path / "modeset_connectors_native.rs").read_text()
         abi = (path / "modeset_connector_abi.rs").read_text()
-        run_rust("""
+        run_rust_case("""
 #![allow(dead_code)]
 use core::{ffi::c_void, ptr};
 mod bindings { pub const EINVAL: i32 = 22; pub const ENODATA: i32 = 61; pub const ENOMEM: i32 = 12;
@@ -70,7 +133,7 @@ fn main() {
         assert_eq!(out.dpy_id, if expected == 0 { 0 } else { mask.max(1) });
     }
 }
-""")
+""", "drm_master_lifecycle (physical connectors)")
 
     def test_full_cursor_commit_waits_for_flip(self):
         src = (KERNEL / "nvidia-drm/drm_atomic_native.rs").read_text()

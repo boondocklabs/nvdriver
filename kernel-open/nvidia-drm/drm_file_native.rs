@@ -51,6 +51,23 @@ pub(super) unsafe extern "C" fn nv_rs_drm_postclose(
     }
 }
 
+// DRM core owns the active master. No private master record or lock is held
+// while the shutdown commit calls back into the atomic helpers.
+pub(super) unsafe extern "C" fn nv_rs_drm_master_drop(
+    dev: *mut b::drm_device,
+    _file: *mut b::drm_file,
+) {
+    if !nv_rs_drm_modeset_enabled() || crate::nv_rs_drm_fbdev_enabled() {
+        return;
+    }
+    // SAFETY: DRM holds a live device reference for this callback. Unplug
+    // shuts the heads down itself if it has already closed the access gate.
+    if let Ok(_access) = unsafe { DeviceAccess::enter(dev) } {
+        // SAFETY: The access guard keeps KMS live for the shutdown commit.
+        unsafe { crate::drm_ext::drm_atomic_helper_shutdown(dev) };
+    }
+}
+
 #[repr(C)]
 struct DeviceInfo {
     gpu_id: u32,

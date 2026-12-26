@@ -751,6 +751,23 @@ fn nv_rs_gpu_pm_suspend_begin(
             && crate::ga10x::gsp_alive(gpu.gpu_id())
     }
 
+    // The Linux power supply core treats desktops without an AC adapter
+    // device as supplied. An absent subsystem or a failed query cannot
+    // establish that it is safe to keep the GPU powered.
+    #[cfg(all(nv_rs_unified, CONFIG_SUSPEND))]
+    fn system_supplied() -> bool {
+        #[cfg(any(CONFIG_POWER_SUPPLY, CONFIG_POWER_SUPPLY_MODULE))]
+        {
+            unsafe extern "C" {
+                fn power_supply_is_system_supplied() -> i32;
+            }
+            // SAFETY: the Linux power subsystem accepts this query in a sleepable PM callback.
+            unsafe { power_supply_is_system_supplied() > 0 }
+        }
+        #[cfg(not(any(CONFIG_POWER_SUPPLY, CONFIG_POWER_SUPPLY_MODULE)))]
+        false
+    }
+
     #[cfg(all(nv_rs_unified, CONFIG_SUSPEND))]
     fn save_for_idle(gpu: &BoundGpu) -> bool {
         // SAFETY: PCI retains both state and device. Saving PCI state here
@@ -759,7 +776,7 @@ fn nv_rs_gpu_pm_suspend_begin(
             && suspend_to_idle()
             && !unsafe { nv_rs_gpu_pm_is_suspended(gpu.state.cast()) }
             && gpu.runtime_active()
-            && crate::acpi_power_native::online()
+            && system_supplied()
             && crate::uvm_device_native::gpu_in_use(gpu.gpu_id())
             && session_alive(gpu)
             && unsafe { bindings::pci_save_state(gpu.pci.0) == 0 }

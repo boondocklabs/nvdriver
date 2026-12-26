@@ -7,6 +7,11 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .cc_helper import run_probe
+else:
+    from cc_helper import run_probe
+
 MODESET = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset"
 
 # Keep the production OutputResource decoder and pushbuffer requests. The mock
@@ -164,7 +169,7 @@ class OutputProtocolTests(unittest.TestCase):
                 with self.subTest(flags=flags):
                     subprocess.run([os.environ.get("RUSTC", "rustc"), "--edition=2021", "--test", "-Dwarnings",
                                     *flags, "-", "-o", binary], input=program, text=True, check=True)
-                    subprocess.run([binary], cwd=tmp, check=True, timeout=10)
+                    run_probe(binary, "modeset_output_protocol", cwd=tmp, timeout=10)
 
 
 if __name__ == "__main__":

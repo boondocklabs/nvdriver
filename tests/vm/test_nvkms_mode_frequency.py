@@ -5,7 +5,7 @@ from pathlib import Path
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "offline"))
-from native_fixture import KERNEL, function, run_rust  # noqa: E402
+from native_fixture import KERNEL, function, run_rust_case  # noqa: E402
 
 
 class FrequencyRangeTests(unittest.TestCase):
@@ -13,7 +13,7 @@ class FrequencyRangeTests(unittest.TestCase):
         source = (KERNEL / "nvidia-modeset/nvkms_modes_native.rs").read_text()
         validation = source[source.index("#[repr(C)]\nstruct SyncRanges"):source.index("// NvModeTimings")]
         core = KERNEL.parent / "src/nvidia/src/nvkms"
-        run_rust(f"""
+        run_rust_case(f"""
 #![allow(dead_code)]
 #[path="{core}/mode_timing.rs"] mod timing;
 use timing::*;
@@ -62,7 +62,7 @@ fn main() {
     mode.htotal = 0;
     assert!(!params.accepts(&mode));
 }
-""")
+""", "explicit_ranges_and_overrides")
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "offline"))
-from native_fixture import KERNEL, function, run_rust
+from native_fixture import KERNEL, function, run_rust_case
 
 class BootDisplayTests(unittest.TestCase):
     def test_disconnect_and_hotplug_do_not_redefine_boot_outputs(self):
@@ -11,7 +11,7 @@ class BootDisplayTests(unittest.TestCase):
         src = (path / "modeset_backend_native.rs").read_text()
         session = (path / "modeset_display_session_native.rs").read_text()
         probe = session[session.index("let mut boot_displays"):session.index("let mut heads = if self.num_heads")]
-        run_rust("""
+        run_rust_case("""
 const DISP_COMMON: u32 = 2;
 const GET_BOOT_DISPLAYS: u32 = 0x73011e;
 struct Connector { dpy_id: u32 }
@@ -47,7 +47,7 @@ fn main() {
         assert_eq!(unsafe { kms_standalone_query_display(&mut d, core::ptr::null_mut()) }, -5);
     }
 }
-""")
+""", "nvkms_boot_displays")
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 """Exercise the production Rust timeline handlers with Linux reference-count doubles."""
 import unittest
 
-from native_fixture import KERNEL, run_rust
+from native_fixture import KERNEL, run_rust_case
 
 
 class SyncObject(unittest.TestCase):
@@ -13,7 +13,7 @@ class SyncObject(unittest.TestCase):
         program += source[source.index("struct FenceRef("):source.index("unsafe fn attach(")]
         program += source[source.index("struct FileDescriptor("):source.index('pub(super) unsafe extern "C" fn nv_rs_ioctl_semsurf_fence_create')]
         program += source[source.index("#[repr(C)]\nstruct ExportPoint"):source.index('pub(super) unsafe extern "C" fn nv_rs_ioctl_semsurf_export_to_syncobj_point')]
-        run_rust(program)
+        run_rust_case(program, "drm_syncobj_ioctls")
 
     def test_dispatch(self):
         source = (KERNEL / "nvidia-drm/drm_ioctls_native.rs").read_text()

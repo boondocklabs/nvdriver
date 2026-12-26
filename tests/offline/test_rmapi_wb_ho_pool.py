@@ -2,7 +2,7 @@
 from pathlib import Path
 import unittest
 
-from native_fixture import KERNEL, run_rust
+from native_fixture import KERNEL, run_rust_case
 
 
 class HighOrderPool(unittest.TestCase):
@@ -10,13 +10,14 @@ class HighOrderPool(unittest.TestCase):
         program = Path(__file__).with_name("wb_pool.rs").read_text()
         for cfg in ((), ("nv_rs_wb_accounting",), ("nv_rs_wb_accounting", "CONFIG_NUMA")):
             with self.subTest(cfg=cfg):
-                run_rust(program.replace("../../kernel-open/", f"{KERNEL}/"), cfg=cfg)
+                run_rust_case(program.replace("../../kernel-open/", f"{KERNEL}/"),
+                              f"rmapi_wb_ho_pool:{self._testMethodName} {cfg}", cfg=cfg)
 
     def test_admission_rollback_and_scrub(self):
         source = (KERNEL / "nvidia/rmapi_pages.rs").read_text()
         guard = source[source.index("pub(super) struct Reservation"):source.index("struct NewAllocation")]
         scrub = source[source.index("    fn scrub_range"):source.index("    fn allocate(&mut self")]
-        run_rust(r"""
+        run_rust_case(r"""
 use std::{ptr,mem};
 use std::sync::atomic::{AtomicBool,AtomicU64,Ordering::*};
 const NO_MEMORY:u32=81;
@@ -31,8 +32,8 @@ impl AllocLock{
 impl Drop for AllocLock{fn drop(&mut self){assert!(LOCKED.swap(false,Relaxed))}}
 fn pooled_pages()->u64{POOL.load(Relaxed)}
 fn trim_budget(target:u64){assert!(!LOCKED.load(Relaxed));POOL.store(target,Relaxed);}
-unsafe fn nv_rs_rmapi_total_max_pages()->u64{128}
-unsafe fn nv_rs_rmapi_memory_max_pages()->u64{128}
+fn nv_rs_rmapi_total_max_pages()->u64{128}
+fn nv_rs_rmapi_memory_max_pages()->u64{128}
 unsafe fn nv_rs_alloc_reg_reserve(n:u64,_:bool,reuse:bool,p:u64,t:u64,_:u64)->bool {
     assert!(LOCKED.load(Relaxed)&&!reuse);
     if RESERVED.load(Relaxed)+n+p>t{return false}
@@ -72,4 +73,4 @@ fn main(){
     a.scrub_range(0, a.initialized);
     assert!(data.iter().all(|&v|v==0));
 }
-""")
+""", f"rmapi_wb_ho_pool:{self._testMethodName}")

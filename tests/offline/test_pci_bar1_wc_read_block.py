@@ -2,7 +2,7 @@
 """Check the native BAR1 block reader with Linux and host MMIO doubles."""
 import unittest
 
-from native_fixture import KERNEL, function, run_rust
+from native_fixture import KERNEL, function, run_rust_case
 
 
 class PciBar1WcReadBlockTests(unittest.TestCase):
@@ -81,4 +81,4 @@ fn main() {
 """
         for cfg in [(), ("nv_rs_pci_host",)]:
             with self.subTest(cfg=cfg):
-                run_rust(program, cfg=cfg)
+                run_rust_case(program, f"pci_bar1_wc_read_block {cfg}", cfg=cfg)

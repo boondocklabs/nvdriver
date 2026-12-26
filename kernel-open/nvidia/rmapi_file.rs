@@ -105,6 +105,11 @@ unsafe fn read_attach_registers(state: *mut c_void, node: *mut GpuNode, minor: u
             let reg = crate::rmapi_node::nv_rs_rmapi_attach_register(state.cast(), minor, index as u32, &mut optional);
             #[cfg(not(nv_rs_unified))]
             let reg = nv_rs_rmapi_attach_register(state, minor, index as u32, &mut optional);
+            // This fuse or sensor does not exist on the attached family.
+            if reg == u32::MAX {
+                *value = u32::MAX;
+                continue;
+            }
             if read32((*node).cookie, u64::from(reg), value) != 0 {
                 if !optional {
                     return;

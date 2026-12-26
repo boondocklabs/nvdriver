@@ -38,7 +38,21 @@ unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
-    fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
+}
+
+#[cfg(nv_rs_unified)]
+pub(crate) use crate::pci_adapter_native::bus_master;
+
+#[cfg(not(nv_rs_unified))]
+pub(crate) unsafe fn bus_master(pci: *mut c_void, enabled: bool) -> Result<(), i32> {
+    unsafe extern "C" {
+        fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
+    }
+    // SAFETY: the caller holds the fixture's live PCI lease throughout.
+    match unsafe { nv_rs_pci_bus_master(pci, enabled) } {
+        0 => Ok(()),
+        err => Err(err),
+    }
 }
 
 const NOTE_STAGE: u32 = 0x4449_0001;
@@ -154,8 +168,8 @@ impl Drop for HeapBuf {
     }
 }
 
-struct DevinitIo<'a, R = LockedGpuRegisters> {
-    guard: &'a mut R,
+pub(crate) struct DevinitIo<'a, R = LockedGpuRegisters> {
+    pub(crate) guard: &'a mut R,
 }
 
 impl<R: RegisterIo> RegisterIo for DevinitIo<'_, R> {
@@ -380,7 +394,7 @@ impl<R: RegisterIo> acr_unload::Services for DevinitIo<'_, R> {
     }
 }
 
-fn gp104_devinit_inputs() -> acr_unload::Inputs {
+pub(crate) fn gp104_devinit_inputs() -> acr_unload::Inputs {
     acr_unload::Inputs {
         acr: acr_unload::AcrBytes::GV100,
         gpu: GpuFlags {
@@ -592,7 +606,8 @@ pub(crate) fn cold_post_if_needed(
         return setup_exit(retrying_unconfirmed);
     }
     let master_was_on = pci_cmd & 4 != 0;
-    if !master_was_on && unsafe { nv_rs_pci_bus_master(pci, true) } != 0 {
+    // SAFETY: the register guard retains the live PCI lease during POST.
+    if !master_was_on && unsafe { bus_master(pci, true) }.is_err() {
         let _ = dma.unmap(&data_backing, &data_map);
         let _ = dma.release(&data_backing);
         let _ = dma.unmap(&code_backing, &code_map);
@@ -1206,6 +1221,9 @@ fn gp104_cold_post(
             }
         }
         if dma.close_in_place().is_ok() {
+            if result.is_ok() {
+                guard.record_gp104_devinit_posted(true);
+            }
             return result;
         }
     }
@@ -2031,6 +2049,10 @@ pub(crate) fn gp104_runtime_vram(
         let prom = capture_gp104_prom(guard)?;
         gp104_cold_post(guard, firmware, &prom, chip)?;
     } else {
+        // The POST marker is already complete: refresh the baseline even when
+        // the earlier cold POST failed in bus completion and this call only
+        // reconciles the bus. Existing recovery records keep their own flag.
+        guard.record_gp104_devinit_posted(true);
         reconcile_gp104_bus(guard)?;
     }
     vbios_devinit::gp104_posted_vram_bytes(guard)

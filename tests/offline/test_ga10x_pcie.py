@@ -2,7 +2,7 @@
 """Run the native GSP PCI collectors on a synthetic domain and port chain."""
 import unittest
 
-from native_fixture import KERNEL, run_rust
+from native_fixture import KERNEL, run_rust_case
 
 
 class PcieTopology(unittest.TestCase):
@@ -10,7 +10,7 @@ class PcieTopology(unittest.TestCase):
         src = (KERNEL / "nvidia/gsp_native.rs").read_text()
         info = src[src.index("/// Linux PCI facts"):src.index("#[cfg(CONFIG_X86)]", src.index("/// Linux PCI facts"))]
         path = src[src.index("#[derive(Default)]\nstruct PciePath"):src.index("/// Read the PCI facts")]
-        run_rust("""
+        run_rust_case("""
 use std::ptr;
 mod bindings {
     pub struct Bus { pub number: u8 }
@@ -78,4 +78,4 @@ fn main() {
     assert_eq!(bridge_subsystem(2,0x1022,0x790e), None);
     assert_eq!(unsafe { bindings::REFS },0);
 }
-""")
+""", "ga10x_pcie")

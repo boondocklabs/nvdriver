@@ -50,6 +50,10 @@ pub type VkDescriptorSet = u64;
 pub type VkPipelineLayout = u64;
 pub type VkPipeline = u64;
 pub type VkPipelineCache = u64;
+pub type VkImage = u64;
+pub type VkImageView = u64;
+pub type VkRenderPass = u64;
+pub type VkFramebuffer = u64;
 pub const VK_SUCCESS: u32 = 0;
 pub const VK_INCOMPLETE: u32 = 5;
 pub const VK_STRUCTURE_TYPE_APPLICATION_INFO: u32 = 0;
@@ -98,6 +102,63 @@ pub const VK_ACCESS_SHADER_WRITE_BIT: u32 = 64;
 pub const VK_ACCESS_TRANSFER_READ_BIT: u32 = 2048;
 pub const VK_ACCESS_TRANSFER_WRITE_BIT: u32 = 4096;
 pub const VK_ACCESS_HOST_READ_BIT: u32 = 8192;
+pub const VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO: u32 = 14;
+pub const VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO: u32 = 15;
+pub const VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO: u32 = 19;
+pub const VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO: u32 = 20;
+pub const VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO: u32 = 22;
+pub const VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO: u32 = 23;
+pub const VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO: u32 = 24;
+pub const VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO: u32 = 25;
+pub const VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO: u32 = 26;
+pub const VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO: u32 = 28;
+pub const VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO: u32 = 37;
+pub const VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO: u32 = 38;
+pub const VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO: u32 = 43;
+pub const VK_QUEUE_GRAPHICS_BIT: u32 = 0x1;
+pub const VK_BUFFER_USAGE_VERTEX_BUFFER_BIT: u32 = 0x80;
+pub const VK_SHADER_STAGE_VERTEX_BIT: u32 = 0x1;
+pub const VK_SHADER_STAGE_FRAGMENT_BIT: u32 = 0x10;
+pub const VK_PIPELINE_BIND_POINT_GRAPHICS: u32 = 0;
+pub const VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT: u32 = 0x1;
+pub const VK_PIPELINE_STAGE_VERTEX_INPUT_BIT: u32 = 0x4;
+pub const VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT: u32 = 0x100;
+pub const VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT: u32 = 0x400;
+pub const VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT: u32 = 0x4;
+pub const VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT: u32 = 0x100;
+pub const VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT: u32 = 0x200;
+pub const VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT: u32 = 0x400;
+pub const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
+pub const VK_FORMAT_R32G32B32_SFLOAT: u32 = 106;
+pub const VK_FORMAT_D32_SFLOAT: u32 = 126;
+pub const VK_FORMAT_D24_UNORM_S8_UINT: u32 = 129;
+pub const VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT: u32 = 0x200;
+pub const VK_IMAGE_TYPE_2D: u32 = 1;
+pub const VK_IMAGE_VIEW_TYPE_2D: u32 = 1;
+pub const VK_IMAGE_TILING_OPTIMAL: u32 = 0;
+pub const VK_SAMPLE_COUNT_1_BIT: u32 = 0x1;
+pub const VK_IMAGE_USAGE_TRANSFER_SRC_BIT: u32 = 0x1;
+pub const VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT: u32 = 0x10;
+pub const VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT: u32 = 0x20;
+pub const VK_IMAGE_ASPECT_COLOR_BIT: u32 = 0x1;
+pub const VK_IMAGE_ASPECT_DEPTH_BIT: u32 = 0x2;
+pub const VK_IMAGE_LAYOUT_UNDEFINED: u32 = 0;
+pub const VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: u32 = 2;
+pub const VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL: u32 = 3;
+pub const VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: u32 = 6;
+pub const VK_ATTACHMENT_LOAD_OP_CLEAR: u32 = 1;
+pub const VK_ATTACHMENT_LOAD_OP_DONT_CARE: u32 = 2;
+pub const VK_ATTACHMENT_STORE_OP_STORE: u32 = 0;
+pub const VK_ATTACHMENT_STORE_OP_DONT_CARE: u32 = 1;
+pub const VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: u32 = 3;
+pub const VK_POLYGON_MODE_FILL: u32 = 0;
+pub const VK_CULL_MODE_NONE: u32 = 0;
+pub const VK_FRONT_FACE_COUNTER_CLOCKWISE: u32 = 0;
+pub const VK_COMPARE_OP_LESS: u32 = 1;
+pub const VK_VERTEX_INPUT_RATE_VERTEX: u32 = 0;
+pub const VK_COLOR_COMPONENT_RGBA_BITS: u32 = 0xf;
+pub const VK_SUBPASS_CONTENTS_INLINE: u32 = 0;
+pub const VK_SUBPASS_EXTERNAL: u32 = 0xffffffff;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct VkApplicationInfo {
@@ -640,6 +701,373 @@ unsafe extern "C" {
     fn dlclose(handle: *mut c_void) -> c_int;
 }
 
+// Vulkan 1.0 graphics pipeline records used by the color/depth readback.
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkFormatProperties {
+    pub linearTilingFeatures: VkFlags,
+    pub optimalTilingFeatures: VkFlags,
+    pub bufferFeatures: VkFlags,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkExtent3D {
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkExtent2D {
+    pub width: u32,
+    pub height: u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkOffset2D {
+    pub x: i32,
+    pub y: i32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkOffset3D {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkRect2D {
+    pub offset: VkOffset2D,
+    pub extent: VkExtent2D,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkViewport {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub minDepth: f32,
+    pub maxDepth: f32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkImageCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: VkFlags,
+    pub imageType: u32,
+    pub format: u32,
+    pub extent: VkExtent3D,
+    pub mipLevels: u32,
+    pub arrayLayers: u32,
+    pub samples: u32,
+    pub tiling: u32,
+    pub usage: VkFlags,
+    pub sharingMode: u32,
+    pub queueFamilyIndexCount: u32,
+    pub pQueueFamilyIndices: *const u32,
+    pub initialLayout: u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkComponentMapping {
+    pub r: u32,
+    pub g: u32,
+    pub b: u32,
+    pub a: u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkImageSubresourceRange {
+    pub aspectMask: VkFlags,
+    pub baseMipLevel: u32,
+    pub levelCount: u32,
+    pub baseArrayLayer: u32,
+    pub layerCount: u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkImageViewCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: VkFlags,
+    pub image: VkImage,
+    pub viewType: u32,
+    pub format: u32,
+    pub components: VkComponentMapping,
+    pub subresourceRange: VkImageSubresourceRange,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkImageSubresourceLayers {
+    pub aspectMask: VkFlags,
+    pub mipLevel: u32,
+    pub baseArrayLayer: u32,
+    pub layerCount: u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkBufferImageCopy {
+    pub bufferOffset: VkDeviceSize,
+    pub bufferRowLength: u32,
+    pub bufferImageHeight: u32,
+    pub imageSubresource: VkImageSubresourceLayers,
+    pub imageOffset: VkOffset3D,
+    pub imageExtent: VkExtent3D,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkAttachmentDescription {
+    pub flags: VkFlags,
+    pub format: u32,
+    pub samples: u32,
+    pub loadOp: u32,
+    pub storeOp: u32,
+    pub stencilLoadOp: u32,
+    pub stencilStoreOp: u32,
+    pub initialLayout: u32,
+    pub finalLayout: u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkAttachmentReference {
+    pub attachment: u32,
+    pub layout: u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkSubpassDescription {
+    pub flags: VkFlags,
+    pub pipelineBindPoint: u32,
+    pub inputAttachmentCount: u32,
+    pub pInputAttachments: *const VkAttachmentReference,
+    pub colorAttachmentCount: u32,
+    pub pColorAttachments: *const VkAttachmentReference,
+    pub pResolveAttachments: *const VkAttachmentReference,
+    pub pDepthStencilAttachment: *const VkAttachmentReference,
+    pub preserveAttachmentCount: u32,
+    pub pPreserveAttachments: *const u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkSubpassDependency {
+    pub srcSubpass: u32,
+    pub dstSubpass: u32,
+    pub srcStageMask: VkFlags,
+    pub dstStageMask: VkFlags,
+    pub srcAccessMask: VkFlags,
+    pub dstAccessMask: VkFlags,
+    pub dependencyFlags: VkFlags,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkRenderPassCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: VkFlags,
+    pub attachmentCount: u32,
+    pub pAttachments: *const VkAttachmentDescription,
+    pub subpassCount: u32,
+    pub pSubpasses: *const VkSubpassDescription,
+    pub dependencyCount: u32,
+    pub pDependencies: *const VkSubpassDependency,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkFramebufferCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: VkFlags,
+    pub renderPass: VkRenderPass,
+    pub attachmentCount: u32,
+    pub pAttachments: *const VkImageView,
+    pub width: u32,
+    pub height: u32,
+    pub layers: u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkVertexInputBindingDescription {
+    pub binding: u32,
+    pub stride: u32,
+    pub inputRate: u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkVertexInputAttributeDescription {
+    pub location: u32,
+    pub binding: u32,
+    pub format: u32,
+    pub offset: u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkPipelineVertexInputStateCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: VkFlags,
+    pub vertexBindingDescriptionCount: u32,
+    pub pVertexBindingDescriptions: *const VkVertexInputBindingDescription,
+    pub vertexAttributeDescriptionCount: u32,
+    pub pVertexAttributeDescriptions: *const VkVertexInputAttributeDescription,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkPipelineInputAssemblyStateCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: VkFlags,
+    pub topology: u32,
+    pub primitiveRestartEnable: VkBool32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkPipelineViewportStateCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: VkFlags,
+    pub viewportCount: u32,
+    pub pViewports: *const VkViewport,
+    pub scissorCount: u32,
+    pub pScissors: *const VkRect2D,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkPipelineRasterizationStateCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: VkFlags,
+    pub depthClampEnable: VkBool32,
+    pub rasterizerDiscardEnable: VkBool32,
+    pub polygonMode: u32,
+    pub cullMode: VkFlags,
+    pub frontFace: u32,
+    pub depthBiasEnable: VkBool32,
+    pub depthBiasConstantFactor: f32,
+    pub depthBiasClamp: f32,
+    pub depthBiasSlopeFactor: f32,
+    pub lineWidth: f32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkPipelineMultisampleStateCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: VkFlags,
+    pub rasterizationSamples: u32,
+    pub sampleShadingEnable: VkBool32,
+    pub minSampleShading: f32,
+    pub pSampleMask: *const u32,
+    pub alphaToCoverageEnable: VkBool32,
+    pub alphaToOneEnable: VkBool32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkStencilOpState {
+    pub failOp: u32,
+    pub passOp: u32,
+    pub depthFailOp: u32,
+    pub compareOp: u32,
+    pub compareMask: u32,
+    pub writeMask: u32,
+    pub reference: u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkPipelineDepthStencilStateCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: VkFlags,
+    pub depthTestEnable: VkBool32,
+    pub depthWriteEnable: VkBool32,
+    pub depthCompareOp: u32,
+    pub depthBoundsTestEnable: VkBool32,
+    pub stencilTestEnable: VkBool32,
+    pub front: VkStencilOpState,
+    pub back: VkStencilOpState,
+    pub minDepthBounds: f32,
+    pub maxDepthBounds: f32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkPipelineColorBlendAttachmentState {
+    pub blendEnable: VkBool32,
+    pub srcColorBlendFactor: u32,
+    pub dstColorBlendFactor: u32,
+    pub colorBlendOp: u32,
+    pub srcAlphaBlendFactor: u32,
+    pub dstAlphaBlendFactor: u32,
+    pub alphaBlendOp: u32,
+    pub colorWriteMask: VkFlags,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkPipelineColorBlendStateCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: VkFlags,
+    pub logicOpEnable: VkBool32,
+    pub logicOp: u32,
+    pub attachmentCount: u32,
+    pub pAttachments: *const VkPipelineColorBlendAttachmentState,
+    pub blendConstants: [f32; 4usize],
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkGraphicsPipelineCreateInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub flags: VkFlags,
+    pub stageCount: u32,
+    pub pStages: *const VkPipelineShaderStageCreateInfo,
+    pub pVertexInputState: *const VkPipelineVertexInputStateCreateInfo,
+    pub pInputAssemblyState: *const VkPipelineInputAssemblyStateCreateInfo,
+    pub pTessellationState: *const c_void,
+    pub pViewportState: *const VkPipelineViewportStateCreateInfo,
+    pub pRasterizationState: *const VkPipelineRasterizationStateCreateInfo,
+    pub pMultisampleState: *const VkPipelineMultisampleStateCreateInfo,
+    pub pDepthStencilState: *const VkPipelineDepthStencilStateCreateInfo,
+    pub pColorBlendState: *const VkPipelineColorBlendStateCreateInfo,
+    pub pDynamicState: *const c_void,
+    pub layout: VkPipelineLayout,
+    pub renderPass: VkRenderPass,
+    pub subpass: u32,
+    pub basePipelineHandle: VkPipeline,
+    pub basePipelineIndex: i32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union VkClearColorValue {
+    pub float32: [f32; 4usize],
+    pub int32: [i32; 4usize],
+    pub uint32: [u32; 4usize],
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkClearDepthStencilValue {
+    pub depth: f32,
+    pub stencil: u32,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union VkClearValue {
+    pub color: VkClearColorValue,
+    pub depthStencil: VkClearDepthStencilValue,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone)]
+pub struct VkRenderPassBeginInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub renderPass: VkRenderPass,
+    pub framebuffer: VkFramebuffer,
+    pub renderArea: VkRect2D,
+    pub clearValueCount: u32,
+    pub pClearValues: *const VkClearValue,
+}
+
 struct Library(*mut c_void);
 
 impl Drop for Library {
@@ -813,7 +1241,103 @@ pub struct Vulkan {
     pub cmd_dispatch: unsafe extern "C" fn(VkCommandBuffer, u32, u32, u32),
 }
 
+pub struct Graphics {
+    pub get_physical_device_format_properties:
+        unsafe extern "C" fn(VkPhysicalDevice, u32, *mut VkFormatProperties),
+    pub create_image: unsafe extern "C" fn(
+        VkDevice,
+        *const VkImageCreateInfo,
+        *const c_void,
+        *mut VkImage,
+    ) -> VkResult,
+    pub destroy_image: unsafe extern "C" fn(VkDevice, VkImage, *const c_void),
+    pub get_image_memory_requirements:
+        unsafe extern "C" fn(VkDevice, VkImage, *mut VkMemoryRequirements),
+    pub bind_image_memory:
+        unsafe extern "C" fn(VkDevice, VkImage, VkDeviceMemory, VkDeviceSize) -> VkResult,
+    pub create_image_view: unsafe extern "C" fn(
+        VkDevice,
+        *const VkImageViewCreateInfo,
+        *const c_void,
+        *mut VkImageView,
+    ) -> VkResult,
+    pub destroy_image_view: unsafe extern "C" fn(VkDevice, VkImageView, *const c_void),
+    pub create_render_pass: unsafe extern "C" fn(
+        VkDevice,
+        *const VkRenderPassCreateInfo,
+        *const c_void,
+        *mut VkRenderPass,
+    ) -> VkResult,
+    pub destroy_render_pass: unsafe extern "C" fn(VkDevice, VkRenderPass, *const c_void),
+    pub create_framebuffer: unsafe extern "C" fn(
+        VkDevice,
+        *const VkFramebufferCreateInfo,
+        *const c_void,
+        *mut VkFramebuffer,
+    ) -> VkResult,
+    pub destroy_framebuffer: unsafe extern "C" fn(VkDevice, VkFramebuffer, *const c_void),
+    pub create_graphics_pipelines: unsafe extern "C" fn(
+        VkDevice,
+        VkPipelineCache,
+        u32,
+        *const VkGraphicsPipelineCreateInfo,
+        *const c_void,
+        *mut VkPipeline,
+    ) -> VkResult,
+    pub cmd_begin_render_pass:
+        unsafe extern "C" fn(VkCommandBuffer, *const VkRenderPassBeginInfo, u32),
+    pub cmd_end_render_pass: unsafe extern "C" fn(VkCommandBuffer),
+    pub cmd_bind_vertex_buffers:
+        unsafe extern "C" fn(VkCommandBuffer, u32, u32, *const VkBuffer, *const VkDeviceSize),
+    pub cmd_draw: unsafe extern "C" fn(VkCommandBuffer, u32, u32, u32, u32),
+    pub cmd_copy_image_to_buffer: unsafe extern "C" fn(
+        VkCommandBuffer,
+        VkImage,
+        u32,
+        VkBuffer,
+        u32,
+        *const VkBufferImageCopy,
+    ),
+}
+
 impl Vulkan {
+    /// Resolve graphics commands only when the selected queue supports drawing.
+    pub fn graphics(&self) -> Result<Graphics, String> {
+        macro_rules! required {
+            ($name:literal) => {{
+                // SAFETY: The loader outlives our graphics pass. Each requested
+                // core symbol has the exact Vulkan signature declared above.
+                let symbol = unsafe { dlsym(self._library.0, $name.as_ptr()) };
+                if symbol.is_null() {
+                    return Err(format!("missing {}", $name.to_string_lossy()));
+                }
+                // SAFETY: POSIX dlsym returns a non-null function pointer here.
+                unsafe { std::mem::transmute::<*mut c_void, _>(symbol) }
+            }};
+        }
+        Ok(Graphics {
+            get_physical_device_format_properties: required!(
+                c"vkGetPhysicalDeviceFormatProperties"
+            ),
+            create_image: required!(c"vkCreateImage"),
+            destroy_image: required!(c"vkDestroyImage"),
+            get_image_memory_requirements: required!(c"vkGetImageMemoryRequirements"),
+            bind_image_memory: required!(c"vkBindImageMemory"),
+            create_image_view: required!(c"vkCreateImageView"),
+            destroy_image_view: required!(c"vkDestroyImageView"),
+            create_render_pass: required!(c"vkCreateRenderPass"),
+            destroy_render_pass: required!(c"vkDestroyRenderPass"),
+            create_framebuffer: required!(c"vkCreateFramebuffer"),
+            destroy_framebuffer: required!(c"vkDestroyFramebuffer"),
+            create_graphics_pipelines: required!(c"vkCreateGraphicsPipelines"),
+            cmd_begin_render_pass: required!(c"vkCmdBeginRenderPass"),
+            cmd_end_render_pass: required!(c"vkCmdEndRenderPass"),
+            cmd_bind_vertex_buffers: required!(c"vkCmdBindVertexBuffers"),
+            cmd_draw: required!(c"vkCmdDraw"),
+            cmd_copy_image_to_buffer: required!(c"vkCmdCopyImageToBuffer"),
+        })
+    }
+
     pub fn load() -> Result<Self, String> {
         let handle = unsafe { dlopen(c"libvulkan.so.1".as_ptr(), 2) }; // RTLD_NOW
         if handle.is_null() {
@@ -903,4 +1427,9 @@ const _: () = {
     assert!(std::mem::size_of::<usize>() == 8);
     assert!(std::mem::align_of::<VkPhysicalDeviceProperties>() == 8);
     assert!(std::mem::offset_of!(VkPhysicalDeviceProperties2, properties) == 16);
+    assert!(size_of::<VkImageCreateInfo>() == 88);
+    assert!(size_of::<VkBufferImageCopy>() == 56);
+    assert!(size_of::<VkGraphicsPipelineCreateInfo>() == 144);
+    assert!(size_of::<VkClearValue>() == 16);
+    assert!(size_of::<VkRenderPassBeginInfo>() == 64);
 };

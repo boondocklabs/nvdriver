@@ -7,6 +7,7 @@ use core::{ffi::c_void, mem, ptr, sync::atomic::{AtomicI64, Ordering}};
 use crate::rmapi_node::memory_os::{nv_rs_alloc_reg_can_admit, nv_rs_alloc_reg_reserve, nv_rs_alloc_reg_unreserve, nv_rs_alloc_reg_abandon, nv_rs_alloc_reg_release_charge, nv_rs_alloc_reg_pool_trim_target_fresh};
 use kernel::bindings as b;
 
+use super::rmapi_globals::{nv_rs_rmapi_memory_max_pages, nv_rs_rmapi_total_max_pages};
 use super::rmapi_pins::nv_rs_rmapi_alloc_destroy;
 use super::rmapi_device_state::{nv_rs_rmapi_gpu_device_get, nv_rs_rmapi_gpu_device_live, nv_rs_rmapi_gpu_negotiate_dma};
 use super::rmapi_host_dma::{abandon_maps, insert_coherent};
@@ -42,8 +43,6 @@ unsafe extern "C" {
     fn nv_rs_sysmem_pool_pop_for_trim(retain: u64) -> *mut b::page;
     fn nv_rs_sysmem_pool_len() -> u64;
     fn nv_rs_sysmem_pool_release_storage();
-    fn nv_rs_rmapi_total_max_pages() -> u64;
-    fn nv_rs_rmapi_memory_max_pages() -> u64;
     #[cfg(not(any(nv_rs_unified, nv_rs_rmapi_edu)))]
     fn nv_rs_sysmem_make_uncached(pages: *mut *mut b::page, count: u64) -> i32;
     fn nv_rs_sysmem_may_release(pages: *mut *mut b::page, count: u64, uncached: bool) -> bool;
@@ -213,8 +212,8 @@ impl Reservation {
     }
 
     fn acquire(count: u64, pinned: bool, cached: Option<&mut NewAllocation>) -> Result<(Self, usize), u32> {
-        let total = unsafe { nv_rs_rmapi_total_max_pages() };
-        let scoped = unsafe { nv_rs_rmapi_memory_max_pages() };
+        let total = nv_rs_rmapi_total_max_pages();
+        let scoped = nv_rs_rmapi_memory_max_pages();
         let mut lock = AllocLock::lock();
         let high = cached.map_or(0, |a| a.take_cached(count as usize, &lock));
         for attempt in 0..2 {

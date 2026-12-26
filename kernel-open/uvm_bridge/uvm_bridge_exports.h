@@ -91,7 +91,9 @@ NV_STATUS nvUvmInterfaceCslQueryMessagePool(UvmCslContext *uvmCslContext, UvmCsl
 NV_STATUS nvUvmInterfaceCslIncrementIv(UvmCslContext *uvmCslContext, UvmCslOperation operation, NvU64 increment, UvmCslIv *iv);
 NV_STATUS nvUvmInterfaceCslLogEncryption(UvmCslContext *uvmCslContext, UvmCslOperation operation, NvU32 bufferSize);
 
+/* Shared compatibility export for the stock UVM and DRM modules on Linux 6.4+. */
 #ifndef NV_RS_UVM_BINDGEN
+struct vm_area_struct;
 void nv_vma_start_write(struct vm_area_struct *vma);
 #endif
 

@@ -1,7 +1,9 @@
 """Register the Rust modeset hotplug event with instrumented RM calls."""
+import subprocess
 import unittest
+from unittest import mock
 
-from native_fixture import KERNEL, run_rust
+from native_fixture import KERNEL, run_rust_case
 
 
 class Hotplug(unittest.TestCase):
@@ -12,7 +14,7 @@ class Hotplug(unittest.TestCase):
         self.assertLess(setup.index("register_hotplug(client)"), setup.index("self.rm_disp_ready = true"))
         constants = src[src.index("const SUBDEVICE:"):src.index("const CORE_PB_MEM:")]
         hotplug = src[src.index("#[repr(C)]\nstruct HotplugCallback"):src.index("impl Display {")]
-        run_rust(constants + hotplug + r"""
+        run_rust_case(constants + hotplug + r"""
 use std::{ffi::c_void,mem::size_of,ptr,sync::atomic::{AtomicU32,Ordering::*}};
 static STEP:AtomicU32=AtomicU32::new(0);
 static FAIL:AtomicU32=AtomicU32::new(0);
@@ -38,4 +40,11 @@ fn main(){
         assert_eq!(STEP.swap(0,Relaxed),calls);
     }
 }
-""")
+""", "modeset_hotplug_event")
+
+    def test_timeout_names_case_and_budget(self):
+        # Let the compile step complete, then time out the probe itself.
+        results = [subprocess.CompletedProcess(["rustc"], 0), subprocess.TimeoutExpired(["probe"], 10)]
+        with mock.patch.object(subprocess, "run", side_effect=results):
+            with self.assertRaisesRegex(AssertionError, "modeset_hotplug_event probe timed out after 10s"):
+                run_rust_case("fn main() {}", "modeset_hotplug_event")

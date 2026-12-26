@@ -914,6 +914,12 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_upstream_set_target_gen(pci: *mut c_vo
 
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32) {
+    // SAFETY: the adapter supplies its retained PCI lease or null.
+    unsafe { bringup_note(pci, code, value) }
+}
+
+/// The caller holds the PCI lease for the duration of the log operation.
+pub(crate) unsafe fn bringup_note(pci: *mut c_void, code: u32, value: u32) {
     if !pci.is_null() {
         unsafe {
             bindings::_dev_info(

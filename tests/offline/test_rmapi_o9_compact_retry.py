@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 import unittest
-from native_fixture import KERNEL, run_rust
+from native_fixture import KERNEL, run_rust_case
 
 
 class CompactRetry(unittest.TestCase):
@@ -10,7 +10,7 @@ class CompactRetry(unittest.TestCase):
         retry = src[start:src.index("\n}", src.index("fn fresh_pages", start)) + 2]
         start = src.index("    fn allocate(&mut self")
         loop = src[start:src.index("    fn leak_pages", start)]
-        run_rust("""
+        run_rust_case("""
 mod b {
     #[allow(non_camel_case_types)]
     pub type gfp_t=u32;
@@ -93,4 +93,4 @@ fn main() {
         }
     }
 }
-""")
+""", "rmapi_o9_compact_retry")

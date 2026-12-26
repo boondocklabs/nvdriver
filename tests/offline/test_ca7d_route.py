@@ -2,7 +2,7 @@
 import unittest
 from pathlib import Path
 
-from native_fixture import KERNEL, run_rust, function
+from native_fixture import KERNEL, run_rust_case, function
 
 
 class RouteTests(unittest.TestCase):
@@ -16,4 +16,4 @@ class RouteTests(unittest.TestCase):
         program += "\nimpl Display {\n"
         for name in ("detach_firmware", "restore_firmware"):
             program += function(core, name, "    ") + "\n"
-        run_rust(program + "}")
+        run_rust_case(program + "}", "ca7d_route")

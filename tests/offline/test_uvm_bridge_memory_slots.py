@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: MIT
 import unittest
 
-from native_fixture import KERNEL, function, run_rust
+from native_fixture import KERNEL, function, run_rust_case
 
 
 class BridgeMemorySlotsTest(unittest.TestCase):
     def test_void_free_releases_all_bridge_slots(self):
         src = (KERNEL / "uvm_bridge/uvm_memory.rs").read_text()
         free = function(src, "nvUvmInterfaceMemoryFree", "    ")
-        run_rust("""
+        run_rust_case("""
 use std::sync::Mutex;
 struct Allocation { space:u64, address:u64 }
 struct Slots(Mutex<Vec<Option<Allocation>>>);
@@ -34,12 +34,12 @@ fn main() {
     for address in 0..256 { nvUvmInterfaceMemoryFree(2,address); }
     assert!(ALLOCATIONS.lock().iter().all(Option::is_none));
 }
-""")
+""", f"uvm_bridge_memory_slots:{self._testMethodName}")
 
     def test_channel_pages_are_freed_only_after_confirmed_teardown(self):
         src = (KERNEL / "uvm_bridge/uvm_channel.rs").read_text()
         destroy = function(src, "nvUvmInterfaceChannelDestroy", "    ")
-        run_rust("""
+        run_rust_case("""
 use std::sync::{Mutex, atomic::{AtomicU32, Ordering::Relaxed}};
 struct Channel { id:u64 }
 static DROPS: AtomicU32 = AtomicU32::new(0);
@@ -66,13 +66,13 @@ fn main() {
     nvUvmInterfaceChannelDestroy(2);
     assert_eq!(DROPS.load(Relaxed),1);
 }
-""")
+""", f"uvm_bridge_memory_slots:{self._testMethodName}")
 
     def test_access_bits_uses_the_driver_and_preserves_a_failed_free(self):
         source = (KERNEL / "uvm_bridge/uvm_mapping.rs").read_text()
         functions = "\n".join(function(source, "nvUvmInterfaceAccessBits" + name, "    ")
                               for name in ("BufAlloc", "BufFree", "Dump"))
-        run_rust("""
+        run_rust_case("""
 #![allow(non_snake_case, non_camel_case_types)]
 use std::ptr;
 type NV_STATUS = u32;
@@ -141,4 +141,4 @@ fn main() {
     assert_eq!(nvUvmInterfaceAccessBitsBufFree(dev, &mut info), NV_OK);
     assert_eq!(info.accessBitsBufferHandle, 0);
 }
-""")
+""", f"uvm_bridge_memory_slots:{self._testMethodName}")

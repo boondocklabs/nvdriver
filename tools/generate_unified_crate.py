@@ -67,7 +67,6 @@ RUST_ABI_INTRA = {
     "nv_rs_rmapi_node_lock", "nv_rs_rmapi_node_unlock",
     "nv_rs_runtime_park_wait", "nv_rs_runtime_hshub_complete",
     "nv_rs_pci_save_state_master_disabled", "nv_rs_pci_quiesce_retained_dma",
-    "nv_rs_rmapi_total_max_pages", "nv_rs_rmapi_memory_max_pages",
     "nv_rs_uvm_file_release", "nv_rs_uvm_file_mmap",
     "nv_rs_uvm_file_tools_copy",
     "nv_rs_uvm_insert_page", "nv_rs_uvm_alloc_insert_pages",

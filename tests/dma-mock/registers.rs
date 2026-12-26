@@ -5,6 +5,8 @@
 use core::{ffi::c_void, slice};
 use std::sync::{LazyLock, Mutex};
 
+#[path = "gp104.rs"]
+mod gp104;
 #[path = "vram_model.rs"]
 mod vram_model;
 use vram_model::Vram;
@@ -132,6 +134,7 @@ extern "C" fn nv_rs_xid_like_log(
 struct Registers {
     prom: Vec<u8>,
     devinit: Option<Devinit>,
+    gp104: Option<gp104::Gp104>,
     calls: u32,
     value: u32,
     fault_size: FaultSize,
@@ -178,6 +181,9 @@ impl Registers {
                 return Err(IO);
             }
             return Ok(d.values.get(&offset).copied().unwrap_or(0));
+        }
+        if let Some(gpu) = &mut self.gp104 {
+            return gpu.read(offset);
         }
         if self.vram.enabled {
             assert!(self.fault_size.held);
@@ -233,6 +239,9 @@ impl Registers {
             }
             d.values.insert(offset, value | mask);
             return Ok(());
+        }
+        if let Some(gpu) = &mut self.gp104 {
+            return gpu.write(offset, value);
         }
         if self.vram.enabled {
             assert!(self.fault_size.held);

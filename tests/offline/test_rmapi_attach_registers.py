@@ -1,136 +1,112 @@
-"""Host check of the attach snapshot loop in rmapi_node.c (nv_rs_rmapi_read_attach_registers).
+"""Exercise the native attach snapshot against optional, missing and mandatory MMIO reads."""
 
-The loop body is compiled as written against a mock register reader. The entries the Rust side
-marks optional (temperature and VGX fuse) may fail and still publish as all ones. A register
-that does not apply to this GPU is skipped. Any other failed read publishes nothing.
-"""
-
-import os
-from pathlib import Path
 import re
-import subprocess
-import tempfile
+import unittest
 
-from test_rmapi_workqueues import ROOT, function
+from native_fixture import KERNEL, function, run_rust_case
+
+
+class AttachRegisters(unittest.TestCase):
+    def test_snapshot_only_publishes_complete_mandatory_reads(self):
+        adapter = (KERNEL / "nvidia/rmapi_file.rs").read_text()
+        node = (KERNEL.parent / "src/nvidia/src/rmapi/node.rs").read_text()
+        count = re.search(r"const ATTACH_REGISTERS: \[u32; (\d+)\]", node)[1]
+        constants = "\n".join(
+            re.search(rf"const ATTACH_{name}: usize = \d+;", node)[0]
+            for name in ("TEMPERATURE", "VGX_FUSE", "NVENC")
+        )
+        program = (
+            f"const COUNT: usize = {count};\n" + constants + "\n"
+            + function(node, "attach_register_optional") + "\n"
+            + FIXTURE + "unsafe " + function(adapter, "read_attach_registers")
+        )
+        for cfg in ((), ("nv_rs_unified",)):
+            with self.subTest(cfg=cfg):
+                run_rust_case(program, f"rmapi_attach_registers {cfg}", cfg=cfg)
 
 
 FIXTURE = r"""
-#include <assert.h>
-#include <stdbool.h>
-#include <stdint.h>
-#include <string.h>
+use std::ffi::c_void;
 
-typedef uint32_t u32;
-typedef uint64_t u64;
-#define U32_MAX UINT32_MAX
-#define NV_RS_RMAPI_ATTACH_REGISTERS %(capacity)s
-
-/* node::ATTACH_REGISTERS has 42 entries; temperature is 29 and VGX fuse is 41. */
-#define COUNT 42u
-#define TEMPERATURE 29u
-#define VGX_FUSE 41u
-#define GPU 3
-#define STALE 0xbadf5040u
-
-struct nv_rs_rmapi_gpu_node { int (*read32)(void *cookie, u64 offset, u32 *value); void *cookie; };
-
-static int state, cookie;
-static void *nv_rs_rmapi_state = &state;
-static bool fails[COUNT];
-static unsigned reads, published;
-static u32 seen[COUNT];
-
-static u32 offset_of(u32 index) { return 0x20000u + index * 4u; }
-static u32 word_of(u32 index) { return 0x5a000000u | index; }
-
-static u32 nv_rs_rmapi_attach_register_count(void) { return COUNT; }
-static bool nv_rs_rmapi_gpu_needs_registers(void *node, u32 minor)
-{
-    assert(node == &state && minor == GPU);
-    return true;
+const GPU: u32 = 3;
+const TITAN_FUSE: usize = ATTACH_VGX_FUSE + 3;
+struct GpuNode {
+    read32: Option<fn(*mut c_void, u64, &mut u32) -> i32>,
+    cookie: *mut c_void,
 }
-static u32 nv_rs_rmapi_attach_register(void *node, u32 minor, u32 index, bool *optional)
-{
-    assert(node == &state && minor == GPU && index < COUNT && optional && !*optional);
-    *optional = index == TEMPERATURE || index == VGX_FUSE;
-    return index == VGX_FUSE ? U32_MAX : offset_of(index);
-}
-static int nv_rs_rmapi_gpu_attach_registers(void *node, u32 minor, const u32 *values, u32 count)
-{
-    assert(node == &state && minor == GPU && count == COUNT);
-    memcpy(seen, values, sizeof(seen));
-    published++;
-    return 0;
-}
-static int read32(void *c, u64 offset, u32 *value)
-{
-    u32 index = (u32)((offset - 0x20000u) / 4u);
-    assert(c == &cookie && index < COUNT && offset == offset_of(index));
-    reads++;
-    /* A failed read leaves a stale word behind: the loop must not pass it on. */
-    *value = fails[index] ? STALE : word_of(index);
-    return fails[index] ? -34 : 0;
-}
-"""
-
-CHECKS = r"""
-static void attach(u32 fail_a, u32 fail_b)
-{
-    struct nv_rs_rmapi_gpu_node node = { read32, &cookie };
-    memset(fails, 0, sizeof(fails));
-    memset(seen, 0, sizeof(seen));
-    reads = published = 0;
-    if (fail_a < COUNT)
-        fails[fail_a] = true;
-    if (fail_b < COUNT)
-        fails[fail_b] = true;
-    nv_rs_rmapi_read_attach_registers(&node, GPU);
+struct Snapshot {
+    fail: &'static [usize],
+    reads: usize,
+    published: Option<[u32; COUNT]>,
 }
 
-static void assert_published(u32 temperature)
-{
-    u32 index;
-    assert(published == 1 && reads == COUNT - 1);
-    for (index = 0; index < COUNT; index++)
-        assert(seen[index] == (index == VGX_FUSE ? U32_MAX :
-                               index == TEMPERATURE ? temperature : word_of(index)));
+fn nv_rs_rmapi_attach_register_count() -> u32 { COUNT as u32 }
+fn nv_rs_rmapi_gpu_needs_registers(state: *mut Snapshot, minor: u32) -> bool {
+    assert!(!state.is_null() && minor == GPU);
+    true
 }
-
-int main(void)
-{
-    attach(COUNT, COUNT);
-    assert_published(word_of(TEMPERATURE));
-    /* A failed temperature read publishes the other words and passes all ones. */
-    attach(TEMPERATURE, COUNT);
-    assert_published(U32_MAX);
-    /* (b): any other failed read publishes nothing, before or after the temperature. */
-    attach(0, COUNT);
-    assert(published == 0 && reads == 1);
-    attach(COUNT - 2, COUNT);
-    assert(published == 0 && reads == COUNT - 1);
-    attach(TEMPERATURE, TEMPERATURE + 1);
-    assert(published == 0 && reads == TEMPERATURE + 2);
-    return 0;
+fn nv_rs_rmapi_attach_register(state: *mut c_void, minor: u32, index: u32, optional: &mut bool) -> u32 {
+    let index = index as usize;
+    assert!(!state.is_null() && minor == GPU && index < COUNT && !*optional);
+    *optional = attach_register_optional(index);
+    // An inapplicable register must not cause an MMIO read.
+    if index == TITAN_FUSE { u32::MAX } else { 0x20000 + index as u32 * 4 }
+}
+#[cfg(nv_rs_unified)]
+mod rmapi_node {
+    pub(super) use super::nv_rs_rmapi_attach_register;
+}
+unsafe fn nv_rs_rmapi_gpu_attach_registers(
+    state: *mut Snapshot, minor: u32, values: *const u32, count: u32
+) -> i32 {
+    assert_eq!((minor, count as usize), (GPU, COUNT));
+    // SAFETY: The read loop supplied COUNT initialized words and a live snapshot.
+    unsafe {
+        let words = values.cast::<[u32; COUNT]>().read();
+        assert!((*state).published.replace(words).is_none());
+    }
+    0
+}
+fn word(index: usize) -> u32 { 0x5a00_0000 | index as u32 }
+fn read32(cookie: *mut c_void, offset: u64, value: &mut u32) -> i32 {
+    let index = ((offset - 0x20000) / 4) as usize;
+    assert!(index < COUNT && index != TITAN_FUSE && offset % 4 == 0);
+    // SAFETY: attach lends the snapshot to the synchronous callbacks.
+    let snap = unsafe { &mut *cookie.cast::<Snapshot>() };
+    snap.reads += 1;
+    if snap.fail.contains(&index) {
+        *value = 0xbadf5040; // Stale data may never reach the published snapshot.
+        -34
+    } else {
+        *value = word(index);
+        0
+    }
+}
+fn attach(fail: &'static [usize]) -> Snapshot {
+    let mut snap = Snapshot { fail, reads: 0, published: None };
+    let cookie = (&raw mut snap).cast();
+    let mut node = GpuNode { read32: Some(read32), cookie };
+    // SAFETY: Both the node and its cookie remain live until the loop returns.
+    unsafe { read_attach_registers(cookie, &mut node, GPU) };
+    snap
+}
+fn main() {
+    for failures in [&[][..], &[ATTACH_TEMPERATURE], &[ATTACH_VGX_FUSE], &[ATTACH_NVENC]] {
+        let snap = attach(failures);
+        assert_eq!(snap.reads, COUNT - 1);
+        let expected = std::array::from_fn(|i| {
+            if i == TITAN_FUSE || failures.contains(&i) { u32::MAX } else { word(i) }
+        });
+        assert_eq!(snap.published, Some(expected));
+    }
+    for (failures, reads) in [(&[0][..], 1), (&[ATTACH_VGX_FUSE-1], ATTACH_VGX_FUSE),
+                              (&[ATTACH_TEMPERATURE, ATTACH_TEMPERATURE+1], ATTACH_TEMPERATURE+2)] {
+        let snap = attach(failures);
+        assert_eq!((snap.reads, snap.published), (reads, None));
+    }
 }
 """
 
 
 if __name__ == "__main__":
-    rmapi = (ROOT / "kernel-open/nvidia/rmapi_node.c").read_text()
-    capacity = re.search(r"(?m)^#define NV_RS_RMAPI_ATTACH_REGISTERS (\d+)$", rmapi).group(1)
-    out = ROOT / "target/pci-bridge"
-    out.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory(dir=out) as work:
-        src = Path(tmp) / "rmapi-attach-registers.c"
-        binary = Path(work) / "rmapi-attach-registers"
-        src.write_text("\n".join((
-            FIXTURE % {"capacity": capacity},
-            function("rmapi_node.c", "nv_rs_rmapi_read_attach_registers"),
-            CHECKS,
-        )))
-        subprocess.run(
-            [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror", src, "-o", binary],
-            check=True,
-        )
-        subprocess.run([binary], check=True, timeout=5)
-        print("attach snapshot: optional failures publish all ones; inapplicable VGX read skips; other failures publish nothing")
+    unittest.main()

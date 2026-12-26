@@ -175,8 +175,7 @@ pub(crate) fn ram_pages() -> u64 {
     unsafe { AtomicIsize::from_ptr(count) }.load(Ordering::Relaxed) as u64
 }
 
-#[no_mangle]
-pub(crate) extern "C" fn nv_rs_rmapi_memory_max_pages() -> u64 {
+pub(crate) fn nv_rs_rmapi_memory_max_pages() -> u64 {
     // The caller holds RMAPI while looking through the published slots.
     let mut live = 0u64;
     for minor in 0..MAX_GPUS {
@@ -185,14 +184,14 @@ pub(crate) extern "C" fn nv_rs_rmapi_memory_max_pages() -> u64 {
     const BASE_PAGES: u64 = (256 << 20) >> b::PAGE_SHIFT;
     let base = live.max(1).wrapping_mul(BASE_PAGES);
     if unsafe { nv_rs_runtime_engines() } {
-        base.max(ram_pages() / 2)
+        // Allocations and pins still share the combined limit (SD-162).
+        base.max(nv_rs_rmapi_total_max_pages())
     } else {
         base
     }
 }
 
-#[no_mangle]
-pub(crate) extern "C" fn nv_rs_rmapi_total_max_pages() -> u64 {
+pub(crate) fn nv_rs_rmapi_total_max_pages() -> u64 {
     let total = ram_pages();
     total.wrapping_sub(total / 8)
 }

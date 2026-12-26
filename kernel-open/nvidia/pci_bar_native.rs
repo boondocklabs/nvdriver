@@ -460,7 +460,12 @@ fn wc_address(raw: *mut c_void, offset: u64, width: u64, count: u32) -> Status<*
 }
 
 unsafe fn read_wc_word(address: *mut c_void) -> u64 {
+    // One non-tearing transaction rather than two uncached GPU round trips.
+    #[cfg(all(CONFIG_64BIT, not(nv_rs_pci_host)))]
     // SAFETY: the caller checked the complete, aligned 8-byte window access.
+    unsafe { bindings::readq(address) }
+    #[cfg(any(not(CONFIG_64BIT), nv_rs_pci_host))]
+    // SAFETY: the same range covers both aligned halves, low half first.
     unsafe {
         let low = bindings::readl(address);
         let high = bindings::readl(address.byte_add(4));
@@ -497,17 +502,12 @@ pub(crate) unsafe fn read_ptes(
     Ok(())
 }
 
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn nv_rs_pci_bar1_wc_read64(raw: *mut c_void, offset: u64, out: *mut u64) -> i32 {
-    errno((|| {
-        if out.is_null() {
-            return Err(EINVAL);
-        }
-        let address = wc_address(raw, offset, 8, 1)?;
-        // SAFETY: wc_address checked this word and the caller provided a writable output.
-        unsafe { out.write(read_wc_word(address)) };
-        Ok(())
-    })())
+/// # Safety
+/// The caller pins its lease and retains the WC window for this read.
+pub(crate) unsafe fn wc_read(raw: *mut c_void, offset: u64) -> Status<u64> {
+    let address = wc_address(raw, offset, 8, 1)?;
+    // SAFETY: the aligned word falls entirely inside the pinned window.
+    Ok(unsafe { read_wc_word(address) })
 }
 
 pub(crate) enum PteBatch<'a> {
@@ -537,10 +537,11 @@ pub(crate) unsafe fn store_ptes(raw: *mut c_void, offset: u64, batch: PteBatch<'
     Ok(())
 }
 
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn nv_rs_pci_bar1_wc_write64(raw: *mut c_void, offset: u64, value: u64) -> i32 {
-    // SAFETY: the caller owns a live mapping for this synchronous write.
-    errno(unsafe { store_ptes(raw, offset, PteBatch::Values(&[value])) })
+/// # Safety
+/// The caller pins its PCI lease and retains the WC aperture through the fence.
+pub(crate) unsafe fn wc_write(raw: *mut c_void, offset: u64, value: u64) -> Status {
+    // SAFETY: the pinned mapping outlives the single PTE store.
+    unsafe { store_ptes(raw, offset, PteBatch::Values(&[value])) }
 }
 
 #[unsafe(no_mangle)]
@@ -566,29 +567,23 @@ fn wc_write32(
     Ok(())
 }
 
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn nv_rs_pci_bar1_wc_write_words(
-    raw: *mut c_void,
-    offset: u64,
-    words: *const u32,
-    count: u32,
-) -> i32 {
-    if words.is_null() {
-        return EINVAL;
-    }
-    errno(wc_write32(raw, offset, count, |i| unsafe {
-        words.add(i).read()
-    }))
+/// # Safety
+/// The caller pins the lease and its mapped WC window until the store fence.
+pub(crate) unsafe fn wc_words(raw: *mut c_void, offset: u64, words: &[u32]) -> Status {
+    let count = u32::try_from(words.len()).map_err(|_| EINVAL)?;
+    wc_write32(raw, offset, count, |i| words[i])
 }
 
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn nv_rs_pci_bar1_wc_fill32(
-    raw: *mut c_void,
-    offset: u64,
-    value: u32,
-    count: u32,
-) -> i32 {
-    errno(wc_write32(raw, offset, count, |_| value))
+/// # Safety
+/// The caller pins the lease and its mapped WC window until the store fence.
+pub(crate) unsafe fn wc_fill(raw: *mut c_void, offset: u64, value: u32, count: u32) -> Status {
+    wc_write32(raw, offset, count, |_| value)
+}
+
+/// # Safety
+/// The caller pins the lease and its mapped WC window until the store fence.
+pub(crate) unsafe fn wc_vram(raw: *mut c_void, offset: u64, start: u64, step: u64, flags: u64, count: u32) -> Status {
+    wc_write_ptes(raw, offset, count, flags, |i| start.wrapping_add((i as u64).wrapping_mul(step)))
 }
 
 #[unsafe(no_mangle)]
@@ -598,22 +593,42 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_bar0_fill32(
     value: u32,
     count: u32,
 ) -> i32 {
-    errno((|| {
-        let pci = unsafe { lease(raw) }?;
-        if offset & 3 != 0 {
-            return Err(EINVAL);
-        }
-        let locked = pci.lock();
-        locked.alive()?;
-        if pci.bar0.base.is_null() {
-            return Err(ENODEV);
-        }
-        let address = pci.bar0.within(offset, u64::from(count) * 4)?.cast::<u32>();
-        for i in 0..count as usize {
-            unsafe { bindings::writel(value, address.add(i).cast()) };
-        }
-        Ok(())
-    })())
+    errno(unsafe { bar0_fill(raw, offset, value, count) })
+}
+
+/// The caller holds the lease and owns the BAR0 window for the entire write.
+pub(crate) unsafe fn bar0_fill(raw: *mut c_void, offset: u64, value: u32, count: u32) -> Status {
+    let pci = unsafe { lease(raw) }?;
+    if offset & 3 != 0 {
+        return Err(EINVAL);
+    }
+    let locked = pci.lock();
+    locked.alive()?;
+    if pci.bar0.base.is_null() {
+        return Err(ENODEV);
+    }
+    let address = pci.bar0.within(offset, u64::from(count) * 4)?.cast::<u32>();
+    for i in 0..count as usize {
+        unsafe { bindings::writel(value, address.add(i).cast()) };
+    }
+    Ok(())
+}
+
+/// The caller owns the mapped BAR0 window and the table range.
+pub(crate) unsafe fn bar0_vram(raw: *mut c_void, offset: u64, start: u64, step: u64, flags: u64, count: u32) -> Status {
+    bar0_write_ptes(raw, offset, count, flags, |i| start.wrapping_add((i as u64).wrapping_mul(step)))
+}
+
+/// The caller owns the mapped BAR0 window and the table range.
+pub(crate) unsafe fn bar0_sysmem(raw: *mut c_void, offset: u64, dmas: &[u64], flags: u64) -> Status {
+    let count = u32::try_from(dmas.len()).map_err(|_| EINVAL)?;
+    bar0_write_ptes(raw, offset, count, flags, |i| dmas[i])
+}
+
+/// The caller keeps the write-combining lease mapped through the store fence.
+pub(crate) unsafe fn wc_sysmem(raw: *mut c_void, offset: u64, dmas: &[u64], flags: u64) -> Status {
+    let count = u32::try_from(dmas.len()).map_err(|_| EINVAL)?;
+    wc_write_ptes(raw, offset, count, flags, |i| dmas[i])
 }
 
 fn write_ptes(

@@ -1,6 +1,6 @@
 """Exercise the actual Rust ownership, PCI exclusion and reset decision paths."""
 import unittest
-from native_fixture import KERNEL, function, run_rust
+from native_fixture import KERNEL, function, run_rust_case
 
 SRC = (KERNEL / "nvidia/retained_native.rs").read_text()
 
@@ -104,4 +104,4 @@ fn main() {
     }
 }
 """
-        run_rust(code, cfg=("CONFIG_PM", "CONFIG_PCI_IOV"))
+        run_rust_case(code, "release_retained", cfg=("CONFIG_PM", "CONFIG_PCI_IOV"))

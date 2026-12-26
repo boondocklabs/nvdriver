@@ -4,6 +4,11 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .cc_helper import run_probe
+else:
+    from cc_helper import run_probe
+
 MODESET = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset"
 
 
@@ -53,7 +58,7 @@ fn main() {
             binary = Path(tmp) / "aux"
             subprocess.run(["rustc", "--edition=2024", "-", "-o", binary],
                            input=fixture, check=True, text=True)
-            subprocess.run([binary], check=True, timeout=10)
+            run_probe(binary, "modeset_dp_aux_lock", cwd=tmp, timeout=10)
         backend = (MODESET / "modeset_backend_native.rs").read_text()
         self.assertIn("display.with_aux(c.dpy_id, || super::pushbuffer::probe_sink(", backend)
         self.assertIn("display.with_aux(id, || unsafe {\n        kms_get_edid_native(", backend)
