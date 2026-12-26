@@ -184,16 +184,24 @@ pub(crate) unsafe extern "C" fn nv_rs_uvm_alloc_phys_pages(
     if phys_out.is_null() || cpu_out.is_null() {
         return -(bindings::EINVAL as i32);
     }
-    let page = unsafe { bindings::alloc_pages(bindings::GFP_KERNEL_ACCOUNT | bindings::__GFP_ZERO, order) };
-    if page.is_null() {
-        return -(bindings::ENOMEM as i32);
-    }
-    // GFP_KERNEL pages use the permanent linear mapping on these targets.
+    let (physical, cpu) = match allocate_physical(order) {
+        Ok(pair) => pair,
+        Err(error) => return error,
+    };
     unsafe {
-        phys_out.write(page_layout::physical(page) as u64);
-        cpu_out.write(page_layout::direct_address(page));
+        phys_out.write(physical);
+        cpu_out.write(cpu);
     }
     0
+}
+
+pub(crate) fn allocate_physical(order: u32) -> Result<(u64, *mut c_void), i32> {
+    let page = unsafe { bindings::alloc_pages(bindings::GFP_KERNEL_ACCOUNT | bindings::__GFP_ZERO, order) };
+    if page.is_null() {
+        return Err(-(bindings::ENOMEM as i32));
+    }
+    // GFP_KERNEL pages use the permanent linear mapping on these targets.
+    unsafe { Ok((page_layout::physical(page) as u64, page_layout::direct_address(page))) }
 }
 
 #[no_mangle]
@@ -212,16 +220,20 @@ pub(crate) unsafe extern "C" fn nv_rs_uvm_free_pt_page(cpu: *mut c_void) {
     }
 }
 
+// The EDU allocation fixture has no UVM file or GPU page directory.
 // Hold the per-file read lock through insertion. Recompute protections after
 // mprotect instead of carrying an x86 writable PTE's dirty bit into a read-only mapping.
+#[cfg(not(nv_rs_typed_uvm_guest))]
 struct Protection(*mut bindings::rw_semaphore);
 
+#[cfg(not(nv_rs_typed_uvm_guest))]
 impl Drop for Protection {
     fn drop(&mut self) {
         if !self.0.is_null() { unsafe { bindings::up_read(self.0) }; }
     }
 }
 
+#[cfg(not(nv_rs_typed_uvm_guest))]
 unsafe fn protection(vma: *mut bindings::vm_area_struct) -> Protection {
     unsafe {
         let lock = crate::uvm_device_native::protection_lock(vma);
@@ -241,6 +253,7 @@ unsafe fn protection(vma: *mut bindings::vm_area_struct) -> Protection {
     }
 }
 
+#[cfg(not(nv_rs_typed_uvm_guest))]
 /// Every published page remains owned by the caller, even after partial insertion.
 #[inline(never)]
 #[no_mangle]
@@ -296,6 +309,7 @@ pub(crate) unsafe extern "C" fn nv_rs_uvm_alloc_insert_pages(
     0
 }
 
+#[cfg(not(nv_rs_typed_uvm_guest))]
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_uvm_insert_page(vma: *mut c_void, addr: u64, cpu: *mut c_void) -> i32 {
     if vma.is_null() || cpu.is_null() {
@@ -344,14 +358,14 @@ pub(crate) unsafe extern "C" fn nv_rs_uvm_write64(cpu: *mut c_void, offset: u32,
 #[cfg(any(nv_rs_unified, nv_rs_typed_uvm_guest))]
 use crate::uvm_dma_native::nv_rs_uvm_unmap_cpu_dma;
 
-#[cfg(not(nv_rs_edu_guest))]
+#[cfg(not(any(nv_rs_edu_guest, nv_rs_typed_uvm_guest)))]
 pub(crate) struct PinnedSystemRoot {
     device: *mut bindings::device,
     page: *mut bindings::page,
     dma: bindings::dma_addr_t,
 }
 
-#[cfg(not(nv_rs_edu_guest))]
+#[cfg(not(any(nv_rs_edu_guest, nv_rs_typed_uvm_guest)))]
 impl PinnedSystemRoot {
     const DIRECTION: bindings::dma_data_direction = bindings::dma_data_direction::DMA_BIDIRECTIONAL;
     const ATTRS: usize = bindings::DMA_ATTR_SKIP_CPU_SYNC as usize;
@@ -398,7 +412,7 @@ impl PinnedSystemRoot {
     }
 }
 
-#[cfg(not(nv_rs_edu_guest))]
+#[cfg(not(any(nv_rs_edu_guest, nv_rs_typed_uvm_guest)))]
 impl Drop for PinnedSystemRoot {
     fn drop(&mut self) {
         unsafe {

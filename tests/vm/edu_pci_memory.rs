@@ -43,14 +43,6 @@ unsafe extern "C" {
         coherent: *mut bool,
     ) -> i32;
     fn nv_rs_uvm_free_pt_page_for_dev(dev: *mut c_void, cpu: *mut c_void, dma: u64, coherent: bool);
-    fn nv_rs_uvm_alloc_fault_ring(
-        gpu: u32,
-        dma: *mut u64,
-        cpu: *mut *mut c_void,
-        dev: *mut *mut c_void,
-        entries: *mut u32,
-    ) -> i32;
-    fn nv_rs_uvm_free_fault_ring(dev: *mut c_void, cpu: *mut c_void, dma: u64);
     fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
     fn nv_rs_uvm_kvfree(cpu: *mut c_void);
     fn vm_edu_linear_physical(cpu: *mut c_void) -> usize;
@@ -121,13 +113,16 @@ unsafe fn rom_checks(pci: *mut c_void, rom_status: u32) -> u32 {
     checks
 }
 
+unsafe extern "Rust" {
+    fn allocate_fault_ring(gpu_id: u32, entries: u32) -> Result<(u64, *mut c_void, *mut c_void), i32>;
+    fn release_fault_ring(dev: *mut c_void, cpu: *mut c_void, dma: u64, entries: u32);
+}
+
 unsafe fn uvm_checks(device: *mut b::device) -> u32 {
     let mut checks = 0;
     let mut cpu = ptr::null_mut();
-    let mut dev = ptr::null_mut();
     let mut dma = 0;
     let mut coherent = false;
-    let mut entries = 0;
     // The probe owns the PCI reference. Each allocation is released with the
     // device and DMA address returned by its own allocator.
     unsafe {
@@ -143,24 +138,18 @@ unsafe fn uvm_checks(device: *mut b::device) -> u32 {
         check!(checks, !cpu.is_null() && zeroed(cpu, b::PAGE_SIZE));
         nv_rs_uvm_free_pt_page_for_dev(device.cast(), cpu, dma, coherent);
 
-        check!(
-            checks,
-            nv_rs_uvm_alloc_fault_ring(u32::MAX, ptr::null_mut(), &mut cpu, &mut dev, &mut entries)
-                == EINVAL
-        );
-        check!(
-            checks,
-            nv_rs_uvm_alloc_fault_ring(u32::MAX, &mut dma, &mut cpu, &mut dev, &mut entries) == 0
-        );
-        check!(
-            checks,
-            !cpu.is_null() && dev.is_null() && entries as usize == 4 * b::PAGE_SIZE / 32
-        );
-        check!(
-            checks,
-            dma == vm_edu_linear_physical(cpu) as u64 && zeroed(cpu, 4 * b::PAGE_SIZE)
-        );
-        nv_rs_uvm_free_fault_ring(dev, cpu, dma);
+        check!(checks, allocate_fault_ring(u32::MAX, 0) == Err(EINVAL));
+        check!(checks, allocate_fault_ring(u32::MAX, 0x4000) == Err(EINVAL));
+        for entries in [512, 0x1200] {
+            let ring = allocate_fault_ring(u32::MAX, entries);
+            check!(checks, ring.is_ok());
+            if let Ok((address, mapping, device)) = ring {
+                check!(checks, !mapping.is_null() && device.is_null());
+                check!(checks, address == vm_edu_linear_physical(mapping) as u64
+                    && zeroed(mapping, entries as usize * 32));
+                release_fault_ring(device, mapping, address, entries);
+            }
+        }
 
         let empty = nv_rs_uvm_kvzalloc(0);
         check!(checks, empty.addr() == 16); // Linux ZERO_SIZE_PTR.

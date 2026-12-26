@@ -13,8 +13,6 @@ use kernel::{
 };
 
 const PAGE_SIZE: usize = bindings::PAGE_SIZE as usize;
-const RING_ORDER: u32 = 2;
-const RING_BYTES: usize = PAGE_SIZE << RING_ORDER;
 const RING_ENTRY_BYTES: usize = 32;
 const TO_DEVICE: bindings::dma_data_direction = bindings::dma_data_direction::DMA_TO_DEVICE;
 
@@ -29,6 +27,10 @@ unsafe extern "C" {
 /// Look up a GPU and negotiate its DMA mask while holding a device reference.
 #[no_mangle]
 pub extern "C" fn nv_rs_uvm_dev_get(gpu_id: u32) -> *mut c_void {
+    get_device(gpu_id)
+}
+
+fn get_device(gpu_id: u32) -> *mut c_void {
     // SAFETY: The RM API lookup accepts any ID and returns an owned reference.
     let dev = unsafe { nv_rs_rmapi_gpu_device_get(gpu_id) };
     if !dev.is_null() {
@@ -42,6 +44,10 @@ pub extern "C" fn nv_rs_uvm_dev_get(gpu_id: u32) -> *mut c_void {
 /// A non-null pointer must carry one owned device reference.
 #[no_mangle]
 pub unsafe extern "C" fn nv_rs_uvm_dev_put(dev: *mut c_void) {
+    unsafe { put_device(dev) };
+}
+
+unsafe fn put_device(dev: *mut c_void) {
     if !dev.is_null() {
         unsafe { bindings::put_device(dev.cast()) };
     }
@@ -200,52 +206,50 @@ pub(crate) fn reschedule() {
     unsafe { bindings::schedule() };
 }
 
-/// Allocate a zeroed fault ring and transfer its optional device reference.
-/// # Safety
-/// Non-null outputs must be writable and must not alias.
-#[no_mangle]
-pub unsafe extern "C" fn nv_rs_uvm_alloc_fault_ring(
-    gpu_id: u32,
-    dma_out: *mut u64,
-    cpu_out: *mut *mut c_void,
-    dev_out: *mut *mut c_void,
-    entries_out: *mut u32,
-) -> i32 {
-    if dma_out.is_null() || cpu_out.is_null() || dev_out.is_null() || entries_out.is_null() {
-        return -(bindings::EINVAL as i32);
+/// The Pascal cursor is 14 bits wide. GV100 requests 512 entries.
+fn ring_layout(entries: u32) -> Result<(usize, u32), i32> {
+    if !(1..=0x3fff).contains(&entries) {
+        return Err(-(bindings::EINVAL as i32));
     }
-    let dev = nv_rs_uvm_dev_get(gpu_id);
-    if dev.is_null() {
-        let error = unsafe { nv_rs_uvm_alloc_phys_pages(RING_ORDER, dma_out, cpu_out) };
-        if error != 0 {
-            return error;
-        }
-    } else {
-        let Some((cpu, dma)) = (unsafe { alloc_coherent(dev, RING_BYTES) }) else {
-            unsafe { nv_rs_uvm_dev_put(dev) };
-            return -(bindings::ENOMEM as i32);
-        };
-        unsafe {
-            dma_out.write(dma);
-            cpu_out.write(cpu);
-        }
-    }
-    unsafe {
-        dev_out.write(dev);
-        entries_out.write((RING_BYTES / RING_ENTRY_BYTES) as u32);
-    }
-    0
+    let pages = (entries as usize * RING_ENTRY_BYTES).div_ceil(PAGE_SIZE);
+    Ok((pages * PAGE_SIZE, pages.next_power_of_two().trailing_zeros()))
 }
 
-/// Release a fault ring and its optional device reference.
+/// Return the DMA address, CPU mapping and retained device (null for physical pages).
+#[cfg_attr(not(nv_rs_unified), no_mangle)]
+pub(crate) fn allocate_fault_ring(
+    gpu_id: u32,
+    entries: u32,
+) -> Result<(u64, *mut c_void, *mut c_void), i32> {
+    let (bytes, order) = ring_layout(entries)?;
+    let dev = get_device(gpu_id);
+    if dev.is_null() {
+        let (dma, cpu) = crate::uvm_page_native::allocate_physical(order)?;
+        return Ok((dma, cpu, dev));
+    }
+    // SAFETY: get_device retained the device for this allocation.
+    match unsafe { alloc_coherent(dev, bytes) } {
+        Some((cpu, dma)) => Ok((dma, cpu, dev)),
+        None => {
+            unsafe { put_device(dev) };
+            Err(-(bindings::ENOMEM as i32))
+        }
+    }
+}
+
 /// # Safety
-/// All arguments must match a live allocation, or only the reference will be
-/// released if the CPU pointer is null.
-#[no_mangle]
-pub unsafe extern "C" fn nv_rs_uvm_free_fault_ring(dev: *mut c_void, cpu: *mut c_void, dma: u64) {
-    unsafe {
-        free_backing(dev, cpu, dma, RING_ORDER);
-        nv_rs_uvm_dev_put(dev);
+/// The allocation must be live, match the original entry count, and have no pending DMA.
+#[cfg_attr(not(nv_rs_unified), no_mangle)]
+pub(crate) unsafe fn release_fault_ring(dev: *mut c_void, cpu: *mut c_void, dma: u64, entries: u32) {
+    let Ok((bytes, order)) = ring_layout(entries) else { return };
+    if dev.is_null() {
+        unsafe { free_backing(dev, cpu, dma, order) };
+    } else {
+        // DMA allocations take the page-rounded byte length, not the buddy order.
+        unsafe {
+            bindings::dma_free_attrs(dev.cast(), bytes, cpu, dma as _, 0);
+            put_device(dev);
+        }
     }
 }
 
