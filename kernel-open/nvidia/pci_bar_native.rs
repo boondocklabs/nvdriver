@@ -212,6 +212,20 @@ fn access32(raw: *mut c_void, window: Option<Window>, offset: u64, access: Acces
     access.run(map, offset)
 }
 
+/// # Safety
+/// The caller retains the PCI lease for this access.
+pub(crate) unsafe fn read_bar0(raw: *mut c_void, offset: u64) -> Status<u32> {
+    let mut value = 0;
+    access32(raw, None, offset, Access32::Read(&mut value))?;
+    Ok(value)
+}
+
+/// # Safety
+/// The caller retains the PCI lease for this access.
+pub(crate) unsafe fn write_bar0(raw: *mut c_void, offset: u64, value: u32) -> Status {
+    access32(raw, None, offset, Access32::Write(value))
+}
+
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn nv_rs_pci_read32(raw: *mut c_void, offset: u64, out: *mut u32) -> i32 {
     errno(access32(raw, None, offset, Access32::Read(out)))
