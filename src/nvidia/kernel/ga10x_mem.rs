@@ -84,8 +84,6 @@ const VF_DOORBELL_PAGE: u64 = 0x3_0000;
 const BAR1_DOORBELL_BYTES: u64 = 0x1_0000;
 /// What the doorbell takes from the end of the BAR1 window: one PD0 entry.
 const BAR1_DOORBELL_SLOT: u64 = 2 << 20;
-const L2_FLUSH_DIRTY: u32 = 0x7_0010;
-const VF_L2_SYSMEM_INVALIDATE: u32 = 0xb8_0000 + 0x0f00;
 
 /// Queried boot footprints passed to [`Ga10xMem::init`] to size and place the internal VRAM pool.
 pub(crate) struct PoolFootprint {
@@ -229,6 +227,9 @@ pub(crate) struct Ga10xMem {
     pt_wc_floor: u64,
     /// Where the doorbell page is in BAR1 (MMU format version 3), 0 = nowhere.
     pub bar1_doorbell: u64,
+    /// Turing: client TLB invalidates carry `SYS_MEMBAR` and `ACK_GLOBALLY` (stock divergence SD-24). Set with the
+    /// BAR1 window in [`Self::bar1_identity`]; false (zeroed state) until then.
+    membar_war: bool,
     /// A TU10x / TU11x, GA100, Ada or GB20x GPU: its engines are exposed by NVIDIA's rule (`gsp_split_turing`), not by the
     /// RTX 3090's answers.
     pub ce_class_db: bool,
@@ -879,11 +880,15 @@ impl Ga10xMem {
     #[inline(never)]
     pub fn evict_turing_sysmem_l2(&self) -> Result<(), i32> {
         self.fb_flush()?;
-        for register in [L2_FLUSH_DIRTY, VF_L2_SYSMEM_INVALIDATE] {
-            self.regs.wr(register, 1);
-            if !crate::ga10x_gsp::poll_busy(200_000, || self.regs.rd(register) & 3 == 0) {
-                return Err(ETIMEDOUT);
-            }
+        let deadline = crate::ga10x_gsp::now_ns() + 200_000_000;
+        if fw::pre_hopper_evict_sysmem(
+            |reg| self.regs.rd(reg),
+            |reg, value| self.regs.wr(reg, value),
+            || crate::ga10x_gsp::now_ns() >= deadline,
+        )
+        .is_some()
+        {
+            return Err(ETIMEDOUT);
         }
         Ok(())
     }
@@ -1410,15 +1415,16 @@ impl Ga10xMem {
         }
     }
 
-    /// TLB invalidate of `pdb` (0 = every PDB).
+    /// TLB invalidate of `pdb` (0 = every PDB), with the Turing membar WAR (stock divergence SD-24).
     #[inline(never)]
     pub fn tlb_invalidate(&self, pdb: u64) -> Result<(), i32> {
+        let war = self.membar_war;
         let command = if pdb == 0 {
-            VfTlbInvalidate::AllPdbs
+            VfTlbInvalidate::AllPdbs(war)
         } else if self.zero_fb {
             VfTlbInvalidate::SysmemPdb(pdb)
         } else {
-            VfTlbInvalidate::VideoPdb(pdb)
+            VfTlbInvalidate::VideoPdb(pdb, war)
         };
         command.issue(
             || self.invalidate_wait(),
@@ -1428,7 +1434,7 @@ impl Ga10xMem {
 
     /// Order GPU accesses to unmapped pages before releasing their backing.
     pub fn tlb_invalidate_system(&self) -> Result<(), i32> {
-        VfTlbInvalidate::SystemAllPdbs.issue(
+        VfTlbInvalidate::AllPdbs(true).issue(
             || self.invalidate_wait(),
             |reg, value| self.regs.wr(reg, value),
         )
@@ -1519,6 +1525,7 @@ impl Ga10xMem {
     ) -> Result<(), i32> {
         let kind = fw::Bar1Invalidate::from_boot(chip);
         self.bar1_invalidate = kind;
+        self.membar_war = kind.membar_war();
         // The last 2 MiB go to the doorbell in version 3 (`kfifoConstructUsermodeMemdescs_GH100`): `vram` is what is left.
         let doorbell_bytes = if self.v3 { fw::BAR1_DOORBELL_SLOT } else { 0 };
         let Some((len, n_pd0, vram)) =

@@ -184,7 +184,6 @@ unsafe extern "C" {
         prev_out: *mut u32,
     ) -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
-    fn nv_rs_rmapi_os_flush_gpu_cache();
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
     #[cfg(not(nv_rs_unified))]
     #[link_name = "nv_rs_rmapi_os_ns_pid"]
@@ -690,32 +689,20 @@ impl OsMemory for KernelOs {
         status::OK
     }
     /// Write back cacheable sysmem before its last RM reference releases the pages.
-    fn flush_gpu_cache(&mut self, gpu: u32) {
+    fn flush_gpu_cache(&mut self, _gpu: u32) {
         #[cfg(not(nv_rs_edu_guest))]
-        if let Some(owner) = crate::gsp_route::turing_gpu(gpu) {
-            if let Err(error) = owner.mem.evict_turing_sysmem_l2() {
-                crate::ga10x_gsp::error(
-                    owner.pci,
-                    b"sysmem L2 eviction failed on release\0",
-                    error as u64,
-                    0,
-                    0,
-                    0,
+        if let Some(g) = crate::ga10x::get(_gpu) {
+            if g.is_gb20x() {
+                use crate::ga10x_gsp::{GPU_TIMEOUT_US, now_ns};
+                let deadline = now_ns() + GPU_TIMEOUT_US * 1000;
+                nv_rs_core::gpu::ga10x_gsp::gb20x_evict_sysmem(
+                    |reg| g.mem.regs.try_rd(reg).ok(),
+                    || now_ns() >= deadline,
                 );
+            } else {
+                g.evict_sysmem_from_l2();
             }
         }
-        let _ = gpu;
-        #[cfg(not(nv_rs_edu_guest))]
-        if let Some(g) = crate::ga10x::get(gpu).filter(|g| g.is_gb20x()) {
-            use crate::ga10x_gsp::{GPU_TIMEOUT_US, now_ns};
-            let deadline = now_ns() + GPU_TIMEOUT_US * 1000;
-            nv_rs_core::gpu::ga10x_gsp::gb20x_evict_sysmem(
-                |reg| g.mem.regs.try_rd(reg).ok(),
-                || now_ns() >= deadline,
-            );
-        }
-        // SAFETY: no arguments; node mutex held.
-        unsafe { nv_rs_rmapi_os_flush_gpu_cache() }
     }
     fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
         // SAFETY: node mutex held; C helper validates fd via fget/fput.

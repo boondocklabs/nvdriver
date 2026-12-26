@@ -409,12 +409,5 @@ pub(crate) extern "C" fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64 {
     unsafe { (*context).owner }
 }
 
-static CACHE_FLUSHES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
-#[no_mangle]
-pub(crate) extern "C" fn nv_rs_rmapi_os_flush_gpu_cache() {
-    CACHE_FLUSHES.fetch_add(1, Ordering::Relaxed);
-}
-
 #[cfg(nv_rs_unified)]
 const _: () = assert!(core::mem::size_of::<FileMapping>() == core::mem::size_of::<crate::nv_rs_core::rmapi::alloc_registry::FileMappingRecord>() && core::mem::align_of::<FileMapping>() == core::mem::align_of::<crate::nv_rs_core::rmapi::alloc_registry::FileMappingRecord>());
