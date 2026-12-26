@@ -49,6 +49,7 @@ export_modeset_symbol!(nv_rs_modeset_vram_free);
 export_modeset_symbol!(nv_rs_modeset_vram_bar1_info);
 export_modeset_symbol!(nv_rs_modeset_bar1_map);
 export_modeset_symbol!(nv_rs_modeset_bar1_unmap);
+export_modeset_symbol!(nv_rs_modeset_import_rm_file);
 export_modeset_symbol!(nv_rs_modeset_pin_system_pages);
 export_modeset_symbol!(nv_rs_modeset_unpin_system_pages);
 export_modeset_symbol!(nv_rs_modeset_plan_dp_dsc);

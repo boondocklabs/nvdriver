@@ -82,15 +82,28 @@ mod kms {
     const PAGE: u64 = 4096;
     const MEMORY_BASE: u32 = 1;
     const DEVICE: u32 = 2;
-    const RM_IMPORT: u32 = 3;
+    mod kernel {
+        pub mod fs {
+            pub struct LocalFile(pub u32);
+            impl LocalFile {
+                pub fn fget(fd: u32) -> Result<Self, ()> {
+                    if fd == u32::MAX { Err(()) } else { Ok(Self(fd)) }
+                }
+            }
+        }
+    }
     fn align_size(n: u64) -> Option<u64> {
         Some(n)
     }
     fn kms_next_handle() -> u64 {
         1
     }
-    fn control(_: &Display, _: u32, _: &mut [u32]) -> u32 {
-        0
+    fn nv_rs_modeset_import_rm_file(
+        _: u32, file: &kernel::fs::LocalFile, parent: u32, handle: u32,
+    ) -> Result<u32, i32> {
+        assert_eq!(parent, DEVICE);
+        if file.0 != 1 { return Err(EINVAL); }
+        Ok(handle)
     }
     fn kms_rm_free(_: u32, _: u32, _: u32) {}
     fn nv_rs_modeset_query_rm_mem(_: u32, _: u32, _: &mut Vram) -> i32 {
@@ -154,6 +167,9 @@ fn main() {
             },
         };
         let before = UNPINS.load(SeqCst);
+        for bad_fd in [0, u32::MAX] {
+            assert!(kms::import_fd(&display, bad_fd, size, 1, |_| unreachable!()).is_null());
+        }
         let mut held = None;
         let memory = kms::import_fd(&display, 1, size, 1, |entry| {
             let entry = held.insert(entry);

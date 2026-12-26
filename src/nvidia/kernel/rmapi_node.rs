@@ -9757,6 +9757,34 @@ pub(crate) unsafe fn modeset_vram_free(gpu_id: u32, token: u64) {
     }
 }
 
+/// Import an already retained control file. Caller holds the RM API and node locks.
+#[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
+pub(crate) unsafe fn import_modeset_rm_file(
+    client: u32,
+    file: &kernel::fs::LocalFile,
+    parent: u32,
+    mut handle: u32,
+) -> Result<u32, i32> {
+    if client == 0 || parent == 0 { return Err(EINVAL); }
+    let owner = crate::rmapi_ioctl_native::rmapi_file::retained_owner(file).ok_or(EINVAL)?;
+    // SAFETY: both locks are held by the modeset entry point.
+    let node = unsafe { live_rmapi_node_mut() }.ok_or(-19)?;
+    let caller = Caller {
+        owner: nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER,
+        pid: 0,
+        admin: true,
+        gpu_access: u32::MAX,
+        pinned: false,
+    };
+    if node.import_object_from_export_owner(&caller, owner, client, parent, &mut handle)
+        == nv_rs_core::rmapi::status::OK
+    {
+        Ok(handle)
+    } else {
+        Err(EINVAL)
+    }
+}
+
 /// Resolves a client-owned RM video memory object (`0x0040` / `0x00003d06` imported FD)
 /// into its VRAM offset, BAR1 physical address, size, and `pte_kind` so `nvidia_rs_modeset.ko`
 /// can bind host-side `NV01_CONTEXT_DMA` descriptors for Ada/Ampere scanout.

@@ -13,6 +13,12 @@ use kms_pages::KmsPages;
 use page_cache::PageCache;
 
 unsafe extern "Rust" {
+    fn nv_rs_modeset_import_rm_file(
+        client: u32,
+        file: &kernel::fs::LocalFile,
+        parent: u32,
+        handle: u32,
+    ) -> Result<u32, i32>;
     fn nv_rs_modeset_pin_system_pages(client: u32, memory: u32) -> Result<KmsPages, i32>;
     fn nv_rs_modeset_unpin_system_pages(pin: &KmsPages);
 }
@@ -37,7 +43,6 @@ const MEMORY_BASE: u32 = 0x0009_0000;
 const CONTEXT_BASE: u32 = 0x000a_0000;
 const RM_VIDMEM: u32 = 0x0040;
 const RM_EXPORT: u32 = 0x0000_3d05;
-const RM_IMPORT: u32 = 0x0000_3d06;
 const PAGE: u64 = bindings::PAGE_SIZE as u64;
 const NO_SCANOUT: u32 = 1;
 
@@ -645,6 +650,17 @@ pub(super) fn import_fd(
     vidmem: u8,
     publish: impl FnOnce(KBox<Entry>) -> *mut Memory,
 ) -> *mut Memory {
+    let Ok(file) = kernel::fs::LocalFile::fget(fd) else { return ptr::null_mut() };
+    import_file(display, &file, size, vidmem, publish)
+}
+
+pub(super) fn import_file(
+    display: &Display,
+    file: &kernel::fs::LocalFile,
+    size: u64,
+    vidmem: u8,
+    publish: impl FnOnce(KBox<Entry>) -> *mut Memory,
+) -> *mut Memory {
     if display.h_client == 0 {
         return ptr::null_mut();
     }
@@ -656,10 +672,10 @@ pub(super) fn import_fd(
     let Some(mut memory) = Memory::new(id, size, 0, 0) else {
         return ptr::null_mut();
     };
-    let mut packet = [fd, 1, DEVICE, DEVICE, handle];
-    if control(display, RM_IMPORT, &mut packet) != 0 {
-        return ptr::null_mut();
-    }
+    // SAFETY: the file is pinned across this synchronous RM call.
+    let Ok(handle) = (unsafe {
+        nv_rs_modeset_import_rm_file(display.h_client, file, DEVICE, handle)
+    }) else { return ptr::null_mut() };
     memory.is_vidmem = u8::from(vidmem != 0);
     memory.rm_mem_handle = handle;
     let Some(mut entry) = Entry::allocate(memory, None) else {

@@ -1725,6 +1725,24 @@ pub unsafe extern "C" fn nv_rs_modeset_query_rm_mem(
     }
 }
 
+/// The caller retains the file throughout the import so descriptor reuse cannot
+/// redirect the request after the surface has been validated.
+#[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
+#[unsafe(no_mangle)]
+pub(crate) fn nv_rs_modeset_import_rm_file(
+    client: u32,
+    file: &kernel::fs::LocalFile,
+    parent: u32,
+    handle: u32,
+) -> Result<u32, i32> {
+    // SAFETY: the node is accessed only under both locks, in RM lock order.
+    unsafe {
+        let _guard = LockGuard::acquire();
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        crate::rmapi_node::import_modeset_rm_file(client, file, parent, handle)
+    }
+}
+
 /// Pin an RM system allocation for the lifetime of a modeset import.
 #[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
 #[unsafe(no_mangle)]

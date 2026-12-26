@@ -363,6 +363,30 @@ pub(super) static mut nv_rs_rmapi_operations: b::file_operations = operations(op
 #[no_mangle]
 pub(super) static mut nv_rs_rmapi_gpu_operations: b::file_operations = operations(open_gpu);
 
+/// The retained file pins the private context. Only the control device
+/// publishes an export owner, never a GPU descriptor or a foreign file.
+fn control_context(reference: &kernel::fs::LocalFile) -> Option<*mut FileContext> {
+    let file = reference.as_ptr();
+    // SAFETY: the operations pointer identifies our private-data layout and
+    // release cannot free that state while the caller holds the file.
+    unsafe {
+        if (*file).f_op != &raw const nv_rs_rmapi_operations {
+            return None;
+        }
+        let context = (*file).private_data.cast::<FileContext>();
+        if context.is_null() || (*context).owner != context.addr() as u64 || (*context).gpu >= 0 {
+            return None;
+        }
+        Some(context)
+    }
+}
+
+pub(crate) fn retained_owner(file: &kernel::fs::LocalFile) -> Option<u64> {
+    let context = control_context(file)?;
+    // SAFETY: owner is immutable for the life of this file.
+    Some(unsafe { (*context).owner })
+}
+
 pub(super) fn control_reference(descriptor: i32) -> Option<(super::FileRef, *mut FileContext)> {
     if descriptor < 0 {
         return None;
@@ -370,13 +394,9 @@ pub(super) fn control_reference(descriptor: i32) -> Option<(super::FileRef, *mut
     unsafe {
         let reference = super::FileRef(b::fget(descriptor as u32));
         let file = reference.0;
-        if file.is_null() || (*file).f_op != &raw const nv_rs_rmapi_operations {
-            return None;
-        }
-        let context = (*file).private_data.cast::<FileContext>();
-        if context.is_null() || (*context).owner != context.addr() as u64 || (*context).gpu >= 0 {
-            return None;
-        }
+        if file.is_null() { return None; }
+        // SAFETY: fget above pins a file from the current task's fd table.
+        let context = control_context(kernel::fs::LocalFile::from_raw_file(file))?;
         Some((reference, context))
     }
 }
