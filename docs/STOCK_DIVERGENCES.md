@@ -715,6 +715,20 @@ below. DSC, FEC and UHBR negotiation remain outside this path.
 - **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_import_scannable`).
 - **Status:** open.
 
+### SD-98 display instance memory across modeset sessions
+
+Stock RM sets the display instance memory pointer at GPU initialization
+(`disp_inst_mem.c`, 620.85.02, `instmemStateInitLocked`). Channel allocation
+does not reinstall the pointer. Clearing FE registers `0x610010` and
+`0x610014` during session teardown can therefore stall the next Core channel.
+
+The upstream C implementation saves and restores those registers around its
+explicit FE shutdown. The pure Rust session leaves both registers under RM
+ownership. It maps the Core aperture at `0x680000` and releases the RM client
+before freeing the channel buffers. There is no cached address to replay after
+a GPU reset. See `kms_display_close` in `modeset_display_session_native.rs`
+and `tests/offline/test_modeset_disp_instmem_restore.py`.
+
 ## DRM
 
 ### SD-14: the 620 explicit-sync ioctls clean up after a failed fence and accept a missing one

@@ -597,6 +597,8 @@ pub(crate) fn kms_display_open(display: &mut Display, gpu: u32) -> Result<(), ()
     Ok(())
 }
 
+// RM owns the FE instance pointer across sessions. Release the channel tree
+// before its DMA buffers, leaving 0x610010 and 0x610014 intact for reopen.
 pub(crate) fn kms_display_close(display: &mut Display) {
     if !display.bar.is_null() {
         unsafe { bindings::iounmap(display.bar) };
