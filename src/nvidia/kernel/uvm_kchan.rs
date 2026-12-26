@@ -25,8 +25,10 @@ use nv_rs_core::fifo::USERD_GP_PUT;
 use nv_rs_core::gpu::uvm_kchan as uk;
 use nv_rs_core::gpu::uvm_push::{self, GpfifoSync, Push, PushError, Sink};
 
+#[cfg(not(nv_rs_unified))]
 unsafe extern "C" {
-    fn nv_rs_uvm_kchan_enabled() -> bool;
+    #[link_name = "nv_rs_uvm_kchan_enabled"]
+    fn standalone_kchan_enabled() -> bool;
 }
 
 /// How long a push may take: `GPU_TIMEOUT_DEFAULT` in graphics mode (`osGetTimeoutParams`, `os.c`), the bound stock's
@@ -72,7 +74,7 @@ static CFG: KchanConfig = KchanConfig {
 
 /// Writes a push's dwords straight into its pushbuffer slot, one volatile word at a time.
 pub(crate) struct Slot<'a> {
-    ch: &'a KernelCeChannel,
+    pb: kc::Pb<'a>,
     base: u32,
 }
 
@@ -81,8 +83,9 @@ impl Sink for Slot<'_> {
         if index >= uk::PUSH_DWORDS {
             return Err(PushError::Full);
         }
-        self.ch
-            .pb_write(self.base + index * 4, value)
+        let offset = self.base.checked_add(index * 4).ok_or(PushError::Full)?;
+        self.pb
+            .write(offset, value)
             .map_err(|_| PushError::Full)
     }
 }
@@ -98,7 +101,12 @@ pub(crate) fn ready(g: &Ga10xGpu) -> bool {
 /// push failure is logged and leaves the GPU without the channel until its next boot.
 #[inline(never)]
 pub(crate) fn bring_up(g: &mut Ga10xGpu) {
-    if !unsafe { nv_rs_uvm_kchan_enabled() } || ready(g) {
+    #[cfg(nv_rs_unified)]
+    let enabled = crate::gpu_owner_native::params::nv_rs_uvm_kchan_enabled();
+    #[cfg(not(nv_rs_unified))]
+    // SAFETY: the standalone fixture returns the immutable module parameter.
+    let enabled = unsafe { standalone_kchan_enabled() };
+    if !enabled || ready(g) {
         return;
     }
     if g.mem.v3 {
@@ -157,12 +165,13 @@ pub(crate) fn push_wait(
     let userd = g.uvm_kchan.ch.userd;
     let userd_sysmem = g.uvm_kchan.ch.userd_sysmem;
     let u = &mut g.uvm_kchan;
+    let pb = u.ch.pb();
     let s = uk::slot(u.cpu_put).ok_or(EINVAL)?;
     let payload = uvm_push::next_payload(u.queued);
     let dwords = {
         let mut p = Push::new(
             Slot {
-                ch: &u.ch,
+                pb,
                 base: s.pb_offset,
             },
             uk::PUSH_DWORDS - uk::END_DWORDS,
@@ -175,12 +184,12 @@ pub(crate) fn push_wait(
         p.dwords()
     };
     let entry = uvm_push::gpfifo_entry(s.pb_va, dwords * 4, GpfifoSync::Proceed).ok_or(EINVAL)?;
-    u.ch.pb_write(s.entry_offset, entry as u32)?;
-    u.ch.pb_write(s.entry_offset + 4, (entry >> 32) as u32)?;
+    pb.write(s.entry_offset, entry as u32)?;
+    pb.write(s.entry_offset + 4, (entry >> 32) as u32)?;
     // `mb()` before GP_PUT, `wmb()` before the doorbell
     fence(Ordering::SeqCst);
     if userd_sysmem {
-        u.ch.pb_write(uk::USERD_PAGE * 0x1000 + USERD_GP_PUT as u32, s.new_put)?;
+        pb.write(uk::USERD_PAGE * 0x1000 + USERD_GP_PUT as u32, s.new_put)?;
     }
     u.queued = payload;
     u.cpu_put = s.new_put;
@@ -191,11 +200,10 @@ pub(crate) fn push_wait(
     // `NVC361_NOTIFY_CHANNEL_PENDING` in the usermode region, which Turing through Ada place at `NV_VIRTUAL_FUNCTION`
     // (VF + 0x30000, `kern_gpu_tu102.c:284-296`; `NV_VIRTUAL_FUNCTION_DOORBELL` 0x30090, `dev_vm.h`): the scrubber's
     g.mem.regs.wr(crate::ga10x_scrub::VF_DOORBELL, token);
-    let u = &mut g.uvm_kchan;
     let mut completed = u.completed;
     let mut lost = false;
     let done = ga10x_gsp::poll_busy(PUSH_TIMEOUT_US, || {
-        match uvm_push::tracking_completed(completed, u.ch.pb_read(uk::SEMAPHORE_OFFSET)) {
+        match uvm_push::tracking_completed(completed, pb.read(uk::SEMAPHORE_OFFSET)) {
             Some(c) => completed = c,
             None => lost = true,
         }
