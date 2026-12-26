@@ -22,7 +22,7 @@ use kernel::{
 pub(crate) mod workers;
 
 use crate::uvm_node::ExternalMapDiagnostic;
-use crate::nv_rs_core::uvm::status;
+use crate::nv_rs_core::uvm::{ioctl as routes, status};
 use crate::nv_rs_abi::NvStatus;
 
 const INITIALIZE: u32 = 0x30000001;
@@ -130,8 +130,6 @@ unsafe extern "C" {
     fn nv_rs_vram_export_reply(reply: *mut VramReply, delivered: bool);
 
     fn nv_rs_uvm_file_release(state: *mut c_void);
-    fn nv_rs_uvm_route_size(command: u32, size: *mut usize) -> i32;
-    fn nv_rs_uvm_route_status_offset(command: u32, offset: *mut usize) -> i32;
     fn nv_rs_rmapi_node_lock();
     fn nv_rs_rmapi_node_trylock() -> i32;
     fn nv_rs_rmapi_node_unlock();
@@ -256,6 +254,8 @@ struct Handle {
     mapping: Opaque<bindings::address_space>,
     prot: Opaque<bindings::rw_semaphore>,
     state: Buffer,
+    // Immutable after open. Usercopy must use the same ABI as dispatch.
+    r615: bool,
     mm: Option<ARef<Mm>>,
     bound: Option<(ARef<MmWithUser>, FileRef)>,
 }
@@ -269,7 +269,14 @@ unsafe extern "C" fn open(_: *mut bindings::inode, file: *mut bindings::file) ->
     let Some(state) = Buffer::uninitialized(size) else {
         return -(bindings::ENOMEM as i32);
     };
-    let Ok(handle) = KBox::new(Handle { mapping: Opaque::uninit(), state, mm: None, bound: None, prot: Opaque::uninit() }, GFP_KERNEL_ACCOUNT) else {
+    let Ok(mut handle) = KBox::new(Handle {
+        mapping: Opaque::uninit(),
+        state,
+        r615: false,
+        mm: None,
+        bound: None,
+        prot: Opaque::uninit(),
+    }, GFP_KERNEL_ACCOUNT) else {
         return -(bindings::ENOMEM as i32);
     };
     // SAFETY: The private allocation has the size and alignment checked above.
@@ -281,6 +288,7 @@ unsafe extern "C" fn open(_: *mut bindings::inode, file: *mut bindings::file) ->
         let _rmapi = RmapiGuard::lock();
         // SAFETY: The RM guard protects the version lookup until it is latched.
         unsafe { latch_file_version(state, version.bytes()) };
+        handle.r615 = state.r615_uvm_free();
     }
     if unsafe { nv_rs_runtime_engines() } {
         let release = core::str::from_utf8(version.bytes()).unwrap_or_default();
@@ -413,14 +421,14 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
     if command == EXPORT_VRAM {
         return export_vram(handle, arg);
     }
-    let mut size = 0;
-    let route = unsafe { nv_rs_uvm_route_size(command, &mut size) };
-    if route < 0 {
-        return route as c_long;
-    }
-    if route == 1 {
+    if command == routes::UVM_DEINITIALIZE {
         return 0;
     }
+    // SAFETY: The open file owns the handle and its ABI latch is immutable.
+    let Some(route) = routes::route_for_file(unsafe { (*handle).r615 }, command) else {
+        return -(bindings::ENOSYS as c_long);
+    };
+    let size = route.size;
     let mut inline = MaybeUninit::<[u64; INLINE_IOCTL_WORDS]>::uninit();
     let heap;
     let data = if size <= size_of::<[u64; INLINE_IOCTL_WORDS]>() {
@@ -437,6 +445,30 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
     // helper validates the untrusted user address and reports short copies.
     if size != 0 && unsafe { bindings::copy_from_user(data, user.cast_const(), size) } != 0 {
         return -(bindings::EFAULT as c_long);
+    }
+
+    if matches!(command, routes::UVM_FREE | routes::UVM_UNMAP_EXTERNAL | routes::UVM_SET_RANGE_GROUP) {
+        let local = {
+            let _uvm = match UvmGuard::interruptible() {
+                Ok(guard) => guard,
+                Err(error) => return error as c_long,
+            };
+            // SAFETY: The UVM lock protects the live file state. The exclusive
+            // parameter block is fully initialized by the preceding usercopy.
+            unsafe {
+                crate::uvm_node::try_local_ioctl(
+                    &mut *(*handle).state.0.cast(),
+                    command,
+                    core::slice::from_raw_parts_mut(data.cast::<u8>(), size),
+                )
+            }
+        };
+        // Drop UVM before copy-out or retry under RM -> UVM. Retry never
+        // rereads userspace, even if the caller has changed its arguments.
+        if let Some(result) = local {
+            unsafe { log_ioctl(route, result, data, &ExternalMapDiagnostic::default()) };
+            return unsafe { finish_ioctl(result, user, data, size) };
+        }
     }
 
     let mut mm_same = false;
@@ -462,6 +494,7 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
 
     let mut deferred = None;
     let mut migration_mm = None;
+    let mut register_mm = None;
     let mut mm_user;
     let result = {
         let _guards = match with_node(true) {
@@ -508,20 +541,38 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
             }
             if command == INITIALIZE && !had_mm && file_mm_enabled(state) {
                 (*handle).mm = kernel::current!().mm().map(|mm| ARef::from(&**mm));
+                if crate::uvm_node::needs_pageable_notifier(&*state) {
+                    register_mm = (*handle).mm.as_deref().and_then(Mm::mmget_not_zero);
+                    if register_mm.is_none() {
+                        (*state).refuse_pageable();
+                    }
+                }
             }
             rc
         };
-        unsafe { log_ioctl(command, result, data, size, &diagnostic) };
+        unsafe { log_ioctl(route, result, data, &diagnostic) };
         result
     };
     drop(mm_user);
     drop(target);
+    if let Some(mm) = register_mm {
+        // The Linux wrapper takes mmap_write_lock. Never call it under RM or UVM.
+        #[cfg(all(CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER))]
+        // SAFETY: The mm_users reference stays live until after registration. A
+        // null subscription initializes Linux interval tracking owned by the mm.
+        let rc = unsafe { bindings::mmu_notifier_register(ptr::null_mut(), mm.as_raw()) };
+        #[cfg(not(all(CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER)))]
+        let rc = -(bindings::EOPNOTSUPP as i32);
+        if rc != 0 {
+            let _guard = UvmGuard::lock();
+            // SAFETY: This file is pinned by the ioctl and serialized by UVM.
+            unsafe { (*(*handle).state.0.cast::<crate::uvm_node::UvmFile>()).refuse_pageable() };
+            kernel::pr_warn!("UVM notifier registration failed ({})\n", rc);
+        }
+        drop(mm);
+    }
     if let Some(work) = deferred {
-        use crate::nv_rs_core::uvm::ioctl as routes;
-        let Some(route) = routes::route_of(routes::UVM_MIGRATE) else {
-            return -(bindings::EINVAL as c_long);
-        };
-        if command != route.command || size != route.size {
+        if command != routes::UVM_MIGRATE {
             return -(bindings::EINVAL as c_long);
         }
         let status = match migration_mm.as_deref() {
@@ -544,6 +595,11 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
     let result = if result == 0 {
         unsafe { crate::uvm_node::nv_rs_uvm_file_tools_copy((*handle).state.0.cast(), command, data.cast(), size) }
     } else { result };
+    // SAFETY: The ioctl buffer stays live until copy-out completes.
+    unsafe { finish_ioctl(result, user, data, size) }
+}
+
+unsafe fn finish_ioctl(result: i32, user: *mut c_void, data: *mut c_void, size: usize) -> c_long {
     // SAFETY: The successful copy-in initialized all bytes. The kernel
     // usercopy helper handles invalid or partially accessible user addresses.
     if result == 0
@@ -691,21 +747,17 @@ fn populate_vma(vma: &kernel::mm::virt::VmaRef, start: usize, end: usize) -> NvS
 }
 
 unsafe fn log_ioctl(
-    command: u32,
+    route: &routes::Route,
     result: i32,
     data: *const c_void,
-    size: usize,
     diagnostic: &ExternalMapDiagnostic,
 ) {
     if !unsafe { nv_rs_runtime_engines() } {
         return;
     }
-    let mut offset = 0;
+    let (command, size, offset) = (route.command, route.size, route.status);
     let mut status = 0;
-    if unsafe { nv_rs_uvm_route_status_offset(command, &mut offset) } == 0
-        && offset <= size.saturating_sub(4)
-        && size >= 4
-    {
+    if size >= 4 && offset <= size - 4 {
         status = unsafe { data.cast::<u8>().add(offset).cast::<u32>().read_unaligned() };
     }
     if result != 0 || status != 0 {

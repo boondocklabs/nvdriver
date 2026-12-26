@@ -136,7 +136,6 @@ pub type UvmFile = KernelFile<MAX_RANGES, MAX_CHANNELS>;
 static EMPTY: UvmFile = UvmFile::new();
 
 const EINVAL: i32 = -22;
-const ENOSYS: i32 = -38;
 const EOPNOTSUPP: i32 = -95;
 
 #[derive(Clone, Copy)]
@@ -7347,81 +7346,25 @@ pub(crate) unsafe fn latch_file_version(file: &mut UvmFile, version: &[u8]) {
     }
 }
 
-/// Per-file [`nv_rs_uvm_route_size`] honoring the file's latched `UVM_FREE` layout (#849).
-///
 /// # Safety
-/// `file` was initialized by `nv_rs_uvm_file_init`; `size` is writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_file_route_size(
-    file: *const UvmFile,
-    command: u32,
-    size: *mut usize,
-) -> i32 {
-    unsafe {
-        if file.is_null() || size.is_null() {
-            return EINVAL;
-        }
-        if command == ioctl::UVM_DEINITIALIZE {
-            ptr::write(size, 0);
-            return 1;
-        }
-        match ioctl::route_for_file((*file).r615_uvm_free(), command) {
-            Some(route) => {
-                ptr::write(size, route.size);
-                0
-            }
-            None => ENOSYS,
-        }
+/// The caller holds the UVM lock only. Never acquire RM while holding it.
+/// A retry leaves both the argument and the VA space unchanged.
+pub(crate) unsafe fn try_local_ioctl(file: &mut UvmFile, command: u32, block: &mut [u8]) -> Option<i32> {
+    // Defer to the normal drain if even one tree could need RM to invalidate
+    // translations or release backing. The UVM lock stabilizes both tables.
+    if TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire)
+        || unsafe { &*ptr::addr_of!(MANAGED_RANGES) }.iter().any(|s| s.pending_free)
+    {
+        return None;
+    }
+    match file.try_ioctl_without_rm(&environment(file), command, block)? {
+        Ok(rc) => rc,
+        Err(_) => Some(EOPNOTSUPP),
     }
 }
 
-/// Per-file [`nv_rs_uvm_route_status_offset`] honoring the file's latched `UVM_FREE` layout (#849).
-///
-/// # Safety
-/// `file` was initialized by `nv_rs_uvm_file_init`; `offset` is writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_file_route_status_offset(
-    file: *const UvmFile,
-    command: u32,
-    offset: *mut usize,
-) -> i32 {
-    unsafe {
-        if file.is_null() || offset.is_null() {
-            return EINVAL;
-        }
-        match ioctl::route_for_file((*file).r615_uvm_free(), command) {
-            Some(route) => {
-                ptr::write(offset, route.status);
-                0
-            }
-            None => ENOSYS,
-        }
-    }
-}
-
-/// Returns 0 and writes `size` for a known UVM ioctl, 1 for `UVM_DEINITIALIZE` (no copy),
-/// or `-ENOSYS` for an unknown command.
-///
-/// # Safety
-/// `size` is writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_route_size(command: u32, size: *mut usize) -> i32 {
-    unsafe {
-        if size.is_null() {
-            return EINVAL;
-        }
-        if command == ioctl::UVM_DEINITIALIZE {
-            ptr::write(size, 0);
-            return 1;
-        }
-        match ioctl::route_active(command) {
-            Some(route) => {
-                ptr::write(size, route.size);
-                0
-            }
-            None => ENOSYS,
-        }
-    }
+pub(crate) fn needs_pageable_notifier(file: &UvmFile) -> bool {
+    file.pageable_access(&environment(file))
 }
 
 /// `mm_live` (`UVM_MM_INITIALIZE` only): the Linux adapter took a user reference (`mmget_not_zero`) on the
@@ -7623,24 +7566,6 @@ pub unsafe extern "C" fn nv_rs_uvm_file_external_object(
                 0
             }
             None => -2, // ENOENT
-        }
-    }
-}
-
-/// # Safety
-/// `offset` is writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_route_status_offset(command: u32, offset: *mut usize) -> i32 {
-    unsafe {
-        if offset.is_null() {
-            return EINVAL;
-        }
-        match ioctl::route_active(command) {
-            Some(route) => {
-                ptr::write(offset, route.status);
-                0
-            }
-            None => ENOSYS,
         }
     }
 }
@@ -14831,6 +14756,28 @@ mod tests {
         };
         assert_eq!(init_st, status::OK);
         file
+    }
+
+    #[test]
+    fn pending_flush_retries_local_free_without_writing_the_latched_status_field() {
+        let _page_trees = PageTreesTestGuard::lock();
+        // SAFETY: The guard serializes the fixture file, pending flag, and managed ranges.
+        let file = unsafe { &mut *eager_vma_fixture() };
+        file.set_r615_uvm_free(true);
+        let mut block = [0x5au8; 16];
+        let before = block;
+        let pending = TLB_FLUSH_PENDING.swap(true, core::sync::atomic::Ordering::AcqRel);
+        let retry = unsafe { try_local_ioctl(file, ioctl::UVM_FREE, &mut block) };
+        TLB_FLUSH_PENDING.store(false, core::sync::atomic::Ordering::Release);
+        let unchanged = block == before;
+        let complete = unsafe { try_local_ioctl(file, ioctl::UVM_FREE, &mut block) };
+        TLB_FLUSH_PENDING.store(pending, core::sync::atomic::Ordering::Release);
+        assert_eq!(retry, None);
+        assert!(unchanged);
+        assert_eq!(complete, Some(0));
+        assert_eq!(ioctl::get32(&block, 8), status::INVALID_ADDRESS.0);
+        assert_eq!(&block[..8], &before[..8]);
+        assert_eq!(&block[12..], &before[12..]);
     }
 
     /// Maps `[base, base + pages)` eagerly and returns its backing page pointers.
