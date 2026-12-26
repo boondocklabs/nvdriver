@@ -269,6 +269,20 @@ fn irq_access32(raw: *mut c_void, offset: u64, access: Access32) -> Status {
     access.run(pci.bar0, offset)
 }
 
+/// # Safety
+/// The IRQ owner pins the lease until the handler is synchronized.
+pub(crate) unsafe fn read_bar0_irq(raw: *mut c_void, offset: u32) -> Status<u32> {
+    let mut value = 0;
+    irq_access32(raw, u64::from(offset), Access32::Read(&mut value))?;
+    Ok(value)
+}
+
+/// # Safety
+/// The IRQ owner pins the lease until the handler is synchronized.
+pub(crate) unsafe fn write_bar0_irq(raw: *mut c_void, offset: u32, value: u32) -> Status {
+    irq_access32(raw, u64::from(offset), Access32::Write(value))
+}
+
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn nv_rs_pci_read32_irq(raw: *mut c_void, offset: u64, out: *mut u32) -> i32 {
     errno(irq_access32(raw, offset, Access32::Read(out)))

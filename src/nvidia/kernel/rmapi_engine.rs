@@ -1050,22 +1050,34 @@ struct IrqTopIo(*mut c_void);
 
 impl RegisterIo for IrqTopIo {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        let mut val = 0u32;
-        if !self.0.is_null() {
-            unsafe {
-                let _ = nv_rs_pci_read32_irq(self.0, u64::from(offset), &mut val);
-            }
+        if self.0.is_null() { return Err(status::INVALID_STATE); }
+        #[cfg(nv_rs_unified)]
+        // SAFETY: IRQ quiesce joins the top half before releasing the PCI lease.
+        {
+            unsafe { crate::pci_adapter_native::bars::read_bar0_irq(self.0, offset) }
+                .map_err(|_| status::INVALID_STATE)
         }
-        Ok(val)
+        #[cfg(not(nv_rs_unified))]
+        {
+            let mut value = 0;
+            let rc = unsafe { nv_rs_pci_read32_irq(self.0, u64::from(offset), &mut value) };
+            (rc == 0).then_some(value).ok_or(status::INVALID_STATE)
+        }
     }
 
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        if !self.0.is_null() {
-            unsafe {
-                let _ = nv_rs_pci_write32_irq(self.0, u64::from(offset), value);
-            }
+        if self.0.is_null() { return Err(status::INVALID_STATE); }
+        #[cfg(nv_rs_unified)]
+        // SAFETY: the same lease covers the acknowledge and rearm stores.
+        {
+            unsafe { crate::pci_adapter_native::bars::write_bar0_irq(self.0, offset, value) }
+                .map_err(|_| status::INVALID_STATE)
         }
-        Ok(())
+        #[cfg(not(nv_rs_unified))]
+        {
+            let rc = unsafe { nv_rs_pci_write32_irq(self.0, u64::from(offset), value) };
+            (rc == 0).then_some(()).ok_or(status::INVALID_STATE)
+        }
     }
 }
 
@@ -1085,24 +1097,28 @@ unsafe extern "C" fn live_irq_mask(ctx: *mut c_void) -> i32 {
     }
 }
 
-unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
-    unsafe {
-        if ctx.is_null() {
-            return -22;
-        }
-        let irq = &*ctx.cast::<LiveIrqContext>();
-        let pci = irq.pci.load(Ordering::Acquire);
-        let active = irq.active_mask.load(Ordering::Acquire);
-        let stuck = irq.stuck_mask.load(Ordering::Acquire);
-        if pci.is_null() || active == 0 || stuck != 0 {
-            return -5;
-        }
-        let mut irq_io = IrqTopIo(pci);
-        let _ = irq_io.write32(XVE_EOI, 0);
-        let _ = irq_io.write32(PMC_INTR_EN_SET_0, active);
-        irq.armed.store(true, Ordering::SeqCst);
-        0
+impl LiveIrqContext {
+    fn rearm(&self, io: &mut impl RegisterIo) -> i32 {
+        // The active mask excludes quarantined sources (stock divergence SD-80).
+        let active = self.active_mask.load(Ordering::Acquire);
+        let armed = active != 0
+            && io.write32(XVE_EOI, 0).is_ok()
+            && io.write32(PMC_INTR_EN_SET_0, active).is_ok();
+        self.armed.store(armed, Ordering::SeqCst);
+        if armed { 0 } else { -5 }
     }
+}
+
+unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
+    // SAFETY: The adapter pins the context and PCI handle across IRQ arm.
+    let Some(irq) = (unsafe { ctx.cast::<LiveIrqContext>().as_ref() }) else {
+        return -22;
+    };
+    let pci = irq.pci.load(Ordering::Acquire);
+    if pci.is_null() {
+        return -5;
+    }
+    irq.rearm(&mut IrqTopIo(pci))
 }
 
 unsafe extern "C" fn live_irq_top(ctx: *mut c_void, _vector: u32) -> u32 {
@@ -2496,16 +2512,16 @@ impl LiveEngine {
         }
         self.disarm_pgraph_irq();
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
-        let _ = StormGuardedServicer::mask_all(self);
-        if let Some(batch) = follow_up {
+        let masked = StormGuardedServicer::mask_all(self).is_ok();
+        let drained = if let Some(batch) = follow_up {
             batch.set_gpu_id(self.gpu_id);
             let mut outcome = ServiceOutcome::default();
-            let _ = servicer.thread_service_into_with_sink(self, &mut outcome, batch);
+            servicer.thread_service_into_with_sink(self, &mut outcome, batch).is_ok()
         } else {
-            let _ = servicer.thread_service(self);
-        }
+            servicer.thread_service(self).is_ok()
+        };
         self.irq_servicer = servicer;
-        if self.irq_servicer.active_mask != 0 && self.irq_servicer.stuck_mask == 0 {
+        if servicer.active_mask != 0 && (servicer.stuck_mask == 0 || masked && drained) {
             let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
             if !raw.is_null() && r#gen != 0 {
                 let Some(irq_ctx) = self.live_irq_ctx() else {
@@ -2562,7 +2578,8 @@ impl LiveEngine {
                     unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, err as u32) };
                 }
             }
-        } else {
+        }
+        if servicer.stuck_mask != 0 {
             let pmc0 = self.rd32(u64::from(PMC_INTR_0));
             let outcome = ServiceOutcome {
                 stuck_mask: self.irq_servicer.stuck_mask,
@@ -15331,6 +15348,54 @@ mod tests {
     use super::*;
     use core::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn pfifo_quarantine_preserves_pgraph_rearm_after_quiesce() {
+        #[derive(Default)]
+        struct Registers {
+            enabled: u32,
+            eoi: bool,
+            fail: Option<u32>,
+        }
+        impl RegisterIo for Registers {
+            fn read32(&mut self, _: u32) -> Result<u32, NvStatus> {
+                unreachable!()
+            }
+            fn write32(&mut self, reg: u32, value: u32) -> Result<(), NvStatus> {
+                if self.fail == Some(reg) {
+                    return Err(status::INVALID_STATE);
+                }
+                match reg {
+                    XVE_EOI => self.eoi = value == 0,
+                    PMC_INTR_EN_SET_0 if self.eoi => self.enabled |= value,
+                    _ => panic!("unexpected interrupt write"),
+                }
+                Ok(())
+            }
+        }
+        let irq = LiveIrqContext::new();
+        let mut io = Registers::default();
+        irq.active_mask.store(PMC_BIT_PGRAPH, Ordering::Relaxed);
+        irq.stuck_mask.store(PMC_BIT_PFIFO, Ordering::Relaxed);
+        irq.armed.store(false, Ordering::SeqCst);
+        assert_eq!(irq.rearm(&mut io), 0);
+        assert_eq!(io.enabled, PMC_BIT_PGRAPH);
+        assert!(irq.armed.load(Ordering::Acquire));
+        assert_eq!(irq.stuck_mask.load(Ordering::Acquire), PMC_BIT_PFIFO);
+        for reg in [XVE_EOI, PMC_INTR_EN_SET_0] {
+            let mut failed = Registers { fail: Some(reg), ..Registers::default() };
+            irq.armed.store(true, Ordering::SeqCst);
+            assert_eq!(irq.rearm(&mut failed), -5);
+            assert!(!irq.armed.load(Ordering::Acquire));
+            assert_eq!(failed.enabled, 0);
+        }
+        irq.active_mask.store(0, Ordering::Release);
+        let mut io = Registers::default();
+        assert_eq!(irq.rearm(&mut io), -5);
+        assert!(!irq.armed.load(Ordering::Acquire));
+        assert!(!io.eoi);
+    }
 
     #[test]
     fn eviction_requires_exclusive_scrub_channel() {

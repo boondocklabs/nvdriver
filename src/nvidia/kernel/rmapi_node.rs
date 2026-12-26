@@ -302,13 +302,14 @@ fn read_ga10x_vbios_facts_from(
 ) -> Ga10xVbiosFacts {
     use nv_rs_core::rmapi::nvml_ctrl as nc;
     let mut out = Ga10xVbiosFacts::default();
+    let try_rd = |addr| Some(rd(addr));
     // Keep the GSP runtime path's unconditional PERF TEST SPEC read: its BIT 'P' table does
     // not require the `B` version token.
     out.perf_test_spec = nc::read_prom_perf_test_spec(&rd);
     let mut bios = nc::read_prom_bios_version(&rd);
     let mut pwr_limits = None;
     if bios.is_some() {
-        out.clocks = nc::read_prom_vbios_clocks(&rd);
+        out.clocks = nc::try_read_prom_vbios_clocks(try_rd);
         out.ecc_capable = nc::read_prom_vbios_ecc_capable(&rd);
         pwr_limits = nc::read_prom_vbios_pwr_limits(&rd);
     } else {
@@ -333,7 +334,7 @@ fn read_ga10x_vbios_facts_from(
                 } else {
                     acpi_clocks
                 };
-                out.clocks = acpi_clocks.or_else(|| nc::read_prom_vbios_p0_clocks(&rd));
+                out.clocks = acpi_clocks.or_else(|| nc::try_read_prom_vbios_p0_clocks(try_rd));
                 let acpi_ecc = nc::read_prom_vbios_ecc_capable(|addr| {
                     acpi_cache.read32(addr, acpi_fetch)
                 });
@@ -345,7 +346,7 @@ fn read_ga10x_vbios_facts_from(
                 out.ecc_capable = acpi_ecc.or_else(|| nc::read_prom_vbios_ecc_capable(&rd));
                 for clock in [nc::VpstateV10Clock::Boost, nc::VpstateV10Clock::Rated] {
                     out.clocks = nc::with_vpstate_v10_from_acpi_or_bar0(
-                        out.clocks, clock, &mut acpi_cache, acpi_fetch, rd,
+                        out.clocks, clock, &mut acpi_cache, acpi_fetch, try_rd,
                     );
                 }
                 let acpi_pwr = nc::read_prom_vbios_pwr_limits(|addr| {
@@ -365,12 +366,12 @@ fn read_ga10x_vbios_facts_from(
                 } else {
                     acpi_oc
                 };
-                let factory_oc = acpi_oc.or_else(|| nc::read_prom_vbios_factory_oc(&rd));
+                let factory_oc = acpi_oc.or_else(|| nc::try_read_prom_vbios_factory_oc(try_rd));
                 out.clocks = nc::with_factory_oc(out.clocks, factory_oc);
             }
         }
         if bios.is_none() {
-            out.clocks = nc::read_prom_vbios_clocks(&rd);
+            out.clocks = nc::try_read_prom_vbios_clocks(try_rd);
             out.ecc_capable = nc::read_prom_vbios_ecc_capable(&rd);
             pwr_limits = nc::read_prom_vbios_pwr_limits(&rd);
         }
@@ -4576,7 +4577,7 @@ unsafe fn finish_runtime_activation(
             refresh_live_pdi_from_fuses(f, &try_rd);
             refresh_live_fb_geometry(f, &rd);
             bios = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd);
-            f.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
+            f.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_clocks(try_rd);
             f.thermal_event_regs = nv_rs_core::rmapi::nvml_ctrl::ThermalEventRegs::read_with(try_rd);
             f.perf_test_spec = nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_test_spec(&rd);
             f.vbios_volt3x_built = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
@@ -5291,7 +5292,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             // PROM, then ACPI `_ROM`; published after the block (`publish_bios_version`).
             bios = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd);
             if bios.is_some() {
-                facts.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
+                facts.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_clocks(try_rd);
                 facts.perf_test_spec =
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_test_spec(&rd);
                 facts.vbios_ecc_capable =
@@ -5332,7 +5333,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                                 acpi_clocks
                             };
                             facts.vbios_clocks = acpi_clocks.or_else(|| {
-                                nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(&rd)
+                                nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_p0_clocks(try_rd)
                             });
                             let acpi_ecc =
                                 nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(|addr| {
@@ -5351,7 +5352,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                             use nv_rs_core::rmapi::nvml_ctrl::{VpstateV10Clock, with_vpstate_v10_from_acpi_or_bar0};
                             for clock in [VpstateV10Clock::Boost, VpstateV10Clock::Rated] {
                                 facts.vbios_clocks = with_vpstate_v10_from_acpi_or_bar0(
-                                    facts.vbios_clocks, clock, &mut acpi_cache, acpi_fetch, rd,
+                                    facts.vbios_clocks, clock, &mut acpi_cache, acpi_fetch, try_rd,
                                 );
                             }
                         let acpi_volt =
@@ -5398,7 +5399,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                             acpi_oc
                         };
                         let factory_oc = acpi_oc.or_else(|| {
-                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_factory_oc(&rd)
+                            nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_factory_oc(try_rd)
                         });
                         facts.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::with_factory_oc(
                             facts.vbios_clocks,
@@ -5443,7 +5444,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 }
                 if bios.is_none() {
                     facts.vbios_clocks =
-                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
+                        nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_clocks(try_rd);
                     facts.vbios_ecc_capable =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
                     if decoded_thermal_device.is_none() {
@@ -9410,6 +9411,13 @@ fn ga10x_facts_publishes_vbios_facts_from_prom() {
         }
     };
     let vbios = read_ga10x_vbios_facts_from(ptr::null_mut(), rd);
+    for marker in [0xbadf_0600, u32::MAX] {
+        let failed = read_ga10x_vbios_facts_from(ptr::null_mut(), |addr| {
+            if addr == 0x30_0614 { marker } else { rd(addr) }
+        });
+        assert!(failed.clocks.is_none());
+        assert_eq!(failed.ecc_capable, vbios.ecc_capable);
+    }
 
     let expected_clocks = VbiosP0Clocks {
         base_gpc_khz: 0,
