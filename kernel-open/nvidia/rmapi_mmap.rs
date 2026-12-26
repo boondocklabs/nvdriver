@@ -49,28 +49,7 @@ pub(super) unsafe fn update_flags(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-fn with_cache_mode(prot: b::pgprot_t, cache: u32) -> b::pgprot_t {
-    match cache {
-        2 => unsafe { b::pgprot_writecombine(prot) },
-        1 => b::pgprot_t {
-            pgprot: prot.pgprot
-                | unsafe { b::cachemode2protval(b::page_cache_mode__PAGE_CACHE_MODE_UC_MINUS) },
-        },
-        _ => prot,
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-fn with_cache_mode(prot: b::pgprot_t, cache: u32) -> b::pgprot_t {
-    // Match arm64 pgprot_noncached() and pgprot_writecombine().
-    let attribute = match cache {
-        1 => b::MT_DEVICE_nGnRnE,
-        2 => b::MT_NORMAL_NC,
-        _ => return prot,
-    };
-    super::arm64_page_protection::with_memory_type(prot, attribute)
-}
+use super::page_cache::with_cache_mode;
 
 pub(super) unsafe fn apply_protection(vma: *mut b::vm_area_struct, protection: u32, cache: u32) {
     unsafe {
@@ -150,13 +129,7 @@ unsafe fn map_ram(vma: *mut b::vm_area_struct, mapping: FileMapping, start: usiz
         if allocation.is_null() || !(*allocation).external.is_null() || end > (*allocation).count {
             return ERANGE;
         }
-        let cache = if !(*allocation).kernel_uc {
-            0
-        } else if (*allocation).cache == 2 {
-            2
-        } else {
-            1
-        };
+        let cache = (*allocation).page_cache() as u32;
         apply_protection(vma, mapping.protection, cache);
         update_flags(vma, 0, b::VM_DONTEXPAND | b::VM_DONTDUMP);
         if !(*allocation).coherent_cpu.is_null() {

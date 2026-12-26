@@ -139,7 +139,11 @@ pub(crate) unsafe fn get_page_reference(page: *mut bindings::page) {
 
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_uvm_dma_page_put(page: *mut c_void) {
-    let head = unsafe { compound_head(page.cast()) };
+    unsafe { put_page_reference(page.cast()) };
+}
+
+pub(crate) unsafe fn put_page_reference(page: *mut bindings::page) {
+    let head = unsafe { compound_head(page) };
     if let Some(refcount) = unsafe { folio_refcount(head) } {
         #[cfg(CONFIG_DEBUG_VM)]
         if refcount.load(Ordering::Relaxed) == 0 {

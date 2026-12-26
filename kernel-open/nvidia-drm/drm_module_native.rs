@@ -263,7 +263,7 @@ impl kernel::Module for NvDrm {
         fence::init();
         let rc = unsafe {
             nv_rs_kms_get_ops_v2(
-                (&raw mut KMS_OPS).cast(), 3, core::mem::size_of::<KmsOps>(),
+                (&raw mut KMS_OPS).cast(), 4, core::mem::size_of::<KmsOps>(),
                 core::mem::size_of::<drm_ext::nv_rs_kms_head_commit>(),
             )
         };

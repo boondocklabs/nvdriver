@@ -2203,7 +2203,8 @@ impl SysmemPageAttrs for OsPages {
     }
 }
 
-fn sysmem_make_noncached(pages: *mut c_void, count: u64, wc: bool) -> i32 {
+/// Caller exclusively owns all `count` kernel pages while changing the direct map.
+pub(crate) unsafe fn sysmem_make_noncached(pages: *mut c_void, count: u64, wc: bool) -> i32 {
     match sysmem_make_uncached(&mut OsPages { pages, count, wc }) {
         SysmemUncached::Uncached => 0,
         SysmemUncached::Cached => 1,
@@ -2216,7 +2217,7 @@ fn sysmem_make_noncached(pages: *mut c_void, count: u64, wc: bool) -> i32 {
 /// -1 the pages could not be restored and the caller leaks them.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_sysmem_make_uncached(pages: *mut c_void, count: u64) -> i32 {
-    sysmem_make_noncached(pages, count, false)
+    unsafe { sysmem_make_noncached(pages, count, false) }
 }
 
 /// Makes the kernel mapping of a new write-combined allocation write-combined (`WC`)
@@ -2224,7 +2225,7 @@ pub unsafe extern "C" fn nv_rs_sysmem_make_uncached(pages: *mut c_void, count: u
 /// -1 the pages could not be restored and the caller leaks them.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_sysmem_make_wc(pages: *mut c_void, count: u64) -> i32 {
-    sysmem_make_noncached(pages, count, true)
+    unsafe { sysmem_make_noncached(pages, count, true) }
 }
 
 /// Before an allocation's pages go back to the pool or the page allocator

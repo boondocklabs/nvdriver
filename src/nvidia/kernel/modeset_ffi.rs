@@ -1725,50 +1725,18 @@ pub unsafe extern "C" fn nv_rs_modeset_query_rm_mem(
     }
 }
 
-/// Acquires retained CPU `struct page **` backing for a page-backed RM sysmem/user-pages
-/// handle (`Backing::System` or `Backing::UserPages`) imported via `0x00003d06`.
-///
-/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock` -> `nv_rs_rmapi_alloc_lock`.
+/// Pin an RM system allocation for the lifetime of a modeset import.
+#[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
 #[unsafe(no_mangle)]
-#[inline(never)]
-pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages(
-    h_client: u32,
-    h_memory: u32,
-    out_pages: *mut *mut core::ffi::c_void,
-    out_page_count: *mut u32,
-    out_size: *mut u64,
-    out_pin_token: *mut u64,
-) -> i32 {
+pub(crate) fn nv_rs_modeset_pin_system_pages(
+    client: u32,
+    memory: u32,
+) -> Result<crate::rmapi_ioctl_native::kms_pages::KmsPages, i32> {
+    // SAFETY: Acquire both locks in the order required by the node lookup.
     unsafe {
-        if out_pages.is_null()
-            || out_page_count.is_null()
-            || out_size.is_null()
-            || out_pin_token.is_null()
-        {
-            return -22;
-        }
-        #[cfg(not(nv_rs_edu_guest))]
-        {
-            let _guard = LockGuard::acquire();
-            let _node_guard = RmapiNodeLockGuard::acquire();
-            crate::rmapi_node::acquire_modeset_rm_sysmem_pages(
-                h_client,
-                h_memory,
-                out_pages,
-                out_page_count,
-                out_size,
-                out_pin_token,
-            )
-        }
-        #[cfg(nv_rs_edu_guest)]
-        {
-            let _ = (h_client, h_memory);
-            *out_pages = ptr::null_mut();
-            *out_page_count = 0;
-            *out_size = 0;
-            *out_pin_token = 0;
-            -19
-        }
+        let _guard = LockGuard::acquire();
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        crate::rmapi_node::acquire_modeset_rm_sysmem_pages(client, memory)
     }
 }
 

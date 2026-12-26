@@ -48,6 +48,8 @@ pub(crate) use rmapi_proc_gpu::active_driver_version;
 #[cfg(CONFIG_PROC_FS)]
 mod rmapi_proc_prio;
 pub(crate) mod rmapi_system_view;
+mod page_cache;
+pub(crate) mod kms_pages;
 mod rmapi_trace;
 pub(crate) mod rmapi_userd;
 use ioctl_envelope::Request;

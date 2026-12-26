@@ -958,7 +958,7 @@ const _: () = assert!(core::mem::size_of::<Ops>() == 29 * core::mem::size_of::<u
 unsafe extern "C" fn nv_rs_kms_get_ops_v2(
     output: *mut Ops, version: u32, ops_size: usize, commit_size: usize,
 ) -> i32 {
-    if output.is_null() || version != 3 || ops_size != core::mem::size_of::<Ops>()
+    if output.is_null() || version != 4 || ops_size != core::mem::size_of::<Ops>()
         || commit_size != core::mem::size_of::<Commit>()
     {
         return EINVAL;

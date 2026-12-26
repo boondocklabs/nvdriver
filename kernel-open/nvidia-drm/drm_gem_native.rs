@@ -6,6 +6,10 @@
 #[path = "../nvidia/arm64_page_protection.rs"]
 mod arm64_page_protection;
 
+#[path = "../nvidia/page_cache.rs"]
+mod page_cache;
+use page_cache::PageCache;
+
 #[path = "../nvidia/page_ref.rs"]
 mod page_ref;
 
@@ -39,6 +43,7 @@ pub(super) struct Memory {
     rm_mem_handle: u32,
     rm_ctxdma_handle: u32,
     pages: *mut *mut b::page,
+    cpu_cache: PageCache,
     kmap_addr: AtomicPtr<c_void>,
 }
 
@@ -294,6 +299,29 @@ unsafe extern "C" fn nv_rs_gem_free_object(obj: *mut b::drm_gem_object) {
     }
 }
 
+// PRIME calls pin at attachment. Reject an inaccessible backing before
+// an importer can accept the buffer and submit work against it.
+unsafe extern "C" fn gem_pin(obj: *mut b::drm_gem_object) -> i32 {
+    unsafe {
+        let gem = obj.cast::<Gem>();
+        match (*gem).kind {
+            USERMEMORY if !(*gem).user_pages.is_null() => 0,
+            NVKMS => {
+                let Ok(_access) = DeviceAccess::enter((*obj).dev) else { return ENODEV };
+                let memory = (*gem).memory;
+                if memory.is_null() {
+                    ENODEV
+                } else if (*memory).pages.is_null() {
+                    EOPNOTSUPP
+                } else {
+                    0
+                }
+            }
+            _ => EINVAL,
+        }
+    }
+}
+
 unsafe extern "C" fn nv_rs_gem_get_sg_table(obj: *mut b::drm_gem_object) -> *mut b::sg_table {
     // DRM holds the object alive while the callback runs.
     unsafe {
@@ -486,7 +514,7 @@ pub(super) unsafe fn map_memory(memory: *mut Memory) -> Result<(*mut c_void, boo
                 (*memory).pages,
                 (*memory).page_count,
                 VM_MAP,
-                kernel_page_protection(),
+                (*memory).cpu_cache.apply(kernel_page_protection()),
             )
         };
         if mapped.is_null() {
@@ -640,7 +668,7 @@ unsafe extern "C" fn gem_mmap(obj: *mut b::drm_gem_object, vma: *mut b::vm_area_
         if (*vma).__bindgen_anon_2.vm_flags & b::VM_SHARED == 0 {
             return EINVAL;
         }
-        match (*gem).kind {
+        let cache = match (*gem).kind {
             NVKMS => {
                 let memory = (*gem).memory;
                 if memory.is_null() {
@@ -684,13 +712,14 @@ unsafe extern "C" fn gem_mmap(obj: *mut b::drm_gem_object, vma: *mut b::vm_area_
                 if (*memory).pages.is_null() {
                     return EINVAL;
                 }
+                (*memory).cpu_cache
             }
-            USERMEMORY if !(*gem).user_pages.is_null() => {}
+            USERMEMORY if !(*gem).user_pages.is_null() => PageCache::Cached,
             _ => return EINVAL,
-        }
+        };
         (*vma).vm_ops = &raw const GEM_VM_OPS.0;
         let flags = update_vma_flags(vma, b::VM_PFNMAP, b::VM_DONTEXPAND | b::VM_DONTDUMP);
-        (*vma).vm_page_prot = b::vm_get_page_prot(flags);
+        (*vma).vm_page_prot = cache.apply(b::vm_get_page_prot(flags));
         0
     }
 }
@@ -706,6 +735,7 @@ static GEM_OBJECT_FUNCS: ObjectFuncs = ObjectFuncs(b::drm_gem_object_funcs {
     open: Some(fence_handle_open),
     close: Some(fence_handle_close),
     export: Some(b::drm_gem_prime_export),
+    pin: Some(gem_pin),
     get_sg_table: Some(nv_rs_gem_get_sg_table),
     vmap: Some(gem_vmap),
     vunmap: Some(gem_vunmap),

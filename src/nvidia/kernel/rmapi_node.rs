@@ -685,15 +685,6 @@ unsafe extern "C" {
     #[cfg(all(not(nv_rs_edu_guest), not(nv_rs_unified)))]
     #[link_name = "nv_rs_rmapi_dyn_bar1_is_live"]
     fn standalone_dyn_bar1_is_live(gpu_id: u32) -> bool;
-    #[cfg(all(not(nv_rs_edu_guest), not(nv_rs_unified)))]
-    #[link_name = "nv_rs_rmapi_os_acquire_kms_pages"]
-    fn standalone_acquire_kms_pages(
-        token: u64,
-        expected_bytes: u64,
-        out_pages: *mut *mut core::ffi::c_void,
-        out_page_count: *mut u32,
-        out_pin_token: *mut u64,
-    ) -> i32;
 
 }
 
@@ -9727,86 +9718,24 @@ pub(crate) unsafe fn query_modeset_rm_mem(
     }
 }
 
-/// Acquires retained CPU `struct page **` backing for a page-backed RM sysmem or user-pages
-/// handle (`Backing::System` or `Backing::UserPages`) owned by `h_client` so `kms_import_memory_fd`
-/// can expose coherent CPU `mmap` access on imported fallback buffers.
-///
-/// # Safety
-/// Caller holds `nv_rs_rmapi_lock` (acquired in strict `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock` order).
-#[cfg(not(nv_rs_edu_guest))]
-#[inline(never)]
+/// Caller holds the RM API lock followed by the node lock.
+#[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
 pub(crate) unsafe fn acquire_modeset_rm_sysmem_pages(
-    h_client: u32,
-    h_memory: u32,
-    out_pages: *mut *mut core::ffi::c_void,
-    out_page_count: *mut u32,
-    out_size: *mut u64,
-    out_pin_token: *mut u64,
-) -> i32 {
-    unsafe {
-        if out_pages.is_null()
-            || out_page_count.is_null()
-            || out_size.is_null()
-            || out_pin_token.is_null()
-        {
-            return -22; // -EINVAL
-        }
-        *out_pages = ptr::null_mut();
-        *out_page_count = 0;
-        *out_size = 0;
-        *out_pin_token = 0;
-        if h_client == 0 || h_memory == 0 {
-            return -22; // -EINVAL
-        }
-        let Some(node) = live_rmapi_node_mut() else {
-            return -19; // -ENODEV
-        };
-        let Some(obj) = node.classes.memory.find(h_client, h_memory) else {
-            return -2; // -ENOENT
-        };
-        let bytes = obj.size;
-        if bytes == 0 || (bytes & 0xfff) != 0 {
-            return -22; // -EINVAL
-        }
-        let token = match obj.backing {
-            nv_rs_core::rmapi::memory::Backing::System { pages, .. } => pages,
-            nv_rs_core::rmapi::memory::Backing::UserPages {
-                pages, writable, ..
-            } => {
-                if !writable {
-                    return -95; // -EOPNOTSUPP
-                }
-                pages
-            }
-            _ => return -19, // -ENODEV
-        };
-        #[cfg(not(nv_rs_unified))]
-        let rc = standalone_acquire_kms_pages(
-            token,
-            bytes,
-            out_pages,
-            out_page_count,
-            out_pin_token,
-        );
-        #[cfg(not(nv_rs_unified))]
-        {
-            if rc == 0 {
-                *out_size = bytes;
-            }
-            rc
-        }
-        #[cfg(nv_rs_unified)]
-        match crate::rmapi_ioctl_native::rmapi_system_view::acquire_kms_pages(token, bytes) {
-            Ok(acquired) => {
-                out_pages.write(acquired.pages.cast());
-                out_page_count.write(acquired.count);
-                out_pin_token.write(acquired.token);
-                out_size.write(bytes);
-                0
-            }
-            Err(error) => error,
-        }
+    client: u32,
+    memory: u32,
+) -> Result<crate::rmapi_ioctl_native::kms_pages::KmsPages, i32> {
+    use nv_rs_core::rmapi::memory::Backing;
+    if client == 0 || memory == 0 {
+        return Err(-22);
     }
+    let node = unsafe { live_rmapi_node_mut() }.ok_or(-19)?;
+    let obj = node.classes.memory.find(client, memory).ok_or(-2)?;
+    let token = match obj.backing {
+        Backing::System { pages, .. } | Backing::UserPages { pages, writable: true, .. } => pages,
+        Backing::UserPages { .. } => return Err(-95),
+        _ => return Err(-19),
+    };
+    crate::rmapi_ioctl_native::rmapi_system_view::acquire_kms_pages(token, obj.size)
 }
 
 /// Reads slot `index` of a `0x00da` `NV_SEMAPHORE_SURFACE` handle owned by modeset client

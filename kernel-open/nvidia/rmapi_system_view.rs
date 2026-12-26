@@ -179,7 +179,7 @@ unsafe fn protection(allocation: *mut Allocation) -> b::pgprot_t {
         | (1 << b::_PAGE_BIT_GLOBAL);
     unsafe {
         let uncached = (*allocation).kernel_uc;
-        let combine = uncached && (*allocation).user_pinned && (*allocation).cache == 2;
+        let combine = (*allocation).page_cache() == PageCache::WriteCombined;
         let cache_bits = if uncached && !combine {
             b::cachemode2protval(b::page_cache_mode__PAGE_CACHE_MODE_UC)
         } else {
@@ -298,11 +298,16 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_mem_unpin_atomic(token: u64) {
     }
 }
 
-#[cfg(nv_rs_unified)]
-pub(crate) struct KmsPages {
-    pub(crate) pages: *mut *mut b::page,
-    pub(crate) count: u32,
-    pub(crate) token: u64,
+use super::{kms_pages::KmsPages, page_cache::PageCache};
+
+impl Allocation {
+    pub(super) fn page_cache(&self) -> PageCache {
+        if self.kernel_uc {
+            PageCache::for_allocation(self.cache, true)
+        } else {
+            PageCache::Cached
+        }
+    }
 }
 
 #[cfg(nv_rs_unified)]
@@ -315,7 +320,7 @@ pub(crate) fn acquire_kms_pages(token: u64, bytes: u64) -> Result<KmsPages, i32>
     let allocation = lock.find(token).map_err(|_| -(b::ENOENT as i32))?;
     unsafe {
         if !(*allocation).external.is_null() || !(*allocation).coherent_cpu.is_null()
-            || (*allocation).kernel_uc || !(*allocation).writable
+            || !(*allocation).writable
         {
             return Err(-(b::EOPNOTSUPP as i32));
         }
@@ -347,13 +352,21 @@ pub(crate) fn acquire_kms_pages(token: u64, bytes: u64) -> Result<KmsPages, i32>
             crate::uvm_page_native::get_page_reference(page);
             pages.add(i).write(page);
         }
-        Ok(KmsPages { pages, count, token })
+        Ok(KmsPages { pages, count, token, cache: (*allocation).page_cache() })
     }
 }
 
 #[cfg(nv_rs_unified)]
 #[no_mangle]
-pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_release_kms_pages(token: u64) {
+pub(crate) unsafe fn nv_rs_modeset_unpin_system_pages(pin: &KmsPages) {
+    // Drop the duplicate page references before releasing their retained owner.
+    unsafe {
+        for index in 0..pin.count as usize {
+            crate::uvm_page_native::put_page_reference(pin.pages.add(index).read());
+        }
+        b::kvfree(pin.pages.cast());
+    }
+    let token = pin.token;
     let mut charge = 0;
     let (allocation, destroy) = {
         let _lock = AllocLock::lock();

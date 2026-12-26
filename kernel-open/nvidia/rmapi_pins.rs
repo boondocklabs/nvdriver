@@ -146,7 +146,7 @@ impl Scan {
     unsafe fn collect(&mut self, owner: *mut Allocation, overlap: u64) {
         unsafe {
             if (*owner).kernel_uc {
-                if (*owner).cache == 2 {
+                if (*owner).page_cache() == super::page_cache::PageCache::WriteCombined {
                     self.write_combined = self.write_combined.wrapping_add(overlap);
                 } else {
                     self.uncached = self.uncached.wrapping_add(overlap);

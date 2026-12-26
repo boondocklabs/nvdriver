@@ -2,6 +2,21 @@
 
 //! NVKMS framebuffer memory, RM handles, and DMA-backed page lifetime.
 
+#[path = "../../kernel-open/nvidia/kms_pages.rs"]
+mod kms_pages;
+#[path = "../../kernel-open/nvidia/page_cache.rs"]
+mod page_cache;
+#[cfg(target_arch = "aarch64")]
+#[path = "../../kernel-open/nvidia/arm64_page_protection.rs"]
+mod arm64_page_protection;
+use kms_pages::KmsPages;
+use page_cache::PageCache;
+
+unsafe extern "Rust" {
+    fn nv_rs_modeset_pin_system_pages(client: u32, memory: u32) -> Result<KmsPages, i32>;
+    fn nv_rs_modeset_unpin_system_pages(pin: &KmsPages);
+}
+
 use super::session::{kms_display_bind_ctxdma, Display};
 use core::{
     ffi::c_void,
@@ -101,6 +116,7 @@ pub(super) struct Memory {
     rm_mem_handle: u32,
     pub(super) rm_ctxdma_handle: u32,
     pages: *mut *mut bindings::page,
+    cpu_cache: PageCache,
     // DRM caches its vmap here; the final release owns the mapping.
     kmap_addr: AtomicPtr<c_void>,
     refcount: AtomicU32,
@@ -123,6 +139,7 @@ impl Memory {
             rm_mem_handle: 0,
             rm_ctxdma_handle: 0,
             pages: ptr::null_mut(),
+            cpu_cache: PageCache::Cached,
             kmap_addr: AtomicPtr::new(ptr::null_mut()),
             refcount: AtomicU32::new(1),
         })
@@ -167,9 +184,9 @@ const _: () = {
 };
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert!(size_of::<Memory>() == 80);
+    assert!(size_of::<Memory>() == 88);
     assert!(core::mem::offset_of!(Memory, pages) == 56);
-    assert!(core::mem::offset_of!(Memory, kmap_addr) == 64);
+    assert!(core::mem::offset_of!(Memory, kmap_addr) == 72);
 };
 
 struct Pages(KVVec<*mut bindings::page>);
@@ -204,10 +221,24 @@ impl Drop for Pages {
     }
 }
 
+enum Backing {
+    Local(Pages),
+    Imported(ImportedPages),
+}
+
+struct ImportedPages(KmsPages);
+
+impl Drop for ImportedPages {
+    fn drop(&mut self) {
+        // SAFETY: Release the unique pin through RM after the last GEM mapping is gone.
+        unsafe { nv_rs_modeset_unpin_system_pages(&self.0) };
+    }
+}
+
 pub(super) struct Entry {
     next: *mut Entry,
     memory: Memory,
-    _pages: Option<Pages>,
+    _pages: Option<Backing>,
     token: u64,
 }
 
@@ -217,7 +248,7 @@ impl Entry {
             Self {
                 next: ptr::null_mut(),
                 memory,
-                _pages: pages,
+                _pages: pages.map(Backing::Local),
                 token: 0,
             },
             GFP_KERNEL,
@@ -603,7 +634,7 @@ pub(super) fn allocate(
     entry.memory.pages = pages.0.as_mut_ptr();
     entry.memory.handle_id = unsafe { kms_next_handle() };
     entry.memory.no_scanout = u8::from(flags & NO_SCANOUT != 0);
-    entry._pages = Some(pages);
+    entry._pages = Some(Backing::Local(pages));
     publish(entry)
 }
 
@@ -636,7 +667,8 @@ pub(super) fn import_fd(
         return ptr::null_mut();
     };
     let mut info = Vram::default();
-    if unsafe { nv_rs_modeset_query_rm_mem(display.h_client, handle, &mut info) } == 0 {
+    let query = unsafe { nv_rs_modeset_query_rm_mem(display.h_client, handle, &mut info) };
+    if query == 0 {
         let Some(mut imported) =
             Memory::new(id, info.size, u8::from(info.kind != 0), 0).filter(|_| info.size >= size)
         else {
@@ -654,6 +686,30 @@ pub(super) fn import_fd(
         {
             entry.destroy(display);
             return ptr::null_mut();
+        }
+    } else if query == -(bindings::ENODEV as i32) {
+        entry.memory.is_vidmem = 0;
+        match unsafe { nv_rs_modeset_pin_system_pages(display.h_client, handle) } {
+            Ok(pin) => {
+                let owned = ImportedPages(pin);
+                let pin = &owned.0;
+                let bytes = u64::from(pin.count) * PAGE;
+                if bytes < size {
+                    entry.destroy(display);
+                    return ptr::null_mut();
+                }
+                entry.memory.size = bytes;
+                entry.memory.page_count = pin.count;
+                entry.memory.pages = pin.pages;
+                entry.memory.cpu_cache = pin.cache;
+                entry._pages = Some(Backing::Imported(owned));
+            }
+            Err(rc) if rc == -(bindings::ENOMEM as i32) || rc == -(bindings::EBUSY as i32) => {
+                entry.destroy(display);
+                return ptr::null_mut();
+            }
+            // The handle remains available for RM operations without CPU pages.
+            Err(_) => {}
         }
     }
     publish(entry)
