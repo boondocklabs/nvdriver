@@ -2,7 +2,7 @@
 
 //! Remaining standalone NVKMS control validation and device commands.
 
-use super::{check, owner_lock, queries, File, Request, Status, EINVAL, EOPNOTSUPP};
+use super::{check, queries, File, Request, Status, EINVAL, EOPNOTSUPP};
 
 unsafe extern "C" {
     fn nv_rs_nvkms_validate_set_framelock_attribute(
@@ -51,50 +51,7 @@ unsafe extern "C" {
         device_handle: u32,
         disp_handle: u32,
     ) -> i32;
-    fn nv_rs_nvkms_validate_enable_vblank_sync_object(
-        address: u64,
-        size: u32,
-        device_handle: u32,
-        disp_handle: u32,
-        head: u32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_disable_vblank_sync_object(
-        address: u64,
-        size: u32,
-        device_handle: u32,
-        disp_handle: u32,
-        head: u32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_set_fliplock_group(
-        address: u64,
-        size: u32,
-        device_handle: u32,
-        disp_handle: u32,
-        head: u32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_enable_vblank_sem_control(
-        address: u64,
-        size: u32,
-        device_handle: u32,
-        disp_handle: u32,
-        head: u32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_disable_vblank_sem_control(
-        address: u64,
-        size: u32,
-        device_handle: u32,
-        disp_handle: u32,
-        head: u32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_accel_vblank_sem_controls(
-        address: u64,
-        size: u32,
-        device_handle: u32,
-        disp_handle: u32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_580_cmd_63(address: u64, size: u32, device_handle: u32) -> i32;
-    fn nv_rs_nvkms_validate_580_cmd_64(address: u64, size: u32, device_handle: u32) -> i32;
-    fn nv_rs_nvkms_cmd64_mark(gpu: u32, index: u32) -> i32;
+
 }
 
 fn require_device(file: &File, device: u32) -> Status {
@@ -107,20 +64,6 @@ fn require_display(file: &File, handle: u32, display: u32) -> Status {
 
 fn require_head(file: &File, handle: u32, display: u32, head: u32) -> Status {
     file.with_state(|state| queries::display_head(state, handle, display, head).map(|_| ()))
-}
-
-fn mark_device_slot(file: &File, request: &Request) -> Status {
-    request.exact(12)?;
-    let [handle, index] = request.read::<[u32; 2]>()?;
-    check(unsafe { nv_rs_nvkms_validate_580_cmd_64(request.address, request.size, handle) })?;
-    {
-        let _owner = owner_lock();
-        file.with_state(|state| {
-            let device = state.device(handle).ok_or(EINVAL)?;
-            check(unsafe { nv_rs_nvkms_cmd64_mark(device.gpu, index) })
-        })?;
-    }
-    request.write(8, &0_u32)
 }
 
 fn read_words<const N: usize>(request: &Request) -> Status<[u32; N]> {
@@ -189,49 +132,25 @@ pub(super) fn ioctl(file: &File, request: &Request) -> Status {
             nv_rs_nvkms_validate_get_mux_state(device_handle, disp_handle),
             require_display(file, device_handle, disp_handle)
         ),
-        56 => validate!(
-            12,
-            [device_handle, disp_handle, head],
-            nv_rs_nvkms_validate_enable_vblank_sync_object(device_handle, disp_handle, head),
-            require_head(file, device_handle, disp_handle, head)
-        ),
-        57 => validate!(
-            20,
-            [device_handle, disp_handle, head, _sync],
-            nv_rs_nvkms_validate_disable_vblank_sync_object(device_handle, disp_handle, head),
-            require_head(file, device_handle, disp_handle, head)
-        ),
-        59 => validate!(
-            20,
-            [device_handle, disp_handle, head, _group],
-            nv_rs_nvkms_validate_set_fliplock_group(device_handle, disp_handle, head),
-            require_head(file, device_handle, disp_handle, head)
-        ),
-        60 => validate!(
-            328,
-            [device_handle, disp_handle, head],
-            nv_rs_nvkms_validate_enable_vblank_sem_control(device_handle, disp_handle, head),
-            require_display(file, device_handle, disp_handle)
-        ),
-        61 => validate!(
-            32,
-            [device_handle, disp_handle, head, _sem],
-            nv_rs_nvkms_validate_disable_vblank_sem_control(device_handle, disp_handle, head),
-            require_display(file, device_handle, disp_handle)
-        ),
-        62 => validate!(
-            16,
-            [device_handle, disp_handle, _count],
-            nv_rs_nvkms_validate_accel_vblank_sem_controls(device_handle, disp_handle),
-            require_display(file, device_handle, disp_handle)
-        ),
-        63 => validate!(
-            16,
-            [device_handle, _first, _second],
-            nv_rs_nvkms_validate_580_cmd_63(device_handle),
-            require_device(file, device_handle)
-        ),
-        64 => return mark_device_slot(file, request),
+        56 | 64 => {
+            request.exact(12)?;
+            let [device, _arg] = read_words(request)?;
+            require_device(file, device)?;
+            // NVDisplay has no VRR semaphore surface to export. Signalling
+            // that absent surface succeeds without touching the reply.
+            return if request.command == 56 { Err(EINVAL) } else { Ok(()) };
+        }
+        57 | 58 => {
+            request.exact(20)?;
+            let [device, display, head] = read_words(request)?;
+            require_head(file, device, display, head)
+        }
+        60..=63 => {
+            let bytes = match request.command { 60 => 328, 61 => 32, _ => 16 };
+            request.exact(bytes)?;
+            let [device, display] = read_words(request)?;
+            require_display(file, device, display)
+        }
         _ => Err(EINVAL),
     }?;
     // No backend is registered for the control operations above.

@@ -21,7 +21,7 @@ const HEADER_SIZE: usize = 12;
 pub(super) const EDID_CAPACITY: usize = 2048;
 const EDID_OVERRIDE: usize = 22;
 const DYNAMIC_REPLY: usize = 0x818;
-const DYNAMIC_SIZE: usize = 0x8910;
+const MAX_DYNAMIC_SIZE: usize = 0x8918;
 type Validator = unsafe extern "C" fn(u64, u32, u32, u32, u32) -> i32;
 
 unsafe extern "C" {
@@ -40,13 +40,6 @@ unsafe extern "C" {
         connector: u32,
     ) -> i32;
     fn nv_rs_nvkms_validate_query_dpy_static_data(
-        address: u64,
-        size: u32,
-        device: u32,
-        display: u32,
-        dpy: u32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_query_dpy_dynamic_data(
         address: u64,
         size: u32,
         device: u32,
@@ -237,8 +230,9 @@ impl Drop for EdidDevice {
     }
 }
 
-fn dpy_dynamic(file: &File, request: &Request) -> Status {
-    request.exact((DYNAMIC_REPLY + DYNAMIC_SIZE) as u32)?;
+fn dpy_dynamic(file: &File, request: &Request, abi: super::wire::Abi) -> Status {
+    let (size, length, buffer) = abi.dynamic_layout();
+    request.exact((DYNAMIC_REPLY + size) as u32)?;
     let header = request.read::<[u8; EDID_OVERRIDE]>()?;
     let word = |offset: usize| {
         u32::from_ne_bytes([
@@ -249,11 +243,9 @@ fn dpy_dynamic(file: &File, request: &Request) -> Status {
         ])
     };
     let selector = [word(0), word(4), word(8)];
-    validate(
-        request,
-        nv_rs_nvkms_validate_query_dpy_dynamic_data,
-        selector,
-    )?;
+    if selector.contains(&0) || request.address.checked_add(u64::from(request.size)).is_none() {
+        return Err(EINVAL);
+    }
     let force_connect = header[12] != 0;
     let force_disconnect = header[13] != 0;
     let override_edid = header[14] != 0;
@@ -275,7 +267,7 @@ fn dpy_dynamic(file: &File, request: &Request) -> Status {
     })?;
 
     let mut edid = KBox::<[u8; EDID_CAPACITY]>::zeroed(GFP_KERNEL).map_err(|_| ENOMEM)?;
-    let mut reply = KVBox::<[u8; DYNAMIC_SIZE]>::zeroed(GFP_KERNEL).map_err(|_| ENOMEM)?;
+    let mut reply = KVBox::<[u8; MAX_DYNAMIC_SIZE]>::zeroed(GFP_KERNEL).map_err(|_| ENOMEM)?;
     let mut len = 0;
     if connected && !ignore_edid && override_edid {
         let address = UserPtr::from_addr(request.address as usize).wrapping_byte_add(EDID_OVERRIDE);
@@ -287,7 +279,6 @@ fn dpy_dynamic(file: &File, request: &Request) -> Status {
     } else if let Some(device) = device {
         len = device.read(selector[2], &mut edid[..]);
     }
-    // 580 NvKmsQueryDpyDynamicDataReply, with an optional EDID at +0xd1.
     let mut name_len = 0;
     let mut monitor_name = [0u8; 14];
     if (128..=EDID_CAPACITY as u32).contains(&len)
@@ -297,9 +288,9 @@ fn dpy_dynamic(file: &File, request: &Request) -> Status {
             unsafe { nv_rs_nvkms_edid_name(edid.as_ptr(), len, monitor_name.as_mut_ptr(), 14) };
         reply[0x86] = edid[22];
         reply[0x87] = edid[21];
-        reply[0xce..0xd0].copy_from_slice(&(len as u16).to_ne_bytes());
-        reply[0xd0] = 1;
-        reply[0xd1..0xd1 + len as usize].copy_from_slice(&edid[..len as usize]);
+        reply[length..length + 2].copy_from_slice(&(len as u16).to_ne_bytes());
+        reply[length + 2] = 1;
+        reply[buffer..buffer + len as usize].copy_from_slice(&edid[..len as usize]);
     }
     let class = match kind {
         DP | EDP => b"DP".as_slice(),
@@ -345,17 +336,17 @@ fn dpy_dynamic(file: &File, request: &Request) -> Status {
         reply[0x86..0x88].fill(0);
     }
     request
-        .writer(DYNAMIC_REPLY, DYNAMIC_SIZE)
-        .write_slice(&reply[..])
+        .writer(DYNAMIC_REPLY, size)
+        .write_slice(&reply[..size])
         .map_err(|error| error.to_errno())
 }
 
-pub(super) fn ioctl(file: &File, request: &Request) -> Status {
+pub(super) fn ioctl(file: &File, request: &Request, abi: super::wire::Abi) -> Status {
     match request.command {
         3 => connector_static(file, request),
         4 => connector_dynamic(file, request),
         5 => dpy_static(file, request),
-        6 => dpy_dynamic(file, request),
+        6 => dpy_dynamic(file, request, abi),
         _ => Err(EINVAL),
     }
 }

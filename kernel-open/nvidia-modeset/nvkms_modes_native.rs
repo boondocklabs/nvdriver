@@ -21,13 +21,6 @@ use timing::{
 
 unsafe extern "C" {
     fn nv_rs_nvkms_validate_set_mode(address: u64, size: u32, device: u32, displays: u32) -> i32;
-    fn nv_rs_nvkms_validate_mode_index(
-        address: u64,
-        size: u32,
-        device: u32,
-        display: u32,
-        dpy: u32,
-    ) -> i32;
     fn nv_rs_nvkms_validate_mode(
         address: u64,
         size: u32,
@@ -247,14 +240,19 @@ impl Write for CText<'_> {
     }
 }
 
-fn index(file: &File, request: &Request) -> Status {
+fn index(file: &File, request: &Request, abi: super::wire::Abi) -> Status {
     const REPLY_SIZE: usize = 512;
-    request.exact((size_of::<IndexRequest>() + REPLY_SIZE) as u32)?;
+    let req_len = abi.mode_request();
+    request.exact((req_len + REPLY_SIZE) as u32)?;
+    if request.address.checked_add(u64::from(request.size)).is_none() {
+        return Err(EINVAL);
+    }
+    // Both requests begin with the same selectors and validation prefix.
+    // The index is 20 bytes before the reply in both releases.
     let data = request.read::<IndexRequest>()?;
     let [device, display, dpy] = data.ids;
-    check(unsafe {
-        nv_rs_nvkms_validate_mode_index(request.address, request.size, device, display, dpy)
-    })?;
+    if device == 0 || display == 0 || dpy == 0 { return Err(EINVAL); }
+    let mode_index = if abi == super::wire::Abi::R620 { data._tail[3] } else { data.index };
     let pin = file.with_state(|state| {
         let display = queries::display_slot(state, device, display)?;
         Ok::<_, i32>(unsafe { queries::EdidDevice::retain(display) })
@@ -264,7 +262,7 @@ fn index(file: &File, request: &Request) -> Status {
     let mut reply = KBox::<[u8; REPLY_SIZE]>::zeroed(GFP_KERNEL).map_err(|_| ENOMEM)?;
     let len = pin.map_or(0, |device| device.read(dpy, &mut edid[..]));
     let mut mode = NvkmsModeTiming::default();
-    if unsafe { nv_rs_nvkms_mode_from_edid(edid.as_ptr(), len, data.index, &mut mode) } != 0 {
+    if unsafe { nv_rs_nvkms_mode_from_edid(edid.as_ptr(), len, mode_index, &mut mode) } != 0 {
         reply[0] = 1; // End of the list.
     } else {
         reply[236] = u8::from(mode.preferred != 0);
@@ -288,7 +286,7 @@ fn index(file: &File, request: &Request) -> Status {
             );
         }
     }
-    request.write(size_of::<IndexRequest>(), &*reply)
+    request.write(req_len, &*reply)
 }
 
 fn explicit(file: &File, request: &Request) -> Status {
@@ -316,9 +314,9 @@ fn set_mode(file: &File, request: &Request) -> Status {
     Err(EOPNOTSUPP)
 }
 
-pub(super) fn ioctl(file: &File, request: &Request) -> Status {
+pub(super) fn ioctl(file: &File, request: &Request, abi: super::wire::Abi) -> Status {
     match request.command {
-        7 => index(file, request),
+        7 => index(file, request, abi),
         8 => explicit(file, request),
         9 => set_mode(file, request),
         _ => Err(EINVAL),

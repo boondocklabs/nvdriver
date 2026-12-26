@@ -117,7 +117,11 @@ struct Device {
     heads: u32,
 }
 
+#[path = "nvkms_wire.rs"]
+mod wire;
+
 struct State {
+    abi: wire::FileAbi,
     next_device: u32,
     devices: [Device; 16],
 }
@@ -298,6 +302,7 @@ fn allocate_device(file: &File, request: &Request) -> Status {
         return Err(EINVAL);
     }
     let data = request.read::<[u32; 10]>()?;
+    let abi = wire::Abi::from_version(data[0]);
     let gpu = data[8];
     check(unsafe {
         nv_rs_nvkms_validate_alloc_device(request.address, request.size, gpu, data[9])
@@ -311,6 +316,7 @@ fn allocate_device(file: &File, request: &Request) -> Status {
             .iter_mut()
             .find(|dev| dev.handle == 0)
             .ok_or(ENOSPC)?;
+        state.abi.begin(abi)?;
         let handle = next_handle(&mut state.next_device);
         *slot = Device {
             handle,
@@ -328,12 +334,7 @@ fn allocate_device(file: &File, request: &Request) -> Status {
     };
     drop(files);
     // Emit the fixed header followed by zeros through the entire caller-supplied reply.
-    let mut header = [0u32; 13];
-    header[1] = handle;
-    header[2] = 1;
-    header[3] = heads;
-    header[4] = u32::from(heads != 0);
-    header[5] = header[4];
+    let header = abi.device_header(handle, heads);
     let reply_size = size.wrapping_sub(DEVICE_REPLY);
     let mut writer = request.writer(DEVICE_REPLY, reply_size);
     let result = (|| {
@@ -349,8 +350,10 @@ fn allocate_device(file: &File, request: &Request) -> Status {
     })();
     if let Err(error) = result {
         let _ = file.release_device(handle);
+        file.with_state(|state| state.abi.finish(false));
         return Err(error.to_errno());
     }
+    file.with_state(|state| state.abi.finish(true));
     Ok(())
 }
 
@@ -387,15 +390,15 @@ fn require_owner(state: &State, file: &File, device: u32) -> Status {
     Ok(())
 }
 
-fn ioctl_request(file: &File, request: &Request) -> Status {
+fn ioctl_request(file: &File, request: &Request, abi: wire::Abi) -> Status {
     let address = request.address;
     let size = request.size;
     match request.command {
         0 => allocate_device(file, request),
         1 => free_device(file, request),
         2 => events::query_display(file, request),
-        3..=6 => queries::ioctl(file, request),
-        7..=9 => modes::ioctl(file, request),
+        3..=6 => queries::ioctl(file, request, abi),
+        7..=9 => modes::ioctl(file, request, abi),
         10..=16 | 43 => display_controls::ioctl(file, request),
         17 => surface::register(file, request),
         18 => surface::unregister(file, request),
@@ -428,7 +431,7 @@ fn ioctl_request(file: &File, request: &Request) -> Status {
         41 => permissions::acquire(file, request),
         42 => permissions::revoke(file, request),
         44..=53 => groups::ioctl(file, request),
-        58 => events::notify(file, request),
+        59 => events::notify(file, request),
         65 => {
             request.exact(8)?;
             let device = request.read::<u32>()?;
@@ -527,13 +530,15 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: u32, arg: c_ulong
     if command != IOCTL {
         return ENOTTY as c_long;
     }
-    let result = read_user::<Request>(arg as usize, size_of::<Request>()).and_then(|request| {
+    let result = read_user::<Request>(arg as usize, size_of::<Request>()).and_then(|mut request| {
+        let abi = file.with_state(|state| state.abi.current());
+        request.command = abi.translate(request.command)?;
         // An event file may be pinned by other files' waiters. Keeping it
         // event-only prevents cycles between files that each own a waiter.
         if event_fd && !matches!(request.command, 32..=34) {
             return Err(EINVAL);
         }
-        ioctl_request(file, &request)
+        ioctl_request(file, &request, abi)
     });
     result.err().unwrap_or(0) as c_long
 }
