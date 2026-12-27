@@ -117,7 +117,7 @@ pub(crate) struct SleepBuffer {
 
 impl SleepBuffer {
     /// # Safety
-    /// The caller holds a live PCI lease and the RM node lock.
+    /// The caller holds a live PCI lease until the buffer acquires its own reference.
     pub(crate) unsafe fn new(pci: *mut c_void, bytes: u64) -> Result<Self, i32> {
         let total = usize::try_from(bytes)
             .ok()

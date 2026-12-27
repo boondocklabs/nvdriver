@@ -35,19 +35,27 @@ unsafe extern "C" {
     fn nv_rs_bringup_level() -> u32;
     fn nv_rs_bringup_bar1() -> bool;
     fn nv_rs_runtime_engines() -> bool;
+    #[cfg(not(test))]
     fn nv_rs_gp100_cold_post() -> bool;
+    #[cfg(not(test))]
     fn nv_rs_pascal_cold_post_unverified() -> bool;
     #[cfg(not(nv_rs_unified))]
     safe fn nv_rs_nvlink_enabled() -> bool;
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
+    #[cfg(not(test))]
     fn nv_rs_open_trace_enabled() -> i32;
     fn nv_rs_os_busy_us(microseconds: u32);
+    #[cfg(not(test))]
     fn nv_rs_vram_limit_mb() -> u32;
+    #[cfg(not(test))]
     fn nv_rs_vram_limit_mb_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_force_pcie_gen() -> u32;
     fn nv_rs_force_pcie_gen_map_copy(out: *mut u8, cap: usize) -> usize;
+    #[cfg(not(test))]
     fn nv_rs_p100_hbm_ndiv() -> u32;
+    #[cfg(not(test))]
     fn nv_rs_p100_hbm_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
+    #[cfg(not(test))]
     fn nv_rs_hbm_clock_arch_log(
         arch_id: u32,
         from_khz: u32,
@@ -56,8 +64,11 @@ unsafe extern "C" {
         to_ndiv: u32,
         lock_us: u32,
     );
+    #[cfg(not(test))]
     fn nv_rs_gddr5x_timing_profile() -> u32;
+    #[cfg(not(test))]
     fn nv_rs_gddr5x_timing_map_copy(out: *mut u8, cap: usize) -> usize;
+    #[cfg(not(test))]
     fn nv_rs_gddr5x_timing_log(profile: u32, from_t0: u32, to_t0: u32, from_t1: u32, to_t1: u32);
     fn nv_rs_pci_bdf(
         pci: *mut core::ffi::c_void,
@@ -91,6 +102,8 @@ unsafe extern "C" {
     #[cfg(test)]
     fn fixture_mmio_set(offset: u64, value: u32);
     #[cfg(test)]
+    fn fixture_mmio_get(offset: u64) -> u32;
+    #[cfg(test)]
     fn fixture_mmio_fail_read_nth(offset: u64, nth: u32);
     #[cfg(test)]
     fn fixture_mmio_after_reads(offset: u64, reads: u32, value: u32);
@@ -113,6 +126,57 @@ unsafe extern "C" {
     #[cfg(nv_rs_edu_guest)]
     fn vm_verify_open_irq(pci: *mut core::ffi::c_void, mode: u32) -> i32;
 }
+
+/// Host tests have neither kernel module options nor a parked runtime.
+/// The call to RM activation must fail before any engine is published.
+#[cfg(test)]
+pub(crate) mod host_boot {
+    use core::ffi::c_void;
+
+    pub(super) unsafe fn nv_rs_firmware_probe(_: *mut c_void, _: *const u8) -> i32 { -2 }
+    pub(super) unsafe fn nv_rs_gp100_runtime_fallback_log(
+        _: *mut c_void, _: u32, _: u32, _: u32, _: u32, _: *const u8,
+    ) {}
+    pub(super) unsafe fn nv_rs_gp100_cold_post() -> bool { false }
+    pub(super) unsafe fn nv_rs_pascal_cold_post_unverified() -> bool { false }
+    pub(super) unsafe fn nv_rs_open_trace_enabled() -> i32 { 0 }
+    pub(super) unsafe fn nv_rs_vram_limit_mb() -> u32 { 0 }
+    pub(super) unsafe fn nv_rs_vram_limit_mb_map_copy(_: *mut u8, _: usize) -> usize { 0 }
+    pub(super) unsafe fn nv_rs_p100_hbm_ndiv() -> u32 { 0 }
+    pub(super) unsafe fn nv_rs_p100_hbm_ndiv_map_copy(_: *mut u8, _: usize) -> usize { 0 }
+    pub(super) unsafe fn nv_rs_hbm_clock_arch_log(_: u32, _: u32, _: u32, _: u32, _: u32, _: u32) {}
+    pub(super) unsafe fn nv_rs_gddr5x_timing_profile() -> u32 { 0 }
+    pub(super) unsafe fn nv_rs_gddr5x_timing_map_copy(_: *mut u8, _: usize) -> usize { 0 }
+    pub(super) unsafe fn nv_rs_gddr5x_timing_log(_: u32, _: u32, _: u32, _: u32, _: u32) {}
+    pub(crate) unsafe fn nv_rs_uvm_pma_window_enabled() -> bool { false }
+
+    pub(crate) unsafe fn nv_rs_pci_pdev(_: *mut c_void) -> *mut c_void {
+        panic!("PCI device requested before activation")
+    }
+    pub(crate) unsafe fn nv_rs_pci_bar0_info(
+        _: *mut c_void, _: *mut u64, _: *mut u64, _: *mut u64,
+    ) -> i32 {
+        panic!("BAR0 mapping requested before activation")
+    }
+    pub(crate) unsafe fn nv_rs_rmapi_gpu_dma_bits(_: u32) -> u32 {
+        panic!("DMA mask requested before activation")
+    }
+    pub(crate) unsafe fn nv_rs_rmapi_runtime_userd_ready(_: u32, _: bool) {
+        panic!("USERD published after failed activation")
+    }
+    pub(super) unsafe fn nv_rs_runtime_park_wait(_: *mut c_void) -> i32 {
+        panic!("parked after failed activation")
+    }
+    pub(super) unsafe fn nv_rs_runtime_gr_reset_complete(_: *mut c_void, _: i32) {
+        panic!("GR reset completed without a running engine")
+    }
+    pub(super) unsafe fn nv_rs_runtime_hshub_complete(_: *mut c_void, _: i32) {
+        panic!("HSHUB request completed without a running engine")
+    }
+}
+
+#[cfg(test)]
+use host_boot::*;
 
 struct ApiGuard;
 
@@ -2042,6 +2106,11 @@ const NOTE_LEGACY_FW: u32 = 0x4c47_0005;
 const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
 const NOTE_LEGACY_HBM_RESTORE_FAIL: u32 = 0x4c47_0007;
 const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
+/// GM107's FECS/GPCCS may still be running. After a failed netlist start, the reset or the cleanup
+/// could not confirm a quiet GR (value: the errno of the start). After a warm stop or a failed
+/// activation, the unload failed (value: its errno), or was skipped because the engines are not
+/// known to have stopped (`-EBUSY`).
+const NOTE_LEGACY_GR_UNLOAD_FAIL: u32 = 0x4c47_000b;
 const NOTE_LEGACY_INA3221: u32 = 0x4c47_0024;
 /// Kepler (GK10x) diagnostic VRAM size, measured by `read_kepler_fb_bytes`
 /// and logged on the first-open refusal (low/high 32-bit halves; 0/0 = refused).
@@ -2963,7 +3032,8 @@ fn try_gp107_signed_runtime(
         fn nv_rs_runtime_is_current(pci: *mut core::ffi::c_void) -> bool;
     }
     let pci = lease.pci_token();
-    if !unsafe { nv_rs_runtime_is_current(pci) } {
+    // Host fixtures run synchronously, outside the signed runtime worker.
+    if cfg!(test) || !unsafe { nv_rs_runtime_is_current(pci) } {
         return Ok(false);
     }
     let (fb_bytes, debug) = {
@@ -3123,6 +3193,7 @@ fn gp100_runtime_fallback(
     mut detail: [u32; 3],
 ) -> Result<bool, i32> {
     use nv_rs_core::gpu::gp100_fallback::{Fallback, Survey, FIRMWARE};
+    #[cfg(not(test))]
     unsafe extern "C" {
         fn nv_rs_firmware_probe(pci: *mut core::ffi::c_void, name: *const u8) -> i32;
         fn nv_rs_gp100_runtime_fallback_log(
@@ -3185,7 +3256,8 @@ fn try_gp100_signed_runtime(
         fn nv_rs_runtime_is_current(pci: *mut core::ffi::c_void) -> bool;
     }
     let pci = lease.pci_token();
-    if !unsafe { nv_rs_runtime_is_current(pci) } {
+    // Host fixtures run synchronously, outside the signed runtime worker.
+    if cfg!(test) || !unsafe { nv_rs_runtime_is_current(pci) } {
         return gp100_runtime_fallback(lease, Fallback::NotRuntimeThread, [0; 3]);
     }
     // The clock plan parameters for this start (automatic on a plain load), before the register
@@ -3338,9 +3410,8 @@ fn poll_legacy_ina3221(
     probe_override: bool,
 ) -> LegacyIna3221Poll {
     use nv_rs_core::gpu::pmgr_i2c::{
-        ina3221_read_board_power_fxp8_8, port_reg, I2cError, INA3221_DIE_ID_3221,
-        INA3221_MFG_ID_TI, OFF_OVERRIDE, OVERRIDE_SCL_OUT, OVERRIDE_SDA_OUT,
-        OVERRIDE_SIGNALS_ENABLE,
+        ina3221_read_board_power_fxp8_8, port_reg, I2cError, OFF_OVERRIDE, OVERRIDE_SCL_OUT,
+        OVERRIDE_SDA_OUT, OVERRIDE_SIGNALS_ENABLE,
     };
     use nv_rs_core::gpu::registers::RegisterIo;
 
@@ -3363,7 +3434,7 @@ fn poll_legacy_ina3221(
         |us| unsafe { nv_rs_os_busy_us(us) },
     ) {
         Ok(reading) => {
-            if reading.mfg_id != INA3221_MFG_ID_TI || reading.die_id != INA3221_DIE_ID_3221 {
+            if !reading.is_ti_3221() {
                 return LegacyIna3221Poll::Unavailable {
                     code: 7,
                     override_rb: 0,
@@ -3411,8 +3482,6 @@ fn poll_legacy_ina3221(
         }
     }
 }
-
-const NOTE_LEGACY_GR_UNLOAD_FAIL: u32 = 0x4c47_000b;
 
 /// Decoded GM107 GR netlist (`0x1147e08`, `_nv032796rm`) held in heap storage so
 /// `boot_maxwell_pascal_pre_gsp_inner` keeps its stack frame small.
@@ -3610,6 +3679,26 @@ const fn pascal_pmu_i2c_chip(id: nv_rs_core::gpu::legacy_hal::chip::ChipId) -> b
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn poll_and_publish_legacy_fbpa_ecc(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    partition_mask: u16,
+) {
+    // SAFETY: `lease` is an active runtime `GpuLease`; `lock_register_io` synchronizes BAR0 register reads.
+    let Ok(mut regs) = (unsafe { lease.lock_register_io() }) else {
+        let empty = nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot::zero();
+        // SAFETY: `pci` is an active registered PCI token for this runtime.
+        unsafe { crate::rmapi_node::update_live_ecc(pci, &empty) };
+        return;
+    };
+    let ecc = nv_rs_core::gpu::hbm_clock::poll_fbpa_ecc_partitions(&mut regs, partition_mask);
+    drop(regs);
+    // SAFETY: `pci` is an active registered PCI token for this runtime.
+    unsafe { crate::rmapi_node::update_live_ecc(pci, &ecc) };
+}
+
 #[inline(never)]
 fn boot_maxwell_pascal_pre_gsp_inner(
     lease: &GpuLease,
@@ -3708,12 +3797,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             let _ = errno;
         }
     }
-
+    // The edu guest build has no runtime stop to unload the Falcons in, so it doesn't boot them.
     let gm107_netlist = if cfg!(not(nv_rs_edu_guest)) && runtime && profile.id == ChipId::Gm107 {
         prepare_gm107_netlist(&legacy_fw)
     } else {
         None
     };
+
     #[cfg(not(nv_rs_edu_guest))]
     if pascal_pmu_i2c_chip(profile.id) {
         crate::gp104_pmu_i2c::reconcile_recovery(lease, gp104_runtime_fw.as_ref())?;
@@ -3844,7 +3934,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
     }
 
-    let mut acr = None;
+    // What ACR answered, or `None` when it did not run.
+    let mut acr: Option<Result<u32, i32>> = None;
+    let mut fault_intr_on = false;
     let init_res: Result<(u64, bool), i32> = (|| {
         let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
         let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
@@ -3908,11 +4000,15 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             if let Ok(op) =
                 mmu_v2_pascal::fault_intr_mmio(mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE, true)
             {
+                fault_intr_on = true;
                 let _ = exec_legacy_mmio_ops(&mut guard, &[op])?;
             }
         }
 
-        // 4. FECS golden context size discovery (`FECS_METHOD_DISCOVER_IMAGE_SIZE = 0x10`).
+        // 4. GM107 non-secure FECS/GPCCS netlist boot (`0x1147e08` in `gm20x.fw`, `_nv032796rm`)
+        //    or FECS golden context size discovery (`FECS_METHOD_DISCOVER_IMAGE_SIZE = 0x10`).
+        //    If netlist boot fails and cleanup confirms a quiescent GR state, fall through
+        //    to the legacy discovery path below so init is no worse than master.
         let netlist_ctx_size = if let Some(netlist) = gm107_netlist.as_ref() {
             boot_gm107_netlist_fecs(pci, &mut guard, netlist)?
         } else {
@@ -3933,6 +4029,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         Ok(pair) => pair,
         Err(err) => {
             restore_retained_memory_baselines(lease, pci, &mut guard);
+            // A diagnostic start (`bringup=`) leaves the interrupt on however it ends.
+            if runtime && fault_intr_on {
+                mask_pascal_fault_intr(&mut guard);
+            }
             return Err(err);
         }
     };
@@ -3951,6 +4051,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     #[cfg(not(nv_rs_edu_guest))]
     if runtime {
         let vram_bytes = vram_bytes.ok_or(-5)?;
+        #[cfg(not(test))]
         unsafe extern "C" {
             fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
             fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
@@ -3974,6 +4075,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             ) {
                 if let Ok(mut guard) = lease.lock_register_io() {
                     restore_retained_memory_baselines(lease, pci, &mut guard);
+                    if fault_intr_on {
+                        mask_pascal_fault_intr(&mut guard);
+                    }
                 }
                 let _ = unload_gm107_netlist_fecs(
                     lease, pci, gm107_netlist_booted, failure.retirement.is_ok(),
@@ -3983,22 +4087,42 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
             let mut pmu_i2c_err: Option<i32> = None;
             let mut pmu_i2c = match (legacy_ina3221, gp104_runtime_fw.as_ref()) {
-                (Some(_), Some(fw)) => match crate::gp104_pmu_i2c::Session::start(
-                    lease,
-                    fw,
-                    probed_vram_bytes,
-                    vram_bytes,
-                ) {
-                    Ok(session) => Some(session),
-                    Err(crate::gp104_pmu_i2c::StartError::Clean(_)) => None,
-                    Err(crate::gp104_pmu_i2c::StartError::Unresolved(err)) => {
-                        pmu_i2c_err = Some(err);
-                        None
+                (Some(_), Some(fw)) => {
+                    let mut retired_pages =
+                        crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::<u64>::new());
+                    let mut reserved_ranges = crate::kernel_vec::AutoKernelVec(
+                        crate::kernel_vec::KernelVec::<nv_rs_core::gpu::pmu_i2c::ReservedRange>::new(),
+                    );
+                    let constraints_ok = crate::rmapi_node::legacy_pmu_i2c_carve_constraints(
+                        pci,
+                        &mut retired_pages.0,
+                        &mut reserved_ranges.0,
+                    );
+                    let res = crate::gp104_pmu_i2c::Session::start(
+                        lease,
+                        fw,
+                        probed_vram_bytes,
+                        vram_bytes,
+                        constraints_ok.then_some(retired_pages.0.as_slice()),
+                        reserved_ranges.0.as_slice(),
+                    );
+                    match res {
+                        Ok(session) => Some(session),
+                        Err(crate::gp104_pmu_i2c::StartError::Clean(_)) => None,
+                        Err(crate::gp104_pmu_i2c::StartError::Unresolved(err)) => {
+                            pmu_i2c_err = Some(err);
+                            None
+                        }
                     }
-                },
+                }
                 _ => None,
             };
             let mut park_err: Option<i32> = pmu_i2c_err;
+            let pascal_ecc_mask = if profile.id.is_pascal() {
+                crate::rmapi_node::gpu_ecc_partition_mask(pci)
+            } else {
+                0
+            };
             if park_err.is_none() {
                 let init_power_mw = match legacy_ina3221 {
                     None => {
@@ -4041,6 +4165,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 };
                 crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None, true);
+                if pascal_ecc_mask != 0 {
+                    poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
+                }
                 nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
                 // The signed GP100 runtime returns before this fallback.
                 #[cfg(nv_rs_unified)]
@@ -4068,6 +4195,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             crate::rmapi_node::update_live_telemetry(
                                 pci, 0, None, hw_power_mw, None, false,
                             );
+                            if pascal_ecc_mask != 0 {
+                                poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
+                            }
                         }
                         3 => nv_rs_runtime_hshub_complete(pci, -95),
                         rc => {
@@ -4088,9 +4218,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             } else {
                 None
             };
-            // Invalidate live power telemetry on legacy runtime retirement so a stopped
-            // producer never leaves a stale reading in RMAPI GPU facts.
+            // Invalidate live power and volatile ECC telemetry on legacy runtime retirement so a
+            // stopped producer never leaves stale readings or baselines in RMAPI GPU facts.
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, true);
+            if pascal_ecc_mask != 0 {
+                crate::rmapi_node::clear_live_ecc(pci);
+            }
             let mut restore_err: Option<i32> = None;
             if profile.id.is_pascal() {
                 match lease.lock_register_io() {
@@ -4111,12 +4244,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 restore_err = Some(-5);
                             }
                         }
-                        if let Ok(op) = mmu_v2_pascal::fault_intr_mmio(
-                            mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE,
-                            false,
-                        ) {
-                            let _ = exec_legacy_mmio_ops(&mut g, &[op]);
-                        }
+                        mask_pascal_fault_intr(&mut g);
                     }
                     Err(err) => {
                         if lease.gp100_hbm_baseline().is_some() {
@@ -4208,6 +4336,19 @@ enum Gp100HbmTuneOutcome {
     FailedUnverified {
         baseline: nv_rs_core::gpu::hbm_clock::HbmCoeff,
     },
+}
+
+/// Masks the replayable fault interrupt that a Pascal start enabled. Best effort: the GPU stops
+/// here either way.
+#[inline(never)]
+fn mask_pascal_fault_intr(guard: &mut LockedGpuRegisters) {
+    use nv_rs_core::gpu::legacy_hal::mmu_v2_pascal;
+
+    if let Ok(op) =
+        mmu_v2_pascal::fault_intr_mmio(mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE, false)
+    {
+        let _ = exec_legacy_mmio_ops(guard, &[op]);
+    }
 }
 
 #[inline(never)]
@@ -4739,7 +4880,8 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_verify_alive(storage: *mut crate::gpu::Ker
 #[cfg(test)]
 mod pm_verify_tests {
     use super::{
-        fixture_live_dma, fixture_mmio_disable, fixture_mmio_enable, fixture_mmio_set,
+        fixture_live_dma, fixture_mmio_disable, fixture_mmio_enable, fixture_mmio_get,
+        fixture_mmio_set,
         fixture_mmio_fail_read_nth, fixture_mmio_writes, fixture_mmio_after_reads_seen_count,
         fixture_module_pins,
         fixture_pci_close, fixture_pci_create, fixture_pci_remove,
@@ -4843,6 +4985,94 @@ mod pm_verify_tests {
                 drop(Box::from_raw(self.raw.cast::<MaybeUninit<gpu::KernelGpu>>()));
                 let _ = &self.mmio;
             }
+        }
+    }
+
+    /// A Maxwell start that finds an earlier session's engines unconfirmed must end before it
+    /// writes a register: the GM107 netlist boot further down resets PGRAPH.
+    #[test]
+    fn legacy_start_with_retained_engines_ends_before_any_register_write() {
+        use nv_rs_core::gpu::legacy_hal::chip::{profile_for_chip, ChipId};
+        use crate::rmapi_node::test_locks::TELEMETRY_GPU;
+        const GPU: u32 = 0x4200;
+
+        let _pool = crate::rmapi_node::lock_test_engine_pool();
+        let engines = crate::rmapi_node::test_engine_pool();
+        let gpu = GpuFixture::new_with_boot(DevinitProgress::Fresh, 0, 0x1170_0000);
+        let lease = gpu.lease();
+        let start = || {
+            let before = gpu.writes();
+            let result = super::boot_maxwell_pascal_pre_gsp_inner(
+                &lease,
+                profile_for_chip(ChipId::Gm107),
+                1,
+                true,
+            );
+            (result, gpu.writes() - before)
+        };
+
+        TELEMETRY_GPU.set(Some(GPU));
+        // SAFETY: the pool lock makes this test the only user of the engines.
+        unsafe { (&mut *engines).set_test_unmap_recovery(GPU) };
+        let refused = start();
+        // SAFETY: as above.
+        unsafe { (&mut *engines).clear_test_engine() };
+        // Control: with nothing retained the same start writes registers and gets as far as the
+        // activation, which this fixture has no RM node for.
+        let (control, control_writes) = start();
+        TELEMETRY_GPU.set(None);
+
+        assert_eq!(refused, (Err(-16), 0));
+        assert_eq!(control, Err(-19));
+        assert_ne!(control_writes, 0);
+    }
+
+    /// A Pascal start enables the replayable fault interrupt early. When it fails after that, no
+    /// runtime stop follows, so it has to mask the interrupt again itself.
+    #[test]
+    fn failed_pascal_start_masks_the_replayable_fault_interrupt_again() {
+        use nv_rs_core::gpu::legacy_hal::{
+            chip::{profile_for_chip, ChipId},
+            mmu_v2_pascal::{
+                NV_PMC_INTR_EN_CLEAR_0, NV_PMC_INTR_EN_SET_0, NV_PMC_INTR_REPLAYABLE_FAULT_BIT,
+            },
+            pre_gsp_boot::NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_0,
+        };
+
+        let _pool = crate::rmapi_node::lock_test_engine_pool();
+        // The context-size read of the start fails, or the start gets as far as the activation,
+        // which this fixture has no RM node for. A diagnostic start keeps the interrupt on.
+        for (runtime, fail_ctx_size, error) in
+            [(true, true, -5), (true, false, -19), (false, true, -5)]
+        {
+            let gpu = GpuFixture::new_with_boot(DevinitProgress::Fresh, 0, 0x1370_0000);
+            if fail_ctx_size {
+                // SAFETY: the fixture exclusively owns this test register map.
+                unsafe {
+                    fixture_mmio_fail_read_nth(u64::from(NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_0), 1)
+                };
+            }
+            let result = super::boot_maxwell_pascal_pre_gsp_inner(
+                &gpu.lease(),
+                profile_for_chip(ChipId::Gp107),
+                1,
+                runtime,
+            );
+            // SAFETY: as above; these read back what the start stored last.
+            let (set, clear) = unsafe {
+                (
+                    fixture_mmio_get(u64::from(NV_PMC_INTR_EN_SET_0)),
+                    fixture_mmio_get(u64::from(NV_PMC_INTR_EN_CLEAR_0)),
+                )
+            };
+
+            assert_eq!(result, Err(error));
+            assert_eq!(set, NV_PMC_INTR_REPLAYABLE_FAULT_BIT);
+            assert_eq!(
+                clear == NV_PMC_INTR_REPLAYABLE_FAULT_BIT,
+                runtime,
+                "runtime {runtime}, error {error}"
+            );
         }
     }
 

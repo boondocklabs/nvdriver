@@ -7,7 +7,7 @@ use super::{
     kms_hw_commit_head_native,
     memory::{self, Inventory, Memory},
     submit_control, HeadControl,
-    session::{kms_display_close, kms_display_open, Display, GpuCaps},
+    session::{instance::{self, Candidate}, kms_display_close, kms_display_open, Display, GpuCaps},
     Commit, HeadState,
 };
 #[cfg(nv_rs_modeset_unified)]
@@ -153,7 +153,7 @@ struct Semaphore {
     _private: [u8; 0],
 }
 type SemWaiter = c_void;
-type SemCallback = Option<unsafe extern "C" fn(*mut c_void)>;
+type SemCallback = Option<unsafe extern "C" fn(*mut c_void, i32)>;
 
 unsafe extern "C" {
     fn kms_enumerate_gpus(output: *mut u32, capacity: u32) -> u32;
@@ -491,20 +491,60 @@ impl StandaloneDisplay {
     }
 }
 
-#[no_mangle]
-unsafe extern "C" fn kms_standalone_open(instance: u32, heads: *mut u32) -> *mut StandaloneDisplay {
-    let mut gpus = [0u32; 32];
-    let count = unsafe { kms_enumerate_gpus(gpus.as_mut_ptr(), gpus.len() as u32) };
-    let gpu = if instance < count {
-        gpus[instance as usize]
-    } else if unsafe { nv_rs_modeset_virtual_display() } {
-        0
+fn live_candidate(instance: u32) -> Option<Candidate> {
+    let _open = Guard::lock(Opaque::cast_into(&raw const OPEN_LOCK));
+    // SAFETY: OPEN_LOCK protects membership and pins every inspected session.
+    unsafe {
+        let mut entry = OPEN_DEVICES;
+        while let Some(device) = entry.as_ref() {
+            let display = &device.display;
+            if display.gpu_id != 0 && !*device.removing.get() && *device.references.get() > 0
+                && display.rm_open && display.h_client != 0
+                && display.instance_key.checked_sub(1) == Some(instance)
+            {
+                return Some(Candidate { gpu: display.gpu_id, allow_offline: false });
+            }
+            entry = *device.next.get();
+        }
+    }
+    None
+}
+
+// Caller holds FILES_LOCK, serializing publication with hot removal.
+pub(crate) fn standalone_open(instance: u32) -> Result<(*mut StandaloneDisplay, u32, u32), i32> {
+    let candidate = if let Some(live) = live_candidate(instance) {
+        live
     } else {
-        return ptr::null_mut();
+        let mut gpus = [0u32; 32];
+        // SAFETY: Enumeration can fill at most the supplied 32 slots.
+        let count = unsafe { kms_enumerate_gpus(gpus.as_mut_ptr(), gpus.len() as u32) };
+        if count == 0 {
+            // SAFETY: This module parameter is immutable after load.
+            if !unsafe { nv_rs_modeset_virtual_display() } {
+                return Ok((ptr::null_mut(), 0, 0));
+            }
+            Candidate { gpu: 0, allow_offline: true }
+        } else {
+            instance::discover(&gpus[..count as usize], instance)?
+        }
     };
+    let gpu = candidate.gpu;
     let mut raw = ptr::null_mut();
-    if unsafe { open_device(gpu, &mut raw) } != 0 {
-        return ptr::null_mut();
+    // SAFETY: The output slot remains valid and success pins a KMS device.
+    let rc = unsafe { open_device(gpu, &mut raw) };
+    if rc != 0 || raw.is_null() {
+        if gpu == 0 {
+            return Ok((ptr::null_mut(), 0, 0));
+        }
+        return Err(if rc != 0 { rc } else { -(bindings::ENODEV as i32) });
+    }
+    // SAFETY: The newly acquired reference remains live until close_device.
+    let device = unsafe { &*raw };
+    let pinned = &device.display;
+    if !candidate.verified(instance, pinned.rm_open, pinned.h_client, pinned.instance_key.checked_sub(1)) {
+        // SAFETY: The device reference was never published.
+        unsafe { close_device(raw) };
+        return Err(-(bindings::ENODEV as i32));
     }
     let mut display = StandaloneDisplay {
         device: raw,
@@ -513,17 +553,13 @@ unsafe extern "C" fn kms_standalone_open(instance: u32, heads: *mut u32) -> *mut
         valid: false,
     };
     display.refresh_connectors();
-    let device = unsafe { &*raw };
-    if display.count == 0 && device.display.caps.display_present == 0 {
-        unsafe { close_device(raw) };
-        return ptr::null_mut();
-    }
+    let heads = if display.count == 0 && pinned.caps.display_present == 0 { 0 } else { pinned.num_heads };
     let Ok(owner) = KBox::new(display, GFP_KERNEL) else {
+        // SAFETY: The device reference was never published.
         unsafe { close_device(raw) };
-        return ptr::null_mut();
+        return Err(ENOMEM);
     };
-    unsafe { heads.write(device.display.num_heads) };
-    KBox::into_raw(owner)
+    Ok((KBox::into_raw(owner), heads, gpu))
 }
 
 #[no_mangle]
@@ -886,9 +922,6 @@ unsafe extern "C" fn semsurf_import(
 }
 
 unsafe extern "C" {
-    fn kms_permissions_rm_instance(gpu_id: u32) -> i32;
-    fn kms_grant_drm_permissions(issuer: u64, gpu: u32, fd: i32, display: u32, kind: u32) -> i32;
-    fn kms_revoke_drm_permissions(issuer: u64, gpu: u32, display: u32, kind: u32) -> i32;
     fn kms_release_drm_permissions(issuer: u64);
 }
 
@@ -902,11 +935,12 @@ unsafe extern "C" fn grant_permissions(
     let Some(device) = (unsafe { raw.as_ref() }) else {
         return EINVAL;
     };
-    let gpu = unsafe { kms_permissions_rm_instance(device.display.gpu_id) };
-    if gpu < 0 {
-        return gpu;
-    }
-    unsafe { kms_grant_drm_permissions(issuer, gpu as u32, fd, display, kind) }
+    let Some(instance) = device.display.instance_key.checked_sub(1) else {
+        return -(bindings::ENODEV as i32);
+    };
+    crate::nvkms_device_native::permissions::kms_grant_drm_permissions(
+        issuer, instance, device.display.gpu_id, fd, display, kind,
+    )
 }
 
 unsafe extern "C" fn revoke_permissions(
@@ -918,11 +952,10 @@ unsafe extern "C" fn revoke_permissions(
     let Some(device) = (unsafe { raw.as_ref() }) else {
         return EINVAL;
     };
-    let gpu = unsafe { kms_permissions_rm_instance(device.display.gpu_id) };
-    if gpu < 0 {
-        return gpu;
-    }
-    unsafe { kms_revoke_drm_permissions(issuer, gpu as u32, display, kind) }
+    let Some(instance) = device.display.instance_key.checked_sub(1) else {
+        return -(bindings::ENODEV as i32);
+    };
+    crate::nvkms_device_native::permissions::kms_revoke_drm_permissions(issuer, instance, display, kind)
 }
 
 #[repr(C)]
@@ -979,7 +1012,7 @@ const _: () = assert!(core::mem::size_of::<Ops>() == 29 * core::mem::size_of::<u
 unsafe extern "C" fn nv_rs_kms_get_ops_v2(
     output: *mut Ops, version: u32, ops_size: usize, commit_size: usize,
 ) -> i32 {
-    if output.is_null() || version != 6 || ops_size != core::mem::size_of::<Ops>()
+    if output.is_null() || version != 7 || ops_size != core::mem::size_of::<Ops>()
         || commit_size != core::mem::size_of::<Commit>()
     {
         return EINVAL;

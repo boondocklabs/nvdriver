@@ -119,7 +119,9 @@ class IoctlCaptureTests(unittest.TestCase):
         from native_fixture import run_rust
 
         source = (ROOT / "tools/ioctl_capture/nv_ioctl_capture.rs").read_text()
-        request = source[source.index("struct Request {"):source.index("fn write_hex(")]
+        sizes = ROOT / "tools/ioctl_capture/rm_alloc_param_sizes.rs"
+        request = f'#[path = "{sizes}"] mod rm_alloc_param_sizes;\n'
+        request += source[source.index("struct Request {"):source.index("fn write_hex(")]
         run_rust("""
 use std::ffi::c_ulong;
 const TOP_LIMIT: usize = 1024;
@@ -129,15 +131,15 @@ fn main() {
         let req = Request::new((size << 16) | (0x46 << 8) | 0x2b);
         let mut args = vec![0u8; req.capture_size()];
         let offset = if size == 32 { 24 } else { 32 };
-        for cls in [0x05u32,0x79,0x80] {
+        for (cls,bytes) in [(0x05u32,24), (0x79,24), (0x80,56), (0xffffffff,0)] {
             args.fill(0);
             args[12..16].copy_from_slice(&cls.to_le_bytes());
-            assert_eq!(req.nested(&args), None);
+            assert_eq!(req.nested(&args,None), None);
             args[16..24].copy_from_slice(&42u64.to_le_bytes());
-            assert_eq!(req.nested(&args[..offset+3]), None);
-            assert_eq!(req.nested(&args), (cls != 0x80).then_some((42,24)));
+            assert_eq!(req.nested(&args[..offset+3],None), None);
+            assert_eq!(req.nested(&args,None), (bytes != 0).then_some((42,bytes)));
             args[offset..offset+4].copy_from_slice(&4u32.to_le_bytes());
-            assert_eq!(req.nested(&args), Some((42,4)));
+            assert_eq!(req.nested(&args,None), Some((42,4)));
         }
     }
 }
@@ -147,7 +149,9 @@ fn main() {
         from native_fixture import run_rust
 
         source = (ROOT / "tools/ioctl_capture/nv_ioctl_capture.rs").read_text()
-        request = source[source.index("struct Request {"):source.index("fn write_hex(")]
+        sizes = ROOT / "tools/ioctl_capture/rm_alloc_param_sizes.rs"
+        request = f'#[path = "{sizes}"] mod rm_alloc_param_sizes;\n'
+        request += source[source.index("struct Request {"):source.index("fn write_hex(")]
         helpers = source[source.index("struct Parameters {"):source.index("#[derive(Clone, Copy)]\nstruct UvmLayout")]
         helpers = helpers[:helpers.index("impl Parameters")]
         complete = source[source.index("fn complete_list("):].split("\n}", 1)[0] + "\n}"
@@ -582,6 +586,8 @@ fn main() {
             alloc[8] = 0;
             alloc[3] = 0x41;
             ioctl(123, 0xc030462b, alloc.as_mut_ptr());
+            alloc[3] = u32::MAX;
+            ioctl(123, 0xc030462b, alloc.as_mut_ptr());
             ioctl(124, 0x49, mapping.as_mut_ptr());
             ioctl(124, 0x21, mapping.as_mut_ptr());
             ioctl(124, 0x21, ptr::null_mut::<c_void>());
@@ -609,11 +615,12 @@ fn main() {
             subprocess.run([str(probe_bin)], env=env, check=True)
             self.assertFalse((root / "out.jsonl").exists())
             subprocess.run([str(probe_bin), "alloc"], env=dict(env, NV_CAPTURE_UVM_ABI="580"), check=True)
-            implicit, explicit, other, create, mapping, unreadable, full, null = map(
+            implicit, explicit, small, other, create, mapping, unreadable, full, null = map(
                 json.loads, (root / "out.jsonl").read_text().splitlines())
             self.assertEqual(implicit["pin"], "00" * 127 + "ab")
             self.assertEqual(implicit["pout"], implicit["pin"])
             self.assertEqual(explicit["pin"], "00" * 4)
+            self.assertEqual(small["pin"], "00" * 4)
             self.assertNotIn("pin", other)
             self.assertEqual(replay_diff.step_of(create)["rm_status"], 0)
             self.assertEqual(replay_diff.step_of(mapping)["rm_status"], 0x56)
@@ -871,11 +878,10 @@ int main(void) {
     munmap(guard, 2 * page);
 
     /* 6. Allocation failure sentinel (70,000 B) */
-    unsigned char *oom_buf = calloc(1, 70000U);
-    if (!oom_buf) return 10;
+    /* Keep the caller's buffer out of the malloc fault injection, including on musl. */
+    static unsigned char oom_buf[70000];
     errno = EAGAIN;
     if (send_ctrl(0x2080deadU, oom_buf, 70000U) != 0 || errno != EAGAIN) return 11;
-    free(oom_buf);
 
     /* 7. 67,396 B NVKMS ioctl */
     memset(b67, 0x44, n67);
@@ -1213,6 +1219,129 @@ int main(void) {
             self.assertIn(f"cmd={first_cmd}", mismatches[0])
             self.assertIn(f"expected count={orig_count}", mismatches[0])
             self.assertIn(f"actual count={orig_count + 1}", mismatches[0])
+
+
+class CaptureOutputTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Build once. Run each probe in a fresh process with its own fork
+        # handlers, mocked ioctl, output directory and resource limits.
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        tools = ROOT / "tools/ioctl_capture"
+        (root / "rm_alloc_param_sizes.rs").write_bytes((tools / "rm_alloc_param_sizes.rs").read_bytes())
+        source = root / "probe.rs"
+        source.write_text((tools / "nv_ioctl_capture.rs").read_text() + "\n" +
+                          Path(__file__).with_name("ioctl_capture_probe.rs").read_text())
+        cls.probe = root / "capture-probe"
+        subprocess.run([os.environ.get("RUSTC", "rustc"), "--edition=2024", "-O",
+                        "-D", "warnings", source, "-o", cls.probe], check=True)
+
+    def run_probe(self, case, out="out.jsonl", expected=0):
+        with tempfile.TemporaryDirectory() as td:
+            path = str(Path(td) / out)
+            if case == "expand" and expected == 3:
+                path = td + "/" + "d" * (4090 - len(td)) + "/%c"
+            env = dict(os.environ, NV_CAPTURE_OUT=path)
+            result = subprocess.run([self.probe, case], env=env, cwd=td, timeout=30,
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, expected, result.stderr[-1000:])
+            if case == "expand" and expected == 0:
+                self.assertEqual(len(list(Path(td).glob("cap-*.jsonl"))), 1)
+            return result
+
+    def test_output_path_expansion_refuses_truncation(self):
+        self.run_probe("expand", "cap-%p.jsonl")
+        over = self.run_probe("expand", expected=3)
+        self.assertIn("expands past 4095 bytes", over.stderr)
+
+    def test_child_opens_its_own_file_on_first_ioctl(self):
+        self.run_probe("child", "out-%p.jsonl")
+
+    def test_stderr_redirect_does_not_redirect_capture(self):
+        self.run_probe("stderr")
+
+    def test_stderr_pipe_accepts_a_record_larger_than_its_capacity(self):
+        result = self.run_probe("pipe")
+        self.assertEqual([len(json.loads(line)["pout"]) for line in result.stderr.splitlines()], [2 * 67396] * 2)
+
+    def test_a_partial_append_is_removed_before_the_next_record(self):
+        result = self.run_probe("refuse")
+        self.assertEqual(result.stderr.count("capture write failed"), 1)
+        pid, line = result.stdout.splitlines()
+        child = json.loads(line)
+        self.assertEqual((child["tid"], child["seq"], child["rc"]), (int(pid), 0, -1))
+        result = self.run_probe("rollback")
+        self.assertEqual(result.stderr.count("capture write failed"), 1)
+        self.assertEqual([json.loads(line)["rc"] for line in result.stdout.splitlines()], [-1, -1])
+
+    def test_fork_during_a_stalled_record_drops_only_the_capture_fd(self):
+        self.run_probe("stall")
+
+    def test_record_reopen_refuses_a_replacement_or_symlink(self):
+        self.run_probe("replace")
+
+    def test_metadata_failure_closes_the_record_descriptor(self):
+        self.run_probe("metadata")
+
+    def test_process_name_cannot_expand_to_a_parent_directory(self):
+        self.run_probe("comm", "%c/out.jsonl")
+
+    def test_no_capture_descriptor_survives_a_record_or_fork(self):
+        self.run_probe("reuse")
+
+    def test_a_shared_file_gets_no_record_without_the_lock(self):
+        self.assertIn("not capturing", self.run_probe("unsupported").stderr)
+        self.run_probe("unsupported", "out-%p.jsonl", expected=1)
+
+    def test_a_fork_does_not_wait_for_another_process_that_holds_the_file_lock(self):
+        self.run_probe("held")
+
+    def test_a_file_lock_that_stays_held_costs_records_not_the_program(self):
+        self.assertEqual(self.run_probe("timeout").stderr.count("not capturing"), 1)
+
+    def test_settings_of_the_parent_do_not_outlive_a_changed_environment(self):
+        self.run_probe("settings", "out-%p.jsonl")
+
+    def test_capture_stream_is_close_on_exec(self):
+        self.run_probe("cloexec")
+
+
+class RmAllocParamSizeTests(unittest.TestCase):
+    def test_rm_alloc_zero_params_size_uses_class_size(self):
+        from native_fixture import run_rust
+
+        sizes = ROOT / "tools/ioctl_capture/rm_alloc_param_sizes.rs"
+        run_rust(f'#[path = "{sizes}"] mod rm_alloc_param_sizes;\n' + """
+use rm_alloc_param_sizes::for_class;
+fn main() {
+    for (class, r580, r620) in [
+        (0x80, 56, 56), (0x40, 128, 128), (0xc36f, 368, 376), (0x503b, 72, 88),
+        (0xffffffff, 0, 0), (0x900e, 0, 0)
+    ] {
+        assert_eq!(for_class(class, None), r580.min(r620));
+        assert_eq!(for_class(class, Some("580")), r580);
+        assert_eq!(for_class(class, Some("620")), r620);
+    }
+}
+""")
+
+
+    def test_the_table_is_the_620_class_sizes_with_580_for_the_rest(self):
+        row = re.compile(r"class: 0x([0-9a-f]+),\s*internal_class: 0x[0-9a-f]+,\s*parameter_size: (\d+),")
+
+        def sizes(path):
+            found = {int(c, 16): int(n) for c, n in row.findall((ROOT / path).read_text())}
+            self.assertGreater(len(found), 200, path)
+            return found
+
+        r580 = sizes("src/nvidia/src/resources.rs")
+        want = r580 | sizes("src/nvidia/src/profile/v620_85_02/tables.rs")
+        text = (ROOT / "tools/ioctl_capture/rm_alloc_param_sizes.rs").read_text()
+        rows = [(int(c, 16), int(n), int(o)) for c, n, o in re.findall(r"\(0x([0-9a-f]+), (\d+), (\d+)\)", text)]
+        # sorted, for the binary search
+        self.assertEqual(rows, sorted((c, n, r580[c] if r580.get(c, n) != n else 0) for c, n in want.items() if n))
 
 
 if __name__ == "__main__":

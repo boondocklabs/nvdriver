@@ -104,6 +104,14 @@ pub(crate) fn post_if_cold(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
             let _ = gp100_cold_fb::apply(&mut io, bits);
             Ok(())
         }
-        Err(_) => Err(REFUSED),
+        Err(refusal) => {
+            #[cfg(nv_rs_unified)]
+            if let Ok(message) = core::ffi::CStr::from_bytes_with_nul(refusal.log()) {
+                crate::gpu_owner_native::log::legacy_firmware_request_failed(message, REFUSED);
+            }
+            #[cfg(not(nv_rs_unified))]
+            let _ = refusal;
+            Err(REFUSED)
+        }
     }
 }

@@ -90,7 +90,7 @@ fn fence_put(fence:*mut Fence) { unsafe { (*fence).refs -= 1; } }
         program += r"""
 fn main() {
     for (reason,mut status) in [
-        (Force::Canceled,0), (Force::Expired,0), (Force::Expired,-16),
+        (Force::Canceled,0), (Force::Expired,0), (Force::Expired,-16), (Force::Removed,0),
     ] {
         let mut f = Fence {
             base:Base { context:79, seqno:17 }, lock:(), sem_index:37, wait_value:1u64 << 44,
@@ -105,14 +105,14 @@ fn main() {
         unsafe { force_complete(&mut f, Force::Expired) };
         assert_eq!(f.refs, 0);
         f.refs = 1;
-        unsafe { waiter_fired(ptr::from_mut(&mut f).cast()) };
+        unsafe { waiter_fired(ptr::from_mut(&mut f).cast(), ENODEV) };
         assert_eq!(f.refs, 0);
     }
 }
 """
         lines = run_rust_case(program, "drm_fence_seqno (forced and expired)").splitlines()
         self.assertEqual(lines[:3], ["signal -110", "FenceSignal 17 -125", "FenceSignal 17 -114"])
-        self.assertEqual(len(lines), 15)
+        self.assertEqual(lines[15:], ["signal -19", "FenceSignal 17 -19", "FenceSignal 17 -114"])
         for start, expected, held in [(3, "41 -110", "41"), (9, "0 -16", "unknown")]:
             self.assertEqual(lines[start:start + 3], ["signal -110", "read", "FenceTimeout " + expected])
             self.assertIn("holds " + held + ")", lines[start + 3])

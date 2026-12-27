@@ -1873,7 +1873,7 @@ pub fn nv_rs_modeset_read_semsurf(
 #[unsafe(no_mangle)]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn nv_rs_modeset_gsp_register_mem(
+pub unsafe fn nv_rs_modeset_gsp_register_mem(
     gpu_id: u32,
     h_client: u32,
     h_device: u32,
@@ -1920,7 +1920,7 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_register_mem(
 #[unsafe(no_mangle)]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn nv_rs_modeset_gsp_alloc_ctxdma(
+pub unsafe fn nv_rs_modeset_gsp_alloc_ctxdma(
     gpu_id: u32,
     h_client: u32,
     h_device: u32,
@@ -1970,7 +1970,7 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_alloc_ctxdma(
 /// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_modeset_gsp_bind_ctxdma(
+pub unsafe fn nv_rs_modeset_gsp_bind_ctxdma(
     gpu_id: u32,
     h_client: u32,
     h_channel: u32,

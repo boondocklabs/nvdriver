@@ -22,7 +22,7 @@ const ENOMEM: i32 = -(bindings::ENOMEM as i32);
 const DEVICE: u32 = 0x00080001;
 const SUBDEVICE: u32 = 0x00080002;
 
-type Callback = unsafe extern "C" fn(*mut c_void);
+type Callback = unsafe extern "C" fn(*mut c_void, i32);
 
 unsafe extern "C" {
     fn kms_rm_free(client: u32, parent: u32, handle: u32) -> bool;
@@ -333,7 +333,7 @@ unsafe extern "C" fn kms_semsurf_signal(raw: *mut Semaphore, index: u64, value: 
         let ctx = waiter.ctx;
         drop(waiter);
         if let Some(callback) = callback {
-            unsafe { callback(ctx) };
+            unsafe { callback(ctx, 0) };
         }
     }
     0

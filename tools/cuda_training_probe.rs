@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 //! Common host-side CUDA training APIs and mixed-precision GEMM dispatch.
 
-use crate::cuda_uvm_probe::{entry_points, DevicePtr, Function, Library, Status, Stream};
+use crate::cuda_uvm_probe::{
+    compute_capability, entry_points, Device, DevicePtr, Function, GetAttribute, Library, Status,
+    Stream,
+};
 use std::{
     ffi::{c_char, c_void, CStr},
     fmt, ptr,
@@ -21,6 +24,7 @@ entry_points! {
 
 entry_points! {
     Compiler {
+        version: fn(*mut i32, *mut i32) = c"nvrtcVersion";
         create: fn(*mut Program, *const c_char, *const c_char, i32, *const *const c_char, *const *const c_char) = c"nvrtcCreateProgram";
         compile: fn(Program, i32, *const *const c_char) = c"nvrtcCompileProgram";
         log_size: fn(Program, *mut usize) = c"nvrtcGetProgramLogSize";
@@ -195,9 +199,33 @@ pub fn device_mut<T>(address: DevicePtr) -> *mut T {
 fn device_const<T>(address: DevicePtr) -> *const T {
     ptr::without_provenance(address as usize)
 }
-pub fn compile_kernels(compiler: &Compiler, source: &CStr, name: &CStr) -> Vec<u8> {
+
+pub fn compile_kernels(
+    compiler: &Compiler,
+    source: &CStr,
+    name: &CStr,
+    get: GetAttribute,
+    devices: impl IntoIterator<Item = Device>,
+) -> Vec<u8> {
+    let (mut major, mut minor) = (0, 0);
+    // SAFETY: NVRTC writes one integer to each output.
+    unsafe { lib!((compiler.version)(&mut major, &mut minor)) };
+    // NVRTC 13 dropped the Volta target. All workers load the same PTX,
+    // so a pre-Volta worker limits the architecture for the entire ring.
+    let mut target = if major >= 13 { 75 } else { 70 };
+    for device in devices {
+        let (major, minor) = compute_capability(get, device).unwrap_or_else(|rc| {
+            check(rc, "CUDA", "cuDeviceGetAttribute(compute capability)");
+            unreachable!()
+        });
+        if major < 7 {
+            target = target.min(major * 10 + minor);
+        }
+    }
+    let arch = std::ffi::CString::new(format!("--gpu-architecture=compute_{target}"))
+        .expect("decimal architecture contains no NUL");
     let mut program = ptr::null_mut();
-    let opts = [c"--gpu-architecture=compute_70".as_ptr()];
+    let opts = [arch.as_ptr()];
     unsafe {
         lib!((compiler.create)(
             &mut program,

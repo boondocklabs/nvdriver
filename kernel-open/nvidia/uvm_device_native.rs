@@ -23,7 +23,23 @@ use kernel::{
 mod hmm;
 
 #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
-pub(crate) use hmm::device::{end_gpu as hmm_end_gpu, quiesced as hmm_dma_quiesced, Subscriptions};
+pub(crate) use hmm::device::{end_gpu as hmm_end_gpu, Subscriptions};
+
+/// # Safety
+/// RM or exclusive teardown ownership must cover a confirmed DMA stop until this returns.
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn hmm_dma_quiesced(gpu: u32) {
+    let uvm = UvmGuard::lock();
+    #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
+    // SAFETY: DMA has stopped and UVM excludes tree removal.
+    unsafe { crate::uvm_node::quiesce_hmm_trees(gpu) };
+    // SAFETY: UVM still protects the lost page trees, even without HMM.
+    unsafe { crate::uvm_node::lost_trees_stopped(gpu) };
+    drop(uvm);
+    #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range))]
+    // SAFETY: the caller still holds RM and DMA remains stopped.
+    unsafe { hmm::device::quiesced(gpu) };
+}
 
 #[cfg(all(nv_rs_unified, CONFIG_PROC_FS))]
 #[path = "uvm_procfs.rs"]

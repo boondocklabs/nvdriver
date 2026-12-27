@@ -416,7 +416,7 @@ fn run(cuda: &Cuda, advice: &Advice, bdf: &CStr, mode: Mode) -> Result<bool, Fai
     check("cuStreamCreate(&stream, 0)", unsafe {
         (advice.stream_create)(&mut stream, 0)
     })?;
-    let (module, function) = cuda.function(PTX_MULTIPAGE_RW, c"multipage_uvm_rw")?;
+    let (module, function) = cuda.function(device, PTX_MULTIPAGE_RW, c"multipage_uvm_rw")?;
     let buffer = cuda.alloc(TEST_BYTES)?;
     let sum = cuda.alloc(PAGE_BYTES)?;
     let workload = Workload {

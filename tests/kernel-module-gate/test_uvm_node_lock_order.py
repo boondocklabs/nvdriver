@@ -3747,7 +3747,7 @@ class TestNodeLockOrder(unittest.TestCase):
         # Mutation 19: optional guard binding (`if cond { Some(VersionLockGuard::acquire()) } else { None }`)
         # as used in production ioctl dispatch must still be tracked as held across a following probe.
         prod_opt_anchor = (
-            "let _ver_guard = if is_build_version_escape(escape, top) {\n"
+            "let _ver_guard = if serves_negotiated_version_escape(escape, top) {\n"
             "            Some(VersionLockGuard::acquire())\n"
             "        } else {\n"
             "            None\n"
@@ -5246,6 +5246,33 @@ class TestNodeLockOrder(unittest.TestCase):
 
 
 class NativeIoctlLocks(unittest.TestCase):
+    def test_every_wait_for_the_node_mutex_is_counted(self):
+        # GSP-RM reduces the busy wait when a thread waits for this mutex.
+        waits = []
+        lock = re.compile(r"\b(mutex_lock\w*)\s*\(\s*&raw\s+mut\s+(?:\w+::)*nv_rs_rmapi_lock\s*[,)]")
+        for path in IOCTL.parent.glob("*.rs"):
+            code = without_comments(path.read_text())
+            if not lock.search(code):
+                continue
+            sites = []
+            for name, body in rust_functions(code):
+                for call in lock.finditer(body):
+                    sites.append(call[1])
+                    with self.subTest(file=path.name, function=name):
+                        self.assertLess(body.index("WAITERS.fetch_add("), call.start())
+                        self.assertGreater(body.index("WAITERS.fetch_sub("), call.end())
+            self.assertCountEqual(sites, lock.findall(code), path.name)
+            waits.extend(sites)
+        self.assertCountEqual(waits, ["mutex_lock", "mutex_lock_interruptible"])
+
+    def test_stopped_lost_trees_are_published_under_uvm(self):
+        adapter = without_comments((ROOT / "kernel-open/nvidia/uvm_device_native.rs").read_text())
+        body = dict(rust_functions(adapter))["hmm_dma_quiesced"]
+        mark = body.index("lost_trees_stopped(gpu)")
+        self.assertLess(body.index("UvmGuard::lock()"), mark)
+        self.assertLess(mark, body.index("drop(uvm)"))
+
+
     def test_lock_selection_escalation_and_interrupted_retry(self):
         native = (ROOT / "kernel-open/nvidia/uvm_device_native.rs").read_text()
         fixture = Path(__file__).with_name("uvm_ioctl_locks.rs").read_text()

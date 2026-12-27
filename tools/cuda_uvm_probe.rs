@@ -15,6 +15,34 @@ pub type Module = *mut c_void;
 pub type Function = *mut c_void;
 pub type Status = c_int;
 
+#[path = "cuda_ptx_target.rs"]
+mod cuda_ptx_target;
+
+/// CUDA Driver API signature of cuDeviceGetAttribute.
+pub type GetAttribute = unsafe extern "C" fn(*mut c_int, c_int, Device) -> Status;
+
+pub fn compute_capability(get: GetAttribute, device: Device) -> Result<(i32, i32), Status> {
+    const MAJOR: i32 = 75;
+    const MINOR: i32 = 76;
+    let attribute = |id| {
+        let mut value = 0;
+        // SAFETY: both CUDA attributes write a single int to the supplied output.
+        let status = unsafe { get(&mut value, id, device) };
+        if status == 0 {
+            Ok(value)
+        } else {
+            Err(status)
+        }
+    };
+    Ok((attribute(MAJOR)?, attribute(MINOR)?))
+}
+
+/// A separate module image per device preserves the original for mixed GPU rings.
+pub fn device_ptx(ptx: &CStr, device: Device, get: GetAttribute) -> std::ffi::CString {
+    let (major, minor) = compute_capability(get, device).unwrap_or_default();
+    cuda_ptx_target::ptx_for_device(ptx, major, minor)
+}
+
 pub const ATTACH_GLOBAL: c_uint = 1;
 pub const PAGE_BYTES: usize = 4096;
 pub const PAGE_COUNT: usize = 64;
@@ -60,6 +88,7 @@ entry_points! {
     Cuda {
         init: fn(c_uint) = c"cuInit";
         device_get: fn(*mut Device, c_int) = c"cuDeviceGet";
+        device_attribute: fn(*mut c_int, c_int, Device) = c"cuDeviceGetAttribute";
         device_by_pci: fn(*mut Device, *const c_char) = c"cuDeviceGetByPCIBusId";
         context_create: fn(*mut Context, c_uint, Device) = c"cuCtxCreate_v2";
         context_destroy: fn(Context) = c"cuCtxDestroy_v2";
@@ -149,7 +178,13 @@ impl Cuda {
         Ok(address)
     }
 
-    pub fn function(&self, ptx: &CStr, name: &CStr) -> Result<(Module, Function), Failure> {
+    pub fn function(
+        &self,
+        device: Device,
+        ptx: &CStr,
+        name: &CStr,
+    ) -> Result<(Module, Function), Failure> {
+        let ptx = device_ptx(ptx, device, self.device_attribute);
         let mut module = ptr::null_mut();
         let mut function = ptr::null_mut();
         check("cuModuleLoadData", unsafe {

@@ -315,7 +315,7 @@ unsafe fn trace_fence(fence: *mut Fence, event: Sem, status: i32) {
     }
 }
 
-unsafe extern "C" fn waiter_fired(context: *mut c_void) {
+unsafe extern "C" fn waiter_fired(context: *mut c_void, error: i32) {
     // SAFETY: registration retains a reference until this callback or successful cancellation.
     unsafe {
         let fence = context.cast::<Fence>();
@@ -324,9 +324,9 @@ unsafe extern "C" fn waiter_fired(context: *mut c_void) {
             (*fence).waiter = ptr::null_mut();
             ((&raw mut (*fence).done).replace(true), (*fence).timeout_armed)
         };
-        trace_fence(fence, Sem::FenceSignal, if done { EALREADY } else { 0 });
+        trace_fence(fence, Sem::FenceSignal, if done { EALREADY } else { error });
         if !done {
-            signal_once(fence, 0);
+            signal_once(fence, error);
         }
         if armed && b::cancel_delayed_work(&raw mut (*fence).timeout_work) {
             fence_put(fence); // Timer reference.
@@ -369,7 +369,9 @@ unsafe fn report_timeout(fence: *mut Fence) {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Force {
+    Removed,
     Expired,
     Canceled,
 }
@@ -393,8 +395,9 @@ unsafe fn force_complete(fence: *mut Fence, reason: Force) {
             if !waiter.is_null() && (ops().semsurf_cancel_waiter)((*fence).semsurf, waiter) {
                 fence_put(fence); // The modeset backend removed the waiter.
             }
-            signal_once(fence, ETIMEDOUT);
+            signal_once(fence, if matches!(reason, Force::Removed) { ENODEV } else { ETIMEDOUT });
             match reason {
+                Force::Removed => trace_fence(fence, Sem::FenceSignal, ENODEV),
                 Force::Expired => report_timeout(fence),
                 Force::Canceled => trace_fence(fence, Sem::FenceSignal, ECANCELED),
             }
@@ -577,6 +580,16 @@ pub(super) fn drain() {
 
 /// Cancel the pending timers of one closed context, or all timers on shutdown.
 pub(super) fn cancel_context(context: *mut Gem) {
+    cancel_pending(context, Force::Canceled);
+}
+
+// A pending waiter on this GPU lost its producer, even if no RM callback
+// was dispatched before the unplug drained the KMS readers.
+pub(super) fn remove_context(context: *mut Gem) {
+    cancel_pending(context, Force::Removed);
+}
+
+fn cancel_pending(context: *mut Gem, reason: Force) {
     loop {
         let next = unsafe {
             let _active = IrqGuard::lock((&raw mut ACTIVE_LOCK).cast());
@@ -601,7 +614,7 @@ pub(super) fn cancel_context(context: *mut Gem) {
         // SAFETY: try_fence_get holds this reference while cancellation synchronizes.
         unsafe {
             if b::cancel_delayed_work_sync(&raw mut (*next).timeout_work) {
-                force_complete(next, Force::Canceled);
+                force_complete(next, reason);
             }
             fence_put(next);
         }

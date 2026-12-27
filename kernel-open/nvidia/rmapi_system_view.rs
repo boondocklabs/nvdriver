@@ -83,6 +83,9 @@ pub(crate) struct Allocation {
     pub(super) cache: u32,
     pub(super) contiguous: bool,
     pub(super) user_pinned: bool,
+    // KMS contributes ordinary page references rather than FOLL_PIN pins.
+    #[cfg(nv_rs_unified)]
+    pub(super) kms_pages: bool,
     pub(super) writable: bool,
     pub(super) kernel_uc: bool,
     pub(super) sources: *mut *mut Allocation,
@@ -263,20 +266,20 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_mem_check_atomic(
 pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_mem_pin_atomic(
     _gpu_id: u32, token: u64, offset: u64, length: u64,
 ) -> u32 {
+    pin_atomic(token, offset, length).err().unwrap_or(0)
+}
+
+pub(super) fn pin_atomic(token: u64, offset: u64, length: u64) -> Result<(), u32> {
     let _lock = AllocLock::lock();
+    // SAFETY: The allocation registry and all alias and pin counts are locked.
     unsafe {
-        match atomic_range(token, offset, length) {
-            Err(status) => status,
-            Ok(allocation) => {
-                if (*allocation).atomic_pin_count == u64::MAX || TOTAL_ATOMIC_PINS == u64::MAX {
-                    NO_MEMORY
-                } else {
-                    (*allocation).atomic_pin_count += 1;
-                    TOTAL_ATOMIC_PINS += 1;
-                    0
-                }
-            }
+        let allocation = atomic_range(token, offset, length)?;
+        if (*allocation).atomic_pin_count == u64::MAX || TOTAL_ATOMIC_PINS == u64::MAX {
+            return Err(NO_MEMORY);
         }
+        (*allocation).atomic_pin_count += 1;
+        TOTAL_ATOMIC_PINS += 1;
+        Ok(())
     }
 }
 

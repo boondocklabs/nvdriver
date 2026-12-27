@@ -12,6 +12,7 @@ use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::cilp_preempt::ComputePreemptMode;
+use nv_rs_core::gpu::gp100_cold_post;
 use nv_rs_core::gpu::gr_global_buffers;
 use nv_rs_core::gpu::gv100_ce_scrub::{encode_copy_at, CopyPath};
 use nv_rs_core::gpu::gv100_irq_service::{
@@ -1266,9 +1267,15 @@ const TSG_PREEMPT_REG: u64 = 0x2634;
 /// a hung group must reach the caller's recovery soon. A teardown waits once or more per channel;
 /// the total has to stay under the hardware's context-switch timeout (0x2a0c, 4.19 s).
 const PREEMPT_LIMIT_US: u32 = 100_000;
-const TSG_PREEMPT_PENDING: u32 = 1 << 20;
+/// Default Maxwell and Pascal group preempt limit, stock's 4 s (stock divergence SD-110). A Tesla M10
+/// stops compute only when the running grid has ended, Pascal without CILP when its thread blocks
+/// have. A teardown releases the group's memory next.
 const MAXWELL_PREEMPT_LIMIT_US: u32 = 4_000_000;
+/// Limit for a group that has already used up [`MAXWELL_PREEMPT_LIMIT_US`]: a teardown waits about
+/// a dozen times for the same group, under the RM node lock.
 const MAXWELL_PREEMPT_RETRY_US: u32 = 50_000;
+/// `TSG_PREEMPT_REG` bit 20: the preempt is still pending.
+const TSG_PREEMPT_PENDING: u32 = 1 << 20;
 const RUNLIST_PREEMPT_REG: u64 = 0x2638;
 const MAX_RUNLISTS: usize = 16;
 const RUNLIST_BYTES: u64 = 0x2_0000;
@@ -1581,6 +1588,12 @@ pub enum EngineArchMode {
 }
 
 impl EngineArchMode {
+    /// GP100 has an HSHUB, as GV100 has: NVIDIA flushes it with two membars after a TLB invalidate.
+    /// GP10x has none (`uvm_pascal.c:76-84`, bug 1975028, 580.178.04).
+    const fn is_pascal_with_hshub(self) -> bool {
+        matches!(self, Self::Pascal(ChipId::Gp100))
+    }
+
     const fn fixed_pbdma_count(self) -> Option<u32> {
         match self {
             Self::Maxwell(chip) => nv_rs_core::fifo::init::fixed_pbdma_count(chip),
@@ -1866,6 +1879,7 @@ pub struct LiveEngine {
     /// Per-TSG copies of the golden GR MAIN context buffer so concurrent processes/contexts
     /// never clobber each other's PGRAPH context state.
     pub tsg_gr_ctxs: KernelVec<TsgGrCtx>,
+    /// One bit per 12-bit TSG id: remembering a timeout must not allocate during teardown.
     preempt_overdue: [u8; 4096 / 8],
     /// Freed 4 KiB arena blocks (instance blocks, method buffers) to hand out again.
     pub free_blocks: KernelVec<u64>,
@@ -2261,14 +2275,17 @@ impl LiveEngine {
     fn read_ptop_copy_runlists(&mut self) -> Option<[Option<u8>; 9]> {
         let words = (0..64).map(|index| {
             let offset = mmu_v1::NV_PTOP_DEVICE_INFO_BASE + index * 4;
-            let mut word = 0;
-            if unsafe { nv_rs_pci_read32(self.pci, u64::from(offset), &mut word) } == 0 {
-                word
-            } else {
-                u32::MAX
-            }
+            self.pci_read32_checked(u64::from(offset))
+                .unwrap_or(u32::MAX)
         });
-        legacy_fifo::pascal_copy_runlists(words)
+        let copy = legacy_fifo::pascal_copy_runlists(words)?;
+        // The host accepts a channel on the runlist of an LCE without a PCE, but never runs it.
+        if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp100)
+            && self.read_pri_register(gp100_cold_post::PCI_ID)? == gp100_cold_post::P100_PCI_ID
+        {
+            return Some(legacy_fifo::keep_copy_engines(copy, self.gp100_copy_present()));
+        }
+        Some(copy)
     }
 
     fn maxwell_copy_runlist_mask(&mut self) -> u32 {
@@ -6529,7 +6546,7 @@ impl LiveEngine {
     /// Waits until `group` is off the GPU ([`nv_rs_core::fifo::preempt::gv100_group_on_gpu`]):
     /// TIMEOUT (0x65) after `timeout_us`, by default [`PREEMPT_LIMIT_US`], on the clock;
     /// INVALID_STATE when a status word cannot be read. Its channels must be disabled, or the host
-    /// may load it again. Sleeps after the first millisecond (the callers hold mutexes only).
+    /// may load it again.
     fn gv100_wait_group_off(&self, group: u32, timeout_us: Option<u32>) -> NvStatus {
         wait_while(timeout_us.unwrap_or(PREEMPT_LIMIT_US), || {
             nv_rs_core::fifo::preempt::gv100_group_on_gpu(group, |reg| self.read_pri_register(reg))
@@ -7992,12 +8009,7 @@ impl LiveEngine {
         use nv_rs_core::rmapi::providers::kernel_ce::{self, CeMapping};
         let mut words = [u32::MAX; kernel_ce::REGISTERS.len()];
         for (word, register) in words.iter_mut().zip(kernel_ce::REGISTERS) {
-            let mut value = 0;
-            if !self.pci.is_null()
-                && unsafe { nv_rs_pci_read32(self.pci, u64::from(register), &mut value) } == 0
-            {
-                *word = value;
-            }
+            *word = self.read_pri_register(register).unwrap_or(u32::MAX);
         }
         CeMapping::gp100_pcie_present(&words)
     }
@@ -8194,6 +8206,9 @@ impl LiveEngine {
         status::OK
     }
 
+    /// Unbinds every tracked channel. On GP100 each one must also read back unbound: a write that
+    /// went out does not show that the hardware let go of the channel. While this is false the
+    /// runtime stays unconfirmed, and `deactivate` keeps its channels and their memory for a retry.
     fn unbind_tracked_channels(&self) -> bool {
         let mut clean = true;
         for &ch in self.tracked_channels.as_slice() {
@@ -8202,6 +8217,16 @@ impl LiveEngine {
                 && (!self.has_gp107_graphics() || self.read_pri_register(reg as u32) == Some(0));
         }
         clean
+            && (self.arch_mode != EngineArchMode::Pascal(ChipId::Gp100)
+                || self.tracked_channels_read_unbound())
+    }
+
+    /// A PRI error and a card that does not answer have the bind bit set too.
+    fn tracked_channels_read_unbound(&self) -> bool {
+        self.tracked_channels.as_slice().iter().all(|&ch| {
+            self.read_pci_checked(CCSR_BASE + 8 * u64::from(ch))
+                .is_some_and(|word| word & legacy_fifo::NV_PCCSR_CHANNEL_INST_BIND == 0)
+        })
     }
 
     fn available(&self) -> bool {
@@ -8278,11 +8303,17 @@ impl LiveEngine {
                 if !self.arch_mode.is_pascal() && matches!(entry.runlist, 1..=5) {
                     continue;
                 }
-                runlist_clean &= self.write_pascal_register(
+                let sent = self.write_pascal_register(
                     TSG_PREEMPT_REG,
                     0x0100_0000 | (entry.tsg_id & 0xfff),
                 ).is_ok();
-                runlist_clean &= self.wait_teardown_mask_clear(TSG_PREEMPT_REG, 1 << 20);
+                let complete = sent && self.wait_teardown_mask_clear(TSG_PREEMPT_REG, TSG_PREEMPT_PENDING);
+                runlist_clean &= complete;
+                // Maxwell and Pascal share the pending bit across groups.
+                // After a failed wait let the runlist preempt cover them all.
+                if !complete && self.arch_mode.is_legacy_8b_runlist() {
+                    break;
+                }
             }
             // 3. Stop & drain all used runlists (`_nv028277rm` + `_nv028181rm` + `_nv028101rm`):
             //    disable scheduling (`0x2630`), submit empty runlists (`entries = 0`),
@@ -8675,7 +8706,8 @@ impl LiveEngine {
 
     /// Issues an architecture-exact GPU MMU TLB invalidate + FB flush:
     /// - Maxwell (`GM107`–`GM206`): `_nv040940rm` + `_nv040663rm` (`0x100cb8` only, never `0x100cec`).
-    /// - Pascal (`GP100`–`GP108`): `_nv040941rm` + `_nv040663rm` (`0x100cb8` + `0x100cec`).
+    /// - Pascal (`GP100`–`GP108`): `_nv040941rm` + `_nv040663rm` (`0x100cb8` + `0x100cec`), on GP100
+    ///   with a second flush for its HSHUB.
     /// - Volta (`GV100`): existing exact GV100 sequence (unchanged).
     /// Invalidates the hardware MMU TLB for `pdb_phys`, propagating any PCI read/write,
     /// bus-flush, or hardware acknowledgement timeout error.
@@ -8732,6 +8764,9 @@ impl LiveEngine {
                 }
                 self.poll_mmu_ctrl_checked(mmu_v2_pascal::invalidate_done)?;
                 self.flush_bus_checked()?;
+                if self.arch_mode.is_pascal_with_hshub() {
+                    self.flush_bus_checked()?;
+                }
                 return Ok(());
             }
             EngineArchMode::VoltaGv100 | EngineArchMode::GspRm(_) => {}
@@ -9170,13 +9205,14 @@ impl LiveEngine {
             if reg == mmu_v2_pascal::NV_PFB_PRI_MMU_INVALIDATE {
                 val |= 1 << 2; // HUB_ONLY (BAR address space)
             }
-            let rc = unsafe { nv_rs_pci_write32(self.pci, u64::from(reg), val) };
-            if rc != 0 {
-                return Err(rc);
-            }
+            self.write_pascal_register(u64::from(reg), val)?;
         }
         self.wait_pascal_mmu(mmu_v2_pascal::MMU_CTRL_PRI_FIFO_EMPTY)?;
-        self.flush_pascal_bar1()
+        self.flush_pascal_bar1()?;
+        if self.arch_mode.is_pascal_with_hshub() {
+            self.flush_pascal_bar1()?;
+        }
+        Ok(())
     }
 
     /// Verify the reserved pool before making a BAR1 USERD base visible to PFIFO.
@@ -10473,6 +10509,9 @@ fn runlist_wait_loop(
     Err(status::TIMEOUT)
 }
 
+/// Waits while `busy` reports the hardware busy: TIMEOUT (0x65) after `budget_us` on the clock,
+/// INVALID_STATE when `busy` cannot tell (`None`). Sleeps after the first millisecond, so the caller
+/// may hold mutexes only.
 fn wait_while(budget_us: u32, mut busy: impl FnMut() -> Option<bool>) -> NvStatus {
     let start = crate::clock::LinuxClock.monotonic_ns();
     loop {
@@ -10940,14 +10979,6 @@ impl Engine for LiveEngine {
                         if legacy_fifo::copy_runlists_from_ptop(chip)
                 ) =>
             {
-                let lce = engine - 9;
-                // GP100 PCIe: PTOP lists LCE 0..5, but a channel on an LCE without a PCE
-                // never completes its first method; hand out only CE0..CE2 (stock present 0x07).
-                if self.arch_mode == EngineArchMode::Pascal(ChipId::Gp100)
-                    && (self.gp100_copy_present() >> lce) & 1 == 0
-                {
-                    return None;
-                }
                 self.ptop_copy_runlists()?[(engine - 9) as usize].map(u32::from)
             }
             1 | 9 | 10 => Some(0),
@@ -12886,6 +12917,7 @@ impl LiveEnginePool {
             .iter()
             .filter(|e| e.active && e.nvlink_ready)
             .count();
+        // A GV100 that is alone gets no link PLL or PHY start (stock divergence SD-199).
         if ready_count < 2 {
             return;
         }
@@ -15090,6 +15122,12 @@ impl Engine for LiveEnginePool {
         self.teardown_p2p_mailbox(gpu_a, gpu_b);
     }
 
+    fn p2p_peer_id(&self, local: u32, remote: u32) -> Option<u8> {
+        // Both ends must still have the link: a GPU that stopped cleared only its own slot.
+        self.peer_id_for(remote, local)?;
+        self.peer_id_for(local, remote)
+    }
+
     fn default_page_dir(&mut self, gpu: u32) -> Option<u64> {
         self.by_gpu_mut(gpu).and_then(|e| e.default_page_dir(gpu))
     }
@@ -16290,6 +16328,36 @@ mod tests {
         assert_eq!(mock.with(|m| (m.bar1_block, m.read64(root), m.win, m.sysmem_flush_addr)), (0x100, 0, 7, 0x1234));
         assert!(mock.with(|m| m.tlb_commands.contains(&(((root >> 12) as u32) << 4, 0, 0x8000_00c5))));
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    /// The peer ids of 0x12b are those of a link that both GPUs still have.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_peer_id_is_named_while_both_gpus_have_the_link() {
+        const A: u32 = 0x100;
+        const B: u32 = 0x200;
+        let mut pool = LiveEnginePool::new();
+        for (engine, gpu, remote, id, remote_id) in [(0, A, B, 3, 5), (1, B, A, 5, 3)] {
+            let engine = &mut pool.engines[engine];
+            engine.active = true;
+            engine.gpu_id = gpu;
+            engine.p2p_peers[id] = P2pPeerSlot {
+                remote_gpu_id: remote,
+                remote_peer_id: remote_id,
+                refcount: 1,
+                is_nvlink: false,
+            };
+        }
+        let ids = |pool: &LiveEnginePool| {
+            [(A, B), (B, A), (A, A), (A, 0x300)].map(|(l, r)| Engine::p2p_peer_id(pool, l, r))
+        };
+        assert_eq!(ids(&pool), [Some(3), Some(5), None, None]);
+        // B stops and clears its own slots; the slot of A stays behind.
+        pool.engines[1].p2p_peers[5] = P2pPeerSlot::empty();
+        assert_eq!(pool.peer_id_for(A, B), Some(3));
+        assert_eq!(ids(&pool), [None; 4]);
+        pool.engines[1].active = false;
+        assert_eq!(ids(&pool), [None; 4]);
     }
 
     /// A mock PCI lease whose `NV_UFLUSH_*` registers (0x70000, 0x70010, 0x70004) read
@@ -18135,7 +18203,7 @@ mod tests {
                         m.reg_writes.clear();
                         m.read_seq.insert(reg, [unreadable].into());
                     });
-                    let st = if bit == enable {
+                    let st = if bit == 0x400 {
                         pool.enable(TSG_GPU, 3)
                     } else {
                         pool.disable(TSG_GPU, 3)
@@ -18389,6 +18457,48 @@ mod tests {
             for (engine, runlist) in VIDEO.into_iter().chain(OTHER) {
                 assert_eq!(eng.engine_runlist(0, engine), Some(runlist), "{mode:?} {engine:#x}");
             }
+        }
+    }
+
+    /// PTOP of a PCIe Tesla P100 lists six copy engines, and the board has PCEs for three. A bind
+    /// to one of the others is refused: its channel would never run.
+    #[test]
+    fn gp100_refuses_copy_engines_without_a_pce() {
+        // Nonzero PTOP words of a GP100, as in `pascal_copy_runlists_match_next_p100_and_p104`.
+        const PTOP: [u32; 36] = [
+            0x8006183e, 0x80000003, 0x400005, 0x98c28c3e, 0x8000004f, 0x1040ad, 0x9ce30e3e, 0x8000004f, 0x41040b5,
+            0xac03aa3e, 0x8000004f, 0x81040dd, 0x84289e3e, 0x80000043, 0x84015, 0x8c679c3e, 0x80000037, 0x87095,
+            0x8848243e, 0x8000003b, 0x1c80cd, 0x9080a63e, 0x8000003b, 0x41cc08d, 0xa1052c3e, 0x8000004f, 0xc1040e5,
+            0xa525ae3e, 0x8000004f, 0x101040ed, 0xa941303e, 0x8000004f, 0x141040f5, 0x94a2083e, 0x8000003b, 0x81d00a5,
+        ];
+        let mock = MockPraminGuard::install();
+        let mut runlists = |chip: ChipId, pci_id: u32| {
+            let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
+            eng.arch_mode = EngineArchMode::Pascal(chip);
+            for (index, word) in PTOP.into_iter().enumerate() {
+                set_reg(0x2_2700 + 4 * index as u64, word);
+            }
+            // The measured board has three physical engines routed to CE0..2.
+            for (n, &reg) in nv_rs_core::rmapi::providers::kernel_ce::REGISTERS[..3].iter().enumerate() {
+                set_reg(u64::from(reg), n as u32);
+            }
+            set_reg(0x8_8000, pci_id);
+            let found: Vec<_> = (9..=17).map(|engine| eng.engine_runlist(0, engine)).collect();
+            let found: [Option<u32>; 9] = found.try_into().unwrap();
+            // An id that did not read is asked for again.
+            set_reg(0x8_8000, 0x15f8_10de);
+            let again = eng.engine_runlist(0, 9);
+            eng.clear_and_free();
+            (found, again)
+        };
+        let three = [Some(6), Some(7), Some(0), None, None, None, None, None, None];
+        let six = [Some(6), Some(7), Some(0), Some(8), Some(9), Some(10), None, None, None];
+        assert_eq!(runlists(ChipId::Gp100, 0x15f8_10de), (three, Some(6)));
+        // The other GP100 boards keep their table; nobody has shown which engines they lack.
+        assert_eq!(runlists(ChipId::Gp100, 0x15f9_10de), (six, Some(6)));
+        assert_eq!(runlists(ChipId::Gp102, 0x15f8_10de), (six, Some(6)));
+        for bad in [u32::MAX, 0xbadf_1100] {
+            assert_eq!(runlists(ChipId::Gp100, bad), ([None; 9], Some(6)), "{bad:#x}");
         }
     }
 
@@ -21976,7 +22086,40 @@ mod tests {
 
         mock.with(|m| m.mmu_ctrl_val = 0x0001_8000);
         assert_eq!(eng.flush_tlb_checked(pdb), Ok(()));
-        assert_eq!(mock.with(|m| (m.tlb_flushes, m.bus_flushes)), (3, 2));
+        assert_eq!(mock.with(|m| (m.tlb_flushes, m.bus_flushes)), (3, 3));
+    }
+
+    /// The chips with an HSHUB get two bus flushes after a TLB invalidate; when the second one fails,
+    /// the invalidate has failed.
+    #[test]
+    fn a_tlb_invalidate_flushes_the_hshub_of_gp100_and_gv100() {
+        type Invalidate = fn(&mut LiveEngine) -> bool;
+        let run = |mode: EngineArchMode, fail_after: Option<usize>, invalidate: Invalidate| {
+            let mock = MockPraminGuard::install();
+            let mut eng = LiveEngine::new();
+            eng.active = true;
+            eng.gpu_id = 24;
+            eng.pci = mock.pci();
+            eng.arch_mode = mode;
+            mock.with(|m| m.fail_bus_flush_after = fail_after);
+            let ok = invalidate(&mut eng);
+            let flushes = mock.with(|m| (m.tlb_flushes, m.bus_flushes));
+            eng.clear_and_free();
+            assert_eq!(flushes.0, 1, "{mode:?}");
+            (ok, flushes.1)
+        };
+        let root: Invalidate = |eng| eng.flush_tlb_checked(0x1000).is_ok();
+        let bar1: Invalidate = |eng| eng.invalidate_pascal_bar1(0x1000).is_ok();
+        let gp100 = EngineArchMode::Pascal(ChipId::Gp100);
+        for (mode, invalidate) in [(gp100, root), (gp100, bar1), (EngineArchMode::VoltaGv100, root)] {
+            assert_eq!(run(mode, None, invalidate), (true, 2), "{mode:?}");
+            assert_eq!(run(mode, Some(1), invalidate), (false, 1), "{mode:?}");
+        }
+        for chip in [ChipId::Gp102, ChipId::Gp104, ChipId::Gp106, ChipId::Gp107, ChipId::Gp108] {
+            assert_eq!(run(EngineArchMode::Pascal(chip), None, root), (true, 1), "{chip:?}");
+            assert_eq!(run(EngineArchMode::Pascal(chip), None, bar1), (true, 1), "{chip:?}");
+        }
+        assert_eq!(run(EngineArchMode::Maxwell(ChipId::Gm107), None, root), (true, 1));
     }
 
     #[test]
@@ -26499,6 +26642,65 @@ mod tests {
         assert_eq!(mock.with(|m| m.ccsr_unbinds.len()), 1);
     }
 
+    /// A GP100 channel that still reads bound after its unbind keeps the runtime, its channels and
+    /// the UVM lifetime until a later try reads it back without the bind bit. Other chips do not
+    /// read it back.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_gp100_channel_that_reads_bound_after_its_unbind_keeps_the_runtime() {
+        use crate::rmapi_node::check_runtime_recovery;
+
+        const GPU: u32 = 47;
+        const CHANNELS: [u32; 2] = [13, 14];
+        const LAST: u64 = CCSR_BASE + 8 * CHANNELS[1] as u64;
+        const BOUND: u32 = 0x8000_0100;
+        const POINTER_ONLY: u32 = 0x0000_0100;
+        let start = |mock: &MockPraminGuard, mode: EngineArchMode, word: u32| {
+            let mut pool = LiveEnginePool::new();
+            let eng = &mut pool.engines[0];
+            eng.active = true;
+            eng.gpu_id = GPU;
+            eng.pci_generation = 1;
+            eng.pci = mock.pci();
+            eng.arch_mode = mode;
+            for ch in CHANNELS {
+                assert!(eng.record_channel(ch));
+            }
+            mock.with(|m| m.plain_regs.insert(LAST, word));
+            pool
+        };
+        let gp100 = EngineArchMode::Pascal(ChipId::Gp100);
+        // Still bound, a PRI error, and a card that does not answer.
+        for word in [BOUND, 0xbadf_1000, u32::MAX] {
+            let mock = MockPraminGuard::install();
+            let mut pool = start(&mock, gp100, word);
+            let (lifetime, _) = pool.uvm_engine(GPU).unwrap();
+
+            assert!(!pool.deactivate_gpu(GPU), "{word:#x}");
+            assert!(pool.has_retained_recovery(GPU));
+            assert!(!pool.uvm_lifetime_retired(lifetime));
+            assert_eq!(pool.engines[0].tracked_channels.as_slice(), &CHANNELS);
+            assert_eq!(check_runtime_recovery(&mut pool, GPU, mock.pci(), 1), Err(-16));
+            assert_eq!(pool.engines[0].tracked_channels.as_slice(), &CHANNELS);
+
+            mock.with(|m| m.plain_regs.insert(LAST, 0));
+            assert_eq!(check_runtime_recovery(&mut pool, GPU, mock.pci(), 1), Ok(true));
+            assert!(pool.uvm_lifetime_retired(lifetime));
+            assert!(pool.engines[0].tracked_channels.is_empty());
+        }
+        // A pointer without the bind bit is no bound channel, and the other chips stop as before.
+        for (mode, word) in [
+            (gp100, POINTER_ONLY),
+            (EngineArchMode::Pascal(ChipId::Gp104), BOUND),
+            (EngineArchMode::VoltaGv100, BOUND),
+        ] {
+            let mock = MockPraminGuard::install();
+            let mut pool = start(&mock, mode, word);
+            assert!(pool.deactivate_gpu(GPU), "{mode:?}");
+            assert!(pool.engines[0].tracked_channels.is_empty());
+        }
+    }
+
     #[test]
     fn deactivate_fails_on_runlist_preempt_timeout_and_gr_idle_timeout_and_clears_on_ce_recovery() {
         let mock = MockPraminGuard::install();
@@ -26579,6 +26781,42 @@ mod tests {
         assert_eq!(eng3.gpu_id, 49);
         eng3.clear_and_free();
         mock.with(|m| m.gr_busy_forever = false);
+    }
+
+    /// The teardown knows every group since the load. On Maxwell and Pascal it waits only once for a
+    /// preempt that hangs; the runlist preempt after it asks for all groups.
+    #[test]
+    fn deactivate_waits_once_for_a_hung_group_preempt_on_maxwell_and_pascal() {
+        let stop = |mode: EngineArchMode, preempt_state: u32| {
+            let mock = MockPraminGuard::install();
+            mock.with(|m| {
+                m.plain_regs.insert(TSG_PREEMPT_REG, preempt_state);
+            });
+            let mut eng = LiveEngine::new();
+            eng.active = true;
+            eng.gpu_id = 47;
+            eng.pci = mock.pci();
+            eng.arch_mode = mode;
+            eng.used_runlists = 1;
+            for tsg_id in [3, 4, 5] {
+                eng.record_tsg(tsg_id, 0);
+            }
+            eng.deactivate();
+            eng.clear_and_free();
+            assert_eq!(mock_writes_to(RUNLIST_PREEMPT_REG), [1], "{mode:?}");
+            mock_writes_to(TSG_PREEMPT_REG)
+        };
+        let all = [0x0100_0003, 0x0100_0004, 0x0100_0005];
+        for mode in [
+            EngineArchMode::Maxwell(ChipId::Gm107),
+            EngineArchMode::Pascal(ChipId::Gp100),
+            EngineArchMode::Pascal(ChipId::Gp104),
+        ] {
+            assert_eq!(stop(mode, 0), all, "{mode:?}");
+            assert_eq!(stop(mode, TSG_PREEMPT_PENDING), all[..1], "{mode:?}");
+        }
+        // A GV100 answers per group in its status registers; its teardown stays as it is.
+        assert_eq!(stop(EngineArchMode::VoltaGv100, TSG_PREEMPT_PENDING), all);
     }
 
     /// PBDMA interrupt register of unit `index`, `INTR_0` (`+0x108`) or `INTR_1` (`+0x148`).

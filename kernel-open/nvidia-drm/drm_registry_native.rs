@@ -132,6 +132,7 @@ unsafe fn free_device(device: *mut Device) {
         if !(*device).kms.is_null() {
             (ops().close_device)((*device).kms);
         }
+        ptr::drop_in_place(&raw mut (*device).master);
         b::kfree(device.cast());
     }
 }
@@ -202,6 +203,7 @@ pub(super) fn register_gpu(gpu: u32, fallback: *mut b::pci_dev) -> i32 {
         if device.is_null() {
             return Err(ENOMEM);
         }
+        super::master::Master::init(&raw mut (*device).master, gpu);
         let private = Unregistered(device);
         (*device).gpu_id = gpu;
         let ret = (ops().open_device)(gpu, &raw mut (*device).kms);
@@ -273,6 +275,7 @@ unsafe fn disconnect_device(device: *mut Device) {
         if nv_rs_drm_modeset_enabled() {
             d::drm_kms_helper_poll_disable(dev);
         }
+        (*device).master.retire();
         b::drm_dev_unplug(dev);
         if nv_rs_drm_modeset_enabled() {
             d::drm_atomic_helper_shutdown(dev);
@@ -400,6 +403,7 @@ pub(super) fn shutdown_heads() {
     }
     for dev in refs.into_iter().take(count) {
         unsafe {
+            (*atomic::device(dev)).master.retire();
             d::drm_atomic_helper_shutdown(dev);
             b::drm_dev_put(dev);
         }

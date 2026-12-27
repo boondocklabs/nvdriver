@@ -141,6 +141,7 @@ entry_points! {
         init: fn(u32) = c"cuInit";
         count: fn(*mut i32) = c"cuDeviceGetCount";
         device: fn(*mut Device, i32) = c"cuDeviceGet";
+        device_attribute: fn(*mut i32, i32, Device) = c"cuDeviceGetAttribute";
         name: fn(*mut c_char, i32, Device) = c"cuDeviceGetName";
         uuid: fn(*mut [u8; 16], Device) = c"cuDeviceGetUuid";
         total_mem: fn(*mut usize, Device) = c"cuDeviceTotalMem_v2";
@@ -305,11 +306,12 @@ impl Gpu {
 
     fn launch_transform(&mut self, api: &Api, index: usize) -> Result<(), Status> {
         self.select(api)?;
+        let ptx = cuda_uvm_probe::device_ptx(PTX, self.device, api.device_attribute);
         unsafe {
             status((api.alloc)(&mut self.source, BYTES))?;
             status((api.alloc)(&mut self.dest, BYTES))?;
             status((api.upload)(self.source, self.input.as_ptr().cast(), BYTES))?;
-            status((api.module)(&mut self.module, PTX.as_ptr().cast()))?;
+            status((api.module)(&mut self.module, ptx.as_ptr().cast()))?;
             for (symbol, function) in [
                 (c"vec_transform", &mut self.transform),
                 (c"vec_add", &mut self.add),

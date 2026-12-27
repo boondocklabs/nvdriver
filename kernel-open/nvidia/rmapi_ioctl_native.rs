@@ -267,6 +267,18 @@ unsafe extern "C" {
     fn nv_rs_rmapi_copy_fault(command: u32, top: *mut u8, len: usize, output: bool) -> i32;
 }
 
+// Only the higher-order WB pool currently has a shrinker in the Rust adapter.
+#[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+pub(crate) fn reclaimable_pool_pages() -> u64 {
+    rmapi_pages::wb::pages()
+}
+
+#[cfg(not(nv_rs_unified))]
+unsafe extern "Rust" {
+    #[link_name = "nv_rs_rmapi_params_copy_out"]
+    fn standalone_params_copy_out(command: u32, top: &[u8]) -> bool;
+}
+
 struct NodeLock;
 
 impl NodeLock {
@@ -281,8 +293,8 @@ impl NodeLock {
     }
 
     fn uninterruptible() -> Self {
-        unsafe { b::mutex_lock(&raw mut nv_rs_rmapi_lock) };
-        Self::acquired()
+        rmapi_globals::lock_node();
+        Self
     }
 
     #[cfg(not(nv_rs_rmapi_edu))]
@@ -994,6 +1006,11 @@ fn transport(
         let copy_fault = || {
             nv_rs_rmapi_copy_fault(req.command, top.data, top.len, true);
         };
+        // Decide from the control status before a failed side write can replace it.
+        #[cfg(nv_rs_unified)]
+        let params_out = params.len != 0 && crate::rmapi_node::Node::params_copy_out(req.command, top.reply());
+        #[cfg(not(nv_rs_unified))]
+        let params_out = params.len != 0 && standalone_params_copy_out(req.command, top.reply());
         // The Rust core owns this bounded write array and the source storage.
         for write in writes.iter().take(write_count as usize) {
             let data = if write.use_inline {
@@ -1017,7 +1034,7 @@ fn transport(
             copy_fault();
             reply_copied = false;
         }
-        if params.len != 0 && !params.write(address) {
+        if params_out && !params.write(address) {
             copy_fault();
             reply_copied = false;
         }

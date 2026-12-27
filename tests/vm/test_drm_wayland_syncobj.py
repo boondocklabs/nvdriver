@@ -2601,6 +2601,182 @@ int run_tests(void) {
 
 
 class NativeWaitQueue(unittest.TestCase):
+    def test_fbdev_ttm_bar1_vmap_and_revocation_safety(self):
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "offline"))
+        from native_fixture import function, run_rust_case
+
+        src = DRM_SOURCE.with_name("drm_gem_native.rs").read_text()
+        code = "\n".join("unsafe " + function(src, name) for name in (
+            "fbdev_ttm_client", "dumb_buffer", "gem_vmap", "gem_vunmap",
+            "gem_export", "release_gpu", "map_scanout_sgt", "free_scanout_sgt",
+        ))
+        run_rust_case(r"""
+#![allow(non_camel_case_types,dead_code,unused_unsafe)]
+use std::{ptr,cell::Cell, sync::atomic::{AtomicUsize, Ordering}};
+type c_void=();
+const FORCE_SYSMEM:u32=1<<31;
+const NVKMS:u32=0;
+const EOPNOTSUPP:i32=-95;
+const ENOMEM:i32=-12;
+const ENODEV:i32=-19;
+const EINVAL:i32=-22;
+const TO_DEVICE:u32=1;
+thread_local! {
+    static TRACE:Cell<u64>=Cell::new(0);
+    static MODE:Cell<u32>=Cell::new(0);
+    static MAP:Cell<*mut b::iosys_map>=Cell::new(ptr::null_mut());
+    static OBJ:Cell<*mut Gem>=Cell::new(ptr::null_mut());
+    static GONE:Cell<bool>=Cell::new(false);
+    static SGT:Cell<*mut b::sg_table>=Cell::new(ptr::null_mut());
+}
+fn log(id:u64){TRACE.set(10*TRACE.get()+id)}
+struct Caps {display_present:u32,window_channel_class:u32}
+struct Device {dev:*mut b::drm_device,caps:Caps,pci:*mut b::pci_dev}
+struct DeviceAccess;
+impl DeviceAccess {
+    fn enter(_: *mut b::drm_device)->Result<(),()> {if GONE.get(){Err(())}else{Ok(())}}
+}
+struct Memory {
+    is_vidmem:u8,bar1_phys:u64,rm_ctxdma_handle:u32,size:u64,
+    pages:*mut *mut u8,page_count:u32,
+}
+struct Gem {
+    dev:*mut b::drm_device,device:*mut Device,memory:*mut Memory,kind:u32,
+    host_pages:bool,fbdev_client:bool,fbdev_maps:AtomicUsize,scanout_sgt:*mut b::sg_table,semsurf:*mut (),
+}
+struct GemRef(*mut Gem);
+impl GemRef {
+    fn from_allocation(r:Result<*mut Gem,i32>)->Result<Self,i32>{r.map(Self)}
+}
+impl Drop for GemRef {
+    fn drop(&mut self) { unsafe {
+        let gem=Box::from_raw(self.0);
+        if !gem.memory.is_null() {drop(Box::from_raw(gem.memory));}
+    } }
+}
+fn nv_rs_gem_create_nvkms(d:*mut Device,size:u64,_:u8,_:u8,flags:u32)->Result<*mut Gem,i32> {
+    let host=flags==FORCE_SYSMEM;
+    log(if host{2}else{1});
+    if !host {
+        if MODE.get()==1 {return Err(ENOMEM)}
+        if MODE.get()==2 {return Err(ENODEV)}
+    }
+    let m=Box::into_raw(Box::new(Memory{
+        is_vidmem:u8::from(!host && MODE.get()!=3),bar1_phys:if MODE.get()==4{0}else{0x4000},
+        rm_ctxdma_handle:0,size,pages:ptr::dangling_mut(),page_count:1,
+    }));
+    Ok(Box::into_raw(Box::new(Gem{dev:unsafe {(*d).dev},device:d,memory:m,kind:NVKMS,host_pages:host,
+        fbdev_client:false,fbdev_maps:AtomicUsize::new(0),scanout_sgt:ptr::null_mut(),semsurf:ptr::null_mut()})))
+}
+fn map_memory(m:*mut Memory)->Result<(*mut u8,bool),i32> {
+    Ok((ptr::dangling_mut(),unsafe {(*m).is_vidmem!=0}))
+}
+fn err_ptr(code:i32)->*mut u8 {code as isize as *mut u8}
+mod b {
+    use super::*;
+    pub type dma_buf=u8;
+    pub type drm_gem_object=Gem;
+    pub struct drm_device {pub fb_helper:*mut *mut drm_file}
+    pub struct drm_file {pub filp:*mut u8}
+    pub struct pci_dev {pub dev:u8}
+    pub struct segment {pub dma_address:u64,pub dma_length:u32}
+    pub struct sg_table {pub sgl:*mut segment,pub nents:u32}
+    #[derive(Default)] pub struct Address {pub vaddr:*mut u8}
+    #[derive(Default)] pub struct iosys_map {pub is_iomem:bool,pub __bindgen_anon_1:Address}
+    pub fn drm_gem_prime_export(_: *mut Gem,_:i32)->*mut u8 {ptr::dangling_mut()}
+    pub fn msleep(_:u32) {
+        // Simulate the blit finishing concurrently with driver removal.
+        assert!(GONE.get());
+        log(3);
+        let map=MAP.replace(ptr::null_mut());
+        assert!(!map.is_null());
+        unsafe {adapter::gem_vunmap(OBJ.get(),map)};
+    }
+    pub fn drm_prime_pages_to_sg(_: *mut drm_device,_:*mut *mut u8,_:u32)->*mut sg_table {SGT.get()}
+    pub fn dma_map_sgtable(_: *mut u8,_:*mut sg_table,_:u32,_:u32)->i32 {
+        log(5); if MODE.get()==5 {-5} else {0}
+    }
+    pub fn dma_unmap_sgtable(_: *mut u8,_:*mut sg_table,_:u32,_:u32){log(6)}
+    pub fn sg_free_table(_:*mut sg_table){log(7)}
+    pub fn kfree(_:*mut u8){log(8)}
+}
+struct Ops {
+    free_memory:fn(*mut (),*mut Memory),disown_memory:fn(*mut (),*mut Memory),semsurf_destroy:fn(*mut (),*mut ()),
+}
+fn ops()->Ops {
+    Ops{free_memory:|_,m|{log(4);unsafe{drop(Box::from_raw(m));}},
+        disown_memory:|_,_|unreachable!(),semsurf_destroy:|_,_|unreachable!()}
+}
+mod drm_ext {pub const NV_RS_FBDEV_CLIENT_FILE_OFFSET:u32=0;}
+mod adapter {
+    use super::*;
+""" + function(src,"needs_sysmem") + "\n" + code.replace("unsafe fn ", "pub(super) unsafe fn ") + r"""
+}
+fn main() {
+    use adapter::*;
+    let mut fbdev=b::drm_file{filp:ptr::null_mut()};
+    let mut other=b::drm_file{filp:ptr::null_mut()};
+    let mut user=b::drm_file{filp:ptr::dangling_mut()};
+    let mut owner=&raw mut fbdev;
+    let mut drm=b::drm_device{fb_helper:&raw mut owner};
+    let mut d=Device{dev:&mut drm,pci:&mut b::pci_dev{dev:0},
+        caps:Caps{display_present:1,window_channel_class:0xc97e}};
+    unsafe {
+        for mode in [1,2,3,4] {
+            MODE.set(mode);
+            let r=dumb_buffer(&mut d,4096,&mut fbdev);
+            if mode==2 {
+                assert_eq!(r.err(),Some(ENODEV));
+                assert_eq!(TRACE.replace(0),1);
+            } else {
+                let g=r.unwrap();
+                assert!((*g.0).fbdev_client && (*g.0).host_pages);
+                assert_eq!(TRACE.replace(0),12);
+            }
+        }
+        MODE.set(0);
+        let mut map=b::iosys_map::default();
+        let kernel=dumb_buffer(&mut d,4096,&mut other).unwrap();
+        assert!(!(*kernel.0).fbdev_client && (*kernel.0).host_pages);
+        assert_eq!(TRACE.replace(0),2);
+        assert_eq!(gem_vmap(kernel.0,&mut map),0);
+        assert!(!map.is_iomem);
+        gem_vunmap(kernel.0,&mut map);
+        let regular=dumb_buffer(&mut d,4096,&mut user).unwrap();
+        assert_eq!(gem_vmap(regular.0,&mut map),EOPNOTSUPP);
+        assert_eq!(gem_export(regular.0,0),ptr::dangling_mut());
+        let fb=dumb_buffer(&mut d,4096,&mut fbdev).unwrap();
+        assert_eq!(TRACE.replace(0),11);
+        assert_eq!(gem_export(fb.0,0),err_ptr(EOPNOTSUPP));
+        assert_eq!(gem_vmap(fb.0,&mut map),0);
+        assert!(map.is_iomem);
+        GONE.set(true);
+        assert_eq!(gem_vmap(fb.0,&mut b::iosys_map::default()),ENODEV);
+        MAP.set(&raw mut map);
+        OBJ.set(fb.0);
+        release_gpu(fb.0,ptr::null_mut(),true);
+        assert_eq!(TRACE.replace(0),34);
+        assert_eq!((*fb.0).fbdev_maps.load(Ordering::Acquire),0);
+        let mut seg=b::segment{dma_address:0x10000,dma_length:4096};
+        let mut table=b::sg_table{sgl:&raw mut seg,nents:1};
+        SGT.set(&raw mut table);
+        let m=(*kernel.0).memory;
+        let t=map_scanout_sgt(&mut d,m).unwrap();
+        free_scanout_sgt(&mut d,t);
+        assert_eq!(TRACE.replace(0),5678);
+        for (n,base,len) in [(2,4,4096),(1,0,4096),(1,4,1024)] {
+            table.nents=n;seg.dma_address=base;seg.dma_length=len;
+            assert_eq!(map_scanout_sgt(&mut d,m),Err(ENOMEM));
+            assert_eq!(TRACE.replace(0),5678);
+        }
+        MODE.set(5);
+        assert_eq!(map_scanout_sgt(&mut d,m),Err(-5));
+        assert_eq!(TRACE.replace(0),578);
+    }
+}
+""", "fbdev_ttm_bar1_vmap_and_revocation_safety", cfg=("CONFIG_DRM_FBDEV_EMULATION",))
+
     def test_callback_cancel_and_ordered_drain(self):
         import sys
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "offline"))

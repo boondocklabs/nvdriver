@@ -98,6 +98,8 @@ step rust_gsp_firmware_store sh tools/test_rust_gsp_firmware_store.sh
 step test_uninstall_unbind_order python3 tests/offline/test_uninstall_unbind_order.py
 step board_reference python3 tests/offline/test_board_reference.py
 step dev_health_module_state python3 tests/offline/test_dev_health_module_state.py
+step generation_contributor_map python3 -B tools/generate_generation_guide.py --check
+step test_generation_contributor_map python3 -B tests/offline/test_generation_contributor_map.py
 step generation_integration env NV_RS_VERIFY_GENERATION=1 python3 tests/offline/test_generation_integration.py
 step generation_readiness python3 tools/verify_generation_readiness.py
 step startup_provenance python3 tests/offline/test_startup_provenance.py

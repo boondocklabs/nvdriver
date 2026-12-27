@@ -2,16 +2,29 @@
 //! LD_PRELOAD capture of the calling process's NVIDIA and opt-in DRM ioctls.
 //! t_ns is the CLOCK_MONOTONIC start in nanoseconds, comparable across
 //! processes in the same time namespace during the same boot.
+//! NV_CAPTURE_OUT accepts %p (PID) and %c (process name). Each child
+//! configures its own output. NV_CAPTURE_UVM_ABI can be 580 or 620.
 //! Build: rustc --edition=2024 --crate-type=cdylib -O nv_ioctl_capture.rs -o nv_ioctl_capture.so
 
 use std::{
     env,
-    ffi::{c_char, c_int, c_long, c_ulong, c_void},
+    ffi::{c_char, c_int, c_long, c_ulong, c_void, OsStr},
     fs::{self, File, OpenOptions},
     io::{self, BufWriter, Write},
-    os::unix::ffi::OsStrExt,
+    os::{
+        fd::{AsRawFd, IntoRawFd},
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, OpenOptionsExt},
+        },
+    },
+    path::PathBuf,
     ptr,
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex, MutexGuard, OnceLock,
+    },
+    time::{Duration, Instant},
 };
 
 const RTLD_NEXT: *mut c_void = ptr::without_provenance_mut(usize::MAX);
@@ -65,29 +78,353 @@ unsafe extern "C" {
     ) -> c_long;
 }
 
-struct Capture {
-    file: BufWriter<File>,
-    sequence: c_ulong,
+mod rm_alloc_param_sizes;
+
+const O_APPEND: c_int = 0o2000;
+const O_NONBLOCK: c_int = 0o4000;
+const O_NOFOLLOW: c_int = 0o400000;
+const F_SETFL: c_int = 4;
+const LOCK_EX: c_int = 2;
+const LOCK_NB: c_int = 4;
+const PTHREAD_CANCEL_DISABLE: c_int = 1;
+const MAX_PATH: usize = 4095;
+const LOCK_WAIT: Duration = Duration::from_secs(2);
+
+type Hook = extern "C" fn();
+
+unsafe extern "C" {
+    fn pthread_atfork(prepare: Hook, parent: Hook, child: Hook) -> c_int;
+    fn pthread_setcancelstate(state: c_int, old: *mut c_int) -> c_int;
+    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+    fn flock(fd: c_int, flags: c_int) -> c_int;
+    fn close(fd: c_int) -> c_int;
 }
 
 static REAL: OnceLock<Option<RealIoctl>> = OnceLock::new();
-static OUTPUT: OnceLock<Option<Mutex<Capture>>> = OnceLock::new();
+static FORK_READY: AtomicBool = AtomicBool::new(false);
+static OUTPUT: Mutex<Capture> = Mutex::new(Capture::new());
+static mut FORK_GUARD: Option<MutexGuard<'static, Capture>> = None;
 
-fn output() -> Option<&'static Mutex<Capture>> {
-    OUTPUT
-        .get_or_init(|| {
-            let path = env::var_os("NV_CAPTURE_OUT").unwrap_or_else(|| "/dev/stderr".into());
-            let file = OpenOptions::new()
-                .append(true)
-                .create(true)
-                .open(path)
-                .ok()?;
-            Some(Mutex::new(Capture {
-                file: BufWriter::with_capacity(64 << 10, file),
-                sequence: 0,
-            }))
+fn output() -> MutexGuard<'static, Capture> {
+    OUTPUT.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+extern "C" fn prepare_fork() {
+    let guard = output();
+    // SAFETY: OUTPUT serializes the prepare hooks. The matching after-hook
+    // runs on the same thread, reads the slot and releases the guard.
+    unsafe { (&raw mut FORK_GUARD).write(Some(guard)) };
+}
+
+extern "C" fn resume_parent() {
+    // SAFETY: paired with prepare_fork, still holding OUTPUT.
+    drop(unsafe { (&raw mut FORK_GUARD).replace(None) });
+}
+
+extern "C" fn reset_child() {
+    // SAFETY: paired with prepare_fork, still holding OUTPUT. Defer all
+    // allocation and destruction of the old configuration until a new call.
+    if let Some(mut state) = unsafe { (&raw mut FORK_GUARD).replace(None) } {
+        if let Some(fd) = state.active.take() {
+            unsafe { close(fd) };
+        }
+        state.reset = true;
+    }
+}
+
+extern "C" fn install_hooks() {
+    let ok = unsafe { pthread_atfork(prepare_fork, resume_parent, reset_child) == 0 };
+    FORK_READY.store(ok, Ordering::Release);
+}
+
+#[used]
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+static INSTALL: Hook = install_hooks;
+
+type Identity = (u64, u64);
+
+fn identity(info: &fs::Metadata) -> Identity {
+    (info.dev(), info.ino())
+}
+
+struct Config {
+    path: PathBuf,
+    stderr: bool,
+    per_process: bool,
+}
+
+impl Config {
+    fn read() -> Result<Self, &'static str> {
+        if !FORK_READY.load(Ordering::Acquire) {
+            return Err("cannot register fork handlers; not capturing");
+        }
+        let raw = env::var_os("NV_CAPTURE_OUT").unwrap_or_else(|| "/dev/stderr".into());
+        let stderr = raw == "/dev/stderr";
+        let mut per_process = false;
+        let mut path = if stderr {
+            PathBuf::from("/proc/self/fd/2")
+        } else if raw.as_bytes().contains(&b'%') {
+            let comm = fs::read("/proc/self/comm").unwrap_or_default();
+            let name = comm
+                .split(|b| matches!(b, b'\n' | b'/' | 0))
+                .next()
+                .unwrap_or_default();
+            let name = if name.iter().all(|b| *b == b'.') {
+                b"unknown"
+            } else {
+                name
+            };
+            let pid = std::process::id().to_string();
+            let mut text = raw.as_bytes();
+            let mut expanded = Vec::new();
+            while !text.is_empty() {
+                let (part, used) = match text {
+                    [b'%', b'p', ..] => {
+                        per_process = true;
+                        (pid.as_bytes(), 2)
+                    }
+                    [b'%', b'c', ..] => (name, 2),
+                    _ => (&text[..1], 1),
+                };
+                if expanded.len() + part.len() > MAX_PATH {
+                    return Err("NV_CAPTURE_OUT expands past 4095 bytes; not capturing");
+                }
+                expanded.extend_from_slice(part);
+                text = &text[used..];
+            }
+            PathBuf::from(OsStr::from_bytes(&expanded))
+        } else {
+            PathBuf::from(raw)
+        };
+        if path.is_relative() {
+            path = env::current_dir()
+                .map_err(|_| "cannot resolve output directory")?
+                .join(path);
+        }
+        if path.as_os_str().as_bytes().len() > MAX_PATH {
+            return Err("absolute output path too long; not capturing");
+        }
+        Ok(Self {
+            path,
+            stderr,
+            per_process,
         })
-        .as_ref()
+    }
+}
+
+struct Capture {
+    config: Option<Config>,
+    reset: bool,
+    sequence: c_ulong,
+    active: Option<c_int>,
+    target: Option<Identity>,
+    incomplete: Option<Identity>,
+    timed_out: bool,
+    warned_lock: bool,
+    warned_write: bool,
+}
+
+impl Capture {
+    const fn new() -> Self {
+        Self {
+            config: None,
+            reset: true,
+            sequence: 0,
+            active: None,
+            target: None,
+            incomplete: None,
+            timed_out: false,
+            warned_lock: false,
+            warned_write: false,
+        }
+    }
+
+    fn configure(&mut self) -> Result<(), &'static str> {
+        if self.reset {
+            // A forked child must not append to an inherited torn record,
+            // even when its expanded %p path aliases the same inode.
+            *self = Self {
+                reset: false,
+                incomplete: self.incomplete,
+                ..Self::new()
+            };
+            let config = Config::read()?;
+            if self.incomplete.is_some() && !config.per_process {
+                return Ok(());
+            }
+            if config.stderr {
+                self.target = Some(identity(
+                    &fs::metadata(&config.path).map_err(|_| "stderr is unavailable")?,
+                ));
+            }
+            self.config = Some(config);
+        }
+        Ok(())
+    }
+
+    // Open per record: an application may close and reuse any fd between calls.
+    fn open_record(&mut self) -> Option<File> {
+        let config = self.config.as_ref()?;
+        let file = OpenOptions::new()
+            .append(true)
+            .create(!config.stderr && self.target.is_none())
+            .mode(0o600)
+            .custom_flags(O_NONBLOCK | if config.stderr { 0 } else { O_NOFOLLOW })
+            .open(&config.path)
+            .ok()?;
+        let info = file.metadata();
+        self.verify(file, info)
+    }
+
+    fn verify(&mut self, file: File, info: io::Result<fs::Metadata>) -> Option<File> {
+        let info = info.ok()?;
+        if self.config.as_ref()?.stderr {
+            // Only our reopened descriptor becomes blocking, never fd 2.
+            if unsafe { fcntl(file.as_raw_fd(), F_SETFL, O_APPEND) } < 0 {
+                return None;
+            }
+        } else if !info.is_file() {
+            return None;
+        }
+        let id = identity(&info);
+        if self.target.is_some_and(|previous| previous != id) || self.incomplete == Some(id) {
+            return None;
+        }
+        self.incomplete = None;
+        self.target = Some(id);
+        Some(file)
+    }
+}
+
+struct Record {
+    file: File,
+    rollback: bool,
+    sequence: c_ulong,
+}
+
+impl Record {
+    fn acquire() -> Option<Self> {
+        let mut state = output();
+        if let Err(reason) = state.configure() {
+            drop(state);
+            let _ = writeln!(io::stderr(), "nv_ioctl_capture: {reason}");
+            return None;
+        }
+        let config = state.config.as_ref()?;
+        let (per_process, stderr) = (config.per_process, config.stderr);
+        let start = Instant::now();
+        let wait = !state.timed_out;
+        loop {
+            let mut busy = true;
+            if state.active.is_none() {
+                let file = state.open_record()?;
+                let fd = file.as_raw_fd();
+                state.active = Some(fd);
+                // Neither flock nor a possibly blocked write may delay fork.
+                drop(state);
+                let locked = unsafe { flock(fd, LOCK_EX | LOCK_NB) } == 0;
+                if !locked {
+                    busy = matches!(
+                        io::Error::last_os_error().kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    );
+                }
+                state = output();
+                if locked || (!busy && per_process) {
+                    state.incomplete = state.target;
+                    state.timed_out = false;
+                    let sequence = state.sequence;
+                    state.sequence = sequence.wrapping_add(1);
+                    return Some(Self {
+                        file,
+                        rollback: locked && !stderr,
+                        sequence,
+                    });
+                }
+                drop(file);
+                state.active = None;
+            }
+            if !busy || !wait || start.elapsed() >= LOCK_WAIT {
+                state.timed_out = busy;
+                let report = !state.warned_lock;
+                state.warned_lock = true;
+                drop(state);
+                if report {
+                    let _ = writeln!(io::stderr(), "nv_ioctl_capture: cannot lock the capture file; not capturing this call. Use %p in NV_CAPTURE_OUT for one file per process");
+                }
+                return None;
+            }
+            drop(state);
+            std::thread::sleep(Duration::from_millis(1));
+            state = output();
+        }
+    }
+
+    fn append(self, emit: impl FnOnce(&mut BufWriter<Counted>, c_ulong) -> io::Result<()>) {
+        let start = self
+            .rollback
+            .then(|| self.file.metadata().map(|m| m.len()))
+            .transpose();
+        let mut out = BufWriter::with_capacity(
+            64 << 10,
+            Counted {
+                file: self.file,
+                written: 0,
+            },
+        );
+        let mut failed = start.is_err()
+            || emit(&mut out, self.sequence)
+                .and_then(|_| out.flush())
+                .is_err();
+        // BufWriter's drop would retry a failed flush, invalidating the byte count.
+        let (Counted { file, written }, _) = out.into_parts();
+        let mut incomplete = failed && written != 0;
+        if let Ok(Some(before)) = start {
+            // Truncate only the suffix we own, never stderr or another writer's data.
+            if incomplete
+                && file
+                    .metadata()
+                    .is_ok_and(|m| m.len().checked_sub(before) == Some(written))
+            {
+                incomplete = file.set_len(before).is_err();
+            }
+        }
+        let mut state = output();
+        if unsafe { close(file.into_raw_fd()) } != 0 {
+            failed = true;
+            incomplete = true;
+        }
+        state.active = None;
+        if !incomplete {
+            state.incomplete = None;
+        }
+        let report = failed && !state.warned_write;
+        state.warned_write |= failed;
+        drop(state);
+        if report {
+            let _ = writeln!(
+                io::stderr(),
+                "nv_ioctl_capture: capture write failed; check the output for incomplete records"
+            );
+        }
+    }
+}
+
+struct Counted {
+    file: File,
+    written: u64,
+}
+
+impl Write for Counted {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let n = self.file.write(data)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
 }
 
 fn device_path(fd: c_int) -> Option<Vec<u8>> {
@@ -272,7 +609,7 @@ impl Request {
         Some((usize::try_from(address).ok()?, u64::from(count) * stride))
     }
 
-    fn nested(&self, args: &[u8]) -> Option<(usize, u64)> {
+    fn nested(&self, args: &[u8], abi: Option<&str>) -> Option<(usize, u64)> {
         let u32_at = |offset: usize| -> u64 {
             u32::from_le_bytes(
                 args[offset..offset + 4]
@@ -295,12 +632,9 @@ impl Request {
             (b'd', 0x41 | 0x49 | 0x4d | 0x54) if args.len() >= 24 => (u64_at(8), u64_at(16)),
             _ => return None,
         };
-        // NV0005_ALLOC_PARAMETERS has a fixed layout when RM_ALLOC omits
-        // paramsSize. Both allocation headers put the class at byte 12.
+        // Both NVOS21 and NVOS64 put the class ID at byte 12.
         let bytes = match (self.kind, self.number, bytes) {
-            (b'F', 0x2b, 0) if matches!(u32_at(12), 0x05 | 0x79) => 24,
-            // R580 CUDA omits paramsSize for NV_MEMORY_ALLOCATION_PARAMS.
-            (b'F', 0x2b, 0) if self.bytes == 48 && u32_at(12) == 0x40 => 128,
+            (b'F', 0x2b, 0) => u64::from(rm_alloc_param_sizes::for_class(u32_at(12) as u32, abi)),
             _ => bytes,
         };
         (address != 0 && bytes != 0).then_some((address as usize, bytes))
@@ -336,7 +670,8 @@ fn complete_list(p: &Parameters) -> bool {
 }
 
 fn record(
-    output: &Mutex<Capture>,
+    file: &mut impl Write,
+    sequence: c_ulong,
     dev: &[u8],
     request: &Request,
     (rc, errno, status): (c_int, c_int, Option<u32>),
@@ -344,11 +679,6 @@ fn record(
     (before, after): (&[u8], &[u8]),
     (nested, list): (Option<&Parameters>, Option<&Parameters>),
 ) -> io::Result<()> {
-    let mut output = output.lock().unwrap_or_else(|error| error.into_inner());
-    let sequence = output.sequence;
-    output.sequence = sequence.wrapping_add(1);
-
-    let file = &mut output.file;
     let tid = unsafe { gettid() };
     write!(
         file,
@@ -389,8 +719,7 @@ fn record(
     if let Some(status) = status {
         write!(file, r#","rm_status":{status}"#)?;
     }
-    writeln!(file, "}}")?;
-    file.flush()
+    writeln!(file, "}}")
 }
 
 /// Forwards the calling process's ioctl with the original C calling convention.
@@ -411,9 +740,7 @@ pub unsafe extern "C" fn ioctl(fd: c_int, code: c_ulong, mut args: ...) -> c_int
         unsafe { errno.write(ENOSYS) };
         return -1;
     };
-    let Some((dev, output)) =
-        device_path(fd).and_then(|path| output().map(|output| (path, output)))
-    else {
+    let Some(dev) = device_path(fd) else {
         unsafe { errno.write(incoming_errno) };
         return unsafe { real(fd, code, address) };
     };
@@ -426,7 +753,7 @@ pub unsafe extern "C" fn ioctl(fd: c_int, code: c_ulong, mut args: ...) -> c_int
     let mut after = [0; TOP_LIMIT];
     let before_len = snapshot(address.addr(), &mut before[..cap]);
     let mut nested = request
-        .nested(&before[..before_len])
+        .nested(&before[..before_len], abi.as_deref())
         .map(|(address, bytes)| Parameters::capture(address, bytes));
 
     let mut list = nested
@@ -457,19 +784,30 @@ pub unsafe extern "C" fn ioctl(fd: c_int, code: c_ulong, mut args: ...) -> c_int
     if let Some(list) = &mut list {
         list.finish();
     }
-    let _ = record(
-        output,
-        &dev,
-        &request,
-        (
-            rc,
-            if rc < 0 { returned_errno } else { 0 },
-            uvm.and_then(|layout| layout.read_status(rc, &after[..after_len], address.addr())),
-        ),
-        (start.unwrap_or_default(), duration),
-        (&before[..before_len], &after[..after_len]),
-        (nested.as_ref(), list.as_ref()),
-    );
+    let mut old = 0;
+    if unsafe { pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &mut old) } == 0 {
+        if let Some(writer) = Record::acquire() {
+            writer.append(|file, sequence| {
+                record(
+                    file,
+                    sequence,
+                    &dev,
+                    &request,
+                    (
+                        rc,
+                        if rc < 0 { returned_errno } else { 0 },
+                        uvm.and_then(|layout| {
+                            layout.read_status(rc, &after[..after_len], address.addr())
+                        }),
+                    ),
+                    (start.unwrap_or_default(), duration),
+                    (&before[..before_len], &after[..after_len]),
+                    (nested.as_ref(), list.as_ref()),
+                )
+            });
+        }
+        unsafe { pthread_setcancelstate(old, ptr::null_mut()) };
+    }
     unsafe { errno.write(returned_errno) };
     rc
 }

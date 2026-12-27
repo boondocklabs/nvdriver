@@ -13,6 +13,9 @@ use kernel::bindings;
 
 use super::crc::{self, FrameCrc};
 
+#[path = "modeset_instance.rs"]
+pub(crate) mod instance;
+
 const MAX_HEADS: usize = 4;
 use super::pushbuffer::{self, PUT_LIMIT};
 use super::CHANNEL_STRIDE;
@@ -115,6 +118,8 @@ impl CrcNotifier {
 #[repr(C)]
 pub(crate) struct Display {
     pub(crate) gpu_id: u32,
+    // Zero before verification. The next 32 values encode RM instances 0..31.
+    pub(super) instance_key: u32,
     pub(crate) h_client: u32,
     pub(crate) rm_open: bool,
     pub(crate) rm_disp_ready: bool,
@@ -188,7 +193,6 @@ unsafe extern "Rust" {
 unsafe extern "C" {
     #[cfg(not(nv_rs_modeset_unified))]
     fn nv_rs_modeset_virtual_heads() -> u32;
-    fn kms_find_device_instance(gpu: u32) -> u32;
     fn kms_rm_alloc_root(out_client: *mut u32) -> u32;
     fn kms_rm_alloc(client: u32, parent: u32, handle: u32, class: u32, params: *mut c_void) -> u32;
     fn kms_rm_control(
@@ -205,6 +209,9 @@ unsafe extern "C" {
     fn nv_rs_modeset_close_gpu(gpu: u32, stack: *mut c_void);
     fn nv_rs_modeset_dma_alloc(gpu: u32, size: u64, out: *mut Dma) -> i32;
     fn nv_rs_modeset_dma_free(buffer: *mut Dma);
+}
+
+unsafe extern "Rust" {
     fn nv_rs_modeset_gsp_register_mem(
         gpu: u32,
         client: u32,
@@ -430,9 +437,17 @@ impl Display {
         }
         self.h_client = client;
 
+        let Ok(instance) = instance::query(client, gpu) else {
+            // SAFETY: No device object has been allocated on this client.
+            if unsafe { kms_rm_free(client, 0, client) } {
+                self.h_client = 0;
+            }
+            return;
+        };
+        self.instance_key = instance.device + 1;
         let mut device_params = [0u32; 14];
-        device_params[0] = unsafe { kms_find_device_instance(gpu) };
-        let mut subdevice = 0u32;
+        device_params[0] = instance.device;
+        let mut subdevice = instance.subdevice;
         if self.alloc(client, DEVICE, 0x0080, &mut device_params) != 0
             || self.alloc(DEVICE, SUBDEVICE, 0x2080, &mut subdevice) != 0
             || self.alloc_display_object(DEVICE, DISP_COMMON, 0x0073) != 0
@@ -635,6 +650,9 @@ pub(crate) fn kms_display_open(display: &mut Display, gpu: u32) -> Result<(), ()
         return Err(());
     }
 
+    if !display.rm_open && display.h_client == 0 {
+        display.instance_key = crate::offline_instance(gpu).map_or(0, |id| id + 1);
+    }
     if display.num_heads == 0 {
         display.num_heads = u32::from(display.caps.max_heads);
         if !valid_heads(display.num_heads) {

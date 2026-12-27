@@ -4718,6 +4718,89 @@ int main(void) {
 
 
 class NativeR620(unittest.TestCase):
+    def test_rm_device_instance_matching_and_retention(self):
+        import sys
+        sys.path.insert(0, str(ROOT / "tests/offline"))
+        from native_fixture import run_rust_case
+
+        folder = ROOT / "kernel-open/nvidia-modeset"
+        requests = (folder / "nvkms_device_native.rs").read_text()
+        self.assertIn("backend::standalone_open(gpu)?", requests)
+        self.assertIn("d.gpu == gpu && d.gpu_id != gpu_id", requests)
+        grants = (folder / "nvkms_permissions_native.rs").read_text()
+        self.assertIn("device.gpu == gpu && device.gpu_id == physical", grants)
+        run_rust_case(f'#[path="{folder}/modeset_instance.rs"] mod instance;\n' + r"""
+extern crate self as kernel;
+use std::{cell::Cell, ffi::c_void};
+thread_local! {
+    static NEXT: Cell<u32> = Cell::new(0);
+    static FREES: Cell<u32> = Cell::new(0);
+    static FAIL_FREE: Cell<bool> = Cell::new(false);
+    static FAIL_ALLOC: Cell<bool> = Cell::new(false);
+}
+mod bindings {
+    pub const ENODATA:i32=61;
+    pub const ENOENT:i32=2;
+    pub const EIO:i32=5;
+    pub const EPROTO:i32=71;
+    pub unsafe fn msleep(_:u32) {}
+}
+unsafe fn kms_rm_alloc_root(out:*mut u32)->u32 {
+    if FAIL_ALLOC.get() {return 1}
+    NEXT.set(NEXT.get()+1);
+    unsafe { *out=NEXT.get() };
+    0
+}
+unsafe fn kms_rm_free(client:u32,parent:u32,h:u32)->bool {
+    assert_eq!((client,parent,h),(NEXT.get(),0,NEXT.get()));
+    FREES.set(FREES.get()+1);
+    !FAIL_FREE.get()
+}
+unsafe fn kms_rm_control(client:u32,obj:u32,cmd:u32,data:*mut c_void,size:u32)->u32 {
+    assert_eq!((client,obj,cmd,size),(NEXT.get(),NEXT.get(),0x205,32));
+    let p=unsafe {&mut *data.cast::<[u32;8]>()};
+    assert_eq!(&p[1..], &[0;7]);
+    p[2]=match p[0] { 0x100=>7, 0x200=>0, 0x300=>32, _=>return 0x1f };
+    p[3]=4;
+    0
+}
+fn main() {
+    use instance::*;
+    let ids=[0x100,0x200];
+    let matched=discover(&ids,0).unwrap();
+    assert_eq!(matched,Candidate{gpu:0x200,allow_offline:false});
+    assert_eq!(query(1,0x100),Ok(Instance{device:7,subdevice:4}));
+    assert_eq!(discover(&ids,7).unwrap().gpu,0x100);
+    assert_eq!(discover(&ids,1),Err(-2));
+    assert_eq!(discover(&[0x300,0x200],0),Err(-71));
+    assert_eq!(discover(&[0x444,0x555],0),Err(-61));
+    assert_eq!(discover(&[0x444],7),Err(-61));
+    let offline=discover(&[0x444],0).unwrap();
+    assert!(offline.verified(0,false,0,None));
+    assert!(!matched.verified(0,false,0,None));
+    for choice in [matched,offline] {
+        assert!(choice.verified(0,true,1,Some(0)));
+        assert!(!choice.verified(0,true,0,Some(0)));
+        assert!(!choice.verified(0,false,1,Some(0)));
+        assert!(!choice.verified(0,true,1,Some(7)));
+    }
+    assert_eq!(NEXT.get(),FREES.get());
+    FAIL_ALLOC.set(true);
+    assert_eq!(discover(&ids,0),Err(-5));
+    FAIL_ALLOC.set(false);
+    FAIL_FREE.set(true);
+    let n=NEXT.get();
+    assert_eq!(discover(&ids,0),Ok(matched));
+    assert_eq!(FREES.get(),n+8);
+    assert_eq!(discover(&ids,0),Err(-5));
+    assert_eq!(NEXT.get(),n+1);
+    FAIL_FREE.set(false);
+    assert!(retire_probe());
+    assert!(retire_probe());
+    assert_eq!(FREES.get(),n+17);
+}
+""", "rm_device_instance_matching_and_retention")
+
     def test_output_resource_per_display(self):
         import sys
         sys.path.insert(0, str(ROOT / "tests/offline"))

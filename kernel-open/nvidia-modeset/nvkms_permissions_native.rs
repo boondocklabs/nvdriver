@@ -201,8 +201,10 @@ pub(super) fn grant(file: &File, request: &Request) -> Status {
                     kind,
                     payload_bytes(&payload),
                     delegated,
-                )
+                )?;
             }
+            target.grant_gpu_id.store(device.gpu_id, Ordering::Relaxed);
+            Ok(())
         })
     });
     let role = if result.is_ok() {
@@ -227,11 +229,12 @@ pub(super) fn acquire(file: &File, request: &Request) -> Status {
     let handle = {
         let _owner = owner_lock();
         let gpu = unsafe { nv_rs_nvkms_perm_grant_rm_dev(grant.id()) }?;
+        let physical = grant.grant_gpu_id.load(Ordering::Relaxed);
         file.with_state(|state| {
             let handle = state
                 .devices
                 .iter()
-                .find(|device| device.handle != 0 && device.gpu == gpu)
+                .find(|device| device.handle != 0 && device.gpu == gpu && device.gpu_id == physical)
                 .ok_or(EINVAL)?
                 .handle;
             check(unsafe {
@@ -283,10 +286,10 @@ pub(super) fn revoke(file: &File, request: &Request) -> Status {
     request.write(140, &0u32)
 }
 
-#[no_mangle]
-extern "C" fn kms_grant_drm_permissions(
+pub(crate) fn kms_grant_drm_permissions(
     issuer: u64,
     gpu: u32,
+    gpu_id: u32,
     fd: i32,
     display: u32,
     kind: u32,
@@ -315,6 +318,9 @@ extern "C" fn kms_grant_drm_permissions(
                 false,
             )
         };
+        if rc.is_ok() {
+            target.grant_gpu_id.store(gpu_id, Ordering::Relaxed);
+        }
         target.role.store(
             if rc.is_ok() { PERMISSION_GRANT } else { FRESH },
             Ordering::Release,
@@ -324,8 +330,7 @@ extern "C" fn kms_grant_drm_permissions(
     result.err().unwrap_or(0)
 }
 
-#[no_mangle]
-extern "C" fn kms_revoke_drm_permissions(issuer: u64, gpu: u32, display: u32, kind: u32) -> i32 {
+pub(crate) fn kms_revoke_drm_permissions(issuer: u64, gpu: u32, display: u32, kind: u32) -> i32 {
     if issuer == 0 || !matches!(kind, 2 | SUB_OWNER) {
         return EINVAL;
     }

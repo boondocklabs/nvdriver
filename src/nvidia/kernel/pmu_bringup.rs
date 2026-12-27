@@ -153,7 +153,9 @@ unsafe extern "C" {
         lock_us: u32,
         reason_mask: u32,
     );
-    fn nv_rs_hbm_clock_outcome_log(
+    #[cfg(not(nv_rs_unified))]
+    #[link_name = "nv_rs_hbm_clock_outcome_log"]
+    fn standalone_hbm_clock_outcome_log(
         outcome: u32,
         requested_ndiv: u32,
         current_khz: u32,
@@ -5270,6 +5272,10 @@ fn run_runtime_engines(
                                     p0_state.pmu_volt_loaded,
                                 );
                                 runtime_video_unload(io.registers, io.parts.records);
+                                #[cfg(not(nv_rs_edu_guest))]
+                                // SAFETY: Polling has stopped. Retire this GPU's volatile ECC sample
+                                // even if the next PCI probe reuses the same device address.
+                                unsafe { crate::rmapi_node::clear_live_ecc(io.registers.pci_token()) };
 
 }
 
@@ -6805,12 +6811,18 @@ fn log_hbm_outcome(
     outcome: nv_rs_core::gpu::hbm_clock::HbmOutcome,
     requested_ndiv: u8,
 ) {
+    #[cfg(nv_rs_unified)]
+    crate::gpu_owner_native::hbm_clock_outcome_log(
+        outcome, requested_ndiv, session.current_khz, session.survey_fault,
+    );
+    #[cfg(not(nv_rs_unified))]
     let (kind, fbpa, value) = match session.survey_fault {
         Some(fault) => (fault.kind as u32, u32::from(fault.fbpa), fault.value),
         None => (0, 0, 0),
     };
+    #[cfg(not(nv_rs_unified))]
     unsafe {
-        nv_rs_hbm_clock_outcome_log(
+        standalone_hbm_clock_outcome_log(
             outcome as u32,
             u32::from(requested_ndiv),
             session.current_khz,

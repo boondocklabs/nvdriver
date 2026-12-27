@@ -6,7 +6,7 @@ use core::{
     cell::UnsafeCell,
     mem::{self, size_of, MaybeUninit},
     ptr,
-    sync::atomic::{AtomicBool, AtomicI32, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
 };
 use kernel::{
     bindings,
@@ -115,7 +115,8 @@ fn owner_lock() -> Lock {
 #[derive(Clone, Copy)]
 struct Device {
     handle: u32,
-    gpu: u32,
+    gpu: u32, // RM device instance
+    gpu_id: u32, // physical GPU identity
     display: *mut events::Display,
     heads: u32,
 }
@@ -195,6 +196,7 @@ struct File {
     next: UnsafeCell<*mut File>,
     lock: Opaque<bindings::mutex>,
     role: AtomicI32,
+    grant_gpu_id: AtomicU32,
     event_pending: AtomicBool,
     event_wait: Opaque<bindings::wait_queue_head>,
     state: UnsafeCell<State>,
@@ -311,9 +313,11 @@ fn allocate_device(file: &File, request: &Request) -> Status {
         nv_rs_nvkms_validate_alloc_device(request.address, request.size, gpu, data[9])
     })?;
     let files = files_lock();
-    let mut heads = 0;
-    let display = unsafe { events::kms_standalone_open(gpu, &mut heads) };
+    let (display, heads, gpu_id) = crate::modeset_hw_commit_native::backend::standalone_open(gpu)?;
     let handle = match file.with_state(|state| {
+        if state.devices.iter().any(|d| d.handle != 0 && d.gpu == gpu && d.gpu_id != gpu_id) {
+            return Err(EINVAL);
+        }
         let slot = state
             .devices
             .iter_mut()
@@ -324,6 +328,7 @@ fn allocate_device(file: &File, request: &Request) -> Status {
         *slot = Device {
             handle,
             gpu,
+            gpu_id,
             display,
             heads,
         };

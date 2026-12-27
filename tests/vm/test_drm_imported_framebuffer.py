@@ -27,11 +27,19 @@ struct Segment { dma_length: u32 }
 const NVKMS: u32 = 0;
 mod policy {
     use super::DMABUF;
-    pub """ + function(src, "supports_import") + """
+    """ + function(src,"pitch_aligned") + "\n    pub " + function(src,"accepts_pitches") + "\n    pub " + function(src, "supports_import") + """
 }
 unsafe """ + function(src, "check_plane") + """
 fn main() {
-    use policy::supports_import;
+    use policy::{supports_import, accepts_pitches};
+    const BL:u64 = 3 << 56 | 0x10;
+    assert!(accepts_pitches(true,true,BL,&[64,128]));
+    for pitch in [0,4,63,65,129] {
+        assert!(!accepts_pitches(true,true,BL,&[64,pitch]));
+        assert!(accepts_pitches(true,false,BL,&[pitch]));
+        assert!(accepts_pitches(true,true,0,&[pitch]));
+        assert!(accepts_pitches(false,true,BL,&[pitch]));
+    }
     for class in [0x917c, 0x927c, 0xc37e, 0xc97d, 0xc97e, 0xca7e] {
         assert_eq!(supports_import(DMABUF, Some(class), false), class >= 0xc97e);
         assert!(!supports_import(DMABUF, Some(class), true));

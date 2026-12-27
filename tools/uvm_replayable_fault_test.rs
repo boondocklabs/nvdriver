@@ -101,7 +101,7 @@ fn run(cuda: &Cuda, replay: &Replay, bdf: &CStr) -> Result<bool, Failure> {
         word(sum).write_volatile(0);
         update_pages(pages, |index, _| 0x13570000 ^ index as u32);
     }
-    let (module, function) = cuda.function(PTX_MULTIPAGE_FAULT, c"multipage_uvm_rw")?;
+    let (module, function) = cuda.function(device, PTX_MULTIPAGE_FAULT, c"multipage_uvm_rw")?;
     cuda.launch_pages(
         function,
         ptr::null_mut(),
@@ -124,7 +124,7 @@ fn run(cuda: &Cuda, replay: &Replay, bdf: &CStr) -> Result<bool, Failure> {
     const SHMEM_BYTES: usize = 65536;
     let mut managed = cuda.alloc(SHMEM_BYTES)?;
     unsafe { word(managed).cast::<u8>().write_bytes(0, SHMEM_BYTES) };
-    let (module, function) = cuda.function(PTX_SHMEM_ATOMIC, c"shmem_atomic_sum")?;
+    let (module, function) = cuda.function(device, PTX_SHMEM_ATOMIC, c"shmem_atomic_sum")?;
     let mut scale = 7u32;
     cuda.launch_pages(
         function,

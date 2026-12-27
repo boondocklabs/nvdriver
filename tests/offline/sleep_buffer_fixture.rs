@@ -286,6 +286,7 @@ mod fifo {
     }
 }
 const EINVAL: i32 = -22;
+const ENOMEM: i32 = -12;
 const EIO: i32 = -5;
 const SCRUB_SEM_VA: u64 = 0x1200_4000;
 const SCRUB_TIMEOUT_US: u64 = 2_000_000;
@@ -294,7 +295,33 @@ static mut SCRUB_PB_WORDS: [u32; ce::MAX_PUSH_DWORDS] = [0; ce::MAX_PUSH_DWORDS]
 mod pci {
     pub const ESTALE: i32 = -116;
 }
+mod gsp_bringup {
+    pub struct NodeLockGuard;
+    impl NodeLockGuard {
+        pub fn acquire() -> Self {
+            Self
+        }
+    }
+}
 mod ga10x {
+    use super::Ga10xGpu;
+    use std::cell::Cell;
+    thread_local! { static GPU: Cell<*mut Ga10xGpu> = const { Cell::new(core::ptr::null_mut()) }; }
+    pub fn get(gpu: u32) -> Option<&'static mut Ga10xGpu> {
+        // SAFETY: reserve() lends its exclusive borrow to one synchronous
+        // lookup. The reservation stores only the buffers, never this borrow.
+        let g = unsafe { GPU.with(Cell::take).as_mut() }?;
+        (gpu == g.gpu_id).then_some(g)
+    }
+    pub fn reserve(g: &mut Ga10xGpu, enable: bool) {
+        GPU.set(g);
+        if enable {
+            super::sleep_copy::reserve(g.gpu_id);
+        } else {
+            super::sleep_copy::unreserve(g.gpu_id);
+        }
+        GPU.take();
+    }
     use std::sync::atomic::AtomicU64;
     pub fn vid_pte_clears(_: u32) -> &'static AtomicU64 {
         static CLEARS: AtomicU64 = AtomicU64::new(0);
@@ -304,6 +331,7 @@ mod ga10x {
 mod ga10x_gsp {
     use super::*;
     pub const EBUSY: i32 = -16;
+    pub struct HeapRequest;
     pub fn now_ns() -> u64 {
         0
     }
@@ -373,6 +401,7 @@ struct Ga10xGpu {
     scrub: Scrub,
     mem: Memory,
     sleep_ready: bool,
+    hibernate: bool,
     masked: bool,
     paused: bool,
     timeout: bool,
@@ -393,6 +422,7 @@ impl Ga10xGpu {
                 vram: vec![0xdeadbeef; 0x404000 / 4],
             },
             sleep_ready: true,
+            hibernate: false,
             masked: false,
             paused: false,
             timeout: false,
@@ -402,7 +432,14 @@ impl Ga10xGpu {
         self.paused = pause;
         Ok(())
     }
-    fn sleep_register_now(&self) -> Result<(), i32> {
+    fn sleep_kind(&mut self, hibernate: bool) {
+        self.hibernate = hibernate;
+    }
+    fn sleep_reserve_gsp(&mut self) -> Result<ga10x_gsp::HeapRequest, i32> {
+        Ok(ga10x_gsp::HeapRequest)
+    }
+    fn sleep_release_gsp(&mut self) {}
+    fn sleep_register_now(&self, _: &mut ga10x_gsp::HeapRequest) -> Result<(), i32> {
         assert!(self.paused);
         Ok(())
     }
@@ -480,9 +517,14 @@ fn suspend_copy_tests() {
         g.mem.bar1 = bar1;
         assert!(sleep_copy::selftest(&mut g, 0, 8192));
         let before = g.mem.vram[..2048].to_vec();
-        sleep_copy::sleep(&mut g).unwrap();
+        assert_eq!(sleep_copy::sleep(&mut g, false), Err(ENOMEM));
+        ga10x::reserve(&mut g, true);
+        ga10x::reserve(&mut Ga10xGpu::new(4), true);
+        assert_eq!(sleep_copy::sleep(&mut Ga10xGpu::new(4), false), Err(ENOMEM));
+        sleep_copy::sleep(&mut g, bar1).unwrap();
+        assert_eq!(g.hibernate, bar1);
         assert!(g.masked && g.paused);
-        assert_eq!(sleep_copy::sleep(&mut Ga10xGpu::new(4)), Err(EINVAL));
+        assert_eq!(sleep_copy::sleep(&mut Ga10xGpu::new(4), false), Err(EINVAL));
         assert_eq!(sleep_copy::wake(&mut Ga10xGpu::new(4), true), Err(EINVAL));
         sleep_copy::discard(4);
         assert_eq!(g.mem.vram[0], 0);
@@ -494,16 +536,21 @@ fn suspend_copy_tests() {
         counts(0, 0);
     }
     let mut g = Ga10xGpu::new(3);
+    ga10x::reserve(&mut g, true);
     g.sleep_ready = false;
-    assert_eq!(sleep_copy::sleep(&mut g), Err(-16));
+    assert_eq!(sleep_copy::sleep(&mut g, false), Err(-16));
+    ga10x::reserve(&mut g, false);
+    counts(0, 0);
     g.sleep_ready = true;
     let clears = ga10x::vid_pte_clears(3);
     clears.store(1, SeqCst);
-    assert_eq!(sleep_copy::sleep(&mut g), Err(-16));
+    ga10x::reserve(&mut g, true);
+    assert_eq!(sleep_copy::sleep(&mut g, false), Err(-16));
     assert!(!g.paused);
     counts(0, 0);
     clears.store(2, SeqCst);
-    sleep_copy::sleep(&mut g).unwrap();
+    ga10x::reserve(&mut g, true);
+    sleep_copy::sleep(&mut g, false).unwrap();
     clears.store(4, SeqCst);
     assert_eq!(sleep_copy::wake(&mut g, true), Err(pci::ESTALE));
     assert!(g.paused);
@@ -511,12 +558,14 @@ fn suspend_copy_tests() {
 
     let mut g = Ga10xGpu::new(3);
     g.timeout = true;
-    assert_eq!(sleep_copy::sleep(&mut g), Err(-110));
+    ga10x::reserve(&mut g, true);
+    assert_eq!(sleep_copy::sleep(&mut g, false), Err(-110));
     counts(4, 2);
     after_gsp_stop(3);
     counts(0, 0);
     g.timeout = false;
-    sleep_copy::sleep(&mut g).unwrap();
+    ga10x::reserve(&mut g, true);
+    sleep_copy::sleep(&mut g, false).unwrap();
     g.timeout = true;
     assert_eq!(sleep_copy::wake(&mut g, true), Err(-110));
     counts(1, 1);
@@ -526,7 +575,8 @@ fn suspend_copy_tests() {
     counts(0, 0);
 
     let mut g = Ga10xGpu::new(3);
-    sleep_copy::sleep(&mut g).unwrap();
+    ga10x::reserve(&mut g, true);
+    sleep_copy::sleep(&mut g, false).unwrap();
     assert_eq!(sleep_copy::wake(&mut g, false), Err(EIO));
     counts(0, 0);
 }

@@ -32,7 +32,28 @@ macro_rules! container_of {
 }
 mod bindings {
     use super::*;
-    pub static pci_bus_type: u8 = 42;
+    pub struct Bus {
+        pub name: *const std::ffi::c_char,
+    }
+    unsafe impl Sync for Bus {}
+    pub static pci_bus_type: Bus = Bus {
+        name: c"pci".as_ptr(),
+    };
+    pub unsafe fn mutex_lock(_: *mut ()) {}
+    pub unsafe fn mutex_unlock(_: *mut ()) {}
+    pub unsafe fn device_for_each_child(
+        _: *mut device,
+        _: *mut std::ffi::c_void,
+        _: Option<unsafe extern "C" fn(*mut device, *mut std::ffi::c_void) -> i32>,
+    ) -> i32 {
+        unreachable!()
+    }
+    pub unsafe fn get_device(_: *mut device) {
+        unreachable!()
+    }
+    pub unsafe fn put_device(_: *mut device) {
+        unreachable!()
+    }
     pub const RPM_GET_PUT: u32 = 4;
     pub const RPM_ASYNC: u32 = 1;
     pub const RPM_AUTO: u32 = 8;
@@ -45,7 +66,9 @@ mod bindings {
     }
     #[repr(C)]
     pub struct device {
-        pub bus: *const u8,
+        pub bus: *const Bus,
+        pub driver: *mut Bus,
+        pub mutex: (),
         pub power: Power,
     }
     pub struct Power {
@@ -104,6 +127,8 @@ fn main() {
     let mut pci = pci_dev {
         dev: device {
             bus: &pci_bus_type,
+            driver: std::ptr::null_mut(),
+            mutex: (),
             power: Power {
                 usage_count: Count { counter: 0 },
             },

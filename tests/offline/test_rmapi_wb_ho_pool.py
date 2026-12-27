@@ -74,3 +74,18 @@ fn main(){
     assert!(data.iter().all(|&v|v==0));
 }
 """, f"rmapi_wb_ho_pool:{self._testMethodName}")
+
+    def test_reclaimable_excludes_order_zero(self):
+        source = (KERNEL / "nvidia/rmapi_ioctl_native.rs").read_text()
+        helper = source[source.index("pub(crate) fn reclaimable_pool_pages()"):]
+        helper = helper[:helper.index("\n}") + 2]
+        run_rust_case(helper + """
+mod rmapi_pages {
+    pub(crate) mod wb { pub(crate) fn pages() -> u64 { 96 } }
+    pub(crate) fn pooled_pages() -> u64 { 32 + wb::pages() }
+}
+fn main() {
+    assert_eq!(rmapi_pages::pooled_pages(), 128);
+    assert_eq!(reclaimable_pool_pages(), 96);
+}
+""", f"rmapi_wb_ho_pool:{self._testMethodName}")

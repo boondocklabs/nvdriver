@@ -13,6 +13,9 @@ use kms_pages::KmsPages;
 use page_cache::PageCache;
 
 unsafe extern "Rust" {
+    fn nv_rs_rmapi_register_kms_pages(
+        client: u32, device: u32, handle: u32, gpu: u32, pages: &[*mut bindings::page],
+    ) -> Result<u64, i32>;
     safe fn nv_rs_modeset_scanout_slot_busy(gpu: u32, client: u32, slot: u16) -> bool;
     safe fn nv_rs_modeset_track_vram(gpu: u32, client: u32, identity: (u32, u64), slot: u16, token: u64) -> bool;
     fn nv_rs_modeset_retire_vram(gpu: u32, token: u64, confirmed: bool);
@@ -48,6 +51,7 @@ const RM_VIDMEM: u32 = 0x0040;
 const RM_EXPORT: u32 = 0x0000_3d05;
 const PAGE: u64 = bindings::PAGE_SIZE as u64;
 const NO_SCANOUT: u32 = 1;
+const FORCE_SYSMEM: u32 = 1 << 31;
 
 unsafe extern "C" {
     fn nv_rs_rmapi_register_external_sgt(
@@ -84,6 +88,10 @@ unsafe extern "C" {
     fn nv_rs_modeset_vram_free(gpu: u32, token: u64);
     fn nv_rs_modeset_query_rm_mem(client: u32, handle: u32, info: *mut Vram) -> i32;
     fn nv_rs_modeset_vram_bar1_info(gpu: u32, offset: u64, size: u64, address: *mut u64) -> i32;
+    fn vunmap(address: *const c_void);
+}
+
+unsafe extern "Rust" {
     fn nv_rs_modeset_gsp_register_mem(
         gpu: u32,
         client: u32,
@@ -106,7 +114,6 @@ unsafe extern "C" {
         offset: u64,
         limit: u64,
     ) -> u32;
-    fn vunmap(address: *const c_void);
 }
 
 #[repr(C)]
@@ -209,12 +216,34 @@ const _: () = {
 struct Pages(KVVec<*mut bindings::page>);
 
 impl Pages {
-    fn allocate(count: usize) -> Option<Self> {
+    fn allocate(count: usize, contiguous: bool) -> Option<Self> {
         let mut allocated = Self(KVVec::with_capacity(count, GFP_KERNEL).ok()?);
         allocated
             .0
             .resize(count, ptr::null_mut(), GFP_KERNEL)
             .ok()?;
+        // Prefer one physical span for a kernel client's scanout. An IOMMU
+        // can still provide a single DMA segment if this allocation fails.
+        let order = usize::BITS - count.saturating_sub(1).leading_zeros();
+        if contiguous && order != 0 && order <= bindings::MAX_PAGE_ORDER {
+            // SAFETY: No pages have escaped. Split the exclusive allocation
+            // into order-zero pages and return its unused tail immediately.
+            unsafe {
+                let head = bindings::alloc_pages_noprof(
+                    bindings::GFP_KERNEL | bindings::__GFP_ZERO | bindings::__GFP_NOWARN, order,
+                );
+                if !head.is_null() {
+                    bindings::split_page(head, order);
+                    for (i, slot) in allocated.0.iter_mut().enumerate() {
+                        *slot = head.add(i);
+                    }
+                    for i in count..1usize << order {
+                        bindings::__free_pages(head.add(i), 0);
+                    }
+                    return Some(allocated);
+                }
+            }
+        }
         for slot in allocated.0.iter_mut() {
             let page = unsafe {
                 bindings::alloc_pages_noprof(bindings::GFP_KERNEL | bindings::__GFP_ZERO, 0)
@@ -300,10 +329,14 @@ impl Entry {
 
 fn release_scanout(display: &Display, memory: &Memory) {
     let mut confirmed = !memory.context_unconfirmed;
-    // SAFETY: each handle belongs to this entry. Attempt both even if
-    // the first one fails. A 0x0040 RM allocation has no separate token.
+    // SAFETY: Each handle belongs to this entry. A 0x0040 RM allocation
+    // has no separate token. A host registration owns the DMA mapping,
+    // so preserve it for root teardown if the context may still use it.
     unsafe {
         for handle in [memory.rm_ctxdma_handle, memory.rm_mem_handle] {
+            if !confirmed && memory.is_vidmem == 0 {
+                break;
+            }
             if handle != 0 {
                 confirmed &= display.h_client != 0 && kms_rm_free(display.h_client, DEVICE, handle);
             }
@@ -624,6 +657,31 @@ fn alloc_vram(
     Ok(Some(memory))
 }
 
+// Pre-C97E scanout requires a bound context DMA even for a kernel
+// client's host pages. RM retains its own pins and DMA map until FREE.
+fn attach_host_scanout(display: &Display, memory: &mut Memory, pages: &Pages) -> bool {
+    let Some(id) = next_handle(display) else { return false };
+    let handle = MEMORY_BASE + (id & 0xffff) as u32;
+    let client = display.h_client;
+    // SAFETY: Pages owns the complete initialized allocation. RM pins the
+    // pages independently before the GSP sees the contiguous DMA range.
+    let Ok(base) = (unsafe { nv_rs_rmapi_register_kms_pages(
+        client, DEVICE, handle, display.gpu_id, &pages.0,
+    ) }) else { return false };
+    memory.handle_id = id;
+    memory.rm_mem_handle = handle;
+    // SAFETY: The registration above holds this range until the final
+    // confirmed RM release. Never publish an unbound pre-C97E surface.
+    let status = unsafe { nv_rs_modeset_gsp_register_mem(
+        display.gpu_id, client, DEVICE, handle, 0x003e, base, memory.size, 0, 0,
+    ) };
+    if status != 0 || !attach_ctxdma(display, memory) {
+        release_scanout(display, memory);
+        return false;
+    }
+    true
+}
+
 pub(super) fn allocate(
     display: &Display,
     size: u64,
@@ -644,7 +702,7 @@ pub(super) fn allocate(
     let Some(mut entry) = Entry::allocate(initial, None) else {
         return ptr::null_mut();
     };
-    if display.caps.bar1_phys != 0 && flags & NO_SCANOUT == 0 {
+    if display.caps.bar1_phys != 0 && flags & (NO_SCANOUT | FORCE_SYSMEM) == 0 {
         if display.rm_disp_ready && display.h_client != 0 {
             match alloc_rm(display, size, tiled, compressible) {
                 Ok(Some(memory)) => {
@@ -667,12 +725,19 @@ pub(super) fn allocate(
         }
     }
 
-    let Some(mut pages) = Pages::allocate(entry.memory.page_count as usize) else {
+    let Some(mut pages) = Pages::allocate(entry.memory.page_count as usize, flags & FORCE_SYSMEM != 0) else {
         return ptr::null_mut();
     };
     entry.memory.pages = pages.0.as_mut_ptr();
     entry.memory.handle_id = unsafe { kms_next_handle() };
     entry.memory.no_scanout = u8::from(flags & NO_SCANOUT != 0);
+    if flags & FORCE_SYSMEM != 0 && entry.memory.no_scanout == 0
+        && display.rm_disp_ready && display.h_client != 0
+        && (1..0xc97e).contains(&display.caps.window_channel_class)
+        && !attach_host_scanout(display, &mut entry.memory, &pages)
+    {
+        return ptr::null_mut();
+    }
     entry._pages = Some(Backing::Local(pages));
     publish(entry)
 }

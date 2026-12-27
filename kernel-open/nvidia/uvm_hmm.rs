@@ -1129,11 +1129,6 @@ pub(super) mod device {
     /// # Safety
     /// Called under RM only after DMA stop is confirmed, before PCI removal.
     pub(crate) unsafe fn quiesced(gpu: u32) {
-        {
-            let _uvm = super::super::UvmGuard::lock();
-            // SAFETY: DMA has stopped and UVM now excludes tree removal.
-            unsafe { crate::uvm_node::quiesce_hmm_trees(gpu) };
-        }
         let mut link = &raw mut HELD;
         // SAFETY: RM serializes all accesses. Detach before dropping the box.
         unsafe {

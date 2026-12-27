@@ -36,10 +36,11 @@ pub(super) unsafe extern "C" fn nv_rs_drm_open(
 }
 
 pub(super) unsafe extern "C" fn nv_rs_drm_postclose(
-    _dev: *mut b::drm_device,
+    dev: *mut b::drm_device,
     file: *mut b::drm_file,
 ) {
     unsafe {
+        (*atomic::device(dev)).master.release(file);
         let id = (&raw mut (*file).driver_priv)
             .replace(ptr::null_mut())
             .cast::<u64>();
@@ -51,12 +52,24 @@ pub(super) unsafe extern "C" fn nv_rs_drm_postclose(
     }
 }
 
-// DRM core owns the active master. No private master record or lock is held
-// while the shutdown commit calls back into the atomic helpers.
+pub(super) unsafe extern "C" fn nv_rs_drm_master_set(
+    dev: *mut b::drm_device,
+    file: *mut b::drm_file,
+    _from_open: bool,
+) {
+    // SAFETY: The DRM master callback supplies live references to both objects.
+    unsafe { (*atomic::device(dev)).master.set(file) };
+}
+
+// Drop the master mutex before shutdown, which re-enters the commit path.
 pub(super) unsafe extern "C" fn nv_rs_drm_master_drop(
     dev: *mut b::drm_device,
-    _file: *mut b::drm_file,
+    file: *mut b::drm_file,
 ) {
+    // SAFETY: The managed device remains live through this callback.
+    if !unsafe { (*atomic::device(dev)).master.release(file) } {
+        return;
+    }
     if !nv_rs_drm_modeset_enabled() || crate::nv_rs_drm_fbdev_enabled() {
         return;
     }

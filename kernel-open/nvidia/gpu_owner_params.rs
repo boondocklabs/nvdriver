@@ -249,7 +249,7 @@ static mut SLEEP_SAVE_VRAM: bool = false;
 #[cfg(nv_rs_unified)]
 parameter!(
     "sleep_save_vram", 0o644, &raw const bindings::param_ops_bool, (&raw mut SLEEP_SAVE_VRAM).cast(),
-    "Save CUDA video memory and GSP state to system memory across suspend (GB20x, 580, experimental, default off)", "bool"
+    "Save CUDA video memory and GSP state to system memory across suspend and hibernation (GB20x, 580, experimental, default off)", "bool"
 );
 
 #[cfg(all(nv_rs_unified, CONFIG_PM))]

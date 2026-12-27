@@ -264,9 +264,10 @@ struct Gpu {
 
 impl Gpu {
     fn open(&mut self, api: &Api) -> bool {
+        let ptx = cuda_uvm_probe::device_ptx(PTX, self.device, api.device_get_attribute);
         unsafe {
             (api.ctx_create)(&mut self.context, 0, self.device) == 0
-                && (api.module_load_data)(&mut self.module, PTX.as_ptr().cast()) == 0
+                && (api.module_load_data)(&mut self.module, ptx.as_ptr().cast()) == 0
                 && (api.module_get_function)(
                     &mut self.write,
                     self.module,

@@ -10,11 +10,11 @@
 //! A standalone build without stock `nvidia.ko` can alias `nvUvmInterface*`
 //! directly to these entry points.
 
+#[cfg(test)]
+use crate::adapter_start::host_boot::nv_rs_rmapi_gpu_dma_bits;
 use crate::kernel_vec::AutoKernelVec;
 #[cfg(not(nv_rs_edu_guest))]
 use crate::kernel_vec::KernelVec;
-#[cfg(not(nv_rs_edu_guest))]
-use core::ffi::c_void;
 use core::{mem::MaybeUninit, ptr, slice};
 #[cfg(not(nv_rs_edu_guest))]
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -53,6 +53,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_node_unlock();
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_os_sleep_us(us: u32);
+    #[cfg(not(test))]
     fn nv_rs_rmapi_gpu_dma_bits(gpu_id: u32) -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
@@ -913,7 +914,7 @@ pub(crate) unsafe fn register_live_gv100(
     uuid: [u8; 16],
     pci_device_id: u32,
     fb_size_bytes: u64,
-    arch: [u32; 3],
+    _arch: [u32; 3],
     pci_dev_cookie: usize,
     bar0_vaddr: usize,
     fault_ring_cpu: usize,

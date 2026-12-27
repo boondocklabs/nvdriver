@@ -53,10 +53,11 @@ struct Vram { bar1:u64, size:u64, offset:u64, token:u64, kind:u8 }
 use std::sync::atomic::{AtomicPtr, AtomicU32};
 const PAGE:u64 = 4096;
 const NO_SCANOUT:u32 = 1;
+const FORCE_SYSMEM:u32 = 1 << 31;
 enum PageCache { Cached }
 mod bindings { #[allow(non_camel_case_types)] pub type page = u8; }
 struct Pages(Vec<*mut bindings::page>);
-impl Pages { fn allocate(count:usize)->Option<Self> { Some(Self(vec![ptr::null_mut(); count])) } }
+impl Pages { fn allocate(count:usize,_:bool)->Option<Self> { Some(Self(vec![ptr::null_mut(); count])) } }
 enum Backing { Local(Pages) }
 type KBox<T> = Box<T>;
 fn nv_rs_modeset_max_alloc_mb()->u32 { 512 }
@@ -97,6 +98,10 @@ fn kms_rm_alloc_sized(_:u32,_:u32,_:u32,class:u32,p:*mut c_void,n:u32)->u32 {
 }
 fn nv_rs_modeset_query_rm_mem(_:u32,_:u32,v:&mut Vram)->i32 { v.bar1 = BAR.get(); 0 }
 fn nv_rs_modeset_vram_bar1_info(_:u32,_:u64,_:u64,_:&mut u64)->i32 { -19 }
+fn nv_rs_rmapi_register_kms_pages(client:u32,device:u32,handle:u32,gpu:u32,pages:&[*mut u8])->Result<u64,i32> {
+    assert_eq!((client,device,handle,gpu,pages.len()),(1,DEVICE,MEMORY_BASE+4,7,16));
+    Ok(0xbeef0000)
+}
 fn nv_rs_modeset_gsp_register_mem(_:u32,_:u32,_:u32,_:u32,_:u32,_:u64,_:u64,_:u32,_:u32)->u32 { 0 }
 fn nv_rs_modeset_gsp_alloc_ctxdma(_:u32,_:u32,_:u32,_:u32,_:u32,_:u32,_:u32,_:u64,_:u64)->u32 { 0 }
 fn kms_display_bind_ctxdma(_:&Display,_:u32)->bool { BIND_OK.get() }
@@ -108,21 +113,22 @@ impl Entry {
     }
 }
 """ + memory + free + packet + function(ops, "kms_rm_free") + "\n" +
-                 "\n".join(function(src, name) for name in ("next_handle","attach_ctxdma","register_scanout","alloc_rm","alloc_vram","align_size","release_scanout")) +
+                 "\n".join(function(src, name) for name in ("next_handle","attach_ctxdma","register_scanout","attach_host_scanout","alloc_rm","alloc_vram","align_size","release_scanout")) +
                  function(src[src.index("pub(super) fn allocate("):], "allocate") +
                  "\nimpl Entry {\n" + function(src, "release_gpu", "    ") + "\n}\n" + r"""
 fn main() {
     let mut d = Display { identity:(1,2),rm_open:true,rm_disp_ready:true,gpu_id:7,h_client:1,
         caps:Caps{generic_page_kind:6,window_channel_class:0xc57e,bar1_phys:1} };
     // A successful request reports actual compression on all three backing paths.
-    for (bar,flags,video,token) in [(0x20000000,0,1,0), (0,0,1,23), (0,NO_SCANOUT,0,0)] {
+    for (bar,flags,video,token) in [(0x20000000,0,1,0), (0,0,1,23), (0,NO_SCANOUT,0,0), (0x20000000,FORCE_SYSMEM,0,0)] {
         BAR.set(bar);
         let mut published = false;
         allocate(&d,65536,1,1,flags,|entry| {
             published = true;
             let m = &entry.memory;
             assert_eq!((m.is_vidmem, m.vram_token, m.block_linear, m.compressible), (video, token, 1, 0));
-            assert_eq!(entry._pages.is_some(),flags == NO_SCANOUT);
+            assert_eq!(entry._pages.is_some(),flags != 0);
+            if flags==FORCE_SYSMEM { assert_eq!(m.rm_ctxdma_handle,CONTEXT_BASE+4); }
             entry.release_gpu(&d);
             ptr::null_mut()
         });
@@ -164,6 +170,23 @@ fn main() {
             else { assert!(result.is_err()); }
             assert_eq!(RETIRED.take(),Some(failed==0));
             assert_eq!(events().into_iter().filter(|&x|x!=0x40).collect::<Vec<_>>(),[0xa0004,0x90004]);
+        }
+    }
+    // A host scanout's memory descriptor owns the DMA map. An unconfirmed
+    // context must keep that descriptor even after a partial bind failure.
+    for bind in [true,false] {
+        BIND_OK.set(bind);
+        for fail in [0xa0004,0] {
+            FAIL_HANDLE.set(fail);
+            let mut published=false;
+            allocate(&d,65536,0,0,FORCE_SYSMEM,|entry| {
+                published=true;
+                entry.release_gpu(&d);
+                ptr::null_mut()
+            });
+            assert_eq!(published,bind);
+            if fail!=0 {assert_eq!(events(),[0xa0004,0x40]);}
+            else {assert_eq!(events(),[0xa0004,0x90004]);}
         }
     }
     // C9 direct scanout survives an unbound context, but retains the backing if FREE failed.

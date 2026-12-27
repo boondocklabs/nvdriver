@@ -65,6 +65,9 @@ export_modeset_symbol!(nv_rs_modeset_bar1_map);
 export_modeset_symbol!(nv_rs_modeset_bar1_unmap);
 export_modeset_symbol!(nv_rs_modeset_import_rm_file);
 export_modeset_symbol!(nv_rs_modeset_pin_system_pages);
+export_modeset_symbol!(nv_rs_rmapi_register_kms_pages);
+#[cfg(nv_rs_unified)]
+export_modeset_symbol!(nv_rs_gpu_nice_set_drm_master);
 export_modeset_symbol!(nv_rs_modeset_unpin_system_pages);
 export_modeset_symbol!(nv_rs_modeset_plan_dp_dsc);
 export_modeset_symbol!(nv_rs_modeset_calc_dp_sst_watermark);

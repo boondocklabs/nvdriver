@@ -50,6 +50,7 @@ DONE:
 
 entry_points! {
     Peer {
+        device_attribute: fn(*mut i32, i32, Device) = c"cuDeviceGetAttribute";
         can_access: fn(*mut i32, Device, Device) = c"cuDeviceCanAccessPeer";
         enable: fn(Context, u32) = c"cuCtxEnablePeerAccess";
         disable: fn(Context) = c"cuCtxDisablePeerAccess";
@@ -97,9 +98,10 @@ fn exercise(
                 0,
                 gpu.device,
             ))?;
+            let ptx = cuda_uvm_probe::device_ptx(PTX, gpu.device, peer.device_attribute);
             status((runtime.module_load)(
                 &mut gpu.kernel.module,
-                PTX.as_ptr().cast(),
+                ptx.as_ptr().cast(),
             ))?;
             status((runtime.module_function)(
                 &mut gpu.kernel.function,

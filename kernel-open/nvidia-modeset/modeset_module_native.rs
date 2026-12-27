@@ -269,29 +269,16 @@ unsafe extern "C" fn kms_enumerate_gpus(output: *mut u32, max_gpus: u32) -> u32 
     .unwrap_or(0)
 }
 
-#[no_mangle]
-extern "C" fn kms_find_device_instance(gpu_id: u32) -> u32 {
-    with_gpus(|gpus| {
-        gpus.iter()
-            .position(|gpu| gpu.gpu_id == gpu_id)
-            .unwrap_or(0) as u32
-    })
-    .unwrap_or(0)
-}
-
-// DRM grants use the same RM device index as standalone NVKMS alloc-device.
-#[no_mangle]
-extern "C" fn kms_permissions_rm_instance(gpu_id: u32) -> i32 {
+// Only software-only KMS devices without an RM client may use an
+// enumeration key. Snapshot it once before publishing the session.
+fn offline_instance(gpu_id: u32) -> Option<u32> {
     with_gpus(|gpus| {
         if gpus.is_empty() && gpu_id == 0 {
-            0
+            Some(0)
         } else {
-            gpus.iter()
-                .position(|gpu| gpu.gpu_id == gpu_id)
-                .map_or(-(bindings::ENODEV as i32), |index| index as i32)
+            gpus.iter().position(|gpu| gpu.gpu_id == gpu_id).map(|i| i as u32)
         }
-    })
-    .unwrap_or(-(bindings::ENOMEM as i32))
+    }).flatten()
 }
 
 fn lifecycle_lock() -> *mut bindings::rw_semaphore {
@@ -461,6 +448,7 @@ impl Drop for Modeset {
                 nv_rs_modeset_set_callbacks(ptr::null());
             }
             nv_rs_modeset_nodes_exit();
+            crate::modeset_hw_commit_native::session::instance::retire_probe();
             bindings::destroy_workqueue(nv_rs_modeset_workqueue());
         }
         WORKQUEUE.store(ptr::null_mut(), Ordering::Release);

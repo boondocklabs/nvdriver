@@ -86,6 +86,15 @@ unsafe fn check_plane(gem: *mut Gem, required: u64) -> Result<bool, i32> {
     }
 }
 
+pub(crate) fn pitch_aligned(pitch: u32) -> bool {
+    pitch >= 64 && pitch & 63 == 0
+}
+
+fn accepts_pitches(scannable: bool, explicit: bool, modifier: u64, pitches: &[u32]) -> bool {
+    let block_linear = explicit && modifier >> 56 == 3 && modifier & 0x10 != 0;
+    !scannable || !block_linear || pitches.iter().copied().all(pitch_aligned)
+}
+
 unsafe fn framebuffer(
     dev: *mut b::drm_device,
     file: *mut b::drm_file,
@@ -145,6 +154,9 @@ unsafe fn framebuffer(
             *slot = Some(gem);
         }
 
+        if !accepts_pitches(!has_unscannable_import, has_modifier, mode.modifier[0], &mode.pitches[..planes]) {
+            return Err(EINVAL);
+        }
         let wrapper = b::__kmalloc_noprof(size_of::<Framebuffer>(), b::GFP_KERNEL | b::__GFP_ZERO)
             .cast::<Framebuffer>();
         if wrapper.is_null() {

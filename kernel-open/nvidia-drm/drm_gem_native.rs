@@ -21,7 +21,7 @@ use core::{
     mem::size_of,
     pin::Pin,
     ptr,
-    sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
 use kernel::{bindings as b, static_lock_class};
 
@@ -60,6 +60,9 @@ pub(super) struct Gem {
     user_pages_count: usize,
     pinned_mm: *mut b::mm_struct,
     import_sgt: *mut b::sg_table,
+    fbdev_client: bool,
+    fbdev_maps: AtomicUsize,
+    scanout_sgt: *mut b::sg_table,
     pub(super) semsurf: *mut c_void,
     pub(super) fence_ctx_id: u64,
     pub(super) fence_sem_index: u64,
@@ -70,6 +73,7 @@ pub(super) struct Gem {
     fence_generation: AtomicU64,
 }
 
+const FORCE_SYSMEM: u32 = 1 << 31;
 const NVKMS: u32 = 0;
 const DMABUF: u32 = 1;
 const USERMEMORY: u32 = 2;
@@ -191,6 +195,18 @@ unsafe fn unlink(gem: *mut Gem) {
 
 unsafe fn release_gpu(gem: *mut Gem, kms: *mut c_void, removing: bool) {
     unsafe {
+        // Last put or drm_dev_unplug excludes new vmap calls. The TTM
+        // helper releases its transient BAR1 borrow immediately after each
+        // blit. vunmap needs neither TRACKING nor a live DRM device.
+        if (*gem).fbdev_client {
+            while (*gem).fbdev_maps.load(Ordering::Acquire) != 0 {
+                b::msleep(1);
+            }
+        }
+        if !(*gem).scanout_sgt.is_null() {
+            free_scanout_sgt((*gem).device, (*gem).scanout_sgt);
+            (*gem).scanout_sgt = ptr::null_mut();
+        }
         let memory = (*gem).memory;
         if !memory.is_null() {
             if removing && (*gem).host_pages {
@@ -234,7 +250,7 @@ pub(super) unsafe fn detach_device(device: *mut Device) {
                 let _guard = FenceContextLock::lock(gem);
                 (*gem).fence_closing.store(true, Ordering::Release);
                 super::sync::cancel_waits(gem);
-                super::fence::cancel_context(gem);
+                super::fence::remove_context(gem);
                 let queue = super::nv_rs_drm_fence_workqueue();
                 if !queue.is_null() {
                     b::__flush_workqueue(queue);
@@ -361,6 +377,7 @@ pub(super) unsafe fn init_object(
         if gem.is_null() {
             return Err(ENOMEM);
         }
+        (&raw mut (*gem).fbdev_maps).write(AtomicUsize::new(0));
         (*gem).device = device;
         (*gem).kind = kind;
         (*gem).memory = memory;
@@ -390,6 +407,48 @@ pub(super) unsafe fn init_object(
     }
 }
 
+const TO_DEVICE: b::dma_data_direction = b::dma_data_direction::DMA_TO_DEVICE;
+
+unsafe fn free_scanout_sgt(device: *mut Device, table: *mut b::sg_table) {
+    // SAFETY: The GEM owns the table and the DRM device pins the PCI parent.
+    unsafe {
+        b::dma_unmap_sgtable(&raw mut (*(*device).pci).dev, table, TO_DEVICE, 0);
+        b::sg_free_table(table);
+        b::kfree(table.cast());
+    }
+}
+
+unsafe fn map_scanout_sgt(device: *mut Device, memory: *mut Memory) -> Result<*mut b::sg_table, i32> {
+    // SAFETY: The caller owns the page backing until the DMA mapping
+    // is destroyed. C97E and later require a single nonzero DMA base.
+    unsafe {
+        if (*device).pci.is_null() || (*memory).pages.is_null() {
+            return Err(ENOMEM);
+        }
+        let table = b::drm_prime_pages_to_sg((*device).dev, (*memory).pages, (*memory).page_count);
+        if table.is_null() {
+            return Err(ENOMEM);
+        }
+        if table.addr() >= usize::MAX - 4094 {
+            return Err(table.addr() as i32);
+        }
+        let result = b::dma_map_sgtable(&raw mut (*(*device).pci).dev, table, TO_DEVICE, 0);
+        if result != 0 {
+            b::sg_free_table(table);
+            b::kfree(table.cast());
+            return Err(result);
+        }
+        let segment = (*table).sgl;
+        if (*table).nents != 1 || segment.is_null() || (*segment).dma_address == 0
+            || u64::from((*segment).dma_length) < (*memory).size
+        {
+            free_scanout_sgt(device, table);
+            return Err(ENOMEM);
+        }
+        Ok(table)
+    }
+}
+
 unsafe fn nv_rs_gem_create_nvkms(
     device: *mut Device,
     size: u64,
@@ -406,6 +465,25 @@ unsafe fn nv_rs_gem_create_nvkms(
         if memory.is_null() {
             return err_ptr(ENOMEM);
         }
+        let mut scanout = ptr::null_mut();
+        if flags & FORCE_SYSMEM != 0 && (*memory).is_vidmem == 0 && (*memory).no_scanout == 0 {
+            let caps = &(*device).caps;
+            if caps.display_present != 0 && caps.window_channel_class >= 0xc97e {
+                match map_scanout_sgt(device, memory) {
+                    Ok(table) => scanout = table,
+                    Err(error) => {
+                        (super::ops().free_memory)(kms_dev, memory);
+                        return err_ptr(error);
+                    }
+                }
+            } else if caps.display_present != 0 && caps.window_channel_class != 0
+                && (*memory).rm_ctxdma_handle == 0
+            {
+                // Earlier windows cannot use a raw host DMA address.
+                (super::ops().free_memory)(kms_dev, memory);
+                return err_ptr(ENOMEM);
+            }
+        }
         match init_object(
             device,
             (*memory).size as usize,
@@ -413,8 +491,14 @@ unsafe fn nv_rs_gem_create_nvkms(
             memory,
             ptr::null_mut(),
         ) {
-            Ok(gem) => gem,
+            Ok(gem) => {
+                (*gem).scanout_sgt = scanout;
+                gem
+            }
             Err(ret) => {
+                if !scanout.is_null() {
+                    free_scanout_sgt(device, scanout);
+                }
                 (super::ops().free_memory)(kms_dev, memory);
                 err_ptr(ret)
             }
@@ -547,25 +631,42 @@ unsafe extern "C" fn gem_vmap(obj: *mut b::drm_gem_object, map: *mut b::iosys_ma
         if (*gem).kind != NVKMS || memory.is_null() {
             return EINVAL;
         }
-        // A dma-buf importer can keep its kernel mapping after unplug.
-        if (*memory).is_vidmem != 0 {
+        // Only drm_fbdev_ttm pairs each kernel BAR1 borrow with an
+        // immediate vunmap. Other clients can hold it across removal.
+        if (*memory).is_vidmem != 0 && !(*gem).fbdev_client {
             return EOPNOTSUPP;
         }
         let (address, is_io) = match map_memory(memory) {
             Ok(mapping) => mapping,
             Err(errno) => return errno,
         };
+        if is_io {
+            let count = &(*gem).fbdev_maps;
+            let mut previous = count.load(Ordering::Relaxed);
+            loop {
+                let Some(next) = previous.checked_add(1) else { return ENOMEM };
+                match count.compare_exchange_weak(previous, next, Ordering::AcqRel, Ordering::Relaxed) {
+                    Ok(_) => break,
+                    Err(value) => previous = value,
+                }
+            }
+        }
         (*map).__bindgen_anon_1.vaddr = address;
         (*map).is_iomem = is_io;
         0
     }
 }
 
-unsafe extern "C" fn gem_vunmap(_obj: *mut b::drm_gem_object, map: *mut b::iosys_map) {
-    // A GEM vmap is borrowed. The final NVKMS memory release owns the unmap.
+unsafe extern "C" fn gem_vunmap(obj: *mut b::drm_gem_object, map: *mut b::iosys_map) {
+    // SAFETY: The caller still holds a GEM reference. Release the BAR1
+    // borrow only after the last access, even if unplug has already begun.
     unsafe {
+        let borrowed = (*map).is_iomem;
         (*map).__bindgen_anon_1.vaddr = ptr::null_mut();
         (*map).is_iomem = false;
+        if borrowed {
+            (*obj.cast::<Gem>()).fbdev_maps.fetch_sub(1, Ordering::Release);
+        }
     }
 }
 
@@ -730,11 +831,22 @@ struct ObjectFuncs(b::drm_gem_object_funcs);
 // Linux only reads the callback table.
 unsafe impl Sync for ObjectFuncs {}
 
+unsafe extern "C" fn gem_export(obj: *mut b::drm_gem_object, flags: i32) -> *mut b::dma_buf {
+    // SAFETY: DRM owns a reference. Keep the transient-vmap contract
+    // private to the registered fbdev client.
+    unsafe {
+        if (*obj.cast::<Gem>()).fbdev_client {
+            return err_ptr(EOPNOTSUPP);
+        }
+        b::drm_gem_prime_export(obj, flags)
+    }
+}
+
 static GEM_OBJECT_FUNCS: ObjectFuncs = ObjectFuncs(b::drm_gem_object_funcs {
     free: Some(nv_rs_gem_free_object),
     open: Some(fence_handle_open),
     close: Some(fence_handle_close),
-    export: Some(b::drm_gem_prime_export),
+    export: Some(gem_export),
     pin: Some(gem_pin),
     get_sg_table: Some(nv_rs_gem_get_sg_table),
     vmap: Some(gem_vmap),
@@ -1235,6 +1347,65 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_gem_identify_object(
     })())
 }
 
+#[cfg(CONFIG_DRM_FBDEV_EMULATION)]
+unsafe fn fbdev_ttm_client(file: *mut b::drm_file, dev: *mut b::drm_device) -> bool {
+    // SAFETY: drm_fbdev_ttm owns this file and its helper while creating
+    // the buffer. The kernel-provided offset tracks both header layouts.
+    unsafe {
+        if file.is_null() || !(*file).filp.is_null() {
+            return false;
+        }
+        let helper = ptr::read_volatile(&raw const (*dev).fb_helper);
+        !helper.is_null() && ptr::read_volatile(
+            helper.byte_add(super::drm_ext::NV_RS_FBDEV_CLIENT_FILE_OFFSET as usize)
+                .cast::<*mut b::drm_file>(),
+        ) == file
+    }
+}
+
+fn needs_sysmem(memory: &Memory, window: Option<u32>) -> bool {
+    // NVKMS publishes a BAR address only for the permanent static window.
+    // A dynamic mapping requires a revocation cookie and is never published
+    // by this allocator. A C97E host allocation needs the forced DMA setup.
+    if memory.is_vidmem != 0 {
+        memory.bar1_phys == 0
+    } else {
+        window.is_some_and(|class| class >= 0xc97e || memory.rm_ctxdma_handle == 0)
+    }
+}
+
+unsafe fn dumb_buffer(device: *mut Device, size: u64, file: *mut b::drm_file) -> Result<GemRef, i32> {
+    // SAFETY: The caller holds DeviceAccess until handle publication.
+    unsafe {
+        #[cfg(CONFIG_DRM_FBDEV_EMULATION)]
+        let fbdev = fbdev_ttm_client(file, (*device).dev);
+        #[cfg(not(CONFIG_DRM_FBDEV_EMULATION))]
+        let fbdev = false;
+        let allocate = |flags| GemRef::from_allocation(nv_rs_gem_create_nvkms(device, size, 0, 0, flags));
+        if !fbdev {
+            return allocate(if file.is_null() || (*file).filp.is_null() { FORCE_SYSMEM } else { 0 });
+        }
+        let caps = &(*device).caps;
+        let window = (caps.display_present != 0 && caps.window_channel_class != 0)
+            .then_some(caps.window_channel_class);
+        let gem = match allocate(0) {
+            Ok(gem) => {
+                let memory = (*gem.0).memory.as_ref().ok_or(ENODEV)?;
+                if needs_sysmem(memory, window) {
+                    drop(gem);
+                    allocate(FORCE_SYSMEM)?
+                } else {
+                    gem
+                }
+            }
+            Err(ENOMEM) => allocate(FORCE_SYSMEM)?,
+            Err(error) => return Err(error),
+        };
+        (*gem.0).fbdev_client = true;
+        Ok(gem)
+    }
+}
+
 pub(super) unsafe extern "C" fn nv_rs_dumb_create(
     file: *mut b::drm_file,
     dev: *mut b::drm_device,
@@ -1252,7 +1423,7 @@ pub(super) unsafe extern "C" fn nv_rs_dumb_create(
         let size = frame_bytes.checked_add(page_size - 1).ok_or(EINVAL)? & !(page_size - 1);
         let returned_pitch = u32::try_from(pitch).map_err(|_| EINVAL)?;
         let device = (*dev).dev_private.cast::<Device>();
-        let gem = GemRef::from_allocation(nv_rs_gem_create_nvkms(device, size, 0, 0, 0))?;
+        let gem = dumb_buffer(device, size, file)?;
         let ret = gem.create_handle(file, &mut args.handle);
         if ret == 0 {
             args.pitch = returned_pitch;
@@ -1271,7 +1442,9 @@ pub(super) unsafe fn scanout_backing(
             return (ptr::null_mut(), 0);
         }
         if (*gem).kind != DMABUF {
-            return ((*gem).memory.cast(), 0);
+            let table = (*gem).scanout_sgt;
+            let dma = if table.is_null() { 0 } else { (*(*table).sgl).dma_address };
+            return ((*gem).memory.cast(), dma);
         }
         let table = (*gem).import_sgt;
         if table.is_null() || (*table).nents != 1 || (*table).sgl.is_null() {

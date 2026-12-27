@@ -22,6 +22,7 @@ const EIO: i32 = -5;
 const EBUSY: i32 = -16;
 #[unsafe(no_mangle)]
 static mut pm_suspend_target_state: i32 = 1;
+static IMAGE_MADE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[derive(Default)]
 struct State {
@@ -31,6 +32,7 @@ struct State {
     saves: u32, teardowns: u32, resumes: u32, config: bool,
     save: bool, exported: bool, unsupported: bool, pause: bool, no_idle: bool,
     save_fail: bool, late: bool, asleep: bool, image: bool, restore_fail: bool,
+    reserved: bool, hibernate: bool, failures: u32, boosts: Vec<bool>,
     power_fail: bool, diagnostic: bool, channels_off: bool, mappings_failed: bool,
     display: i32, retries: u32, d3: u32, configs: u32, quiesces: u32, cancelled: u32,
 }
@@ -64,7 +66,7 @@ mod entry_gate {
     pub fn prepare() {}
     pub fn close(_: *mut bindings::device) -> Result<(), i32> {
         if state(|s| s.gate_busy) { return Err(EBUSY); }
-        state(|s| {assert!(!s.gate); s.gate = true;});
+        state(|s| {assert!(!s.gate || s.asleep); s.gate = true;});
         Ok(())
     }
     pub fn open(_: *mut bindings::device) { state(|s| s.gate = false); }
@@ -89,8 +91,16 @@ mod ga10x {
     use super::*;
     pub fn asleep(_: u32) -> bool { state(|s| s.asleep) }
     pub fn sleep_supported(_: u32) -> bool { state(|s| !s.unsupported) }
-    pub fn sleep_save(_: u32) -> Result<(),i32> {
+    pub fn sleep_reserve(_: u32, reserve: bool) {state(|s| s.reserved = reserve);}
+    pub fn sleep_perf_boosts(id: u32, pause: bool) {
         state(|s| {
+            assert!(id == 0x100 && s.gate && !s.lost && !s.stopped && !s.suspended);
+            s.boosts.push(pause);
+        });
+    }
+    pub fn sleep_save(_: u32, hibernate: bool) -> Result<(),i32> {
+        state(|s| {
+            s.hibernate = hibernate;
             assert!(s.gate && !s.asleep && s.display == 1);
             if s.save_fail {
                 s.channels_off = s.late; s.pause = s.late;
@@ -164,7 +174,10 @@ impl BoundGpu {
         state(|s| s.d3 += 1);
     }
     fn restore_pci(&self, _: u32) -> Result<bool, ResumeError> {
-        if state(|s| s.power_fail) {Err(ResumeError)} else {Ok(false)}
+        state(|s| {
+            if s.failures != 0 {s.failures -= 1; return Err(ResumeError);}
+            if s.power_fail {Err(ResumeError)} else {Ok(false)}
+        })
     }
     fn runtime_active(&self) -> bool { state(|s| !s.inactive) }
     fn gpu_id(&self) -> u32 { 0x100 }
@@ -234,7 +247,8 @@ fn main() {
     let unchanged = |_: &mut State| {};
     let ordinary = (0, 1, 1, 0);
     let kept = (1, 0, 0, 0);
-    exercise(unchanged, unchanged, STANDBY, kept);
+    exercise(unchanged, |s| assert_eq!(s.boosts, [true]), STANDBY, kept);
+    state(|s| assert_eq!(s.boosts, [true, false]));
     exercise(unchanged, |s| {s.supply = Some(0); s.keep = 0}, STANDBY, kept);
     for change in [
         (|s: &mut State| s.keep = 0) as fn(&mut State),
@@ -244,6 +258,7 @@ fn main() {
     exercise(|s| {s.keep = 2; s.unused = true; s.supply = Some(0)}, unchanged, STANDBY, kept);
     exercise(|s| s.detached = true, unchanged, STANDBY, (0, 0, 0, 0));
     exercise(unchanged, |s| s.lost = true, STANDBY, (1, 1, 1, 0));
+    state(|s| assert_eq!(s.boosts, [true]));
     exercise(unchanged, |s| s.stopped = true, STANDBY, (1, 1, 1, 0));
     exercise(unchanged, |s| {s.stopped = true; s.teardown_error = true}, STANDBY, (1, 1, 0, EIO));
     exercise(unchanged, unchanged, HIBERNATE, ordinary);
@@ -321,13 +336,47 @@ fn main() {
     assert_eq!(event(b::PM_SUSPEND_PREPARE),1);
     state(|s| {assert_eq!(s.quiesces,0); s.unsupported = false;});
     assert_eq!(event(b::PM_SUSPEND_PREPARE),1);
-    state(|s| assert!(s.pause && s.quiesces == 1));
+    state(|s| assert!(s.pause && s.reserved && s.quiesces == 1));
     assert_eq!(event(b::PM_POST_SUSPEND),1);
-    state(|s| {assert!(!s.pause); s.no_idle = true;});
+    state(|s| {assert!(!s.pause && !s.reserved); s.no_idle = true;});
     assert_eq!(event(b::PM_SUSPEND_PREPARE),1);
-    state(|s| assert!(!s.pause && s.quiesces == 2));
-    assert_eq!(event(b::PM_HIBERNATION_PREPARE),0);
-    state(|s| assert_eq!(s.cancelled,4));
+    state(|s| assert!(!s.pause && !s.reserved && s.quiesces == 2));
+    assert_eq!(event(b::PM_HIBERNATION_PREPARE),1);
+    state(|s| assert_eq!((s.cancelled,s.quiesces),(4,3)));
+
+    for failures in [0, 1, 2] {
+        reset();
+        assert_eq!(event(b::PM_HIBERNATION_PREPARE),1);
+        state(|s| {assert!(s.reserved && s.pause); s.failures = failures;});
+        assert_eq!(freeze(dev),0);
+        assert_eq!(thaw(dev),0);
+        complete(dev);
+        state(|s| assert!(s.asleep && s.hibernate && s.image && s.gate && s.boosts.is_empty()));
+        assert!(IMAGE_MADE.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(event(b::PM_POST_HIBERNATION),1);
+        assert!(!IMAGE_MADE.load(std::sync::atomic::Ordering::Acquire));
+        state(|s| {
+            assert!(!s.reserved && !s.image && !s.gate && s.teardowns == 0 && s.failures == 0);
+            let lost = failures == 2;
+            assert_eq!((s.asleep,s.pause,s.mappings_failed,s.retries),(lost,lost,lost,u32::from(lost)));
+        });
+    }
+    reset();
+    assert_eq!(freeze(dev),0);
+    assert_eq!(thaw(dev),0);
+    assert_eq!(freeze(dev),0);
+    state(|s| assert!(s.asleep && s.gate && s.image && s.teardowns == 0 && s.configs == 1));
+    // The loaded snapshot predates thaw.
+    IMAGE_MADE.store(false, std::sync::atomic::Ordering::Release);
+    state(|s| s.failures = 1);
+    assert_eq!(restore(dev),EIO);
+    complete(dev);
+    state(|s| assert!(!s.asleep && !s.gate && !s.pause && s.teardowns == 0 && s.display == 0));
+    reset();
+    state(|s| s.save = false);
+    assert_eq!(freeze(dev),0);
+    assert_eq!(thaw(dev),0);
+    state(|s| assert!(!s.asleep && !s.gate && s.teardowns == 1));
 
     for held in [false,true] {
         reset();
@@ -384,11 +433,11 @@ fn main() {
     def test_decision_and_resume(self):
         source = (KERNEL / "nvidia/pci_driver_native.rs").read_text()
         callbacks = source[source.index("pub(super) static PM_OPS:"):].split("};", 1)[0]
-        for name in ("prepare", "complete", "suspend", "suspend_noirq", "resume_noirq", "resume"):
+        for name in ("prepare", "complete", "suspend", "suspend_noirq", "resume_noirq", "resume", "freeze", "thaw", "restore"):
             self.assertIn(f"{name}: Some({name}),", callbacks)
         funcs = ("suspend_target", "running", "session_alive", "system_supplied", "stays_on",
                  "save_config", "suspend_noirq", "resume_noirq", "prepare", "can_save",
-                 "save_session", "restore_saved", "resume_saved", "complete", "restart_blocked",
+                 "save_session", "restore_saved", "resume_saved", "resume_last", "complete", "freeze", "thaw", "restore", "restart_blocked",
                  "restart_asleep", "recover_idle_session", "suspend_system", "resume_after_sleep")
         body = "\n".join(function(source, name, "    ") for name in funcs)
         worker = source[source.index("    mod sleep_work {"):]

@@ -384,6 +384,8 @@ unsafe extern "C" fn remove(pdev: *mut bindings::pci_dev) {
             // Unpublish the image and expose the GPU to ordinary teardown.
             let _ = crate::ga10x::sleep_restore(dev.gpu_id(), false);
         }
+        #[cfg(nv_rs_unified)]
+        crate::ga10x::sleep_reserve(dev.gpu_id(), false);
         nv_rs_rmapi_node_gpu_remove(pdev.cast());
         #[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
         {
@@ -829,12 +831,12 @@ fn nv_rs_gpu_pm_suspend_begin(
     }
 
     #[cfg(nv_rs_unified)]
-    fn save_session(gpu: &BoundGpu) -> bool {
+    fn save_session(gpu: &BoundGpu, hibernate: bool) -> bool {
         if !can_save(gpu) { return false; }
         let id = gpu.gpu_id();
         // SAFETY: the gate is drained, the bound owner remains live.
         unsafe { nv_rs_modeset_notify_suspend(id) };
-        if let Err(error) = crate::ga10x::sleep_save(id) {
+        if let Err(error) = crate::ga10x::sleep_save(id, hibernate) {
             // SAFETY: balance the notification before normal teardown or rollback.
             unsafe { nv_rs_modeset_notify_resume(id) };
             kernel::pr_warn!("video memory save failed ({}), falling back to teardown\n", error);
@@ -869,15 +871,28 @@ fn nv_rs_gpu_pm_suspend_begin(
     }
 
     #[cfg(nv_rs_unified)]
-    unsafe extern "C" fn complete(dev: *mut bindings::device) {
-        // SAFETY: PM still owns the device and user tasks are frozen.
-        let Some(gpu) = (unsafe { BoundGpu::from_device(dev) }) else { return };
+    static IMAGE_MADE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+    // This is the second try, before user tasks can wait on the gate.
+    #[cfg(nv_rs_unified)]
+    fn resume_last(gpu: &BoundGpu) {
         let id = gpu.gpu_id();
-        if crate::ga10x::asleep(id) && resume_saved(&gpu) != 0 && crate::ga10x::asleep(id) {
+        if resume_saved(gpu) != 0 && crate::ga10x::asleep(id) {
             kernel::pr_err!("GPU did not power on, discarding the image and scheduling recovery\n");
             crate::ga10x::sleep_discard(id);
             crate::rmapi_ioctl_native::fail_user_mappings(id);
             restart_later();
+        }
+    }
+
+    #[cfg(nv_rs_unified)]
+    unsafe extern "C" fn complete(dev: *mut bindings::device) {
+        // SAFETY: PM still owns the device and user tasks are frozen.
+        let Some(gpu) = (unsafe { BoundGpu::from_device(dev) }) else { return };
+        if crate::ga10x::asleep(gpu.gpu_id()) {
+            // Leave the GPU off and the gate closed while writing the snapshot.
+            if IMAGE_MADE.load(core::sync::atomic::Ordering::Acquire) { return; }
+            resume_last(&gpu);
         }
         crate::entry_gate::open(dev);
     }
@@ -952,12 +967,25 @@ fn nv_rs_gpu_pm_suspend_begin(
                 let id = gpu.gpu_id();
                 match phase {
                     Phase::Prepare => {
-                        if can_save(&gpu) && !crate::ga10x::sleep_quiesce(id) {
-                            kernel::pr_warn!("GPU did not idle before the suspend freeze\n");
+                        if can_save(&gpu) {
+                            crate::ga10x::sleep_reserve(id, true);
+                            if !crate::ga10x::sleep_quiesce(id) {
+                                crate::ga10x::sleep_reserve(id, false);
+                                kernel::pr_warn!("GPU did not idle before the suspend freeze\n");
+                            }
                         }
                     }
                     Phase::Post => {
-                        if crate::ga10x::asleep(id) || !restart_blocked(&gpu, true) {
+                        if crate::ga10x::asleep(id) {
+                            if !IMAGE_MADE.load(core::sync::atomic::Ordering::Acquire) {
+                                restart_later();
+                            } else if resume_saved(&gpu) != 0 && crate::ga10x::asleep(id) {
+                                // No restore callback ran after taking this snapshot.
+                                resume_last(&gpu);
+                            }
+                        }
+                        crate::ga10x::sleep_reserve(id, false);
+                        if !crate::ga10x::asleep(id) && !restart_blocked(&gpu, true) {
                             restart_later();
                         }
                     }
@@ -1000,12 +1028,13 @@ fn nv_rs_gpu_pm_suspend_begin(
                 unsafe { b::cancel_delayed_work_sync(&raw mut RETRY) };
             }
             let mut phase = match event {
-                b::PM_SUSPEND_PREPARE => Phase::Prepare,
+                b::PM_SUSPEND_PREPARE | b::PM_HIBERNATION_PREPARE => Phase::Prepare,
                 b::PM_POST_HIBERNATION | b::PM_POST_SUSPEND => Phase::Post,
                 _ => return 0, // NOTIFY_DONE
             };
             // notifier_from_errno() in linux/notifier.h.
             let rc = visit_devices(&mut phase);
+            IMAGE_MADE.store(false, core::sync::atomic::Ordering::Release);
             if rc == 0 { 1 } else { 0x8000 | (1 - rc) }
         }
 
@@ -1038,7 +1067,10 @@ fn nv_rs_gpu_pm_suspend_begin(
     fn recover_idle_session(gpu: &BoundGpu) -> Result<(), i32> {
         // SAFETY: The device stays bound throughout resume. Do not recheck
         // the parameter or AC power here. Either can change while asleep.
-        if running(gpu) && !session_alive(gpu) {
+        if !running(gpu) { return Ok(()); }
+        if session_alive(gpu) {
+            crate::ga10x::sleep_perf_boosts(gpu.gpu_id(), false);
+        } else {
             kernel::pr_err!("GPU lost its session during suspend-to-idle\n");
             // The entry gate is still held. Run normal teardown exactly once,
             // without allowing another s2idle shortcut on the failed session.
@@ -1068,9 +1100,10 @@ fn nv_rs_gpu_pm_suspend_begin(
             }
             if action == STANDBY && stays_on(&gpu) {
                 kernel::pr_info!("GPU stays powered during suspend-to-idle\n");
+                crate::ga10x::sleep_perf_boosts(gpu.gpu_id(), true);
                 return 0;
             }
-            if action == STANDBY && save_session(&gpu) {
+            if save_session(&gpu, action == HIBERNATE) {
                 let error = gpu.power_down(false);
                 if error != 0 { resume_saved(&gpu); }
                 return error;
@@ -1170,7 +1203,16 @@ fn nv_rs_gpu_pm_suspend_begin(
 
     unsafe extern "C" fn thaw(dev: *mut bindings::device) -> i32 {
         #[cfg(nv_rs_unified)]
-        crate::entry_gate::open(dev);
+        {
+            // SAFETY: PM still holds the device for this callback.
+            if unsafe { BoundGpu::from_device(dev) }.is_some_and(|gpu| crate::ga10x::asleep(gpu.gpu_id())) {
+                // The snapshot itself retains false. A canceled hibernation
+                // gets no further resume callback before user tasks run.
+                IMAGE_MADE.store(true, core::sync::atomic::Ordering::Release);
+            } else {
+                crate::entry_gate::open(dev);
+            }
+        }
         0
     }
 

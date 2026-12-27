@@ -32,6 +32,7 @@ static mut nv_rs_rmapi_userd_revoke_lock: b::mutex =
 static mut nv_rs_rmapi_userd_lock: b::mutex = unsafe { mem::MaybeUninit::zeroed().assume_init() };
 #[no_mangle]
 static mut nv_rs_sysmem_pool_lock: b::mutex = unsafe { mem::MaybeUninit::zeroed().assume_init() };
+static mut ECC_LOCK: b::spinlock_t = unsafe { mem::MaybeUninit::zeroed().assume_init() };
 static mut FAN_LOCK: b::spinlock_t = unsafe { mem::MaybeUninit::zeroed().assume_init() };
 static mut SEM_LOCK: b::spinlock_t = unsafe { mem::MaybeUninit::zeroed().assume_init() };
 static mut VERSION_LOCK: b::mutex = unsafe { mem::MaybeUninit::zeroed().assume_init() };
@@ -77,6 +78,11 @@ pub(super) unsafe fn init() {
             static_lock_class!().as_ptr(),
         );
         b::__spin_lock_init(
+            &raw mut ECC_LOCK,
+            c"nv_rs_live_ecc_lock".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
+        b::__spin_lock_init(
             &raw mut FAN_LOCK,
             c"nv_rs_live_fan_lock".as_ptr().cast(),
             static_lock_class!().as_ptr(),
@@ -117,8 +123,10 @@ pub(crate) extern "C" fn nv_rs_rmapi_node_lock() {
     lock_node()
 }
 
-fn lock_node() {
+pub(super) fn lock_node() {
+    WAITERS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     unsafe { b::mutex_lock(&raw mut nv_rs_rmapi_lock) };
+    WAITERS.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
     #[cfg(all(nv_rs_unified, not(CONFIG_PREEMPT_RT)))]
     super::rmapi_events::completion_irq::invalidate();
 }
@@ -196,6 +204,18 @@ pub(crate) fn nv_rs_rmapi_total_max_pages() -> u64 {
     total.wrapping_sub(total / 8)
 }
 
+pub(crate) unsafe fn nv_rs_live_ecc_lock_acquire() {
+    #[cfg(CONFIG_PREEMPT_RT)]
+    unsafe { b::spin_lock(&raw mut ECC_LOCK) };
+    #[cfg(not(CONFIG_PREEMPT_RT))]
+    unsafe { b::_raw_spin_lock((&raw mut ECC_LOCK).cast()) };
+}
+pub(crate) unsafe fn nv_rs_live_ecc_lock_release() {
+    #[cfg(CONFIG_PREEMPT_RT)]
+    unsafe { b::spin_unlock(&raw mut ECC_LOCK) };
+    #[cfg(not(CONFIG_PREEMPT_RT))]
+    unsafe { b::_raw_spin_unlock((&raw mut ECC_LOCK).cast()) };
+}
 pub(crate) unsafe fn fan_lock_acquire() {
     #[cfg(CONFIG_PREEMPT_RT)]
     unsafe { b::spin_lock(&raw mut FAN_LOCK) };

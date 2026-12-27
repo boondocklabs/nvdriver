@@ -380,6 +380,15 @@ pub(super) unsafe extern "C" fn nv_rs_rmapi_alloc_destroy(allocation: *mut Alloc
         let pages = pages(allocation);
         let count = (*allocation).count;
         if (*allocation).user_pinned {
+            #[cfg(nv_rs_unified)]
+            if (*allocation).kms_pages {
+                for i in 0..count as usize {
+                    crate::uvm_page_native::put_page_reference(pages.add(i).read());
+                }
+            } else {
+                b::unpin_user_pages_dirty_lock(pages, count as usize, (*allocation).writable);
+            }
+            #[cfg(not(nv_rs_unified))]
             b::unpin_user_pages_dirty_lock(pages, count as usize, (*allocation).writable);
             // Only then may owners of pages pinned through their VMAs restore write-back.
             put_sources(allocation);
@@ -422,6 +431,10 @@ pub(super) unsafe fn nv_rs_rmapi_alloc_put(allocation: *mut Allocation) {
 
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_rmapi_os_unlock_user_pages(token: u64) {
+    release_token(token);
+}
+
+fn release_token(token: u64) {
     let mut allocation: *mut Allocation = ptr::null_mut();
     let mut charge = 0;
     let destroy = {
@@ -431,6 +444,67 @@ pub(crate) extern "C" fn nv_rs_rmapi_os_unlock_user_pages(token: u64) {
     if destroy && !allocation.is_null() {
         unsafe { nv_rs_rmapi_alloc_destroy(allocation, charge) };
     }
+}
+
+/// Register pinned KMS memory as a writable OS descriptor and return its
+/// coherent linear DMA base. A successful registration transfers the token
+/// to RM, which releases the mapping and page references together.
+///
+/// # Safety
+/// The caller owns all referenced pages until this returns and must hold
+/// neither the RM node mutex nor the allocation mutex.
+#[cfg(nv_rs_unified)]
+#[no_mangle]
+pub unsafe fn nv_rs_rmapi_register_kms_pages(
+    client: u32, device: u32, handle: u32, gpu: u32, source: &[*mut b::page],
+) -> Result<u64, i32> {
+    if source.is_empty() || source.len() > u32::MAX as usize || source.iter().any(|p| p.is_null()) {
+        return Err(-22);
+    }
+    let count = source.len() as u64;
+    let bytes = count.checked_mul(PAGE_SIZE as u64).ok_or(-22)?;
+    let reservation = super::rmapi_pages::Reservation::pinned(count).map_err(|_| -12)?;
+    let pin = PinAttempt::new(source.len()).map_err(|_| -12)?;
+    let allocation = pin.allocation;
+    let mut token = 0;
+    // SAFETY: the unpublished allocation has room for all page pointers.
+    // Finish acquiring the references before releasing the registry lock.
+    unsafe {
+        (*allocation).count = count;
+        (*allocation).user_pinned = true;
+        (*allocation).kms_pages = true;
+        (*allocation).writable = true;
+        let _lock = AllocLock::lock();
+        if !nv_rs_alloc_reg_insert(allocation.cast(), count, count, 0, true, &mut token) {
+            return Err(-12);
+        }
+        (*allocation).token = token;
+        for (i, &page) in source.iter().enumerate() {
+            crate::uvm_page_native::get_page_reference(page);
+            pages(allocation).add(i).write(page);
+        }
+        reservation.registered();
+        mem::forget(pin);
+    }
+    let result = (|| {
+        super::rmapi_system_view::pin_atomic(token, 0, bytes)?;
+        let base = super::rmapi_host_dma::kms_span(gpu, token, count)?;
+        let lock = super::NodeLock::uninterruptible();
+        // SAFETY: the node guard excludes mutation and teardown until registration returns.
+        let node = unsafe { lock.state().cast::<crate::rmapi_node::Node>().as_mut() }
+            .ok_or(INVALID_ARGUMENT)?;
+        let status = node.register_external_user_pages(client, device, handle, gpu, token, bytes);
+        if status.0 == 0 { Ok(base) } else { Err(status.0) }
+    })();
+    result.map_err(|status| {
+        // No RM handle was published. This also unwinds any atomic pin and DMA mapping.
+        release_token(token);
+        match status {
+            NO_MEMORY | INSUFFICIENT_RESOURCES => -12,
+            0x56 => -95,
+            _ => -22,
+        }
+    })
 }
 
 /// Classify failed NV_ESC_RM_ALLOC_MEMORY imports before taking RM.

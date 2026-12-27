@@ -1097,6 +1097,10 @@ mod tests {
         let adapter = include_str!("../../../../kernel-open/nvidia/uvm_device_native.rs");
         let ending = body(adapter, "fn nv_rs_uvm_vid_area_ending(");
         assert!(ending.find("lock(").unwrap() < ending.find("nv_rs_uvm_vid_area_lost(").unwrap());
+        let stopped = body(adapter, "fn hmm_dma_quiesced(");
+        let told = stopped.find("lost_trees_stopped(gpu)").unwrap();
+        assert!(stopped.find("UvmGuard::lock()").unwrap() < told);
+        assert!(told < stopped.find("drop(uvm)").unwrap());
     }
 
     #[test]

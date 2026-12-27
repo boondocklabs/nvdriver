@@ -1342,21 +1342,6 @@ pub fn parse_inforom_ecc(raw: &[u8]) -> Result<InfoRomEcc, NvStatus> {
             }
             (sbe, dbe)
         }
-        4 if header.subversion == 1 => {
-            let mut sbe = 0u64;
-            let mut dbe = 0u64;
-            if !for_each_inforom_ecc_v41_partition(&header, raw, |_, entry| {
-                sbe = sbe
-                    .saturating_add(u64::from(entry[4]))
-                    .saturating_add(u64::from(entry[6]));
-                dbe = dbe
-                    .saturating_add(u64::from(entry[5]))
-                    .saturating_add(u64::from(entry[7]));
-            }) {
-                return Err(NvStatus(0x25));
-            }
-            (sbe, dbe)
-        }
         5 | 6 => {
             let sbe = crate::le::idx::u64(raw, 8);
             let dbe = crate::le::idx::u64(raw, 16);

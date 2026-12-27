@@ -732,6 +732,45 @@ unsafe fn map_pages(
     result.err().unwrap_or(0)
 }
 
+/// Return a single coherent DMA interval for a registered KMS allocation.
+/// The allocation owns the mapping, including on an unconfirmed RM free.
+#[cfg(nv_rs_unified)]
+pub(super) fn kms_span(gpu: u32, token: u64, count: u64) -> Result<u64, u32> {
+    let mut base = 0;
+    let mode = if count == 1 { Lookup::Page } else { Lookup::Span };
+    // SAFETY: Page (count one) and Span each write exactly one address.
+    let status = unsafe { map_pages(gpu, token, 0, count, &mut base, mode) };
+    if status != 0 { return Err(status); }
+    let bits = nv_rs_rmapi_gpu_dma_bits(gpu);
+    let limit = 1u64.checked_shl(bits).unwrap_or(u64::MAX);
+    let bytes = count.checked_mul(PAGE_SIZE as u64).ok_or(INVALID_ARGUMENT)?;
+    if base >= limit || bytes > limit - base { return Err(NOT_SUPPORTED); }
+    // A missing device would have produced a CPU physical address in Page
+    // mode. Require a live ledger mapping and verify every page of the span.
+    unsafe {
+        let device = DeviceRef(nv_rs_rmapi_gpu_device_get(gpu));
+        if device.0.is_null() { return Err(NOT_SUPPORTED); }
+        let lock = AllocLock::lock();
+        let allocation = lock.find(token)?;
+        if !(*allocation).kms_pages || (*allocation).count != count
+            || (*allocation).atomic_pin_count == 0 || !nv_rs_rmapi_gpu_device_live(gpu, device.0)
+        {
+            return Err(INVALID_ARGUMENT);
+        }
+        let map = nv_rs_dma_reg_find(allocation.cast(), gpu, device.0.cast()).cast::<Mapping>();
+        if map.is_null() || (*map).needs_sync { return Err(NOT_SUPPORTED); }
+        for i in 0..count {
+            let addr = base + i * PAGE_SIZE as u64;
+            if encoded_at(map, i).checked_sub(1) != Some(addr)
+                || address_needs_sync(device.0, addr, page_at(allocation, i))
+            {
+                return Err(NOT_SUPPORTED);
+            }
+        }
+    }
+    Ok(base)
+}
+
 /// Allocate DMA addresses before publishing a spill record. The caller owns the token.
 pub(super) fn prepare_gtt(gpu: u32, token: u64, count: u64) -> Result<(), u32> {
     let mut batch = [0u64; 32];

@@ -33,6 +33,7 @@ pub(super) struct Device {
     kms_users: AtomicU32,
     pub(super) caps: d::nv_rs_kms_gpu_caps,
     pub(super) gpu_id: u32,
+    pub(super) master: crate::master::Master,
     pub(super) heads: u32,
     pub(super) connectors: u32,
     modifiers: [u64; 8],
@@ -112,7 +113,8 @@ unsafe extern "C" fn plane_check(
         }
         if (*plane).type_ == d::drm_plane_type_DRM_PLANE_TYPE_PRIMARY {
             let s = &*state;
-            if (s.src_x | s.src_y | s.src_w | s.src_h) & 0xffff != 0
+            if !gem::framebuffer::pitch_aligned((*s.fb).pitches[0])
+                || (s.src_x | s.src_y | s.src_w | s.src_h) & 0xffff != 0
                 || s.src_w >> 16 > 0x7fff || s.src_h >> 16 > 0x7fff
             {
                 return -(b::EINVAL as i32);
@@ -854,6 +856,7 @@ unsafe extern "C" fn commit_topology(
                 }
             }
         }
+        (*private).master.record_commit();
         // Full cursor commits must wait for flip completion before retiring buffers.
         if !(*state).async_update() {
             (*state).set_legacy_cursor_update(false);

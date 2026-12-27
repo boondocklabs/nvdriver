@@ -614,6 +614,8 @@ impl OsMemory for KernelOs {
     /// allocation keeps the record, and user mappings keep their pages, until they go.
     fn free_pages(&mut self, _gpu: u32, pages: OsToken, _: u64, _: bool, _: u32) {
         // SAFETY: tokens are looked up, not dereferenced; node mutex held.
+        #[cfg(test)]
+        crate::ga10x_mem::fixture_log::register(b'f', pages, 0);
         unsafe { nv_rs_rmapi_os_free_pages(pages) }
     }
     /// One DMA-coherent range (`dma_alloc_coherent`), mapped to userspace with `dma_mmap_coherent`: GSP-RM's

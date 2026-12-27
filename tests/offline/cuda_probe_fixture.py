@@ -1,0 +1,25 @@
+"""Compile one real Rust parity tool against an offline CUDA stand-in."""
+
+from pathlib import Path
+import shutil
+import subprocess
+
+
+def build_probe(tool: str, target: Path) -> Path:
+    exe = target / tool
+    if exe.exists():
+        return exe
+    tools = Path(__file__).resolve().parents[2] / "tools"
+    for module in (tool, "cuda_training_probe", "cuda_stress_probe", "cuda_ptx_target"):
+        shutil.copyfile(tools / (module + ".rs"), target / (module + ".rs"))
+    shared = (tools / "cuda_uvm_probe.rs").read_text()
+    start = shared.index('#[path = "probe_library.rs"]')
+    end = shared.index("#[allow(unused_imports)]", start)
+    stub = Path(__file__).with_suffix(".rs").read_text()
+    # The temporary tool has no way to open a real driver. The stubs use Rust
+    # function pointers with the argument types of the real bindings.
+    shared = shared[:start].replace('unsafe extern "C" fn', 'unsafe fn') + stub + shared[end:]
+    (target / "cuda_uvm_probe.rs").write_text(shared)
+    subprocess.run(["rustc", "--edition=2024", str(exe.with_suffix(".rs")), "-o", str(exe)],
+                   timeout=60, check=True)
+    return exe

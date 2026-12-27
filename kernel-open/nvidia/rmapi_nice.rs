@@ -169,6 +169,34 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_apply_gpu_nice_parameter(slot: *mut 
     0
 }
 
+/// DRM verified the submitting thread group's ownership of the root master's
+/// file. The per-device master mutex remains held until this call returns.
+#[cfg(nv_rs_unified)]
+#[no_mangle]
+pub(crate) extern "Rust" fn nv_rs_gpu_nice_set_drm_master(
+    gpu_id: u32,
+    owner: Option<(core::num::NonZeroU32, core::num::NonZeroU64)>,
+) {
+    if STOPPING.load(Ordering::Acquire) {
+        return;
+    }
+    let guard = NodeLock::uninterruptible();
+    let state = guard.state();
+    if state.is_null() || STOPPING.load(Ordering::Acquire) {
+        return;
+    }
+    let (pid, start) = owner.map_or((0, 0), |(pid, start)| (pid.get(), start.get()));
+    // SAFETY: NodeLock pins the published node and serializes the policy
+    // update and immediate drain. Never queue work under the node lock.
+    let tracked = unsafe {
+        apply(state, false);
+        crate::rmapi_node::nv_rs_gpu_nice_drm_master(state.cast(), gpu_id, pid, start);
+        nv_rs_gpu_nice_has_tracked(state.cast())
+    };
+    drop(guard);
+    nv_rs_gpu_nice_schedule_if_active(tracked);
+}
+
 const PID_CAP: usize = 64;
 
 #[no_mangle]

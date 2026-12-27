@@ -224,7 +224,8 @@ struct nv_rs_kms_device;
 struct nv_rs_kms_semsurf;
 struct nv_rs_kms_semsurf_waiter;
 
-typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx);
+/* A waiter terminated by GPU removal reports -ENODEV. */
+typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx, int err);
 
 struct nv_rs_kms_drm_callbacks {
 	void (*gpu_probe)(u32 gpu_id);
@@ -314,7 +315,7 @@ struct nv_rs_kms_ops {
 	void (*release_issuer_permissions)(u64 issuer_id);
 };
 
-#define NV_RS_KMS_ABI_VERSION 6U
+#define NV_RS_KMS_ABI_VERSION 7U
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
                          size_t ops_size, size_t head_commit_size);
 u16 nv_rs_device_file_initial_mode(void);

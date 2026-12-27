@@ -272,6 +272,7 @@ entry_points! {
     Driver {
         init: fn(u32) = c"cuInit";
         device: fn(*mut Device, i32) = c"cuDeviceGet";
+        device_attribute: fn(*mut i32, i32, Device) = c"cuDeviceGetAttribute";
         create: fn(*mut Context, u32, Device) = c"cuCtxCreate_v2";
         destroy: fn(Context) = c"cuCtxDestroy_v2";
         synchronize: fn() = c"cuCtxSynchronize";
@@ -1193,7 +1194,13 @@ fn main() -> ExitCode {
         kernels: Kernels::default(),
         buffers: Buffers::default(),
     };
-    let ptx = compile_kernels(&compiler, TRAINING_SOURCE, c"ml_training_kernels.cu");
+    let ptx = compile_kernels(
+        &compiler,
+        TRAINING_SOURCE,
+        c"ml_training_kernels.cu",
+        driver.device_attribute,
+        [device],
+    );
     let mut module = ptr::null_mut();
     unsafe { cu!((driver.module)(&mut module, ptx.as_ptr().cast())) };
     drop(ptx);

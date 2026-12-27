@@ -21,6 +21,16 @@
 #include <drm/clients/drm_client_setup.h>
 #include <drm/drm_managed.h>
 #include <drm/drm_fbdev_ttm.h>
+#ifdef CONFIG_DRM_FBDEV_EMULATION
+#if __has_include(<drm/clients/drm_fbdev_helper.h>)
+#include <drm/clients/drm_fbdev_helper.h>
+#else
+#include <drm/drm_fb_helper.h>
+#endif
+/* Rust's kernel bindings make drm_fb_helper opaque. Derive the field
+ * offset from the exact headers used to build this module. */
+static const unsigned int NV_RS_FBDEV_CLIENT_FILE_OFFSET = offsetof(struct drm_fb_helper, client.file);
+#endif
 #include <linux/sync_file.h>
 #include <linux/dma-fence-chain.h>
 #include <drm/drm_syncobj.h>

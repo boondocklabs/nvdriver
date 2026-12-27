@@ -14,7 +14,6 @@ pub(super) struct Display {
 }
 
 unsafe extern "C" {
-    pub(super) fn kms_standalone_open(instance: u32, heads: *mut u32) -> *mut Display;
     pub(super) fn kms_standalone_close(display: *mut Display);
     fn kms_standalone_query_display(display: *mut Display, reply: *mut u32) -> i32;
     fn kms_standalone_arm_vblank(

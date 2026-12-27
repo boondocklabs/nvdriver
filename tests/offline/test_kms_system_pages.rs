@@ -44,6 +44,7 @@ struct Memory {
     is_vidmem: u8,
     rm_mem_handle: u32,
     vram_offset: u64,
+    vram_resolved: bool,
     bar1_phys: u64,
     pages: *mut *mut u8,
     cpu_cache: PageCache,
@@ -60,6 +61,7 @@ impl Memory {
             is_vidmem: 0,
             rm_mem_handle: 0,
             vram_offset: 0,
+            vram_resolved: false,
             bar1_phys: 0,
             pages: ptr::null_mut(),
             cpu_cache: PageCache::Cached,
@@ -95,8 +97,8 @@ mod kms {
     fn align_size(n: u64) -> Option<u64> {
         Some(n)
     }
-    fn kms_next_handle() -> u64 {
-        1
+    fn next_handle(_: &Display) -> Option<u64> {
+        Some(1)
     }
     fn nv_rs_modeset_import_rm_file(
         _: u32, file: &kernel::fs::LocalFile, parent: u32, handle: u32,

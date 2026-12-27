@@ -301,6 +301,7 @@ entry_points! {
         init: fn(u32) = c"cuInit";
         count: fn(*mut i32) = c"cuDeviceGetCount";
         device: fn(*mut Device, i32) = c"cuDeviceGet";
+        device_attribute: fn(*mut i32, i32, Device) = c"cuDeviceGetAttribute";
         create: fn(*mut Context, u32, Device) = c"cuCtxCreate_v2";
         destroy: fn(Context) = c"cuCtxDestroy_v2";
         select: fn(Context) = c"cuCtxSetCurrent";
@@ -1288,10 +1289,16 @@ fn main() -> ExitCode {
         eprintln!("Need at least 2 GPUs, found {count}");
         return 1.into();
     }
-    let ptx = compile_kernels(&compiler, TRAINING_SOURCE, c"ddp_training_kernels.cu");
     let mut workers: Vec<_> = (0..count.min(MAX_GPUS as i32))
         .map(|ordinal| Worker::new(&driver, &launch, &matmul, ordinal))
         .collect();
+    let ptx = compile_kernels(
+        &compiler,
+        TRAINING_SOURCE,
+        c"ddp_training_kernels.cu",
+        driver.device_attribute,
+        workers.iter().map(|worker| worker.device),
+    );
     if !enable_ring(&driver, &workers) {
         return 1.into();
     }

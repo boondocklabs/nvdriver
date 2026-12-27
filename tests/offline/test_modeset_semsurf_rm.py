@@ -48,3 +48,50 @@ fn main() {
     assert_eq!(*FREES.lock().unwrap(),[(DEVICE,4),(DEVICE,3),(SUBDEVICE,0xb0009)]);
 }
 """, "modeset_rm_backed_and_local_semsurf_lifecycle")
+
+    def test_callback_status_signals_once_and_drops_refs(self):
+        modeset = KERNEL / "nvidia-modeset"
+        drm = KERNEL / "nvidia-drm"
+        self.assertIn("NV_RS_KMS_ABI_VERSION 7U", (modeset / "nv_rs_kms_abi.h").read_text())
+        self.assertIn("version != 7", (modeset / "modeset_backend_native.rs").read_text())
+        self.assertIn("KMS_OPS).cast(), 7,", (drm / "drm_module_native.rs").read_text())
+        self.assertIn("super::fence::remove_context(gem)", (drm / "drm_gem_native.rs").read_text())
+        semsurf = (modeset / "modeset_semsurf_native.rs").read_text()
+        fence = (drm / "drm_fence_native.rs").read_text()
+        self.assertIn("callback(ctx, 0)", function(semsurf, "kms_semsurf_signal"))
+        callback = next(line for line in semsurf.splitlines() if line.startswith("type Callback ="))
+        run_rust_case(r"""
+use std::{ptr,ffi::c_void};
+const EALREADY:i32=-114;
+struct Fence {
+    base:Base,lock:(),done:bool,timeout_armed:bool,timeout_work:bool,
+    waiter:*mut c_void,refs:u32,trace:i32,
+}
+struct Base {error:i32,fires:u32}
+struct IrqGuard;
+impl IrqGuard {fn lock(_: *mut ())->Self {Self}}
+enum Sem {FenceSignal}
+mod b {
+    pub unsafe fn dma_fence_signal(base:*mut super::Base) {unsafe {(*base).fires+=1}}
+    pub unsafe fn cancel_delayed_work(p:*mut bool)->bool {unsafe {p.replace(false)}}
+}
+fn fence_put(f:*mut Fence){unsafe {(*f).refs-=1;}}
+fn trace_fence(f:*mut Fence,_:Sem,status:i32) {unsafe {(*f).trace=status;}}
+""" + callback + "\nunsafe " + function(fence, "signal_once")
+            + '\nunsafe extern "C" ' + function(fence, "waiter_fired") + r"""
+fn main() {
+    let cb:Callback=waiter_fired;
+    for status in [0,-19] {
+        for cancel in [true,false] {
+            let mut f=Fence {base:Base{error:0,fires:0},lock:(),done:false,
+                timeout_armed:true,timeout_work:cancel,waiter:ptr::dangling_mut(),refs:2,trace:99};
+            unsafe {cb((&raw mut f).cast(),status)};
+            assert!(f.done && f.waiter.is_null());
+            assert_eq!((f.base.fires,f.base.error,f.trace,f.refs),(1,status,status,u32::from(!cancel)));
+            f.refs+=1;
+            unsafe {cb((&raw mut f).cast(),-19)};
+            assert_eq!((f.base.fires,f.base.error,f.trace,f.refs),(1,status,EALREADY,u32::from(!cancel)));
+        }
+    }
+}
+""", "modeset_semaphore_gpu_removal_callback")

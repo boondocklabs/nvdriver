@@ -40,6 +40,14 @@ fn main() {
 """)
         drm = (KERNEL / "nvidia-drm/drm_atomic_native.rs").read_text()
         self.assertIn("(s.src_x | s.src_y | s.src_w | s.src_h) & 0xffff != 0", drm)
+        self.assertIn("!gem::framebuffer::pitch_aligned((*s.fb).pitches[0])", function(drm, "plane_check"))
+        fb = (KERNEL / "nvidia-drm/drm_framebuffer_native.rs").read_text()
+        run_rust(function(fb, "pitch_aligned") + """
+fn main() {
+    for pitch in [0,1,63,65,129] { assert!(!pitch_aligned(pitch)); }
+    for pitch in [64,128,7680] { assert!(pitch_aligned(pitch)); }
+}
+""")
         for dim in "xywh":
             self.assertIn(f"commit.src_{dim} = state.src_{dim} >> 16", drm)
 

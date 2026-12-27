@@ -31,6 +31,9 @@ mod atomic;
 #[path = "drm_registry_native.rs"]
 mod registry;
 
+#[path = "drm_master_native.rs"]
+mod master;
+
 #[path = "drm_file_native.rs"]
 mod file;
 
@@ -102,7 +105,7 @@ struct KmsOps {
         *mut c_void,
         u64,
         u64,
-        Option<unsafe extern "C" fn(*mut c_void)>,
+        Option<unsafe extern "C" fn(*mut c_void, i32)>,
         *mut c_void,
         *mut *mut c_void,
     ) -> i32,
@@ -267,7 +270,7 @@ impl kernel::Module for NvDrm {
         // SAFETY: the KMS module checks the ABI and both sizes before writing the table.
         let rc = unsafe {
             nv_rs_kms_get_ops_v2(
-                (&raw mut KMS_OPS).cast(), 6, core::mem::size_of::<KmsOps>(),
+                (&raw mut KMS_OPS).cast(), 7, core::mem::size_of::<KmsOps>(),
                 core::mem::size_of::<drm_ext::nv_rs_kms_head_commit>(),
             )
         };
@@ -373,6 +376,7 @@ static mut DRM_DRIVER: bindings::drm_driver = bindings::drm_driver {
         | bindings::drm_driver_feature_DRIVER_SYNCOBJ_TIMELINE,
     open: Some(file::nv_rs_drm_open),
     postclose: Some(file::nv_rs_drm_postclose),
+    master_set: Some(file::nv_rs_drm_master_set),
     master_drop: Some(file::nv_rs_drm_master_drop),
     fops: &raw const DRM_FOPS.0,
     ioctls: (&raw const ioctls::DRM_IOCTLS.0).cast(),
