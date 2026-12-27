@@ -413,9 +413,9 @@ scalar!(
     u32,
     "uint",
     param_ops_uint,
-    0,
+    4,
     0o400,
-    "GP100 runtime parameter"
+    "GP100 quiet seconds before idle clocks (0 disables dynamic idle)"
 );
 scalar!(
     GP100_PWR_SENSOR,

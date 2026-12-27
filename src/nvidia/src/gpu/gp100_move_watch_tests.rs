@@ -10,8 +10,8 @@ const CLOCK: u32 = 2_227_000;
 
 #[test]
 fn captured_p100_high_bin_is_stable_without_loosening_other_moves() {
-    let target = 2_379_000;
-    let floor = 2_328_000;
+    let target = gp100_ladder::LADDER_01[1].clocks[0];
+    let floor = CAPTURED_HIGH_MIN_GPC2_KHZ;
     let measured = 2_328_749;
     let mut ordinary = Watch::new(target, 0);
     let mut captured = Watch::new(target, 0);
@@ -33,6 +33,90 @@ fn captured_p100_high_bin_is_stable_without_loosening_other_moves() {
         assert_eq!(too_low.feed_floor(now, 2_310_000, floor), Step::Wait);
         assert_eq!(too_high.feed_floor(now, 2_400_000, floor), Step::Wait);
     }
+}
+
+#[test]
+fn captured_high_waits_for_one_stable_bin_on_the_p100() {
+    let target = gp100_ladder::LADDER_01[1].clocks[0];
+    let floor = CAPTURED_HIGH_MIN_GPC2_KHZ;
+    // Last high counters from two failed VFIO starts on the captured board.
+    let samples = [2_227_478, 2_227_498];
+    let mut captured = Watch::new(target, 0);
+    let mut ordinary = captured;
+    for now in (0..=1300).step_by(100) {
+        let khz = samples[(now / 100 % 2) as usize];
+        assert_eq!(ordinary.feed(now, khz), Step::Wait);
+        let step = captured.feed_floor(now, khz, floor);
+        assert_eq!(
+            step,
+            if now == 1300 {
+                Step::Arrived
+            } else {
+                Step::Wait
+            }
+        );
+    }
+    assert_eq!(captured.notes()[..3], [1300, samples[1], 14]);
+
+    // No continuous extension down to the new bin. Neither time in another
+    // window nor missing samples can count toward the stability interval.
+    for interrupt in [0, 2_200_000, 2_310_000, 2_328_749, 2_400_000] {
+        let mut watch = Watch::new(target, 0);
+        for now in (0..=2600).step_by(100) {
+            let khz = if now == 1200 { interrupt } else { samples[0] };
+            let step = watch.feed_floor(now, khz, floor);
+            assert_eq!(
+                step,
+                if now == 2600 {
+                    Step::Arrived
+                } else {
+                    Step::Wait
+                }
+            );
+        }
+    }
+    let mut watch = Watch::new(target, 0);
+    for now in (0..=8000).step_by(100) {
+        let khz = if now % 200 == 0 { samples[0] } else { target };
+        let step = watch.feed_floor(now, khz, floor);
+        assert_eq!(
+            step,
+            if now == 8000 {
+                Step::NotArrived
+            } else {
+                Step::Wait
+            }
+        );
+    }
+}
+
+#[test]
+fn captured_idle_bin_requires_the_high_request_and_an_unbroken_watch() {
+    let target = gp100_ladder::LADDER_01[1].clocks[0];
+    let floor = CAPTURED_HIGH_MIN_GPC2_KHZ;
+    let idle = CAPTURED_HIGH_IDLE_GPC2_KHZ;
+    let edge = idle - idle / 500;
+    let mut other = Watch::new(target + 25_000, 0);
+    let mut outside = Watch::new(target, 0);
+    let mut gap = Watch::new(target, 0);
+    for now in (0..=1_500).step_by(100) {
+        assert_eq!(other.feed_floor(now, idle, floor), Step::Wait);
+        assert_eq!(outside.feed_floor(now, edge - 1, floor), Step::Wait);
+        if now <= 1_200 {
+            assert_eq!(gap.feed_floor(now, edge, floor), Step::Wait);
+        }
+    }
+    let resume = 1_200 + u64::from(GAP_MAX_MS) + 1;
+    for elapsed in (0..ARRIVAL_STABLE_MS).step_by(100) {
+        assert_eq!(
+            gap.feed_floor(resume + u64::from(elapsed), edge, floor),
+            Step::Wait
+        );
+    }
+    assert_eq!(
+        gap.feed_floor(resume + u64::from(ARRIVAL_STABLE_MS), edge, floor),
+        Step::Arrived
+    );
 }
 
 fn card_plan(bus: u8) -> Plan {
@@ -582,4 +666,62 @@ fn only_the_watch_runs_while_a_move_is_watched() {
             hold: true
         }
     );
+}
+
+#[test]
+fn boost_requires_a_continuous_idle_or_active_window() {
+    let plan = gp100_ladder::captured_plan(PlanTop::Stock);
+    let clock = plan.point(plan.aim()).unwrap().clocks[0];
+    let floor = CAPTURED_BOOST_IDLE_MIN;
+    let mut idle = Watch::new(clock, 0);
+    let mut ordinary = idle;
+    let mut switching = idle;
+    let mut gap = idle;
+    let mut base = idle;
+    for t in (0..=1300).step_by(100) {
+        let sample = if t % 200 == 0 { 2_525_824 } else { 2_527_662 };
+        assert_eq!(
+            idle.feed_floor(t, sample, floor),
+            if t == 1300 { Step::Arrived } else { Step::Wait }
+        );
+        assert_eq!(ordinary.feed(t, sample), Step::Wait);
+        assert_eq!(base.feed_floor(t, BASE_GPC2_KHZ, floor), Step::Wait);
+        assert_eq!(gap.feed_floor(t, 2_600_000, floor), Step::Wait);
+        assert_eq!(
+            switching.feed_floor(t, if t < 1200 { sample } else { clock }, floor),
+            Step::Wait
+        );
+    }
+    for t in (1400..2500).step_by(100) {
+        assert_eq!(switching.feed_floor(t, clock, floor), Step::Wait);
+    }
+    assert_eq!(switching.feed_floor(2500, clock, floor), Step::Arrived);
+    assert_eq!(idle.notes()[1], 2_527_662);
+}
+
+#[test]
+fn live_clock_ranges_remain_disjoint_and_require_dwell() {
+    for (target, floor, valid, invalid) in [
+        (
+            BASE_GPC2_KHZ,
+            CAPTURED_HIGH_MIN_GPC2_KHZ,
+            [2_210_033, 2_227_490, 2_248_751],
+            2_300_000,
+        ),
+        (
+            BOOST_GPC2_KHZ,
+            CAPTURED_BOOST_IDLE_MIN,
+            [2_648_004, 2_649_939, 2_657_813],
+            2_632_000,
+        ),
+    ] {
+        let mut watch = Watch::new(target, 0);
+        let mut gap = Watch::new(target, 0);
+        for i in 0..=13 {
+            let now = i as u64 * 100;
+            let step = watch.observe_clock(now, valid[i % 3], floor, true);
+            assert_eq!(step, if i == 13 { Step::Arrived } else { Step::Wait });
+            assert_eq!(gap.observe_clock(now, invalid, floor, true), Step::Wait);
+        }
+    }
 }

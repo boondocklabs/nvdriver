@@ -120,3 +120,42 @@ fn idle_holds_rung_0_on_both_cards() {
         }
     }
 }
+
+#[test]
+fn intermediate_step_requires_quiet_and_respects_short_or_disabled_timeouts() {
+    for delay in [0, 2000, 4000] {
+        let mut watch = IdleWatch::NEW;
+        watch.sample(0, true, delay);
+        watch.sample(999, true, delay);
+        assert!(!watch.light());
+        watch.sample(1000, true, delay);
+        assert_eq!(watch.light(), delay == 4000);
+        watch.sample(1100, false, delay);
+        watch.sample(1200, false, delay);
+        assert!(!watch.light());
+        watch.sample(1200, true, delay);
+        watch.sample(5200, true, delay);
+        assert_eq!(watch.idle(), delay != 0);
+        assert!(!watch.light());
+        watch.sample(5300, false, delay);
+        assert!(!watch.idle() && !watch.light());
+    }
+}
+
+#[test]
+fn sparse_work_holds_the_middle_point_until_sustained_work_returns() {
+    let mut watch = IdleWatch::NEW;
+    for t in [0, 700, 1400, 2100, 2800, 3500, 4200] {
+        watch.sample(t, false, 4000);
+        watch.sample(t + 1, false, 4000);
+        assert_eq!(watch.light(), t >= 1000);
+        assert!(!watch.idle());
+    }
+    watch.sample(4400, false, 4000);
+    assert!(!watch.light());
+    watch.sample(4500, true, 4000);
+    watch.sample(8500, true, 4000);
+    assert!(watch.idle());
+    watch.sample(8600, false, 4000);
+    assert!(!watch.light() && !watch.idle());
+}

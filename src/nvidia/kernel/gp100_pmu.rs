@@ -1303,8 +1303,8 @@ impl RtosStorage {
         let (vendor, device) = pci_ids(pci);
         let board = ladder::ladder_board(vendor, device);
         let plan = match (perf, PlanTop::from_parameter(plan_top_parameter)) {
-            (Some(Perf::UntilTeardown | Perf::TimeLimit), Some(_)) if board && captured_image => {
-                Some(ladder::plan_for_capture())
+            (Some(Perf::UntilTeardown | Perf::TimeLimit), Some(top)) if board && captured_image => {
+                Some(ladder::captured_plan(top))
             }
             _ => None,
         };
@@ -3656,18 +3656,19 @@ impl Rtos {
         check: MoveCheck,
         summary: &mut Summary,
     ) -> Result<Moved, i32> {
-        if self.capture_profile && matches!(check, MoveCheck::Plan) {
-            return self.captured_move(aperture, transport, buffer, from, to, at, summary);
-        }
-        let begun = self.move_begin(
-            aperture, transport, buffer, rungs, from, to, at, check, summary,
-        )?;
+        let begun = if self.capture_profile && matches!(check, MoveCheck::Plan) {
+            self.captured_begin(aperture, transport, buffer, from, to, at, summary)?
+        } else {
+            self.move_begin(
+                aperture, transport, buffer, rungs, from, to, at, check, summary,
+            )?
+        };
         if let Begun::Done(moved) = begun {
             return Ok(moved);
         }
         let arrived = loop {
             self.dwell(aperture, ladder::ARRIVAL_GAP_MS)?;
-            match self.move_sample(aperture, transport, buffer, summary, None)? {
+            match self.move_sample(aperture, transport, buffer, summary)? {
                 Step::Wait => {}
                 step => break step == Step::Arrived,
             }
@@ -3679,7 +3680,7 @@ impl Rtos {
     /// Stock sends all five requests before sampling the new GPC counter.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
-    fn captured_move(
+    fn captured_begin(
         &mut self,
         aperture: &mut Aperture<'_>,
         transport: &mut pmu_fbq::Transport,
@@ -3688,15 +3689,17 @@ impl Rtos {
         to: usize,
         at: &point::Point,
         summary: &mut Summary,
-    ) -> Result<Moved, i32> {
+    ) -> Result<Begun, i32> {
         let Some(plan) = self.plan else {
-            return Ok(Moved::NotSent);
+            return Ok(Begun::Done(Moved::NotSent));
         };
         let (stage, first_stock, up) = match (from, to) {
             (None, 0) => (point::CapturedPoint::First, 125, true),
+            (Some(0 | 1), 2) => (point::CapturedPoint::High, 160, true),
+            (Some(2), 1) => (point::CapturedPoint::High, 133, false),
             (Some(0), 1) => (point::CapturedPoint::High, 133, true),
-            (Some(1), 0) => (point::CapturedPoint::Return, 145, false),
-            _ => return Ok(Moved::NotSent),
+            (Some(1 | 2), 0) => (point::CapturedPoint::Return, 145, false),
+            _ => return Ok(Begun::Done(Moved::NotSent)),
         };
         let cap_uv = self.ladder_cap_uv;
         let checked = if matches!(stage, point::CapturedPoint::Return) {
@@ -3709,7 +3712,7 @@ impl Rtos {
             Err(refused) => {
                 note(self.pci, note::RUNG_REFUSED, refused.code());
                 note(self.pci, note::RUNG_REFUSED, to as u32);
-                return Ok(Moved::NotSent);
+                return Ok(Begun::Done(Moved::NotSent));
             }
         };
         note(self.pci, note::RUNG, (to as u32) << 8 | u32::from(!up));
@@ -3725,80 +3728,87 @@ impl Rtos {
                 point::Order::ClockFirst
             },
         );
-        for index in 0..5 {
-            let bytes = match index {
-                0 => point::volt_request(&target, point::VOLT_SANITY, buffer),
-                1 if up => point::clock_request(&target, point::Direction::Up, buffer),
-                1 => point::volt_request(&target, point::VOLT_SET, buffer),
-                2 if up => point::volt_request(&target, point::VOLT_SET, buffer),
-                2 => point::clock_request(&target, point::Direction::Down, buffer),
-                3 => point::captured_vin_load(stage, buffer),
-                _ => point::captured_clock_load(stage, buffer),
+        // Stock visits 1316 MHz before 1328 MHz. Check both against the
+        // live guard window before posting the first boost request.
+        let entry = if to == 2 {
+            match ladder::capture_boost_entry(at, cap_uv) {
+                Ok((point, _)) => Some(point),
+                Err(_) => return Ok(Begun::Done(Moved::NotSent)),
             }
-            .unwrap_or(0);
-            if self.point_send(
-                aperture,
-                transport,
-                &mut buffer[..bytes],
-                first_stock + index as u32,
-                true,
-                summary,
-            )? != 0
-            {
-                return Ok(if index == 0 {
-                    Moved::NotSent
-                } else {
-                    Moved::Sent(target, Outcome::NotArrived)
-                });
-            }
-            if stage == point::CapturedPoint::First && index < 3 {
-                let step = match index {
-                    0 => point::CapturedHostStep::AfterSanity,
-                    1 => point::CapturedHostStep::AfterClockSet,
-                    _ => point::CapturedHostStep::AfterVoltageSet,
-                };
-                for slot in 0..16 {
-                    let Some((register, value)) = point::captured_host_write(step, slot) else {
-                        break;
-                    };
-                    aperture
-                        .guard
-                        .write(register, value)
-                        .map_err(|error| self.fail(15, error))?;
+        } else {
+            None
+        };
+        for pass in 0..=usize::from(entry.is_some()) {
+            let intermediate = pass == 0 && entry.is_some();
+            let target = if intermediate {
+                entry.as_ref().unwrap_or(&target)
+            } else {
+                &target
+            };
+            for index in 0..5 {
+                let bytes = match index {
+                    0 => point::volt_request(target, point::VOLT_SANITY, buffer),
+                    1 if up => point::clock_request(target, point::Direction::Up, buffer),
+                    1 => point::volt_request(target, point::VOLT_SET, buffer),
+                    2 if up => point::volt_request(target, point::VOLT_SET, buffer),
+                    2 => point::clock_request(target, point::Direction::Down, buffer),
+                    3 if to == 2 => point::boost_vin_load(intermediate, buffer),
+                    4 if to == 2 => point::boost_clock_load(target, buffer),
+                    3 => point::captured_vin_load(stage, buffer),
+                    _ => point::captured_clock_load(stage, buffer),
                 }
-                self.check(aperture.guard, 15)?;
+                .unwrap_or(0);
+                if self.point_send(
+                    aperture,
+                    transport,
+                    &mut buffer[..bytes],
+                    first_stock + (5 * pass + index) as u32,
+                    true,
+                    summary,
+                )? != 0
+                {
+                    return Ok(Begun::Done(if index == 0 && pass == 0 {
+                        Moved::NotSent
+                    } else {
+                        Moved::Sent(*target, Outcome::NotArrived)
+                    }));
+                }
+                if stage == point::CapturedPoint::First && index < 3 {
+                    let step = match index {
+                        0 => point::CapturedHostStep::AfterSanity,
+                        1 => point::CapturedHostStep::AfterClockSet,
+                        _ => point::CapturedHostStep::AfterVoltageSet,
+                    };
+                    for slot in 0..16 {
+                        let Some((register, value)) = point::captured_host_write(step, slot) else {
+                            break;
+                        };
+                        aperture
+                            .guard
+                            .write(register, value)
+                            .map_err(|error| self.fail(15, error))?;
+                    }
+                    self.check(aperture.guard, 15)?;
+                }
+            }
+            if intermediate
+                && !self.point_rails(
+                    aperture,
+                    transport,
+                    buffer,
+                    [target.rails[0].target_uv, target.rails[1].target_uv],
+                    summary,
+                )?
+            {
+                return Ok(Begun::Done(Moved::Sent(*target, Outcome::Rails)));
             }
         }
         self.pending.target = target;
         self.pending.rung = to;
         self.pending.watch = move_watch::Watch::new(target.clocks[0], now_ms());
-        let arrived = loop {
-            let floor = matches!(stage, point::CapturedPoint::High)
-                .then_some(point::CAPTURED_HIGH_MIN_GPC2_KHZ);
-            match self.move_sample(aperture, transport, buffer, summary, floor)? {
-                Step::Arrived => break true,
-                Step::NotArrived => break false,
-                Step::Wait => self.dwell(aperture, ladder::ARRIVAL_GAP_MS)?,
-            }
-        };
-        note(self.pci, note::RUNG_ARRIVAL, to as u32);
-        for value in self.pending.watch.notes() {
-            note(self.pci, note::RUNG_ARRIVAL, value);
-        }
-        if !arrived {
-            for value in self.pending.watch.watch_notes() {
-                note(self.pci, note::RUNG_WATCH, value);
-            }
-            return Ok(Moved::Sent(target, Outcome::NotArrived));
-        }
-        let want = [target.rails[0].target_uv, target.rails[1].target_uv];
-        Ok(
-            if self.point_rails(aperture, transport, buffer, want, summary)? {
-                Moved::Arrived(target)
-            } else {
-                Moved::Sent(target, Outcome::Rails)
-            },
-        )
+        // The SETs and LOADs are complete. Runtime moves now use the same
+        // asynchronous stability and rail checks as the other limit moves.
+        self.begin_watch(aperture, transport, buffer, summary)
     }
 
     /// The first part of a move: `check_move` (`check_jump` for the plan's one move,
@@ -3869,8 +3879,18 @@ impl Rtos {
         self.pending.order = order;
         self.pending.rung = to;
         self.pending.watch = move_watch::Watch::new(target.clocks[0], now_ms());
+        self.begin_watch(aperture, transport, buffer, summary)
+    }
+
+    fn begin_watch(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        summary: &mut Summary,
+    ) -> Result<Begun, i32> {
         Ok(
-            match self.move_sample(aperture, transport, buffer, summary, None)? {
+            match self.move_sample(aperture, transport, buffer, summary)? {
                 Step::Wait => Begun::Watch,
                 step => {
                     let arrived = step == Step::Arrived;
@@ -3889,8 +3909,12 @@ impl Rtos {
         transport: &mut pmu_fbq::Transport,
         buffer: &mut [u8; gp100_replay::MAX_REQUEST],
         summary: &mut Summary,
-        floor: Option<u32>,
     ) -> Result<Step, i32> {
+        let floor = match (self.capture_profile, self.pending.rung) {
+            (true, 1) => Some(point::CAPTURED_HIGH_MIN_GPC2_KHZ),
+            (true, 2) => Some(point::CAPTURED_BOOST_IDLE_MIN),
+            _ => None,
+        };
         let domain = point::DOMAINS[0];
         let bytes = point::sample_request(domain, buffer).unwrap_or(0);
         let request = &mut buffer[..bytes];
@@ -3902,7 +3926,10 @@ impl Rtos {
             self.hold_gpc_khz = khz;
         }
         Ok(match floor {
-            Some(floor) => self.pending.watch.feed_floor(now_ms(), khz, floor),
+            Some(floor) => self
+                .pending
+                .watch
+                .observe_clock(now_ms(), khz, floor, self.holding),
             None => self.pending.watch.feed(now_ms(), khz),
         })
     }
@@ -3934,9 +3961,11 @@ impl Rtos {
             return Ok(Moved::Sent(target, Outcome::NotArrived));
         }
         let parts = clock_part(order) + 1..3;
-        let sent = self
-            .point_requests(aperture, transport, buffer, &target, order, parts, summary)?
-            .is_none();
+        // Captured points already posted both SETs before CLK LOAD.
+        let sent = self.capture_profile
+            || self
+                .point_requests(aperture, transport, buffer, &target, order, parts, summary)?
+                .is_none();
         let want = [target.rails[0].target_uv, target.rails[1].target_uv];
         let rails = sent && self.point_rails(aperture, transport, buffer, want, summary)?;
         Ok(if rails {
@@ -4095,7 +4124,7 @@ impl Rtos {
         }
         self.held_point().map(|point| {
             let mut clocks = point.clocks;
-            if self.capture_profile && self.rung == 1 && self.hold_gpc_khz != 0 {
+            if self.capture_profile && self.rung > 0 && self.hold_gpc_khz != 0 {
                 clocks[0] = self.hold_gpc_khz;
             }
             clocks
@@ -4289,11 +4318,12 @@ impl Rtos {
             guard.read(offset).ok()
         });
         let now_ms = LinuxClock.monotonic_ns() / 1_000_000;
+        let light = self.idle_watch.light();
         match self
             .idle_watch
             .sample(now_ms, seen.idle(), self.idle_after_ms)
         {
-            Change::None => false,
+            Change::None => light != self.idle_watch.light(),
             Change::WentIdle(quiet_ms) => {
                 let quiet = quiet_ms.min(u64::from(u32::MAX)) as u32;
                 for value in [quiet, self.rung, u32::from(mask), gr.unwrap_or(u32::MAX)] {
@@ -4545,7 +4575,10 @@ impl Rtos {
         let idle = self.idle_watch.idle() && !stopped;
         let target = gp100_idle::target_limit(self.clock_limit, idle, plan.rungs[0].clocks[0]);
         // The power cap governor's ceiling too (`gp100_pwr_cap`), never above the others.
-        let lowered = self.governor.apply(self.up_failures.ceiling(ceiling));
+        let mut lowered = self.governor.apply(self.up_failures.ceiling(ceiling));
+        if self.capture_profile && !stopped && self.idle_after_ms > 0 && self.idle_watch.light() {
+            lowered = lowered.min(plan.top);
+        }
         // Not below the floor rung (`LIMIT_FLOOR_KHZ`), except for the idle drop.
         let to = gp100_app_clock::target_rung(plan.rungs, lowered, target, idle);
         if stopped && to > from {
@@ -4642,8 +4675,15 @@ impl Rtos {
             if to > leg.ceiling {
                 Ok(Begun::Done(Moved::NotSent))
             } else {
-                self.captured_move(aperture, transport, buffer, Some(from), to, at, &mut summary)
-                    .map(Begun::Done)
+                self.captured_begin(
+                    aperture,
+                    transport,
+                    buffer,
+                    Some(from),
+                    to,
+                    at,
+                    &mut summary,
+                )
             }
         } else {
             self.move_begin(
@@ -4702,7 +4742,11 @@ impl Rtos {
             limit: leg.limit,
         };
         match then {
-            Then::ArrivedUp => self.up_failures.arrived_up(),
+            Then::ArrivedUp => {
+                self.up_failures.arrived_up();
+                // Time spent confirming boost is not evidence of low demand.
+                self.idle_watch.restart_light_window();
+            }
             Then::Block => self.limit_blocked = Some(blocked),
             Then::BackHeld => {
                 self.limit_blocked = Some(blocked);
@@ -4759,7 +4803,7 @@ impl Rtos {
         let transport = unsafe { &mut *self.transport };
         let buffer = unsafe { &mut *raw.cast::<[u8; gp100_replay::MAX_REQUEST]>() };
         let mut summary = Summary::default();
-        let ended = match self.move_sample(aperture, transport, buffer, &mut summary, None) {
+        let ended = match self.move_sample(aperture, transport, buffer, &mut summary) {
             Ok(Step::Wait) => {
                 self.watch_buffer = raw;
                 return false;

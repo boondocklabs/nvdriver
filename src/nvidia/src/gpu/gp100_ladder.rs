@@ -746,6 +746,52 @@ pub fn plan_for_capture() -> Plan {
     }
 }
 
+/// Stock's loaded P100 transition. Only selected after the private image check.
+/// Both stock SETs start at 812.5 mV. With feedback off, use the measured
+/// steady voltage at the final point so all six GPCs reach the same bin.
+/// 580.173.02, North Mini Code Q2_K: VID 54 and PWM 90/160 on GP100.
+/// Keep the entry, floors, slave clocks and return path unchanged.
+const BOOST_REQUEST_01: Rung = rung_with_floor(
+    super::gp100_operating_point::STOCK_MAX_KHZ,
+    [812_500; RAILS],
+    [706_250, 712_500],
+);
+const BOOST_01: Rung = rung_with_floor(
+    BOOST_REQUEST_01.clocks,
+    [862_500; RAILS],
+    BOOST_REQUEST_01.floor_uv,
+);
+const BOOST_PLAN_01: [Rung; 3] = [LADDER_01[0], LADDER_01[1], BOOST_01];
+
+pub fn captured_plan(top: PlanTop) -> Plan {
+    let base = plan_for_capture();
+    if top == PlanTop::StageOne {
+        return base;
+    }
+    Plan {
+        rungs: &BOOST_PLAN_01,
+        high: Some(2),
+        outer_uv: BOOST_01.target_uv[0],
+        ..base
+    }
+}
+
+pub fn capture_boost_entry(
+    current: &Point,
+    cap_uv: [u32; RAILS],
+) -> Result<(Point, Order), Refused> {
+    let mut entry = BOOST_REQUEST_01;
+    entry.clocks[0] = 2_632_000;
+    check_to(
+        &entry,
+        Some(true),
+        current,
+        cap_uv,
+        0,
+        BOOST_01.target_uv[0],
+    )
+}
+
 /// The guard window in PWM duty and GPIO-VID code for a card whose voltage may never pass
 /// `outer_uv`: (the highest duty, the lowest code) at or below it (PWM period `period`).
 pub fn outer_bounds(outer_uv: u32, period: u32) -> (u32, u32) {
@@ -1916,6 +1962,49 @@ mod tests {
         assert_eq!(PlanTop::from_parameter(0), Some(PlanTop::Stock));
         assert_eq!(PlanTop::from_parameter(1), Some(PlanTop::StageOne));
         assert_eq!(PlanTop::from_parameter(2), None);
+    }
+
+    #[test]
+    fn captured_boost_matches_p100_stock_compute_trace() {
+        use super::super::{gp100_operating_point as op, gp100_replay::body_crc32};
+        assert_eq!(captured_plan(PlanTop::StageOne), plan_for_capture());
+        let plan = captured_plan(PlanTop::Stock);
+        let cap = [862_500; 2];
+        let base = plan.point(1).unwrap();
+        let (entry, _) = capture_boost_entry(&base, cap).unwrap();
+        let (boost, _) = plan.check_jump(Some(1), 2, &base, cap).unwrap();
+        assert_eq!(plan.aim(), 2);
+        assert_eq!(outer_bounds(plan.outer_uv, 160), (90, 54));
+        assert_eq!(entry.rails[0].target_uv, 812_500);
+        assert_eq!(boost.rails.map(|rail| rail.target_uv), cap);
+        for low in [[856_250, 862_500], [862_500, 856_250]] {
+            assert!(plan.check_jump(Some(1), 2, &base, low).is_err());
+        }
+        for low in [[806_250, 812_500], [812_500, 806_250]] {
+            assert!(capture_boost_entry(&base, low).is_err());
+            assert!(plan.check_jump(Some(1), 2, &base, low).is_err());
+        }
+        assert_eq!(plan.check_jump(Some(2), 1, &boost, cap).unwrap().0, base);
+        assert!(check_capture_return(&boost, cap).is_ok());
+        // Compare the wire trace at the original pre-feedback voltage.
+        let boost = BOOST_REQUEST_01.point_within(0, plan.outer_uv);
+        // 580.173.02, 15f8:118f, VFIO region 3 FBQ request bodies under CUDA load.
+        for (first, point, clock, vin, load) in [
+            (true, entry, 0x92b8_dc81, 0xaec1_d64d, 0xb8fb_ae85),
+            (false, boost, 0x89f2_b75d, 0x89d6_53f7, 0xa3b1_c559),
+        ] {
+            let mut buf = [0; op::POINT_BYTES];
+            for command in [op::VOLT_SANITY, op::VOLT_SET] {
+                op::volt_request(&point, command, &mut buf).unwrap();
+                assert_eq!(body_crc32(&buf), 0xe56d_b5f8);
+            }
+            op::clock_request(&point, op::Direction::Up, &mut buf).unwrap();
+            assert_eq!(body_crc32(&buf), clock);
+            let n = op::boost_vin_load(first, &mut buf).unwrap();
+            assert_eq!(body_crc32(&buf[..n]), vin);
+            let n = op::boost_clock_load(&point, &mut buf).unwrap();
+            assert_eq!(body_crc32(&buf[..n]), load);
+        }
     }
 
     #[test]

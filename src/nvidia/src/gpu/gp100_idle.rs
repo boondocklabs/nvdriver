@@ -113,13 +113,31 @@ use super::pascal_dvfs::governor::{Activity, Governor};
 
 /// Adapt the P100's idle timeout and activity probes to the shared governor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IdleWatch(Governor);
+pub struct IdleWatch {
+    idle: Governor,
+    light_load: Governor,
+    last_busy_ms: Option<u64>,
+}
 
 impl IdleWatch {
-    pub const NEW: Self = Self(Governor::NEW);
+    pub const NEW: Self = Self {
+        idle: Governor::NEW,
+        light_load: Governor::NEW,
+        last_busy_ms: None,
+    };
+
+    /// Drop to the intermediate point after a second without sustained work.
+    /// Leave enough time to verify it before the full idle transition.
+    pub const fn light(&self) -> bool {
+        self.light_load.idle() && !self.idle()
+    }
+
+    pub fn restart_light_window(&mut self) {
+        self.light_load = Governor::NEW;
+    }
 
     pub const fn idle(&self) -> bool {
-        self.0.idle()
+        self.idle.idle()
     }
 
     /// One look at `now_ms`; `after_ms` 0 never enters idle.
@@ -129,8 +147,32 @@ impl IdleWatch {
         } else {
             Activity::Busy
         };
-        self.0
-            .observe(now_ms, activity, (after_ms != 0).then_some(after_ms))
+        let change = self
+            .idle
+            .observe(now_ms, activity, (after_ms != 0).then_some(after_ms));
+        // A wake requests boost immediately. Isolated engine activity keeps
+        // full idle away, but only closely spaced busy polls sustain boost.
+        // The hold tick can re-read the same event right after the poll.
+        let mut sustained = matches!(change, Change::Woke(_));
+        if !idle {
+            let gap = self
+                .last_busy_ms
+                .map_or(u64::MAX, |last| now_ms.saturating_sub(last));
+            if gap >= u64::from(POLL_MS) / 2 {
+                sustained |= gap <= 4 * u64::from(POLL_MS);
+                self.last_busy_ms = Some(now_ms);
+            }
+        }
+        self.light_load.observe(
+            now_ms,
+            if sustained {
+                Activity::Busy
+            } else {
+                Activity::Quiet
+            },
+            (after_ms >= 4000).then_some(1000),
+        );
+        change
     }
 }
 

@@ -63,9 +63,15 @@ pub const CLK_LOAD: u8 = 0x0a;
 pub const CLK_SET: u8 = 0x0b;
 pub const PERF_CLOCK_LOAD_UNIT: u8 = 0x13;
 pub const PERF_CLOCK_LOAD_FUNCTION: u8 = 0x0a;
-/// The lowest supported GPC2 bin seen after this captured high load: 1164 MHz SM. The PMU
-/// requested 1189 MHz, but the idle card settled at this bin with both rails at 750 mV.
+/// Lower edge of the usual captured high range (1164 MHz SM with both rails at 750 mV).
 pub const CAPTURED_HIGH_MIN_GPC2_KHZ: u32 = 2_328_000;
+/// The captured P100 also settles at 1113.75 MHz SM before the first workload. Two VFIO
+/// starts read 2_227_478 and 2_227_498 kHz. Keep this bin separate from the usual range.
+pub const CAPTURED_HIGH_IDLE_GPC2_KHZ: u32 = 2_227_500;
+/// PMU counter range before CUDA starts at the stock boost point (812.5 mV).
+/// The idle counter and active cycles measured by CUDA differ on this P100.
+pub const CAPTURED_BOOST_IDLE_MIN: u32 = 2_525_824;
+pub const CAPTURED_BOOST_IDLE_MAX: u32 = 2_527_662;
 
 /// RPC sizes: the 216-byte operating-point requests, the counter sample, CLK_LOAD, rail get.
 pub const POINT_BYTES: usize = 0xd8;
@@ -570,6 +576,34 @@ pub fn captured_vin_load(point: CapturedPoint, out: &mut [u8]) -> Option<usize> 
         put_u32(out, 0x10 + offset, value);
     }
     Some(BYTES)
+}
+
+/// Stock 580.173.02, P100 under CUDA load. Both boost points switch the
+/// VIN source flags together. Only the action changes on the second step.
+pub fn boost_vin_load(entry: bool, out: &mut [u8]) -> Option<usize> {
+    let size = captured_vin_load(CapturedPoint::High, out)?;
+    put_u32(out, 0x10, if entry { 0x70301 } else { 0x60401 });
+    for offset in [0x04, 0x10, 0x1c, 0x34, 0x40, 0x4c] {
+        out[0x10 + offset + 3] |= 2;
+        put_u32(out, 0x10 + offset + 4, 0x0d48_0fa0);
+    }
+    put_u32(out, 0x38, 0x0008_0004);
+    put_u32(out, 0x3c, 0x0512_0a25);
+    put_u32(out, 0x40, 0x0002_3b93);
+    for offset in [0x58, 0x64] {
+        out[0x10 + offset + 3] = 0;
+    }
+    Some(size)
+}
+
+pub fn boost_clock_load(point: &Point, out: &mut [u8]) -> Option<usize> {
+    let [gpc, xbar, ltc, sys] = point.clocks;
+    clock_load(
+        [
+            gpc, xbar, ltc, 715_000, sys, 1_296_000, 600_000, 540_000, 1_080_000, 3,
+        ],
+        out,
+    )
 }
 
 /// CLK LOAD (unit 0x13, function 0x0a) that commits the staged clock point.

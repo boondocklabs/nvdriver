@@ -21,8 +21,13 @@
 //!   ends not arrived after `WATCH_LIMIT_MS` whatever happens.
 
 use super::gp100_app_clock::{after_limit_move, rung_after_failed_back, AfterLimitMove};
+use super::gp100_clock_domains::{BASE_GPC2_KHZ, BOOST_GPC2_KHZ};
 use super::gp100_ladder::{
     hold_after_fallback, within, Arrival, Outcome, ARRIVAL_GAP_MS, ARRIVAL_MS,
+};
+use super::gp100_operating_point::{
+    CAPTURED_BOOST_IDLE_MAX, CAPTURED_BOOST_IDLE_MIN, CAPTURED_HIGH_IDLE_GPC2_KHZ,
+    CAPTURED_HIGH_MIN_GPC2_KHZ,
 };
 
 /// The longest gap between two samples that keeps the stable stretch (ms): half a counter
@@ -104,6 +109,13 @@ impl Watch {
     /// A captured point may settle at a lower supported clock bin. The ordinary watch passes
     /// its requested clock as `floor`, preserving the exact-arrival rule for all other moves.
     pub fn feed_floor(&mut self, now_ms: u64, khz: u32, floor: u32) -> Step {
+        self.observe_clock(now_ms, khz, floor, false)
+    }
+
+    /// During a live move CUDA may already be running. North Mini Code on
+    /// GP100 measured GPC2 at 2210033..2248751 on the middle point and
+    /// 2648004..2657813 on boost. Keep the boot windows and ceilings intact.
+    pub fn observe_clock(&mut self, now_ms: u64, khz: u32, floor: u32, runtime: bool) -> Step {
         let elapsed = now_ms
             .saturating_sub(self.started_ms)
             .min(u64::from(u32::MAX)) as u32;
@@ -118,8 +130,40 @@ impl Watch {
         }
         self.last_ms = elapsed;
         self.samples += 1;
-        self.khz = khz;
         let clock = self.clock;
+        // Keep the idle and requested windows disjoint. A switch restarts
+        // the dwell. Ordinary watches pass the requested clock as their floor.
+        let windows = match (clock, floor) {
+            (BASE_GPC2_KHZ, CAPTURED_HIGH_MIN_GPC2_KHZ) if runtime => {
+                Some((2_210_033, 2_248_751, floor))
+            }
+            (BASE_GPC2_KHZ, CAPTURED_HIGH_MIN_GPC2_KHZ) => Some((
+                CAPTURED_HIGH_IDLE_GPC2_KHZ,
+                CAPTURED_HIGH_IDLE_GPC2_KHZ,
+                floor,
+            )),
+            (BOOST_GPC2_KHZ, CAPTURED_BOOST_IDLE_MIN) => {
+                let minimum = if runtime { 2_648_004 } else { clock };
+                Some((CAPTURED_BOOST_IDLE_MIN, CAPTURED_BOOST_IDLE_MAX, minimum))
+            }
+            _ => None,
+        };
+        let (target, minimum) = if let Some((low, high, active_floor)) = windows {
+            let idle = |sample| {
+                (low..=high).contains(&sample) || within(low, sample) || within(high, sample)
+            };
+            if khz == 0 || idle(khz) != idle(self.khz) {
+                self.arrival = Arrival::new();
+            }
+            if idle(khz) {
+                (high, low)
+            } else {
+                (clock, active_floor)
+            }
+        } else {
+            (clock, floor)
+        };
+        self.khz = khz;
         if khz != 0 {
             self.lowest = self.lowest.min(khz);
             self.off += u32::from(!within(clock, khz));
@@ -128,7 +172,7 @@ impl Watch {
             self.low = self.low.min(khz);
             self.high = self.high.max(khz);
         }
-        if khz != 0 && self.arrival.feed_floor(clock, floor, khz, elapsed) {
+        if khz != 0 && self.arrival.feed_floor(target, minimum, khz, elapsed) {
             self.at = elapsed;
             return Step::Arrived;
         }
