@@ -34,6 +34,7 @@ const UUID_C: [u8; 16] = [0xc3; 16];
 /// on request.
 #[derive(Default)]
 struct Mock {
+    pageable_requested: bool,
     migration: Option<PageableMigration>,
     log: Vec<String>,
     fail: Option<(&'static str, NvStatus)>,
@@ -228,6 +229,9 @@ impl Backend for Mock {
         self.log.push(format!("release_gpu {gpu}"));
         self.gpu_slots.release(uuid);
         Ok(())
+    }
+    fn pageable_faults_requested(&self) -> bool {
+        self.pageable_requested
     }
     fn gpu_pageable_faults(&mut self, gpu: &GpuProperties) -> bool {
         !self.no_pageable.contains(&gpu.uuid)
@@ -7889,6 +7893,58 @@ fn r610_disable_pageable_access_turns_pageable_mem_access_off() {
             &[(0, &UUID_A), (16, &[0xff])],
         );
         assert_eq!((result, block[16]), (0, expected), "{flags:#x}");
+    }
+}
+
+/// CUDA 610 caches the system answer before it registers even its first GPU.
+/// No device query or migration can rely on that answer alone.
+#[test]
+fn cold_pageable_query_precedes_gpu_registration_and_preserves_withdrawal() {
+    let cold = Environment {
+        pageable_memory: false,
+        ..MM_ENV
+    };
+    let global = |env: &Environment, f: &mut TestFile, mock: &mut Mock| {
+        let (status, block) = call_in(env, f, mock, ioctl::UVM_PAGEABLE_MEM_ACCESS, &[]);
+        assert_eq!(status, 0);
+        block[0]
+    };
+    for (flags, expected) in [(0u64, 1), (ioctl::INIT_FLAGS_DISABLE_PAGEABLE_ACCESS, 0)] {
+        let mut mock = Mock::default();
+        let mut file = TestFile::open();
+        file.latch_init_flags_mask(Some(610));
+        assert_eq!(
+            call_in(
+                &cold,
+                &mut file,
+                &mut mock,
+                ioctl::UVM_INITIALIZE,
+                &[(0, &flags.to_le_bytes())]
+            )
+            .0,
+            0
+        );
+        assert_eq!(global(&cold, &mut file, &mut mock), 0);
+        mock.pageable_requested = true;
+        assert_eq!(global(&ENV, &mut file, &mut mock), 0);
+        let disabled = Environment {
+            pageable_configured: false,
+            ..cold
+        };
+        assert_eq!(global(&disabled, &mut file, &mut mock), 0);
+        assert_eq!(global(&cold, &mut file, &mut mock), expected);
+        assert_eq!(register_gpu(&mut file, &mut mock, &UUID_A).0, 0);
+        for (env, live) in [(&cold, 0), (&MM_ENV, expected), (&cold, 0)] {
+            assert_eq!(global(env, &mut file, &mut mock), live);
+            let (status, block) = call_in(
+                env,
+                &mut file,
+                &mut mock,
+                ioctl::UVM_PAGEABLE_MEM_ACCESS_ON_GPU,
+                &[(0, &UUID_A)],
+            );
+            assert_eq!((status, block[16]), (0, live));
+        }
     }
 }
 

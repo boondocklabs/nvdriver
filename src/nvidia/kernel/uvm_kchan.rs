@@ -317,18 +317,23 @@ pub(crate) fn userd_in_video(gpu_id: u32) -> bool {
     Producer::lock_gpu(gpu_id).is_some_and(|p| !p.state().userd_sysmem)
 }
 
+/// The read-only module switch is available before any GPU has booted.
+pub(crate) fn enabled() -> bool {
+    #[cfg(nv_rs_unified)]
+    let enabled = crate::gpu_owner_native::params::nv_rs_uvm_kchan_enabled();
+    #[cfg(not(nv_rs_unified))]
+    // SAFETY: the standalone fixture returns the immutable module parameter.
+    let enabled = unsafe { standalone_kchan_enabled() };
+    enabled
+}
+
 /// Builds and initialises the channel once GSP-RM is up (`uvm_kchan=1`), in the boot's best-effort steps before the
 /// transport check (`Ga10xGpu::boot_rm`): a transport this build or the init push stopped keeps the GPU from being
 /// published, and the init push's wait (up to [`PUSH_TIMEOUT_US`]) holds no lock other RM API callers need. A build or
 /// push failure is logged and leaves the GPU without the channel until its next boot.
 #[inline(never)]
 pub(crate) fn bring_up(g: &mut Ga10xGpu) {
-    #[cfg(nv_rs_unified)]
-    let enabled = crate::gpu_owner_native::params::nv_rs_uvm_kchan_enabled();
-    #[cfg(not(nv_rs_unified))]
-    // SAFETY: the standalone fixture returns the immutable module parameter.
-    let enabled = unsafe { standalone_kchan_enabled() };
-    if !enabled || ready(g) {
+    if !enabled() || ready(g) {
         return;
     }
     if g.mem.v3 {

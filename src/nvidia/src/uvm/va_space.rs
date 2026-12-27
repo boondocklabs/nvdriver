@@ -530,6 +530,11 @@ pub trait Backend {
     ) -> Result<Result<GpuProperties, NvStatus>, Unavailable>;
     /// `uvm_gpu_release`.
     fn release_gpu(&mut self, gpu: u8, uuid: &[u8; 16]) -> Result<(), Unavailable>;
+    /// Whether the driver is configured to start pageable fault service when the
+    /// first GPU boots. Only the pre-registration capability query uses this.
+    fn pageable_faults_requested(&self) -> bool {
+        false
+    }
     /// Whether the GPU still services faults on pageable addresses now: `UVM_PAGEABLE_MEM_ACCESS_ON_GPU` asks this
     /// rather than the boolean cached in `GpuProperties` at registration, so a backend can withdraw the capability
     /// at runtime (HMM H3: a broken UVM kernel channel) without disturbing another GPU's readiness.
@@ -5696,8 +5701,18 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             0x0a | 0x0c..=0x11 | 0x51..=0x55 if r615 => status::NOT_SUPPORTED,
             ioctl::UVM_FREE if self.has_615_blocks() => self.free_615(backend, block)?,
             ioctl::UVM_PAGEABLE_MEM_ACCESS => {
-                // uvm_va_space_pageable_mem_access_supported (620.73.04 uvm.c:1007: pageable.access_enabled).
-                block[0] = u8::from(self.pageable_access(environment));
+                // libcuda caches this answer before UVM_REGISTER_GPU starts the
+                // first fault service. Report VA-space capability at that point.
+                // Once registered, service withdrawal must be visible again.
+                // Never pass this provisional answer to faults or migration.
+                let initial = environment.pageable_configured
+                    && backend.pageable_faults_requested()
+                    && self.gpus.iter().all(Option::is_none);
+                let query = Environment {
+                    pageable_memory: environment.pageable_memory || initial,
+                    ..*environment
+                };
+                block[0] = u8::from(self.pageable_access(&query));
                 status::OK
             }
             ioctl::UVM_PAGEABLE_MEM_ACCESS_ON_GPU => {

@@ -5694,6 +5694,21 @@ class PageableFaultLocks(unittest.TestCase):
         self.assertLess(migrate.index("placement_owner("), migrate.index("retire_hmm_aliases("))
         self.assertIn("root.pages.resident()", source)
 
+    def test_pci_unbind_joins_pagemap_reclaim_after_owner_removal(self):
+        native = ROOT / "kernel-open/nvidia"
+        pci = dict(rust_functions(without_comments((native / "pci_driver_native.rs").read_text())))
+        workers = dict(rust_functions(without_comments((native / "uvm_workers.rs").read_text())))
+        remove = pci["remove"]
+        steps = ["remove_pci_node(pdev)", "nv_rs_gpu_owner_remove(owner.cast())",
+                 "nv_rs_vram_export_remove_done(", "workers::flush_hmm_reclaim()"]
+        offsets = [remove.index(step) for step in steps]
+        self.assertEqual(offsets, sorted(offsets))
+        join = workers["flush_hmm_reclaim"]
+        self.assertIn("hmm_migration_enabled()", join)
+        self.assertIn("flush_work(Opaque::cast_into(&raw const DRAIN_WORK))", join)
+        self.assertNotRegex(join, r"(?:RmapiGuard|UvmGuard|NodeLock)::|cancel_work|FAULT_WORK")
+        self.assertIn("pagemap::reclaim(false)", workers["drain_deferred"])
+
     def test_only_module_shutdown_joins_the_fault_worker(self):
         source = (ROOT / "kernel-open/nvidia/uvm_workers.rs").read_text()
         bodies = dict(rust_functions(without_comments(source)))

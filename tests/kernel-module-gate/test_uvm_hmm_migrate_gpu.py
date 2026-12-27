@@ -12,7 +12,7 @@ from native_fixture import function, run_rust  # noqa: E402
 class NativeMigrate(unittest.TestCase):
     def test_gpu_migration(self):
         native = (ROOT / "kernel-open/nvidia/uvm_device_native.rs").read_text()
-        run_rust(function(native, "populate_pageable") + r'''
+        run_rust(function(native, "hmm_migration_enabled") + function(native, "populate_pageable") + r'''
 use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering::*};
 type ARef<T>=std::sync::Arc<T>;
 type NvStatus=u32;
@@ -122,6 +122,12 @@ fn main() {
     work.request.gpu_va_space=None;
     assert_eq!(populate_pageable(&mm,&work,&mut handle),status::OK);
     assert_eq!(CPU.load(Relaxed),2);
+    // SAFETY: This single-threaded fixture owns the simulated module parameter.
+    unsafe { UVM_HMM_MIGRATION=false };
+    work.request.gpu_va_space=Some(0);
+    work.target=Some(uvm_node::Target);
+    assert_eq!(populate_pageable(&mm,&work,&mut handle),status::OK);
+    assert_eq!(CPU.load(Relaxed),4);
 }
 ''', cfg=("nv_rs_unified", "CONFIG_HMM_MIRROR", "CONFIG_MMU_NOTIFIER", "CONFIG_DEVICE_PRIVATE",
           "CONFIG_MIGRATION", "nv_rs_migrate_device_range", "nv_rs_folio_pgmap"))

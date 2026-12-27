@@ -542,6 +542,11 @@ fn mode() -> u32 {
     rf::faults_mode(mode)
 }
 
+/// The VA-space query can arrive before the first GPU has a replay buffer.
+pub(crate) fn pageable_faults_requested() -> bool {
+    mode() == 3 && crate::uvm_kchan::enabled()
+}
+
 /// Registers the GPU's replayable buffer once GSP-RM is up and the UVM kernel channel is ready
 /// (`uvm_r620_faults=2` or `3`), then starts the poll worker. Failures are logged; the GPU then services no fault.
 #[inline(never)]

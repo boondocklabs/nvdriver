@@ -5626,6 +5626,11 @@ impl Backend for KernelUvmBackend {
         Ok(())
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    fn pageable_faults_requested(&self) -> bool {
+        crate::uvm_r620::pageable_faults_requested()
+    }
+
     fn gpu_pageable_faults(&mut self, gpu: &GpuProperties) -> bool {
         gpu_services_pageable_faults(&gpu.uuid)
     }
@@ -8138,8 +8143,8 @@ static MODULE_CONFIG: core::sync::atomic::AtomicU32 = core::sync::atomic::Atomic
 ///   `UVM_INITIALIZE`, `UVM_MM_INITIALIZE` binds it (`NV_OK` as stock), and closing that file shuts the VA space
 ///   down through the native UVM device;
 /// - H3 (GPU faults on pageable addresses, H3d) while a GPU services its replayable faults in mode 3
-///   (`uvm_r620_faults=3`, [`crate::uvm_r620::hmm_ready`]): without a service no GPU fault reaches nvidia_rs, and
-///   `UVM_PAGEABLE_MEM_ACCESS` stays 0 as on the 580 path. H4 placement is a separate opt-in:
+///   (`uvm_r620_faults=3`, [`crate::uvm_r620::hmm_ready`]). The global capability query can precede the first
+///   GPU boot, but per-GPU queries and fault handling require live service. H4 placement is a separate opt-in:
 ///   `uvm_hmm_migration`, a migration-capable kernel, and a VA space allowing pageable migration.
 fn hmm_support() -> HmmSupport {
     HmmSupport {

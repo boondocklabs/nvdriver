@@ -322,6 +322,18 @@ pub(crate) fn schedule_deferred_drain() {
     };
 }
 
+/// Join the reclaim queued by pagemap::stopped after DMA quiescence. The
+/// last PageMapLease can hold the module pin until memunmap_pages returns.
+/// Leave maps with live pages or unconfirmed DMA stops pinned.
+#[cfg(nv_rs_unified)]
+pub(crate) fn flush_hmm_reclaim() {
+    if super::hmm_migration_enabled() {
+        // SAFETY: UVM workers outlive PCI registration. Removal has dropped
+        // the RM and UVM locks that drain_deferred needs to reclaim the map.
+        unsafe { bindings::flush_work(Opaque::cast_into(&raw const DRAIN_WORK)) };
+    }
+}
+
 #[derive(Default)]
 struct PollUsers {
     r620: u32,

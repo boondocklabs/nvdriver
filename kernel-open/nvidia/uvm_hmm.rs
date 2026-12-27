@@ -650,10 +650,7 @@ pub(super) mod device {
                         request: Request::Fault(request),
                         mmu: gpu.mem.host_mmu(),
                         mm,
-                        // SAFETY: Read-only module parameter, immutable before the worker starts.
-                        migrations: migrations
-                            && cfg!(nv_rs_folio_pgmap)
-                            && unsafe { super::super::UVM_HMM_MIGRATION },
+                        migrations: migrations && super::super::hmm_migration_enabled(),
                     });
                 }
                 // SAFETY: an exiting mm cannot satisfy this request.

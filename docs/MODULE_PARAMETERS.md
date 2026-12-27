@@ -62,15 +62,25 @@ Key module parameters:
 - `wb_highorder_pool_mb=-1` *(default, runtime-writable `0644`)*: Shrinker-backed high-order (orders 4–9) cached WB system-memory pool (`-1` auto = `256` MiB when only live GSP-RM GPUs (Turing+) are present and running an active R620+ release; `0` MiB whenever any pre-GSP GPU such as GV100 is present — including mixed hosts — or on R580/R615 GSP-RM paths such as default `ga10x_gsp=1, ga10x_gsp_rm=580`; `0` = disabled everywhere; `> 0` = explicit MiB cap everywhere). Retained high-order WB chunks are reclaimed under OS shrinker or RMAPI budget pressure, on cap reduction, or on module unload.
 
 
-### Pageable fault migration
+### Pageable access and migration
 
-`uvm_hmm_migration=0` is the default. Set `uvm_hmm_migration=1` at
-module load to request placement of eligible pageable faults in GPU
-memory. The parameter is read-only after loading. This also requires
-R620 mode 3, a replay channel, a VA space that permits migration,
-and the kernel's device-private folio API. A rejected placement falls
-back to a fresh system-memory walk. See SD-114 and SD-269 for the
-limits during GPU removal.
+Set `uvm_kchan=1 uvm_r620_faults=3` to request pageable fault service.
+This requires open-module UVM userspace (for example, libcuda 610 on
+Turing with 580 GSP-RM), a 4 KiB kernel with HMM support, and an enabled
+VA-space mm. CUDA queries system-wide support before registering its first
+GPU. Each GPU still has to register a working replay channel and support
+direct TLB invalidation before it can report pageable access.
+
+With `uvm_hmm_migration=0` (default), pageable access uses system memory.
+Set `uvm_hmm_migration=1` at module load to request GPU placement for
+eligible anonymous pages on kernels with the device-private folio API.
+A successful prefetch may leave individual pages in system memory.
+See SD-114 and SD-269 for the limits during GPU removal.
+
+Use `tools/vm/cuda_hmm_prefetch.rs` in a fresh VFIO guest to check CUDA
+attribute 88 and prefetch in both directions before any other GPU workload.
+Its `on` mode checks all page frame numbers against the driver's device-private
+range. Use `off` for the system-memory control with only migration disabled.
 
 ## Live `/sys/class/hwmon` Telemetry & Runtime Clock Tuning
 Every GPU exposes a Linux `hwmon` sensor node (`name = nvdriver`) readable by `lm-sensors`, `btop`, `nvtop`, and Prometheus `node_exporter`. GV100 clocks can be adjusted live without reloading `nvidia_rs.ko`:

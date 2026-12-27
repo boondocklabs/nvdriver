@@ -95,6 +95,12 @@ static UVM_DISABLE_HMM_PARAM: KernelParam = KernelParam::new(bindings::kernel_pa
 // As upstream H4, placement is opt-in and independent of pageable access.
 // Kernels without the folio dev_pagemap API keep H3's system-memory path.
 static mut UVM_HMM_MIGRATION: bool = false;
+
+fn hmm_migration_enabled() -> bool {
+    // SAFETY: This parameter is read-only once the UVM device is published.
+    cfg!(nv_rs_folio_pgmap) && unsafe { UVM_HMM_MIGRATION }
+}
+
 #[used(compiler)]
 #[link_section = "__param"]
 static UVM_HMM_MIGRATION_PARAM: KernelParam = KernelParam::new(bindings::kernel_param {
@@ -778,9 +784,7 @@ fn populate_pageable(
     let request = work.request;
     use kernel::page::PAGE_SIZE;
     let (base, length) = (request.base, request.length);
-    // SAFETY: This read-only parameter is initialized before opens are allowed.
-    let migration_enabled = cfg!(nv_rs_folio_pgmap) && unsafe { UVM_HMM_MIGRATION };
-    let to_cpu = !migration_enabled || request.gpu_va_space.is_none();
+    let to_cpu = !hmm_migration_enabled() || request.gpu_va_space.is_none();
     let (Ok(start), Some(end)) = (
         usize::try_from(base),
         base.checked_add(length)

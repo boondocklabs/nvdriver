@@ -419,6 +419,10 @@ unsafe extern "C" fn remove(pdev: *mut bindings::pci_dev) {
         }
         nv_rs_vram_export_remove_done(removal.as_mut_ptr());
     }
+    // Both published and unpublished owners have joined their runtime.
+    // Finish deferred pagemap teardown before sysfs unbind returns.
+    #[cfg(nv_rs_unified)]
+    crate::uvm_device_native::workers::flush_hmm_reclaim();
 }
 
 #[cfg(CONFIG_PM)]
