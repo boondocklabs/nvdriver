@@ -113,7 +113,7 @@ unsafe extern "C" fn plane_check(
         }
         if (*plane).type_ == d::drm_plane_type_DRM_PLANE_TYPE_PRIMARY {
             let s = &*state;
-            if !gem::framebuffer::pitch_aligned((*s.fb).pitches[0])
+            if !gem::framebuffer::primary_pitch_valid(s.fb)
                 || (s.src_x | s.src_y | s.src_w | s.src_h) & 0xffff != 0
                 || s.src_w >> 16 > 0x7fff || s.src_h >> 16 > 0x7fff
             {

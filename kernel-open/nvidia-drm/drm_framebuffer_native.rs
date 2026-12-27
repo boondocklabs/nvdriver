@@ -107,6 +107,18 @@ pub(crate) fn pitch_aligned(pitch: u32) -> bool {
     pitch >= 64 && pitch & 63 == 0
 }
 
+// SET_PLANAR_STORAGE.PITCH stores 13 bits in 64-byte units. Virtual
+// scanout never emits a Window descriptor and has no such upper bound.
+fn primary_pitch_fits(pitch: u32, window: bool) -> bool {
+    pitch_aligned(pitch) && (!window || pitch <= (0x1fff << 6))
+}
+
+/// The atomic plane state pins this driver's framebuffer for the call.
+pub(crate) unsafe fn primary_pitch_valid(fb: *mut drm::drm_framebuffer) -> bool {
+    let fb = unsafe { &*fb.cast::<Framebuffer>() };
+    primary_pitch_fits(fb.base.pitches[0], fb.has_window)
+}
+
 fn accepts_pitches(scannable: bool, explicit: bool, modifier: u64, pitches: &[u32]) -> bool {
     let block_linear = explicit && modifier >> 56 == 3 && modifier & 0x10 != 0;
     !scannable || !block_linear || pitches.iter().copied().all(pitch_aligned)

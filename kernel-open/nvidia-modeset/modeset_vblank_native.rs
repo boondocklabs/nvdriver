@@ -124,7 +124,7 @@ impl VirtualClock {
         }
         let frame = if self.next_frame == 0 { self.deadline } else { self.next_frame };
         self.next_frame = 0;
-        self.deadline = if !repeat {
+        self.deadline = if !repeat || self.period == 0 {
             0
         } else if now < frame {
             frame
@@ -298,8 +298,10 @@ impl Head {
 
     fn start_virtual(&self) {
         self.update_clock(|clock, now| {
-            if clock.deadline == 0 && (self.periodic() || self.pending.load(Ordering::SeqCst)) {
-                clock.deadline = now + clock.period;
+            if clock.deadline == 0 && clock.period != 0
+                && (self.periodic() || self.pending.load(Ordering::SeqCst))
+            {
+                clock.deadline = now.saturating_add(clock.period);
             }
             true
         });
@@ -316,7 +318,7 @@ impl Head {
         }
         let delay = self.frame_delay();
         let delay = if self.hardware_seen.swap(false, Ordering::Relaxed) {
-            (delay * 4).max(unsafe { bindings::__msecs_to_jiffies(100) })
+            delay.saturating_mul(4).max(unsafe { bindings::__msecs_to_jiffies(100) })
         } else {
             delay
         };

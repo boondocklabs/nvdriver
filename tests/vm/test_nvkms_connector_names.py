@@ -120,7 +120,193 @@ fn main() {
 """, "connector_ordinal_and_display_name")
 
 
+def dynamic_fixture():
+    queries = (ROOT / "nvkms_queries_native.rs").read_text()
+    backend = (ROOT / "modeset_backend_native.rs").read_text()
+    modes = (ROOT / "nvkms_modes_native.rs").read_text()
+    return (f'#![allow(dead_code, unused_imports)]\n#[path="{ROOT}/modeset_connector_abi.rs"] mod connector;\n'
+            + f'#[path="{ROOT}/nvkms_wire.rs"] mod wire;\n'
+            + r"""
+use connector::*;
+use std::{cell::Cell, fmt::{self, Write}};
+use wire::Abi;
+const ENOMEM:i32 = -12;
+const EINVAL:i32 = -22;
+const GFP_KERNEL:usize = 0;
+type Status<T=()> = Result<T,i32>;
+
+thread_local! {
+    static LOCK:Cell<bool> = Cell::new(false);
+    static RETIRING:Cell<bool> = Cell::new(false);
+    static PIN:Cell<bool> = Cell::new(false);
+    static EDID:Cell<u32> = Cell::new(0);
+}
+struct StandaloneDisplay { connectors:Vec<Connector>, count:usize }
+impl StandaloneDisplay {
+""" + function(backend, "dpy_by_mask", "    ") + r"""
+}
+type Display = StandaloneDisplay;
+struct Device { display:*const Display, heads:u32 }
+struct State { display:StandaloneDisplay, heads:u32 }
+impl State {
+    fn device(&self, handle:u32) -> Option<Device> {
+        (handle == 1).then_some(Device{display:&self.display, heads:self.heads})
+    }
+}
+struct File(State);
+impl File {
+    fn with_state<T>(&self, f:impl FnOnce(&State)->T)->T {
+        assert!(!LOCK.replace(true));
+        let result=f(&self.0);
+        assert!(LOCK.replace(false));
+        result
+    }
+}
+struct RetainedDevice;
+impl RetainedDevice {
+    unsafe fn retain(_: *const Display) -> Option<Self> {
+        assert!(LOCK.get());
+        if RETIRING.get() { return None; }
+        assert!(!PIN.replace(true));
+        Some(Self)
+    }
+    fn read(&self, dpy:u32, _: &mut [u8]) -> u32 {
+        assert!(PIN.get() && !LOCK.get());
+        assert_eq!(EDID.replace(dpy),0);
+        0
+    }
+}
+impl Drop for RetainedDevice {
+    fn drop(&mut self){ assert!(PIN.replace(false)); }
+}
+struct KBox<T>(T);
+type KVBox<T> = KBox<T>;
+impl<const N:usize> KBox<[u8;N]> {
+    fn zeroed(_:usize)->Result<Box<[u8;N]>,()> {Ok(Box::new([0;N]))}
+}
+struct UserPtr;
+impl UserPtr {
+    fn from_addr(_:usize)->Self{Self}
+    fn wrapping_byte_add(self,_:usize)->Self{self}
+}
+struct UserSlice;
+struct Error;
+impl Error {fn to_errno(self)->i32{EINVAL}}
+impl UserSlice {
+    fn new(_:UserPtr,_:usize)->Self{Self}
+    fn reader(self)->Self{self}
+    fn read_slice(&self,_:&mut [u8])->Result<(),Error> {
+        assert!(!LOCK.get() && !PIN.get());Ok(())
+    }
+    fn write_slice(&self,_:&[u8])->Result<(),Error> {Ok(())}
+}
+struct Request {address:u64, size:u32, input:[u8;224], end:Cell<bool>}
+impl Request {
+    fn exact(&self,n:u32)->Status {if n==self.size{Ok(())}else{Err(EINVAL)}}
+    fn read<T>(&self)->Status<T> {
+        assert!(!LOCK.get() && !PIN.get());
+        assert!(std::mem::size_of::<T>()<=self.input.len());
+        // The two query request types have only integer fields.
+        Ok(unsafe {self.input.as_ptr().cast::<T>().read_unaligned()})
+    }
+    fn writer(&self,offset:usize,size:usize)->UserSlice {
+        assert_eq!(offset+size,self.size as usize);
+        assert!(!LOCK.get() && !PIN.get());
+        UserSlice
+    }
+    fn write(&self,offset:usize,bytes:&[u8])->Status {
+        assert_eq!(offset+bytes.len(),self.size as usize);
+        assert!(!LOCK.get() && !PIN.get());
+        self.end.set(bytes[0]==1);Ok(())
+    }
+}
+mod queries {
+use super::*;
+const EDID_OVERRIDE:usize=22;
+const DYNAMIC_REPLY:usize=0x818;
+const MAX_DYNAMIC_SIZE:usize=0x8918;
+pub const EDID_CAPACITY:usize=2048;
+unsafe fn nv_rs_nvkms_edid_base_valid(_:*const u8,_:u32)->bool{false}
+unsafe fn nv_rs_nvkms_edid_name(_:*const u8,_:u32,_:*mut u8,_:u32)->u32{0}
+""" + function(queries, "display_device") + function(queries, "display_name")
+            + "pub(super) " + function(queries, "query_dpy")
+            + "pub(super) " + function(queries, "dpy_dynamic") + r"""
+}
+mod modes {
+use super::*;
+#[repr(C)]
+struct Validation([u8; 176]);
+impl Validation {fn accepts(&self,_:&NvkmsModeTiming)->bool{false}}
+#[repr(C)]
+""" + modes[modes.index("struct IndexRequest {"):modes.index("// SAFETY: Every field consists", modes.index("struct IndexRequest {"))]
+            + r"""
+#[derive(Default)]
+struct NvkmsModeTiming {preferred:u8,source:u8,hdisplay:u32,vdisplay:u32,refresh_mhz:u32}
+struct StockTiming;
+impl StockTiming {
+    fn encode(_:&NvkmsModeTiming)->Self{Self}
+    fn as_bytes(&self)->&[u8]{unreachable!()}
+}
+unsafe fn nv_rs_nvkms_mode_from_edid(_:*const u8,_:u32,mode:u32,_:&mut NvkmsModeTiming)->i32 {
+    assert_eq!(mode,19);
+    EINVAL
+}
+""" + modes[modes.index("struct CText"):modes.index("fn index(")]
+            + "pub(super) " + function(modes, "index") + r"""
+}
+fn check(file:&File, abi:Abi, ids:[u32;3], selected:Option<u32>) {
+    let mut req=Request {address:4096,size:(0x818+abi.dynamic_layout().0) as u32,
+                         input:[0;224],end:Cell::new(false)};
+    for (i,id) in ids.into_iter().enumerate() {
+        req.input[4*i..4*i+4].copy_from_slice(&id.to_ne_bytes());
+    }
+    let rc=selected.map(|_|()).ok_or(EINVAL);
+    assert_eq!(queries::dpy_dynamic(file,&req,abi),rc);
+    assert_eq!(EDID.replace(0),selected.unwrap_or(0));
+    assert!(!PIN.get());
+    // An override must still reject a retiring display and must not hold
+    // its reference during a user copy.
+    req.input[14]=1;req.input[20]=128;
+    assert_eq!(queries::dpy_dynamic(file,&req,abi),rc);
+    assert_eq!(EDID.replace(0),0);
+    assert!(!PIN.get());
+    req.input[14]=0;req.input[20]=0;
+    req.size=abi.mode_request() as u32 + 512;
+    let index=abi.mode_request()-20;
+    req.input[index..index+4].copy_from_slice(&19u32.to_ne_bytes());
+    assert_eq!(modes::index(file,&req,abi),rc);
+    assert_eq!(EDID.replace(0),selected.unwrap_or(0));
+    assert_eq!(req.end.get(),selected.is_some());
+    assert!(!PIN.get());
+}
+fn main() {
+    let connectors=[128,1,2].into_iter().map(|dpy_id| Connector {
+        dpy_id,connected:1,connector_type:HDMI,..Connector::default()
+    }).collect();
+    let mut file=File(State{display:StandaloneDisplay{connectors,count:3},heads:4});
+    for abi in [Abi::R580,Abi::R620] {
+        check(&file,abi,[1,1,128],Some(128));
+        check(&file,abi,[1,0,128],(abi==Abi::R620).then_some(128));
+        check(&file,abi,[1,u32::MAX,1],(abi==Abi::R620).then_some(1));
+        check(&file,abi,[1,1,3],Some(1));
+        check(&file,abi,[1,1,129],Some(128)); // connector order beats bit order
+        check(&file,abi,[1,1,256|128],Some(128));
+        for ids in [[1,1,256],[2,1,1],[1,1,0],[0,1,1]] {check(&file,abi,ids,None);}
+        RETIRING.set(true);
+        check(&file,abi,[1,1,1],None);
+        RETIRING.set(false);
+        file.0.heads=0;
+        check(&file,abi,[1,1,1],None);
+        file.0.heads=4;
+    }
+}
+""")
+
+
 class NativeR620(unittest.TestCase):
+    def test_display_mask_and_live_device_selection(self):
+        run_rust_case(dynamic_fixture(), "nvkms_display_mask_and_live_device")
+
     def test_dynamic_reply_layout(self):
         wire = ROOT / "nvkms_wire.rs"
         with tempfile.TemporaryDirectory() as tmp:

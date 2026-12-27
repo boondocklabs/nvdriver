@@ -576,10 +576,7 @@ mod tests {
             validate_semsurf_fence_wait(true, 5, 10, 10, Some(GemObjectType::SemSurf)),
             Ok(())
         );
-        assert_eq!(
-            validate_semsurf_fence_wait(true, -1, 2, 1, None),
-            Ok(())
-        );
+        assert_eq!(validate_semsurf_fence_wait(true, -1, 2, 1, None), Ok(()));
         assert_eq!(
             validate_semsurf_fence_wait(true, -1, 1, 2, Some(GemObjectType::SemSurf)),
             Err(EINVAL)

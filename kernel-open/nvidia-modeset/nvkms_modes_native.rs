@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! Standalone NVKMS indexed and explicit mode validation for the 580 ABI.
+//! Standalone NVKMS indexed mode queries on 580 and 620, and explicit 580 mode validation.
 
 use super::{check, permissions, queries, File, Request, Status, EINVAL, ENOMEM, EOPNOTSUPP};
 use core::{
@@ -94,7 +94,9 @@ impl Validation {
         // Timing validation above established ordered, nonzero totals.
         let clock_hz = u64::from(mode.pixel_clock_khz) * 1000;
         let htotal = u64::from(mode.htotal);
-        let horizontal_hz = (clock_hz + htotal / 2) / htotal;
+        let Some(horizontal_hz) = (clock_hz + htotal / 2).checked_div(htotal) else {
+            return false;
+        };
         (self._reserved & (1 << 2) != 0 || self.horizontal.allows(horizontal_hz))
             && (self._reserved & (1 << 3) != 0 || self.vertical.allows(u64::from(mode.refresh_mhz)))
     }
@@ -263,17 +265,13 @@ fn index(file: &File, request: &Request, abi: super::wire::Abi) -> Status {
     // Both requests begin with the same selectors and validation prefix.
     // The index is 20 bytes before the reply in both releases.
     let data = request.read::<IndexRequest>()?;
-    let [device, display, dpy] = data.ids;
-    if device == 0 || display == 0 || dpy == 0 { return Err(EINVAL); }
     let mode_index = if abi == super::wire::Abi::R620 { data._tail[3] } else { data.index };
-    let pin = file.with_state(|state| {
-        let display = queries::display_slot(state, device, display)?;
-        Ok::<_, i32>(unsafe { queries::RetainedDevice::retain(display) })
-    })?;
+    let (pin, info, _) = file.with_state(|state| queries::query_dpy(state, abi, data.ids))?;
 
     let mut edid = KBox::<[u8; queries::EDID_CAPACITY]>::zeroed(GFP_KERNEL).map_err(|_| ENOMEM)?;
     let mut reply = KBox::<[u8; REPLY_SIZE]>::zeroed(GFP_KERNEL).map_err(|_| ENOMEM)?;
-    let len = pin.map_or(0, |device| device.read(dpy, &mut edid[..]));
+    let len = pin.read(info.dpy_id, &mut edid[..]);
+    drop(pin);
     let mut mode = NvkmsModeTiming::default();
     if unsafe { nv_rs_nvkms_mode_from_edid(edid.as_ptr(), len, mode_index, &mut mode) } != 0 {
         reply[0] = 1; // End of the list.

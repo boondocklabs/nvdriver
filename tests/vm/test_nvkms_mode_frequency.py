@@ -35,6 +35,9 @@ fn main() {
         ..Default::default()
     };
     assert!(params.accepts(&mode));
+    mode.htotal = 0;
+    assert!(!params.accepts(&mode));
+    mode.htotal = 800;
     params.horizontal.count = 1;
     params.horizontal.bounds[0] = [31500; 2];
     params.vertical.count = 1;

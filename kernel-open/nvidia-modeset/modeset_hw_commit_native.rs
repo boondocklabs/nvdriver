@@ -782,6 +782,103 @@ fn move_cursor_imm(display: &Display, head: usize, x: i32, y: i32) -> Result<(),
     Ok(())
 }
 
+fn head_base(display: &Display, head: u32) -> u32 {
+    let stride = if display.caps.core_channel_class >= 0xc97d {
+        0x800
+    } else {
+        0x400
+    };
+    CORE_HEAD_BASE.wrapping_add(head.wrapping_mul(stride))
+}
+
+fn detach_head(
+    display: &Display,
+    index: usize,
+    state: &mut HeadState,
+    audio: &mut audio::Audio,
+) -> Result<(), i32> {
+    // Preserve the display and SOR across both ring exhaustion and notifier
+    // timeout. Neither confirms that the head has stopped scanning out.
+    state.detach_pending = true;
+    if !display.hw_channels_ready || display.bar.is_null() || display.core_pb.cpu.is_null() {
+        return Err(EBUSY);
+    }
+    let head = index as u32;
+    let hb = head_base(display, head);
+    // Firmware can restore its window owner but cannot reconstruct its surface.
+    let firmware = display.route.id != 0
+        && display.route.head == head
+        && !state.active
+        && state.mode.hdisplay == 0
+        && !state.window_off;
+    if !firmware {
+        detach_window(display, index, state);
+    }
+    let mut stream = Stream {
+        control: display.bar,
+        buffer: &display.core_pb,
+        // SAFETY: The commit lock or final device ownership excludes other producers.
+        put: unsafe { &mut *display.core_put.get() },
+    };
+    if !stream.reserve(136) {
+        return Err(EBUSY);
+    }
+    if let Some(method) = detach_sor(display, head, state.sor) {
+        stream.emit(&[method]);
+    }
+    if display.route.id != 0 {
+        stream.emit(&[(0x218, 0), (0x21c, 0)]);
+    }
+    audio.disable(display, index, 0);
+    if firmware {
+        stream.emit(&[(CORE_WIN_SET_CTRL_BASE + head * 0x80, 15)]);
+    }
+    stream.emit(&[(
+        hb.wrapping_add(HEAD_SET_CTRL_CURSOR),
+        cursor_control_disabled(display.caps.core_channel_class),
+    )]);
+    if display.crc_context(index).is_some() {
+        stream.emit(&[
+            (hb.wrapping_add(crc::SET_CRC_CONTROL), 0),
+            (hb.wrapping_add(crc::SET_CONTEXT_DMA_CRC), 0),
+        ]);
+    }
+    stream.emit(&[(hb.wrapping_add(HEAD_SET_DISPLAY_ID0), 0)]);
+    completion::detach(display, &mut stream, head)?;
+    *state = HeadState {
+        window_off: state.window_off,
+        pending_off: state.pending_off,
+        ..HeadState::default()
+    };
+    Ok(())
+}
+
+// A replacement modeset can reuse either the head or its display on another
+// head. Last close has no replacement and must try every outstanding detach
+// while the notifier and push buffers are still available.
+fn retry_pending_detaches(
+    display: &Display,
+    heads: &mut [HeadState; 4],
+    audio: &mut audio::Audio,
+    replacement: Option<&Commit>,
+) -> Result<(), i32> {
+    let mut result = Ok(());
+    for (index, state) in heads.iter_mut().enumerate() {
+        if !state.detach_pending {
+            continue;
+        }
+        if let Some(config) = replacement {
+            if index != config.head as usize && state.display != config.display {
+                continue;
+            }
+            detach_head(display, index, state, audio)?;
+        } else {
+            result = result.and(detach_head(display, index, state, audio));
+        }
+    }
+    result
+}
+
 fn kms_hw_commit_head_native(
     display: &Display,
     commit: &Commit,
@@ -798,6 +895,11 @@ fn kms_hw_commit_head_native(
     }
 
     let index = commit.head as usize;
+    if commit.enable == 0 {
+        detach_head(display, index, &mut heads[index], audio)?;
+        return Ok(None);
+    }
+    retry_pending_detaches(display, heads, audio, Some(commit))?;
     let route = display.route;
     let primary = &heads[route.head as usize];
     let running = (primary.active && !primary.detach_pending).then_some(primary.display);
@@ -808,58 +910,7 @@ fn kms_hw_commit_head_native(
             .any(|(i, head)| i != index && (head.active || head.detach_pending));
     let (before, rest) = heads.split_at_mut(index);
     let (state, after) = rest.split_first_mut().ok_or(EBUSY)?;
-    let stride = if display.caps.core_channel_class >= 0xc97d {
-        0x800
-    } else {
-        0x400
-    };
-    let hb = CORE_HEAD_BASE.wrapping_add(commit.head.wrapping_mul(stride));
-    if commit.enable == 0 {
-        // Firmware can restore its window owner but cannot reconstruct its surface.
-        let firmware = route.id != 0 && route.head == commit.head
-            && !state.active && state.mode.hdisplay == 0 && !state.window_off;
-        if !firmware {
-            detach_window(display, index, state);
-        }
-        let mut stream = Stream {
-            control: display.bar,
-            buffer: &display.core_pb,
-            put: unsafe { &mut *display.core_put.get() },
-        };
-        if !stream.reserve(136) {
-            return Err(EBUSY);
-        }
-        if let Some(method) = detach_sor(display, commit.head, state.sor) {
-            stream.emit(&[method]);
-        }
-        if display.route.id != 0 {
-            stream.emit(&[(0x218, 0), (0x21c, 0)]);
-        }
-        audio.disable(display, index, 0);
-        if firmware {
-            stream.emit(&[(CORE_WIN_SET_CTRL_BASE + commit.head * 0x80, 15)]);
-        }
-        stream.emit(&[
-            (
-                hb.wrapping_add(HEAD_SET_CTRL_CURSOR),
-                cursor_control_disabled(display.caps.core_channel_class),
-            ),
-        ]);
-        if display.crc_context(index).is_some() {
-            stream.emit(&[
-                (hb.wrapping_add(crc::SET_CRC_CONTROL), 0),
-                (hb.wrapping_add(crc::SET_CONTEXT_DMA_CRC), 0),
-            ]);
-        }
-        stream.emit(&[(hb.wrapping_add(HEAD_SET_DISPLAY_ID0), 0)]);
-        if let Err(error) = completion::detach(display, &mut stream, commit.head) {
-            state.detach_pending = true;
-            return Err(error);
-        }
-        *state = HeadState { window_off: state.window_off, pending_off: state.pending_off, ..HeadState::default() };
-        return Ok(None);
-    }
-
+    let hb = head_base(display, commit.head);
     let cursor = unsafe { commit.cursor_mem.as_ref() };
     let cursor_state = CursorState {
         handle: cursor.map_or(0, |cursor| cursor.rm_ctxdma_handle),

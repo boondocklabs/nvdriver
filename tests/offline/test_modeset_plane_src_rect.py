@@ -40,12 +40,23 @@ fn main() {
 """)
         drm = (KERNEL / "nvidia-drm/drm_atomic_native.rs").read_text()
         self.assertIn("(s.src_x | s.src_y | s.src_w | s.src_h) & 0xffff != 0", drm)
-        self.assertIn("!gem::framebuffer::pitch_aligned((*s.fb).pitches[0])", function(drm, "plane_check"))
+        self.assertIn("!gem::framebuffer::primary_pitch_valid(s.fb)", function(drm, "plane_check"))
         fb = (KERNEL / "nvidia-drm/drm_framebuffer_native.rs").read_text()
-        run_rust(function(fb, "pitch_aligned") + """
+        run_rust(function(fb, "pitch_aligned") + function(fb, "primary_pitch_fits") + """
 fn main() {
     for pitch in [0,1,63,65,129] { assert!(!pitch_aligned(pitch)); }
-    for pitch in [64,128,7680] { assert!(pitch_aligned(pitch)); }
+    for pitch in [64,128,7680,13760,15424,0x7ffc0] {
+        assert!(primary_pitch_fits(pitch, true));
+        assert!(primary_pitch_fits(pitch, false));
+    }
+    for pitch in [0,32,13792,15392] {
+        assert!(!primary_pitch_fits(pitch, true));
+        assert!(!primary_pitch_fits(pitch, false));
+    }
+    for pitch in [0x80000,0xffff_ffc0] {
+        assert!(!primary_pitch_fits(pitch, true));
+        assert!(primary_pitch_fits(pitch, false));
+    }
 }
 """)
         for dim in "xywh":

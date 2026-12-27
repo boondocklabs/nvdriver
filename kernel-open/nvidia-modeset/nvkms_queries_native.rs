@@ -258,6 +258,27 @@ fn display_name(reply: &mut [u8], kind: u32, type_index: u32, monitor_name: &[u8
     }
 }
 
+/// R620 kept the dispHandle word but these two queries address the device
+/// directly. Resolve the connector and acquire its KMS reference while the
+/// same slot is pinned by the file lock. Static queries still use lookup.
+pub(super) fn query_dpy(
+    state: &State,
+    abi: super::wire::Abi,
+    [handle, display, mask]: [u32; 3],
+) -> Status<(RetainedDevice, Connector, u32)> {
+    let display = if abi == super::wire::Abi::R620 { 1 } else { display };
+    let slot = display_device(state, handle, display)?;
+    if slot.heads == 0 || mask == 0 {
+        return Err(EINVAL);
+    }
+    // SAFETY: display_device checked the pointer. The file lock excludes
+    // connector changes and slot removal until retain has succeeded.
+    let (info, ordinal) = unsafe { &*slot.display }.dpy_by_mask(mask).ok_or(EINVAL)?;
+    // SAFETY: the same live slot owns this display until the lock drops.
+    let device = unsafe { RetainedDevice::retain(slot.display) }.ok_or(EINVAL)?;
+    Ok((device, info, ordinal))
+}
+
 fn dpy_dynamic(file: &File, request: &Request, abi: super::wire::Abi) -> Status {
     let (size, length, buffer) = abi.dynamic_layout();
     request.exact((DYNAMIC_REPLY + size) as u32)?;
@@ -271,7 +292,7 @@ fn dpy_dynamic(file: &File, request: &Request, abi: super::wire::Abi) -> Status 
         ])
     };
     let selector = [word(0), word(4), word(8)];
-    if selector.contains(&0) || request.address.checked_add(u64::from(request.size)).is_none() {
+    if request.address.checked_add(u64::from(request.size)).is_none() {
         return Err(EINVAL);
     }
     let force_connect = header[12] != 0;
@@ -282,21 +303,18 @@ fn dpy_dynamic(file: &File, request: &Request, abi: super::wire::Abi) -> Status 
     if override_edid && !(128..=EDID_CAPACITY).contains(&override_len) {
         return Err(EINVAL);
     }
-    let (connected, device, kind, type_index) = file.with_state(|state| {
-        let (slot, index, info) = lookup(state, selector, true)?;
-        let connected = !force_disconnect && (force_connect || info.connected != 0);
-        let device = if connected && !ignore_edid && !override_edid {
-            unsafe { RetainedDevice::retain(slot.display) }
-        } else {
-            None
-        };
-        let type_index = unsafe { kms_standalone_connector_index(slot.display, index - 1, false) };
-        Ok::<_, i32>((connected, device, info.connector_type, type_index))
-    })?;
-
+    let (device, info, type_index) = file.with_state(|state| query_dpy(state, abi, selector))?;
+    let connected = !force_disconnect && (force_connect || info.connected != 0);
     let mut edid = KBox::<[u8; EDID_CAPACITY]>::zeroed(GFP_KERNEL).map_err(|_| ENOMEM)?;
+    let mut len = if connected && !ignore_edid && !override_edid {
+        device.read(info.dpy_id, &mut edid[..])
+    } else {
+        0
+    };
+    // User memory can fault. Finish the hardware access before any user
+    // copy, including an override that still required a live display.
+    drop(device);
     let mut reply = KVBox::<[u8; MAX_DYNAMIC_SIZE]>::zeroed(GFP_KERNEL).map_err(|_| ENOMEM)?;
-    let mut len = 0;
     if connected && !ignore_edid && override_edid {
         let address = UserPtr::from_addr(request.address as usize).wrapping_byte_add(EDID_OVERRIDE);
         UserSlice::new(address, override_len)
@@ -304,8 +322,6 @@ fn dpy_dynamic(file: &File, request: &Request, abi: super::wire::Abi) -> Status 
             .read_slice(&mut edid[..override_len])
             .map_err(|error| error.to_errno())?;
         len = override_len as u32;
-    } else if let Some(device) = device {
-        len = device.read(selector[2], &mut edid[..]);
     }
     let mut name_len = 0;
     let mut monitor_name = [0u8; 14];
@@ -321,7 +337,7 @@ fn dpy_dynamic(file: &File, request: &Request, abi: super::wire::Abi) -> Status 
         reply[buffer..buffer + len as usize].copy_from_slice(&edid[..len as usize]);
     }
     let used = (name_len as usize).min(monitor_name.len());
-    display_name(&mut reply[..0x80], kind, type_index, &monitor_name[..used]);
+    display_name(&mut reply[..0x80], info.connector_type, type_index, &monitor_name[..used]);
     reply[0x80..0x84].copy_from_slice(&1_620_000_u32.to_ne_bytes());
     reply[0x84] = u8::from(connected);
     if reply[0x86] == 0 || reply[0x87] == 0 {

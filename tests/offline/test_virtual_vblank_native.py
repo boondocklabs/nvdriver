@@ -17,6 +17,9 @@ fn main() {
     assert_eq!(frame_ticks(148500, 2200, 1125, 0, 250), Some(4));
     assert_eq!(frame_ticks(0, 2200, 1125, 0, hz), None);
     assert_eq!(frame_ticks(1, 65536, 1, 0, hz), None);
+    let mut stopped = VirtualClock { deadline: 100, next_frame: 0, period: 0 };
+    assert_eq!(stopped.tick(100, true), Tick::Frame);
+    assert_eq!(stopped.deadline, 0);
     let mut clock = VirtualClock { deadline: 100, next_frame: 0, period: 10 };
     assert_eq!(clock.tick(99, true), Tick::Early);
     assert_eq!(clock.tick(100, true), Tick::Frame);

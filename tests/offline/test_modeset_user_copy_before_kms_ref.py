@@ -25,12 +25,12 @@ class UserCopyBeforeKmsRefTests(unittest.TestCase):
         self.assertNotIn("request.", flip[check:])
         self.assertNotIn("UserSlice", flip[check:])
 
-    def test_dynamic_edid_override_never_retains_device(self):
+    def test_dynamic_edid_override_releases_device_before_user_copy(self):
         query = body("queries", "dpy_dynamic")
-        guard = query.index("if connected && !ignore_edid && !override_edid {")
-        retain = query.index("RetainedDevice::retain(")
-        self.assertLess(guard, retain)
-        self.assertLess(retain, query.index("} else {", guard))
-        self.assertEqual(query.count("RetainedDevice::retain("), 1)
-        self.assertLess(query.index("if connected && !ignore_edid && override_edid {"),
-                        query.index(".read_slice(&mut edid"))
+        read = query.index("device.read(info.dpy_id")
+        self.assertLess(query.index("if connected && !ignore_edid && !override_edid {"), read)
+        self.assertLess(read, query.index("drop(device);"))
+        self.assertLess(query.index("drop(device);"), query.index(".read_slice(&mut edid"))
+        self.assertLess(query.index("drop(device);"), query.index(".writer(DYNAMIC_REPLY"))
+        index = body("modes", "index")
+        self.assertLess(index.index("drop(pin);"), index.index("request.write("))

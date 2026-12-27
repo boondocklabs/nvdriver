@@ -489,13 +489,11 @@ mod tests {
     fn fork_sharing_keeps_parent_and_child_in_ram() {
         assert!(AnonSharing::Unlinked.allows_migration());
         for children in [0, 1, 2, u64::MAX] {
-            assert!(
-                !AnonSharing::Linked {
-                    singular: false,
-                    children
-                }
-                .allows_migration()
-            );
+            assert!(!AnonSharing::Linked {
+                singular: false,
+                children
+            }
+            .allows_migration());
             assert_eq!(
                 AnonSharing::Linked {
                     singular: true,
@@ -749,12 +747,10 @@ mod tests {
         assert!(pages.iter().all(Option::is_none));
         let mut empty = EndBatch::default();
         assert!(!empty.collect(&mut drain, &dev, &mut pages));
-        assert!(
-            empty
-                .confirm(|| panic!("empty GPU flush"))
-                .unwrap()
-                .complete()
-        );
+        assert!(empty
+            .confirm(|| panic!("empty GPU flush"))
+            .unwrap()
+            .complete());
     }
 
     #[test]

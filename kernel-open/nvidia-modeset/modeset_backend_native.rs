@@ -322,6 +322,17 @@ unsafe extern "C" fn close_device(raw: *mut KmsDevice) {
     for head in 0..4 {
         device.audio.get_mut().disable(&device.display, head, 0);
     }
+    // GPU removal fences off new MMIO, including retries from last close.
+    if !*device.removing.get_mut() {
+        if let Err(error) = super::retry_pending_detaches(
+            &device.display,
+            device.heads.get_mut(),
+            device.audio.get_mut(),
+            None,
+        ) {
+            kernel::pr_warn!("nvidia_rs_modeset: head detach still pending on close ({})\n", error);
+        }
+    }
     device.with_memory(|list| list.close(&device.display));
     kms_display_close(&mut device.display);
     // SAFETY: The registry and all callback references are gone.
@@ -439,6 +450,15 @@ pub(crate) fn begin_remove(gpu: u32) {
 }
 
 impl StandaloneDisplay {
+    /// Return the first intersecting display in connector order, including
+    /// its type ordinal. A multi-bit request need not be a real display ID.
+    pub(crate) fn dpy_by_mask(&self, mask: u32) -> Option<(Connector, u32)> {
+        let connectors = self.connectors.get(..self.count)?;
+        let index = connectors.iter().position(|info| info.dpy_id & mask != 0)?;
+        let info = connectors[index];
+        Some((info, info.ordinal(&connectors[..index], false)))
+    }
+
     pub(crate) fn gpu_id(&self) -> u32 {
         // The standalone display owns a reference until its slot is detached.
         unsafe { (*self.device).display.gpu_id }

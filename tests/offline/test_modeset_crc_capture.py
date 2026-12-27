@@ -6,6 +6,108 @@ from native_fixture import KERNEL, function, run_rust_case
 
 
 class CrcCapture(unittest.TestCase):
+    def test_pending_detach_blocks_reuse_and_retries_at_last_close(self):
+        directory = KERNEL / "nvidia-modeset"
+        source = (directory / "modeset_hw_commit_native.rs").read_text()
+        backend = (directory / "modeset_backend_native.rs").read_text()
+        commit = function(source, "kms_hw_commit_head_native")
+        self.assertLess(commit.index("retry_pending_detaches("), commit.index("match core_channel("))
+        close = function(backend, "close_device")
+        order = [close.index(token) for token in (
+            "kms_vblank_destroy(", "if !*device.removing.get_mut()", "retry_pending_detaches(",
+            "device.with_memory(", "kms_display_close(")]
+        self.assertEqual(order, sorted(order))
+        functions = "\n".join(function(source, method) for method in (
+            "head_base", "detach_sor", "detach_head", "retry_pending_detaches"))
+        run_rust_case(functions + r"""
+use std::cell::{Cell,UnsafeCell};
+const EBUSY:i32=-16;
+const CORE_HEAD_BASE:u32=0x2000;
+const CORE_WIN_SET_CTRL_BASE:u32=0x1000;
+const CORE_SOR_SET_CTRL_BASE:u32=0x300;
+const HEAD_SET_CTRL_CURSOR:u32=0x9c;
+const HEAD_SET_DISPLAY_ID0:u32=0x20;
+mod crc { pub const SET_CRC_CONTROL:u32=0x100; pub const SET_CONTEXT_DMA_CRC:u32=0x104; }
+struct Dma {cpu:*mut u8}
+struct Caps {core_channel_class:u32}
+struct Route {id:u32,head:u32}
+struct Display {
+    hw_channels_ready:bool,bar:*mut u8,core_pb:Dma,core_put:UnsafeCell<u32>,caps:Caps,route:Route,
+}
+impl Display {
+    fn crc_context(&self,_:usize)->Option<u32>{Some(1)}
+    fn core_read(&self,_:u32)->u32{0}
+}
+struct Commit {head:u32,display:u32}
+#[derive(Default,Clone,Copy)] struct Mode {hdisplay:u32}
+#[derive(Default,Clone,Copy)] struct HeadState {
+    active:bool,detach_pending:bool,sor:Option<u32>,display:u32,mode:Mode,
+    window_off:bool,pending_off:Option<u32>,
+}
+mod audio {
+    pub struct Audio;
+    impl Audio {pub fn disable(&mut self,_:&super::Display,_:usize,_:u32){}}
+}
+thread_local! {
+    static ROOM:Cell<bool>=Cell::new(false);
+    static FAIL:Cell<u32>=Cell::new(0);
+    static ATTEMPTS:Cell<u32>=Cell::new(0);
+}
+struct Stream<'a>{control:*mut u8,buffer:&'a Dma,put:&'a mut u32}
+impl Stream<'_>{
+    fn reserve(&mut self,n:u32)->bool {
+        assert_eq!(n,136);assert_eq!(self.control,self.buffer.cpu);assert_eq!(*self.put,0);ROOM.get()
+    }
+    fn emit(&mut self,_:&[(u32,u32)]){}
+}
+fn detach_window(_:&Display,_:usize,state:&mut HeadState) {
+    state.window_off=true; state.pending_off=Some(77);
+}
+fn cursor_control_disabled(_:u32)->u32{0}
+mod completion {
+    use super::*;
+    pub fn detach(_:&Display,_:&mut Stream<'_>,head:u32)->Result<(),i32>{
+        ATTEMPTS.set(ATTEMPTS.get() | (1<<head));
+        if FAIL.get() & (1<<head) != 0 {Err(-110)}else{Ok(())}
+    }
+}
+fn main(){
+    let display=Display{hw_channels_ready:true,bar:std::ptr::dangling_mut(),
+        core_pb:Dma{cpu:std::ptr::dangling_mut()},core_put:UnsafeCell::new(0),
+        caps:Caps{core_channel_class:0xc57d},route:Route{id:0,head:0}};
+    let mut audio=audio::Audio;
+    let mut heads=[HeadState{active:true,..HeadState::default()};4];
+    for (i,state) in heads.iter_mut().enumerate(){
+        state.display=1<<i; state.sor=Some(i as u32);
+    }
+    assert_eq!(detach_head(&display,0,&mut heads[0],&mut audio),Err(EBUSY));
+    assert!(heads[0].detach_pending && heads[0].active);
+    assert_eq!((heads[0].display,heads[0].sor),(1,Some(0)));
+    ROOM.set(true); FAIL.set(1);
+    heads[1].detach_pending=true;
+    heads[2].detach_pending=true;
+    // The old display is moving from head zero to head one.
+    let new=Commit{head:1,display:1};
+    assert_eq!(retry_pending_detaches(&display,&mut heads,&mut audio,Some(&new)),Err(-110));
+    assert_eq!(ATTEMPTS.replace(0),1);
+    assert!(heads[0].detach_pending && heads[0].active);
+    assert_eq!((heads[0].display,heads[0].sor),(1,Some(0)));
+    FAIL.set(0);
+    retry_pending_detaches(&display,&mut heads,&mut audio,Some(&new)).unwrap();
+    assert_eq!(ATTEMPTS.replace(0),3);
+    for state in &heads[..2] {
+        assert!(!state.detach_pending && !state.active && state.window_off);
+        assert_eq!((state.display,state.sor,state.pending_off),(0,None,Some(77)));
+    }
+    // A failed retry must not prevent the remaining retries during close.
+    heads[1].detach_pending=true;
+    FAIL.set(2);
+    assert_eq!(retry_pending_detaches(&display,&mut heads,&mut audio,None),Err(-110));
+    assert_eq!(ATTEMPTS.get(),6);
+    assert!(heads[1].detach_pending && !heads[2].detach_pending && heads[3].active);
+}
+""", "modeset_pending_detach_retry")
+
     def test_waits_share_stocks_budget(self):
         capture = KERNEL / "nvidia-modeset/modeset_crc_native.rs"
         decoder = KERNEL.parent / "src/nvidia/src/nvkms/crc.rs"
