@@ -340,6 +340,44 @@ impl Window {
         &self.watched[..self.count]
     }
 
+    /// OUT is staged one line at a time before the new VID is latched.
+    /// If OUT alone violates the floor while the sensed pins are safe,
+    /// resample once immediately, inside this pass. Keep the original
+    /// breach unless the second sample has safe pins and outputs. Never
+    /// retry a PWM, line configuration or latched voltage violation.
+    pub fn sample<E>(
+        &self,
+        mut read: impl FnMut(u32) -> Result<u32, E>,
+    ) -> Result<[u32; MAX_WATCHED], E> {
+        let mut collect = || {
+            let mut values = [0; MAX_WATCHED];
+            for (slot, watched) in values.iter_mut().zip(self.watched()) {
+                *slot = read(watched.register)?;
+            }
+            Ok(values)
+        };
+        let first = collect()?;
+        if self
+            .check(&first)
+            .is_some_and(|b| b.code == code::VID_BELOW_FLOOR)
+        {
+            let safe = |values: &[u32; MAX_WATCHED]| {
+                let mut pins = 0;
+                for (i, line) in values[VID_FIRST..VID_END].iter().enumerate() {
+                    pins |= ((line & LINE_IN) >> 14) << i;
+                }
+                pins >= self.vid_floor
+            };
+            if safe(&first) {
+                let next = collect()?;
+                if safe(&next) && self.check(&next).is_none() {
+                    return Ok(next);
+                }
+            }
+        }
+        Ok(first)
+    }
+
     /// The first breach among `values` (read in `watched()` order): the per-register rules in
     /// order, then the GPIO-VID code floor.
     pub fn check(&self, values: &[u32]) -> Option<Breach> {
@@ -734,6 +772,31 @@ mod tests {
             }
         }
         assert!(cases > 40_000);
+    }
+
+    #[test]
+    fn only_unlatched_vid_can_be_confirmed_in_the_same_pass() {
+        let mut window = Window::default();
+        window.rails(&PWM_09, 90, &LINES_09, 54).unwrap();
+        let mut staged = lines_for(8);
+        for (line, old) in staged.iter_mut().zip(lines_for(60)) {
+            *line = (*line & !LINE_IN) | (old & LINE_IN);
+        }
+        let sample = |first, second| {
+            let mut reads = ordered(&PWM_09, &first)
+                .into_iter()
+                .chain(ordered(&PWM_09, &second));
+            let result = window.sample(|_| reads.next().ok_or(())).unwrap();
+            (window.check(&result).map(|b| b.code), reads.count())
+        };
+        assert_eq!(sample(staged, lines_for(72)), (None, 0));
+        assert_eq!(sample(staged, staged), (Some(code::VID_BELOW_FLOOR), 0));
+        assert_eq!(
+            sample(lines_for(53), lines_for(72)),
+            (Some(code::VID_BELOW_FLOOR), 11)
+        );
+        staged[0] ^= LINE_OE;
+        assert_eq!(sample(staged, lines_for(72)), (Some(code::VID_LINE), 11));
     }
 
     #[test]

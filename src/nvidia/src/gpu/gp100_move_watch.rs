@@ -116,6 +116,17 @@ impl Watch {
     /// GP100 measured GPC2 at 2210033..2248751 on the middle point and
     /// 2648004..2657813 on boost. Keep the boot windows and ceilings intact.
     pub fn observe_clock(&mut self, now_ms: u64, khz: u32, floor: u32, runtime: bool) -> Step {
+        self.observe_mode(now_ms, khz, floor, runtime, false)
+    }
+
+    pub fn observe_mode(
+        &mut self,
+        now_ms: u64,
+        khz: u32,
+        floor: u32,
+        runtime: bool,
+        feedback: bool,
+    ) -> Step {
         let elapsed = now_ms
             .saturating_sub(self.started_ms)
             .min(u64::from(u32::MAX)) as u32;
@@ -157,6 +168,11 @@ impl Watch {
             }
             if idle(khz) {
                 (high, low)
+            } else if feedback && clock == BASE_GPC2_KHZ {
+                // The controller toggles one VID step during bursts. The
+                // one-second counter averages the requested and next bins.
+                // Require a full dwell inside those two active bins.
+                (2_404_000, BASE_GPC2_KHZ)
             } else {
                 (clock, active_floor)
             }

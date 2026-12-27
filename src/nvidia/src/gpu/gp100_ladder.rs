@@ -747,20 +747,14 @@ pub fn plan_for_capture() -> Plan {
 }
 
 /// Stock's loaded P100 transition. Only selected after the private image check.
-/// Both stock SETs start at 812.5 mV. With feedback off, use the measured
-/// steady voltage at the final point so all six GPCs reach the same bin.
-/// 580.173.02, North Mini Code Q2_K: VID 54 and PWM 90/160 on GP100.
-/// Keep the entry, floors, slave clocks and return path unchanged.
-const BOOST_REQUEST_01: Rung = rung_with_floor(
+/// Both SETs use 812.5 mV. The observed 90/160 duty and VID 54
+/// are the feedback ceiling, never a host request.
+const BOOST_01: Rung = rung_with_floor(
     super::gp100_operating_point::STOCK_MAX_KHZ,
     [812_500; RAILS],
     [706_250, 712_500],
 );
-const BOOST_01: Rung = rung_with_floor(
-    BOOST_REQUEST_01.clocks,
-    [862_500; RAILS],
-    BOOST_REQUEST_01.floor_uv,
-);
+const FEEDBACK_MAX_UV: u32 = 862_500;
 const BOOST_PLAN_01: [Rung; 3] = [LADDER_01[0], LADDER_01[1], BOOST_01];
 
 pub fn captured_plan(top: PlanTop) -> Plan {
@@ -780,7 +774,7 @@ pub fn capture_boost_entry(
     current: &Point,
     cap_uv: [u32; RAILS],
 ) -> Result<(Point, Order), Refused> {
-    let mut entry = BOOST_REQUEST_01;
+    let mut entry = BOOST_01;
     entry.clocks[0] = 2_632_000;
     check_to(
         &entry,
@@ -1112,7 +1106,7 @@ pub const CTRL_SETTLE_GAP_MS: u32 = 50;
 pub enum Ctrl {
     /// 0: the controllers stay off (as tested).
     Off,
-    /// 1: switched on once the plan holds its top stage, off again before the way down.
+    /// 1: start at the first captured point or the legacy plan’s top. Stop before teardown.
     On,
 }
 
@@ -1141,7 +1135,7 @@ pub enum CtrlRefused {
 }
 
 /// Whether the controllers may be switched on: `ctrl` asks for them, there is a plan, and the
-/// card holds the plan's top (`Plan::aim`). Ok(false): not asked for.
+/// card holds its first captured boost point or the plan's top.
 pub fn ctrl_allowed(
     ctrl: Option<Ctrl>,
     plan: Option<&Plan>,
@@ -1151,31 +1145,49 @@ pub fn ctrl_allowed(
         (None, _) => Err(CtrlRefused::Parameter),
         (Some(Ctrl::Off), _) => Ok(false),
         (Some(Ctrl::On), None) => Err(CtrlRefused::NoPlan),
+        (Some(Ctrl::On), Some(plan)) if held == 0 && plan.rungs == BOOST_PLAN_01 => Ok(true),
         (Some(Ctrl::On), Some(plan)) if held != plan.aim() => Err(CtrlRefused::NotTop),
         (Some(Ctrl::On), Some(_)) => Ok(true),
     }
 }
 
-/// The outer limit in controllers-on mode: `CTRL_MAX_UV` on a card that has an outer limit at
-/// all (0a and 09), none otherwise. Only the guard window uses it; the plan's targets keep the
-/// card's own outer limit (`Plan::outer_uv`, 0a 800 mV), so what the plan sends is unchanged.
-pub fn ctrl_outer_uv(card_outer_uv: Option<u32>) -> Option<u32> {
-    card_outer_uv.map(|_| CTRL_MAX_UV)
+/// Only the captured boost plan has a measured 862.5 mV guard ceiling.
+/// This does not change the SET targets in the plan.
+pub fn ctrl_outer_uv(plan: Option<&Plan>) -> Option<u32> {
+    plan.map(|p| {
+        if p.rungs == BOOST_PLAN_01 {
+            FEEDBACK_MAX_UV
+        } else {
+            CTRL_MAX_UV
+        }
+    })
 }
 
 /// The guard window in controllers-on mode: (PWM duty cap, GPIO-VID code floor) at
-/// `CTRL_MAX_UV` on both regulators, tightened (never loosened) by `gp100_pmu_pwm_cap` and
+/// the selected maximum on both regulators, tightened (never loosened) by `gp100_pmu_pwm_cap` and
 /// `gp100_pmu_vid_floor` (0: not given).
-pub fn ctrl_window(period: u32, pwm_parameter: u32, vid_parameter: u32) -> (u32, u32) {
-    let (duty, code) = outer_bounds(CTRL_MAX_UV, period);
-    within_outer(
-        duty,
-        code,
-        CTRL_MAX_UV,
-        period,
-        pwm_parameter,
-        vid_parameter,
-    )
+pub fn ctrl_window(
+    outer_uv: u32,
+    period: u32,
+    pwm_parameter: u32,
+    vid_parameter: u32,
+) -> (u32, u32) {
+    let (duty, code) = outer_bounds(outer_uv, period);
+    within_outer(duty, code, outer_uv, period, pwm_parameter, vid_parameter)
+}
+
+/// The PMU can take a step between its rail replies and the host reads.
+pub fn feedback_rails(
+    base: [u32; RAILS],
+    cap: [u32; RAILS],
+    firmware: [u32; RAILS],
+    host: [u32; RAILS],
+) -> bool {
+    [firmware, host].iter().all(|sample| {
+        (0..RAILS).all(|i| {
+            (base[i]..=cap[i]).contains(&sample[i]) && (sample[i] - base[i]).is_multiple_of(STEP_UV)
+        })
+    })
 }
 
 /// The first regulator (0 GPIO-VID, 1 PWM) below its held target, if any: in controllers-on
@@ -1965,29 +1977,51 @@ mod tests {
     }
 
     #[test]
+    fn firmware_feedback_accepts_only_aligned_readings_inside_each_guard() {
+        let base = [812_500; 2];
+        let cap = [862_500, 856_250];
+        for step in 0..=7 {
+            let uv = base[0] + step * STEP_UV;
+            assert!(feedback_rails(base, cap, [uv; 2], [uv + STEP_UV, uv]));
+        }
+        for bad in [
+            [806_250, 812_500],
+            [812_501, 812_500],
+            [862_500; 2],
+            [868_750, 812_500],
+        ] {
+            assert!(!feedback_rails(base, cap, bad, base));
+            assert!(!feedback_rails(base, cap, base, bad));
+        }
+    }
+
+    #[test]
     fn captured_boost_matches_p100_stock_compute_trace() {
         use super::super::{gp100_operating_point as op, gp100_replay::body_crc32};
         assert_eq!(captured_plan(PlanTop::StageOne), plan_for_capture());
         let plan = captured_plan(PlanTop::Stock);
-        let cap = [862_500; 2];
+        let cap = [812_500; 2];
         let base = plan.point(1).unwrap();
         let (entry, _) = capture_boost_entry(&base, cap).unwrap();
         let (boost, _) = plan.check_jump(Some(1), 2, &base, cap).unwrap();
         assert_eq!(plan.aim(), 2);
-        assert_eq!(outer_bounds(plan.outer_uv, 160), (90, 54));
+        assert_eq!(ctrl_allowed(Some(Ctrl::On), Some(&plan), 0), Ok(true));
+        assert_eq!(
+            ctrl_allowed(Some(Ctrl::On), Some(&plan), 1),
+            Err(CtrlRefused::NotTop)
+        );
+        let guard = ctrl_outer_uv(Some(&plan)).unwrap();
+        assert_eq!(guard, 862_500);
+        assert_eq!(ctrl_window(guard, 160, 0, 0), (90, 54));
+        assert_eq!(ctrl_window(guard, 160, 88, 56), (88, 56));
         assert_eq!(entry.rails[0].target_uv, 812_500);
         assert_eq!(boost.rails.map(|rail| rail.target_uv), cap);
-        for low in [[856_250, 862_500], [862_500, 856_250]] {
-            assert!(plan.check_jump(Some(1), 2, &base, low).is_err());
-        }
         for low in [[806_250, 812_500], [812_500, 806_250]] {
             assert!(capture_boost_entry(&base, low).is_err());
             assert!(plan.check_jump(Some(1), 2, &base, low).is_err());
         }
         assert_eq!(plan.check_jump(Some(2), 1, &boost, cap).unwrap().0, base);
         assert!(check_capture_return(&boost, cap).is_ok());
-        // Compare the wire trace at the original pre-feedback voltage.
-        let boost = BOOST_REQUEST_01.point_within(0, plan.outer_uv);
         // 580.173.02, 15f8:118f, VFIO region 3 FBQ request bodies under CUDA load.
         for (first, point, clock, vin, load) in [
             (true, entry, 0x92b8_dc81, 0xaec1_d64d, 0xb8fb_ae85),
@@ -2368,30 +2402,39 @@ mod tests {
         assert_eq!(Ctrl::from_parameter(1), Some(Ctrl::On));
         assert_eq!(Ctrl::from_parameter(2), None);
         // NVIDIA's maximum under load on both cards: duty 88 / code 56.
-        assert_eq!(ctrl_window(160, 0, 0), (88, 56));
+        assert_eq!(ctrl_window(CTRL_MAX_UV, 160, 0, 0), (88, 56));
         assert_eq!(pwm_microvolts(88, 160), 850_000);
         assert_eq!(vid_microvolts(56), 850_000);
         // Nothing above 850 mV passes, whatever the parameters or the period.
         for period in [100, 159, 160, 161, 200, 256] {
             for parameter in 0..256 {
-                let (cap, floor) = ctrl_window(period, parameter, parameter);
+                let (cap, floor) = ctrl_window(CTRL_MAX_UV, period, parameter, parameter);
                 assert!(
                     pwm_microvolts(cap, period) <= CTRL_MAX_UV,
                     "{period} {parameter}"
                 );
                 assert!(vid_microvolts(floor) <= CTRL_MAX_UV, "{period} {parameter}");
-                let (cap, floor) = ctrl_window(period, parameter, 0);
+                let (cap, floor) = ctrl_window(CTRL_MAX_UV, period, parameter, 0);
                 assert!(pwm_microvolts(cap, period) <= CTRL_MAX_UV);
                 assert!(vid_microvolts(floor) <= CTRL_MAX_UV);
             }
         }
         // The parameters only tighten.
-        assert_eq!(ctrl_window(160, 87, 57), (87, 57));
-        assert_eq!(ctrl_window(160, 120, 40), (88, 56));
+        assert_eq!(ctrl_window(CTRL_MAX_UV, 160, 87, 57), (87, 57));
+        assert_eq!(ctrl_window(CTRL_MAX_UV, 160, 120, 40), (88, 56));
         // The mode's outer limit is 850 mV on both cards, none on any other.
-        assert_eq!(ctrl_outer_uv(outer_limit_uv(0, 0x0a, 0, 0)), Some(850_000));
-        assert_eq!(ctrl_outer_uv(outer_limit_uv(0, 0x09, 0, 0)), Some(850_000));
-        assert_eq!(ctrl_outer_uv(outer_limit_uv(0, 0x0b, 0, 0)), None);
+        assert_eq!(
+            ctrl_outer_uv(plan(0, 0x0a, 0, 0, PlanTop::Stock).as_ref()),
+            Some(850_000)
+        );
+        assert_eq!(
+            ctrl_outer_uv(plan(0, 0x09, 0, 0, PlanTop::Stock).as_ref()),
+            Some(850_000)
+        );
+        assert_eq!(
+            ctrl_outer_uv(plan(0, 0x0b, 0, 0, PlanTop::Stock).as_ref()),
+            None
+        );
         // The plans and their targets stay as tested (0a stage 2 at 800 mV), inside the window.
         for (bus, stage2_uv) in [(0x0a, [800_000, 800_000]), (0x09, [843_750, 843_750])] {
             let plan = plan(0, bus, 0, 0, PlanTop::Stock).unwrap();

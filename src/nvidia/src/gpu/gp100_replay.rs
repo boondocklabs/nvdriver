@@ -948,6 +948,51 @@ pub struct Member<'a> {
     pub head: &'a [u8],
 }
 
+/// The pinned CLK VIN SET has six GPCs, SRAM and shared, in that order.
+/// Fuse addresses instead put shared before SRAM. Validate every row
+/// before staging any part of the SET for the firmware.
+pub struct Vin([(u32, u32); 8]);
+
+impl Vin {
+    pub const OFFSET: u32 = 0x7_9500;
+    pub fn decode(member: &Member<'_>, words: [u32; 9]) -> Option<Self> {
+        if member.offset != Self::OFFSET
+            || member.size != 0x830
+            || member.word(4) != 8
+            || member.word(8) != 0xff
+            || words[0] & 3 != 2
+            || words[1] == 0
+            || words.into_iter().any(super::gp100_idle::not_a_value)
+        {
+            return None;
+        }
+        let mut pairs = [(0, 0); 8];
+        for (i, id) in [3, 4, 5, 6, 7, 8, 10, 0].into_iter().enumerate() {
+            let sram = id == 10;
+            if member.word(0x34 + 64 * i) & 0xffff != id | (u32::from(sram) << 8) {
+                return None;
+            }
+            let delta = match id {
+                3 => 0,
+                0 => words[7],
+                10 => words[8],
+                _ => words[i + 1],
+            };
+            pairs[i] = super::gp107_clock_vin::pascal_calibration(words[1], delta, sram).ok()?;
+        }
+        Some(Self(pairs))
+    }
+    pub fn word(&self, at: usize) -> Option<u32> {
+        let offset = at.checked_sub(0x30)?;
+        let pair = self.0.get(offset / 64)?;
+        match offset % 64 {
+            24 => Some(pair.0),
+            28 => Some(pair.1),
+            _ => None,
+        }
+    }
+}
+
 impl Member<'_> {
     /// The little-endian word at byte `at` of the region.
     pub fn word(&self, at: usize) -> u32 {
@@ -1527,5 +1572,52 @@ mod tests {
         bad[IMAGE_HEADER_BYTES + 16] |= 1;
         assert_eq!(Image::parse(&bad), Err(ImageError::Used));
         assert_eq!(Image::parse(&good[..10]), Err(ImageError::Length));
+    }
+
+    #[test]
+    fn vin_uses_local_sensor_order_and_signed_deltas() {
+        let mut head = [0u8; 0x230];
+        head[4] = 8;
+        head[8] = 0xff;
+        for (i, id) in [3, 4, 5, 6, 7, 8, 10, 0].into_iter().enumerate() {
+            head[0x34 + i * 64] = id;
+        }
+        head[0x35 + 6 * 64] = 1;
+        let mut member = Member {
+            offset: Vin::OFFSET,
+            size: 0x830,
+            head: &head,
+        };
+        let words = [
+            2,
+            (1600 << 14) | 10240,
+            0,
+            0,
+            0,
+            0,
+            0x401c00,
+            0x1000,
+            0x401000,
+        ];
+        let vin = Vin::decode(&member, words).unwrap();
+        assert_eq!(vin.word(0x48), Some(10_000));
+        assert_eq!(vin.word(0x4c), Some(400_000));
+        assert_eq!(vin.word(0x48 + 5 * 64), Some(9000));
+        assert_eq!(vin.word(0x4c + 6 * 64), Some(399_500));
+        assert_eq!(vin.word(0x4c + 7 * 64), Some(400_250));
+        assert_eq!(
+            (0..0x830)
+                .step_by(4)
+                .filter(|&at| vin.word(at).is_some())
+                .count(),
+            16
+        );
+        for (index, value) in [(0, 1), (1, 0), (4, u32::MAX), (8, 0xbadf0000)] {
+            let mut bad = words;
+            bad[index] = value;
+            assert!(Vin::decode(&member, bad).is_none());
+        }
+        member.head = &[];
+        assert!(Vin::decode(&member, words).is_none());
     }
 }

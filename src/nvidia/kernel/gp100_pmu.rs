@@ -487,7 +487,7 @@ pub(crate) mod note {
     /// (kHz), the held clock (kHz), rail 0 and rail 1 as the firmware senses them (µV; 0: not
     /// read).
     pub const SAMPLE_LOW: u32 = 0x4c47_03ce;
-    /// Controllers-on test mode (`gp100_pmu_ctrl`), right after `HOLD` when asked for, 6
+    /// Controller startup (`gp100_pmu_ctrl`) before the climb or at the legacy hold, 6
     /// values: the parameter, 0 when the controllers were switched on (otherwise a
     /// `gp100_ladder::CtrlRefused` code, and nothing is sent), the status of stock's #134 (a2
     /// x4) and #136 (a2 x0) (u32::MAX: not sent), the guard window's PWM duty cap and GPIO-VID
@@ -1081,11 +1081,7 @@ impl RegisterIo for ReadOnly<'_> {
 type Readings = [u32; gp100_guard::MAX_WATCHED];
 
 fn read_rails(guard: &mut LockedGpuRegisters, window: &Window) -> Result<Readings, i32> {
-    let mut now = [0; gp100_guard::MAX_WATCHED];
-    for (value, watched) in now.iter_mut().zip(window.watched()) {
-        *value = guard.read(watched.register)?;
-    }
-    Ok(now)
+    window.sample(|register| guard.read(register))
 }
 
 /// Both regulators as the host reads them, µV: rail 0 from the seven GPIO VID lines (0: not
@@ -1311,10 +1307,10 @@ impl RtosStorage {
         let ctrl_parameter = unsafe { nv_rs_gp100_pmu_ctrl() };
         let ctrl = Ctrl::from_parameter(ctrl_parameter);
         let card_outer = plan.map(|plan| plan.outer_uv);
-        // Controllers-on mode: the guard's outer limit is NVIDIA's maximum under load (850 mV);
+        // Controllers-on mode: the guard's outer limit is NVIDIA's maximum under load;
         // the plan keeps the card's own (`Plan::outer_uv`), so its targets are unchanged.
         let outer = match (ctrl, plan) {
-            (Some(Ctrl::On), Some(_)) => ladder::ctrl_outer_uv(card_outer),
+            (Some(Ctrl::On), Some(_)) => ladder::ctrl_outer_uv(plan.as_ref()),
             _ => card_outer,
         };
         let outer_uv = outer.unwrap_or(0);
@@ -1475,7 +1471,7 @@ impl Rtos {
             (self.cap, floor) = if self.ctrl == Some(Ctrl::On) {
                 // Controllers-on mode: NVIDIA's maximum under load on both regulators.
                 let (pwm, vid) = (self.pwm_cap_parameter, self.vid_floor_parameter);
-                ladder::ctrl_window(period, pwm, vid)
+                ladder::ctrl_window(self.outer_uv, period, pwm, vid)
             } else {
                 ladder::plan_window(
                     &plan,
@@ -2732,9 +2728,9 @@ impl Rtos {
                 Err(error) => return refuse(4, stock << 8 | error.code()),
             };
             if let Some(member) = member {
-                self.write_member(aperture, &member)?;
+                let staged_crc = self.write_member(aperture, &member)?;
                 note(pci, note::REPLAY_MEMBER_CRC, member.offset);
-                note(pci, note::REPLAY_MEMBER_CRC, member.crc32());
+                note(pci, note::REPLAY_MEMBER_CRC, staged_crc);
             }
             let built = match gp100_replay::build_request(request, image, mask, buffer) {
                 Ok(built) => built,
@@ -3225,7 +3221,7 @@ impl Rtos {
     }
 
     /// Both rails as the firmware reports them and as the host reads the regulators. True when
-    /// all four equal `want`.
+    /// they match the target, allowing bounded feedback steps while controllers run.
     #[inline(never)]
     fn point_rails(
         &mut self,
@@ -3264,7 +3260,16 @@ impl Rtos {
         note(pci, note::POINT_RAILS, want[0]);
         note(pci, note::POINT_RAILS, want[1]);
         self.check(aperture.guard, 15)?;
-        Ok(firmware == want && host == want)
+        if self.ctrl_on {
+            Ok(ladder::feedback_rails(
+                want,
+                self.ladder_cap_uv,
+                firmware,
+                host,
+            ))
+        } else {
+            Ok(firmware == want && host == want)
+        }
     }
 
     /// One point that passed its hard limits, in the `order` `gp100_operating_point::order`
@@ -3472,7 +3477,9 @@ impl Rtos {
             self.plan_rung = self.rung;
             note(pci, note::HOLD, self.rung);
             note(pci, note::HOLD, self.hold_limit_s);
-            self.ctrl_start(aperture, transport, buffer)?;
+            if !self.ctrl_on {
+                self.ctrl_start(aperture, transport, buffer, self.rung as usize)?;
+            }
             return Ok(true);
         }
         if let Some(rung) = from {
@@ -3482,6 +3489,7 @@ impl Rtos {
                 HoldEnd::Failure
             };
             let started = LinuxClock.monotonic_ns();
+            self.ctrl_stop(aperture, transport, buffer)?;
             let walked = self.descend(aperture, transport, buffer, rungs, rung, at);
             // Stock unloads PMGR after its last point (`gp100_pmgr`); a trip in it is seen
             // by the next check.
@@ -3745,7 +3753,30 @@ impl Rtos {
             } else {
                 &target
             };
+            // Stock #128 pauses frequency correction before *each* SET
+            // sequence, including the second pass through the boost pair.
+            // The initial pause was already sent before the climb.
+            if self.ctrl_on {
+                self.feedback_load(
+                    aperture,
+                    transport,
+                    buffer,
+                    point::ControllerLoad::HoldOn,
+                    summary,
+                )?;
+            }
             for index in 0..5 {
+                if index == 4 && self.ctrl_on {
+                    // Resume after VIN LOAD and before PERF CLK LOAD.
+                    self.feedback_load(
+                        aperture,
+                        transport,
+                        buffer,
+                        point::ControllerLoad::ResumeHold,
+                        summary,
+                    )?;
+                }
+
                 let bytes = match index {
                     0 => point::volt_request(target, point::VOLT_SANITY, buffer),
                     1 if up => point::clock_request(target, point::Direction::Up, buffer),
@@ -3806,6 +3837,10 @@ impl Rtos {
         self.pending.target = target;
         self.pending.rung = to;
         self.pending.watch = move_watch::Watch::new(target.clocks[0], now_ms());
+        // Start the loop once at the first point, before raising clocks.
+        if from.is_none() && self.ctrl == Some(Ctrl::On) && plan.high.is_some() {
+            self.ctrl_start(aperture, transport, buffer, to)?;
+        }
         // The SETs and LOADs are complete. Runtime moves now use the same
         // asynchronous stability and rail checks as the other limit moves.
         self.begin_watch(aperture, transport, buffer, summary)
@@ -3926,10 +3961,11 @@ impl Rtos {
             self.hold_gpc_khz = khz;
         }
         Ok(match floor {
-            Some(floor) => self
-                .pending
-                .watch
-                .observe_clock(now_ms(), khz, floor, self.holding),
+            Some(floor) => {
+                self.pending
+                    .watch
+                    .observe_mode(now_ms(), khz, floor, self.holding, self.ctrl_on)
+            }
             None => self.pending.watch.feed(now_ms(), khz),
         })
     }
@@ -4555,7 +4591,7 @@ impl Rtos {
     /// each (`watch_step`), and ends there (its voltage request when the clocks went first,
     /// the rails, the way back); no other limit move starts meanwhile.
     ///
-    /// Nothing moves while the controllers are on (`gp100_pmu_ctrl`), without a ready
+    /// Stop feedback before moving. Nothing moves without a ready
     /// transport, or with a stopped one (`LIMIT_SKIPPED`, once per reason and rung).
     #[inline(never)]
     fn follow_limit(&mut self, aperture: &mut Aperture<'_>) {
@@ -4605,9 +4641,7 @@ impl Rtos {
         {
             return;
         }
-        let skip = if self.ctrl_on {
-            Some(1)
-        } else if self.transport.is_null() {
+        let skip = if self.transport.is_null() {
             Some(2)
         } else {
             let transport = unsafe { &*self.transport };
@@ -4866,19 +4900,43 @@ impl Rtos {
         }
     }
 
-    /// Controllers-on mode, right after the hold starts (`HOLD`): when `gp100_ladder::
-    /// ctrl_allowed`, stock's #134 (a2 x4) then #136 (a2 x0), in stock's order. Either one not
-    /// answering 0 switches them off again at once (`ctrl_stop`). Nothing else is sent; the
-    /// firmware then steps the regulators by itself, one 6.25 mV step per 100 ms period while
-    /// the slowest GPC is below its clock, within its own limits and the guard's window.
+    /// Pause/resume an already started loop. A rejected command must
+    /// abort this transition before a further SET or LOAD.
+    #[inline(never)]
+    fn feedback_load(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        transport: &mut pmu_fbq::Transport,
+        buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        load: point::ControllerLoad,
+        summary: &mut Summary,
+    ) -> Result<(), i32> {
+        let bytes = point::controller_load(load, buffer).ok_or(-22)?;
+        if self.point_send(
+            aperture,
+            transport,
+            &mut buffer[..bytes],
+            load.fields().2,
+            true,
+            summary,
+        )? != 0
+        {
+            return Err(self.fail(16, -5));
+        }
+        Ok(())
+    }
+
+    /// Start the frequency controller once. It adjusts both regulators
+    /// autonomously during each subsequent operating point.
     #[inline(never)]
     fn ctrl_start(
         &mut self,
         aperture: &mut Aperture<'_>,
         transport: &mut pmu_fbq::Transport,
         buffer: &mut [u8; gp100_replay::MAX_REQUEST],
+        rung: usize,
     ) -> Result<(), i32> {
-        let allowed = ladder::ctrl_allowed(self.ctrl, self.plan.as_ref(), self.rung as usize);
+        let allowed = ladder::ctrl_allowed(self.ctrl, self.plan.as_ref(), rung);
         let allowed = match allowed {
             Ok(true) if !transport.is_ready() || transport.has_failed() => {
                 Err(CtrlRefused::Transport)
@@ -4931,7 +4989,7 @@ impl Rtos {
     /// Controllers off before the way down (or after a failed start): stock's #128 (a0 x4, the
     /// request stock sends before every change) then #166 (a0 x0, stock's last), then up to
     /// `CTRL_SETTLE_MS` for both regulators to read the held targets (`CTRL_OFF`). The caller
-    /// goes on in every case: not back is noted and the way down sets rung 0's targets.
+    /// must not issue another SET unless both commands succeed and the rails settle.
     #[inline(never)]
     fn ctrl_stop(
         &mut self,
@@ -4942,7 +5000,6 @@ impl Rtos {
         if !self.ctrl_on {
             return Ok(());
         }
-        self.ctrl_on = false;
         let mut status = [u32::MAX; 2];
         let mut summary = Summary::default();
         let loads = [point::ControllerLoad::HoldOn, point::ControllerLoad::Stop];
@@ -4956,9 +5013,8 @@ impl Rtos {
             status[slot] =
                 self.point_send(aperture, transport, request, stock, true, &mut summary)?;
         }
-        let want = self.held_point().map_or([0; point::RAILS], |held| {
-            held.rails.map(|rail| rail.target_uv)
-        });
+        // The captured return uses different rails from the initial point.
+        let want = self.pending.target.rails.map(|rail| rail.target_uv);
         let started = LinuxClock.monotonic_ns();
         let mut now = [0u32; point::RAILS];
         let settled = loop {
@@ -4978,6 +5034,10 @@ impl Rtos {
         for value in head.into_iter().chain(now).chain(want) {
             note(self.pci, note::CTRL_OFF, value);
         }
+        if status != [0, 0] || !settled {
+            return Err(self.fail(16, -5));
+        }
+        self.ctrl_on = false;
         Ok(())
     }
 
@@ -5343,12 +5403,30 @@ impl Rtos {
         &mut self,
         aperture: &mut Aperture<'_>,
         member: &gp100_replay::Member<'_>,
-    ) -> Result<(), i32> {
+    ) -> Result<u32, i32> {
+        let vin = if self.capture_profile && member.offset == gp100_replay::Vin::OFFSET {
+            let mut words = [0u32; 9];
+            for (i, word) in words.iter_mut().enumerate() {
+                *word = aperture
+                    .guard
+                    .read(0x2164c + i as u32 * 4)
+                    .map_err(|e| self.fail(15, e))?;
+            }
+            Some(gp100_replay::Vin::decode(member, words).ok_or_else(|| self.fail(15, -22))?)
+        } else {
+            None
+        };
+        let mut crc = gp100_replay::Crc32::new();
         let base = self.surface + u64::from(member.offset);
         let mut at = 0usize;
         while at < member.size as usize {
+            let value = vin
+                .as_ref()
+                .and_then(|v| v.word(at))
+                .unwrap_or_else(|| member.word(at));
+            crc.update(&value.to_le_bytes());
             aperture
-                .write(base + at as u64, member.word(at))
+                .write(base + at as u64, value)
                 .map_err(|e| self.fail(15, e))?;
             at += 4;
             if (at / 4) % 1024 == 0 {
@@ -5358,7 +5436,8 @@ impl Rtos {
                 }
             }
         }
-        self.check(aperture.guard, 15)
+        self.check(aperture.guard, 15)?;
+        Ok(crc.finish())
     }
 
     /// After a copy-out: CRC32 of the region the firmware filled, and its non-zero words.

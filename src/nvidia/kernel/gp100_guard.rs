@@ -166,15 +166,16 @@ unsafe impl nano_timer::Callback for Shared {
         record.max_gap_ns = record.max_gap_ns.max(now.wrapping_sub(record.last_ns));
         record.last_ns = now;
         let test = data.test_at_ns != 0 && now >= data.test_at_ns;
-        let window = if test { &data.test_window } else { &data.window };
+        let window = if test {
+            &data.test_window
+        } else {
+            &data.window
+        };
         let watched = window.watched();
-        let mut values = [0u32; MAX_WATCHED];
-        for (value, entry) in values.iter_mut().zip(watched) {
-            match read(pci, entry.register) {
-                Ok(word) => *value = word,
-                Err(error) => return lost(data, record, error),
-            }
-        }
+        let values = match window.sample(|register| read(pci, register)) {
+            Ok(values) => values,
+            Err(error) => return lost(data, record, error),
+        };
         if let Some(breach) = window.check(&values[..watched.len()]) {
             return trip(data, record, breach, test, &values, now);
         }
@@ -308,7 +309,9 @@ impl Guard {
             let test = &mut *(&raw mut (*d).test_window);
             let armed = match test_rail {
                 _ if test_ms == 0 => false,
-                0 => window_test_cap(window).map(|cap| test.set_pwm_cap(cap)).is_some(),
+                0 => window_test_cap(window)
+                    .map(|cap| test.set_pwm_cap(cap))
+                    .is_some(),
                 1 => gp100_guard::test_floor(window.vid_code())
                     .map(|floor| test.set_vid_floor(floor))
                     .is_some(),
@@ -329,7 +332,9 @@ impl Guard {
             }
         };
         let handle = timer.raw().map_or(core::ptr::null_mut(), NonNull::as_ptr);
-        unsafe { data.as_ref() }.timer.store(handle, Ordering::Release);
+        unsafe { data.as_ref() }
+            .timer
+            .store(handle, Ordering::Release);
         if let Err(error) = timer.start_relative(PERIOD_NS) {
             return match timer.close() {
                 Ok(()) => {
@@ -343,7 +348,9 @@ impl Guard {
             };
         }
         let test_at = unsafe { data.as_ref() }.test_at_ns;
-        note_start(pci, test_ms, test_rail, test_at != 0, unsafe { data.as_ref() });
+        note_start(pci, test_ms, test_rail, test_at != 0, unsafe {
+            data.as_ref()
+        });
         Ok(Self { timer, data })
     }
 
@@ -424,7 +431,10 @@ fn note_end(data: &Data) {
             emit(note::GUARD_TRIP, word);
         }
         let restored = &record.restored;
-        emit(note::GUARD_RESTORE, u32::from(record.pmc_after & PMC_ENABLE_PMU == 0));
+        emit(
+            note::GUARD_RESTORE,
+            u32::from(record.pmc_after & PMC_ENABLE_PMU == 0),
+        );
         emit(note::GUARD_RESTORE, u32::from(restored.vid_first));
         emit(note::GUARD_RESTORE, restored.failed);
         emit(note::GUARD_RESTORE, restored.verify);

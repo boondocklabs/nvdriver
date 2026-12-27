@@ -725,3 +725,25 @@ fn live_clock_ranges_remain_disjoint_and_require_dwell() {
         }
     }
 }
+
+#[test]
+fn feedback_middle_bin_requires_its_own_dwell() {
+    let floor = CAPTURED_HIGH_MIN_GPC2_KHZ;
+    let mut watch = Watch::new(BASE_GPC2_KHZ, 0);
+    let mut ordinary = Watch::new(BASE_GPC2_KHZ, 0);
+    for now in (0..=2400).step_by(100) {
+        let khz = if now < 1200 {
+            2_229_000
+        } else if now < 1800 {
+            2_383_730
+        } else {
+            2_399_203
+        };
+        assert_eq!(watch.observe_mode(now, khz, floor, true, true), Step::Wait);
+        assert_eq!(ordinary.observe_clock(now, khz, floor, true), Step::Wait);
+    }
+    assert_eq!(
+        watch.observe_mode(2500, 2_401_843, floor, true, true),
+        Step::Arrived
+    );
+}

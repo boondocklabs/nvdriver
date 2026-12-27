@@ -26,31 +26,37 @@ impl Fuses {
             10 => self.sram,
             _ => return Err(NvStatus::NOT_SUPPORTED),
         };
-        if self.gpc0 == u32::MAX || delta == u32::MAX {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        let slope = (self.gpc0 & 0x3fff) * 1000 / 1024;
-        let intercept = ((self.gpc0 >> 14) & 0x3fff) * 250;
-        let slope_delta = (delta & 0x7ff) * 1000 / 1024;
-        let intercept_delta = if id == 10 {
-            ((delta >> 12) & 0x3ff) * 500
-        } else {
-            ((delta >> 12) & 0x3ff) * 250
-        };
-        let apply = |base: u32, amount: u32, negative: bool| {
-            (if negative {
-                base.checked_sub(amount)
-            } else {
-                base.checked_add(amount)
-            })
-            .filter(|value| *value != 0)
-            .ok_or(NvStatus::INVALID_ARGUMENT)
-        };
-        Ok((
-            apply(slope, slope_delta, delta & (1 << 11) != 0)?,
-            apply(intercept, intercept_delta, delta & (1 << 22) != 0)?,
-        ))
+        pascal_calibration(self.gpc0, delta, id == 10)
     }
+}
+
+/// Decode one Pascal VIN against the absolute GPC0 calibration. SRAM
+/// intercept deltas use twice the logic rail's 250 microvolt unit.
+pub fn pascal_calibration(gpc0: u32, delta: u32, sram: bool) -> Result<(u32, u32), NvStatus> {
+    if gpc0 == u32::MAX || delta == u32::MAX {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let slope = (gpc0 & 0x3fff) * 1000 / 1024;
+    let intercept = ((gpc0 >> 14) & 0x3fff) * 250;
+    let slope_delta = (delta & 0x7ff) * 1000 / 1024;
+    let intercept_delta = if sram {
+        ((delta >> 12) & 0x3ff) * 500
+    } else {
+        ((delta >> 12) & 0x3ff) * 250
+    };
+    let apply = |base: u32, amount: u32, negative: bool| {
+        (if negative {
+            base.checked_sub(amount)
+        } else {
+            base.checked_add(amount)
+        })
+        .filter(|value| *value != 0)
+        .ok_or(NvStatus::INVALID_ARGUMENT)
+    };
+    Ok((
+        apply(slope, slope_delta, delta & (1 << 11) != 0)?,
+        apply(intercept, intercept_delta, delta & (1 << 22) != 0)?,
+    ))
 }
 
 fn write_u32(row: &mut [u8], offset: usize, value: u32) {
