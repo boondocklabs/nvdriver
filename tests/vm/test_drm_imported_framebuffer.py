@@ -17,6 +17,22 @@ class ImportedFramebufferTests(unittest.TestCase):
         src = (drm / "drm_framebuffer_native.rs").read_text()
         atomic = (drm / "drm_atomic_native.rs").read_text()
         self.assertRegex(atomic, r"if gem::framebuffer::unscannable\(.*?\) \{\s*return -\(b::EINVAL")
+        self.assertIn("gem::framebuffer::cursor_valid", function(atomic, "plane_check"))
+        run_rust(function(src, "cursor_fits") + """
+fn main() {
+    for size in [32,64,128,256] {
+        let required = if size == 32 {8192} else {(size * size * 4) as usize};
+        assert!(cursor_fits(true,size,size,required,size,size));
+        assert!(!cursor_fits(true,size,size,required-1,size,size));
+        assert!(!cursor_fits(true,size,size-1,required,size,size));
+        assert!(!cursor_fits(true,size,size,required,size-1,size));
+        assert!(!cursor_fits(true,size,size,required,size,size-1));
+    }
+    assert!(!cursor_fits(true,48,48,65536,48,48));
+    assert!(!cursor_fits(false,300,301,65536,257,256));
+    assert!(cursor_fits(false,300,301,65536,48,47));
+}
+""")
         run_rust("""
 const DMABUF: u32 = 1;
 const EINVAL: i32 = -22;

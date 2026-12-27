@@ -54,6 +54,7 @@ impl Io for KernelIo<'_> {
     }
 
     fn note(&mut self, code: u32, value: u32) {
+        // SAFETY: `self.pci` is the live `nv_rs_pci` token owned by `self.guard`.
         unsafe { nv_rs_bringup_note(self.pci, code, value) };
     }
 }
@@ -80,6 +81,7 @@ pub(crate) fn post_if_cold(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
     let mut latch = match guard.probe_inputs() {
         Ok((identity, _)) => DeviceLatch::new(identity.domain_bus_device()),
         Err(error) => {
+            // SAFETY: `pci` is the live `nv_rs_pci` token of `guard`.
             unsafe {
                 nv_rs_bringup_note(pci, cold::note::CLASS, cold::Class::Refused as u32);
                 nv_rs_bringup_note(pci, cold::note::REASON, error as u32);

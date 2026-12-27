@@ -20,35 +20,7 @@ pub(crate) fn copy(
         return Err(EINVAL);
     }
     buffer.sync(false);
-    let (mut done, mut index) = (0u64, 0usize);
-    while done < buffer.bytes {
-        let (dma, chunk) = buffer.chunk(index).ok_or(EINVAL)?;
-        let chunk = chunk.min(buffer.bytes - done);
-        if chunk == 0 {
-            return Err(EINVAL);
-        }
-        drain_for(g, 1)?;
-        let seq = g.scrub.last_submit.wrapping_add(1).max(1);
-        // SAFETY: `&mut Ga10xGpu` under the RM API lock serializes `SCRUB_PB_WORDS`.
-        let words = unsafe { &mut *core::ptr::addr_of_mut!(SCRUB_PB_WORDS) };
-        let push = ce::encode_vram_sysmem_copy_push(
-            vram + done,
-            dma,
-            save,
-            chunk,
-            SCRUB_SEM_VA,
-            seq,
-            words,
-        );
-        let (dwords, covered) = push.ok_or(EINVAL)?;
-        if covered != chunk {
-            return Err(EINVAL);
-        }
-        submit_push(g, dwords, seq)?;
-        done += chunk;
-        index += 1;
-    }
-    wait_seq(g, g.scrub.last_submit, SCRUB_TIMEOUT_US)?;
+    copy_sleep_chunks(g, vram, buffer.bytes, |index| buffer.chunk(index), save)?;
     buffer.sync(true);
     Ok(())
 }

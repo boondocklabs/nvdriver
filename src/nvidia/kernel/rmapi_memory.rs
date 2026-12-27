@@ -2104,6 +2104,13 @@ pub(crate) unsafe fn slot_live(minor: u32, generation: u32) -> bool {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_slot_set_numa(minor: u32, status: i32) -> bool {
+    // SAFETY: standalone callers hold the node lock.
+    unsafe { slot_set_numa(minor, status) }
+}
+
+/// # Safety
+/// The caller holds the node lock across the generation check and this update.
+pub(crate) unsafe fn slot_set_numa(minor: u32, status: i32) -> bool {
     let ledger = unsafe { &mut *ptr::addr_of_mut!(GPU_SLOTS) };
     ledger.set_numa_status(minor as usize, status)
 }

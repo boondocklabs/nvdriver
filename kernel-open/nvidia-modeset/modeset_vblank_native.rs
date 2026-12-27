@@ -17,6 +17,16 @@ use kernel::{
     types::Opaque,
 };
 
+#[path = "../../src/nvidia/src/nvkms/vblank.rs"]
+pub(crate) mod policy;
+#[cfg(nv_rs_modeset_unified)]
+#[path = "modeset_vblank_sem.rs"]
+pub(crate) mod semaphore;
+
+unsafe extern "Rust" {
+    safe fn nv_rs_modeset_rearm_vblank_intr(gpu: u32, head: u32) -> i32;
+}
+
 const EINVAL: i32 = -(bindings::EINVAL as i32);
 const EOPNOTSUPP: i32 = -(bindings::EOPNOTSUPP as i32);
 const ENOMEM: i32 = -(bindings::ENOMEM as i32);
@@ -68,19 +78,60 @@ fn frame_ticks(clock_khz: u32, htotal: u32, vtotal: u32, flags: u32, frequency: 
     Some(((ticks + hz / 2) / hz).max(1))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tick {
+    Early,
+    Waiters,
+    Frame,
+}
+
 struct VirtualClock {
     deadline: u64,
+    next_frame: u64,
     period: u64,
 }
 
 impl VirtualClock {
-    fn tick(&mut self, now: u64, repeat: bool) -> bool {
-        if self.deadline == 0 || now < self.deadline {
-            return false;
+    fn set_period(&mut self, now: u64, period: u64, pending: bool) {
+        let period = period.max(1_000_000);
+        if period == self.period { return; }
+        self.period = period;
+        if self.deadline != 0 {
+            let next = now.saturating_add(period);
+            if pending && self.deadline < next {
+                // Keep a one-shot due under the previous mode without
+                // reporting an early physical frame to DRM.
+                self.next_frame = next;
+            } else {
+                self.next_frame = 0;
+                self.deadline = next;
+            }
         }
-        let late = (now - self.deadline) % self.period;
-        self.deadline = if repeat { now + (self.period - late) } else { 0 };
-        true
+    }
+
+    fn cancel_waiters(&mut self, periodic: bool) {
+        if !periodic {
+            self.deadline = 0;
+        } else if self.next_frame != 0 {
+            self.deadline = self.next_frame;
+        }
+        self.next_frame = 0;
+    }
+
+    fn tick(&mut self, now: u64, repeat: bool) -> Tick {
+        if self.deadline == 0 || now < self.deadline {
+            return Tick::Early;
+        }
+        let frame = if self.next_frame == 0 { self.deadline } else { self.next_frame };
+        self.next_frame = 0;
+        self.deadline = if !repeat {
+            0
+        } else if now < frame {
+            frame
+        } else {
+            now.saturating_add(self.period - (now - frame) % self.period)
+        };
+        if now < frame { Tick::Waiters } else { Tick::Frame }
     }
 }
 
@@ -94,6 +145,11 @@ struct Head {
     delivery_lock: Opaque<bindings::mutex>,
     waiters: UnsafeCell<*mut Waiter>,
     pending: AtomicBool,
+    active: AtomicBool,
+    physical: AtomicBool,
+    #[cfg(nv_rs_modeset_unified)]
+    controls: *const semaphore::Controls,
+    virtual_sequence: AtomicU64,
     irq_sequence: AtomicU64,
     work: Opaque<bindings::delayed_work>,
     gpu: u32,
@@ -113,7 +169,7 @@ impl Head {
         unsafe {
             ptr::addr_of_mut!((*raw).gpu).write(gpu);
             if gpu == 0 {
-                (*raw).clock.get().write(VirtualClock { deadline: 0, period: 16_000_000 });
+                (*raw).clock.get().write(VirtualClock { deadline: 0, next_frame: 0, period: 16_000_000 });
                 bindings::__spin_lock_init(
                     (*raw).timer_lock.get(), c"nv_rs_virtual_clock".as_ptr().cast(),
                     static_lock_class!().as_ptr(),
@@ -156,6 +212,29 @@ impl Head {
         }
     }
 
+    fn rearm(&self) -> bool {
+        if self.irq_slot.load(Ordering::Acquire) >= 0 {
+            let armed = nv_rs_modeset_rearm_vblank_intr(self.gpu, self.index) == 0;
+            self.irq_armed.store(armed, Ordering::Release);
+            return armed;
+        }
+        false
+    }
+
+    fn semaphore_active(&self) -> bool {
+        #[cfg(nv_rs_modeset_unified)]
+        {
+            // SAFETY: The embedding Vblank joins this head's work and IRQs before destruction.
+            self.active.load(Ordering::Acquire) && unsafe { &*self.controls }.active()
+        }
+        #[cfg(not(nv_rs_modeset_unified))]
+        { false }
+    }
+
+    fn periodic(&self) -> bool {
+        self.enabled.load(Ordering::Acquire) || self.semaphore_active()
+    }
+
     fn queue(&self, delay: usize) {
         let queue = unsafe { nv_rs_modeset_workqueue() };
         if !queue.is_null() {
@@ -187,6 +266,11 @@ impl Head {
             }
             self.pending
                 .store(!(*self.waiters.get()).is_null(), Ordering::SeqCst);
+            if self.gpu == 0 && matches!(selection, Waiters::Owner(_))
+                && !self.pending.load(Ordering::SeqCst)
+            {
+                self.update_clock(|clock, _| clock.cancel_waiters(self.periodic()));
+            }
             // Pair with the IRQ path so a new IRQ after this pass's sequence
             // snapshot causes another delivery pass.
             if matches!(selection, Waiters::Ready)
@@ -201,7 +285,7 @@ impl Head {
     }
 
     // Virtual heads alone own a timer. DRM can disable vblank from softirq.
-    fn update_clock(&self, update: impl FnOnce(&mut VirtualClock, u64) -> bool) -> bool {
+    fn update_clock<T>(&self, update: impl FnOnce(&mut VirtualClock, u64) -> T) -> T {
         let _guard = super::modeset_semsurf_native::Guard::acquire(self.timer_lock.get());
         let clock = unsafe { &mut *self.clock.get() };
         let previous = clock.deadline;
@@ -214,7 +298,7 @@ impl Head {
 
     fn start_virtual(&self) {
         self.update_clock(|clock, now| {
-            if clock.deadline == 0 && (self.enabled.load(Ordering::Acquire) || self.pending.load(Ordering::SeqCst)) {
+            if clock.deadline == 0 && (self.periodic() || self.pending.load(Ordering::SeqCst)) {
                 clock.deadline = now + clock.period;
             }
             true
@@ -243,6 +327,8 @@ impl Head {
 pub(crate) struct Vblank {
     #[cfg(nv_rs_modeset_unified)]
     display: *const crate::modeset_hw_commit_native::Display,
+    #[cfg(nv_rs_modeset_unified)]
+    pub(crate) controls: semaphore::Controls,
     hotplug_irq: AtomicI32,
     hotplug_mask: AtomicU32,
     hotplug_work: Opaque<bindings::work_struct>,
@@ -292,18 +378,36 @@ unsafe extern "C" fn vblank_work(work: *mut bindings::work_struct) {
     };
     let head = unsafe { &*raw };
     unsafe { bindings::mutex_lock(head.delivery_lock.get()) };
-    if head.gpu == 0 && !head.update_clock(|clock, now| clock.tick(now, head.enabled.load(Ordering::Acquire))) {
+    let tick = if head.gpu == 0 {
+        head.update_clock(|clock, now| clock.tick(now, head.periodic()))
+    } else {
+        Tick::Frame
+    };
+    if tick == Tick::Early {
+        // SAFETY: The worker holds the head's delivery lock.
         unsafe { bindings::mutex_unlock(head.delivery_lock.get()) };
         return;
     }
-    retire_waiters(head.take_waiters(Waiters::Ready), true);
-    unsafe { bindings::mutex_unlock(head.delivery_lock.get()) };
-    if head.enabled.load(Ordering::Acquire) {
-        head.sequence.fetch_add(1, Ordering::Relaxed);
-        unsafe { nv_rs_modeset_notify_vblank(head.gpu, head.index) };
-        if head.gpu != 0 && head.enabled.load(Ordering::Acquire) {
-            head.queue_next();
+    let waiters = head.take_waiters(Waiters::Ready);
+    if tick == Tick::Frame {
+        head.virtual_sequence.fetch_add(1, Ordering::Release);
+        #[cfg(nv_rs_modeset_unified)]
+        if head.semaphore_active() {
+            // SAFETY: Vblank joins this work before freeing the registry.
+            unsafe { &*head.controls }.process(head, false);
         }
+    }
+    // Stock publishes semaphore releases before unicast notifications.
+    retire_waiters(waiters, true);
+    // SAFETY: The worker holds the head's delivery lock.
+    unsafe { bindings::mutex_unlock(head.delivery_lock.get()) };
+    if tick == Tick::Frame && head.enabled.load(Ordering::Acquire) {
+        head.sequence.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: Destruction joins this worker before callbacks are released.
+        unsafe { nv_rs_modeset_notify_vblank(head.gpu, head.index) };
+    }
+    if head.gpu != 0 && head.periodic() {
+        head.queue_next();
     }
 }
 
@@ -316,7 +420,7 @@ unsafe extern "C" fn vblank_irq(data: c_ulong, index: u32) {
     }
     head.hardware_seen.store(true, Ordering::Relaxed);
     head.irq_sequence.fetch_add(1, Ordering::SeqCst);
-    if !head.enabled.load(Ordering::Acquire) && !head.pending.load(Ordering::SeqCst) {
+    if !head.periodic() && !head.pending.load(Ordering::SeqCst) {
         return;
     }
     let queue = unsafe { nv_rs_modeset_workqueue() };
@@ -363,9 +467,13 @@ extern "C" fn kms_vblank_alloc(gpu: u32) -> *mut Vblank {
             (*raw).hotplug_work.get(), Some(hotplug_worker), false,
             c"nv_rs_hotplug".as_ptr().cast(), static_lock_class!().as_ptr(),
         );
+        #[cfg(nv_rs_modeset_unified)]
+        (*raw).controls.init();
         let heads = (&raw mut (*raw).heads).cast::<Head>();
         for index in 0..HEADS {
             Head::init(heads.add(index), gpu, index as u32);
+            #[cfg(nv_rs_modeset_unified)]
+            { (*heads.add(index)).controls = &raw const (*raw).controls; }
         }
         KBox::into_raw(state.assume_init())
     }
@@ -411,6 +519,7 @@ unsafe extern "C" fn kms_vblank_destroy(raw: *mut Vblank) {
     };
     for head in &state.heads {
         head.enabled.store(false, Ordering::Release);
+        head.active.store(false, Ordering::Release);
         let slot = head.irq_slot.load(Ordering::Relaxed);
         if slot >= 0 {
             unsafe { nv_rs_modeset_unregister_irq_callback(slot as u32) };
@@ -424,7 +533,7 @@ unsafe extern "C" fn kms_vblank_destroy(raw: *mut Vblank) {
     unsafe { bindings::cancel_work_sync(state.hotplug_work.get()) };
     for head in &state.heads {
         if head.gpu == 0 {
-            head.update_clock(|clock, _| { clock.deadline = 0; true });
+            head.update_clock(|clock, _| clock.cancel_waiters(false));
             unsafe { bindings::hrtimer_cancel(head.timer.get()) };
         }
         unsafe { bindings::cancel_delayed_work_sync(head.work.get()) };
@@ -433,6 +542,8 @@ unsafe extern "C" fn kms_vblank_destroy(raw: *mut Vblank) {
         unsafe { bindings::mutex_destroy(head.waiters_lock.get()) };
     }
     // IRQ unregistration joins callbacks and cancel_delayed_work_sync joins the worker.
+    #[cfg(nv_rs_modeset_unified)]
+    state.controls.destroy();
     drop(unsafe { KBox::from_raw(raw) });
 }
 
@@ -449,7 +560,7 @@ unsafe extern "C" fn kms_vblank_arm_event(
     let Some(head) = (unsafe { &*raw }).head(index) else {
         return EINVAL;
     };
-    if hardware && !head.irq_armed.load(Ordering::Acquire) {
+    if hardware && !head.rearm() {
         return EOPNOTSUPP;
     }
     let Ok(mut waiter) = KBox::new(
@@ -468,6 +579,7 @@ unsafe extern "C" fn kms_vblank_arm_event(
         return rc;
     }
     unsafe {
+        bindings::mutex_lock(head.delivery_lock.get());
         bindings::mutex_lock(head.waiters_lock.get());
         let irq = head.irq_sequence.load(Ordering::SeqCst);
         waiter.armed_irq = hardware.then_some(irq);
@@ -482,6 +594,7 @@ unsafe extern "C" fn kms_vblank_arm_event(
             head.queue(0);
         }
         bindings::mutex_unlock(head.waiters_lock.get());
+        bindings::mutex_unlock(head.delivery_lock.get());
     }
     0
 }
@@ -489,6 +602,8 @@ unsafe extern "C" fn kms_vblank_arm_event(
 #[no_mangle]
 unsafe extern "C" fn kms_vblank_cancel_owner(raw: *mut Vblank, owner: *const c_void) {
     let state = unsafe { &*raw };
+    #[cfg(nv_rs_modeset_unified)]
+    state.cancel_controls(owner);
     for head in &state.heads {
         unsafe { bindings::mutex_lock(head.delivery_lock.get()) };
         retire_waiters(head.take_waiters(Waiters::Owner(owner)), false);
@@ -501,6 +616,7 @@ unsafe extern "C" fn kms_vblank_enable_native(raw: *mut Vblank, index: u32) -> i
     let Some(head) = (unsafe { &*raw }).head(index) else {
         return EINVAL;
     };
+    head.rearm();
     head.hardware_seen.store(false, Ordering::Relaxed);
     if !head.enabled.swap(true, Ordering::AcqRel) {
         head.queue_next();
@@ -515,8 +631,8 @@ unsafe extern "C" fn kms_vblank_disable_native(raw: *mut Vblank, index: u32) {
         if head.gpu == 0 {
             head.update_clock(|clock, _| {
                 // A timer already firing is harmless. The worker checks the deadline.
-                if !head.pending.load(Ordering::SeqCst) && !head.enabled.load(Ordering::Acquire) {
-                    clock.deadline = 0;
+                if !head.pending.load(Ordering::SeqCst) && !head.periodic() {
+                    clock.cancel_waiters(false);
                 }
                 true
             });
@@ -539,15 +655,12 @@ unsafe extern "C" fn kms_vblank_record_flip(
         return;
     };
     head.display.store(display, Ordering::Relaxed);
+    head.active.store(enable, Ordering::Release);
     if enable {
         if head.gpu == 0 {
             let period = frame_ticks(clock_khz, htotal, vtotal, flags, 1_000_000_000).unwrap_or(16_000_000);
             head.update_clock(|clock, now| {
-                if period != clock.period {
-                    clock.period = period;
-                    if clock.deadline != 0 { clock.deadline = now + period; }
-                }
-                true
+                clock.set_period(now, period, head.pending.load(Ordering::SeqCst));
             });
         } else {
             let delay = frame_ticks(clock_khz, htotal, vtotal, flags, bindings::HZ as u32)
@@ -556,5 +669,8 @@ unsafe extern "C" fn kms_vblank_record_flip(
             head.frame_jiffies.store(delay, Ordering::Relaxed);
         }
         head.flips.fetch_add(1, Ordering::Relaxed);
+        if head.semaphore_active() {
+            head.queue_next();
+        }
     }
 }

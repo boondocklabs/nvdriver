@@ -12,10 +12,17 @@ use sleep_buffer_native::{abandon_pci, after_gsp_stop, SleepBuffer};
 #[derive(Default)]
 struct State {
     attempts: Vec<u32>,
+    calls: usize,
+    fail_at: usize,
+    refuse_get: bool,
+    unmapped: Vec<u64>,
+    sync_log: Vec<(u64, usize, bool)>,
     max_alloc: u32,
     max_map: usize,
     allocs: usize,
     fail_after: Option<usize>,
+    removed: bool,
+    missing: bool,
     maps: usize,
     mapped: std::collections::HashMap<u64, (*mut u64, usize)>,
     pci: usize,
@@ -28,6 +35,15 @@ fn state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with_borrow_mut(f)
 }
 
+// Fail exactly one allocation, reservation or DMA map, including attempts
+// where the real allocator can retry with smaller compound pages.
+fn fail() -> bool {
+    state(|s| {
+        s.calls += 1;
+        s.fail_at == s.calls
+    })
+}
+
 mod kernel_vec {
     pub struct AutoKernelVec<T>(pub Vector<T>);
     pub struct Vector<T>(Vec<T>);
@@ -38,7 +54,7 @@ mod kernel_vec {
     }
     impl<T> Vector<T> {
         pub fn reserve(&mut self, count: usize) -> bool {
-            self.0.try_reserve(count).is_ok()
+            !super::fail() && self.0.try_reserve(count).is_ok()
         }
         pub fn push(&mut self, item: T) -> Option<usize> {
             assert!(self.0.len() < self.0.capacity());
@@ -61,6 +77,9 @@ mod alloc {
     pub struct KBox<T>(Box<T>);
     impl<T> KBox<T> {
         pub fn new(value: T, _: u32) -> Result<Self, ()> {
+            if super::fail() {
+                return Err(());
+            }
             Ok(Self(Box::new(value)))
         }
         pub fn into_raw(value: Self) -> *mut T {
@@ -87,9 +106,19 @@ mod alloc {
 mod pci_adapter_native {
     use super::*;
     pub unsafe fn nv_rs_pci_device(p: *mut c_void) -> *mut c_void {
-        p
+        if state(|s| s.missing) {
+            std::ptr::null_mut()
+        } else {
+            p
+        }
+    }
+    pub unsafe fn nv_rs_pci_is_removed(_: *mut c_void) -> bool {
+        state(|s| s.removed)
     }
     pub unsafe fn nv_rs_pci_get(_: *mut c_void) -> bool {
+        if state(|s| s.refuse_get) {
+            return false;
+        }
         state(|s| s.pci += 1);
         true
     }
@@ -148,14 +177,15 @@ mod bindings {
     pub unsafe fn __cond_resched() {}
     pub unsafe fn alloc_pages_noprof(flags: u32, order: u32) -> *mut page {
         assert_eq!(flags, 3 | if order == 0 { 16 } else { 12 });
-        state(|s| {
+        let unavailable = state(|s| {
             s.attempts.push(order);
-            if order > s.max_alloc || s.fail_after == Some(s.allocs) {
-                return ptr::null_mut();
-            }
-            s.allocs += 1;
-            Box::into_raw(vec![0u64; (PAGE_SIZE << order) / 8].into_boxed_slice()).cast()
-        })
+            order > s.max_alloc || s.fail_after == Some(s.allocs)
+        });
+        if unavailable || fail() {
+            return ptr::null_mut();
+        }
+        state(|s| s.allocs += 1);
+        Box::into_raw(vec![0u64; (PAGE_SIZE << order) / 8].into_boxed_slice()).cast()
     }
     pub unsafe fn __free_pages(p: *mut page, order: u32) {
         state(|s| s.allocs -= 1);
@@ -171,6 +201,9 @@ mod bindings {
         _: dma_data_direction,
         _: u32,
     ) -> u64 {
+        if fail() {
+            return u64::MAX;
+        }
         state(|s| {
             if size > s.max_map {
                 return u64::MAX;
@@ -190,24 +223,31 @@ mod bindings {
     ) {
         state(|s| {
             assert_eq!(s.mapped.remove(&dma).unwrap().1, size);
+            s.unmapped.push(dma);
             s.maps -= 1;
         });
     }
     pub unsafe fn __dma_sync_single_for_device(
         _: *mut device,
-        _: u64,
-        _: usize,
+        dma: u64,
+        size: usize,
         _: dma_data_direction,
     ) {
-        state(|s| s.gpu_syncs += 1);
+        state(|s| {
+            s.gpu_syncs += 1;
+            s.sync_log.push((dma, size, false));
+        });
     }
     pub unsafe fn __dma_sync_single_for_cpu(
         _: *mut device,
-        _: u64,
-        _: usize,
+        dma: u64,
+        size: usize,
         _: dma_data_direction,
     ) {
-        state(|s| s.cpu_syncs += 1);
+        state(|s| {
+            s.cpu_syncs += 1;
+            s.sync_log.push((dma, size, true));
+        });
     }
 }
 
@@ -216,9 +256,19 @@ fn new(bytes: u64) -> Result<SleepBuffer, i32> {
     unsafe { SleepBuffer::new(ptr::dangling_mut::<u64>().cast(), bytes) }
 }
 fn counts(n: usize, p: usize) {
-    state(|s| assert_eq!((s.allocs, s.maps, s.pci), (n, n, p)));
+    state(|s| assert_eq!((s.allocs, s.maps, s.mapped.len(), s.pci), (n, n, n, p)));
 }
 fn main() {
+    state(|s| s.missing = true);
+    assert!(matches!(new(4096), Err(-19)));
+    counts(0, 0);
+    state(|s| {
+        s.missing = false;
+        s.removed = true;
+    });
+    assert!(matches!(new(4096), Err(-19)));
+    counts(0, 0);
+    state(|s| s.removed = false);
     assert!(matches!(new(0), Err(-22)));
     assert!(matches!(new(u64::MAX), Err(-22)));
     assert!(matches!(new(4096), Err(-12)));
@@ -466,7 +516,12 @@ impl Ga10xGpu {
 fn is_active(_: &Ga10xGpu) -> bool {
     true
 }
-fn drain_for(_: &mut Ga10xGpu, n: u32) -> Result<(), i32> {
+unsafe fn slot_scratch() -> &'static mut [u32] {
+    // SAFETY: this fixture runs single-threaded and the caller has the sole mutable reference.
+    unsafe { &mut *ptr::addr_of_mut!(SCRUB_PB_WORDS) }
+}
+fn drain_for(_: &mut Ga10xGpu, n: u32, limit: u32) -> Result<(), i32> {
+    assert_eq!(limit, 480);
     assert_eq!(n, 1);
     Ok(())
 }

@@ -7,10 +7,16 @@ use std::process::{self, Command};
 
 const LEN: usize = 4096;
 const O_RDWR: i32 = 2;
+#[cfg(target_os = "macos")]
+const O_CREAT_EXCL: i32 = 0x0200 | 0x0800;
+#[cfg(not(target_os = "macos"))]
 const O_CREAT_EXCL: i32 = 0o100 | 0o200;
 
 // These are the host libc interfaces exercised by the test executable.
 unsafe extern "C" {
+    #[cfg(target_os = "macos")]
+    fn shm_open(name: *const c_char, flags: i32, ...) -> i32;
+    #[cfg(not(target_os = "macos"))]
     fn shm_open(name: *const c_char, flags: i32, mode: u32) -> i32;
     fn shm_unlink(name: *const c_char) -> i32;
     fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64)
@@ -44,7 +50,9 @@ impl<'a> Object<'a> {
     }
 
     fn map(&self) -> io::Result<Mapping> {
-        if self.file.metadata()?.len() != LEN as u64 {
+        // Darwin reports the rounded VM page size for a shared-memory
+        // object. Both processes only access the first LEN bytes.
+        if self.file.metadata()?.len() < LEN as u64 {
             return Err(io::Error::other("unexpected shared object length"));
         }
         // SAFETY: live 4 KiB object, PROT_READ | PROT_WRITE and MAP_SHARED.
@@ -108,7 +116,11 @@ fn main() -> io::Result<()> {
     let object = Object::open(&name, true)?;
     let map = object.map()?;
     map.write(b'P');
-    if !Command::new("/proc/self/exe").arg(key).status()?.success() || map.read() != b'4' {
+    #[cfg(target_os = "linux")]
+    let executable = "/proc/self/exe";
+    #[cfg(not(target_os = "linux"))]
+    let executable = std::env::current_exe()?;
+    if !Command::new(executable).arg(key).status()?.success() || map.read() != b'4' {
         return Err(io::Error::other("child did not update shared memory"));
     }
     println!("P4_POSIX_SHM_REEXEC_PASS");

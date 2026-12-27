@@ -181,6 +181,11 @@ pub unsafe extern "C" fn nv_rs_dmabuf_export_bar1(
     if pdev.is_null() || size == 0 || (size | bar1_offset) & page_mask != 0 {
         return err_ptr(-(bindings::EINVAL as c_int));
     }
+    // A raw BAR offset has no RM object to keep its backing resident.
+    #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu), not(nv_rs_dmabuf_guest)))]
+    if crate::rmapi_ioctl_native::rmapi_pages::eviction_enabled() {
+        return err_ptr(-(bindings::EOPNOTSUPP as c_int));
+    }
     // SAFETY: The caller supplies a live PCI device.
     let bar1 = unsafe { &(*pdev).resource[crate::pci_adapter_native::GpuBar::Video.resource_index(pdev)] };
     let bar1_start = bar1.start as u64;

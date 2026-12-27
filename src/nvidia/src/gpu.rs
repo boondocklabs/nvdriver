@@ -124,6 +124,7 @@ mod gp100_rails_rom_tests;
 pub mod gp100_replay;
 pub mod gp100_rtos;
 pub mod gp100_secure_boot;
+pub mod gp100_secure_point;
 pub mod gp100_sm_order;
 pub mod gp100_transition;
 pub mod gp100_util;

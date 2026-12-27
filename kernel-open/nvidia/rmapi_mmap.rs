@@ -10,7 +10,7 @@ use super::{
     rmapi_file::FileMapping,
     rmapi_mmio::{ScatterHeader, Segment},
     rmapi_platform_mmap::{nv_rs_rmapi_platform_mmap, nv_rs_rmapi_platform_node_live},
-    rmapi_system_view::{page_at, AllocLock, Allocation},
+    rmapi_system_view::{AllocLock, Allocation},
     rmapi_userd::{nv_rs_rmapi_userd_live_locked, UserdLock},
     FileContext,
 };
@@ -158,6 +158,18 @@ unsafe fn insert_bar(vma: *mut b::vm_area_struct, mapping: &FileMapping, start: 
     }
 }
 
+#[cfg(any(not(nv_rs_vm_insert_pages), nv_rs_rmapi_edu))]
+unsafe fn insert_scalar(vma: *mut b::vm_area_struct, start: usize, first: *mut *mut b::page, count: usize) -> i32 {
+    for index in 0..count {
+        let address = start.wrapping_add(index << b::PAGE_SHIFT);
+        // SAFETY: map_ram validated this VMA and the full resident range.
+        if unsafe { b::vm_insert_page(vma, address, first.add(index).read()) } != 0 {
+            return EAGAIN;
+        }
+    }
+    0
+}
+
 unsafe fn map_ram(vma: *mut b::vm_area_struct, mapping: FileMapping, start: usize, pages: usize) -> i32 {
     let Some(end) = mapping.page_index.checked_add(pages as u64) else {
         return ERANGE;
@@ -182,14 +194,31 @@ unsafe fn map_ram(vma: *mut b::vm_area_struct, mapping: FileMapping, start: usiz
         }
         (*vma).vm_ops = &raw const nv_rs_rmapi_vm_operations;
         (*vma).vm_private_data = allocation.cast();
-        for (index, page) in (mapping.page_index..end).enumerate() {
-            // The index is bounded by the VMA length measured in whole pages.
-            let address = start.wrapping_add(index << b::PAGE_SHIFT);
-            if b::vm_insert_page(vma, address, page_at(allocation, page)) != 0 {
-                return EAGAIN;
+        // The file's mapping reference pins the allocation through mmap.
+        // This range is bounded by count above. vm_insert_pages borrows
+        // the array and takes references only on the pages it inserts.
+        let first = (&raw mut (*allocation).pages)
+            .cast::<*mut b::page>().add(mapping.page_index as usize);
+        #[cfg(nv_rs_vm_insert_pages)]
+        {
+            #[cfg(nv_rs_rmapi_edu)]
+            {
+                use crate::edu_page_batch;
+                if !edu_page_batch::enabled() {
+                    return insert_scalar(vma, start, first, pages);
+                }
+                if edu_page_batch::fail_mapping(mapping.owner, mapping.page_index, vma, start, first, pages) {
+                    return EAGAIN;
+                }
             }
+            let mut remaining = pages as _;
+            let status = b::vm_insert_pages(vma, start, first, &mut remaining);
+            // mmap unwinds a partial insertion. Never replay an inserted
+            // prefix or drop the file's backing on this error path.
+            if status == 0 && remaining == 0 { 0 } else { EAGAIN }
         }
-        0
+        #[cfg(not(nv_rs_vm_insert_pages))]
+        insert_scalar(vma, start, first, pages)
     }
 }
 

@@ -3,7 +3,6 @@
 const HEADER_WORDS: usize = 8;
 const ENTRY_WORDS: usize = 8;
 const MAX_ENTRIES: usize = 2047;
-const FRAME_VALID: u32 = 1 << 31;
 
 /// CRC notifier size for C37D/C57D display heads.
 pub const NOTIFIER_WORDS: usize = HEADER_WORDS + MAX_ENTRIES * ENTRY_WORDS;
@@ -29,28 +28,21 @@ pub fn control(protocol: u32, sor: u32, window: u32) -> u32 {
     (source << 12) | (window & 0x1f)
 }
 
-/// Read the latest completed frame from a notifier filled in frame order.
-/// The reader orders DMA loads after each entry's status word.
+/// A one-shot capture returns the first CRC. STATUS_0 stays in word zero
+/// even if further vblanks append 8-word frame records before stop latches.
 pub fn latest(words: usize, mut read: impl FnMut(usize) -> u32) -> Option<FrameCrc> {
-    let entries = words.saturating_sub(HEADER_WORDS) / ENTRY_WORDS;
-    let mut first = 0;
-    let mut end = entries.min(MAX_ENTRIES);
-    while first < end {
-        let entry = first + (end - first) / 2;
-        if read(HEADER_WORDS + entry * ENTRY_WORDS) & FRAME_VALID != 0 {
-            first = entry + 1;
-        } else {
-            end = entry;
-        }
+    if words < HEADER_WORDS + ENTRY_WORDS {
+        return None;
     }
-
-    let start = HEADER_WORDS + first.checked_sub(1)? * ENTRY_WORDS;
-    let crc = FrameCrc {
-        compositor: read(start + 3),
-        raster: read(start + 4),
-        output: read(start + 5),
-    };
-    (read(start) & FRAME_VALID != 0).then_some(crc)
+    let status = read(0);
+    if status & 1 == 0 || status & 0x38 != 0 || status & 0x0fff_0000 == 0 {
+        return None;
+    }
+    Some(FrameCrc {
+        compositor: read(11),
+        raster: read(12),
+        output: read(13),
+    })
 }
 
 #[cfg(test)]
@@ -66,22 +58,25 @@ mod tests {
     }
 
     #[test]
-    fn reads_published_frames_with_a_zero_header() {
+    fn only_completed_first_entry_is_returned() {
         let mut words = [0; HEADER_WORDS + 3 * ENTRY_WORDS];
-        assert_eq!(latest(words.len(), |i| words[i]), None);
-        words[8] = FRAME_VALID;
         words[11..14].copy_from_slice(&[0x12, 0x34, 0x56]);
         words[19..22].copy_from_slice(&[0x78, 0x9a, 0]);
-        assert_eq!(latest(words.len(), |i| words[i]).unwrap().output, 0x56);
-        words[16] = FRAME_VALID;
-        assert_eq!(
-            latest(words.len(), |i| words[i]),
-            Some(FrameCrc {
-                compositor: 0x78,
-                raster: 0x9a,
-                output: 0,
-            }),
-        );
+        for status in [0, 1, 1 << 16, 0x1_0009, 0x1_0011, 0x1_0021] {
+            words[0] = status;
+            assert_eq!(latest(words.len(), |i| words[i]), None);
+        }
+        for count in 1..=3 {
+            words[0] = (count << 16) | 1;
+            assert_eq!(
+                latest(words.len(), |i| words[i]),
+                Some(FrameCrc {
+                    compositor: 0x12,
+                    raster: 0x34,
+                    output: 0x56,
+                }),
+            );
+        }
     }
 
     #[test]

@@ -9,6 +9,8 @@ def run_owner(aer):
     fixture = Path(__file__).with_suffix(".rs").read_text()
     lease = src[src.index("struct PowerLease"):src.index("fn start(")]
     functions = [lease, function(src, "stop_locked"), function(src, "drain_before_remove")]
+    for name in ("refuse_requests", "complete_gr_locked", "complete_hshub"):
+        functions.append(function(src, name))
     for name in ("publish_ready", "nv_rs_runtime_park_wait", "nv_rs_gpu_owner_runtime_start",
                  "nv_rs_gpu_owner_runtime_stop_bounded"):
         functions.append('unsafe extern "C" ' + function(src, name))

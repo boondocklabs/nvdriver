@@ -53,7 +53,7 @@ pub(crate) unsafe fn request_cstr(
     let mut data = core::ptr::null();
     let mut size = 0usize;
     let mut handle = core::ptr::null_mut();
-    let error = unsafe { nv_rs_firmware_request(pci, name, &mut data, &mut size, &mut handle) };
+    let error = unsafe { nv_rs_firmware_request(pci, name.cast(), &mut data, &mut size, &mut handle) };
     if let (0, Some(handle), Some(data)) =
         (error, NonNull::new(handle), NonNull::new(data.cast_mut()))
     {
@@ -100,7 +100,15 @@ pub enum Error {
     Format(firmware_pack::Error),
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static TEST_FILES: std::cell::RefCell<std::collections::BTreeMap<Vec<u8>, std::rc::Rc<[u8]>>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
 pub(crate) struct FirmwareBytes {
+    #[cfg(test)]
+    fixture: Option<std::rc::Rc<[u8]>>,
     handle: NonNull<c_void>,
     data: NonNull<u8>,
     size: usize,
@@ -127,15 +135,28 @@ impl FirmwareBytes {
             if name.last() != Some(&0) {
                 return Err(-22);
             }
+            #[cfg(test)]
+            if let Some(bytes) = TEST_FILES.with_borrow(|files| files.get(name).cloned()) {
+                let Some(first) = bytes.first() else { return Err(-2) };
+                return Ok(Self {
+                    data: NonNull::from(first),
+                    handle: NonNull::dangling(),
+                    size: bytes.len(),
+                    fixture: Some(bytes),
+                });
+            }
             let mut data = core::ptr::null();
             let mut size = 0;
             let mut handle = core::ptr::null_mut();
             let error = if nowarn {
-                nv_rs_firmware_request_nowarn(pci, name.as_ptr(), &mut data, &mut size, &mut handle)
+                nv_rs_firmware_request_nowarn(pci, name.as_ptr().cast(), &mut data, &mut size, &mut handle)
             } else {
-                nv_rs_firmware_request(pci, name.as_ptr(), &mut data, &mut size, &mut handle)
+                nv_rs_firmware_request(pci, name.as_ptr().cast(), &mut data, &mut size, &mut handle)
             };
             if error != 0 {
+                if !handle.is_null() {
+                    nv_rs_firmware_release(handle);
+                }
                 return Err(error);
             }
             let (Some(handle), Some(data)) = (NonNull::new(handle), NonNull::new(data.cast_mut()))
@@ -145,7 +166,11 @@ impl FirmwareBytes {
                 }
                 return Err(-5);
             };
-            Ok(Self { handle, data, size })
+            Ok(Self {
+                handle, data, size,
+                #[cfg(test)]
+                fixture: None,
+            })
         }
     }
 
@@ -157,11 +182,26 @@ impl FirmwareBytes {
 
 impl Drop for FirmwareBytes {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if self.fixture.is_some() {
+            return;
+        }
         unsafe { nv_rs_firmware_release(self.handle.as_ptr()) };
     }
 }
 
 pub struct LoadedPack(FirmwareBytes);
+
+impl Error {
+    /// The errno of the request, -22 for a file that is no container.
+    pub(crate) fn errno(self) -> i32 {
+        match self {
+            Self::Request(error) => error,
+            Self::Format(_) => -22,
+        }
+    }
+}
+
 
 impl LoadedPack {
     /// Load and validate a named packed firmware container for this PCI function.

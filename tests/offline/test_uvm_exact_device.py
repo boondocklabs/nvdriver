@@ -12,97 +12,27 @@ ROOT = Path(__file__).resolve().parents[2]
 PREFETCH_SRC = ROOT / "tools/uvm_prefetch_advise_test.rs"
 FAULT_SRC = ROOT / "tools/uvm_replayable_fault_test.rs"
 
-MOCK_LIBCUDA_C = r"""
-#include <stddef.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
-__attribute__((constructor))
-static void mock_cuda_loaded(void) {
-    fprintf(stderr, "cuda_loaded\n");
-}
-
-int cuInit(unsigned int flags) {
-    (void)flags;
-    return 0;
-}
-
-int cuDeviceGet(int *dev, int ordinal) {
-    fprintf(stderr, "ordinal:%d\n", ordinal);
-    *dev = ordinal;
-    return 0;
-}
-
-int cuDeviceGetByPCIBusId(int *dev, const char *bdf) {
-    fprintf(stderr, "requested:%s\n", bdf);
-    if (strcmp(bdf, "0000:0a:00.0") != 0) {
-        return 101; /* CUDA_ERROR_INVALID_DEVICE */
-    }
-    *dev = 7;
-    return 0;
-}
-
-int cuCtxCreate_v2(void **ctx, unsigned int flags, int dev) {
-    (void)ctx;
-    (void)flags;
-    fprintf(stderr, "context:%d\n", dev);
-    return 999; /* Stop cleanly right after device selection */
-}
-
-int cuCtxDestroy_v2(void *ctx) { (void)ctx; return 0; }
-int cuCtxSynchronize(void) { return 0; }
-int cuStreamCreate(void **s, unsigned int flags) { (void)s; (void)flags; return 0; }
-int cuStreamDestroy_v2(void *s) { (void)s; return 0; }
-int cuStreamSynchronize(void *s) { (void)s; return 0; }
-int cuMemAllocManaged(uint64_t *p, size_t n, unsigned int f) { (void)p; (void)n; (void)f; return 0; }
-int cuMemFree_v2(uint64_t p) { (void)p; return 0; }
-int cuMemAdvise(uint64_t p, size_t n, int a, int d) { (void)p; (void)n; (void)a; (void)d; return 0; }
-int cuMemPrefetchAsync(uint64_t p, size_t n, int d, void *s) { (void)p; (void)n; (void)d; (void)s; return 0; }
-int cuMemRangeGetAttribute(void *d, size_t ds, int a, uint64_t p, size_t c) {
-    (void)d; (void)ds; (void)a; (void)p; (void)c; return 0;
-}
-int cuMemRangeGetAttributes(void **d, size_t *ds, int *a, size_t na, uint64_t p, size_t c) {
-    (void)d; (void)ds; (void)a; (void)na; (void)p; (void)c; return 0;
-}
-int cuModuleLoadData(void **m, const void *img) { (void)m; (void)img; return 0; }
-int cuModuleUnload(void *m) { (void)m; return 0; }
-int cuModuleGetFunction(void **fn, void *m, const char *n) { (void)fn; (void)m; (void)n; return 0; }
-int cuLaunchKernel(
-    void *f, unsigned int gx, unsigned int gy, unsigned int gz,
-    unsigned int bx, unsigned int by, unsigned int bz, unsigned int smem,
-    void *s, void **kp, void **ex
-) {
-    (void)f; (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz;
-    (void)smem; (void)s; (void)kp; (void)ex;
-    return 0;
-}
-"""
-
-
 class UvmExactDeviceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.tmp.cleanup)
         cls.root = Path(cls.tmp.name)
-        cc = os.environ.get("CC", "cc")
+        rustc = os.environ.get("RUSTC", "rustc")
         cls.bins = {}
         for name, src in (("prefetch", PREFETCH_SRC), ("fault", FAULT_SRC)):
             out = cls.root / name
             subprocess.run(
-                [os.environ.get("RUSTC", "rustc"), "--edition=2024", str(src), "-o", str(out)],
+                [rustc, "--edition=2024", str(src), "-o", str(out)],
                 check=True,
             )
             cls.bins[name] = out
-        stub_src = cls.root / "mock_libcuda.c"
-        stub_src.write_text(MOCK_LIBCUDA_C)
+        stub_src = Path(__file__).with_name("uvm_exact_device_cuda.rs")
         cls.libdir = cls.root / "lib"
         cls.libdir.mkdir()
         subprocess.run(
             [
-                cc, "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
+                rustc, "--edition=2024", "--crate-type=cdylib", "-Dwarnings",
                 str(stub_src), "-o", str(cls.libdir / "libcuda.so.1"),
             ],
             check=True,
@@ -124,7 +54,8 @@ class UvmExactDeviceTests(unittest.TestCase):
         for name in ("prefetch", "fault"):
             with self.subTest(tool=name):
                 res = self._run_tool(name, "ffff:ff:1f.7")
-                self.assertEqual(res.returncode, 1)
+                self.assertEqual(res.returncode, 1, msg=res.stderr)
+                self.assertIn("cuda_loaded", res.stderr)
                 report = json.loads(res.stdout)
                 self.assertEqual(
                     report,
@@ -142,7 +73,8 @@ class UvmExactDeviceTests(unittest.TestCase):
         for name in ("prefetch", "fault"):
             with self.subTest(tool=name):
                 res = self._run_tool(name, "0000:0a:00.0")
-                self.assertEqual(res.returncode, 1)
+                self.assertEqual(res.returncode, 1, msg=res.stderr)
+                self.assertIn("cuda_loaded", res.stderr)
                 report = json.loads(res.stdout)
                 self.assertEqual(report["failed_call"], "cuCtxCreate(&ctx, 0, dev)")
                 self.assertIn("requested:0000:0a:00.0", res.stderr)
@@ -168,7 +100,8 @@ class UvmExactDeviceTests(unittest.TestCase):
         for name in ("prefetch", "fault"):
             with self.subTest(tool=name):
                 res = self._run_tool(name)
-                self.assertEqual(res.returncode, 1)
+                self.assertEqual(res.returncode, 1, msg=res.stderr)
+                self.assertIn("cuda_loaded", res.stderr)
                 report = json.loads(res.stdout)
                 self.assertEqual(report["failed_call"], "cuCtxCreate(&ctx, 0, dev)")
                 self.assertIn("ordinal:0", res.stderr)

@@ -195,6 +195,22 @@ fn find_owner(pci: *mut c_void) -> *mut Owner {
     ptr::null_mut()
 }
 
+// The requester may hold the RM lock needed by teardown. Do not wait for
+// its timeout. Every publisher rechecks stop_requested under this same lock.
+fn refuse_requests(runtime: &Runtime) {
+    runtime.with_gr_publication(|| {
+        runtime.stop_requested.store(true, Ordering::Release);
+        if runtime.gr_state.compare_exchange(
+            Pending as u32, Running as u32, Ordering::AcqRel, Ordering::Acquire,
+        ).is_ok() {
+            complete_gr_locked(runtime, ENODEV);
+        }
+        if runtime.hshub_requested.swap(false, Ordering::AcqRel) {
+            complete_hshub(runtime, ENODEV);
+        }
+    });
+}
+
 unsafe extern "C" fn worker(data: *mut c_void) -> i32 {
     let raw = data.cast::<Owner>();
     let owner = unsafe { &*raw };
@@ -207,6 +223,7 @@ unsafe extern "C" fn worker(data: *mut c_void) -> i32 {
             .store(if rc == 0 { EIO } else { rc }, Ordering::Relaxed);
         unsafe { bindings::complete(runtime.ready.get()) };
     }
+    refuse_requests(runtime);
     unregister_owner(raw);
     runtime.task.store(ptr::null_mut(), Ordering::Release);
     // Signal retirement from kernel text so unload cannot race the worker's return.
@@ -264,6 +281,7 @@ pub(crate) unsafe extern "C" fn nv_rs_runtime_park_wait(pci: *mut c_void) -> i32
             || runtime.hshub_requested.load(Ordering::Acquire)
     });
     if runtime.stop_requested.load(Ordering::Acquire) {
+        refuse_requests(runtime);
         #[cfg(nv_rs_unified)]
         if runtime.pm_parked.load(Ordering::Acquire) {
             unsafe { crate::pci_adapter_native::rtd3::unpark(pci.cast()) };
@@ -319,10 +337,19 @@ fn request(
     if !runtime.parked.load(Ordering::Acquire) || runtime.stop_requested.load(Ordering::Acquire) {
         return ENODEV;
     }
-    unsafe { ptr::addr_of_mut!((*done.get()).done).write_volatile(0) };
-    prepare();
-    rc.store(EIO, Ordering::Relaxed);
-    requested.store(true, Ordering::Release);
+    let queued = runtime.with_gr_publication(|| {
+        if runtime.stop_requested.load(Ordering::Acquire) {
+            return false;
+        }
+        unsafe { ptr::addr_of_mut!((*done.get()).done).write_volatile(0) };
+        prepare();
+        rc.store(EIO, Ordering::Relaxed);
+        requested.store(true, Ordering::Release);
+        true
+    });
+    if !queued {
+        return ENODEV;
+    }
     runtime.wait.wake(1);
     if unsafe { bindings::wait_for_completion_timeout(done.get(), timeout(5000)) } == 0 {
         #[cfg(nv_rs_unified)]
@@ -370,21 +397,24 @@ pub(crate) unsafe extern "C" fn nv_rs_runtime_request_gr_reset(pci: *mut c_void)
         return EBUSY;
     };
     let queued = runtime.with_gr_publication(|| {
+        if runtime.stop_requested.load(Ordering::Acquire) {
+            return ENODEV;
+        }
         if runtime
             .gr_state
             .compare_exchange(Idle as u32, Preparing as u32, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return false;
+            return EBUSY;
         }
         // The worker cannot claim the slot until the completion is reinitialized.
         unsafe { ptr::addr_of_mut!((*runtime.gr_done.get()).done).write_volatile(0) };
         runtime.gr_rc.store(EIO, Ordering::Relaxed);
         runtime.gr_state.store(Pending as u32, Ordering::Release);
-        true
+        0
     });
-    if !queued {
-        return EBUSY;
+    if queued != 0 {
+        return queued;
     }
 
     runtime.wait.wake(1);
@@ -426,8 +456,7 @@ pub(crate) fn gr_reset_in_flight(pci: *mut crate::pci_adapter_native::Lease) -> 
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_runtime_hshub_complete(pci: *mut c_void, rc: i32) {
     if let Some(owner) = unsafe { find_owner(pci).as_ref() } {
-        owner.runtime.hshub_rc.store(rc, Ordering::Relaxed);
-        unsafe { bindings::complete(owner.runtime.hshub_done.get()) };
+        complete_hshub(&owner.runtime, rc);
     }
 }
 
@@ -435,12 +464,20 @@ pub(crate) unsafe extern "C" fn nv_rs_runtime_hshub_complete(pci: *mut c_void, r
 pub(crate) unsafe extern "C" fn nv_rs_runtime_gr_reset_complete(pci: *mut c_void, rc: i32) {
     if let Some(owner) = unsafe { find_owner(pci).as_ref() } {
         let runtime = &owner.runtime;
-        runtime.with_gr_publication(|| {
-            runtime.gr_rc.store(rc, Ordering::Relaxed);
-            unsafe { bindings::complete(runtime.gr_done.get()) };
-            runtime.gr_state.store(Idle as u32, Ordering::Release);
-        });
+        runtime.with_gr_publication(|| complete_gr_locked(runtime, rc));
     }
+}
+
+// The completion and return to Idle must remain atomic w.r.t. new requests.
+fn complete_gr_locked(runtime: &Runtime, rc: i32) {
+    runtime.gr_rc.store(rc, Ordering::Relaxed);
+    unsafe { bindings::complete(runtime.gr_done.get()) };
+    runtime.gr_state.store(Idle as u32, Ordering::Release);
+}
+
+fn complete_hshub(runtime: &Runtime, rc: i32) {
+    runtime.hshub_rc.store(rc, Ordering::Relaxed);
+    unsafe { bindings::complete(runtime.hshub_done.get()) };
 }
 
 unsafe extern "C" {

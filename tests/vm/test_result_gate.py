@@ -7,7 +7,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/vm"))
-from guest_results import validate_guest_results
+from guest_results import GP100_CHECKS, validate_gp100_result, validate_guest_results
 
 
 class ResultGate(unittest.TestCase):
@@ -29,7 +29,7 @@ class ResultGate(unittest.TestCase):
                 self.assertIn(f"result {index}: expected 224 distinct assertions", errors)
                 self.assertEqual(result["checks"], 220)
                 result["checks"] = 224
-            for mode, checks in ((2, 457), (4, 473)):
+            for mode, checks in ((2, 460), (4, 476)):
                 marker = f"NV_RS_VM_MODULE_LOADED_{mode}"
                 serial = serial.replace(marker, "NV_RS_VM_GTT_PASS\nNV_RS_VM_PAGE_BATCH_CAPABILITY 0\n" + marker, 1)
                 next_marker = f"NV_RS_VM_CLEAN_UNLOAD_{mode}"
@@ -102,8 +102,8 @@ class ResultGate(unittest.TestCase):
                                     serial + "\nNV_RS_VM_RMAPI_FAIL line 1 errno 0\n"]
             mutations.extend([
                 serial.replace("NV_RS_VM_GTT_PASS", "missing", 1),
-                serial.replace('NV_RS_VM_RMAPI_PASS {"checks":457', 'NV_RS_VM_RMAPI_PASS {"checks":456', 1),
-                serial.replace('NV_RS_VM_RMAPI_PASS {"checks":473', 'NV_RS_VM_RMAPI_PASS {"checks":457', 1),
+                serial.replace('NV_RS_VM_RMAPI_PASS {"checks":460', 'NV_RS_VM_RMAPI_PASS {"checks":459', 1),
+                serial.replace('NV_RS_VM_RMAPI_PASS {"checks":476', 'NV_RS_VM_RMAPI_PASS {"checks":460', 1),
                 serial.replace("NV_RS_VM_PAGE_BATCH_CAPABILITY", "missing", 1),
                 serial.replace("NV_RS_VM_PAGE_BATCH_USER_MODE", "missing", 1),
                 serial.replace("NV_RS_VM_PAGE_BATCH_USER_MODE 1", "NV_RS_VM_PAGE_BATCH_USER_MODE 0", 1)
@@ -126,6 +126,23 @@ class ResultGate(unittest.TestCase):
                 self.assertNotEqual(modified_serial, serial)
                 self.assertTrue(validate_guest_results(results, modified_serial, iommu))
             self.assertTrue(validate_guest_results(results[:1], serial, iommu))
+
+    def test_gp100_result_needs_every_assertion_and_a_clean_unload(self):
+        for iommu, domain in ((False, "false"), (True, "true")):
+            result = (f'NV_RS_VM_GP100_PASS {{"checks":{GP100_CHECKS},"iommu_dma_domain":{domain},'
+                      '"gpu_parity":false}\r\n')
+            serial = f"[    9.1] {result}[    9.2] NV_RS_VM_GP100_CLEAN_UNLOAD\r\n"
+            self.assertEqual(validate_gp100_result(serial, iommu), [])
+            for modified in (
+                "", serial + result, serial.replace(result, ""),
+                serial.replace(f":{GP100_CHECKS},", f":{GP100_CHECKS - 1},"),
+                serial.replace(f":{GP100_CHECKS},", f":{GP100_CHECKS}.0,"),
+                serial.replace('"gpu_parity":false', '"gpu_parity":true'),
+                serial.replace("GP100_CLEAN_UNLOAD", "GP100_LOAD_OR_UNLOAD_FAIL"),
+            ):
+                with self.subTest(iommu=iommu, serial=modified):
+                    self.assertTrue(validate_gp100_result(modified, iommu))
+            self.assertTrue(validate_gp100_result(serial, not iommu))
 
 
 if __name__ == "__main__":

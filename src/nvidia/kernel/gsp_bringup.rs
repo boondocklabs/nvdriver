@@ -147,6 +147,10 @@ unsafe extern "C" {
     fn nv_rs_os_capable_admin() -> bool;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_os_capable_nice() -> bool;
+    #[cfg(all(not(test), not(nv_rs_unified)))]
+    fn nv_rs_rmapi_node_lock();
+    #[cfg(all(not(test), not(nv_rs_unified)))]
+    fn nv_rs_rmapi_node_unlock();
 }
 
 /// Probes the ABI's GSP-RM releases with the configured `driver_version` tried first.
@@ -2326,28 +2330,37 @@ impl GspSessionPool {
     }
 }
 
-#[cfg(not(test))]
-pub(crate) struct NodeLockGuard;
+#[cfg(nv_rs_unified)]
+pub(crate) struct NodeLockGuard {
+    _guard: crate::rmapi_ioctl_native::NodeLock,
+}
 
-#[cfg(not(test))]
+#[cfg(nv_rs_unified)]
 impl NodeLockGuard {
     #[inline]
     pub(crate) fn acquire() -> Self {
-        unsafe extern "C" {
-            fn nv_rs_rmapi_node_lock();
-        }
+        Self { _guard: crate::rmapi_ioctl_native::NodeLock::uninterruptible() }
+    }
+}
+
+#[cfg(all(not(test), not(nv_rs_unified)))]
+pub(crate) struct NodeLockGuard;
+
+#[cfg(all(not(test), not(nv_rs_unified)))]
+impl NodeLockGuard {
+    #[inline]
+    pub(crate) fn acquire() -> Self {
+        // SAFETY: `nv_rs_rmapi_node_lock` is provided by the C shim and paired with `Drop::drop`.
         unsafe { nv_rs_rmapi_node_lock() };
         Self
     }
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(nv_rs_unified)))]
 impl Drop for NodeLockGuard {
     #[inline]
     fn drop(&mut self) {
-        unsafe extern "C" {
-            fn nv_rs_rmapi_node_unlock();
-        }
+        // SAFETY: `self` was returned by `NodeLockGuard::acquire`, which holds the node lock.
         unsafe { nv_rs_rmapi_node_unlock() };
     }
 }
@@ -2747,28 +2760,13 @@ pub(crate) fn access_bits_buf_alloc(
         *d = alloc_params[0] != 0;
     }
     if let Some(g) = granularity_out {
-        *g = u32::from_le_bytes([
-            alloc_params[4],
-            alloc_params[5],
-            alloc_params[6],
-            alloc_params[7],
-        ]);
+        *g = nv_rs_core::le::idx::u32(&alloc_params, 4);
     }
     if let Some(mask) = mask_out {
         for i in 0..nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS {
             let off = 8 + i * 8;
-            let lo = u32::from_le_bytes([
-                alloc_params[off],
-                alloc_params[off + 1],
-                alloc_params[off + 2],
-                alloc_params[off + 3],
-            ]);
-            let hi = u32::from_le_bytes([
-                alloc_params[off + 4],
-                alloc_params[off + 5],
-                alloc_params[off + 6],
-                alloc_params[off + 7],
-            ]);
+            let lo = nv_rs_core::le::idx::u32(&alloc_params, off);
+            let hi = nv_rs_core::le::idx::u32(&alloc_params, off + 4);
             mask[i] = core::hint::black_box(u64::from(lo) | (u64::from(hi) << 32));
         }
     }
@@ -3032,18 +3030,8 @@ pub(crate) fn access_bits_buf_dump(
     let mut total_set_bits: u32 = 0;
     for i in 0..nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS {
         let off = 8 + i * 8;
-        let lo = u32::from_le_bytes([
-            params[off],
-            params[off + 1],
-            params[off + 2],
-            params[off + 3],
-        ]);
-        let hi = u32::from_le_bytes([
-            params[off + 4],
-            params[off + 5],
-            params[off + 6],
-            params[off + 7],
-        ]);
+        let lo = nv_rs_core::le::idx::u32(params, off);
+        let hi = nv_rs_core::le::idx::u32(params, off + 4);
         let word = u64::from(lo) | (u64::from(hi) << 32);
         if let Some(ref mut out) = out_bits {
             out[i] = core::hint::black_box(word);
@@ -3333,7 +3321,8 @@ fn apply_tsg_policy_with_host<H: SequencerHost>(
     use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome};
     let mut sched_outcome = SchedSyncOutcome::Applied;
     if sched_now {
-        let mut il = (policy.interleave as u32).to_le_bytes();
+        let mut il = [0u8; 4];
+        nv_rs_core::le::idx::put_u32(&mut il, 0, policy.interleave as u32);
         let r_il = engine.rm_control_staged(
             host,
             cmdq,
@@ -3386,7 +3375,8 @@ fn apply_tsg_policy_with_host<H: SequencerHost>(
         }
 
         if sched_outcome == SchedSyncOutcome::Applied {
-            let mut ts = policy.timeslice_us.to_le_bytes();
+            let mut ts = [0u8; 8];
+            nv_rs_core::le::idx::put_u64(&mut ts, 0, policy.timeslice_us);
             let r_ts = engine.rm_control(
                 host,
                 cmdq,
@@ -3998,7 +3988,8 @@ fn forward_control(
             ) {
                 nv_rs_core::rmapi::status::INSUFFICIENT_PERMISSIONS
             } else {
-                let mut p = eff_level.to_le_bytes();
+                let mut p = [0u8; 4];
+                nv_rs_core::le::idx::put_u32(&mut p, 0, eff_level);
                 #[cfg(not(nv_rs_edu_guest))]
                 let st = {
                     let rpc_res = engine.rm_control_staged(

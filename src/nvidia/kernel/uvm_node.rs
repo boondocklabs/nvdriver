@@ -114,6 +114,8 @@ unsafe extern "C" {
     fn nv_rs_uvm_tools_unlock();
     fn nv_rs_uvm_copy_to_user(user: u64, src: *const c_void, len: usize) -> usize;
     fn nv_rs_uvm_copy_from_user(dst: *mut c_void, user: u64, len: usize) -> usize;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_os_tgid() -> u32;
 }
 
 fn uvm_device(gpu_id: u32) -> *mut c_void {
@@ -6174,6 +6176,11 @@ impl Backend for KernelUvmBackend {
             if let Err(st) = flushed {
                 return Ok(UnmapOutcome::PostUnmapUnconfirmed(st));
             }
+            // An earlier refused clear may be that of a piece cut off this mapping, whose record holds the only pin of
+            // the memory. No invalidate clears those PTEs, so the page tree has to keep the pin (SD-82).
+            if tree.clear_refused {
+                return Ok(UnmapOutcome::PostUnmapUnconfirmed(status::NO_MEMORY));
+            }
         }
         Ok(UnmapOutcome::Ok)
     }
@@ -8835,8 +8842,9 @@ pub(crate) unsafe fn evict_mapped(short: nv_rs_core::rmapi::gpu::Shortfall) {
 #[cfg(not(nv_rs_edu_guest))]
 const MAPPED_RETURN_MAX: u64 = 256 << 20;
 
-/// Moves memory that [`evict_mapped`] took from programs in use back to its old place in video memory, where that is
-/// free. Nothing else moves for it, and only idle programs lose memory: two programs in use take none from each other.
+/// Moves mapped memory of programs in use that [`evict_mapped`] took, or `gtt_evict` before it was mapped, back to its
+/// old place in video memory, where that is free. Nothing else moves for it, and only idle programs lose memory: two
+/// programs in use take none from each other.
 /// Stock divergence SD-243.
 ///
 /// # Safety
@@ -8878,6 +8886,15 @@ unsafe fn space_of_pins(gpu: u32, pins: &[u32]) -> Option<(*mut UvmFile, u64)> {
         let file = tree.owner as *mut UvmFile;
         (unsafe { &*file }.space_of_pins(pins) == Some(tree.token)).then_some((file, tree.rm_space_id))
     })
+}
+
+/// `f` with [`space_of_pins`] for `gpu`.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock` and then `nv_rs_uvm_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn with_space_of_pins<T>(gpu: u32, f: impl FnOnce(&dyn Fn(&[u32]) -> Option<u64>) -> T) -> T {
+    unsafe { with_rmapi_lock(|| f(&|pins| space_of_pins(gpu, pins).map(|(_, space)| space))) }
 }
 
 /// One move that `step` begins, with the page table entries. The bytes moved; `None`: no memory to move, or it failed.
@@ -13776,6 +13793,11 @@ mod tests {
         assert_eq!(tree.ensure_ready(), Err(status::INVALID_STATE));
         tree.pdb_detached = false;
         assert_eq!(tree.ensure_ready(), Ok(()));
+        assert!(!tree.is_quarantined());
+        // Entries that may point to either copy of moved memory: nothing new goes in.
+        tree.move_uncertain = true;
+        assert_eq!(tree.ensure_ready(), Err(status::INVALID_STATE));
+        assert!(tree.is_quarantined());
 
         tree.destroy(&mut pools);
         pools.pools.clear_and_free();
@@ -18410,6 +18432,48 @@ mod tests {
         assert!(tree.tlb_rollback_pending);
         tree.pages.as_mut_slice()[big_pt].vid_gen = 0;
         assert_eq!(locked(|| tree.ensure_ready()), Err(status::INVALID_STATE), "an invalidate clears no PTE");
+    }
+
+    /// The rest of a mapping holds the only pin of a piece that was cut off it. When the clear of the piece was refused,
+    /// the unmap of the rest is not confirmed either, although its own clear and invalidate complete. When only the
+    /// invalidate of the piece failed, a later one that completes covers it.
+    #[test]
+    fn the_rest_of_an_external_mapping_is_not_confirmed_after_the_clear_of_a_piece_was_refused() {
+        const GPU: u32 = 38;
+        const TOKEN: u64 = 0xfeed_1005;
+        const VA: u64 = 0x2_0000_0000;
+        let refused = UnmapOutcome::PostUnmapUnconfirmed(status::NO_MEMORY);
+        for clear_refused in [true, false] {
+            let page_trees = PageTreesTestGuard::lock();
+            let _vid = fake_vid_mem::install(GPU, 1, 32);
+            let mut tree = tree_with_root(GPU);
+            tree.token = TOKEN;
+            {
+                let _tlb = TlbInvalidateGuard::completes();
+                let mapped = map_sysmem_from(&mut tree, VA, 32, true, |page| 0xa_0000_0000 + page * PAGE_4K);
+                assert_eq!(mapped, Ok(()));
+            }
+            page_trees.push(tree);
+
+            let mut backend = KernelUvmBackend::default();
+            let mut unmap = |va| locked(|| backend.unmap_external_checked(TOKEN, va, PAGE_64K)).unwrap();
+            if clear_refused {
+                let _tlb = TlbInvalidateGuard::completes();
+                fake_vid_mem::with(|f| f.fail_nth_batch_zero = Some(f.batch_zeros));
+                assert_eq!(unmap(VA + PAGE_64K), refused);
+                fake_vid_mem::with(|f| f.fail_nth_batch_zero = None);
+            } else {
+                let _tlb = TlbInvalidateGuard::fails();
+                assert!(matches!(unmap(VA + PAGE_64K), UnmapOutcome::PostUnmapUnconfirmed(_)));
+            }
+            let _tlb = TlbInvalidateGuard::completes();
+            assert_eq!(unmap(VA), if clear_refused { refused } else { UnmapOutcome::Ok });
+
+            let tree = find_tree_mut(TOKEN).unwrap();
+            assert_eq!(sysmem_pte_at(tree, VA), 0);
+            assert_eq!(sysmem_pte_at(tree, VA + PAGE_64K) != 0, clear_refused);
+            locked(|| tree.destroy(&mut SemaphorePoolTable::new()));
+        }
     }
 
     /// A client that exits after a system sleep: GSP-RM booted anew and does not know its VA space, so no UNSET is

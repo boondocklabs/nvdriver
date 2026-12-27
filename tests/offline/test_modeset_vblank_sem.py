@@ -7,9 +7,8 @@ from native_fixture import KERNEL, function, run_rust_case
 class VblankSem(unittest.TestCase):
     def test_command_translation_and_callback(self):
         wire = KERNEL / "nvidia-modeset/nvkms_wire.rs"
-        core = (KERNEL.parent / "src/nvidia/src/nvkms/mod.rs").read_text()
-        rules = core[core.index("pub const VBLANK_SEM_CONTROL_DATA_SIZE:"):
-                     core.index("/// Validates `NVKMS_IOCTL_EXPORT_VRR_SEMAPHORE_SURFACE`")]
+        rules = (KERNEL.parent / "src/nvidia/src/nvkms/vblank.rs").read_text()
+        rules = rules[rules.index("pub const VBLANK_SEM_CONTROL_DATA_SIZE:"):]
         run_rust_case(f'const EINVAL:i32 = -22; #[path="{wire}"] mod wire;\n' + rules + """
 fn main() {
     for cmd in 59..=61 {
@@ -84,3 +83,16 @@ fn main() {
     assert_eq!(display_event_control(&File(true),&r),Err(EOPNOTSUPP));
 }
 """, "modeset_display_event_controls")
+
+    def test_live_control_lifetime_and_rearm(self):
+        root = KERNEL / "nvidia-modeset"
+        native = (root / "modeset_vblank_native.rs").read_text()
+        controls = (root / "nvkms_controls_native.rs").read_text()
+        fixture = (KERNEL.parent / "tests/offline/native_display/vblank.rs").read_text()
+        run_rust_case(fixture
+                      .replace("// POLICY", f'#[path="{KERNEL.parent}/src/nvidia/src/nvkms/vblank.rs"] mod policy;')
+                      .replace("// REGISTRY", f'#[path="{root}/modeset_vblank_sem.rs"] mod semaphore;')
+                      .replace("// HEAD", "\n".join(function(native, method, "    ") for method in
+                                                 ("rearm", "semaphore_active", "periodic")))
+                      .replace("// CONTROL", "pub(super) " + function(controls, "semaphore_control")),
+                      "modeset_vblank_semaphore", cfg=("nv_rs_modeset_unified",))

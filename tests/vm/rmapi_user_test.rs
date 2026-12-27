@@ -16,6 +16,8 @@ const NODE: &CStr = c"/dev/nvidia-rs-rmapi-ctl";
 const GPU_NODE: &CStr = c"/dev/nvidia-rs-rmapi-gpu0";
 const O_RDWR: c_int = 2;
 const O_CLOEXEC: c_int = 0x80000;
+const ENOENT: c_int = 2;
+const EAGAIN: c_int = 11;
 const EACCES: c_int = 13;
 const EBUSY: c_int = 16;
 const EINVAL: c_int = 22;
@@ -432,6 +434,133 @@ fn pattern(page: usize) -> u8 {
     (page * 7 + 1) as u8
 }
 
+/// Compare the same live RM mapping in both insertion modes. The VM init
+/// script sends stdout to /dev/kmsg, where a write is a complete record.
+mod batch {
+    use super::*;
+    use std::io::{self, Write};
+
+    pub(super) const MODE: &CStr = c"/sys/module/nv_rs_edu_test/parameters/rmapi_guest_batch_pages";
+    const FAIL: &CStr = c"/sys/module/nv_rs_edu_test/parameters/rmapi_guest_batch_fail";
+    const O_WRONLY: c_int = 1;
+    const CLOCK_MONOTONIC_RAW: c_int = 4;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Timespec {
+        sec: i64,
+        nsec: i64,
+    }
+
+    unsafe extern "C" {
+        fn clock_gettime(clock: c_int, time: *mut Timespec) -> c_int;
+        fn write(fd: c_int, data: *const c_void, size: usize) -> isize;
+    }
+
+    fn now() -> u64 {
+        let mut time = Timespec::default();
+        // SAFETY: the 64-bit guest ABI uses a pair of longs for timespec.
+        if unsafe { clock_gettime(CLOCK_MONOTONIC_RAW, &mut time) } != 0 {
+            return 0;
+        }
+        time.sec as u64 * 1_000_000_000 + time.nsec as u64
+    }
+
+    fn set(path: &CStr, enabled: bool) -> bool {
+        let value = if enabled { b"1\n" } else { b"0\n" };
+        // SAFETY: keep the descriptor and buffer live through this single write.
+        unsafe {
+            let fd = open(path.as_ptr(), O_WRONLY | O_CLOEXEC);
+            if fd < 0 {
+                return false;
+            }
+            let written = write(fd, value.as_ptr().cast(), value.len());
+            close(fd) == 0 && written == value.len() as isize
+        }
+    }
+
+    fn alias(fd: i32, pages: usize) -> Option<u64> {
+        let size = pages * 4096;
+        // SAFETY: verify every sampled byte inside this mapping before unmapping it.
+        unsafe {
+            let start = now();
+            let data = mmap(null_mut(), size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            let end = now();
+            if data == MAP_FAILED {
+                return None;
+            }
+            let valid = (0..pages)
+                .all(|page| data.add(page * 4096 + page).read_volatile() == pattern(page));
+            if munmap(data, size) != 0 || !valid || start == 0 || end <= start {
+                return None;
+            }
+            Some(end - start)
+        }
+    }
+
+    fn sample(fd: i32, pages: usize, enabled: bool) -> Option<u64> {
+        if !set(MODE, enabled) {
+            return None;
+        }
+        (0..8).try_fold(0u64, |total, _| total.checked_add(alias(fd, pages)?))
+    }
+
+    pub(super) fn benchmark(fd: i32) -> bool {
+        println!("NV_RS_VM_PAGE_BATCH_BEGIN");
+        for pages in [16, 512] {
+            for pair in 0..16 {
+                let mut times = [0; 2];
+                let first = pair & 1;
+                for mode in [first, first ^ 1] {
+                    let Some(ns) = sample(fd, pages, mode == 1) else {
+                        set(MODE, false);
+                        return false;
+                    };
+                    times[mode] = ns;
+                }
+                println!(
+                    r#"NV_RS_VM_PAGE_BATCH_PAIR {{"pages":{pages},"pair":{pair},"maps":8,"scalar_ns":{},"batch_ns":{}}}"#,
+                    times[0], times[1]
+                );
+            }
+        }
+        if !set(MODE, true) {
+            return false;
+        }
+        println!("NV_RS_VM_PAGE_BATCH_END");
+        io::stdout().flush().is_ok()
+    }
+
+    pub(super) fn partial_failure(fd: i32) -> bool {
+        if !set(FAIL, true) {
+            return false;
+        }
+        // SAFETY: release a mapping if the injected failure did not fire.
+        unsafe {
+            let data = mmap(
+                null_mut(),
+                16 * 4096,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                fd,
+                0,
+            );
+            if data != MAP_FAILED {
+                munmap(data, 16 * 4096);
+                return false;
+            }
+            if errno() != EAGAIN {
+                return false;
+            }
+        }
+        if alias(fd, 16).is_none() {
+            return false;
+        }
+        println!("NV_RS_VM_BATCH_RETRY_PASS");
+        true
+    }
+}
+
 fn root(fd: i32, handle: &mut u32, status: &mut u32) -> i32 {
     let mut request = Alloc {
         status: SENTINEL,
@@ -466,7 +595,6 @@ mod gate {
     const SIGKILL: c_int = 9;
     const WNOHANG: c_int = 1;
     const EINTR: c_int = 4;
-    const EAGAIN: c_int = 11;
 
     unsafe extern "C" {
         fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> usize;
@@ -1689,6 +1817,19 @@ fn run() -> i32 {
         for i in 0..512 {
             big.add(i * 4096 + i).write_volatile(pattern(i));
         }
+        {
+            use std::io::Write;
+            let control = open(batch::MODE.as_ptr(), O_CLOEXEC);
+            let capable = control >= 0;
+            check!(capable || errno() == ENOENT);
+            check!(!capable || close(control) == 0);
+            if capable {
+                check!(batch::benchmark(mfd));
+                check!(batch::partial_failure(mfd));
+            }
+            println!("NV_RS_VM_PAGE_BATCH_USER_MODE {}", u8::from(capable));
+            check!(std::io::stdout().flush().is_ok());
+        }
         /* A second mapping of the same object, from its fourth page, with an offset in the page;
          * the address comes back with that offset. */
         check!(map(fd, client, hdev, hbig, 0x3234, 0x2000, mfd2, &mut m2) == 0);
@@ -1953,7 +2094,6 @@ fn run() -> i32 {
                 && note.add(5).read_volatile() == 0x5a
         );
     }
-    println!("NV_RS_VM_PAGE_BATCH_USER_MODE 0");
     println!(r#"NV_RS_VM_RMAPI_PASS {{"checks":{checks},"gpus":1,"gpu_id":{gpu}}}"#);
     0
 }

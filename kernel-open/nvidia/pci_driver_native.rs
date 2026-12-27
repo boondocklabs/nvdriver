@@ -110,6 +110,7 @@ unsafe extern "C" {
         cookie: *mut c_void,
     ) -> i32;
     fn nv_rs_rmapi_node_gpu_runtime(dev: *mut c_void, owner: *mut c_void) -> i32;
+    #[cfg(not(nv_rs_unified))]
     fn nv_rs_rmapi_node_gpu_remove(dev: *mut c_void);
     fn nv_rs_hwmon_register_dev(dev: *mut c_void, gpu_id: u32) -> i32;
     fn nv_rs_hwmon_unregister_dev(dev: *mut c_void);
@@ -221,7 +222,14 @@ impl ProbeLease {
 
     fn create_owner(self, info: &ProbeInfo) -> Result<(*mut c_void, *mut c_void), i32> {
         let mut owner = ptr::null_mut();
-        status(unsafe { nv_rs_gpu_owner_create(self.0, info, &mut owner) })?;
+        // SAFETY: this probe holds the live lease and the output slot.
+        if let Err(error) = status(unsafe { nv_rs_gpu_owner_create(self.0, info, &mut owner) }) {
+            kernel::pr_warn!(
+                "nvdriver: GPU {:04x}:{:04x} (subsystem {:04x}:{:04x}, boot0 0x{:08x}) not bound: error {}\n",
+                info.vendor, info.device, info.subvendor, info.subdevice, info.boot0, error
+            );
+            return Err(error);
+        }
         let lease = self.0;
         core::mem::forget(self);
         Ok((owner.cast(), lease))
@@ -386,6 +394,9 @@ unsafe extern "C" fn remove(pdev: *mut bindings::pci_dev) {
         }
         #[cfg(nv_rs_unified)]
         crate::ga10x::sleep_reserve(dev.gpu_id(), false);
+        #[cfg(nv_rs_unified)]
+        let unpublished = crate::rmapi_ioctl_native::rmapi_pci_node::remove_pci_node(pdev);
+        #[cfg(not(nv_rs_unified))]
         nv_rs_rmapi_node_gpu_remove(pdev.cast());
         #[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
         {
@@ -401,6 +412,11 @@ unsafe extern "C" fn remove(pdev: *mut bindings::pci_dev) {
         crate::pci_adapter_native::rtd3::retire(pdev);
         bindings::dev_set_drvdata(dev.dev(), ptr::null_mut());
         nv_rs_gpu_owner_remove(owner.cast());
+        #[cfg(nv_rs_unified)]
+        if let Some(gpu_id) = unpublished {
+            // Without a minor, only owner removal joins the runtime worker.
+            crate::rmapi_ioctl_native::rmapi_pci_node::release_unpublished_telemetry(gpu_id);
+        }
         nv_rs_vram_export_remove_done(removal.as_mut_ptr());
     }
 }
@@ -1186,13 +1202,7 @@ fn nv_rs_gpu_pm_suspend_begin(
                     }
                     // SAFETY: The bound device retains this state across S3/S4 resume.
                     // Failed suspend rollback calls resume_system directly and never rearms POST.
-                    if let Ok(lease) = unsafe { crate::gpu::GpuLease::acquire_pinned(gpu.state.cast()) } {
-                        if let Ok(identity) = lease.pci_identity() {
-                            crate::nv_rs_core::gpu::gp100_cold_post::DeviceLatch::new(
-                                identity.domain_bus_device(),
-                            ).system_resume();
-                        }
-                    }
+                    unsafe { crate::gpu::nv_rs_gpu_pm_system_slept(gpu.state.cast()) };
                 }
                 resume_system(gpu)
             });

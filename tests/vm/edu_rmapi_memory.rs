@@ -730,8 +730,7 @@ unsafe fn start_fixture() -> Check {
         linux_status(sysmem_check(device, gpu_id, 0))?;
         linux_status(status_with_log(check_gtt(gpu_id), "GTT cap and release", 0))?;
         pr_info!("NV_RS_VM_GTT_PASS\n");
-        // rmapi_mmap maps RAM with vm_insert_page, one page per call.
-        pr_info!("NV_RS_VM_PAGE_BATCH_CAPABILITY 0\n");
+        pr_info!("NV_RS_VM_PAGE_BATCH_CAPABILITY {}\n", u8::from(cfg!(nv_rs_vm_insert_pages)));
         linux_status(sysmem_check(device, gpu_id, 2))?;
         linux_status(anonymous_pin_check())?;
         linux_status(user_pages_memtype_check(1))?;

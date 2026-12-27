@@ -119,6 +119,9 @@ impl Attempt {
         provided: Option<&[u8]>,
         display: Option<rom_source::Display<'_, D>>,
     ) -> Result<Self, Failure> {
+        // SAFETY: `gpu.lock_register_io()` serializes this GPU's operation mutex in sleepable
+        // non-recursive context and drops `boot` before returning; caller upholds `supplied`'s
+        // safety contract for the source factory, runtime, policy, state, and display inputs.
         unsafe {
             let gpu = owner.try_clone().map_err(|error| Failure {
                 error: Error::Unavailable(error),
@@ -185,6 +188,9 @@ impl Attempt {
         cache: &nv_rs_core::gpu::rom_cache::Cache<LinuxRomStorage>,
         owner_key: u64,
     ) -> Result<rom_acquire::Decision, Error> {
+        // SAFETY: `self.gpu.lock_register_io()` acquires this GPU's sleepable operation mutex
+        // non-recursively and drops `_operation` on return; caller upholds `resume_cache`'s
+        // safety contract for `state`, `cache`, and `owner_key`.
         unsafe {
             let _operation = self.gpu.lock_register_io().map_err(Error::Unavailable)?;
             let result = self
@@ -206,6 +212,9 @@ impl Attempt {
         state: &mut rom_acquire::State<N>,
         gpu921: bool,
     ) -> Result<rom_acquire::Decision, Error> {
+        // SAFETY: `self.gpu.lock_register_io()` acquires this GPU's sleepable operation mutex
+        // non-recursively and drops `io` on return; caller upholds `resume_prom`'s safety
+        // contract for `state`, `gpu921`, and same-GPU source factory prerequisites.
         unsafe {
             // Reject wrong source priority before taking an operation or reading.
             if self.core.decision() != rom_acquire::Decision::Need(rom_acquire::Next::Prom) {
@@ -239,6 +248,10 @@ impl Attempt {
         session: &mut nv_rs_core::gpu::timeout::Session,
         time: &mut T,
     ) -> Result<rom_acquire::Decision, Error> {
+        // SAFETY: `self.gpu.matches_pci(pci)` checks that `pci` matches this GPU lease,
+        // `self.gpu.lock_register_io()` serializes this GPU's sleepable operation mutex
+        // non-recursively and drops `_operation` on return, and caller upholds `resume_acpi`'s
+        // safety contract for `pci`, `state`, `session`, and `time`.
         unsafe {
             if !matches!(
                 self.core.decision(),

@@ -123,6 +123,11 @@ unsafe extern "C" fn plane_check(
         if gem::framebuffer::unscannable((*state).fb, (*plane).type_ == d::drm_plane_type_DRM_PLANE_TYPE_CURSOR) {
             return -(b::EINVAL as i32);
         }
+        if (*plane).type_ == d::drm_plane_type_DRM_PLANE_TYPE_CURSOR
+            && !gem::framebuffer::cursor_valid((*state).fb, (*state).crtc_w, (*state).crtc_h)
+        {
+            return -(b::EINVAL as i32);
+        }
         let crtc_state = new_crtc_state(commit, (*state).crtc);
         if crtc_state.is_null() {
             return 0;

@@ -8,8 +8,9 @@ use crate::{
     retained_native::{self, Link, Owner},
     uvm_page_native::page_layout::direct_address,
 };
+#[cfg(nv_rs_unified)]
+use core::pin::Pin;
 use core::{
-    cell::UnsafeCell,
     ffi::c_void,
     ptr::{self, NonNull},
 };
@@ -124,14 +125,19 @@ impl SleepBuffer {
             .and_then(|n| n.checked_next_multiple_of(b::PAGE_SIZE))
             .filter(|&n| n != 0)
             .ok_or(INVALID)?;
-        let pci = NonNull::new(pci).ok_or(GONE)?;
+        let pci = NonNull::new(pci).ok_or(INVALID)?;
         // SAFETY: the caller's reference is live until we acquire our own.
         let dev = unsafe {
-            let dev = NonNull::new(pci::nv_rs_pci_device(pci.as_ptr()).cast()).ok_or(GONE)?;
             if !pci::nv_rs_pci_get(pci.as_ptr()) {
                 return Err(GONE);
             }
-            dev
+            match NonNull::new(pci::nv_rs_pci_device(pci.as_ptr()).cast()) {
+                Some(dev) if !pci::nv_rs_pci_is_removed(pci.as_ptr()) => dev,
+                _ => {
+                    pci::nv_rs_pci_put(pci.as_ptr());
+                    return Err(GONE);
+                }
+            }
         };
         let mut backing = KBox::new(
             Backing {
@@ -247,32 +253,75 @@ impl SleepBuffer {
 
     pub(crate) fn abandon(self, gpu_id: u32) {
         let raw = KBox::into_raw(self.backing);
-        // SAFETY: ownership transfers to the RM-serialized list.
-        unsafe {
+        // SAFETY: ownership transfers to the list under its own lock.
+        with_abandoned(|list| unsafe {
             (*raw).gpu_id = gpu_id;
-            (*raw).next = *ABANDONED.0.get();
-            *ABANDONED.0.get() = raw;
-        }
+            (*raw).next = list.head;
+            list.head = raw;
+        });
     }
 }
 
-struct Abandoned(UnsafeCell<*mut Backing>);
-// SAFETY: all call sites hold the RM node lock.
-unsafe impl Sync for Abandoned {}
-static ABANDONED: Abandoned = Abandoned(UnsafeCell::new(ptr::null_mut()));
+struct Abandoned {
+    head: *mut Backing,
+}
+// SAFETY: the list owns all linked buffers. Only the lock holder can detach them.
+unsafe impl Send for Abandoned {}
+
+#[cfg(nv_rs_unified)]
+kernel::sync::global_lock! {
+    unsafe(uninit) static ABANDONED: SpinLock<Abandoned> = Abandoned { head: ptr::null_mut() };
+}
+
+/// # Safety
+/// Called once at module initialization before registering PCI devices.
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn init() {
+    // SAFETY: this module has exclusive initialization access.
+    unsafe { ABANDONED.init() };
+}
+
+fn with_abandoned<T>(f: impl FnOnce(&mut Abandoned) -> T) -> T {
+    #[cfg(nv_rs_unified)]
+    return f(&mut ABANDONED.lock());
+    #[cfg(not(nv_rs_unified))]
+    {
+        static ABANDONED: std::sync::Mutex<Abandoned> = std::sync::Mutex::new(Abandoned {
+            head: ptr::null_mut(),
+        });
+        f(&mut ABANDONED.lock().unwrap())
+    }
+}
 
 fn drain(gpu_id: u32, retain: bool) {
-    let mut slot = ABANDONED.0.get();
-    // SAFETY: the RM node lock protects the list. Only detached boxes are
-    // freed or transferred, and the retained list acquires a device reference.
-    unsafe {
-        while !(*slot).is_null() {
-            let raw = *slot;
-            if (*raw).gpu_id != gpu_id {
-                slot = &raw mut (*raw).next;
-                continue;
+    let mut batch = with_abandoned(|list| {
+        let mut head: *mut Backing = ptr::null_mut();
+        let mut tail = &raw mut head;
+        let mut slot = &raw mut list.head;
+        // SAFETY: only list links are touched under the spin lock. No allocation,
+        // sleepable cleanup or callbacks until the selected buffers are detached.
+        unsafe {
+            while !(*slot).is_null() {
+                let raw = *slot;
+                if (*raw).gpu_id != gpu_id {
+                    slot = &raw mut (*raw).next;
+                    continue;
+                }
+                *slot = (*raw).next;
+                *tail = raw;
+                tail = &raw mut (*raw).next;
             }
-            *slot = (*raw).next;
+            *tail = ptr::null_mut();
+        }
+        head
+    });
+    // SAFETY: this detached batch is exclusively owned. The retained list
+    // acquires a device reference before the PCI lease is put.
+    unsafe {
+        while !batch.is_null() {
+            let raw = batch;
+            batch = (*raw).next;
+            (*raw).next = ptr::null_mut();
             if retain {
                 let lease = (*raw).pci.take();
                 retained_native::retain(

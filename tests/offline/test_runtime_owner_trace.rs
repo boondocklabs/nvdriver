@@ -6,6 +6,7 @@ const EIO: i32 = -5;
 const EBUSY: i32 = -16;
 const ENODEV: i32 = -19;
 const ENOSYS: i32 = -38;
+const Idle: u32 = 0;
 const Pending: u32 = 1;
 const Running: u32 = 2;
 static OWNER: AtomicPtr<Owner> = AtomicPtr::new(ptr::null_mut());
@@ -90,10 +91,22 @@ struct Runtime {
     ready: Handle,
     wait: Handle,
     gr_state: AtomicU32,
+    short_wait: AtomicBool,
+    gr_done: Handle,
+    hshub_done: Handle,
+    gr_rc: AtomicI32,
+    hshub_rc: AtomicI32,
     hshub_requested: AtomicBool,
     task: AtomicPtr<u8>,
 }
 impl Runtime {
+    fn with_gr_publication<T>(&self, op: impl FnOnce() -> T) -> T {
+        static PUBLISHING: AtomicBool = AtomicBool::new(false);
+        assert!(!PUBLISHING.swap(true, Ordering::SeqCst));
+        let result = op();
+        assert!(PUBLISHING.swap(false, Ordering::SeqCst));
+        result
+    }
     fn started(&self) -> bool {
         self.started.load(Ordering::Acquire)
     }
@@ -234,9 +247,20 @@ mod worker {
             assert_eq!(wait(), 2);
             assert_eq!(READY.load(Ordering::Relaxed), 1);
             assert_eq!(API.load(Ordering::Acquire), 0);
+            // Both requests arrive between the final poll and the stop signal.
+            r.gr_state.store(Pending, Ordering::Release);
+            r.hshub_requested.store(true, Ordering::Release);
             assert!(!stop());
             assert_eq!(begin(), EBUSY);
             assert_eq!(wait(), 0);
+            assert_eq!(r.gr_state.load(Ordering::Acquire), Idle);
+            assert!(!r.hshub_requested.load(Ordering::Acquire));
+            assert_eq!(r.gr_rc.load(Ordering::Acquire), ENODEV);
+            assert_eq!(r.hshub_rc.load(Ordering::Acquire), ENODEV);
+            assert_eq!(READY.load(Ordering::Relaxed), 3);
+            // Worker retirement may pass through the refusal path again.
+            refuse_requests(r);
+            assert_eq!(READY.load(Ordering::Relaxed), 3);
             assert!(!r.pm_parked.load(Ordering::Acquire));
             assert_eq!(pci_adapter_native::rtd3::PARKS.load(Ordering::Acquire), 0);
             assert_eq!(API.load(Ordering::Acquire), 1);

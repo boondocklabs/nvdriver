@@ -204,6 +204,38 @@ unsafe fn show_tgp(file: *mut b::seq_file, node: *mut GpuNode) {
     emit!(c"\n");
 }
 
+// SAFETY: procfs pins the registered node during the show callback. Take
+// a snapshot before formatting so no driver locks nest under seq_file I/O.
+#[cfg(nv_rs_unified)]
+unsafe extern "C" fn memory_show(file: *mut b::seq_file, _: *mut c_void) -> i32 {
+    unsafe {
+        let report = {
+            let _lock = NodeLock::uninterruptible();
+            let gpu = {
+                let _device = DeviceLock::lock();
+                (*file).private.cast::<GpuNode>().as_ref()
+                    .filter(|node| node.live).map(|node| node.gpu_id)
+            };
+            let pid = (*kernel::task::Task::current_raw()).tgid as u32;
+            gpu.filter(|&id| id != 0).and_then(|id| crate::rmapi_node::memory_report(id, pid))
+        };
+        let Some(report) = report else {
+            __seq_puts(file, text(c"# unavailable\n"));
+            return 0;
+        };
+        b::seq_printf(file, text(c"Total:           %10llu kB\n"), report.total >> 10);
+        b::seq_printf(file, text(c"Free:            %10llu kB\n"), report.free >> 10);
+        b::seq_printf(file, text(c"LargestFree:     %10llu kB\n"), report.largest_free >> 10);
+        if let Some(bytes) = report.movable {
+            b::seq_printf(file, text(c"Movable:         %10llu kB\n"), bytes >> 10);
+        } else {
+            __seq_puts(file, text(c"Movable:            unknown\n"));
+        }
+        b::seq_printf(file, text(c"MoveMaxRequest:  %10llu kB\n"), report.move_max >> 10);
+        0
+    }
+}
+
 #[no_mangle]
 unsafe extern "C" fn nv_rs_proc_gpu_power_show(file: *mut b::seq_file, _: *mut c_void) -> i32 {
     unsafe {
@@ -402,6 +434,8 @@ pub(super) unsafe fn nv_rs_rmapi_proc_gpu_register(
                 let data = node.cast();
                 proc_create_single_data(text(c"information"), 0o444, entry, nv_rs_proc_gpu_info_show, data);
                 proc_create_single_data(text(c"power"), 0o444, entry, nv_rs_proc_gpu_power_show, data);
+                #[cfg(nv_rs_unified)]
+                proc_create_single_data(text(c"memory"), 0o444, entry, memory_show, data);
                 proc_create_single_data(text(c"registry"), 0o444, entry, nv_rs_proc_gpu_registry_show, data);
             }
         }

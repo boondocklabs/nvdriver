@@ -40,6 +40,11 @@ pub unsafe extern "C" fn nv_rs_p2p_get_pages(
     if pdev.is_null() || out.is_null() || length == 0 {
         return -(bindings::EINVAL as c_int);
     }
+    // A raw BAR offset has no RM object to keep its backing resident.
+    #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu), not(nv_rs_dmabuf_guest)))]
+    if crate::rmapi_ioctl_native::rmapi_pages::eviction_enabled() {
+        return -(bindings::EOPNOTSUPP as c_int);
+    }
     if (bar1_offset | length) & (P2P_PAGE_SIZE - 1) != 0 {
         return -(bindings::EINVAL as c_int);
     }

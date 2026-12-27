@@ -269,27 +269,32 @@ fn query_crc(file: &File, request: &Request) -> Status {
     request.exact(36)?;
     let args @ [handle, display, head] = request.read::<[u32; 3]>()?;
     validate(request, nv_rs_nvkms_validate_query_dpy_crc32, args)?;
-    let reply = file.with_state(|state| -> Result<[u8; 24], i32> {
-        let device = queries::display_head(state, handle, display, head)?;
-        #[cfg(nv_rs_modeset_unified)]
-        if let Some(display) = unsafe { device.display.as_ref() } {
-            if let Ok(frame) = display.frame_crc(head) {
-                let mut reply = [0_u8; 24];
-                for (slot, value) in [frame.compositor, frame.raster, frame.output]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let offset = slot * 8;
-                    reply[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
-                    reply[offset + 4] = 1;
-                }
-                return Ok(reply);
-            }
+    // Check authority and pin the device while FREE_DEVICE is excluded.
+    // Never hold the owner or file lock while waiting for display hardware.
+    let pin = {
+        let _owner = owner_lock();
+        file.with_state(|state| {
+            let device = queries::display_head(state, handle, display, head)?;
+            permissions::require_sub_owner(state, file, handle)?;
+            // SAFETY: The file mutex protects the standalone display pointer.
+            Ok::<_, i32>(if device.display.is_null() {
+                None
+            } else {
+                unsafe { queries::RetainedDevice::retain(device.display) }
+            })
+        })?
+    };
+    let mut reply = [0_u8; 24];
+    #[cfg(nv_rs_modeset_unified)]
+    if let Some(frame) = pin.and_then(|device| device.frame_crc(head).ok()) {
+        for (slot, value) in [frame.compositor, frame.raster, frame.output].into_iter().enumerate() {
+            let offset = slot * 8;
+            reply[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+            reply[offset + 4] = 1;
         }
-        #[cfg(not(nv_rs_modeset_unified))]
-        let _ = device;
-        Ok([0_u8; 24])
-    })?;
+    }
+    #[cfg(not(nv_rs_modeset_unified))]
+    drop(pin);
     request.write(12, &reply)
 }
 

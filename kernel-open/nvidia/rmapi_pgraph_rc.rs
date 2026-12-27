@@ -20,6 +20,10 @@ pub(crate) struct Fault {
 }
 
 impl Fault {
+    fn detail_word(self) -> u64 {
+        (u64::from(self.mask) << 32) | u64::from(self.detail)
+    }
+
     const EMPTY: Self = Self {
         generation: 0,
         instance: 0,
@@ -105,19 +109,21 @@ impl Queue {
             && self.dropped.is_none()
     }
 
-    fn push(&mut self, request: Request) {
+    fn push(&mut self, request: Request) -> bool {
         for index in 0..self.count {
             let existing = &mut self.ring[(self.head + index) % CAPACITY];
             if existing.fault.merge(request.fault) {
                 existing.retries = existing.retries.max(request.retries);
-                return;
+                return true;
             }
         }
         if self.has_room() {
             self.ring[(self.head + self.count) % CAPACITY] = request;
             self.count += 1;
+            true
         } else {
             self.dropped = Some(request.fault);
+            false
         }
     }
 }
@@ -371,6 +377,34 @@ pub(crate) fn cancel_instance(gpu: u32, instance: u64) {
     });
 }
 
+/// The deferred worker is not the faulting process. Print only GPU context.
+struct FaultLine<'a> {
+    gpu: u32,
+    fault: Fault,
+    result: &'a crate::rmapi_node::FaultRecovery,
+    mmu: &'a str,
+}
+
+impl kernel::fmt::Display for FaultLine<'_> {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let gpu = self.gpu;
+        let fault = self.fault;
+        let result = self.result;
+        let [gr, ctx, eng] = result.diag;
+        write!(out, "NVRM: Xid (PCI:{:04x}:{:02x}:{:02x}.0): {}, Channel {:08x}, TSG {}, ",
+            gpu >> 16, (gpu >> 8) & 0xff, gpu & 0xff, fault.xid, result.channel, result.tsg)?;
+        match fault.xid {
+            31 => write!(out, "{} (info={:#x} ", self.mmu, fault.warp_esr)?,
+            32 => write!(out, "PBDMA error pbdma_mask={:#x} intr0={:#x} intr1={:#x} (",
+                fault.warp_esr, fault.mask, fault.detail)?,
+            _ => write!(out, "ExDetail {:#x} warp_esr={:#x} (",
+                fault.detail_word(), fault.warp_esr)?,
+        }
+        write!(out, "inst={:#x} notified={} gr_st={gr:#x} ctx={ctx:#x} eng={eng:#x})",
+            fault.instance, result.notified)
+    }
+}
+
 fn log_fault(gpu: u32, fault: Fault, reason: &str) {
     kernel::pr_err!("nvidia_rs: GPU {gpu:#x} Xid {} PGRAPH {reason} (instance={:#x} mask={:#x} detail={:#x} warp={:#x})\n",
         fault.xid, fault.instance, fault.mask, fault.detail, fault.warp_esr);
@@ -391,9 +425,8 @@ unsafe extern "C" fn run(_: *mut b::work_struct) {
             let fault = request.fault;
             let mut retry = false;
             let mut stale;
-            let mut chid = u32::MAX;
-            let mut tsg = u32::MAX;
-            let mut diagnostic = [0; 3];
+            let mut mmu = [0u8; 192];
+            let mut recovery = None;
             {
                 let _lock = NodeLock::uninterruptible();
                 stale = with_state(|state| {
@@ -408,45 +441,54 @@ unsafe extern "C" fn run(_: *mut b::work_struct) {
                             gpu, fault.generation, fault.instance, fault.xid, fault.warp_esr,
                         )
                     };
-                    chid = result.channel;
-                    tsg = result.tsg;
-                    diagnostic = result.diag;
                     retry = result.retry;
                     stale = retired;
+                    if !stale && !retry && fault.xid == 31 {
+                        let va = fault.detail_word();
+                        // SAFETY: the node lock protects the architecture lookup.
+                        unsafe { crate::rmapi_node::mmu_fault_text(gpu, va, fault.warp_esr, &mut mmu) };
+                    }
+                    recovery = Some(result);
                 }
             }
-            if retry && request.retries < RETRIES {
+            let requeue = !stale && retry && request.retries < RETRIES;
+            if requeue {
                 request.retries += 1;
                 unsafe { b::msleep(5) };
-                with_state(|state| {
-                    if let Some(queue) =
-                        state.queue(gpu, false).filter(|queue| queue.epoch == epoch)
-                    {
-                        queue.reserved -= 1;
-                        if !queue.in_flight_stale {
-                            queue.push(request);
-                        }
-                        queue.in_flight_instance = 0;
-                    }
+            }
+            // A close or purge may have invalidated this request during the
+            // sleep. Serialize the final ownership check and queued-bit clear
+            // with channel teardown. Never take the node lock under the spinlock.
+            {
+                let _lock = NodeLock::uninterruptible();
+                let abandoned = with_state(|state| {
+                    let Some(queue) = state.queue(gpu, false).filter(|q| q.epoch == epoch) else {
+                        stale = true;
+                        return false;
+                    };
+                    stale |= queue.in_flight_stale;
+                    queue.reserved -= 1;
+                    queue.in_flight_instance = 0;
+                    !stale && retry && !(requeue && queue.push(request))
                 });
-            } else {
-                if !stale {
-                    log_fault(
-                        gpu,
-                        fault,
-                        if retry {
-                            "recovery retries exhausted"
-                        } else {
-                            "fault processed"
-                        },
-                    );
+                if abandoned {
+                    // SAFETY: the node lock excludes replacement. The helper
+                    // additionally checks the runtime generation.
+                    unsafe { crate::rmapi_node::abandon_pgraph_fault(
+                        gpu, fault.generation, fault.instance, fault.xid,
+                    ) };
                 }
-                with_state(|state| {
-                    if let Some(queue) = state.queue(gpu, false).filter(|queue| queue.epoch == epoch) {
-                        queue.in_flight_instance = 0;
-                    }
-                });
-                release(gpu, epoch, 1);
+            }
+            if !stale && !requeue {
+                if retry {
+                    log_fault(gpu, fault, "recovery retries exhausted");
+                } else if let Some(result) = recovery {
+                    let bytes = core::ffi::CStr::from_bytes_until_nul(&mmu).unwrap_or(c"");
+                    let line = FaultLine {
+                        gpu, fault, result: &result, mmu: bytes.to_str().unwrap_or("MMU Fault"),
+                    };
+                    kernel::pr_err!("{}\n", line);
+                }
             }
         }
         if poll {

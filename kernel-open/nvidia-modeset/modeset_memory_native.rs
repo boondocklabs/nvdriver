@@ -88,6 +88,7 @@ unsafe extern "C" {
     fn nv_rs_modeset_vram_free(gpu: u32, token: u64);
     fn nv_rs_modeset_query_rm_mem(client: u32, handle: u32, info: *mut Vram) -> i32;
     fn nv_rs_modeset_vram_bar1_info(gpu: u32, offset: u64, size: u64, address: *mut u64) -> i32;
+    fn vmap(pages: *mut *mut bindings::page, count: u32, flags: usize, prot: bindings::pgprot_t) -> *mut c_void;
     fn vunmap(address: *const c_void);
 }
 
@@ -750,7 +751,7 @@ pub(super) fn import_fd(
     publish: impl FnOnce(KBox<Entry>) -> *mut Memory,
 ) -> *mut Memory {
     let Ok(file) = kernel::fs::LocalFile::fget(fd) else { return ptr::null_mut() };
-    import_file(display, &file, size, vidmem, publish)
+    import_file(display, &file, size, vidmem, true, publish)
 }
 
 pub(super) fn import_file(
@@ -758,6 +759,7 @@ pub(super) fn import_file(
     file: &kernel::fs::LocalFile,
     size: u64,
     vidmem: u8,
+    scanout: bool,
     publish: impl FnOnce(KBox<Entry>) -> *mut Memory,
 ) -> *mut Memory {
     if display.h_client == 0 {
@@ -796,7 +798,7 @@ pub(super) fn import_file(
         imported.bar1_phys = info.bar1;
         imported.rm_mem_handle = handle;
         entry.memory = imported;
-        if display.rm_disp_ready
+        if scanout && display.rm_disp_ready
             && !attach_ctxdma(display, &mut entry.memory)
             && display.caps.window_channel_class < 0xc97e
         {
@@ -830,6 +832,102 @@ pub(super) fn import_file(
     }
     publish(entry)
 }
+
+#[cfg(nv_rs_modeset_unified)]
+mod semaphore {
+    use super::*;
+// PAGE_KERNEL on x86-64, including the boot-time encryption and PTE masks.
+#[cfg(target_arch = "x86_64")]
+fn kernel_page_protection() -> bindings::pgprot_t {
+    const FLAGS: usize = (1 << bindings::_PAGE_BIT_PRESENT)
+        | (1 << bindings::_PAGE_BIT_RW)
+        | (1 << bindings::_PAGE_BIT_ACCESSED)
+        | (1 << bindings::_PAGE_BIT_DIRTY)
+        | (1 << bindings::_PAGE_BIT_NX)
+        | (1 << bindings::_PAGE_BIT_GLOBAL);
+    bindings::pgprot_t {
+        // SAFETY: Both architecture masks are initialized before module load.
+        pgprot: unsafe {
+            (FLAGS | (ptr::read_volatile(&raw const bindings::sme_me_mask) as usize))
+                & ptr::read_volatile(&raw const bindings::__default_kernel_pte_mask)
+        },
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+use arm64_page_protection::kernel_page as kernel_page_protection;
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn io_map_wc(physical: u64, size: usize) -> *mut c_void {
+    // SAFETY: The caller owns the static BAR1 aperture for this range.
+    unsafe { bindings::ioremap_wc(physical, size) }
+}
+
+#[cfg(target_arch = "aarch64")]
+use arm64_page_protection::ioremap_wc as io_map_wc;
+
+
+    pub(crate) struct SemaphoreMap {
+        display: *const Display,
+        entry: Option<KBox<Entry>>,
+        pub(crate) address: *mut u8,
+    }
+
+    impl SemaphoreMap {
+        pub(crate) fn uses_bar1(&self) -> bool {
+            self.entry.as_ref().is_some_and(|entry| entry.memory.is_vidmem != 0)
+        }
+
+        /// # Safety
+        /// The standalone device reference must outlive this mapping. The
+        /// caller validated both the 8-byte alignment and 96-byte extent.
+        pub(crate) unsafe fn import(
+            display: &Display, file: &kernel::fs::LocalFile, size: u64, offset: u64,
+        ) -> Result<Self, i32> {
+            let mut mapping = Self { display, entry: None, address: ptr::null_mut() };
+            import_file(display, file, size, 0, false, |mut entry| {
+                let memory = &raw mut entry.memory;
+                mapping.entry = Some(entry);
+                memory
+            });
+            let memory = &mapping.entry.as_ref().ok_or(EINVAL)?.memory;
+            if offset.checked_add(96).is_none_or(|end| end > memory.size) {
+                return Err(EINVAL);
+            }
+            // SAFETY: Entry pins the imported pages or static BAR1 range.
+            // The final release unmaps it after unlinking from all workers.
+            let address = unsafe {
+                if memory.is_vidmem != 0 && memory.bar1_phys != 0 {
+                    io_map_wc(memory.bar1_phys, memory.size as usize)
+                } else if memory.is_vidmem == 0 && !memory.pages.is_null() {
+                    const VM_MAP: usize = 4;
+                    vmap(memory.pages, memory.page_count, VM_MAP, memory.cpu_cache.apply(kernel_page_protection()))
+                } else {
+                    ptr::null_mut()
+                }
+            };
+            if address.is_null() {
+                return Err(EINVAL);
+            }
+            memory.kmap_addr.store(address, Ordering::Release);
+            mapping.address = address.cast::<u8>().wrapping_add(offset as usize);
+            Ok(mapping)
+        }
+    }
+
+    impl Drop for SemaphoreMap {
+        fn drop(&mut self) {
+            if let Some(entry) = self.entry.take() {
+                // SAFETY: Standalone close unlinks all controls and drains
+                // the worker before dropping the associated device reference.
+                entry.destroy(unsafe { &*self.display });
+            }
+        }
+    }
+}
+
+#[cfg(nv_rs_modeset_unified)]
+pub(crate) use semaphore::SemaphoreMap;
 
 pub(super) fn export_fd(display: &Display, memory: &Memory, fd: u32) -> i32 {
     if display.h_client == 0 {

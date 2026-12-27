@@ -127,7 +127,7 @@ const FLAGS: [(usize, u32); 5] = [
 impl StockTiming {
     fn encode(mode: &NvkmsModeTiming) -> Self {
         let mut wire = Self {
-            clock_hz: u64::from(mode.pixel_clock_khz) * 1000,
+            clock_hz: (u64::from(mode.pixel_clock_khz) + 5) / 10 * 10_000,
             refresh_mhz: mode.refresh_mhz,
             horizontal: [
                 mode.hdisplay as u16,
@@ -145,6 +145,19 @@ impl StockTiming {
             image_size_mm: mode.image_size_mm,
             ..Self::default()
         };
+        // NVT stores whole lines per field after calculating the precise
+        // refresh rate. It also restores the VGA clock hidden by EDID rounding.
+        if mode.flags & 0x10 != 0 {
+            wire.vertical[3] &= !1;
+        }
+        if wire.clock_hz == 25_180_000 && mode.flags & 0x1f == 0xa
+            && wire.horizontal == [640, 656, 752, 800, 0]
+            && wire.vertical == [480, 490, 492, 525]
+            && matches!(mode.refresh_mhz, 60_000 | 59_940)
+        {
+            wire.clock_hz = 25_175_000;
+            wire.refresh_mhz = 59_940;
+        }
         for (index, flag) in FLAGS {
             wire.properties[index] = u8::from(mode.flags & flag != 0);
         }

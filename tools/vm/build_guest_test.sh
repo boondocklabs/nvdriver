@@ -91,6 +91,7 @@ cp "$ROOT/kernel-open/nvidia/gpu_bridge.h" "$ROOT/kernel-open/nvidia/system_memo
 cp "$ROOT/kernel-open/nvidia/rmapi_proc_native.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/page_cache.rs" "$ROOT/kernel-open/nvidia/kms_pages.rs" "$OUT/"
 cp "$ROOT/kernel-open/nvidia/rmapi_cpu_native.rs" "$ROOT/kernel-open/nvidia/rmapi_task_native.rs" "$ROOT/kernel-open/nvidia/rmapi_params_native.rs" "$ROOT/kernel-open/nvidia/rmapi_ioctl_native.rs" "$ROOT/kernel-open/nvidia/rmapi_nice.rs" "$ROOT/kernel-open/nvidia/rmapi_file.rs" "$ROOT/kernel-open/nvidia/rmapi_device_state.rs" "$ROOT/kernel-open/nvidia/rmapi_pci_node.rs" "$ROOT/kernel-open/nvidia/rmapi_platform_mmap.rs" "$ROOT/kernel-open/nvidia/rmapi_proc_gpu.rs" "$ROOT/kernel-open/nvidia/rmapi_proc_prio.rs" "$ROOT/kernel-open/nvidia/rmapi_userd.rs" "$ROOT/kernel-open/nvidia/rmapi_mmio.rs" "$ROOT/kernel-open/nvidia/rmapi_system_view.rs" "$ROOT/kernel-open/nvidia/rmapi_external.rs" "$ROOT/kernel-open/nvidia/rmapi_pages.rs" "$ROOT/kernel-open/nvidia/rmapi_host_dma.rs" "$ROOT/kernel-open/nvidia/rmapi_pins.rs" "$ROOT/kernel-open/nvidia/rmapi_kernel_init.rs" "$ROOT/kernel-open/nvidia/rmapi_globals.rs" "$ROOT/kernel-open/nvidia/rmapi_trace.rs" "$ROOT/kernel-open/nvidia/rmapi_mmap.rs" "$ROOT/kernel-open/nvidia/rmapi_node.h" "$ROOT/kernel-open/nvidia/uvm_node.h" "$ROOT/kernel-open/nvidia/dmabuf_native.rs" "$ROOT/kernel-open/nvidia/dmabuf_p2p.h" "$ROOT/kernel-open/nvidia/ioctl_envelope.rs" "$OUT/"
+cp "$ROOT/tests/vm/gp100_profile.rs" "$ROOT/tests/vm/edu_page_batch.rs" "$OUT/"
 cp "$ROOT/tests/vm/edu_scheduling.rs" "$ROOT/tests/vm/edu_irq_fixture.rs" "$ROOT/tests/vm/edu_pci_memory.rs" "$ROOT/tests/vm/edu_pci_config.rs" "$ROOT/tests/vm/edu_gsp_services.rs" "$ROOT/tests/vm/edu_probe.rs" "$ROOT/tests/vm/edu_gpu_lifetime.rs" "$ROOT/tests/vm/edu_lifetime_report.rs" "$ROOT/tests/vm/edu_rom_fw_types.rs" "$ROOT/tests/vm/edu_module_native.rs" "$ROOT/tests/vm/edu_fixtures.rs" "$ROOT/tests/vm/edu_hwmon_fixture.rs" "$ROOT/tests/vm/edu_uvm_ledger.rs" "$ROOT/tests/vm/edu_rmapi_memory.rs" "$ROOT/tests/vm/rom_fw_test.rs" "$ROOT/tests/vm/rom_fw_test.h" "$OUT/"
 cp "$ROOT/tests/vm/rom_cpu_test_native.rs" "$ROOT/tests/vm/fault_word_test.rs" "$ROOT/tests/vm/fault_word_test.h" "$OUT/"
 cp "$ROOT/tests/dma-mock/page_table_oracle_native.rs" "$OUT/"
@@ -285,6 +286,13 @@ RUSTFLAGS_rom_acpi_native.o += --check-cfg='cfg(nv_rs_rom_fw_host, CONFIG_ACPI)'
 RUSTFLAGS_rom_fw_native.o += --cfg nv_rs_rom_fw_vm_fixture --check-cfg='cfg(nv_rs_rom_fw_vm_fixture, nv_rs_rom_fw_host)' \
     --check-cfg='cfg(CONFIG_X86, CONFIG_HAS_DMA, CONFIG_DMA_NEED_SYNC, CONFIG_DMA_API_DEBUG)'
 # Keep adapters that share typed Rust state in the same crate as the EDU module.
+rustflags-y += --check-cfg='cfg(nv_rs_vm_insert_pages)'
+ifneq ($(NV_RS_EDU_FORCE_SCALAR_MMAP),1)
+ifneq ($(filter -DNV_RS_HAVE_VM_INSERT_PAGES,$(ccflags-y)),)
+RUSTFLAGS_edu_module_native.o += --cfg nv_rs_vm_insert_pages --check-cfg='cfg(CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP)'
+RUSTFLAGS_edu_rmapi_memory.o += --cfg nv_rs_vm_insert_pages
+endif
+endif
 RUSTFLAGS_edu_module_native.o += --cfg nv_rs_edu_gate --check-cfg='cfg(nv_rs_edu_gate)'
 RUSTFLAGS_edu_module_native.o += $(RUSTFLAGS_hwmon_native.o)
 RUSTFLAGS_edu_module_native.o += $(RUSTFLAGS_pci_adapter_native.o)

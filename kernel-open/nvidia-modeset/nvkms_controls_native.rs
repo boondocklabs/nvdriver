@@ -161,6 +161,9 @@ fn display_event_control(file: &File, request: &Request) -> Status {
             Err(EINVAL)
         }
         60 => Err(EINVAL), // SET_FLIPLOCK_GROUP is unsupported (SD-15).
+        #[cfg(nv_rs_modeset_unified)]
+        61..=63 => semaphore_control(file, request),
+        #[cfg(not(nv_rs_modeset_unified))]
         61 => {
             request.exact(32)?;
             let [device, display, surface, _pad, offset_lo, _offset_hi] = read_words(request)?;
@@ -171,12 +174,14 @@ fn display_event_control(file: &File, request: &Request) -> Status {
             // No physical vblank-semaphore backend has been registered.
             Err(EOPNOTSUPP)
         }
+        #[cfg(not(nv_rs_modeset_unified))]
         62 => {
             request.exact(16)?;
             let _: [u32; 3] = read_words(request)?;
             // No successful ENABLE has published a control handle.
             Err(EINVAL)
         }
+        #[cfg(not(nv_rs_modeset_unified))]
         63 => {
             request.exact(16)?;
             let [device, display, _head_mask] = read_words(request)?;
@@ -190,4 +195,73 @@ fn display_event_control(file: &File, request: &Request) -> Status {
         }
         _ => Err(EINVAL),
     }
+}
+
+#[cfg(nv_rs_modeset_unified)]
+fn semaphore_control(file: &File, request: &Request) -> Status {
+    use crate::modeset_hw_commit_native::memory::SemaphoreMap;
+    if request.command != 61 {
+        request.exact(16)?;
+        let [device, display, arg] = read_words(request)?;
+        let _owner = owner_lock();
+        return file.with_state(|state| {
+            let slot = queries::display_slot(state, device, display)?;
+            // SAFETY: The file mutex excludes standalone close.
+            let (vblank, _) = unsafe { slot.as_ref() }.ok_or(EINVAL)?.semaphore_device();
+            if request.command == 62 {
+                if !vblank.remove_control(slot.cast(), display, arg, true) {
+                    return Err(EINVAL);
+                }
+            } else {
+                permissions::require_sub_owner(state, file, device).map_err(|_| EINVAL)?;
+                vblank.accelerate(arg);
+            }
+            Ok(())
+        });
+    }
+
+    request.exact(32)?;
+    let [device, display, surface, _, lo, hi] = read_words(request)?;
+    let offset = u64::from(lo) | (u64::from(hi) << 32);
+    let handle = {
+        let _owner = owner_lock();
+        file.with_state(|state| {
+            let slot = queries::display_slot(state, device, display)?;
+            // SAFETY: The owner and file guards pin the backing and the
+            // standalone device. A reservation owns no backing reference.
+            unsafe {
+                let (vblank, gpu) = slot.as_ref().ok_or(EINVAL)?.semaphore_device();
+                super::surface::with_rm_file(file, device, surface, offset, |_, _| Ok(()))?;
+                vblank.check_irqs(gpu)?;
+                vblank.controls.reserve(slot.cast(), display)
+            }
+        })?
+    };
+
+    // Userfaultfd can block this copy indefinitely. Hold no driver lock,
+    // device or surface reference while publishing the reserved handle.
+    let reply = request.write(24, &handle);
+    let _owner = owner_lock();
+    file.with_state(|state| {
+        // Device handles are monotonic. A concurrent close has already
+        // canceled all reservations on that standalone display.
+        let slot = queries::display_slot(state, device, display)?;
+        // SAFETY: The file mutex excludes concurrent standalone close.
+        let (vblank, gpu) = unsafe { slot.as_ref() }.ok_or(EINVAL)?.semaphore_device();
+        let result = reply.and_then(|()| {
+            vblank.check_irqs(gpu)?;
+            // SAFETY: The owner lock excludes backing retirement. The
+            // standalone display cancels this control before its last put.
+            unsafe {
+                super::surface::with_rm_file(file, device, surface, offset, |file, size| {
+                    let mapping = SemaphoreMap::import(gpu, file, size, offset)?;
+                    vblank.publish_control(slot.cast(), display, handle, mapping)
+                })
+            }
+        });
+        if result.is_err() {
+            vblank.remove_control(slot.cast(), display, handle, false);
+        }
+        result
+    })
 }

@@ -43,7 +43,7 @@ struct Caps { display_present:u32, core_channel_class:u32, window_channel_class:
 #[derive(Default)]
 struct Display {
     gpu_id:u32, h_client:u32, caps:Caps, core_pb:Dma, core_notifier:Dma, win_pb:[Dma;4],
-    cursor_ready:[bool;4], win_ready:[bool;4], hw_channels_ready:bool, core_ready:bool,
+    cursor_ready:[bool;4], win_ready:[bool;4], hw_channels_ready:bool, core_ready:bool, notify_bound:bool,
     bar:*mut c_void, win_put:UnsafeCell<[u32;4]>, crc_notifiers:[Dma;4], fail:u32,
 }
 fn alloc_dma_context(_:u32,_:u32,_:u32,_:u32,_:u32,_:u64,_:&mut Dma)->bool { true }

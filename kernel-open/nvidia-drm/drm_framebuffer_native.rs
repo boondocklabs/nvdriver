@@ -11,11 +11,28 @@ struct Framebuffer {
     gem: *mut Gem,
     has_unscannable_import: bool,
     imported_cursor: bool,
+    has_window: bool,
 }
 
 pub(crate) unsafe fn unscannable(fb: *mut drm::drm_framebuffer, cursor: bool) -> bool {
     let fb = unsafe { &*fb.cast::<Framebuffer>() };
     fb.has_unscannable_import || (cursor && fb.imported_cursor)
+}
+
+// NVDisplay reads an entire square cursor, and a 32x32 image still
+// occupies 32 rows of 256 bytes. Devices without windows only limit size.
+fn cursor_fits(window: bool, width: u32, height: u32, bytes: usize, w: u32, h: u32) -> bool {
+    w <= 256 && h <= 256 && (!window || (matches!(width, 32 | 64 | 128 | 256)
+        && width == height && width == w && width == h
+        && bytes >= if width == 32 { 8192 } else { (width * width * 4) as usize }))
+}
+
+pub(crate) unsafe fn cursor_valid(fb: *mut drm::drm_framebuffer, w: u32, h: u32) -> bool {
+    // SAFETY: The atomic plane state pins the framebuffer and its first GEM.
+    unsafe {
+        let fb = &*fb.cast::<Framebuffer>();
+        cursor_fits(fb.has_window, fb.base.width, fb.base.height, (*fb.gem).base.size, w, h)
+    }
 }
 
 // Before C97E a window needs a context DMA, which imports lack.
@@ -168,6 +185,7 @@ unsafe fn framebuffer(
         }
         (*wrapper).gem = (*base).obj[0].cast();
         (*wrapper).has_unscannable_import = has_unscannable_import;
+        (*wrapper).has_window = window.is_some();
         (*wrapper).imported_cursor = !supports_import((*(*wrapper).gem).kind, window, true);
         drm::drm_helper_mode_fill_fb_struct(dev, base, info, mode);
         let ret = drm::drm_framebuffer_init(dev, base, &raw const FRAMEBUFFER_FUNCS.0);

@@ -2817,18 +2817,24 @@ fn map_ctx_buf(
 
 /// A GR or falcon context buffer of `size` bytes, 4 KiB aligned, zeroed by the CE scrubber
 /// (`ga10x_scrub::zero_vram`, which falls back to CPU stores when the scrubber is not up), like client video
-/// memory here and like stock's scrubbing (`ceutilsMemset`, see SD-50). CPU stores through the BAR0 window ran at about
-/// 29 MB/s on a Thunderbolt-attached GA102, holding the RM API lock for each 1.6 MiB buffer. `None`: no room, or the zeroing failed; then the pages stay
-/// allocated, since a CE write may still be in flight to them.
-fn alloc_ctx_zeroed(g: &mut Ga10xGpu, size: u64) -> Option<u64> {
-    // A zero-FB device backs the area with coherent system memory. Its
-    // DMA addresses cannot be used as physical VRAM for the scrubber.
+/// memory here (stock divergence SD-102). CPU stores through the BAR0 window ran at about 29 MB/s on a
+/// Thunderbolt-attached GA102, holding the RM API lock for each 1.6 MiB buffer. Behind queued scrubs the CPU zeroes a
+/// buffer of the kernel-side area that the 1:1 BAR1 window covers. `None`: no room, or the zeroing failed; then the
+/// pages stay allocated, since a CE write may still be in flight to them.
+pub(crate) fn alloc_ctx_zeroed(g: &mut Ga10xGpu, size: u64) -> Option<u64> {
     if g.mem.zero_fb {
         return g.mem.alloc(size, 0x1000);
     }
     let pa = g.mem.alloc_ctx(size, 0x1000)?;
     let bytes = size.next_multiple_of(0x1000);
-    if crate::ga10x_scrub::zero_vram(g, pa, bytes).is_err() {
+    // The copy engine zeroes the buffer after every scrub that is queued. After a burst of frees those can be all of
+    // the video memory, 0.4 s under the RM API lock on an RTX 4090. The CPU may write at once: no scrub is ever queued
+    // for the area. Lent chunks are rare, so they keep the copy engine. It also takes the whole buffer when the window
+    // cannot be mapped: BAR0 is slower than the wait.
+    let by_cpu = g.mem.area_in_bar1(pa, bytes)
+        && crate::ga10x_scrub::has_queued(g)
+        && g.mem.zero_through_bar1(pa, bytes).is_ok();
+    if !by_cpu && crate::ga10x_scrub::zero_vram(g, pa, bytes).is_err() {
         ga10x_gsp::error(g.pci, b"context buffer not zeroed, kept out of use (address, bytes)\0", pa, bytes, 0, 0);
         return None;
     }
@@ -3287,12 +3293,12 @@ fn reconcile_pending_channel(g: &mut Ga10xGpu, client: u32, object: u32) -> Resu
 /// every program counts as in use and its memory stays.
 pub(crate) fn sample_channels(g: &mut Ga10xGpu, asleep: bool) -> bool {
     if asleep {
-        return g.objs.active_channels().iter().any(|c| c.handle != 0);
+        return g.objs.active_channels().iter().any(|c| c.handle != 0 && !c.free_deferred);
     }
     let readable = |v: &u32| *v != u32::MAX && *v >> 20 != 0xbad;
     let (now, turing, regs) = (ga10x_gsp::now_ns(), g.turing(), g.mem.regs);
     let mut any = false;
-    for c in g.objs.chan[..g.objs.chan_end].iter_mut().filter(|c| c.handle != 0) {
+    for c in g.objs.chan[..g.objs.chan_end].iter_mut().filter(|c| c.handle != 0 && !c.free_deferred) {
         any = true;
         let status = (crate::rmapi_engine::CCSR_BASE + 4) as u32 + 8 * c.chid;
         let status = if turing { regs.try_rd(status).ok().filter(readable) } else { None };
@@ -3317,7 +3323,7 @@ pub(crate) fn program_in_use(g: &Ga10xGpu, client: u32, pid: u32) -> bool {
 }
 
 fn program_channels(g: &Ga10xGpu, client: u32, pid: u32) -> impl Iterator<Item = &Chan> {
-    let of_program = move |c: &&Chan| c.handle != 0 && (c.client == client || c.process.pid == pid);
+    let of_program = move |c: &&Chan| c.handle != 0 && !c.free_deferred && (c.client == client || c.process.pid == pid);
     g.objs.active_channels().iter().filter(of_program)
 }
 
@@ -3359,7 +3365,7 @@ pub(crate) fn set_space_running(
             let ch = &g.objs.chan[slot];
             slot += 1;
             // Freed in GSP-RM, the slot only waits for UVM's release.
-            if ch.handle == 0 {
+            if ch.handle == 0 || ch.free_deferred {
                 continue;
             }
             let (client, handle) = (ch.client, ch.handle);
@@ -4818,11 +4824,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_freed_channel_slot_is_neither_stopped_nor_in_the_way() {
+    fn a_freed_channel_that_uvm_retains_is_neither_stopped_nor_in_the_way() {
         with_zero_fb_replies(&[], |g| {
             seed_space_channels(g, 1, 0, 2);
             let freed = &mut g.objs.chan[1];
-            freed.handle = 0;
+            (freed.host_retired, freed.free_deferred, freed.vas) = (true, true, 8);
             for run in [false, true] {
                 let mut count = 0;
                 let result = set_space_running(g, 0x1000, run, &test_space_of, |_, params| {
@@ -5410,10 +5416,9 @@ pub(crate) mod tests {
                 assert!(!program_in_use(g, 0xc1e0_0030, 300), "no channel");
                 assert!(!program_in_use(g, client, 100));
                 // A freed channel that UVM retains is no channel of the program.
-                let handle = g.objs.chan[2].handle;
-                g.objs.chan[2].handle = 0;
+                g.objs.chan[2].free_deferred = true;
                 assert_eq!(idle(g), (true, false));
-                g.objs.chan[2].handle = handle;
+                g.objs.chan[2].free_deferred = false;
                 // Another client of the same process sends work.
                 set(put(9), 1);
                 sample_channels(g, false);

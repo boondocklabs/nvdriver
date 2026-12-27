@@ -185,6 +185,12 @@ impl RetainedDevice {
     }
 
     #[cfg(nv_rs_modeset_unified)]
+    pub(super) fn frame_crc(&self, head: u32) -> Result<crate::crc::FrameCrc, i32> {
+        // SAFETY: The retained device cannot close until this reference drops.
+        unsafe { &*self.0 }.frame_crc(head)
+    }
+
+    #[cfg(nv_rs_modeset_unified)]
     pub(super) fn busy_base_channels(&self, selected: [u32; 4]) -> [u32; 4] {
         // SAFETY: retain obtained a non-null device reference held until Drop.
         unsafe { &*self.0 }.busy_base_channels(selected)

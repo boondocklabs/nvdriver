@@ -149,9 +149,7 @@ impl HeapBuf {
         let p = unsafe { nv_rs_clock_store_alloc(len) } as *mut u8;
         let ptr = NonNull::new(p)?;
         let mut buf = Self { ptr, len };
-        for b in buf.as_mut_slice().iter_mut() {
-            *b = core::hint::black_box(0);
-        }
+        nv_rs_core::le::idx::zero(buf.as_mut_slice());
         Some(buf)
     }
     pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
@@ -1981,14 +1979,13 @@ pub(crate) fn gp104_runtime_vram(
     allow_unverified: bool,
     firmware: &Result<LoadedPack, crate::firmware_pack::Error>,
 ) -> Result<Option<u64>, i32> {
-    const TESLA_P4: u16 = 0x1bb3;
     const GTX_1070: u16 = 0x1b81;
     // Quadro P400 (GP107GL): never POSTed by the system BIOS when it is not the boot display.
     const QUADRO_P400: u16 = 0x1cb3;
     if vbios_devinit::is_gtx_1080(device) {
         return Ok(None);
     }
-    let verified_device = matches!(device, TESLA_P4 | GTX_1070 | QUADRO_P400);
+    let verified_device = PascalDevinitChip::is_verified_device(device);
     if !allow_unverified && !verified_device {
         return Ok(None);
     }
@@ -2011,7 +2008,7 @@ pub(crate) fn gp104_runtime_vram(
         return Err(-5);
     }
     if !vbios_devinit::cold_post_admitted(device, chip, allow_unverified) {
-        // #545 reports cold GP102 and GTX 1080 legacy-path failures; #545/#1580 own those boards.
+        // #545 reports cold GTX 1080 legacy-path failures; unverified boards require opt-in.
         return Ok(None);
     }
     if progress == DevinitProgress::DmaRetained {

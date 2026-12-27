@@ -264,6 +264,11 @@ unsafe fn add_gpu(address: &Address, gpu: &Gpu, registration: &Registration) -> 
         if (address.minor(&lock) as usize) < MAX_GPUS {
             return EEXIST;
         }
+        // Removed nodes leave the registry before their worker joins. The RM
+        // telemetry slots and event records are keyed by GPU id, not minor.
+        if reserved_gpu_id(&lock, address.id()) {
+            return -(b::EBUSY as i32);
+        }
         #[cfg(nv_rs_unified)]
         let minor = crate::rmapi_node::register_gpu(
             &mut *lock.state().cast::<crate::rmapi_node::Node>(), gpu, RESERVED.load(Ordering::Relaxed),
@@ -534,10 +539,11 @@ impl Retiring {
     }
 }
 
-unsafe fn remove_gpu(address: &Address, device: *mut b::device, retire_inline: bool) {
+/// Returns whether a minor was retired, including its runtime join and telemetry cleanup.
+unsafe fn remove_gpu(address: &Address, device: *mut b::device, retire_inline: bool) -> bool {
     unsafe {
         if NodeLock::uninterruptible().state().is_null() {
-            return;
+            return false;
         }
         // Modeset clients must be told before tearing down GSP, DMA, and RM.
         if nv_rs_modeset_unregister_gpu(address.id()) {
@@ -560,13 +566,48 @@ unsafe fn remove_gpu(address: &Address, device: *mut b::device, retire_inline: b
         }
         if let Some(retiring) = retiring {
             retiring.deregister();
+            return true;
         }
+        false
+    }
+}
+
+/// # Safety
+/// PCI pins this device for the duration of its remove callback.
+pub(crate) unsafe fn remove_pci_node(pdev: *mut b::pci_dev) -> Option<u32> {
+    // SAFETY: the callback owns this live PCI device.
+    unsafe {
+        let address = Address::from_device(pdev);
+        let retired = remove_gpu(&address, &raw mut (*pdev).dev, cfg!(nv_rs_rmapi_edu));
+        (!retired).then(|| address.id())
+    }
+}
+
+fn reserved_gpu_id(_lock: &NodeLock, gpu_id: u32) -> bool {
+    let reserved = RESERVED.load(Ordering::Relaxed);
+    // A replacement or another PCI function can use the same RM GPU id.
+    // Include a retiring node until its own startup drain and join finish.
+    for i in 0..MAX_GPUS {
+        // SAFETY: the node lock protects all reserved slots and GPU identities.
+        if reserved & (1 << i) != 0 && unsafe { (*gpu_node(i)).gpu_id == gpu_id } {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(nv_rs_unified)]
+pub(crate) fn release_unpublished_telemetry(gpu_id: u32) {
+    let lock = NodeLock::uninterruptible();
+    if !reserved_gpu_id(&lock, gpu_id) {
+        crate::rmapi_node::release_gpu_telemetry(gpu_id);
     }
 }
 
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_rmapi_node_gpu_remove(pdev: *mut b::pci_dev) {
-    unsafe { remove_gpu(&Address::from_device(pdev), &raw mut (*pdev).dev, cfg!(nv_rs_rmapi_edu)) };
+    // SAFETY: the PCI callback holds the device reference.
+    let _ = unsafe { remove_pci_node(pdev) };
 }
 
 #[no_mangle]

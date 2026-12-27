@@ -47,7 +47,8 @@ its upstream commit becomes an ancestor.
 | `db197c32..0b73bf0a` | `075d1d4e` | Per-tree managed unmaps, CPU migration and HMM root retirement, R620 replay, UVM channel serialization, system sleep admission, lost GSP sessions, scanout retention, per-context MMU faults and GV100 power. See SD-39, SD-73 and SD-172 through SD-175. |
 | `0b73bf0a..b038e3c9` | `f0482486` | GP104 and GP106 LS-PMU power polling and recovery, GA10x page-table flush and BAR1 writes, RUSD memory sections, GV100 NVLink and power, VBIOS clocks and branding, memory budgets, profile firmware, DRM master close, EDID and the Rust offscreen Vulkan probe. See SD-162 through SD-165. |
 | `b038e3c9..591b93b2` | `dc95f817` | Sleep VRAM save and restore, BAR access pause and loss, stopped HMM roots, GP100 and Maxwell clock samples, GV100 fan and ECC, GSP quarantine, display pushbuffer detach, GEM flags and the 580 smoke controls. Valid vblank semaphore enable still requires a hardware backend. See SD-98, SD-168, SD-170, SD-182 and SD-190. |
-| `591b93b2..51b3ecd1` | through `51b3ecd1` | ECC publication and retirement, VBIOS thermal channels, live utilisation, P100 engine eligibility, GSP contention and reclaim accounting, UVM retirement, fbdev and HDMI audio. Host scanout requires a coherent contiguous DMA interval. The Rust adapter counts only its shrinker-backed WB pool as reclaimable. |
+| `591b93b2..51b3ecd1` | `5b67cfe7` | ECC publication and retirement, VBIOS thermal channels, live utilisation, P100 engine eligibility, GSP contention and reclaim accounting, UVM retirement, fbdev and HDMI audio. Host scanout requires a coherent contiguous DMA interval. The Rust adapter counts only its shrinker-backed WB pool as reclaimable. |
+| `51b3ecd1..83fa68c4` | through `83fa68c4` | GP100 firmware validation, GP102 events, GV100 power, HMM invalidation, mapped memory reporting, deferred faults, GPU retirement, UVM device registration, vblank semaphores, CRC and guest page batching. See SD-73, SD-99 and SD-243. |
 
 Build the main module and UVM bridge together with `make uvm-bridge TARGET_STOCK_ABI=620`
 for the 620 layouts. The default is 580. A versioned export passes a single
@@ -59,7 +60,7 @@ on a kernel without module versioning. The 620 check covered layout, imports
 and exports. Live stock UVM client testing remains open for both layouts.
 
 The teardown fix in `8182bf30` includes the later fork-safety correction
-from `39fd9087`. That later commit is still pending in Git. An active GPU
+from `39fd9087`. Both commits are in the merge history. An active GPU
 must acknowledge invalidation. While a GPU is ending, all trees share
 a flush and the driver retains the backing for unconfirmed translations.
 Device-private migration is opt-in. Hardware testing remains open.
@@ -75,7 +76,15 @@ do not run in this tree. The old tests also cover concurrent close and
 reopen, lazy context DMA setup and dynamic BAR1 revocation. The standalone
 modeset path still requires a mapped BAR1 address and lacks the dynamic
 window fallback and revocation lifecycle. Keep this separate from the RM
-dynamic mapping tests and the SD-99 vblank work.
+dynamic mapping tests. The SD-99 implementation supports pinned system
+pages and existing static BAR1 mappings. It drains pending semaphore writes
+on disable and blocks BAR1 writes at device removal.
+
+The GP100 EDU profile exercises a software register model, including the
+first open and failure cleanup. It provides no evidence of physical GPU
+parity. The SR-IOV tests exercise Rust PCI policy with a simulated config
+space. The native driver still lacks the optional ftrace hook for exposing
+a hidden SR-IOV capability.
 
 The IOCTL capture shim recognizes the R580 48-byte class 0x40 allocation
 with no explicit parameter size. It also records nested RM control lists

@@ -138,8 +138,8 @@ static UVM_SYSFS_COMPAT_TYPE: [u8; b"parmtype=uvm_sysfs_compat:bool\0".len()] =
     *b"parmtype=uvm_sysfs_compat:bool\0";
 #[used(compiler)]
 #[link_section = ".modinfo"]
-static UVM_SYSFS_COMPAT_DESC: [u8; b"parm=uvm_sysfs_compat:Expose /sys/module/nvidia_uvm for built-in UVM when nvidia_rs owns major 195 (default 1)\0".len()] =
-    *b"parm=uvm_sysfs_compat:Expose /sys/module/nvidia_uvm for built-in UVM when nvidia_rs owns major 195 (default 1)\0";
+static UVM_SYSFS_COMPAT_DESC: [u8; b"parm=uvm_sysfs_compat:Expose /sys/module/nvidia_uvm and the nvidia-uvm device major when nvidia_rs owns major 195 (default 1)\0".len()] =
+    *b"parm=uvm_sysfs_compat:Expose /sys/module/nvidia_uvm and the nvidia-uvm device major when nvidia_rs owns major 195 (default 1)\0";
 
 unsafe extern "C" {
     fn nv_rs_rmapi_owns_standard_nodes() -> bool;
@@ -1059,6 +1059,50 @@ static mut DEVICE: bindings::miscdevice = bindings::miscdevice {
     ..unsafe { MaybeUninit::zeroed().assume_init() }
 };
 
+// Reserve stock's UVM and UVM-tools minors. Only minor 0 has file operations.
+#[cfg(nv_rs_unified)]
+const UVM_MINORS: u32 = 2;
+#[cfg(nv_rs_unified)]
+static mut UVM_CDEV: bindings::cdev = unsafe { MaybeUninit::zeroed().assume_init() };
+#[cfg(nv_rs_unified)]
+static mut UVM_DEVNO: Option<bindings::dev_t> = None;
+
+/// # Safety
+/// Module setup owns the character device state exclusively. RM keeps the
+/// compatibility class alive until UVM teardown has unregistered this node.
+#[cfg(nv_rs_unified)]
+unsafe fn create_chardev() -> Result<bindings::dev_t, i32> {
+    // SAFETY: these static operations and cdev outlive the published device.
+    unsafe {
+        let class = crate::rmapi_ioctl_native::devnode_class();
+        if class.is_null() {
+            return Err(-(bindings::ENOMEM as i32));
+        }
+        let mut number = 0;
+        let status = bindings::alloc_chrdev_region(&mut number, 0, UVM_MINORS, c"nvidia-uvm".as_ptr().cast());
+        if status != 0 {
+            return Err(status);
+        }
+        let cdev = &raw mut UVM_CDEV;
+        bindings::cdev_init(cdev, &raw const FOPS);
+        (*cdev).owner = &raw mut bindings::__this_module;
+        let status = bindings::cdev_add(cdev, number, 1);
+        if status != 0 {
+            bindings::unregister_chrdev_region(number, UVM_MINORS);
+            return Err(status);
+        }
+        let device = bindings::device_create(
+            class, ptr::null_mut(), number, ptr::null_mut(), c"nvidia-rs-uvm".as_ptr().cast(),
+        );
+        if device.addr() >= usize::MAX.wrapping_sub(4094) {
+            bindings::cdev_del(cdev);
+            bindings::unregister_chrdev_region(number, UVM_MINORS);
+            return Err(device.addr() as i32);
+        }
+        Ok(number)
+    }
+}
+
 fn module_config(enable: i32, disable: bool) -> u32 {
     // Each pageable fault installs one 4 KiB GPU PTE for a host page.
     let hmm = kernel::page::PAGE_SIZE == 4096
@@ -1089,7 +1133,25 @@ pub unsafe extern "C" fn nv_rs_uvm_node_init() -> i32 {
         { DEVICE.mode = crate::gpu_owner_native::params::initial_mode(); }
         #[cfg(all(nv_rs_unified, CONFIG_PROC_FS))]
         procfs::init();
-        let status = bindings::misc_register(&raw mut DEVICE);
+        let as_stock = ptr::read_volatile(&raw const UVM_SYSFS_COMPAT) && nv_rs_rmapi_owns_standard_nodes();
+        #[cfg(nv_rs_unified)]
+        let published = if as_stock {
+            match create_chardev() {
+                Ok(number) => {
+                    UVM_DEVNO = Some(number);
+                    true
+                }
+                Err(error) => {
+                    kernel::pr_warn!("nvidia-uvm character device unavailable ({}), using misc device\n", error);
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        #[cfg(not(nv_rs_unified))]
+        let published = false;
+        let status = if published { 0 } else { bindings::misc_register(&raw mut DEVICE) };
         if status != 0 {
             #[cfg(all(nv_rs_unified, CONFIG_PROC_FS))]
             procfs::shutdown();
@@ -1099,10 +1161,7 @@ pub unsafe extern "C" fn nv_rs_uvm_node_init() -> i32 {
         }
         let module = &raw mut bindings::__this_module;
         let kobj = &raw mut (*module).mkobj.kobj;
-        if ptr::read_volatile(&raw const UVM_SYSFS_COMPAT)
-            && nv_rs_rmapi_owns_standard_nodes()
-            && !(*kobj).parent.is_null()
-        {
+        if as_stock && !(*kobj).parent.is_null() {
             SYSFS_NVIDIA_UVM_LINKED = bindings::sysfs_create_link_nowarn(
                 (*kobj).parent,
                 kobj,
@@ -1122,6 +1181,14 @@ unsafe fn unregister() {
             let kobj = &raw mut bindings::__this_module.mkobj.kobj;
             bindings::sysfs_remove_link((*kobj).parent, c"nvidia_uvm".as_ptr().cast());
             SYSFS_NVIDIA_UVM_LINKED = false;
+        }
+        #[cfg(nv_rs_unified)]
+        if let Some(number) = UVM_DEVNO {
+            UVM_DEVNO = None;
+            bindings::device_destroy(crate::rmapi_ioctl_native::devnode_class(), number);
+            bindings::cdev_del(&raw mut UVM_CDEV);
+            bindings::unregister_chrdev_region(number, UVM_MINORS);
+            return;
         }
         bindings::misc_deregister(&raw mut DEVICE);
     }

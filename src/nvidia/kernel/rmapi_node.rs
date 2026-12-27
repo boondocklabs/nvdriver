@@ -31,7 +31,7 @@ use nv_rs_core::rmapi::client::UserWrites;
 #[cfg(not(nv_rs_edu_guest))]
 use nv_rs_core::rmapi::gpu;
 use nv_rs_core::rmapi::gpu::{GpuFacts, PciBars};
-use nv_rs_core::rmapi::memory::{os_desc_prepin, OsDescPin};
+use nv_rs_core::rmapi::memory::{os_desc_prepin_ioctl, OsDescPin};
 use nv_rs_core::rmapi::node::{self, Call, ControlNode, FileRole, Step, ATTACH_REGISTERS};
 use nv_rs_core::rmapi::server::Caller;
 use nv_rs_core::rmapi::system::{Gpu, ESC_CHECK_VERSION_STR};
@@ -46,6 +46,7 @@ pub type Node = ControlNode<MAX_CLIENTS, MAX_RESOURCES, kernel_alloc::KernelAllo
 /// Largest escape block (the 32-entry `NV_ESC_CARD_INFO` reply is 2,304 bytes).
 pub const TOP_MAX: usize = 16_384;
 const EINVAL: i32 = -22;
+const ENOSPC: i32 = -28;
 #[cfg(not(nv_rs_edu_guest))]
 const EBUSY: i32 = -16;
 /// Sentinel `owner` passed to `nv_rs_rmapi_close` during `nv_rs_rmapi_node_exit` to drop
@@ -76,6 +77,24 @@ static VERSION_CONFIG_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::A
 unsafe extern "C" {
     fn nv_rs_version_lock();
     fn nv_rs_version_unlock();
+}
+
+unsafe extern "C" {
+    fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
+    fn nv_rs_os_tgid() -> u32;
+    fn nv_rs_os_capable_admin() -> bool;
+}
+#[cfg(test)]
+unsafe extern "C" {
+    fn fixture_clock_advance(ns: u64);
+    fn fixture_clock_stop_host_time(stop: bool);
+    fn fixture_pci_create() -> *mut core::ffi::c_void;
+    fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
+    fn fixture_mmio_enable();
+    fn fixture_mmio_disable();
+    fn fixture_mmio_fail_read(offset: u64);
+    fn fixture_mmio_set(offset: u64, value: u32);
+    fn fixture_prom_set(bytes: *const u8, size: usize);
 }
 
 pub(crate) struct VersionLockGuard {
@@ -896,12 +915,16 @@ pub(crate) mod live_fan {
     };
 
     const LIVE_FAN_SLOT_COUNT: usize = 32;
+    /// For this long clients see an answer of the PMU, as in hwmon (`NV_RS_HWMON_MIRROR_MAX_AGE_MS`).
+    const LIVE_FAN_MAX_AGE_NS: u64 = 2_000_000_000;
 
     struct LiveFanSlot {
         generation: u32,
         identity: Option<LiveFanCoolerIdentity>,
         pwm_fxp16: Option<u32>,
         status: Option<LivePmuFanStatus>,
+        /// When `pwm_fxp16` and `status` are too old, `u64::MAX` without them.
+        expires_ns: u64,
         info_pending: bool,
         status_pending: bool,
     }
@@ -913,12 +936,24 @@ pub(crate) mod live_fan {
                 identity: None,
                 pwm_fxp16: None,
                 status: None,
+                expires_ns: u64::MAX,
                 info_pending: false,
                 status_pending: false,
             }
         }
 
-        fn sync(&mut self, facts: &mut GpuFacts) {
+        fn set_status(&mut self, pwm_fxp16: Option<u32>, status: Option<LivePmuFanStatus>, expires_ns: u64) {
+            self.pwm_fxp16 = pwm_fxp16;
+            self.status = status;
+            self.expires_ns = expires_ns;
+            self.status_pending = true;
+        }
+
+        fn sync(&mut self, facts: &mut GpuFacts, now_ns: u64) {
+            // Nobody has answered the worker since then, or it did not ask.
+            if now_ns >= self.expires_ns {
+                self.set_status(None, None, u64::MAX);
+            }
             if self.generation != facts.live_fan_gen {
                 return;
             }
@@ -947,6 +982,10 @@ pub(crate) mod live_fan {
         [const { GpuSlotKey::empty() }; LIVE_FAN_SLOT_COUNT];
     static NEXT_LIVE_FAN_GEN: AtomicU32 = AtomicU32::new(1);
     static LIVE_FAN_DIRTY: AtomicBool = AtomicBool::new(false);
+    /// The first `expires_ns` of all slots. Only [`sync_live_fan_state`] uses it, under the node mutex.
+    use core::sync::atomic::AtomicU64;
+    use crate::clock::LinuxClock;
+    static LIVE_FAN_NEXT_EXPIRY_NS: AtomicU64 = AtomicU64::new(u64::MAX);
 
     /// Leaf guard. The node mutex, when needed, is already held by the caller.
     struct LiveFanLockGuard(core::marker::PhantomData<*mut ()>);
@@ -1053,13 +1092,12 @@ pub(crate) mod live_fan {
         pwm_fxp16: Option<u32>,
         status: Option<LivePmuFanStatus>,
     ) -> bool {
+        let expires_ns = LinuxClock.monotonic_ns().saturating_add(LIVE_FAN_MAX_AGE_NS);
         let mut guard = LiveFanLockGuard::acquire();
         let Some(slot) = guard.publication_slot(gpu_id, generation) else {
             return false;
         };
-        slot.pwm_fxp16 = pwm_fxp16;
-        slot.status = status;
-        slot.status_pending = true;
+        slot.set_status(pwm_fxp16, status, expires_ns);
         drop(guard);
         #[cfg(all(nv_rs_unified, CONFIG_HWMON))]
         crate::hwmon_native::update_fan(gpu_id,
@@ -1068,18 +1106,25 @@ pub(crate) mod live_fan {
         true
     }
 
-    /// Applies pending data under the node mutex. The node mutex also serializes key changes.
+    /// Applies pending data and drops answers that are too old, under the node mutex. The node mutex also serializes key changes.
     #[inline(never)]
     pub(super) fn sync_live_fan_state(node: &mut Node) {
-        if !LIVE_FAN_DIRTY.swap(false, Ordering::AcqRel) {
+        let now_ns = LinuxClock.monotonic_ns();
+        let dirty = LIVE_FAN_DIRTY.swap(false, Ordering::AcqRel);
+        if !dirty && now_ns < LIVE_FAN_NEXT_EXPIRY_NS.load(Ordering::Relaxed) {
             return;
         }
+        let mut next_ns = u64::MAX;
         for (index, key) in LIVE_FAN_KEYS.iter().enumerate() {
             let gpu_id = key.load();
             if let Some(facts) = (gpu_id != u32::MAX).then(|| node.gpus.facts_mut(gpu_id)).flatten() {
-                LiveFanLockGuard::acquire().slot_mut(index).sync(facts);
+                let mut guard = LiveFanLockGuard::acquire();
+                let slot = guard.slot_mut(index);
+                slot.sync(facts, now_ns);
+                next_ns = next_ns.min(slot.expires_ns);
             }
         }
+        LIVE_FAN_NEXT_EXPIRY_NS.store(next_ns, Ordering::Relaxed);
     }
 
     #[cfg(all(test, feature = "host"))]
@@ -1194,6 +1239,25 @@ pub(crate) mod live_fan {
             sync_live_fan_state(node);
             let facts = node.gpus.facts_mut(gpu_id).unwrap();
             assert_eq!(facts.live_fan_pmu_status, Some(status));
+            // The answer ages out by itself, and the cooler stays. The next answer is there at once.
+            // SAFETY: the fixture's clock, in a serial test.
+            unsafe { super::super::fixture_clock_stop_host_time(true) };
+            assert!(publish_live_fan_status(gpu_id, active, pwm, sample));
+            for (wait_ns, seen) in [(LIVE_FAN_MAX_AGE_NS - 1, true), (1, false), (0, false)] {
+                // SAFETY: as above.
+                unsafe { super::super::fixture_clock_advance(wait_ns) };
+                sync_live_fan_state(node);
+                let facts = node.gpus.facts(gpu_id).unwrap();
+                assert_eq!(facts.live_fan_pmu_status, sample.filter(|_| seen));
+                assert_eq!(facts.live_fan_pwm_fxp16, pwm.filter(|_| seen));
+                assert_eq!(facts.live_fan_cooler_identity, Some(identity));
+            }
+            assert!(publish_live_fan_status(gpu_id, active, pwm, sample));
+            sync_live_fan_state(node);
+            // SAFETY: as above.
+            unsafe { super::super::fixture_clock_stop_host_time(false) };
+            let facts = node.gpus.facts_mut(gpu_id).unwrap();
+            assert_eq!(facts.live_fan_pmu_status, sample);
             clear_live_fan_slot(Some(facts), gpu_id);
             assert_eq!(facts.live_fan_gen, 0);
             assert_eq!(facts.live_fan_cooler_identity, None);
@@ -2234,11 +2298,7 @@ pub(crate) unsafe fn uvm_may_use_rm_object(
     client: u32,
     handle: u32,
 ) -> nv_rs_abi::NvStatus {
-    unsafe extern "C" {
-        fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
-        fn nv_rs_os_tgid() -> u32;
-        fn nv_rs_os_capable_admin() -> bool;
-    }
+    // SAFETY: Caller holds the RMAPI node lock, so `RMAPI_NODE_PTR` (null-checked below) is valid.
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
@@ -2350,10 +2410,7 @@ pub(crate) unsafe fn uvm_bridge_owner(
     handle: u32,
     gpu_id: u32,
 ) -> Result<nv_rs_core::uvm::interface_dispatch::BridgeOwner, nv_rs_abi::NvStatus> {
-    unsafe extern "C" {
-        fn nv_rs_os_tgid() -> u32;
-        fn nv_rs_os_capable_admin() -> bool;
-    }
+    // SAFETY: Caller holds the RMAPI node lock, so `RMAPI_NODE_PTR` (null-checked below) is valid.
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
@@ -2702,7 +2759,6 @@ unsafe extern "C" {
     fn nv_rs_current_uid() -> u32;
     fn nv_rs_current_comm(out: *mut u8, len: usize);
     fn nv_rs_current_has_desktop_cap() -> bool;
-    fn nv_rs_os_capable_admin() -> bool;
     fn nv_rs_os_capable_nice() -> bool;
     #[cfg(not(any(nv_rs_unified, test)))]
     fn nv_rs_uvm_pma_window_enabled() -> bool;
@@ -3272,12 +3328,12 @@ pub(crate) unsafe fn on_ga10x_dma_quiesced(gpu_id: u32) {
                 gpu_id,
                 true,
             );
-            // An eviction copy that did not end in time.
-            node.classes.release_stopped_evictions(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id);
-            node.classes.forget_stopped_spaces(gpu_id);
             // The client-heap chunks lent to its kernel-side area (#2489). After an unconfirmed stop they stay out of
             // the heap, since GSP-RM may still write a context buffer in them, until the GPU is removed.
             spill_return_all(node, gpu_id);
+            // An eviction copy that did not end in time.
+            node.classes.release_stopped_evictions(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id);
+            node.classes.forget_stopped_spaces(gpu_id);
         }
     }
 }
@@ -4577,9 +4633,9 @@ unsafe fn refresh_flash_inforom(
     if !facts.is_gv100() {
         return;
     }
+    facts.vbios_tesla_clocks = None;
     facts.gp100_inforom = None;
     facts.ecc_modes = None;
-    facts.vbios_tesla_clocks = None;
     let Some(function) = function else {
         return;
     };
@@ -4856,7 +4912,8 @@ fn occupied_slot_for(
 
 /// Releases any InfoROM ECC v4.1 slot owned by `gpu_id` after `gpus.remove(gpu_id)` has removed
 /// its `GpuFacts` (so no surviving reference can observe cleared data). Runs under the RM API lock.
-/// Flash `GP100_INFOROM` slots are retired post-join by `nv_rs_rmapi_gpu_inforom_remove`.
+/// Flash `GP100_INFOROM` slots are retired under the node lock after facts removal by
+/// `nv_rs_rmapi_gpu_inforom_remove`.
 #[cfg(not(nv_rs_edu_guest))]
 unsafe fn release_inforom_slots(gpu_id: u32) {
     if let Some(slot_key) = inforom_ecc_v41_slot_key(gpu_id) {
@@ -4944,7 +5001,7 @@ unsafe fn populate_live_inforom(
 unsafe fn apply_live_inforom_retired_pages(
     node: &mut Node,
     gpu_id: u32,
-    ecc_enabled: bool,
+    ecc_enabled: Option<bool>,
     pci: *mut core::ffi::c_void,
     try_gp100_block_fs: bool,
 ) -> Result<(), i32> {
@@ -4960,7 +5017,7 @@ unsafe fn apply_live_inforom_retired_pages(
 fn apply_retired_pages_from(
     node: &mut Node,
     gpu_id: u32,
-    ecc_enabled: bool,
+    ecc_enabled: Option<bool>,
     scratch: &mut nv_rs_core::gpu::inforom_spi::InfoRomScanScratch,
     try_gp100_block_fs: bool,
     rd32: impl FnMut(u64) -> Option<u32>,
@@ -4998,15 +5055,23 @@ fn apply_retired_pages_from(
     let excluded = if count == 0 {
         Ok(())
     } else {
-        let pfns = if ecc_enabled {
-            &scratch.pbl.ecc_on[..count]
-        } else {
-            &scratch.pbl.ecc_off[..count]
+        let res = match ecc_enabled {
+            Some(true) => node
+                .classes
+                .memory
+                .set_retired_pfns(gpu_id, &scratch.pbl.ecc_on[..count]),
+            Some(false) => node
+                .classes
+                .memory
+                .set_retired_pfns(gpu_id, &scratch.pbl.ecc_off[..count]),
+            // stock divergence SD-237: when ECC mode is still unknown on a first
+            // activation, exclude both ECC-on and ECC-off PFNs of every entry.
+            None => node.classes.memory.set_retired_pfn_lists(
+                gpu_id,
+                &[&scratch.pbl.ecc_on[..count], &scratch.pbl.ecc_off[..count]],
+            ),
         };
-        node.classes
-            .memory
-            .set_retired_pfns(gpu_id, pfns)
-            .map_err(|_| nv_rs_core::rmapi::system::ENOMEM)
+        res.map_err(|_| nv_rs_core::rmapi::system::ENOMEM)
     };
     // The same entries answer FB_GET_OFFLINED_PAGES (0x20801322) for this GPU, but only pages
     // that the allocator now excludes (stock divergence SD-104).
@@ -5015,6 +5080,31 @@ fn apply_retired_pages_from(
     }
     node.gpus.set_pbl_entries(gpu_id, &scratch.pbl);
     excluded
+}
+
+/// Reads `NV_PFB_FBPA_ECC_CONTROL` (`0x9a_050c`), retrying once if the first read fails or
+/// returns a PRI-fault word. If both reads fail, keeps the previously known state, or leaves
+/// the mode unknown on a first activation (stock divergence SD-237).
+#[cfg(not(nv_rs_edu_guest))]
+fn refresh_ecc_enabled_with(
+    facts: &mut GpuFacts,
+    mut read: impl FnMut(u64) -> Result<u32, nv_rs_abi::NvStatus>,
+) {
+    for _ in 0..2 {
+        if let Some(ecc_ctl) = read(0x9a_050c).ok()
+            .filter(|&value| !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(value))
+        {
+            facts.update_ecc_enabled(ecc_ctl);
+            return;
+        }
+    }
+}
+
+/// Refreshes `facts.ecc_enabled` from `NV_PFB_FBPA_ECC_CONTROL` (`0x9a_050c`, same register as
+/// attach slot 22).
+#[cfg(not(nv_rs_edu_guest))]
+fn refresh_ecc_enabled(facts: &mut GpuFacts, pci: *mut core::ffi::c_void) {
+    refresh_ecc_enabled_with(facts, |off| crate::rmapi_engine::pci_read32_checked(pci, off));
 }
 
 /// Gives the retired pages of a GV100 to the client heap, before `LiveEnginePool::activate` takes
@@ -5035,13 +5125,8 @@ unsafe fn apply_gv100_retired_pages(
         populate_live_inforom(gpu_id, pci, &mut f.props);
         // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
         // before selecting ECC-on vs ECC-off InfoROM PBL retired PFNs (#1683).
-        if let Some(ecc_ctl) = crate::rmapi_engine::pci_read32_checked(pci, 0x9a_050c)
-            .ok()
-            .filter(|value| (value >> 20) != 0xbad && *value != u32::MAX)
-        {
-            f.ecc_enabled = (ecc_ctl & 1) != 0;
-        }
-        let ecc_enabled = f.ecc_enabled;
+        refresh_ecc_enabled(f, pci);
+        let ecc_enabled = f.known_ecc_enabled();
         apply_live_inforom_retired_pages(node, gpu_id, ecc_enabled, pci, true)
     }
 }
@@ -5312,7 +5397,7 @@ fn retired_pages_are_read_from_flash_words_that_look_like_register_errors() {
             scratch.pbl.status = NvStatus::OK;
         }
         assert_eq!(
-            apply_retired_pages_from(node, gpu_id, true, scratch, true, |addr| regs.read32(addr as u32).ok()),
+            apply_retired_pages_from(node, gpu_id, Some(true), scratch, true, |addr| regs.read32(addr as u32).ok()),
             Ok(())
         );
         let excluded = [0x1_2345u64, 0x1_2346].map(|page| {
@@ -5382,7 +5467,7 @@ fn every_pascal_board_keeps_the_pages_of_its_flash_list_out_of_use() {
             let facts = node.gpus.facts_mut(gpu_id).unwrap();
             let flash_list = facts.has_flash_page_list();
             facts.props.populate_inforom_from_prom(&mut regs, scratch);
-            let applied = apply_retired_pages_from(node, gpu_id, ecc, scratch, flash_list, |addr| {
+            let applied = apply_retired_pages_from(node, gpu_id, Some(ecc), scratch, flash_list, |addr| {
                 regs.read32(addr as u32).ok()
             });
             assert_eq!(applied, Ok(()));
@@ -5418,6 +5503,42 @@ fn every_pascal_board_keeps_the_pages_of_its_flash_list_out_of_use() {
             assert_eq!(result, (status, [false; 3]), "{name}");
         }
         assert_eq!(failed_read, (0x56, [false; 3]));
+        // A failed or PRI-fault read preserves the last valid setting. Exercise
+        // both the first activation and the later fallbacks with a typed reader.
+        for chip in [P40, 0x120u32] {
+            let gpu_id = add_test_gpu(test_node.node, 0x5d, 0x1b38, chip << 20 | 0xa1);
+            let node = &mut *test_node.node;
+            let facts = node.gpus.facts_mut(gpu_id).unwrap();
+            let fail = Err(nv_rs_abi::NvStatus(0x40));
+            let mut read = |value| {
+                refresh_ecc_enabled_with(facts, |_| value);
+                facts.ecc_enabled
+            };
+            let samples = [fail, Ok(0xbadf_0001), Ok(1), Ok(u32::MAX), Ok(0xbad0_0000), fail, fail];
+            let mut observed = [false; 8];
+            for (result, value) in observed.iter_mut().zip(samples.iter()) {
+                *result = read(*value);
+            }
+            let retired = if chip == P40 {
+                let mut regs = Prom(&prom, None);
+                let scratch = &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH);
+                let (ecc, flash) = (facts.known_ecc_enabled(), facts.has_flash_page_list());
+                facts.props.populate_inforom_from_prom(&mut regs, scratch);
+                assert_eq!(apply_retired_pages_from(node, gpu_id, ecc, scratch, flash,
+                    |addr| regs.read32(addr as u32).ok()), Ok(()));
+                node.classes.memory.retired_pages().to_vec()
+            } else {
+                std::vec::Vec::new()
+            };
+            let facts = node.gpus.facts_mut(gpu_id).unwrap();
+            refresh_ecc_enabled_with(facts, |_| Ok(0));
+            observed[7] = facts.ecc_enabled;
+            let states = observed;
+            assert_eq!(nv_rs_rmapi_gpu_remove(test_node.node, 0, 0x5d, 0), 0);
+            assert_eq!(states, [false, false, true, true, true, true, true, false], "{chip:#x}");
+            let expected = if chip == P40 { std::vec![(gpu_id, 0x27a4_dd000)] } else { std::vec![] };
+            assert_eq!(retired, expected, "{chip:#x}");
+        }
     }
 }
 
@@ -5448,7 +5569,7 @@ fn retired_pages_that_the_allocator_refuses_are_not_published() {
             }
             let node = &mut *test_node.node;
             fixture_alloc_fails(fails);
-            let result = apply_live_inforom_retired_pages(node, gpu_id, true, ptr::null_mut(), false);
+            let result = apply_live_inforom_retired_pages(node, gpu_id, Some(true), ptr::null_mut(), false);
             fixture_alloc_fails(false);
             let listed = node.gpus.pbl_entries(gpu_id).map(|entries| entries.count);
             assert_eq!(node.gpus.pbl_status(gpu_id).0 == 0, result.is_ok());
@@ -5463,6 +5584,96 @@ fn retired_pages_that_the_allocator_refuses_are_not_published() {
     assert_eq!(apply(MAX, false), (Ok(()), Some(MAX)));
     assert_eq!(apply(2, true), (Ok(()), Some(MAX)));
     assert_eq!(apply(0, false), (Ok(()), Some(MAX)));
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn unknown_ecc_mode_retries_once_and_excludes_both_pfns_up_to_128_pages() {
+    use nv_rs_abi::NvStatus;
+    const MAX: usize = nv_rs_core::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES;
+    let _pool = lock_test_engine_pool();
+    let test_node = test_rmapi_node();
+
+    // 1) Retry behavior of `refresh_ecc_enabled_with` on first-read errors/PRI faults.
+    for (seq, want_reads, want_mode) in [
+        ([Ok(1u32), Ok(0)], 1, Some(true)),
+        ([Err(NvStatus(0x40)), Ok(1)], 2, Some(true)),
+        ([Ok(0xbadf_0001), Ok(0)], 2, Some(false)),
+        ([Err(NvStatus(0x40)), Ok(u32::MAX)], 2, None),
+    ] {
+        let gpu_id = add_test_gpu(test_node.node, 0x5c, 0x1db5, 0x1400_00a1);
+        // SAFETY: the test owns the node under the engine pool lock.
+        unsafe {
+            let facts = (*test_node.node).gpus.facts_mut(gpu_id).unwrap();
+            assert_eq!(facts.known_ecc_enabled(), None);
+            let mut reads = 0usize;
+            refresh_ecc_enabled_with(facts, |off| {
+                assert_eq!(off, 0x9a_050c);
+                let out = seq[reads];
+                reads += 1;
+                out
+            });
+            assert_eq!((reads, facts.known_ecc_enabled()), (want_reads, want_mode), "{seq:x?}");
+            assert_eq!(nv_rs_rmapi_gpu_remove(test_node.node, 0, 0x5c, 0), 0);
+        }
+    }
+
+    // 2) Full 64-entry PBL with 128 distinct PFNs on unknown ECC mode excludes all 128 pages
+    //    in both the client heap and the GV100 runtime VRAM window (`RetiredPages`).
+    let gpu_id = add_test_gpu(test_node.node, 0x5c, 0x1db5, 0x1400_00a1);
+    // SAFETY: the test owns the node and scan scratch under the engine pool lock; each mutable
+    // borrow of `INFOROM_SCAN_SCRATCH` ends before calling `apply_live_inforom_retired_pages`.
+    unsafe {
+        {
+            let pbl = &mut (*ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH)).pbl;
+            *pbl = nv_rs_core::gpu::vbios_devinit::PblEntries::EMPTY;
+            pbl.status = NvStatus::OK;
+            pbl.count = MAX;
+            for index in 0..MAX {
+                (pbl.ecc_on[index], pbl.ecc_off[index]) = (0x1000 + index as u32, 0x2000 + index as u32);
+            }
+        }
+        let node = &mut *test_node.node;
+        assert_eq!(
+            apply_live_inforom_retired_pages(node, gpu_id, None, ptr::null_mut(), false),
+            Ok(())
+        );
+        // The list that a client can ask for still has one row per entry.
+        assert_eq!(node.gpus.pbl_status(gpu_id), NvStatus::OK);
+        assert_eq!(node.gpus.pbl_entries(gpu_id).map(|entries| entries.count), Some(MAX));
+        let list = node.classes.memory.retired_pages();
+        assert_eq!(list.len(), MAX * 2);
+        assert!(list.contains(&(gpu_id, 0x1000 << 12)));
+        assert!(list.contains(&(gpu_id, 0x2000 << 12)));
+        assert!(list.contains(&(gpu_id, (0x2000 + (MAX as u64 - 1)) << 12)));
+        let mut window = nv_rs_core::mmu::vram::RetiredPages::EMPTY;
+        window.load(gpu_id, list);
+        let page65 = 0x2000u64 << 12;
+        assert_eq!(window.block_below(page65 + 0x1000, 0x1000, 0x1000, 0), Some(page65 - 0x1000));
+        let page128 = (0x2000 + (MAX as u64 - 1)) << 12;
+        assert_eq!(window.block_below(page128 + 0x1000, 0x1000, 0x1000, 0), Some(0x1fff << 12));
+        // Duplicate ECC-on/off PFNs deduplicate cleanly on a fresh GPU.
+        assert_eq!(nv_rs_rmapi_gpu_remove(test_node.node, 0, 0x5c, 0), 0);
+        let gpu2 = add_test_gpu(test_node.node, 0x5c, 0x1b38, 0x1320_00a1);
+        {
+            let pbl = &mut (*ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH)).pbl;
+            *pbl = nv_rs_core::gpu::vbios_devinit::PblEntries::EMPTY;
+            (pbl.status, pbl.count) = (NvStatus::OK, 4);
+            (pbl.ecc_on[0], pbl.ecc_off[0]) = (0x3000, 0x3000);
+            (pbl.ecc_on[1], pbl.ecc_off[1]) = (0x3001, 0x3002);
+            // One page twice, once the bits above the 28-bit PFN are masked off, and a repeated entry.
+            (pbl.ecc_on[2], pbl.ecc_off[2]) = (0x1000_3003, 0x2000_3003);
+            (pbl.ecc_on[3], pbl.ecc_off[3]) = (0x3001, 0x3002);
+        }
+        assert_eq!(
+            apply_live_inforom_retired_pages(&mut *test_node.node, gpu2, None, ptr::null_mut(), false),
+            Ok(())
+        );
+        assert_eq!(
+            (*test_node.node).classes.memory.retired_pages(),
+            [0x3000, 0x3001, 0x3003, 0x3002].map(|pfn: u64| (gpu2, pfn << 12))
+        );
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -6661,6 +6872,7 @@ unsafe fn finish_runtime_activation(
             refresh_invalidated_ce_states(node);
         }
         let mut bios = None;
+        let mut thermal_policy = None;
         let mut vbios_power_limits: Option<nv_rs_core::rmapi::nvml_ctrl::PwrLimits> = None;
         let mut gv100_reg: Option<([u8; 16], u32, [u32; 3])> = None;
         let function = gp100_inforom_pci_function(node, gpu_id);
@@ -6684,14 +6896,16 @@ unsafe fn finish_runtime_activation(
             let gen_id = crate::gpu_registry::generation_for_pci(pci).unwrap_or(0);
             set_live_ecc_expected_mask(gpu_id, gen_id, f.known_live_ecc_subp_mask());
             f.l2_layout = nv_rs_core::rmapi::l2_layout::L2Layout::read(f.arch()[0], try_rd);
+            let policy_slot = f.is_gv100().then_some(&mut thermal_policy);
             let (vbios, power_limits) =
-                read_vbios_facts(pci, f, rd, try_rd, true, None, None, None);
+                read_vbios_facts(pci, f, rd, try_rd, true, None, policy_slot, None);
             bios = vbios;
             vbios_power_limits = power_limits;
             f.thermal_event_regs =
                 nv_rs_core::rmapi::nvml_ctrl::ThermalEventRegs::read_with(try_rd);
             refresh_live_pcie_link_caps(f, pci);
             refresh_flash_inforom(f, gpu_id, function, try_rd);
+            if !f.is_gv100() { inforom::activate_tesla_clocks(f, gpu_id, function, try_rd); }
             refresh_ecc_modes(f, ecc_report_disabled(), try_rd);
             // GR is loaded by now, so its FECS register can be read (plain read, no retry).
             // `disable_ecc=1` leaves the units unknown: stored bit 0 of `0x9a050c` decides (stock divergence SD-113).
@@ -6712,6 +6926,9 @@ unsafe fn finish_runtime_activation(
             (uuid, pci_device_id, fault_ring_cpu, fault_ring_size, arch)
         });
         if let Some(log) = node.gpus.clock_log_mut(gpu_id) {
+            log.clear();
+        }
+        if let Some(log) = node.gpus.power_log_mut(gpu_id) {
             log.clear();
         }
         if let Some(log) = node.gpus.util_log_mut(gpu_id) {
@@ -6742,6 +6959,9 @@ unsafe fn finish_runtime_activation(
             crate::modeset_ffi::register_live_gpu(gpu_id);
         }
         publish_bios_version(node_ptr, gpu_id, bios);
+        if let Some(policy) = thermal_policy.as_ref() {
+            publish_vbios_thermal_policy(node_ptr, gpu_id, Some(policy.as_ref()));
+        }
         flush_gpu_cache(node_ptr, gpu_id);
     }
     Ok(())
@@ -6775,8 +6995,8 @@ unsafe fn flush_gpu_cache(node: *mut Node, gpu_id: u32) {
 /// `perf_spec_without_bios_version` keeps the runtime path's unconditional PROM perf-test
 /// spec read when the PROM has no readable `B` version token; the legacy path keeps its
 /// version gate. When `thermal_policy` carries a slot, the VBIOS thermal policy is decoded
-/// into it at the same points the inline legacy reads did; the runtime path passes `None`,
-/// so a policy published at attach survives a later runtime activation.
+/// into it at the same points the inline legacy reads did, and `facts` keeps an earlier one until
+/// the caller publishes. The runtime path does that for GV100 only, and only if one was read.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 unsafe fn read_vbios_facts(
@@ -6799,9 +7019,6 @@ unsafe fn read_vbios_facts(
         facts.perf_test_spec = None;
         facts.vbios_fan_cooler_built = None;
         facts.volt_legacy_block = None;
-        if thermal_policy.is_some() {
-            facts.vbios_thermal_policy = None;
-        }
         if thermal_channel.is_some() {
             facts.vbios_thermal_channel = None;
         }
@@ -6833,7 +7050,7 @@ unsafe fn read_vbios_facts(
                 decode_vbios_thermal_slots(dev_slot, &mut thermal_channel, try_rd);
             }
             if let Some(slot) = thermal_policy.as_deref_mut() {
-                *slot = decode_vbios_thermal_policy(try_rd);
+                *slot = decode_vbios_thermal_policy_for(facts.is_gv100(), true, try_rd);
             }
             facts.vbios_volt_pwm = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
             facts.vbios_volt3x_built =
@@ -6950,7 +7167,7 @@ unsafe fn read_vbios_facts(
                     };
                     let factory_oc =
                         nv_rs_core::rmapi::nvml_ctrl::acpi_factory_oc_or(acpi_oc, || {
-                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_factory_oc(&rd)
+                            nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_factory_oc(try_rd)
                         });
                     facts.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::with_factory_oc(
                         facts.vbios_clocks,
@@ -7007,10 +7224,10 @@ unsafe fn read_vbios_facts(
                         // so subsequent cache users stay isolated.
                         acpi_cache.clear_failed_page();
                         if let Some(slot) = thermal_policy.as_deref_mut() {
-                            *slot = decode_vbios_thermal_policy(|addr| {
+                            *slot = decode_vbios_thermal_policy_for(facts.is_gv100(), false, |addr| {
                                 acpi_cache.read32_checked(addr, acpi_fetch)
                             })
-                            .or_else(|| decode_vbios_thermal_policy(try_rd));
+                            .or_else(|| decode_vbios_thermal_policy_for(facts.is_gv100(), true, try_rd));
                         }
                         acpi_cache.clear_failed_page();
                     }
@@ -7073,7 +7290,7 @@ unsafe fn read_vbios_facts(
                 vbios_pwr = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_policy(&rd);
                 facts.vbios_ina3221 = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
                 if let Some(slot) = thermal_policy.as_deref_mut() {
-                    *slot = decode_vbios_thermal_policy(try_rd);
+                    *slot = decode_vbios_thermal_policy_for(facts.is_gv100(), true, try_rd);
                 }
             }
         }
@@ -7099,6 +7316,7 @@ unsafe fn read_vbios_facts(
         };
         if facts.is_gv100() {
             facts.read_vbios_nvenc_flags(try_rd);
+            facts.gv100_nvlink_caps = nv_rs_core::rmapi::nvml_ctrl::read_gv100_nvlink_caps(try_rd);
         }
         facts.vbios_max_clocks = acpi_max_clocks.or_else(|| {
             nv_rs_core::rmapi::nvml_ctrl::read_prom_max_clocks([arch, implementation], try_rd)
@@ -7597,11 +7815,9 @@ pub(crate) unsafe fn update_live_telemetry_locked(
             f.live_gpu_util_pct = u;
             u
         };
-        if let Some(mw) = hw_power_mw.filter(|mw| (100..=450_000).contains(mw)) {
-            f.live_power_mw = mw;
-        } else {
-            f.live_power_mw = 0;
-        }
+        let power_mw = hw_power_mw.filter(|mw| (100..=450_000).contains(mw));
+        f.live_power_mw = power_mw.unwrap_or(0);
+        let gv100_power_mw = power_mw.filter(|_| f.is_gv100());
         #[cfg(not(nv_rs_unified))]
         let _ = invalidate_hwmon_volt;
         #[cfg(test)]
@@ -7645,6 +7861,10 @@ pub(crate) unsafe fn update_live_telemetry_locked(
             if let Some(log) = node.gpus.clock_log_mut(gpu_id) {
                 log.note(gpc_khz, mclk_khz, || now);
             }
+        }
+        if let (Some(time), Some(mw), Some(log)) = (now, gv100_power_mw, node.gpus.power_log_mut(gpu_id))
+        {
+            log.note(time, mw);
         }
         if let (Some(now), Some(log)) = (now, node.gpus.util_log_mut(gpu_id)) {
             log.note(mem_pct, gpu_pct, video, now);
@@ -7747,6 +7967,7 @@ fn the_clock_log_takes_only_changed_clocks_that_were_read() {
 #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
 #[test]
 fn the_utilisation_log_takes_a_sample_of_each_tick_with_a_time() {
+    use nv_rs_core::gpu::pmu_pmgr::{HwUtil, VideoUtil};
     use nv_rs_core::le::idx;
     unsafe extern "C" {
         fn fixture_pci_create() -> *mut core::ffi::c_void;
@@ -7813,6 +8034,42 @@ fn the_utilisation_log_takes_a_sample_of_each_tick_with_a_time() {
             let (fb, gr) = (idx::u32(&reply, at + 8), idx::u32(&reply, at + 136));
             assert_eq!((idx::u64(&reply, at), fb, gr), sample);
         }
+        let gv100 = add_test_gpu(node, 6, 0x1db5, 0x1400_00a1);
+        test_locks::TELEMETRY_GPU.set(Some(gv100));
+        fixture_mmio_set(0x9400, 0x5000_0000);
+        fixture_mmio_set(0x13_2a58, (172 << 4) | 0xc);
+        let sample = HwUtil {
+            gpu_pct: 42,
+            mem_pct: 7,
+            video: VideoUtil { encoder: Some(9), decoder: Some(19) },
+        };
+        update_live_telemetry(pci, 850_000, Some(sample), None, None, true);
+        let log = (*node).gpus.util_log(gv100).unwrap();
+        assert_eq!(log.reply(&mut reply).0, 0);
+        assert_eq!(idx::u32(&reply, 12), 776);
+        assert_eq!(idx::u64(&reply, 16), 0x7_5000_0000);
+        let shares = std::array::from_fn(|i| idx::u32(&reply, 24 + i * 128));
+        assert_eq!(shares, [700, 4200, 900, 1900, 0, 0]);
+        let mut clocks = [0u8; 4808];
+        let log = (*node).gpus.clock_log(gv100).unwrap();
+        assert_eq!(log.reply(1, 1, &mut clocks).0, 0);
+        assert_eq!(idx::u64(&clocks, 8), 0x7_5000_0000);
+        assert_eq!(idx::u32(&clocks, 8 + 0x10), 1_290_000);
+        assert_eq!(idx::u32(&clocks, 8 + 0x24), 850_000);
+
+        fixture_mmio_set(0x9400, 0x6000_0000);
+        update_live_telemetry(pci, 850_000, None, Some(42_000), None, true);
+        fixture_mmio_set(0x9400, 0x7000_0000);
+        update_live_telemetry(pci, 850_000, None, Some(0), None, true);
+        fixture_mmio_set(0x9400, 0x21);
+        update_live_telemetry(pci, 850_000, None, Some(43_000), None, true);
+        let mut powers = [0u8; 1928];
+        let log = (*node).gpus.power_log(gv100).unwrap();
+        assert_eq!(log.reply(&mut powers).0, 0);
+        assert_eq!(idx::u32(&powers, 4), 16);
+        assert_eq!(idx::u64(&powers, 8), 0x7_6000_0000);
+        assert_eq!(idx::u32(&powers, 20), 42_000);
+
     }
 }
 
@@ -8065,7 +8322,7 @@ fn legacy_pmu_i2c_carve_constraints_requires_ok_pbl_status() {
         scratch.pbl.ecc_on[0] = 0x1_ffc0_0;
         scratch.pbl.ecc_off[0] = 0x1_ffc0_0;
         assert_eq!(
-            apply_live_inforom_retired_pages(node, gpu_id, true, ptr::null_mut(), false),
+            apply_live_inforom_retired_pages(node, gpu_id, Some(true), ptr::null_mut(), false),
             Ok(())
         );
         let mut retired2 = crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
@@ -8203,6 +8460,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
         ) {
             return Err(LegacyActivationFailure::from_engines(error, engines, gpu_id));
         }
+        let pes_masks = engines
+            .by_gpu_mut(gpu_id)
+            .and_then(|engine| engine.gp100_pes_masks());
         let (_legacy_cursor, legacy_floor, legacy_video_last) =
             nv_rs_core::mmu::vram::legacy_vram_window(profile.id, total_vram);
         // The RM user heap stops below the UVM bridge's PMA window, if the window is on.
@@ -8240,6 +8500,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             if let Some(resources) = graphics {
                 facts.gr_fs = Some(resources.floorsweeping);
             }
+            facts.gr_pes = pes_masks;
             facts.uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
                 .unwrap_or([core::hint::black_box(0u8); 16]);
             // GP100 uses dedicated thermal channel handlers (`thermal_channel_info_gp100` /
@@ -8280,12 +8541,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
             refresh_ecc_modes(facts, ecc_report_disabled(), try_rd);
             // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
-            // for both Maxwell and Pascal so UVM receives the live ECC state at registration.
-            if let Some(ecc_ctl) = try_rd(0x9a_050c)
-                .filter(|value| (value >> 20) != 0xbad && *value != u32::MAX)
-            {
-                facts.ecc_enabled = (ecc_ctl & 1) != 0;
-            }
+            // for both Maxwell and Pascal so UVM and the retired-page selector see the live ECC state.
+            refresh_ecc_enabled(facts, pci);
             refresh_live_pdi_from_fuses(facts, &try_rd);
             refresh_live_fb_geometry(facts, &try_rd);
             let gen_id = crate::gpu_registry::generation_for_pci(pci).unwrap_or(0);
@@ -8317,7 +8574,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
         let (legacy_ecc_enabled, flash_list) = node
             .gpus
             .facts(gpu_id)
-            .map_or((false, false), |f| (f.ecc_enabled, f.has_flash_page_list()));
+            .map_or((None, false), |f| (f.known_ecc_enabled(), f.has_flash_page_list()));
         let retired_pages =
             apply_live_inforom_retired_pages(node, gpu_id, legacy_ecc_enabled, pci, flash_list);
         let has_pascal_userd_bar1 = (&*ptr::addr_of!(LIVE_ENGINES))
@@ -8326,6 +8583,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
         if let Some(facts) = (retired_pages.is_ok()).then(|| node.gpus.facts_mut(gpu_id)).flatten() {
             activate_live_fan_slot_locked(facts, gpu_id);
             if let Some(log) = node.gpus.clock_log_mut(gpu_id) {
+                log.clear();
+            }
+            if let Some(log) = (&mut *node).gpus.power_log_mut(gpu_id) {
                 log.clear();
             }
             if let Some(log) = (&mut *node).gpus.util_log_mut(gpu_id) {
@@ -8407,8 +8667,35 @@ pub(crate) unsafe fn activate_legacy_runtime(
 /// # Safety
 /// Caller holds the RM API node lock (`nv_rs_rmapi_lock`), as the control does.
 #[cfg(not(nv_rs_edu_guest))]
+unsafe fn defer_interrupts_during_reset(gpu_id: u32) -> bool {
+    // SAFETY: caller holds the node lock.
+    unsafe {
+        let pci_precheck = {
+            let engines = &*ptr::addr_of!(LIVE_ENGINES);
+            engines
+                .by_gpu(gpu_id)
+                .map_or(core::ptr::null_mut(), |e| e.pci)
+        };
+        if !pci_precheck.is_null() && crate::rmapi_engine::is_gr_reset_in_flight(pci_precheck) {
+            // Do not silently drop `0x2080_1702` / deferred poll requests while the runtime
+            // kthread owns GR0: record a deferred poll and replay as soon as GR0 reset ends.
+            crate::rmapi_engine::mark_poll_after_gr_reset(gpu_id, pci_precheck);
+            if !crate::rmapi_engine::is_gr_reset_in_flight(pci_precheck) {
+                crate::rmapi_engine::notify_gr_reset_complete(pci_precheck);
+            }
+            return true;
+        }
+        false
+    }
+}
+
+/// The IRQ thread already owns the interrupt and must never quiesce itself.
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn service_gpu_interrupts(gpu_id: u32) {
     unsafe {
+        if defer_interrupts_during_reset(gpu_id) {
+            return;
+        }
         if let Some(engine) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
             engine.service_interrupts();
         }
@@ -8468,6 +8755,28 @@ fn deactivate_runtime_gpu(gpu_id: u32, engines: &mut LiveEnginePool) -> bool {
 /// Deactivates the live GV100/legacy/GSP-RM engine before teardown.
 ///
 /// # Safety
+/// Drops `nv_rs_rm_api_lock`, runs `op` under `nv_rs_rmapi_node_lock`, and re-acquires
+/// `nv_rs_rm_api_lock` in the same order as `deactivate_runtime` (preserving lock ordering with
+/// `ga10x::open`).
+///
+/// # Safety
+/// Caller holds `nv_rs_rm_api_lock` and no other locks.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn with_rmapi_node_lock_from_api(op: &mut dyn FnMut()) {
+    // SAFETY: Caller holds `nv_rs_rm_api_lock` and no other locks; releasing it around
+    // `nv_rs_rmapi_node_lock` preserves lock ordering with `ga10x::open`.
+    unsafe {
+        nv_rs_rm_api_unlock();
+        nv_rs_rmapi_node_lock();
+    }
+    op();
+    // SAFETY: Balances the `nv_rs_rmapi_node_lock` and `nv_rs_rm_api_unlock` calls above.
+    unsafe {
+        nv_rs_rmapi_node_unlock();
+        nv_rs_rm_api_lock();
+    }
+}
+
 /// Caller holds `nv_rs_rm_api_lock` (e.g. `ApiGuard`). Releases `nv_rs_rm_api_lock` before
 /// acquiring `nv_rs_rmapi_lock` to preserve lock ordering with `ga10x::open`, then re-acquires
 /// `nv_rs_rm_api_lock` before returning so the caller's guard remains balanced.
@@ -8482,23 +8791,35 @@ pub(crate) unsafe fn deactivate_runtime_checked(
     lost: bool,
 ) -> Result<(), i32> {
     // SAFETY: the caller holds the lease and the RM API lock.
-    unsafe { deactivate_runtime_id(nv_rs_pci_gpu_id(pci), lost) }
+    unsafe { deactivate_runtime_id(nv_rs_pci_gpu_id(pci), lost, Some(pci)) }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-unsafe fn deactivate_runtime_id(gpu_id: u32, lost: bool) -> Result<(), i32> {
+unsafe fn deactivate_runtime_id(
+    gpu_id: u32,
+    lost: bool,
+    pci: Option<*mut core::ffi::c_void>,
+) -> Result<(), i32> {
+    unsafe extern "C" {
+        fn nv_rs_pci_is_removed(pci: *mut core::ffi::c_void) -> bool;
+    }
     // SAFETY: same lock and lifetime requirements as deactivate_runtime_checked.
     unsafe {
         if gpu_id != u32::MAX {
             nv_rs_rm_api_unlock();
             revoke_runtime_bar1(gpu_id, lost);
             nv_rs_rmapi_node_lock();
+            if let Some(pci) = pci {
+                crate::gp102_events::release_stopped(pci);
+            }
             let node_ptr = RMAPI_NODE_PTR;
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
                 if !lost && node.classes.retire_eviction(
                     &mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id
-                ).is_err() {
+                ).is_err() && !pci.is_some_and(|pci| nv_rs_pci_is_removed(pci)) {
+                    // A removed device has no next attempt. Keep its backing pinned
+                    // until the stop here or in retire_removed_pci_engine succeeds.
                     nv_rs_rmapi_node_unlock();
                     nv_rs_rm_api_lock();
                     return Err(-5);
@@ -8558,6 +8879,7 @@ unsafe fn deactivate_runtime_id(gpu_id: u32, lost: bool) -> Result<(), i32> {
                 facts.gv100_gr_static_info_loaded = false;
                 facts.video = None;
                 facts.gp104_topology = None;
+                facts.gr_pes = None;
                 facts.maxwell_thermal_limits = None;
             }
             clear_live_fan_slot(facts, gpu_id);
@@ -8568,6 +8890,11 @@ unsafe fn deactivate_runtime_id(gpu_id: u32, lost: bool) -> Result<(), i32> {
             }
             crate::uvm_interface_ffi::reclaim_retired_engine_backings();
             return Ok(());
+        }
+        // Removal may have detached the GPU id before the IRQ worker retired.
+        // Synchronize with any deferred retry before giving the slot back.
+        if let Some(pci) = pci.filter(|pci| crate::gp102_events::awaits_release(*pci)) {
+            with_rmapi_node_lock_from_api(&mut || crate::gp102_events::release_stopped(pci));
         }
     }
     Err(-19)
@@ -9023,7 +9350,11 @@ pub(crate) mod test_locks {
         pub(super) static DEPTH: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
         pub(crate) static TELEMETRY_GPU: core::cell::Cell<Option<u32>> = const { core::cell::Cell::new(None) };
         pub(crate) static TRYLOCK_BUSY: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-        static UNLOCKS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+        pub(crate) static TRYLOCK_BUSY_COUNT: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+        pub(crate) static AFTER_TRYLOCK: core::cell::Cell<Option<fn()>> = const { core::cell::Cell::new(None) };
+        pub(super) static UNLOCKS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+        /// A signal is pending.
+        pub(super) static INTERRUPTED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     }
 
     #[unsafe(no_mangle)]
@@ -9036,8 +9367,28 @@ pub(crate) mod test_locks {
     }
 
     #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_rmapi_node_lock_interruptible() -> i32 {
+        if INTERRUPTED.get() {
+            return -4; // -EINTR
+        }
+        nv_rs_rmapi_node_lock();
+        0
+    }
+
+    #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_node_trylock() -> i32 {
-        i32::from(!TRYLOCK_BUSY.replace(false))
+        let rem = TRYLOCK_BUSY_COUNT.get();
+        if rem > 0 {
+            TRYLOCK_BUSY_COUNT.set(rem - 1);
+            return 0;
+        }
+        if TRYLOCK_BUSY.replace(false) {
+            return 0;
+        }
+        if let Some(hook) = AFTER_TRYLOCK.take() {
+            hook();
+        }
+        1
     }
 
     #[unsafe(no_mangle)]
@@ -10226,6 +10577,9 @@ struct HbmInstabilitySlot {
     /// or `clock_unknown` is true (including bits originally disabled by RC/CE so RC
     /// cannot re-enable a runlist before the HBM clock is verified).
     sched_guard_mask: AtomicU32,
+    /// Runlists held disabled after a GV100 power-balancing or PMU fault (stock divergence
+    /// SD-3224); nothing sets or clears the hold at runtime yet.
+    sched_fault_mask: AtomicU32,
     clock_unknown: core::sync::atomic::AtomicBool,
 }
 
@@ -10237,6 +10591,7 @@ impl HbmInstabilitySlot {
             reason_mask: AtomicU32::new(0),
             sched_pause_mask: AtomicU32::new(0),
             sched_guard_mask: AtomicU32::new(0),
+            sched_fault_mask: AtomicU32::new(0),
             clock_unknown: core::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -10302,6 +10657,7 @@ fn reset_hbm_instability_slot(gpu_id: u32) {
             if slot.clock_unknown.load(Ordering::Acquire)
                 || slot.sched_pause_mask.load(Ordering::Acquire) != 0
                 || slot.sched_guard_mask.load(Ordering::Acquire) != 0
+                || slot.sched_fault_mask.load(Ordering::Acquire) != 0
             {
                 slot.epoch.store(0, Ordering::Relaxed);
                 slot.reason_mask.store(0, Ordering::Relaxed);
@@ -10391,16 +10747,58 @@ pub(crate) fn set_hbm_sched_guard_mask(gpu_id: u32, mask: u32) {
     }
 }
 
-/// Union of bits HBM itself added (`sched_pause_mask`) and the full runlist guard held
-/// while an HBM pause or unknown-clock condition is active (`sched_guard_mask`).
+#[inline]
+fn hbm_sched_mask_inner(gpu_id: u32, with_fault: bool) -> u32 {
+    hbm_instability_slot(gpu_id, false).map_or(0, |s| {
+        s.sched_pause_mask.load(Ordering::Acquire)
+            | s.sched_guard_mask.load(Ordering::Acquire)
+            | if with_fault { s.sched_fault_mask.load(Ordering::Acquire) } else { 0 }
+    })
+}
 #[inline]
 pub(crate) fn hbm_sched_held_mask(gpu_id: u32) -> u32 {
+    hbm_sched_mask_inner(gpu_id, true)
+}
+#[inline]
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn hbm_sched_non_fault_held_mask(gpu_id: u32) -> u32 {
+    hbm_sched_mask_inner(gpu_id, false)
+}
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn hold_sched_for_fault(gpu_id: u32) -> bool {
+    hbm_instability_slot(gpu_id, true)
+        .is_some_and(|s| s.sched_fault_mask.swap(u32::MAX, Ordering::AcqRel) == 0)
+}
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn clear_sched_fault_hold(gpu_id: u32) -> bool {
     hbm_instability_slot(gpu_id, false)
-        .map(|slot| {
-            slot.sched_pause_mask.load(Ordering::Acquire)
-                | slot.sched_guard_mask.load(Ordering::Acquire)
-        })
-        .unwrap_or(0)
+        .is_some_and(|s| s.sched_fault_mask.swap(0, Ordering::AcqRel) != 0)
+}
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn sched_fault_held(gpu_id: u32) -> bool {
+    hbm_instability_slot(gpu_id, false)
+        .is_some_and(|s| s.sched_fault_mask.load(Ordering::Acquire) != 0)
+}
+/// Hands every running channel group on `gpu_id` to the PGRAPH RC worker as `xid`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn recover_running_groups(gpu_id: u32, xid: u32) -> Option<(u32, u32)> {
+    // SAFETY: the tick holds the GPU register lock, so it acquires the node lock only via trylock.
+    let _guard = unsafe { RmapiNodeLockGuard::try_acquire() }?;
+    // SAFETY: the lock serializes the node and engine pool; `rt_gen` is read before borrowing node.
+    let (node, rt_gen) = unsafe {
+        let rt_gen = (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id)?.runtime_gen;
+        (RMAPI_NODE_PTR.as_mut()?, rt_gen)
+    };
+    let (mut taken, mut left) = (0, 0);
+    node.classes.channels.each_running_group(gpu_id, xid, &mut |inst| {
+        if !crate::rmapi_engine::queue_running_group_fault(gpu_id, rt_gen, inst, xid) {
+            left += 1;
+            return false;
+        }
+        taken += 1;
+        true
+    });
+    Some((taken, left))
 }
 
 #[inline]
@@ -10423,6 +10821,7 @@ pub(crate) fn set_hbm_clock_unknown(gpu_id: u32, unknown: bool) {
 /// recovery on `gpu_id`. Caller must hold `nv_rs_rmapi_lock`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn hbm_other_sched_held_mask(gpu_id: u32) -> u32 {
+    // SAFETY: caller holds `nv_rs_rmapi_lock`, serializing `LIVE_ENGINES`.
     unsafe { (&*ptr::addr_of!(LIVE_ENGINES)).other_sched_held_mask(gpu_id) }
 }
 
@@ -10651,6 +11050,27 @@ fn reset_gpu_power_limit_slot(gpu_id: u32) {
         slot.locked_gpc_epoch.store(0, Ordering::Relaxed);
         slot.gpu_id.store(0, Ordering::Release);
     }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn power_limit_slot_stays_owned_until_post_join_release() {
+    let _lock = lock_test_engine_pool();
+    let node = test_rmapi_node();
+    let gpu = add_test_gpu(node.node, 0xe1, 0x1db4, 0x1400_00a1);
+    let other_gpu = 0xfca1_9700;
+    set_gpu_power_limit_request_mw(gpu, 180_000);
+
+    // SAFETY: this test owns the node and serializes access with the test engine lock.
+    assert_eq!(unsafe { nv_rs_rmapi_gpu_remove(node.node, 0, 0xe1, 0) }, 0);
+    set_gpu_power_limit_request_mw(other_gpu, 150_000);
+    assert_eq!(gpu_power_limit_mw(gpu), 180_000);
+    assert_eq!(gpu_power_limit_mw(other_gpu), 150_000);
+
+    release_gpu_telemetry(gpu);
+    assert!(power_limit_slot(gpu, false).is_none());
+    assert_eq!(gpu_power_limit_mw(other_gpu), 150_000);
+    release_gpu_telemetry(other_gpu);
 }
 
 /// Effective power cap in mW to publish in telemetry updates: nonzero user `-pl` override
@@ -11075,6 +11495,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
     diag_out: *mut u32,
     retry_out: *mut bool,
 ) -> u32 {
+    /// What a debugger session reads for an Xid 31 of this path, which has no INFO word: the same
+    /// for every fault. Laid out as `kgmmuGetFaultInfoFromFaultPckt_GV100` (open-gpu-kernel-modules)
+    /// does: valid (31), HUB client (20), atomic access (19:16), replayable (7), no PDE (4:0).
+    const NO_MMU_FAULT_INFO: u32 = 0x8012_0080;
     if !retry_out.is_null() {
         // SAFETY: caller passed an optional writable `bool` out-pointer.
         unsafe { ptr::write(retry_out, false) };
@@ -11138,6 +11562,23 @@ pub unsafe extern "C" fn nv_rs_rmapi_requeue_replayable_cancelled(
     }
 }
 
+/// Clears `fault_rc_queued` on terminal RC worker abandonment (caller holds `nv_rs_rmapi_lock`).
+#[inline(never)]
+pub(crate) unsafe fn abandon_pgraph_fault(gpu_id: u32, runtime_gen: u64, inst_ptr: u64, xid_code: u32) {
+    #[cfg(nv_rs_edu_guest)]
+    let _ = (gpu_id, runtime_gen, inst_ptr, xid_code);
+    #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: caller holds `nv_rs_rmapi_lock`, serializing `LIVE_ENGINES` and `RMAPI_NODE_PTR`.
+    unsafe {
+        let live = (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id).is_some_and(|e| e.runtime_gen == runtime_gen);
+        if let Some(node) = RMAPI_NODE_PTR.as_mut().filter(|_| runtime_gen != 0 && live) {
+            node.classes.channels.clear_fault_rc_queued(gpu_id, inst_ptr, xid_code);
+        }
+    }
+}
+
+/// `mmu_fault_info` is the INFO word of the fault for an Xid 31; the other Xids do not use it.
+///
 /// # Safety
 /// Caller holds the RMAPI lock. The fault must be from the specified runtime generation.
 #[inline(never)]
@@ -11161,6 +11602,36 @@ pub(crate) unsafe fn recover_deferred_fault(
     (out, stale)
 }
 
+/// Writes the log text of an MMU fault at `va` into `out` and ends it with a zero. The words come from
+/// `info`, the INFO word of the fault, on a Pascal GPU; other GPUs lay it out in another way and get
+/// the address only.
+///
+/// # Safety
+/// Caller holds the RMAPI node lock.
+#[inline(never)]
+pub(crate) unsafe fn mmu_fault_text(gpu_id: u32, va: u64, info: u32, out: &mut [u8]) {
+    #[cfg(nv_rs_edu_guest)]
+    let architecture = {
+        let _ = gpu_id;
+        0
+    };
+    // SAFETY: the caller holds the lock of the node.
+    #[cfg(not(nv_rs_edu_guest))]
+    let architecture = unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() { None } else { (&*ptr).gpus.facts(gpu_id) }
+    }
+    .map_or(0, |facts| facts.arch()[0]);
+    if let Some((end, out)) = out.split_last_mut() {
+        *end = 0;
+        let info = (architecture == 0x130).then_some(info);
+        let used = nv_rs_core::gpu::pascal_mmu_fault::text(out, va, info);
+        if let Some(end) = out.get_mut(used) {
+            *end = 0;
+        }
+    }
+}
+
 /// Services pending PFIFO/PGRAPH interrupts on `gpu_id` (used by the deferred PGRAPH RC
 /// worker to drain a polling-mode exception once ring capacity becomes available).
 /// Quiesces any bound live PCI IRQ handle before borrowing `LIVE_ENGINES` and rearms it
@@ -11180,19 +11651,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
         if gpu_id == 0 {
             return;
         }
-        let pci_precheck = {
-            let engines = &*ptr::addr_of!(LIVE_ENGINES);
-            engines
-                .by_gpu(gpu_id)
-                .map_or(core::ptr::null_mut(), |e| e.pci)
-        };
-        if !pci_precheck.is_null() && crate::rmapi_engine::is_gr_reset_in_flight(pci_precheck) {
-            // Do not silently drop `0x2080_1702` / deferred poll requests while the runtime
-            // kthread owns GR0: record a deferred poll and replay as soon as GR0 reset ends.
-            crate::rmapi_engine::mark_poll_after_gr_reset(gpu_id, pci_precheck);
-            if !crate::rmapi_engine::is_gr_reset_in_flight(pci_precheck) {
-                crate::rmapi_engine::notify_gr_reset_complete(pci_precheck);
-            }
+        if defer_interrupts_during_reset(gpu_id) {
             return;
         }
         let irq_handle = crate::rmapi_engine::lookup_live_irq_handle(gpu_id);
@@ -11535,6 +11994,33 @@ fn rmapi_shutdown_refuses_to_drop_the_node_with_unresolved_engine_retirement() {
     unsafe { (&mut *engines).clear_test_engine() };
 }
 
+/// The words of the INFO word are for Pascal only; every text ends with a zero inside its buffer.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn an_mmu_fault_is_put_in_words_on_a_pascal_gpu_only() {
+    const VA: u64 = 0xde_adbe_0000;
+    const INFO: u32 = 0x0001_0100;
+    let _lock = lock_test_engine_pool();
+    let node = test_rmapi_node();
+    let p100 = add_test_gpu(node.node, 0x5f, 0x15f8, 0x1300_00a1);
+    let m40 = add_test_gpu(node.node, 0x60, 0x17fd, 0x1200_00a1);
+    let text = |gpu_id: u32, len: usize| {
+        let mut out = [0xffu8; 160];
+        // SAFETY: the test owns the node; `out` has at least `len` bytes.
+        unsafe { mmu_fault_text(gpu_id, VA, INFO, &mut out[..len]) };
+        assert!(out[len..].iter().all(|&byte| byte == 0xff));
+        let text = core::ffi::CStr::from_bytes_until_nul(&out[..len]).unwrap();
+        std::string::String::from(text.to_str().unwrap())
+    };
+    let whole = "MMU Fault: ENGINE GRAPHICS GPC0 GPCCLIENT_T1_0 faulted @ 0xde_adbe0000. \
+                 Fault is of type FAULT_PDE ACCESS_TYPE_WRITE";
+    assert_eq!(text(p100, 160), whole);
+    assert_eq!(text(p100, 11), &whole[..10]);
+    for other in [m40, 0x6100] {
+        assert_eq!(text(other, 160), "MMU Fault: faulted @ 0xde_adbe0000");
+    }
+}
+
 /// The end of a runtime takes the GPU's NVLinks out of the facts, also when the GPU was removed
 /// before it, and leaves a link between two other GPUs alone.
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
@@ -11563,7 +12049,7 @@ fn a_stopped_runtime_leaves_no_nvlink_in_the_facts() {
     }
     let stop = |gpu_id| {
         // SAFETY: the test owns the node and holds the engine pool guard.
-        let result = unsafe { deactivate_runtime_id(gpu_id, false) };
+        let result = unsafe { deactivate_runtime_id(gpu_id, false, None) };
         assert_eq!(USERD_REVOCATION.take(), Some((gpu_id, false)));
         assert_eq!(result, Ok(()));
     };
@@ -11583,6 +12069,31 @@ fn a_stopped_runtime_leaves_no_nvlink_in_the_facts() {
     assert_eq!(links(c), [down; 6]);
 }
 
+/// The PES masks of a GP100 are what its runtime read: they go with it, and the next one reads
+/// them again.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn a_stopped_runtime_leaves_no_pes_masks_in_the_facts() {
+    use nv_rs_core::gpu::pascal_sm_order::PesMasks;
+    let _lock = lock_test_engine_pool();
+    let _quarantine = crate::gsp_bringup::test_quarantine_lock();
+    crate::gsp_bringup::reset_native_quarantine_for_test();
+    let test_node = test_rmapi_node();
+    let node = test_node.node;
+    let gpu_id = add_test_gpu(node, 4, 0x15f8, 0x1300_00a1);
+    // SAFETY: the test owns the node, and no reference into it is held across a call.
+    unsafe { (*node).gpus.facts_mut(gpu_id).unwrap() }.gr_pes = Some(PesMasks {
+        gpcs: 6,
+        ppc_nr: 2,
+        masks: [[0x15, 0x0a, 0]; 6],
+    });
+    // SAFETY: the test owns the engine pool and the node.
+    let result = unsafe { deactivate_runtime_id(gpu_id, false, None) };
+    assert_eq!(result, Ok(()));
+    // SAFETY: as above.
+    assert_eq!(unsafe { (*node).gpus.facts(gpu_id).unwrap().gr_pes }, None);
+
+}
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 unsafe extern "C" {
     #[link_name = "nv_rs_rmapi_fast_post_nonstall"]
@@ -12073,7 +12584,9 @@ fn rmapi_close_retains_client_with_unconfirmed_gsp_free_and_channel_userd() {
     crate::gsp_route::test_clear_fast_nonstall_state();
 }
 
-/// Gives the GPU the lowest minor number no listed GPU has and returns it.
+/// The standalone adapter has no retiring minors. Native registration passes
+/// the reservation mask directly to register_gpu while holding the node lock.
+/// Returns `-ENOSPC` if there is none.
 ///
 /// # Safety
 /// `node` was initialized; the caller holds the node mutex; `gpu` is readable.
@@ -12396,8 +12909,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         (&mut *node).detach_with(&mut KernelOs, gpu_id);
         // and the control files' attachments of it, which a GPU added later at this address would inherit
         (&mut *node).forget_attachments(gpu_id);
-        #[cfg(not(nv_rs_unified))]
-        reset_gpu_power_limit_slot(gpu_id);
+        // The native owner releases both slots after joining the worker. The
+        // standalone EDU device has no worker or deferred removal.
+        #[cfg(nv_rs_edu_guest)]
+        release_gpu_telemetry(gpu_id);
         (&mut *node).classes.memory.set_bar1_mappable_end(gpu_id, 0);
         match (&mut *node).gpus.remove(gpu_id) {
             Ok(()) => {
@@ -12558,6 +13073,65 @@ fn add_test_gpu_with_function(
     u32::from(bus) << 8
 }
 
+/// An escape or parameter block: its size and the words that are not 0.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+fn test_block(len: usize, words: &[(usize, u32)]) -> std::vec::Vec<u8> {
+    let mut block = std::vec![0u8; len];
+    for &(at, value) in words {
+        nv_rs_core::le::idx::put_u32(&mut block, at, value);
+    }
+    block
+}
+
+/// Opens the GPU with device instance `gpu` and gives file `owner` the client `root` (0: the driver picks its handle)
+/// with a device (handle `client ^ 0x80_0000`) and the subdevice `sub` on it. Returns the client.
+///
+/// # Safety
+/// The test owns `node`, and no reference into it lives.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+unsafe fn test_client(node: *mut Node, gpu: u32, owner: u64, root: u32, sub: u32) -> u32 {
+    use nv_rs_core::le::idx::{put_u32, u32 as rd};
+    use nv_rs_core::rmapi::{channel::NoEngine, escape, memory::NoOs};
+    // SAFETY: as the caller promises.
+    let node = unsafe { &mut *node };
+    node.gpu_open(gpu).unwrap();
+    let caller = Caller { owner, pid: 0, admin: true, gpu_access: u32::MAX, pinned: false };
+    let call = Call { caller, escape: escape::RM_ALLOC, control_node: true };
+    let mut alloc = |words: &[(usize, u32)], params: &mut [u8]| {
+        let mut top = test_block(48, words);
+        put_u32(&mut top, 16, u32::from(!params.is_empty()));
+        let mut writes = UserWrites::default();
+        node.execute_full_kernel(&mut NoOs, &mut NoEngine, &call, &mut top, params, &mut [], &mut writes);
+        assert_eq!(rd(&top, 40), 0, "{words:x?}");
+        rd(&top, 8)
+    };
+    let client = alloc(&[(0, root), (12, 0x41)], &mut []);
+    let device = client ^ 0x80_0000;
+    let mut params = test_block(56, &[(0, gpu), (4, client), (48, 2)]);
+    alloc(&[(0, client), (4, client), (8, device), (12, 0x80)], &mut params);
+    alloc(&[(0, client), (4, device), (8, sub), (12, 0x2080)], &mut [0; 4]);
+    client
+}
+
+/// [`nv_rs_rmapi_execute`] for a call through the control node, without a nested buffer.
+///
+/// # Safety
+/// As [`test_client`].
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+unsafe fn test_execute(node: *mut Node, owner: u64, escape: u32, top: &mut [u8], params: &mut [u8]) -> i32 {
+    // SAFETY: plain old data, for which all-zero is a valid value.
+    let mut writes: [RmapiWrite; 3] = unsafe { mem::zeroed() };
+    let (mut count, mut major) = (0, 0);
+    let (top_len, params_len, none) = (top.len(), params.len(), ptr::null_mut());
+    // SAFETY: every pointer is null with length 0 or a live buffer of the stated length; the test owns the node.
+    unsafe {
+        nv_rs_rmapi_execute(
+            node, owner, owner, false, true, u32::MAX, escape, top.as_mut_ptr(), top_len, params.as_mut_ptr(),
+            params_len, none, 0, writes.as_mut_ptr(), &mut count, ptr::null_mut(), &mut major,
+        )
+    }
+}
+
 /// SD-182: while a GPU whose GSP-RM is not confirmed stopped may still reach the memory of a client, a program gets
 /// `NV_ERR_INVALID_STATE` for a free or DMA unmap in it, and nothing goes. A client that did not use the GPU is not
 /// concerned.
@@ -12568,7 +13142,7 @@ fn a_client_frees_nothing_while_a_gpu_may_still_reach_its_memory() {
         mark_native_quarantine_for_test, reset_native_quarantine_for_test, test_quarantine_lock,
     };
     use nv_rs_core::le::idx::{put_u32, u32 as rd};
-    use nv_rs_core::rmapi::{channel::NoEngine, escape, memory::NoOs, status};
+    use nv_rs_core::rmapi::{escape, status};
 
     const SUB: u32 = 0x2080_0073;
     const PROGRAM: u64 = 0xdead_0073;
@@ -12578,35 +13152,9 @@ fn a_client_frees_nothing_while_a_gpu_may_still_reach_its_memory() {
     reset_native_quarantine_for_test();
     let test = test_rmapi_node();
     let gpus = [0x5b, 0x5c].map(|bus| add_test_gpu(test.node, bus, 0x1db5, 0x1400_00a1));
-    // An escape block: its size and the words that are not 0.
-    let block = |len: usize, words: &[(usize, u32)]| {
-        let mut top = std::vec![0u8; len];
-        for &(at, value) in words {
-            put_u32(&mut top, at, value);
-        }
-        top
-    };
-    let client_on = |gpu: usize| -> u32 {
-        // SAFETY: the test owns the node, and no other reference into it lives here.
-        let node = unsafe { &mut *test.node };
-        node.gpu_open(gpu as u32).unwrap();
-        let caller = Caller { owner: PROGRAM, pid: 0, admin: true, gpu_access: u32::MAX, pinned: false };
-        let call = Call { caller, escape: escape::RM_ALLOC, control_node: true };
-        let mut alloc = |words: &[(usize, u32)], params: &mut [u8]| {
-            let mut top = block(48, words);
-            put_u32(&mut top, 16, u32::from(!params.is_empty()));
-            let mut writes = UserWrites::default();
-            node.execute_full_kernel(&mut NoOs, &mut NoEngine, &call, &mut top, params, &mut [], &mut writes);
-            assert_eq!(rd(&top, 40), 0, "{words:x?}");
-            rd(&top, 8)
-        };
-        let client = alloc(&[(12, 0x41)], &mut []);
-        let device = client ^ 0x80_0000;
-        let mut params = block(56, &[(0, gpu as u32), (4, client), (48, 2)]);
-        alloc(&[(0, client), (4, client), (8, device), (12, 0x80)], &mut params);
-        alloc(&[(0, client), (4, device), (8, SUB), (12, 0x2080)], &mut [0; 4]);
-        client
-    };
+    let block = test_block;
+    // SAFETY: the test owns the node, and no other reference into it lives here.
+    let client_on = |gpu: u32| unsafe { test_client(test.node, gpu, PROGRAM, 0, SUB) };
     let status_of = |owner: u64, escape: u32, mut top: std::vec::Vec<u8>, status_at: usize| {
         put_u32(&mut top, status_at, 0xeeee_eeee);
         // SAFETY: plain old data, for which all-zero is a valid value.
@@ -12647,6 +13195,495 @@ fn a_client_frees_nothing_while_a_gpu_may_still_reach_its_memory() {
     assert_eq!(free(PROGRAM, client, client), 0);
     assert!(!exists(client, SUB));
     assert_eq!(free(PROGRAM, other, other), 0);
+}
+
+/// [`with_unlocked_scrub_wait`], most of it through whole RM_ALLOC and RM_FREE calls of two programs on a GPU with one
+/// free frame of video memory and a real scrub ring.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+mod scrub_wait_tests {
+    use super::test_locks::{AFTER_LOCK, AFTER_UNLOCK, DEPTH, INTERRUPTED, LOCKS, UNLOCKS};
+    use super::*;
+    use crate::ga10x_gsp::now_ns;
+    use crate::ga10x_scrub::tests::{channel_made_anew, scrubs_ended, with_test_ring};
+    use nv_rs_core::le::idx::u32 as word;
+    use nv_rs_core::rmapi::gpu::ScrubWait;
+    use nv_rs_core::rmapi::memory::{CLASS_VIDEO, PARAMS, VideoRegion};
+    use nv_rs_core::rmapi::{escape::RM_ALLOC, escape::RM_FREE, status, vaspace};
+    use std::boxed::Box;
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+    use std::vec::Vec;
+
+    unsafe extern "C" {
+        #[link_name = "nv_rs_test_set_current_task"]
+        fn set_scrub_task(active: bool, tgid: u32, start: u64, uid: u32, nice: i32, desktop: bool);
+    }
+
+    const GPU: u32 = 0x5d00;
+    const FRAME: u64 = 0x1_0000;
+    const SUB: u32 = 0x2080_0271;
+    const LIMIT_NS: u64 = crate::ga10x_scrub::SCRUB_TIMEOUT_US * 1000;
+
+    std::thread_local! {
+        static STEPS: RefCell<VecDeque<Box<dyn FnOnce()>>> = const { RefCell::new(VecDeque::new()) };
+        static FREE_SINCE: Cell<u64> = const { Cell::new(0) };
+        static FREE_NS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// Each time the waiting call gives the lock up, one of `steps` happens before it gets the lock back.
+    fn while_it_waits(steps: Vec<Box<dyn FnOnce()>>) {
+        STEPS.set(steps.into());
+        AFTER_UNLOCK.set(Some(next_step));
+    }
+
+    fn next_step() {
+        assert_eq!(DEPTH.get(), 0, "the lock is free");
+        let step = STEPS.with_borrow_mut(VecDeque::pop_front);
+        step.expect("a step")();
+        if STEPS.with_borrow(|left| !left.is_empty()) {
+            AFTER_UNLOCK.set(Some(next_step));
+        }
+    }
+
+    /// How long the lock was free while `call` waited.
+    fn time_free(call: impl FnOnce()) -> u64 {
+        fn given_up() {
+            FREE_SINCE.set(now_ns());
+            AFTER_LOCK.set(Some(taken));
+        }
+        fn taken() {
+            FREE_NS.set(FREE_NS.get() + now_ns() - FREE_SINCE.get());
+            AFTER_UNLOCK.set(Some(given_up));
+        }
+        FREE_NS.set(0);
+        AFTER_UNLOCK.set(Some(given_up));
+        call();
+        AFTER_LOCK.set(None);
+        AFTER_UNLOCK.set(None);
+        FREE_NS.get()
+    }
+
+    fn end_scrubs(last: u32) {
+        scrubs_ended(crate::ga10x::get(GPU).expect("test gpu"), last);
+    }
+
+    #[derive(Clone, Copy)]
+    struct Program {
+        node: *mut Node,
+        owner: u64,
+        client: u32,
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Reply {
+        status: u32,
+        handle: u32,
+        top: Vec<u8>,
+        params: Vec<u8>,
+    }
+
+    impl Program {
+        /// An ioctl: it takes the lock once and gives it back once.
+        fn call(self, escape: u32, top: &mut [u8], params: &mut [u8]) {
+            with_lock(|| {
+                // SAFETY: the test owns the node, and no reference into it lives.
+                assert_eq!(unsafe { test_execute(self.node, self.owner, escape, top, params) }, 0);
+            });
+        }
+
+        /// The parameters for one contiguous frame. Such a request does not move on to system memory.
+        fn request(self) -> Vec<u8> {
+            let size = FRAME as u32;
+            test_block(PARAMS, &[(0, self.client), (24, 2 << 27), (64, size), (72, size)])
+        }
+
+        fn alloc(self, handle: u32) -> Reply {
+            self.alloc_class(CLASS_VIDEO, handle, self.request())
+        }
+
+        fn alloc_class(self, class: u32, handle: u32, mut params: Vec<u8>) -> Reply {
+            let mut top =
+                test_block(48, &[(0, self.client), (4, self.client ^ 0x80_0000), (8, handle), (12, class), (16, 1)]);
+            self.call(RM_ALLOC, &mut top, &mut params);
+            Reply { status: word(&top, 40), handle: word(&top, 8), top, params }
+        }
+
+        /// Another object, an address space, whose handle the driver picks. Returns the handle.
+        fn address_space(self) -> u32 {
+            let space = self.alloc_class(vaspace::CLASS_VASPACE, 0, std::vec![0; vaspace::PARAMS_BYTES]);
+            assert_eq!(space.status, 0);
+            space.handle
+        }
+
+        fn free(self, handle: u32) {
+            let mut top = test_block(16, &[(0, self.client), (8, handle)]);
+            self.call(RM_FREE, &mut top, &mut []);
+            assert_eq!(word(&top, 12), 0);
+        }
+
+        fn has(self, handle: u32) -> bool {
+            // SAFETY: as in `call`.
+            let node = unsafe { &*self.node };
+            let object = node.server.object(self.client, handle).is_some();
+            assert_eq!(object, node.classes.memory.find(self.client, handle).is_some());
+            assert_eq!(object, node.classes.find(self.client, handle).is_some());
+            object
+        }
+    }
+
+    fn with_lock(call: impl FnOnce()) {
+        assert_eq!(DEPTH.get(), 0);
+        // SAFETY: the lock stubs of `test_locks`.
+        unsafe { nv_rs_rmapi_node_lock() };
+        call();
+        assert_eq!(DEPTH.get(), 1, "the call returns with the lock");
+        // SAFETY: as above.
+        unsafe { nv_rs_rmapi_node_unlock() };
+    }
+
+    /// What a failed test left behind.
+    fn reset_lock() {
+        DEPTH.set(0);
+        INTERRUPTED.set(false);
+        AFTER_LOCK.set(None);
+        AFTER_UNLOCK.set(None);
+        STEPS.take();
+    }
+
+    /// `test` with two programs and no scrub under way.
+    fn with_one_frame(test: impl FnOnce(Program, Program)) {
+        reset_lock();
+        let _engines = lock_test_engine_pool();
+        with_test_ring(GPU, |g| {
+            scrubs_ended(g, 0);
+            // SAFETY: a fixture switch.
+            unsafe { set_scrub_task(true, 4243, 1, 1000, 0, false) };
+            let rm = test_rmapi_node();
+            assert_eq!(add_test_gpu(rm.node, (GPU >> 8) as u8, 0x2684, 0x1920_00a1), GPU);
+            // SAFETY: the test owns the node, and each reference into it ends with its statement.
+            unsafe {
+                let last = FRAME - 1;
+                (*rm.node).gpus.facts_mut(GPU).unwrap().video = Some(VideoRegion { base: 0, last });
+                assert!((*rm.node).classes.memory.arm_scrub(GPU));
+                assert!(ga10x_zero_client_heap(GPU, 0, last, &mut |_, _, _| true));
+                let program = |owner| Program {
+                    node: rm.node,
+                    owner,
+                    client: test_client(rm.node, 0, owner, 0, SUB),
+                };
+                test(program(0xdead_0001), program(0xdead_0002));
+                assert_eq!((*rm.node).classes.scrub_wait, ScrubWait::Inside);
+            }
+            assert!(STEPS.with_borrow(VecDeque::is_empty), "a step did not happen");
+        });
+    }
+
+    /// A deferred RM_ALLOC answers as one that found its memory clean: the same status, parameters and handle, also
+    /// where the driver picks the handle. While it waits, nothing of it exists. A handle that the caller chose uses up
+    /// no number, even the one that the driver picked last.
+    #[test]
+    fn a_deferred_allocation_ends_as_one_that_does_not_wait() {
+        with_one_frame(|program, _| {
+            let first = program.alloc(0);
+            assert_eq!((first.status, word(&first.params, 80)), (0, 0));
+            program.free(first.handle);
+            end_scrubs(1);
+
+            for (chosen, scrub) in [(0, 1), (first.handle + 2, 3)] {
+                let clean = program.alloc(chosen);
+                assert_eq!(clean.status, 0);
+                program.free(clean.handle);
+
+                let expected = if chosen == 0 { clean.handle + 1 } else { chosen };
+                while_it_waits(std::vec![Box::new(move || {
+                    assert!(!program.has(expected));
+                    // SAFETY: the test owns the node.
+                    assert_eq!(unsafe { (*program.node).classes.memory.scrub_pending(GPU) }, 1);
+                    end_scrubs(scrub + 1);
+                })]);
+                let mut deferred = program.alloc(chosen);
+                assert_eq!(deferred.handle, expected);
+                assert!(program.has(expected));
+                nv_rs_core::le::idx::put_u32(&mut deferred.top, 8, clean.handle);
+                deferred.handle = clean.handle;
+                assert_eq!(deferred, clean);
+                program.free(expected);
+                end_scrubs(scrub + 2);
+            }
+            assert_eq!(program.alloc(0).handle, first.handle + 3);
+        });
+    }
+
+    /// While a request waits, another thread of the program lets the driver pick a handle. No number is given out
+    /// twice, whether the request then fails or runs again.
+    #[test]
+    fn a_handle_picked_by_another_thread_during_the_wait() {
+        with_one_frame(|program, _| {
+            const MINE: u32 = 0x5000_0001;
+            assert_eq!(program.alloc(MINE).status, 0);
+            program.free(MINE);
+            let space = Rc::new(Cell::new(0));
+            let picked = space.clone();
+            while_it_waits(std::vec![Box::new(move || picked.set(program.address_space()))]);
+            let failed = program.alloc(0);
+            assert_eq!(failed.status, status::INSUFFICIENT_RESOURCES.0);
+            assert_eq!(space.get(), failed.handle + 1);
+
+            while_it_waits(std::vec![Box::new(move || {
+                let space = program.address_space();
+                assert_eq!(space, failed.handle + 3);
+                program.free(space);
+                end_scrubs(1);
+            })]);
+            let reply = program.alloc(0);
+            assert_eq!((reply.status, reply.handle), (0, failed.handle + 4));
+        });
+    }
+
+    /// The program frees its client while its request waits. Another program, or another thread of this one, makes a
+    /// new client with the same handle. The new client does not give out a number again.
+    #[test]
+    fn a_client_made_anew_during_the_wait() {
+        for same_program in [false, true] {
+            with_one_frame(|program, other| {
+                const MINE: u32 = 0x5000_0001;
+                assert_eq!(program.alloc(MINE).status, 0);
+                program.free(MINE);
+                let taker = if same_program { program } else { Program { client: program.client, ..other } };
+                let picked = Rc::new(Cell::new(0));
+                let first = picked.clone();
+                while_it_waits(std::vec![Box::new(move || {
+                    program.free(program.client);
+                    // SAFETY: the test owns the node.
+                    unsafe { test_client(taker.node, 0, taker.owner, taker.client, SUB) };
+                    first.set(taker.address_space());
+                    taker.free(first.get());
+                    end_scrubs(1);
+                })]);
+                let reply = program.alloc(0);
+                let next = if same_program {
+                    assert_eq!(reply.status, 0, "in the new client");
+                    reply.handle
+                } else {
+                    assert_eq!(reply.status, status::INVALID_CLIENT.0);
+                    taker.address_space()
+                };
+                assert_eq!(next, picked.get() + 1);
+            });
+        }
+    }
+
+    /// Another program takes the frame before the waiting one runs again. If it keeps it, the waiting request finds no
+    /// memory; if it gives it back, the request waits for the new scrub.
+    #[test]
+    fn memory_taken_between_the_runs() {
+        with_one_frame(|program, other| {
+            const MINE: u32 = 0x5000_0001;
+            const OTHERS: u32 = 0x5000_0002;
+            assert_eq!(program.alloc(MINE).status, 0);
+            program.free(MINE);
+            while_it_waits(std::vec![Box::new(move || {
+                end_scrubs(1);
+                assert_eq!(other.alloc(OTHERS).status, 0);
+            })]);
+            let refused = program.alloc(MINE);
+            assert_eq!((refused.status, refused.handle), (status::NO_MEMORY.0, MINE));
+            assert_eq!(refused.params, program.request());
+            assert!(!program.has(MINE) && other.has(OTHERS));
+
+            other.free(OTHERS);
+            while_it_waits(std::vec![
+                Box::new(move || {
+                    end_scrubs(2);
+                    assert_eq!(other.alloc(OTHERS).status, 0);
+                    other.free(OTHERS);
+                }),
+                Box::new(move || assert!(!program.has(MINE), "it waits again")),
+                Box::new(|| end_scrubs(3)),
+            ]);
+            assert_eq!(program.alloc(MINE).status, 0);
+            assert!(program.has(MINE) && !other.has(OTHERS));
+        });
+    }
+
+    /// The scrub channel stops during the wait, and the call of another program zeroes the frame and makes a new
+    /// channel, whose numbers begin at 1 again. The waiting request does not wait for its old number, also when the new
+    /// channel has a scrub with that number that hangs.
+    #[test]
+    fn a_scrub_channel_made_anew_during_the_wait() {
+        for submitted in [1, 3] {
+            with_one_frame(|program, _| {
+                const MINE: u32 = 0x5000_0001;
+                for scrub in 1..=3 {
+                    assert_eq!(program.alloc(MINE).status, 0);
+                    program.free(MINE);
+                    end_scrubs(scrub.min(2));
+                }
+                while_it_waits(std::vec![Box::new(move || {
+                    // SAFETY: the test owns the node.
+                    let memory = unsafe { &mut (*program.node).classes.memory };
+                    assert_eq!(memory.scrub_pending(GPU), 1);
+                    assert!(memory.sync_zero_pending(GPU, u64::MAX, &mut |_, _| true));
+                    channel_made_anew(crate::ga10x::get(GPU).expect("test gpu"), submitted);
+                })]);
+                let start = now_ns();
+                assert_eq!(program.alloc(MINE).status, 0, "{submitted}");
+                assert!(now_ns() - start < LIMIT_NS / 2, "waited for a scrub that never comes");
+            });
+        }
+    }
+
+    /// With `gtt_evict` the wait stays under the lock: every run of the request may move another program's memory away.
+    #[test]
+    fn with_gtt_evict_the_wait_keeps_the_lock() {
+        struct EvictOff;
+        impl Drop for EvictOff {
+            fn drop(&mut self) {
+                // SAFETY: a fixture switch.
+                super::TEST_GTT_EVICT.set(false);
+            }
+        }
+        with_one_frame(|program, _| {
+            const MINE: u32 = 0x5000_0001;
+            let _off = EvictOff;
+            // SAFETY: a fixture switch.
+            super::TEST_GTT_EVICT.set(true);
+            assert_eq!(program.alloc(MINE).status, 0);
+            program.free(MINE);
+            let (locks, start) = (LOCKS.get(), now_ns());
+            assert_eq!(program.alloc(MINE).status, status::INSUFFICIENT_RESOURCES.0);
+            assert_eq!(LOCKS.get() - locks, 1, "the one of the ioctl");
+            assert!(now_ns() - start >= LIMIT_NS, "it did wait");
+        });
+    }
+
+    /// A scrub that does not end fails the request after 2 s, as a wait under the lock does. The lock was free for most
+    /// of that time. The channel and the frame stay as they were for the next request, which gets the next handle.
+    #[test]
+    fn a_scrub_that_hangs_fails_the_request_after_2_s() {
+        with_one_frame(|program, _| {
+            const MINE: u32 = 0x5000_0001;
+            assert_eq!(program.alloc(MINE).status, 0);
+            program.free(MINE);
+            let (start, mut reply) = (now_ns(), None);
+            let free = time_free(|| reply = Some(program.alloc(0)));
+            let (waited, failed) = (now_ns() - start, reply.expect("a reply"));
+            assert_eq!(failed.status, status::INSUFFICIENT_RESOURCES.0);
+            assert_eq!(failed.params, program.request());
+            assert!(!program.has(failed.handle));
+            assert!((LIMIT_NS..LIMIT_NS * 3 / 2).contains(&waited), "{waited} ns");
+            assert!(free > waited * 3 / 4, "the lock was free for {free} of {waited} ns");
+            end_scrubs(1);
+            let next = program.alloc(0);
+            assert_eq!((next.status, next.handle), (0, failed.handle + 1));
+        });
+    }
+
+    /// A signal arrives while the request waits. It gets its memory: the call never failed with `EINTR` here.
+    #[test]
+    fn a_signal_does_not_end_the_wait() {
+        with_one_frame(|program, _| {
+            const MINE: u32 = 0x5000_0001;
+            assert_eq!(program.alloc(MINE).status, 0);
+            program.free(MINE);
+            let calls = LOCKS.get() - UNLOCKS.get();
+            while_it_waits(std::vec![
+                Box::new(|| INTERRUPTED.set(true)),
+                Box::new(|| {}),
+                Box::new(|| end_scrubs(1)),
+            ]);
+            let reply = program.alloc(MINE);
+            INTERRUPTED.set(false);
+            assert_eq!(reply.status, 0);
+            assert!(program.has(MINE));
+            assert_eq!(LOCKS.get() - UNLOCKS.get(), calls);
+        });
+    }
+
+    /// `with_unlocked_scrub_wait` for a request that would wait in each of its first `owes` runs, `polls` polls each.
+    /// Returns how often it ran and whether the last run was to wait inside.
+    fn wait_for(top: &mut [u8], owes: u32, polls: u32, poll_ns: u64) -> (u32, bool) {
+        reset_lock();
+        let rm = test_rmapi_node();
+        let node = rm.node;
+        let original = top.to_vec();
+        let (at, len) = (top.as_mut_ptr(), top.len());
+        let (runs, asked, inside) = (Cell::new(0), Cell::new(0), Cell::new(false));
+        let run = || {
+            assert_eq!(DEPTH.get(), 1, "runs under the lock");
+            // SAFETY: the test owns the node and the buffer.
+            let (top, wait) = unsafe { (block(at, len), &mut (*node).classes.scrub_wait) };
+            assert_eq!(*top, original[..], "with its original arguments");
+            top[len - 1] = 0x1a;
+            runs.set(runs.get() + 1);
+            asked.set(0);
+            inside.set(*wait == ScrubWait::Inside);
+            if !inside.get() && runs.get() <= owes {
+                *wait = ScrubWait::Owed { gpu: 1, seq: 5 };
+            }
+            7
+        };
+        let over = || {
+            assert_eq!(DEPTH.get(), 1, "asks under the lock");
+            // SAFETY: a fixture clock.
+            unsafe { fixture_clock_advance(poll_ns) };
+            asked.set(asked.get() + 1);
+            asked.get() == polls
+        };
+        let waiter = |gpu, seq| {
+            assert_eq!((DEPTH.get(), gpu, seq), (1, 1, 5));
+            over
+        };
+        with_lock(|| {
+            // SAFETY: the lock is held once, and no reference into the node lives.
+            assert_eq!(unsafe { with_unlocked_scrub_wait(node, (at, len), run, waiter) }, 7);
+        });
+        assert_eq!(top[len - 1], 0x1a, "the reply of the last run");
+        // SAFETY: the test owns the node.
+        assert_eq!(unsafe { (*node).classes.scrub_wait }, ScrubWait::Inside);
+        (runs.get(), inside.get())
+    }
+
+    fn video_request() -> Vec<u8> {
+        test_block(48, &[(0, 0xc1d0_0001), (8, 0x5000_0001), (12, CLASS_VIDEO)])
+    }
+
+    /// Others take the memory again and again. A run that starts 2 s after the first wait began waits under the lock,
+    /// where nobody can. A wait that began before that still has its own 2 s.
+    #[test]
+    fn after_2_s_the_wait_moves_under_the_lock() {
+        let start = now_ns();
+        let (runs, inside) = wait_for(&mut video_request(), u32::MAX, 100, 1_000_000);
+        let waited = now_ns() - start;
+        assert!(inside);
+        assert!((15..=22).contains(&runs), "{runs} runs");
+        assert!((LIMIT_NS..LIMIT_NS * 3 / 2).contains(&waited), "{waited} ns");
+
+        let start = now_ns();
+        assert_eq!(wait_for(&mut video_request(), u32::MAX, 90, 20_000_000), (3, true));
+        assert!(now_ns() - start > LIMIT_NS * 3 / 2);
+    }
+
+    /// A request that need not wait runs once. A short wait keeps the lock, as before.
+    #[test]
+    fn a_short_wait_keeps_the_lock() {
+        for (owes, polls) in [(0, 0), (1, 1), (1, 40), (3, 40)] {
+            let locks = LOCKS.get();
+            assert_eq!(wait_for(&mut video_request(), owes, polls, 100), (owes + 1, false));
+            assert_eq!(LOCKS.get() - locks, 1, "the one of the ioctl");
+        }
+    }
+
+    /// The constructors of the other classes may not run twice, so their grants wait inside.
+    #[test]
+    fn only_video_memory_is_deferred() {
+        let mut other_class = video_request();
+        nv_rs_core::le::idx::put_u32(&mut other_class, 12, 0xc96f);
+        for mut top in [other_class, std::vec![0x40; 12], std::vec![0x40; 56]] {
+            assert_eq!(wait_for(&mut top, u32::MAX, 1, 0), (1, true));
+        }
+    }
 }
 
 /// `NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS` (`0x20801816`) and
@@ -13058,14 +14095,6 @@ fn inforom_ecc_v41_slot_exhaustion_and_reclaim_on_gpu_remove() {
         let rc = unsafe { nv_rs_rmapi_gpu_remove(raw, 0, (gpu_id >> 8) as u8, 0) };
         assert_eq!(rc, 0);
     }
-    // `nv_rs_rmapi_gpu_remove` calls `set_live_clock_state(gpu_id, false, 0)`, which claims
-    // 32 permanent slots in `LIVE_CLOCK_STATE_GPU_IDS`; release those test slots so later
-    // host unit tests (`live_clock_state_carries_the_reasons_next_to_the_low_power_state`)
-    // still have capacity.
-    for key in &LIVE_CLOCK_STATE_GPU_IDS {
-        key.clear();
-    }
-    LIVE_CLOCK_STATE_DIRTY.store(false, core::sync::atomic::Ordering::Release);
 }
 
 /// The activation's VBIOS publication (`publish_bios_version`) against a reader under the node
@@ -13265,7 +14294,7 @@ fn ga10x_facts_publishes_vbios_facts_from_prom() {
     struct SlotReset(u32);
     impl Drop for SlotReset {
         fn drop(&mut self) {
-            reset_gpu_power_limit_slot(self.0);
+            release_gpu_telemetry(self.0);
         }
     }
     let _lock = lock_test_engine_pool();
@@ -13427,33 +14456,33 @@ pub unsafe extern "Rust" fn nv_rs_rmapi_rollback_os_desc(
     }
 }
 
-/// Decodes a copied ioctl request before the node mutex is acquired.
+/// Decode the copied ioctl before taking the node lock.
+pub(crate) fn os_desc_request(escape: u32, top: &[u8], control: bool) -> Option<OsDescPin> {
+    let request = os_desc_prepin_ioctl(escape, top, control)?;
+    Some(OsDescPin {
+        address: request.address, pages: request.pages, writable: request.writable,
+        token: 0, status: 0, taken: false, created_id: 0,
+    })
+}
+
+/// Split-object EDU link only. The unified driver passes a Rust slice directly.
 ///
 /// # Safety
-/// `top` must be readable for `len` bytes and `out` must be writable for one `OsDescPin`.
+/// The block is readable for `len` bytes and `out` is writable.
+#[cfg(not(nv_rs_unified))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_os_desc_request(
-    escape: u32,
-    top: *const u8,
-    len: usize,
-    out: *mut OsDescPin,
+    escape: u32, top: *const u8, len: usize, control: bool, out: *mut OsDescPin,
 ) -> bool {
     if top.is_null() || out.is_null() {
         return false;
     }
+    // SAFETY: caller guarantees the block and output storage.
     unsafe {
-        let Some(request) = os_desc_prepin(escape, slice::from_raw_parts(top, len)) else {
+        let Some(pin) = os_desc_request(escape, slice::from_raw_parts(top, len), control) else {
             return false;
         };
-        out.write(OsDescPin {
-            address: request.address,
-            pages: request.pages,
-            token: 0,
-            status: 0,
-            writable: request.writable,
-            taken: false,
-            created_id: 0,
-        });
+        out.write(pin);
     }
     true
 }
@@ -13511,6 +14540,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_prepare(
     length: *mut usize,
     result: *mut i32,
 ) -> i32 {
+    // SAFETY: Caller holds the RMAPI node lock; `node`, `top`, `address`, `length`, and `result` are validated below before dereference.
     unsafe {
         if !valid(node)
             || (top.is_null() && top_length != 0)
@@ -13522,12 +14552,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_prepare(
             return EINVAL;
         }
         #[cfg(not(nv_rs_edu_guest))]
-        let caller_pid = {
-            unsafe extern "C" {
-                fn nv_rs_os_tgid() -> u32;
-            }
-            nv_rs_os_tgid()
-        };
+        let caller_pid = nv_rs_os_tgid();
         #[cfg(nv_rs_edu_guest)]
         let caller_pid = 0u32;
         let call = Call {
@@ -14704,6 +15729,47 @@ fn refuse_modeset_reserved_handle(node: &Node, escape: u32, top: &mut [u8]) -> b
     node.refuse_forward_onto_reservation(escape, top, 0x9010)
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+fn refuse_gsp_userpages_map_dma(node: &Node, owner: u64, escape: u32, top: &mut [u8]) -> bool {
+    if escape != 0x57 || top.len() < 60 {
+        return false;
+    }
+    let h_client = nv_rs_core::le::idx::u32(top, 0);
+    let h_mem = nv_rs_core::le::idx::u32(top, 12);
+    if let Some(m) = node.classes.memory.find(h_client, h_mem) {
+        if node.server.client_owner(h_client) == Some(owner)
+            && matches!(
+                m.backing,
+                nv_rs_core::rmapi::memory::Backing::UserPages { .. }
+            )
+            && crate::gsp_bringup::has_session_for(m.gpu)
+        {
+            nv_rs_core::le::idx::put_u32(top, 0x38, 0x56);
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn is_local_userpages_mem_free(node: &Node, escape: u32, top: &[u8]) -> bool {
+    escape == 0x29
+        && top.len() >= 12
+        && node
+            .classes
+            .memory
+            .find(
+                nv_rs_core::le::idx::u32(top, 0),
+                nv_rs_core::le::idx::u32(top, 8),
+            )
+            .is_some_and(|m| {
+                matches!(
+                    m.backing,
+                    nv_rs_core::rmapi::memory::Backing::UserPages { .. }
+                )
+            })
+}
+
 /// Frees a [`reserve_modeset_object`] reservation from the RM namespace (no GSP-RM side).
 /// Caller holds `nv_rs_rmapi_lock`.
 pub(crate) unsafe fn release_modeset_object(client: u32, handle: u32) -> u32 {
@@ -15015,37 +16081,10 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                     return;
                 }
             }
-            if escape == 0x57 && top.len() >= 60 {
-                let h_client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
-                let h_mem = u32::from_le_bytes([top[12], top[13], top[14], top[15]]);
-                if let Some(m) = (&*node).classes.memory.find(h_client, h_mem) {
-                    if (&*node).server.client_owner(h_client) == Some(MODESET_OWNER)
-                        && matches!(
-                            m.backing,
-                            nv_rs_core::rmapi::memory::Backing::UserPages { .. }
-                        )
-                        && crate::gsp_bringup::has_session_for(m.gpu)
-                    {
-                        top[0x38..0x3c].copy_from_slice(&0x56u32.to_le_bytes());
-                        return;
-                    }
-                }
+            if refuse_gsp_userpages_map_dma(&*node, MODESET_OWNER, escape, top) {
+                return;
             }
-            let local_mem_free = escape == 0x29
-                && top.len() >= 12
-                && (&*node)
-                    .classes
-                    .memory
-                    .find(
-                        u32::from_le_bytes([top[0], top[1], top[2], top[3]]),
-                        u32::from_le_bytes([top[8], top[9], top[10], top[11]]),
-                    )
-                    .is_some_and(|m| {
-                        matches!(
-                            m.backing,
-                            nv_rs_core::rmapi::memory::Backing::UserPages { .. }
-                        )
-                    });
+            let local_mem_free = is_local_userpages_mem_free(&*node, escape, top);
             let host_watchdog_ctrl = escape == 0x2a
                 && top.len() >= 12
                 && crate::gsp_route::is_host_watchdog_control(nv_rs_core::le::idx::u32(top, 8));
@@ -15136,7 +16175,8 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
 }
 
 /// Runs the escape and returns the ioctl result. `writes` receives up to three buffers to
-/// copy to user memory and `write_count` their number.
+/// copy to user memory and `write_count` their number. An RM_ALLOC may give the node mutex to
+/// others while it waits ([`with_unlocked_scrub_wait`]); it returns with the mutex held.
 ///
 /// # Safety
 /// As for `nv_rs_rmapi_prepare`; `params` holds the `params_length` bytes that call asked
@@ -15181,7 +16221,75 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             }
             return result;
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        if escape == nv_rs_core::rmapi::escape::RM_ALLOC && !gtt_eviction_enabled() {
+            return with_unlocked_scrub_wait(node, (top, top_length), run, crate::gsp_route::scrub_wait_over);
+        }
         run()
+    }
+}
+
+/// `run` for an RM_ALLOC. While video memory that it needs is still being zeroed, the node's lock is free for others;
+/// what `waiter` returns for the GPU and the scrub says when that is over. Then it runs again with its original
+/// arguments: until it has its memory, the constructor of class 0x40 changes neither its parameters nor an object. Not
+/// with `gtt_evict`: each run may move one more object of another program away. Stock holds its API lock for writing
+/// during this wait (stock divergence SD-278).
+///
+/// # Safety
+/// As [`nv_rs_rmapi_execute`]. The caller holds the node's lock once, no other lock and no reference into the node.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn with_unlocked_scrub_wait<Over: Fn() -> bool>(
+    node: *mut Node,
+    top: (*mut u8, usize),
+    run: impl Fn() -> i32,
+    waiter: impl Fn(u32, u32) -> Over,
+) -> i32 {
+    use crate::ga10x_gsp::{now_ns, poll_pausing, sleep_us};
+    use crate::ga10x_scrub::SCRUB_TIMEOUT_US;
+    use nv_rs_core::le::idx::{copy, u32 as word};
+    use nv_rs_core::rmapi::{gpu::ScrubWait, memory::CLASS_VIDEO};
+    let mut saved = [0u8; 48];
+    unsafe {
+        if !valid(node) || top.0.is_null() || !(16..=saved.len()).contains(&top.1) {
+            return run();
+        }
+        copy(&mut saved[..top.1], block(top.0, top.1));
+        if word(&saved, 12) != CLASS_VIDEO {
+            return run();
+        }
+        let parent = |node: *mut Node| (*node).server.resource_instance_id(word(&saved, 0), word(&saved, 4));
+        let mut first_wait = None;
+        loop {
+            // Others may take the memory between two runs. A run that starts this long after the first wait began
+            // waits under the lock instead, and the memory is its own.
+            if first_wait.is_none_or(|at| now_ns().saturating_sub(at) < SCRUB_TIMEOUT_US * 1000) {
+                (*node).classes.scrub_wait = ScrubWait::Outside;
+            }
+            let result = run();
+            let ScrubWait::Owed { gpu, seq } = mem::take(&mut (*node).classes.scrub_wait) else {
+                return result;
+            };
+            first_wait.get_or_insert_with(now_ns);
+            let checked = parent(node);
+            // The lock is retaken without a look at signals: this call never failed with EINTR here. A short wait
+            // keeps it, as `poll_sleep` does.
+            let ended = poll_pausing(SCRUB_TIMEOUT_US, waiter(gpu, seq), || {
+                nv_rs_rmapi_node_unlock();
+                sleep_us(20);
+                nv_rs_rmapi_node_lock();
+            });
+            if !ended {
+                // The status is that of a wait that failed.
+                return result;
+            }
+            let reply = block(top.0, top.1);
+            // A client that was freed took the parent with it: a new one with its handle keeps its own numbers.
+            if word(&saved, 8) == 0 && parent(node) == checked {
+                (*node).server.take_back_handle(word(&saved, 0), word(reply, 8));
+            }
+            copy(reply, &saved[..top.1]);
+        }
     }
 }
 
@@ -15242,6 +16350,22 @@ unsafe fn with_mapped_eviction(
         copy(block(params.0, params.1), &saved_params[..params.1]);
         run()
     }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[cfg(test)]
+std::thread_local! {
+    static TEST_GTT_EVICT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn gtt_eviction_enabled() -> bool {
+    #[cfg(nv_rs_unified)]
+    { crate::rmapi_ioctl_native::rmapi_pages::eviction_enabled() }
+    #[cfg(all(not(nv_rs_unified), test))]
+    { TEST_GTT_EVICT.get() }
+    #[cfg(not(any(nv_rs_unified, test)))]
+    { false }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -15345,6 +16469,48 @@ fn movable_for<'a, const C: usize, const R: usize, A: nv_rs_core::rmapi::slab::R
     }
 }
 
+/// Byte counts for the per-GPU procfs memory report.
+pub(crate) struct MemoryReport {
+    pub(crate) total: u64,
+    pub(crate) free: u64,
+    pub(crate) largest_free: u64,
+    /// Unknown when the UVM lock is busy or the tables cannot be read.
+    pub(crate) movable: Option<u64>,
+    pub(crate) move_max: u64,
+}
+
+/// Caller holds the node lock. Never block on UVM under that lock.
+#[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
+pub(crate) unsafe fn memory_report(gpu_id: u32, pid: u32) -> Option<MemoryReport> {
+    unsafe {
+        let node = RMAPI_NODE_PTR.as_mut()?;
+        let gpu = crate::ga10x::get(gpu_id)?;
+        let heap = crate::gsp_route::heap_info(gpu, node, gpu_id, true).ok()?;
+        let enabled = mapped_eviction_enabled();
+        let movable = if !enabled {
+            Some(0)
+        } else if let Some(_uvm) = crate::uvm_device_native::UvmGuard::try_lock() {
+            crate::uvm_node::with_space_of_pins(gpu_id, |locate| {
+                let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+                let engine = nv_rs_core::rmapi::channel::Engine::eviction_engine(engines, gpu_id)?;
+                let locate = movable_for(&node.server, gpu_id, Some(pid), locate);
+                node.classes.movable_bytes(engine, gpu_id, &locate).ok()
+            })
+        } else {
+            None
+        };
+        Some(MemoryReport {
+            total: heap.size, free: heap.free, largest_free: heap.largest_free, movable,
+            move_max: if enabled { MAPPED_MOVE_MAX } else { 0 },
+        })
+    }
+}
+
+#[cfg(all(nv_rs_unified, nv_rs_edu_guest))]
+pub(crate) unsafe fn memory_report(_gpu_id: u32, _pid: u32) -> Option<MemoryReport> {
+    None
+}
+
 /// `GpuClasses::undo_mapped`. The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn undo_mapped(moved: &nv_rs_core::rmapi::gpu::MappedMove, pins: &MappedPins) -> bool {
@@ -15381,6 +16547,9 @@ unsafe fn execute(
     os_desc: *mut OsDescPin,
     build_major: *mut u32,
 ) -> i32 {
+    // SAFETY: Caller holds the RMAPI node lock, passes a valid initialized `node` (checked below),
+    // valid kernel-copied input/output buffers for the declared lengths, and valid `writes`,
+    // `write_count`, `os_desc`, and `build_major` pointers.
     unsafe {
         if !valid(node)
             || (top.is_null() && top_length != 0)
@@ -15409,12 +16578,7 @@ unsafe fn execute(
         ptr::write(build_major, 0);
         let top = block(top, top_length);
         #[cfg(not(nv_rs_edu_guest))]
-        let caller_pid = {
-            unsafe extern "C" {
-                fn nv_rs_os_tgid() -> u32;
-            }
-            nv_rs_os_tgid()
-        };
+        let caller_pid = nv_rs_os_tgid();
         #[cfg(nv_rs_edu_guest)]
         let caller_pid = 0u32;
         let caller = Caller {
@@ -15510,37 +16674,10 @@ unsafe fn execute(
             // Turing–Blackwell live GSP-RM RPC forwarding (`ALLOC`/`CONTROL`/`FREE`/`DUP_OBJECT`/`MAP_MEMORY_DMA`),
             // routed strictly per-GPU so mixed Pre-GSP (GV100) + GSP-RM (Turing–Blackwell) hosts
             // never misroute Pre-GSP escapes into a GSP-RM session (#127).
-            if escape == 0x57 && top.len() >= 60 {
-                let h_client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
-                let h_mem = u32::from_le_bytes([top[12], top[13], top[14], top[15]]);
-                if let Some(m) = (&*node).classes.memory.find(h_client, h_mem) {
-                    if (&*node).server.client_owner(h_client) == Some(owner)
-                        && matches!(
-                            m.backing,
-                            nv_rs_core::rmapi::memory::Backing::UserPages { .. }
-                        )
-                        && crate::gsp_bringup::has_session_for(m.gpu)
-                    {
-                        top[0x38..0x3c].copy_from_slice(&0x56u32.to_le_bytes());
-                        return 0;
-                    }
-                }
+            if refuse_gsp_userpages_map_dma(&*node, owner, escape, top) {
+                return 0;
             }
-            let local_mem_free = escape == 0x29
-                && top.len() >= 12
-                && (&*node)
-                    .classes
-                    .memory
-                    .find(
-                        u32::from_le_bytes([top[0], top[1], top[2], top[3]]),
-                        u32::from_le_bytes([top[8], top[9], top[10], top[11]]),
-                    )
-                    .is_some_and(|m| {
-                        matches!(
-                            m.backing,
-                            nv_rs_core::rmapi::memory::Backing::UserPages { .. }
-                        )
-                    });
+            let local_mem_free = is_local_userpages_mem_free(&*node, escape, top);
             let host_watchdog_ctrl = escape == 0x2a
                 && top.len() >= 12
                 && crate::gsp_route::is_host_watchdog_control(nv_rs_core::le::idx::u32(top, 8));
@@ -15639,10 +16776,8 @@ unsafe fn execute(
                                     let expected_gen = engine_pci
                                         .and_then(crate::gpu_registry::generation_for_pci)
                                         .unwrap_or(0);
-                                    // SAFETY: Holds `RMAPI` node lock; `expected_gen` is synchronized under `nv_rs_live_ecc_lock`.
-                                    unsafe {
-                                        sync_live_ecc_into_facts(target_gpu, expected_gen, f);
-                                    }
+                                    // Holds `RMAPI` node lock; `expected_gen` is synchronized under `nv_rs_live_ecc_lock`.
+                                    sync_live_ecc_into_facts(target_gpu, expected_gen, f);
                                 }
                             }
                         }
@@ -16780,6 +17915,14 @@ fn current_build_major() -> Option<u32> {
 }
 
 /// Returns the current process's unambiguous RM major version for UVM open.
+///
+/// The process's own record comes first: an explicit `0xd2` negotiation or the `0x101`/`0x13e`
+/// hint ([`nv_rs_rmapi_hint_caller_version`]). A 610.43.03 libcuda can open `/dev/nvidia-uvm`
+/// before that probe (or without one), so when no record for `pid` exists the caller's
+/// mapped `libcuda.so.<ver>` version (`caller_version`, read from the calling mm before this lock
+/// was taken) names its release when the UVM file's acceptance lets it
+/// (`Node::caller_lib_version_major`: `driver_version=auto`, strict off, supported caller major).
+/// Otherwise the booted fallback (`current_build_major`) applies.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_node_lock()`.
@@ -19008,6 +20151,35 @@ mod version_lock_tests {
     }
 
     #[test]
+    fn a_request_without_room_runs_again_with_its_original_arguments() {
+        use nv_rs_core::rmapi::gpu::Shortfall;
+        for short in [false, true] {
+            let rm = test_rmapi_node();
+            let node = rm.node;
+            let (mut top, mut params) = ([7u8; 48], [9u8; 128]);
+            let (top_at, params_at) = (top.as_mut_ptr(), params.as_mut_ptr());
+            let runs = core::cell::Cell::new(0);
+            let run = || unsafe {
+                runs.set(runs.get() + 1);
+                let (top, params) = (block(top_at, 48), block(params_at, 128));
+                assert!(top.iter().all(|&b| b == 7) && params.iter().all(|&b| b == 9));
+                top[40] = runs.get();
+                params[64] = runs.get();
+                assert_eq!((*node).classes.hold_spill, runs.get() == 1, "only the last run may spill");
+                if short && runs.get() == 1 {
+                    (*node).classes.shortfall = Some(Shortfall { gpu: 1, client: 2, bytes: 4096 });
+                }
+                i32::from(runs.get())
+            };
+            let result = unsafe { with_mapped_eviction(node, (top_at, 48), (params_at, 128), run) };
+            let expected = if short { 2 } else { 1 };
+            assert_eq!((result, runs.get()), (i32::from(expected), expected));
+            assert_eq!((top[40], params[64]), (expected, expected));
+            assert!(unsafe { !(*node).classes.hold_spill && (*node).classes.shortfall.is_none() });
+        }
+    }
+
+    #[test]
     fn set_gsp_abi_skips_stale_publish_after_concurrent_explicit_version() {
         let _guard = VersionTestGuard::enter();
         TEST_GA10X_GSP_ENABLED_OVERRIDE.store(0, Ordering::Release);
@@ -19311,7 +20483,7 @@ fn read_vbios_facts_populates_turing_quadro_power_ecc_and_sku() {
         unsafe { read_vbios_facts(pci, &mut facts, rd, table_fails, false, None, None, None) };
         assert!(!facts.vbios_no_pwr_limit);
     }
-    reset_gpu_power_limit_slot(gpu_id);
+    release_gpu_telemetry(gpu_id);
     assert_eq!(gpu_vbios_power_limits(gpu_id), None);
 }
 
@@ -19416,7 +20588,7 @@ fn read_vbios_facts_reads_runtime_perf_spec_without_bios_version() {
     // The legacy path applies its read as is, so `None` clears the slot.
     apply_vbios_power_limits(&mut runtime_facts, 0xec00_0f82, power_limits);
     assert_eq!(gpu_vbios_power_limits(0xec00_0f82), None);
-    reset_gpu_power_limit_slot(0xec00_0f82);
+    release_gpu_telemetry(0xec00_0f82);
 
     // Legacy activation keeps its version gate: an earlier record is cleared and no
     // spec is read when the PROM 'B' version is unavailable.
@@ -19438,6 +20610,37 @@ fn read_vbios_facts_reads_runtime_perf_spec_without_bios_version() {
     };
     assert_eq!(bios, None);
     assert_eq!(legacy_facts.perf_test_spec, None);
+}
+
+/// The PROM is read in two places: for a VBIOS with a readable version and for one without.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn a_gv100_takes_only_a_thermal_policy_table_that_was_read_completely() {
+    use crate::rmapi_node::vbios_prom_test_support::{prom_token, put_u32};
+    use nv_rs_core::rmapi::nvml_ctrl::{VbiosTableRef, VbiosThermalPolicy};
+    let (mut rom, hdr) = ([0u8; 0x1000], [0x10, 10, 28, 1, 255, 255, 255, 0, 0, 0, 1, 3]);
+    nv_rs_core::le::idx::copy(&mut rom[0x100..0x10b], b"\xff\xb8BIT\0\0\0\x0c\x06\x03"); rom[0x10b] = rom[0x100..0x10b].iter().fold(0u8, |s, b| s.wrapping_sub(*b));
+    for (at, id, sz, ptr) in [(0x10c, b'P', 0x58, 0x200), (0x112, b'i', 0x60, 0x400), (0x118, b'B', 5, 0x380)] { prom_token(&mut rom, at, id, 2, sz, ptr); }
+    for (at, v) in [(0x380, 0x8800_0000), (0x250, 0x300), (0x312, 0x4000_0000)] { put_u32(&mut rom, at, v); } nv_rs_core::le::idx::copy(&mut rom[0x300..0x30c], &hdr);
+    let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(0x1400_00a1, 0x1db4_10de, 0, 0xa1); facts.vbios_thermal_policy = Some(VbiosTableRef::Static(&VbiosThermalPolicy::EMPTY));
+    let get = |b: &[u8], a: u64| usize::try_from(a.checked_sub(0x30_0000)?).ok().and_then(|o| b.get(o..o + 4).map(|s| nv_rs_core::le::idx::u32(s, 0)));
+    for (at, val, ok) in [(0x4fc, None, true), (0x80, Some(0xbadf_5040), true), (0x80, Some(0xbadf_1300), true), (0x250, Some(0), false), (0x300, Some(0x001c_0a10), false), (0x30c, None, false), (0x30c, Some(0xbadf_1300), false), (0x434, None, false), (0x114, Some(0x60), false)] {
+        let prom = |a: u64| if a == 0x30_0000 + at as u64 { val } else { get(&rom, a) };
+        for ver in [true, false] {
+            let (rd, mut got) = (|a| if ver { prom(a).unwrap_or(0) } else { 0 }, None);
+            // SAFETY: `pci` is null (no ACPI); the closures read no hardware.
+            unsafe { read_vbios_facts(ptr::null_mut(), &mut facts, rd, prom, true, None, Some(&mut got), None) };
+            assert_eq!((got.is_some(), facts.vbios_thermal_policy.is_some()), (ok, true), "{at:#x} {val:x?} {ver}");
+        }
+    }
+    let (mut acpi, mut moved, mut got) = (rom, rom, None); for (at, v) in [(0x80, 0xbadf_5040), (0x30c, 0xbadf_1300), (0x434, 0xbadf_5040)] { put_u32(&mut acpi, at, v); }
+    // SAFETY: null PCI handle; test ACPI image outlives `read_vbios_facts`.
+    unsafe { let _image = crate::rom_acquire::acpi_chunk_tests::AcpiImageGuard::install(&acpi); read_vbios_facts(ptr::null_mut(), &mut facts, |_| 0, |_| None, true, None, Some(&mut got), None); }
+    assert_eq!(got.as_ref().map(|s| s.as_ref().policy_mask), Some(1));
+    nv_rs_core::le::idx::copy(&mut moved[0..2], &[0x55, 0xaa]); nv_rs_core::le::idx::copy(&mut moved[0x40..0x56], b"PCIR\0\0\0\0\0\0\0\0\0\0\0\0\x02\0\0\0\0\x80"); nv_rs_core::le::idx::copy(&mut moved[0x80..0x8c], &hdr); for (at, v) in [(0x18, 0x40), (0x250, 0x80), (0x92, 0x4000_0000)] { put_u32(&mut moved, at, v); }
+    for (at, bad, ok) in [(0usize, None, true), (0x18, None, false), (0x18, Some(0xbadf_0040), false), (0x80, None, false), (0x80, Some(0xbadf_0a10), false), (0x8c, None, false), (0x8c, Some(0xbadf_1300), false)] {
+        let mut n = 0usize; assert_eq!(decode_vbios_thermal_policy_for(true, true, |a| { n += usize::from(at != 0 && a == 0x30_0000 + at as u64); if at != 0 && a == 0x30_0000 + at as u64 && n == 5 { bad } else { get(&moved, a) } }).is_some(), ok, "{at:#x} {bad:x?}");
+    }
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
@@ -19525,14 +20728,6 @@ fn read_vbios_facts_takes_the_nvenc_flags_of_gv100() {
 fn attach_registers_read_the_missing_nvenc_flags_from_the_prom() {
     use crate::rmapi_node::vbios_prom_test_support::{prom_token, put_u32};
     use core::ffi::c_void;
-
-    unsafe extern "C" {
-        fn fixture_pci_create() -> *mut c_void;
-        fn fixture_pci_close(pci: *mut c_void) -> i32;
-        fn fixture_mmio_enable();
-        fn fixture_mmio_disable();
-        fn fixture_prom_set(bytes: *const u8, size: usize);
-    }
     struct Fixture(*mut c_void);
     impl Drop for Fixture {
         fn drop(&mut self) {
@@ -19950,6 +21145,67 @@ fn acpi_rated_and_boost_clocks_do_not_cost_each_other() {
             assert!(!last || (lost == 1 && got == want), "read {call} of {calls}: {got:?} {found:?}");
         }
         assert!(rated_lost, "gsp {gsp}");
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn read_vbios_facts_discards_clock_parse_on_bar0_pri_marker() {
+    use crate::rmapi_node::vbios_prom_test_support::{prom_token, put_u32};
+    use nv_rs_core::{le::idx, rmapi::gpu::GpuFacts};
+    let build = |with_b, with_clocks| {
+        let mut r = [0u8; 0x1000];
+        idx::copy(&mut r[0x100..], &[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 0, 12, 6, 3]);
+        if with_b { prom_token(&mut r, 0x10c, b'B', 0, 0, 0x200); put_u32(&mut r, 0x200, 0x8800_0000); }
+        if with_clocks {
+            prom_token(&mut r, 0x112, b'C', 2, 12, 0x210); prom_token(&mut r, 0x118, b'P', 2, 0x40, 0x220);
+            idx::copy(&mut r[0x300..], &[0x10, 7, 9, 10, 3]); idx::copy(&mut r[0x380..], &[0x50, 10, 2, 1, 6, 10]);
+            idx::copy(&mut r[0x400..], &[0x20, 18, 1, 2, 4, 10, 0, 1, 0, 0, 0, 1]);
+            (r[0x38a], r[0x412], r[0x43b]) = (0x0f, 15, 15);
+            for (o, v) in [(0x218, 0x300), (0x220, 0x380), (0x258, 0x400), (0x38e, (1530 << 14) | 555),
+                (0x39a, (877 << 14) | 877), (0x413, 1290), (0x43c, 1530)] { put_u32(&mut r, o, v); }
+        }
+        r[0x10b] = r[0x100..0x10b].iter().fold(0u8, |s, &b| s.wrapping_sub(b));
+        r
+    };
+    let acpi = build(true, false);
+    for (with_b, use_acpi) in [(true, false), (false, false), (false, true)] {
+        let (prom, mut f) = (build(with_b, true), GpuFacts::new(0x1400_00a1, 0x1db4_10de, 0, 0xa1));
+        for (fault, bad) in [(0usize, None), (6, Some(0xbadf_0600)), (6, None)] {
+            let hits = core::cell::Cell::new(0usize);
+            let rd = |a: u64| a.checked_sub(0x30_0000).filter(|&o| o < 0x4fd)
+                .map_or(0, |o| idx::u32(&prom, o as usize));
+            let try_rd = |a: u64| { hits.set(hits.get() + usize::from(a == 0x30_043c));
+                if a == 0x30_043c && hits.get() == fault { bad } else { Some(rd(a)) } };
+            // SAFETY: null PCI handle; test ACPI image outlives `read_vbios_facts`.
+            let b = unsafe {
+                let _image = use_acpi.then(|| crate::rom_acquire::acpi_chunk_tests::AcpiImageGuard::install(&acpi));
+                let b = read_vbios_facts(ptr::null_mut(), &mut f, rd, try_rd, true, None, None, None).0;
+                b
+            };
+            assert_eq!(b.is_some(), with_b || use_acpi);
+            assert_eq!(f.vbios_clocks.map(|c| c.cuda_max_gpc_khz), (fault == 0).then_some(1_530_000));
+        }
+    }
+    // Unrelated pre-BIT 0xbad* payload at 0x80 preserves 1530 MHz across PROM, fallback, and complete ACPI.
+    for word in [0xbadf_5040u32, 0xbadf_1300] {
+        let mut full_acpi = build(true, true);
+        put_u32(&mut full_acpi, 0x80, word);
+        for (with_b, acpi_img) in [(true, None), (false, None), (false, Some(&acpi)), (false, Some(&full_acpi))] {
+            let mut prom = build(with_b, true);
+            put_u32(&mut prom, 0x80, word);
+            let rd = |a: u64| a.checked_sub(0x30_0000).filter(|&o| o < 0x4fd).map_or(0, |o| idx::u32(&prom, o as usize));
+            let mut f = GpuFacts::new(0x1400_00a1, 0x1db4_10de, 0, 0xa1);
+            // SAFETY: null PCI handle; test ACPI image outlives both readers.
+            let g = unsafe {
+                let _image = acpi_img.map(|img| crate::rom_acquire::acpi_chunk_tests::AcpiImageGuard::install(img));
+                read_vbios_facts(ptr::null_mut(), &mut f, rd, |a| Some(rd(a)), true, None, None, None);
+                let g = read_ga10x_vbios_facts_from(ptr::null_mut(), rd);
+                g
+            };
+            assert_eq!(f.vbios_clocks.map(|c| c.cuda_max_gpc_khz), Some(1_530_000), "{word:#x} {with_b}");
+            assert_eq!(g.clocks.map(|c| c.cuda_max_gpc_khz), Some(1_530_000), "ga10x {word:#x} {with_b}");
+        }
     }
 }
 

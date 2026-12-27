@@ -7,6 +7,8 @@ use kernel::bindings;
 
 #[path = "modeset_audio.rs"]
 mod audio;
+#[path = "modeset_crc_native.rs"]
+mod completion;
 #[path = "modeset_dp.rs"]
 mod dp;
 #[path = "modeset_hda.rs"]
@@ -824,7 +826,7 @@ fn kms_hw_commit_head_native(
             buffer: &display.core_pb,
             put: unsafe { &mut *display.core_put.get() },
         };
-        if !stream.reserve(96) {
+        if !stream.reserve(136) {
             return Err(EBUSY);
         }
         if let Some(method) = detach_sor(display, commit.head, state.sor) {
@@ -849,14 +851,10 @@ fn kms_hw_commit_head_native(
                 (hb.wrapping_add(crc::SET_CONTEXT_DMA_CRC), 0),
             ]);
         }
-        stream.emit(&[
-            (hb.wrapping_add(HEAD_SET_DISPLAY_ID0), 0),
-            (CORE_UPDATE, 0),
-        ]);
-        stream.kickoff();
-        if display.route.id != 0 && !wait_idle(stream.control, *stream.put) {
+        stream.emit(&[(hb.wrapping_add(HEAD_SET_DISPLAY_ID0), 0)]);
+        if let Err(error) = completion::detach(display, &mut stream, commit.head) {
             state.detach_pending = true;
-            return Err(EBUSY);
+            return Err(error);
         }
         *state = HeadState { window_off: state.window_off, pending_off: state.pending_off, ..HeadState::default() };
         return Ok(None);

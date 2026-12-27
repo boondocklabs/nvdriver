@@ -77,6 +77,9 @@ pub(crate) struct KmsDevice {
     next: UnsafeCell<*mut KmsDevice>,
     references: UnsafeCell<usize>,
     removing: UnsafeCell<bool>,
+    // Serializes the Core producer without holding the global KMS lock
+    // across a CRC notification wait. Lock order OPEN -> commit -> KMS.
+    commit: Opaque<bindings::mutex>,
     display: Display,
     vblank: *mut Vblank,
     memory: UnsafeCell<Inventory>,
@@ -115,19 +118,24 @@ impl KmsDevice {
         busy
     }
 
-    fn frame_crc(&self, head: u32) -> Result<FrameCrc, i32> {
+    pub(crate) fn frame_crc(&self, head: u32) -> Result<FrameCrc, i32> {
         if head >= self.display.num_heads || head >= 4 {
             return Err(EINVAL);
         }
-        let _guard = Guard::lock(Opaque::cast_into(&raw const KMS_LOCK));
-        let index = head as usize;
-        if self.display.bar.is_null() || self.display.crc_context(index).is_none() {
+        let _commit = Guard::lock(self.commit.get());
+        // SAFETY: begin_remove writes the flag under this same guard.
+        if unsafe { *self.removing.get() } || self.display.bar.is_null() || !self.display.hw_channels_ready {
             return Err(-(bindings::ENODEV as i32));
         }
-        if !unsafe { (*self.heads.get())[index].active } {
-            return Err(-(bindings::EAGAIN as i32));
+        let state = {
+            let _kms = Guard::lock(Opaque::cast_into(&raw const KMS_LOCK));
+            // SAFETY: The index is bounded and KMS_LOCK protects this snapshot.
+            unsafe { (*self.heads.get())[head as usize] }
+        };
+        if !state.active || state.detach_pending {
+            return Err(-(bindings::ENODEV as i32));
         }
-        self.display.crc_sample(index).ok_or(-(bindings::EAGAIN as i32))
+        super::completion::capture(&self.display, head, state.sor.unwrap_or(0), state.dp_link)
     }
 
     fn with_memory<T>(&self, work: impl FnOnce(&mut Inventory) -> T) -> T {
@@ -260,6 +268,7 @@ unsafe extern "C" fn open_device(gpu: u32, output: *mut *mut KmsDevice) -> i32 {
         let raw = owner.as_mut_ptr();
         (&raw mut (*raw).next).write(UnsafeCell::new(OPEN_DEVICES));
         (&raw mut (*raw).removing).write(UnsafeCell::new(false));
+        bindings::__mutex_init((*raw).commit.get(), c"nv_rs_commit".as_ptr().cast(), static_lock_class!().as_ptr());
         (&raw mut (*raw).references).write(UnsafeCell::new(1));
         // Display has zero-valid fields, including the initial atomic flag.
         (&raw mut (*raw).display).write_bytes(0, 1);
@@ -272,6 +281,7 @@ unsafe extern "C" fn open_device(gpu: u32, output: *mut *mut KmsDevice) -> i32 {
             // entries exist yet, so release just the resources acquired above.
             kms_vblank_destroy(vblank);
             kms_display_close(&mut (*raw).display);
+            bindings::mutex_destroy((*raw).commit.get());
             return -(bindings::EIO as i32);
         }
         if (*raw).display.rm_open {
@@ -314,6 +324,8 @@ unsafe extern "C" fn close_device(raw: *mut KmsDevice) {
     }
     device.with_memory(|list| list.close(&device.display));
     kms_display_close(&mut device.display);
+    // SAFETY: The registry and all callback references are gone.
+    unsafe { bindings::mutex_destroy(device.commit.get()) };
 }
 
 unsafe extern "C" fn get_gpu_caps(raw: *mut KmsDevice, output: *mut GpuCaps) -> i32 {
@@ -414,7 +426,12 @@ pub(crate) fn begin_remove(gpu: u32) {
         let mut entry = OPEN_DEVICES;
         while let Some(dev) = entry.as_ref() {
             if dev.display.gpu_id == gpu {
+                let _commit = Guard::lock(dev.commit.get());
                 *dev.removing.get() = true;
+                #[cfg(nv_rs_modeset_unified)]
+                // SAFETY: OPEN_LOCK pins the Vblank owner. Drain CPU writes to
+                // static BAR1 before detaching the device's standalone files.
+                (*dev.vblank).controls.begin_remove();
             }
             entry = *dev.next.get();
         }
@@ -425,6 +442,14 @@ impl StandaloneDisplay {
     pub(crate) fn gpu_id(&self) -> u32 {
         // The standalone display owns a reference until its slot is detached.
         unsafe { (*self.device).display.gpu_id }
+    }
+
+    #[cfg(nv_rs_modeset_unified)]
+    pub(crate) fn semaphore_device(&self) -> (&Vblank, &Display) {
+        // SAFETY: Each live slot owns a device and pins its vblank state.
+        let device = unsafe { &*self.device };
+        // SAFETY: vblank destruction follows the last device put.
+        (unsafe { &*device.vblank }, &device.display)
     }
 
     pub(crate) fn set_monitor_power(&self, dpy: u32, on: bool) -> Result<(), i32> {
@@ -452,16 +477,12 @@ impl StandaloneDisplay {
         if unsafe { *device.removing.get() } {
             return Err(-(bindings::ENODEV as i32));
         }
+        let _commit = Guard::lock(device.commit.get());
         let _kms = Guard::lock(Opaque::cast_into(&raw const KMS_LOCK));
         // SAFETY: KMS_LOCK serializes updates to the bounded head slot.
         let state = unsafe { &mut (*device.heads.get())[head as usize] };
         authorize(state.display)?;
         submit_control(&device.display, head, state, op)
-    }
-
-    pub(crate) fn frame_crc(&self, head: u32) -> Result<FrameCrc, i32> {
-        let device = unsafe { self.device.as_ref() }.ok_or(EINVAL)?;
-        device.frame_crc(head)
     }
 
     // Keep the temporary connector snapshot out of the caller's stack frame.
@@ -827,6 +848,11 @@ unsafe extern "C" fn commit_head(raw: *mut KmsDevice, commit: *const Commit) -> 
     if config.head >= device.display.num_heads || config.head >= 4 {
         return EINVAL;
     }
+    let _commit = Guard::lock(device.commit.get());
+    // SAFETY: GPU removal takes the same commit lock before setting the flag.
+    if unsafe { *device.removing.get() } {
+        return -(bindings::ENODEV as i32);
+    }
     let _guard = Guard::lock(Opaque::cast_into(&raw const KMS_LOCK));
     let heads = unsafe { &mut *device.heads.get() };
     let audio = unsafe { &mut *device.audio.get() };
@@ -834,6 +860,7 @@ unsafe extern "C" fn commit_head(raw: *mut KmsDevice, commit: *const Commit) -> 
         Ok(wait) => wait,
         Err(status) => return status,
     };
+    drop(_commit);
     // Other heads can commit while this window latches its update.
     if let Some(window) = wait {
         drop(_guard);

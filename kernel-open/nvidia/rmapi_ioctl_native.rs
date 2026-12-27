@@ -204,6 +204,7 @@ unsafe extern "C" {
         same_file: bool,
     ) -> u32;
     fn nv_rs_runtime_engines() -> bool;
+    #[cfg(not(nv_rs_unified))]
     fn nv_rs_gpu_slot_set_numa(gpu: u32, status: i32) -> bool;
 
     fn nv_rs_unpriv_profiling() -> bool;
@@ -240,7 +241,8 @@ unsafe extern "C" {
         output: *mut u64,
         length: *mut usize,
     ) -> i32;
-    fn nv_rs_rmapi_os_desc_request(command: u32, top: *const u8, len: usize, out: *mut OsDescPin) -> bool;
+    #[cfg(not(nv_rs_unified))]
+    fn nv_rs_rmapi_os_desc_request(command: u32, top: *const u8, len: usize, control: bool, out: *mut OsDescPin) -> bool;
     fn nv_rs_rmapi_execute(
         node: *mut c_void,
         owner: u64,
@@ -279,7 +281,12 @@ unsafe extern "Rust" {
     fn standalone_params_copy_out(command: u32, top: &[u8]) -> bool;
 }
 
-struct NodeLock;
+/// Called during serialized UVM registration and removal, inside RM's lifetime.
+pub(crate) unsafe fn devnode_class() -> *mut b::class {
+    unsafe { rmapi_kernel_init::devnode_class() }
+}
+
+pub(crate) struct NodeLock;
 
 impl NodeLock {
     fn lock() -> Result<Self, i32> {
@@ -292,7 +299,7 @@ impl NodeLock {
         Ok(Self::acquired())
     }
 
-    fn uninterruptible() -> Self {
+    pub(crate) fn uninterruptible() -> Self {
         rmapi_globals::lock_node();
         Self
     }
@@ -577,16 +584,33 @@ unsafe fn register(file: *mut b::file, context: *mut FileContext, top: &Buffer<'
     }
 }
 
-fn query_interrupt(gpu: i32, top: &Buffer<'_>) -> i32 {
+// A stale open file can outlive device removal and reuse of its minor. Callers
+// hold the same node lock from this check through the read or NUMA update.
+fn matching_slot(_lock: &NodeLock, gpu: i32, generation: u32) -> Option<*mut GpuNode> {
+    if (gpu as usize) >= MAX_GPUS {
+        return None;
+    }
+    // SAFETY: the checked index is in range and the node lock pins this slot.
+    unsafe {
+        let node = gpu_node(gpu as usize);
+        #[cfg(nv_rs_unified)]
+        let current = crate::rmapi_node::memory_os::slot_live(gpu as u32, generation);
+        #[cfg(not(nv_rs_unified))]
+        let current = nv_rs_gpu_slot_is_live_gen(gpu as u32, generation);
+        (current && (*node).live && (*node).generation == generation).then_some(node)
+    }
+}
+
+fn query_interrupt(gpu: i32, generation: u32, top: &Buffer<'_>) -> i32 {
     if gpu < 0 || top.len != 8 {
         return EINVAL;
     }
     let mut interrupt = 0;
-    if (gpu as usize) < MAX_GPUS {
-        let _lock = NodeLock::uninterruptible();
-        unsafe {
-            let node = gpu_node(gpu as usize);
-            if (*node).live {
+    {
+        let lock = NodeLock::uninterruptible();
+        if let Some(node) = matching_slot(&lock, gpu, generation) {
+            // SAFETY: lock pins the same live callback and cookie until the read completes.
+            unsafe {
                 if let Some(read32) = (*node).read32 {
                     read32((*node).cookie, 0x100, &mut interrupt);
                 }
@@ -598,7 +622,7 @@ fn query_interrupt(gpu: i32, top: &Buffer<'_>) -> i32 {
     0
 }
 
-fn set_numa(gpu: i32, top: &Buffer<'_>) -> i32 {
+fn set_numa(gpu: i32, generation: u32, top: &Buffer<'_>) -> i32 {
     if !unsafe { b::capable(b::CAP_SYS_ADMIN as i32) } {
         return EPERM;
     }
@@ -609,9 +633,15 @@ fn set_numa(gpu: i32, top: &Buffer<'_>) -> i32 {
     if !(0..=5).contains(&status) {
         return EINVAL;
     }
-    if (gpu as usize) < MAX_GPUS {
-        let _lock = NodeLock::uninterruptible();
-        unsafe { nv_rs_gpu_slot_set_numa(gpu as u32, status) };
+    let lock = NodeLock::uninterruptible();
+    if matching_slot(&lock, gpu, generation).is_some() {
+        // SAFETY: lock keeps the validated generation live during the update.
+        unsafe {
+            #[cfg(nv_rs_unified)]
+            crate::rmapi_node::memory_os::slot_set_numa(gpu as u32, status);
+            #[cfg(not(nv_rs_unified))]
+            nv_rs_gpu_slot_set_numa(gpu as u32, status);
+        }
     }
     0
 }
@@ -748,8 +778,8 @@ unsafe fn direct(file: *mut b::file, req: &Request, top: &Buffer<'_>) -> Option<
         let context = (*file).private_data.cast::<FileContext>();
         let result = match req.command {
             REGISTER_FD => register(file, context, top),
-            QUERY_INTR => query_interrupt((*context).gpu, top),
-            SET_NUMA => set_numa((*context).gpu, top),
+            QUERY_INTR => query_interrupt((*context).gpu, (*context).generation, top),
+            SET_NUMA => set_numa((*context).gpu, (*context).generation, top),
             #[cfg(nv_rs_rmapi_edu)]
             EXPORT_DMABUF => export_dmabuf((*context).gpu, top),
             GET_EVENT if top.len == 16 => {
@@ -798,28 +828,31 @@ fn rollback_descriptor(top: &Buffer<'_>, created_id: u64) {
 // main ioctl frame and release mmap_lock before acquiring the node lock.
 #[inline(never)]
 fn pin_descriptor(
-    req: &Request, top: &Buffer<'_>, desc_reply: &mut Option<rmapi_pins::DescriptorReply>,
+    req: &Request, top: &Buffer<'_>, control: bool, desc_reply: &mut Option<rmapi_pins::DescriptorReply>,
 ) -> Option<PinnedDescriptor> {
-    // SAFETY: the ioctl owns the copied block. The decoder initializes the
-    // descriptor on success, and its token is released unless RM takes it.
-    unsafe {
+    #[cfg(nv_rs_unified)]
+    let mut pin = crate::rmapi_node::os_desc_request(req.command, top.reply(), control)?;
+    #[cfg(not(nv_rs_unified))]
+    // SAFETY: the split EDU decoder initializes the descriptor on success.
+    let mut pin = unsafe {
         let mut descriptor = MaybeUninit::uninit();
-        if nv_rs_rmapi_os_desc_request(
-            req.command, top.data, top.len, descriptor.as_mut_ptr(),
-        ) {
-            let mut pin = descriptor.assume_init();
-            pin.status = rmapi_pins::nv_rs_rmapi_os_lock_user_pages(
-                pin.address, pin.pages, pin.writable, &mut pin.token,
-            );
-            pin.status = rmapi_pins::descriptor_status(req.command, pin.status, pin.address, pin.pages);
-            *desc_reply = rmapi_pins::DescriptorReply::admit(
-                req.command, req.pointer, top.len, &mut pin.status,
-            );
-            Some(PinnedDescriptor(pin))
-        } else {
-            None
+        if !nv_rs_rmapi_os_desc_request(req.command, top.data, top.len, control, descriptor.as_mut_ptr()) {
+            return None;
         }
+        descriptor.assume_init()
+    };
+    // SAFETY: the request was decoded from the owned block. The guard releases
+    // the user pin unless the RM descriptor takes ownership of its token.
+    unsafe {
+        pin.status = rmapi_pins::nv_rs_rmapi_os_lock_user_pages(
+            pin.address, pin.pages, pin.writable, &mut pin.token,
+        );
+        pin.status = rmapi_pins::descriptor_status(req.command, pin.status, pin.address, pin.pages);
+        *desc_reply = rmapi_pins::DescriptorReply::admit(
+            req.command, req.pointer, top.len, &mut pin.status,
+        );
     }
+    Some(PinnedDescriptor(pin))
 }
 
 fn transport(
@@ -940,7 +973,7 @@ fn transport(
         let mut writes: [Write; 3] = mem::zeroed();
         let mut write_count = 0;
         let mut descriptor = if matches!(req.command, 0x27 | 0x4a) {
-            pin_descriptor(req, top, desc_reply)
+            pin_descriptor(req, top, control, desc_reply)
         } else {
             None
         };

@@ -228,11 +228,26 @@ pub(crate) unsafe fn write_bar0(raw: *mut c_void, offset: u64, value: u32) -> St
 
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn nv_rs_pci_read32(raw: *mut c_void, offset: u64, out: *mut u32) -> i32 {
+    #[cfg(nv_rs_pci_edu)]
+    if crate::gp100_profile::enabled() {
+        // Let the adapter check access and perform a real EDU register read.
+        return errno(access32(raw, None, 0, Access32::Read(out)).map(|()| {
+            // SAFETY: the successful read above validated this caller's output.
+            unsafe { out.write(crate::gp100_profile::read(offset)) };
+        }));
+    }
     errno(access32(raw, None, offset, Access32::Read(out)))
 }
 
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn nv_rs_pci_write32(raw: *mut c_void, offset: u64, value: u32) -> i32 {
+    #[cfg(nv_rs_pci_edu)]
+    if crate::gp100_profile::enabled() {
+        // EDU offset 4 is its test register. Record only admitted writes.
+        return errno(access32(raw, None, 4, Access32::Write(value)).map(|()| {
+            crate::gp100_profile::write(offset, value);
+        }));
+    }
     errno(access32(raw, None, offset, Access32::Write(value)))
 }
 
@@ -722,6 +737,18 @@ ptes!(
     nv_rs_pci_bar1_wc_write_vram_ptes,
     nv_rs_pci_bar1_wc_write_sysmem_ptes
 );
+
+/// The display interrupt mask and its software state share one IRQ-safe lock.
+/// Caller holds the PCI lease and restores these flags on the acquiring CPU.
+pub(crate) unsafe fn nv_rs_pci_disp_irq_lock(raw: *mut c_void) -> usize {
+    let pci = unsafe { &*raw.cast::<Lease>() };
+    unsafe { bindings::_raw_spin_lock_irqsave(pci.disp_irq.get()) as usize }
+}
+
+pub(crate) unsafe fn nv_rs_pci_disp_irq_unlock(raw: *mut c_void, flags: usize) {
+    let pci = unsafe { &*raw.cast::<Lease>() };
+    unsafe { bindings::_raw_spin_unlock_irqrestore(pci.disp_irq.get(), flags as c_ulong) };
+}
 
 macro_rules! irq_lock {
     ($lock:ident, $unlock:ident, $field:ident) => {

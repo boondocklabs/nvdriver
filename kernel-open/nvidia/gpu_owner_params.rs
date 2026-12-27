@@ -314,6 +314,10 @@ pub(crate) fn ri_inforom() -> bool {
 
 scalar!(PASCAL_TLB_ACK, nv_rs_pascal_tlb_ack, "pascal_tlb_ack", u32, "uint", param_ops_uint, 1, 0o400, "Pascal MMU TLB invalidate: wait for PRI FIFO room and empty acknowledgement (default 1); 0 uses legacy idle-MMU timeout behavior");
 
+scalar!(GP100_SIGNED_GR, nv_rs_gp100_signed_gr, "gp100_signed_gr", bool, "bool", param_ops_bool, false, 0o400,
+    "Verify the 580.178.04 graphics firmware on Tesla P100 PCIe 16 GB before normal startup (default off)");
+scalar!(GP102_EVENTS, nv_rs_gp102_events, "gp102_events", u32, "uint", param_ops_uint, 3, 0o444,
+    "GP102 MSI runtime interrupts (1 non-stall RM events, 2 PGRAPH stalls, default 3)");
 scalar!(
     GP100_COLD_FB,
     nv_rs_gp100_cold_fb,

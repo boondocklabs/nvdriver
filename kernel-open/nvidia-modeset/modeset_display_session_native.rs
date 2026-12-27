@@ -21,7 +21,7 @@ use super::pushbuffer::{self, PUT_LIMIT};
 use super::CHANNEL_STRIDE;
 
 const NOTIFIER_MEMORY: u32 = 0x40;
-const NOTIFIER_CONTEXT: u32 = 0x41;
+pub(super) const NOTIFIER_CONTEXT: u32 = 0x41;
 const CRC_DMA_BYTES: u64 = (crc::NOTIFIER_WORDS * size_of::<u32>()) as u64;
 const CORE_MMIO_OFFSET: u64 = 0x0068_0000;
 const DISPLAY_MMIO_BYTES: u64 = 0x6_0000;
@@ -129,7 +129,10 @@ pub(crate) struct Display {
     pub(crate) caps: GpuCaps,
     pub(crate) bar: *mut c_void,
     pub(crate) core_pb: Dma,
-    core_notifier: Dma,
+    pub(super) core_notifier: Dma,
+    pub(super) notify_bound: bool,
+    pub(super) notify_slot: core::sync::atomic::AtomicU32,
+    pub(super) crc_pending: core::sync::atomic::AtomicU32,
     pub(crate) core_put: UnsafeCell<u32>,
     pub(crate) win_pb: [Dma; MAX_HEADS],
     pub(crate) win_put: UnsafeCell<[u32; MAX_HEADS]>,
@@ -405,6 +408,10 @@ impl Display {
         (context != 0).then_some(context)
     }
 
+    pub(super) fn crc_buffer(&self, head: usize) -> Option<&Dma> {
+        Some(&self.crc_notifiers.get(head)?.buffer)
+    }
+
     pub(crate) fn crc_sample(&self, head: usize) -> Option<FrameCrc> {
         self.crc_notifiers.get(head)?.sample()
     }
@@ -540,9 +547,12 @@ impl Display {
         }
 
         let c57d = caps.core_channel_class == 0xc57d;
-        if c57d && !alloc_dma_context(gpu, client, NOTIFIER_MEMORY, NOTIFIER_CONTEXT,
-            0x0040, CHANNEL_DMA_BYTES, &mut self.core_notifier)
-        {
+        // FINISHED is written through the selected memory class. A VIDMEM
+        // registration would send a system DMA address to VRAM.
+        let notifier = caps.core_channel_class < 0xc97d
+            && alloc_dma_context(gpu, client, NOTIFIER_MEMORY, NOTIFIER_CONTEXT,
+                0x003e, CHANNEL_DMA_BYTES, &mut self.core_notifier);
+        if c57d && !notifier {
             return Ok(());
         }
         let mut core = DmaChannelParams {
@@ -554,8 +564,9 @@ impl Display {
             return Ok(());
         }
         self.core_ready = true;
-        if c57d && (unsafe { nv_rs_modeset_gsp_bind_ctxdma(gpu, client, CORE_CHANNEL, NOTIFIER_CONTEXT) } != 0
-            || !self.initialise_c57d_core(NOTIFIER_CONTEXT))
+        // SAFETY: RM now owns both the Core channel and the notifier context.
+        self.notify_bound = notifier && unsafe { nv_rs_modeset_gsp_bind_ctxdma(gpu, client, CORE_CHANNEL, NOTIFIER_CONTEXT) } == 0;
+        if c57d && (!self.notify_bound || !self.initialise_c57d_core(NOTIFIER_CONTEXT))
         {
             return Err(());
         }

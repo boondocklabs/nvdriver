@@ -5,6 +5,7 @@
 use core::ffi::c_void;
 use nv_rs_abi::NvStatus;
 
+#[cfg(not(nv_rs_unified))]
 unsafe extern "C" {
     fn nv_rs_pci_bar2_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_bar2_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;

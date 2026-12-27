@@ -1,6 +1,9 @@
 """Exercise the native PMU's Xid 48 reporter for every GV100 subpartition."""
 
 import unittest
+import re
+from pathlib import Path
+from _pmu_bringup_harness import compile_and_run
 
 from native_fixture import KERNEL, function, run_rust
 
@@ -57,6 +60,20 @@ class EccDbeXidLine(unittest.TestCase):
                       "poll_and_publish_ecc(io.registers, history);", source)
         self.assertIn("let (risen_subps, delta_dbe) = ecc.take_dbe_increases(&mut history.dbe);", source)
         self.assertIn("report_hbm_ecc_backoff( regs, hbm_ecc,", source)
+
+    def test_per_partition_backoff(self):
+        source = PMU.read_text(encoding="utf-8")
+        items = ("struct HbmEccHistory", "struct HbmEccPoll", "fn init_hbm_ecc",
+                 "fn report_hbm_ecc_backoff", "fn poll_and_publish_ecc")
+        poll = "\n".join(
+            re.search(rf"(?m)^{item}[^{{]*\{{[\s\S]*?\n\}}", source).group() for item in items
+        )
+        start = source[source.index("fn runtime_init_tick_aux("):source.index("struct RuntimeP0State {")]
+        seed_before_raise = start.index("poll_and_publish_ecc(") < start.index("runtime_hbm_startup(")
+        fixture = Path(__file__).with_suffix(".rs").read_text(encoding="utf-8")
+        fixture = fixture.replace("/* POLL */", poll).replace("/* PRESEED */ false", str(seed_before_raise).lower())
+        compile_and_run(fixture, "hbm_ecc_backoff")
+
 
 
 if __name__ == "__main__":

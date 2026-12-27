@@ -98,7 +98,7 @@ impl Drop for DmaBuf {
 
 enum Backing {
     DmaBuf { _reference: DmaBuf },
-    RmFile { _reference: FileRef },
+    RmFile { file: FileRef, size: u64 },
 }
 
 impl Backing {
@@ -118,7 +118,34 @@ impl Backing {
         {
             return Err(EINVAL);
         }
-        Ok(Self::RmFile { _reference: file })
+        Ok(Self::RmFile { file, size })
+    }
+}
+
+#[cfg(nv_rs_modeset_unified)]
+unsafe extern "Rust" {
+    fn nv_rs_nvkms_surface_backing(file: u64, device: u32, surface: u32) -> Option<u64>;
+}
+
+/// # Safety
+/// Hold the owner lock across this call and the callback. Unregister and
+/// drain may free the backing as soon as that lock drops.
+#[cfg(nv_rs_modeset_unified)]
+pub(super) unsafe fn with_rm_file<T>(
+    owner: &File, device: u32, surface: u32, offset: u64,
+    use_file: impl FnOnce(&kernel::fs::LocalFile, u64) -> Status<T>,
+) -> Status<T> {
+    // SAFETY: Registration stores a KBox<Backing> and the lookup is
+    // serialized with every release by the caller's owner guard.
+    unsafe {
+        let token = nv_rs_nvkms_surface_backing(owner.id(), device, surface).ok_or(EINVAL)?;
+        let Some(Backing::RmFile { file, size }) = (token as *const Backing).as_ref() else {
+            return Err(EINVAL);
+        };
+        if !crate::modeset_vblank_native::policy::vblank_sem_offset_ok(offset, *size) {
+            return Err(EINVAL);
+        }
+        use_file(kernel::fs::LocalFile::from_raw_file(file.0), *size)
     }
 }
 

@@ -13,6 +13,7 @@ struct Bus {
     store: Option<Vec<u8>>,
     fail_read: Option<(u64, i32)>,
     fail_bar1: i32,
+    zeroes_left: Option<u32>,
 }
 std::thread_local! {
     static BUS: RefCell<Bus> = RefCell::new(Bus::default());
@@ -43,6 +44,24 @@ pub(crate) fn fail_read(offset: u64, rc: i32) {
 
 pub(crate) fn fail_bar1(rc: i32) {
     BUS.with_borrow_mut(|b| b.fail_bar1 = rc);
+}
+
+pub(crate) fn zero_fails_after(n: u32) {
+    BUS.with_borrow_mut(|b| b.zeroes_left = (n != u32::MAX).then_some(n));
+}
+
+pub(super) fn zero(pci: *mut c_void, offset: u64, len: u64) -> bool {
+    BUS.with_borrow_mut(|b| {
+        b.check(pci);
+        if let Some(left) = &mut b.zeroes_left {
+            if *left == 0 {
+                return false;
+            }
+            *left -= 1;
+        }
+        b.log.push((b'C', offset, len as u32));
+        true
+    })
 }
 
 pub(crate) fn before_read(offset: u64) -> Result<(), i32> {

@@ -13,6 +13,8 @@ pub(super) struct Gp104 {
     sec2_halted: bool,
     irq: u32,
     pramin: u32,
+    pramin_writes: u32,
+    display_fuse: u32,
     fail_pramin_at: Option<u32>,
     wpr_index: usize,
     wpr: [u32; 4],
@@ -36,6 +38,11 @@ impl Gp104 {
             0x100cbc | 0x10ac08 => Ok(0),
             0x100cd4 => Ok(self.wpr[self.wpr_index]),
             0x1700 => Ok(self.pramin),
+            0x1373a0 => Ok(8),
+            0x21c04 => Ok(self.display_fuse),
+            0x700000..=0x7fffff | 0x12006c | 0x1221fc | 0x10a3c0
+            | 0x10a480 | 0x10a484 | 0x10a4a0 | 0x10a4a4 => Ok(0),
+            0x10a3c4 => Ok(0x10),
             _ => Err(INVALID),
         }
     }
@@ -58,6 +65,7 @@ impl Gp104 {
                     self.fail_pramin_at = Some(n - 1);
                 }
                 self.pramin = value;
+                self.pramin_writes += 1;
             }
             0x700000..=0x7fffff | 0x87100 | 0x87130 => self.carve_writes += 1,
             _ => (),
@@ -133,6 +141,7 @@ pub fn fixture_gp104_set_wpr_words(i0: u32, i1: u32, i2: u32, i3: u32) {
 pub fn fixture_gp104_reset_counters() {
     with(|g| {
         g.carve_writes = 0;
+        g.pramin_writes = 0;
         g.unmaps = 0;
         g.pdb = [0; 2];
         g.unmap_pdb = [0; 2];
@@ -162,4 +171,14 @@ pub fn fixture_gp104_mmu_pdb_hi_value() -> u32 {
 #[unsafe(no_mangle)]
 pub fn fixture_gp104_sec2_irq_value() -> u32 {
     with(|g| g.irq)
+}
+
+#[unsafe(no_mangle)]
+pub fn fixture_gp104_set_display_fuse(word: u32) {
+    with(|g| g.display_fuse = word);
+}
+
+#[unsafe(no_mangle)]
+pub fn fixture_gp104_pramin_writes_count() -> u32 {
+    with(|g| g.pramin_writes)
 }

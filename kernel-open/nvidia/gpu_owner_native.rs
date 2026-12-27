@@ -247,6 +247,8 @@ pub(crate) extern "C" fn nv_rs_gpu_owner_init_globals() {
     // SAFETY: the GPU registry and all device entry points are still private.
     unsafe {
         crate::uvm_kchan::init();
+        crate::gp102_events::init_lock();
+        crate::sleep_buffer_native::init();
         crate::rmapi_node::init_thermal_policy_pool();
     }
     runtime::init_globals();
@@ -303,7 +305,7 @@ pub(crate) extern "C" fn nv_rs_gpu_module_put() {
 }
 
 #[no_mangle]
-extern "C" fn nv_rs_gpu_owner_pending() -> u32 {
+pub(crate) extern "C" fn nv_rs_gpu_owner_pending() -> u32 {
     PENDING.load(Ordering::Acquire)
 }
 

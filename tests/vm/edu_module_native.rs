@@ -7,6 +7,9 @@
 #[cfg(nv_rs_edu_gate)]
 #[path = "entry_gate.rs"]
 mod entry_gate;
+#[cfg(nv_rs_vm_insert_pages)]
+mod edu_page_batch;
+mod gp100_profile;
 #[path = "hwmon_native.rs"]
 mod hwmon_native;
 #[path = "pci_adapter_native.rs"]
@@ -204,10 +207,21 @@ static IDS: [b::pci_device_id; 2] = [
     unsafe { MaybeUninit::zeroed().assume_init() },
 ];
 
+unsafe extern "C" fn probe(pdev: *mut b::pci_dev, id: *const b::pci_device_id) -> i32 {
+    // SAFETY: PCI owns the matched device and identity throughout probe.
+    if gp100_profile::enabled() {
+        unsafe { gp100_profile::run(pdev) };
+        vm_edu_probe_passed();
+        0
+    } else {
+        unsafe { vm_edu_probe(pdev, id) }
+    }
+}
+
 static mut DRIVER: b::pci_driver = b::pci_driver {
     name: c"nvidia_rs".as_ptr().cast(),
     id_table: IDS.as_ptr(),
-    probe: Some(vm_edu_probe),
+    probe: Some(probe),
     ..unsafe { MaybeUninit::zeroed().assume_init() }
 };
 
@@ -223,6 +237,9 @@ impl kernel::Module for EduModule {
             // Initialize once, before publishing PCI or RM file operations.
             #[cfg(nv_rs_edu_gate)]
             entry_gate::init();
+            #[cfg(nv_rs_vm_insert_pages)]
+            edu_page_batch::init();
+            gp100_profile::init();
             nv_rs_gpu_owner_init_globals();
             kernel::error::to_result(nv_rs_event_workqueue_init())?;
             let mut module = Self {
@@ -234,7 +251,9 @@ impl kernel::Module for EduModule {
             nv_rs_software_manager_lock_init();
             nv_rs_uvm_dma_lock_init();
             kernel::error::to_result(vm_software_manager_init())?;
-            vm_edu_host_checks();
+            if !gp100_profile::enabled() {
+                vm_edu_host_checks();
+            }
             kernel::error::to_result(b::__pci_register_driver(
                 &raw mut DRIVER,
                 &raw mut b::__this_module,
@@ -245,6 +264,9 @@ impl kernel::Module for EduModule {
                 return Err(ENODEV);
             }
 
+            if gp100_profile::enabled() {
+                return Ok(module);
+            }
             module.drain_dma = true;
             kernel::error::to_result(vm_rmapi_start())?;
             module.rmapi_ready = true;

@@ -29,7 +29,7 @@ struct State {
     keep: i32, supply: Option<i32>, unused: bool, inactive: bool,
     lost: bool, stopped: bool, suspended: bool, save_error: bool,
     teardown_error: bool, detached: bool, gate: bool, gate_busy: bool,
-    saves: u32, teardowns: u32, resumes: u32, config: bool,
+    saves: u32, slept: u32, teardowns: u32, resumes: u32, config: bool,
     save: bool, exported: bool, unsupported: bool, pause: bool, no_idle: bool,
     save_fail: bool, late: bool, asleep: bool, image: bool, restore_fail: bool,
     reserved: bool, hibernate: bool, failures: u32, boosts: Vec<bool>,
@@ -138,21 +138,12 @@ mod uvm_device_native {
     }
 }
 mod gpu {
-    pub struct GpuLease;
-    impl GpuLease {
-        pub unsafe fn acquire_pinned(_: *mut ()) -> Result<Self, ()> { Err(()) }
-        pub fn pci_identity(&self) -> Result<Self, ()> { unreachable!() }
-        pub fn domain_bus_device(&self) -> u32 { unreachable!() }
+    pub unsafe fn nv_rs_gpu_pm_system_slept(_: *mut ()) {
+        crate::state(|s| {
+            assert!(!s.detached && !s.asleep);
+            s.slept += 1;
+        });
     }
-}
-mod nv_rs_core {
-    pub mod gpu { pub mod gp100_cold_post {
-        pub struct DeviceLatch;
-        impl DeviceLatch {
-            pub fn new(_: u32) -> Self { unreachable!() }
-            pub fn system_resume(self) { unreachable!() }
-        }
-    }}
 }
 struct Device(*mut bindings::device);
 impl Device { fn dev(&self) -> *mut bindings::device { self.0 } }
@@ -230,9 +221,11 @@ fn exercise(before: impl FnOnce(&mut State), after: impl FnOnce(&mut State),
         assert_eq!(resume_noirq(dev), 0);
     }
     state(|s| {assert_eq!(s.gate, !s.detached); after(s)});
+    let expect_slept = state(|s| !s.detached && !s.asleep && expected.3 == 0);
     let result = resume_after_sleep(dev, action);
     state(|s| {
         assert_eq!((s.saves, s.teardowns, s.resumes, result), expected);
+        assert_eq!(s.slept, u32::from(expect_slept));
         assert!(!s.gate);
     });
 }
@@ -403,6 +396,8 @@ fn main() {
 class S2idleKeepGpu(unittest.TestCase):
     def test_sleep_buffer(self):
         fixture = Path(__file__).with_name("sleep_buffer_fixture.rs").read_text()
+        scrub = (KERNEL.parent / "src/nvidia/kernel/ga10x_scrub.rs").read_text()
+        fixture += "\n" + function(scrub, "copy_sleep_chunks")
         run_rust_case(fixture.replace('#[path = "../../', f'#[path = "{KERNEL.parent}/'),
                       "sleep_buffer")
 

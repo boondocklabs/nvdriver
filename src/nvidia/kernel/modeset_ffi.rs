@@ -838,6 +838,22 @@ pub unsafe extern "C" fn nv_rs_modeset_unregister_irq_callback(slot: u32) -> boo
     }
 }
 
+/// Strictly spinlock/IRQ-safe per-head VBLANK interrupt verification and re-arm:
+/// acquires NO sleeping mutexes (`nv_rs_rm_api_lock`, `nv_rs_rmapi_lock`).
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub fn nv_rs_modeset_rearm_vblank_intr(gpu_id: u32, head: u32) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        crate::ga10x::rearm_vblank_intr_irqsafe(gpu_id, head)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, head);
+        -95 // -EOPNOTSUPP in EDU guest
+    }
+}
+
 /// Dispatches hotplug (`1`), vblank (`2`), or RG-line (`3`) display IRQ callbacks
 /// without holding `nv_rs_rm_api_lock` during callback invocation.
 /// Process/workqueue entry point. IRQ threads use `try_dispatch_irq`.
@@ -3487,6 +3503,22 @@ pub unsafe extern "C" fn nv_rs_nvkms_edid_name(
     nv_rs_core::nvkms::modes::extract_edid_monitor_name(slice, dst) as u32
 }
 
+/// Return the retained surface backing to the modeset module.
+///
+/// # Safety
+/// The caller holds the owner lock from lookup until the backing is no
+/// longer borrowed, excluding unregister, device release and final close.
+#[unsafe(no_mangle)]
+pub unsafe fn nv_rs_nvkms_surface_backing(
+    file_id: u64,
+    device_handle: u32,
+    surface_handle: u32,
+) -> Option<u64> {
+    // SAFETY: The owner lock serializes all changes to the registry.
+    let reg = unsafe { &*core::ptr::addr_of!(NVKMS_SURFACES) };
+    reg.backing(file_id, device_handle, surface_handle)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_nvkms_surface_exists(
     file_id: u64,
@@ -4078,6 +4110,34 @@ pub unsafe extern "C" fn nv_rs_nvkms_decode_crc32_notifier(
     0
 }
 
+#[cfg(test)]
+mod crc32_notifier_tests {
+    use super::nv_rs_nvkms_decode_crc32_notifier;
+
+    fn decode(words: &[u32; 336]) -> (i32, [u32; 3]) {
+        let [mut comp, mut rg, mut out] = [0u32; 3];
+        // SAFETY: `words` has the 336 words the decoder reads, and the outputs are live locals.
+        let rc = unsafe {
+            nv_rs_nvkms_decode_crc32_notifier(words.as_ptr(), &mut comp, &mut rg, &mut out)
+        };
+        (rc, [comp, rg, out])
+    }
+
+    #[test]
+    fn a_second_entry_does_not_move_the_status_word() {
+        let mut words = [0u32; 336];
+        assert_eq!(decode(&words).0, -11);
+        words[11..14].copy_from_slice(&[0x11, 0x22, 0x33]); // entry 0
+        words[19..22].copy_from_slice(&[0x44, 0x55, 0x66]); // entry 1, 8 words on
+        for count in 1..=3 {
+            words[0] = (count << 16) | 1;
+            assert_eq!(decode(&words), (0, [0x11, 0x22, 0x33]), "COUNT {count}");
+        }
+        words[0] |= 1 << 3; // COMPOSITOR_OVERFLOW
+        assert_eq!(decode(&words).0, -11);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_nvkms_state_rel_dev(file_id: u64, device_handle: u32) {
     unsafe {
@@ -4364,5 +4424,20 @@ mod tests {
             crate::ga10x::with_test_control_gpu(0x7e01, gsp, || register(0x7e01, &mut armed));
         });
         assert!(!armed);
+    }
+
+    #[test]
+    fn rearm_vblank_intr_ffi_returns_enodev_when_absent_and_einval_on_bad_head() {
+        assert_eq!(nv_rs_modeset_rearm_vblank_intr(0x7e02, 0), -19);
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(0x7e03, gsp, || {
+                // Active test GPU has null `ev.pci` -> -ENODEV (-19), invalid head -> -EINVAL (-22).
+                assert_eq!(nv_rs_modeset_rearm_vblank_intr(0x7e03, 0), -19);
+                assert_eq!(
+                    nv_rs_modeset_rearm_vblank_intr(0x7e03, crate::ga10x_events::MAX_DISP_HEADS),
+                    -22
+                );
+            });
+        });
     }
 }

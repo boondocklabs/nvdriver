@@ -116,8 +116,12 @@ unsafe fn create_cdev(
     }
 }
 
-unsafe fn compat_init() {
+pub(super) unsafe fn devnode_class() -> *mut b::class {
     unsafe {
+        let existing = ptr::read(&raw const nv_rs_compat_class);
+        if !existing.is_null() {
+            return existing;
+        }
         let class = b::class_create(c"nvidia-rs-compat".as_ptr().cast());
         if error_pointer(class) {
             b::_printk(
@@ -126,10 +130,20 @@ unsafe fn compat_init() {
                     .cast(),
                 class.addr() as isize,
             );
-            return;
+            return ptr::null_mut();
         }
         (*class).devnode = Some(compat_devnode);
         ptr::write(&raw mut nv_rs_compat_class, class);
+        class
+    }
+}
+
+unsafe fn compat_init() {
+    unsafe {
+        let class = devnode_class();
+        if class.is_null() {
+            return;
+        }
 
         if b::register_chrdev_region(COMPAT_CTL, 1, c"nvidia-ctl".as_ptr().cast()) != 0 {
             b::_printk(

@@ -1070,7 +1070,9 @@ mod tests {
             let abandoned = end.find("hmm_end_abandoned();").unwrap();
             assert!(begins < cas && cas < lost && lost < abandoned, "{f}");
         }
-        // the wrapper both teardowns call: HMM keeps the ending GPU only for its duration (ga10x::get_hmm)
+        // the wrapper both teardowns call: HMM keeps the ending GPU until its mappings are retired
+        let begins = body(ga10x, "fn hmm_end_begins(");
+        assert!(begins.contains("HMM_AREA_ENDING.store((1 << 32)"));
         let ending = body(ga10x, "fn vid_area_ending(");
         let hook = ending.find("nv_rs_uvm_vid_area_ending(gpu_id)").unwrap();
         let begin = body(ga10x, "fn hmm_end_begins(");

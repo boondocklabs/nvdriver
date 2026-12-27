@@ -524,12 +524,15 @@ pub(super) mod device {
     pub(crate) fn end_gpu<'a>(gpu: u32, trees: impl Iterator<Item = &'a Subscriptions> + Clone) {
         let mut retry = hm::EndRetry::default();
         loop {
-            let start = monotonic_ns();
+            let mut started = None;
             let mut batch = hm::EndBatch::default();
             let mut endpoint = None;
             for tree in trees.clone() {
                 tree.for_each(|block| {
                     block.locked(|state| {
+                        // Initial contention acquiring the interval is outside
+                        // the budget. Count every MMIO wait from the first clear.
+                        started.get_or_insert_with(monotonic_ns);
                         if batch.collect(&mut state.drain, &block.mmu, &mut state.pages) {
                             endpoint = Some(block.mmu);
                         }
@@ -546,6 +549,7 @@ pub(super) mod device {
                     return;
                 }
             }
+            let Some(start) = started else { return };
             if !retry.again(start, monotonic_ns(), false) {
                 held_until_dma_stop(gpu);
                 return;

@@ -78,6 +78,7 @@ pub(crate) struct Lease {
     irq_unbinding: AtomicBool,
     timer_irq: Opaque<bindings::raw_spinlock_t>,
     fifo_irq: Opaque<bindings::raw_spinlock_t>,
+    disp_irq: Opaque<bindings::raw_spinlock_t>,
     context_irq: Opaque<bindings::raw_spinlock_t>,
     pmu_mutex_irq: Opaque<bindings::raw_spinlock_t>,
     pmu_dmem_irq: Opaque<bindings::raw_spinlock_t>,
@@ -518,6 +519,11 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_open(pdev: *mut c_void, out: *mut *mut
                 init_raw_lock(
                     pci.timer_irq.get(),
                     c"nv_rs_pci_timer_irq".as_ptr().cast(),
+                    static_lock_class!().as_ptr(),
+                );
+                init_raw_lock(
+                    pci.disp_irq.get(),
+                    c"nv_rs_pci_disp_irq".as_ptr().cast(),
                     static_lock_class!().as_ptr(),
                 );
                 init_raw_lock(
@@ -1249,6 +1255,16 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_save_state_master_disabled(pdev: *mut 
 
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn nv_rs_pci_quiesce_dma(raw: *mut c_void) -> i32 {
+    #[cfg(nv_rs_pci_edu)]
+    if crate::gp100_profile::enabled() {
+        // EDU lacks PCIe transactions. Exercise the real bus master switch,
+        // then inject the outcome of the missing transaction drain.
+        // SAFETY: the caller holds the lease for this operation.
+        return match unsafe { bus_master(raw, false) } {
+            Ok(()) => crate::gp100_profile::quiesce_error(),
+            Err(error) => error,
+        };
+    }
     errno((|| {
         let pci = unsafe { lease(raw) }?;
         let locked = pci.lock();
@@ -1573,6 +1589,7 @@ pub(crate) unsafe fn host_irq_locks(raw: *mut c_void) -> u32 {
         | (held(&pci.fifo_irq) << 1)
         | (held(&pci.context_irq) << 2)
         | (held(&pci.pmu_dmem_irq) << 3)
+        | (held(&pci.disp_irq) << 4)
 }
 
 /// The PCI ROM resource's boot VGA shadow flag.

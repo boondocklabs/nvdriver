@@ -455,6 +455,14 @@ pub unsafe extern "C" fn nv_rs_dma_context_close(ctx: *mut c_void) -> i32 {
 /// The caller owns and serializes final teardown; non-null freed is writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_context_force_close(ctx: *mut c_void, freed: *mut u32) -> i32 {
+    #[cfg(nv_rs_dma_guest)]
+    {
+        unsafe extern "Rust" {
+            safe fn vm_gp100_dma_closed(count: u32);
+        }
+        // SAFETY: the caller holds the context until force-close completes.
+        vm_gp100_dma_closed(unsafe { nv_rs_dma_context_live(ctx) });
+    }
     let raw = ctx.cast::<Context>();
     let Some(ctx) = (unsafe { raw.as_ref() }) else {
         return err(bindings::EINVAL);
