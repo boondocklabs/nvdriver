@@ -141,6 +141,9 @@ mod linux {
     pub(crate) unsafe fn init() {
         // SAFETY: no gate caller is published until initialization finishes.
         unsafe { SLEEP.init() };
+        #[cfg(nv_rs_unified)]
+        // SAFETY: No deferred registration can be published before PCI probe.
+        unsafe { crate::irq_native::init_deferred_lock() };
         OPEN.init(
             c"nv_rs_gate_open".as_ptr().cast(),
             static_lock_class!().as_ptr(),
@@ -183,6 +186,11 @@ mod linux {
             OPEN.wait(c_long::MAX, b::TASK_UNINTERRUPTIBLE, || GATE.open());
         }
         Entry(())
+    }
+
+    /// Includes the drain interval while existing holders are still active.
+    pub(crate) fn closing() -> bool {
+        !GATE.open()
     }
 
     pub(crate) fn prepare() {

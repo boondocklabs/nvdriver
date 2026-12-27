@@ -32,6 +32,8 @@ static mut nv_rs_rmapi_userd_revoke_lock: b::mutex =
 static mut nv_rs_rmapi_userd_lock: b::mutex = unsafe { mem::MaybeUninit::zeroed().assume_init() };
 #[no_mangle]
 static mut nv_rs_sysmem_pool_lock: b::mutex = unsafe { mem::MaybeUninit::zeroed().assume_init() };
+// An extra slot serializes a context outside the live table.
+static mut IRQ_STATE: [b::spinlock_t; MAX_GPUS + 1] = unsafe { mem::zeroed() };
 static mut ECC_LOCK: b::spinlock_t = unsafe { mem::MaybeUninit::zeroed().assume_init() };
 static mut FAN_LOCK: b::spinlock_t = unsafe { mem::MaybeUninit::zeroed().assume_init() };
 static mut SEM_LOCK: b::spinlock_t = unsafe { mem::MaybeUninit::zeroed().assume_init() };
@@ -77,6 +79,13 @@ pub(super) unsafe fn init() {
             c"nv_rs_version_lock".as_ptr().cast(),
             static_lock_class!().as_ptr(),
         );
+        for slot in 0..=MAX_GPUS {
+            b::__spin_lock_init(
+                &raw mut IRQ_STATE[slot],
+                c"nv_rs_live_irq_state".as_ptr().cast(),
+                static_lock_class!().as_ptr(),
+            );
+        }
         b::__spin_lock_init(
             &raw mut ECC_LOCK,
             c"nv_rs_live_ecc_lock".as_ptr().cast(),
@@ -204,6 +213,18 @@ pub(crate) fn nv_rs_rmapi_total_max_pages() -> u64 {
     total.wrapping_sub(total / 8)
 }
 
+pub(crate) unsafe fn nv_rs_live_irq_state_lock_acquire(slot: u32) {
+    #[cfg(CONFIG_PREEMPT_RT)]
+    unsafe { b::spin_lock(&raw mut IRQ_STATE[(slot as usize).min(MAX_GPUS)]) };
+    #[cfg(not(CONFIG_PREEMPT_RT))]
+    unsafe { b::_raw_spin_lock((&raw mut IRQ_STATE[(slot as usize).min(MAX_GPUS)]).cast()) };
+}
+pub(crate) unsafe fn nv_rs_live_irq_state_lock_release(slot: u32) {
+    #[cfg(CONFIG_PREEMPT_RT)]
+    unsafe { b::spin_unlock(&raw mut IRQ_STATE[(slot as usize).min(MAX_GPUS)]) };
+    #[cfg(not(CONFIG_PREEMPT_RT))]
+    unsafe { b::_raw_spin_unlock((&raw mut IRQ_STATE[(slot as usize).min(MAX_GPUS)]).cast()) };
+}
 pub(crate) unsafe fn nv_rs_live_ecc_lock_acquire() {
     #[cfg(CONFIG_PREEMPT_RT)]
     unsafe { b::spin_lock(&raw mut ECC_LOCK) };

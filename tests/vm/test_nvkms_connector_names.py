@@ -313,7 +313,7 @@ class NativeR620(unittest.TestCase):
             path = Path(tmp) / "layout.rs"
             path.write_text(f'const EINVAL:i32 = -22; #[path="{wire}"] mod wire;')
             binary = path.with_suffix("")
-            subprocess.run(["rustc", "--edition=2024", "--test", path, "-o", binary], check=True)
+            subprocess.run(["rustc", "--edition=2024", "--test", path, "-o", binary], check=True, timeout=60)
             result = run_probe(
                 binary, "connector_dynamic_reply_layout",
                 args=("wire::tests::wire_offsets_and_sizes_match_both_releases", "--exact"),

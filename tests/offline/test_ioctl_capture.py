@@ -338,14 +338,14 @@ fn main() {
                     raw.write_text(json.dumps(candidate) + "\n")
                     diff = subprocess.run(
                         [*cli, "diff", str(gold), "sample", str(raw), "--diff-payload",
-                         "--json-report", str(report)], capture_output=True, text=True)
+                         "--json-report", str(report)], capture_output=True, text=True, timeout=120, check=False)
                     self.assertEqual(diff.returncode, 1, diff.stderr)
                     self.assertIn(summary, diff.stdout)
                     metrics = json.loads(report.read_text())["metrics"]
                     self.assertEqual(metrics["status_match_rate_pct"], expected)
                     self.assertIsNone(metrics["payload_byte_match_rate_pct"])
                     score = subprocess.run(
-                        [*cli, "score", str(gold), f"sample:{raw}"], capture_output=True, text=True)
+                        [*cli, "score", str(gold), f"sample:{raw}"], capture_output=True, text=True, timeout=120, check=False)
                     self.assertEqual(score.returncode, 0, score.stderr)
                     self.assertEqual(json.loads(score.stdout)["workloads"][0]["metrics"], metrics)
 
@@ -489,6 +489,7 @@ fn main() {
                 [*rustc, "--crate-type=cdylib", "-o", str(so_path),
                  str(ROOT / "tools" / "ioctl_capture" / "nv_ioctl_capture.rs")],
                 check=True,
+                timeout=120,
             )
 
             # The second interposer simulates libc. The successful request must
@@ -544,7 +545,7 @@ pub unsafe extern "C" fn ioctl(fd: c_int, req: c_ulong, mut args: ...) -> c_int 
             )
             subprocess.run(
                 [*rustc, "--crate-type=cdylib", "-o", str(next_so), str(next_rs)], check=True
-            )
+            , timeout=120)
 
             probe_rs.write_text(
                 """
@@ -606,15 +607,15 @@ fn main() {
 }
 """
             )
-            subprocess.run([*rustc, "-o", str(probe_bin), str(probe_rs)], check=True)
+            subprocess.run([*rustc, "-o", str(probe_bin), str(probe_rs)], check=True, timeout=120)
             env = dict(
                 os.environ,
                 LD_PRELOAD=f"{so_path}:{next_so}",
                 NV_CAPTURE_OUT=str(root / "out.jsonl"),
             )
-            subprocess.run([str(probe_bin)], env=env, check=True)
+            subprocess.run([str(probe_bin)], env=env, check=True, timeout=120)
             self.assertFalse((root / "out.jsonl").exists())
-            subprocess.run([str(probe_bin), "alloc"], env=dict(env, NV_CAPTURE_UVM_ABI="580"), check=True)
+            subprocess.run([str(probe_bin), "alloc"], env=dict(env, NV_CAPTURE_UVM_ABI="580"), check=True, timeout=120)
             implicit, explicit, small, other, create, mapping, unreadable, full, null = map(
                 json.loads, (root / "out.jsonl").read_text().splitlines())
             self.assertEqual(implicit["pin"], "00" * 127 + "ab")
@@ -662,6 +663,7 @@ fn main() {
                  "--crate-type=cdylib", "-o", str(so_path),
                  str(ROOT / "tools" / "ioctl_capture" / "nv_ioctl_capture.rs")],
                 check=True,
+                timeout=120,
             )
 
             fake_c.write_text(
@@ -780,6 +782,7 @@ int ioctl(int fd, unsigned long req, ...) {
                 ["gcc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
                  "-o", str(fake_so), str(fake_c), "-ldl"],
                 check=True,
+                timeout=120,
             )
 
             probe_c.write_text(
@@ -908,7 +911,7 @@ int main(void) {
 }
 """
             )
-            subprocess.run(["gcc", "-O2", "-o", str(probe_bin), str(probe_c)], check=True)
+            subprocess.run(["gcc", "-O2", "-o", str(probe_bin), str(probe_c)], check=True, timeout=120)
             env = dict(
                 os.environ,
                 LD_PRELOAD=f"{so_path}:{fake_so}",
@@ -917,7 +920,7 @@ int main(void) {
                 NV_CAPTURE_TEST_FAIL_ALLOC="1",
             )
             start_ns = time.monotonic_ns()
-            subprocess.run([str(probe_bin)], env=env, check=True)
+            subprocess.run([str(probe_bin)], env=env, check=True, timeout=120)
             end_ns = time.monotonic_ns()
 
             recs = [json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines()]
@@ -1050,6 +1053,7 @@ int main(void) {
                     text=True,
                     capture_output=True,
                     env=cov_env,
+                    timeout=120, check=False,
                 )
 
             ok = run_cov(r1)
@@ -1128,6 +1132,7 @@ int main(void) {
                 [*cli, "diff", str(short_jsonl), "trunc", str(short_jsonl),
                  "--gold-raw", "--diff-payload", "--json-report", str(report_path)],
                 capture_output=True, text=True,
+                timeout=120, check=False,
             )
             self.assertEqual(diff_res.returncode, 1, diff_res.stderr)
             self.assertIn("payload 0/1 (n/a bytes)", diff_res.stdout)
@@ -1141,6 +1146,7 @@ int main(void) {
             score_res = subprocess.run(
                 [*cli, "score", str(gold_json), f"trunc:{oom_jsonl}"],
                 capture_output=True, text=True,
+                timeout=120, check=False,
             )
             self.assertEqual(score_res.returncode, 0, score_res.stderr)
             score_metrics = json.loads(score_res.stdout)["workloads"][0]["metrics"]
@@ -1154,6 +1160,7 @@ int main(void) {
         result = subprocess.run(
             [sys.executable, str(ROOT / "tools/ioctl_capture/replay_diff.py"),
              "controls", str(capture)], capture_output=True, text=True,
+            timeout=120, check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines()[0], "# cmd\tparams_size\tstatus\tcount")
@@ -1172,6 +1179,7 @@ int main(void) {
                 result = subprocess.run(
                     [sys.executable, str(ROOT / "tools/ioctl_capture/replay_diff.py"),
                      "controls", str(path)], capture_output=True, text=True,
+                    timeout=120, check=False,
                 )
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertEqual(result.stdout, "")
@@ -1236,7 +1244,7 @@ class CaptureOutputTests(unittest.TestCase):
                           Path(__file__).with_name("ioctl_capture_probe.rs").read_text())
         cls.probe = root / "capture-probe"
         subprocess.run([os.environ.get("RUSTC", "rustc"), "--edition=2024", "-O",
-                        "-D", "warnings", source, "-o", cls.probe], check=True)
+                        "-D", "warnings", source, "-o", cls.probe], check=True, timeout=120)
 
     def run_probe(self, case, out="out.jsonl", expected=0):
         with tempfile.TemporaryDirectory() as td:

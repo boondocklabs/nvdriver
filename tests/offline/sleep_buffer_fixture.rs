@@ -323,6 +323,12 @@ fn main() {
 mod ce;
 #[path = "../../src/nvidia/kernel/ga10x_scrub/sleep_copy.rs"]
 mod sleep_copy;
+mod gpu {
+    pub mod gv100_irq_service {
+        // Only the channel-method mask is needed by the standalone CE encoder.
+        pub const PFIFO_INTR_0_CHANNEL_INTR: u32 = 1 << 31;
+    }
+}
 mod fifo {
     pub mod init {
         pub fn clear_pending_pbdma_interrupts<T>(
@@ -345,7 +351,7 @@ static mut SCRUB_PB_WORDS: [u32; ce::MAX_PUSH_DWORDS] = [0; ce::MAX_PUSH_DWORDS]
 mod pci {
     pub const ESTALE: i32 = -116;
 }
-mod gsp_bringup {
+mod gsp_quarantine {
     pub struct NodeLockGuard;
     impl NodeLockGuard {
         pub fn acquire() -> Self {

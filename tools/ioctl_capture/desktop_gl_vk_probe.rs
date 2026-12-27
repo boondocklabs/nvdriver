@@ -53,6 +53,18 @@ const GL_UNSIGNED_BYTE: u32 = 0x1401;
 const GL_RENDERER: u32 = 0x1F01;
 const GL_VERSION: u32 = 0x1F02;
 
+// CUDA callers of probe_library keep symbols for the process lifetime. Here
+// the table owns a scoped reference, including while symbols are resolved.
+struct ScopedLibrary(std::mem::ManuallyDrop<Library>);
+
+impl Drop for ScopedLibrary {
+    fn drop(&mut self) {
+        // SAFETY: this is the only owner. Loaded function pointers stay inside
+        // the table, whose users borrow it through the last call.
+        unsafe { std::mem::ManuallyDrop::take(&mut self.0).close() };
+    }
+}
+
 macro_rules! symbols {
     (
         $name:ident {
@@ -62,11 +74,14 @@ macro_rules! symbols {
         }
     ) => {
         struct $name {
+            _owner: ScopedLibrary,
             $($field: unsafe extern "C" fn($($param),*) $(-> $ret)?,)*
             $($opt: Option<unsafe extern "C" fn($($opt_param),*) $(-> $opt_ret)?>,)*
         }
         impl $name {
-            fn load(library: &Library) -> Result<Self, String> {
+            fn load(handle: Library) -> Result<Self, String> {
+                let owner = ScopedLibrary(std::mem::ManuallyDrop::new(handle));
+                let library = &owner.0;
                 Ok(Self {
                     $($field: {
                         let address = library.symbol($required)?;
@@ -76,6 +91,7 @@ macro_rules! symbols {
                     $($opt: library.symbol($symbol).ok().map(|address| {
                         unsafe { std::mem::transmute(address.as_ptr()) }
                     }),)*
+                    _owner: owner,
                 })
             }
         }
@@ -127,19 +143,20 @@ symbols! {
 }
 
 struct Api {
-    egl: Egl,
     gl: Gles,
+    egl: Egl,
 }
 
 impl Api {
     fn load() -> Result<Self, String> {
         let egl = Library::open_path(c"libEGL.so.1", false)
             .map_err(|err| format!("dlopen libEGL.so.1 failed: {err}"))?;
+        let egl = Egl::load(egl)?;
         let gl = Library::open_path(c"libGLESv2.so.2", false)
             .map_err(|err| format!("dlopen libGLESv2.so.2 failed: {err}"))?;
         Ok(Self {
-            egl: Egl::load(&egl)?,
-            gl: Gles::load(&gl)?,
+            gl: Gles::load(gl)?,
+            egl,
         })
     }
 }
@@ -372,7 +389,7 @@ fn probe_gbm(
     renderer: &mut String,
 ) -> Result<(), u8> {
     let gbm = Library::open_path(c"libgbm.so.1", false)
-        .and_then(|lib| Gbm::load(&lib))
+        .and_then(Gbm::load)
         .map_err(|err| {
             eprintln!("{err}");
             1u8

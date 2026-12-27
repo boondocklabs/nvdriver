@@ -26,7 +26,7 @@ class ProcfsParams(unittest.TestCase):
         src = cls.fixture.with_suffix(".rs")
         src.write_text((GOLD / "fixture.rs").read_text() + callbacks + mode)
         subprocess.run(["rustc", "--edition=2024", "--cfg", "nv_rs_unified",
-                        src, "-o", cls.fixture], check=True)
+                        src, "-o", cls.fixture], check=True, timeout=120)
 
     @classmethod
     def tearDownClass(cls):
@@ -34,7 +34,7 @@ class ProcfsParams(unittest.TestCase):
 
     def render(self, mode):
         return subprocess.run([str(self.fixture), mode], check=True,
-                              capture_output=True, text=True).stdout
+                              capture_output=True, text=True, timeout=120).stdout
 
     def golden(self, name):
         return (GOLD / name).read_text()
@@ -146,6 +146,7 @@ fn main() {
                 check=True,
                 capture_output=True,
                 text=True,
+                timeout=120,
             ).stdout.strip()
             self.assertEqual(got, expected, f"mode={cfg} uid={uid} gid={gid}")
 

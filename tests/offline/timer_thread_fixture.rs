@@ -428,3 +428,57 @@ fn nano_timer() {
         }
     }
 }
+
+#[path = "../../kernel-open/nvidia/rom_native.rs"]
+mod rom_native;
+
+#[test]
+fn rom_buffer() {
+    use rom_native::*;
+    assert!(nv_rs_rom_buffer_alloc(0).is_null());
+    assert!(nv_rs_rom_buffer_alloc(u32::MAX as usize + 1).is_null());
+    assert_eq!(ALLOCS.get(), 0);
+    OOM.set(true);
+    assert!(nv_rs_rom_buffer_alloc(u32::MAX as usize).is_null());
+    assert_eq!(ALLOCS.get(), 1);
+    OOM.set(false);
+    let buf = nv_rs_rom_buffer_alloc(256);
+    assert!(!buf.is_null());
+    // SAFETY: the allocation is live and owned by this test.
+    unsafe {
+        assert_eq!(std::slice::from_raw_parts(buf.cast::<u8>(), 256), &[0; 256]);
+        nv_rs_rom_buffer_free(buf);
+        nv_rs_rom_buffer_free(ptr::null_mut());
+    }
+    LIVE.with_borrow(|live| assert!(live.is_empty()));
+}
+
+#[test]
+fn clock_store() {
+    use clock_store_native::*;
+    for mask in [1, 2, 4, 8] {
+        CONTEXT.set(mask);
+        assert!(!nv_rs_clock_store_process_context());
+        assert!(nv_rs_clock_store_alloc(32).is_null());
+    }
+    CONTEXT.set(0);
+    assert!(nv_rs_clock_store_process_context());
+    assert!(nv_rs_clock_store_alloc(0).is_null());
+    assert!(nv_rs_clock_store_alloc(usize::MAX).is_null());
+    assert_eq!(ALLOCS.get(), 0);
+    OOM.set(true);
+    assert!(nv_rs_clock_store_alloc(16).is_null());
+    OOM.set(false);
+    let buf = nv_rs_clock_store_alloc(128);
+    assert!(!buf.is_null());
+    // SAFETY: this test owns the buffer until the process-context release.
+    unsafe {
+        assert_eq!(std::slice::from_raw_parts(buf.cast::<u8>(), 128), &[0; 128]);
+        CONTEXT.set(2);
+        assert_eq!(nv_rs_clock_store_free(buf), -11);
+        CONTEXT.set(0);
+        assert_eq!(nv_rs_clock_store_free(buf), 0);
+        assert_eq!(nv_rs_clock_store_free(ptr::null_mut()), 0);
+    }
+    LIVE.with_borrow(|live| assert!(live.is_empty()));
+}

@@ -211,8 +211,9 @@ def c_rows(hp, hv, methods):
         subprocess.run(
             ['cc', '-std=c11', '-UNDEBUG', '-Wall', '-Werror', '-O2', str(p / 'oracle.c'), '-o', str(p / 'oracle')],
             check=True,
+            timeout=120,
         )
-        return subprocess.check_output([str(p / 'oracle')], text=True)
+        return subprocess.check_output([str(p / 'oracle')], text=True, timeout=60)
 
 
 def main(argv=None) -> None:

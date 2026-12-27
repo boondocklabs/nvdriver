@@ -69,10 +69,11 @@ struct Gpu {
     digest: u64,
 }
 
-fn status(code: Status) -> Result<(), Status> {
+fn status(gpu: impl Display, name: &str, code: Status) -> Result<(), Status> {
     if code == 0 {
         Ok(())
     } else {
+        eprintln!("GPU {gpu}: {name} failed with {code}");
         Err(code)
     }
 }
@@ -92,28 +93,49 @@ fn exercise(
     let count = gpus.len();
     for (index, gpu) in gpus.iter_mut().enumerate() {
         unsafe {
-            status((runtime.device_get)(&mut gpu.device, index as i32))?;
-            status((runtime.context_create)(
-                &mut gpu.kernel.context,
-                0,
-                gpu.device,
-            ))?;
+            status(
+                index,
+                "cuDeviceGet",
+                (runtime.device_get)(&mut gpu.device, index as i32),
+            )?;
+            status(
+                index,
+                "cuCtxCreate_v2",
+                (runtime.context_create)(&mut gpu.kernel.context, 0, gpu.device),
+            )?;
             let ptx = cuda_uvm_probe::device_ptx(PTX, gpu.device, peer.device_attribute);
-            status((runtime.module_load)(
-                &mut gpu.kernel.module,
-                ptx.as_ptr().cast(),
-            ))?;
-            status((runtime.module_function)(
-                &mut gpu.kernel.function,
-                gpu.kernel.module,
-                c"p2p_cyclic_read".as_ptr(),
-            ))?;
-            status((runtime.alloc)(&mut gpu.source, BYTES))?;
-            status((runtime.alloc)(&mut gpu.dest, BYTES))?;
+            status(
+                index,
+                "cuModuleLoadData",
+                (runtime.module_load)(&mut gpu.kernel.module, ptx.as_ptr().cast()),
+            )?;
+            status(
+                index,
+                "cuModuleGetFunction",
+                (runtime.module_function)(
+                    &mut gpu.kernel.function,
+                    gpu.kernel.module,
+                    c"p2p_cyclic_read".as_ptr(),
+                ),
+            )?;
+            status(
+                index,
+                "cuMemAlloc_v2",
+                (runtime.alloc)(&mut gpu.source, BYTES),
+            )?;
+            status(
+                index,
+                "cuMemAlloc_v2",
+                (runtime.alloc)(&mut gpu.dest, BYTES),
+            )?;
             for (word, value) in input.iter_mut().enumerate() {
                 *value = pattern(index, word);
             }
-            status((runtime.upload)(gpu.source, input.as_ptr().cast(), BYTES))?;
+            status(
+                index,
+                "cuMemcpyHtoD_v2",
+                (runtime.upload)(gpu.source, input.as_ptr().cast(), BYTES),
+            )?;
         }
     }
 
@@ -121,18 +143,26 @@ fn exercise(
         let next = (index + 1) % count;
         let mut can = 0;
         unsafe {
-            status((peer.can_access)(
-                &mut can,
-                gpus[index].device,
-                gpus[next].device,
-            ))?;
+            status(
+                index,
+                "cuDeviceCanAccessPeer",
+                (peer.can_access)(&mut can, gpus[index].device, gpus[next].device),
+            )?;
             if can == 0 {
                 *unsupported = Some((index, next));
                 eprintln!("Peer access is unsupported from GPU {index} to GPU {next}");
                 return Err(PEER_ACCESS_UNSUPPORTED);
             }
-            status((runtime.context_current)(gpus[index].kernel.context))?;
-            status((peer.enable)(gpus[next].kernel.context, 0))?;
+            status(
+                index,
+                "cuCtxSetCurrent",
+                (runtime.context_current)(gpus[index].kernel.context),
+            )?;
+            status(
+                index,
+                "cuCtxEnablePeerAccess",
+                (peer.enable)(gpus[next].kernel.context, 0),
+            )?;
         }
         gpus[index].peer_enabled = true;
     }
@@ -146,34 +176,52 @@ fn exercise(
             let mut dest = gpu.dest;
             let mut mask_arg = mask;
             let mut words = WORDS as u32;
-            unsafe { status((runtime.context_current)(gpu.kernel.context))? };
-            status(runtime.launch_1d(
-                gpu.kernel.function,
-                words,
-                ptr::null_mut(),
-                &mut [
-                    argument(&mut source),
-                    argument(&mut dest),
-                    argument(&mut mask_arg),
-                    argument(&mut words),
-                ],
-            ))?;
-        }
-        for gpu in gpus.iter() {
             unsafe {
-                status((runtime.context_current)(gpu.kernel.context))?;
-                status((runtime.context_sync)())?;
+                status(
+                    index,
+                    "cuCtxSetCurrent",
+                    (runtime.context_current)(gpu.kernel.context),
+                )?
+            };
+            status(
+                index,
+                "cuLaunchKernel",
+                runtime.launch_1d(
+                    gpu.kernel.function,
+                    words,
+                    ptr::null_mut(),
+                    &mut [
+                        argument(&mut source),
+                        argument(&mut dest),
+                        argument(&mut mask_arg),
+                        argument(&mut words),
+                    ],
+                ),
+            )?;
+        }
+        for (index, gpu) in gpus.iter().enumerate() {
+            unsafe {
+                status(
+                    index,
+                    "cuCtxSetCurrent",
+                    (runtime.context_current)(gpu.kernel.context),
+                )?;
+                status(index, "cuCtxSynchronize", (runtime.context_sync)())?;
             }
         }
         for (index, gpu) in gpus.iter_mut().enumerate() {
             let next = (index + 1) % count;
             unsafe {
-                status((runtime.context_current)(gpu.kernel.context))?;
-                status((runtime.download)(
-                    output.as_mut_ptr().cast(),
-                    gpu.dest,
-                    BYTES,
-                ))?;
+                status(
+                    index,
+                    "cuCtxSetCurrent",
+                    (runtime.context_current)(gpu.kernel.context),
+                )?;
+                status(
+                    index,
+                    "cuMemcpyDtoH_v2",
+                    (runtime.download)(output.as_mut_ptr().cast(), gpu.dest, BYTES),
+                )?;
             }
             for (word, &actual) in output.iter().enumerate() {
                 if actual != pattern(next, word) ^ mask {
@@ -236,7 +284,8 @@ fn host_words() -> Result<Vec<u32>, std::collections::TryReserveError> {
 fn run(runtime: &Runtime, peer: &Peer) -> ExitCode {
     let mut count = 0;
     let code = unsafe {
-        status((runtime.init)(0)).and_then(|()| status((runtime.device_count)(&mut count)))
+        status(-1, "cuInit", (runtime.init)(0))
+            .and_then(|()| status(-1, "cuDeviceGetCount", (runtime.device_count)(&mut count)))
     };
     if code.is_err() || !(2..=MAX_GPUS).contains(&count) {
         let code = code.err().unwrap_or(0);
@@ -250,9 +299,16 @@ fn run(runtime: &Runtime, peer: &Peer) -> ExitCode {
     };
     let mut gpus: Vec<_> = (0..count).map(|_| Gpu::default()).collect();
     let mut unsupported = None;
-    let code = exercise(runtime, peer, &mut gpus, &mut input, &mut output, &mut unsupported)
-        .err()
-        .unwrap_or(0);
+    let code = exercise(
+        runtime,
+        peer,
+        &mut gpus,
+        &mut input,
+        &mut output,
+        &mut unsupported,
+    )
+    .err()
+    .unwrap_or(0);
     cleanup(runtime, peer, &gpus);
 
     let mismatches: u32 = gpus.iter().map(|gpu| gpu.mismatches).sum();

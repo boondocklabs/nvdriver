@@ -86,17 +86,17 @@ def main():
             with open(os.path.join(d, name), "w") as f:
                 f.write(src)
         cc = cc_cmd()
-        subprocess.run([*cc, "-shared", "-fPIC", "-o", os.path.join(d, "libEGL.so.1"), os.path.join(d, "egl.c")], check=True)
+        subprocess.run([*cc, "-shared", "-fPIC", "-o", os.path.join(d, "libEGL.so.1"), os.path.join(d, "egl.c")], check=True, timeout=60)
         subprocess.run([*cc, "-shared", "-fPIC", "-o", os.path.join(d, "libGLESv2.so.2"), os.path.join(d, "gles.c"),
-                        os.path.join(d, "libEGL.so.1"), "-Xlinker", "-rpath", "-Xlinker", d], check=True)
-        subprocess.run([*cc, "-shared", "-fPIC", "-o", os.path.join(d, "libgbm.so.1"), os.path.join(d, "gbm.c")], check=True)
+                        os.path.join(d, "libEGL.so.1"), "-Xlinker", "-rpath", "-Xlinker", d], check=True, timeout=60)
+        subprocess.run([*cc, "-shared", "-fPIC", "-o", os.path.join(d, "libgbm.so.1"), os.path.join(d, "gbm.c")], check=True, timeout=60)
         exe = os.path.join(d, "probe")
         subprocess.run([os.environ.get("RUSTC", "rustc"), "--edition=2024", "-Dwarnings", "-o", exe,
-                        os.path.join(ROOT, "tools/ioctl_capture/desktop_gl_vk_probe.rs")], check=True)
+                        os.path.join(ROOT, "tools/ioctl_capture/desktop_gl_vk_probe.rs")], check=True, timeout=60)
 
         def run(devices, bad, *args):
             env = {"PATH": os.environ["PATH"], "LD_LIBRARY_PATH": d, "DYLD_LIBRARY_PATH": d, "STUB_DEVICES": devices, "STUB_BAD": bad}
-            cp = subprocess.run([exe, "--egl-device", *args], capture_output=True, text=True, timeout=10, env=env, cwd=d)
+            cp = subprocess.run([exe, "--egl-device", *args], capture_output=True, text=True, check=False, timeout=10, env=env, cwd=d)
             line = [x for x in cp.stdout.splitlines() if x.startswith("gles_result=")]
             return cp.returncode, (line[0] if line else "")
 
@@ -105,7 +105,7 @@ def main():
 
         def gbm(**extra):
             env = {"PATH": os.environ["PATH"], "LD_LIBRARY_PATH": d, "DYLD_LIBRARY_PATH": d, "STUB_DEVICES": "NVIDIA A", "STUB_BAD": "", **extra}
-            cp = subprocess.run([exe, node, "--expect-renderer", "NVIDIA"], capture_output=True, text=True, timeout=10, env=env, cwd=d)
+            cp = subprocess.run([exe, node, "--expect-renderer", "NVIDIA"], capture_output=True, text=True, check=False, timeout=10, env=env, cwd=d)
             return cp.returncode, [x for x in cp.stdout.splitlines() if x.startswith("gles_result=")]
 
         must(gbm() == (0, ["gles_result=PASS renderer=NVIDIA A"]), f"gbm healthy: {gbm()}")

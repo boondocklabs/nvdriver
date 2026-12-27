@@ -14,7 +14,7 @@ use cuda_stress_probe::{hash_bytes, HASH_OFFSET};
 use cuda_uvm_probe::{entry_points, Context, Device, DevicePtr, Library, Status};
 use cuda_video_abi::{
     structure_version, DecodeCreate, Decoder, EncodeFunctions, Encoder, Guid, OpenEncoder, Rect,
-    VideoLock, H264, H264_GUID, HEVC, HEVC_GUID, NV12,
+    VideoLibrary, VideoLock, H264, H264_GUID, HEVC, HEVC_GUID, NV12,
 };
 use std::{
     env,
@@ -255,7 +255,7 @@ fn encode_frames(
 
 fn encode_probe(context: Context, codec: Guid) -> Encoded {
     let mut result = Encoded::default();
-    let lib = Library::open_path(c"libnvidia-encode.so.1", false);
+    let lib = VideoLibrary::open_path(c"libnvidia-encode.so.1", false);
     if result.bytes.try_reserve_exact(256 * 1024).is_err() {
         return result;
     }
@@ -380,6 +380,9 @@ struct Decoded {
     parser_rc: Status,
     parse_rc: Status,
     eos_rc: Status,
+    parser_destroy_rc: Status,
+    decoder_destroy_rc: Status,
+    lock_destroy_rc: Status,
     error: Status,
     sequences: u32,
     decoded: u32,
@@ -397,6 +400,9 @@ impl Default for Decoded {
             parser_rc: -1,
             parse_rc: -1,
             eos_rc: -1,
+            parser_destroy_rc: -1,
+            decoder_destroy_rc: -1,
+            lock_destroy_rc: -1,
             error: 0,
             sequences: 0,
             decoded: 0,
@@ -413,6 +419,11 @@ impl Default for Decoded {
 impl Decoded {
     fn passed(&self) -> bool {
         [self.parser_rc, self.parse_rc, self.eos_rc, self.error] == [0; 4]
+            && [
+                self.parser_destroy_rc,
+                self.decoder_destroy_rc,
+                self.lock_destroy_rc,
+            ] == [0; 3]
             && self.decoded == FRAMES
             && self.displayed == FRAMES
     }
@@ -538,9 +549,13 @@ unsafe extern "C" fn display(user: *mut c_void, frame: *mut DisplayInfo) -> i32 
         return 0;
     }
     let pixels = state.read_frame(address, pitch as usize);
-    unsafe { (state.api.unmap)(state.decoder, address) };
+    let unmap_rc = unsafe { (state.api.unmap)(state.decoder, address) };
 
     let host = match pixels {
+        Ok(_) if unmap_rc != 0 => {
+            state.result.error = unmap_rc;
+            return 0;
+        }
         Ok(host) => host,
         Err(rc) => {
             state.result.error = rc;
@@ -561,7 +576,7 @@ unsafe extern "C" fn display(user: *mut c_void, frame: *mut DisplayInfo) -> i32 
 }
 
 fn decode_probe(context: Context, download: Download, codec: i32, bytes: &[u8]) -> Decoded {
-    let lib = Library::open_path(c"libnvcuvid.so.1", false);
+    let lib = VideoLibrary::open_path(c"libnvcuvid.so.1", false);
     if bytes.is_empty() {
         return Decoded::default();
     }
@@ -606,31 +621,38 @@ fn decode_probe(context: Context, download: Download, codec: i32, bytes: &[u8]) 
                 ..Default::default()
             };
             state.result.eos_rc = (api.parse)(parser, &mut eos);
-            (api.drop_parser)(parser);
+            state.result.parser_destroy_rc = (api.drop_parser)(parser);
         }
         if !state.decoder.is_null() {
-            (api.drop_decoder)(state.decoder);
+            state.result.decoder_destroy_rc = (api.drop_decoder)(state.decoder);
         }
-        (api.drop_lock)(state.lock);
+        state.result.lock_destroy_rc = (api.drop_lock)(state.lock);
     }
     state.result
 }
 
-fn report(codec: &str, device: &str, enc: &Encoded, dec: &Decoded) -> ExitCode {
-    let passed = enc.passed() && dec.passed();
+fn report(
+    codec: &str,
+    device: &str,
+    enc: &Encoded,
+    dec: &Decoded,
+    context_destroy_rc: Status,
+) -> ExitCode {
+    let passed = context_destroy_rc == 0 && enc.passed() && dec.passed();
     let [a, b, c, d, e, f, g, h] = dec.first_y;
     println!(
         concat!(
-            r#"{{"passed":{},"codec":"{}","device":"{}","#,
+            r#"{{"passed":{},"codec":"{}","device":"{}","context_destroy_rc":{},"#,
             r#""nvenc":{{"open_rc":{},"preset_rc":{},"init_rc":{},"inbuf_rc":{},"bsbuf_rc":{},"#,
             r#""err_rc":{},"frames":{},"bitstream_bytes":{},"bitstream_hash":"{:016x}"}},"#,
-            r#""nvdec":{{"parser_rc":{},"parse_rc":{},"eos_rc":{},"last_err":{},"#,
+            r#""nvdec":{{"parser_rc":{},"parse_rc":{},"eos_rc":{},"last_err":{},"parser_destroy_rc":{},"decoder_destroy_rc":{},"lock_destroy_rc":{},"#,
             r#""seq_count":{},"dec_count":{},"disp_count":{},"w":{},"h":{},"#,
             r#""yuv_bytes":{},"yuv_hash":"{:016x}","first_y":[{},{},{},{},{},{},{},{}]}}}}"#,
         ),
         passed,
         codec,
         device,
+        context_destroy_rc,
         enc.open_rc,
         enc.preset_rc,
         enc.init_rc,
@@ -644,6 +666,9 @@ fn report(codec: &str, device: &str, enc: &Encoded, dec: &Decoded) -> ExitCode {
         dec.parse_rc,
         dec.eos_rc,
         dec.error,
+        dec.parser_destroy_rc,
+        dec.decoder_destroy_rc,
+        dec.lock_destroy_rc,
         dec.sequences,
         dec.decoded,
         dec.displayed,
@@ -674,7 +699,7 @@ fn main() -> ExitCode {
             return 2.into();
         }
     };
-    let Ok(lib) = Library::open_path(c"libcuda.so.1", true) else {
+    let Ok(lib) = VideoLibrary::open_path(c"libcuda.so.1", true) else {
         println!(r#"{{"passed":false,"error":"dlopen_libcuda"}}"#);
         return 1.into();
     };
@@ -691,7 +716,10 @@ fn main() -> ExitCode {
     }
     if rc == 0 {
         unsafe {
-            (cuda.name)(name.as_mut_ptr(), name.len() as i32, device);
+            if (cuda.name)(name.as_mut_ptr(), name.len() as i32, device) != 0 {
+                name[0] = 0;
+            }
+            name[name.len() - 1] = 0;
             rc = (cuda.create)(&mut context, 0, device);
         }
     }
@@ -702,7 +730,7 @@ fn main() -> ExitCode {
 
     let encoded = encode_probe(context, guid);
     let decoded = decode_probe(context, cuda.download, codec, &encoded.bytes);
-    unsafe { (cuda.destroy)(context) };
+    let context_destroy_rc = unsafe { (cuda.destroy)(context) };
     let name: Vec<_> = name
         .into_iter()
         .take_while(|&byte| byte != 0)
@@ -713,5 +741,6 @@ fn main() -> ExitCode {
         &String::from_utf8_lossy(&name),
         &encoded,
         &decoded,
+        context_destroy_rc,
     )
 }

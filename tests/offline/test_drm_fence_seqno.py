@@ -50,8 +50,19 @@ struct Fence {
     semsurf:*mut i32, waiter:*mut c_void, done:bool, timeout_armed:bool,
     timeout_work:(), refs:u32,
 }
+static mut LOCKED: bool = false;
+static mut DURING_READ: *mut Fence = ptr::null_mut();
+static mut HELD: u64 = 41;
 struct IrqGuard;
-impl IrqGuard { fn lock(_: *mut ()) -> Self { Self } }
+impl IrqGuard {
+    fn lock(_: *mut ()) -> Self {
+        unsafe { assert!(!LOCKED); LOCKED = true; }
+        Self
+    }
+}
+impl Drop for IrqGuard {
+    fn drop(&mut self) { unsafe { LOCKED = false; } }
+}
 struct Ops {
     semsurf_cancel_waiter:fn(*mut i32, *mut c_void)->bool,
     semsurf_read:fn(*mut i32, u64, &mut u64)->i32,
@@ -62,8 +73,14 @@ fn ops()->Ops {
         semsurf_read: |status,index,held| {
             assert_eq!(index, 37);
             println!("read");
-            *held = 41;
-            unsafe { *status }
+            unsafe {
+                assert!(!LOCKED);
+                if !DURING_READ.is_null() {
+                    waiter_fired(DURING_READ.cast(), ENODEV);
+                }
+                *held = HELD;
+                *status
+            }
         }
     }
 }
@@ -89,15 +106,24 @@ fn fence_put(fence:*mut Fence) { unsafe { (*fence).refs -= 1; } }
             program += "\nunsafe " + function(src, name)
         program += r"""
 fn main() {
-    for (reason,mut status) in [
-        (Force::Canceled,0), (Force::Expired,0), (Force::Expired,-16), (Force::Removed,0),
+    let target = 1u64 << 44;
+    for (reason,mut status,held,fire) in [
+        (Force::Canceled,0,41,false), (Force::Expired,0,41,false),
+        (Force::Expired,-16,target,false), (Force::Removed,0,target,false),
+        (Force::Expired,0,target,false), (Force::Expired,0,target + 1,false),
+        (Force::Expired,0,target - 1,false), (Force::Expired,0,target,true),
     ] {
         let mut f = Fence {
             base:Base { context:79, seqno:17 }, lock:(), sem_index:37, wait_value:1u64 << 44,
             timeout_ms:123, semsurf:&mut status, waiter:ptr::dangling_mut(),
             done:false, timeout_armed:true, timeout_work:(), refs:2,
         };
-        unsafe { force_complete(&mut f, reason) };
+        unsafe {
+            HELD = held;
+            if fire { DURING_READ = &raw mut f; }
+            force_complete(&raw mut f, reason);
+            DURING_READ = ptr::null_mut();
+        }
         assert!(f.done && f.waiter.is_null());
         assert_eq!(f.refs, 0);
         // A worker losing the race drops only its reference, without a second signal or read.
@@ -112,8 +138,12 @@ fn main() {
 """
         lines = run_rust_case(program, "drm_fence_seqno (forced and expired)").splitlines()
         self.assertEqual(lines[:3], ["signal -110", "FenceSignal 17 -125", "FenceSignal 17 -114"])
-        self.assertEqual(lines[15:], ["signal -19", "FenceSignal 17 -19", "FenceSignal 17 -114"])
-        for start, expected, held in [(3, "41 -110", "41"), (9, "0 -16", "unknown")]:
-            self.assertEqual(lines[start:start + 3], ["signal -110", "read", "FenceTimeout " + expected])
+        self.assertEqual(lines[15:18], ["signal -19", "FenceSignal 17 -19", "FenceSignal 17 -114"])
+        for start, expected, held in [(3, "41 -110", "41"), (9, "0 -16", "unknown"),
+                                      (26, f"{(1 << 44) - 1} -110", str((1 << 44) - 1))]:
+            self.assertEqual(lines[start:start + 3], ["read", "signal -110", "FenceTimeout " + expected])
             self.assertIn("holds " + held + ")", lines[start + 3])
             self.assertEqual(lines[start + 4:start + 6], ["budget -110 123", "FenceSignal 17 -114"])
+        for start in (18, 22):
+            self.assertEqual(lines[start:start + 4], ["read", "signal 0", "FenceSignal 17 0", "FenceSignal 17 -114"])
+        self.assertEqual(lines[32:], ["read", "FenceSignal 17 -19", "signal -19", "FenceSignal 17 -114"])

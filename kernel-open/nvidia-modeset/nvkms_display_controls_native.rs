@@ -4,15 +4,26 @@
 
 use super::{
     check, owner_lock, permissions, queries, require_owner, File, Request, Status,
-    EINVAL, EOPNOTSUPP,
+    EINVAL, ENOMEM, EOPNOTSUPP,
 };
 use crate::modeset_hw_commit_native::HeadControl;
 use core::mem::size_of;
-use kernel::transmute::FromBytes;
+use kernel::{
+    alloc::{flags::GFP_KERNEL, KVVec},
+    transmute::FromBytes,
+    uaccess::{UserPtr, UserSlice},
+};
 
 type Validator = unsafe extern "C" fn(u64, u32, u32, u32, u32) -> i32;
 
 unsafe extern "Rust" {
+    fn nv_rs_nvkms_validate_flip_580(
+        address: u64,
+        size: u32,
+        device: u32,
+        heads: u64,
+        count: u32,
+    ) -> Status;
     fn nv_rs_nvkms_validate_idle_base_channel(address: u64, size: u32, handle: u32) -> Status;
 }
 
@@ -58,13 +69,6 @@ unsafe extern "C" {
         handle: u32,
         display: u32,
         head: u32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_flip_580(
-        address: u64,
-        size: u32,
-        device: u32,
-        heads: u64,
-        count: u32,
     ) -> i32;
     fn nv_rs_nvkms_surface_exists(file: u64, device: u32, surface: u32) -> u8;
 }
@@ -225,7 +229,7 @@ struct FlipRequest {
     _pad: u32,
     heads: u64,
     count: u32,
-    _commit: u8,
+    commit: u8,
     _tail: [u8; 3],
 }
 
@@ -233,10 +237,29 @@ struct FlipRequest {
 unsafe impl FromBytes for FlipRequest {}
 const _: () = assert!(size_of::<FlipRequest>() == 24);
 
+// R580 NvKmsFlipRequestOneHead has the same size on both user ABIs.
+const FLIP_HEAD_BYTES: usize = 0x1188;
+
+fn validate_flip_heads(snapshot: &[u8], heads: u32) -> Status {
+    let mut used = 0u32;
+    for record in snapshot.chunks_exact(FLIP_HEAD_BYTES) {
+        let [0, 0, 0, 0, a, b, c, d, ..] = *record else {
+            return Err(EINVAL); // only subdevice zero is exposed
+        };
+        let head = u32::from_ne_bytes([a, b, c, d]);
+        if head >= heads || head >= 4 || used & (1 << head) != 0 {
+            return Err(EINVAL);
+        }
+        used |= 1 << head;
+    }
+    Ok(())
+}
+
 fn flip(file: &File, request: &Request) -> Status {
     request.exact(3112)?;
     let data = request.read::<FlipRequest>()?;
-    check(unsafe {
+    // SAFETY: The validator inspects the scalar header and never dereferences user pointers.
+    unsafe {
         nv_rs_nvkms_validate_flip_580(
             request.address,
             request.size,
@@ -244,10 +267,29 @@ fn flip(file: &File, request: &Request) -> Status {
             data.heads,
             data.count,
         )
-    })?;
+    }?;
     permissions::require_flip(file, data.device)?;
-    // The per-head surface array is still unsupported.
-    Err(EOPNOTSUPP)
+    // FlipPrepUser caps the count at 32. Snapshot the full array before
+    // acquiring the display reference, so user faults cannot delay removal.
+    let bytes = data.count as usize * FLIP_HEAD_BYTES;
+    let mut snapshot = KVVec::with_capacity(bytes, GFP_KERNEL).map_err(|_| ENOMEM)?;
+    snapshot.resize(bytes, 0u8, GFP_KERNEL).map_err(|_| ENOMEM)?;
+    UserSlice::new(UserPtr::from_addr(data.heads as usize), bytes)
+        .reader()
+        .read_slice(&mut snapshot[..])
+        .map_err(|err| err.to_errno())?;
+    let missing = -(kernel::bindings::ENODEV as i32);
+    file.with_state(|state| {
+        let device = state.device(data.device).ok_or(missing)?;
+        // SAFETY: The file mutex pins the standalone display for this call.
+        let display = unsafe { device.display.as_ref() }.ok_or(missing)?;
+        validate_flip_heads(&snapshot, device.heads)?;
+        // Only DRM atomic commits program the per-head surfaces.
+        if !display.flip_ready() || data.commit != 0 {
+            return Err(missing);
+        }
+        Ok(())
+    })
 }
 
 fn dynamic_interest(file: &File, request: &Request) -> Status {

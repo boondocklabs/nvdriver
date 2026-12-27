@@ -22,9 +22,24 @@ fn main() {
             _ => (2, 2),
         };
         let second = Fault { mask:2, detail, warp_esr, ..first };
-        assert!(!first.merge(Fault { generation:1, ..second }));
-        assert!(first.merge(second));
+        assert!(!first.merge(Fault { generation:1, ..second }, true));
+        assert!(first.merge(second, true));
         assert_eq!((first.mask, first.detail, first.warp_esr), expected);
     }
+    let mut mmu = Fault { xid: 31, restarts: 5, ..Fault::EMPTY };
+    assert!(!mmu.merge(Fault { restarts: 6, ..mmu }, true));
+    assert_eq!(mmu.restarts, 5);
+    let nack = Fault { xid: 13, detail: 42, warp_esr: 0x20, ..Fault::EMPTY };
+    let real = Fault { detail: 21, warp_esr: 0xe, restarts: 4, ..nack };
+    let mut gv100 = nack;
+    assert!(gv100.merge(real, true));
+    assert!(gv100.merge(nack, true));
+    assert_eq!((gv100.warp_esr, gv100.detail, gv100.restarts), (0xe, 21, 4));
+    let mut pascal = nack;
+    assert!(pascal.merge(real, false));
+    assert_eq!((pascal.warp_esr, pascal.detail), (0x20, 42));
+    let mut no_esr = Fault { warp_esr: 0, ..real };
+    assert!(no_esr.merge(nack, true));
+    assert_eq!(no_esr.warp_esr, 0);
 }
 """, "rmapi_rc_merge")

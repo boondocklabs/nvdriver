@@ -111,9 +111,10 @@ def check_encoder(work, label, extra_flags=()):
         [rustc, "--edition=2024", R / "tools/mmu_oracle_harness.rs", *extra_flags, "-o", exe],
         cwd=R,
         check=True,
+        timeout=60,
     )
     print(f"Checking {label} encoder against pinned C vectors", flush=True)
-    subprocess.run([exe, "check"], check=True)
+    subprocess.run([exe, "check"], check=True, timeout=30)
 
 
 def c_reference_flags(work):
@@ -122,7 +123,7 @@ def c_reference_flags(work):
         source = work / f"{arch}.c"
         source.write_text(encoder_source(arch))
         obj = source.with_suffix(".o")
-        subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-O2", "-c", source, "-o", obj], check=True)
+        subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-O2", "-c", source, "-o", obj], check=True, timeout=30)
         flags.extend(["-C", f"link-arg={obj}"])
     return flags
 

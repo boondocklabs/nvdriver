@@ -3,8 +3,8 @@
 //! Fault-injection checks for the production IRQ adapter.
 
 use super::*;
-use host::{configure, handler, inspect, reset, Pci, Route};
 use core::sync::atomic::{AtomicUsize, Ordering};
+use host::{configure, handler, inspect, reset, Pci, Route};
 
 const IO: i32 = -5;
 const BUSY: i32 = -16;
@@ -27,6 +27,13 @@ extern "C" fn retire_after_handlers(owner: *mut c_void) {
 #[derive(Default)]
 struct Callbacks {
     mask_error: i32,
+    fail_masks: u32,
+    remove_on_mask: u32,
+    remove_on_unmask: bool,
+    pci: *const Pci,
+    temporary: u32,
+    owner: *mut Owner,
+    latch_on_unmask: bool,
     unmask_error: i32,
     top_result: u32,
     masks: u32,
@@ -38,6 +45,13 @@ struct Callbacks {
 unsafe extern "C" fn mask(raw: *mut c_void) -> i32 {
     let callbacks = unsafe { &mut *raw.cast::<Callbacks>() };
     callbacks.masks += 1;
+    if callbacks.remove_on_mask == callbacks.masks {
+        // SAFETY: the fixture owns this PCI allocation through teardown.
+        unsafe { (*callbacks.pci).removed.set(true) };
+    }
+    if callbacks.fail_masks & (1 << callbacks.masks) != 0 {
+        return IO;
+    }
     callbacks.mask_error
 }
 
@@ -45,6 +59,14 @@ unsafe extern "C" fn unmask(raw: *mut c_void) -> i32 {
     let callbacks = unsafe { &mut *raw.cast::<Callbacks>() };
     callbacks.unmasks += 1;
     assert!(inspect(|state| state.requested()) > 0);
+    if callbacks.remove_on_unmask {
+        // SAFETY: the fixture owns this PCI allocation through teardown.
+        unsafe { (*callbacks.pci).removed.set(true) };
+    }
+    if callbacks.latch_on_unmask {
+        // SAFETY: this synchronous callback runs under the owner's mutex.
+        unsafe { (*callbacks.owner).all_bank_fail_closed.set(true) };
+    }
     callbacks.unmask_error
 }
 
@@ -82,6 +104,57 @@ impl Fixture {
             }),
             owner: ptr::null_mut(),
         }
+    }
+
+    fn live(&mut self, mode: u32) {
+        if mode == INTX {
+            configure(|s| {
+                s.choose_mode = INTX;
+                s.vector_result = 1;
+            });
+        }
+        assert_eq!(self.prepare(mode, 4), 0);
+        self.callbacks.pci = &raw const *self.pci;
+        self.callbacks.owner = self.owner.cast();
+        self.callbacks.masks = 0;
+    }
+
+    fn armed(&mut self, mode: u32) {
+        self.live(mode);
+        assert_eq!(self.arm(), 0);
+        self.callbacks.unmasks = 0;
+    }
+
+    fn quiesce(&self) -> i32 {
+        // SAFETY: the fixture owns the live IRQ.
+        unsafe { nv_rs_irq_quiesce(self.owner) }
+    }
+
+    fn fail_closed(&self) {
+        // SAFETY: the fixture owns the live IRQ.
+        unsafe {
+            assert_eq!(nv_rs_irq_fail_closed(self.owner), IO);
+            assert!(irq_is_all_bank_fail_closed(self.owner));
+        }
+    }
+
+    fn clear_latch(&self) {
+        // SAFETY: model a completed all-bank verification.
+        unsafe { irq_clear_all_bank_fail_closed(self.owner) };
+    }
+
+    fn assert_state(&self, armed: bool, mask_required: bool) {
+        // SAFETY: the fixture has no concurrent callbacks.
+        let irq = unsafe { &*self.owner.cast::<Owner>() };
+        assert_eq!(irq.hot.armed.load(Ordering::Acquire), armed);
+        assert_eq!(irq.mask_required.get(), mask_required);
+        assert_eq!(irq.lines_enabled.get(), armed && irq.mode != INTX);
+    }
+
+    fn lost(&mut self) {
+        // SAFETY: hardware is modeled as gone and teardown is exclusive.
+        assert_eq!(unsafe { nv_rs_irq_close_lost(self.owner) }, 0);
+        self.owner = ptr::null_mut();
     }
 
     fn prepare(&mut self, modes: u32, max: u32) -> i32 {
@@ -259,12 +332,13 @@ case!(failed_unmask_can_retry_after_mask_and_vector_disable, f, {
     assert_eq!(f.close(), 0);
 });
 
-case!(failed_unmask_and_mask_leave_live_handlers, f, {
+case!(failed_unmask_and_mask_disarm_but_keep_handlers, f, {
     assert_eq!(f.prepare(7, 4), 0);
     f.callbacks.unmask_error = IO;
     f.callbacks.mask_error = BUSY;
     assert_eq!(f.arm(), BUSY);
-    assert_eq!(inspect(|s| (s.disables, s.requested())), (0, 2));
+    assert_eq!(inspect(|s| (s.disables, s.requested(), s.syncs)), (2, 2, 2));
+    f.assert_state(false, true);
     f.callbacks.mask_error = 0;
     f.callbacks.unmask_error = 0;
     assert_eq!(f.close(), 0);
@@ -389,7 +463,10 @@ case!(unbound_registration_failure_joins_installed_handlers, f, {
 case!(close_notification_runs_after_handlers_drain, f, {
     assert_eq!(f.register(), 0);
     let before = RETIRED.load(Ordering::Relaxed);
-    assert_eq!(unsafe { nv_rs_irq_close_notify(f.owner, Some(retire_after_handlers)) }, 0);
+    assert_eq!(
+        unsafe { nv_rs_irq_close_notify(f.owner, Some(retire_after_handlers)) },
+        0
+    );
     f.owner = ptr::null_mut();
     assert_eq!(RETIRED.load(Ordering::Relaxed), before + 1);
 });
@@ -464,5 +541,285 @@ case!(
         configure(|s| s.module_available = false);
         assert_eq!(f.close(), 0);
         assert_eq!(inspect(|s| (s.disables, s.intx_disabled)), (0, 1));
+    }
+);
+
+case!(lost_owner_skips_mask_but_joins_handlers, f, {
+    f.armed(MSIX);
+    f.callbacks.mask_error = IO;
+    f.lost();
+    assert_eq!(f.callbacks.masks, 0);
+    assert_eq!(inspect(|s| s.disables), 2);
+});
+
+case!(post_sync_failure_restores_armed_lines, f, {
+    f.armed(MSIX);
+    f.callbacks.fail_masks = 1 << 2;
+    assert_eq!(f.quiesce(), IO);
+    f.assert_state(true, false);
+    assert_eq!(f.top(), WAKE_THREAD);
+    assert_eq!((f.callbacks.masks, f.callbacks.unmasks), (2, 1));
+    assert_eq!(f.close(), 0);
+});
+
+case!(removed_during_first_mask_does_not_rearm, f, {
+    f.armed(MSIX);
+    f.callbacks.remove_on_mask = 1;
+    f.callbacks.mask_error = IO;
+    assert_eq!(f.quiesce(), 0);
+    f.assert_state(false, false);
+    assert_eq!((f.callbacks.masks, f.callbacks.unmasks), (1, 0));
+    assert_eq!(f.close(), 0);
+});
+
+case!(removed_during_post_sync_mask_does_not_rearm, f, {
+    f.armed(MSIX);
+    f.callbacks.remove_on_mask = 2;
+    f.callbacks.fail_masks = 1 << 2;
+    assert_eq!(f.quiesce(), 0);
+    f.assert_state(false, false);
+    assert_eq!((f.callbacks.masks, f.callbacks.unmasks), (2, 0));
+    assert_eq!(f.close(), 0);
+});
+
+case!(arm_post_sync_failure_retains_until_close_retry, f, {
+    f.live(MSIX);
+    f.callbacks.unmask_error = IO;
+    f.callbacks.fail_masks = 1 << 2;
+    assert_eq!(f.arm(), IO);
+    f.assert_state(false, true);
+    f.callbacks.mask_error = BUSY;
+    assert_eq!(f.close(), BUSY);
+    assert_eq!(inspect(|s| s.requested()), 2);
+    f.callbacks.mask_error = 0;
+    assert_eq!(f.close(), 0);
+});
+
+case!(removed_during_rollback_unmask_joins_handlers, f, {
+    f.armed(MSIX);
+    f.callbacks.fail_masks = 1 << 2;
+    f.callbacks.unmask_error = IO;
+    f.callbacks.remove_on_unmask = true;
+    assert_eq!(f.quiesce(), 0);
+    f.assert_state(false, false);
+    assert_eq!(inspect(|s| (s.syncs, s.disables)), (4, 4));
+    assert_eq!(f.close(), 0);
+});
+
+case!(removed_during_final_mask_ends_rollback, f, {
+    f.armed(MSIX);
+    f.callbacks.fail_masks = (1 << 2) | (1 << 4);
+    f.callbacks.unmask_error = IO;
+    f.callbacks.remove_on_mask = 4;
+    assert_eq!(f.quiesce(), 0);
+    f.assert_state(false, false);
+    assert_eq!((f.callbacks.masks, f.callbacks.unmasks), (4, 1));
+    assert_eq!(f.close(), 0);
+});
+
+case!(final_restore_failure_latches_mask, f, {
+    f.armed(MSIX);
+    f.callbacks.fail_masks = (1 << 2) | (1 << 4);
+    f.callbacks.unmask_error = IO;
+    assert_eq!(f.quiesce(), IO);
+    f.assert_state(false, true);
+    assert_eq!((f.callbacks.masks, f.callbacks.unmasks), (4, 2));
+    assert_eq!(f.close(), 0);
+});
+
+case!(rollback_mask_failure_disarms, f, {
+    f.armed(MSIX);
+    f.callbacks.fail_masks = (1 << 2) | (1 << 3);
+    f.callbacks.unmask_error = IO;
+    assert_eq!(f.quiesce(), IO);
+    f.assert_state(false, true);
+    assert_eq!((f.callbacks.masks, f.callbacks.unmasks), (3, 1));
+    assert_eq!(f.close(), 0);
+});
+
+case!(stale_mask_disarms_lines, f, {
+    f.armed(MSIX);
+    f.callbacks.mask_error = -116;
+    assert_eq!(f.quiesce(), IO);
+    f.assert_state(false, true);
+    assert_eq!(f.top(), NO_IRQ);
+    f.callbacks.mask_error = 0;
+    assert_eq!(f.close(), 0);
+});
+
+case!(stale_intx_inhibits_once_and_recovers, f, {
+    f.armed(INTX);
+    f.callbacks.mask_error = -116;
+    assert_eq!(f.quiesce(), IO);
+    assert_eq!(f.quiesce(), IO);
+    f.assert_state(false, true);
+    assert_eq!(inspect(|s| (s.intx_disabled, s.disables)), (1, 0));
+    f.callbacks.mask_error = 0;
+    assert_eq!(f.arm(), 0);
+    assert_eq!(inspect(|s| s.intx_enabled), 1);
+    assert_eq!(f.close(), 0);
+});
+
+case!(intx_post_sync_arm_failure_stays_inhibited, f, {
+    f.live(INTX);
+    f.callbacks.unmask_error = IO;
+    f.callbacks.fail_masks = 1 << 2;
+    assert_eq!(f.arm(), IO);
+    f.assert_state(false, true);
+    assert_eq!(inspect(|s| (s.intx_disabled, s.disables)), (1, 0));
+    assert_eq!(f.close(), 0);
+    assert_eq!(inspect(|s| s.intx_enabled), 1);
+});
+
+case!(intx_initial_arm_failure_stays_inhibited, f, {
+    f.live(INTX);
+    f.callbacks.unmask_error = IO;
+    f.callbacks.mask_error = BUSY;
+    assert_eq!(f.arm(), BUSY);
+    f.assert_state(false, true);
+    assert_eq!(inspect(|s| (s.intx_disabled, s.disables)), (1, 0));
+    f.callbacks.mask_error = 0;
+    assert_eq!(f.close(), 0);
+});
+
+case!(successful_mask_after_failed_restore_completes_drain, f, {
+    f.armed(MSIX);
+    f.callbacks.fail_masks = 1 << 2;
+    f.callbacks.unmask_error = IO;
+    assert_eq!(f.quiesce(), 0);
+    assert_eq!(f.callbacks.masks, 4);
+    f.assert_state(false, false);
+    assert_eq!(f.close(), 0);
+});
+
+case!(stall_only_mask_cannot_clear_all_bank_failure, f, {
+    f.live(INTX);
+    f.callbacks.unmask_error = IO;
+    assert_eq!(f.arm(), IO);
+    f.fail_closed();
+    assert_eq!(f.quiesce(), IO);
+    assert_eq!(f.close(), IO);
+    assert_eq!(f.arm(), IO);
+    assert_eq!(inspect(|s| (s.intx_disabled, s.intx_enabled)), (1, 0));
+    f.clear_latch();
+    assert_eq!(f.close(), 0);
+    assert_eq!(inspect(|s| s.intx_enabled), 1);
+});
+
+case!(lost_intx_owner_stays_inhibited, f, {
+    f.live(INTX);
+    f.fail_closed();
+    f.lost();
+    assert_eq!(inspect(|s| (s.intx_disabled, s.intx_enabled)), (1, 0));
+});
+
+case!(unbound_cold_owner_requires_all_bank_verification, f, {
+    assert_eq!(f.register(), 0);
+    f.fail_closed();
+    assert_eq!(f.quiesce(), IO);
+    assert_eq!(f.close(), IO);
+    assert_eq!(f.bind(), 0);
+    assert_eq!(f.close(), IO);
+    f.clear_latch();
+    assert_eq!(f.close(), 0);
+});
+
+case!(
+    failed_first_mask_preserves_live_handlers_and_requires_retry,
+    f,
+    {
+        f.armed(MSIX);
+        f.callbacks.mask_error = IO;
+        assert_eq!(f.quiesce(), IO);
+        f.assert_state(true, true);
+        assert_eq!(f.top(), WAKE_THREAD);
+        f.callbacks.mask_error = 0;
+        assert_eq!(f.close(), 0);
+    }
+);
+
+case!(hot_unplug_does_not_restore_intx, f, {
+    f.armed(INTX);
+    f.fail_closed();
+    f.pci.removed.set(true);
+    assert_eq!(f.quiesce(), 0);
+    f.assert_state(false, false);
+    assert_eq!(f.close(), 0);
+    assert_eq!(inspect(|s| s.intx_enabled), 0);
+});
+
+case!(arm_rollback_keeps_new_all_bank_latch, f, {
+    f.live(INTX);
+    f.fail_closed();
+    f.clear_latch();
+    f.callbacks.latch_on_unmask = true;
+    f.callbacks.unmask_error = IO;
+    assert_eq!(f.arm(), IO);
+    f.assert_state(false, true);
+    assert_eq!(f.close(), IO);
+    assert_eq!(inspect(|s| s.intx_enabled), 0);
+    f.clear_latch();
+    assert_eq!(f.close(), 0);
+});
+
+unsafe extern "C" fn temporary(raw: *mut c_void) -> i32 {
+    // SAFETY: called under the transition and top locks with the fixture's binding.
+    let c = unsafe { &mut *raw.cast::<Callbacks>() };
+    // SAFETY: the fixture retains its owner until the last callback.
+    assert!(unsafe { (*c.owner).hot.top_lock.try_lock() }.is_err());
+    c.temporary += 1;
+    c.unmask_error
+}
+
+case!(
+    temporary_unmask_matches_binding_and_runs_under_top_lock_once,
+    f,
+    {
+        f.live(MSIX);
+        f.callbacks.unmask_error = IO;
+        // SAFETY: both callbacks use this fixture's binding.
+        assert_eq!(
+            unsafe { nv_rs_irq_arm_with(f.owner, unmask, temporary) },
+            IO
+        );
+        assert_eq!((f.callbacks.temporary, f.callbacks.masks), (1, 2));
+        f.callbacks.unmask_error = 0;
+        // SAFETY: a mismatched callback must leave the default binding intact.
+        assert_eq!(unsafe { nv_rs_irq_arm_with(f.owner, mask, temporary) }, 0);
+        assert_eq!((f.callbacks.temporary, f.callbacks.unmasks), (1, 1));
+        assert_eq!(f.close(), 0);
+    }
+);
+
+extern "C" fn verify_closing(owner: *mut c_void) {
+    // SAFETY: retirement runs after synchronization while the owner is still live.
+    unsafe {
+        assert_eq!(nv_rs_irq_arm(owner), NO_DEVICE);
+        assert_eq!(nv_rs_irq_arm_with(owner, unmask, temporary), NO_DEVICE);
+        assert_eq!(nv_rs_irq_quiesce(owner), NO_DEVICE);
+        assert_eq!(
+            nv_rs_irq_bind(owner, (&raw const OPS).cast(), owner),
+            NO_DEVICE
+        );
+        assert_eq!(nv_rs_irq_fail_closed(owner), NO_DEVICE);
+    }
+}
+
+case!(
+    failed_close_can_retry_while_retirement_fences_new_operations,
+    f,
+    {
+        f.armed(MSIX);
+        f.callbacks.mask_error = IO;
+        assert_eq!(f.close(), IO);
+        f.callbacks.mask_error = 0;
+        assert_eq!(f.quiesce(), 0);
+        assert_eq!(f.arm(), 0);
+        // SAFETY: the fixture transfers ownership and keeps its callback data live.
+        assert_eq!(
+            unsafe { nv_rs_irq_close_notify(f.owner, Some(verify_closing)) },
+            0
+        );
+        f.owner = ptr::null_mut();
     }
 );

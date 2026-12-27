@@ -12,6 +12,9 @@ ROOT = Path(__file__).resolve().parents[2]
 PREFETCH_SRC = ROOT / "tools/uvm_prefetch_advise_test.rs"
 FAULT_SRC = ROOT / "tools/uvm_replayable_fault_test.rs"
 
+COMPILE_TIMEOUT = 60
+
+
 class UvmExactDeviceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -25,6 +28,7 @@ class UvmExactDeviceTests(unittest.TestCase):
             subprocess.run(
                 [rustc, "--edition=2024", str(src), "-o", str(out)],
                 check=True,
+                timeout=COMPILE_TIMEOUT,
             )
             cls.bins[name] = out
         stub_src = Path(__file__).with_name("uvm_exact_device_cuda.rs")
@@ -36,6 +40,7 @@ class UvmExactDeviceTests(unittest.TestCase):
                 str(stub_src), "-o", str(cls.libdir / "libcuda.so.1"),
             ],
             check=True,
+            timeout=COMPILE_TIMEOUT,
         )
 
     def _run_tool(self, name: str, *args: str) -> subprocess.CompletedProcess[str]:
@@ -47,6 +52,7 @@ class UvmExactDeviceTests(unittest.TestCase):
             env=env,
             capture_output=True,
             text=True,
+            check=False,
             timeout=5,
         )
 

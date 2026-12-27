@@ -77,6 +77,7 @@ def main(argv=None) -> int:
                 f"-I{source / 'nvidia-uvm'}",
             ],
             check=True,
+            timeout=120,
         )
         subprocess.run(
             [
@@ -85,8 +86,9 @@ def main(argv=None) -> int:
             ],
             env={**os.environ, "NV_RS_GPFIFO_BINDINGS": str(bindings)},
             check=True,
+            timeout=120,
         )
-        vectors = "[\n" + subprocess.check_output([str(exe)], text=True) + "]\n"
+        vectors = "[\n" + subprocess.check_output([str(exe)], text=True, timeout=60) + "]\n"
 
     out = ROOT / "tests/oracles/gpfifo-vectors.rs"
     if args.check:

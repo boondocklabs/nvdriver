@@ -5649,7 +5649,7 @@ class PageableFaultLocks(unittest.TestCase):
         clear = source.split("fn clear(&self, (leaf, publication)", 1)[1].split("\n    }", 1)[0]
         self.assertNotRegex(clear, r"RmapiGuard|UvmGuard|ga10x::get\(")
         self.assertIn("HmmLeaf::Video { window, pa } => self.locked(", clear)
-        self.assertIn("vid_pte_clears(publication.0.key().gpu)", clear)
+        self.assertIn("vid_pte_clears(publication.0.gpu)", clear)
         self.assertIn("tracked_vid_clear(clears, || vid_pt_wr64(window, *pa, 0))", clear)
 
     def test_gpu_end_batches_before_losing_the_window(self):

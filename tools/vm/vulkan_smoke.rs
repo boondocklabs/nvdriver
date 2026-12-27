@@ -165,6 +165,23 @@ fn choose_queue(families: &[VkQueueFamilyProperties]) -> Option<QueueFamily> {
     fallback
 }
 
+fn query_queue(
+    mut query: impl FnMut(&mut u32, *mut VkQueueFamilyProperties),
+) -> Result<QueueFamily, String> {
+    let mut count = 0;
+    query(&mut count, null_mut());
+    if count == 0 {
+        return Err("No compute queue family".into());
+    }
+    let mut families = Vec::new();
+    families.try_reserve_exact(count as usize)
+        .map_err(|_| "Cannot allocate Vulkan queue family properties")?;
+    families.resize(count as usize, VkQueueFamilyProperties::default());
+    query(&mut count, families.as_mut_ptr());
+    families.truncate(count as usize);
+    choose_queue(&families).ok_or_else(|| "No compute queue family".into())
+}
+
 fn version_parts(version: u32) -> (u32, u32, u32) {
     (
         (version >> 22) & 0x7f,
@@ -226,6 +243,57 @@ mod identity_tests {
         assert_eq!((compute.index, compute.graphics), (1, false));
         let draw = choose_queue(&families).unwrap();
         assert_eq!((draw.index, draw.graphics), (2, true));
+    }
+
+    #[test]
+    fn queue_search_covers_the_whole_list_and_skips_empty_families() {
+        for (layout, wanted) in [
+            ("CBBC", Some((1, true))),
+            ("CTTTTTTTTTTTTTTTB", Some((16, true))),
+            ("0CB", Some((2, true))),
+            ("GCC", Some((1, false))),
+            ("TTTTTTTTTTTTTTTTC", Some((16, false))),
+            ("0C", Some((1, false))),
+            ("", None),
+            ("GT", None),
+            ("0", None),
+        ] {
+            let result = query_queue(|count, out| {
+                if out.is_null() {
+                    *count = layout.len() as u32;
+                    return;
+                }
+                assert_eq!(*count as usize, layout.len());
+                for (index, kind) in layout.bytes().enumerate() {
+                    let family = VkQueueFamilyProperties {
+                        queueCount: u32::from(kind != b'0'),
+                        queueFlags: match kind {
+                            b'C' => VK_QUEUE_COMPUTE_BIT,
+                            b'G' => VK_QUEUE_GRAPHICS_BIT,
+                            b'B' | b'0' => VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT,
+                            b'T' => 4,
+                            _ => unreachable!(),
+                        },
+                        ..Default::default()
+                    };
+                    // SAFETY: out has one initialized slot per byte of layout.
+                    unsafe { out.add(index).write(family) };
+                }
+            });
+            assert_eq!(result.ok().map(|q| (q.index, q.graphics)), wanted, "{layout}");
+        }
+    }
+
+    #[test]
+    fn memory_selection_never_uses_entries_after_the_fixed_array() {
+        let mut props = VkPhysicalDeviceMemoryProperties {
+            memoryTypeCount: u32::MAX, memoryHeapCount: u32::MAX, ..Default::default()
+        };
+        assert_eq!(find_mem_type(&props, u32::MAX, 1), u32::MAX);
+        props.memoryTypes[31].propertyFlags = 1;
+        assert_eq!(find_mem_type(&props, u32::MAX, 1), 31);
+        props.memoryTypeCount = 31;
+        assert_eq!(find_mem_type(&props, u32::MAX, 1), u32::MAX);
     }
 
     #[test]
@@ -406,16 +474,10 @@ fn select_device(
             ));
         }
 
-        let mut families = [VkQueueFamilyProperties::default(); 16];
-        let mut count = 0;
-        (vk.get_physical_device_queue_family_properties)(physical, &mut count, null_mut());
-        count = count.min(families.len() as u32);
-        (vk.get_physical_device_queue_family_properties)(
-            physical,
-            &mut count,
-            families.as_mut_ptr(),
-        );
-        let queue = choose_queue(&families[..count as usize]).ok_or("No compute queue family")?;
+        let queue = query_queue(|count, properties| {
+            (vk.get_physical_device_queue_family_properties)(physical, count, properties)
+        })?;
+        println!("VK_QUEUE family={} graphics={}", queue.index, u8::from(queue.graphics));
         Ok((physical, queue, String::from_utf8_lossy(&name).into_owned()))
     }
 }
@@ -637,6 +699,7 @@ fn workload(
     dev: VkDevice,
     pd: VkPhysicalDevice,
     family: QueueFamily,
+    mp: &VkPhysicalDeviceMemoryProperties,
 ) -> Result<(), String> {
     let qf_idx = family.index;
     // Vulkan writes output handles and reads create-info pointers during these calls.
@@ -644,9 +707,6 @@ fn workload(
     unsafe {
         let mut queue: VkQueue = null_mut();
         (vk.get_device_queue)(dev, qf_idx, 0, &mut queue);
-
-        let mut mp = VkPhysicalDeviceMemoryProperties::default();
-        (vk.get_physical_device_memory_properties)(pd, &mut mp);
 
         let buf_bytes = u64::from(N) * size_of::<u32>() as u64;
 
@@ -690,12 +750,12 @@ fn workload(
         (vk.get_buffer_memory_requirements)(dev, host_buf, &mut req_host);
 
         let mt_dev = find_mem_type(
-            &mp,
+            mp,
             req_dev.memoryTypeBits,
             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
         );
         let mt_host = find_mem_type(
-            &mp,
+            mp,
             req_host.memoryTypeBits,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
         );
@@ -1012,7 +1072,7 @@ fn workload(
         if family.graphics {
             vulkan_graphics::run(
                 vk,
-                &mp,
+                mp,
                 vulkan_graphics::Submission {
                     device: dev,
                     physical: pd,
@@ -1061,8 +1121,14 @@ fn run(path: Option<PathBuf>, expected: Option<&str>, no_kms: bool) -> Result<St
     if expected.is_some_and(|pattern| !name.contains(pattern)) {
         return Err(format!("Unexpected Vulkan renderer: {name}"));
     }
+    let mut mp = VkPhysicalDeviceMemoryProperties::default();
+    // SAFETY: select_device returned a live physical device from this instance.
+    unsafe { (vk.get_physical_device_memory_properties)(physical, &mut mp) };
+    if mp.memoryTypeCount as usize > mp.memoryTypes.len() {
+        return Err("Invalid Vulkan memory type count".into());
+    }
     let device = make_device(&vk, physical, queue_family.index)?;
-    if let Err(error) = workload(&vk, device, physical, queue_family) {
+    if let Err(error) = workload(&vk, device, physical, queue_family, &mp) {
         // The process exits immediately. As in the original test, let the OS
         // reclaim resources after a failed call or unsignaled fence.
         std::mem::forget(instance);

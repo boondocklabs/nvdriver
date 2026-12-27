@@ -107,5 +107,6 @@ export_uvm_symbol!(nv_rs_uvm_iface_csl_sign);
 export_uvm_symbol!(nv_rs_uvm_iface_access_bits_buf_alloc);
 export_uvm_symbol!(nv_rs_uvm_iface_access_bits_buf_free);
 export_uvm_symbol!(nv_rs_uvm_iface_access_bits_buf_dump);
+export_uvm_symbol!(nv_rs_uvm_iface_access_bits_buf_push_hw_word);
 export_uvm_symbol!(nv_rs_uvm_iface_register_uvm_events);
 export_uvm_symbol!(nv_rs_uvm_iface_deregister_uvm_events);

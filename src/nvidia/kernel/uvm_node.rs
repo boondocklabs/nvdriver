@@ -170,12 +170,17 @@ static HMM_LIVE: [Stamp; DEFERRED_PAGES] = [const { Stamp::new(0) }; DEFERRED_PA
 
 /// Lives with the PTE, not the backing (which can outlive a cleared PTE
 /// while waiting for GPU TLB confirmation).
-pub(crate) struct HmmPublication(Resolution);
+pub(crate) struct HmmPublication(PageKey, Option<Resolution>);
 
 impl HmmPublication {
     fn new(r: Resolution) -> Self {
         HMM_LIVE[r.slot()].store(r.generation(), StampOrder::Release);
-        Self(r)
+        Self(r.key(), Some(r))
+    }
+
+    /// An explicit migration owns an interval, but no replay queue slot.
+    pub(crate) fn migration(key: PageKey) -> Self {
+        Self(key, None)
     }
 
     fn live(r: Resolution) -> bool {
@@ -187,8 +192,9 @@ impl Drop for HmmPublication {
     fn drop(&mut self) {
         // A queue slot can already name another mapping by the time the
         // CPU invalidates this one. Never erase the successor's stamp.
-        let _ = HMM_LIVE[self.0.slot()].compare_exchange(
-            self.0.generation(), 0, StampOrder::AcqRel, StampOrder::Acquire,
+        let Some(ticket) = self.1 else { return };
+        let _ = HMM_LIVE[ticket.slot()].compare_exchange(
+            ticket.generation(), 0, StampOrder::AcqRel, StampOrder::Acquire,
         );
     }
 }
@@ -400,7 +406,7 @@ impl nv_rs_core::uvm::hmm_migration::Invalidate<(HmmLeaf, HmmPublication)> for c
             // Different intervals can invalidate concurrently. Serialize
             // the odd/write/even sequence without acquiring RM or UVM.
             HmmLeaf::Video { window, pa } => self.locked(|| {
-                let clears = crate::ga10x::vid_pte_clears(publication.0.key().gpu);
+                let clears = crate::ga10x::vid_pte_clears(publication.0.gpu);
                 tracked_vid_clear(clears, || vid_pt_wr64(window, *pa, 0))
             }),
         }
@@ -5248,9 +5254,57 @@ pub(crate) struct ExternalMapDiagnostic {
     pub(crate) mapped_bytes: u64,
 }
 
+/// An unforgeable destination snapshot, held by the issuing ioctl while
+/// its own file remains open. A new tree may reuse the token and the root.
+#[derive(Clone, Copy)]
+pub(crate) struct MigrationTarget {
+    owner: usize,
+    token: u64,
+    gpu: u32,
+    va_space: u64,
+    generation: u64,
+}
+
+impl MigrationTarget {
+    pub(crate) fn key(self, page: u64) -> PageKey {
+        PageKey { gpu: self.gpu, va_space: self.va_space, page }
+    }
+
+    /// # Safety
+    /// Hold UVM and keep the issuing file open. A dead tree stops the walk
+    /// successfully. Lost fault service is a channel error even after removal.
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) unsafe fn check(self) -> Result<bool, NvStatus> {
+        match PageableService::of(self.gpu) {
+            PageableService::Gone => return Ok(false),
+            PageableService::Withdrawn => return Err(status::RC_ERROR),
+            PageableService::Serving => {}
+        }
+        // SAFETY: UVM protects registration and the page tree array.
+        Ok(unsafe { hmm_token_tree(self.owner, self.token) }.is_some_and(|t|
+            t.generation == self.generation && t.gpu_id == self.gpu
+                && t.va_space_key() == self.va_space && !t.vid_lost
+                && t.hold.takes_new_mappings() && !t.is_quarantined()
+                && !t.removal_pending() && t.closed_owner == 0 && t.root_phys != 0))
+    }
+
+    /// # Safety
+    /// Hold UVM until the returned file is no longer accessed.
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) unsafe fn resolve(self, page: u64) -> Option<(u64, *mut UvmFile)> {
+        // SAFETY: UVM pins the file and its open VA space.
+        if !unsafe { self.check() }.ok()? { return None; }
+        let ptr = self.owner as *mut UvmFile;
+        // SAFETY: Only a live tree of this file can pass the checks above.
+        let file = unsafe { &*ptr };
+        file.pageable_fault(&environment(file), page).then_some((self.token, ptr))
+    }
+}
+
 /// A validated request and the identity of its semaphore allocation before the locks drop.
 pub(crate) struct DeferredMigration {
     pub(crate) request: PageableMigration,
+    pub(crate) target: Option<MigrationTarget>,
     owner: usize,
     serial: u64,
 }
@@ -5259,6 +5313,11 @@ impl DeferredMigration {
     /// # Safety
     /// The issuing file remains open and the caller holds the UVM lock.
     pub(crate) unsafe fn complete(self) -> NvStatus {
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(target) = self.target {
+            // SAFETY: The ioctl still holds UVM and its file remains live.
+            if let Err(status) = unsafe { target.check() } { return status; }
+        }
         let Some((addr, payload)) = self.request.semaphore else { return status::OK };
         // SAFETY: The UVM lock keeps the allocation table stable through the write.
         let table = unsafe { &*ptr::addr_of!(SEM_POOLS) };
@@ -6718,6 +6777,11 @@ impl Backend for KernelUvmBackend {
 
     fn defer_pageable_migrate(&mut self, request: PageableMigration) {
         self.pageable_migrate = Some(request);
+    }
+
+    fn pageable_service_withdrawn(&self, gpu_va_space: u64) -> bool {
+        // SAFETY: `CURRENT_UVM_FILE` and the trees are synchronized by `nv_rs_uvm_lock`, which the ioctl holds.
+        unsafe { hmm_token_withdrawn(*ptr::addr_of!(CURRENT_UVM_FILE), gpu_va_space) }
     }
 
     fn semaphore_pool_release(&mut self, addr: u64, payload: u32) -> Result<NvStatus, Unavailable> {
@@ -8349,7 +8413,12 @@ pub(crate) unsafe fn file_ioctl(
             let table = &*ptr::addr_of!(SEM_POOLS);
             let serial = request.semaphore.and_then(|(addr, _)| table.semaphore(owner, addr))
                 .map_or(0, |(serial, _, _)| serial);
-            DeferredMigration { request, owner, serial }
+            // No shared scratch slot. The ioctl owns its destination across unlock.
+            let target = request.gpu_va_space.and_then(|token| {
+                let (gpu, va_space, generation) = hmm_migrate_tree(owner, token)?;
+                Some(MigrationTarget { owner, token, gpu, va_space, generation })
+            });
+            DeferredMigration { request, owner, serial, target }
         });
         rc
     };
@@ -8359,6 +8428,102 @@ pub(crate) unsafe fn file_ioctl(
     } else {
         dispatch()
     }
+}
+
+/// A GPU's pageable-fault service at one moment. A broken UVM kernel channel withdraws it without `nv_rs_uvm_lock`
+/// (`uvm_r620::kchan_broken`), so a caller takes one [`PageableService::of`] and decides on that: two reads could find
+/// the service neither withdrawn (the first) nor there (the second).
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageableService {
+    Serving,
+    /// Withdrawn by the GPU's broken UVM kernel channel: its fault buffer is still published, but the channel is not
+    /// ready (SD-172).
+    Withdrawn,
+    /// Never there, or ended with the GPU or its buffer.
+    Gone,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl PageableService {
+    fn of(gpu_id: u32) -> Self {
+        Self::read(
+            || crate::uvm_r620::gpu_hmm(gpu_id),
+            || crate::uvm_r620::published(gpu_id) && !crate::uvm_kchan::ready_gpu(gpu_id),
+        )
+    }
+
+    /// `serving` is read first and once. The channel stops being ready before the service goes (`uvm_kchan::push_on`),
+    /// so a service that `serving` finds withdrawn is `broken` afterwards.
+    fn read(serving: impl FnOnce() -> bool, broken: impl FnOnce() -> bool) -> Self {
+        if serving() {
+            Self::Serving
+        } else if broken() {
+            Self::Withdrawn
+        } else {
+            Self::Gone
+        }
+    }
+}
+
+/// The active tree of the GPU VA space `token` of the file at `owner`, whatever its state.
+///
+/// # Safety
+/// The caller holds `nv_rs_uvm_lock` while it uses the tree.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn hmm_token_tree(owner: usize, token: u64) -> Option<&'static SysmemPageTree> {
+    // SAFETY: the caller holds `nv_rs_uvm_lock`, under which alone the trees change.
+    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+    trees
+        .iter()
+        .find(|t| t.active && t.token == token && t.owner == owner)
+}
+
+/// The GPU and page-tree key of the GPU VA space `token` of the file at `owner`, if its tree is live, takes new maps
+/// (as [`MigrationTarget::check`] checks before each page) and its GPU services pageable faults: the pages then move to
+/// that GPU and are mapped in that tree, as stock makes a GPU
+/// destination resident and maps it there (`UVM_MIGRATE_MODE_MAKE_RESIDENT_AND_MAP`, [OGKM 615]
+/// `uvm_migrate.c:651` and `:669`). A GPU whose service a broken channel withdrew ([`PageableService`]) is a target
+/// too, not a missing one, whatever state its tree is in (quarantined, refusing new maps, its video memory lost): the
+/// first check of it fails the call with `NV_ERR_RC_ERROR` and no semaphore
+/// release, where a missing target would report the request accepted for a fault service that is gone. `None` leaves
+/// the pages where they are (H4f-1).
+///
+/// # Safety
+/// The caller holds `nv_rs_uvm_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn hmm_migrate_tree(owner: usize, token: u64) -> Option<(u32, u64, u64)> {
+    // SAFETY: the caller holds `nv_rs_uvm_lock`.
+    unsafe { hmm_token_tree(owner, token) }
+        .filter(|t| match PageableService::of(t.gpu_id) {
+            PageableService::Serving => !t.vid_lost && t.hold.takes_new_mappings() && !t.is_quarantined(),
+            PageableService::Withdrawn => true,
+            PageableService::Gone => false,
+        })
+        .map(|t| (t.gpu_id, t.va_space_key(), t.generation))
+}
+
+#[cfg(nv_rs_edu_guest)]
+unsafe fn hmm_migrate_tree(_owner: usize, _token: u64) -> Option<(u32, u64, u64)> {
+    None
+}
+
+/// Whether the GPU of the GPU VA space `token` of the file at `owner` had its pageable fault service withdrawn by its
+/// broken channel ([`PageableService::Withdrawn`]), whatever its tree's state:
+/// [`nv_rs_core::uvm::va_space::Backend::pageable_service_withdrawn`].
+///
+/// # Safety
+/// The caller holds `nv_rs_uvm_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn hmm_token_withdrawn(owner: usize, token: u64) -> bool {
+    // SAFETY: the caller holds `nv_rs_uvm_lock`.
+    unsafe { hmm_token_tree(owner, token) }
+        .is_some_and(|t| PageableService::of(t.gpu_id) == PageableService::Withdrawn)
+}
+
+#[cfg(nv_rs_edu_guest)]
+unsafe fn hmm_token_withdrawn(_owner: usize, _token: u64) -> bool {
+    false
 }
 
 /// [`tools::ToolsIo`] of the kernel: the C adapter copies to and from user memory; the VA space and
@@ -11055,6 +11220,7 @@ mod tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut NoOs,
                 engine: &mut NoEngine,
                 nested: &mut [],
@@ -17130,6 +17296,7 @@ mod tests {
         fn destruct(&mut self, _: &nv_rs_core::rmapi::server::ObjectRef) {}
         fn control(
             &mut self,
+            _: &nv_rs_core::rmapi::server::Caller,
             _: &nv_rs_core::rmapi::server::ObjectRef,
             _: &nv_rs_core::rmapi::control_table::ControlMethod,
             _: &mut [u8],
@@ -18480,7 +18647,7 @@ mod tests {
     /// ever confirmed. Its memory has to be given back all the same.
     #[test]
     fn a_tree_lost_in_a_confirmed_stop_gives_its_memory_back_without_an_unset() {
-        let _guard = crate::gsp_bringup::test_quarantine_lock();
+        let _guard = crate::gsp_quarantine::test_quarantine_lock();
         crate::ga10x::reset_slots_for_test();
         let page_trees = PageTreesTestGuard::lock();
         const GPU: u32 = 0x13;
@@ -24473,4 +24640,80 @@ mod tests {
             });
         }
     }
+
+    /// HMM H4f-2: a GPU whose service a broken channel withdrew is the target of a pageable `UVM_MIGRATE` whatever its
+    /// tree's state, so the call's first check fails it (`NV_ERR_RC_ERROR`) instead of reporting the request accepted.
+    /// A GPU without a published fault buffer, or another file's tree, is none.
+    #[test]
+    fn a_withdrawn_gpu_stays_the_migrate_target_whatever_its_tree() {
+        const FILE: usize = 0x1000;
+        const GPU: u32 = 0x0007_0097;
+        let _trees = PageTreesTestGuard::lock();
+        let slot = push_tree(FILE, GPU, TreeHold::Normal);
+        let token = u64::from(GPU);
+        crate::ga10x_objects::tests::with_ram_backed_test_gpu(GPU, 0x8a0_0000, 64, false, |g| {
+            // SAFETY: the test holds `PageTreesTestGuard`, which serializes `PAGE_TREES`, in place of the lock; no
+            // reference to a tree is held across a call.
+            let (target, tree) = unsafe {
+                (
+                    || hmm_migrate_tree(FILE, token),
+                    || &mut (&mut *ptr::addr_of_mut!(PAGE_TREES)).as_mut_slice()[slot],
+                )
+            };
+            assert_eq!(target(), None, "no fault buffer published");
+            crate::uvm_r620::tests::with_published_buffer(g, || {
+                let t = tree();
+                let expected = Some((GPU, t.va_space_key(), t.generation));
+                assert_eq!(PageableService::of(GPU), PageableService::Withdrawn);
+                assert_eq!(target(), expected);
+                // while the GPU serves pageable faults its tree's state counts; once the service is withdrawn, not
+                crate::uvm_r620::tests::serve_pageable_faults(GPU);
+                assert_eq!(PageableService::of(GPU), PageableService::Serving);
+                assert_eq!(target(), expected, "serving");
+                tree().hold = TreeHold::PendingUnset;
+                assert_eq!(target(), None, "serving, but the tree takes no maps");
+                crate::uvm_r620::kchan_broken(GPU);
+                assert_eq!(target(), expected, "withdrawn since");
+                for hold in [TreeHold::PendingInvalidation, TreeHold::PendingUnset, TreeHold::Kept] {
+                    tree().hold = hold;
+                    assert_eq!(target(), expected, "{hold:?}");
+                }
+                tree().hold = TreeHold::Normal;
+                tree().pdb_detached = true;
+                assert!(tree().is_quarantined());
+                assert_eq!(target(), expected, "quarantined");
+                tree().vid_lost = true;
+                assert_eq!(target(), expected, "video memory lost");
+                // SAFETY: as above.
+                assert_eq!(unsafe { hmm_migrate_tree(FILE + 1, token) }, None);
+                tree().vid_lost = false;
+                tree().pdb_detached = false;
+            });
+            assert_eq!(target(), None, "the buffer is withdrawn");
+        });
+    }
+
+    /// The pageable-fault service goes without `nv_rs_uvm_lock`. Wherever that falls among the reads, a published
+    /// buffer's GPU is found serving or withdrawn, never gone: the service is read once, before the channel.
+    #[test]
+    fn a_service_withdrawn_between_the_reads_is_not_gone() {
+        for withdrawn_before_read in 0..3 {
+            let reads = core::cell::Cell::new(0);
+            // the state at the next read: true while the service is there (and the channel ready)
+            let there = || {
+                let n = reads.get();
+                reads.set(n + 1);
+                n < withdrawn_before_read
+            };
+            let expected = if withdrawn_before_read == 0 {
+                PageableService::Withdrawn
+            } else {
+                PageableService::Serving
+            };
+            assert_eq!(PageableService::read(there, || !there()), expected, "{withdrawn_before_read}");
+            assert_eq!(reads.get(), if withdrawn_before_read == 0 { 2 } else { 1 });
+        }
+        assert_eq!(PageableService::read(|| false, || false), PageableService::Gone);
+    }
+
 }

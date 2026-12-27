@@ -46,6 +46,11 @@ const INTX: u32 = 4;
 #[cfg(nv_rs_unified)]
 use crate::irq::{IrqCallbacks as Ops, IrqMask as Mask, IrqThread as Thread, IrqTop as Top};
 
+#[cfg(nv_rs_unified)]
+type Retire = fn(*mut c_void);
+#[cfg(not(nv_rs_unified))]
+type Retire = extern "C" fn(*mut c_void);
+
 #[cfg(not(nv_rs_unified))]
 type Mask = unsafe extern "C" fn(*mut c_void) -> i32;
 #[cfg(not(nv_rs_unified))]
@@ -80,6 +85,12 @@ struct Dispatch {
 }
 
 impl Bound {
+    fn mask(self) -> i32 {
+        // SAFETY: callbacks are bound only for the life of their context and
+        // called from process context under the transition mutex.
+        unsafe { (self.mask)(self.context) }
+    }
+
     fn dispatch(self) -> Dispatch {
         Dispatch {
             top: self.top,
@@ -115,11 +126,6 @@ impl Bound {
 unsafe extern "C" {
     #[cfg(not(nv_rs_irq_guest))]
     fn nv_rs_is_runtime_kthread() -> bool;
-
-
-
-
-
 
 }
 
@@ -167,7 +173,9 @@ impl HotIrq {
         #[cfg(nv_rs_unified)]
         return self.presence.removed();
         #[cfg(not(nv_rs_unified))]
-        unsafe { nv_rs_pci_is_removed(self.pci) }
+        unsafe {
+            nv_rs_pci_is_removed(self.pci)
+        }
     }
 }
 
@@ -189,6 +197,10 @@ struct Owner {
     count: u32,
     mode: u32,
     lines_enabled: Cell<bool>,
+    intx_inhibited: Cell<bool>,
+    closing: Cell<bool>,
+    all_bank_fail_closed: Cell<bool>,
+    mask_required: Cell<bool>,
     #[cfg(not(nv_rs_unified))]
     installed: Cell<u32>,
     vectors: [UnsafeCell<Vector>; MAX_VECTORS],
@@ -199,7 +211,7 @@ struct Owner {
     #[cfg(nv_rs_unified)]
     resources: UnsafeCell<Option<Devres<IrqResources>>>,
     #[cfg(nv_rs_unified)]
-    retire: UnsafeCell<Option<extern "C" fn(*mut c_void)>>,
+    retire: UnsafeCell<Option<Retire>>,
 }
 
 #[cfg(not(nv_rs_unified))]
@@ -225,10 +237,7 @@ unsafe fn release_owner(owner: *mut Owner) {
     unsafe { release_owner_notify(owner, None) };
 }
 
-unsafe fn release_owner_notify(
-    owner: *mut Owner,
-    retire: Option<extern "C" fn(*mut c_void)>,
-) {
+unsafe fn release_owner_notify(owner: *mut Owner, retire: Option<Retire>) {
     // Join the registered handlers while they may still share this reference.
     let shared = unsafe { &*owner };
     #[cfg(nv_rs_unified)]
@@ -312,47 +321,273 @@ impl Owner {
         }
     }
 
-    fn quiesce(&self, hardware_live: bool) -> i32 {
-        let guard = self.lock();
-        if !self.has_lines(&guard) {
-            return 0;
-        }
-        if hardware_live && self.hot.armed.load(Ordering::Relaxed) && !self.removed() {
-            // An armed owner was bound under the transition lock.
-            let callback = unsafe { (*self.bound.get()).unwrap_unchecked() };
-            let error = unsafe { (callback.mask)(callback.context) };
-            if error != 0 {
-                return error;
-            }
-        }
-        self.hot.armed.store(false, Ordering::Relaxed);
-        self.disable_lines(&guard);
+    fn enable_lines(&self, _: &Transition<'_>) {
         for i in 0..self.count {
+            // SAFETY: the transition lock keeps all registered vectors live.
+            unsafe { bindings::enable_irq((*self.vector(i)).irq) };
+        }
+        self.lines_enabled.set(true);
+    }
+
+    fn disarm(&self, guard: &Transition<'_>) {
+        self.hot.armed.store(false, Ordering::Relaxed);
+        self.disable_lines(guard);
+        for i in 0..self.count {
+            // SAFETY: the transition lock pins the vector through synchronization.
             unsafe { bindings::synchronize_irq((*self.vector(i)).irq) };
+        }
+    }
+
+    fn inhibit_and_disarm(&self, guard: &Transition<'_>) {
+        if self.mode == INTX && !self.intx_inhibited.replace(true) {
+            // SAFETY: the PCI lease keeps pdev live. Do not disable a shared line.
+            unsafe { bindings::pci_intx(self.pdev, 0) };
+        }
+        self.disarm(guard);
+    }
+
+    fn clear_mask_required(&self, _: &Transition<'_>) {
+        self.mask_required.set(false);
+        if self.intx_inhibited.get() && !self.removed() {
+            // SAFETY: same live lease, after a successful arm or verified mask.
+            unsafe { bindings::pci_intx(self.pdev, 1) };
+            self.intx_inhibited.set(false);
+        }
+    }
+
+    fn forget_mask(&self, _: &Transition<'_>) {
+        self.all_bank_fail_closed.set(false);
+        self.mask_required.set(false);
+    }
+
+    fn fail_closed(&self, guard: &Transition<'_>, error: i32, removed_error: i32) -> i32 {
+        if self.mode == INTX && !self.intx_inhibited.get() {
+            self.inhibit_and_disarm(guard);
+        } else if self.hot.armed.load(Ordering::Relaxed) || self.lines_enabled.get() {
+            self.disarm(guard);
+        }
+        if self.removed() {
+            self.forget_mask(guard);
+            return removed_error;
+        }
+        self.mask_required.set(true);
+        error
+    }
+
+    fn finish_mask(&self, guard: &Transition<'_>, hardware_live: bool) -> i32 {
+        if !hardware_live || self.removed() {
+            self.forget_mask(guard);
+        } else if self.all_bank_fail_closed.get() {
+            // A stall-only mask cannot prove that the Pascal HUB is silent.
+            self.mask_required.set(true);
+            return -(bindings::EIO as i32);
+        } else {
+            self.clear_mask_required(guard);
         }
         0
     }
+
+    fn rollback_quiesce(
+        &self,
+        guard: &Transition<'_>,
+        callback: Bound,
+        lines: bool,
+        error: i32,
+    ) -> i32 {
+        // Restore at most twice. A failed first restore gets one more pair of
+        // masks around a handler drain. Never leave an unverified source armed.
+        for attempt in 0..2 {
+            self.hot.armed.store(true, Ordering::Release);
+            if lines {
+                self.enable_lines(guard);
+            }
+            // SAFETY: transition pins this immutable binding through the drain.
+            let restored = unsafe { (callback.unmask)(callback.context) == 0 };
+            if self.removed() {
+                self.disarm(guard);
+                self.forget_mask(guard);
+                return 0;
+            }
+            if restored {
+                return error;
+            }
+            if attempt != 0 || callback.mask() != 0 && !self.removed() {
+                return self.fail_closed(guard, error, 0);
+            }
+            self.disarm(guard);
+            if self.removed() || callback.mask() == 0 {
+                return self.finish_mask(guard, true);
+            }
+            // A failing read may itself have observed hot-unplug.
+            if self.removed() {
+                self.forget_mask(guard);
+                return 0;
+            }
+        }
+        self.fail_closed(guard, error, 0)
+    }
+
+    fn mask_and_drain(&self, guard: &Transition<'_>, hardware_live: bool) -> i32 {
+        let armed = self.hot.armed.load(Ordering::Relaxed);
+        if hardware_live && (armed || self.mask_required.get()) && !self.removed() {
+            // SAFETY: transition protects binding, including unbound cold owners.
+            let Some(callback) = (unsafe { *self.bound.get() }) else {
+                return self.fail_closed(guard, -(bindings::EIO as i32), 0);
+            };
+            let error = callback.mask();
+            if error != 0 && !self.removed() {
+                if error == -(bindings::ESTALE as i32) {
+                    return self.fail_closed(guard, -(bindings::EIO as i32), 0);
+                }
+                if !armed {
+                    return self.fail_closed(guard, error, 0);
+                }
+                self.mask_required.set(true);
+                return error;
+            }
+            let lines = self.lines_enabled.get();
+            self.disarm(guard);
+            if !self.removed() {
+                let error = callback.mask();
+                if error != 0 && !self.removed() {
+                    return if armed {
+                        self.rollback_quiesce(guard, callback, lines, error)
+                    } else {
+                        self.fail_closed(guard, error, 0)
+                    };
+                }
+            }
+        } else {
+            self.disarm(guard);
+        }
+        self.finish_mask(guard, hardware_live)
+    }
+
+    fn quiesce(&self, hardware_live: bool, closing: bool) -> i32 {
+        let guard = self.lock();
+        if self.closing.get() {
+            return -(bindings::ENODEV as i32);
+        }
+        let result = if self.has_lines(&guard) {
+            self.mask_and_drain(&guard, hardware_live)
+        } else {
+            0
+        };
+        if result == 0 && closing {
+            self.closing.set(true);
+        }
+        result
+    }
+}
+
+impl HotIrq {
+    #[inline]
+    fn with_top_lock<T>(&self, dispatch: impl FnOnce() -> T) -> T {
+        #[cfg(nv_rs_irq_host)]
+        let _guard = self.top_lock.lock().unwrap();
+        #[cfg(not(nv_rs_irq_host))]
+        let flags = self.lock_top();
+        let result = dispatch();
+        #[cfg(not(nv_rs_irq_host))]
+        // SAFETY: matched lock above, same task with no intervening wait.
+        unsafe {
+            self.unlock_top(flags)
+        };
+        result
+    }
+
+    #[cfg(not(nv_rs_irq_host))]
+    fn lock_top(&self) -> usize {
+        // SAFETY: the pinned hot state owns an initialized spinlock.
+        unsafe { lock_irqsave(self.top_lock.get()) as usize }
+    }
+
+    #[cfg(not(nv_rs_irq_host))]
+    unsafe fn unlock_top(&self, flags: usize) {
+        // SAFETY: matched lock_top call on the same task.
+        unsafe { unlock_irqrestore(self.top_lock.get(), flags as _) };
+    }
+}
+
+#[cfg(nv_rs_unified)]
+use crate::thread_state_native::{lock_irqsave, unlock_irqrestore};
+
+#[cfg(nv_rs_irq_guest)]
+unsafe extern "C" {
+    #[link_name = "nv_rs_thread_lock"]
+    fn lock_irqsave(lock: *mut bindings::spinlock_t) -> kernel::ffi::c_ulong;
+    #[link_name = "nv_rs_thread_unlock"]
+    fn unlock_irqrestore(lock: *mut bindings::spinlock_t, flags: kernel::ffi::c_ulong);
+}
+
+#[cfg(not(nv_rs_irq_host))]
+pub(crate) unsafe fn nv_rs_irq_top_lock(owner: *mut c_void) -> usize {
+    // SAFETY: the caller holds the owner through the matching unlock.
+    unsafe { owner.cast::<Owner>().as_ref() }.map_or(0, |irq| irq.hot.lock_top())
+}
+
+#[cfg(not(nv_rs_irq_host))]
+pub(crate) unsafe fn nv_rs_irq_top_unlock(owner: *mut c_void, flags: usize) {
+    // SAFETY: the caller pairs this with nv_rs_irq_top_lock on the same owner.
+    if let Some(irq) = unsafe { owner.cast::<Owner>().as_ref() } {
+        // SAFETY: matching lock and saved flags supplied by the caller.
+        unsafe { irq.hot.unlock_top(flags) };
+    }
+}
+
+#[cfg(nv_rs_irq_guest)]
+#[unsafe(export_name = "nv_rs_irq_top_lock")]
+unsafe extern "C" fn guest_top_lock(owner: *mut c_void) -> usize {
+    // SAFETY: the isolated test fixture retains the owner across the lock.
+    unsafe { nv_rs_irq_top_lock(owner) }
+}
+
+#[cfg(nv_rs_irq_guest)]
+#[unsafe(export_name = "nv_rs_irq_top_unlock")]
+unsafe extern "C" fn guest_top_unlock(owner: *mut c_void, flags: usize) {
+    // SAFETY: the isolated test fixture supplies matching owner and flags.
+    unsafe { nv_rs_irq_top_unlock(owner, flags) };
+}
+
+#[cfg(nv_rs_unified)]
+static mut DEFERRED_LOCK: Opaque<bindings::spinlock_t> = Opaque::uninit();
+
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn init_deferred_lock() {
+    // SAFETY: initialized once before any PCI probe, at a permanent address.
+    unsafe {
+        bindings::__spin_lock_init(
+            (&raw mut DEFERRED_LOCK).cast(),
+            c"nv_rs_deferred_irq".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
+    }
+}
+
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn deferred_irq_lock() -> usize {
+    // SAFETY: initialized at module startup and paired by DeferredTableGuard.
+    unsafe { lock_irqsave((&raw mut DEFERRED_LOCK).cast()) as usize }
+}
+
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn deferred_irq_unlock(flags: usize) {
+    // SAFETY: the caller holds this lock on the acquiring task.
+    unsafe { unlock_irqrestore((&raw mut DEFERRED_LOCK).cast(), flags as _) };
 }
 
 fn handle_top(vector: &Vector) -> u32 {
+    // SAFETY: handler registration pins the hot state.
     let hot = unsafe { &*vector.hot };
     if !hot.armed.load(Ordering::Acquire) || hot.removed() {
         return 0;
     }
-    // Binding is immutable once published by that release store.
+    // SAFETY: the binding is immutable once published by the release store.
     let bound = unsafe { (*hot.dispatch.get()).unwrap_unchecked() };
-    #[cfg(nv_rs_irq_host)]
-    let _guard = hot.top_lock.lock().unwrap();
-    #[cfg(all(not(nv_rs_irq_host), CONFIG_PREEMPT_RT))]
-    unsafe { bindings::spin_lock(hot.top_lock.get()) };
-    #[cfg(all(not(nv_rs_irq_host), not(CONFIG_PREEMPT_RT)))]
-    let flags = unsafe { bindings::_raw_spin_lock_irqsave(hot.top_lock.get().cast()) };
-    let result = unsafe { (bound.top)(bound.context, vector.index) };
-    #[cfg(all(not(nv_rs_irq_host), CONFIG_PREEMPT_RT))]
-    unsafe { bindings::spin_unlock(hot.top_lock.get()) };
-    #[cfg(all(not(nv_rs_irq_host), not(CONFIG_PREEMPT_RT)))]
-    unsafe { bindings::_raw_spin_unlock_irqrestore(hot.top_lock.get().cast(), flags) };
-    result
+    hot.with_top_lock(|| {
+        // SAFETY: the immutable binding remains valid until IRQ synchronization.
+        unsafe { (bound.top)(bound.context, vector.index) }
+    })
 }
 
 fn handle_thread(vector: &Vector) -> bool {
@@ -544,10 +779,9 @@ fn register_typed(
     // cannot finish during setup, and Devres drops the allocation before unbind
     // completes. The boxed vectors stay in place until every handler is freed.
     let vectors = unsafe {
-        core::mem::transmute::<
-            KBox<IrqVectorRegistration<'_>>,
-            KBox<IrqVectorRegistration<'static>>,
-        >(vectors)
+        core::mem::transmute::<KBox<IrqVectorRegistration<'_>>, KBox<IrqVectorRegistration<'static>>>(
+            vectors,
+        )
     };
     let raw = KBox::into_raw(owner);
     let pending = Pending(raw);
@@ -558,14 +792,22 @@ fn register_typed(
         vectors,
     };
     let vectors = core::ptr::from_ref(&*resources.vectors);
-    let flags = if owner.mode == INTX { Flags::SHARED } else { Flags::NO_AUTOEN };
+    let flags = if owner.mode == INTX {
+        Flags::SHARED
+    } else {
+        Flags::NO_AUTOEN
+    };
     for index in 0..owner.count {
         // The allocation is pinned by its box and only dropped after handlers.
         let request = unsafe { &*vectors }
             .index(index as usize)
             .map_err(|error| error.to_errno())?;
         let request: kernel::irq::IrqRequest<'_> = request.into();
-        let vector = Vector { hot: &raw const owner.hot, index, irq: request.irq() };
+        let vector = Vector {
+            hot: &raw const owner.hot,
+            index,
+            irq: request.irq(),
+        };
         unsafe { owner.vector(index).write(vector) };
         let registration = unsafe {
             ThreadedRegistration::new(
@@ -575,7 +817,8 @@ fn register_typed(
                 try_pin_init!(Vector { hot: vector.hot, index, irq: vector.irq }? Error),
             )
         };
-        let registration = KBox::pin_init(registration, GFP_KERNEL).map_err(|error| error.to_errno())?;
+        let registration =
+            KBox::pin_init(registration, GFP_KERNEL).map_err(|error| error.to_errno())?;
         resources.handlers[index as usize] = Some(registration);
     }
     if owner.removed() {
@@ -654,6 +897,10 @@ unsafe fn prepare(
         count: 0,
         mode: 0,
         lines_enabled: Cell::new(false),
+        intx_inhibited: Cell::new(false),
+        closing: Cell::new(false),
+        all_bank_fail_closed: Cell::new(false),
+        mask_required: Cell::new(false),
         #[cfg(not(nv_rs_unified))]
         installed: Cell::new(0),
         #[cfg(not(nv_rs_unified))]
@@ -845,8 +1092,14 @@ pub(crate) unsafe fn prepare_ga10x(
     let mut irq = ptr::null_mut();
     let rc = unsafe {
         prepare(
-            pci, MSIX | MSI | INTX, MAX_VECTORS as u32, false, false,
-            ptr::from_ref(callbacks).cast(), context, &mut irq,
+            pci,
+            MSIX | MSI | INTX,
+            MAX_VECTORS as u32,
+            false,
+            false,
+            ptr::from_ref(callbacks).cast(),
+            context,
+            &mut irq,
         )
     };
     if rc != 0 {
@@ -919,7 +1172,7 @@ pub unsafe extern "C" fn nv_rs_irq_bind(
         return -(bindings::EINVAL as i32);
     };
     let guard = owner.lock();
-    if !owner.has_lines(&guard) {
+    if owner.closing.get() || !owner.has_lines(&guard) {
         return -(bindings::ENODEV as i32);
     }
     if unsafe { (*owner.bound.get()).is_some() } {
@@ -933,6 +1186,9 @@ pub unsafe extern "C" fn nv_rs_irq_bind(
         unsafe {
             owner.bound.get().write(Some(bound));
             owner.hot.dispatch.get().write(Some(bound.dispatch()));
+        }
+        if !owner.all_bank_fail_closed.get() {
+            owner.clear_mask_required(&guard);
         }
     }
     error
@@ -998,40 +1254,106 @@ pub unsafe extern "C" fn nv_rs_irq_msix_boot_timeout(pci: *mut c_void, progress:
 /// A non-null owner must be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_irq_arm(owner: *mut c_void) -> i32 {
+    // SAFETY: caller retains the live owner across the arm.
+    unsafe { arm(owner, None) }
+}
+
+/// Select the one-shot unmask only for its matching binding. It must not sleep.
+/// # Safety
+/// The caller holds the owner alive and supplies callbacks for the same context.
+#[cfg(not(nv_rs_irq_guest))]
+pub(crate) unsafe fn nv_rs_irq_arm_with(owner: *mut c_void, bound: Mask, unmask: Mask) -> i32 {
+    // SAFETY: the caller supplies the matching callbacks and retains the owner.
+    unsafe { arm(owner, Some((bound, unmask))) }
+}
+
+unsafe fn arm(owner: *mut c_void, once: Option<(Mask, Mask)>) -> i32 {
+    // SAFETY: the caller retains any non-null owner.
     let Some(owner) = (unsafe { owner.cast::<Owner>().as_ref() }) else {
         return -(bindings::EINVAL as i32);
     };
     let guard = owner.lock();
-    if !owner.has_lines(&guard) {
+    if owner.closing.get() || !owner.has_lines(&guard) {
         return -(bindings::ENODEV as i32);
     }
     if owner.hot.armed.load(Ordering::Relaxed) {
         return -(bindings::EBUSY as i32);
     }
+    // SAFETY: transition excludes concurrent binding changes.
     let Some(bound) = (unsafe { *owner.bound.get() }) else {
         return -(bindings::EOPNOTSUPP as i32);
     };
     if owner.removed() {
         return -(bindings::ENODEV as i32);
     }
+    if owner.all_bank_fail_closed.get() {
+        return -(bindings::EIO as i32);
+    }
     if owner.mode != INTX {
-        for i in 0..owner.count {
-            unsafe { bindings::enable_irq((*owner.vector(i)).irq) };
-        }
-        owner.lines_enabled.set(true);
+        owner.enable_lines(&guard);
     }
     owner.hot.armed.store(true, Ordering::Release);
-    let error = unsafe { (bound.unmask)(bound.context) };
-    if error != 0 {
-        let mask_error = unsafe { (bound.mask)(bound.context) };
-        if mask_error != 0 && !owner.removed() {
-            // Hardware may still interrupt. Keep handlers armed for retry.
-            return mask_error;
+    let error = match once {
+        Some((expected, unmask)) if core::ptr::fn_addr_eq(bound.unmask, expected) => {
+            owner.hot.with_top_lock(|| {
+                // SAFETY: the caller promises the one-shot callback matches this binding.
+                unsafe { unmask(bound.context) }
+            })
         }
-        owner.hot.armed.store(false, Ordering::Relaxed);
-        owner.disable_lines(&guard);
+        // SAFETY: the transition guard pins the immutable binding.
+        _ => unsafe { (bound.unmask)(bound.context) },
+    };
+    if error == 0 {
+        owner.clear_mask_required(&guard);
+        return 0;
     }
+    let mask_error = bound.mask();
+    if mask_error != 0 && !owner.removed() {
+        return owner.fail_closed(&guard, mask_error, -(bindings::ENODEV as i32));
+    }
+    owner.disarm(&guard);
+    if !owner.removed() {
+        let mask_error = bound.mask();
+        if mask_error != 0 && !owner.removed() {
+            return owner.fail_closed(&guard, mask_error, -(bindings::ENODEV as i32));
+        }
+    }
+    owner.finish_mask(&guard, true);
     error
+}
+
+#[cfg(not(nv_rs_irq_guest))]
+pub(crate) unsafe fn nv_rs_irq_fail_closed(owner: *mut c_void) -> i32 {
+    // SAFETY: caller retains the owner across the transition.
+    let Some(owner) = (unsafe { owner.cast::<Owner>().as_ref() }) else {
+        return -(bindings::EINVAL as i32);
+    };
+    let guard = owner.lock();
+    if owner.closing.get() || !owner.has_lines(&guard) {
+        return -(bindings::ENODEV as i32);
+    }
+    if !owner.removed() {
+        owner.all_bank_fail_closed.set(true);
+    }
+    owner.fail_closed(&guard, -(bindings::EIO as i32), -(bindings::ENODEV as i32))
+}
+
+#[cfg(not(nv_rs_irq_guest))]
+pub(crate) unsafe fn irq_clear_all_bank_fail_closed(owner: *mut c_void) {
+    // SAFETY: caller verified all banks masked and retains the owner.
+    if let Some(owner) = unsafe { owner.cast::<Owner>().as_ref() } {
+        let _guard = owner.lock();
+        owner.all_bank_fail_closed.set(false);
+    }
+}
+
+#[cfg(not(nv_rs_irq_guest))]
+pub(crate) unsafe fn irq_is_all_bank_fail_closed(owner: *mut c_void) -> bool {
+    // SAFETY: caller retains any non-null owner for this query.
+    unsafe { owner.cast::<Owner>().as_ref() }.is_some_and(|owner| {
+        let _guard = owner.lock();
+        owner.all_bank_fail_closed.get()
+    })
 }
 
 /// Mask and synchronize every vector.
@@ -1039,7 +1361,9 @@ pub unsafe extern "C" fn nv_rs_irq_arm(owner: *mut c_void) -> i32 {
 /// A non-null owner must be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_irq_quiesce(owner: *mut c_void) -> i32 {
-    unsafe { owner.cast::<Owner>().as_ref() }.map_or(-(bindings::EINVAL as i32), |owner| owner.quiesce(true))
+    unsafe { owner.cast::<Owner>().as_ref() }.map_or(-(bindings::EINVAL as i32), |owner| {
+        owner.quiesce(true, false)
+    })
 }
 
 /// Close a quiesced owner, or retain it if masking failed.
@@ -1055,10 +1379,7 @@ pub unsafe extern "C" fn nv_rs_irq_close(owner: *mut c_void) -> i32 {
 /// The caller must own and serialize final teardown; `retire` must remain callable
 /// until this function returns.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_irq_close_notify(
-    owner: *mut c_void,
-    retire: Option<extern "C" fn(*mut c_void)>,
-) -> i32 {
+pub unsafe extern "C" fn nv_rs_irq_close_notify(owner: *mut c_void, retire: Option<Retire>) -> i32 {
     unsafe { close_with_mode(owner, true, retire) }
 }
 
@@ -1068,22 +1389,21 @@ pub unsafe extern "C" fn nv_rs_irq_close_lost(owner: *mut c_void) -> i32 {
     unsafe { close_with_mode(owner, false, None) }
 }
 
-unsafe fn close_with_mode(
-    owner: *mut c_void,
-    hardware_live: bool,
-    retire: Option<extern "C" fn(*mut c_void)>,
-) -> i32 {
+unsafe fn close_with_mode(owner: *mut c_void, hardware_live: bool, retire: Option<Retire>) -> i32 {
     let owner = owner.cast::<Owner>();
     if owner.is_null() {
         return -(bindings::EINVAL as i32);
     }
-    let result = unsafe { (*owner).quiesce(hardware_live) };
+    let result = unsafe { (*owner).quiesce(hardware_live, true) };
     if result != 0 {
         // Failed masking can leave callbacks live. A runtime worker does
         // not pin the module for itself, so acquire a pin for the retained
         // IRQ owner before returning the error.
         let shared = unsafe { &*owner };
         let guard = shared.lock();
+        if shared.closing.get() {
+            return -(bindings::ENODEV as i32);
+        }
         if shared.has_lines(&guard) {
             if shared.pinned.get() {
                 return result;
@@ -1096,15 +1416,8 @@ unsafe fn close_with_mode(
             // Unload has already started. Stop dispatch and disable the local
             // source before joining and freeing handlers. INTx shares its Linux
             // line with other devices, so disable it at the PCI function instead.
-            shared.hot.armed.store(false, Ordering::Relaxed);
-            if shared.mode == INTX {
-                unsafe { bindings::pci_intx(shared.pdev, 0) };
-            } else {
-                shared.disable_lines(&guard);
-            }
-            for i in 0..shared.count {
-                unsafe { bindings::synchronize_irq((*shared.vector(i)).irq) };
-            }
+            shared.inhibit_and_disarm(&guard);
+            shared.closing.set(true);
         }
     }
 

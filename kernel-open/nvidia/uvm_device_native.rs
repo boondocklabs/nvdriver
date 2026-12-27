@@ -719,14 +719,15 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: c_uint, arg: c_ul
         if command != routes::UVM_MIGRATE {
             return -(bindings::EINVAL as c_long);
         }
-        let status = match migration_mm.as_deref() {
-            Some(mm) => populate_pageable(mm, work.request),
+        let status = match migration_mm.as_ref() {
+            Some(mm) => populate_pageable(mm, &work, handle),
             None => status::INVALID_ADDRESS,
         };
         drop(migration_mm);
-        let status = if status == status::OK && work.request.semaphore.is_some() {
+        let status = if status == status::OK {
             let _guard = UvmGuard::lock();
-            // SAFETY: The ioctl pins this file, and the lock protects the semaphore table.
+            // SAFETY: The ioctl pins this file. UVM protects the final service
+            // check and the semaphore pool identity through release.
             unsafe { work.complete() }
         } else {
             status
@@ -753,20 +754,33 @@ unsafe fn finish_ioctl(result: i32, user: *mut c_void, data: *mut c_void, size: 
     result as c_long
 }
 
-/// No driver locks are held while walking VMAs. A GPU request with pageable
-/// migration enabled validates its range here. Its first GPU fault performs
-/// placement, so a device-private page already on that GPU stays there.
+/// Requires a VMA borrowed from the current mmap read guard.
+fn eligible_vma(vma: &kernel::mm::virt::VmaRef) -> bool {
+    // SAFETY: The mmap guard stabilizes both vm_file and the userfaultfd context.
+    unsafe {
+        let file = (*vma.as_ptr()).vm_file;
+        #[cfg(CONFIG_USERFAULTFD)]
+        if !(*vma.as_ptr()).vm_userfaultfd_ctx.ctx.is_null() {
+            return false;
+        }
+        vma.flags() & bindings::VM_READ != 0 && (file.is_null() || (*file).f_op != &raw const FOPS)
+    }
+}
+
+/// No driver locks are held while checking VMA coverage and eligibility.
+
 #[inline(never)]
 fn populate_pageable(
-    mm: &MmWithUser,
-    request: crate::nv_rs_core::uvm::va_space::PageableMigration,
+    mm: &ARef<MmWithUser>,
+    work: &crate::uvm_node::DeferredMigration,
+    handle: *mut Handle,
 ) -> NvStatus {
-    use crate::nv_rs_core::uvm::va_space::ProcessorId;
+    let request = work.request;
     use kernel::page::PAGE_SIZE;
     let (base, length) = (request.base, request.length);
     // SAFETY: This read-only parameter is initialized before opens are allowed.
     let migration_enabled = cfg!(nv_rs_folio_pgmap) && unsafe { UVM_HMM_MIGRATION };
-    let to_cpu = !migration_enabled || request.destination == ProcessorId::Cpu;
+    let to_cpu = !migration_enabled || request.gpu_va_space.is_none();
     let (Ok(start), Some(end)) = (
         usize::try_from(base),
         base.checked_add(length)
@@ -787,17 +801,7 @@ fn populate_pageable(
             };
             let stop = end.min(vma.end());
             if validate {
-                let flags = vma.flags();
-                // SAFETY: The mmap guard stabilizes the VMA and its backing file.
-                let file = unsafe { (*vma.as_ptr()).vm_file };
-                if flags & bindings::VM_READ == 0
-                    || (!file.is_null() && unsafe { (*file).f_op == &raw const FOPS })
-                {
-                    return status::INVALID_ADDRESS;
-                }
-                #[cfg(CONFIG_USERFAULTFD)]
-                // SAFETY: Changes to the userfaultfd context require the mmap write lock.
-                if !unsafe { (*vma.as_ptr()).vm_userfaultfd_ctx.ctx }.is_null() {
+                if !eligible_vma(vma) {
                     return status::INVALID_ADDRESS;
                 }
                 if to_cpu {
@@ -808,6 +812,39 @@ fn populate_pageable(
                 }
             }
             addr = stop;
+        }
+    }
+    drop(guard);
+    #[cfg(all(nv_rs_unified, CONFIG_HMM_MIRROR, CONFIG_MMU_NOTIFIER, CONFIG_DEVICE_PRIVATE, CONFIG_MIGRATION, nv_rs_migrate_device_range, nv_rs_folio_pgmap))]
+    if !to_cpu {
+        if let Some(target) = work.target {
+            for address in (start..end).step_by(PAGE_SIZE) {
+                for attempt in 1..=100 {
+                    if kernel::current!().signal_pending() { return status::BUSY_RETRY; }
+                    if crate::entry_gate::closing() { return status::OK; }
+                    {
+                        let _uvm = UvmGuard::lock();
+                        // SAFETY: VFS pins the issuing file, and UVM pins the mm association.
+                        let state = unsafe { &*(*handle).state.0.cast::<FileState>() };
+                        if state.mm.as_ref().is_none_or(|bound| bound.as_raw() != mm.as_raw()) {
+                            return status::INVALID_ADDRESS;
+                        }
+                        if !state.intervals_ready { return status::NO_MEMORY; }
+                        // SAFETY: UVM pins the destination until the next unlocked attempt.
+                        match unsafe { target.check() } {
+                            Ok(true) => {}
+                            Ok(false) => return status::OK,
+                            Err(error) => return error,
+                        }
+                    }
+                    let result = hmm::device::FaultWork::migrate(mm, target, address as u64, attempt == 100);
+                    if result == status::OK { break; }
+                    if result != status::BUSY_RETRY || attempt == 100 { return result; }
+                    // SAFETY: No locks or Linux page isolation held between attempts.
+                    unsafe { bindings::msleep(1) };
+                }
+                crate::uvm_memory_native::reschedule();
+            }
         }
     }
     status::OK

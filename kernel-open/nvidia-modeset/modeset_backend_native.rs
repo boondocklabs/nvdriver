@@ -472,6 +472,20 @@ impl StandaloneDisplay {
         (unsafe { &*device.vblank }, &device.display)
     }
 
+    /// Validation-only FLIP requests require a live display and its Core channel.
+    pub(crate) fn flip_ready(&self) -> bool {
+        // SAFETY: The live standalone slot holds a KMS device reference.
+        let device = unsafe { &*self.device };
+        let _open = Guard::lock(Opaque::cast_into(&raw const OPEN_LOCK));
+        // SAFETY: begin_remove sets this flag while holding OPEN_LOCK.
+        if unsafe { *device.removing.get() } {
+            return false;
+        }
+        let _kms = Guard::lock(Opaque::cast_into(&raw const KMS_LOCK));
+        let display = &device.display;
+        display.hw_channels_ready && !display.bar.is_null() && !display.core_pb.cpu.is_null()
+    }
+
     pub(crate) fn set_monitor_power(&self, dpy: u32, on: bool) -> Result<(), i32> {
         // The file owns this display throughout the attribute transaction.
         let device = unsafe { self.device.as_ref() }.ok_or(-(bindings::ENODEV as i32))?;

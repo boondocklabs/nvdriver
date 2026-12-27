@@ -123,8 +123,9 @@ def main(argv=None) -> None:
             [os.environ.get('RUSTC', 'rustc'), '--edition=2024', str(oracle), '-o', str(build)],
             env={**os.environ, 'NV_RS_REGISTER_TABLES': str(tables)},
             check=True,
+            timeout=120,
         )
-        result = subprocess.check_output([str(build)], text=True).strip().split()
+        result = subprocess.check_output([str(build)], text=True, timeout=60).strip().split()
     if len(result) != 2:
         raise SystemExit(f'unexpected oracle output: {result!r}')
 

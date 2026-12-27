@@ -841,20 +841,20 @@ unsafe fn upstream_bridge(mut dev: *mut bindings::pci_dev) -> *mut bindings::pci
     bridge
 }
 
-fn link_max(bridge: *mut bindings::pci_dev) -> Option<u32> {
+fn link_max(bridge: *mut bindings::pci_dev) -> Result<u32, i32> {
     let mut cap = 0;
     let rc = unsafe {
         bindings::pcie_capability_read_dword(bridge, bindings::PCI_EXP_LNKCAP as i32, &mut cap)
     };
-    (rc == 0).then_some(cap & bindings::PCI_EXP_LNKCAP_SLS)
+    if rc == 0 { Ok(cap & bindings::PCI_EXP_LNKCAP_SLS) } else { Err(if rc < 0 { rc } else { EIO }) }
 }
 
-fn link_ctl(bridge: *mut bindings::pci_dev) -> Option<u16> {
+fn link_ctl(bridge: *mut bindings::pci_dev) -> Result<u16, i32> {
     let mut ctl = 0;
     let rc = unsafe {
         bindings::pcie_capability_read_word(bridge, bindings::PCI_EXP_LNKCTL2 as i32, &mut ctl)
     };
-    (rc == 0).then_some(ctl)
+    if rc == 0 { Ok(ctl) } else { Err(if rc < 0 { rc } else { EIO }) }
 }
 
 #[no_mangle]
@@ -871,38 +871,43 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_upstream_max_gen(pci: *mut c_void) -> 
     }
 }
 
-#[no_mangle]
-pub(crate) unsafe extern "C" fn nv_rs_pci_upstream_get_target_gen(pci: *mut c_void) -> u32 {
+#[cfg_attr(not(nv_rs_unified), no_mangle)]
+pub(crate) unsafe fn nv_rs_pci_upstream_get_target_gen(pci: *mut c_void) -> i32 {
     let dev = unsafe { nv_rs_pci_pdev(pci) }.cast::<bindings::pci_dev>();
     if dev.is_null() {
-        return 0;
+        return EINVAL;
     }
     let bridge = unsafe { upstream_bridge(dev) };
     if bridge.is_null() {
-        0
+        ENODEV
     } else {
-        u32::from(link_ctl(bridge).unwrap_or(0)) & bindings::PCI_EXP_LNKCTL2_TLS
+        match link_ctl(bridge) {
+            Ok(ctl) => (u32::from(ctl) & bindings::PCI_EXP_LNKCTL2_TLS) as i32,
+            Err(rc) => rc,
+        }
     }
 }
 
-#[no_mangle]
-pub(crate) unsafe extern "C" fn nv_rs_pci_upstream_set_target_gen(pci: *mut c_void, target: u32) -> i32 {
+#[cfg_attr(not(nv_rs_unified), no_mangle)]
+pub(crate) unsafe fn nv_rs_pci_upstream_set_target_gen(pci: *mut c_void, target: u32) -> i32 {
     let dev = unsafe { nv_rs_pci_pdev(pci) }.cast::<bindings::pci_dev>();
     if dev.is_null() || !(1..=5).contains(&target) {
         return EINVAL;
     }
     let bridge = unsafe { upstream_bridge(dev) };
     if bridge.is_null() {
-        return 0;
+        return ENODEV;
     }
-    let Some(maximum) = link_max(bridge) else {
-        return 0;
+    let maximum = match link_max(bridge) {
+        Ok(v) => v,
+        Err(rc) => return rc,
     };
     if target > maximum {
         return EINVAL;
     }
-    let Some(ctl) = link_ctl(bridge) else {
-        return 0;
+    let ctl = match link_ctl(bridge) {
+        Ok(v) => v,
+        Err(rc) => return rc,
     };
     let mask = bindings::PCI_EXP_LNKCTL2_TLS as u16;
     unsafe {

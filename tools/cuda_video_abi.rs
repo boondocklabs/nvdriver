@@ -51,7 +51,7 @@ pub struct DecodeCreate {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub struct Guid {
     first: u32,
     second: u16,
@@ -154,3 +154,28 @@ const _: () = {
     assert!(size_of::<OpenEncoder>() == 1552);
     assert!(size_of::<EncodeFunctions>() == 2552);
 };
+
+/// Probe-local entry points never escape the lifetime of their library.
+pub struct VideoLibrary(Option<crate::cuda_uvm_probe::Library>);
+
+impl VideoLibrary {
+    pub fn open_path(path: &std::ffi::CStr, global: bool) -> Result<Self, String> {
+        crate::cuda_uvm_probe::Library::open_path(path, global).map(|lib| Self(Some(lib)))
+    }
+}
+
+impl std::ops::Deref for VideoLibrary {
+    type Target = crate::cuda_uvm_probe::Library;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("video library is open until drop")
+    }
+}
+
+impl Drop for VideoLibrary {
+    fn drop(&mut self) {
+        if let Some(lib) = self.0.take() {
+            // SAFETY: all calls and callbacks have completed before leaving probe scope.
+            unsafe { lib.close() };
+        }
+    }
+}

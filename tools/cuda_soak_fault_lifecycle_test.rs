@@ -193,21 +193,33 @@ impl<'a> Session<'a> {
     }
 }
 
-impl Drop for Session<'_> {
-    fn drop(&mut self) {
-        if self.cleanup {
+impl Session<'_> {
+    fn finish(&mut self, mut rc: Status) -> Status {
+        if std::mem::take(&mut self.cleanup) {
+            let mut record = |error| {
+                if rc == 0 {
+                    rc = error;
+                }
+            };
             unsafe {
                 if let Some(address) = self.buffer {
-                    (self.api.free)(address);
+                    record((self.api.free)(address));
                 }
                 if !self.module.is_null() {
-                    (self.api.unload)(self.module);
+                    record((self.api.unload)(self.module));
                 }
                 if !self.context.is_null() {
-                    (self.api.destroy)(self.context);
+                    record((self.api.destroy)(self.context));
                 }
             }
         }
+        rc
+    }
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        self.finish(0);
     }
 }
 
@@ -242,8 +254,7 @@ fn worker_launch(api: &Api, ordinal: i32, words: u32, mut seed: u32) -> Result<(
     if rc == 0 {
         rc = unsafe { (api.download)(host.as_mut_ptr().cast(), address, bytes) };
     }
-    drop(session);
-    step(rc, 17)?;
+    step(session.finish(rc), 17)?;
     let actual = fnv_words(host);
     let expected = expected_digest(words, seed);
     if actual != expected {

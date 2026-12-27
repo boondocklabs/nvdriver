@@ -15,9 +15,9 @@ class CudaParitySuiteArchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "tests"
             build = subprocess.run(["rustc", "--edition=2021", "--test", str(SUITE), "-o", str(exe)],
-                                   capture_output=True, text=True)
+                                   capture_output=True, text=True, check=False, timeout=60)
             self.assertEqual(build.returncode, 0, build.stderr)
-            run = subprocess.run([str(exe), "ptx_target"], capture_output=True, text=True)
+            run = subprocess.run([str(exe), "ptx_target"], capture_output=True, text=True, check=False, timeout=60)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_device_arch_and_wmma_gate(self):

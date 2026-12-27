@@ -76,6 +76,7 @@ def compile_reference(work, original):
     subprocess.run(
         ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-c", source, "-o", obj],
         check=True,
+        timeout=120,
     )
     return ["--cfg", "nv_rs_clock_reference_c", "-C", f"link-arg={obj}"]
 
@@ -99,8 +100,9 @@ def main(argv=None):
             ],
             check=True,
             cwd=R,
+            timeout=120,
         )
-        cases = int(subprocess.check_output([exe], text=True))
+        cases = int(subprocess.check_output([exe], text=True, timeout=60))
     if cases != 35:
         raise SystemExit(f"expected 35 system-time comparison cases, got {cases}")
     if args.report is not None:

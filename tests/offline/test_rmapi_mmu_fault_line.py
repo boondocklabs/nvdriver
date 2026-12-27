@@ -45,11 +45,11 @@ fn main() {
     };
     for xid in [31, 13, 32] {
         let fault = Fault {
-            generation: 7, instance: 0x12345000, xid, mask: 0xde,
+            generation: 7, restarts: 5, instance: 0x12345000, xid, mask: 0xde,
             detail: 0xadbe0000, warp_esr: 0x10100,
         };
         assert_eq!(fault.detail_word(), 0xdeadbe0000);
-        assert_eq!(fault.generation, 7);
+        assert_eq!((fault.generation, fault.restarts), (7, 5));
         println!("{}", FaultLine { gpu: 0xa00, fault, result: &recovery, mmu: "MMU_TEXT" });
     }
 }

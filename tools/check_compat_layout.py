@@ -59,6 +59,7 @@ def main():
                     "--", f"--target={target}", "-ffreestanding", *[f"-I{i}" for i in incs],
                 ],
                 check=True,
+                timeout=120,
             )
             subprocess.run(
                 [
@@ -68,10 +69,12 @@ def main():
                 ],
                 env={**os.environ, "NV_RS_COMPAT_BINDINGS": str(bindings)},
                 check=True,
+                timeout=120,
             )
             subprocess.run(
                 ["objcopy", "--dump-section", f".rodata.compat_layout={raw}", str(obj)],
                 check=True,
+                timeout=120,
             )
             results[str(bits)] = list(struct.unpack("<33I", raw.read_bytes()))
     if not (results["32"] and results["64"] and results["32"][0] == 4 and results["64"][0] == 8):

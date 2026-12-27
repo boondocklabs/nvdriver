@@ -29,7 +29,8 @@ mod rmapi_node {
 }
 struct LockedGpuRegisters(u32);
 struct HbmEccHistory;
-fn poll_and_publish_ecc(regs: &mut LockedGpuRegisters, _: &mut HbmEccHistory) -> HbmEccPoll {
+fn poll_and_publish_ecc(regs: &mut LockedGpuRegisters, _: &mut HbmEccHistory, seed_only: bool) -> HbmEccPoll {
+    assert!(!seed_only);
     HbmEccPoll { sbe: 11, dbe: 7, risen_subps: regs.0, delta_dbe: 3, new_sbe: false }
 }
 fn main() {
@@ -57,8 +58,8 @@ class EccDbeXidLine(unittest.TestCase):
     def test_caller_seeds_and_updates_per_subpartition_history(self):
         source = " ".join(PMU.read_text(encoding="utf-8").split())
         self.assertIn("let history = init_hbm_ecc(field!(io, hbm_ecc)); "
-                      "poll_and_publish_ecc(io.registers, history);", source)
-        self.assertIn("let (risen_subps, delta_dbe) = ecc.take_dbe_increases(&mut history.dbe);", source)
+                      "poll_and_publish_ecc(io.registers, history, true);", source)
+        self.assertIn("ecc.take_dbe_increases(&mut history.dbe)", source)
         self.assertIn("report_hbm_ecc_backoff( regs, hbm_ecc,", source)
 
     def test_per_partition_backoff(self):
@@ -69,9 +70,11 @@ class EccDbeXidLine(unittest.TestCase):
             re.search(rf"(?m)^{item}[^{{]*\{{[\s\S]*?\n\}}", source).group() for item in items
         )
         start = source[source.index("fn runtime_init_tick_aux("):source.index("struct RuntimeP0State {")]
-        seed_before_raise = start.index("poll_and_publish_ecc(") < start.index("runtime_hbm_startup(")
+        seed = "poll_and_publish_ecc(io.registers, history, true)"
+        seeds_bracket_raise = (start.index(seed) < start.index("runtime_hbm_startup(")
+                               < start.index("seed_power_cap_gov(") < start.rindex(seed))
         fixture = Path(__file__).with_suffix(".rs").read_text(encoding="utf-8")
-        fixture = fixture.replace("/* POLL */", poll).replace("/* PRESEED */ false", str(seed_before_raise).lower())
+        fixture = fixture.replace("/* POLL */", poll).replace("/* STARTUP_SEEDS */ false", str(seeds_bracket_raise).lower())
         compile_and_run(fixture, "hbm_ecc_backoff")
 
 

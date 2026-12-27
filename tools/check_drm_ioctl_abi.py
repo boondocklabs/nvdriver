@@ -436,12 +436,12 @@ def compile_and_run_rust(source: str, label: str) -> dict:
         exe_path = Path(td) / label
         src_path.write_text(source, encoding="utf-8")
         cmd = ["rustc", "-O", "--edition=2021", str(src_path), "-o", str(exe_path)]
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
         if res.returncode != 0:
             raise RuntimeError(
                 f"Rust probe '{label}' failed to compile:\nCMD: {' '.join(cmd)}\nSTDERR:\n{res.stderr}"
             )
-        out = subprocess.check_output([str(exe_path)], text=True)
+        out = subprocess.check_output([str(exe_path)], text=True, timeout=30)
         return json.loads(out)
 
 

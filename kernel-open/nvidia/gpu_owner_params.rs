@@ -279,7 +279,7 @@ static mut GSP_SLEEP_SELFTEST: bool = false;
 #[cfg(nv_rs_unified)]
 parameter!(
     "gsp_sleep_selftest", 0o444, &raw const bindings::param_ops_bool, (&raw mut GSP_SLEEP_SELFTEST).cast(),
-    "After boot, save and resume GSP-RM for a development self-test (GB20x, 580, default off)", "bool"
+    "After boot, save and resume GSP-RM for a development self-test (Turing/GB20x on 580, GA10x/AD10x on 615, default off)", "bool"
 );
 #[cfg(nv_rs_unified)]
 pub(crate) fn gsp_sleep_selftest() -> bool {

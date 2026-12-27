@@ -16,10 +16,10 @@ def main():
     with tempfile.TemporaryDirectory() as d:
         exe = os.path.join(d, "probe")
         subprocess.run([os.environ.get("RUSTC", "rustc"), "--edition=2024", "-Dwarnings", "-o", exe,
-                        os.path.join(ROOT, "tools/ioctl_capture/desktop_gl_vk_probe.rs")], check=True)
+                        os.path.join(ROOT, "tools/ioctl_capture/desktop_gl_vk_probe.rs")], check=True, timeout=60)
 
         def run(*a):
-            cp = subprocess.run([exe, "--dry-run", *a], capture_output=True, text=True, timeout=10)
+            cp = subprocess.run([exe, "--dry-run", *a], capture_output=True, text=True, check=False, timeout=10)
             return cp.returncode, cp.stdout.strip()
 
         # a bare run and a lone render node stay GBM GLES only (the merge-base behaviour)

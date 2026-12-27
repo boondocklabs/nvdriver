@@ -3,22 +3,32 @@
 //! Build: rustc --edition=2024 -O tools/cuda_nvdec_nvenc_nvlink_parity.rs -o target/hardware-hello/cuda-nvdec-nvenc-nvlink-parity
 
 mod cuda_uvm_probe;
+#[cfg_attr(nv_rs_media_fixture, allow(dead_code))]
 mod cuda_video_abi;
+#[cfg(nv_rs_media_fixture)]
+#[path = "../tests/offline/media_encoder_caps.rs"]
+mod media_encoder_caps;
 
-use cuda_uvm_probe::{entry_points, Context, Device, Library, Status};
+#[cfg(nv_rs_media_fixture)]
+use media_encoder_caps::{Library, Library as VideoLibrary};
+#[cfg(not(nv_rs_media_fixture))]
+use {
+    cuda_uvm_probe::Library,
+    cuda_video_abi::VideoLibrary,
+    std::{
+        ffi::{c_int, c_ulong},
+        fs::{File, OpenOptions},
+        io,
+        os::fd::AsRawFd,
+    },
+};
+
+use cuda_uvm_probe::{entry_points, Context, Device, Status};
 use cuda_video_abi::{
     structure_version, DecodeCreate, Decoder, EncodeFunctions, Encoder, Guid, OpenEncoder, Rect,
     VideoLock, CHROMA_420, H264, H264_GUID, HEVC, HEVC_GUID, NV12,
 };
-use std::{
-    env,
-    ffi::{c_char, c_int, c_ulong},
-    fs::{File, OpenOptions},
-    io,
-    os::fd::AsRawFd,
-    process::ExitCode,
-    ptr,
-};
+use std::{env, ffi::c_char, process::ExitCode, ptr};
 
 entry_points! {
     Cuda {
@@ -75,6 +85,7 @@ struct DecReport {
     lock: Status,
     create: Status,
     destroy: Status,
+    lock_destroy: Status,
     caps: [(Status, DecodeCaps); DEC_QUERIES.len()],
 }
 
@@ -85,6 +96,7 @@ impl Default for DecReport {
             lock: -1,
             create: -1,
             destroy: -1,
+            lock_destroy: -1,
             caps: std::array::from_fn(|_| (-1, DecodeCaps::default())),
         }
     }
@@ -93,14 +105,14 @@ impl Default for DecReport {
 impl DecReport {
     fn passed(&self) -> bool {
         self.loaded
-            && [self.lock, self.create, self.destroy] == [0; 3]
+            && [self.lock, self.create, self.destroy, self.lock_destroy] == [0; 4]
             && self.caps.iter().all(|(rc, _)| *rc == 0)
     }
 }
 
 fn decoder_probe(context: Context) -> DecReport {
     let mut report = DecReport::default();
-    let Ok(lib) = Library::open_path(c"libnvcuvid.so.1", false) else {
+    let Ok(lib) = VideoLibrary::open_path(c"libnvcuvid.so.1", false) else {
         return report;
     };
     report.loaded = true;
@@ -166,9 +178,7 @@ fn decoder_probe(context: Context) -> DecReport {
         if report.create == 0 && !decoder.is_null() {
             report.destroy = destroy.map_or(-999, |release| unsafe { release(decoder) });
         }
-        if let Some(release) = drop_lock {
-            unsafe { release(lock) };
-        }
+        report.lock_destroy = drop_lock.map_or(-999, |release| unsafe { release(lock) });
     }
     report
 }
@@ -228,8 +238,17 @@ impl Default for EncReport {
 }
 
 impl EncReport {
+    fn has_codec(&self, guid: Guid) -> bool {
+        self.guids[..self.returned].contains(&guid)
+    }
+
     fn passed(&self) -> bool {
+        let h264 = self.has_codec(H264_GUID);
+        let hevc = self.has_codec(HEVC_GUID);
         self.loaded
+            && (h264 || hevc)
+            && (!h264 || self.h264.iter().all(|&(rc, _)| rc == 0))
+            && (!hevc || self.hevc.iter().all(|&(rc, _)| rc == 0))
             && [
                 self.version_status,
                 self.instance_status,
@@ -243,7 +262,7 @@ impl EncReport {
 
 fn encoder_probe(context: Context) -> EncReport {
     let mut report = EncReport::default();
-    let Ok(lib) = Library::open_path(c"libnvidia-encode.so.1", false) else {
+    let Ok(lib) = VideoLibrary::open_path(c"libnvidia-encode.so.1", false) else {
         return report;
     };
     report.loaded = true;
@@ -292,12 +311,14 @@ fn encoder_probe(context: Context) -> EncReport {
             return report;
         }
         report.count_status = count(encoder, &mut report.count);
-        if report.count_status == 0 && report.count != 0 {
-            let capacity = report.count.min(report.guids.len() as u32);
+        if report.count_status == 0 && (1..=report.guids.len() as u32).contains(&report.count) {
+            let capacity = report.count;
             let mut returned = 0;
             report.guids_status =
                 guids(encoder, report.guids.as_mut_ptr(), capacity, &mut returned);
-            report.returned = returned.min(capacity) as usize;
+            if report.guids_status == 0 && returned == capacity {
+                report.returned = returned as usize;
+            }
         }
         for (index, (_, id)) in CAP_IDS.into_iter().enumerate() {
             let mut cap = EncodeCaps {
@@ -305,8 +326,14 @@ fn encoder_probe(context: Context) -> EncReport {
                 query: id,
                 reserved: [0; 62],
             };
-            report.h264[index].0 = query(encoder, H264_GUID, &mut cap, &mut report.h264[index].1);
-            report.hevc[index].0 = query(encoder, HEVC_GUID, &mut cap, &mut report.hevc[index].1);
+            if report.has_codec(H264_GUID) {
+                report.h264[index].0 =
+                    query(encoder, H264_GUID, &mut cap, &mut report.h264[index].1);
+            }
+            if report.has_codec(HEVC_GUID) {
+                report.hevc[index].0 =
+                    query(encoder, HEVC_GUID, &mut cap, &mut report.hevc[index].1);
+            }
         }
         report.destroy_status = destroy(encoder);
     }
@@ -355,13 +382,18 @@ const _: () = {
     assert!(size_of::<RmFree>() == 16);
 };
 
+#[cfg(not(nv_rs_media_fixture))]
 unsafe extern "C" {
     fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
 }
 
+#[cfg(not(nv_rs_media_fixture))]
 struct Rm(File);
+#[cfg(nv_rs_media_fixture)]
+struct Rm;
 
 impl Rm {
+    #[cfg(not(nv_rs_media_fixture))]
     fn ioctl<T>(&self, nr: u32, params: &mut T) -> Result<(), u32> {
         let request = (0xc0004600u32 | ((size_of::<T>() as u32) << 16) | nr) as c_ulong;
         if unsafe { ioctl(self.0.as_raw_fd(), request, ptr::from_mut(params)) } < 0 {
@@ -417,20 +449,25 @@ impl Rm {
         }
     }
 
-    fn free(&self, root: u32, parent: u32, object: u32) {
-        let _ = self.ioctl(
-            0x29,
-            &mut RmFree {
-                root,
-                parent,
-                object,
-                status: 0,
-            },
-        );
+    fn free(&self, root: u32, parent: u32, object: u32, first_error: &mut u32) {
+        let mut params = RmFree {
+            root,
+            parent,
+            object,
+            status: 0,
+        };
+        let status = match self.ioctl(0x29, &mut params) {
+            Ok(()) => params.status,
+            Err(rc) => rc,
+        };
+        if *first_error == 0 {
+            *first_error = status;
+        }
     }
 }
 
 struct Telemetry {
+    free_status: u32,
     caps_status: u32,
     caps: [u32; 12],
     link_status: u32,
@@ -444,6 +481,7 @@ struct Telemetry {
 impl Default for Telemetry {
     fn default() -> Self {
         Self {
+            free_status: 0,
             caps_status: u32::MAX,
             caps: [0; 12],
             link_status: u32::MAX,
@@ -458,7 +496,12 @@ impl Default for Telemetry {
 
 impl Telemetry {
     fn passed(&self) -> bool {
-        [self.caps_status, self.link_status, self.bus_status] == [0; 3]
+        [
+            self.caps_status,
+            self.link_status,
+            self.bus_status,
+            self.free_status,
+        ] == [0; 4]
     }
 
     fn read(&mut self, rm: &Rm, client: u32, subdevice: u32) {
@@ -487,6 +530,7 @@ fn telemetry_probe() -> Telemetry {
     #[repr(align(8))]
     struct DeviceParams([u8; 56]);
     let mut report = Telemetry::default();
+    #[cfg(not(nv_rs_media_fixture))]
     let Ok(file) = OpenOptions::new()
         .read(true)
         .write(true)
@@ -494,7 +538,10 @@ fn telemetry_probe() -> Telemetry {
     else {
         return report;
     };
+    #[cfg(not(nv_rs_media_fixture))]
     let rm = Rm(file);
+    #[cfg(nv_rs_media_fixture)]
+    let rm = Rm;
     let Ok(client) = rm.allocate(0, 0, 0, 0, None::<&mut ()>) else {
         return report;
     };
@@ -523,12 +570,12 @@ fn telemetry_probe() -> Telemetry {
                 .is_ok()
             {
                 report.read(&rm, client, SUBDEVICE);
-                rm.free(client, DEVICE, SUBDEVICE);
+                rm.free(client, DEVICE, SUBDEVICE, &mut report.free_status);
             }
-            rm.free(client, client, DEVICE);
+            rm.free(client, client, DEVICE, &mut report.free_status);
         }
     }
-    rm.free(client, client, client);
+    rm.free(client, client, client, &mut report.free_status);
     report
 }
 
@@ -552,11 +599,17 @@ fn print_caps(name: &str, caps: &Caps) {
     print!("}}");
 }
 
-fn report(device: &str, dec: &DecReport, enc: &EncReport, rm: &Telemetry) -> bool {
-    let passed = dec.passed() && enc.passed() && rm.passed();
+fn report(
+    device: &str,
+    dec: &DecReport,
+    enc: &EncReport,
+    rm: &Telemetry,
+    ctx_destroy_rc: Status,
+) -> bool {
+    let passed = ctx_destroy_rc == 0 && dec.passed() && enc.passed() && rm.passed();
     print!(
-        r#"{{"passed":{passed},"device":"{device}","nvdec":{{"loaded":{},"lock_rc":{},"create_rc":{},"destroy_rc":{},"caps":{{"#,
-        dec.loaded, dec.lock, dec.create, dec.destroy,
+        r#"{{"passed":{passed},"device":"{device}","ctx_destroy_rc":{ctx_destroy_rc},"rm_free_rc":{},"nvdec":{{"loaded":{},"lock_rc":{},"create_rc":{},"destroy_rc":{},"lock_destroy_rc":{},"caps":{{"#,
+        rm.free_status, dec.loaded, dec.lock, dec.create, dec.destroy, dec.lock_destroy,
     );
     for (i, ((name, _, _), (rc, caps))) in DEC_QUERIES.into_iter().zip(&dec.caps).enumerate() {
         if i != 0 {
@@ -624,7 +677,7 @@ fn main() -> ExitCode {
         eprintln!("usage: {}", program.to_string_lossy());
         return 2.into();
     }
-    let lib = match Library::open_path(c"libcuda.so.1", true) {
+    let lib = match VideoLibrary::open_path(c"libcuda.so.1", true) {
         Ok(lib) => lib,
         Err(error) => {
             eprintln!("dlopen(libcuda.so.1) failed: {error}");
@@ -643,10 +696,10 @@ fn main() -> ExitCode {
         rc = unsafe { (cuda.device)(&mut dev, 0) };
     }
     if rc == 0 {
-        unsafe {
-            (cuda.name)(name.as_mut_ptr(), name.len() as i32, dev);
-            rc = (cuda.create)(&mut context, 0, dev);
-        }
+        rc = unsafe { (cuda.name)(name.as_mut_ptr(), name.len() as i32, dev) };
+    }
+    if rc == 0 {
+        rc = unsafe { (cuda.create)(&mut context, 0, dev) };
     }
     if rc != 0 {
         println!(r#"{{"passed":false,"error":"cuda_init_failed","cu_rc":{rc}}}"#);
@@ -656,7 +709,7 @@ fn main() -> ExitCode {
     let dec = decoder_probe(context);
     let enc = encoder_probe(context);
     let rm = telemetry_probe();
-    unsafe { (cuda.destroy)(context) };
+    let ctx_destroy_rc = unsafe { (cuda.destroy)(context) };
     let name: Vec<_> = name
         .into_iter()
         .take_while(|&byte| byte != 0)
@@ -667,5 +720,6 @@ fn main() -> ExitCode {
         &dec,
         &enc,
         &rm,
+        ctx_destroy_rc,
     )))
 }

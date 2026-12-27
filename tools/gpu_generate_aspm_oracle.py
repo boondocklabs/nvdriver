@@ -43,9 +43,10 @@ def main(argv=None) -> int:
         subprocess.run(
             [os.environ.get("RUSTC", "rustc"), "--edition=2024", str(source), "-o", str(exe)],
             check=True,
+            timeout=120,
         )
-        raw = subprocess.check_output([str(exe)], text=True)
-        alarm_raw = subprocess.check_output([str(exe), "--alarm"], text=True)
+        raw = subprocess.check_output([str(exe)], text=True, timeout=60)
+        alarm_raw = subprocess.check_output([str(exe), "--alarm"], text=True, timeout=60)
 
     rows = [list(map(int, line.split(","))) for line in raw.splitlines()]
     if len(rows) != 8192:

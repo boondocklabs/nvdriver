@@ -81,6 +81,15 @@ struct PgraphExceptionSummary {
 impl PgraphExceptionSummary {
     fn fatal_xid_code(&self) -> Option<u32> { None }
     fn faulting_inst_ptr(&self) -> Option<u64> { None }
+    fn requested_warp_esr(&self) -> u32 { 0 }
+}
+
+mod nv_rs_core {
+    pub mod rmapi {
+        pub mod channel {
+            pub fn restarts() -> u64 { 0 }
+        }
+    }
 }
 
 unsafe fn reserve_pgraph_slot(_: u32, _: bool) -> u64 { 1 }
@@ -94,6 +103,7 @@ unsafe fn submit_pgraph_fault(
     _: u32,
     _: u32,
     _: u32,
+    _: u64,
     _: u64,
 ) {}
 

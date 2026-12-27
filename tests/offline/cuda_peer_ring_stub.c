@@ -17,6 +17,12 @@ static int inject(const char *step) {
 int cuInit(unsigned flags) { return flags != 0; }
 int cuDeviceGetCount(int *count) { *count = 2; return 0; }
 int cuDeviceGet(int *device, int ordinal) { *device = ordinal; return 0; }
+/* The Rust probes request a PTX target for each device before loading a module. */
+int cuDeviceGetAttribute(int *value, int attribute, int dev) {
+    if ((dev != 0 && dev != 1) || (attribute != 75 && attribute != 76)) return 1;
+    *value = attribute == 75 ? 7 : 0;
+    return 0;
+}
 int cuDeviceGetName(char *out, int n, int dev) { snprintf(out, n, "mock%d", dev); return 0; }
 typedef struct { unsigned char bytes[16]; } MockUuid;
 int cuDeviceGetUuid(MockUuid *out, int dev) { memset(out, dev + 1, sizeof(*out)); return 0; }

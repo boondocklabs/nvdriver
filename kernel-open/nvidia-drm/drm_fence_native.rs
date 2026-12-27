@@ -335,20 +335,14 @@ unsafe extern "C" fn waiter_fired(context: *mut c_void, error: i32) {
     }
 }
 
-unsafe fn report_timeout(fence: *mut Fence) {
-    // SAFETY: the timer reference pins the GEM and semaphore. The diagnostic
-    // read follows signaling and may fail when the RM locks are contended.
+unsafe fn report_timeout(fence: *mut Fence, sample: Result<u64, i32>) {
+    // SAFETY: the timer reference pins the GEM and its immutable diagnostic fields.
     unsafe {
-        let mut value = 0;
-        let status = if (*fence).semsurf.is_null() {
-            ENODEV
-        } else {
-            (ops().semsurf_read)((*fence).semsurf, (*fence).sem_index, &mut value)
-        };
-        let held = (status == 0).then_some(value);
+        let held = sample.ok();
+        let status = sample.err().unwrap_or(ETIMEDOUT);
         trace::semsurf(
             Sem::FenceTimeout, (*fence).base.context, (*fence).sem_index,
-            (*fence).wait_value, held.unwrap_or(0), if status == 0 { ETIMEDOUT } else { status },
+            (*fence).wait_value, held.unwrap_or(0), status,
         );
         if b::__printk_ratelimit(c"nv_rs_semsurf_timeout".as_ptr().cast()) != 0 {
             macro_rules! warn {
@@ -385,6 +379,26 @@ unsafe fn force_complete(fence: *mut Fence, reason: Force) {
     // SAFETY: the worker or its successful canceller owns the timer reference.
     // The fence lock gives exactly one path ownership of an outstanding waiter.
     unsafe {
+        // The GPU can be ahead of a queued callback. Take a single sample
+        // outside the fence lock, since semsurf_read can take RM locks.
+        let sample = if matches!(reason, Force::Expired) && !(*fence).semsurf.is_null() {
+            let done = {
+                let _locked = IrqGuard::lock(&raw mut (*fence).lock);
+                (*fence).done
+            };
+            if done {
+                fence_put(fence);
+                return;
+            }
+            let mut value = 0;
+            match (ops().semsurf_read)((*fence).semsurf, (*fence).sem_index, &mut value) {
+                0 => Ok(value),
+                error => Err(error),
+            }
+        } else {
+            Err(ENODEV)
+        };
+        // A callback that ran during the read owns the result.
         let (already_done, waiter) = {
             let _locked = IrqGuard::lock(&raw mut (*fence).lock);
             let previous = (&raw mut (*fence).done).replace(true);
@@ -395,10 +409,15 @@ unsafe fn force_complete(fence: *mut Fence, reason: Force) {
             if !waiter.is_null() && (ops().semsurf_cancel_waiter)((*fence).semsurf, waiter) {
                 fence_put(fence); // The modeset backend removed the waiter.
             }
-            signal_once(fence, if matches!(reason, Force::Removed) { ENODEV } else { ETIMEDOUT });
+            let status = match reason {
+                Force::Removed => ENODEV,
+                Force::Expired if sample.is_ok_and(|held| held >= (*fence).wait_value) => 0,
+                _ => ETIMEDOUT,
+            };
+            signal_once(fence, status);
             match reason {
-                Force::Removed => trace_fence(fence, Sem::FenceSignal, ENODEV),
-                Force::Expired => report_timeout(fence),
+                Force::Expired if status != 0 => report_timeout(fence, sample),
+                Force::Removed | Force::Expired => trace_fence(fence, Sem::FenceSignal, status),
                 Force::Canceled => trace_fence(fence, Sem::FenceSignal, ECANCELED),
             }
         }

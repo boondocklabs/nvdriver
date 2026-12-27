@@ -110,8 +110,9 @@ if(result!=(lo|((NvU64)hi<<32))){fprintf(stderr,"C36F mismatch\\n");return 1;}pr
                 str(path / "oracle"),
             ],
             check=True,
+            timeout=120,
         )
-        return subprocess.check_output([str(path / "oracle")], text=True)
+        return subprocess.check_output([str(path / "oracle")], text=True, timeout=60)
 
 
 def main(argv=None) -> int:

@@ -9,6 +9,41 @@ use crate::{
 };
 use core::{cell::UnsafeCell, ffi::c_void, ptr, sync::atomic::Ordering};
 use kernel::{alloc::KVVec, static_lock_class};
+use crate::nv_rs_core::uvm::hmm_faults::{PageKey, Resolution};
+
+#[derive(Clone, Copy)]
+pub(super) enum Request {
+    Fault(Resolution),
+    #[cfg(nv_rs_folio_pgmap)]
+    Migrate(crate::uvm_node::MigrationTarget, u64),
+}
+
+impl Request {
+    fn key(self) -> PageKey {
+        match self {
+            Self::Fault(ticket) => ticket.key(),
+            #[cfg(nv_rs_folio_pgmap)]
+            Self::Migrate(target, page) => target.key(page),
+        }
+    }
+
+    fn write(self) -> bool {
+        matches!(self, Self::Fault(ticket) if ticket.write())
+    }
+
+    /// # Safety
+    /// The caller holds RM then UVM and the issuing file is pinned for migrations.
+    unsafe fn resolving_hmm_owner(self) -> Option<(u64, *mut crate::uvm_node::UvmFile)> {
+        // SAFETY: Both locks stay held until the caller releases the tree.
+        unsafe {
+            match self {
+                Self::Fault(ticket) => crate::uvm_node::resolving_hmm_owner(ticket),
+                #[cfg(nv_rs_folio_pgmap)]
+                Self::Migrate(target, page) => target.resolve(page),
+            }
+        }
+    }
+}
 
 fn monotonic_ns() -> u64 {
     // SAFETY: Invalidation and GPU removal run outside NMI context.
@@ -235,7 +270,7 @@ impl<B: Send> Interval<B> {
     pub(super) unsafe fn publish(
         &self,
         seq: kernel::ffi::c_ulong,
-        request: crate::nv_rs_core::uvm::hmm_faults::Resolution,
+        request: Request,
         token: u64,
         file: &crate::uvm_node::UvmFile,
         target: crate::uvm_node::HmmTarget,
@@ -248,8 +283,16 @@ impl<B: Send> Interval<B> {
         }
         // SAFETY: RM and UVM are held. Reject an old attempt before even
         // preparing a table in a replacement address space.
-        let Some(publication) = (unsafe { crate::uvm_node::hmm_publication(request) }) else {
-            return Err(backing);
+        let publication = match request {
+            Request::Fault(ticket) => {
+                // SAFETY: Both driver locks still protect the queue.
+                let Some(stamp) = (unsafe { crate::uvm_node::hmm_publication(ticket) }) else {
+                    return Err(backing);
+                };
+                stamp
+            }
+            #[cfg(nv_rs_folio_pgmap)]
+            Request::Migrate(..) => HmmPublication::migration(key),
         };
         let address = key.page;
         let block = &self.block;
@@ -315,6 +358,8 @@ impl<B: Send> Drop for Interval<B> {
 pub(super) mod device {
     use super::*;
     use crate::rmapi_node;
+    #[cfg(nv_rs_folio_pgmap)]
+    use super::super::{NvStatus, status};
     use kernel::ffi::c_ulong;
 
     #[allow(non_camel_case_types)]
@@ -325,7 +370,7 @@ pub(super) mod device {
         include!(env!("NV_RS_HMM_BINDINGS"));
     }
 
-    use crate::nv_rs_core::uvm::hmm_faults::Resolution;
+
     use crate::uvm_page_native::{PinnedSystemRoot, SystemPageRef};
 
     enum Backing {
@@ -574,7 +619,7 @@ pub(super) mod device {
     /// Only the mm reference, opaque request and immutable register descriptor survive the unlocked
     /// phase. Never retain a UVM file or tree pointer across Linux faults.
     pub(crate) struct FaultWork {
-        request: Resolution,
+        request: Request,
         mmu: HostMmu,
         mm: kernel::sync::aref::ARef<MmWithUser>,
         pub(crate) migrations: bool,
@@ -602,7 +647,7 @@ pub(super) mod device {
                 // SAFETY: the UVM guard keeps the file alive until the mm is pinned.
                 if let Some(mm) = unsafe { super::super::FileState::user(owner) } {
                     return Some(Self {
-                        request,
+                        request: Request::Fault(request),
                         mmu: gpu.mem.host_mmu(),
                         mm,
                         // SAFETY: Read-only module parameter, immutable before the worker starts.
@@ -651,12 +696,17 @@ pub(super) mod device {
         /// ticket again and release empty subscriptions outside both locks.
         #[inline(never)]
         pub(crate) fn run(self) {
+            let ticket = match self.request {
+                Request::Fault(ticket) => ticket,
+                #[cfg(nv_rs_folio_pgmap)]
+                Request::Migrate(..) => return,
+            };
             let result = self.subscribe().and_then(|record| {
                 #[cfg(nv_rs_folio_pgmap)]
                 if self.migrations {
                     // A failed placement is advisory. Always walk again after
                     // finalize to sample the current PFN and notifier sequence.
-                    pagemap::place(&self.mm, self.request);
+                    let _ = pagemap::place(&self.mm, self.request);
                 }
                 let page = match record
                     .interval
@@ -677,50 +727,121 @@ pub(super) mod device {
                 return;
             };
             let answer = match result {
-                Ok((record, page)) => {
-                    // SAFETY: RM and UVM stay locked through publication and handoff.
-                    let Some((token, owner)) =
-                        (unsafe { crate::uvm_node::resolving_hmm_owner(self.request) })
-                    else {
-                        unsafe { crate::uvm_node::finish_hmm_fault(self.request, Some(false)) };
-                        drop(_uvm);
-                        drop(_rm);
-                        return;
-                    };
-                    // Never drop an unused notifier under RM or UVM.
-                    let mut unused = Some(record);
-                    let answer =
-                        unsafe { crate::uvm_node::hmm_subscriptions(token) }.and_then(|list| {
-                            // SAFETY: UVM serializes the list. Transfer the pinned
-                            // record to the tree before the first possible PTE write.
-                            let interval = unsafe {
-                                if !(*list).replace(self.request.key().page) {
-                                    return None;
-                                }
-                                (*list).push(unused.take()?);
-                                &(*(*list).0).interval
-                            };
-                            // The interval lives in a separate allocation. No
-                            // reference to the tree spans the page table walk.
-                            unsafe { page.publish(interval, token, &*owner) }.ok()
-                        });
-                    if let Some(unused) = unused {
-                        // SAFETY: UVM serializes the deferred list.
-                        unsafe { (*ptr::addr_of_mut!(RETIRED)).push(unused) };
-                        super::super::workers::schedule_deferred_drain();
-                    }
-                    answer
-                }
+                Ok((record, page)) => self.install(&_rm, &_uvm, record, page),
                 Err(rc) if rc == -(b::EBUSY as i32) || rc == -(b::EAGAIN as i32) => None,
                 Err(_) => Some(false),
             };
             // SAFETY: UVM serializes the queue with all tree removals.
-            unsafe { crate::uvm_node::finish_hmm_fault(self.request, answer) };
+            unsafe { crate::uvm_node::finish_hmm_fault(ticket, answer) };
+        }
+
+        /// Explicit UVM_MIGRATE reuses the same reservation, copy, interval
+        /// sequence check and PTE installation as faults. It never allocates
+        /// a deferred fault slot or answers a fault on behalf of the worker.
+        #[cfg(nv_rs_folio_pgmap)]
+        #[inline(never)]
+        pub(crate) fn migrate(
+            mm: &kernel::sync::aref::ARef<MmWithUser>,
+            target: crate::uvm_node::MigrationTarget,
+            address: u64,
+            last: bool,
+        ) -> NvStatus {
+            let request = Request::Migrate(target, address);
+            let mmu = {
+                let rm = RmapiGuard::lock();
+                let uvm = super::super::UvmGuard::lock();
+                // SAFETY: The issuing ioctl pins its file and both guards protect the tree.
+                if unsafe { request.resolving_hmm_owner() }.is_none() {
+                    return status::OK;
+                }
+                let Some(gpu) = crate::ga10x::get(request.key().gpu) else {
+                    return status::OK;
+                };
+                let mmu = gpu.mem.host_mmu();
+                drop(uvm);
+                drop(rm);
+                mmu
+            };
+            let work = Self { request, mmu, migrations: true, mm: mm.clone() };
+            let Ok(record) = work.subscribe() else { return status::NO_MEMORY };
+            match pagemap::place(mm, request) {
+                Ok(Some(hm::Outcome::Moved)) => {}
+                Ok(Some(hm::Outcome::Held)) => return crate::nv_rs_core::rmapi::status::TIMEOUT,
+                Ok(Some(hm::Outcome::Rejected(_))) => return status::RC_ERROR,
+                Ok(None) => return status::OK,
+                Err(rc) if rc == -(b::ENODEV as i32) => return status::OK,
+                Err(rc) if rc == -(b::EIO as i32) => return status::RC_ERROR,
+                Err(rc) if rc == -(b::EFAULT as i32) => return status::INVALID_ADDRESS,
+                outcome => {
+                    let busy = matches!(outcome, Ok(Some(hm::Outcome::Retry)))
+                        || matches!(outcome, Err(rc) if rc == -(b::EBUSY as i32) || rc == -(b::EAGAIN as i32));
+                    if busy && !last { return status::BUSY_RETRY; }
+                    // No page moved. Populate system memory for an ineligible
+                    // VMA or on the last contended attempt (SD-172).
+                    let guard = mm.mmap_read_lock();
+                    let Some(vma) = guard.vma_lookup(address as usize) else {
+                        return status::INVALID_ADDRESS;
+                    };
+                    if !super::super::eligible_vma(vma) { return status::INVALID_ADDRESS; }
+                    return super::super::populate_vma(vma, address as usize, (address + PAGE) as usize);
+                }
+            }
+            // Walk afresh after migrate_vma_finalize. A CPU access may
+            // already have repatriated the page, in which case no GPU leaf is owed.
+            let page = match record.interval.resolve(mm, request, true) {
+                Ok(page) if matches!(page.page.backing, Backing::Local(_)) => page,
+                Ok(_) => return status::OK,
+                Err(rc) => return super::super::migration_error(rc.unsigned_abs()),
+            };
+            let rm = RmapiGuard::lock();
+            let uvm = super::super::UvmGuard::lock();
+            match work.install(&rm, &uvm, record, page) {
+                Some(true) => status::OK,
+                Some(false) => status::RC_ERROR,
+                None => status::NO_MEMORY,
+            }
+        }
+
+        fn install(&self, _rm: &RmapiGuard, _uvm: &super::super::UvmGuard,
+                   record: KBox<Record>, page: Pending) -> Option<bool> {
+            // SAFETY: RM and UVM stay locked through publication and handoff.
+            let Some((token, owner)) =
+                (unsafe { self.request.resolving_hmm_owner() })
+            else {
+                // Retire outside the driver locks.
+                // SAFETY: UVM serializes the deferred list.
+                unsafe { (*ptr::addr_of_mut!(RETIRED)).push(record) };
+                super::super::workers::schedule_deferred_drain();
+                return Some(false);
+            };
+            // Never drop an unused notifier under RM or UVM.
+            let mut unused = Some(record);
+            let answer =
+                unsafe { crate::uvm_node::hmm_subscriptions(token) }.and_then(|list| {
+                    // SAFETY: UVM serializes the list. Transfer the pinned
+                    // record to the tree before the first possible PTE write.
+                    let interval = unsafe {
+                        if !(*list).replace(self.request.key().page) {
+                            return None;
+                        }
+                        (*list).push(unused.take()?);
+                        &(*(*list).0).interval
+                    };
+                    // The interval lives in a separate allocation. No
+                    // reference to the tree spans the page table walk.
+                    unsafe { page.publish(interval, token, &*owner) }.ok()
+                });
+            if let Some(unused) = unused {
+                // SAFETY: UVM serializes the deferred list.
+                unsafe { (*ptr::addr_of_mut!(RETIRED)).push(unused) };
+                super::super::workers::schedule_deferred_drain();
+            }
+            answer
         }
     }
 
     struct Pending {
-        request: Resolution,
+        request: Request,
         seq: c_ulong,
         writable: bool,
         page: Resident,
@@ -771,7 +892,7 @@ pub(super) mod device {
         fn resolve(
             &self,
             mm: &MmWithUser,
-            request: Resolution,
+            request: Request,
             migrations: bool,
         ) -> Result<Pending, i32> {
             use linux::{
@@ -1367,21 +1488,7 @@ pub(super) mod device {
             };
             match pagemap::state(pfn(device) as u64, gpu) {
                 Some(pagemap::State::Active) => {}
-                Some(pagemap::State::Stopped) if to_ram => {
-                    // SD-114: after a confirmed stop, any device page that
-                    // could not be evicted is lost. The RAM page is zeroed.
-                    if !retire() {
-                        pages.cancel();
-                        return Ok(hm::Outcome::Retry);
-                    }
-                    let dst = (destination << linux::MIGRATE_PFN_SHIFT)
-                        | linux::MIGRATE_PFN_VALID as c_ulong;
-                    return Ok(if setup.install(dst) {
-                        hm::Outcome::Moved
-                    } else {
-                        hm::Outcome::Retry
-                    });
-                }
+                // SD-114: never install a zero-filled substitute for a lost page.
                 _ => {
                     pages.cancel();
                     return Err(-(b::ENODEV as i32));
@@ -1556,9 +1663,9 @@ pub(super) mod device {
 
         /// # Safety
         /// RM and UVM pin the resolving ticket and the unmodified list.
-        unsafe fn placement_owner(request: Resolution) -> Option<usize> {
+        unsafe fn placement_owner(request: Request) -> Option<usize> {
             // SAFETY: Revalidate after every unlocked Linux operation.
-            let (token, owner) = unsafe { crate::uvm_node::resolving_hmm_owner(request) }?;
+            let (token, owner) = unsafe { request.resolving_hmm_owner() }?;
             // SAFETY: No tree mutation while visiting the list.
             let list = unsafe { &*crate::uvm_node::hmm_subscriptions(token)? };
             (!list.busy(request.key().page)).then_some(owner as usize)
@@ -1572,7 +1679,7 @@ pub(super) mod device {
         }
 
         #[inline(never)]
-        fn map_for_fault(request: Resolution) -> Option<Arc<PageMap>> {
+        fn map_for_fault(request: Request) -> Option<Arc<PageMap>> {
             let pin = {
                 let rm = RmapiGuard::try_lock()?;
                 let _uvm = super::super::super::UvmGuard::try_lock()?;
@@ -1622,7 +1729,7 @@ pub(super) mod device {
         }
 
         #[inline(never)]
-        fn reserve(map: &PageMap, request: Resolution, mm: usize) -> Option<Slot> {
+        fn reserve(map: &PageMap, request: Request, mm: usize) -> Option<Slot> {
             let rm = RmapiGuard::try_lock()?;
             let _uvm = super::super::super::UvmGuard::try_lock()?;
             // SAFETY: Both guards are held across reservation. Store the
@@ -1676,27 +1783,31 @@ pub(super) mod device {
         /// Opt-in H4. If Linux or RM declines placement, use H3's ordinary
         /// fault walk. Even a successful migration must be walked afresh.
         #[inline(never)]
-        pub(super) fn place(mm: &MmWithUser, request: Resolution) {
-            let Some(map) = map_for_fault(request) else {
-                return;
-            };
-            let Some(slot) = reserve(&map, request, mm.as_raw() as usize) else {
-                return;
-            };
+        pub(super) fn place(mm: &MmWithUser, request: Request) -> Result<Option<hm::Outcome>, i32> {
+            let reservation = map_for_fault(request).and_then(|map| {
+                reserve(&map, request, mm.as_raw() as usize).map(|slot| (map, slot))
+            });
             let Some(guard) = mm.mmap_read_trylock() else {
-                return;
+                return Err(-(b::EBUSY as i32));
             };
             let address = request.key().page as usize;
             let Some(vma) = guard.vma_lookup(address) else {
-                return;
+                return Err(-(b::EFAULT as i32));
             };
-            if vma.flags() & b::VM_READ == 0 || (request.write() && vma.flags() & b::VM_WRITE == 0)
+            if !super::super::super::eligible_vma(vma)
+                || (request.write() && vma.flags() & b::VM_WRITE == 0)
             {
-                return;
+                return Err(-(b::EFAULT as i32));
             }
+            if !may_move_to_device(vma) {
+                return Err(-(b::EOPNOTSUPP as i32));
+            }
+            let Some((map, slot)) = reservation else {
+                return Ok(None);
+            };
             // SAFETY: Hold mmap_read_lock and no driver locks. The slot
             // is exclusive. The copy rechecks the request under RM and UVM.
-            let _ = unsafe { map.migrate_into(vma, request, slot, mm.as_raw() as usize) };
+            unsafe { map.migrate_into(vma, request, slot, mm.as_raw() as usize) }.map(Some)
         }
 
         /// Evict only after the owner stopped publishing. The bitmap and
@@ -1727,9 +1838,19 @@ pub(super) mod device {
                     // SAFETY: No new reservations on this root. The map
                     // remains pinned through isolation, copy and finalize.
                     match unsafe { map.evict(root, offset, held_rm) } {
-                        Ok(hm::Outcome::Moved | hm::Outcome::Held) => {}
-                        Ok(hm::Outcome::Retry) | Err(_) => retry = true,
-                        Ok(hm::Outcome::Rejected(_)) => {}
+                        Ok(hm::Outcome::Moved) => {}
+                        Ok(hm::Outcome::Retry | hm::Outcome::Held) => retry = true,
+                        Ok(hm::Outcome::Rejected(errno)) | Err(errno) => {
+                            if errno == -(b::ENODEV as i32) {
+                                return 0;
+                            }
+                            retry = true;
+                            // The channel refused the copy. Leave every remaining
+                            // page in place until the next pass, not just this one.
+                            if errno == -(b::EIO as i32) {
+                                break;
+                            }
+                        }
                     }
                 }
                 if !retry || *retries == 0 {
@@ -2121,7 +2242,7 @@ pub(super) mod device {
             pub(crate) unsafe fn migrate_into(
                 &self,
                 vma: &kernel::mm::virt::VmaRef,
-                request: Resolution,
+                request: Request,
                 slot: Slot,
                 mm: usize,
             ) -> Result<hm::Outcome, i32> {
@@ -2287,7 +2408,7 @@ pub(super) mod device {
                     let Some(rm) = RmapiGuard::try_lock() else {
                         return b::vm_fault_reason_VM_FAULT_NOPAGE;
                     };
-                    if state(pfn(page) as u64, ticket.slot.gpu) == Some(State::Retired)
+                    if state(pfn(page) as u64, ticket.slot.gpu) != Some(State::Active)
                         || Reservation::holds(&rm, page)
                     {
                         return b::vm_fault_reason_VM_FAULT_SIGBUS;

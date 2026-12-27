@@ -28,6 +28,7 @@ static BACKING_LIVE: AtomicBool = AtomicBool::new(false);
 // reference without joining a worker that could be waiting on that GPU.
 const POLL_LEGACY: u8 = 1;
 const POLL_R620: u8 = 2;
+const POLL_CANCEL: u8 = 4;
 static POLLING: AtomicU8 = AtomicU8::new(0);
 
 const CPU_UNBOUND: i32 = bindings::wq_misc_consts_WORK_CPU_UNBOUND as i32;
@@ -91,6 +92,16 @@ impl CancelledFault {
     }
 
     fn log(&self, recovery: Recovery) {
+        if recovery.stale {
+            // SAFETY: Static identifier for the kernel rate limiter.
+            if unsafe { bindings::__printk_ratelimit(c"uvm_cancel".as_ptr().cast()) } != 0 {
+                kernel::pr_info!(
+                    "NVRM: GPU {:#x}: another fault on a channel already stopped by Xid 31, VA {:#x} inst={:#x}\n",
+                    self.gpu, self.address, self.instance
+                );
+            }
+            return;
+        }
         let current = Task::current_raw();
         // SAFETY: The current worker remains alive throughout printk. The task
         // name is bounded to TASK_COMM_LEN even if it is renamed concurrently.
@@ -122,9 +133,10 @@ unsafe extern "C" fn poll_faults(_: *mut bindings::work_struct) {
         }
         let Some(rmapi) = RmapiGuard::try_lock() else { break };
         let legacy = LEGACY.lock();
+        let cancels = POLLING.load(Ordering::Acquire) & POLL_CANCEL != 0;
         let batch = if let Some(_uvm) = UvmGuard::try_lock() {
             // SAFETY: RMAPI and UVM are both held, in that order.
-            unsafe { crate::uvm_node::nv_rs_uvm_service_replayable_faults(*legacy) }
+            unsafe { crate::uvm_node::nv_rs_uvm_service_replayable_faults(*legacy || cancels) }
         } else {
             crate::uvm_node::FaultBatch::default()
         };
@@ -133,6 +145,10 @@ unsafe extern "C" fn poll_faults(_: *mut bindings::work_struct) {
             let recovery = fault.recover(&rmapi);
             (fault, recovery)
         });
+        // SAFETY: RM serializes the last dequeue, recovery, retry and every new cancel.
+        if cancels && !unsafe { crate::rmapi_node::nv_rs_rmapi_has_ready_cancelled() } {
+            POLLING.fetch_and(!POLL_CANCEL, Ordering::AcqRel);
+        }
         drop(legacy);
         drop(rmapi);
         if batch.raw != 0 {
@@ -332,12 +348,16 @@ fn update_polling(users: &PollUsers, legacy: bool) {
             reasons |= POLL_R620;
         }
     }
-    POLLING.store(reasons, Ordering::Release);
+    // The worker clears CANCEL under RM, never while holding POLL_USERS.
+    // Do not restore that bit from a stale snapshot during a legacy stop.
+    let _ = POLLING.try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+        Some(if users.closed { 0 } else { reasons | (old & POLL_CANCEL) })
+    });
     // A stop can run under RM. A worker in hmm_range_fault may be
     // faulting a private page back to RAM and need that same lock.
     // A queued pass observes zero and exits. An in-flight pass takes
     // references of its own and revalidates the ticket before publishing.
-    if reasons != 0 {
+    if POLLING.load(Ordering::Acquire) != 0 {
         queue_fault_poll();
     }
 }
@@ -357,6 +377,16 @@ pub(crate) fn fault_poll_r620_abandon() {
     users.r620 = users.r620.saturating_sub(1);
     if users.r620 == 0 {
         POLLING.fetch_and(!POLL_R620, Ordering::Release);
+    }
+}
+
+/// RM is held. Even after a handoff to stock UVM keep servicing cancels
+/// already issued by this driver, without claiming stock's rings.
+pub(crate) fn fault_poll_cancels() {
+    let users = POLL_USERS.lock();
+    if !users.closed {
+        POLLING.fetch_or(POLL_CANCEL, Ordering::AcqRel);
+        queue_fault_poll();
     }
 }
 

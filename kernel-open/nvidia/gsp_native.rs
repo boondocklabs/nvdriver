@@ -42,6 +42,8 @@ unsafe extern "C" {
 static mut GSP: bool = true;
 static GSP_RM_580: &[u8] = b"580\0";
 static mut GSP_RM: *const c_char = GSP_RM_580.as_ptr().cast();
+#[cfg(nv_rs_unified)]
+static mut GA10X_NVLINK: *const c_char = c"off".as_ptr().cast();
 static mut EVENTS: bool = true;
 static mut PASSTHRU: i32 = -1;
 static mut V100_RESERVE_MB: u32 = 0;
@@ -120,6 +122,26 @@ param!(
     ptr::null_mut(),
     0o644
 );
+#[cfg(nv_rs_unified)]
+param!(PARAM_NVLINK, "ga10x_nvlink", &raw const bindings::param_ops_charp, (&raw mut GA10X_NVLINK).cast(), 0o444);
+#[cfg(nv_rs_unified)]
+metadata!(TYPE_NVLINK, "parmtype=ga10x_nvlink:charp");
+#[cfg(nv_rs_unified)]
+metadata!(DESC_NVLINK, "parm=ga10x_nvlink:GSP-RM NVLink mode: off (default), probe (read-only queries), status (GA102-GA107 CAPS and STATUS)");
+
+/// Read the immutable NVLink boot option, preserving unknown values for the caller's diagnostic.
+#[cfg(nv_rs_unified)]
+pub(crate) fn nvlink_mode() -> Option<nv_rs_core::gpu::nvlink_gsp::Mode> {
+    use nv_rs_core::gpu::nvlink_gsp::Mode;
+    // SAFETY: the parameter is read-only after module initialization.
+    let value = unsafe { GA10X_NVLINK };
+    if value.is_null() {
+        return Some(Mode::Off);
+    }
+    // SAFETY: param_ops_charp retains the NUL-terminated value through module exit.
+    Mode::parse(unsafe { core::ffi::CStr::from_ptr(value.cast()) }.to_bytes())
+}
+
 param!(PARAM_GSP_RM, "ga10x_gsp_rm", &raw const bindings::param_ops_charp, (&raw mut GSP_RM).cast(), 0o444);
 metadata!(TYPE_GSP_RM, "parmtype=ga10x_gsp_rm:charp");
 metadata!(DESC_GSP_RM, "parm=ga10x_gsp_rm:GSP-RM profile release or auto (default: 580)");

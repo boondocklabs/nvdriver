@@ -296,14 +296,14 @@ pub(super) unsafe extern "C" fn vm_edu_dma_irq_checks(pci: *mut c_void, out: *mu
         report.mode = nv_rs_irq_mode(irq);
         check!(checks, report.mode == allowed);
 
-        // Failed rollback retains handlers and still allows transfers.
+        // Failed rollback retains handlers disarmed. Re-arm after clearing both faults.
         guest.fail_unmask.store(true, Ordering::Relaxed);
         guest.fail_mask.store(true, Ordering::Relaxed);
         check!(checks, nv_rs_irq_arm(irq) == EIO);
         check!(checks, nv_rs_irq_close(irq) == EIO);
-        check!(checks, nv_rs_irq_arm(irq) == EBUSY);
         guest.fail_unmask.store(false, Ordering::Relaxed);
         guest.fail_mask.store(false, Ordering::Relaxed);
+        check!(checks, nv_rs_irq_arm(irq) == 0);
 
         let data = core::array::from_fn::<_, 64, _>(|index| (index as u8) ^ 0x5a);
         let mut result = [0u8; 64];

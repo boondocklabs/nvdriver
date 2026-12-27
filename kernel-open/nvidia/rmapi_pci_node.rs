@@ -251,6 +251,8 @@ unsafe fn publish(node: *mut GpuNode, minor: u32, registration: &Registration, g
             (*node).static_bar1_end = None;
         }
         (*node).userd_pm_lost = false;
+        #[cfg(nv_rs_unified)]
+        super::rmapi_pgraph_rc::publish_chip(minor as usize, gpu_id, gpu.boot0);
         (*node).live = true;
     }
 }
@@ -441,6 +443,8 @@ impl Retiring {
                     function = (*node).pdev.as_ref().map_or(0, |dev| (dev.devfn & 7) as u8);
                 }
                 (*node).live = false;
+                #[cfg(nv_rs_unified)]
+                super::rmapi_pgraph_rc::publish_chip(minor as usize, 0, 0);
                 (*node).pdev = ptr::null_mut();
                 (*node).device = ptr::null_mut();
                 mem::replace(&mut (*node).owner, ptr::null_mut())
@@ -628,14 +632,19 @@ unsafe extern "C" fn nv_rs_rmapi_handle_rc_fault(gpu: u32, instance: u64, addres
     #[cfg(not(nv_rs_unified))]
     let (channel, tsg, diagnostics, notified) = {
         // The EDU module links its RM backing as a separate object.
-        unsafe extern "C" {
+        unsafe extern "Rust" {
             #[link_name = "nv_rs_rmapi_rc_recover_fault"]
             fn guest_recover(gpu: u32, instance: u64, xid: u32, cancelled: bool, channel: *mut u32,
-                             tsg: *mut u32, diag: *mut u32, retry: *mut bool) -> u32;
+                             tsg: *mut u32, diag: *mut u32, stale: *mut bool, retry: *mut bool) -> u32;
         }
         let (mut ch, mut tsg, mut diag) = (0, 0, [0u32; 3]);
         // SAFETY: NodeLock serializes recovery and all output buffers are live.
-        let sent = unsafe { guest_recover(gpu, instance, xid, false, &mut ch, &mut tsg, diag.as_mut_ptr(), ptr::null_mut()) };
+        let sent = unsafe {
+            guest_recover(
+                gpu, instance, xid, false, &mut ch, &mut tsg, diag.as_mut_ptr(),
+                ptr::null_mut(), ptr::null_mut(),
+            )
+        };
         (ch, tsg, diag, sent)
     };
     drop(lock);

@@ -4718,6 +4718,54 @@ int main(void) {
 
 
 class NativeR620(unittest.TestCase):
+    def test_disconnected_ports_reset_caps_without_aux_or_logging(self):
+        import sys
+        sys.path.insert(0, str(ROOT / "tests/offline"))
+        from native_fixture import run_rust_case
+
+        folder = ROOT / "kernel-open/nvidia-modeset"
+        backend = (folder / "modeset_backend_native.rs").read_text()
+        start = backend.index("for c in connectors.iter() {", backend.index("display.dp_mask.store("))
+        refresh = backend[start:backend.index("if !route.multi", start)]
+        dp = (folder / "modeset_dp.rs").read_text()
+        self.assertNotIn("DPCD caps:", refresh + dp)
+        program = "mod dp {\n" + dp + r"""
+pub fn cache() -> Cache {
+    Cache { generation: AtomicU32::new(0), slots: [const {AtomicU64::new(0)};32] }
+}
+}
+mod pushbuffer {
+    pub fn probe_sink(_:u32,_:u32)->Option<super::dp::Sink>{panic!("disconnected port probed")}
+}
+mod backend {
+    use super::dp;
+    const DP:u32=1;
+    const EDP:u32=2;
+    struct Port {connected:u8, connector_type:u32, dpy_id:u32}
+    struct Display {dp:dp::Cache,h_client:u32}
+    impl Display {
+        fn with_aux<T>(&self,_:u32,_:impl FnOnce()->T)->T { panic!("AUX taken") }
+    }
+    pub fn check() {
+        let display=Display{dp:dp::cache(),h_client:1};
+        let connectors=[12,13].map(|bit|Port{connected:0,connector_type:DP,dpy_id:1<<bit});
+        for _ in 0..2 {
+            let old = display.dp.begin();
+            let generation = display.dp.begin();
+""" + refresh + r"""
+            for c in &connectors {
+                display.dp.publish(c.dpy_id,old,Some(dp::Sink{rate:20,lanes:2,enhanced:true,repeaters:None}));
+                let fallback = display.dp.load(c.dpy_id);
+                assert_eq!((fallback.rate,fallback.lanes,fallback.enhanced),(30,4,false));
+            }
+        }
+    }
+}
+fn main(){backend::check()}
+"""
+        run_rust_case(program, "dp_disconnected_caps")
+
+
     def test_rm_device_instance_matching_and_retention(self):
         import sys
         sys.path.insert(0, str(ROOT / "tests/offline"))

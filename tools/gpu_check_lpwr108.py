@@ -86,8 +86,8 @@ def main(argv=None) -> None:
     fixture = ROOT / 'tools/gpu_gv100_lpwr108_bindings_eval.rs'
     binary = ROOT / 'target/lpwr108-binding-oracle'
     binary.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run([os.environ.get('RUSTC', 'rustc'), '--edition=2024', str(fixture), '-o', str(binary)], check=True)
-    lines = subprocess.check_output([str(binary)], text=True).splitlines()
+    subprocess.run([os.environ.get('RUSTC', 'rustc'), '--edition=2024', str(fixture), '-o', str(binary)], check=True, timeout=120)
+    lines = subprocess.check_output([str(binary)], text=True, timeout=60).splitlines()
     expected_lines = [
         f'chip{chip:02x} RM{i} +108={fn}'
         for chip, fn in [(0x23, '_nv019295rm'), (0x34, '_nv019288rm'), (0x3D, '_nv019290rm'), (0x3C, '_nv019294rm')]
@@ -96,7 +96,7 @@ def main(argv=None) -> None:
     if lines != expected_lines:
         raise SystemExit(f'unexpected LPWR +108 oracle output: {lines}')
 
-    sweep = subprocess.check_output([str(binary), '--sweep'])
+    sweep = subprocess.check_output([str(binary), '--sweep'], timeout=60)
     sweep_sha256 = hashlib.sha256(sweep).hexdigest()
     if sweep_sha256 != '509493fb8046fe236678b4d0cac60e8dd6009ac2d5e8cff1009d2c2ad55f7511':
         raise SystemExit(f'LPWR chip sweep differs from the original C fixture: {sweep_sha256}')

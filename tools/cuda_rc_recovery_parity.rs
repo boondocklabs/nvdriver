@@ -150,12 +150,11 @@ fn run_healthy(api: &Api, mut seed: u32) -> Phase {
                 ))
             })
         };
-        unsafe { (api.free)(device_buffer) };
-        result
+        // Evaluate every release while preserving the first failed CUDA call.
+        result.and(status(unsafe { (api.free)(device_buffer) }))
     })();
 
-    unsafe { (api.unload)(module) };
-    match result {
+    match result.and(status(unsafe { (api.unload)(module) })) {
         Ok(()) => {
             let digest = fnv_words(host);
             Phase {
@@ -268,6 +267,16 @@ fn fresh_process(program: &OsStr) -> Option<u32> {
     u32::from_str_radix(value, 16).ok()
 }
 
+fn check_recovery(api: &Api, context: Context) -> Phase {
+    let mut phase = run_healthy(api, PHASE3_SEED);
+    let rc = unsafe { (api.destroy)(context) };
+    if phase.ok && rc != 0 {
+        phase.ok = false;
+        phase.rc = rc;
+    }
+    phase
+}
+
 fn execute(api: &Api, mode: Mode, watchdog: Watchdog, program: &OsStr) -> u8 {
     let child = mode == Mode::Phase3Child;
     let (device, context) = match initial_context(api, child) {
@@ -275,8 +284,7 @@ fn execute(api: &Api, mode: Mode, watchdog: Watchdog, program: &OsStr) -> u8 {
         Err(code) => return code,
     };
     if child {
-        let Phase { ok, rc, digest } = run_healthy(api, PHASE3_SEED);
-        unsafe { (api.destroy)(context) };
+        let Phase { ok, rc, digest } = check_recovery(api, context);
         drop(watchdog);
         println!(
             "CHILD_PHASE3 ok={} rc={rc} digest=0x{digest:08x}",
@@ -312,9 +320,7 @@ fn execute(api: &Api, mode: Mode, watchdog: Watchdog, program: &OsStr) -> u8 {
     let mut next = ptr::null_mut();
     let create = unsafe { (api.create)(&mut next, 0, device) };
     let same = if create == 0 {
-        let phase = run_healthy(api, PHASE3_SEED);
-        unsafe { (api.destroy)(next) };
-        phase
+        check_recovery(api, next)
     } else {
         Phase::default()
     };

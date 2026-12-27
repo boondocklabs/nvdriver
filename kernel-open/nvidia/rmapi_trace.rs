@@ -48,17 +48,21 @@ pub(crate) fn kernel_status(escape: u32, id: u32, status: u32) {
     }
 }
 
-static mut LIMITS: [b::ratelimit_state; 6] =
-    [const { unsafe { mem::MaybeUninit::zeroed().assume_init() } }; 6];
+static mut LIMITS: [b::ratelimit_state; 7] =
+    [const { unsafe { mem::MaybeUninit::zeroed().assume_init() } }; 7];
 
 pub(super) unsafe fn init() {
     unsafe {
         #[cfg(nv_rs_unified)]
         SEEN.init();
-        for index in 0..6 {
+        for index in 0..7 {
             let limit = (&raw mut LIMITS).cast::<b::ratelimit_state>().add(index);
             (*limit).interval = b::DEFAULT_RATELIMIT_INTERVAL as i32;
             (*limit).burst = b::DEFAULT_RATELIMIT_BURST as i32;
+            if index == 6 {
+                (*limit).interval = b::__msecs_to_jiffies(60_000) as i32;
+                (*limit).burst = 1;
+            }
             #[cfg(CONFIG_DEBUG_SPINLOCK)]
             {
                 unsafe extern "C" {
@@ -117,7 +121,17 @@ pub(super) fn runtime(command: u32, reply: &[u8], result: i32) {
             return;
         }
         if let Some((_, id, status)) = failure(command, reply) {
-            if command == 0x2b {
+            if sample_unsupported(command, id, status) {
+                // Keep these frequent probes out of the normal diagnostic budget.
+                if !limited(6) {
+                    let task = kernel::task::Task::current_raw();
+                    b::_printk(
+                        c"\x016nvidia_rs: rt %.*s[%d] RM ioctl=0x%x class/cmd=0x%x status=0x%x\n".as_ptr().cast(),
+                        b::TASK_COMM_LEN as i32, (&raw const (*task).comm).cast::<core::ffi::c_void>(),
+                        (*task).pid, command, id, status,
+                    );
+                }
+            } else if command == 0x2b {
                 if (id, status) != (0x83de, 0x19) && !limited(1) {
                     b::_printk(
                         c"\x016nvidia_rs: rt RM_ALLOC class=0x%x status=0x%x\n"
@@ -180,6 +194,11 @@ pub(super) fn failure(escape: u32, reply: &[u8]) -> Option<(u32, u32, u32)> {
         _ => return None,
     };
     (status != 0).then_some((field(0)?, id, status))
+}
+
+fn sample_unsupported(command: u32, id: u32, status: u32) -> bool {
+    status == 0x56 && matches!((command, id),
+        (0x2b, 0xc639 | 0xc640) | (0x2a, 0x2080_a61d | 0x2080_852f))
 }
 
 fn report_control(id: u32, status: u32, size: u32) -> bool {

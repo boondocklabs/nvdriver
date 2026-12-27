@@ -96,6 +96,7 @@ def load_defined_symbols(binary: Path) -> set[str]:
         ["nm", "--defined-only", str(binary)],
         text=True,
         env=dict(os.environ, LC_ALL="C"),
+        timeout=60,
     )
     symbols = set()
     for line in out.splitlines():
@@ -135,6 +136,7 @@ def inspect_symbol(binary: Path, sym: str) -> dict[str, object]:
         ["objdump", "-dr", "--no-show-raw-insn", f"--disassemble={sym}", str(binary)],
         text=True,
         env=dict(os.environ, LC_ALL="C"),
+        timeout=60,
     )
     return parse_objdump_inspect(sym, out)
 
@@ -234,11 +236,13 @@ def run_self_check() -> int:
                 [rustc, "--edition=2024", "--crate-type=lib", "--emit=obj",
                  str(fixture), "-o", str(obj)],
                 check=True,
+                timeout=120,
             )
             proc = subprocess.run(
                 [sys.executable, str(Path(__file__)), "--binary", str(obj), "--paths", str(src_rs), "--json"],
                 capture_output=True,
                 text=True,
+                timeout=120, check=False,
             )
             _check(
                 proc.returncode == 1,
@@ -252,6 +256,7 @@ def run_self_check() -> int:
                 [sys.executable, str(Path(__file__)), "--binary", str(obj), "--paths", str(td_path / "typo.rs")],
                 capture_output=True,
                 text=True,
+                timeout=120, check=False,
             )
             _check(
                 missing_proc.returncode == 2,

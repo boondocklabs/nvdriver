@@ -55,6 +55,7 @@ RUST_ABI_INTRA = {
     "nv_rs_rmapi_os_unlock_user_pages",
     "nv_rs_firmware_request", "nv_rs_firmware_request_nowarn", "nv_rs_firmware_release",
     "gp102_mask", "gp102_unmask", "gp102_top", "gp102_thread",
+    "nv_rs_pci_upstream_max_gen", "nv_rs_registry_msi_options", "nv_rs_pci_drain_removed_dma",
     "nv_rs_irq_close", "nv_rs_irq_close_lost", "nv_rs_pci_bar1_zero",
     "nv_rs_dma_reg_find", "nv_rs_dma_reg_insert", "nv_rs_dma_reg_mark_needs_sync",
     "nv_rs_rmapi_gpu_device_get", "nv_rs_rmapi_gpu_device_live",
@@ -104,7 +105,10 @@ RUST_ABI_INTRA = {
     "nv_rs_kcb_lock_acquire", "nv_rs_kcb_lock_release", "nv_rs_rmapi_os_pages_wc",
     "nv_rs_irq_prepare", "nv_rs_irq_prepare_cold_pci", "nv_rs_irq_bind",
     "ga10x_mask", "ga10x_unmask", "ga10x_top", "ga10x_thread",
-    "gv100_mask", "gv100_unmask", "gv100_top", "gv100_thread",
+    "nv_rs_irq_close_notify", "retire_irq_context", "nv_rs_irq_register_cold_pci",
+    "nv_rs_irq_cold_capabilities", "nv_rs_irq_mode", "nv_rs_irq_vectors", "nv_rs_irq_msix_boot_timeout",
+    "cold_teardown_mask", "cold_teardown_unmask", "cold_teardown_top", "cold_teardown_thread",
+    "gv100_unmask_preserving_pfifo", "gv100_mask", "gv100_unmask", "gv100_top", "gv100_thread",
     "chain_mask", "chain_unmask", "chain_top", "chain_thread",
     "gp100_mask", "gp100_unmask", "gp100_top", "gp100_thread",
     "live_irq_mask", "live_irq_unmask", "live_irq_top", "live_irq_thread",
@@ -232,7 +236,9 @@ def rewrite(source: Path, group: str, root: Path, native: dict[str, str], driver
         # The coherent DMA backend is linked into this crate. Only standalone
         # fixtures need its external calling convention.
         dma_calls = {s for s, owner in native.items() if owner == "dma_native" and s.startswith("nv_rs_dma_")}
-        for symbol in RUST_ABI_INTRA | dma_calls:
+        # Skip full-source ABI regex scans for functions absent from this module.
+        definitions = set(re.findall(r"\bfn\s+(\w+)\s*\(", text))
+        for symbol in (RUST_ABI_INTRA | dma_calls) & definitions:
             if group != "native" and symbol in {
                 "nv_rs_uvm_kvzalloc", "nv_rs_uvm_kvfree", "nv_rs_uvm_cpu_to_dma",
                 "nv_rs_os_busy_us", "nv_rs_os_schedule_tick",

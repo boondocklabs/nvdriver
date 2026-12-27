@@ -358,22 +358,44 @@ impl Gpu {
         Ok(())
     }
 
-    fn close(&self, api: &Api) {
+    fn close(&self, api: &Api, teardown: &mut Teardown) {
         if self.context.is_null() {
             return;
         }
-        unsafe {
-            let _ = self.select(api);
-            if self.source != 0 {
-                (api.free)(self.source);
-            }
-            if self.dest != 0 {
-                (api.free)(self.dest);
-            }
+        if teardown.select(api, self) {
+            teardown.free(api, &[self.source, self.dest]);
             if !self.module.is_null() {
-                (api.unload)(self.module);
+                teardown.record(unsafe { (api.unload)(self.module) });
             }
-            (api.destroy)(self.context);
+        }
+        teardown.record(unsafe { (api.destroy)(self.context) });
+    }
+}
+
+#[derive(Default)]
+struct Teardown(Status);
+impl Teardown {
+    fn record(&mut self, error: Status) {
+        if self.0 == 0 {
+            self.0 = error;
+        }
+    }
+
+    fn select(&mut self, api: &Api, gpu: &Gpu) -> bool {
+        match gpu.select(api) {
+            Ok(()) => true,
+            Err(rc) => {
+                self.record(rc);
+                false
+            }
+        }
+    }
+
+    fn free(&mut self, api: &Api, addresses: &[DevicePtr]) {
+        for &address in addresses {
+            if address != 0 {
+                self.record(unsafe { (api.free)(address) });
+            }
         }
     }
 }
@@ -643,9 +665,14 @@ impl RingResult {
         }
         self.ok = true;
         for ((gpu, data), result) in job.gpus.iter().zip(buffers).zip(&mut self.per_gpu) {
-            let _ = gpu.select(job.api);
-            if unsafe { (job.api.download)(output.as_mut_ptr().cast(), source(data), BYTES) } == 0 {
-                *result = Check::compare(output, job.expected);
+            match gpu.select(job.api).and_then(|()| {
+                status(unsafe {
+                    (job.api.download)(output.as_mut_ptr().cast(), source(data), BYTES)
+                })
+            }) {
+                Ok(()) => *result = Check::compare(output, job.expected),
+                Err(rc) if self.status == 0 => self.status = rc,
+                Err(_) => {}
             }
             self.ok &= result.ok;
         }
@@ -688,6 +715,7 @@ impl RingJob<'_> {
         output: &mut [u32],
         reduce: &mut RingResult,
         store: &mut RingResult,
+        teardown: &mut Teardown,
     ) {
         let mut buffers: Vec<_> = self.gpus.iter().map(|_| RingBuffer::default()).collect();
         let state = init_ring(self.api, self.gpus, &mut buffers, mode).and_then(|_| match mode {
@@ -707,11 +735,9 @@ impl RingJob<'_> {
         }
 
         for (gpu, data) in self.gpus.iter().zip(buffers) {
-            let _ = gpu.select(self.api);
-            for address in [data.sum, data.previous, data.next, data.store] {
-                if address != 0 {
-                    unsafe { (self.api.free)(address) };
-                }
+            let allocations = [data.sum, data.previous, data.next, data.store];
+            if allocations.iter().any(|&a| a != 0) && teardown.select(self.api, gpu) {
+                teardown.free(self.api, &allocations);
             }
         }
     }
@@ -771,6 +797,7 @@ fn execute(api: &Api) -> bool {
     let mut memcpy = RingResult::new(count);
     let mut direct = RingResult::new(count);
     let mut store = RingResult::new(count);
+    let mut teardown = Teardown::default();
     if all_kernels_ok {
         let mut enabled = [[false; MAX_GPUS]; MAX_GPUS];
         let mut scratch = vec![0; WORDS];
@@ -808,24 +835,38 @@ fn execute(api: &Api) -> bool {
             gpus: &gpus,
             expected: &expected_sum,
         };
-        job.run(Reduction::Copy, &mut scratch, &mut memcpy, &mut store);
+        job.run(
+            Reduction::Copy,
+            &mut scratch,
+            &mut memcpy,
+            &mut store,
+            &mut teardown,
+        );
         if all_enabled {
-            job.run(Reduction::Direct, &mut scratch, &mut direct, &mut store);
+            job.run(
+                Reduction::Direct,
+                &mut scratch,
+                &mut direct,
+                &mut store,
+                &mut teardown,
+            );
         }
 
         for (i, gpu) in gpus.iter().enumerate() {
             for (j, peer) in gpus.iter().enumerate() {
-                if enabled[i][j] && gpu.select(api).is_ok() {
-                    unsafe { (api.disable)(peer.context) };
+                if enabled[i][j] && teardown.select(api, gpu) {
+                    teardown.record(unsafe { (api.disable)(peer.context) });
                 }
             }
         }
     }
     for gpu in &gpus {
-        gpu.close(api);
+        gpu.close(api, &mut teardown);
     }
 
-    let passed = enum_ok
+    let rc_teardown = teardown.0;
+    let passed = rc_teardown == 0
+        && enum_ok
         && uuids_distinct
         && all_kernels_ok
         && all_enabled
@@ -834,7 +875,7 @@ fn execute(api: &Api) -> bool {
         && direct.ok
         && store.ok;
     print!(
-        r#"{{"passed":{passed},"rc_init":{rc_init},"rc_count":{rc_count},"device_count":{reported_count},"uuids_distinct":{uuids_distinct},"gpus":["#
+        r#"{{"passed":{passed},"rc_init":{rc_init},"rc_count":{rc_count},"rc_teardown":{rc_teardown},"device_count":{reported_count},"uuids_distinct":{uuids_distinct},"gpus":["#
     );
     for (index, gpu) in gpus.iter().enumerate() {
         if index != 0 {

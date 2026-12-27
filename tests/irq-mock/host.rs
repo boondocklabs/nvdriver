@@ -64,6 +64,7 @@ pub(super) struct State {
     pub(super) enables: u32,
     pub(super) disables: u32,
     pub(super) intx_disabled: u32,
+    pub(super) intx_enabled: u32,
     pub(super) attempts: Vec<Route>,
     pub(super) rejected_modes: u32,
     pub(super) fail_alloc: bool,
@@ -84,6 +85,7 @@ impl Default for State {
             enables: 0,
             disables: 0,
             intx_disabled: 0,
+            intx_enabled: 0,
             attempts: Vec::new(),
             rejected_modes: 0,
             fail_alloc: false,
@@ -172,6 +174,7 @@ pub(super) mod bindings {
     use super::*;
 
     pub(crate) const EIO: u32 = 5;
+    pub(crate) const ESTALE: u32 = 116;
     pub(crate) const EBUSY: u32 = 16;
     pub(crate) const ENODEV: u32 = 19;
     pub(crate) const EINVAL: u32 = 22;
@@ -280,8 +283,11 @@ pub(super) mod bindings {
     }
 
     pub(crate) unsafe fn pci_intx(_: *mut pci_dev, enable: i32) {
-        assert_eq!(enable, 0);
-        configure(|state| state.intx_disabled += 1);
+        configure(|state| match enable {
+            0 => state.intx_disabled += 1,
+            1 => state.intx_enabled += 1,
+            _ => unreachable!(),
+        });
     }
 
     pub(crate) unsafe fn request_threaded_irq(

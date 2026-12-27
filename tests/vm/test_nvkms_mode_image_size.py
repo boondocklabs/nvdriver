@@ -57,7 +57,7 @@ class DetailedTimingImageSizeTest(unittest.TestCase):
             (tmp / "le.rs").symlink_to(MODES.parent / "le.rs")
             (tmp / "probe.rs").write_text(program)
             subprocess.run(["rustc", "--edition=2024", tmp / "probe.rs", "-o", tmp / "probe"],
-                           check=True)
+                           check=True, timeout=60)
             dtd = bytearray.fromhex("02 3a 80 18 71 38 2d 40 58 2c 45 00 00 00 00 00 00 1e")
             # Stock 580.178.04 NvModeTimings for 1920x1080p60 at 148.5 MHz.
             wire = bytearray.fromhex(

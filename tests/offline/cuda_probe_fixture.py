@@ -1,5 +1,6 @@
 """Compile one real Rust parity tool against an offline CUDA stand-in."""
 
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -23,3 +24,22 @@ def build_probe(tool: str, target: Path) -> Path:
     subprocess.run(["rustc", "--edition=2024", str(exe.with_suffix(".rs")), "-o", str(exe)],
                    timeout=60, check=True)
     return exe
+
+
+def build_stub_probe(source: Path, stub: str, target: Path, *, wrap: tuple[str, ...] = ()) -> Path:
+    """Link the same Rust probe with a CPU-only CUDA symbol provider."""
+    obj = target / "stub.o"
+    executable = target / source.stem
+    wraps = "".join(f",--wrap={symbol}" for symbol in wrap)
+    subprocess.run(
+        [os.environ.get("CC", "cc"), "-O2", "-Wall", "-Wextra", "-Werror",
+         "-pthread", "-fPIC", "-x", "c", "-", "-c", "-o", str(obj)],
+        input=stub, text=True, check=True, timeout=60,
+    )
+    subprocess.run(
+        [os.environ.get("RUSTC", "rustc"), "--edition=2024", "-O", str(source),
+         "-C", f"link-arg={obj}", "-C", f"link-arg=-Wl,--export-dynamic,--wrap=dlopen{wraps}",
+         "-o", str(executable)],
+        check=True, timeout=60,
+    )
+    return executable

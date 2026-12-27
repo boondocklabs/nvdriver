@@ -335,14 +335,34 @@ impl<'a> ThreadStream<'a> {
     }
 }
 
+fn release_handle<T>(value: &mut *mut T, release: impl FnOnce(*mut T) -> Status) -> Status {
+    let handle = std::mem::replace(value, ptr::null_mut());
+    if handle.is_null() {
+        0
+    } else {
+        release(handle)
+    }
+}
+
+impl ThreadStream<'_> {
+    fn finish(&mut self) -> Result<(), Failure> {
+        // Evaluate both releases even when the first fails.
+        unsafe {
+            check(
+                release_handle(&mut self.event, |e| (self.api.event_drop)(e)),
+                "cuEventDestroy",
+            )
+            .and(check(
+                release_handle(&mut self.stream, |s| (self.api.stream_drop)(s)),
+                "cuStreamDestroy",
+            ))
+        }
+    }
+}
+
 impl Drop for ThreadStream<'_> {
     fn drop(&mut self) {
-        unsafe {
-            if !self.event.is_null() {
-                (self.api.event_drop)(self.event);
-            }
-            (self.api.stream_drop)(self.stream);
-        }
+        let _ = self.finish();
     }
 }
 
@@ -449,16 +469,24 @@ impl<'a> Primary<'a> {
     }
 }
 
+impl Primary<'_> {
+    fn finish(&mut self) -> Result<(), Failure> {
+        unsafe {
+            check(
+                release_handle(&mut self.module, |m| (self.api.unload)(m)),
+                "cuModuleUnload",
+            )
+            .and(check(
+                release_handle(&mut self.context, |_| (self.api.release)(self.device)),
+                "cuDevicePrimaryCtxRelease",
+            ))
+        }
+    }
+}
+
 impl Drop for Primary<'_> {
     fn drop(&mut self) {
-        unsafe {
-            if !self.module.is_null() {
-                (self.api.unload)(self.module);
-            }
-            if !self.context.is_null() {
-                (self.api.release)(self.device);
-            }
-        }
+        let _ = self.finish();
     }
 }
 
@@ -530,7 +558,7 @@ fn mt_iteration(
 fn mt_worker(primary: &Primary<'_>, gate: &Gate, tid: u32) -> WorkerResult {
     let resources = ThreadStream::open(primary.api, primary.context);
     let arrived = gate.arrive();
-    let resources = match resources {
+    let mut resources = match resources {
         Ok(resources) => resources,
         Err(failure) => return WorkerResult::failure(-1, failure),
     };
@@ -543,6 +571,9 @@ fn mt_worker(primary: &Primary<'_>, gate: &Gate, tid: u32) -> WorkerResult {
             Ok(hash) => digest = hash,
             Err(failure) => return WorkerResult::failure(iter as i32, failure),
         }
+    }
+    if let Err(failure) = resources.finish() {
+        return WorkerResult::failure(-1, failure);
     }
     WorkerResult {
         ok: true,
@@ -746,10 +777,16 @@ impl<'a> ProducerConsumer<'a> {
             };
             let produced = producer.join().expect("CUDA producer panicked");
             let consumed = consumer.join().expect("CUDA consumer panicked");
-            unsafe { (self.primary.api.stream_sync)(self.a) };
+            let sync = unsafe { (self.primary.api.stream_sync)(self.a) };
             let prod_ok = produced.is_ok();
             let cons_ok = consumed.is_ok();
             if let (true, Ok(digest)) = (prod_ok, &consumed) {
+                if sync != 0 {
+                    return ProducerResult {
+                        error: format!("stream_a_sync_rc={sync}"),
+                        ..Default::default()
+                    };
+                }
                 return ProducerResult {
                     ok: true,
                     digest: *digest,
@@ -774,25 +811,53 @@ impl<'a> ProducerConsumer<'a> {
     }
 }
 
+impl ProducerConsumer<'_> {
+    fn finish(&mut self) -> Result<(), Failure> {
+        let api = self.primary.api;
+        // The threads have both joined. Keep the first failure, but release
+        // every resource acquired during setup, including on partial setup.
+        let mut result = Ok(());
+        let mut record = |rc, step| {
+            if result.is_ok() {
+                result = check(rc, step)
+            }
+        };
+        if let Some(mut out) = self.host_output.take() {
+            record(out.release(), "cuMemFreeHost_out");
+        }
+        if let Some(mut input) = self.host_input.take() {
+            record(input.release(), "cuMemFreeHost_in");
+        }
+        if let Some(mut out) = self.output.take() {
+            record(out.release(), "cuMemFree_out");
+        }
+        if let Some(mut mid) = self.intermediate.take() {
+            record(mid.release(), "cuMemFree_mid");
+        }
+        if let Some(mut input) = self.input.take() {
+            record(input.release(), "cuMemFree_in");
+        }
+        unsafe {
+            record(
+                release_handle(&mut self.event, |e| (api.event_drop)(e)),
+                "cuEventDestroy",
+            );
+            record(
+                release_handle(&mut self.b, |s| (api.stream_drop)(s)),
+                "cuStreamDestroy_b",
+            );
+            record(
+                release_handle(&mut self.a, |s| (api.stream_drop)(s)),
+                "cuStreamDestroy_a",
+            );
+        }
+        result
+    }
+}
+
 impl Drop for ProducerConsumer<'_> {
     fn drop(&mut self) {
-        drop(self.host_output.take());
-        drop(self.host_input.take());
-        drop(self.output.take());
-        drop(self.intermediate.take());
-        drop(self.input.take());
-        unsafe {
-            let api = self.primary.api;
-            if !self.event.is_null() {
-                (api.event_drop)(self.event);
-            }
-            if !self.b.is_null() {
-                (api.stream_drop)(self.b);
-            }
-            if !self.a.is_null() {
-                (api.stream_drop)(self.a);
-            }
-        }
+        let _ = self.finish();
     }
 }
 
@@ -950,25 +1015,39 @@ fn execute(api: &Api) -> bool {
     let mut workers = std::array::from_fn::<_, THREADS, _>(|_| WorkerResult::default());
     let mut pc = ProducerResult::default();
     let mut cycles = CycleReport::default();
+    let mut primary_cleanup_ok = false;
+    let mut primary_cleanup_error = None;
 
     if [init, count, rc_device] == [0; 3] {
         match Primary::open(api, device) {
-            Ok(primary) => {
+            Ok(mut primary) => {
                 workers = thread_stress(&primary);
                 pc = match ProducerConsumer::setup(&primary) {
-                    Ok(test) => test.run(),
+                    Ok(mut test) => {
+                        let mut result = test.run();
+                        if let Err(error) = test.finish() {
+                            if result.ok {
+                                result.ok = false;
+                                result.error = format!("{}_rc={}", error.step, error.rc);
+                            }
+                        }
+                        result
+                    }
                     Err(failure) => ProducerResult {
                         error: format!("setup_rc={}", failure.rc),
                         ..Default::default()
                     },
                 };
+                primary_cleanup_error = primary.finish().err();
+                primary_cleanup_ok = primary_cleanup_error.is_none();
             }
             Err(rc) => pc.error = format!("primary_ctx_setup_rc={rc}"),
         }
         cycles = context_stress(api, device);
     }
     let mt_ok = workers.iter().all(|worker| worker.ok);
-    let passed = [init, count, rc_device] == [0; 3] && mt_ok && pc.ok && cycles.ok;
+    let passed =
+        [init, count, rc_device] == [0; 3] && mt_ok && pc.ok && primary_cleanup_ok && cycles.ok;
     print!(
         concat!(
             r#"{{"passed":{},"rc_init":{},"rc_count":{},"dev_count":{},"mt_stress_ok":{},"#,
@@ -1002,6 +1081,13 @@ fn execute(api: &Api) -> bool {
     );
     if !pc.ok {
         print!(r#""prod_cons_error":"{}","#, pc.error);
+    }
+    print!(r#""primary_cleanup_ok":{primary_cleanup_ok},"#);
+    if let Some(error) = primary_cleanup_error {
+        print!(
+            r#""primary_cleanup_error":"{}_rc={}","#,
+            error.step, error.rc
+        );
     }
     print!(
         r#""ctx_cycle_ok":{},"ctx_cycle_count":{},"ctx_cycle_digest":"0x{:016x}""#,

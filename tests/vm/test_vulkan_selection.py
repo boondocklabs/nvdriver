@@ -12,8 +12,8 @@ class VulkanSelectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "selection"
             subprocess.run([os.environ.get("RUSTC", "rustc"), "--edition=2024", "--test",
-                            str(source), "-o", str(probe)], check=True)
-            subprocess.run([str(probe)], check=True)
+                            str(source), "-o", str(probe)], check=True, timeout=60)
+            subprocess.run([str(probe)], check=True, timeout=60)
 
 
 if __name__ == "__main__":

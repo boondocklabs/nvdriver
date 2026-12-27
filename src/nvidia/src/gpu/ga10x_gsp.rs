@@ -470,6 +470,11 @@ pub struct InternalVramSpec {
     pub gr_ctx_bytes: u64,
     pub bar1_pt_bytes: u64,
     pub has_display: bool,
+    /// The stock CPU-RM's reserved heap for this GPU (`memmgrCalcReservedFbSpaceHal_GM107`,
+    /// [`crate::gpu::fb_heap_gmc::reserved_heap`]) where it is modeled, else 0. When set, it is the headroom of a pool
+    /// sized for the default number of context sets: the kernel-side area then withholds what stock withholds, and
+    /// contexts past it take lent client-heap chunks (stock divergences SD-177, SD-102).
+    pub stock_reserved_heap: u64,
 }
 
 /// Partition of `[heap_base, heap_limit]` into the kernel-side internal pool `[int_floor, int_top)`
@@ -501,7 +506,8 @@ impl InternalVramPlan {
 /// - `fixed = align_up(gr_global_bytes, 4 KiB) + floor_pad + align_up(bar1_pt_bytes, 4 KiB)`
 ///   `+ (64 KiB if has_display else 0) + 64 KiB /* CE scrub + boot margin */`
 /// - `headroom = (slots * gr_ctx_bytes + heap / 512).clamp(24 MiB, 256 MiB)`, `slots` = 128 with a
-///   display and the whole heap behind BAR1, else 40 (heuristic sizing
+///   display and the whole heap behind BAR1, else 40; in that second case `stock_reserved_heap` instead, where set
+///   (clamped the same way), so that the area is what the stock CPU-RM withholds (heuristic sizing
 ///   target for GR context sets and kernel VAS page tables, not a capacity guarantee or admission
 ///   limit: clamping to `[24 MiB, 256 MiB]` means larger context sets or denser 4 KiB page-table
 ///   workloads can still exhaust the pool earlier)
@@ -523,9 +529,10 @@ impl InternalVramPlan {
 /// Returns `None` if the heap is malformed, overflows, cannot leave at least `internal_bytes`
 /// of physical client VRAM, or `vram_limit_mb` clamps below `client_base`.
 ///
-/// On the measured RTX 3090 the pool exceeds the stock CPU-RM's reserved heap (`memmgrCalcReservedFbSpaceHal_GM107`
-/// budgets 39 MiB for contexts). This accounts for part of the observed `HEAP_FREE` and Vulkan budget gap
-/// (stock divergence SD-177).
+/// On the measured RTX 3090 the pool sized by context sets (126 MiB) exceeded the stock CPU-RM's reserved heap
+/// (`memmgrCalcReservedFbSpaceHal_GM107`, 94.25 MiB: 39 MiB for contexts and CeUtils, page tables for the whole heap);
+/// with `stock_reserved_heap` it is that heap plus what only the area holds (GR global buffers, BAR1 tables, display,
+/// margin), 106 MiB, and contexts past it take lent chunks (stock divergences SD-177, SD-102).
 pub const fn plan_internal_vram_split(spec: InternalVramSpec) -> Option<InternalVramPlan> {
     const MIB: u64 = 1 << 20;
     const PAGE_2M: u64 = 2 * MIB;
@@ -593,10 +600,13 @@ pub const fn plan_internal_vram_split(spec: InternalVramSpec) -> Option<Internal
     } else {
         GR_CTX_HEADROOM_SLOTS
     };
-    let raw_headroom = spec
-        .gr_ctx_bytes
-        .saturating_mul(ctx_slots)
-        .saturating_add(heap / 512);
+    let raw_headroom = if ctx_slots == GR_CTX_HEADROOM_SLOTS && spec.stock_reserved_heap != 0 {
+        spec.stock_reserved_heap
+    } else {
+        spec.gr_ctx_bytes
+            .saturating_mul(ctx_slots)
+            .saturating_add(heap / 512)
+    };
     let headroom = if raw_headroom < MIN_HEADROOM_BYTES {
         MIN_HEADROOM_BYTES
     } else if raw_headroom > MAX_HEADROOM_BYTES {
@@ -4164,6 +4174,8 @@ fn for_each_boot_registry_entry<F: FnMut(&'static [u8], u32)>(
     if opts.enable_dyn_bar1_p2p {
         f(b"RMDynBar1P2PEnable\0", 1);
         f(b"RMDisableFeatureDisablement\0", 1);
+        // 2 = NV_REG_STR_RM_FORCE_P2P_TYPE_NVLINK (nvrm_registry.h:1066), not BAR1 P2P: stock reads it on CPU-RM
+        // only (kernel_bif.c:770), where 2 keeps NVLink P2P (p2p_caps.c:138/190); see `pack_unlock_registry`
         f(b"RMForceP2PType\0", 2);
     }
     if opts.unpriv_profiling {
@@ -4191,7 +4203,7 @@ pub fn populate_boot_registry(
 }
 
 /// Encodes [`REGISTRY`], [`LOGON_RC`], and opt-in/default feature-unlock keys (`EnableResizableBar`,
-/// `RMDynBar1P2PEnable`, `RMDisableFeatureDisablement`, `RMForceP2PType`,
+/// `RMDynBar1P2PEnable`, `RMDisableFeatureDisablement`, `RMForceP2PType` (2 = NVLink, not BAR1),
 /// `RMRestrictProfilingToAdminUsers`, and `RMEnableEcc = 0` when `disable_ecc` is set).
 ///
 /// `RmLogonRC` is stock's `nv-reg.h` default (`NV_DEFINE_REG_ENTRY(__NV_RM_LOGON_RC, 1)`), which stock CPU-RM sends
@@ -4800,16 +4812,53 @@ mod tests {
 
         // Serialize vectors in the IRQ adapter so forced IRQ threads get priority inheritance on RT.
         let adapter = include_str!("../../../../kernel-open/nvidia/irq_native.rs");
-        assert!(adapter.contains("pci, MSIX | MSI | INTX, MAX_VECTORS as u32"));
-        let (_, top) = adapter
-            .split_once("fn handle_top(vector: &Vector)")
-            .unwrap();
-        let (top, _) = top.split_once("\n}").unwrap();
-        let (before, after) = top
-            .split_once("(bound.top)(bound.context, vector.index)")
-            .unwrap();
-        assert!(before.contains("_raw_spin_lock_irqsave"));
-        assert!(after.contains("_raw_spin_unlock_irqrestore"));
+        let prepare = c_code(glue_fn(adapter, "fn prepare_ga10x("));
+        let args = prepare.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(args.contains("pci, MSIX | MSI | INTX, MAX_VECTORS as u32, false, false,"));
+        let top = c_code(glue_fn(adapter, "fn handle_top(vector: &Vector)"));
+        assert!(top.contains("hot.with_top_lock(|| {"));
+        assert_glue_order(
+            &top,
+            [
+                "hot.with_top_lock(",
+                "(bound.top)(bound.context, vector.index)",
+                "})",
+            ],
+            1,
+        );
+        let guard = c_code(glue_fn(adapter, "fn with_top_lock<T>("));
+        assert_glue_order(
+            &guard,
+            ["self.lock_top()", "dispatch()", "self.unlock_top(flags)"],
+            1,
+        );
+        assert!(guard.contains("lock_irqsave(self.top_lock.get())"));
+        assert!(guard.contains("unlock_irqrestore(self.top_lock.get(), flags as _)"));
+        let locks = include_str!("../../../../kernel-open/nvidia/thread_state_native.rs");
+        for (name, rt, raw) in [
+            (
+                "fn lock_irqsave(",
+                "bindings::spin_lock(",
+                "bindings::_raw_spin_lock_irqsave(",
+            ),
+            (
+                "fn unlock_irqrestore(",
+                "bindings::spin_unlock(",
+                "bindings::_raw_spin_unlock_irqrestore(",
+            ),
+        ] {
+            let code = c_code(glue_fn(locks, name));
+            assert_glue_order(
+                &code,
+                [
+                    "#[cfg(CONFIG_PREEMPT_RT)]",
+                    rt,
+                    "#[cfg(not(CONFIG_PREEMPT_RT))]",
+                    raw,
+                ],
+                1,
+            );
+        }
     }
 
     extern crate std;
@@ -7199,6 +7248,7 @@ mod tests {
             gr_ctx_bytes,
             bar1_pt_bytes,
             has_display: true,
+            stock_reserved_heap: 0,
         })
         .expect("TU106 plan");
 
@@ -7369,6 +7419,7 @@ mod tests {
             gr_ctx_bytes,
             bar1_pt_bytes,
             has_display: true,
+            stock_reserved_heap: 0,
         })
         .expect("TU106 plan");
 
@@ -7455,6 +7506,7 @@ mod tests {
             gr_ctx_bytes: 2 * MIB,
             bar1_pt_bytes: rebar_pts,
             has_display: true,
+            stock_reserved_heap: 0,
         })
         .expect("GB205 ReBAR plan");
 
@@ -7479,6 +7531,7 @@ mod tests {
             gr_ctx_bytes: 2 * MIB,
             bar1_pt_bytes: small_pts,
             has_display: true,
+            stock_reserved_heap: 0,
         })
         .expect("GB205 non-ReBAR plan");
 
@@ -7512,6 +7565,7 @@ mod tests {
             gr_ctx_bytes,
             bar1_pt_bytes,
             has_display: true,
+            stock_reserved_heap: 0,
         })
         .expect("AD102 plan");
 
@@ -7543,6 +7597,7 @@ mod tests {
             gr_ctx_bytes,
             bar1_pt_bytes,
             has_display: true,
+            stock_reserved_heap: 0,
         })
         .expect("AD107 plan");
 
@@ -7580,6 +7635,7 @@ mod tests {
             gr_ctx_bytes: 2 * MIB,
             bar1_pt_bytes,
             has_display: false,
+            stock_reserved_heap: 0,
         })
         .expect("GA100 40 GB plan");
 
@@ -7625,6 +7681,7 @@ mod tests {
             gr_ctx_bytes: 2 * MIB + 512 * 1024, // 2.5 MiB
             bar1_pt_bytes,
             has_display: false,
+            stock_reserved_heap: 0,
         })
         .expect("80 GiB datacenter plan");
 
@@ -7669,6 +7726,7 @@ mod tests {
             gr_ctx_bytes: 2 * MIB,
             bar1_pt_bytes,
             has_display: true,
+            stock_reserved_heap: 0,
         })
         .expect("GB205 plan");
 
@@ -7727,6 +7785,7 @@ mod tests {
             gr_ctx_bytes: 0,
             bar1_pt_bytes,
             has_display: false,
+            stock_reserved_heap: 0,
         })
         .expect("two 32 MiB-aligned 4 KiB globals on fixed 256 MiB BAR1");
 
@@ -7792,6 +7851,7 @@ mod tests {
             gr_ctx_bytes: 0,
             bar1_pt_bytes,
             has_display: false,
+            stock_reserved_heap: 0,
         })
         .expect("four 32 MiB-aligned globals fall back to top");
         assert_eq!(top_plan.client_base, 32 * MIB);
@@ -7818,6 +7878,7 @@ mod tests {
             gr_ctx_bytes: 0,
             bar1_pt_bytes,
             has_display: false,
+            stock_reserved_heap: 0,
         })
         .expect("128 MiB-aligned global reserves floor padding");
         let order_128 = gr_global_alloc_order(&sz_128, &al_128);
@@ -7837,6 +7898,7 @@ mod tests {
                 gr_ctx_bytes: 0,
                 bar1_pt_bytes,
                 has_display: false,
+                stock_reserved_heap: 0,
             }),
             None
         );
@@ -7863,6 +7925,7 @@ mod tests {
             gr_ctx_bytes: 0xf_c000,
             bar1_pt_bytes,
             has_display: true,
+            stock_reserved_heap: 0,
         };
 
         // vram_limit_mb=64: 64 MiB < bot_top (98 MiB) -> falls back to top placement, preserving
@@ -7984,6 +8047,7 @@ mod tests {
             gr_ctx_bytes: 0,
             bar1_pt_bytes: 20 << 10,
             has_display: true,
+            stock_reserved_heap: 0,
         })
         .expect("capped client range < raw_internal falls back to top");
         assert_eq!(client_size_guard.internal_bytes, 140 * MIB);
@@ -8006,6 +8070,7 @@ mod tests {
             gr_ctx_bytes: 0xf_c000,
             bar1_pt_bytes: 0x3000,
             has_display: true,
+            stock_reserved_heap: 0,
         };
 
         for tiny_bar1 in [0, 64 * MIB, 128 * MIB, 192 * MIB] {
@@ -8056,6 +8121,7 @@ mod tests {
             gr_ctx_bytes: 0,
             bar1_pt_bytes: 12 << 10,
             has_display: false,
+            stock_reserved_heap: 0,
         })
         .expect("small heap");
         // fixed = 12 KiB + 64 KiB = 76 KiB, headroom clamped to 24 MiB -> align_up = 26 MiB.
@@ -8072,6 +8138,7 @@ mod tests {
             gr_ctx_bytes: 16 * MIB, // 40*16 + 512 = 1152 MiB -> clamped to 256 MiB
             bar1_pt_bytes: 2 * MIB,
             has_display: false,
+            stock_reserved_heap: 0,
         })
         .expect("huge heap");
         // fixed = 60 + 2 + 64 KiB = 62.06 MiB, headroom = 256 MiB -> 318.06 MiB -> 320 MiB.
@@ -8089,6 +8156,7 @@ mod tests {
                 gr_ctx_bytes: MIB,
                 bar1_pt_bytes: 12 << 10,
                 has_display: true,
+                stock_reserved_heap: 0,
             }),
             None
         );
@@ -8105,6 +8173,7 @@ mod tests {
                 gr_ctx_bytes: 0,
                 bar1_pt_bytes: 0,
                 has_display: false,
+                stock_reserved_heap: 0,
             }),
             None
         );
@@ -8119,6 +8188,7 @@ mod tests {
                 gr_ctx_bytes: 0,
                 bar1_pt_bytes: 0,
                 has_display: false,
+                stock_reserved_heap: 0,
             }),
             None
         );
@@ -8133,6 +8203,7 @@ mod tests {
                 gr_ctx_bytes: 0,
                 bar1_pt_bytes: 0,
                 has_display: false,
+                stock_reserved_heap: 0,
             }),
             None
         );
@@ -8147,6 +8218,7 @@ mod tests {
                 gr_ctx_bytes: 0,
                 bar1_pt_bytes: 0,
                 has_display: false,
+                stock_reserved_heap: 0,
             }),
             None
         );
@@ -8169,6 +8241,7 @@ mod tests {
             gr_ctx_bytes: 0xf_c000,
             bar1_pt_bytes: 0x10_0000,
             has_display: true,
+            stock_reserved_heap: 0,
         })
         .expect("zero-based bottom plan");
         assert_eq!(plan.int_floor, 2 * MIB);
@@ -8189,6 +8262,7 @@ mod tests {
             gr_ctx_bytes: 0xf_c000,
             bar1_pt_bytes: 0x10_0000,
             has_display: true,
+            stock_reserved_heap: 0,
         })
         .expect("top fallback plan");
         assert!(fallback.int_floor > 0);
