@@ -4934,7 +4934,7 @@ fn main() {
             binary = path.with_suffix("")
             subprocess.run(["rustc", "--edition=2024", "--test", path, "-o", binary], check=True)
             run_probe(binary, "abi_reply_rollback", cwd=tmp,
-                      args=("failed_allocations", "mixed_completion"))
+                      args=("failed_allocations", "mixed_completion", "event_layout", "hotplug"))
 
 
 if __name__ == "__main__":

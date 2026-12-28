@@ -946,7 +946,7 @@ pub(crate) struct Ga10xGpu {
     /// Runlist of each RM engine type (`NV2080_ENGINE_TYPE`: GR0 1, COPY0.. 9..), from GSP-RM's device info.
     pub runlist: [u8; 0x40],
     pub runlist_valid: [bool; 0x40],
-    /// BAR0 offset of the channel RAM of GR0's runlist (`ENGINE_INFO_TYPE_CHRAM_PRI_BASE`, 580), 0 when unknown.
+    /// BAR0 offset of the channel RAM of GR0's runlist (`gsp_device_info::gr0_chram_base`), 0 when unknown.
     pub gr0_chram: u32,
     /// GR0 got quiet for the sleep that begins (`sleep_quiesce`), so its state may be saved.
     pub sleep_ready: bool,
@@ -2250,32 +2250,6 @@ impl Ga10xGpu {
         }
     }
 
-    /// A pass found the head of the RC queue busy at `now_ns`: whether the GPU's Xid lines still wait for it
-    /// (`Ga10xGsp::rc_busy_holds_xids`); `false` without GSP-RM state.
-    pub(crate) fn rc_busy_holds_xids(&mut self, now_ns: u64) -> bool {
-        if self.gsp.is_null() {
-            return false;
-        }
-        // SAFETY: as in `pop_rc_notify`.
-        unsafe { (*self.gsp).rc_busy_holds_xids(now_ns) }
-    }
-
-    /// A pass wrote every queued RC without a busy write (`Ga10xGsp::rc_not_busy`).
-    pub(crate) fn rc_not_busy(&mut self) {
-        if !self.gsp.is_null() {
-            // SAFETY: as in `pop_rc_notify`.
-            unsafe { (*self.gsp).rc_not_busy() };
-        }
-    }
-
-    /// Keeps the record [`Self::peek_rc_notify`] returned queued with its progress (`Ga10xGsp::keep_rc_notify`).
-    pub(crate) fn keep_rc_notify(&mut self, rc: crate::ga10x_gsp::RcNotify) {
-        if !self.gsp.is_null() {
-            // SAFETY: as in `pop_rc_notify`.
-            unsafe { (*self.gsp).keep_rc_notify(rc) };
-        }
-    }
-
     /// A channel was allocated with `alloc_seq` `last + 1`: the queued RCs reach no TSG member allocated from now on
     /// (`Ga10xGsp::limit_rc_notify_members`).
     pub(crate) fn limit_rc_notify_members(&mut self, last: u64) {
@@ -2484,6 +2458,15 @@ impl Ga10xGpu {
     /// GSP-RM 615.71.09 (`ga10x_gsp_rm=615`).
     pub(crate) fn gmc(&self) -> bool {
         !self.gsp.is_null() && unsafe { (*self.gsp).gmc }
+    }
+
+    /// The reserved regions of GSP-RM's region table (615+); all zero without one.
+    pub(crate) fn reserved_regions(&self) -> nv_rs_core::gpu::fb_heap_gmc::ReservedRegions {
+        if self.gsp.is_null() {
+            return Default::default();
+        }
+        // SAFETY: `gsp` is not null, and the transport lives as long as this GPU's state; the caller has the GPU
+        unsafe { (*self.gsp).reserved_gmc }
     }
 
     pub(crate) fn turing(&self) -> bool {
@@ -4396,19 +4379,14 @@ impl Ga10xGpu {
             fw::zero(b);
             fw::wr32(b, 0, base).map_err(|_| EINVAL)?;
             self.internal_control(0x2080_1112, &mut b[..len])?;
+            let layout = nv_rs_core::gpu::gsp_device_info::PageLayout {
+                stride, entries_offset: entries_off, engine_offset: eng_off, runlist_offset: rl_off,
+            };
             let page = nv_rs_core::gpu::gsp_device_info::apply_runlist_page(
-                b, nv_rs_core::gpu::gsp_device_info::PageLayout {
-                    stride, entries_offset: entries_off, engine_offset: eng_off, runlist_offset: rl_off,
-                }, &mut self.runlist, &mut self.runlist_valid, &mut self.engines, &mut count,
+                b, layout, &mut self.runlist, &mut self.runlist_valid, &mut self.engines, &mut count,
             );
-            if !self.gmc() {
-                const GR0: u32 = 1;
-                const CHRAM_PRI_BASE: usize = 14 * 4;
-                for entry in b[entries_off..len].chunks_exact(stride).take(page.consumed as usize) {
-                    if fw::rd32(entry, eng_off) == Ok(GR0) {
-                        self.gr0_chram = fw::rd32(entry, CHRAM_PRI_BASE).unwrap_or(0);
-                    }
-                }
+            if let Some(base) = nv_rs_core::gpu::gsp_device_info::gr0_chram_base(b, layout, page.consumed) {
+                self.gr0_chram = base;
             }
             if diagnostic {
                 if page.reported != page.consumed || page.missing_header_fields != 0
@@ -4911,18 +4889,34 @@ impl Ga10xGpu {
         let gsp = unsafe { &mut *self.gsp };
         gsp.sleep_unload()?;
         gsp.sleep_resume()?;
-        let after = self.static_info()?;
-        let same = (after.client, after.device, after.subdevice, after.heap_base, after.heap_limit)
-            == (info.client, info.device, info.subdevice, info.heap_base, info.heap_limit);
+        // 615 sends its static info only in the answer to GSP_INIT, which a resume does not repeat: nothing to compare
+        let compares = !self.gmc();
+        let same = !compares || {
+            let after = self.static_info()?;
+            (after.client, after.device, after.subdevice, after.heap_base, after.heap_limit)
+                == (info.client, info.device, info.subdevice, info.heap_base, info.heap_limit)
+        };
         let freed = self.rm_free(info.client, info.subdevice, KEPT);
-        ga10x_gsp::note(
-            self.pci,
-            b"sleep self-test: PASSED if 1, 0 (same static info, free of the object made before it)\0",
-            u64::from(same),
-            freed.map_or_else(|e| e as u64, u64::from),
-            0,
-            0,
-        );
+        let code = freed.map_or_else(|e| e as u64, u64::from);
+        if compares {
+            ga10x_gsp::note(
+                self.pci,
+                b"sleep self-test: PASSED if 1, 0 (same static info, free of the object made before it)\0",
+                u64::from(same),
+                code,
+                0,
+                0,
+            );
+        } else {
+            ga10x_gsp::note(
+                self.pci,
+                b"sleep self-test: PASSED if 0 (free of the object made before it)\0",
+                code,
+                0,
+                0,
+                0,
+            );
+        }
         if same && freed == Ok(0) {
             self.sleep_release_gsp(); // as stock at the end of a resume (`gpuPowerManagementResume`)
             Ok(())
@@ -6733,6 +6727,17 @@ pub(crate) fn sleep_quiesce(gpu_id: u32) -> bool {
         }
         crate::rmapi_ioctl_native::pause_user_mappings(gpu_id, false);
         if ga10x_gsp::now_ns() - start >= ALL_NS {
+            let _guard = crate::gsp_quarantine::NodeLockGuard::acquire();
+            if let Some(g) = get(gpu_id) {
+                ga10x_gsp::error(
+                    g.pci,
+                    b"sleep: GR0 stayed busy (tries, all channel status bits seen, channel RAM at)\0",
+                    tries,
+                    u64::from(seen),
+                    u64::from(g.gr0_chram),
+                    0,
+                );
+            }
             return false;
         }
         ga10x_gsp::sleep_us(30_000);
@@ -6745,6 +6750,13 @@ pub(crate) fn sleep_quiesce(gpu_id: u32) -> bool {
 pub(crate) fn sleep_reserve(gpu_id: u32, reserve: bool) {
     use crate::ga10x_scrub::sleep_copy;
     if reserve { sleep_copy::reserve(gpu_id) } else { sleep_copy::unreserve(gpu_id) }
+}
+
+/// Whether the programs took more video memory since [`nv_rs_ga10x_sleep_reserve`] than it left room for, so that a sleep
+/// has to be refused, or it would end them. They are frozen.
+#[cfg(nv_rs_unified)]
+pub(crate) fn sleep_outgrown(gpu_id: u32) -> bool {
+    crate::ga10x_scrub::sleep_copy::outgrown(gpu_id)
 }
 
 /// Transitions `gpu_id`'s slot `ACTIVE -> SLEEPING` with `SeqCst` and drains all in-flight
@@ -7050,24 +7062,6 @@ pub(crate) fn each_active(mut f: impl FnMut(&mut Ga10xGpu)) {
             }
         }
     }
-}
-
-/// Polls live hwmon telemetry for an active GA10x+ GSP-RM GPU. Caller must hold `nv_rs_rmapi_node_lock`.
-#[inline(never)]
-pub(crate) fn hwmon_poll(
-    gpu_id: u32,
-    out: *mut nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
-) -> i32 {
-    if out.is_null() {
-        return EINVAL;
-    }
-    let Some(g) = get(gpu_id) else {
-        return -19; // -ENODEV
-    };
-    // a GMCAPI-release GPU: from its RUSD buffer (`poll_hwmon`)
-    let sample = g.poll_hwmon();
-    unsafe { core::ptr::write(out, sample) };
-    0
 }
 
 #[inline(never)]
@@ -7593,19 +7587,39 @@ fn start_client_heap_scrub(gpu_id: u32, g: &mut Ga10xGpu, base: u64, last: u64) 
         const BYTES: u64 = 256 << 20;
         let at = (base + (last - base) / 2) & !0x1f_ffff;
         if last - at >= BYTES && !crate::ga10x_scrub::sleep_copy::selftest(g, at, BYTES) {
-            crate::ga10x_scrub::fail(g);
-            hold_if_unclean(gpu_id, g);
-            // SAFETY: the failed scrubber is still protected by the RM node lock.
-            unsafe { crate::rmapi_node::ga10x_disarm_scrub(gpu_id) };
+            scrubber_off(gpu_id, g);
             return;
         }
     }
     if !unsafe { crate::rmapi_node::ga10x_arm_scrub(gpu_id) }
         || !boot_zero_heap(gpu_id, g, base, last)
     {
-        crate::ga10x_scrub::fail(g);
-        hold_if_unclean(gpu_id, g);
-        unsafe { crate::rmapi_node::ga10x_disarm_scrub(gpu_id) };
+        scrubber_off(gpu_id, g);
+    }
+}
+
+/// The scrubber stops for this load: memory is zeroed when it is allocated.
+fn scrubber_off(gpu_id: u32, g: &mut Ga10xGpu) {
+    crate::ga10x_scrub::fail(g);
+    hold_if_unclean(gpu_id, g);
+    // SAFETY: the RM node lock is held, as for the scrubber's start.
+    unsafe { crate::rmapi_node::ga10x_disarm_scrub(gpu_id) };
+}
+
+/// After a system sleep that restored only the used memory: the free client heap has lost its zeros with the power, so
+/// they are queued again before a program can allocate from it. Without the scrubber memory is zeroed when it is
+/// allocated. The caller holds the RM node lock.
+#[inline(never)]
+pub(crate) fn zero_heap_after_sleep(g: &mut Ga10xGpu) {
+    let gpu_id = g.gpu_id;
+    // SAFETY: the caller's lock.
+    let armed = unsafe {
+        crate::rmapi_node::ga10x_forget_heap_zeroed(gpu_id);
+        crate::rmapi_node::ga10x_scrub_armed(gpu_id)
+    };
+    let (base, last) = (g.mem.client_base, g.mem.client_last);
+    if armed && !boot_zero_heap(gpu_id, g, base, last) {
+        scrubber_off(gpu_id, g);
     }
 }
 

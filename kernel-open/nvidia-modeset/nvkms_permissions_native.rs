@@ -8,28 +8,6 @@ const FLIPPING: u32 = 1;
 const MODESET: u32 = 2;
 const SUB_OWNER: u32 = 3;
 
-unsafe extern "C" {
-    fn nv_rs_nvkms_validate_grant_permissions(
-        address: u64,
-        size: u32,
-        device: u32,
-        fd: i32,
-        kind: u32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_acquire_permissions(
-        address: u64,
-        size: u32,
-        device: u32,
-        fd: i32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_revoke_permissions(
-        address: u64,
-        size: u32,
-        device: u32,
-        mask: u32,
-    ) -> i32;
-}
-
 unsafe extern "Rust" {
     fn nv_rs_nvkms_perm_grant(
         issuer: u64,
@@ -168,13 +146,24 @@ pub(super) fn check_display_permission(
     }
 }
 
-pub(super) fn grant(file: &File, request: &Request) -> Status {
-    request.exact(144)?;
-    let [fd, handle, kind, payload @ ..] = request.read::<[u32; 35]>()?;
+/// 615 keeps the payload of the single supported display. Zero-extend
+/// that prefix for the shared permission registry.
+fn permission_request(request: &Request, abi: wire::Abi) -> Status<[u32; 35]> {
+    if abi.since_615() {
+        request.exact(32)?;
+        let mut words = [0; 35];
+        words[..7].copy_from_slice(&request.read::<[u32; 7]>()?);
+        Ok(words)
+    } else {
+        request.exact(144)?;
+        request.read()
+    }
+}
+
+pub(super) fn grant(file: &File, request: &Request, abi: super::wire::Abi) -> Status {
+    let [fd, handle, kind, payload @ ..] = permission_request(request, abi)?;
     let fd = fd as i32;
-    check(unsafe {
-        nv_rs_nvkms_validate_grant_permissions(request.address, request.size, handle, fd, kind)
-    })?;
+    wire::protocol::validate_grant_permissions(request.address, request.size, abi.since_615(), handle, fd, kind)?;
     let recipient = surface::ModesetFd::get(fd)?;
     let target = recipient.data();
     {
@@ -188,7 +177,7 @@ pub(super) fn grant(file: &File, request: &Request) -> Status {
 
     // Copy the reply before publishing the grant. Recheck the issuer after the
     // copy because ownership, delegated rights or the device may have changed.
-    let result = request.write(140, &0u32).and_then(|()| {
+    let result = request.write(request.size as usize - 4, &0u32).and_then(|()| {
         let _owner = owner_lock();
         file.with_state(|state| {
             let (device, delegated) = granting_device(state, file, handle, kind)?;
@@ -216,8 +205,8 @@ pub(super) fn grant(file: &File, request: &Request) -> Status {
     result
 }
 
-pub(super) fn acquire(file: &File, request: &Request) -> Status {
-    request.exact(140)?;
+pub(super) fn acquire(file: &File, request: &Request, abi: super::wire::Abi) -> Status {
+    request.exact(if abi.since_615() { 28 } else { 140 })?;
     let fd = request.read::<i32>()?;
     let grant = surface::ModesetFd::get(fd)?;
     let grant = grant.data();
@@ -237,9 +226,7 @@ pub(super) fn acquire(file: &File, request: &Request) -> Status {
                 .find(|device| device.handle != 0 && device.gpu == gpu && device.gpu_id == physical)
                 .ok_or(EINVAL)?
                 .handle;
-            check(unsafe {
-                nv_rs_nvkms_validate_acquire_permissions(request.address, request.size, handle, fd)
-            })?;
+            wire::protocol::validate_acquire_permissions(request.address, request.size, abi.since_615(), handle, fd)?;
             let [device, kind, payload @ ..] = &mut reply;
             *device = handle;
             // SAFETY: The reply has exactly 32 payload words and the
@@ -252,7 +239,11 @@ pub(super) fn acquire(file: &File, request: &Request) -> Status {
         })?
     };
 
-    let result = request.write(4, &reply);
+    let result = if abi.since_615() {
+        request.write(4, reply.first_chunk::<6>().ok_or(EINVAL)?)
+    } else {
+        request.write(4, &reply)
+    };
     let _owner = owner_lock();
     unsafe {
         if result.is_ok() {
@@ -264,12 +255,9 @@ pub(super) fn acquire(file: &File, request: &Request) -> Status {
     result
 }
 
-pub(super) fn revoke(file: &File, request: &Request) -> Status {
-    request.exact(144)?;
-    let [handle, mask, kind, payload @ ..] = request.read::<[u32; 35]>()?;
-    check(unsafe {
-        nv_rs_nvkms_validate_revoke_permissions(request.address, request.size, handle, mask)
-    })?;
+pub(super) fn revoke(file: &File, request: &Request, abi: super::wire::Abi) -> Status {
+    let [handle, mask, kind, payload @ ..] = permission_request(request, abi)?;
+    wire::protocol::validate_revoke_permissions(request.address, request.size, abi.since_615(), handle, mask)?;
     {
         let _owner = owner_lock();
         file.with_state(|state| {
@@ -283,7 +271,7 @@ pub(super) fn revoke(file: &File, request: &Request) -> Status {
             }
         })?;
     }
-    request.write(140, &0u32)
+    request.write(request.size as usize - 4, &0u32)
 }
 
 pub(crate) fn kms_grant_drm_permissions(

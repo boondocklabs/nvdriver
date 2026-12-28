@@ -61,7 +61,7 @@ impl Fault {
         }
         self.restarts = self.restarts.max(other.restarts);
         self.mask |= other.mask;
-        if self.xid == 32 {
+        if matches!(self.xid, 32 | 80) {
             self.detail |= other.detail;
             self.warp_esr |= other.warp_esr;
             return true;
@@ -483,7 +483,7 @@ impl kernel::fmt::Display for FaultLine<'_> {
             gpu >> 16, (gpu >> 8) & 0xff, gpu & 0xff, fault.xid, result.channel, result.tsg)?;
         match fault.xid {
             31 => write!(out, "{} (info={:#x} ", self.mmu, fault.warp_esr)?,
-            32 => write!(out, "PBDMA error pbdma_mask={:#x} intr0={:#x} intr1={:#x} (",
+            32 | 80 => write!(out, "PBDMA error pbdma_mask={:#x} intr0={:#x} intr1={:#x} (",
                 fault.warp_esr, fault.mask, fault.detail)?,
             _ => write!(out, "ExDetail {:#x} warp_esr={:#x} (",
                 fault.detail_word(), fault.warp_esr)?,

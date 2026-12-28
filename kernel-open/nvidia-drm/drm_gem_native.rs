@@ -317,13 +317,28 @@ unsafe extern "C" fn nv_rs_gem_free_object(obj: *mut b::drm_gem_object) {
 
 // PRIME calls pin at attachment. Reject an inaccessible backing before
 // an importer can accept the buffer and submit work against it.
+/// The GEM reference pins host pages until final put. host_pages is fixed
+/// before publication, so after unplug we can check it without touching a
+/// video memory pointer that release_gpu may already be clearing.
+unsafe fn enter_backing(obj: *mut b::drm_gem_object) -> Result<Option<DeviceAccess>, i32> {
+    let gem = obj.cast::<Gem>();
+    // SAFETY: DRM holds the GEM object for the duration of the callback.
+    unsafe {
+        match DeviceAccess::enter((*obj).dev) {
+            Ok(access) => Ok(Some(access)),
+            Err(_) if (*gem).kind == NVKMS && (*gem).host_pages => Ok(None),
+            Err(errno) => Err(errno),
+        }
+    }
+}
+
 unsafe extern "C" fn gem_pin(obj: *mut b::drm_gem_object) -> i32 {
     unsafe {
         let gem = obj.cast::<Gem>();
         match (*gem).kind {
             USERMEMORY if !(*gem).user_pages.is_null() => 0,
             NVKMS => {
-                let Ok(_access) = DeviceAccess::enter((*obj).dev) else { return ENODEV };
+                let Ok(_access) = enter_backing(obj) else { return ENODEV };
                 let memory = (*gem).memory;
                 if memory.is_null() {
                     ENODEV
@@ -341,10 +356,13 @@ unsafe extern "C" fn gem_pin(obj: *mut b::drm_gem_object) -> i32 {
 unsafe extern "C" fn nv_rs_gem_get_sg_table(obj: *mut b::drm_gem_object) -> *mut b::sg_table {
     // DRM holds the object alive while the callback runs.
     unsafe {
-        let Ok(_access) = DeviceAccess::enter((*obj).dev) else { return err_ptr(ENODEV) };
         let gem = obj.cast::<Gem>();
-        let memory = (*gem).memory;
-        if (*gem).kind == NVKMS && !memory.is_null() {
+        if (*gem).kind == NVKMS {
+            let Ok(_access) = enter_backing(obj) else { return err_ptr(ENODEV) };
+            let memory = (*gem).memory;
+            if memory.is_null() {
+                return err_ptr(ENODEV);
+            }
             if !(*memory).pages.is_null() {
                 return b::drm_prime_pages_to_sg((*obj).dev, (*memory).pages, (*memory).page_count);
             }
@@ -625,11 +643,14 @@ pub(super) unsafe fn mapped_address(memory: *const Memory) -> *mut c_void {
 
 unsafe extern "C" fn gem_vmap(obj: *mut b::drm_gem_object, map: *mut b::iosys_map) -> i32 {
     unsafe {
-        let Ok(_access) = DeviceAccess::enter((*obj).dev) else { return ENODEV };
         let gem = obj.cast::<Gem>();
-        let memory = (*gem).memory;
-        if (*gem).kind != NVKMS || memory.is_null() {
+        let Ok(_access) = enter_backing(obj) else { return ENODEV };
+        if (*gem).kind != NVKMS {
             return EINVAL;
+        }
+        let memory = (*gem).memory;
+        if memory.is_null() {
+            return ENODEV;
         }
         // Only drm_fbdev_ttm pairs each kernel BAR1 borrow with an
         // immediate vunmap. Other clients can hold it across removal.

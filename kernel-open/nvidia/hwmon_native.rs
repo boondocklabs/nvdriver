@@ -475,10 +475,10 @@ impl Slot {
             let (rc, fresh, session) = {
                 let gpu = gpu_id as u32;
                 let session = crate::ga10x::rusd_session(gpu);
-                match crate::ga10x::get(gpu) {
-                    Some(device) => (0, device.poll_hwmon(), session),
-                    None => (ENODEV, Sample::default(), session),
-                }
+                let mut fresh = Sample::default();
+                // SAFETY: the poll owns the RM node lock and holds no sample lock.
+                let rc = unsafe { crate::poll_hwmon_locked(gpu, &mut fresh) };
+                (rc, fresh, session)
             };
             #[cfg(not(nv_rs_unified))]
             let (rc, fresh, session) = {

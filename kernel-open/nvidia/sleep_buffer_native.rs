@@ -47,7 +47,9 @@ impl Chunk {
 
     fn allocate(dev: NonNull<b::device>, start: u64, order: u32) -> Option<Self> {
         // Avoid invoking the OOM killer for an optional save.
+        // Sparse saves leave unused space in the hibernation image.
         let flags = b::GFP_KERNEL
+            | b::__GFP_ZERO
             | b::__GFP_NOWARN
             | if order == 0 {
                 1 << b::___GFP_RETRY_MAYFAIL_BIT

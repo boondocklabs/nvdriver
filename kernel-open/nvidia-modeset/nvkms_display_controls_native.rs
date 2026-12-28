@@ -17,13 +17,6 @@ use kernel::{
 type Validator = unsafe extern "C" fn(u64, u32, u32, u32, u32) -> i32;
 
 unsafe extern "Rust" {
-    fn nv_rs_nvkms_validate_flip_580(
-        address: u64,
-        size: u32,
-        device: u32,
-        heads: u64,
-        count: u32,
-    ) -> Status;
     fn nv_rs_nvkms_validate_idle_base_channel(address: u64, size: u32, handle: u32) -> Status;
 }
 
@@ -55,13 +48,6 @@ unsafe extern "C" {
         handle: u32,
         display: u32,
         head: u32,
-    ) -> i32;
-    fn nv_rs_nvkms_validate_declare_dynamic_dpy_interest(
-        address: u64,
-        size: u32,
-        handle: u32,
-        display: u32,
-        dpy: u32,
     ) -> i32;
     fn nv_rs_nvkms_validate_query_dpy_crc32(
         address: u64,
@@ -237,16 +223,20 @@ struct FlipRequest {
 unsafe impl FromBytes for FlipRequest {}
 const _: () = assert!(size_of::<FlipRequest>() == 24);
 
-// R580 NvKmsFlipRequestOneHead has the same size on both user ABIs.
-const FLIP_HEAD_BYTES: usize = 0x1188;
-
-fn validate_flip_heads(snapshot: &[u8], heads: u32) -> Status {
+fn validate_flip_heads(snapshot: &[u8], heads: u32, abi: super::wire::Abi) -> Status {
     let mut used = 0u32;
-    for record in snapshot.chunks_exact(FLIP_HEAD_BYTES) {
-        let [0, 0, 0, 0, a, b, c, d, ..] = *record else {
+    for record in snapshot.chunks_exact(abi.flip_head_size() as usize) {
+        let [a, b, c, d, e, f, g, h, ..] = *record else {
+            return Err(EINVAL);
+        };
+        let first = u32::from_ne_bytes([a, b, c, d]);
+        let head = if abi == super::wire::Abi::R620 {
+            first
+        } else if first == 0 {
+            u32::from_ne_bytes([e, f, g, h])
+        } else {
             return Err(EINVAL); // only subdevice zero is exposed
         };
-        let head = u32::from_ne_bytes([a, b, c, d]);
         if head >= heads || head >= 4 || used & (1 << head) != 0 {
             return Err(EINVAL);
         }
@@ -255,23 +245,16 @@ fn validate_flip_heads(snapshot: &[u8], heads: u32) -> Status {
     Ok(())
 }
 
-fn flip(file: &File, request: &Request) -> Status {
-    request.exact(3112)?;
+fn flip(file: &File, request: &Request, abi: super::wire::Abi) -> Status {
+    request.exact(abi.flip_size())?;
     let data = request.read::<FlipRequest>()?;
-    // SAFETY: The validator inspects the scalar header and never dereferences user pointers.
-    unsafe {
-        nv_rs_nvkms_validate_flip_580(
-            request.address,
-            request.size,
-            data.device,
-            data.heads,
-            data.count,
-        )
-    }?;
+    let stride = super::wire::protocol::validate_flip(
+        request.address, request.size, abi, data.device, data.heads, data.count,
+    )?;
     permissions::require_flip(file, data.device)?;
     // FlipPrepUser caps the count at 32. Snapshot the full array before
     // acquiring the display reference, so user faults cannot delay removal.
-    let bytes = data.count as usize * FLIP_HEAD_BYTES;
+    let bytes = data.count as usize * stride as usize;
     let mut snapshot = KVVec::with_capacity(bytes, GFP_KERNEL).map_err(|_| ENOMEM)?;
     snapshot.resize(bytes, 0u8, GFP_KERNEL).map_err(|_| ENOMEM)?;
     UserSlice::new(UserPtr::from_addr(data.heads as usize), bytes)
@@ -283,7 +266,7 @@ fn flip(file: &File, request: &Request) -> Status {
         let device = state.device(data.device).ok_or(missing)?;
         // SAFETY: The file mutex pins the standalone display for this call.
         let display = unsafe { device.display.as_ref() }.ok_or(missing)?;
-        validate_flip_heads(&snapshot, device.heads)?;
+        validate_flip_heads(&snapshot, device.heads, abi)?;
         // Only DRM atomic commits program the per-head surfaces.
         if !display.flip_ready() || data.commit != 0 {
             return Err(missing);
@@ -292,18 +275,8 @@ fn flip(file: &File, request: &Request) -> Status {
     })
 }
 
-fn dynamic_interest(file: &File, request: &Request) -> Status {
-    request.exact(20)?;
-    let [handle, display, dpy, interest] = request.read::<[u32; 4]>()?;
-    validate(
-        request,
-        nv_rs_nvkms_validate_declare_dynamic_dpy_interest,
-        [handle, display, dpy],
-    )?;
-    file.with_state(|state| queries::display_slot(state, handle, display))?;
-    if interest != 0 {
-        return Err(EOPNOTSUPP);
-    }
+fn dynamic_interest(request: &Request) -> Status {
+    super::wire::protocol::validate_declare_dynamic_dpy_interest(request.address, request.size)?;
     request.write(16, &0_u32)
 }
 
@@ -340,15 +313,15 @@ fn query_crc(file: &File, request: &Request) -> Status {
     request.write(12, &reply)
 }
 
-pub(super) fn ioctl(file: &File, request: &Request) -> Status {
+pub(super) fn ioctl(file: &File, request: &Request, abi: super::wire::Abi) -> Status {
     match request.command {
         10 => set_cursor_image(file, request),
         11 => move_cursor(file, request),
         12 => set_lut(file, request),
         13 => check_lut(file, request),
         14 => idle_base_channel(file, request),
-        15 => flip(file, request),
-        16 => dynamic_interest(file, request),
+        15 => flip(file, request, abi),
+        16 => dynamic_interest(request),
         43 => query_crc(file, request),
         _ => Err(EINVAL),
     }

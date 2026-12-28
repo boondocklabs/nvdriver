@@ -79,7 +79,6 @@ unsafe extern "C" {
         boards: u32,
     ) -> i32;
     fn nv_rs_nvkms_validate_get_next_event(address: u64, size: u32) -> i32;
-    fn nv_rs_nvkms_event_interest_ok(address: u64, size: u32, mask: u32) -> i32;
     fn nv_rs_nvkms_validate_fbcon_disabled_userspace(address: u64, size: u32, exists: u8) -> i32;
     fn nv_rs_nvkms_ownership_grab(gpu: u32, file: u64, device: u32) -> i32;
     fn nv_rs_nvkms_ownership_release(gpu: u32, file: u64, device: u32) -> i32;
@@ -128,6 +127,8 @@ struct State {
     abi: wire::FileAbi,
     next_device: u32,
     devices: [Device; 16],
+    hotplug: [wire::Hotplug; 16],
+    events: wire::Events,
 }
 
 fn next_handle(next: &mut u32) -> u32 {
@@ -150,10 +151,18 @@ impl State {
 // Lock order is FILES_LOCK -> OWNER_LOCK -> file state. No user copies
 // are allowed under FILES_LOCK.
 static mut FILES_LOCK: Opaque<bindings::mutex> = Opaque::uninit();
+// A hotplug worker cannot take FILES_LOCK: remove_gpu holds it while
+// joining workers. List writers take both locks, readers need only one.
+static mut EVENT_FILES: Opaque<bindings::mutex> = Opaque::uninit();
 static mut FILES: *mut File = ptr::null_mut();
 
 pub(crate) fn init_files() {
     unsafe {
+        bindings::__mutex_init(
+            Opaque::cast_into(&raw const EVENT_FILES),
+            c"nv_rs_modeset_event_files".as_ptr().cast(),
+            static_lock_class!().as_ptr(),
+        );
         bindings::__mutex_init(
             Opaque::cast_into(&raw const FILES_LOCK),
             c"nv_rs_modeset_files".as_ptr().cast(),
@@ -187,6 +196,35 @@ pub(crate) fn remove_gpu(gpu: u32) {
                 // A concurrent FREE_DEVICE may already have closed the slot.
                 let _ = file.release_device(handle);
             }
+        }
+        current = unsafe { *file.next.get() };
+    }
+}
+
+fn event_files_lock() -> Lock {
+    Lock::acquire(Opaque::cast_into(&raw const EVENT_FILES))
+}
+
+/// Called from the hotplug worker after it has dropped the display locks.
+pub(crate) fn hotplug(gpu: u32, mask: u32) {
+    if gpu == 0 {
+        return;
+    }
+    let _list = event_files_lock();
+    // SAFETY: The list lock excludes final release and link changes.
+    let mut current = unsafe { FILES };
+    while let Some(file) = unsafe { current.as_ref() } {
+        let wake = file.with_state(|state| {
+            let pending = state.events.pending();
+            for (slot, changes) in state.devices.iter().zip(&mut state.hotplug) {
+                if slot.handle != 0 && slot.gpu_id == gpu {
+                    changes.changed(&mut state.events, slot.handle, mask);
+                }
+            }
+            !pending && state.events.pending()
+        });
+        if wake {
+            events::wake(file);
         }
         current = unsafe { *file.next.get() };
     }
@@ -318,13 +356,15 @@ fn allocate_device(file: &File, request: &Request) -> Status {
         if state.devices.iter().any(|d| d.handle != 0 && d.gpu == gpu && d.gpu_id != gpu_id) {
             return Err(EINVAL);
         }
-        let slot = state
+        let (slot, changes) = state
             .devices
             .iter_mut()
-            .find(|dev| dev.handle == 0)
+            .zip(&mut state.hotplug)
+            .find(|(dev, _)| dev.handle == 0)
             .ok_or(ENOSPC)?;
         state.abi.begin(abi)?;
         let handle = next_handle(&mut state.next_device);
+        *changes = wire::Hotplug::default();
         *slot = Device {
             handle,
             gpu,
@@ -361,7 +401,17 @@ fn allocate_device(file: &File, request: &Request) -> Status {
         file.with_state(|state| state.abi.finish(false));
         return Err(error.to_errno());
     }
-    file.with_state(|state| state.abi.finish(true));
+    let wake = file.with_state(|state| {
+        state.abi.finish(true);
+        let pending = state.events.pending();
+        if let Some(index) = state.devices.iter().position(|d| d.handle == handle) {
+            state.hotplug[index].publish(&mut state.events, handle);
+        }
+        !pending && state.events.pending()
+    });
+    if wake {
+        events::wake(file);
+    }
     Ok(())
 }
 
@@ -408,13 +458,13 @@ fn ioctl_request(file: &File, request: &Request, abi: wire::Abi) -> Status {
         2 => events::query_display(file, request),
         3..=6 => queries::ioctl(file, request, abi),
         7..=9 => modes::ioctl(file, request, abi),
-        10..=16 | 43 => display_controls::ioctl(file, request),
+        10..=16 | 43 => display_controls::ioctl(file, request, abi),
         17 => surface::register(file, request),
         18 => surface::unregister(file, request),
         19 => surface::grant(file, request),
         20 => surface::acquire(file, request),
         21 => surface::release(file, request),
-        22..=27 => attributes::ioctl(file, request),
+        22..=27 => attributes::ioctl(file, request, abi),
         28 => {
             request.exact(20)?;
             let handle = request.read::<u32>()?;
@@ -422,24 +472,23 @@ fn ioctl_request(file: &File, request: &Request, abi: wire::Abi) -> Status {
         }
         32 => {
             check(unsafe { nv_rs_nvkms_validate_get_next_event(address, size) })?;
-            request.write(8, &[0u8; 40])
+            let reply = file.with_state(|state| state.events.pop(abi));
+            request.write(8, &reply)
         }
         33 => {
             request.exact(8)?;
             let mask = request.read::<u32>()?;
-            check(unsafe { nv_rs_nvkms_event_interest_ok(address, size, mask) })?;
-            if mask != 0 {
-                return Err(EOPNOTSUPP);
-            }
+            wire::protocol::validate_event_interest_mask(address, size, abi.since_615(), mask)?;
+            file.with_state(|state| state.events.mask = mask);
             request.write(4, &0u32)
         }
         34 => events::clear(request),
         38 => ownership(file, request, true),
         39 => ownership(file, request, false),
-        40 => permissions::grant(file, request),
-        41 => permissions::acquire(file, request),
-        42 => permissions::revoke(file, request),
-        44..=53 => groups::ioctl(file, request),
+        40 => permissions::grant(file, request, abi),
+        41 => permissions::acquire(file, request, abi),
+        42 => permissions::revoke(file, request, abi),
+        44..=53 => groups::ioctl(file, request, abi),
         59 => events::notify(file, request),
         65 => {
             request.exact(8)?;
@@ -477,6 +526,7 @@ unsafe extern "C" fn open(_: *mut bindings::inode, file: *mut bindings::file) ->
             static_lock_class!().as_ptr(),
         );
         let _files = files_lock();
+        let _events = event_files_lock();
         *(*raw).next.get() = FILES;
         FILES = raw;
         (*file).private_data = raw.cast();
@@ -489,6 +539,7 @@ unsafe extern "C" fn release(_: *mut bindings::inode, file: *mut bindings::file)
     if let Some(file) = unsafe { raw.as_ref() } {
         {
             let _files = files_lock();
+            let _events = event_files_lock();
             unsafe {
                 let mut link = &raw mut FILES;
                 while let Some(entry) = (*link).as_ref() {
@@ -540,7 +591,7 @@ unsafe extern "C" fn ioctl(file: *mut bindings::file, command: u32, arg: c_ulong
         return ENOTTY as c_long;
     }
     let result = read_user::<Request>(arg as usize, size_of::<Request>()).and_then(|mut request| {
-        let abi = file.with_state(|state| state.abi.current());
+        let abi = file.with_state(|state| state.abi.for_request(request.command, request.size));
         request.command = abi.translate(request.command)?;
         // An event file may be pinned by other files' waiters. Keeping it
         // event-only prevents cycles between files that each own a waiter.
@@ -560,7 +611,7 @@ unsafe extern "C" fn poll(raw: *mut bindings::file, wait: *mut bindings::poll_ta
         unsafe { queue(raw, file.event_wait.get(), wait) };
         core::sync::atomic::fence(Ordering::SeqCst);
     }
-    if file.event_pending.load(Ordering::SeqCst) {
+    if file.event_pending.load(Ordering::SeqCst) || file.with_state(|state| state.events.pending()) {
         bindings::POLLIN | bindings::POLLRDNORM
     } else {
         0

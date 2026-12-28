@@ -842,10 +842,12 @@ fn nv_rs_gpu_pm_suspend_begin(
 
     #[cfg(nv_rs_unified)]
     fn can_save(gpu: &BoundGpu) -> bool {
-        crate::gpu_owner_native::params::sleep_save_vram()
+        use crate::gpu_owner_native::params::{sleep_save_vram, SleepSave};
+        let save = sleep_save_vram();
+        save != SleepSave::Off
             && !crate::dmabuf_native::any_live()
             && running(gpu)
-            && crate::uvm_device_native::gpu_in_use(gpu.gpu_id())
+            && (save == SleepSave::All || crate::uvm_device_native::gpu_in_use(gpu.gpu_id()))
             && session_alive(gpu)
             && crate::ga10x::sleep_supported(gpu.gpu_id())
     }
@@ -970,8 +972,32 @@ fn nv_rs_gpu_pm_suspend_begin(
             }
         }
 
+        // Only one GPU can reserve the system image. Visit CUDA users first.
+        // Remember those actually visited, since a process may start or stop
+        // using a GPU between passes. Additional GPUs go in the second pass.
+        #[derive(Default)]
+        struct Passes {
+            second: bool,
+            taken: usize,
+            ids: [u32; 32],
+        }
+
+        impl Passes {
+            fn turn(&mut self, id: u32) -> bool {
+                if self.second {
+                    return !self.ids[..self.taken].contains(&id);
+                }
+                if self.taken == self.ids.len() || !crate::uvm_device_native::gpu_in_use(id) {
+                    return false;
+                }
+                self.ids[self.taken] = id;
+                self.taken += 1;
+                true
+            }
+        }
+
         enum Phase {
-            Prepare,
+            Prepare(Passes),
             Post,
             Retry { blocked: bool },
         }
@@ -986,13 +1012,20 @@ fn nv_rs_gpu_pm_suspend_begin(
             if let Some(gpu) = unsafe { BoundGpu::from_device(dev) } {
                 let id = gpu.gpu_id();
                 match phase {
-                    Phase::Prepare => {
-                        if can_save(&gpu) {
+                    Phase::Prepare(passes) => {
+                        use crate::gpu_owner_native::params::{sleep_save_vram, SleepSave};
+                        if sleep_save_vram() == SleepSave::Off || !passes.turn(id) {
+                            // Disabled, or handled on the other pass.
+                        } else if can_save(&gpu) {
                             crate::ga10x::sleep_reserve(id, true);
                             if !crate::ga10x::sleep_quiesce(id) {
                                 crate::ga10x::sleep_reserve(id, false);
                                 kernel::pr_warn!("GPU did not idle before the suspend freeze\n");
                             }
+                        } else if running(&gpu) {
+                            kernel::pr_info!("sleep_save_vram: GPU {} skipped (dma-buf exports {}, CUDA user {}, supported {})\n",
+                                id, crate::dmabuf_native::any_live(), crate::uvm_device_native::gpu_in_use(id),
+                                crate::ga10x::sleep_supported(id));
                         }
                     }
                     Phase::Post => {
@@ -1019,7 +1052,7 @@ fn nv_rs_gpu_pm_suspend_begin(
                     }
                 }
             }
-            if !matches!(phase, Phase::Prepare) { crate::entry_gate::open(dev); }
+            if !matches!(phase, Phase::Prepare(_)) { crate::entry_gate::open(dev); }
             // SAFETY: paired with device_lock above.
             unsafe { b::mutex_unlock(&raw mut (*dev).mutex) };
             0
@@ -1048,12 +1081,18 @@ fn nv_rs_gpu_pm_suspend_begin(
                 unsafe { b::cancel_delayed_work_sync(&raw mut RETRY) };
             }
             let mut phase = match event {
-                b::PM_SUSPEND_PREPARE | b::PM_HIBERNATION_PREPARE => Phase::Prepare,
+                b::PM_SUSPEND_PREPARE | b::PM_HIBERNATION_PREPARE => Phase::Prepare(Passes::default()),
                 b::PM_POST_HIBERNATION | b::PM_POST_SUSPEND => Phase::Post,
                 _ => return 0, // NOTIFY_DONE
             };
             // notifier_from_errno() in linux/notifier.h.
-            let rc = visit_devices(&mut phase);
+            let mut rc = visit_devices(&mut phase);
+            if rc == 0 {
+                if let Phase::Prepare(passes) = &mut phase {
+                    passes.second = true;
+                    rc = visit_devices(&mut phase);
+                }
+            }
             IMAGE_MADE.store(false, core::sync::atomic::Ordering::Release);
             if rc == 0 { 1 } else { 0x8000 | (1 - rc) }
         }
@@ -1321,6 +1360,14 @@ fn nv_rs_gpu_pm_suspend_begin(
         #[cfg(nv_rs_unified)]
         {
             let keep = crate::gpu_owner_native::params::s2idle_keep_gpu();
+            // With mode 1, AC can disappear before suspend. Only unconditional
+            // s2idle retention guarantees the image will not be needed.
+            if can_save(&gpu) && !(keep == 2 && suspend_target() == 1)
+                && crate::ga10x::sleep_outgrown(gpu.gpu_id())
+            {
+                kernel::pr_warn!("sleep_save_vram: video memory grew beyond the reservation, retry sleep\n");
+                return EBUSY;
+            }
             if keep != 0 && running(&gpu) {
                 if keep == 2 && suspend_target() > 1 && session_alive(&gpu) {
                     kernel::pr_warn!("s2idle_keep_gpu=2 requires suspend-to-idle, refusing deeper sleep\n");

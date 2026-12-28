@@ -5680,8 +5680,12 @@ class PageableFaultLocks(unittest.TestCase):
         self.assertIn('name: c"uvm_hmm_migration"', adapter)
         source = (ROOT / "kernel-open/nvidia/uvm_hmm.rs").read_text()
         work = source.split("pub(crate) fn run(self)", 1)[1].split("struct Pending", 1)[0]
-        self.assertLess(work.index("if self.migrations"), work.index("pagemap::place("))
-        self.assertLess(work.index("pagemap::place("), work.index(".resolve("))
+        self.assertLess(work.index("self.migrations.then("), work.index("pagemap::place("))
+        for path in work.split("pub(crate) fn migrate("):
+            steps = [".migration_epoch()", "pagemap::place(", ".resolve(",
+                     ".migration_invalidated(", ".install("]
+            offsets = [path.index(step) for step in steps]
+            self.assertEqual(offsets, sorted(offsets))
         place = source.split("pub(super) fn place(", 1)[1].split("\n        }", 1)[0]
         self.assertLess(place.index("reserve(&map"), place.index("mmap_read_trylock("))
         self.assertLess(place.index("mmap_read_trylock("), place.index("map.migrate_into("))

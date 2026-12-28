@@ -104,6 +104,7 @@ impl Invalidate<usize> for Gpu {
 struct State {
     pages: [Option<hm::Mapping<usize, ()>>; 3],
     invalidating: usize,
+    invalidations: u64,
     drain: hm::Drain,
 }
 #[repr(C)]
@@ -150,6 +151,18 @@ impl Block {
         self.locked(|s| std::array::from_fn(|i| s.pages[i].is_some()))
     }
 }
+struct Interval {
+    block: Block,
+}
+impl Interval {
+    fn begin(&self) {
+        // Linux may complete an in-progress callback before it returns.
+        // Waiting must be outside the interval mutex.
+        assert!(self.block.state.try_borrow_mut().is_ok());
+    }
+    // EPOCH
+    // CHECK
+}
 struct Subscriptions(Block);
 impl Subscriptions {
     fn for_each(&self, mut f: impl FnMut(&Block)) {
@@ -170,6 +183,24 @@ mod uvm_device_native {
 // WALK
 
 fn main() {
+    reset(0);
+    let mut interval = Interval { block: Block::new() };
+    interval.block.owner = ptr::dangling_mut();
+    let epoch = interval.migration_epoch();
+    let own = b::mmu_notifier_range {
+        start: 0,
+        end: hm::PAGE,
+        flags: b::MMU_NOTIFIER_RANGE_BLOCKABLE,
+        event: b::mmu_notifier_event_MMU_NOTIFY_MIGRATE,
+        owner: interval.block.owner,
+    };
+    // SAFETY: the live interval owns the notifier for this entire callback.
+    assert!(unsafe { Block::invalidate(interval.block.notifier.get(), &own, 6) });
+    assert!(!interval.migration_invalidated(epoch));
+    interval.block.invalidate_range(0, hm::PAGE);
+    assert!(interval.migration_invalidated(epoch));
+    assert!(!interval.migration_invalidated(interval.migration_epoch()));
+
     reset(5);
     script(|s| s.published = true);
     let block = Block::new();

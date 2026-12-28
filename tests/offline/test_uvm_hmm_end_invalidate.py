@@ -16,6 +16,8 @@ class HmmEndInvalidate(unittest.TestCase):
         run_rust_case(
             fixture.replace("MIGRATION_SOURCE", str(root / "src/uvm/hmm_migration.rs"))
             .replace("// INVALIDATE", "unsafe " + function(hmm, "invalidate", "    "))
+            .replace("// EPOCH", function(hmm, "migration_epoch", "    "))
+            .replace("// CHECK", function(hmm, "migration_invalidated", "    "))
             .replace("// BATCH", "pub(crate) " + hmm[start:stop + 6])
             .replace("// WALK", "unsafe " + function(node, "unmap_hmm_gpu")),
             "uvm_hmm_end_invalidate",

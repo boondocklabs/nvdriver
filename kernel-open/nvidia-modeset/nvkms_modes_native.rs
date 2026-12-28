@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-//! Standalone NVKMS indexed mode queries on 580 and 620, and explicit 580 mode validation.
+//! Standalone NVKMS mode queries and explicit validation for 580, 615, 620 and 621.
 
-use super::{check, permissions, queries, File, Request, Status, EINVAL, ENOMEM, EOPNOTSUPP};
+use super::{permissions, queries, wire::{protocol, Abi}, File, Request, Status, EINVAL, ENOMEM, EOPNOTSUPP};
 use core::{
     fmt::{self, Write},
     mem::{offset_of, size_of},
@@ -20,14 +20,6 @@ use timing::{
 };
 
 unsafe extern "C" {
-    fn nv_rs_nvkms_validate_set_mode(address: u64, size: u32, device: u32, displays: u32) -> i32;
-    fn nv_rs_nvkms_validate_mode(
-        address: u64,
-        size: u32,
-        device: u32,
-        display: u32,
-        dpy: u32,
-    ) -> i32;
     fn nv_rs_nvkms_mode_from_edid(
         edid: *const u8,
         len: u32,
@@ -201,20 +193,23 @@ impl StockTiming {
 }
 
 #[repr(C)]
-struct IndexRequest {
+struct IndexRequest<const N: usize = 0> {
     ids: [u32; 3],
     validation: Validation,
+    color: [u8; N],
     index: u32,
     _tail: [u32; 4],
 }
 
 // SAFETY: Every field consists of integers with no invalid bit patterns.
 unsafe impl FromBytes for IndexRequest {}
+unsafe impl FromBytes for IndexRequest<16> {}
 
 #[repr(C)]
-struct TimingRequest {
+struct TimingRequest<const N: usize = 0> {
     ids: [u32; 3],
     validation: Validation,
+    color: [u8; N],
     _padding: u32,
     timing: StockTiming,
     _name: [u8; 32],
@@ -223,6 +218,7 @@ struct TimingRequest {
 
 // SAFETY: Every field consists of integers with no invalid bit patterns.
 unsafe impl FromBytes for TimingRequest {}
+unsafe impl FromBytes for TimingRequest<16> {}
 
 const _: () = {
     assert!(size_of::<SyncRanges>() == 72);
@@ -235,6 +231,10 @@ const _: () = {
     assert!(offset_of!(StockTiming, image_size_mm) == 30);
     assert!(offset_of!(StockTiming, properties) == 34);
     assert!(size_of::<IndexRequest>() == 208);
+    assert!(size_of::<IndexRequest<16>>() == 224);
+    assert!(offset_of!(IndexRequest<16>, index) == 204);
+    assert!(size_of::<TimingRequest<16>>() == 304);
+    assert!(offset_of!(TimingRequest<16>, timing) == 208);
     assert!(offset_of!(IndexRequest, index) == 188);
     assert!(size_of::<TimingRequest>() == 288);
     assert!(offset_of!(TimingRequest, timing) == 192);
@@ -264,21 +264,27 @@ fn index(file: &File, request: &Request, abi: super::wire::Abi) -> Status {
     }
     // Both requests begin with the same selectors and validation prefix.
     // The index is 20 bytes before the reply in both releases.
-    let data = request.read::<IndexRequest>()?;
-    let mode_index = if abi == super::wire::Abi::R620 { data._tail[3] } else { data.index };
-    let (pin, info, _) = file.with_state(|state| queries::query_dpy(state, abi, data.ids))?;
+    let (ids, validation, color, mode_index) = if abi.since_615() {
+        let data = request.read::<IndexRequest<16>>()?;
+        (data.ids, data.validation, data.color, data.index)
+    } else {
+        let data = request.read::<IndexRequest>()?;
+        (data.ids, data.validation, [0; 16], data.index)
+    };
+    protocol::validate_mode_index(request.address, request.size, abi.since_615(), ids[0], abi.display(ids[1]), ids[2])?;
+    let (pin, info, _) = file.with_state(|state| queries::query_dpy(state, abi, ids))?;
 
     let mut edid = KBox::<[u8; queries::EDID_CAPACITY]>::zeroed(GFP_KERNEL).map_err(|_| ENOMEM)?;
     let mut reply = KBox::<[u8; REPLY_SIZE]>::zeroed(GFP_KERNEL).map_err(|_| ENOMEM)?;
     let len = pin.read(info.dpy_id, &mut edid[..]);
-    drop(pin);
     let mut mode = NvkmsModeTiming::default();
     if unsafe { nv_rs_nvkms_mode_from_edid(edid.as_ptr(), len, mode_index, &mut mode) } != 0 {
         reply[0] = 1; // End of the list.
     } else {
         reply[236] = u8::from(mode.preferred != 0);
         reply[304..308].copy_from_slice(&u32::from(mode.source).to_ne_bytes());
-        if data.validation.accepts(&mode) {
+        if validation.accepts(&mode) && (!abi.since_615() ||
+            pin.output_valid(&info, &edid[..len as usize], &color, mode.pixel_clock_khz)) {
             reply[1] = 1;
             reply[8..56].copy_from_slice(StockTiming::encode(&mode).as_bytes());
             let _ = write!(
@@ -297,29 +303,40 @@ fn index(file: &File, request: &Request, abi: super::wire::Abi) -> Status {
             );
         }
     }
+    drop(pin);
     request.write(req_len, &*reply)
 }
 
-fn explicit(file: &File, request: &Request) -> Status {
-    const REPLY_SIZE: usize = 352;
-    request.exact((size_of::<TimingRequest>() + REPLY_SIZE) as u32)?;
-    let data = request.read::<TimingRequest>()?;
-    let [device, display, dpy] = data.ids;
-    check(unsafe {
-        nv_rs_nvkms_validate_mode(request.address, request.size, device, display, dpy)
-    })?;
+fn explicit(file: &File, request: &Request, abi: Abi) -> Status {
+    request.exact(abi.validate_mode_size())?;
+    let (ids, validation, color, mode, offset) = if abi.since_615() {
+        let data = request.read::<TimingRequest<16>>()?;
+        (data.ids, data.validation, data.color, data.timing.decode(), size_of::<TimingRequest<16>>())
+    } else {
+        let data = request.read::<TimingRequest>()?;
+        (data.ids, data.validation, [0; 16], data.timing.decode(), size_of::<TimingRequest>())
+    };
+    let [device, display, dpy] = ids;
+    let display = abi.display(display);
+    protocol::validate_mode(request.address, request.size, abi, device, display, dpy)?;
     file.with_state(|state| queries::display_slot(state, device, display))?;
-    let mut reply = KBox::<[u8; REPLY_SIZE]>::zeroed(GFP_KERNEL).map_err(|_| ENOMEM)?;
-    reply[0] = u8::from(data.validation.accepts(&data.timing.decode()));
-    request.write(size_of::<TimingRequest>(), &*reply)
+    let mut valid = validation.accepts(&mode);
+    if valid && (color[4] != 0 || color[12] != 0) {
+        let mut edid = KBox::<[u8; queries::EDID_CAPACITY]>::zeroed(GFP_KERNEL).map_err(|_| ENOMEM)?;
+        let (pin, info, _) = file.with_state(|state| queries::query_dpy(state, abi, ids))?;
+        let len = pin.read(info.dpy_id, &mut edid[..]);
+        valid = pin.output_valid(&info, &edid[..len as usize], &color, mode.pixel_clock_khz);
+    }
+    let mut reply = KBox::<[u8; 360]>::zeroed(GFP_KERNEL).map_err(|_| ENOMEM)?;
+    reply[0] = u8::from(valid);
+    let length = request.size as usize - offset;
+    request.writer(offset, length).write_slice(&reply[..length]).map_err(|error| error.to_errno())
 }
 
-fn set_mode(file: &File, request: &Request) -> Status {
-    request.exact(171_936)?;
+fn set_mode(file: &File, request: &Request, abi: Abi) -> Status {
+    request.exact(abi.set_mode_size())?;
     let [device, _commit, displays] = request.read::<[u32; 3]>()?;
-    check(unsafe {
-        nv_rs_nvkms_validate_set_mode(request.address, request.size, device, displays)
-    })?;
+    protocol::validate_set_mode(request.address, request.size, abi, device, displays)?;
     permissions::require_modeset(file, device)?;
     // The per-display mode request ABI still needs a commit implementation.
     Err(EOPNOTSUPP)
@@ -328,8 +345,8 @@ fn set_mode(file: &File, request: &Request) -> Status {
 pub(super) fn ioctl(file: &File, request: &Request, abi: super::wire::Abi) -> Status {
     match request.command {
         7 => index(file, request, abi),
-        8 => explicit(file, request),
-        9 => set_mode(file, request),
+        8 => explicit(file, request, abi),
+        9 => set_mode(file, request, abi),
         _ => Err(EINVAL),
     }
 }

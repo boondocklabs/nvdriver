@@ -16,7 +16,8 @@ class KmsSystemPages(unittest.TestCase):
                  .replace("// IMPORT", "pub(super) " + function(memory, "import_fd")
                           + "\n" + function(memory, "import_file"))
                  .replace("// BACKING", memory[memory.index("enum Backing"):memory.index("pub(super) struct Entry")])
-                 .replace("// PIN", 'unsafe extern "C" ' + function(gem, "gem_pin")))
+                 .replace("// PIN", "unsafe " + function(gem, "enter_backing")
+                          + '\nunsafe extern "C" ' + function(gem, "gem_pin")))
 
     def test_registered_host_scanout(self):
         pins = (KERNEL / "nvidia/rmapi_pins.rs").read_text()

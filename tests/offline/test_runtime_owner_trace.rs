@@ -76,6 +76,7 @@ impl Handle {
         WAKES.fetch_add(1, Ordering::Relaxed);
     }
 }
+// HSHUB_STATE
 #[derive(Default)]
 struct Runtime {
     aer: AtomicBool,
@@ -95,11 +96,11 @@ struct Runtime {
     gr_done: Handle,
     hshub_done: Handle,
     gr_rc: AtomicI32,
-    hshub_rc: AtomicI32,
-    hshub_requested: AtomicBool,
+    hshub: std::cell::UnsafeCell<HshubState>,
     task: AtomicPtr<u8>,
 }
 impl Runtime {
+    // HSHUB_ACCESS
     fn with_gr_publication<T>(&self, op: impl FnOnce() -> T) -> T {
         static PUBLISHING: AtomicBool = AtomicBool::new(false);
         assert!(!PUBLISHING.swap(true, Ordering::SeqCst));
@@ -240,27 +241,28 @@ mod worker {
             assert_eq!(READY.load(Ordering::Relaxed), 0);
             SUSPENDED.store(false, Ordering::Release);
             r.gr_state.store(Pending, Ordering::Release);
-            r.hshub_requested.store(true, Ordering::Release);
+            r.with_hshub(|state| state.submit([1, 2, 3, 6]));
             assert_eq!(wait(), 1);
             assert!(r.pm_parked.load(Ordering::Acquire));
             assert_eq!(wait(), 3);
+            r.with_hshub(|state| complete_hshub_locked(r, state, 0));
             assert_eq!(wait(), 2);
-            assert_eq!(READY.load(Ordering::Relaxed), 1);
+            assert_eq!(READY.load(Ordering::Relaxed), 2);
             assert_eq!(API.load(Ordering::Acquire), 0);
             // Both requests arrive between the final poll and the stop signal.
             r.gr_state.store(Pending, Ordering::Release);
-            r.hshub_requested.store(true, Ordering::Release);
+            r.with_hshub(|state| state.submit([1, 2, 3, 6]));
             assert!(!stop());
             assert_eq!(begin(), EBUSY);
             assert_eq!(wait(), 0);
             assert_eq!(r.gr_state.load(Ordering::Acquire), Idle);
-            assert!(!r.hshub_requested.load(Ordering::Acquire));
+            r.with_hshub(|state| assert_eq!(state.pending, state.done));
             assert_eq!(r.gr_rc.load(Ordering::Acquire), ENODEV);
-            assert_eq!(r.hshub_rc.load(Ordering::Acquire), ENODEV);
-            assert_eq!(READY.load(Ordering::Relaxed), 3);
+            r.with_hshub(|state| assert_eq!(state.rc, ENODEV));
+            assert_eq!(READY.load(Ordering::Relaxed), 4);
             // Worker retirement may pass through the refusal path again.
             refuse_requests(r);
-            assert_eq!(READY.load(Ordering::Relaxed), 3);
+            assert_eq!(READY.load(Ordering::Relaxed), 4);
             assert!(!r.pm_parked.load(Ordering::Acquire));
             assert_eq!(pci_adapter_native::rtd3::PARKS.load(Ordering::Acquire), 0);
             assert_eq!(API.load(Ordering::Acquire), 1);

@@ -43,6 +43,47 @@ unsafe extern "C" fn publish_ready(context: *mut c_void) {
     }
 }
 
+/// Protected by the GR publication spinlock. A timed-out caller can leave
+/// work queued or in flight. Never replace a worker's snapshot with new words,
+/// or let its completion satisfy a later caller. Zero is the initial state.
+#[derive(Default)]
+struct HshubState {
+    pending: u64,
+    claimed: u64,
+    done: u64,
+    queued: [u32; 4],
+    active: [u32; 4],
+    rc: i32,
+}
+
+impl HshubState {
+    fn submit(&mut self, words: [u32; 4]) -> (u64, u64) {
+        self.pending += 1;
+        self.queued = words;
+        self.rc = EIO;
+        (self.pending, self.done)
+    }
+
+    fn claim(&mut self) -> bool {
+        if self.claimed != 0 || self.pending == self.done {
+            return false;
+        }
+        self.claimed = self.pending;
+        self.active = self.queued;
+        true
+    }
+
+    fn finish(&mut self, rc: i32) -> bool {
+        if self.claimed == 0 {
+            return false;
+        }
+        self.done = self.claimed;
+        self.claimed = 0;
+        self.rc = rc;
+        self.done == self.pending
+    }
+}
+
 pub(super) struct Runtime {
     pub(super) lock: Opaque<bindings::mutex>,
     ready: Opaque<bindings::completion>,
@@ -62,11 +103,10 @@ pub(super) struct Runtime {
     gr_request_lock: Opaque<bindings::mutex>,
     gr_publish_lock: Opaque<bindings::spinlock_t>,
     gr_state: AtomicU32,
-    hshub_requested: AtomicBool,
+    hshub_request_lock: Opaque<bindings::mutex>,
+    hshub: UnsafeCell<HshubState>,
     gr_rc: AtomicI32,
-    hshub_rc: AtomicI32,
     error: AtomicI32,
-    hshub_cfg: [AtomicU32; 4],
 }
 
 impl Runtime {
@@ -83,12 +123,20 @@ impl Runtime {
     }
 
     pub(super) unsafe fn init_gr_reset(&self) {
+        // SAFETY: the zeroed owner is pinned and has not been published.
         unsafe {
             bindings::__mutex_init(
                 self.gr_request_lock.get(),
                 c"nv_rs_gr_request".as_ptr().cast(),
                 static_lock_class!().as_ptr(),
             );
+            bindings::__mutex_init(
+                self.hshub_request_lock.get(),
+                c"nv_rs_hshub_request".as_ptr().cast(),
+                static_lock_class!().as_ptr(),
+            );
+            // A timed-out request can outlast a runtime restart.
+            init_completion(self.hshub_done.get());
             bindings::__spin_lock_init(
                 self.gr_publish_lock.get(),
                 c"nv_rs_gr_publish".as_ptr().cast(),
@@ -98,7 +146,11 @@ impl Runtime {
     }
 
     pub(super) unsafe fn destroy_gr_reset(&self) {
-        unsafe { bindings::mutex_destroy(self.gr_request_lock.get()) };
+        // SAFETY: the runtime and its callers have drained.
+        unsafe {
+            bindings::mutex_destroy(self.hshub_request_lock.get());
+            bindings::mutex_destroy(self.gr_request_lock.get());
+        }
     }
 
     fn with_gr_publication<T>(&self, operation: impl FnOnce() -> T) -> T {
@@ -109,12 +161,18 @@ impl Runtime {
         result
     }
 
+    fn with_hshub<T>(&self, operation: impl FnOnce(&mut HshubState) -> T) -> T {
+        self.with_gr_publication(|| {
+            // SAFETY: the publication lock serializes all access to hshub.
+            operation(unsafe { &mut *self.hshub.get() })
+        })
+    }
+
     fn reset(&self) {
         unsafe {
             init_completion(self.ready.get());
             init_completion(self.stopped.get());
             init_completion(self.gr_done.get());
-            init_completion(self.hshub_done.get());
         }
         self.wait.init(
             c"nv_rs_runtime_wait".as_ptr().cast(),
@@ -124,9 +182,7 @@ impl Runtime {
         self.stop_requested.store(false, Ordering::Relaxed);
         self.short_wait.store(false, Ordering::Relaxed);
         self.gr_state.store(Idle as u32, Ordering::Relaxed);
-        self.hshub_requested.store(false, Ordering::Relaxed);
         self.gr_rc.store(0, Ordering::Relaxed);
-        self.hshub_rc.store(0, Ordering::Relaxed);
         self.error.store(0, Ordering::Relaxed);
     }
 }
@@ -198,15 +254,15 @@ fn find_owner(pci: *mut c_void) -> *mut Owner {
 // The requester may hold the RM lock needed by teardown. Do not wait for
 // its timeout. Every publisher rechecks stop_requested under this same lock.
 fn refuse_requests(runtime: &Runtime) {
-    runtime.with_gr_publication(|| {
+    runtime.with_hshub(|state| {
         runtime.stop_requested.store(true, Ordering::Release);
         if runtime.gr_state.compare_exchange(
             Pending as u32, Running as u32, Ordering::AcqRel, Ordering::Acquire,
         ).is_ok() {
             complete_gr_locked(runtime, ENODEV);
         }
-        if runtime.hshub_requested.swap(false, Ordering::AcqRel) {
-            complete_hshub(runtime, ENODEV);
+        if state.claim() {
+            complete_hshub_locked(runtime, state, ENODEV);
         }
     });
 }
@@ -278,7 +334,7 @@ pub(crate) unsafe extern "C" fn nv_rs_runtime_park_wait(pci: *mut c_void) -> i32
     runtime.wait.wait(timeout(period) as kernel::ffi::c_long, bindings::TASK_IDLE, || {
         runtime.stop_requested.load(Ordering::Acquire)
             || runtime.gr_state.load(Ordering::Acquire) == Pending as u32
-            || runtime.hshub_requested.load(Ordering::Acquire)
+            || runtime.with_hshub(|state| state.pending != state.done)
     });
     if runtime.stop_requested.load(Ordering::Acquire) {
         refuse_requests(runtime);
@@ -297,7 +353,7 @@ pub(crate) unsafe extern "C" fn nv_rs_runtime_park_wait(pci: *mut c_void) -> i32
     {
         return 1;
     }
-    if runtime.hshub_requested.swap(false, Ordering::AcqRel) {
+    if runtime.with_hshub(|state| !runtime.stop_requested.load(Ordering::Acquire) && state.claim()) {
         return 3;
     }
     2
@@ -315,73 +371,79 @@ pub(crate) unsafe extern "C" fn nv_rs_runtime_park(pci: *mut c_void) -> i32 {
     }
 }
 
-#[no_mangle]
-pub(crate) unsafe extern "C" fn nv_rs_runtime_hshub_get_args(pci: *mut c_void, out: *mut u32) {
-    let Some(owner) = (unsafe { find_owner(pci).as_ref() }) else {
-        return;
-    };
-    if !out.is_null() {
-        for (index, cfg) in owner.runtime.hshub_cfg.iter().enumerate() {
-            unsafe { out.add(index).write(cfg.load(Ordering::Relaxed)) };
+/// The runtime worker retains the PCI owner until it returns from park.
+pub(crate) fn hshub_args(pci: *mut crate::pci_adapter_native::Lease) -> Option<[u32; 4]> {
+    // SAFETY: read under the registry lock so a disappearing owner cannot escape it.
+    let _lock = MutexGuard::lock(OWNERS.lock.get());
+    // SAFETY: the registry lock protects the slot and owner lifetime.
+    let slots = unsafe { &*OWNERS.slots.get() };
+    slots.iter().find_map(|raw| {
+        // SAFETY: this slot cannot be unregistered under the registry lock.
+        let owner = unsafe { raw.as_ref() }?;
+        if owner.pci != pci.cast() {
+            return None;
         }
-    }
+        owner.runtime.with_hshub(|state| (state.claimed != 0).then_some(state.active))
+    })
 }
 
-fn request(
-    runtime: &Runtime,
-    done: &Opaque<bindings::completion>,
-    requested: &AtomicBool,
-    rc: &AtomicI32,
-    prepare: impl FnOnce(),
-) -> i32 {
-    if !runtime.parked.load(Ordering::Acquire) || runtime.stop_requested.load(Ordering::Acquire) {
-        return ENODEV;
+/// # Safety
+/// The caller holds the RM API lock, keeping the runtime owner alive during the request.
+pub(crate) unsafe fn request_hshub_update(
+    pci: *mut crate::pci_adapter_native::Lease,
+    words: [u32; 4],
+) -> Result<(), i32> {
+    // SAFETY: the caller pins the runtime owner through this request.
+    let owner = unsafe { find_owner(pci.cast()).as_ref() }.ok_or(ENODEV)?;
+    let runtime = &owner.runtime;
+    let available = || runtime.parked.load(Ordering::Acquire) && !runtime.stop_requested.load(Ordering::Acquire);
+    if !available() {
+        return Err(ENODEV);
     }
-    let queued = runtime.with_gr_publication(|| {
-        if runtime.stop_requested.load(Ordering::Acquire) {
-            return false;
+    let _request = MutexGuard::lock(runtime.hshub_request_lock.get());
+    let (seq, previous) = runtime.with_hshub(|state| {
+        if !available() {
+            return Err(ENODEV);
         }
-        unsafe { ptr::addr_of_mut!((*done.get()).done).write_volatile(0) };
-        prepare();
-        rc.store(EIO, Ordering::Relaxed);
-        requested.store(true, Ordering::Release);
-        true
-    });
-    if !queued {
-        return ENODEV;
-    }
+        // SAFETY: no other waiter holds the requester mutex, and publication
+        // excludes the worker from signaling the previous completion.
+        unsafe { ptr::addr_of_mut!((*runtime.hshub_done.get()).done).write_volatile(0) };
+        Ok(state.submit(words))
+    })?;
     runtime.wait.wake(1);
-    if unsafe { bindings::wait_for_completion_timeout(done.get(), timeout(5000)) } == 0 {
+    let wait_done = || {
+        // SAFETY: the owner pins the initialized completion for the entire wait.
+        if unsafe { bindings::wait_for_completion_timeout(runtime.hshub_done.get(), timeout(5000)) } != 0 {
+            return true;
+        }
         #[cfg(nv_rs_unified)]
         crate::trace_native::nv_rs_trace_failure(crate::trace::Failure::Hshub, i64::from(ETIMEDOUT), 5000);
-        return ETIMEDOUT;
-    }
-    rc.load(Ordering::Relaxed)
-}
-
-#[no_mangle]
-pub(crate) unsafe extern "C" fn nv_rs_runtime_request_hshub_update(
-    pci: *mut c_void,
-    cfg0: u32,
-    cfg1: u32,
-    cfg2: u32,
-    cfg6: u32,
-) -> i32 {
-    let Some(owner) = (unsafe { find_owner(pci).as_ref() }) else {
-        return ENODEV;
+        false
     };
-    let runtime = &owner.runtime;
-    request(
-        runtime,
-        &runtime.hshub_done,
-        &runtime.hshub_requested,
-        &runtime.hshub_rc,
-        || {
-            for (field, value) in runtime.hshub_cfg.iter().zip([cfg0, cfg1, cfg2, cfg6]) {
-                field.store(value, Ordering::Relaxed);
+    let mut unfinished = EIO;
+    if !wait_done() {
+        // Leave the newest update queued, even when neither it nor an earlier
+        // request made progress. A running worker gets one more bounded wait.
+        let in_flight = runtime.with_hshub(|state| {
+            if state.done < seq && state.claimed == 0 && state.done == previous {
+                Err(ETIMEDOUT)
+            } else {
+                Ok(state.done < seq)
             }
-        },
-    )
+        })?;
+        if in_flight && !wait_done() {
+            unfinished = EINPROGRESS;
+        }
+    }
+    runtime.with_hshub(|state| {
+        if state.done < seq {
+            Err(unfinished)
+        } else if state.rc != 0 {
+            Err(state.rc)
+        } else {
+            Ok(())
+        }
+    })
 }
 
 #[no_mangle]
@@ -456,7 +518,7 @@ pub(crate) fn gr_reset_in_flight(pci: *mut crate::pci_adapter_native::Lease) -> 
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_runtime_hshub_complete(pci: *mut c_void, rc: i32) {
     if let Some(owner) = unsafe { find_owner(pci).as_ref() } {
-        complete_hshub(&owner.runtime, rc);
+        owner.runtime.with_hshub(|state| complete_hshub_locked(&owner.runtime, state, rc));
     }
 }
 
@@ -475,9 +537,11 @@ fn complete_gr_locked(runtime: &Runtime, rc: i32) {
     runtime.gr_state.store(Idle as u32, Ordering::Release);
 }
 
-fn complete_hshub(runtime: &Runtime, rc: i32) {
-    runtime.hshub_rc.store(rc, Ordering::Relaxed);
-    unsafe { bindings::complete(runtime.hshub_done.get()) };
+fn complete_hshub_locked(runtime: &Runtime, state: &mut HshubState, rc: i32) {
+    if state.finish(rc) {
+        // SAFETY: publication excludes reinitialization until after this wake.
+        unsafe { bindings::complete(runtime.hshub_done.get()) };
+    }
 }
 
 unsafe extern "C" {

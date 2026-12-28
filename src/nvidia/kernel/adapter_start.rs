@@ -4475,9 +4475,15 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102 {
                     crate::gp102_events::start(pci, &mut |op| {
                         // SAFETY: `_api` holds `nv_rs_rm_api_lock` and no other locks are held here.
-                        unsafe { crate::rmapi_node::with_rmapi_node_lock_from_api(op) };
+                        crate::rmapi_node::with_rmapi_node_lock_from_api(op);
                     });
                     gp102_events_started = true;
+                }
+                #[cfg(not(nv_rs_edu_guest))]
+                if profile.id == ChipId::Gp100 {
+                    // GP100 runtime interrupts (`gp100_events`): take an MSI vector of the GPU's
+                    // own so non-stall engine interrupts become the RM events libcuda waits on.
+                    crate::gp100_events::start(pci);
                 }
                 #[cfg(not(nv_rs_edu_guest))]
                 {
@@ -4556,7 +4562,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 let abandoned = nv_rs_pci_is_removed(pci);
                 crate::gp102_events::stop(pci, abandoned, &mut |op| {
                     // SAFETY: `_api` holds `nv_rs_rm_api_lock` and no other locks are held here.
-                    unsafe { crate::rmapi_node::with_rmapi_node_lock_from_api(op) };
+                    crate::rmapi_node::with_rmapi_node_lock_from_api(op);
                 })
                 .err()
             } else {
@@ -4613,6 +4619,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         }
                     }
                 }
+            }
+            #[cfg(not(nv_rs_edu_guest))]
+            if profile.id == ChipId::Gp100 {
+                crate::gp100_events::stop(pci);
             }
             let retired = crate::rmapi_node::deactivate_runtime(pci);
             let unloaded = unload_gm107_netlist_fecs(

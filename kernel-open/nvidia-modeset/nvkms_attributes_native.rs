@@ -192,7 +192,7 @@ fn apply(
     }
 }
 
-fn connector(file: &File, request: &Request) -> Status {
+fn connector(file: &File, request: &Request, abi: super::wire::Abi) -> Status {
     let (prefix, action) = match request.command {
         22 => {
             request.exact(32)?;
@@ -210,6 +210,8 @@ fn connector(file: &File, request: &Request) -> Status {
         _ => return Err(EINVAL),
     };
     let [handle, display, dpy, attr] = prefix;
+    let display = abi.display(display);
+    let attr = if abi.since_615() { super::wire::protocol::dpy_attr_from_615(attr) } else { attr };
     let validate = match action {
         Action::Set(_) => nv_rs_nvkms_validate_set_dpy_attribute,
         Action::Get => nv_rs_nvkms_validate_get_dpy_attribute,
@@ -234,9 +236,15 @@ fn connector(file: &File, request: &Request) -> Status {
                 {
                     let output = unsafe { device.display.as_ref() }
                         .ok_or(-(kernel::bindings::ENODEV as i32))?;
-                    output.set_monitor_power(dpy, *value == 0)?;
-                    Attribute { gpu: device.gpu, target: Target::Connector { dpy, signal }, attr }
-                        .set(*value)
+                    let power = Attribute { gpu: device.gpu, target: Target::Connector { dpy, signal }, attr };
+                    let previous = power.get()?;
+                    // Reserve the registry entry before changing hardware.
+                    power.set(*value)?;
+                    if let Err(error) = output.set_monitor_power(dpy, *value == 0) {
+                        power.set(previous)?;
+                        return Err(error);
+                    }
+                    Ok(())
                 }
                 #[cfg(not(nv_rs_modeset_unified))]
                 Err(super::EOPNOTSUPP)
@@ -288,9 +296,9 @@ fn display(file: &File, request: &Request) -> Status {
     })
 }
 
-pub(super) fn ioctl(file: &File, request: &Request) -> Status {
+pub(super) fn ioctl(file: &File, request: &Request, abi: super::wire::Abi) -> Status {
     if request.command < 25 {
-        connector(file, request)
+        connector(file, request, abi)
     } else {
         display(file, request)
     }

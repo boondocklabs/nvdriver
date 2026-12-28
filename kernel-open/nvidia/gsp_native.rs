@@ -1082,7 +1082,11 @@ pub(crate) fn nv_rs_v100_internal_vram_mb() -> u32 {
     unsafe { ptr::read_volatile(&raw const V100_RESERVE_MB) }
 }
 pub(crate) fn nv_rs_gv100_irq_diag_log(gpu: u32, kind: u32, a: u32, b: u32, c: u32, d: u32) {
-    kernel::pr_warn!("GV100 GPU {} IRQ {} {:#x} {:#x} {:#x} {:#x}\n", gpu, kind, a,b,c,d);
+    match kind {
+        6 => kernel::pr_warn!("GPU {} Xid 80, PBDMA error pbdma_mask={:#x} intr0={:#x} intr1={:#x} pfifo={:#x}\n", gpu, a, b, c, d),
+        7 => kernel::pr_warn!("GPU {} Xid 32, PBDMA HCE error pbdma_mask={:#x} intr1={:#x} hce_dbg0={:#x} hce_dbg1={:#x}\n", gpu, a, b, c, d),
+        _ => kernel::pr_warn!("GV100 GPU {} IRQ {} {:#x} {:#x} {:#x} {:#x}\n", gpu, kind, a, b, c, d),
+    }
 }
 
 // Standalone FFI declarations for individually compiled oracle and guest modules.

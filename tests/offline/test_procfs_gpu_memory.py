@@ -11,6 +11,19 @@ LargestFree:        1048576 kB
 Movable:         {movable:>10} kB
 MoveMaxRequest:     1048576 kB
 """
+REASONS = """\
+StaysRequested:        1024 kB
+StaysPageKind:            0 kB
+StaysCpuMapped:           0 kB
+StaysOtherUser:           0 kB
+StaysUnmapped:            0 kB
+StaysMapping:             0 kB
+StaysDriver:              0 kB
+StaysSpaceShared:         0 kB
+StaysTooLarge:            0 kB
+StaysLibrary:             0 kB
+StaysInUse:            7168 kB
+"""
 
 
 class GpuMemoryReport(unittest.TestCase):
@@ -18,11 +31,11 @@ class GpuMemoryReport(unittest.TestCase):
         source = (KERNEL / "nvidia/rmapi_proc_gpu.rs").read_text()
         show = 'unsafe extern "C" ' + function(source, "memory_show")
         self.assertIn('text(c"memory"), 0o444, entry, memory_show', source)
-        program = FIXTURE.replace("SHOW", show)
+        program = FIXTURE.replace("SHOW", show.replace('b::seq_printf(file, text(c"%-17s', 'b::reason(file, text(c"%-17s'))
         output = run_rust_case(program, "memory_report")
         full = REPORT.format(movable=5120)
         busy = full.replace("         5120 kB\nMove", "      unknown\nMove", 1)
-        self.assertEqual(output, full + busy + "# unavailable\n" * 2)
+        self.assertEqual(output, full + REASONS + busy + "# unavailable\n" * 2)
 
 
 FIXTURE = r"""
@@ -46,7 +59,7 @@ mod kernel { pub mod task {
 } }
 mod rmapi_node {
     pub struct Report {
-        pub total:u64, pub free:u64, pub largest_free:u64, pub movable:Option<u64>, pub move_max:u64
+        pub total:u64, pub free:u64, pub largest_free:u64, pub stay:[u64;12],pub stay_known:bool, pub move_max:u64
     }
     pub fn memory_report(gpu:u32, pid:u32) -> Option<Report> {
         assert_eq!((super::LOCK.get(), gpu, pid), (1, 0x100, 77));
@@ -54,7 +67,7 @@ mod rmapi_node {
             2 => panic!("queried a removed GPU"),
             3 => None,
             n => Some(Report { total:8<<30, free:3<<30, largest_free:1<<30,
-                                movable:(n==0).then_some(5<<20), move_max:1<<30 }),
+                                stay_known:n==0, stay:[5<<20,1<<20,0,0,0,0,0,0,0,0,0,7<<20], move_max:1<<30 }),
         }
     }
 }
@@ -65,6 +78,11 @@ fn __seq_puts(_: *mut b::seq_file, s:&CStr) {
 }
 mod b {
     pub struct seq_file { pub private: *mut super::c_void }
+    pub fn reason(_: *mut seq_file, s:&super::CStr, label:&super::CStr, v:u64) {
+        assert_eq!(super::LOCK.get(), 0);
+        assert_eq!(s.to_bytes(), b"%-17s%10llu kB\n");
+        println!("{:<17}{v:10} kB", label.to_str().unwrap());
+    }
     pub fn seq_printf(_: *mut seq_file, s:&super::CStr, v:u64) {
         assert_eq!(super::LOCK.get(), 0);
         print!("{}", s.to_str().unwrap().replace("%10llu", &format!("{v:10}")));

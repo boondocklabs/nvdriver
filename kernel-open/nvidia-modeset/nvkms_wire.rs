@@ -3,70 +3,50 @@
 
 use super::EINVAL;
 
-/// The 580.178.04 command number for each 620.73.04 command that keeps the 580 params
-/// layout and enum values, so the 580 handler serves it unchanged. Taken by name from the
-/// `enum NvKmsIoctlCommand` of both `nvkms-api.h` releases. `NONE` marks a command with no
-/// 580 equivalent, or one whose layout or enums changed and that is not ported yet:
-/// VALIDATE_MODE, SET_MODE, FLIP, QUERY_DPY_STATIC_DATA, the three
-/// DPY_ATTRIBUTE commands (dpy attribute enum renumbered), GET_NEXT_EVENT, the three
-/// PERMISSIONS commands, ALLOC_SWAP_GROUP, SET_FLIPLOCK_GROUP and the two new
-/// VBLANK_INTR_CALLBACK commands. Also refused: DECLARE_DYNAMIC_DPY_INTEREST and
-/// DECLARE_EVENT_INTEREST, the only commands that make a hotplug queue an event (it could not be
-/// drained while GET_NEXT_EVENT is refused, so poll() would stay readable; stock divergence SD-33),
-/// and, until checked, the two 3DVISION commands (620 sizes not derived). 620 drops 580's
-/// EXPORT_VRR_SEMAPHORE_SURFACE (56) and VRR_SIGNAL_SEMAPHORE (64), so 620 numbers 55..57 are
-/// 580's 57..59. ALLOC_DEVICE, QUERY_DPY_DYNAMIC_DATA and VALIDATE_MODE_INDEX changed layout too;
-/// their handlers take the 620 layout from the fd's ABI.
-const NONE: u8 = u8::MAX;
-const CMD_620_TO_580: [u8; 65] = [
-    0, 1, 2, 3, 4, NONE, 6, 7, NONE, NONE, 10, 11, 12, 14, NONE, NONE, 17, 18, 19, 20, 21, NONE,
-    NONE, NONE, 25, 26, 27, 28, 29, 30, 31, NONE, NONE, 34, NONE, NONE, 37, 38, 39, NONE, NONE,
-    NONE, 43, 44, 45, NONE, 47, 48, 49, 50, 51, 52, 53, 54, 55, 57, 58, 59, NONE, 61, 62, 63, 65,
-    NONE, NONE,
-];
-
-/// Maps a 620.73.04 NVKMS command to the 580.178.04 command that serves it, or `EINVAL`.
-pub const fn cmd_from_620(cmd: u32) -> Result<u32, i32> {
-    if (cmd as usize) < CMD_620_TO_580.len() && CMD_620_TO_580[cmd as usize] != NONE {
-        Ok(CMD_620_TO_580[cmd as usize] as u32)
-    } else {
-        Err(EINVAL)
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Abi {
-    R580,
-    R620,
-}
+#[path = "../../src/nvidia/src/nvkms/protocol.rs"]
+pub(super) mod protocol;
+pub use protocol::ClientRelease as Abi;
 
 impl Abi {
     pub fn from_version(first: u32) -> Self {
-        if first == u32::from_ne_bytes(*b"620.") {
-            Self::R620
+        match &first.to_ne_bytes() {
+            b"615." => Self::R615,
+            b"620." | b"621." => Self::R620,
+            _ => Self::R580,
+        }
+    }
+
+    pub fn since_615(self) -> bool {
+        self != Self::R580
+    }
+
+    pub fn display(self, handle: u32) -> u32 {
+        if self == Self::R620 {
+            1
         } else {
-            Self::R580
+            handle
         }
     }
 
     pub fn translate(self, command: u32) -> Result<u32, i32> {
-        match self {
-            Self::R620 => cmd_from_620(command),
-            Self::R580 => Ok(command),
+        if self.since_615() {
+            protocol::cmd_from_615(command)
+        } else {
+            Ok(command)
         }
     }
 
     pub fn mode_request(self) -> usize {
         match self {
             Self::R580 => 0xd0,
-            Self::R620 => 0xe0,
+            Self::R615 | Self::R620 => 0xe0,
         }
     }
 
     pub fn dynamic_layout(self) -> (usize, usize, usize) {
         match self {
             Self::R580 => (0x8910, 0xce, 0xd1),
-            Self::R620 => (0x8918, 0xd6, 0xda),
+            Self::R615 | Self::R620 => (0x8918, 0xd6, 0xda),
         }
     }
 
@@ -74,7 +54,7 @@ impl Abi {
         let mut header = [0; 13];
         header[1] = handle;
         // R620 removed subDeviceMask.
-        let first = if self == Self::R580 {
+        let first = if self != Self::R620 {
             header[2] = 1;
             3
         } else {
@@ -89,17 +69,26 @@ impl Abi {
 
 #[derive(Default)]
 pub struct FileAbi {
-    is_620: bool,
+    abi: Abi,
     committed: bool,
     pending: u32,
 }
 
 impl FileAbi {
     pub fn current(&self) -> Abi {
-        if self.is_620 {
-            Abi::R620
+        self.abi
+    }
+
+    /// Before ALLOC_DEVICE, distinguish the event commands by their parameter sizes.
+    pub fn for_request(&self, cmd: u32, size: u32) -> Abi {
+        if cmd != 0
+            && !self.committed
+            && self.pending == 0
+            && protocol::cmd_size_since_615(cmd, size)
+        {
+            Abi::R615
         } else {
-            Abi::R580
+            self.current()
         }
     }
 
@@ -110,7 +99,7 @@ impl FileAbi {
             return Err(EINVAL);
         }
         self.pending = self.pending.checked_add(1).ok_or(EINVAL)?;
-        self.is_620 = abi == Abi::R620;
+        self.abi = abi;
         Ok(())
     }
 
@@ -118,14 +107,143 @@ impl FileAbi {
         self.committed |= success;
         self.pending -= 1;
         if self.pending == 0 && !self.committed {
-            self.is_620 = false;
+            self.abi = Abi::R580;
         }
+    }
+}
+
+// One slot remains empty to distinguish a full ring from an empty one.
+const CAPACITY: usize = 16;
+#[derive(Default)]
+pub struct Events {
+    pub mask: u32,
+    queue: [(u32, u32); CAPACITY],
+    head: usize,
+    tail: usize,
+}
+
+impl Events {
+    pub fn pending(&self) -> bool {
+        self.head != self.tail
+    }
+
+    pub fn push(&mut self, handle: u32, mask: u32) {
+        let next = (self.tail + 1) % CAPACITY;
+        if next != self.head {
+            self.queue[self.tail] = (handle, mask);
+            self.tail = next;
+        }
+    }
+
+    pub fn pop(&mut self, abi: Abi) -> [u32; 10] {
+        let mut reply = [0; 10];
+        if self.pending() {
+            let (handle, mask) = self.queue[self.head];
+            self.head = (self.head + 1) % CAPACITY;
+            reply[0] = 1;
+            reply[4] = handle;
+            if abi == Abi::R620 {
+                reply[5] = mask;
+            } else {
+                reply[5] = 1;
+                reply[6] = mask;
+            }
+        }
+        reply
+    }
+}
+
+// A handle is not visible until ALLOC_DEVICE has returned its reply.
+// Keep the order of early changes, including an unplug's zero mask.
+#[derive(Default)]
+pub struct Hotplug {
+    returned: bool,
+    count: usize,
+    early: [u32; CAPACITY - 1],
+}
+
+impl Hotplug {
+    pub fn changed(&mut self, events: &mut Events, handle: u32, mask: u32) {
+        if events.mask & 1 == 0 {
+            return;
+        }
+        if self.returned {
+            events.push(handle, mask);
+        } else if let Some(slot) = self.early.get_mut(self.count) {
+            *slot = mask;
+            self.count += 1;
+        }
+    }
+
+    pub fn publish(&mut self, events: &mut Events, handle: u32) {
+        self.returned = true;
+        for mask in self.early.iter().take(self.count) {
+            events.push(handle, *mask);
+        }
+        self.count = 0;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_layout_across_releases() {
+        for (prefix, abi) in [
+            (*b"580.", Abi::R580),
+            (*b"615.", Abi::R615),
+            (*b"620.", Abi::R620),
+            (*b"621.", Abi::R620),
+        ] {
+            let mut f = FileAbi::default();
+            assert_eq!(Abi::from_version(u32::from_ne_bytes(prefix)), abi);
+            let since = abi.since_615();
+            let interest = 33 - u32::from(since);
+            let next = interest - 1;
+            assert_eq!(f.for_request(interest, 8).translate(interest), Ok(33));
+            assert_eq!(f.for_request(next, 48).translate(next), Ok(32));
+            assert_eq!(f.current(), Abi::R580);
+            assert_eq!(protocol::validate_event_interest_mask(1, 8, since, 64).is_ok(), since);
+            f.begin(abi).unwrap();
+            f.finish(true);
+            assert_eq!(f.for_request(32, 8).translate(32), Ok(if since { 33 } else { 32 }));
+            let mut events = Events::default();
+            events.push(4, 128);
+            let mut reply = [1, 0, 0, 0, 4, 1, 128, 0, 0, 0];
+            if abi == Abi::R620 {
+                reply[5] = 128;
+                reply[6] = 0;
+            }
+            assert_eq!(events.pop(abi), reply);
+            assert_eq!(events.pop(abi), [0; 10]);
+        }
+    }
+
+    #[test]
+    fn hotplug_waits_for_allocation_and_drops_overflow() {
+        let mut events = Events::default();
+        let mut hotplug = Hotplug::default();
+        hotplug.changed(&mut events, 17, 42);
+        events.mask = 1;
+        for i in 0..20 {
+            hotplug.changed(&mut events, 17, i % 3);
+        }
+        assert!(!events.pending());
+        hotplug.publish(&mut events, 17);
+        hotplug.changed(&mut events, 17, 101);
+        for i in 0..15 {
+            assert_eq!(events.pop(Abi::R620)[4..6], [17, i % 3]);
+        }
+        assert!(!events.pending());
+        hotplug.changed(&mut events, 17, 19);
+        assert_eq!(events.pop(Abi::R615)[4..7], [17, 1, 19]);
+        // A failed copy discards the early changes when its slot is reused.
+        let mut failed = Hotplug::default();
+        failed.changed(&mut events, 18, 9);
+        Hotplug::default().publish(&mut events, 19);
+        assert!(!events.pending());
+    }
 
     #[test]
     fn failed_allocations_release_the_abi_only_after_the_last_reply() {
@@ -152,7 +270,7 @@ mod tests {
         assert_eq!(f.begin(Abi::R580), Err(EINVAL));
         assert_eq!(f.current().translate(57), Ok(59));
         assert_eq!(f.current().translate(62), Ok(65));
-        for cmd in [9, 15, 31, 32, 58, 63, 65, u32::MAX] {
+        for cmd in [34, 35, 63, 64, 65, u32::MAX] {
             assert_eq!(abi.translate(cmd), Err(EINVAL));
         }
         assert_eq!(Abi::R580.translate(57), Ok(57));
@@ -162,6 +280,7 @@ mod tests {
     fn wire_offsets_and_sizes_match_both_releases() {
         for (abi, mode, dynamic, length, buffer, prefix) in [
             (Abi::R580, 720, 37160, 0xce, 0xd1, [0, 7, 1, 4, 1, 1]),
+            (Abi::R615, 736, 37168, 0xd6, 0xda, [0, 7, 1, 4, 1, 1]),
             (Abi::R620, 736, 37168, 0xd6, 0xda, [0, 7, 4, 1, 1, 0]),
         ] {
             assert_eq!(abi.mode_request() + 512, mode);

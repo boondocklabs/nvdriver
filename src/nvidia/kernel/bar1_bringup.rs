@@ -67,7 +67,9 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_runtime_park_wait(pci: *mut c_void) -> i32;
     fn nv_rs_runtime_gr_reset_complete(pci: *mut c_void, rc: i32);
-    fn nv_rs_runtime_hshub_get_args(pci: *mut c_void, out_cfg4: *mut u32);
+    #[cfg(not(nv_rs_unified))]
+    #[link_name = "nv_rs_runtime_hshub_get_args"]
+    fn standalone_runtime_hshub_get_args(pci: *mut c_void, out_cfg4: *mut u32);
     fn nv_rs_runtime_hshub_complete(pci: *mut c_void, rc: i32);
 }
 
@@ -1361,9 +1363,15 @@ pub(crate) fn run_runtime_hold(
                         crate::rmapi_engine::notify_gr_reset_complete(pci);
                     }
                     3 => {
-                        let mut cfg = [0u32; 4];
-                        nv_rs_runtime_hshub_get_args(pci, cfg.as_mut_ptr());
-                        let ok = on_hshub_update(io.registers, cfg[0], cfg[1], cfg[2], cfg[3]);
+                        #[cfg(nv_rs_unified)]
+                        let cfg = crate::gpu_owner_native::runtime::hshub_args(pci.cast());
+                        #[cfg(not(nv_rs_unified))]
+                        let cfg = {
+                            let mut words = [0u32; 4];
+                            standalone_runtime_hshub_get_args(pci, words.as_mut_ptr());
+                            Some(words)
+                        };
+                        let ok = cfg.is_some_and(|[c0, c1, c2, c6]| on_hshub_update(io.registers, c0, c1, c2, c6));
                         nv_rs_runtime_hshub_complete(pci, if ok { 0 } else { -5 });
                     }
                     _ => {

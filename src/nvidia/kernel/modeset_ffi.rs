@@ -2191,28 +2191,6 @@ pub extern "C" fn nv_rs_nvkms_validate_event_interest(address: u64, size: u32, m
     }
 }
 
-/// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_ALLOC_SWAP_GROUP`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_validate_alloc_swap_group(
-    address: u64,
-    size: u32,
-    head_masks: *const u32,
-) -> i32 {
-    if head_masks.is_null() {
-        return nv_rs_core::nvkms::EINVAL;
-    }
-    let mut masks = [0u32; 8];
-    let mut i = 0;
-    while i < 8 {
-        masks[i] = unsafe { *head_masks.add(i) };
-        i += 1;
-    }
-    match nv_rs_core::nvkms::validate_alloc_swap_group(address, size, &masks) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
-}
-
 /// Global NVKMS exclusive display ownership table; caller (`nvkms_device_native.rs`)
 /// serializes all mutations under the NVKMS ownership mutex.
 static mut NVKMS_OWNERSHIP: nv_rs_core::nvkms::OwnershipTable =
@@ -2307,58 +2285,6 @@ pub fn nv_rs_nvkms_validate_idle_base_channel(
     device_handle: u32,
 ) -> Result<(), i32> {
     nv_rs_core::nvkms::validate_idle_base_channel(address, size, device_handle)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_declare_dynamic_dpy_interest(
-    address: u64,
-    size: u32,
-    device_handle: u32,
-    disp_handle: u32,
-    dpy_id: u32,
-) -> i32 {
-    nv_rs_core::nvkms::validate_declare_dynamic_dpy_interest(
-        address,
-        size,
-        device_handle,
-        disp_handle,
-        dpy_id,
-    )
-    .map_or_else(|e| e, |()| 0)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_grant_permissions(
-    address: u64,
-    size: u32,
-    device_handle: u32,
-    fd: i32,
-    perm_type: u32,
-) -> i32 {
-    nv_rs_core::nvkms::validate_grant_permissions(address, size, device_handle, fd, perm_type)
-        .map_or_else(|e| e, |()| 0)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_acquire_permissions(
-    address: u64,
-    size: u32,
-    device_handle: u32,
-    fd: i32,
-) -> i32 {
-    nv_rs_core::nvkms::validate_acquire_permissions(address, size, device_handle, fd)
-        .map_or_else(|e| e, |()| 0)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_revoke_permissions(
-    address: u64,
-    size: u32,
-    device_handle: u32,
-    type_mask: u32,
-) -> i32 {
-    nv_rs_core::nvkms::validate_revoke_permissions(address, size, device_handle, type_mask)
-        .map_or_else(|e| e, |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -2495,89 +2421,6 @@ pub extern "C" fn nv_rs_nvkms_validate_query_connector_dynamic_data(
         connector_handle,
     )
     .map_or_else(|e| e, |()| 0)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_query_dpy_static_data(
-    address: u64,
-    size: u32,
-    device_handle: u32,
-    disp_handle: u32,
-    dpy_id: u32,
-) -> i32 {
-    nv_rs_core::nvkms::validate_query_dpy_static_data(
-        address,
-        size,
-        device_handle,
-        disp_handle,
-        dpy_id,
-    )
-    .map_or_else(|e| e, |()| 0)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_query_dpy_dynamic_data(
-    address: u64,
-    size: u32,
-    device_handle: u32,
-    disp_handle: u32,
-    dpy_id: u32,
-) -> i32 {
-    nv_rs_core::nvkms::validate_query_dpy_dynamic_data(
-        address,
-        size,
-        false,
-        device_handle,
-        disp_handle,
-        dpy_id,
-    )
-    .map_or_else(|e| e, |()| 0)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_mode_index(
-    address: u64,
-    size: u32,
-    device_handle: u32,
-    disp_handle: u32,
-    dpy_id: u32,
-) -> i32 {
-    nv_rs_core::nvkms::validate_mode_index(address, size, false, device_handle, disp_handle, dpy_id)
-        .map_or_else(|e| e, |()| 0)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_mode(
-    address: u64,
-    size: u32,
-    device_handle: u32,
-    disp_handle: u32,
-    dpy_id: u32,
-) -> i32 {
-    nv_rs_core::nvkms::validate_mode(address, size, device_handle, disp_handle, dpy_id)
-        .map_or_else(|e| e, |()| 0)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_set_mode(
-    address: u64,
-    size: u32,
-    device_handle: u32,
-    requested_disps_bitmask: u32,
-) -> i32 {
-    nv_rs_core::nvkms::validate_set_mode(address, size, device_handle, requested_disps_bitmask)
-        .map_or_else(|e| e, |()| 0)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_flip(
-    address: u64,
-    size: u32,
-    device_handle: u32,
-    disp_handle: u32,
-) -> i32 {
-    nv_rs_core::nvkms::validate_flip(address, size, device_handle, disp_handle)
-        .map_or_else(|e| e, |()| 0)
 }
 
 #[unsafe(no_mangle)]
@@ -3439,6 +3282,12 @@ static mut NVKMS_SWAP_GROUPS: nv_rs_core::nvkms::state::SwapGroupRegistry =
 static mut NVKMS_DISP_CTRL: nv_rs_core::nvkms::state::DisplayControlState =
     nv_rs_core::nvkms::state::DisplayControlState::new();
 
+/// The caller holds the EDID snapshot and the complete output-color request.
+#[unsafe(no_mangle)]
+pub fn nv_rs_nvkms_output_bpc(edid: &[u8], dp: bool, color: &[u8; 16]) -> Result<Option<u32>, i32> {
+    nv_rs_core::nvkms::modes::requested_output_bpc(edid, dp, color)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_nvkms_mode_from_edid(
     edid: *const u8,
@@ -3530,25 +3379,6 @@ pub unsafe extern "C" fn nv_rs_nvkms_surface_exists(
         1
     } else {
         0
-    }
-}
-
-#[unsafe(no_mangle)]
-pub fn nv_rs_nvkms_validate_flip_580(
-    address: u64,
-    size: u32,
-    device_handle: u32,
-    p_flip_head: u64,
-    num_flip_heads: u32,
-) -> Result<(), i32> {
-    nv_rs_core::nvkms::validate_flip_580(address, size, device_handle, p_flip_head, num_flip_heads)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_event_interest_ok(address: u64, size: u32, mask: u32) -> i32 {
-    match nv_rs_core::nvkms::state::validate_event_interest_mask(address, size, mask) {
-        Ok(()) => 0,
-        Err(e) => e,
     }
 }
 

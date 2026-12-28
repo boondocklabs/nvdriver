@@ -240,6 +240,14 @@ fn with_node(interruptible: bool) -> Result<(UvmGuard, RmapiGuard), i32> {
     Ok((wait()?, rm))
 }
 
+/// Serialize ownership changes with both fault servicing and managed mmap.
+/// The tuple drops UVM before RM, including on an early return.
+#[cfg(nv_rs_unified)]
+pub(crate) fn with_node_locked<T>(run: impl FnOnce() -> T) -> T {
+    let _guards = with_node(false).expect("uninterruptible UVM lock");
+    run()
+}
+
 impl Drop for UvmGuard {
     fn drop(&mut self) {
         // SAFETY: The guard can only be constructed after acquisition.

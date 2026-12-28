@@ -664,7 +664,9 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
     events = (ROOT / events_path).read_text()
     nvkms_rs = ROOT / "src" / "nvidia" / "src" / "nvkms" / "mod.rs"
     nvkms_rs_text = nvkms_rs.read_text()
-    m_arr = re.search(r"NVKMS_PARAM_SIZES_580:\s*\[u32;\s*66\]\s*=\s*\[([^\]]+)\]", nvkms_rs_text)
+    protocol = nvkms_rs.with_name("protocol.rs")
+    protocol_text = protocol.read_text()
+    m_arr = re.search(r"NVKMS_PARAM_SIZES_580:\s*\[u32;\s*66\]\s*=\s*\[([^\]]+)\]", protocol_text)
     our_sizes = {
         idx: int(tok) for idx, tok in enumerate(re.findall(r"\d+", m_arr.group(1)))
     } if m_arr else {}
@@ -674,24 +676,24 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
 
     # Retain the per-command success-path and unit-test criteria. A dedicated
     # match arm alone does not establish parity with stock.
-    verified_ffi_tests: dict[int, tuple[str, str]] = {
+    verified_tests: dict[int, tuple[str, str]] = {
         0: ("nv_rs_nvkms_validate_alloc_device(", "test_alloc_device"),
         1: ("nv_rs_nvkms_validate_free_device(", "test_free_device"),
         2: ("nv_rs_nvkms_validate_query_disp(", "test_query_disp"),
         3: ("nv_rs_nvkms_validate_query_connector_static_data(", "test_query_connector_static_data"),
         4: ("nv_rs_nvkms_validate_query_connector_dynamic_data(", "test_query_connector_dynamic_data"),
-        5: ("nv_rs_nvkms_validate_query_dpy_static_data(", "test_query_dpy_static_data"),
-        6: ("nv_rs_nvkms_edid_name(", "test_query_dpy_dynamic_data"),
-        7: ("nv_rs_nvkms_mode_from_edid(", "test_validate_mode_index"),
-        8: ("nv_rs_nvkms_validate_mode(", "test_validate_mode"),
-        9: ("nv_rs_nvkms_validate_set_mode(", "test_set_mode"),
+        5: ("protocol::validate_query_dpy_static_data(", "test_query_dpy_static_data"),
+        6: ("protocol::validate_query_dpy_dynamic_data(", "test_query_dpy_dynamic_data"),
+        7: ("protocol::validate_mode_index(", "test_validate_mode_index"),
+        8: ("protocol::validate_mode(", "test_validate_mode"),
+        9: ("protocol::validate_set_mode(", "test_set_mode"),
         10: ("nv_rs_nvkms_validate_set_cursor_image(", "test_set_cursor_image"),
         11: ("nv_rs_nvkms_validate_move_cursor(", "test_move_cursor"),
         12: ("nv_rs_nvkms_validate_set_lut(", "test_set_lut"),
         13: ("nv_rs_nvkms_validate_check_lut_notifier(", "test_check_lut_notifier"),
         14: ("nv_rs_nvkms_validate_idle_base_channel(", "test_idle_base_channel"),
-        15: ("nv_rs_nvkms_validate_flip_580(", "test_flip"),
-        16: ("nv_rs_nvkms_validate_declare_dynamic_dpy_interest(", "test_declare_dynamic_dpy_interest"),
+        15: ("protocol::validate_flip(", "test_flip"),
+        16: ("protocol::validate_declare_dynamic_dpy_interest(", "test_declare_dynamic_dpy_interest"),
         17: ("nv_rs_nvkms_surface_register(", "test_register_surface"),
         18: ("nv_rs_nvkms_surface_unregister(", "test_unregister_surface"),
         19: ("nv_rs_nvkms_surface_grant(", "test_grant_surface"),
@@ -708,7 +710,7 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
         30: ("nv_rs_nvkms_validate_get_framelock_attribute(", "test_get_framelock_attribute"),
         31: ("nv_rs_nvkms_validate_get_framelock_attr_valid_values(", "test_get_framelock_attribute_valid_values"),
         32: ("nv_rs_nvkms_validate_get_next_event(", "test_get_next_event"),
-        33: ("nv_rs_nvkms_event_interest_ok(", "test_declare_event_interest"),
+        33: ("protocol::validate_event_interest_mask(", "event_interest_takes_the_events_of_the_release"),
         34: ("nv_rs_nvkms_validate_clear_unicast_event(", "test_clear_unicast_event"),
         35: ("nv_rs_nvkms_validate_get_3dvision_dongle_param_bytes(", "test_get_3dvision_dongle_param_bytes"),
         36: ("nv_rs_nvkms_validate_set_3dvision_aegis_params(", "test_set_3dvision_aegis_params"),
@@ -742,11 +744,37 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
         65: ("nv_rs_nvkms_validate_fbcon_disabled_userspace(", "test_fbcon_disabled_userspace"),
     }
 
+    # The native adapters import shared validators by Rust path. Count the
+    # definition and the actual call, since these have no extern declaration.
+    delegated = {
+        "queries": (5, 6),
+        "modes": (7, 8, 9),
+        "display_controls": (15, 16),
+    }
+    native_sources = {device_path: dispatch}
+    delegated_paths = {}
+    for module, commands in delegated.items():
+        path = f"kernel-open/nvidia-modeset/nvkms_{module}_native.rs"
+        adapter = (ROOT / path).read_text()
+        native_sources[path] = adapter
+        arm = re.search(rf"(?m)^        (.+?) => {module}::ioctl\(", body)
+        if not arm:
+            continue
+        ranges = re.findall(r"(\d+)(?:\.\.=(\d+))?", arm[1])
+        for command in commands:
+            delegated_paths[command] = path
+            if any(int(lo) <= command <= int(hi or lo) for lo, hi in ranges) and re.search(
+                rf"(?m)^ +{command} => ", adapter
+            ):
+                implemented.add(command)
+
     entries = []
     for idx, stock_sz in enumerate(stock_sizes):
         cmd = names_580[idx]
-        ffi_pair = verified_ffi_tests.get(idx)
-        if 17 <= idx <= 21:
+        handler_test = verified_tests.get(idx)
+        if idx in delegated_paths:
+            handler_path = delegated_paths[idx]
+        elif 17 <= idx <= 21:
             handler_path = surface_path
         elif idx in (2, 34, 59):
             handler_path = events_path
@@ -756,19 +784,33 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
             handler_path = permissions_path
         else:
             handler_path = device_path
+        validator_path = nvkms_rs
+        calls_validator = False
+        if handler_test is not None:
+            call, _ = handler_test
+            if call.startswith("protocol::"):
+                validator_path = protocol
+                calls_validator = (
+                    call in native_sources[handler_path]
+                    and "fn " + call.removeprefix("protocol::") in protocol_text
+                )
+            else:
+                calls_validator = sum(
+                    source.count(call) for source in (dispatch, surface, permissions, events)
+                ) >= 2
         is_verified = (
-            idx in implemented
+            # SET_MODE and FLIP only validate, they cannot commit a display.
+            idx not in (9, 15)
+            and calls_validator
+            and idx in implemented
             and our_sizes.get(idx) == stock_sz
-            and ffi_pair is not None
-            and sum(
-                source.count(ffi_pair[0]) for source in (dispatch, surface, permissions, events)
-            ) >= 2
-            and f"fn {ffi_pair[1]}()" in nvkms_rs_text
+            and handler_test is not None
+            and f"fn {handler_test[1]}()" in nvkms_rs_text
         )
         if is_verified:
             status = "PORTED"
-            verif = f"cargo test nvkms::tests::{ffi_pair[1]}"
-            note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz}, live Rust handler calls {ffi_pair[0][:-1]} verified by {verif}"
+            verif = f"cargo test nvkms::tests::{handler_test[1]}"
+            note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz}, live Rust handler calls {handler_test[0][:-1]} verified by {verif}"
         elif our_sizes.get(idx) == stock_sz:
             status = "PARTIAL"
             verif = None
@@ -786,7 +828,7 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
                 "status": status,
                 "stock_evidence": f"target/stock-580-kmods/nvidia-modeset.ko:_nv002458kms+0x{idx * 72:x} (paramsSize={stock_sz})",
                 "rust_location": (
-                    "src/nvidia/src/nvkms/mod.rs + " + handler_path
+                    str(validator_path.relative_to(ROOT)) + " + " + handler_path
                     if status == "PORTED"
                     else handler_path if status == "PARTIAL" else None
                 ),

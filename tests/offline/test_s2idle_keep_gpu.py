@@ -9,7 +9,7 @@ PRELUDE = r"""
 use std::{cell::RefCell, ffi::c_void, ptr};
 extern crate self as kernel;
 #[macro_export]
-macro_rules! pr_info { ($message:literal) => {} }
+macro_rules! pr_info { ($($tt:tt)*) => {} }
 #[macro_export]
 macro_rules! pr_err { ($message:literal) => {} }
 
@@ -30,7 +30,7 @@ struct State {
     lost: bool, stopped: bool, suspended: bool, save_error: bool,
     teardown_error: bool, detached: bool, gate: bool, gate_busy: bool,
     saves: u32, slept: u32, teardowns: u32, resumes: u32, config: bool,
-    save: bool, exported: bool, unsupported: bool, pause: bool, no_idle: bool,
+    save: bool, all: bool, outgrown: bool, starts_between: bool, exported: bool, unsupported: bool, pause: bool, no_idle: bool,
     save_fail: bool, late: bool, asleep: bool, image: bool, restore_fail: bool,
     reserved: bool, hibernate: bool, failures: u32, boosts: Vec<bool>,
     power_fail: bool, diagnostic: bool, channels_off: bool, mappings_failed: bool,
@@ -74,7 +74,11 @@ mod entry_gate {
 mod gpu_owner_native {
     pub mod params {
         pub fn s2idle_keep_gpu() -> i32 { crate::state(|s| s.keep) }
-        pub fn sleep_save_vram() -> bool { crate::state(|s| s.save) }
+        #[derive(Clone,Copy,PartialEq,Eq)]
+        pub enum SleepSave {Off, Cuda, All}
+        pub fn sleep_save_vram() -> SleepSave {
+            crate::state(|s| if s.all {SleepSave::All} else if s.save {SleepSave::Cuda} else {SleepSave::Off})
+        }
     }
 }
 #[unsafe(no_mangle)]
@@ -89,6 +93,7 @@ mod rmapi_ioctl_native {
 }
 mod ga10x {
     use super::*;
+    pub fn sleep_outgrown(_: u32) -> bool {state(|s|s.outgrown)}
     pub fn asleep(_: u32) -> bool { state(|s| s.asleep) }
     pub fn sleep_supported(_: u32) -> bool { state(|s| !s.unsupported) }
     pub fn sleep_reserve(_: u32, reserve: bool) {state(|s| s.reserved = reserve);}
@@ -134,7 +139,14 @@ mod ga10x {
 }
 mod uvm_device_native {
     pub fn gpu_in_use(id: u32) -> bool {
-        assert_eq!(id, 0x100); crate::state(|s| !s.unused)
+        crate::state(|s| {
+            let in_use = !s.unused;
+            if s.starts_between {
+                s.starts_between = false;
+                s.unused = false;
+            }
+            in_use
+        })
     }
 }
 mod gpu {
@@ -188,7 +200,7 @@ mod ffi {pub type c_ulong = u64;}
 static mut RETRY: () = ();
 struct Driver { driver: () }
 static mut DRIVER: Driver = Driver { driver: () };
-enum Phase {Prepare, Post, Retry {blocked: bool}}
+
 unsafe fn nv_rs_gpu_pm_is_suspended(_: *const ()) -> bool { state(|s| s.suspended) }
 unsafe fn nv_rs_gpu_pm_verify_alive(_: *mut ()) -> i32 { state(|s| {assert!(!s.stopped); if s.lost {EIO} else {0}}) }
 fn flush_runtime_error(_: &BoundGpu) {}
@@ -337,6 +349,35 @@ fn main() {
     assert_eq!(event(b::PM_HIBERNATION_PREPARE),1);
     state(|s| assert_eq!((s.cancelled,s.quiesces),(4,3)));
 
+    // The second pass also catches a CUDA user that appeared between passes.
+    for all in [true, false] {
+        reset();
+        state(|s| {s.unused = true; s.starts_between = true; s.all = all;});
+        assert_eq!(event(b::PM_SUSPEND_PREPARE), 1);
+        state(|s| assert_eq!((s.quiesces, s.reserved), (1, true)));
+        assert_eq!(event(b::PM_POST_SUSPEND), 1);
+        state(|s| assert!(!s.reserved));
+    }
+    reset();
+    state(|s| {s.all = true; s.unused = true;});
+    assert_eq!(event(b::PM_SUSPEND_PREPARE), 1);
+    state(|s| assert_eq!((s.quiesces, s.reserved), (1, true)));
+    assert_eq!(event(b::PM_POST_SUSPEND), 1);
+    reset();
+    let mut passes = Passes::default();
+    for id in 0..32 {assert!(passes.turn(id));}
+    assert!(!passes.turn(32));
+    passes.second = true;
+    for id in 0..32 {assert!(!passes.turn(id));}
+    assert!(passes.turn(32));
+    state(|s| s.outgrown = true);
+    assert_eq!(prepare(dev), EBUSY);
+    state(|s| s.keep = 1);
+    assert_eq!(prepare(dev), EBUSY);
+    state(|s| s.keep = 2);
+    assert_eq!(prepare(dev), 1);
+    state(|s| {s.keep = 0; s.save = false;});
+    assert_eq!(prepare(dev), 1);
     for failures in [0, 1, 2] {
         reset();
         assert_eq!(event(b::PM_HIBERNATION_PREPARE),1);
@@ -436,6 +477,7 @@ fn main() {
                  "restart_asleep", "recover_idle_session", "suspend_system", "resume_after_sleep")
         body = "\n".join(function(source, name, "    ") for name in funcs)
         worker = source[source.index("    mod sleep_work {"):]
+        body += worker[worker.index("        #[derive(Default)]"):worker.index('        unsafe extern "C" fn visit(')]
         body += "\n".join(function(worker, name, "        ") for name in
                           ("visit", "visit_devices", "retry", "notify"))
         cfg = ("nv_rs_unified", "CONFIG_SUSPEND")

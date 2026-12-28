@@ -7,12 +7,13 @@ SRC = (KERNEL / "nvidia/rmapi_host_dma.rs").read_text()
 
 class SingleSegment(unittest.TestCase):
     def test_sync_and_bounds(self):
-        run_rust(r"""
+        program = (r"""
 #![allow(non_camel_case_types,non_upper_case_globals,unsafe_op_in_unsafe_fn)]
 use std::sync::atomic::{AtomicUsize,Ordering};
 const PAGE_SIZE:usize=4096;
 static CHECKS:AtomicUsize=AtomicUsize::new(0);
 mod b {
+    #[cfg(CONFIG_DMA_NEED_SYNC)]
     pub const struct_device_flags_DEV_FLAG_DMA_SKIP_SYNC:u32=3;
     pub const struct_device_flags_DEV_FLAG_DMA_COHERENT:u32=1;
     pub const SG_DMA_SWIOTLB:u32=2;
@@ -62,16 +63,20 @@ fn main(){
             for untrusted in [0,1] {
                 for bounce in [0,2] {
                     for entries in [1,2] {
-                        pci.dev.flags[0]=flags;pci.untrusted=untrusted;sg.dma_flags=bounce;
+                        pci.dev.flags[0]=flags;pci.untrusted=untrusted;(*m.sg_table.sgl).dma_flags=bounce;
                         m.sg_table.nents=entries;
-                        let eligible=flags==10 && untrusted==0 && bounce==0 && entries==1;
+                        let skip_sync = !cfg!(CONFIG_DMA_NEED_SYNC) || flags & 8 != 0;
+                        let eligible=flags & 2 != 0 && skip_sync && untrusted==0 && bounce==0 && entries==1;
                         assert_eq!(single_sync_check(&mut m,&mut Allocation),eligible.then_some(false));
                     }
                 }
             }
         }
-        assert_eq!(CHECKS.load(Ordering::Relaxed),1);
+        assert_eq!(CHECKS.load(Ordering::Relaxed), if cfg!(CONFIG_DMA_NEED_SYNC) {1} else {2});
         assert_eq!(encoded_at(&mut m,1),7000);
     }
 }
-""", cfg=("CONFIG_DMA_NEED_SYNC", "CONFIG_ARCH_HAS_SYNC_DMA_FOR_DEVICE", "CONFIG_SWIOTLB"))
+""")
+        for features in [(), ("CONFIG_DMA_NEED_SYNC",)]:
+            with self.subTest(features=features):
+                run_rust(program, cfg=(*features, "CONFIG_ARCH_HAS_SYNC_DMA_FOR_DEVICE", "CONFIG_SWIOTLB"))

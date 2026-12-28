@@ -362,6 +362,7 @@ extern "C" fn nv_rs_modeset_notify_vblank(gpu: u32, head: u32) {
 
 #[no_mangle]
 extern "C" fn nv_rs_modeset_notify_hotplug(gpu: u32, mask: u32) {
+    crate::nvkms_device_native::hotplug(gpu, mask);
     with_callbacks(events_lock(), |table| {
         if let Some(callback) = table.hotplug {
             unsafe { callback(gpu, mask) };

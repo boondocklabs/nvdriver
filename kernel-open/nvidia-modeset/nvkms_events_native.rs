@@ -119,6 +119,10 @@ unsafe extern "C" fn nv_rs_nvkms_signal_unicast(raw: *mut core::ffi::c_void) {
     let raw = raw.cast::<bindings::file>();
     let file = unsafe { &*(*raw).private_data.cast::<File>() };
     file.event_pending.store(true, Ordering::SeqCst);
+    wake(file);
+}
+
+pub(super) fn wake(file: &File) {
     unsafe {
         bindings::__wake_up(
             file.event_wait.get(),

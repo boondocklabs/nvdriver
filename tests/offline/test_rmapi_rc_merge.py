@@ -13,7 +13,8 @@ fn main() {
     for (xid, detail, warp_esr, expected) in [
         (31, 0x4000, 0x80, (1, 0x4000, 0x80)),
         (13, 0, 0, (3, 0x55, 0x66)),
-        (32, 1, 1, (3, 3, 3)),
+        (32, 1, 0x20, (3, 3, 0x22)),
+        (80, 1, 0x20, (3, 3, 0x22)),
     ] {
         let mut first = Fault { xid, mask:1, detail, warp_esr, ..Fault::EMPTY };
         let (detail, warp_esr) = match xid {
@@ -25,6 +26,20 @@ fn main() {
         assert!(!first.merge(Fault { generation:1, ..second }, true));
         assert!(first.merge(second, true));
         assert_eq!((first.mask, first.detail, first.warp_esr), expected);
+        assert_eq!(first.detail_word(), u64::from(expected.0) << 32 | u64::from(expected.1));
+    }
+    let xids = [8, 13, 31, 32, 48, 80];
+    for xid in xids {
+        let mut first = Fault { generation: 1, instance: 1, xid, ..Fault::EMPTY };
+        let second = Fault { mask: 1, detail: 1, warp_esr: 1, ..first };
+        assert!(!first.merge(Fault { instance: 2, ..second }, true));
+        assert!(!first.merge(Fault { generation: 2, ..second }, true));
+        for other in xids {
+            if other != xid {
+                assert!(!first.merge(Fault { xid: other, ..second }, true));
+            }
+        }
+        assert_eq!((first.xid, first.detail_word(), first.warp_esr), (xid, 0, 0));
     }
     let mut mmu = Fault { xid: 31, restarts: 5, ..Fault::EMPTY };
     assert!(!mmu.merge(Fault { restarts: 6, ..mmu }, true));

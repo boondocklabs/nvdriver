@@ -2608,7 +2608,7 @@ class NativeWaitQueue(unittest.TestCase):
 
         src = DRM_SOURCE.with_name("drm_gem_native.rs").read_text()
         code = "\n".join("unsafe " + function(src, name) for name in (
-            "fbdev_ttm_client", "dumb_buffer", "gem_vmap", "gem_vunmap",
+            "fbdev_ttm_client", "dumb_buffer", "enter_backing", "gem_vmap", "gem_vunmap",
             "gem_export", "release_gpu", "map_scanout_sgt", "free_scanout_sgt",
         ))
         run_rust_case(r"""
@@ -2635,7 +2635,7 @@ struct Caps {display_present:u32,window_channel_class:u32}
 struct Device {dev:*mut b::drm_device,caps:Caps,pci:*mut b::pci_dev}
 struct DeviceAccess;
 impl DeviceAccess {
-    fn enter(_: *mut b::drm_device)->Result<(),()> {if GONE.get(){Err(())}else{Ok(())}}
+    fn enter(_: *mut b::drm_device)->Result<Self,i32> {if GONE.get(){Err(ENODEV)}else{Ok(Self)}}
 }
 struct Memory {
     is_vidmem:u8,bar1_phys:u64,rm_ctxdma_handle:u32,size:u64,

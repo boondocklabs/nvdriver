@@ -136,13 +136,14 @@ mod b {
 #[repr(C)]
 struct Gem {
     obj: b::drm_gem_object,
+    host_pages: bool,
     kind: u32,
     memory: *mut Memory,
     user_pages: *mut u8,
 }
 struct DeviceAccess;
 impl DeviceAccess {
-    fn enter(_: usize) -> Result<Self, ()> {
+    fn enter(_: usize) -> Result<Self, i32> {
         Ok(Self)
     }
 }
@@ -181,6 +182,7 @@ fn main() {
         if let Some(mode) = expected {
             let mut gem = Gem {
                 obj: b::drm_gem_object { dev: 1 },
+                host_pages: mode != 0,
                 kind: NVKMS,
                 memory,
                 user_pages: ptr::null_mut(),

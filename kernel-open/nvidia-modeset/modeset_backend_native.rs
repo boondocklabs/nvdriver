@@ -88,6 +88,32 @@ pub(crate) struct KmsDevice {
 }
 
 impl KmsDevice {
+    /// Use the same route policy and cached sink snapshot as link training.
+    /// Validation must not retrain the link or silently fall back to RGB8.
+    pub(crate) fn output_fits(&self, info: &Connector, khz: u32, deep: bool) -> bool {
+        let _open = Guard::lock(Opaque::cast_into(&raw const OPEN_LOCK));
+        // SAFETY: begin_remove owns OPEN_LOCK when setting this flag.
+        if unsafe { *self.removing.get() } {
+            return false;
+        }
+        let display = &self.display;
+        let Some(hz) = khz.checked_mul(1000) else { return false };
+        if (matches!(display.caps.core_channel_class, 1..=0xc97c) && hz > i32::MAX as u32)
+            || (deep && display.route.rgb8(info.dpy_id, info.connector_type)) {
+            return false;
+        }
+        if !display.rm_disp_ready || display.h_client == 0
+            || !matches!(info.connector_type, DP | EDP)
+            || !matches!(info.signal(), crate::modeset_connectors_native::connector::Signal::Dp)
+        {
+            return true;
+        }
+        let _kms = Guard::lock(Opaque::cast_into(&raw const KMS_LOCK));
+        let sink = display.dp.load(info.dpy_id);
+        let (_, _, max_bw) = super::dp_caps(display.h_client, info.sor_index, display.caps.uses_gmc_abi());
+        sink.plan(hz, deep, max_bw).is_some_and(|(_, ten)| ten == deep)
+    }
+
     /// One snapshot of the committed heads. The caller holds a reference
     /// but neither this lock nor the hot-unplug lock across a sleep.
     #[cfg(nv_rs_modeset_unified)]
@@ -450,13 +476,17 @@ pub(crate) fn begin_remove(gpu: u32) {
 }
 
 impl StandaloneDisplay {
+    pub(crate) fn connector_by_mask(&self, mask: u32) -> Option<(u32, Connector)> {
+        let connectors = self.connectors.get(..self.count)?;
+        let index = connectors.iter().position(|info| info.dpy_id & mask != 0)?;
+        Some((index as u32 + 1, connectors[index]))
+    }
+
     /// Return the first intersecting display in connector order, including
     /// its type ordinal. A multi-bit request need not be a real display ID.
     pub(crate) fn dpy_by_mask(&self, mask: u32) -> Option<(Connector, u32)> {
-        let connectors = self.connectors.get(..self.count)?;
-        let index = connectors.iter().position(|info| info.dpy_id & mask != 0)?;
-        let info = connectors[index];
-        Some((info, info.ordinal(&connectors[..index], false)))
+        let (handle, info) = self.connector_by_mask(mask)?;
+        Some((info, info.ordinal(&self.connectors[..handle as usize - 1], false)))
     }
 
     pub(crate) fn gpu_id(&self) -> u32 {

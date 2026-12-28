@@ -1,4 +1,4 @@
-"""Run the native worker with legacy rings handed off before cancel delivery."""
+"""Run the native worker with legacy rings handed off before cancel delivery and backfill."""
 import unittest
 
 from native_fixture import KERNEL, function, run_rust
@@ -10,7 +10,7 @@ class FaultPoll(unittest.TestCase):
         constants = source[source.index("const POLL_LEGACY"):source.index("const CPU_UNBOUND")]
         bodies = "\n".join(function(source, name) for name in (
             "update_polling", "legacy_polling", "fault_poll_cancels", "fault_poll_r620",
-            "poll_faults",
+            "poll_faults", "fault_poll_backfill", "request_poll",
         ))
         run_rust(constants + bodies + r'''
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -22,6 +22,7 @@ struct PollUsers { closed: bool, r620: u32 }
 static POLL_USERS: Lock<PollUsers> = Lock(std::sync::Mutex::new(PollUsers {closed:false,r620:0}));
 static LEGACY: Lock<bool> = Lock(std::sync::Mutex::new(false));
 static QUEUED: AtomicBool = AtomicBool::new(false);
+static OWED_PASSES: AtomicU8 = AtomicU8::new(0);
 static LEFT: AtomicU8 = AtomicU8::new(0);
 static DELIVERED: AtomicU8 = AtomicU8::new(0);
 struct RmapiGuard;
@@ -35,6 +36,7 @@ mod bindings {
 }
 mod rmapi_node {
     use super::*;
+    pub unsafe fn nv_rs_rmapi_owes_take_backfill() -> bool { OWED_PASSES.load(Ordering::Acquire) > 0 }
     pub unsafe fn nv_rs_rmapi_has_ready_cancelled() -> bool { LEFT.load(Ordering::Acquire) > 0 }
 }
 mod uvm_node {
@@ -44,6 +46,9 @@ mod uvm_node {
         pub raw: u32, pub mapped: u32, pub replays: u32, pub cancelled: Option<(u32, u64, u64)>,
     }
     pub unsafe fn nv_rs_uvm_service_replayable_faults(legacy: bool) -> FaultBatch {
+        if legacy && OWED_PASSES.load(Ordering::Acquire) != 0 {
+            OWED_PASSES.fetch_sub(1, Ordering::Release);
+        }
         let cancelled = (legacy && LEFT.load(Ordering::Acquire) > 0).then_some((1, 2, 3));
         FaultBatch { cancelled, ..Default::default() }
     }
@@ -82,7 +87,27 @@ fn main() {
     assert_eq!(POLLING.load(Ordering::Acquire), POLL_LEGACY | POLL_R620);
     legacy_polling(false);
     fault_poll_r620(false);
+    // Handing off the last ring keeps each unfinished job independently.
+    legacy_polling(true);
+    OWED_PASSES.store(2, Ordering::Release);
+    fault_poll_backfill();
+    legacy_polling(false);
+    tick();
+    assert_eq!(POLLING.load(Ordering::Acquire), POLL_BACKFILL);
+    assert_eq!(OWED_PASSES.load(Ordering::Acquire), 1);
+    tick();
+    assert_eq!(POLLING.load(Ordering::Acquire), 0);
+    assert!(!QUEUED.load(Ordering::Acquire));
+    OWED_PASSES.store(3, Ordering::Release);
+    LEFT.store(1, Ordering::Release);
+    fault_poll_backfill();
+    fault_poll_cancels();
+    tick();
+    assert_eq!(POLLING.load(Ordering::Acquire), POLL_BACKFILL);
+    tick();
+    assert_eq!(POLLING.load(Ordering::Acquire), 0);
     POLL_USERS.lock().closed = true;
+    fault_poll_backfill();
     fault_poll_cancels();
     assert_eq!(POLLING.load(Ordering::Acquire), 0);
 }

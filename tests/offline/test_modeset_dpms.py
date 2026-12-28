@@ -22,6 +22,7 @@ const EINVAL: i32 = -22;
 static POWER: AtomicU32 = AtomicU32::new(99);
 static SAVED: AtomicI64 = AtomicI64::new(-1);
 static FAIL: AtomicBool = AtomicBool::new(false);
+static NO_SPACE: AtomicBool = AtomicBool::new(false);
 fn control(client: u32, cmd: u32, data: &mut [u32; 5]) -> u32 {
     assert_eq!((client, cmd), (1, MONITOR_POWER));
     assert_eq!(*data, [0, 8, data[2], 0, 0]);
@@ -63,7 +64,11 @@ mod attrs {
     enum Target { Connector{dpy:u32,signal:i64} }
     struct Attribute { gpu:u32, target:Target, attr:u32 }
     impl Attribute {
-        fn set(self,value:i64)->Result<(),i32>{ SAVED.store(value,SeqCst); Ok(()) }
+        fn get(&self)->Result<i64,i32>{Ok(SAVED.load(SeqCst))}
+        fn set(&self,value:i64)->Result<(),i32>{
+            if NO_SPACE.load(SeqCst) {return Err(-28)}
+            SAVED.store(value,SeqCst); Ok(())
+        }
     }
     fn owner_lock(){}
     pub fn set(allowed:bool,signal:i64,v:i64)->Result<(),i32>{
@@ -83,6 +88,11 @@ fn main(){
         assert_eq!(POWER.load(SeqCst),u32::from(v==0));
         assert_eq!(SAVED.load(SeqCst),v);
     }
+    NO_SPACE.store(true,SeqCst);
+    assert_eq!(attrs::set(true,1,3),Err(-28));
+    assert_eq!(POWER.load(SeqCst),1);
+    assert_eq!(SAVED.load(SeqCst),0);
+    NO_SPACE.store(false,SeqCst);
     FAIL.store(true,SeqCst);
     assert_eq!(attrs::set(true,1,3),Err(-5));
     assert_eq!(SAVED.load(SeqCst),0);

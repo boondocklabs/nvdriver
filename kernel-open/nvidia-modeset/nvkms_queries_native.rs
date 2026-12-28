@@ -39,13 +39,6 @@ unsafe extern "C" {
         display: u32,
         connector: u32,
     ) -> i32;
-    fn nv_rs_nvkms_validate_query_dpy_static_data(
-        address: u64,
-        size: u32,
-        device: u32,
-        display: u32,
-        dpy: u32,
-    ) -> i32;
     fn kms_standalone_connector(
         display: *const Display,
         selector: u32,
@@ -159,17 +152,28 @@ fn connector_dynamic(file: &File, request: &Request) -> Status {
     request.write(HEADER_SIZE, &[1_u8, 0, 0, 0, 0, 0, 0, 0])
 }
 
-fn dpy_static(file: &File, request: &Request) -> Status {
-    request.exact(92)?;
-    let header = request.read()?;
-    validate(request, nv_rs_nvkms_validate_query_dpy_static_data, header)?;
-    let (_, index, info) = file.with_state(|state| lookup(state, header, true))?;
-    let mut reply = [0_u32; 20];
+fn dpy_static(file: &File, request: &Request, abi: super::wire::Abi) -> Status {
+    request.exact(if abi.since_615() { 96 } else { 92 })?;
+    let [handle, display, mask] = request.read::<[u32; 3]>()?;
+    let display = abi.display(display);
+    super::wire::protocol::validate_query_dpy_static_data(
+        request.address, request.size, abi.since_615(), handle, display, mask,
+    )?;
+    let (index, info) = file.with_state(|state| {
+        let slot = display_device(state, handle, display)?;
+        // SAFETY: the file lock pins the checked display slot.
+        unsafe { &*slot.display }.connector_by_mask(mask).ok_or(EINVAL)
+    })?;
+    let mut reply = [0_u32; 21];
     reply[0] = index;
     reply[1] = u32::from(info.display_type);
     reply[18] = u32::from(info.internal) | (u32::from(info.is_dp_mst) << 8);
     reply[19] = info.possible_heads;
-    request.write(HEADER_SIZE, &reply)
+    if abi.since_615() {
+        request.write(HEADER_SIZE, &reply)
+    } else {
+        request.write(HEADER_SIZE, reply.first_chunk::<20>().ok_or(EINVAL)?)
+    }
 }
 
 #[cfg(not(nv_rs_modeset_unified))]
@@ -177,7 +181,21 @@ pub(super) struct RetainedDevice(*mut c_void);
 #[cfg(nv_rs_modeset_unified)]
 pub(super) struct RetainedDevice(*mut crate::modeset_hw_commit_native::backend::KmsDevice);
 
+unsafe extern "Rust" {
+    fn nv_rs_nvkms_output_bpc(edid: &[u8], dp: bool, color: &[u8; 16]) -> Result<Option<u32>, i32>;
+}
+
 impl RetainedDevice {
+    pub(super) fn output_valid(&self, info: &Connector, edid: &[u8], color: &[u8; 16], khz: u32) -> bool {
+        // SAFETY: The core decoder borrows these snapshots only for this call.
+        match unsafe { nv_rs_nvkms_output_bpc(edid, info.signal() == Signal::Dp, color) } {
+            Err(_) => false,
+            Ok(None) => true,
+            // SAFETY: retain pins the display device until Drop.
+            Ok(Some(depth)) => unsafe { &*self.0 }.output_fits(info, khz, depth == 10),
+        }
+    }
+
     // The caller holds the file mutex and the display slot is live.
     pub(super) unsafe fn retain(display: *const Display) -> Option<Self> {
         let pin = unsafe { kms_standalone_retain_device(display) };
@@ -266,7 +284,7 @@ pub(super) fn query_dpy(
     abi: super::wire::Abi,
     [handle, display, mask]: [u32; 3],
 ) -> Status<(RetainedDevice, Connector, u32)> {
-    let display = if abi == super::wire::Abi::R620 { 1 } else { display };
+    let display = abi.display(display);
     let slot = display_device(state, handle, display)?;
     if slot.heads == 0 || mask == 0 {
         return Err(EINVAL);
@@ -295,6 +313,9 @@ fn dpy_dynamic(file: &File, request: &Request, abi: super::wire::Abi) -> Status 
     if request.address.checked_add(u64::from(request.size)).is_none() {
         return Err(EINVAL);
     }
+    super::wire::protocol::validate_query_dpy_dynamic_data(
+        request.address, request.size, abi.since_615(), selector[0], abi.display(selector[1]), selector[2],
+    )?;
     let force_connect = header[12] != 0;
     let force_disconnect = header[13] != 0;
     let override_edid = header[14] != 0;
@@ -353,7 +374,7 @@ pub(super) fn ioctl(file: &File, request: &Request, abi: super::wire::Abi) -> St
     match request.command {
         3 => connector_static(file, request),
         4 => connector_dynamic(file, request),
-        5 => dpy_static(file, request),
+        5 => dpy_static(file, request, abi),
         6 => dpy_dynamic(file, request, abi),
         _ => Err(EINVAL),
     }

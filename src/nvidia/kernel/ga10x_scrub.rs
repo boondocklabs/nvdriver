@@ -451,38 +451,45 @@ fn drain_for(g: &mut Ga10xGpu, chunks: u32, limit: u32) -> Result<(), i32> {
     wait_seq(g, target, SCRUB_TIMEOUT_US)
 }
 
-/// Submit each physical DMA chunk once and wait for the last sequence.
+/// Pack used VRAM runs consecutively into DMA chunks, splitting at both
+/// boundaries. Wait for the final sequence after all pushes.
 #[cfg(any(test, nv_rs_unified))]
 #[inline(never)]
 fn copy_sleep_chunks(
     g: &mut Ga10xGpu,
-    vram: u64,
-    bytes: u64,
+    runs: impl Iterator<Item = nv_rs_core::rmapi::memory::Extent>,
     chunk_at: impl Fn(usize) -> Option<(u64, u64)>,
     save: bool,
 ) -> Result<(), i32> {
     // Limit outstanding 2 MiB transfers so even 0.5 GB/s links can finish
     // before the scrubber's timeout.
     const COPIES_IN_FLIGHT: u32 = 480;
-    let (mut done, mut index) = (0u64, 0usize);
-    while done < bytes {
-        let (dma, chunk) = chunk_at(index).ok_or(EINVAL)?;
-        let chunk = chunk.min(bytes - done);
-        if chunk == 0 {
-            return Err(EINVAL);
+    // the chunk of the buffer that is next, and how much of it is taken
+    let (mut index, mut taken) = (0usize, 0u64);
+    for run in runs {
+        let mut vram = run.base;
+        while vram <= run.last {
+            let (dma, chunk) = chunk_at(index).ok_or(EINVAL)?;
+            let bytes = chunk.saturating_sub(taken).min(run.last - vram + 1);
+            if bytes == 0 {
+                return Err(EINVAL);
+            }
+            drain_for(g, 1, COPIES_IN_FLIGHT)?;
+            let seq = g.scrub.last_submit.wrapping_add(1).max(1);
+            // SAFETY: `&mut Ga10xGpu` under the RM API lock serializes `SCRUB_PB_WORDS`.
+            let words = unsafe { slot_scratch() };
+            let push = ce::encode_vram_sysmem_copy_push(vram, dma + taken, save, bytes, SCRUB_SEM_VA, seq, words);
+            let (dwords, covered) = push.ok_or(EINVAL)?;
+            if covered != bytes {
+                return Err(EINVAL);
+            }
+            submit_push(g, dwords, seq)?;
+            vram += bytes;
+            taken += bytes;
+            if taken == chunk {
+                (index, taken) = (index + 1, 0);
+            }
         }
-        drain_for(g, 1, COPIES_IN_FLIGHT)?;
-        let seq = g.scrub.last_submit.wrapping_add(1).max(1);
-        // SAFETY: `&mut Ga10xGpu` under the RM API lock serializes `SCRUB_PB_WORDS`.
-        let words = unsafe { slot_scratch() };
-        let push = ce::encode_vram_sysmem_copy_push(vram + done, dma, save, chunk, SCRUB_SEM_VA, seq, words);
-        let (dwords, covered) = push.ok_or(EINVAL)?;
-        if covered != chunk {
-            return Err(EINVAL);
-        }
-        submit_push(g, dwords, seq)?;
-        done += chunk;
-        index += 1;
     }
     wait_seq(g, g.scrub.last_submit, SCRUB_TIMEOUT_US)?;
     Ok(())
@@ -2054,8 +2061,50 @@ pub(crate) mod tests {
             // A synthetic contiguous 4 GiB image split into 2 MiB DMA mappings.
             let chunk = |i: usize| Some((0x1_0000_0000 + ((i as u64) << 21), 2 << 20));
             // no copy ends: the semaphore stays 0
-            assert_eq!(copy_sleep_chunks(g, 0, 4 << 30, chunk, true), Err(ETIMEDOUT));
+            let image = nv_rs_core::rmapi::memory::Extent { base: 0, last: (4 << 30) - 1 };
+            assert_eq!(copy_sleep_chunks(g, core::iter::once(image), chunk, true), Err(ETIMEDOUT));
             assert_eq!(g.scrub.last_submit, 480);
+        });
+    }
+
+    /// Used runs of video memory lie one after the other in the buffer, whose chunks they do not line up with: each
+    /// push names the video memory and the place in the buffer that belong together, in both directions.
+    #[test]
+    fn a_sleep_copy_packs_the_used_runs() {
+        const MIB: u64 = 1 << 20;
+        // where the stub puts the first chunk of 2 MiB; the others follow
+        const DMA: u64 = 0x1_0000_0000;
+        let runs = [(0u64, MIB), (0x4000_0000, 2 * MIB), (0x8000_1000, 0x3000)].map(|(base, bytes)| {
+            nv_rs_core::rmapi::memory::Extent { base, last: base + bytes - 1 }
+        });
+        with_test_ring(0x7777_00fb, |g| {
+            g.scrub.state = STATE_ACTIVE;
+            let chunk = |i: usize| (i < 2).then_some((DMA + (i as u64) * 2 * MIB, 2 * MIB));
+            for save in [true, false] {
+                let first = g.scrub.last_submit;
+                // the semaphore says that every push has ended
+                g.scrub.ring.wr32(g.sys.dma(), SEM_OFF, first + 4).expect("semaphore");
+                assert_eq!(copy_sleep_chunks(g, runs.into_iter(), chunk, save), Ok(()));
+                assert_eq!(g.scrub.last_submit, first + 4);
+                let pushes = [
+                    (0, DMA, MIB),
+                    (0x4000_0000, DMA + MIB, MIB),
+                    (0x4000_0000 + MIB, DMA + 2 * MIB, MIB),
+                    (0x8000_1000, DMA + 3 * MIB, 0x3000),
+                ];
+                for (i, (vram, dma, bytes)) in (0..).zip(pushes) {
+                    let seq = first + 1 + i;
+                    // SAFETY: the test holds the GPU as the RM API lock would, so it alone uses the scratch.
+                    let words = unsafe { slot_scratch() };
+                    let push = ce::encode_vram_sysmem_copy_push(vram, dma, save, bytes, SCRUB_SEM_VA, seq, words);
+                    let (dwords, covered) = push.expect("encode");
+                    assert_eq!(covered, bytes);
+                    assert_eq!(ring_push(g, u64::from(first + i)).1, words[..dwords], "push {i}, save {save}");
+                }
+            }
+            // the runs need more than the buffer has
+            let runs = [nv_rs_core::rmapi::memory::Extent { base: 0, last: 4 * MIB }];
+            assert_eq!(copy_sleep_chunks(g, runs.into_iter(), chunk, true), Err(EINVAL));
         });
     }
 

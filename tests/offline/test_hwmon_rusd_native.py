@@ -38,6 +38,28 @@ mod bindings {
 """ + sample + state.replace("kernel::pr_warn!", "eprintln!") + """
 fn main() {
     use Metric::*;
+    // GP102 live polls publish temperature incrementally and return ENODEV.
+    // Keep the previous power sample until its own TTL, never beyond it.
+    let mut mirror = Snapshot::EMPTY;
+    mirror.publish(&Sample {valid_mask: Temperature.bit() | Power.bit(), temp_mc: 31000,
+                            power_uw: 28_000_000, ..Sample::default()}, 500);
+    for now in [1000,1600,2200,2800] {
+        let before = mirror.publications;
+        mirror.publish(&Sample {valid_mask: Temperature.bit(), temp_mc: 42000,
+                                ..Sample::default()}, now);
+        mirror.finish_poll(ENODEV,&Sample::default(),before,now);
+        assert_eq!(mirror.value(Temperature,now,2000),Ok(42000));
+        if now == 1000 {assert!(mirror.recent(500));}
+        let power = if now < 2500 {Ok(28_000_000)} else {Err(ENODATA)};
+        assert_eq!(mirror.value(Power,now,2000),power);
+    }
+    mirror.publish(&Sample {valid_mask: Power.bit(), power_uw: 28_000_000,
+                            ..Sample::default()}, 2800);
+    assert_eq!(mirror.value(Power,2800,2000),Ok(28_000_000));
+    mirror.finish_poll(-5,&Sample::default(),mirror.publications,3300);
+    assert_eq!(mirror.value(Power,3300,2000),Err(ENODATA));
+    assert_eq!(mirror.value(Temperature,3300,2000),Err(ENODATA));
+
     let mut cache = Snapshot::EMPTY;
     assert_eq!(cache.fan_value(0, 0, 2000), Err(ENODATA));
     cache.publish_fan(Some(300), Some(u32::MAX), 100);

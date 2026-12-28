@@ -275,20 +275,7 @@ pub(super) fn probe_sink(client: u32, display: u32) -> Option<super::dp::Sink> {
     )
 }
 
-pub(super) fn kms_train_dp_native(
-    sink: super::dp::Sink,
-    client: u32,
-    display: u32,
-    sor: u32,
-    head: u32,
-    pclk_hz: u32,
-    deep_color: bool,
-    gmc_abi: bool,
-    handover: Option<(&super::Display, bool)>,
-) -> Option<bool> {
-    if client == 0 || display == 0 {
-        return None;
-    }
+pub(super) fn dp_caps(client: u32, sor: u32, gmc_abi: bool) -> (u32, [u32; 16], u8) {
     let mut caps = [0u32; 16];
     caps[1] = sor;
     let caps_status = if gmc_abi {
@@ -308,6 +295,24 @@ pub(super) fn kms_train_dp_native(
     } else {
         0x1e
     };
+    (caps_status, caps, max_bw)
+}
+
+pub(super) fn kms_train_dp_native(
+    sink: super::dp::Sink,
+    client: u32,
+    display: u32,
+    sor: u32,
+    head: u32,
+    pclk_hz: u32,
+    deep_color: bool,
+    gmc_abi: bool,
+    handover: Option<(&super::Display, bool)>,
+) -> Option<bool> {
+    if client == 0 || display == 0 {
+        return None;
+    }
+    let (caps_status, caps, max_bw) = dp_caps(client, sor, gmc_abi);
     let (data, depth) = sink.plan(pclk_hz, deep_color, max_bw)?;
     // A freshly detached firmware SST stream has no running SOR to flush.
     // Keep the normal RM path on UHBR devices or if any owner is still live.

@@ -62,6 +62,9 @@ fn held_until_dma_stop(gpu: u32) {
 struct State<B> {
     pages: KVVec<Option<Mapping<(HmmLeaf, HmmPublication), B>>>,
     invalidating: usize,
+    // External invalidations only. Linux advances invalidate_seq for
+    // our migrate_vma_setup too, so that sequence cannot span placement.
+    invalidations: u64,
     drain: hm::Drain,
 }
 
@@ -140,6 +143,7 @@ impl<B: Send> Block<B> {
             unsafe { ptr::write_volatile(&raw mut (*notifier).invalidate_seq, seq) };
             if !own && affected.is_some() {
                 state.invalidating += 1;
+                state.invalidations = state.invalidations.wrapping_add(1);
             }
         });
         // Our own migration already retires all aliases. Still advance the
@@ -220,6 +224,7 @@ impl<B: Send> Interval<B> {
                 state: UnsafeCell::new(State {
                     pages,
                     invalidating: 0,
+                    invalidations: 0,
                     drain: hm::Drain::default(),
                 }),
                 mm: mm.as_raw() as usize,
@@ -258,6 +263,20 @@ impl<B: Send> Interval<B> {
     pub(super) fn begin(&self) -> kernel::ffi::c_ulong {
         // SAFETY: Self pins the registered notifier. No driver locks here.
         unsafe { b::mmu_interval_read_begin(self.block.notifier.get()) }
+    }
+
+    /// Sample before waiting for any CPU page-table changes already in
+    /// flight. Do not hold the interval mutex while waiting on Linux.
+    #[cfg(nv_rs_folio_pgmap)]
+    fn migration_epoch(&self) -> u64 {
+        let epoch = self.block.locked(|state| state.invalidations);
+        self.begin();
+        epoch
+    }
+
+    #[cfg(nv_rs_folio_pgmap)]
+    fn migration_invalidated(&self, epoch: u64) -> bool {
+        self.block.locked(|state| state.invalidating != 0 || state.invalidations != epoch)
     }
 
     /// Recheck the PFN's sequence before the first PTE store. Record the
@@ -700,22 +719,31 @@ pub(super) mod device {
             };
             let result = self.subscribe().and_then(|record| {
                 #[cfg(nv_rs_folio_pgmap)]
-                if self.migrations {
+                let epoch = self.migrations.then(|| {
+                    let epoch = record.interval.migration_epoch();
                     // A failed placement is advisory. Always walk again after
                     // finalize to sample the current PFN and notifier sequence.
                     let _ = pagemap::place(&self.mm, self.request);
-                }
+                    epoch
+                });
                 let page = match record
                     .interval
                     .resolve(&self.mm, self.request, self.migrations)
                 {
                     // A private page on another GPU must first return to RAM.
                     Err(rc) if rc == -(b::EXDEV as i32) => {
-                        record.interval.resolve(&self.mm, self.request, false)?
+                        record.interval.resolve(&self.mm, self.request, false)
                     }
-                    result => result?,
+                    result => result,
                 };
-                Ok((record, page))
+                // MADV_DONTNEED can remove a migration entry while holding
+                // only mmap_read_lock. Requeue even if its callback ended.
+                // After the walk, publish also checks the new PFN sequence.
+                #[cfg(nv_rs_folio_pgmap)]
+                if epoch.is_some_and(|e| record.interval.migration_invalidated(e)) {
+                    return Err(-(b::EBUSY as i32));
+                }
+                Ok((record, page?))
             });
             let Some(_rm) = RmapiGuard::try_lock() else {
                 return;
@@ -761,6 +789,7 @@ pub(super) mod device {
             };
             let work = Self { request, mmu, migrations: true, mm: mm.clone() };
             let Ok(record) = work.subscribe() else { return status::NO_MEMORY };
+            let epoch = record.interval.migration_epoch();
             match pagemap::place(mm, request) {
                 Ok(Some(hm::Outcome::Moved)) => {}
                 Ok(Some(hm::Outcome::Held)) => return crate::nv_rs_core::rmapi::status::TIMEOUT,
@@ -785,7 +814,13 @@ pub(super) mod device {
             }
             // Walk afresh after migrate_vma_finalize. A CPU access may
             // already have repatriated the page, in which case no GPU leaf is owed.
-            let page = match record.interval.resolve(mm, request, true) {
+            let resolved = record.interval.resolve(mm, request, true);
+            // A successful placement remains successful if CPU invalidation
+            // removed the mapping. Leave it unmapped until the next fault.
+            if record.interval.migration_invalidated(epoch) {
+                return status::OK;
+            }
+            let page = match resolved {
                 Ok(page) if matches!(page.page.backing, Backing::Local(_)) => page,
                 Ok(_) => return status::OK,
                 Err(rc) => return super::super::migration_error(rc.unsigned_abs()),

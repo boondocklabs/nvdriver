@@ -456,16 +456,37 @@ pub unsafe extern "C" fn nv_rs_gpu_software_prepare(storage: *mut gpu::KernelGpu
     }
 }
 
-/// Polls live GSP-RM telemetry for `/sys/class/hwmon` on an active GA10x+ GPU.
-/// Caller must hold `nv_rs_rmapi_node_lock`.
+/// Polls GSP or legacy telemetry under the RM node lock.
+///
+/// # Safety
+/// The caller holds the node lock and keeps the GPU live for the whole poll.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn poll_hwmon_locked(
+    gpu_id: u32,
+    out: &mut nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
+) -> i32 {
+    if let Some(device) = ga10x::get(gpu_id) {
+        *out = device.poll_hwmon();
+        return 0;
+    }
+    // SAFETY: the caller serializes RM access, including legacy BAR0 reads.
+    unsafe { rmapi_node::poll_legacy_hwmon_locked(gpu_id, out) }.unwrap_or(-19)
+}
+
+/// Standalone fixture boundary. The native hwmon worker borrows the sample directly.
+///
+/// # Safety
+/// Non-null output must be initialized and exclusive. Caller owns the RM node lock.
+#[cfg(not(nv_rs_unified))]
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_ga10x_hwmon_poll(
+pub unsafe extern "C" fn nv_rs_ga10x_hwmon_poll(
     gpu_id: u32,
     out: *mut nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
 ) -> i32 {
     #[cfg(not(nv_rs_edu_guest))]
     {
-        ga10x::hwmon_poll(gpu_id, out)
+        let Some(out) = (unsafe { out.as_mut() }) else { return -22 };
+        unsafe { poll_hwmon_locked(gpu_id, out) }
     }
     #[cfg(nv_rs_edu_guest)]
     {

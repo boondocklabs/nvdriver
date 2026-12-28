@@ -187,7 +187,7 @@ class ReplayDiffTests(unittest.TestCase):
                     "-o", str(so),
                     str(ROOT / "tools/ioctl_capture/nv_ioctl_capture.rs"),
                 ],
-                capture_output=True,
+                check=False, capture_output=True,
                 text=True,
             )
             self.assertEqual(res.returncode, 0, f"rustc failed: {res.stderr}")

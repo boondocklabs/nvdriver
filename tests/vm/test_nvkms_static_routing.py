@@ -18,7 +18,7 @@ fn main() {
         boot_head_mask: 1, ..Connector::default()
     }]);
     let request = Request::new(92, 4);
-    dpy_static(&file, &request).unwrap();
+    dpy_static(&file, &request, Abi::R580).unwrap();
     {
         let reply = request.reply.borrow();
         assert_eq!((reply[0], reply[1], reply[18], reply[19]), (2, 2, 1, 5));
@@ -27,10 +27,21 @@ fn main() {
     ci.internal = 0;
     ci.is_dp_mst = 1;
     ci.possible_heads = 2;
-    dpy_static(&file, &request).unwrap();
+    dpy_static(&file, &request, Abi::R580).unwrap();
     let reply = request.reply.borrow();
     assert_eq!((reply[18], reply[19]), (0x100, 2));
-    assert_eq!(dpy_static(&file, &Request::new(92, 8)), Err(EINVAL));
+    for abi in [Abi::R615, Abi::R620] {
+        let mut request = Request::new(96, 4 | 8);
+        request.display = 0;
+        if abi == Abi::R615 {
+            assert_eq!(dpy_static(&file, &request, abi), Err(EINVAL));
+            request.display = 1;
+        }
+        dpy_static(&file, &request, abi).unwrap();
+        let reply = request.reply.borrow();
+        assert_eq!((reply[0], reply[18], reply[19], reply[20]), (2, 0x100, 2, 0));
+    }
+    assert_eq!(dpy_static(&file, &Request::new(92, 8), Abi::R580), Err(EINVAL));
 }
 """, "return_cached_display_routing")
 

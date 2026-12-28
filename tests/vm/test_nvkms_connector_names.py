@@ -21,8 +21,10 @@ def query_fixture():
     queries = (ROOT / "nvkms_queries_native.rs").read_text()
     backend = (ROOT / "modeset_backend_native.rs").read_text()
     return (f'#![allow(dead_code, non_upper_case_globals)]\n#[path="{ROOT}/modeset_connector_abi.rs"] mod connector;\n'
+            + f'#[path="{ROOT}/nvkms_wire.rs"] mod wire;\n'
             + r"""
 use connector::*;
+use wire::Abi;
 use core::{cell::RefCell, mem::MaybeUninit};
 const HEADER_SIZE: usize = 12;
 const EINVAL: i32 = -22;
@@ -43,13 +45,13 @@ impl File {
     }
     fn with_state<T>(&self, f: impl FnOnce(&State) -> T) -> T { f(&self.0) }
 }
-struct Request { size: u32, selector: u32, reply: RefCell<Vec<u32>> }
+struct Request { address:u64, display:u32, size: u32, selector: u32, reply: RefCell<Vec<u32>> }
 impl Request {
     fn new(size: u32, selector: u32) -> Self {
-        Self { size, selector, reply: RefCell::default() }
+        Self { address:4096, display:1, size, selector, reply: RefCell::default() }
     }
     fn exact(&self, n: u32) -> Status { assert_eq!(self.size, n); Ok(()) }
-    fn read(&self) -> Status<[u32; 3]> { Ok([1, 1, self.selector]) }
+    fn read<T:From<[u32;3]>>(&self) -> Status<T> { Ok([1, self.display, self.selector].into()) }
     fn write(&self, offset: usize, words: &[u32]) -> Status {
         assert_eq!(offset, HEADER_SIZE);
         assert_eq!(offset + size_of_val(words), self.size as usize);
@@ -58,13 +60,15 @@ impl Request {
     }
 }
 const nv_rs_nvkms_validate_query_connector_static_data: u32 = 44;
-const nv_rs_nvkms_validate_query_dpy_static_data: u32 = 92;
+
 fn validate(request: &Request, size: u32, _: [u32; 3]) -> Status { request.exact(size) }
 """
+            + "impl StandaloneDisplay {" + function(backend, "connector_by_mask", "    ") + "}"
             + "unsafe " + function(backend, "kms_standalone_connector")
             + "unsafe " + function(backend, "kms_standalone_connector_index")
+            + "mod static_query { use super::*; pub(super) " + function(queries, "dpy_static") + "} use static_query::dpy_static;"
             + "\n".join(function(queries, f) for f in (
-                "display_device", "lookup", "connector_static", "dpy_static", "display_name",
+                "display_device", "lookup", "connector_static", "display_name",
                 "connector_digital_signal",
             )))
 
@@ -143,7 +147,7 @@ thread_local! {
 }
 struct StandaloneDisplay { connectors:Vec<Connector>, count:usize }
 impl StandaloneDisplay {
-""" + function(backend, "dpy_by_mask", "    ") + r"""
+""" + function(backend, "connector_by_mask", "    ") + function(backend, "dpy_by_mask", "    ") + r"""
 }
 type Display = StandaloneDisplay;
 struct Device { display:*const Display, heads:u32 }
@@ -164,6 +168,7 @@ impl File {
 }
 struct RetainedDevice;
 impl RetainedDevice {
+    fn output_valid(&self, _: &Connector, _: &[u8], _: &[u8;16], _: u32)->bool {unreachable!()}
     unsafe fn retain(_: *const Display) -> Option<Self> {
         assert!(LOCK.get());
         if RETIRING.get() { return None; }
@@ -234,14 +239,15 @@ unsafe fn nv_rs_nvkms_edid_name(_:*const u8,_:u32,_:*mut u8,_:u32)->u32{0}
 }
 mod modes {
 use super::*;
+use wire::protocol;
 #[repr(C)]
 struct Validation([u8; 176]);
 impl Validation {fn accepts(&self,_:&NvkmsModeTiming)->bool{false}}
 #[repr(C)]
-""" + modes[modes.index("struct IndexRequest {"):modes.index("// SAFETY: Every field consists", modes.index("struct IndexRequest {"))]
+""" + modes[modes.index("struct IndexRequest<"):modes.index("// SAFETY: Every field consists", modes.index("struct IndexRequest<"))]
             + r"""
 #[derive(Default)]
-struct NvkmsModeTiming {preferred:u8,source:u8,hdisplay:u32,vdisplay:u32,refresh_mhz:u32}
+struct NvkmsModeTiming {pixel_clock_khz:u32,preferred:u8,source:u8,hdisplay:u32,vdisplay:u32,refresh_mhz:u32}
 struct StockTiming;
 impl StockTiming {
     fn encode(_:&NvkmsModeTiming)->Self{Self}
@@ -284,7 +290,7 @@ fn main() {
         dpy_id,connected:1,connector_type:HDMI,..Connector::default()
     }).collect();
     let mut file=File(State{display:StandaloneDisplay{connectors,count:3},heads:4});
-    for abi in [Abi::R580,Abi::R620] {
+    for abi in [Abi::R580,Abi::R615,Abi::R620] {
         check(&file,abi,[1,1,128],Some(128));
         check(&file,abi,[1,0,128],(abi==Abi::R620).then_some(128));
         check(&file,abi,[1,u32::MAX,1],(abi==Abi::R620).then_some(1));

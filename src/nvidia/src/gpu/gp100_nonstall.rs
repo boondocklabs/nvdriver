@@ -1,5 +1,6 @@
 //! Tesla P100 (GP100) engine interrupts for the Pascal runtime: the engines' non-stall interrupts
-//! as RM events, and an optional prompt service of the PGRAPH stall interrupt. Pure decision logic
+//! as RM events, and an optional prompt service of the PMC stall bank (PGRAPH and PFIFO). Pure
+//! decision logic
 //! over [`Bar0`]; the kernel (`kernel/gp100_events.rs`) owns the MSI vector, the RM event posting,
 //! the locks and the notes.
 //!
@@ -24,8 +25,9 @@
 //!   sends no further MSI until it is written.
 //!
 //! Storms are impossible by construction and guarded on top: every source we enable is cleared or
-//! masked before the MSI is re-armed, an enabled stall bit that is not ours is masked for good, and
-//! more than [`STORM_LIMIT`] interrupts in [`STORM_WINDOW_NS`] turn everything off for the session.
+//! masked before the MSI is re-armed, enabled stall bits that are not ours are left for their
+//! owner, and more than [`STORM_LIMIT`] interrupts in [`STORM_WINDOW_NS`] turn everything off for
+//! the session.
 
 /// `NV_PMC_INTR(0)`, stall tree status.
 pub const PMC_INTR_STALL: u32 = 0x100;
@@ -53,6 +55,40 @@ pub const CE_INTR_STATUS: u32 = 0x10_4410;
 pub const CE_STRIDE: u32 = 0x80;
 /// The non-stall bit of the GR and LCE status registers.
 pub const NONSTALL_BIT: u32 = 2;
+/// `NV_PMC_INTR(0)` PFIFO bit (`NV_PMC_INTR_0_PFIFO`), also bit 8 of the stall enable/status bank.
+/// It rolls up `NV_PFIFO_INTR_0`, including PBDMA `DEVICE` traps (`NV_PPBDMA_INTR_0_DEVICE`): a
+/// channel host-class method stalls the PBDMA until the host clears the `NV_PPBDMA_METHOD` slots.
+pub const PFIFO_STALL_BIT: u32 = 1 << 8;
+/// `NV_PFIFO_INTR_0` (`0x2100`), `NV_PFIFO_INTR_EN_0` (`0x2140`) and
+/// `NV_PFIFO_CFG0` (`0x2004`, low byte = `NUM_PBDMA`, the same word the FIFO load reads as
+/// `pbdma_count`). Not `0x204`, which is the separate PBDMA enable-mask register. The signed
+/// Pascal runtime never ran the RM FIFO StateLoad that enables these, so PFIFO never
+/// asserted its PMC bit.
+pub const PFIFO_INTR_0: u32 = 0x2100;
+pub const PFIFO_INTR_EN_0: u32 = 0x2140;
+pub const PFIFO_SCHEDULER_REG: u32 = 0x2528;
+pub const PFIFO_CFG0: u32 = 0x2004;
+/// `NV_PFIFO_INTR_PBDMA_ID_STATUS__SIZE_1`: PBDMAs of the GP100-class FIFO (14).
+pub const PFIFO_MAX_PBDMAS: u8 = 14;
+/// What the original's FIFO StateLoad writes (`_nv027984rm` -> `fifo::init::initialize_interrupts`):
+/// every PFIFO interrupt except the non-stall bit 31 (`PDB_PROP_GPU_ALTERNATE_TREE_ENABLED`
+/// policy), and the scheduler mask.
+pub const PFIFO_INTR_ENABLE_MASK: u32 = 0x7fff_ffff;
+pub const PFIFO_SCHEDULER_MASK: u32 = 0x8000_0000;
+/// First PBDMA and PBDMA stride in BAR0.
+pub const PBDMA_BASE: u32 = 0x4_0000;
+pub const PBDMA_STRIDE: u32 = 0x2000;
+/// `NV_PPBDMA_INTR_EN_0(0)` (`0x4010c`, stride `0x2000`).
+pub const PBDMA_INTR_EN_0: u32 = PBDMA_BASE + PBDMA_INTR_EN_0_OFF;
+/// `NV_PPBDMA_INTR_EN_1(0)` (`0x4014c`, stride `0x2000`): the load writes `u32::MAX`.
+pub const PBDMA_INTR_EN_1_OFF: u32 = 0x14c;
+/// Per-PBDMA word `0x4013c` the FIFO load reads and writes with bit 11 cleared
+/// (`fifo::init::initialize_pbdma_interrupts`). Its bit meaning is not named there; the value
+/// read back is kept so it can be restored.
+const PBDMA_INTR_RMW_OFF: u32 = 0x13c;
+const PBDMA_INTR_EN_0_OFF: u32 = 0x10c;
+/// What the load writes to the PBDMA interrupt enables (`0xffff_f7ff`; bit 11 clear).
+pub const PBDMA_INTR_ENABLE_MASK: u32 = 0xffff_f7ff;
 /// LCEs decoded from PTOP (GP100 has 6; the decoder is the GV100 one).
 pub const MAX_LCE: usize = 9;
 
@@ -77,19 +113,32 @@ pub const STALL_REARM_ROUNDS: u32 = 16;
 pub mod mode {
     /// The engines' non-stall interrupts become RM events.
     pub const NONSTALL: u32 = 1;
-    /// The PGRAPH stall interrupt is serviced from the IRQ thread instead of only at libcuda's
-    /// `MC_SERVICE_INTERRUPTS`.
+    /// The PMC stall bank bits of PGRAPH and PFIFO are serviced from the IRQ thread instead of
+    /// only at libcuda's `MC_SERVICE_INTERRUPTS`. PFIFO's bit is required for the PBDMA device
+    /// methods a channel's host-class pushbuffer issues (they stall the channel until serviced).
     pub const GR_STALL: u32 = 2;
 }
 
-/// Bring-up notes `0x4c47_03e0..0x4c47_03f4`.
+/// Notes of each kind ([`note::PARK`], [`note::KICK`]) per module load, so a park storm cannot
+/// flood the log. Parks come about one per 2000 context rounds; the counts at stop stay exact.
+pub const EVERY_NOTE_CAP: u32 = 64;
+
+/// Bring-up notes `0x4c47_03e0..0x4c47_03f6`. `0x4c47_03f7..0x4c47_03fa` are taken by the
+/// C side (`kernel-open/nvidia/rmapi_node.c`, report 88, diagnostic, only above 500 ms):
+/// `3f7` RM file release lock hold, `3f8` UVM file release hold, `3f9` RM ioctl wait for the
+/// RM API lock (first 64 per module load), `3fa` clients freed by a release noted in `3f7`.
+/// Value bits 23:0 milliseconds, bits 31:24 where (`3f7`: 1 control, 2 device, 3 trim;
+/// `3f9`: the escape). `0x4c47_03fb..0x4c47_03fd` split a client free at file release of
+/// 200 ms or more (`src/nvidia/kernel/rmapi_node.rs` `close_split_notes`, report 89,
+/// diagnostic, the first 16 per module load): `3fb` step milliseconds, `3fc` counts, `3fd`
+/// classes, the id in bits 31:24 and the value in bits 23:0.
 pub mod note {
     /// Start result: 0 armed; `0x8000_0000 | -errno` for a failure; 1 off (parameter);
     /// 2 nothing to enable (no GR / LCE bit decoded); 3 no free entry.
     pub const START: u32 = 0x4c47_03e0;
     /// PMC non-stall bits enabled (GR and the exposed LCEs).
     pub const NONSTALL_MASK: u32 = 0x4c47_03e1;
-    /// PMC stall bit serviced from the IRQ thread (0 = off).
+    /// PMC stall bits serviced from the IRQ thread (0 = off; PGRAPH and PFIFO).
     pub const STALL_MASK: u32 = 0x4c47_03e2;
     /// `NV_PMC_INTR_EN(0)` and `(1)` before we enable anything (expected 0 and 0).
     pub const EN_STALL_BEFORE: u32 = 0x4c47_03e3;
@@ -112,7 +161,7 @@ pub mod note {
     pub const FLAGS: u32 = 0x4c47_03ec;
     /// At stop: non-stall bits masked because their source register showed nothing.
     pub const STUCK: u32 = 0x4c47_03ed;
-    /// At stop: enabled stall bits that were not ours, masked when they fired.
+    /// At stop: enabled stall bits that were not ours, seen pending and left for their owner.
     pub const FOREIGN: u32 = 0x4c47_03ee;
     /// At stop, after everything is off: `NV_PMC_INTR_EN(1)` and `(0)`.
     pub const EN_NONSTALL_AFTER: u32 = 0x4c47_03ef;
@@ -131,6 +180,22 @@ pub mod note {
     /// At the first park of an activation: bits 15:0 the stall services so far, bit 16 the
     /// RM API lock was busy (otherwise the round limit was hit).
     pub const FIRST_PARK: u32 = 0x4c47_03f4;
+    /// At each kick by `MC_SERVICE_INTERRUPTS` (diagnostic, the first [`EVERY_NOTE_CAP`] of a
+    /// module load): milliseconds since the bit was parked (saturating; 0 = no park time).
+    /// Each one is a CUDA wait that ran to libcuda's 1 s timeout.
+    pub const KICK: u32 = 0x4c47_03f5;
+    /// At each park (diagnostic, the first [`EVERY_NOTE_CAP`] of a module load): the
+    /// [`FIRST_PARK`] word, bits 15:0 the stall services so far, bit 16 the RM API lock was busy.
+    pub const PARK: u32 = 0x4c47_03f6;
+    /// At GP100 start: `NV_PFIFO_INTR_EN_0` (`0x2140`) before and after the runtime restores
+    /// the FIFO interrupt enables (`enable_pfifo_interrupts`).
+    pub const PFIFO_INTR_EN_BEFORE: u32 = 0x4c47_03e6;
+    pub const PFIFO_INTR_EN_AFTER: u32 = 0x4c47_03e7;
+    /// At GP100 start: `NV_PPBDMA_INTR_EN_0(0)` (`0x4010c`) before that restore.
+    pub const PBDMA0_INTR_EN_BEFORE: u32 = 0x4c47_03fe;
+    /// At the first PBDMA `DEVICE` services of this module load: bits 31:24 the PBDMA index,
+    /// bits 23:0 its `NV_PPBDMA_INTR_0` (`0x40108`, bit 23 = `DEVICE`).
+    pub const PBDMA_DEVICE: u32 = 0x4c47_03ff;
 }
 
 pub mod flags {
@@ -145,6 +210,105 @@ pub mod flags {
 pub trait Bar0 {
     fn rd(&mut self, offset: u32) -> u32;
     fn wr(&mut self, offset: u32, value: u32);
+}
+
+/// Source configuration of the PFIFO and PBDMA interrupt enables before
+/// [`enable_pfifo_interrupts`] wrote them, for [`restore_pfifo_interrupts`]. The caller tracks
+/// whether a record exists: all-zero values (a zero PBDMA count, scheduler and PFIFO enable) are
+/// a valid saved configuration. Not `Copy` or `Default`, and passed by reference, so no return or
+/// assignment copies the 180-byte record through `memcpy` in the kernel object.
+#[derive(Debug)]
+pub struct PfifoInterrupts {
+    /// `0x2528` (the FIFO load's scheduler mask).
+    pub scheduler: u32,
+    /// `0x2140` (`NV_PFIFO_INTR_EN_0`).
+    pub intr_en: u32,
+    /// PBDMAs visited (`NV_PFIFO_CFG0` `0x2004` low byte, clamped to [`PFIFO_MAX_PBDMAS`]).
+    pub pbdmas: u8,
+    /// Per-PBDMA `0x4013c`, `0x4010c` and `0x4014c` before the enables.
+    pub pbdma_rmw: [u32; PFIFO_MAX_PBDMAS as usize],
+    pub pbdma_en0: [u32; PFIFO_MAX_PBDMAS as usize],
+    pub pbdma_en1: [u32; PFIFO_MAX_PBDMAS as usize],
+}
+
+impl PfifoInterrupts {
+    /// All-zero record. The zero words go through `black_box` so initializing one on the stack
+    /// never becomes a `memset` call in the kernel object (the same pattern as `le::idx::zero`).
+    pub fn zeroed() -> Self {
+        Self {
+            scheduler: 0,
+            intr_en: 0,
+            pbdmas: 0,
+            pbdma_rmw: core::array::from_fn(|_| core::hint::black_box(0)),
+            pbdma_en0: core::array::from_fn(|_| core::hint::black_box(0)),
+            pbdma_en1: core::array::from_fn(|_| core::hint::black_box(0)),
+        }
+    }
+}
+
+/// P100 (GP100) signed runtime: enable the PFIFO/PBDMA interrupt sources the boot path left
+/// unprogrammed. That path never runs the RM FIFO StateLoad (`_nv028308rm`), so
+/// `NV_PFIFO_INTR_EN_0` (`0x2140`), the scheduler mask (`0x2528`) and the PBDMA interrupt
+/// enables (`0x4010c`, `0x4014c`) keep their reset values; without them `NV_PFIFO_INTR_0`
+/// (`0x2100`) never raises its PMC bit (`NV_PMC_INTR_0_PFIFO`, bit 8), whatever the PMC stall
+/// enable says.
+///
+/// Writes only the configuration registers, with the `PDB_PROP_GPU_ALTERNATE_TREE_ENABLED` mask
+/// policy and the PBDMA count from `NV_PFIFO_CFG0` `0x2004` (low byte, clamped to 14); see
+/// [`restore_pfifo_interrupts`]. The pending-status registers the load also clears (`0x2100`,
+/// `0x40108`, `0x40148`, write-1-to-clear) are not written: a pending PFIFO or PBDMA status stays
+/// for the poller and the interrupt service instead of being erased at start.
+///
+/// Fills `saved` with the previous configuration and returns `(0x2140 after, 0x4010c(0) before)`
+/// for the start notes.
+pub fn enable_pfifo_interrupts(io: &mut impl Bar0, saved: &mut PfifoInterrupts) -> (u32, u32) {
+    saved.scheduler = io.rd(PFIFO_SCHEDULER_REG);
+    saved.intr_en = io.rd(PFIFO_INTR_EN_0);
+    saved.pbdmas = (io.rd(PFIFO_CFG0) & 0xff).min(u32::from(PFIFO_MAX_PBDMAS)) as u8;
+    let before_pbdma = io.rd(PBDMA_INTR_EN_0);
+    io.wr(PFIFO_SCHEDULER_REG, PFIFO_SCHEDULER_MASK);
+    io.wr(PFIFO_INTR_EN_0, PFIFO_INTR_ENABLE_MASK);
+    for i in 0..usize::from(saved.pbdmas) {
+        let base = PBDMA_BASE + (i as u32) * PBDMA_STRIDE;
+        let rmw = io.rd(base + PBDMA_INTR_RMW_OFF);
+        saved.pbdma_rmw[i] = rmw;
+        io.wr(base + PBDMA_INTR_RMW_OFF, rmw & PBDMA_INTR_ENABLE_MASK);
+        saved.pbdma_en0[i] = io.rd(base + PBDMA_INTR_EN_0_OFF);
+        io.wr(base + PBDMA_INTR_EN_0_OFF, PBDMA_INTR_ENABLE_MASK);
+        saved.pbdma_en1[i] = io.rd(base + PBDMA_INTR_EN_1_OFF);
+        io.wr(base + PBDMA_INTR_EN_1_OFF, u32::MAX);
+    }
+    let after_en = io.rd(PFIFO_INTR_EN_0);
+    (after_en, before_pbdma)
+}
+
+/// Restores the PFIFO/PBDMA source configuration saved by [`enable_pfifo_interrupts`]. The
+/// caller decides whether a save happened: an all-zero `saved` record still restores the
+/// scheduler and PFIFO enables that `enable_pfifo_interrupts` set (a zero PBDMA count visits no
+/// PBDMA).
+pub fn restore_pfifo_interrupts(io: &mut impl Bar0, saved: &PfifoInterrupts) {
+    io.wr(PFIFO_SCHEDULER_REG, saved.scheduler);
+    io.wr(PFIFO_INTR_EN_0, saved.intr_en);
+    for i in 0..usize::from(saved.pbdmas) {
+        let base = PBDMA_BASE + (i as u32) * PBDMA_STRIDE;
+        io.wr(base + PBDMA_INTR_RMW_OFF, saved.pbdma_rmw[i]);
+        io.wr(base + PBDMA_INTR_EN_0_OFF, saved.pbdma_en0[i]);
+        io.wr(base + PBDMA_INTR_EN_1_OFF, saved.pbdma_en1[i]);
+    }
+}
+
+/// PTOP LCE presence mask for a board with PCI ID `id` (`0x8_8000`). The three-engine
+/// restriction [`GP100_PCIE_PRESENT`] belongs to the PCIe P100 (`0x15f8_10de`) only; the other
+/// GP100 boards (`0x15f9_10de`, ...) keep every LCE PTOP decodes, as the runtime does in
+/// `rmapi_engine.rs` (the `0x15f8_10de` test at `read_ptop_copy_runlists`).
+pub fn pci_present_mask(id: u32) -> u32 {
+    use crate::gpu::gp100_cold_post::P100_PCI_ID;
+    use crate::rmapi::providers::kernel_ce::GP100_PCIE_PRESENT;
+    if id == P100_PCI_ID {
+        GP100_PCIE_PRESENT
+    } else {
+        u32::MAX
+    }
 }
 
 /// PMC bits of GR and the LCEs. `u32::MAX` = not decoded.
@@ -222,12 +386,20 @@ impl Routing {
             0
         }
     }
+
+    /// The PMC stall bits to service from the IRQ thread: the GR bit decoded from PTOP and the
+    /// fixed PFIFO bit (`NV_PMC_INTR_0_PFIFO`). PFIFO reports PBDMA device-method traps
+    /// (`NV_PPBDMA_INTR_0_DEVICE`), which stall a GL channel until the host clears the
+    /// `NV_PPBDMA_METHOD` slots.
+    pub fn stall_mask(&self) -> u32 {
+        self.gr_stall_mask() | PFIFO_STALL_BIT
+    }
 }
 
 /// What one top half found and did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Top {
-    /// Anything of ours or anything masked: the interrupt was this GPU's.
+    /// Something of ours was handled or masked: the interrupt was this GPU's.
     pub claimed: bool,
     /// Event slots whose non-stall source was cleared.
     pub slots: u32,
@@ -235,13 +407,15 @@ pub struct Top {
     pub stuck: u32,
     /// Our PGRAPH stall bit fired and was masked; the thread services it and enables it again.
     pub stall: bool,
-    /// Enabled stall bits that are not ours, masked now.
+    /// Enabled stall bits that are not ours and were left enabled for their owner.
     pub foreign: u32,
 }
 
 /// Hard IRQ. Reads both trees, clears the non-stall sources of the bits in `nonstall_mask`,
-/// masks what it cannot clear and masks the stall bits (ours for the thread, others for good).
-/// Does not re-arm the MSI; the caller does, after this.
+/// masks what it cannot clear and masks our stall bits for the thread to service. Enabled stall
+/// bits that are not ours are left enabled for their owner (for example the Pascal replayable
+/// fault source), only recorded in [`Top::foreign`]: this handler neither services them nor owns
+/// their enables. Does not re-arm the MSI; the caller does, after this.
 pub fn top(io: &mut impl Bar0, routing: &Routing, nonstall_mask: u32, stall_mask: u32) -> Top {
     let mut t = Top::default();
     let stall = io.rd(PMC_INTR_STALL);
@@ -258,9 +432,7 @@ pub fn top(io: &mut impl Bar0, routing: &Routing, nonstall_mask: u32, stall_mask
     if en0 != u32::MAX {
         let foreign = stall & en0 & !stall_mask;
         if foreign != 0 {
-            io.wr(PMC_INTR_EN_CLEAR_STALL, foreign);
             t.foreign = foreign;
-            t.claimed = true;
         }
     }
     let p = raw & nonstall_mask;
@@ -348,29 +520,56 @@ pub fn service_and_rearm<B: Bar0>(
     if stall_mask == 0 {
         return r;
     }
-    while r.services < rounds {
+    while !r.enabled && r.services < rounds {
         service(io);
-        r.services += 1;
-        let p = io.rd(PMC_INTR_STALL);
-        if p != u32::MAX && p & stall_mask != 0 {
-            r.races += 1;
-            continue;
-        }
-        io.wr(PMC_INTR_EN_SET_STALL, stall_mask);
-        let p = io.rd(PMC_INTR_STALL);
-        if p == u32::MAX || p & stall_mask == 0 {
-            r.enabled = true;
-            return r;
-        }
-        io.wr(PMC_INTR_EN_CLEAR_STALL, stall_mask);
-        r.races += 1;
+        service_and_rearm_after_service(io, stall_mask, &mut r);
     }
     r
+}
+
+/// One step of [`service_and_rearm`] after the `service` call: counts it, reads
+/// `NV_PMC_INTR(0)`, and either leaves the bit masked (pending again, a race to service
+/// again), enables it (`enabled = true` when still clear after the write) or takes it back
+/// and counts another race. Split out so the caller may run the service under the RM API
+/// node lock outside its interrupt-state spinlock and only this register part inside it.
+pub fn service_and_rearm_after_service<B: Bar0>(io: &mut B, stall_mask: u32, r: &mut Rearm) {
+    if stall_mask == 0 {
+        return;
+    }
+    r.services += 1;
+    let p = io.rd(PMC_INTR_STALL);
+    if p != u32::MAX && p & stall_mask != 0 {
+        r.races += 1;
+        return;
+    }
+    io.wr(PMC_INTR_EN_SET_STALL, stall_mask);
+    let p = io.rd(PMC_INTR_STALL);
+    if p == u32::MAX || p & stall_mask == 0 {
+        r.enabled = true;
+        return;
+    }
+    io.wr(PMC_INTR_EN_CLEAR_STALL, stall_mask);
+    r.races += 1;
 }
 
 /// `note::FIRST_PARK`.
 pub fn pack_first_park(services: u64, lock_busy: bool) -> u32 {
     (services.min(0xffff) as u32) | u32::from(lock_busy) << 16
+}
+
+/// `note::KICK`: milliseconds from the park at `since_ns` to `now_ns` (saturating). 0 when no
+/// park time was taken or the clock went backwards.
+pub fn parked_ms(since_ns: u64, now_ns: u64) -> u32 {
+    if since_ns == 0 || now_ns < since_ns {
+        return 0;
+    }
+    u32::try_from((now_ns - since_ns) / 1_000_000).unwrap_or(u32::MAX)
+}
+
+/// One note taken against [`EVERY_NOTE_CAP`]: the new count, or `None` once the cap is reached
+/// (for `fetch_update`, so the count never wraps).
+pub fn note_take(taken: u32) -> Option<u32> {
+    (taken < EVERY_NOTE_CAP).then(|| taken + 1)
 }
 
 /// One event counted against a rate window of `window_ns`. Returns the new window start and

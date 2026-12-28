@@ -245,11 +245,63 @@ parameter!(
     "Keep GPU power during suspend-to-idle (0 off, 1 for CUDA users on AC, 2 always and refuse S3)", "int"
 );
 #[cfg(nv_rs_unified)]
-static mut SLEEP_SAVE_VRAM: bool = false;
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub(crate) enum SleepSave {
+    Off = 0,
+    Cuda = 1,
+    All = 2,
+}
+
+#[cfg(nv_rs_unified)]
+static mut SLEEP_SAVE_VRAM: SleepSave = SleepSave::Off;
+
+#[cfg(nv_rs_unified)]
+unsafe extern "C" fn set_sleep_save_vram(value: *const c_char, param: *const bindings::kernel_param) -> i32 {
+    let mode = if value.is_null() {
+        SleepSave::Cuda
+    } else {
+        // SAFETY: the Linux module parameter callback supplies a NUL-terminated value.
+        let bytes = unsafe { core::ffi::CStr::from_ptr(value.cast()) }.to_bytes();
+        if bytes.first().is_some_and(u8::is_ascii_digit) {
+            // Old bool settings such as "02" must never enable a broader mode.
+            match bytes.strip_suffix(b"\n").unwrap_or(bytes) {
+                [b'0'] => SleepSave::Off,
+                [b'1'] => SleepSave::Cuda,
+                [b'2'] => SleepSave::All,
+                _ => return -(bindings::EINVAL as i32),
+            }
+        } else {
+            let mut on = false;
+            // SAFETY: make a local parameter descriptor so the Linux bool
+            // parser can update only the temporary, never the enum storage.
+            let mut local = unsafe { param.read() };
+            local.__bindgen_anon_1.arg = (&raw mut on).cast();
+            // SAFETY: the parameter and temporary stay live through the callback.
+            let rc = unsafe { bindings::param_set_bool(value, &local) };
+            if rc != 0 {
+                return rc;
+            }
+            if on { SleepSave::Cuda } else { SleepSave::Off }
+        }
+    };
+    // SAFETY: this parameter's sole writer runs under the module parameter lock.
+    unsafe { ptr::write(&raw mut SLEEP_SAVE_VRAM, mode) };
+    0
+}
+
+#[cfg(nv_rs_unified)]
+static SLEEP_SAVE_OPS: bindings::kernel_param_ops = bindings::kernel_param_ops {
+    flags: bindings::KERNEL_PARAM_OPS_FL_NOARG,
+    set: Some(set_sleep_save_vram),
+    get: Some(bindings::param_get_int),
+    free: None,
+};
+
 #[cfg(nv_rs_unified)]
 parameter!(
-    "sleep_save_vram", 0o644, &raw const bindings::param_ops_bool, (&raw mut SLEEP_SAVE_VRAM).cast(),
-    "Save CUDA video memory and GSP state to system memory across suspend and hibernation (GB20x, 580, experimental, default off)", "bool"
+    "sleep_save_vram", 0o644, &raw const SLEEP_SAVE_OPS, (&raw mut SLEEP_SAVE_VRAM).cast(),
+    "Save video memory and GSP state during suspend and hibernation (0 off, 1 for CUDA users, 2 for any user, GB20x with 580 or AD10x with 615, experimental)", "int"
 );
 
 #[cfg(all(nv_rs_unified, CONFIG_PM))]
@@ -264,7 +316,7 @@ pub(crate) fn s2idle_keep_gpu() -> i32 {
 }
 
 #[cfg(all(nv_rs_unified, CONFIG_PM))]
-pub(crate) fn sleep_save_vram() -> bool {
+pub(crate) fn sleep_save_vram() -> SleepSave {
     // SAFETY: the parameter lock serializes sysfs writes.
     unsafe {
         bindings::kernel_param_lock(&raw mut bindings::__this_module);
@@ -604,7 +656,7 @@ pub(crate) fn v100_p0_volt_uv() -> u32 {
 }
 
 scalar!(V100_FAN_CONTROL, nv_rs_v100_fan_control, "v100_fan_control", bool, "bool", param_ops_bool, true, 0o444, "GV100 PMU fan control using the board VBIOS curve");
-scalar!(V100_POWER_BALANCE, nv_rs_v100_power_balance, "v100_power_balance", bool, "bool", param_ops_bool, false, 0o444, "GV100 startup VOLT groups without a voltage increase and CLK groups 1 through 5");
+scalar!(V100_POWER_BALANCE, nv_rs_v100_power_balance, "v100_power_balance", bool, "bool", param_ops_bool, false, 0o444, "GV100 startup VOLT groups without a voltage increase, CLK groups 1 through 5, PERF LOAD and class-5 VF status");
 scalar!(V100_PMU_POWER, nv_rs_v100_pmu_power, "v100_pmu_power", bool, "bool", param_ops_bool, false, 0o444, "GV100: force PMU PERF/PMGR groups from VBIOS even when INA3221 is present; automatically fall back when it is absent (#136/#484)");
 
 scalar!(FORCE_PCIE_GEN, nv_rs_force_pcie_gen, "force_pcie_gen", u32, "uint", param_ops_uint, 0, 0o644, "Opt-in PCIe link-speed override (0=untouched default, 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s for CMP/P10x/legacy hosts, #168)");

@@ -29,6 +29,7 @@ static BACKING_LIVE: AtomicBool = AtomicBool::new(false);
 const POLL_LEGACY: u8 = 1;
 const POLL_R620: u8 = 2;
 const POLL_CANCEL: u8 = 4;
+const POLL_BACKFILL: u8 = 8;
 static POLLING: AtomicU8 = AtomicU8::new(0);
 
 const CPU_UNBOUND: i32 = bindings::wq_misc_consts_WORK_CPU_UNBOUND as i32;
@@ -133,10 +134,12 @@ unsafe extern "C" fn poll_faults(_: *mut bindings::work_struct) {
         }
         let Some(rmapi) = RmapiGuard::try_lock() else { break };
         let legacy = LEGACY.lock();
-        let cancels = POLLING.load(Ordering::Acquire) & POLL_CANCEL != 0;
+        let reasons = POLLING.load(Ordering::Acquire);
+        let cancels = reasons & POLL_CANCEL != 0;
+        let backfill = reasons & POLL_BACKFILL != 0;
         let batch = if let Some(_uvm) = UvmGuard::try_lock() {
             // SAFETY: RMAPI and UVM are both held, in that order.
-            unsafe { crate::uvm_node::nv_rs_uvm_service_replayable_faults(*legacy || cancels) }
+            unsafe { crate::uvm_node::nv_rs_uvm_service_replayable_faults(*legacy || cancels || backfill) }
         } else {
             crate::uvm_node::FaultBatch::default()
         };
@@ -148,6 +151,10 @@ unsafe extern "C" fn poll_faults(_: *mut bindings::work_struct) {
         // SAFETY: RM serializes the last dequeue, recovery, retry and every new cancel.
         if cancels && !unsafe { crate::rmapi_node::nv_rs_rmapi_has_ready_cancelled() } {
             POLLING.fetch_and(!POLL_CANCEL, Ordering::AcqRel);
+        }
+        // SAFETY: RM serializes a take with all retries and this last check.
+        if backfill && !unsafe { crate::rmapi_node::nv_rs_rmapi_owes_take_backfill() } {
+            POLLING.fetch_and(!POLL_BACKFILL, Ordering::AcqRel);
         }
         drop(legacy);
         drop(rmapi);
@@ -360,10 +367,10 @@ fn update_polling(users: &PollUsers, legacy: bool) {
             reasons |= POLL_R620;
         }
     }
-    // The worker clears CANCEL under RM, never while holding POLL_USERS.
-    // Do not restore that bit from a stale snapshot during a legacy stop.
+    // The worker clears CANCEL and BACKFILL under RM, never while holding POLL_USERS.
+    // Do not restore those bits from a stale snapshot during a legacy stop.
     let _ = POLLING.try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
-        Some(if users.closed { 0 } else { reasons | (old & POLL_CANCEL) })
+        Some(if users.closed { 0 } else { reasons | (old & (POLL_CANCEL | POLL_BACKFILL)) })
     });
     // A stop can run under RM. A worker in hmm_range_fault may be
     // faulting a private page back to RAM and need that same lock.
@@ -395,9 +402,18 @@ pub(crate) fn fault_poll_r620_abandon() {
 /// RM is held. Even after a handoff to stock UVM keep servicing cancels
 /// already issued by this driver, without claiming stock's rings.
 pub(crate) fn fault_poll_cancels() {
+    request_poll(POLL_CANCEL);
+}
+
+/// RM is held. A handoff can leave pages pending after the last ring stops.
+pub(crate) fn fault_poll_backfill() {
+    request_poll(POLL_BACKFILL);
+}
+
+fn request_poll(reason: u8) {
     let users = POLL_USERS.lock();
     if !users.closed {
-        POLLING.fetch_or(POLL_CANCEL, Ordering::AcqRel);
+        POLLING.fetch_or(reason, Ordering::AcqRel);
         queue_fault_poll();
     }
 }

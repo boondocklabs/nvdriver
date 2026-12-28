@@ -960,6 +960,34 @@ pub(super) unsafe fn sync_bounced_alias(allocation: *mut Allocation, offset: u64
     }
 }
 
+/// Retire device writes before the DMA API releases any part of the map.
+/// The allocation lock excludes kernel reads, writes and atomic updates while
+/// we remove the registry entry and synchronize all its device addresses.
+/// A second copy from a bounce buffer at unmap could undo a kernel write.
+unsafe fn copy_back_locked(mapping: *mut Mapping) -> usize {
+    // SAFETY: pop transferred exclusive ownership of the still-live map.
+    unsafe {
+        if (*mapping).coherent || (*mapping).count == 0 {
+            return 0;
+        }
+        #[cfg(any(CONFIG_ARCH_HAS_SYNC_DMA_FOR_DEVICE, CONFIG_ARCH_HAS_SYNC_DMA_FOR_CPU,
+                  CONFIG_ARCH_HAS_SYNC_DMA_FOR_CPU_ALL))]
+        let coherent = (*(*mapping).device).flags[0] & (1 << b::struct_device_flags_DEV_FLAG_DMA_COHERENT) != 0;
+        #[cfg(not(any(CONFIG_ARCH_HAS_SYNC_DMA_FOR_DEVICE, CONFIG_ARCH_HAS_SYNC_DMA_FOR_CPU,
+                      CONFIG_ARCH_HAS_SYNC_DMA_FOR_CPU_ALL)))]
+        let coherent = true;
+        if coherent && !(*mapping).needs_sync {
+            return 0;
+        }
+        sync_mapping(mapping, &SyncContext {
+            gpu_id: 0, offset: 0,
+            length: (*mapping).count.saturating_mul(PAGE_SIZE as u64),
+            for_device: false,
+        });
+        b::DMA_ATTR_SKIP_CPU_SYNC as usize
+    }
+}
+
 fn unmap_all(mut pop: impl FnMut() -> *mut Mapping) {
     loop {
         let _lock = AllocLock::lock();
@@ -967,7 +995,12 @@ fn unmap_all(mut pop: impl FnMut() -> *mut Mapping) {
         if mapping.is_null() {
             return;
         }
-        unsafe { destroy(mapping, 0) };
+        // The native registry pins the pages through this lock, including
+        // through the final unmap, so teardown cannot race page release.
+        unsafe {
+            let attrs = copy_back_locked(mapping);
+            destroy(mapping, attrs);
+        }
     }
 }
 

@@ -226,12 +226,24 @@ unsafe extern "C" fn memory_show(file: *mut b::seq_file, _: *mut c_void) -> i32 
         b::seq_printf(file, text(c"Total:           %10llu kB\n"), report.total >> 10);
         b::seq_printf(file, text(c"Free:            %10llu kB\n"), report.free >> 10);
         b::seq_printf(file, text(c"LargestFree:     %10llu kB\n"), report.largest_free >> 10);
-        if let Some(bytes) = report.movable {
+        if report.stay_known {
+            let bytes = report.stay[0];
             b::seq_printf(file, text(c"Movable:         %10llu kB\n"), bytes >> 10);
         } else {
             __seq_puts(file, text(c"Movable:            unknown\n"));
         }
         b::seq_printf(file, text(c"MoveMaxRequest:  %10llu kB\n"), report.move_max >> 10);
+        if report.stay_known && report.move_max != 0 {
+            // Index zero is Movable, followed by the Stay discriminants in order.
+            let reasons = [
+                c"StaysRequested:", c"StaysPageKind:", c"StaysCpuMapped:", c"StaysOtherUser:",
+                c"StaysUnmapped:", c"StaysMapping:", c"StaysDriver:", c"StaysSpaceShared:",
+                c"StaysTooLarge:", c"StaysLibrary:", c"StaysInUse:",
+            ];
+            for (why, bytes) in reasons.iter().zip(report.stay.iter().skip(1)) {
+                b::seq_printf(file, text(c"%-17s%10llu kB\n"), text(why), *bytes >> 10);
+            }
+        }
         0
     }
 }

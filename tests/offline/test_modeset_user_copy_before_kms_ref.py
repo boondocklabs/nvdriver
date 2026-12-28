@@ -27,9 +27,10 @@ class UserCopyBeforeKmsRefTests(unittest.TestCase):
 
     def test_flip_validates_all_heads_on_one_snapshot(self):
         src = (KERNEL / "nvidia-modeset/nvkms_display_controls_native.rs").read_text()
+        wire = KERNEL / "nvidia-modeset/nvkms_wire.rs"
         flip = src[src.index("#[repr(C)]\nstruct FlipRequest"):src.index("fn dynamic_interest(")]
-        run_rust_case(r"""
-#![allow(unused_variables, dead_code)]
+        run_rust_case(f'#![allow(unused_variables, dead_code)]\n#[path="{wire}"] mod wire;\n' + r"""
+const FLIP_HEAD_BYTES:usize=wire::Abi::R580.flip_head_size() as usize;
 type Status<T = ()> = Result<T, i32>;
 const EINVAL:i32 = -22;
 const ENOMEM:i32 = -12;
@@ -90,12 +91,11 @@ impl Request {
         Ok(unsafe {std::mem::transmute_copy(&request)})
     }
 }
-unsafe fn nv_rs_nvkms_validate_flip_580(_:u64,_:u32,_:u32,_:u64,_:u32)->Status{Ok(())}
 mod permissions {pub fn require_flip(_:&super::File,_:u32)->super::Status{Ok(())}}
-""" + flip + r"""
+""" + flip.replace("super::wire::", "wire::") + r"""
 fn main() {
     let check = |count,commit,want| {
-        let r=flip(&File, &Request {address:1,size:3112,count,commit});
+        let r=flip(&File, &Request {address:1,size:3112,count,commit}, wire::Abi::R580);
         assert_eq!(r,want);
         assert!(!unsafe {LOCKED});
     };

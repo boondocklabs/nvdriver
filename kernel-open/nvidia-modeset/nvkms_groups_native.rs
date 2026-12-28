@@ -21,7 +21,6 @@ unsafe extern "C" {
         device: u32,
         fifo: u32,
     ) -> i32;
-    fn nv_rs_nvkms_validate_alloc_swap_group(address: u64, size: u32, masks: *const u32) -> i32;
     fn nv_rs_nvkms_validate_free_swap_group(
         address: u64,
         size: u32,
@@ -135,22 +134,25 @@ fn unregister_fifo(file: &File, request: &Request) -> Status {
     request.write(8, &0_u32)
 }
 
-fn allocate(file: &File, request: &Request) -> Status {
-    request.exact(40)?;
-    let [handle, masks @ ..] = request.read::<[u32; 9]>()?;
+fn allocate(file: &File, request: &Request, abi: super::wire::Abi) -> Status {
+    let [handle, masks @ ..] = if abi.since_615() {
+        request.exact(12)?;
+        let mut words = [0; 9];
+        words[..2].copy_from_slice(&request.read::<[u32; 2]>()?);
+        words
+    } else {
+        request.exact(40)?;
+        request.read::<[u32; 9]>()?
+    };
     let group = {
         let _owner = owner_lock();
         file.with_state(|state| {
             let device = state.device(handle).ok_or(EINVAL)?;
             let displays = u32::from(!device.display.is_null());
             if displays == 0 {
-                check(unsafe {
-                    nv_rs_nvkms_validate_alloc_swap_group(
-                        request.address,
-                        request.size,
-                        masks.as_ptr(),
-                    )
-                })?;
+                super::wire::protocol::validate_alloc_swap_group(
+                    request.address, request.size, abi.since_615(), &masks,
+                )?;
             }
             require_owner(state, file, handle)?;
             let mut group = 0;
@@ -168,7 +170,7 @@ fn allocate(file: &File, request: &Request) -> Status {
             Ok::<_, i32>(group)
         })?
     };
-    let result = request.write(36, &group);
+    let result = request.write(request.size as usize - 4, &group);
     if result.is_err() {
         let _owner = owner_lock();
         unsafe { nv_rs_nvkms_sg_free(file.id(), handle, group) };
@@ -315,11 +317,11 @@ fn release(file: &File, request: &Request) -> Status {
     request.write(8, &0_u32)
 }
 
-pub(super) fn ioctl(file: &File, request: &Request) -> Status {
+pub(super) fn ioctl(file: &File, request: &Request, abi: super::wire::Abi) -> Status {
     match request.command {
         44 => register_fifo(file, request),
         45 => unregister_fifo(file, request),
-        46 => allocate(file, request),
+        46 => allocate(file, request, abi),
         47 => free(file, request),
         48 => membership(request, 2568),
         49 => membership(request, 1032),

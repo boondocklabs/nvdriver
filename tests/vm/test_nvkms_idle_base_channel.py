@@ -12,6 +12,7 @@ class IdleBaseChannelTests(unittest.TestCase):
         driver = KERNEL / "nvidia-modeset"
         core = KERNEL.parent / "src/nvidia"
         validation = (core / "src/nvkms/mod.rs").read_text()
+        protocol = (core / "src/nvkms/protocol.rs").read_text()
         sender = (core / "kernel/modeset_ffi.rs").read_text()
         controls = (driver / "nvkms_display_controls_native.rs").read_text()
         permissions = (driver / "nvkms_permissions_native.rs").read_text()
@@ -76,7 +77,7 @@ mod kernel {
 mod nv_rs_core {
     pub mod nvkms {
         use super::super::EINVAL;
-""" + function(validation, "check_addr_and_size")
+""" + function(protocol, "check_addr_and_size")
             + "pub " + function(validation, "validate_idle_base_channel") + """
     }
 }

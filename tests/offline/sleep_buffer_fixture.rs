@@ -64,6 +64,27 @@ mod kernel_vec {
         pub fn iter(&self) -> std::slice::Iter<'_, T> {
             self.0.iter()
         }
+        // The DMA fault fixture omits the sparse image tests below.
+        #[allow(dead_code)]
+        pub fn as_mut_slice(&mut self) -> &mut [T] {
+            self.0.as_mut_slice()
+        }
+        #[allow(dead_code)]
+        pub unsafe fn reallocate_zeroed_with(
+            &mut self,
+            count: usize,
+            fill: impl FnOnce(&[T], &mut [T]) -> Option<usize>,
+        ) -> bool
+        where
+            T: Default,
+        {
+            let mut next = Vec::new();
+            next.resize_with(count, T::default);
+            let Some(len) = fill(&self.0, &mut next) else { return false };
+            next.truncate(len);
+            self.0 = next;
+            true
+        }
         pub fn as_slice(&self) -> &[T] {
             self.0.as_slice()
         }
@@ -168,6 +189,7 @@ mod bindings {
     pub const PAGE_SIZE: usize = 1 << PAGE_SHIFT;
     pub const GFP_KERNEL: u32 = 1;
     pub const __GFP_NOWARN: u32 = 2;
+    pub const __GFP_ZERO: u32 = 32;
     pub const ___GFP_NORETRY_BIT: u32 = 2;
     pub const ___GFP_COMP_BIT: u32 = 3;
     pub const ___GFP_RETRY_MAYFAIL_BIT: u32 = 4;
@@ -176,7 +198,7 @@ mod bindings {
     pub const ENOMEM: i32 = 12;
     pub unsafe fn __cond_resched() {}
     pub unsafe fn alloc_pages_noprof(flags: u32, order: u32) -> *mut page {
-        assert_eq!(flags, 3 | if order == 0 { 16 } else { 12 });
+        assert_eq!(flags, 3 | __GFP_ZERO | if order == 0 { 16 } else { 12 });
         let unavailable = state(|s| {
             s.attempts.push(order);
             order > s.max_alloc || s.fail_after == Some(s.allocs)
@@ -348,6 +370,41 @@ const SCRUB_SEM_VA: u64 = 0x1200_4000;
 const SCRUB_TIMEOUT_US: u64 = 2_000_000;
 static mut SCRUB_PB_WORDS: [u32; ce::MAX_PUSH_DWORDS] = [0; ce::MAX_PUSH_DWORDS];
 
+extern crate self as nv_rs_core;
+mod rmapi {
+    #[path = "../../src/nvidia/src/rmapi/backing_set.rs"]
+    pub mod backing_set;
+    #[path = "../../src/nvidia/src/rmapi/page_set.rs"]
+    pub mod page_set;
+    pub mod memory {
+        #[derive(Clone, Copy)]
+        pub struct Extent { pub base: u64, pub last: u64 }
+    }
+}
+mod rmapi_node {
+    use crate::rmapi::{backing_set::BackingSet, memory::Extent};
+    use std::cell::Cell;
+    thread_local! {
+        pub static OUTGROWN: Cell<bool> = const { Cell::new(false) };
+        pub static SPARSE: Cell<bool> = const { Cell::new(false) };
+    }
+    pub unsafe fn ga10x_used_video_backings() -> usize { 1 }
+    pub unsafe fn ga10x_visit_used_video(
+        _: u32, seen: &mut BackingSet<'_>, f: &mut impl FnMut(Extent) -> bool,
+    ) -> bool {
+        if OUTGROWN.get() {
+            return false;
+        }
+        if SPARSE.get() {
+            // Two nonadjacent runs, reported out of order with one alias.
+            return f(Extent { base: 8192, last: 12287 })
+                && f(Extent { base: 0, last: 4095 })
+                && f(Extent { base: 8192, last: 12287 });
+        }
+        assert_eq!(seen.insert(0, 8192, 0), Some(true));
+        f(Extent { base: 0, last: 8191 })
+    }
+}
 mod pci {
     pub const ESTALE: i32 = -116;
 }
@@ -369,6 +426,7 @@ mod ga10x {
         let g = unsafe { GPU.with(Cell::take).as_mut() }?;
         (gpu == g.gpu_id).then_some(g)
     }
+    pub fn zero_heap_after_sleep(g: &mut Ga10xGpu) { assert!(g.paused); }
     pub fn reserve(g: &mut Ga10xGpu, enable: bool) {
         GPU.set(g);
         if enable {
@@ -551,8 +609,17 @@ fn submit_push(g: &mut Ga10xGpu, words: usize, seq: u32) -> Result<(), i32> {
         _ => panic!("unexpected physical memory modes"),
     };
     let bytes = w[9] as usize;
-    let (page, size) = state(|s| s.mapped[&dma]);
-    assert_eq!(bytes, size);
+    let page = state(|s| {
+        s.mapped.iter().find_map(|(&base, &(page, size))| {
+            let offset = usize::try_from(dma.checked_sub(base)?).ok()?;
+            if offset.checked_add(bytes)? > size {
+                return None;
+            }
+            assert_eq!(offset % 8, 0);
+            // SAFETY: the requested interval lies within this live mapping.
+            Some(unsafe { page.add(offset / 8) })
+        }).expect("submitted DMA must be mapped")
+    });
     let video = &mut g.mem.vram[vram as usize / 4..][..bytes / 4];
     // SAFETY: this fixture owns every mapped page and copies only the
     // encoded, checked byte range while the CPU view is inaccessible.
@@ -573,6 +640,19 @@ fn suspend_copy_tests() {
         s.max_alloc = 9;
         s.max_map = 2 << 20;
     });
+    rmapi_node::SPARSE.set(true);
+    let mut sparse = Ga10xGpu::new(3);
+    sparse.mem.client_last = 16383;
+    sparse.mem.int_floor = 16384;
+    sparse.mem.vram[0] = 11;
+    sparse.mem.vram[2048] = 22;
+    ga10x::reserve(&mut sparse, true);
+    sleep_copy::sleep(&mut sparse, false).unwrap();
+    sleep_copy::wake(&mut sparse, true).unwrap();
+    // Only the first and third pages were live, and the alias took no extra slot.
+    assert_eq!([0, 1024, 2048, 3072].map(|i| sparse.mem.vram[i]), [11, 0, 22, 0]);
+    counts(0, 0);
+    rmapi_node::SPARSE.set(false);
     for bar1 in [true, false] {
         let mut g = Ga10xGpu::new(3);
         g.mem.bar1 = bar1;
@@ -580,6 +660,11 @@ fn suspend_copy_tests() {
         let before = g.mem.vram[..2048].to_vec();
         assert_eq!(sleep_copy::sleep(&mut g, false), Err(ENOMEM));
         ga10x::reserve(&mut g, true);
+        assert!(!sleep_copy::outgrown(3));
+        rmapi_node::OUTGROWN.set(true);
+        assert!(sleep_copy::outgrown(3));
+        assert!(!sleep_copy::outgrown(4));
+        rmapi_node::OUTGROWN.set(false);
         ga10x::reserve(&mut Ga10xGpu::new(4), true);
         assert_eq!(sleep_copy::sleep(&mut Ga10xGpu::new(4), false), Err(ENOMEM));
         sleep_copy::sleep(&mut g, bar1).unwrap();
