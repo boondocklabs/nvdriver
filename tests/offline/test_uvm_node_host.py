@@ -31,6 +31,69 @@ fn main() {
 }
 ''', "uvm_node_handoff")
 
+    def test_default_width_checked_only_on_first_page_map(self):
+        memory = (NATIVE / "uvm_memory_native.rs").read_text()
+        dma = (NATIVE / "uvm_dma_native.rs").read_text()
+        run_rust_case(r"""
+#![allow(non_camel_case_types, unused_unsafe, dead_code)]
+use core::{ffi::c_void, ptr, cell::Cell};
+const PAGE_SIZE: usize = 4096;
+const BIDIRECTIONAL: u32 = 0;
+thread_local! {
+    static CHECKS: Cell<u32> = const { Cell::new(0) };
+    static DEVICE: Cell<bool> = const { Cell::new(false) };
+    static MAPPED: Cell<u64> = const { Cell::new(0) };
+}
+mod rmapi_ioctl_native {
+    pub mod rmapi_device_state {
+        use super::super::*;
+        pub fn nv_rs_rmapi_gpu_device_get(gpu:u32) -> *mut c_void {
+            if gpu != 7 { return ptr::null_mut(); }
+            DEVICE.set(true);
+            ptr::dangling_mut()
+        }
+        pub fn ensure_default_dma(gpu:u32) {
+            assert!(DEVICE.get());
+            assert_eq!(gpu, 7);
+            CHECKS.set(CHECKS.get() + 1);
+        }
+    }
+}
+struct LedgerGuard;
+impl LedgerGuard { fn lock() -> Self { Self } }
+struct Mapping { page:*mut c_void, dev:*mut c_void, dma:u64 }
+mod bindings {
+    pub type dma_addr_t = u64;
+    pub fn dma_map_page_attrs(_: *mut (), _: *mut (), _:usize, _:usize, _:u32, _:u32) -> u64 {
+        assert_eq!(super::CHECKS.get(), 1);
+        0x7000
+    }
+}
+fn nv_rs_uvm_dma_find(_: *mut c_void, gpu:u32, out:&mut u64) -> bool {
+    *out = MAPPED.get();
+    gpu == 7 && *out != 0
+}
+fn nv_rs_uvm_dma_insert(_: *mut c_void, _: *mut c_void, _:u32, _: *mut c_void,
+                        dma:u64, _: &mut u64) -> i32 { MAPPED.set(dma); 0 }
+fn nv_rs_uvm_cpu_to_phys(_: *mut c_void) -> u64 { 0x1000 }
+fn nv_rs_uvm_dma_page_get(cpu:*mut c_void) -> *mut c_void { cpu }
+fn nv_rs_uvm_dma_page_put(_: *mut c_void) {}
+fn nv_rs_uvm_dev_put(_: *mut c_void) {}
+""" + function(memory, "get_device") + function(memory, "nv_rs_uvm_dev_get") +
+                      "unsafe " + function(dma, "nv_rs_uvm_cpu_to_dma") + r"""
+fn main() {
+    let cpu = ptr::dangling_mut();
+    unsafe {
+        assert_eq!(nv_rs_uvm_cpu_to_dma(2, cpu), 0x1000);
+        assert_eq!(CHECKS.get(), 0);
+        for _ in 0..20 {
+            assert_eq!(nv_rs_uvm_cpu_to_dma(7, cpu), 0x7000);
+        }
+        assert_eq!(CHECKS.get(), 1);
+    }
+}
+""", "uvm_first_page_dma", cfg=("nv_rs_unified",))
+
     def test_pt_pages_dma_and_fault_ring(self):
         memory = (NATIVE / "uvm_memory_native.rs").read_text()
         stride = next(line for line in memory.splitlines() if line.startswith("const RING_ENTRY_BYTES"))

@@ -117,3 +117,168 @@ fn main() {
 """
         for flags in [(), ("CONFIG_IOMMU_API",), ("CONFIG_IOMMU_API", "CONFIG_NEED_SG_DMA_LENGTH")]:
             run_rust(program, cfg=("nv_rs_unified", *flags))
+
+    def test_private_gtt_publication_and_rollback(self):
+        run_rust(r"""
+use std::{cell::RefCell, ffi::c_void, mem, ptr, sync::{Mutex, MutexGuard}};
+const BIDIRECTIONAL:u32 = 3;
+const GPU:u32 = 42;
+const TOKEN:u64 = 7;
+mod b { pub const DMA_ATTR_SKIP_CPU_SYNC:u32 = 32; }
+struct Allocation { gtt:bool, gtt_gpu:u32, count:u64 }
+struct Mapping { private_gtt:bool, sg_mapped:bool, needs_sync:bool, device:DeviceRef }
+struct DeviceRef(*mut u8);
+#[derive(Default)]
+struct State {
+    failure:&'static str, events:Vec<&'static str>, revoked:bool,
+    allocation:*mut Allocation, published:*mut Mapping,
+}
+thread_local! { static STATE:RefCell<State> = RefCell::new(State::default()); }
+fn state<T>(f:impl FnOnce(&mut State)->T)->T { STATE.with_borrow_mut(f) }
+fn event(name:&'static str) { state(|s|s.events.push(name)); }
+fn fail(name:&str)->bool { state(|s|s.failure==name) }
+
+static GTT_BUILD:Mutex<()> = Mutex::new(());
+static REGISTRY:Mutex<()> = Mutex::new(());
+fn check_locks(build:bool,registry:bool) {
+    assert_eq!(GTT_BUILD.try_lock().is_err(),build);
+    assert_eq!(REGISTRY.try_lock().is_err(),registry);
+}
+struct AllocLock { _registry:MutexGuard<'static,()> }
+impl AllocLock {
+    fn lock()->Self {
+        check_locks(true,false);
+        Self { _registry:REGISTRY.lock().unwrap() }
+    }
+    fn find(&self,token:u64)->Result<*mut Allocation,u32> {
+        check_locks(true,true);
+        assert_eq!(token,TOKEN);
+        if fail("missing") { return Err(1); }
+        Ok(state(|s|s.allocation))
+    }
+}
+fn nv_rs_rmapi_gpu_device_get(gpu:u32)->*mut u8 {
+    check_locks(false,false);
+    assert_eq!(gpu,GPU);
+    if fail("no-device") {ptr::null_mut()} else {ptr::dangling_mut()}
+}
+impl Drop for DeviceRef {
+    fn drop(&mut self) {
+        if !self.0.is_null() { event("device-put"); }
+    }
+}
+fn ensure_default_dma(gpu:u32) {
+    check_locks(false,false);
+    assert_eq!(gpu,GPU);
+    event("prepare");
+}
+fn nv_rs_rmapi_gpu_device_live(gpu:u32,dev:*mut u8)->bool {
+    check_locks(true,true);
+    assert_eq!((gpu,dev),(GPU,ptr::dangling_mut()));
+    event("live");
+    !state(|s|s.revoked)
+}
+fn nv_rs_dma_reg_find(a:*mut c_void,gpu:u32,dev:*mut c_void)->*mut c_void {
+    check_locks(true,true);
+    assert_eq!((gpu,dev),(GPU,ptr::dangling_mut()));
+    assert_eq!(a,state(|s|s.allocation.cast()));
+    if fail("existing") {ptr::dangling_mut()} else {ptr::null_mut()}
+}
+mod rmapi_node {
+    pub mod memory_os {
+        use super::super::*;
+        pub fn nv_rs_alloc_reg_retain_ptr(a:*mut c_void)->bool {
+            check_locks(true,true);
+            assert_eq!(a,state(|s|s.allocation.cast()));
+            if fail("retain") { return false; }
+            event("retain");
+            true
+        }
+    }
+}
+mod rmapi_pins {
+    use super::*;
+    pub fn nv_rs_rmapi_alloc_put(a:*mut Allocation) {
+        check_locks(true,false);
+        assert_eq!(a,state(|s|s.allocation));
+        event("release");
+    }
+}
+fn mapping_new(reference:&mut DeviceRef,gpu:u32,count:u64,dir:u32)->Result<*mut Mapping,u32> {
+    check_locks(true,false);
+    assert_eq!((gpu,count,dir),(GPU,128,BIDIRECTIONAL));
+    if fail("allocate") { return Err(2); }
+    Ok(Box::into_raw(Box::new(Mapping {
+        private_gtt:false,sg_mapped:false,needs_sync:false,
+        device:DeviceRef(mem::replace(&mut reference.0,ptr::null_mut())),
+    })))
+}
+unsafe fn map_whole(m:*mut Mapping,a:*mut Allocation) {
+    check_locks(true,false);
+    assert_eq!(a,state(|s|s.allocation));
+    // SAFETY: mapping_new gave the builder exclusive ownership.
+    let m = unsafe {&mut *m};
+    assert!(m.private_gtt && !m.device.0.is_null());
+    event("map");
+    m.sg_mapped = !fail("unmapped");
+    m.needs_sync = fail("bounce");
+    if fail("revoke-during-map") { state(|s|s.revoked=true); }
+}
+unsafe fn nv_rs_dma_reg_insert(a:*mut c_void,gpu:u32,dev:*mut c_void,m:*mut c_void,sync:bool)->u32 {
+    check_locks(true,true);
+    assert_eq!(a,state(|s|s.allocation.cast()));
+    assert_eq!((gpu,dev,sync),(GPU,ptr::dangling_mut(),false));
+    // SAFETY: the builder still owns the mapping until successful insertion.
+    let mapping = unsafe {&*m.cast::<Mapping>()};
+    assert!(!mapping.private_gtt && mapping.sg_mapped && !mapping.needs_sync);
+    assert!(!state(|s|s.revoked));
+    event("insert");
+    if fail("registry-full") { return 3; }
+    state(|s|s.published=m.cast());
+    0
+}
+unsafe fn destroy(m:*mut Mapping,attrs:usize) {
+    check_locks(true,false);
+    assert_eq!(attrs,b::DMA_ATTR_SKIP_CPU_SYNC as usize);
+    // SAFETY: an unsuccessful insertion leaves the private box with the caller.
+    let mapping = unsafe {Box::from_raw(m)};
+    assert!(mapping.private_gtt);
+    assert!(state(|s|s.published.is_null()));
+    event("destroy");
+}
+mod host_dma {
+    use super::*;
+""" + function(SRC, "map_private_gtt") + r"""
+    pub fn run() { map_private_gtt(GPU,TOKEN); }
+}
+fn run(failure:&'static str,expected:&[&str]) {
+    let mut a = Allocation { gtt:failure!="not-gtt", gtt_gpu:if failure=="foreign" {1} else {GPU},
+                             count:if failure=="short" {1} else {128} };
+    state(|s| *s = State { failure, allocation:&raw mut a, revoked:failure=="revoked", ..State::default() });
+    host_dma::run();
+    check_locks(false,false);
+    let published = state(|s|s.published);
+    assert_eq!(published.is_null(),failure!="ok","{failure}");
+    if !published.is_null() {
+        // The registry owns the only remaining device reference until teardown.
+        assert!(!state(|s|s.events.contains(&"device-put")));
+        // SAFETY: this successful insertion transferred the live box to our registry.
+        let mapping = unsafe {Box::from_raw(published)};
+        assert!(!mapping.private_gtt);
+        drop(mapping);
+    }
+    assert_eq!(state(|s|mem::take(&mut s.events)),expected,"{failure}");
+}
+fn main() {
+    run("no-device",&[]);
+    for mode in ["missing","not-gtt","foreign","short"] { run(mode,&["prepare","device-put"]); }
+    for mode in ["revoked","existing","retain"] { run(mode,&["prepare","live","device-put"]); }
+    run("allocate",&["prepare","live","retain","release","device-put"]);
+    for mode in ["bounce","unmapped"] {
+        run(mode,&["prepare","live","retain","map","destroy","device-put","release"]);
+    }
+    run("revoke-during-map",&["prepare","live","retain","map","live","destroy","device-put","release"]);
+    run("registry-full",&["prepare","live","retain","map","live","insert","destroy","device-put","release"]);
+    run("ok",&["prepare","live","retain","map","live","insert","release","device-put"]);
+}
+""", cfg=("nv_rs_unified",))

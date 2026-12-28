@@ -393,6 +393,17 @@ scalar!(
     "GP100 runtime parameter"
 );
 scalar!(
+    GM107_ELCG,
+    nv_rs_gm107_elcg,
+    "gm107_elcg",
+    u32,
+    "uint",
+    param_ops_uint,
+    0,
+    0o444,
+    "GM107 engine-level clock gating (0=off, 1=enable all 24 slots, 2=stock, 3=init only)"
+);
+scalar!(
     GP100_EVENTS,
     nv_rs_gp100_events,
     "gp100_events",

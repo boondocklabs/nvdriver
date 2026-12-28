@@ -241,6 +241,10 @@ pub(crate) mod bindings {
     }
 
     impl pci_dev {
+        pub unsafe fn is_physfn_raw(_: *const Self) -> u8 {
+            0
+        }
+
         pub fn set_state_saved(&mut self, value: u32) {
             self.state_saved = value != 0;
         }
@@ -444,18 +448,20 @@ pub(crate) mod bindings {
     }
 
     #[cfg(not(target_arch = "aarch64"))]
-    pub unsafe fn ioremap_wc(_: u64, _: usize) -> Raw {
-        unreachable!()
+    pub unsafe fn ioremap_wc(start: u64, bytes: usize) -> Raw {
+        assert_eq!((start, bytes), (0x800000, 4096));
+        model(|s| s.mmio.as_mut_ptr().cast())
     }
     #[cfg(target_arch = "aarch64")]
-    pub unsafe fn pci_iomap_wc_range(_: *mut pci_dev, _: i32, _: u64, _: u64) -> Raw {
-        unreachable!()
+    pub unsafe fn pci_iomap_wc_range(_: *mut pci_dev, bar: i32, offset: u64, bytes: u64) -> Raw {
+        assert_eq!((bar, offset, bytes), (1, 0, 4096));
+        model(|s| s.mmio.as_mut_ptr().cast())
     }
     pub unsafe fn memset_io(_: Raw, _: core::ffi::c_int, _: usize) {
         unreachable!("the host fixture does not map BAR1 as write-combined memory")
     }
-    pub unsafe fn iounmap(_: Raw) {
-        unreachable!()
+    pub unsafe fn iounmap(address: Raw) {
+        assert_eq!(address, model(|s| s.mmio.as_mut_ptr().cast()));
     }
 
     pub unsafe fn dma_set_mask_and_coherent(d: *mut device, mask: u64) -> i32 {

@@ -4,10 +4,14 @@
 
 use core::{ffi::c_void, mem, ptr};
 use kernel::bindings as b;
+#[cfg(nv_rs_unified)]
+use core::pin::Pin;
+#[cfg(nv_rs_unified)]
+use kernel::sync::Mutex;
 
 use super::{
     rmapi_device_state::{
-        nv_rs_rmapi_gpu_device_get, nv_rs_rmapi_gpu_device_live, nv_rs_rmapi_gpu_dma_bits, nv_rs_rmapi_gpu_negotiate_dma,
+        nv_rs_rmapi_gpu_device_get, nv_rs_rmapi_gpu_device_live, nv_rs_rmapi_gpu_dma_bits, ensure_default_dma,
     },
     rmapi_system_view::{page_at, physical, pinned_alias, AllocLock, Allocation},
 };
@@ -31,6 +35,7 @@ pub(crate) struct Mapping {
     sg_table: b::sg_table,
     sg_mapped: bool,
     guard_pinned: bool,
+    private_gtt: bool,
     guard_page: *mut b::page,
     guard_charge: u64,
     #[cfg(nv_rs_unified)]
@@ -342,12 +347,13 @@ unsafe fn free_guard(mapping: *mut Mapping) {
         if !page.is_null() {
             b::__free_pages(page, 0);
             let charge = mem::take(&mut (*mapping).guard_charge);
+            let _lock = (*mapping).private_gtt.then(AllocLock::lock);
             crate::rmapi_node::memory_os::nv_rs_alloc_reg_uncharge_extra(charge, (*mapping).guard_pinned);
         }
     }
 }
 
-// AllocLock protects the ledger and the still-private mapping. Keep the original
+// Private GTT builds take AllocLock only for ledger updates. Keep the original
 // table until the complete replacement is ready so every miss is reversible.
 #[cfg(all(nv_rs_unified, CONFIG_IOMMU_API))]
 unsafe fn try_guard(mapping: *mut Mapping, allocation: *mut Allocation) {
@@ -377,9 +383,12 @@ unsafe fn try_guard(mapping: *mut Mapping, allocation: *mut Allocation) {
         let per_chunk = (PAGE_SIZE / mem::size_of::<b::scatterlist>()) as u64;
         // Native mappings do not prepay scatterlist storage in the RM ledger.
         let (peak, keep) = guard_charges(entries, per_chunk);
-        if !nv_rs_alloc_reg_charge_extra(peak, pinned, rmapi_pages::pooled_pages(),
-            rmapi_globals::nv_rs_rmapi_total_max_pages(), rmapi_globals::nv_rs_rmapi_memory_max_pages()) {
-            return;
+        {
+            let _lock = (*mapping).private_gtt.then(AllocLock::lock);
+            if !nv_rs_alloc_reg_charge_extra(peak, pinned, rmapi_pages::pooled_pages(),
+                rmapi_globals::nv_rs_rmapi_total_max_pages(), rmapi_globals::nv_rs_rmapi_memory_max_pages()) {
+                return;
+            }
         }
         let flags = b::GFP_KERNEL_ACCOUNT | b::__GFP_ZERO;
         let mut pad = b::alloc_pages_noprof(flags, 0);
@@ -393,6 +402,7 @@ unsafe fn try_guard(mapping: *mut Mapping, allocation: *mut Allocation) {
         if pad.is_null() || physical(pad) + 4096 == first
             || b::sg_alloc_table(&mut padded, entries + 1, b::GFP_KERNEL_ACCOUNT) != 0 {
             if !pad.is_null() { b::__free_pages(pad, 0); }
+            let _lock = (*mapping).private_gtt.then(AllocLock::lock);
             nv_rs_alloc_reg_uncharge_extra(peak, pinned);
             return;
         }
@@ -413,6 +423,7 @@ unsafe fn try_guard(mapping: *mut Mapping, allocation: *mut Allocation) {
         (*mapping).guard_page = pad;
         (*mapping).guard_charge = keep;
         (*mapping).guard_pinned = pinned;
+        let _lock = (*mapping).private_gtt.then(AllocLock::lock);
         nv_rs_alloc_reg_uncharge_extra(peak - keep, pinned);
     }
 }
@@ -647,7 +658,7 @@ unsafe fn map_pages(
         let mut reference = DeviceRef(nv_rs_rmapi_gpu_device_get(gpu_id));
         let device = reference.0;
         if !device.is_null() {
-            nv_rs_rmapi_gpu_negotiate_dma(gpu_id, nv_rs_rmapi_gpu_dma_bits(gpu_id));
+            ensure_default_dma(gpu_id);
         }
 
         let lock = AllocLock::lock();
@@ -771,8 +782,69 @@ pub(super) fn kms_span(gpu: u32, token: u64, count: u64) -> Result<u64, u32> {
     Ok(base)
 }
 
+// A private SG table cannot be found by device teardown until it enters the
+// ledger. Serialize that interval with removal, independently of AllocLock.
+// The order is always GTT_BUILD then AllocLock. Ordinary DMA never takes this lock.
+#[cfg(nv_rs_unified)]
+kernel::sync::global_lock! {
+    unsafe(uninit) static GTT_BUILD: Mutex<()> = ();
+}
+
+#[cfg(nv_rs_unified)]
+pub(super) fn init() {
+    // SAFETY: node initialization runs exactly once before publishing devices.
+    unsafe { GTT_BUILD.init() };
+}
+
+/// Try the single-SG path while only alloc_gtt knows the token. If it cannot
+/// be used, the normal batch lookup can fall back to individual DMA mappings.
+#[cfg(nv_rs_unified)]
+fn map_private_gtt(gpu: u32, token: u64) {
+    use crate::rmapi_node::memory_os::nv_rs_alloc_reg_retain_ptr;
+    let mut reference = DeviceRef(nv_rs_rmapi_gpu_device_get(gpu));
+    let device = reference.0;
+    if device.is_null() { return; }
+    ensure_default_dma(gpu);
+    let _build = GTT_BUILD.lock();
+    // SAFETY: the extra registry reference holds immutable GTT backing pages
+    // across the unlocked map. mapping_new transfers the device reference to
+    // the mapping, which is then either published under AllocLock or destroyed.
+    unsafe {
+        let allocation = {
+            let lock = AllocLock::lock();
+            let Ok(a) = lock.find(token) else { return };
+            if !(*a).gtt || (*a).gtt_gpu != gpu || (*a).count < 2
+                || !nv_rs_rmapi_gpu_device_live(gpu, device)
+                || !nv_rs_dma_reg_find(a.cast(), gpu, device.cast()).is_null()
+                || !nv_rs_alloc_reg_retain_ptr(a.cast()) {
+                return;
+            }
+            a
+        };
+        if let Ok(mapping) = mapping_new(&mut reference, gpu, (*allocation).count, BIDIRECTIONAL) {
+            (*mapping).private_gtt = true;
+            map_whole(mapping, allocation);
+            let published = if (*mapping).sg_mapped && !(*mapping).needs_sync {
+                let _lock = AllocLock::lock();
+                (*mapping).private_gtt = false;
+                nv_rs_rmapi_gpu_device_live(gpu, device)
+                    && nv_rs_dma_reg_insert(allocation.cast(), gpu, device.cast(), mapping.cast(), false) == 0
+            } else {
+                false
+            };
+            if !published {
+                (*mapping).private_gtt = true;
+                destroy(mapping, b::DMA_ATTR_SKIP_CPU_SYNC as usize);
+            }
+        }
+        super::rmapi_pins::nv_rs_rmapi_alloc_put(allocation);
+    }
+}
+
 /// Allocate DMA addresses before publishing a spill record. The caller owns the token.
 pub(super) fn prepare_gtt(gpu: u32, token: u64, count: u64) -> Result<(), u32> {
+    #[cfg(nv_rs_unified)]
+    map_private_gtt(gpu, token);
     let mut batch = [0u64; 32];
     let mut start = 0;
     while start < count {
@@ -1011,6 +1083,8 @@ pub(super) extern "C" fn nv_rs_rmapi_alloc_unmap_dma(allocation: *mut c_void) {
 
 pub(super) fn unmap_device(device: *mut b::device) {
     if !device.is_null() {
+        #[cfg(nv_rs_unified)]
+        let _build = GTT_BUILD.lock();
         unmap_all(|| unsafe { nv_rs_dma_reg_pop_for_dev(device.cast()).cast() });
     }
 }

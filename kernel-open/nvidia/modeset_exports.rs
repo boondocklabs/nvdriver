@@ -41,6 +41,7 @@ export_modeset_symbol!(nv_rs_modeset_close_gpu);
 export_modeset_symbol!(nv_rs_modeset_op);
 export_modeset_symbol!(nv_rs_modeset_set_callbacks);
 export_modeset_symbol!(nv_rs_modeset_query_gpu_caps);
+export_modeset_symbol!(nv_rs_modeset_query_bound_gpu_caps);
 export_modeset_symbol!(nv_rs_modeset_register_irq_callback);
 export_modeset_symbol!(nv_rs_modeset_unregister_irq_callback);
 export_modeset_symbol!(nv_rs_modeset_rearm_vblank_intr);

@@ -186,6 +186,7 @@ const _: () = {
 };
 
 unsafe extern "Rust" {
+    safe fn nv_rs_modeset_query_gpu_caps(gpu: u32, caps: &mut GpuCaps) -> i32;
     safe fn nv_rs_modeset_client_identity(gpu: u32, client: u32) -> (u32, u64);
     fn nv_rs_modeset_retry_scanout(gpu: u32);
     fn nv_rs_modeset_gsp_detach_pushbuf(gpu: u32, client: u32, class: u32, instance: u32) -> u32;
@@ -207,7 +208,6 @@ unsafe extern "C" {
     ) -> u32;
     fn kms_rm_alloc_sized(client: u32, parent: u32, handle: u32, class: u32, params: *mut c_void, size: u32) -> u32;
     fn kms_rm_free(client: u32, parent: u32, handle: u32) -> bool;
-    fn nv_rs_modeset_query_gpu_caps(gpu: u32, caps: *mut GpuCaps) -> i32;
     fn nv_rs_modeset_open_gpu(gpu: u32, stack: *mut c_void) -> i32;
     fn nv_rs_modeset_close_gpu(gpu: u32, stack: *mut c_void);
     fn nv_rs_modeset_dma_alloc(gpu: u32, size: u64, out: *mut Dma) -> i32;
@@ -648,7 +648,7 @@ pub(crate) fn kms_display_open(display: &mut Display, gpu: u32) -> Result<(), ()
             kernel::static_lock_class!().as_ptr()) };
     }
     display.gpu_id = gpu;
-    if gpu == 0 || unsafe { nv_rs_modeset_query_gpu_caps(gpu, &mut display.caps) } != 0 {
+    if gpu == 0 || nv_rs_modeset_query_gpu_caps(gpu, &mut display.caps) != 0 {
         display.caps.fallback(gpu);
     } else if unsafe { nv_rs_modeset_open_gpu(gpu, ptr::null_mut()) } == 0 {
         display.rm_open = true;

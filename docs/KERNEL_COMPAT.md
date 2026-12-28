@@ -29,6 +29,7 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 - **`.llseek` omitted (`NULL`)** across `diagnostic_native.rs`, `gpu_owner_native.rs`, `uvm_node.c`, and `rmapi_node.c` (×2): matches stock `nvidia_fops` (`nv.c:227`) and `uvm_fops` (`uvm.c:1076`). Returns `-ESPIPE` on every kernel version (5.15–7.3+) without referencing the removed `no_llseek` macro (gone in v6.12).
 - **`container_of()` for `struct timer_list`** in `nano_timer_adapter.c`: matches stock `common/inc/nv-timer.h:39` and works on every kernel version without `from_timer` / `timer_container_of` (v6.16) guards.
 - The device-private migration check in `uvm_hmm.rs` uses explicit VMA flags, including `VM_HUGETLB`. This avoids `VM_SPECIAL` and `is_vm_hugetlb_page()`, which changed in Linux 7.4.
+- `uvm_procfs.rs` declares the exported Linux helper `vfs_path_lookup()` directly. This also covers kernels that omit its declaration from `linux/namei.h`.
 
 ## Version guards
 

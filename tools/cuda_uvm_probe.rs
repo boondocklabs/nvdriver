@@ -144,6 +144,38 @@ impl Failure {
     }
 }
 
+/// Keep the CUDA library open for the entire probe, including teardown.
+pub fn run_uvm_probe<T>(
+    load: impl FnOnce(&Library) -> Result<T, String>,
+    run: impl FnOnce(&Cuda, &T) -> Result<bool, Failure>,
+) -> std::process::ExitCode {
+    let result = Library::open().and_then(|library| {
+        let result = Cuda::load(&library)
+            .and_then(|cuda| load(&library).map(|api| run(&cuda, &api)));
+        // All function pointers are out of scope, including on a symbol lookup error.
+        unsafe { library.close() };
+        result
+    });
+    std::process::ExitCode::from(match result {
+        Ok(Ok(passed)) => u8::from(!passed),
+        Ok(Err(error)) => error.report(),
+        Err(error) => {
+            eprintln!("{error}");
+            2
+        }
+    })
+}
+
+/// Keep trying the remaining teardown calls and report the first failure.
+pub fn record_teardown(first: &mut Status, call: &str, status: Status) {
+    if status != 0 {
+        eprintln!("Teardown error {status} in {call}");
+        if *first == 0 {
+            *first = status;
+        }
+    }
+}
+
 pub fn check(call: &'static str, status: Status) -> Result<(), Failure> {
     if status == 0 {
         Ok(())

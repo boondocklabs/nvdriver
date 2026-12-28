@@ -269,6 +269,20 @@ impl GpcClockLock {
         }
     }
 
+    /// The Active P0 target of a runtime tick for the parameter value `requested`.
+    ///
+    /// `0` asks for nothing as long as the driver has not raised the clock. After that (`boosted`) it asks for the
+    /// boot clock: a target of 0 would leave the clock up and end the cap of
+    /// [`PowerCapGovernor`](super::thermal_power::PowerCapGovernor).
+    #[inline]
+    pub const fn live_request(self, requested: u16, boosted: bool) -> u16 {
+        self.clamp_active_ndiv(if requested == 0 && boosted {
+            MIN_SAFE_GPC_NDIV
+        } else {
+            requested
+        })
+    }
+
     /// Applies the locked `[min_ndiv, max_ndiv]` envelope to a LowPower P8 idle target NDIV
     /// while respecting the hardware floor (`MIN_IDLE_GPC_NDIV` with V/F, `MIN_SAFE_GPC_NDIV`
     /// on the static boot rail).
@@ -365,13 +379,10 @@ pub const fn boot_volt_lower_rail_cap(pwm0: u32, pwm1: u32) -> Option<u16> {
     }
 }
 
-/// Effective boot-voltage GPC NDIV ceiling for a live `(VID0_PWM_0, VID0_PWM_1)` reading.
+/// Boot-voltage ceiling. Use the 555 MHz floor when the rail cannot be confirmed (SD-200).
 #[inline]
-pub const fn boot_volt_max_gpc_ndiv_for_pwm(pwm0: u32, pwm1: u32) -> u16 {
-    match boot_volt_lower_rail_cap(pwm0, pwm1) {
-        Some(cap) => cap,
-        None => BOOT_VOLT_MAX_GPC_NDIV,
-    }
+pub fn boot_volt_max_gpc_ndiv_for_pwm(pwm0: u32, pwm1: u32) -> u16 {
+    settled_pwm_gpc_cap(pwm0, pwm1, BOOT_VOLT_MAX_GPC_NDIV, 0).unwrap_or(MIN_SAFE_GPC_NDIV)
 }
 
 /// Whether a clock raise has to fall back to the live `VID0_PWM` reading, and how far below
@@ -420,6 +431,19 @@ pub fn pwm_fallback_gpc_cap(
     }
     .min(boot_volt_cap);
     (hw_cap >= MIN_SAFE_GPC_NDIV).then_some(hw_cap)
+}
+
+/// A cap for a clock request based on settled PWM alone.
+pub fn settled_pwm_gpc_cap(
+    pwm0: u32,
+    pwm1: u32,
+    boot_volt_cap: u16,
+    margin_uv: u32,
+) -> Option<u16> {
+    pmu_volt::PwmVoltScale::STANDARD
+        .decode_sample(pwm0, pwm1)
+        .settled()?;
+    pwm_fallback_gpc_cap(pwm0, pwm1, boot_volt_cap, margin_uv)
 }
 
 /// XBAR, NVD, and SYS ceiling that goes with a GPC cap from [`pwm_fallback_gpc_cap`]
@@ -1079,7 +1103,8 @@ fn write_vid_pwm<R: RegisterIo, D: FnMut(u32)>(
     VidWriteResult::PostWriteAmbiguous
 }
 
-fn ramp_ndiv(word: u32) -> Option<u16> {
+/// Decode a GV100 clock request down to the 135 MHz idle floor.
+pub fn ramp_ndiv(word: u32) -> Option<u16> {
     let ndiv = ((word & NAFLL_NDIV_MASK) >> 4) as u16;
     (!is_bus_error(word) && (MIN_IDLE_GPC_NDIV..=MAX_NAFLL_NDIV).contains(&ndiv)).then_some(ndiv)
 }
@@ -2902,6 +2927,54 @@ mod tests {
     }
 
     #[test]
+    fn live_zero_lowers_a_raised_clock_and_keeps_the_power_cap() {
+        use crate::gpu::thermal_power::PowerCapGovernor;
+        const LIMIT_MW: u32 = 250_000;
+        let unlocked = GpcClockLock::unpack(0);
+        let locked = GpcClockLock {
+            min_ndiv: 120,
+            max_ndiv: 180,
+        };
+        // Nothing was raised: 0 asks for no clock, also under a clock lock.
+        assert_eq!(unlocked.live_request(0, false), 0);
+        assert_eq!(locked.live_request(0, false), 0);
+        // After a boost it is the boot clock, or the lower end of the lock. Other requests stay as they are.
+        assert_eq!(unlocked.live_request(0, true), MIN_SAFE_GPC_NDIV);
+        assert_eq!(locked.live_request(0, true), 120);
+        for boosted in [false, true] {
+            assert_eq!(unlocked.live_request(160, boosted), 160);
+            assert_eq!(locked.live_request(190, boosted), 180);
+        }
+
+        // 190 under load, held below that by the limit. Then 0: the clock goes down, and the cap stays, also far
+        // above the limit and after a thermal step.
+        let mut gov = PowerCapGovernor::new(LIMIT_MW, MIN_SAFE_GPC_NDIV, 190);
+        let held = gov.tick(LIMIT_MW, 190, Some(300_000));
+        assert!((MIN_SAFE_GPC_NDIV..190).contains(&held));
+        let target = unlocked.live_request(0, true);
+        assert_eq!(
+            request_under_safety_cap(target, true, 172, gov.ceiling(LIMIT_MW)),
+            (MIN_SAFE_GPC_NDIV, None)
+        );
+        let step = P0GpcClampNotice::new().retune_with_cap(target, true, 172, held, true, Some);
+        assert_eq!((step.applied, step.retuned), (MIN_SAFE_GPC_NDIV, true));
+        for power_mw in [Some(400_000), Some(100_000), None] {
+            assert_eq!(gov.tick(LIMIT_MW, target, power_mw), MIN_SAFE_GPC_NDIV);
+            gov.clamp_closed_loop_cap(HOT_GPC_NDIV);
+            assert_eq!(gov.ceiling(LIMIT_MW), MIN_SAFE_GPC_NDIV);
+        }
+
+        // 190 again: no write above the cap, which then climbs in steps.
+        let target = unlocked.live_request(190, true);
+        assert_eq!(
+            request_under_safety_cap(target, true, 172, gov.ceiling(LIMIT_MW)),
+            (MIN_SAFE_GPC_NDIV, Some(190))
+        );
+        let cap = gov.tick(LIMIT_MW, target, Some(100_000));
+        assert!((MIN_SAFE_GPC_NDIV + 1..190).contains(&cap));
+    }
+
+    #[test]
     fn request_held_by_the_rail_is_reported_under_a_power_limit() {
         // A Tesla at 172 on its boot rail, `v100_p0_gpc_ndiv` goes from 172 to 186. The power governor's cap
         // starts at the old target.
@@ -3413,7 +3486,10 @@ mod tests {
         assert_eq!(vid_pwm_to_rail_uv(0xa0, 0x43), Some(V100_BOOT_RAIL_UV));
         assert_eq!(boot_volt_lower_rail_cap(0xa0, 0x43), None);
         assert_eq!(boot_volt_max_gpc_ndiv_for_pwm(0xa0, 0x43), 172);
-        // Invalid/uninitialized PWM readings preserve the default cap rather than underflowing.
+        for pwm1 in [0, 55, 56, VID_PWM_TRIGGER | 67, u32::MAX] {
+            assert_eq!(boot_volt_max_gpc_ndiv_for_pwm(160, pwm1), MIN_SAFE_GPC_NDIV);
+        }
+        // Invalid/uninitialized PWM readings cannot certify a rail.
         assert_eq!(vid_pwm_to_rail_uv(0x360, 0), None);
         assert_eq!(vid_pwm_to_rail_uv(u32::MAX, 0x43), None);
         assert_eq!(boot_volt_lower_rail_cap(0x360, 0), None);
@@ -3580,6 +3656,8 @@ mod tests {
     fn retune_with_cap_retains_lower_effective_ndiv_from_boost() {
         // Writable VID0_PWM rail starting at Tesla V100 boot voltage (0x43 = 67 -> cap 172).
         let mut gpu = MockGv100::new(BOOT0_GV100);
+        gpu.regs.insert(VID0_PWM_0, P0_VID_PERIOD);
+        gpu.regs.insert(VID0_PWM_1, V100_BOOT_VID_DUTY);
         let boot_cap =
             boot_volt_max_gpc_ndiv_for_pwm(rd(&mut gpu, VID0_PWM_0), rd(&mut gpu, VID0_PWM_1));
         assert_eq!(boot_cap, 172);

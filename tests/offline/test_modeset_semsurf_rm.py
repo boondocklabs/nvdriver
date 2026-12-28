@@ -52,9 +52,9 @@ fn main() {
     def test_callback_status_signals_once_and_drops_refs(self):
         modeset = KERNEL / "nvidia-modeset"
         drm = KERNEL / "nvidia-drm"
-        self.assertIn("NV_RS_KMS_ABI_VERSION 7U", (modeset / "nv_rs_kms_abi.h").read_text())
-        self.assertIn("version != 7", (modeset / "modeset_backend_native.rs").read_text())
-        self.assertIn("KMS_OPS).cast(), 7,", (drm / "drm_module_native.rs").read_text())
+        self.assertIn("NV_RS_KMS_ABI_VERSION 8U", (modeset / "nv_rs_kms_abi.h").read_text())
+        self.assertIn("version != 8", (modeset / "modeset_backend_native.rs").read_text())
+        self.assertIn("KMS_OPS).cast(), 8,", (drm / "drm_module_native.rs").read_text())
         self.assertIn("super::fence::remove_context(gem)", (drm / "drm_gem_native.rs").read_text())
         semsurf = (modeset / "modeset_semsurf_native.rs").read_text()
         fence = (drm / "drm_fence_native.rs").read_text()

@@ -60,6 +60,8 @@ pub(super) struct State {
     pub(super) module_refs: u32,
     pub(super) allocated_vectors: i32,
     handlers: [Option<Handler>; 32],
+    pub(super) hard_syncs: u32,
+    pub(super) nosync_disables: u32,
     pub(super) syncs: u32,
     pub(super) enables: u32,
     pub(super) disables: u32,
@@ -81,6 +83,8 @@ impl Default for State {
             module_refs: 0,
             allocated_vectors: 0,
             handlers: [None; 32],
+            hard_syncs: 0,
+            nosync_disables: 0,
             syncs: 0,
             enables: 0,
             disables: 0,
@@ -315,6 +319,23 @@ pub(super) mod bindings {
             });
             0
         })
+    }
+
+    pub(crate) unsafe fn synchronize_hardirq(irq: u32) -> bool {
+        configure(|state| {
+            assert!(state.handlers[(irq - 100) as usize].is_some());
+            state.hard_syncs += 1;
+        });
+        false // Model a secondary handler that has not yet returned.
+    }
+
+    pub(crate) unsafe fn disable_irq_nosync(irq: u32) {
+        configure(|state| {
+            let handler = state.handlers[(irq - 100) as usize].as_mut().unwrap();
+            assert!(handler.enabled);
+            handler.enabled = false;
+            state.nosync_disables += 1;
+        });
     }
 
     pub(crate) unsafe fn synchronize_irq(irq: u32) {

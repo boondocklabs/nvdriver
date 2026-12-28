@@ -365,6 +365,33 @@ unsafe extern "C" fn close_device(raw: *mut KmsDevice) {
     unsafe { bindings::mutex_destroy(device.commit.get()) };
 }
 
+unsafe extern "Rust" {
+    safe fn nv_rs_modeset_query_bound_gpu_caps(gpu: u32, output: &mut GpuCaps) -> i32;
+}
+
+fn query_bound_gpu(gpu: u32, output: &mut GpuCaps) -> i32 {
+    const ENODEV: i32 = -(bindings::ENODEV as i32);
+    {
+        let _open = Guard::lock(Opaque::cast_into(&raw const OPEN_LOCK));
+        // SAFETY: OPEN_LOCK pins all listed devices and serializes begin_remove.
+        unsafe {
+            let mut entry = OPEN_DEVICES;
+            while let Some(dev) = entry.as_ref() {
+                if dev.display.gpu_id == gpu && *dev.removing.get() {
+                    return ENODEV;
+                }
+                entry = *dev.next.get();
+            }
+        }
+    }
+    // Removal may have started before the modeset callback was installed.
+    // Drop OPEN_LOCK before taking the core registry lock.
+    if nv_rs_modeset_query_bound_gpu_caps(gpu, output) != 0 || output.os_device_ptr.is_null() {
+        return ENODEV;
+    }
+    0
+}
+
 unsafe extern "C" fn get_gpu_caps(raw: *mut KmsDevice, output: *mut GpuCaps) -> i32 {
     let Some(device) = (unsafe { raw.as_ref() }) else {
         return EINVAL;
@@ -1095,15 +1122,16 @@ struct Ops {
     grant_permissions: unsafe extern "C" fn(*mut KmsDevice, u64, i32, u32, u32) -> i32,
     revoke_permissions: unsafe extern "C" fn(*mut KmsDevice, u64, u32, u32) -> i32,
     release_issuer_permissions: unsafe extern "C" fn(u64),
+    query_bound_gpu: fn(u32, &mut GpuCaps) -> i32,
 }
 
-const _: () = assert!(core::mem::size_of::<Ops>() == 29 * core::mem::size_of::<usize>());
+const _: () = assert!(core::mem::size_of::<Ops>() == 30 * core::mem::size_of::<usize>());
 
 #[no_mangle]
 unsafe extern "C" fn nv_rs_kms_get_ops_v2(
     output: *mut Ops, version: u32, ops_size: usize, commit_size: usize,
 ) -> i32 {
-    if output.is_null() || version != 7 || ops_size != core::mem::size_of::<Ops>()
+    if output.is_null() || version != 8 || ops_size != core::mem::size_of::<Ops>()
         || commit_size != core::mem::size_of::<Commit>()
     {
         return EINVAL;
@@ -1139,6 +1167,7 @@ unsafe extern "C" fn nv_rs_kms_get_ops_v2(
             grant_permissions,
             revoke_permissions,
             release_issuer_permissions: kms_release_drm_permissions,
+            query_bound_gpu,
         });
     }
     0

@@ -572,10 +572,19 @@ pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_state(raw: *mut Owner) -> *mut c
 
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_pci_get(raw: *mut Owner) -> *mut c_void {
+    // SAFETY: the adapter caller retains the owner.
+    unsafe { owner_pci_get(raw) }
+}
+
+/// # Safety
+/// The caller pins the owner and must release a non-null result with lease_put.
+pub(crate) unsafe fn owner_pci_get(raw: *mut Owner) -> *mut c_void {
+    // SAFETY: the caller supplies a retained owner or null.
     let Some(owner) = (unsafe { raw.as_ref() }) else {
         return ptr::null_mut();
     };
-    if unsafe { nv_rs_pci_get(owner.pci) } {
+    // SAFETY: the pinned owner retains its original PCI reference.
+    if unsafe { lease_get(owner.pci) } {
         owner.pci
     } else {
         ptr::null_mut()
@@ -1089,7 +1098,9 @@ use crate::thread_state_native::nv_rs_thread_lock;
 #[cfg(nv_rs_unified)]
 use crate::scheduling_native::nv_rs_os_context;
 #[cfg(nv_rs_unified)]
-use crate::pci_adapter_native::nv_rs_pci_get;
+use crate::pci_adapter_native::lease_get;
+#[cfg(not(nv_rs_unified))]
+use self::nv_rs_pci_get as lease_get;
 #[cfg(nv_rs_unified)]
 use crate::pci_adapter_native::nv_rs_pci_mark_removed;
 #[cfg(nv_rs_unified)]

@@ -595,7 +595,9 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_get(raw: *mut c_void) -> bool {
     unsafe { lease_get(raw) }
 }
 
-unsafe fn lease_get(raw: *mut c_void) -> bool {
+/// # Safety
+/// A non-null lease must remain valid throughout the refcount acquisition.
+pub(crate) unsafe fn lease_get(raw: *mut c_void) -> bool {
     let Ok(pci) = (unsafe { lease(raw) }) else {
         return false;
     };
@@ -621,7 +623,9 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_put(raw: *mut c_void) {
     unsafe { lease_put(raw) }
 }
 
-unsafe fn lease_put(raw: *mut c_void) {
+/// # Safety
+/// The caller transfers one retained PCI reference, or passes null.
+pub(crate) unsafe fn lease_put(raw: *mut c_void) {
     let Ok(pci) = (unsafe { lease(raw) }) else {
         return;
     };
@@ -1117,45 +1121,57 @@ static DMA_RELEASE_WARNED: AtomicBool = AtomicBool::new(false);
 
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn nv_rs_pci_widen_dma(raw: *mut c_void, bits: u32) -> i32 {
-    errno((|| {
-        let pci = unsafe { lease(raw) }?;
-        dma_width(bits)?;
-        let mut locked = pci.lock();
-        locked.alive()?;
-        let state = locked.state();
-        let mask_ptr = unsafe { (*pci.dev()).dma_mask };
-        let current = if mask_ptr.is_null() {
-            0
-        } else {
-            unsafe { ptr::read_volatile(mask_ptr) }
-        };
-        let current = if current == 0 { dma_mask(32) } else { current };
-        let mask = dma_mask(bits);
-        if current >= mask {
-            return Ok(());
+    // SAFETY: the adapter caller holds the lease.
+    errno(unsafe { widen_dma(raw, bits) })
+}
+
+/// Raise the streaming mask without changing existing coherent DMA leases.
+///
+/// # Safety
+/// The caller pins the lease until the DMA mask update completes.
+pub(crate) unsafe fn widen_dma(raw: *mut c_void, bits: u32) -> Result<(), i32> {
+    // SAFETY: the caller retains the PCI lease and its device.
+    let pci = unsafe { lease(raw) }?;
+    dma_width(bits)?;
+    let mut locked = pci.lock();
+    locked.alive()?;
+    let state = locked.state();
+    // SAFETY: the PCI lease pins the device and its DMA mask storage.
+    let mask_ptr = unsafe { (*pci.dev()).dma_mask };
+    let current = if mask_ptr.is_null() {
+        0
+    } else {
+        // SAFETY: this non-null mask belongs to the locked device.
+        unsafe { ptr::read_volatile(mask_ptr) }
+    };
+    let current = if current == 0 { dma_mask(32) } else { current };
+    let mask = dma_mask(bits);
+    if current >= mask {
+        return Ok(());
+    }
+    // Change streaming DMA only. Existing coherent leases keep their mask.
+    // SAFETY: the access mutex serializes mask negotiation for this device.
+    let rc = unsafe { bindings::dma_set_mask(pci.dev(), mask) };
+    // SAFETY: the device remains pinned and the arguments match the log formats.
+    unsafe {
+        if rc == 0 {
+            #[cfg(nv_rs_pci_host)]
+            bindings::_dev_info(pci.dev(), core::ptr::null());
+            #[cfg(not(nv_rs_pci_host))]
+            bindings::_dev_info(pci.dev(),
+                c"streaming DMA mask raised to %u bits (DMA leases and the coherent mask stay at %u)\n".as_ptr().cast(),
+                bits, state.dma_bits);
+        } else if !state.dma_widen_warned {
+            state.dma_widen_warned = true;
+            #[cfg(nv_rs_pci_host)]
+            bindings::_dev_warn(pci.dev(), core::ptr::null());
+            #[cfg(not(nv_rs_pci_host))]
+            bindings::_dev_warn(pci.dev(),
+                c"streaming DMA mask not raised to %u bits (error %d): client pages stay limited to the old mask (swiotlb bounce buffers, or a small IOVA space behind an IOMMU)\n".as_ptr().cast(),
+                bits, rc);
         }
-        // Change streaming DMA only. Existing coherent leases keep their mask.
-        let rc = unsafe { bindings::dma_set_mask(pci.dev(), mask) };
-        unsafe {
-            if rc == 0 {
-                #[cfg(nv_rs_pci_host)]
-                bindings::_dev_info(pci.dev(), core::ptr::null());
-                #[cfg(not(nv_rs_pci_host))]
-                bindings::_dev_info(pci.dev(),
-                    c"streaming DMA mask raised to %u bits (DMA leases and the coherent mask stay at %u)\n".as_ptr().cast(),
-                    bits, state.dma_bits);
-            } else if !state.dma_widen_warned {
-                state.dma_widen_warned = true;
-                #[cfg(nv_rs_pci_host)]
-                bindings::_dev_warn(pci.dev(), core::ptr::null());
-                #[cfg(not(nv_rs_pci_host))]
-                bindings::_dev_warn(pci.dev(),
-                    c"streaming DMA mask not raised to %u bits (error %d): client pages stay limited to the old mask (swiotlb bounce buffers, or a small IOVA space behind an IOMMU)\n".as_ptr().cast(),
-                    bits, rc);
-            }
-        }
-        status(rc)
-    })())
+    }
+    status(rc)
 }
 
 fn bus_master_locked(pci: &Lease, enable: bool) -> Status {

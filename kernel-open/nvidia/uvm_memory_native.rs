@@ -16,6 +16,7 @@ const PAGE_SIZE: usize = bindings::PAGE_SIZE as usize;
 const RING_ENTRY_BYTES: usize = 32;
 const TO_DEVICE: bindings::dma_data_direction = bindings::dma_data_direction::DMA_TO_DEVICE;
 
+#[cfg(not(nv_rs_unified))]
 unsafe extern "C" {
     fn nv_rs_rmapi_gpu_device_get(gpu_id: u32) -> *mut c_void;
     fn nv_rs_rmapi_gpu_dma_bits(gpu_id: u32) -> u32;
@@ -31,12 +32,19 @@ pub extern "C" fn nv_rs_uvm_dev_get(gpu_id: u32) -> *mut c_void {
 }
 
 pub(crate) fn get_device(gpu_id: u32) -> *mut c_void {
-    // SAFETY: The RM API lookup accepts any ID and returns an owned reference.
-    let dev = unsafe { nv_rs_rmapi_gpu_device_get(gpu_id) };
-    if !dev.is_null() {
-        unsafe { nv_rs_rmapi_gpu_negotiate_dma(gpu_id, nv_rs_rmapi_gpu_dma_bits(gpu_id)) };
+    #[cfg(nv_rs_unified)]
+    {
+        use crate::rmapi_ioctl_native::rmapi_device_state::{ensure_default_dma, nv_rs_rmapi_gpu_device_get};
+        let dev = nv_rs_rmapi_gpu_device_get(gpu_id);
+        if !dev.is_null() { ensure_default_dma(gpu_id); }
+        dev.cast()
     }
-    dev.cast()
+    #[cfg(not(nv_rs_unified))]
+    unsafe {
+        let dev = nv_rs_rmapi_gpu_device_get(gpu_id);
+        if !dev.is_null() { nv_rs_rmapi_gpu_negotiate_dma(gpu_id, nv_rs_rmapi_gpu_dma_bits(gpu_id)); }
+        dev
+    }
 }
 
 /// Release the device reference returned by nv_rs_uvm_dev_get.

@@ -4860,13 +4860,28 @@ mod tests {
         let args = prepare.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(args.contains("pci, MSIX | MSI | INTX, MAX_VECTORS as u32, false, false,"));
         let top = c_code(glue_fn(adapter, "fn handle_top(vector: &Vector)"));
-        assert!(top.contains("hot.with_top_lock(|| {"));
+        let check = "!hot.armed.load(Ordering::Acquire) || hot.removed()";
+        assert_glue_order(&top, [check, "dispatch_top(hot, vector.index)"], 1);
+        let dispatch = c_code(glue_fn(adapter, "fn dispatch_top("));
         assert_glue_order(
-            &top,
+            &dispatch,
             [
-                "hot.with_top_lock(",
-                "(bound.top)(bound.context, vector.index)",
+                "hot.with_top_lock(|| {",
+                check,
+                "hot.dispatch.get()",
+                "(bound.top)(bound.context, index)",
                 "})",
+            ],
+            3,
+        );
+        let lost = c_code(glue_fn(adapter, "fn quiesce_hardirq_lost("));
+        assert_glue_order(
+            &lost,
+            [
+                "owner.hot.with_top_lock(",
+                "owner.hot.armed.store(false, Ordering::Release)",
+                "disable_irq_nosync(",
+                "synchronize_hardirq(",
             ],
             1,
         );
@@ -9150,8 +9165,15 @@ mod tests {
             fn read(&mut self, reg: u32) -> u32 {
                 self.0[reg as usize]
             }
-            fn write(&mut self, reg: u32, val: u32) {
+            fn write_checked(
+                &mut self,
+                reg: u32,
+                val: u32,
+                before_write: impl FnOnce(),
+            ) -> core::result::Result<(), i32> {
+                before_write();
                 self.0[reg as usize] = val;
+                Ok(())
             }
         }
         struct SimMem {

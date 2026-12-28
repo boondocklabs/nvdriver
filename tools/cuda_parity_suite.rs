@@ -1,9 +1,12 @@
 //! CUDA Driver API and math library workloads shared by the stock and Rust driver runs.
+//! Set NV_RS_PARITY_PROGRESS=1 to log checked calls and child waits to stderr.
 #![allow(non_camel_case_types, non_snake_case)]
 #![allow(unsafe_op_in_unsafe_fn, unused_assignments)]
 
 use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr, CString};
 use std::os::unix::ffi::OsStrExt;
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::{mem, process, ptr};
 
 #[repr(C)]
@@ -16,6 +19,7 @@ const RTLD_NOW: c_int = 2;
 unsafe extern "C" {
     static stderr: *mut File;
     fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlclose(library: *mut c_void) -> c_int;
     fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
     fn dlerror() -> *mut c_char;
     fn fprintf(stream: *mut File, format: *const c_char, ...) -> c_int;
@@ -30,11 +34,8 @@ unsafe extern "C" {
     fn memcmp(left: *const c_void, right: *const c_void, size: usize) -> c_int;
     fn getenv(key: *const c_char) -> *mut c_char;
     fn strtol(input: *const c_char, end: *mut *mut c_char, radix: c_int) -> c_long;
-    fn pipe(fds: *mut c_int) -> c_int;
     fn fork() -> c_int;
     fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
-    fn read(fd: c_int, buffer: *mut c_void, bytes: usize) -> isize;
-    fn write(fd: c_int, buffer: *const c_void, bytes: usize) -> isize;
     fn close(fd: c_int) -> c_int;
     fn _exit(status: c_int) -> !;
 }
@@ -100,19 +101,42 @@ unsafe fn select_cuda_device(
     }
 }
 
+#[track_caller]
+fn parity_progress(phase: &str, operation: &CStr) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ENABLED
+        .get_or_init(|| std::env::var_os("NV_RS_PARITY_PROGRESS").as_deref() == Some("1".as_ref()))
+    {
+        eprintln!(
+            "parity pid={} line={} {phase} {}",
+            process::id(),
+            std::panic::Location::caller().line(),
+            operation.to_string_lossy()
+        );
+    }
+}
+
 macro_rules! check {
     ($call:expr, $name:expr) => {{
+        let name = CStr::from_ptr($name);
+        parity_progress("begin", name);
         let status = $call;
         if status != 0 {
-            let name = $name;
-            fprintf(stderr, c"FAIL %s: status=%d\n".as_ptr(), name, status);
+            parity_progress("failed", name);
+            fprintf(
+                stderr,
+                c"FAIL %s: status=%d\n".as_ptr(),
+                name.as_ptr(),
+                status,
+            );
             printf(
                 c"{\"passed\":false,\"failed_call\":\"%s\",\"status\":%d}\n".as_ptr(),
-                name,
+                name.as_ptr(),
                 status,
             );
             return 1;
         }
+        parity_progress("done", name);
     }};
 }
 
@@ -589,205 +613,198 @@ const PTX_GLOBAL_AND_TEX: &CStr = c".version 6.0
 }
 ";
 
-// Start a peer before cuInit. It waits for the parent to send the IPC memory
-// and event handles and writes its status back over a separate pipe.
-unsafe fn start_ipc_peer(bdf: *const c_char) -> (c_int, c_int, c_int) {
-    let mut p2c: [c_int; 2] = [-1, -1];
-    let mut c2p: [c_int; 2] = [-1, -1];
-    let mut ipc_pid: c_int = -1;
-    if pipe(p2c.as_mut_ptr()) == 0 && pipe(c2p.as_mut_ptr()) == 0 {
-        ipc_pid = fork();
-        if ipc_pid == 0 {
-            close(p2c[1]);
-            close(c2p[0]);
-            let mut hbytes: [u8; 128] = [0; 128];
-            let mut status: u8 = 1;
-            if read(
-                p2c[0],
-                ptr::addr_of_mut!(hbytes) as *mut u8 as *mut c_void,
-                128,
-            ) == 128
-            {
-                let mut ih: CUipcMemHandle_local = mem::zeroed();
-                let mut eh: CUipcEventHandle_local = mem::zeroed();
-                memcpy(
-                    ptr::addr_of_mut!(ih.reserved) as *mut u8 as *mut c_void,
-                    ptr::addr_of_mut!(hbytes) as *mut u8 as *const c_void,
-                    64,
-                );
-                memcpy(
-                    ptr::addr_of_mut!(eh.reserved) as *mut u8 as *mut c_void,
-                    ((ptr::addr_of_mut!(hbytes) as *mut u8).offset((64) as isize)) as *const c_void,
-                    64,
-                );
-                let clib: *mut c_void = dlopen(c"libcuda.so.1".as_ptr(), RTLD_NOW);
-                if !clib.is_null() {
-                    let c_init: Option<unsafe extern "C" fn(c_uint) -> CUresult> =
-                        load_optional_symbol(clib, c"cuInit".as_ptr());
-                    let c_cc: Option<
-                        unsafe extern "C" fn(*mut CUcontext, c_uint, CUdevice) -> CUresult,
-                    > = load_optional_symbol(clib, c"cuCtxCreate_v2".as_ptr());
-                    let c_cd: Option<unsafe extern "C" fn(CUcontext) -> CUresult> =
-                        load_optional_symbol(clib, c"cuCtxDestroy_v2".as_ptr());
-                    let c_open: Option<
-                        unsafe extern "C" fn(
-                            *mut CUdeviceptr,
-                            CUipcMemHandle_local,
-                            c_uint,
-                        ) -> CUresult,
-                    > = load_optional_symbol(clib, c"cuIpcOpenMemHandle_v2".as_ptr());
-                    let c_close: Option<unsafe extern "C" fn(CUdeviceptr) -> CUresult> =
-                        load_optional_symbol(clib, c"cuIpcCloseMemHandle".as_ptr());
-                    let c_eopen: Option<
-                        unsafe extern "C" fn(*mut CUevent, CUipcEventHandle_local) -> CUresult,
-                    > = load_optional_symbol(clib, c"cuIpcOpenEventHandle".as_ptr());
-                    let c_esync: Option<unsafe extern "C" fn(CUevent) -> CUresult> =
-                        load_optional_symbol(clib, c"cuEventSynchronize".as_ptr());
-                    let c_edest: Option<unsafe extern "C" fn(CUevent) -> CUresult> =
-                        load_optional_symbol(clib, c"cuEventDestroy_v2".as_ptr());
-                    let c_dh: Option<
-                        unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize) -> CUresult,
-                    > = load_optional_symbol(clib, c"cuMemcpyDtoH_v2".as_ptr());
-                    let c_ms: Option<unsafe extern "C" fn(CUdeviceptr, c_uint, usize) -> CUresult> =
-                        load_optional_symbol(clib, c"cuMemsetD32_v2".as_ptr());
-                    let c_sync: Option<unsafe extern "C" fn() -> CUresult> =
-                        load_optional_symbol(clib, c"cuCtxSynchronize".as_ptr());
-                    let mut d: CUdevice = 0;
-                    let mut c: CUcontext = ptr::null_mut();
-                    let mut p: CUdeviceptr = 0;
-                    let mut ie: CUevent = ptr::null_mut();
-                    let mut v: u32 = 0;
-                    let r_init: CUresult = if c_init.is_some() {
-                        c_init.expect("resolved CUDA entry point")(0)
-                    } else {
-                        -1
-                    };
-                    let r_dev: CUresult = if r_init == 0 {
-                        select_cuda_device(clib, ptr::addr_of_mut!(d), bdf)
-                    } else {
-                        -1
-                    };
-                    let r_cc: CUresult = if (r_dev == 0) && (c_cc.is_some()) {
-                        c_cc.expect("resolved CUDA entry point")(ptr::addr_of_mut!(c), 0, d)
-                    } else {
-                        -1
-                    };
-                    let mut r_ev: CUresult = if (r_cc == 0) && (c_eopen.is_some()) {
-                        c_eopen.expect("resolved CUDA entry point")(ptr::addr_of_mut!(ie), eh)
-                    } else {
-                        -1
-                    };
-                    if (r_ev == 0) && (c_esync.is_some()) {
-                        r_ev = c_esync.expect("resolved CUDA entry point")(ie);
-                    }
-                    let r_open: CUresult = if (r_cc == 0) && (c_open.is_some()) {
-                        c_open.expect("resolved CUDA entry point")(ptr::addr_of_mut!(p), ih, 1)
-                    } else {
-                        -1
-                    };
-                    if r_open == 0 {
-                        let r_dh: CUresult = c_dh.expect("resolved CUDA entry point")(
-                            ptr::addr_of_mut!(v) as *mut c_void,
-                            p,
-                            4,
-                        );
-                        let r_ms: CUresult = if (r_dh == 0) && (v == 1111621632) {
-                            c_ms.expect("resolved CUDA entry point")(p, 3203364727, 1024)
-                        } else {
-                            -1
-                        };
-                        let r_sy: CUresult = if r_ms == 0 {
-                            c_sync.expect("resolved CUDA entry point")()
-                        } else {
-                            -1
-                        };
-                        if r_sy == 0 {
-                            status = (if r_ev == 0 { 0 } else { 2 }) as u8;
-                        }
-                        c_close.expect("resolved CUDA entry point")(p);
-                        if (!ie.is_null()) && (c_edest.is_some()) {
-                            c_edest.expect("resolved CUDA entry point")(ie);
-                        }
-                        c_cd.expect("resolved CUDA entry point")(c);
-                    }
-                }
-            }
-            let _ = write(c2p[1], ptr::from_ref(&status).cast(), 1);
-            _exit(status as c_int);
-        }
-        close(p2c[0]);
-        close(c2p[1]);
+unsafe fn run_ipc_child_cuda(bdf: *const c_char, handles: &[u8; 128]) -> u8 {
+    let clib = dlopen(c"libcuda.so.1".as_ptr(), RTLD_NOW);
+    if clib.is_null() {
+        return 1;
     }
-    (ipc_pid, p2c[1], c2p[0])
+    let c_init: Option<unsafe extern "C" fn(c_uint) -> CUresult> =
+        load_optional_symbol(clib, c"cuInit".as_ptr());
+    let c_cc: Option<unsafe extern "C" fn(*mut CUcontext, c_uint, CUdevice) -> CUresult> =
+        load_optional_symbol(clib, c"cuCtxCreate_v2".as_ptr());
+    let c_cd: Option<unsafe extern "C" fn(CUcontext) -> CUresult> =
+        load_optional_symbol(clib, c"cuCtxDestroy_v2".as_ptr());
+    let c_open: Option<
+        unsafe extern "C" fn(*mut CUdeviceptr, CUipcMemHandle_local, c_uint) -> CUresult,
+    > = load_optional_symbol(clib, c"cuIpcOpenMemHandle_v2".as_ptr());
+    let c_close: Option<unsafe extern "C" fn(CUdeviceptr) -> CUresult> =
+        load_optional_symbol(clib, c"cuIpcCloseMemHandle".as_ptr());
+    let c_eopen: Option<unsafe extern "C" fn(*mut CUevent, CUipcEventHandle_local) -> CUresult> =
+        load_optional_symbol(clib, c"cuIpcOpenEventHandle".as_ptr());
+    let c_esync: Option<unsafe extern "C" fn(CUevent) -> CUresult> =
+        load_optional_symbol(clib, c"cuEventSynchronize".as_ptr());
+    let c_edest: Option<unsafe extern "C" fn(CUevent) -> CUresult> =
+        load_optional_symbol(clib, c"cuEventDestroy_v2".as_ptr());
+    let c_dh: Option<unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize) -> CUresult> =
+        load_optional_symbol(clib, c"cuMemcpyDtoH_v2".as_ptr());
+    let c_ms: Option<unsafe extern "C" fn(CUdeviceptr, c_uint, usize) -> CUresult> =
+        load_optional_symbol(clib, c"cuMemsetD32_v2".as_ptr());
+    let c_sync: Option<unsafe extern "C" fn() -> CUresult> =
+        load_optional_symbol(clib, c"cuCtxSynchronize".as_ptr());
+
+    let memory = CUipcMemHandle_local {
+        reserved: handles[..64].try_into().unwrap(),
+    };
+    let event = CUipcEventHandle_local {
+        reserved: handles[64..].try_into().unwrap(),
+    };
+    let mut device = 0;
+    let mut context = ptr::null_mut();
+    let mut mem = 0;
+    let mut imported_event = ptr::null_mut();
+    let mut value = 0u32;
+    let ready = c_init.is_some_and(|init| init(0) == 0)
+        && select_cuda_device(clib, &mut device, bdf) == 0
+        && c_cc.is_some_and(|create| create(&mut context, 0, device) == 0);
+    let event_ok = ready
+        && c_eopen.is_some_and(|open| open(&mut imported_event, event) == 0)
+        && c_esync.is_some_and(|sync| {
+            parity_progress("begin", c"cuEventSynchronize");
+            let rc = sync(imported_event);
+            parity_progress("returned", c"cuEventSynchronize");
+            rc == 0
+        });
+    let opened = ready && c_open.is_some_and(|open| open(&mut mem, memory, 1) == 0);
+    let memory_ok = opened
+        && c_dh.is_some_and(|copy| copy(ptr::from_mut(&mut value).cast(), mem, 4) == 0)
+        && value == 0x4242_0000
+        && c_ms.is_some_and(|set| set(mem, 0xbeef_7777, 1024) == 0)
+        && c_sync.is_some_and(|sync| sync() == 0);
+
+    // Even if one release fails, still tear down the remaining resources.
+    let closed = !opened || c_close.is_some_and(|close| close(mem) == 0);
+    let destroyed_event =
+        imported_event.is_null() || c_edest.is_some_and(|destroy| destroy(imported_event) == 0);
+    let destroyed_context = context.is_null() || c_cd.is_some_and(|destroy| destroy(context) == 0);
+    dlclose(clib);
+    if !memory_ok || !closed || !destroyed_event || !destroyed_context {
+        1
+    } else if event_ok {
+        0
+    } else {
+        2
+    }
 }
 
-// The other child completes its own independent CUDA lifecycle before the
-// parent loads CUDA.
-unsafe fn independent_cuda_process(bdf: *const c_char) -> bool {
-    let pid: c_int = fork();
+unsafe fn run_independent_cuda_child(bdf: *const c_char) -> c_int {
+    let clib = dlopen(c"libcuda.so.1".as_ptr(), RTLD_NOW);
+    if clib.is_null() {
+        return 10;
+    }
+    let c_init: Option<unsafe extern "C" fn(c_uint) -> CUresult> =
+        load_optional_symbol(clib, c"cuInit".as_ptr());
+    let c_cc: Option<unsafe extern "C" fn(*mut CUcontext, c_uint, CUdevice) -> CUresult> =
+        load_optional_symbol(clib, c"cuCtxCreate_v2".as_ptr());
+    let c_cd: Option<unsafe extern "C" fn(CUcontext) -> CUresult> =
+        load_optional_symbol(clib, c"cuCtxDestroy_v2".as_ptr());
+    let c_ma: Option<unsafe extern "C" fn(*mut CUdeviceptr, usize) -> CUresult> =
+        load_optional_symbol(clib, c"cuMemAlloc_v2".as_ptr());
+    let c_mf: Option<unsafe extern "C" fn(CUdeviceptr) -> CUresult> =
+        load_optional_symbol(clib, c"cuMemFree_v2".as_ptr());
+    let c_ms: Option<unsafe extern "C" fn(CUdeviceptr, c_uint, usize) -> CUresult> =
+        load_optional_symbol(clib, c"cuMemsetD32_v2".as_ptr());
+    let c_dh: Option<unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize) -> CUresult> =
+        load_optional_symbol(clib, c"cuMemcpyDtoH_v2".as_ptr());
+
+    let mut device = 0;
+    let mut context = ptr::null_mut();
+    let mut mem = 0;
+    let mut value = 0u32;
+    const EXPECTED: u32 = 0x1357_9bdf;
+    let rc = if !c_init.is_some_and(|init| init(0) == 0) {
+        11
+    } else if select_cuda_device(clib, &mut device, bdf) != 0 {
+        12
+    } else if !c_cc.is_some_and(|create| create(&mut context, 0, device) == 0) {
+        13
+    } else if !c_ma.is_some_and(|alloc| alloc(&mut mem, 4096) == 0) {
+        14
+    } else if !c_ms.is_some_and(|set| set(mem, EXPECTED, 1024) == 0) {
+        15
+    } else if !c_dh.is_some_and(|copy| copy(ptr::from_mut(&mut value).cast(), mem, 4) == 0) {
+        16
+    } else {
+        0
+    };
+    let freed = mem == 0 || c_mf.is_some_and(|free| free(mem) == 0);
+    let destroyed = context.is_null() || c_cd.is_some_and(|destroy| destroy(context) == 0);
+    dlclose(clib);
+    if rc != 0 {
+        rc
+    } else if !freed {
+        18
+    } else if !destroyed {
+        19
+    } else if value != EXPECTED {
+        17
+    } else {
+        0
+    }
+}
+
+struct IpcPeer {
+    pid: c_int,
+    send: io::PipeWriter,
+    receive: io::PipeReader,
+}
+
+// Start a peer before cuInit. The owned pipe ends close on every failure path.
+// read_exact and write_all handle short transfers and retry EINTR.
+unsafe fn start_ipc_peer(bdf: *const c_char) -> Option<IpcPeer> {
+    let (mut request, send) = io::pipe().ok()?;
+    let (receive, mut reply) = io::pipe().ok()?;
+    let pid = fork();
     if pid == 0 {
-        let clib: *mut c_void = dlopen(c"libcuda.so.1".as_ptr(), RTLD_NOW);
-        if clib.is_null() {
-            _exit(10);
+        drop((send, receive));
+        let mut handles = [0; 128];
+        parity_progress("wait", c"IPC handles");
+        let status = if request.read_exact(&mut handles).is_ok() {
+            parity_progress("begin", c"IPC child CUDA");
+            let status = run_ipc_child_cuda(bdf, &handles);
+            parity_progress("returned", c"IPC child CUDA");
+            status
+        } else {
+            1
+        };
+        parity_progress("send", c"IPC status");
+        let _ = reply.write_all(&[status]);
+        drop((request, reply));
+        _exit(status.into());
+    }
+    (pid > 0).then_some(IpcPeer { pid, send, receive })
+}
+
+unsafe fn wait_child(pid: c_int) -> Option<u8> {
+    let mut status = 0;
+    loop {
+        let result = waitpid(pid, &mut status, 0);
+        if result == pid {
+            // On Linux only a normal exit has a zero signal in the low seven bits.
+            return (status & 0x7f == 0).then_some((status >> 8) as u8);
         }
-        let c_init: Option<unsafe extern "C" fn(c_uint) -> CUresult> =
-            load_optional_symbol(clib, c"cuInit".as_ptr());
-        let c_cc: Option<unsafe extern "C" fn(*mut CUcontext, c_uint, CUdevice) -> CUresult> =
-            load_optional_symbol(clib, c"cuCtxCreate_v2".as_ptr());
-        let c_cd: Option<unsafe extern "C" fn(CUcontext) -> CUresult> =
-            load_optional_symbol(clib, c"cuCtxDestroy_v2".as_ptr());
-        let c_ma: Option<unsafe extern "C" fn(*mut CUdeviceptr, usize) -> CUresult> =
-            load_optional_symbol(clib, c"cuMemAlloc_v2".as_ptr());
-        let c_mf: Option<unsafe extern "C" fn(CUdeviceptr) -> CUresult> =
-            load_optional_symbol(clib, c"cuMemFree_v2".as_ptr());
-        let c_ms: Option<unsafe extern "C" fn(CUdeviceptr, c_uint, usize) -> CUresult> =
-            load_optional_symbol(clib, c"cuMemsetD32_v2".as_ptr());
-        let c_dh: Option<unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize) -> CUresult> =
-            load_optional_symbol(clib, c"cuMemcpyDtoH_v2".as_ptr());
-        let mut d: CUdevice = 0;
-        let mut c: CUcontext = ptr::null_mut();
-        let mut p: CUdeviceptr = 0;
-        let mut v: u32 = 0;
-        if (!(c_init.is_some())) || (c_init.expect("resolved CUDA entry point")(0) != 0) {
-            _exit(11);
+        if result >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return None;
         }
-        if select_cuda_device(clib, ptr::addr_of_mut!(d), bdf) != 0 {
-            _exit(12);
+    }
+}
+
+unsafe fn independent_cuda_process(bdf: *const c_char, peer: Option<&IpcPeer>) -> bool {
+    let pid = fork();
+    if pid == 0 {
+        if let Some(peer) = peer {
+            close(peer.send.as_raw_fd());
+            close(peer.receive.as_raw_fd());
         }
-        if (!(c_cc.is_some()))
-            || (c_cc.expect("resolved CUDA entry point")(ptr::addr_of_mut!(c), 0, d) != 0)
-        {
-            _exit(13);
-        }
-        if (!(c_ma.is_some()))
-            || (c_ma.expect("resolved CUDA entry point")(ptr::addr_of_mut!(p), 4096) != 0)
-        {
-            _exit(14);
-        }
-        if (!(c_ms.is_some()))
-            || (c_ms.expect("resolved CUDA entry point")(p, 324508639, 1024) != 0)
-        {
-            _exit(15);
-        }
-        if (!(c_dh.is_some()))
-            || (c_dh.expect("resolved CUDA entry point")(ptr::addr_of_mut!(v) as *mut c_void, p, 4)
-                != 0)
-        {
-            _exit(16);
-        }
-        c_mf.expect("resolved CUDA entry point")(p);
-        c_cd.expect("resolved CUDA entry point")(c);
-        _exit(if v == 324508639 { 0 } else { 17 });
+        _exit(run_independent_cuda_child(bdf));
     }
     if pid < 0 {
         return false;
     }
-    let mut status = 0;
-    // Linux waitpid encodes normal exit with zero in the low seven bits
-    // and the child exit code in the high byte.
-    waitpid(pid, &mut status, 0) == pid && status & 0xff7f == 0
+    parity_progress("wait", c"independent CUDA child");
+    let status = wait_child(pid);
+    parity_progress("returned", c"independent CUDA child");
+    status == Some(0)
 }
-
 
 mod cuda_ptx_target;
 use cuda_ptx_target::ptx_for_device;
@@ -795,8 +812,8 @@ use cuda_ptx_target::ptx_for_device;
 unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
     let cubin_path = cubin_path.as_ptr();
     let bdf = bdf.as_ptr();
-    let (ipc_pid, send_to_peer, receive_from_peer) = start_ipc_peer(bdf);
-    let mp_ok = independent_cuda_process(bdf) as c_int;
+    let ipc = start_ipc_peer(bdf);
+    let mp_ok = independent_cuda_process(bdf, ipc.as_ref()) as c_int;
     let lib: *mut c_void = dlopen(c"libcuda.so.1".as_ptr(), RTLD_NOW);
     if lib.is_null() {
         fprintf(
@@ -3686,24 +3703,24 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
                     i += 1;
                 }
             }
-            let mut cp: CUDA_MEMCPY2D_LOCAL = mem::zeroed();
+            let mut cp2d: CUDA_MEMCPY2D_LOCAL = mem::zeroed();
             memset(
-                ptr::addr_of_mut!(cp) as *mut c_void,
+                ptr::addr_of_mut!(cp2d) as *mut c_void,
                 0,
                 mem::size_of::<CUDA_MEMCPY2D_LOCAL>(),
             );
-            cp.srcMemoryType = 1;
+            cp2d.srcMemoryType = 1;
             // HOST
-            cp.srcHost = ptr::addr_of_mut!(h_tex_in) as *mut f32 as *const c_void;
-            cp.srcPitch = 16 * mem::size_of::<f32>();
-            cp.dstMemoryType = 3;
+            cp2d.srcHost = ptr::addr_of_mut!(h_tex_in) as *mut f32 as *const c_void;
+            cp2d.srcPitch = 16 * mem::size_of::<f32>();
+            cp2d.dstMemoryType = 3;
             // ARRAY
-            cp.dstArray = arr;
-            cp.WidthInBytes = 16 * mem::size_of::<f32>();
-            cp.Height = 16;
+            cp2d.dstArray = arr;
+            cp2d.WidthInBytes = 16 * mem::size_of::<f32>();
+            cp2d.Height = 16;
             check!(
-                cuMemcpy2D(ptr::addr_of_mut!(cp) as *const CUDA_MEMCPY2D_LOCAL),
-                c"cuMemcpy2D(&cp)".as_ptr()
+                cuMemcpy2D(ptr::addr_of_mut!(cp2d) as *const CUDA_MEMCPY2D_LOCAL),
+                c"cuMemcpy2D(&cp2d)".as_ptr()
             );
             let mut rdesc: CUDA_RESOURCE_DESC_LOCAL = mem::zeroed();
             memset(
@@ -4084,7 +4101,7 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
     let mut mp_ipc_ok: c_int = 0;
     let mut ipc_event_ok: c_int = 0;
     let mut ipc_unsupported: c_int = 0;
-    if ipc_pid > 0 {
+    if let Some(mut peer) = ipc {
         let mut d_ipc: CUdeviceptr = 0;
         check!(
             cuMemAlloc(ptr::addr_of_mut!(d_ipc), 4096),
@@ -4119,33 +4136,12 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
             (ptr::addr_of_mut!(hbytes) as *mut u8).offset((64) as isize),
             ipc_ev,
         );
-        if (ir == 0) && (er == 0) {
-            if write(
-                send_to_peer,
-                ptr::addr_of_mut!(hbytes) as *mut u8 as *const c_void,
-                128,
-            ) == 128
-            {
-                let mut child_st: u8 = 1;
-                if (read(
-                    receive_from_peer,
-                    ptr::addr_of_mut!(child_st) as *mut c_void,
-                    1,
-                ) == 1)
-                    && ((child_st as c_int == 0) || (child_st as c_int == 2))
-                {
-                    let mut v: u32 = 0;
-                    check!(
-                        cuMemcpyDtoH(
-                            ptr::addr_of_mut!(v) as *mut c_void,
-                            d_ipc,
-                            mem::size_of::<u32>()
-                        ),
-                        c"cuMemcpyDtoH(&v, d_ipc, sizeof(v))".as_ptr()
-                    );
-                    mp_ipc_ok = (v == 3203364727) as c_int;
-                    ipc_event_ok = (child_st as c_int == 0) as c_int;
-                }
+        let mut child_status = [1];
+        let mut got_status = false;
+        if ir == 0 && er == 0 {
+            if peer.send.write_all(&hbytes).is_ok() {
+                parity_progress("wait", c"IPC status");
+                got_status = peer.receive.read_exact(&mut child_status).is_ok();
             }
         } else if ((is_integrated != 0) && ((ir == 0) || (ir == 801))) && ((er == 0) || (er == 801))
         {
@@ -4164,10 +4160,20 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
                 (er) as CUresult,
             );
         }
-        close(send_to_peer);
-        close(receive_from_peer);
-        let mut st: c_int = 0;
-        waitpid(ipc_pid, ptr::addr_of_mut!(st), 0);
+        let pid = peer.pid;
+        drop(peer);
+        parity_progress("wait", c"IPC child exit");
+        let exit_status = wait_child(pid);
+        parity_progress("returned", c"IPC child exit");
+        if got_status && exit_status == Some(child_status[0]) && matches!(child_status[0], 0 | 2) {
+            let mut value = 0u32;
+            check!(
+                cuMemcpyDtoH(ptr::from_mut(&mut value).cast(), d_ipc, mem::size_of::<u32>()),
+                c"cuMemcpyDtoH(&v, d_ipc, sizeof(v))".as_ptr()
+            );
+            mp_ipc_ok = (value == 0xbeef_7777) as c_int;
+            ipc_event_ok = (child_status[0] == 0) as c_int;
+        }
         check!(cuEventDestroy(ipc_ev), c"cuEventDestroy(ipc_ev)".as_ptr());
         check!(cuMemFree(d_ipc), c"cuMemFree(d_ipc)".as_ptr());
     }
@@ -4428,11 +4434,13 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
                 ptr::null()
             );
         if nr != 0 { fprintf(stderr, c"FAIL nvrtcCreateProgram: status=%d\n".as_ptr(), nr); break 'nvrtc_setup; }
+        parity_progress("begin", c"nvrtcCompileProgram");
         nr = nvrtcCompileProgram(
                 prog,
                 1,
                 ptr::addr_of_mut!(opts) as *mut *const c_char as *const *const c_char
             );
+        parity_progress("returned", c"nvrtcCompileProgram");
         if nr != 0 { fprintf(stderr, c"FAIL nvrtcCompileProgram: status=%d\n".as_ptr(), nr); break 'nvrtc_setup; }
         let mut ptx_sz: usize = 0;
         nr = nvrtcGetPTXSize(prog, ptr::addr_of_mut!(ptx_sz));

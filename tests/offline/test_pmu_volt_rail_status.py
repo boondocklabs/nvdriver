@@ -41,6 +41,7 @@ FUNCTIONS = [
     "pmu_acquire_fixed_surface",
     "pmu_acquire_voltage_authority",
     "read_vid0_pwm_pair",
+    "read_vid0_pwm_with_retry",
     "pmu_read_vid_pwm",
     "pmu_exec_boardobjgrp_rpc",
     "pmu_require_clean_reply",
@@ -95,6 +96,7 @@ FUNCTIONS = [
     "runtime_pmu_clk_load_groups",
     "pmu_read_vf_status",
     "runtime_pmu_perf_load",
+    "runtime_clock_notice",
     "runtime_pmu_volt_init_and_scale",
     "runtime_pmu_volt_restore_to",
     "transport_has_failed",
@@ -108,6 +110,8 @@ FUNCTIONS = [
     "runtime_vbios_volt_bounds",
     "compute_startup_gpc_and_volt",
     "wake_pwm_fallback_cap",
+    "active_pwm_allows_retune",
+    "runtime_boost_with_pwm_cap",
     "retry_pending_idle_volt_drop",
     "runtime_apply_p8_clock",
     "runtime_apply_idle_boost",
@@ -166,9 +170,8 @@ def extract_production(bringup_path: Path) -> str:
         body = body.replace("crate::clock::", "clock::")
         body = body.replace("fan_cooler_words(io.registers)", "fan_cooler_words(&mut io.registers)")
         body = body.replace("runtime_hbm_temperature(io.registers)", "runtime_hbm_temperature(&mut io.registers)")
-        if name in ("pmu_read_vid_pwm", "runtime_pmu_volt_sample_verified_status"):
-            # The host fixture owns its registers. The kernel PmuIo borrows them.
-            body = body.replace("read_vid0_pwm_pair(io.registers)", "read_vid0_pwm_pair(&mut io.registers)")
+        # The host fixture owns its registers. The kernel PmuIo borrows them.
+        body = re.sub(r"(read_vid0_pwm_(?:pair|with_retry)\()io\.registers\)", r"\1&mut io.registers)", body)
         body = body.replace(
             "field!(io, transport).has_failed()",
             "io.state.transport.borrow().has_failed()",
@@ -261,8 +264,11 @@ def extract_production(bringup_path: Path) -> str:
     start = source.index("impl RuntimeP0State {")
     chunks.append(source[start:source.index("\n}", start) + 2])
     chunks.append(extract_tick(source))
+    start = source.index("fn runtime_init_tick_aux(")
+    startup = source[start:source.index("    let init_power_mw", start)]
+    assert startup.index("runtime_hbm_startup(") < startup.index("runtime_clock_notice(io,")
     no_fan = "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nenum NoFanSession {"
-    for marker in ("#[derive(Clone, Copy, Default)]\nstruct Unloaded {", "struct FanSession {", no_fan):
+    for marker in ("#[derive(Clone, Copy, Default)]\nstruct Unloaded {", "struct FanSession {", "#[derive(Clone, Copy)]\nstruct ClockNotice {", no_fan):
         start = source.index(marker)
         chunks.append(source[start:source.index("\n}", start) + 2])
     start = source.index("    if field!(io, fan).is_none() {")
@@ -313,6 +319,12 @@ class VoltRailStatusCallerTests(unittest.TestCase):
             source,
         )
         self.assertEqual(source.count("volt_raised = true;"), 1)
+        # A live 0 asks for the boot clock once the driver has raised the clock, so the power cap keeps a target.
+        self.assertIn(
+            "let raw_new_req_gpc = gpc_lock.live_request( effective_v100_p0_gpc_ndiv(regs.pci_token(), vbios_vf), "
+            "p0_state.restore.is_some(), );",
+            source,
+        )
         # The start-up stores the limits, and the tick gives the governor what they make of the limit.
         self.assertIn("*field!(io, input_limits) = input_limits;", source)
         # The log says which limited input nobody watches.
@@ -327,7 +339,8 @@ class VoltRailStatusCallerTests(unittest.TestCase):
             "inputs_unwatched = board_inputs_unwatched(&mut pio, ina3221_loc.is_some()); "
             "let floor_holds = inputs_unwatched && effective_pl_mw != 0; "
             "// What is asked for now: while the card is idle, `last_req_gpc` is older. "
-            "let req_gpc = if floor_holds { effective_v100_p0_gpc_ndiv(pio.registers.pci_token(), vbios_vf) } "
+            "let req_gpc = if floor_holds { gpc_lock.live_request( "
+            "effective_v100_p0_gpc_ndiv(pio.registers.pci_token(), vbios_vf), p0_state.restore.is_some(), ) } "
             "else { 0 }; "
             "pmu_log_power_floor(&mut pio, floor_holds, req_gpc); "
             "let Some(mw) = reading else { "

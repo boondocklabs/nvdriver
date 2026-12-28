@@ -1638,9 +1638,9 @@ fn run() -> i32 {
                 && block[0x2402] == 40
         );
         {
-            let mut gr_list = [0x0cu32, 0, 0x08, 0];
+            let mut gr_list = [0x0cu32, 0, 0x08, 0, 0, 0];
             let mut gri = GraphicsInfo {
-                count: 2,
+                count: 3,
                 ptr: gr_list.as_mut_ptr().expose_provenance() as u64,
                 ..GraphicsInfo::default()
             };
@@ -1648,6 +1648,7 @@ fn run() -> i32 {
                 control(fd, client, hsub, 0x20801201, payload(&mut gri), 32) == Ok(0)
                     && gr_list[1] == 0x700
                     && gr_list[3] == 80
+                    && gr_list[5] == 1 // MAXCLIPS on a non-Quadro board
             );
         }
         block[..3].fill(0xa5);

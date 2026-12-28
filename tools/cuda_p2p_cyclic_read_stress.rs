@@ -240,29 +240,61 @@ fn exercise(
     Ok(())
 }
 
-fn cleanup(runtime: &Runtime, peer: &Peer, gpus: &[Gpu]) {
-    let count = gpus.len();
+fn cleanup(runtime: &Runtime, peer: &Peer, gpus: &[Gpu]) -> Status {
+    let mut first = 0;
+    let mut record = |index: usize, call: &str, rc: Status| {
+        if let Err(error) = status(index, call, rc) {
+            if first == 0 {
+                first = error;
+            }
+        }
+        rc == 0
+    };
     for (index, gpu) in gpus.iter().enumerate().filter(|(_, gpu)| gpu.peer_enabled) {
         unsafe {
-            (runtime.context_current)(gpu.kernel.context);
-            (peer.disable)(gpus[(index + 1) % count].kernel.context);
+            if record(
+                index,
+                "cuCtxSetCurrent",
+                (runtime.context_current)(gpu.kernel.context),
+            ) {
+                let next = gpus[(index + 1) % gpus.len()].kernel.context;
+                record(index, "cuCtxDisablePeerAccess", (peer.disable)(next));
+            }
         }
     }
-    for gpu in gpus.iter().filter(|gpu| !gpu.kernel.context.is_null()) {
+    for (index, gpu) in gpus
+        .iter()
+        .enumerate()
+        .filter(|(_, gpu)| !gpu.kernel.context.is_null())
+    {
         unsafe {
-            (runtime.context_current)(gpu.kernel.context);
-            if gpu.source != 0 {
-                (runtime.free)(gpu.source);
+            // A failed context switch must not free memory belonging to another GPU.
+            if record(
+                index,
+                "cuCtxSetCurrent",
+                (runtime.context_current)(gpu.kernel.context),
+            ) {
+                for allocation in [gpu.source, gpu.dest] {
+                    if allocation != 0 {
+                        record(index, "cuMemFree_v2", (runtime.free)(allocation));
+                    }
+                }
+                if !gpu.kernel.module.is_null() {
+                    record(
+                        index,
+                        "cuModuleUnload",
+                        (runtime.module_unload)(gpu.kernel.module),
+                    );
+                }
             }
-            if gpu.dest != 0 {
-                (runtime.free)(gpu.dest);
-            }
-            if !gpu.kernel.module.is_null() {
-                (runtime.module_unload)(gpu.kernel.module);
-            }
-            (runtime.context_destroy)(gpu.kernel.context);
+            record(
+                index,
+                "cuCtxDestroy_v2",
+                (runtime.context_destroy)(gpu.kernel.context),
+            );
         }
     }
+    first
 }
 
 fn print_list(values: impl IntoIterator<Item = impl Display>) {
@@ -309,17 +341,17 @@ fn run(runtime: &Runtime, peer: &Peer) -> ExitCode {
     )
     .err()
     .unwrap_or(0);
-    cleanup(runtime, peer, &gpus);
+    let rc_teardown = cleanup(runtime, peer, &gpus);
 
     let mismatches: u32 = gpus.iter().map(|gpu| gpu.mismatches).sum();
     let timeouts: u32 = gpus.iter().map(|gpu| gpu.timeouts).sum();
-    let passed = code == 0 && mismatches == 0 && timeouts == 0;
+    let passed = code == 0 && rc_teardown == 0 && mismatches == 0 && timeouts == 0;
     print!(
         concat!(
-            r#"{{"passed":{},"rc":{},"device_count":{},"bytes_per_gpu":{},"rounds":{},"#,
+            r#"{{"passed":{},"rc":{},"rc_teardown":{},"device_count":{},"bytes_per_gpu":{},"rounds":{},"#,
             r#""total_mismatches":{},"total_ff_timeouts":{},"per_gpu_mismatches":["#
         ),
-        passed, code, count, BYTES, ROUNDS, mismatches, timeouts
+        passed, code, rc_teardown, count, BYTES, ROUNDS, mismatches, timeouts
     );
     print_list(gpus.iter().map(|gpu| gpu.mismatches));
     print!(r#"],"per_gpu_ff_timeouts":["#);
@@ -335,10 +367,16 @@ fn run(runtime: &Runtime, peer: &Peer) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let loaded = open_library(false)
-        .and_then(|library| Ok((Runtime::load(&library)?, Peer::load(&library)?)));
-    match loaded {
+    let library = match open_library(false) {
+        Ok(library) => library,
+        Err(error) => return report_loader_error(error),
+    };
+    let loaded = Runtime::load(&library).and_then(|runtime| Ok((runtime, Peer::load(&library)?)));
+    let result = match loaded {
         Ok((runtime, peer)) => run(&runtime, &peer),
         Err(error) => report_loader_error(error),
-    }
+    };
+    // All calls through function pointers from this library have completed.
+    unsafe { library.close() };
+    result
 }

@@ -4924,6 +4924,74 @@ fn main() {
         self.assertLess(train, commit.index("display.dp.load(commit.display)", lock))
         self.assertIn("}).ok_or(EIO)?", commit[train:train + 700])
 
+    def test_hotplug_poll_partial_display_masks(self):
+        import sys
+        sys.path.insert(0, str(ROOT / "tests/offline"))
+        from native_fixture import function, run_rust_case
+
+        folder = ROOT / "kernel-open/nvidia-modeset"
+        src = (folder / "nvkms_device_native.rs").read_text()
+        wire = folder / "nvkms_wire.rs"
+        run_rust_case(f'const EINVAL:i32 = -22; #[path="{wire}"] mod wire;\n' + r"""
+use std::{ptr, cell::RefCell, sync::atomic::{AtomicBool, Ordering}};
+const POLLERR:u32 = 8;
+#[allow(non_camel_case_types)]
+mod bindings {
+    pub const POLLIN:u32 = 1;
+    pub const POLLRDNORM:u32 = 64;
+    pub struct file { pub private_data: *mut super::File }
+    pub struct poll_table_struct {
+        pub _qproc: Option<unsafe fn(*mut file, &u8, *mut poll_table_struct)>,
+    }
+}
+struct State { events: wire::Events }
+struct File {
+    event_pending: AtomicBool,
+    event_wait: std::cell::Cell<&'static u8>,
+    state: RefCell<State>,
+}
+impl File {
+    fn with_state<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
+        f(&mut self.state.borrow_mut())
+    }
+}
+""" + "unsafe " + function(src, "poll") + r"""
+fn main() {
+    for abi in [wire::Abi::R580, wire::Abi::R615, wire::Abi::R620] {
+        let mut file = File {
+            event_pending: AtomicBool::new(false), event_wait: std::cell::Cell::new(&0),
+            state: RefCell::new(State { events: wire::Events::default() }),
+        };
+        let mut raw = bindings::file { private_data: &raw mut file };
+        // SAFETY: The file is live for the entire sequence of polls.
+        let mut ready = || unsafe { poll(&mut raw, ptr::null_mut()) };
+        let mut hotplug = wire::Hotplug::default();
+        file.with_state(|state| {
+            state.events.mask = 1;
+            for mask in [4, 0, 9] { hotplug.changed(&mut state.events, 7, mask); }
+        });
+        assert_eq!(ready(), 0);
+        file.with_state(|state| hotplug.publish(&mut state.events, 7));
+        let pop = || file.with_state(|state| state.events.pop(abi));
+        for id in [4, 0, 1, 8] {
+            assert_eq!(ready(), 65);
+            let mut reply = [1, 0, 0, 0, 7, 1, id, 0, 0, 0];
+            if abi == wire::Abi::R620 { reply[5] = id; reply[6] = 0; }
+            assert_eq!(pop(), reply);
+        }
+        file.with_state(|s| hotplug.changed(&mut s.events, 7, u32::MAX));
+        for bit in 0..32 {
+            assert_eq!(ready(), 65);
+            assert_eq!(pop()[if abi == wire::Abi::R620 { 5 } else { 6 }], 1 << bit);
+        }
+        assert_eq!(ready(), 0);
+        assert_eq!(pop(), [0; 10]);
+        file.event_pending.store(true, Ordering::SeqCst);
+        assert_eq!(ready(), 65);
+    }
+}
+""", "hotplug_poll_partial_display_masks")
+
     def test_abi_reply_rollback(self):
         from pathlib import Path
         root = Path(__file__).resolve().parents[2]
@@ -4932,7 +5000,7 @@ fn main() {
             path = Path(tmp) / "alloc.rs"
             path.write_text(f'const EINVAL:i32 = -22; #[path="{wire}"] mod wire;')
             binary = path.with_suffix("")
-            subprocess.run(["rustc", "--edition=2024", "--test", path, "-o", binary], check=True)
+            subprocess.run(["rustc", "--edition=2024", "--test", path, "-o", binary], check=True, timeout=60)
             run_probe(binary, "abi_reply_rollback", cwd=tmp,
                       args=("failed_allocations", "mixed_completion", "event_layout", "hotplug"))
 

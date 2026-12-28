@@ -26,15 +26,23 @@ pub struct ClockBounds {
 }
 
 impl ClockBounds {
+    pub(crate) const fn from_pstate_words(nominal: u16, range: u32) -> Self {
+        Self {
+            nominal_mhz: Self::pstate_mhz(nominal),
+            min_mhz: Self::pstate_mhz(range as u16),
+            max_mhz: Self::pstate_mhz((range >> 14) as u16),
+        }
+    }
+
+    pub(crate) const fn pstate_mhz(word: u16) -> u16 {
+        word & 0x3fff
+    }
+
     /// Return the decoded fields and whether the reserved bits are zero.
     pub(super) fn decode(slot: &[u8; 6]) -> (Self, bool) {
         let nominal = u16::from_le_bytes([slot[0], slot[1]]);
         let limits = u32::from_le_bytes([slot[2], slot[3], slot[4], slot[5]]);
-        let bounds = Self {
-            nominal_mhz: nominal & 0x3fff,
-            min_mhz: (limits & 0x3fff) as u16,
-            max_mhz: ((limits >> 14) & 0x3fff) as u16,
-        };
+        let bounds = Self::from_pstate_words(nominal, limits);
         (bounds, nominal >> 14 == 0 && limits >> 28 == 0)
     }
 

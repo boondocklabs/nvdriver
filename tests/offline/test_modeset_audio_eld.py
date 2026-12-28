@@ -22,7 +22,16 @@ class ModesetAudioEldTests(unittest.TestCase):
         self.assertEqual(indices, sorted(indices))
         self.assertEqual(commit.count("hdmi::send("), 1)
         fixture = Path(__file__).with_name("native_display") / "hdmi.rs"
-        run_rust_case(f'#[path = "{directory}/modeset_hdmi.rs"] mod hdmi;\n' + fixture.read_text(), "modeset_hdmi_packets_after_modeset_before_audio")
+        core = source.split("fn core_channel(", 1)[1].split("\n}", 1)[0]
+        last_update = core[core.rindex("stream.emit(&[(CORE_UPDATE"):core.index("Ok(sor)")]
+        packets = commit[commit.index(steps[2]):commit.index("// SOR_SET_CTRL assigned")]
+        audio = commit[commit.index("if state.active && display.h_client"):commit.index("let mut wait = None;")]
+        policy = source[source.index("fn needs_core_idle("):source.index("fn core_channel(")]
+        program = (f'#[path = "{directory}/modeset_hdmi.rs"] mod hdmi;\n'
+                   f'#[path = "{directory}/modeset_audio.rs"] mod audio;\n'
+                   + policy + fixture.read_text())
+        program = program.replace("// COMMIT_CORE", last_update + packets).replace("// UPDATE_AUDIO", audio)
+        run_rust_case(program, "modeset_hdmi_packets_after_modeset_before_audio")
 
     def test_core_update_precedes_gsp_dp_audio_and_hdmi_packets(self):
         source = (KERNEL / "nvidia-modeset/modeset_hw_commit_native.rs").read_text()

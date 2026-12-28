@@ -180,6 +180,13 @@ pub(super) fn resize_bar1(dev: *mut bindings::pci_dev) -> Result<(), i32> {
     if !unsafe { RESIZE } {
         return Ok(());
     }
+    // Firmware BAR1 placement on a visible PF leaves room for the VF BARs.
+    // Preserve it even when those resources have not yet been assigned.
+    #[cfg(any(CONFIG_PCI_IOV, nv_rs_rebar_host))]
+    // SAFETY: the PCI probe owns a live device for this resize attempt.
+    if unsafe { bindings::pci_dev::is_physfn_raw(dev) != 0 } {
+        return Ok(());
+    }
     let video = GpuBar::Video.resource_index(dev);
     let instance = GpuBar::Instance.resource_index(dev);
     let len = resource_len(dev, video);

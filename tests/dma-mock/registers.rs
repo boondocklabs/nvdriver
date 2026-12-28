@@ -172,13 +172,14 @@ impl Registers {
                     d.fail_nth = Some((addr, n.saturating_sub(1)));
                 }
             }
+            // BAR0 errors take precedence over the PROM backing bytes.
+            if d.failures.contains(&Some(offset)) {
+                return Err(IO);
+            }
             if let Some(at) = offset.checked_sub(0x300000) {
                 if let Some(bytes) = self.prom.get(at as usize..).and_then(|b| b.first_chunk()) {
                     return Ok(u32::from_le_bytes(*bytes));
                 }
-            }
-            if d.failures.contains(&Some(offset)) {
-                return Err(IO);
             }
             return Ok(d.values.get(&offset).copied().unwrap_or(0));
         }
@@ -470,6 +471,48 @@ unsafe extern "C" fn nv_rs_pci_write32_unless_suspend_revoked(
     offset: u64,
     value: u32,
 ) -> i32 {
+    // SAFETY: the caller provides the PCI fixture and no callback.
+    unsafe {
+        nv_rs_pci_write32_after_unless_suspend_revoked(pci, offset, value, None, core::ptr::null_mut())
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nv_rs_pci_write32_after_unless_suspend_revoked(
+    pci: *mut c_void,
+    offset: u64,
+    value: u32,
+    before_write: Option<unsafe extern "C" fn(*mut c_void)>,
+    context: *mut c_void,
+) -> i32 {
+    if pci.is_null() || offset & 3 != 0 {
+        return INVALID;
+    }
+    // SAFETY: pci is the caller's retained fixture.
+    if unsafe { fixture_pci_is_removed(pci) } {
+        return NO_DEVICE;
+    }
+    if super::pci::nv_rs_pci_is_suspend_dma_revoked(pci) {
+        return IO;
+    }
+    {
+        let regs = REGISTERS.lock().unwrap();
+        let valid = regs.devinit.is_some()
+            || regs.gp104.is_some()
+            || regs.vram.enabled
+            || (regs.fault_size.enabled && offset == 0x100e34)
+            || (regs.bind.enabled && offset == 0x1714)
+            || (regs.tlb.enabled && matches!(offset, 0x100cb8 | 0x100cec | 0x100cbc | 0x70000))
+            || offset == 0x50;
+        if !valid {
+            return INVALID;
+        }
+    }
+    if let Some(publish) = before_write {
+        // SAFETY: the fixture keeps the supplied context live through the write.
+        unsafe { publish(context) };
+    }
+    // SAFETY: the caller retains pci through the register access.
     unsafe { nv_rs_pci_write32(pci, offset, value) }
 }
 

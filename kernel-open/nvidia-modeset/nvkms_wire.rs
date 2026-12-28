@@ -138,8 +138,15 @@ impl Events {
     pub fn pop(&mut self, abi: Abi) -> [u32; 10] {
         let mut reply = [0; 10];
         if self.pending() {
-            let (handle, mask) = self.queue[self.head];
-            self.head = (self.head + 1) % CAPACITY;
+            // Each reply names one display. Keep the remaining bits in the
+            // same slot, so a full queue cannot drop part of a multi-DPY event.
+            let (handle, pending) = self.queue[self.head];
+            let mask = pending & pending.wrapping_neg();
+            self.queue[self.head].1 ^= mask;
+            if self.queue[self.head].1 == 0 {
+                // A zero mask is a single unplug notification.
+                self.head = (self.head + 1) % CAPACITY;
+            }
             reply[0] = 1;
             reply[4] = handle;
             if abi == Abi::R620 {
@@ -221,6 +228,33 @@ mod tests {
     }
 
     #[test]
+    fn multi_display_hotplug_drains_before_advancing_the_ring() {
+        for abi in [Abi::R580, Abi::R615, Abi::R620] {
+            let mut events = Events::default();
+            for handle in 1..CAPACITY as u32 {
+                events.push(handle, 0x8000_0005);
+            }
+            for handle in 1..CAPACITY as u32 {
+                for bit in [1, 4, 1 << 31] {
+                    assert!(events.pending());
+                    let reply = events.pop(abi);
+                    assert_eq!(reply[4], handle);
+                    assert_eq!(reply[if abi == Abi::R620 { 5 } else { 6 }], bit);
+                    // Only after the last bit is the ring ready for another slot.
+                    events.push(handle + 100, 0);
+                }
+            }
+            for handle in 1..CAPACITY as u32 {
+                let reply = events.pop(abi);
+                assert_eq!(reply[0], 1);
+                assert_eq!(reply[4], handle + 100);
+                assert_eq!(reply[if abi == Abi::R620 { 5 } else { 6 }], 0);
+            }
+            assert!(!events.pending());
+        }
+    }
+
+    #[test]
     fn hotplug_waits_for_allocation_and_drops_overflow() {
         let mut events = Events::default();
         let mut hotplug = Hotplug::default();
@@ -237,7 +271,9 @@ mod tests {
         }
         assert!(!events.pending());
         hotplug.changed(&mut events, 17, 19);
-        assert_eq!(events.pop(Abi::R615)[4..7], [17, 1, 19]);
+        for bit in [1, 2, 16] {
+            assert_eq!(events.pop(Abi::R615)[4..7], [17, 1, bit]);
+        }
         // A failed copy discards the early changes when its slot is reused.
         let mut failed = Hotplug::default();
         failed.changed(&mut events, 18, 9);

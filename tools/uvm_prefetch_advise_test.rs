@@ -357,8 +357,8 @@ struct FullResults {
 }
 
 impl FullResults {
-    fn report(self) -> bool {
-        let passed = self.advise_ok && self.prefetch_ok;
+    fn report(self, rc_teardown: Status) -> bool {
+        let passed = self.advise_ok && self.prefetch_ok && rc_teardown == 0;
         println!(
             concat!(
                 r#"{{"passed":{},"advise_ok":{},"prefetch_ok":{},"#,
@@ -368,7 +368,7 @@ impl FullResults {
                 r#""unset_read_mostly":{},"unset_pref_loc":{},"unset_accessed_by0":{},"#,
                 r#""after_gpu_prefetch":{},"after_cpu_prefetch":{},"#,
                 r#""pass1_mismatches":{},"pass1_sum":{},"pass1_digest":"0x{:08x}","#,
-                r#""pass2_mismatches":{},"pass2_sum":{},"pass2_digest":"0x{:08x}"}}"#
+                r#""pass2_mismatches":{},"pass2_sum":{},"pass2_digest":"0x{:08x}","rc_teardown":{}}}"#
             ),
             passed,
             self.advise_ok,
@@ -392,6 +392,7 @@ impl FullResults {
             self.pass2_mismatches,
             self.pass2_sum,
             self.pass2_digest,
+            rc_teardown
         );
         passed
     }
@@ -439,32 +440,44 @@ fn run(cuda: &Cuda, advice: &Advice, bdf: &CStr, mode: Mode) -> Result<bool, Fai
             digest,
         }
     };
-    check("cuMemFree(d_sum)", unsafe { (cuda.free)(sum) })?;
-    check("cuMemFree", unsafe { (cuda.free)(buffer) })?;
-    check("cuModuleUnload(mod)", unsafe {
+    let mut rc_teardown = 0;
+    record_teardown(&mut rc_teardown, "cuMemFree(d_sum)", unsafe {
+        (cuda.free)(sum)
+    });
+    record_teardown(
+        &mut rc_teardown,
+        if mode == Mode::Full {
+            "cuMemFree(d_buf)"
+        } else {
+            "cuMemFree(d_pages)"
+        },
+        unsafe { (cuda.free)(buffer) },
+    );
+    record_teardown(&mut rc_teardown, "cuModuleUnload", unsafe {
         (cuda.module_unload)(module)
-    })?;
-    check("cuStreamDestroy(stream)", unsafe {
+    });
+    record_teardown(&mut rc_teardown, "cuStreamDestroy", unsafe {
         (advice.stream_destroy)(stream)
-    })?;
-    check("cuCtxDestroy(ctx)", unsafe {
+    });
+    record_teardown(&mut rc_teardown, "cuCtxDestroy", unsafe {
         (cuda.context_destroy)(context)
-    })?;
+    });
     match results {
-        Results::Full(full) => Ok(full.report()),
+        Results::Full(full) => Ok(full.report(rc_teardown)),
         Results::Single {
             mismatches,
             sum,
             digest,
         } => {
-            let passed = mismatches == 0 && sum == EXPECTED_SUM;
+            let passed = mismatches == 0 && sum == EXPECTED_SUM && rc_teardown == 0;
             println!(
-                r#"{{"passed":{},"mode":"{}","mismatches":{},"sum":{},"digest":"0x{:08x}"}}"#,
+                r#"{{"passed":{},"mode":"{}","mismatches":{},"sum":{},"digest":"0x{:08x}","rc_teardown":{}}}"#,
                 passed,
                 mode.name(),
                 mismatches,
                 sum,
-                digest
+                digest,
+                rc_teardown
             );
             Ok(passed)
         }
@@ -472,19 +485,12 @@ fn run(cuda: &Cuda, advice: &Advice, bdf: &CStr, mode: Mode) -> Result<bool, Fai
 }
 
 fn main() -> ExitCode {
-    let result = arguments().and_then(|(bdf, mode)| {
-        let library = Library::open()?;
-        Ok((Cuda::load(&library)?, Advice::load(&library)?, bdf, mode))
-    });
-    let (cuda, advice, bdf, mode) = match result {
+    let (bdf, mode) = match arguments() {
         Ok(config) => config,
         Err(error) => {
             eprintln!("{error}");
             return ExitCode::from(2);
         }
     };
-    ExitCode::from(match run(&cuda, &advice, &bdf, mode) {
-        Ok(passed) => u8::from(!passed),
-        Err(error) => error.report(),
-    })
+    run_uvm_probe(Advice::load, |cuda, advice| run(cuda, advice, &bdf, mode))
 }

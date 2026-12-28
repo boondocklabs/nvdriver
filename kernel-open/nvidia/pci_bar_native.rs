@@ -183,7 +183,13 @@ impl Access32 {
     }
 
     fn run(self, mapping: Mapping, offset: u64) -> Status {
+        self.run_after(mapping, offset, || {})
+    }
+
+    fn run_after(self, mapping: Mapping, offset: u64, before_write: impl FnOnce()) -> Status {
         let address = mapping.within(offset, 4)?;
+        before_write();
+        // SAFETY: Offset and destination were validated under the caller's lease.
         unsafe {
             match self {
                 Self::Read(out) => out.write(bindings::readl(address)),
@@ -264,6 +270,31 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_write32_unless_suspend_revoked(
 /// # Safety
 /// The caller retains the PCI lease while publishing the command.
 pub(crate) unsafe fn write_bar0_unless_revoked(raw: *mut c_void, offset: u64, value: u32) -> Status {
+    // SAFETY: The caller retains the lease across the entire access.
+    unsafe { write_bar0_after_unless_revoked(raw, offset, value, || {}) }
+}
+
+/// Validate the register without attempting a write or checking device liveness.
+///
+/// # Safety
+/// The caller retains the PCI lease while validating the register.
+pub(crate) unsafe fn check_bar0_write32(raw: *mut c_void, offset: u64) -> Status {
+    // SAFETY: The owner's lease pins the BAR metadata.
+    let pci = unsafe { lease(raw) }?;
+    Access32::Write(0).validate(offset)?;
+    pci.bar0.within(offset, 4).map(|_| ())
+}
+
+/// Run the publication hook only for an admitted write, under the suspend lock.
+///
+/// # Safety
+/// The caller holds the PCI lease and the hook must not re-enter the adapter.
+pub(crate) unsafe fn write_bar0_after_unless_revoked(
+    raw: *mut c_void,
+    offset: u64,
+    value: u32,
+    before_write: impl FnOnce(),
+) -> Status {
     // SAFETY: The owner retains the PCI mapping until this call returns.
     let pci = unsafe { lease(raw) }?;
     let access = Access32::Write(value);
@@ -273,7 +304,7 @@ pub(crate) unsafe fn write_bar0_unless_revoked(raw: *mut c_void, offset: u64, va
     if pci.suspend_dma_revoked.load(Ordering::Relaxed) {
         return Err(EIO);
     }
-    access.run(pci.bar0, offset)
+    access.run_after(pci.bar0, offset, before_write)
 }
 
 #[unsafe(no_mangle)]
@@ -283,13 +314,35 @@ unsafe extern "C" fn nv_rs_pci_flush32(raw: *mut c_void, offset: u64, out: *mut 
 }
 
 fn irq_access32(raw: *mut c_void, offset: u64, access: Access32) -> Status {
-    // IRQ owners retain the lease and synchronize their IRQ before removal.
+    irq_access32_after(raw, offset, access, || {})
+}
+
+fn irq_access32_after(
+    raw: *mut c_void,
+    offset: u64,
+    access: Access32,
+    before_write: impl FnOnce(),
+) -> Status {
+    // SAFETY: IRQ owners retain the lease and synchronize their IRQ before removal.
     let pci = unsafe { lease(raw) }?;
     access.validate(offset)?;
     if pci.removed() {
         return Err(ENODEV);
     }
-    access.run(pci.bar0, offset)
+    access.run_after(pci.bar0, offset, before_write)
+}
+
+/// Run the publication hook immediately before an admitted hard-IRQ write.
+///
+/// # Safety
+/// The IRQ owner pins the lease until synchronization. The hook must be IRQ-safe.
+pub(crate) unsafe fn write_bar0_irq_after(
+    raw: *mut c_void,
+    offset: u64,
+    value: u32,
+    before_write: impl FnOnce(),
+) -> Status {
+    irq_access32_after(raw, offset, Access32::Write(value), before_write)
 }
 
 /// # Safety

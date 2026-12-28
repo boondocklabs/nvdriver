@@ -89,10 +89,18 @@ mod bindings {
     }
 
     pub struct pci_dev {
+        pub is_physfn: bool,
         pub resource: [resource; 4],
         pub bus: *mut pci_bus,
         pub dev: device,
         pub command: u16,
+    }
+
+    impl pci_dev {
+        pub unsafe fn is_physfn_raw(dev: *const Self) -> u8 {
+            // SAFETY: the fixture supplies a live pci_dev.
+            unsafe { u8::from((*dev).is_physfn) }
+        }
     }
 
     pub struct pci_bus {
@@ -212,6 +220,7 @@ impl Fixture {
         resources[3].flags = bindings::IORESOURCE_MEM;
         Self {
             dev: pci_dev {
+                is_physfn: false,
                 resource: resources,
                 bus: ptr::null_mut(),
                 dev: bindings::device::default(),
@@ -265,6 +274,18 @@ impl Fixture {
         assert_eq!(self.dev.resource[1].flags & IORESOURCE_UNSET, 0);
         assert_eq!(self.dev.resource[3].flags & IORESOURCE_UNSET, 0);
         assert!(self.dev.dev.warnings.is_empty());
+    }
+}
+
+#[test]
+fn preserves_sriov_firmware_bar1() {
+    for size in [256, 4096, 16384] {
+        let mut f = Fixture::new();
+        f.dev.is_physfn = true;
+        f.dev.resource[1].len = size * MIB;
+        f.run(false);
+        assert!(f.bus.actions.is_empty());
+        f.assert_assigned(size * MIB);
     }
 }
 

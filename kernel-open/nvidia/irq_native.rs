@@ -34,6 +34,14 @@ use kernel::{
 mod host;
 #[cfg(nv_rs_irq_host)]
 use host::{bindings, Opaque};
+#[cfg(nv_rs_irq_host)]
+use host::bindings::{disable_irq_nosync, synchronize_hardirq};
+#[cfg(not(nv_rs_irq_host))]
+unsafe extern "C" {
+    // Linux IRQ helpers for draining only the primary handler.
+    fn disable_irq_nosync(irq: u32);
+    fn synchronize_hardirq(irq: u32) -> bool;
+}
 #[cfg(all(nv_rs_irq_host, test))]
 #[path = "../../tests/irq-mock/fixture.rs"]
 mod fixture;
@@ -582,11 +590,21 @@ fn handle_top(vector: &Vector) -> u32 {
     if !hot.armed.load(Ordering::Acquire) || hot.removed() {
         return 0;
     }
-    // SAFETY: the binding is immutable once published by the release store.
-    let bound = unsafe { (*hot.dispatch.get()).unwrap_unchecked() };
+    dispatch_top(hot, vector.index)
+}
+
+#[inline]
+fn dispatch_top(hot: &HotIrq, index: u32) -> u32 {
     hot.with_top_lock(|| {
+        // A forced IRQ thread may have passed the initial check before the
+        // lost-device path drained this lock. Never touch the device afterward.
+        if !hot.armed.load(Ordering::Acquire) || hot.removed() {
+            return 0;
+        }
+        // SAFETY: the binding is immutable once published by the release store.
+        let bound = unsafe { (*hot.dispatch.get()).unwrap_unchecked() };
         // SAFETY: the immutable binding remains valid until IRQ synchronization.
-        unsafe { (bound.top)(bound.context, vector.index) }
+        unsafe { (bound.top)(bound.context, index) }
     })
 }
 
@@ -1364,6 +1382,38 @@ pub unsafe extern "C" fn nv_rs_irq_quiesce(owner: *mut c_void) -> i32 {
     unsafe { owner.cast::<Owner>().as_ref() }.map_or(-(bindings::EINVAL as i32), |owner| {
         owner.quiesce(true, false)
     })
+}
+
+/// Drain primary callbacks before D3hot without joining secondary IRQ threads.
+///
+/// # Safety
+/// The caller retains the lost owner and serializes against full quiesce and
+/// teardown. Close it later, outside locks acquired by the secondary thread.
+pub(crate) unsafe fn quiesce_hardirq_lost(owner: *mut c_void) -> i32 {
+    // SAFETY: the caller retains any non-null owner.
+    let Some(owner) = (unsafe { owner.cast::<Owner>().as_ref() }) else {
+        return -(bindings::EINVAL as i32);
+    };
+    let guard = owner.lock();
+    if owner.closing.get() {
+        return -(bindings::ENODEV as i32);
+    }
+    if !owner.has_lines(&guard) {
+        return 0;
+    }
+    owner.hot.with_top_lock(|| owner.hot.armed.store(false, Ordering::Release));
+    if owner.lines_enabled.replace(false) {
+        for i in 0..owner.count {
+            // SAFETY: the transition lock pins these dedicated MSI/MSI-X lines.
+            unsafe { disable_irq_nosync((*owner.vector(i)).irq) };
+        }
+    }
+    for i in 0..owner.count {
+        // SAFETY: all vectors remain registered until the lock is released.
+        // A false return only means a secondary thread is still running.
+        unsafe { synchronize_hardirq((*owner.vector(i)).irq) };
+    }
+    0
 }
 
 /// Close a quiesced owner, or retain it if masking failed.

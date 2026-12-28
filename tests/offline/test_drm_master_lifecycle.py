@@ -290,3 +290,101 @@ fn main() {
         clear = body.index("set_legacy_cursor_update(false)")
         self.assertLess(guard, clear)
         self.assertLess(clear, body.index("drm_atomic_helper_commit("))
+
+    def test_render_node_only_for_bound_gpu_when_modeset_disabled(self):
+        registry = (KERNEL / "nvidia-drm/drm_registry_native.rs").read_text()
+        backend = (KERNEL / "nvidia-modeset/modeset_backend_native.rs").read_text()
+        run_rust_case(r"""
+extern crate self as kernel;
+use std::{cell::UnsafeCell, ffi::c_void, ptr, sync::atomic::{AtomicBool, AtomicI32, Ordering::*}};
+macro_rules! pr_warn { ($($t:tt)*) => { assert!(format!($($t)*).contains("render node")) } }
+pub(crate) use pr_warn;
+const GPU: u32 = 0x10de0005;
+static MODESET: AtomicBool = AtomicBool::new(false);
+static OPEN: AtomicI32 = AtomicI32::new(0);
+static CORE: AtomicI32 = AtomicI32::new(0);
+static GET_CAPS: AtomicI32 = AtomicI32::new(0);
+static LOCKED: AtomicBool = AtomicBool::new(false);
+fn nv_rs_drm_modeset_enabled() -> bool { MODESET.load(Relaxed) }
+mod bindings { pub const ENODEV: u32 = 19; }
+struct GpuCaps { os_device_ptr: *mut c_void }
+struct Device { gpu_id: u32, kms: *mut c_void, caps: GpuCaps }
+struct Display { gpu_id: u32 }
+struct KmsDevice {
+    display: Display,
+    removing: UnsafeCell<bool>,
+    next: UnsafeCell<*mut KmsDevice>,
+}
+static mut OPEN_DEVICES: *mut KmsDevice = ptr::null_mut();
+static OPEN_LOCK: u8 = 0;
+struct Opaque;
+impl Opaque { fn cast_into(p: *const u8) -> *const u8 { p } }
+struct Guard;
+impl Guard {
+    fn lock(p: *const u8) -> Self {
+        assert_eq!(p, &raw const OPEN_LOCK);
+        assert!(!LOCKED.swap(true, Relaxed)); Self
+    }
+}
+impl Drop for Guard { fn drop(&mut self) { assert!(LOCKED.swap(false, Relaxed)); } }
+fn nv_rs_modeset_query_bound_gpu_caps(gpu: u32, out: &mut GpuCaps) -> i32 {
+    assert_eq!(gpu, GPU);
+    assert!(!LOCKED.load(Relaxed));
+    match CORE.load(Relaxed) {
+        0 => { out.os_device_ptr = ptr::dangling_mut(); 0 }
+        1 => { out.os_device_ptr = ptr::null_mut(); 0 } // placeholder
+        -19 => -19, // unbound or removal started before modeset callback
+        _ => panic!("unexpected query"),
+    }
+}
+struct Ops {
+    open_device: unsafe fn(u32, *mut *mut c_void) -> i32,
+    get_gpu_caps: unsafe fn(*mut c_void, *mut GpuCaps) -> i32,
+    query_bound_gpu: fn(u32, &mut GpuCaps) -> i32,
+}
+fn ops() -> Ops {
+    Ops {
+        open_device: |gpu, out| {
+            assert_eq!(gpu, GPU);
+            // SAFETY: open_kms passes exclusive, writable output storage.
+            unsafe { out.write(ptr::dangling_mut()) };
+            OPEN.load(Relaxed)
+        },
+        get_gpu_caps: |kms, _| { assert!(!kms.is_null()); GET_CAPS.load(Relaxed) },
+        query_bound_gpu,
+    }
+}
+""" + function(backend, "query_bound_gpu") + "\n" + function(registry, "open_kms") + r"""
+fn main() {
+    let mut device = Device { gpu_id: GPU, kms: ptr::null_mut(),
+                              caps: GpuCaps { os_device_ptr: ptr::null_mut() } };
+    let mut kms = KmsDevice { display: Display { gpu_id: GPU }, removing: UnsafeCell::new(false),
+                              next: UnsafeCell::new(ptr::null_mut()) };
+    // SAFETY: This single-threaded fixture keeps kms alive for all lookups.
+    unsafe { OPEN_DEVICES = &raw mut kms };
+    for err in [-19, -5, -16, -12] {
+        OPEN.store(err, Relaxed);
+        CORE.store(0, Relaxed);
+        assert_eq!(open_kms(&mut device), Ok(()));
+        assert!(device.kms.is_null() && !device.caps.os_device_ptr.is_null());
+        for state in [1, -19] {
+            CORE.store(state, Relaxed);
+            assert_eq!(open_kms(&mut device), Err(err));
+            assert!(device.kms.is_null());
+        }
+        CORE.store(2, Relaxed);
+        *kms.removing.get_mut() = true;
+        assert_eq!(open_kms(&mut device), Err(err));
+        *kms.removing.get_mut() = false;
+        MODESET.store(true, Relaxed);
+        assert_eq!(open_kms(&mut device), Err(err));
+        MODESET.store(false, Relaxed);
+    }
+    OPEN.store(0, Relaxed);
+    GET_CAPS.store(-5, Relaxed);
+    assert_eq!(open_kms(&mut device), Err(-5));
+    assert!(!device.kms.is_null()); // free_device owns the successful open
+    GET_CAPS.store(0, Relaxed);
+    assert_eq!(open_kms(&mut device), Ok(()));
+}
+""", "drm_render_node_without_kms")

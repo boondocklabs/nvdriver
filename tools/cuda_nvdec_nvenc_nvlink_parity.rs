@@ -150,7 +150,7 @@ fn decoder_probe(context: Context) -> DecReport {
     }
     let mut lock = ptr::null_mut();
     report.lock = make_lock.map_or(-999, |make| unsafe { make(&mut lock, context) });
-    if report.lock == 0 {
+    if report.lock == 0 && !lock.is_null() {
         let area = Rect {
             right: 256,
             bottom: 256,

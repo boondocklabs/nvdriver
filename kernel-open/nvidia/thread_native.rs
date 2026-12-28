@@ -16,7 +16,9 @@ pub struct ThreadContext {
     pub in_interrupt: u32,
 }
 
-unsafe extern "C" {
+/// Identity for comparing callers while the original task remains alive.
+pub(crate) fn current_thread_token() -> u64 {
+    Task::current_raw().addr() as u64
 }
 
 /// Snapshot the current task and CPU without retaining either one.

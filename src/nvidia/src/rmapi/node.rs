@@ -985,6 +985,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .is_some_and(|major| major >= 620)
     }
 
+    /// The issuing file's negotiated or hinted release, then its registered
+    /// target's. Without either record, return `None` even if the host
+    /// advertises a newer release.
+    pub fn explicit_major_for(&self, file_owner: u64, caller_owner: u64) -> Option<u32> {
+        self.caller_negotiated_major(file_owner, caller_owner, 0, None)
+    }
+
     pub fn userspace_from_r620_for(&self, file_owner: u64, caller_owner: u64) -> bool {
         self.userspace_from_r620_for_caller(file_owner, caller_owner, 0, None)
     }
@@ -1431,8 +1438,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 len: 8 * count as usize,
             });
         }
-        if cmd == 0x2080_0123 && params.len() == 16 {
-            // NV2080_CTRL_CMD_GPU_GET_ENGINES: { u32 engineCount; u32 pad; NvP64 engineList; }
+        if matches!(cmd, 0x80_0201 | 0x2080_0123) && params.len() == 16 {
+            // GET_CLASSLIST and GET_ENGINES: { u32 count; u32 pad; NvP64 list; }.
+            // Only GET_CLASSLIST_V2 has a fixed array of 200 classes.
+            // Serialized GET_CLASSLIST has no embedded list to stage before admission.
+            if cmd == 0x80_0201
+                && word(top, 12) & crate::rmapi::server::CONTROL_FLAG_SERIALIZED != 0
+            {
+                return None;
+            }
             let count = word(params, 0);
             let list_ptr = quad(params, 8);
             // The whole list, as stock: a list with a part that is not mapped is refused.
@@ -1476,19 +1490,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 len: 8 * count as usize,
             });
         }
-        if cmd == 0x80_0201 && params.len() == 16 {
-            let count = word(params, 0);
-            let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 200 && list_ptr != 0).then(|| Nested {
-                input: list_ptr,
-                output: list_ptr,
-                len: 4 * count as usize,
-            });
-        }
-        if cmd == 0x80_1b01 && params.len() == 16 {
+        if cmd == crate::rmapi::gpu::CMD_MSENC_GET_CAPS && params.len() == 16 {
             let len = word(params, 0);
             let ptr = quad(params, 8);
-            return (len != 0 && len <= 64 && ptr != 0).then_some(Nested {
+            // R580 copies a short table before the converter checks its exact size.
+            let max = match crate::rmapi::abi::current() {
+                crate::rmapi::abi::Abi::R580 => crate::rmapi::gpu::MSENC_CAPS_TBL_SIZE as u32,
+                crate::rmapi::abi::Abi::Gmc => 64,
+            };
+            return (len != 0 && len <= max && ptr != 0).then_some(Nested {
                 input: ptr,
                 output: ptr,
                 len: len as usize,
@@ -2601,6 +2611,22 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
+    // Keep the lookup and its optional MMIO object out of the kernel frame
+    // that also holds the VA rollback record and execution plan.
+    #[inline(never)]
+    fn dma_source(
+        &self,
+        client: u32,
+        handle: u32,
+        mem_h: u32,
+        dma_gpu: Option<u32>,
+    ) -> Option<memory::Object> {
+        self.classes
+            .memory
+            .find(client, mem_h)
+            .or_else(|| self.compute_mmio_object(client, handle, mem_h, dma_gpu))
+    }
+
     /// `NV_ESC_RM_MAP_MEMORY_DMA` (`_nv000659rm`, NVOS46_PARAMETERS, 64 bytes, [`nvos46`]).
     fn map_memory_dma(
         &mut self,
@@ -2656,12 +2682,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         let pte_adjust = eff_offset & 0xfff;
         let mem_off_aligned = eff_offset & !0xfff;
-        let Some(mut mem) = self
-            .classes
-            .memory
-            .find(client, mem_h)
-            .or_else(|| self.compute_mmio_object(client, handle, mem_h, dma_gpu))
-        else {
+        let Some(mut mem) = self.dma_source(client, handle, mem_h, dma_gpu) else {
             return status::INVALID_OBJECT_HANDLE;
         };
         let (phys_gpu, size) = (mem.gpu, mem.size);
@@ -5922,8 +5943,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     Ok(q) => q,
                     Err(st) => return st,
                 };
-                let mut count = 0usize;
-                // In the order of the entries, not of the clients (stock divergence SD-253).
                 for entry in self.classes.entries() {
                     if entry.gpu_id != gpu {
                         continue;
@@ -5944,17 +5963,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         pi::PidQuery::Nothing => false,
                     };
                     if holds {
-                        // Stock lists a process in the caller's PID namespace only, by
-                        // its PID there (`_gpuConvertPid`); 0 (not visible) is skipped.
-                        let pid =
-                            os.caller_ns_pid(self.server.client_pid(entry.client).unwrap_or(0));
-                        count = pi::pids_add(params, count, pid);
-                        if count == pi::GET_PIDS_MAX {
-                            break;
-                        }
+                        self.server.mark_pid_client(entry.client, None);
                     }
                 }
-                pi::pids_finish(params, count);
+                self.server
+                    .finish_pid_query(params, |pid| os.caller_ns_pid(pid));
                 status::OK
             }
             pi::CMD_GET_PID_INFO => {

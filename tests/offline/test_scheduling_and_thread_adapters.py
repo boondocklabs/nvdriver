@@ -22,9 +22,11 @@ static DISABLED:AtomicU32=AtomicU32::new(0);
 static PIN:AtomicU32=AtomicU32::new(0);
 fn preempt_count()->u32{COUNT.load(Relaxed)}
 fn irqs_disabled()->bool{DISABLED.load(Relaxed)!=0}
+static TOKEN: u8 = 0;
 struct Task;
 impl Task {
     fn current()->Self{Self}
+    fn current_raw()->*const u8 { &raw const TOKEN }
     fn pid(&self)->i32{assert_eq!(PIN.load(Relaxed),1);123}
 }
 mod cpu {
@@ -45,10 +47,11 @@ mod bindings {
     pub fn migrate_disable(){assert_eq!(PIN.swap(1,Relaxed),0)}
     pub fn migrate_enable(){assert_eq!(PIN.swap(0,Relaxed),1)}
 }
-''' + routines + thread[thread.index("#[repr(C)]"):thread.index('unsafe extern "C" {')]
+''' + routines + thread[thread.index("#[repr(C)]"):thread.index('#[no_mangle]')]
                  + "unsafe " + function(thread, "nv_rs_thread_current")
                  + function(thread, "nv_rs_thread_cpu_id_limit") + '''
 fn main(){
+    assert_eq!(current_thread_token(), (&raw const TOKEN).addr() as u64);
     assert_eq!(nv_rs_thread_cpu_id_limit(),32);
     assert_eq!(unsafe{nv_rs_thread_current(ptr::null_mut())},-22);
     for (count,disabled,context) in [(0,0,0),(0,1,4),(1,0,8),(0x100,0,10),(0x10000,0,11),(0x100000,1,14)] {

@@ -113,9 +113,10 @@ struct KmsOps {
     grant_permissions: unsafe extern "C" fn(*mut c_void, u64, i32, u32, u32) -> i32,
     revoke_permissions: unsafe extern "C" fn(*mut c_void, u64, u32, u32) -> i32,
     release_issuer_permissions: unsafe extern "C" fn(u64),
+    query_bound_gpu: fn(u32, &mut drm_ext::nv_rs_kms_gpu_caps) -> i32,
 }
 
-const _: () = assert!(core::mem::size_of::<KmsOps>() == 29 * core::mem::size_of::<usize>());
+const _: () = assert!(core::mem::size_of::<KmsOps>() == 30 * core::mem::size_of::<usize>());
 
 static mut KMS_OPS: core::mem::MaybeUninit<KmsOps> = core::mem::MaybeUninit::zeroed();
 
@@ -270,7 +271,7 @@ impl kernel::Module for NvDrm {
         // SAFETY: the KMS module checks the ABI and both sizes before writing the table.
         let rc = unsafe {
             nv_rs_kms_get_ops_v2(
-                (&raw mut KMS_OPS).cast(), 7, core::mem::size_of::<KmsOps>(),
+                (&raw mut KMS_OPS).cast(), 8, core::mem::size_of::<KmsOps>(),
                 core::mem::size_of::<drm_ext::nv_rs_kms_head_commit>(),
             )
         };

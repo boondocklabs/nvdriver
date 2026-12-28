@@ -282,17 +282,17 @@ fn balances_dma_width_leases_and_reports_quiesce_failures() {
         }
 
         assert_eq!(nv_rs_pci_dma_acquire(raw, 32), 0);
-        assert_eq!(nv_rs_pci_widen_dma(raw, 47), 0);
+        assert_eq!(widen_dma(raw, 47), Ok(()));
         assert_eq!(
             (p.dev.stream, p.dev.coherent),
             ((1 << 47) - 1, u64::from(u32::MAX))
         );
         assert_eq!(nv_rs_pci_dma_acquire(raw, 32), 0);
         assert_eq!(nv_rs_pci_widen_dma(raw, 40), 0);
-        assert_eq!(nv_rs_pci_widen_dma(raw, 65), EINVAL);
+        assert_eq!(widen_dma(raw, 65), Err(EINVAL));
         assert_eq!((p.dev.infos, p.dev.warnings), (1, 0));
         model(|s| s.fail_at = 6);
-        assert_eq!(nv_rs_pci_widen_dma(raw, 64), EIO);
+        assert_eq!(widen_dma(raw, 64), Err(EIO));
         assert_eq!(nv_rs_pci_widen_dma(raw, 64), EIO);
         model(|s| s.fail_at = 0);
         assert_eq!(
@@ -476,6 +476,43 @@ fn permanent_config_failure_keeps_pin_and_mapping_until_disconnect() {
         assert_eq!(model(|s| s.module_refs), 1);
         p.error_state = bindings::pci_channel_io_perm_failure;
         assert_eq!(nv_rs_pci_drain_removed_dma(raw), 0);
+        nv_rs_pci_put(raw);
+    }
+    assert_clean(&p);
+}
+
+#[test]
+fn writes_atomic_ptes_and_checks_the_entire_mapping() {
+    let _fixture = host::start();
+    let mut p = pci_dev::new();
+    p.resource[1].start = 0x800000;
+    p.resource[1].end = 0x800fff;
+    p.resource[1].flags = bindings::IORESOURCE_MEM.into();
+    let raw = open(&mut p).unwrap();
+    // SAFETY: this test owns the lease and all mapped windows through release.
+    unsafe {
+        let flags = bars::nv_rs_pci_disp_irq_lock(raw);
+        bars::nv_rs_pci_disp_irq_unlock(raw, flags);
+        bars::bar0_vram(raw, 0, 0x4000, 0x1000, 3, 2).unwrap();
+        assert_eq!(model(|s| s.mmio[..4].to_vec()), [0x403, 0, 0x503, 0]);
+        bars::bar0_sysmem(raw, 8, &[0x1000, 0x3000], 5).unwrap();
+        assert_eq!(model(|s| s.mmio[2..6].to_vec()), [0x105, 0, 0x305, 0]);
+        assert_eq!(bars::wc_read(raw, 0), Err(ENODEV));
+        assert_eq!(bars::nv_rs_pci_bar1_wc_map(raw, 0, 4096), 0);
+        bars::wc_write(raw, 0, 0x1122334455667788).unwrap();
+        assert_eq!(bars::wc_read(raw, 0), Ok(0x1122334455667788));
+        bars::wc_words(raw, 0, &[10, 20]).unwrap();
+        assert_eq!(bars::wc_read(raw, 0), Ok(10 | (20 << 32)));
+        bars::wc_fill(raw, 0, 0, 2).unwrap();
+        assert_eq!(bars::wc_read(raw, 0), Ok(0));
+        bars::wc_vram(raw, 0, 0x8000, 0x1000, 3, 2).unwrap();
+        assert_eq!(bars::wc_read(raw, 8), Ok(0x903));
+        bars::wc_sysmem(raw, 0, &[0x5000, 0x7000], 5).unwrap();
+        assert_eq!(bars::wc_read(raw, 8), Ok(0x705));
+        assert_eq!(bars::wc_write(raw, 4, 0), Err(EINVAL));
+        assert_eq!(bars::wc_sysmem(raw, 4088, &[0, 1], 0), Err(-(bindings::ERANGE as i32)));
+        bars::nv_rs_pci_bar1_wc_unmap(raw);
+        assert_eq!(bars::wc_read(raw, 0), Err(ENODEV));
         nv_rs_pci_put(raw);
     }
     assert_clean(&p);

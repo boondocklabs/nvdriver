@@ -108,9 +108,10 @@ fn run(cuda: &Cuda, replay: &Replay, bdf: &CStr) -> Result<bool, Failure> {
         &mut [argument(&mut pages), argument(&mut sum)],
     )?;
     check("cuCtxSynchronize()", unsafe { (replay.context_sync)() })?;
-    check("cuModuleUnload(mod1)", unsafe {
+    let mut rc_teardown = 0;
+    record_teardown(&mut rc_teardown, "cuModuleUnload(mod1)", unsafe {
         (cuda.module_unload)(module)
-    })?;
+    });
     let (mismatches, digest) = unsafe {
         verify_pages(pages, |index, page| {
             ((0x13570000 ^ index) ^ 0xA5A55A5A) + page
@@ -118,41 +119,52 @@ fn run(cuda: &Cuda, replay: &Replay, bdf: &CStr) -> Result<bool, Failure> {
     };
     let block_sum = unsafe { word(sum).read_volatile() };
     let multipage_ok = mismatches == 0 && block_sum == EXPECTED_SUM;
-    check("cuMemFree(d_sum)", unsafe { (cuda.free)(sum) })?;
-    check("cuMemFree(d_pages)", unsafe { (cuda.free)(pages) })?;
-
-    const SHMEM_BYTES: usize = 65536;
-    let mut managed = cuda.alloc(SHMEM_BYTES)?;
-    unsafe { word(managed).cast::<u8>().write_bytes(0, SHMEM_BYTES) };
-    let (module, function) = cuda.function(device, PTX_SHMEM_ATOMIC, c"shmem_atomic_sum")?;
-    let mut scale = 7u32;
-    cuda.launch_pages(
-        function,
-        ptr::null_mut(),
-        &mut [argument(&mut managed), argument(&mut scale)],
-    )?;
-    check("cuCtxSynchronize()", unsafe { (replay.context_sync)() })?;
-    check("cuModuleUnload(mod2)", unsafe {
-        (cuda.module_unload)(module)
-    })?;
-
-    let output = word(managed);
-    let managed_digest = (0..=PAGE_COUNT).fold(2166136261, |digest, index| {
-        digest_word(digest, unsafe { output.add(index).read_volatile() })
+    record_teardown(&mut rc_teardown, "cuMemFree(d_sum)", unsafe {
+        (cuda.free)(sum)
     });
-    let shmem_total = unsafe { output.read_volatile() };
-    let shmem_ok = shmem_total == 2719744 && managed_digest == 0x5050221f;
-    check("cuMemFree(d_uvm)", unsafe { (cuda.free)(managed) })?;
-    check("cuCtxDestroy(ctx)", unsafe {
-        (cuda.context_destroy)(context)
-    })?;
+    record_teardown(&mut rc_teardown, "cuMemFree(d_pages)", unsafe {
+        (cuda.free)(pages)
+    });
 
-    let passed = multipage_ok && shmem_ok;
+    let (shmem_ok, shmem_total, managed_digest) = if rc_teardown == 0 {
+        const SHMEM_BYTES: usize = 65536;
+        let mut managed = cuda.alloc(SHMEM_BYTES)?;
+        unsafe { word(managed).cast::<u8>().write_bytes(0, SHMEM_BYTES) };
+        let (module, function) = cuda.function(device, PTX_SHMEM_ATOMIC, c"shmem_atomic_sum")?;
+        let mut scale = 7u32;
+        cuda.launch_pages(
+            function,
+            ptr::null_mut(),
+            &mut [argument(&mut managed), argument(&mut scale)],
+        )?;
+        check("cuCtxSynchronize()", unsafe { (replay.context_sync)() })?;
+        record_teardown(&mut rc_teardown, "cuModuleUnload(mod2)", unsafe {
+            (cuda.module_unload)(module)
+        });
+
+        let output = word(managed);
+        let managed_digest = (0..=PAGE_COUNT).fold(2166136261, |digest, index| {
+            digest_word(digest, unsafe { output.add(index).read_volatile() })
+        });
+        let shmem_total = unsafe { output.read_volatile() };
+        let shmem_ok = shmem_total == 2719744 && managed_digest == 0x5050221f;
+        record_teardown(&mut rc_teardown, "cuMemFree(d_uvm)", unsafe {
+            (cuda.free)(managed)
+        });
+        (shmem_ok, shmem_total, managed_digest)
+    } else {
+        (false, 0, 2166136261)
+    };
+    record_teardown(&mut rc_teardown, "cuCtxDestroy", unsafe {
+        (cuda.context_destroy)(context)
+    });
+
+    let passed = multipage_ok && shmem_ok && rc_teardown == 0;
     println!(
         concat!(
             r#"{{"passed":{},"multipage_ok":{},"multipage_pages":{},"multipage_mismatches":{},"#,
             r#""block_sum":{},"multipage_digest":"0x{:08x}","#,
-            r#""shmem_ok":{},"shmem_total":{},"uvm_managed_digest":"0x{:08x}"}}"#
+            r#""shmem_ok":{},"shmem_total":{},"uvm_managed_digest":"0x{:08x}","rc_teardown":{}}}"#
         ),
         passed,
         multipage_ok,
@@ -162,7 +174,8 @@ fn run(cuda: &Cuda, replay: &Replay, bdf: &CStr) -> Result<bool, Failure> {
         digest,
         shmem_ok,
         shmem_total,
-        managed_digest
+        managed_digest,
+        rc_teardown
     );
     Ok(passed)
 }
@@ -178,16 +191,5 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let bdf = CString::new(bdf.as_bytes()).expect("arguments cannot contain null bytes");
-    let (cuda, replay) =
-        match Library::open().and_then(|lib| Ok((Cuda::load(&lib)?, Replay::load(&lib)?))) {
-            Ok(api) => api,
-            Err(error) => {
-                eprintln!("{error}");
-                return ExitCode::from(2);
-            }
-        };
-    ExitCode::from(match run(&cuda, &replay, &bdf) {
-        Ok(passed) => u8::from(!passed),
-        Err(error) => error.report(),
-    })
+    run_uvm_probe(Replay::load, |cuda, replay| run(cuda, replay, &bdf))
 }

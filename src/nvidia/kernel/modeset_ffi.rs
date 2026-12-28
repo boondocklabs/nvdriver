@@ -1240,20 +1240,22 @@ fn has_live_gsp_display() -> bool {
     }
 }
 
-/// Queries live display, class, BAR, and tiling capabilities for `gpu_id`.
-/// Returns `0` on success, `-19` (`-ENODEV`) if `gpu_id` is unknown, or `-22` (`-EINVAL`).
-#[unsafe(no_mangle)]
+enum CapsSource {
+    Listed,
+    Bound,
+}
+
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
-    gpu_id: u32,
-    out: *mut NvRsKmsGpuCaps,
-) -> i32 {
+fn query_gpu_caps(gpu_id: u32, out: &mut NvRsKmsGpuCaps, source: CapsSource) -> i32 {
+    // SAFETY: Hold the registry lock across the removal check and the hardware
+    // facts lookup. The caller supplies exclusive, initialized output storage.
     unsafe {
-        if out.is_null() {
-            return -22;
-        }
         let _guard = LockGuard::acquire();
-        let Some(info) = reg_mut().gpu_info(gpu_id) else {
+        let info = match source {
+            CapsSource::Listed => reg_mut().gpu_info(gpu_id),
+            CapsSource::Bound => reg_mut().bound_gpu_info(gpu_id),
+        };
+        let Some(info) = info else {
             return -19;
         };
         let hw_facts = {
@@ -1318,6 +1320,18 @@ pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
         };
         0
     }
+}
+
+/// Queries hardware capabilities for a listed GPU, including placeholders.
+#[unsafe(no_mangle)]
+pub fn nv_rs_modeset_query_gpu_caps(gpu_id: u32, out: &mut NvRsKmsGpuCaps) -> i32 {
+    query_gpu_caps(gpu_id, out, CapsSource::Listed)
+}
+
+/// A render-only fallback requires a bound GPU whose removal has not started.
+#[unsafe(no_mangle)]
+pub fn nv_rs_modeset_query_bound_gpu_caps(gpu_id: u32, out: &mut NvRsKmsGpuCaps) -> i32 {
+    query_gpu_caps(gpu_id, out, CapsSource::Bound)
 }
 
 #[unsafe(no_mangle)]

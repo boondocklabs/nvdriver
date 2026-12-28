@@ -49,7 +49,7 @@ fn main() {
             assert_eq!(set_sleep_save_vram(arg.as_ptr(), &param),0);
             assert_eq!(SLEEP_SAVE_VRAM as i32,val);
         }
-        for bad in [c"3",c"02",c"1foo",c"2 ",c"2\n\n",c"2\r\n",c"0x1",c"-1",c"",c"bad"] {
+        for bad in [c"3",c"02",c"10",c"x",c"1foo",c"2 ",c"2\n\n",c"2\r\n",c"0x1",c"-1",c"",c"bad"] {
             assert_eq!(set_sleep_save_vram(bad.as_ptr(),&param),-22);
             assert_eq!(SLEEP_SAVE_VRAM as i32,0);
         }

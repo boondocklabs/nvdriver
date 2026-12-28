@@ -249,6 +249,6 @@ extern "C" fn nv_rs_pci_suspend_dma_gen(_pci: *mut c_void) -> u64 {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn nv_rs_pci_is_suspend_dma_revoked(_pci: *mut c_void) -> bool {
+pub(super) extern "C" fn nv_rs_pci_is_suspend_dma_revoked(_pci: *mut c_void) -> bool {
     false
 }

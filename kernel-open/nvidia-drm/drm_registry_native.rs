@@ -182,6 +182,32 @@ unsafe fn create_parent(
     }
 }
 
+// REGISTER holds off gpu_remove until the new device is on the list.
+fn open_kms(device: &mut Device) -> Result<(), i32> {
+    let gpu = device.gpu_id;
+    // SAFETY: Both output fields belong to this unpublished, zeroed device.
+    let ret = unsafe { (ops().open_device)(gpu, &mut device.kms) };
+    if ret != 0 {
+        device.kms = ptr::null_mut();
+        // Stock also supports render nodes without NVKMS when modeset=0.
+        // Even ENODEV from open_device need not mean the GPU went away.
+        if nv_rs_drm_modeset_enabled() || (ops().query_bound_gpu)(gpu, &mut device.caps) != 0 {
+            return Err(ret);
+        }
+        kernel::pr_warn!(
+            "nvidia_rs_drm: no KMS device for gpu_id={:#x} ({}), registering render node only\n",
+            gpu, ret
+        );
+        return Ok(());
+    }
+    // SAFETY: The successful open pins kms through free_device.
+    let ret = unsafe { (ops().get_gpu_caps)(device.kms, &mut device.caps) };
+    if ret != 0 {
+        return Err(ret);
+    }
+    Ok(())
+}
+
 pub(super) fn register_gpu(gpu: u32, fallback: *mut b::pci_dev) -> i32 {
     fn status(result: Result<(), i32>) -> i32 {
         match result {
@@ -206,14 +232,7 @@ pub(super) fn register_gpu(gpu: u32, fallback: *mut b::pci_dev) -> i32 {
         super::master::Master::init(&raw mut (*device).master, gpu);
         let private = Unregistered(device);
         (*device).gpu_id = gpu;
-        let ret = (ops().open_device)(gpu, &raw mut (*device).kms);
-        if ret != 0 {
-            return Err(ret);
-        }
-        let ret = (ops().get_gpu_caps)((*device).kms, &raw mut (*device).caps);
-        if ret != 0 {
-            return Err(ret);
-        }
+        open_kms(&mut *device)?;
         let parent = create_parent(device, fallback)?;
         let driver = &raw const super::DRM_DRIVER;
         let dev = result_pointer(b::drm_dev_alloc(driver, parent))?;

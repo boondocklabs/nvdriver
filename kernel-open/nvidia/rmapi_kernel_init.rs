@@ -300,6 +300,8 @@ unsafe fn configure(state: *mut c_void) {
 
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_rmapi_node_init() -> i32 {
+    #[cfg(nv_rs_unified)]
+    super::rmapi_host_dma::init();
     super::rmapi_platform_mmap::nv_rs_rmapi_platform_mappings_init();
     #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
     super::rmapi_bar1_dynamic::init();

@@ -797,6 +797,7 @@ extern "C" fn verify_closing(owner: *mut c_void) {
         assert_eq!(nv_rs_irq_arm(owner), NO_DEVICE);
         assert_eq!(nv_rs_irq_arm_with(owner, unmask, temporary), NO_DEVICE);
         assert_eq!(nv_rs_irq_quiesce(owner), NO_DEVICE);
+        assert_eq!(quiesce_hardirq_lost(owner), NO_DEVICE);
         assert_eq!(
             nv_rs_irq_bind(owner, (&raw const OPS).cast(), owner),
             NO_DEVICE
@@ -823,3 +824,45 @@ case!(
         f.owner = ptr::null_mut();
     }
 );
+
+case!(lost_primary_drain_defers_thread_join_until_close, f, {
+    f.armed(MSIX);
+    f.callbacks.mask_error = IO;
+    // SAFETY: the fixture retains the lost owner until close.
+    unsafe {
+        assert_eq!(quiesce_hardirq_lost(ptr::null_mut()), INVALID);
+        assert_eq!(quiesce_hardirq_lost(f.owner), 0);
+    }
+    assert_eq!(f.callbacks.masks, 0);
+    assert_eq!(f.top(), NO_IRQ);
+    assert_eq!(inspect(|s| (s.nosync_disables, s.hard_syncs, s.syncs, s.requested())), (2, 2, 0, 2));
+    // SAFETY: repeating the drain while still holding the same lease is valid.
+    assert_eq!(unsafe { quiesce_hardirq_lost(f.owner) }, 0);
+    assert_eq!(inspect(|s| (s.nosync_disables, s.hard_syncs, s.disables, s.syncs)), (2, 4, 0, 0));
+    f.lost();
+    assert_eq!(f.callbacks.masks, 0);
+    assert_eq!(inspect(|s| (s.nosync_disables, s.disables, s.requested())), (2, 0, 0));
+    assert!(inspect(|s| s.syncs) >= 2);
+});
+
+case!(forced_primary_rechecks_armed_under_top_lock, f, {
+    f.armed(MSIX);
+    // SAFETY: the fixture owns the registered handlers throughout the race.
+    let irq = unsafe { &*f.owner.cast::<Owner>() };
+    assert!(irq.hot.armed.load(Ordering::Acquire));
+    // Simulate the forced primary being descheduled between its first check
+    // and lock acquisition, while D3hot preparation drains the owner.
+    // SAFETY: the owner remains live through deferred close.
+    assert_eq!(unsafe { quiesce_hardirq_lost(f.owner) }, 0);
+    assert_eq!(dispatch_top(&irq.hot, 0), NO_IRQ);
+    assert_eq!(f.callbacks.tops, 0);
+    f.lost();
+});
+
+case!(lost_primary_drain_keeps_shared_intx_enabled, f, {
+    f.armed(INTX);
+    // SAFETY: the fixture owns this shared-line registration.
+    assert_eq!(unsafe { quiesce_hardirq_lost(f.owner) }, 0);
+    assert_eq!(inspect(|s| (s.nosync_disables, s.hard_syncs, s.disables, s.syncs)), (0, 1, 0, 0));
+    f.lost();
+});

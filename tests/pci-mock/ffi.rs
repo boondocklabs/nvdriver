@@ -867,3 +867,40 @@ fn validate_bar0_timer(pci: &pci::LinuxPci, fifo: &fifo_ids::FifoNamespace, mode
     assert_eq!(state.time_state().error_count_2514, 1);
     assert_eq!(diagnostics, [timer::DeadlineDiagnostic::UnstableLow(513)]);
 }
+
+#[test]
+fn before_write_only_runs_for_admitted_bar0_writes() {
+    use native::bars::{check_bar0_write32, write_bar0_after_unless_revoked, write_bar0_irq_after};
+    let _fixture = host::start();
+    // SAFETY: the host fixture retains the lease, MMIO and interrupt state.
+    unsafe {
+        let mut owner = pci::LinuxPci::from_probe(nv_rs_fixture_owner()).unwrap();
+        let raw = owner.token();
+        let end = model(|s| s.mmio.len() as u64 * 4);
+        assert_eq!(check_bar0_write32(core::ptr::null_mut(), 4), Err(-22));
+        assert_eq!(check_bar0_write32(raw, 1), Err(-22));
+        assert_eq!(check_bar0_write32(raw, end), Err(-34));
+        assert_eq!(check_bar0_write32(raw, 4), Ok(()));
+        let denied = || panic!("hook ran for rejected write");
+        assert_eq!(write_bar0_after_unless_revoked(raw, end, 0, denied), Err(-34));
+        assert_eq!(write_bar0_irq_after(raw, 1, 0, denied), Err(-22));
+        nv_rs_pci_revoke_bus_master_for_suspend(raw);
+        assert_eq!(write_bar0_after_unless_revoked(raw, 4, 0, denied), Err(-5));
+        assert!(nv_rs_pci_clear_suspend_dma_revoked(raw));
+        model(|s| s.mmio[1] = 1234);
+        let mut calls = 0;
+        write_bar0_after_unless_revoked(raw, 4, 5678, || {
+            assert_eq!(model(|s| s.mmio[1]), 1234);
+            calls += 1;
+        }).unwrap();
+        write_bar0_irq_after(raw, 4, 9999, || {
+            assert_eq!(model(|s| s.mmio[1]), 5678);
+            calls += 1;
+        }).unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(model(|s| s.mmio[1]), 9999);
+        owner.mark_removed();
+        assert_eq!(write_bar0_after_unless_revoked(raw, 4, 0, denied), Err(-19));
+        assert_eq!(write_bar0_irq_after(raw, 4, 0, denied), Err(-19));
+    }
+}

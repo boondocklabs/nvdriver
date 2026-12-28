@@ -313,9 +313,11 @@ struct nv_rs_kms_ops {
 	int (*revoke_permissions)(struct nv_rs_kms_device *dev, u64 issuer_id,
 				  u32 dpy_id, u32 type);
 	void (*release_issuer_permissions)(u64 issuer_id);
+	/* Layout only. Rust calls this slot with its native calling convention. */
+	void *query_bound_gpu;
 };
 
-#define NV_RS_KMS_ABI_VERSION 7U
+#define NV_RS_KMS_ABI_VERSION 8U
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
                          size_t ops_size, size_t head_commit_size);
 u16 nv_rs_device_file_initial_mode(void);
