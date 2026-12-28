@@ -208,8 +208,18 @@ fn run((runtime, managed, events): (Runtime, Managed, Events)) -> Result<(), Fai
         select_stream: |_| 0,
         steps: wave_steps!("phase3", "_ev1"),
     };
-    let digest =
-        run_waves::<CONTEXTS, STREAMS, EVENTS, WORDS>(config, &runtime, &events, &devices, digest)?;
+    let mut cleanup = cuda_scale_probe::Teardown::default();
+    let digest = run_waves::<CONTEXTS, STREAMS, EVENTS, WORDS>(
+        config,
+        &runtime,
+        &events,
+        &devices,
+        digest,
+        &mut cleanup,
+    )?;
+    if let Some((step, status)) = cleanup.first {
+        return Err(Failure::Cuda { step, status });
+    }
     println!(
         concat!(
             r#"{{"passed":true,"gpu_count":{},"small_bufs_total":{},"managed_ranges_total":{},"#,

@@ -463,15 +463,20 @@ impl<'a> Worker<'a> {
             .launch(self.kernels.fn_inc_step, 1, 1, &mut [argument(&mut step)]);
     }
 
-    fn close(&self, driver: &Driver, blas: &Blas) {
-        self.select(driver);
+    fn close(&self, driver: &Driver, blas: &Blas, teardown: &mut Teardown) {
+        // Never free a worker's allocations through another worker's context.
         unsafe {
-            lib!((blas.destroy)(self.compute.handle));
-            cu!((driver.stream_destroy)(self.compute.stream));
-            cu!((driver.unload)(self.module));
+            if teardown.record((driver.select)(self.context), "cuCtxSetCurrent") {
+                teardown.record((blas.destroy)(self.compute.handle), "cublasDestroy");
+                teardown.record(
+                    (driver.stream_destroy)(self.compute.stream),
+                    "cuStreamDestroy",
+                );
+                teardown.record((driver.unload)(self.module), "cuModuleUnload");
+                free_buffers(driver, &self.buffers, teardown);
+            }
+            teardown.record((driver.destroy)(self.context), "cuCtxDestroy");
         }
-        free_buffers(driver, &self.buffers);
-        unsafe { cu!((driver.destroy)(self.context)) };
     }
 }
 fn forward_backward(w: &mut Worker<'_>) {
@@ -828,7 +833,7 @@ fn allocate(driver: &Driver, data: &mut Buffers) {
     }
 }
 
-fn free_buffers(driver: &Driver, data: &Buffers) {
+fn free_buffers(driver: &Driver, data: &Buffers, teardown: &mut Teardown) {
     unsafe {
         for i in 0..PARAMS {
             for address in [
@@ -839,7 +844,7 @@ fn free_buffers(driver: &Driver, data: &Buffers) {
                 data.d_m[i],
                 data.d_v[i],
             ] {
-                cu!((driver.free)(address));
+                teardown.record((driver.free)(address), "cuMemFree");
             }
         }
         for address in [
@@ -877,7 +882,7 @@ fn free_buffers(driver: &Driver, data: &Buffers) {
             data.d_dx_ln1,
             data.d_dx,
         ] {
-            cu!((driver.free)(address));
+            teardown.record((driver.free)(address), "cuMemFree");
         }
     }
 }
@@ -1009,11 +1014,19 @@ fn enable_ring(driver: &Driver, workers: &[Worker<'_>]) -> bool {
     true
 }
 
-fn disable_ring(driver: &Driver, workers: &[Worker<'_>]) {
+fn disable_ring(driver: &Driver, workers: &[Worker<'_>], teardown: &mut Teardown) {
     for (index, worker) in workers.iter().enumerate() {
-        worker.select(driver);
+        if !teardown.record(
+            unsafe { (driver.select)(worker.context) },
+            "cuCtxSetCurrent",
+        ) {
+            continue;
+        }
         for peer in neighbors(index, workers.len()) {
-            unsafe { cu!((driver.disable_peer)(workers[peer].context)) };
+            teardown.record(
+                unsafe { (driver.disable_peer)(workers[peer].context) },
+                "cuCtxDisablePeerAccess",
+            );
         }
     }
 }
@@ -1208,7 +1221,7 @@ fn print_losses(losses: &[f32]) {
     }
 }
 
-fn report(losses: &Losses, weights: &WeightReport) -> bool {
+fn report(losses: &Losses, weights: &WeightReport, rc_teardown: Status) -> bool {
     let count = weights.digests.len();
     let finite = losses
         .average
@@ -1221,7 +1234,7 @@ fn report(losses: &Losses, weights: &WeightReport) -> bool {
             .digests
             .iter()
             .all(|&digest| digest == weights.digests[0]);
-    let passed = weights.finite && finite && decreasing && synced;
+    let passed = weights.finite && finite && decreasing && synced && rc_teardown == 0;
     print!(
         concat!(
             r#"{{"workload":"ddp_ngpu_fp16_fp32_transformer_ffn_training","device_count":{},"#,
@@ -1263,7 +1276,7 @@ fn report(losses: &Losses, weights: &WeightReport) -> bool {
         print!(r#""0x{digest:08x}""#);
     }
     println!(
-        r#"],"weight_mismatches":{},"all_weights_synced":{synced},"passed":{passed}}}"#,
+        r#"],"weight_mismatches":{},"all_weights_synced":{synced},"rc_teardown":{rc_teardown},"passed":{passed}}}"#,
         weights.mismatches
     );
     passed
@@ -1292,14 +1305,22 @@ fn main() -> ExitCode {
     let mut workers: Vec<_> = (0..count.min(MAX_GPUS as i32))
         .map(|ordinal| Worker::new(&driver, &launch, &matmul, ordinal))
         .collect();
-    let ptx = compile_kernels(
+    let Some(ptx) = compile_kernels(
         &compiler,
         TRAINING_SOURCE,
         c"ddp_training_kernels.cu",
         driver.device_attribute,
         workers.iter().map(|worker| worker.device),
-    );
+    ) else {
+        for worker in &workers {
+            unsafe { (driver.destroy)(worker.context) };
+        }
+        return ExitCode::FAILURE;
+    };
     if !enable_ring(&driver, &workers) {
+        for worker in &workers {
+            unsafe { (driver.destroy)(worker.context) };
+        }
         return 1.into();
     }
 
@@ -1310,10 +1331,11 @@ fn main() -> ExitCode {
     drop(ptx);
     let losses = train(&driver, &mut workers);
     let weights = weight_report(&driver, &workers);
-    let passed = report(&losses, &weights);
-    disable_ring(&driver, &workers);
+    let mut teardown = Teardown::default();
+    disable_ring(&driver, &workers, &mut teardown);
     for worker in &workers {
-        worker.close(&driver, &blas);
+        worker.close(&driver, &blas, &mut teardown);
     }
+    let passed = report(&losses, &weights, teardown.0);
     ExitCode::from(u8::from(!passed))
 }

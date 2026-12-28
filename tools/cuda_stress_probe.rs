@@ -114,9 +114,9 @@ pub fn report_loader_error(error: String) -> ExitCode {
     2.into()
 }
 
-pub fn scale_main<T>(
+pub fn scale_main<T, R: std::process::Termination>(
     load: impl FnOnce(&Library) -> Result<T, String>,
-    run: impl FnOnce(T) -> Result<(), Failure>,
+    run: impl FnOnce(T) -> Result<R, Failure>,
 ) -> ExitCode {
     let mut args = env::args_os();
     let program = args.next().unwrap_or_default();
@@ -130,7 +130,7 @@ pub fn scale_main<T>(
     };
     let result = match load(&library) {
         Ok(api) => match run(api) {
-            Ok(()) => ExitCode::SUCCESS,
+            Ok(result) => result.report(),
             Err(error) => error.report(),
         },
         Err(error) => report_loader_error(error),

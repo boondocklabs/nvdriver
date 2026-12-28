@@ -7,8 +7,8 @@ mod cuda_stress_probe;
 mod cuda_uvm_probe;
 
 use cuda_scale_probe::{
-    device_input, launch, mismatch, run_waves, transform, wave_steps, WaveConfig, WaveSteps, NAME,
-    PTX,
+    device_input, launch, mismatch, run_waves, transform, wave_steps, Teardown, WaveConfig,
+    WaveSteps, NAME, PTX,
 };
 use cuda_stress_probe::*;
 use std::{process::ExitCode, ptr};
@@ -22,7 +22,11 @@ const STREAMS: usize = 48;
 const EVENTS: usize = 192;
 const WAVE_WORDS: usize = 1024;
 
-fn large_buffers(runtime: &Runtime, device: Device) -> Result<u64, Failure> {
+fn large_buffers(
+    runtime: &Runtime,
+    device: Device,
+    cleanup: &mut Teardown,
+) -> Result<u64, Failure> {
     let kernel = Kernel::open(
         runtime,
         device,
@@ -31,12 +35,14 @@ fn large_buffers(runtime: &Runtime, device: Device) -> Result<u64, Failure> {
         ["phase1_ctx_create", "phase1_mod_load", "phase1_get_fn"],
     )?;
     let mut buffers = Vec::new();
-    buffers
-        .try_reserve_exact(BUFFERS)
-        .map_err(|_| Failure::Host {
-            message: "calloc(3200) failed",
+    let close_steps = ["phase1_mod_unload", "phase1_ctx_destroy"];
+    if buffers.try_reserve_exact(BUFFERS).is_err() {
+        cleanup.close(runtime, kernel, true, close_steps);
+        return Err(Failure::Host {
+            message: "unable to reserve 3200 buffer handles",
             exit: 2,
-        })?;
+        });
+    }
     let mut input = [0; CHECK_WORDS];
     let mut output = [0; CHECK_WORDS];
 
@@ -80,9 +86,9 @@ fn large_buffers(runtime: &Runtime, device: Device) -> Result<u64, Failure> {
         digest = hash_ends(digest, &output);
     }
     for address in buffers {
-        check("phase1_free", unsafe { (runtime.free)(address) })?;
+        cleanup.record("phase1_free", unsafe { (runtime.free)(address) });
     }
-    kernel.close(runtime, ["phase1_mod_unload", "phase1_ctx_destroy"])?;
+    cleanup.close(runtime, kernel, true, close_steps);
     Ok(digest)
 }
 
@@ -90,10 +96,11 @@ fn buffer_transform(index: usize) -> (u32, u32) {
     (0x5A3C9617 ^ index as u32, (index * 17 + 3) as u32)
 }
 
-fn run((runtime, events): (Runtime, Events)) -> Result<(), Failure> {
+fn run((runtime, events): (Runtime, Events)) -> Result<ExitCode, Failure> {
     device_count(&runtime)?;
     let device = device(&runtime, 0)?;
-    let digest = large_buffers(&runtime, device)?;
+    let mut cleanup = Teardown::default();
+    let digest = large_buffers(&runtime, device, &mut cleanup)?;
     let config = WaveConfig {
         waves: WAVES,
         last_event: EVENTS - 1,
@@ -106,14 +113,22 @@ fn run((runtime, events): (Runtime, Events)) -> Result<(), Failure> {
         &events,
         &[device],
         digest,
+        &mut cleanup,
     )?;
+    let (status, failure) = match cleanup.first {
+        Some((step, status)) => (status, format!(r#","failed_step":"{step}""#)),
+        None => (0, String::new()),
+    };
     println!(
         concat!(
-            r#"{{"passed":true,"device_bufs_total":{},"waves":{},"#,
+            r#"{{"passed":{},"rc_teardown":{}{},"device_bufs_total":{},"waves":{},"#,
             r#""simultaneous_contexts":{},"total_contexts":{},"#,
             r#""simultaneous_streams":{},"total_streams":{},"#,
             r#""simultaneous_events":{},"total_events":{},"digest":"0x{:016x}"}}"#,
         ),
+        status == 0,
+        status,
+        failure,
         BUFFERS,
         WAVES,
         CONTEXTS,
@@ -124,7 +139,11 @@ fn run((runtime, events): (Runtime, Events)) -> Result<(), Failure> {
         WAVES * CONTEXTS * EVENTS,
         digest,
     );
-    Ok(())
+    Ok(if status == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 fn main() -> ExitCode {

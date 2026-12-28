@@ -4,6 +4,12 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
+
+_VM_TESTS = str(Path(__file__).resolve().parents[1] / "vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd  # noqa: E402
 
 
 def build_probe(tool: str, target: Path) -> Path:
@@ -32,7 +38,7 @@ def build_stub_probe(source: Path, stub: str, target: Path, *, wrap: tuple[str, 
     executable = target / source.stem
     wraps = "".join(f",--wrap={symbol}" for symbol in wrap)
     subprocess.run(
-        [os.environ.get("CC", "cc"), "-O2", "-Wall", "-Wextra", "-Werror",
+        [*cc_cmd(), "-UNDEBUG", "-O2", "-Wall", "-Wextra", "-Werror",
          "-pthread", "-fPIC", "-x", "c", "-", "-c", "-o", str(obj)],
         input=stub, text=True, check=True, timeout=60,
     )

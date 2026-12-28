@@ -206,7 +206,7 @@ pub fn compile_kernels(
     name: &CStr,
     get: GetAttribute,
     devices: impl IntoIterator<Item = Device>,
-) -> Vec<u8> {
+) -> Option<Vec<u8>> {
     let (mut major, mut minor) = (0, 0);
     // SAFETY: NVRTC writes one integer to each output.
     unsafe { lib!((compiler.version)(&mut major, &mut minor)) };
@@ -237,15 +237,21 @@ pub fn compile_kernels(
         ));
         let rc = (compiler.compile)(program, opts.len() as i32, opts.as_ptr());
         if rc != 0 {
+            eprintln!("NVRTC compile failed ({rc})");
             let mut size = 0;
-            (compiler.log_size)(program, &mut size);
-            let mut log = malloc(size.saturating_add(1), 0u8);
-            (compiler.log)(program, log.as_mut_ptr().cast());
-            let message = CStr::from_bytes_until_nul(&log)
-                .map_or_else(|_| String::from_utf8_lossy(&log), CStr::to_string_lossy);
-            eprintln!("NVRTC compile failed ({rc}):\n{message}");
+            let mut log = Vec::<u8>::new();
+            if (compiler.log_size)(program, &mut size) == 0
+                && size != 0
+                && log.try_reserve_exact(size).is_ok()
+            {
+                log.resize(size, 0);
+                if (compiler.log)(program, log.as_mut_ptr().cast()) == 0 {
+                    let text = log.strip_suffix(&[0]).unwrap_or(&log);
+                    eprintln!("{}", String::from_utf8_lossy(text));
+                }
+            }
             (compiler.destroy)(&mut program);
-            std::process::exit(1);
+            return None;
         }
         let mut size = 0;
         lib!((compiler.ptx_size)(program, &mut size));
@@ -253,7 +259,23 @@ pub fn compile_kernels(
         lib!((compiler.ptx)(program, ptx.as_mut_ptr().cast()));
         ptx[size] = 0;
         lib!((compiler.destroy)(&mut program));
-        ptx
+        Some(ptx)
+    }
+}
+
+/// Preserve the earliest failure while still releasing independent resources.
+#[derive(Default)]
+pub struct Teardown(pub Status);
+
+impl Teardown {
+    pub fn record(&mut self, rc: Status, operation: &str) -> bool {
+        if rc != 0 {
+            eprintln!("Teardown error {rc} in {operation}");
+            if self.0 == 0 {
+                self.0 = rc;
+            }
+        }
+        rc == 0
     }
 }
 
@@ -261,12 +283,8 @@ pub struct Loss(pub f32);
 
 impl fmt::Display for Loss {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.0.is_nan() {
-            f.write_str(if self.0.is_sign_negative() {
-                "-nan"
-            } else {
-                "nan"
-            })
+        if !self.0.is_finite() {
+            f.write_str("null")
         } else {
             write!(f, "{:.6}", self.0)
         }

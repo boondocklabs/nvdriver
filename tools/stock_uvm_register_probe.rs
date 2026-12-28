@@ -250,10 +250,35 @@ fn run(path: &Path) -> Result<u8, u8> {
     let _gpu = open(Path::new("/dev/nvidia0"), 1)?;
 
     let client = rm_alloc::<()>(&control, 0, 0, 0, 0x0041, None).map_err(|()| 2u8)?;
+    // The client owns all subordinate allocations. Finish every UVM
+    // operation (and close its fd) before freeing that client, even on errors.
+    let outcome = register_gpu(path, &control, client);
+    if client != 0 {
+        let mut free = RmFree {
+            root: client,
+            parent: client,
+            object: client,
+            status: 0,
+        };
+        let (rc, errno) = unsafe { request(&control, RM_FREE, &mut free) };
+        if rc < 0 || free.status != 0 {
+            eprintln!(
+                "RM_FREE(0x{client:x}) failed: errno={errno} status=0x{:x}",
+                free.status
+            );
+            if matches!(outcome, Ok(0)) {
+                return Err(10);
+            }
+        }
+    }
+    outcome
+}
+
+fn register_gpu(path: &Path, control: &File, client: u32) -> Result<u8, u8> {
     let device = 0x80000001;
     let mut device_params = DeviceAlloc::default();
     rm_alloc(
-        &control,
+        control,
         client,
         client,
         device,
@@ -264,7 +289,7 @@ fn run(path: &Path) -> Result<u8, u8> {
     let subdevice = 0x20800001;
     let mut subdevice_params = SubdeviceAlloc { subdevice_id: 0 };
     rm_alloc(
-        &control,
+        control,
         client,
         device,
         subdevice,
@@ -272,7 +297,7 @@ fn run(path: &Path) -> Result<u8, u8> {
         Some(&mut subdevice_params),
     )
     .map_err(|()| 4u8)?;
-    let uuid = gpu_uuid(&control, client, subdevice)?;
+    let uuid = gpu_uuid(control, client, subdevice)?;
     print!("GPU0 UUID (bin): ");
     for value in uuid {
         print!("{value:02x}");
@@ -318,15 +343,6 @@ fn run(path: &Path) -> Result<u8, u8> {
             9
         };
     }
-
-    drop(uvm);
-    let mut free = RmFree {
-        root: client,
-        parent: client,
-        object: client,
-        status: 0,
-    };
-    unsafe { request(&control, RM_FREE, &mut free) };
     Ok(exit)
 }
 
@@ -336,7 +352,7 @@ fn main() -> std::process::ExitCode {
     let path = args
         .next()
         .unwrap_or_else(|| "/dev/stock-nvidia-uvm".into());
-    if args.next().is_some() || path.as_bytes().starts_with(b"-") {
+    if args.next().is_some() || path.is_empty() || path.as_bytes().starts_with(b"-") {
         eprintln!(
             "usage: {} [/dev/stock-nvidia-uvm]",
             program.to_string_lossy()

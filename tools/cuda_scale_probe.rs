@@ -132,6 +132,38 @@ macro_rules! wave_steps {
 }
 pub(crate) use wave_steps;
 
+/// Keep the first cleanup error while releasing independent CUDA objects.
+#[derive(Default)]
+pub struct Teardown {
+    pub first: Option<(&'static str, Status)>,
+}
+
+impl Teardown {
+    pub fn record(&mut self, step: &'static str, status: Status) {
+        if status != 0 {
+            eprintln!("FAIL {step}: CUresult={status}");
+            self.first.get_or_insert((step, status));
+        }
+    }
+
+    pub fn close(
+        &mut self,
+        runtime: &Runtime,
+        kernel: Kernel,
+        current: bool,
+        steps: [&'static str; 2],
+    ) {
+        // Unloading needs the matching current context. Destruction takes
+        // the explicit handle even when that context could not be selected.
+        if current {
+            self.record(steps[0], unsafe { (runtime.module_unload)(kernel.module) });
+        }
+        self.record(steps[1], unsafe {
+            (runtime.context_destroy)(kernel.context)
+        });
+    }
+}
+
 pub struct WaveConfig {
     pub waves: usize,
     pub last_event: usize,
@@ -157,6 +189,7 @@ pub fn run_waves<
     events: &Events,
     devices: &[Device],
     mut digest: u64,
+    cleanup: &mut Teardown,
 ) -> Result<u64, Failure> {
     let steps = &config.steps;
     let mut input = [0u32; WORDS];
@@ -240,17 +273,20 @@ pub fn run_waves<
             digest = hash_ends(digest, &output);
         }
         for context in contexts {
-            runtime.set_current(context.kernel.context, steps.cleanup_ctx)?;
-            check(steps.free, unsafe { (runtime.free)(context.address) })?;
-            for event in context.events {
-                check(steps.event_destroy, unsafe { (events.destroy)(event) })?;
+            let status = unsafe { (runtime.context_current)(context.kernel.context) };
+            cleanup.record(steps.cleanup_ctx, status);
+            if status == 0 {
+                cleanup.record(steps.free, unsafe { (runtime.free)(context.address) });
+                for event in context.events {
+                    cleanup.record(steps.event_destroy, unsafe { (events.destroy)(event) });
+                }
+                for stream in context.streams {
+                    cleanup.record(steps.stream_destroy, unsafe {
+                        (events.stream_destroy)(stream)
+                    });
+                }
             }
-            for stream in context.streams {
-                check(steps.stream_destroy, unsafe {
-                    (events.stream_destroy)(stream)
-                })?;
-            }
-            context.kernel.close(runtime, steps.close)?;
+            cleanup.close(runtime, context.kernel, status == 0, steps.close);
         }
     }
     Ok(digest)

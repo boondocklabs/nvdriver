@@ -1053,22 +1053,30 @@ pub(crate) unsafe fn nv_rs_ga10x_xid(line: *const u8, len: u32) {
 /// Copy a fallback PCI ROM while the caller holds the diagnostic GPU lease.
 #[cfg(nv_rs_unified)]
 pub(crate) unsafe fn copy_expansion_rom(pci: *mut c_void, out: &mut [u8]) -> Result<usize, i32> {
+    if out.len() < 512 {
+        return Err(-22);
+    }
+    // SAFETY: the caller retains the device lease through the ROM unmap.
     let dev = unsafe { pdev(pci) };
+    // SAFETY: the same lease pins the removal flag.
     if dev.is_null() || unsafe { nv_rs_pci_is_removed(pci) } {
         return Err(-19);
     }
     let mut size = 0;
+    // SAFETY: the device remains referenced, and size is writable.
     let rom = unsafe { bindings::pci_map_rom(dev, &mut size) };
     if rom.is_null() {
         return Err(-2);
     }
     let len = size.min(out.len());
     if len >= 512 {
+        // SAFETY: both the active mapping and the destination cover len bytes.
         unsafe { bindings::memcpy_fromio(out.as_mut_ptr().cast(), rom, len) };
     }
+    // SAFETY: pair every successful map, including undersized ROMs.
     unsafe { bindings::pci_unmap_rom(dev, rom) };
     if len < 512 {
-        Err(-5)
+        Err(-2)
     } else {
         Ok(len)
     }

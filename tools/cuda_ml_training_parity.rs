@@ -894,7 +894,7 @@ fn allocate(driver: &Driver, data: &mut Buffers) {
     }
 }
 
-fn free_buffers(driver: &Driver, data: &Buffers) {
+fn free_buffers(driver: &Driver, data: &Buffers, teardown: &mut Teardown) {
     unsafe {
         for address in [
             data.d_x,
@@ -951,11 +951,11 @@ fn free_buffers(driver: &Driver, data: &Buffers) {
             data.d_dx_ln1,
             data.d_dx,
         ] {
-            cu!((driver.free)(address));
+            teardown.record((driver.free)(address), "cuMemFree");
         }
         for (&m, &v) in data.d_m.iter().zip(&data.d_v) {
-            cu!((driver.free)(m));
-            cu!((driver.free)(v));
+            teardown.record((driver.free)(m), "cuMemFree");
+            teardown.record((driver.free)(v), "cuMemFree");
         }
     }
 }
@@ -1043,7 +1043,7 @@ fn initialize(driver: &Driver, random: &Random, data: &Buffers) {
     }
 }
 
-fn train(driver: &Driver, state: &mut Train) -> [f32; STEPS] {
+fn train(driver: &Driver, state: &mut Train, teardown: &mut Teardown) -> [f32; STEPS] {
     let data = &mut state.buffers;
     let (gamma, half, single) = (data.d_gamma1, data.d_x_ln1_h, data.d_x_ln1);
     state.cast(gamma, half, MODEL);
@@ -1086,8 +1086,8 @@ fn train(driver: &Driver, state: &mut Train) -> [f32; STEPS] {
                 size_of::<f32>()
             ));
         }
-        cu!((driver.graph_exec_destroy)(exec));
-        cu!((driver.graph_destroy)(graph));
+        teardown.record((driver.graph_exec_destroy)(exec), "cuGraphExecDestroy");
+        teardown.record((driver.graph_destroy)(graph), "cuGraphDestroy");
     }
     losses
 }
@@ -1125,12 +1125,15 @@ fn weight_digest(driver: &Driver, data: &Buffers) -> (u32, bool) {
     (digest, finite)
 }
 
-fn print_report(losses: [f32; STEPS], digest: u32, finite: bool) -> bool {
+fn print_report(losses: [f32; STEPS], digest: u32, finite: bool, rc_teardown: Status) -> bool {
     let first = losses[0];
     let last = losses[STEPS - 1];
     let strictly_decreasing = losses.windows(2).all(|w| w[1] < w[0]);
-    let passed =
-        finite && losses.iter().all(|loss| loss.is_finite()) && last < first && strictly_decreasing;
+    let passed = finite
+        && losses.iter().all(|loss| loss.is_finite())
+        && last < first
+        && strictly_decreasing
+        && rc_teardown == 0;
 
     print!(
         concat!(
@@ -1153,13 +1156,14 @@ fn print_report(losses: [f32; STEPS], digest: u32, finite: bool) -> bool {
     println!(
         concat!(
             r#"],"loss_step_0":{},"loss_step_9":{},"strictly_decreasing":{},"#,
-            r#""weights_finite":{},"weight_digest":"0x{:08x}","passed":{}}}"#,
+            r#""weights_finite":{},"weight_digest":"0x{:08x}","rc_teardown":{},"passed":{}}}"#,
         ),
         Loss(first),
         Loss(last),
         strictly_decreasing,
         finite,
         digest,
+        rc_teardown,
         passed
     );
     passed
@@ -1194,13 +1198,16 @@ fn main() -> ExitCode {
         kernels: Kernels::default(),
         buffers: Buffers::default(),
     };
-    let ptx = compile_kernels(
+    let Some(ptx) = compile_kernels(
         &compiler,
         TRAINING_SOURCE,
         c"ml_training_kernels.cu",
         driver.device_attribute,
         [device],
-    );
+    ) else {
+        unsafe { (driver.destroy)(context) };
+        return ExitCode::FAILURE;
+    };
     let mut module = ptr::null_mut();
     unsafe { cu!((driver.module)(&mut module, ptx.as_ptr().cast())) };
     drop(ptx);
@@ -1216,16 +1223,19 @@ fn main() -> ExitCode {
 
     allocate(&driver, &mut state.buffers);
     initialize(&driver, &random, &state.buffers);
-    let losses = train(&driver, &mut state);
+    let mut teardown = Teardown::default();
+    let losses = train(&driver, &mut state, &mut teardown);
     let (digest, finite) = weight_digest(&driver, &state.buffers);
-    let passed = print_report(losses, digest, finite);
-
     unsafe {
-        lib!((blas.destroy)(state.compute.handle));
-        cu!((driver.stream_destroy)(state.compute.stream));
-        cu!((driver.unload)(module));
+        teardown.record((blas.destroy)(state.compute.handle), "cublasDestroy");
+        teardown.record(
+            (driver.stream_destroy)(state.compute.stream),
+            "cuStreamDestroy",
+        );
+        teardown.record((driver.unload)(module), "cuModuleUnload");
     }
-    free_buffers(&driver, &state.buffers);
-    unsafe { cu!((driver.destroy)(context)) };
+    free_buffers(&driver, &state.buffers, &mut teardown);
+    unsafe { teardown.record((driver.destroy)(context), "cuCtxDestroy") };
+    let passed = print_report(losses, digest, finite, teardown.0);
     ExitCode::from(u8::from(!passed))
 }

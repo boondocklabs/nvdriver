@@ -31,6 +31,7 @@ def main(argv=None) -> None:
         check=True,
         cwd=ROOT,
         env=dict(os.environ, NV_RS_COMPAT_CONTROL_NODE=args.node),
+        timeout=120,
     )
     print(args.out)
 

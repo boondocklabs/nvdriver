@@ -1712,12 +1712,42 @@ const NPDE: u32 = 0x4544_504e;
 /// `s_vbiosParseFwsecUcodeDescFromBit` accepts.
 const FALCON_APP_FWSEC: [u8; 2] = [0x05, 0x85];
 
-/// Where the PCI ROM image starts in the PROM. Some boards (A100 PCIe) wrap the PROM in an `"NVGI"` header and put
-/// the first `0x55aa` image at a later 512-byte boundary; every other PROM starts with the image at 0. `rd32` reads
-/// the little-endian word at a 4-byte-aligned PROM offset below `len`.
+fn pci_rom_signature(word: u32) -> bool {
+    matches!(word as u16, ROM_SIG | 0xbb77 | 0x4e56)
+}
+
+/// NVGI v1/v2 indirect pointer and v3 RFRD directory. A recognized header
+/// must point to a real, word-aligned image within the 1 MiB PROM window.
+fn nvgi_image(rd32: &mut impl FnMut(usize) -> u32, len: usize, header: u32) -> Option<usize> {
+    let mut word = |offset| pci_rom_field(&mut *rd32, len, offset, 4).ok();
+    let image = match (header >> 8) & 0xff {
+        1 | 2 => word(((header >> 16) & 0x7fff) as usize + 4)?,
+        3 => {
+            let pointer = (word(8)? & 0x000f_ffff) as usize;
+            let directory = (word(pointer)? as usize).checked_add(0x1000)?;
+            if word(directory)? != 0x4452_4652 {
+                return None;
+            }
+            word(directory.checked_add(8)?)?
+        }
+        _ => return None,
+    } as usize;
+    (image < 0x10_0000 && image.is_multiple_of(4) && pci_rom_signature(word(image)?))
+        .then_some(image)
+}
+
+/// Where the PCI ROM image starts in the PROM. Prefer the recorded NVGI
+/// offset. Some A100 PROMs lack a recognized directory and carry the first
+/// image at a later 512-byte boundary. All reads are aligned words below `len`.
 pub fn pci_rom_offset(mut rd32: impl FnMut(usize) -> u32, len: usize) -> usize {
-    if len < 4 || rd32(0) != u32::from_le_bytes(*b"NVGI") {
+    if len < 4 || rd32(0) != 0x4947_564e {
         return 0;
+    }
+    if len >= 8 {
+        let header = rd32(4);
+        if matches!((header >> 8) & 0xff, 1..=3) {
+            return nvgi_image(&mut rd32, len, header).unwrap_or(0);
+        }
     }
     (0x200..=len - 4)
         .step_by(0x200)
@@ -1736,8 +1766,16 @@ fn pci_image(
     let mut last = read(field(p, 0x15)?, 1)? & 0x80 != 0;
     let n = field(p, read(field(p, 0xa)?, 2)? as usize).and_then(|v| field(v, 0xf))? & !0xf;
     if kind != 0x70 && read(n, 4).ok() == Some(NPDE) {
-        size = read(field(n, 8)?, 2)? * 512;
-        last = read(field(n, 0xa)?, 1)? & 0x80 != 0;
+        let revision = read(field(n, 4)?, 2)?;
+        let length = read(field(n, 6)?, 2)?;
+        let subimage = read(field(n, 8)?, 2)? * 512;
+        if matches!(revision, 0x0100 | 0x0101) && length <= 0x0a {
+            // Short NPDE has no indicator. A smaller sub-image implies a successor.
+            last &= size <= subimage;
+        } else {
+            last = read(field(n, 0xa)?, 1)? & 0x80 != 0;
+        }
+        size = subimage;
     }
     Ok((p, size, kind, last))
 }
@@ -1771,7 +1809,7 @@ pub fn pci_rom_extent(mut rd32: impl FnMut(usize) -> u32, len: usize) -> Option<
     let mut read = |offset, width| pci_rom_field(&mut rd32, len, offset, width);
     let mut base = 0;
     for _ in 0..16 {
-        if ![u32::from(ROM_SIG), 0xbb77, 0x4e56].contains(&read(base, 2).ok()?) {
+        if !pci_rom_signature(read(base, 2).ok()?) {
             return None;
         }
         let (p, size, _, last) = pci_image(base, &mut read).ok()?;
