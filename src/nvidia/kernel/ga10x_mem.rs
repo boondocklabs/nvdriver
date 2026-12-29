@@ -2555,7 +2555,7 @@ fn map_pt_slot(g: &mut Ga10xGpu, floor: u64, bar1_va: u64) {
         return;
     };
     let probe = if page >= floor {
-        bar1_roundtrip_probe(g, page, bar1_va + (page - floor))
+        fw::bar1_roundtrip_probe_with(g, page, bar1_va + (page - floor), fw::Bar1ProbePage::Scratch)
     } else {
         Err(ENOMEM)
     };
@@ -2576,12 +2576,11 @@ fn map_pt_slot(g: &mut Ga10xGpu, floor: u64, bar1_va: u64) {
     }
 }
 
-/// Writes `0x6a10_2b1a` via BAR0 at `phys` and clears `phys + 4`, drains and flushes FB,
-/// reads back through `bar1_va`, writes `0x51de_0ba1` through `bar1_va + 4`, reads back via BAR0
-/// at `phys + 4` when all BAR1 ops succeed, always unmaps BAR1, and zeroes both words.
+/// The static, fallback and dynamic checks all borrow client VRAM. The
+/// probe must leave a retained allocation intact when rebuilding BAR1.
 #[inline(never)]
 fn bar1_roundtrip_probe(g: &mut Ga10xGpu, phys: u64, bar1_va: u64) -> Result<(u32, u32), i32> {
-    fw::bar1_roundtrip_probe_with(g, phys, bar1_va)
+    fw::bar1_roundtrip_probe_with(g, phys, bar1_va, fw::Bar1ProbePage::Client)
 }
 
 /// A word written through the BAR0 window reads back through BAR1, and the other way round.

@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Exercise a live DRM BAR1 mapping across Linux's devices-only suspend test.
 //! Build: rustc --edition=2024 -O tools/drm_bar1_suspend.rs -o target/drm-bar1-suspend
-//! Run in run_vfio_guest.py with modeset=1, fbdev=0 and default sleep settings:
-//! After loading the DRM modules, run from the guest initramfs. The guest's
-//! virtio-9p shares can stop responding on resume. Copy the binary and
-//! libgcc_s.so.1 to /tmp, cd /, detach /repo and /usr, then use
-//! LD_LIBRARY_PATH=/tmp timeout -k 3 45 /tmp/drm-bar1-suspend --vfio-guest-pm-test /dev/dri/card0
+//! Run via tools/vm/drm_bar1_suspend_guest.sh in a disposable VFIO guest.
 
 #[allow(dead_code)]
 mod desktop_drm_abi;
@@ -66,10 +62,13 @@ struct Mapping {
 
 impl Mapping {
     fn new(file: &File, size: usize, offset: i64) -> io::Result<Self> {
+        // SAFETY: getpagesize has no arguments or caller preconditions.
         let page = unsafe { getpagesize() } as usize;
         if page < 4 || !size.is_multiple_of(page) || size == 0 {
             return Err(io::Error::other("invalid mapping length"));
         }
+        // SAFETY: the open DRM file and validated GEM offset describe the
+        // mapping. Let the kernel select the address and check MAP_FAILED.
         let addr = unsafe {
             mmap(
                 ptr::null_mut(),
@@ -92,13 +91,13 @@ impl Mapping {
 
     fn slots(&self) -> impl Iterator<Item = *mut u32> + '_ {
         (0..self.size)
-            .step_by(self.page)
+            .step_by(size_of::<u32>())
             .map(|i| self.addr.wrapping_add(i).cast())
     }
 
     fn write(&self, tag: u32) {
         for (i, slot) in self.slots().enumerate() {
-            // SAFETY: aligned word at the start of each live shared MMIO page.
+            // SAFETY: aligned word inside the live shared MMIO mapping.
             unsafe { ptr::write_volatile(slot, tag ^ i as u32) };
         }
         fence(Ordering::SeqCst);
@@ -118,6 +117,7 @@ impl Mapping {
 
 impl Drop for Mapping {
     fn drop(&mut self) {
+        // SAFETY: Mapping uniquely owns this successful mmap and its length.
         unsafe { munmap(self.addr.cast(), self.size) };
     }
 }
@@ -144,7 +144,7 @@ fn pci_bar1(card: &File) -> io::Result<RangeInclusive<u64>> {
 }
 
 // Linux pagemap treats VM_PFNMAP as a hole. Check the VMA flags instead,
-// then measure the minor faults incurred by touching one word per page.
+// then measure the minor faults incurred while reading the entire buffer.
 fn direct_mapping(smaps: &str, address: usize) -> bool {
     let mut selected = false;
     for line in smaps.lines() {
@@ -254,21 +254,81 @@ fn exercise(file: &File, info: &drm_mode_create_dumb, bar: RangeInclusive<u64>) 
     );
     test_devices(|| fs::read_to_string(PM_TEST), control)?;
 
-    // Default PM does not promise preservation of VRAM contents.
+    // A devices-only cycle on the test guest keeps VRAM powered. In
+    // particular, BAR1 setup must not leave probe words in a live buffer.
     let (changed, left) = measured_read(&a, tag)?;
-    let (_, right) = measured_read(&b, tag)?;
+    let (alias_changed, right) = measured_read(&b, tag)?;
     let warm = [measured_read(&a, tag)?.1, measured_read(&b, tag)?.1];
     println!(
-        "BAR1 resumed faults=[{left}, {right}] warm={warm:?} old_pattern_changed_pages={changed}"
+        "BAR1 resumed faults=[{left}, {right}] warm={warm:?} changed_words=[{changed}, {alias_changed}] bytes={size}"
     );
     check_faults([left, right], warm, pages)?;
+    if changed != 0 || alias_changed != 0 {
+        for (i, slot) in a
+            .slots()
+            .enumerate()
+            .filter(|&(i, slot)| {
+                // SAFETY: same live MMIO mapping as the measured read.
+                unsafe { ptr::read_volatile(slot) != tag ^ i as u32 }
+            })
+            .take(4)
+        {
+            // SAFETY: bounded diagnostic read of the same aligned word.
+            let value = unsafe { ptr::read_volatile(slot) };
+            println!(
+                "BAR1 changed offset={:#x} expected={:#x} read={value:#x}",
+                i * 4,
+                tag ^ i as u32
+            );
+        }
+        return Err(io::Error::other(
+            "held BAR1 contents changed during the device test",
+        ));
+    }
     for (src, dst, tag) in [(&b, &a, 0xde45_6700), (&a, &b, 0x54fe_0100)] {
         src.write(tag);
         if dst.mismatches(tag) != 0 {
             return Err(io::Error::other("post-resume alias readback failed"));
         }
     }
-    println!("BAR1 refaulted pages={} mismatches=0", pages * 2);
+    // Exercise the allocator with the old object still live. A stale
+    // mapping to a recycled first allocation would also pass alias checks.
+    let mut other = drm_mode_create_dumb {
+        width: info.width,
+        height: info.height,
+        bpp: info.bpp,
+        ..Default::default()
+    };
+    request(file, DRM_IOCTL_MODE_CREATE_DUMB, &mut other)?;
+    let mut second = drm_mode_map_dumb {
+        handle: other.handle,
+        ..Default::default()
+    };
+    request(file, DRM_IOCTL_MODE_MAP_DUMB, &mut second)?;
+    let fresh = Mapping::new(
+        file,
+        size,
+        i64::try_from(second.offset).map_err(io::Error::other)?,
+    )?;
+    if !direct_mapping(&fs::read_to_string("/proc/self/smaps")?, fresh.addr.addr()) {
+        return Err(io::Error::other("new GEM did not use BAR1"));
+    }
+    fresh.write(0xb012_0000);
+    if a.mismatches(0x54fe_0100) != 0 || fresh.mismatches(0xb012_0000) != 0 {
+        return Err(io::Error::other("new GEM overlapped the retained mapping"));
+    }
+    drop(fresh);
+    request(
+        file,
+        DRM_IOCTL_MODE_DESTROY_DUMB,
+        &mut drm_mode_destroy_dumb {
+            handle: other.handle,
+        },
+    )?;
+    println!(
+        "BAR1 refaulted pages={} mismatches=0 new_gem_isolated=true",
+        pages * 2
+    );
     Ok(())
 }
 

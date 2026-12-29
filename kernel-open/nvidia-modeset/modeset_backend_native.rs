@@ -60,6 +60,7 @@ pub fn nv_rs_kms_register_bar1_zap(callback: Option<fn(u32)>) {
 #[no_mangle]
 extern "C" fn kms_init_backend() {
     #[cfg(nv_rs_modeset_unified)]
+    // SAFETY: module initialization precedes callback registration.
     unsafe { DRM_ZAP.init() };
     unsafe {
         bindings::__mutex_init(

@@ -182,6 +182,7 @@ kernel::sync::global_lock! {
 }
 
 pub(super) unsafe fn init_tracking() {
+    // SAFETY: called once before registry callbacks publish any DRM device.
     unsafe {
         TRACKING.init();
         BAR1_FAULTS.init();
@@ -783,8 +784,8 @@ kernel::sync::global_lock! {
 }
 
 impl Bar1Faults {
-    // SAFETY: caller holds a live GEM reference and DeviceAccess.
     unsafe fn track(&mut self, gem: *mut Gem) {
+        // SAFETY: caller holds a live GEM reference and DeviceAccess.
         unsafe {
             if !(*gem).fault_linked {
                 (*gem).fault_next = self.head;
@@ -796,6 +797,8 @@ impl Bar1Faults {
 
     unsafe fn remove(&mut self, mut matches: impl FnMut(*mut Gem) -> bool) -> Option<*mut Gem> {
         let mut link = &raw mut self.head;
+        // SAFETY: final unlink takes the same lock, keeping every link
+        // live for this walk. The predicate never mutates the list.
         unsafe {
             while !(*link).is_null() {
                 let gem = *link;

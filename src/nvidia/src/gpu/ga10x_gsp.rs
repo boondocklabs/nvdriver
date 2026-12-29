@@ -1589,41 +1589,55 @@ pub trait Bar1RoundtripIo {
     fn flush_fb(&mut self) -> Bar1Result;
 }
 
-/// Runs the BAR0 <-> BAR1 round-trip probe at `(phys, bar1_va)`:
-/// maps a 4 KiB BAR1 window, writes `0x6a10_2b1a` to `phys` and clears `phys + 4` via BAR0
-/// before draining PRAMIN and flushing FB, verifies all three BAR1 ops return `0`, always
-/// unmaps BAR1, and zeroes both words before returning.
+/// A scratch page is privately allocated for the check. A client page
+/// can already belong to an NVKMS buffer retained across a runtime restart.
+#[derive(Clone, Copy)]
+pub enum Bar1ProbePage {
+    Scratch,
+    Client,
+}
+
+/// Check both directions with the client aperture quiesced. Restore the
+/// original words through BAR0 even if the BAR1 check fails part way.
 pub fn bar1_roundtrip_probe_with(
     io: &mut impl Bar1RoundtripIo,
     phys: u64,
     bar1_va: u64,
+    page: Bar1ProbePage,
 ) -> core::result::Result<(u32, u32), i32> {
     if io.bar1_map(bar1_va, 0x1000) != 0 {
         return Err(EIO);
     }
+    let (first, second) = match page {
+        Bar1ProbePage::Scratch => (0, 0),
+        Bar1ProbePage::Client => (io.bar0_read32(phys), io.bar0_read32(phys + 4)),
+    };
     io.bar0_write32(phys, 0x6a10_2b1a);
     io.bar0_write32(phys + 4, 0);
     let _ = io.bar0_read32(phys);
-    if let Err(e) = io.flush_fb() {
-        io.bar1_unmap();
-        io.bar0_write32(phys, 0);
-        io.bar0_write32(phys + 4, 0);
-        return Err(e);
-    }
-    let (mut got, mut flush) = (0u32, 0u32);
-    let bar1_ok = io.bar1_read32(0, &mut got) == 0
-        && io.bar1_write32(4, 0x51de_0ba1) == 0
-        && io.bar1_read32(4, &mut flush) == 0;
+    let result = io.flush_fb().and_then(|()| {
+        let (mut got, mut flush) = (0u32, 0u32);
+        if io.bar1_read32(0, &mut got) != 0
+            || io.bar1_write32(4, 0x51de_0ba1) != 0
+            || io.bar1_read32(4, &mut flush) != 0
+        {
+            return Err(EIO);
+        }
+        Ok(got)
+    });
     io.bar1_unmap();
-    if !bar1_ok {
-        io.bar0_write32(phys, 0);
-        io.bar0_write32(phys + 4, 0);
-        return Err(EIO);
+    let result = result.map(|got| (got, io.bar0_read32(phys + 4)));
+    io.bar0_write32(phys, first);
+    io.bar0_write32(phys + 4, second);
+    if matches!(page, Bar1ProbePage::Client) {
+        // Drain PRAMIN before reopening the client aperture.
+        let _ = io.bar0_read32(phys);
+        let restored = io.flush_fb();
+        if result.is_ok() {
+            restored?;
+        }
     }
-    let back = io.bar0_read32(phys + 4);
-    io.bar0_write32(phys, 0);
-    io.bar0_write32(phys + 4, 0);
-    Ok((got, back))
+    result
 }
 
 #[cfg(test)]

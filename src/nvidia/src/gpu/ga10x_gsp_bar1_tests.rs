@@ -2,7 +2,7 @@ extern crate std;
 
 use super::{
     activate_with_failure_diag, bar1_roundtrip_probe_with, Bar1FailureDiag, Bar1Invalidate,
-    Bar1RootIo, Bar1RoundtripIo,
+    Bar1ProbePage, Bar1RootIo, Bar1RoundtripIo,
 };
 use crate::gpu::chip_arch::BootId;
 use core::cell::{Cell, RefCell};
@@ -746,6 +746,7 @@ struct RoundtripMock {
     word1: u32,
     map_rc: i32,
     flush_rc: Result<(), i32>,
+    restore_rc: Result<(), i32>,
     bar1_read0_rc: i32,
     bar1_write4_rc: i32,
     bar1_read4_rc: i32,
@@ -762,6 +763,7 @@ impl RoundtripMock {
             word1,
             map_rc: 0,
             flush_rc: Ok(()),
+            restore_rc: Ok(()),
             bar1_read0_rc: 0,
             bar1_write4_rc: 0,
             bar1_read4_rc: 0,
@@ -834,6 +836,9 @@ impl Bar1RoundtripIo for RoundtripMock {
 
     fn flush_fb(&mut self) -> Result<(), i32> {
         self.trace.push(ProbeOp::FlushFb);
+        if self.word1_cleared_before_flush.is_some() {
+            return self.restore_rc;
+        }
         self.word1_cleared_before_flush = Some(self.word1 == 0);
         self.flush_rc
     }
@@ -843,7 +848,7 @@ impl Bar1RoundtripIo for RoundtripMock {
 fn bar1_roundtrip_probe_passing_trace_clears_phys4_before_flush_and_zeroes_both_words() {
     let mut io = RoundtripMock::new(0xdead_beef, PROBE_BAR1_PATTERN);
     assert_eq!(
-        bar1_roundtrip_probe_with(&mut io, PROBE_PHYS, PROBE_VA),
+        bar1_roundtrip_probe_with(&mut io, PROBE_PHYS, PROBE_VA, Bar1ProbePage::Scratch),
         Ok((PROBE_BAR0_PATTERN, PROBE_BAR1_PATTERN))
     );
     assert_eq!(io.word1_cleared_before_flush, Some(true));
@@ -873,7 +878,7 @@ fn bar1_roundtrip_probe_map_failure_returns_eio_without_bar0_or_unmap() {
     let mut io = RoundtripMock::new(0x1111_2222, 0x3333_4444);
     io.map_rc = -19;
     assert_eq!(
-        bar1_roundtrip_probe_with(&mut io, PROBE_PHYS, PROBE_VA),
+        bar1_roundtrip_probe_with(&mut io, PROBE_PHYS, PROBE_VA, Bar1ProbePage::Scratch),
         Err(-5)
     );
     assert_eq!(io.trace, [ProbeOp::Bar1Map(PROBE_VA, 0x1000)]);
@@ -886,7 +891,7 @@ fn bar1_roundtrip_probe_flush_failure_unmaps_and_zeroes_both_words() {
     let mut io = RoundtripMock::new(0x1111_2222, PROBE_BAR1_PATTERN);
     io.flush_rc = Err(-110);
     assert_eq!(
-        bar1_roundtrip_probe_with(&mut io, PROBE_PHYS, PROBE_VA),
+        bar1_roundtrip_probe_with(&mut io, PROBE_PHYS, PROBE_VA, Bar1ProbePage::Scratch),
         Err(-110)
     );
     assert_eq!(io.word1_cleared_before_flush, Some(true));
@@ -914,7 +919,7 @@ fn bar1_roundtrip_probe_write32_failure_with_stale_phys4_aborts_unmaps_and_zeroe
         io.bar1_write4_rc = -5;
         io.bar1_write4_mutates_on_err = mutates_on_err;
         assert_eq!(
-            bar1_roundtrip_probe_with(&mut io, PROBE_PHYS, PROBE_VA),
+            bar1_roundtrip_probe_with(&mut io, PROBE_PHYS, PROBE_VA, Bar1ProbePage::Scratch),
             Err(-5)
         );
         assert_eq!(io.word1_cleared_before_flush, Some(true));
@@ -943,7 +948,12 @@ fn bar1_roundtrip_probe_bar1_read_failures_abort_unmap_zero_and_skip_verify_read
     let mut read0_fail = RoundtripMock::new(0, PROBE_BAR1_PATTERN);
     read0_fail.bar1_read0_rc = -5;
     assert_eq!(
-        bar1_roundtrip_probe_with(&mut read0_fail, PROBE_PHYS, PROBE_VA),
+        bar1_roundtrip_probe_with(
+            &mut read0_fail,
+            PROBE_PHYS,
+            PROBE_VA,
+            Bar1ProbePage::Scratch
+        ),
         Err(-5)
     );
     assert_eq!(read0_fail.word0, 0);
@@ -966,7 +976,12 @@ fn bar1_roundtrip_probe_bar1_read_failures_abort_unmap_zero_and_skip_verify_read
     let mut read4_fail = RoundtripMock::new(0, PROBE_BAR1_PATTERN);
     read4_fail.bar1_read4_rc = -19;
     assert_eq!(
-        bar1_roundtrip_probe_with(&mut read4_fail, PROBE_PHYS, PROBE_VA),
+        bar1_roundtrip_probe_with(
+            &mut read4_fail,
+            PROBE_PHYS,
+            PROBE_VA,
+            Bar1ProbePage::Scratch
+        ),
         Err(-5)
     );
     assert_eq!(read4_fail.word0, 0);
@@ -1045,4 +1060,42 @@ fn activate_with_failure_diag_skips_diag_and_recover_on_success() {
     );
     assert_eq!(res, Ok(()));
     assert_eq!(events, ["activate"]);
+}
+
+#[test]
+fn bar1_probe_preserves_retained_client_words_on_success_and_failure() {
+    for case in 0..7 {
+        let mut io = RoundtripMock::new(0xdeaf_beef, 0x1234_5678);
+        match case {
+            0 => {}
+            1 => io.map_rc = -19,
+            2 => io.flush_rc = Err(-110),
+            3 => io.bar1_read0_rc = -19,
+            4 => {
+                io.bar1_write4_rc = -19;
+                io.bar1_write4_mutates_on_err = true;
+            }
+            5 => io.bar1_read4_rc = -19,
+            _ => io.restore_rc = Err(-110),
+        }
+        let result =
+            bar1_roundtrip_probe_with(&mut io, PROBE_PHYS, PROBE_VA, Bar1ProbePage::Client);
+        let expected = match case {
+            0 => Ok((PROBE_BAR0_PATTERN, PROBE_BAR1_PATTERN)),
+            2 | 6 => Err(-110),
+            _ => Err(-5),
+        };
+        assert_eq!(result, expected);
+        assert_eq!((io.word0, io.word1), (0xdeaf_beef, 0x1234_5678));
+        if case == 1 {
+            assert_eq!(io.trace, [ProbeOp::Bar1Map(PROBE_VA, 0x1000)]);
+        } else {
+            assert!(io.trace.ends_with(&[
+                ProbeOp::Bar0Write32(PROBE_PHYS, 0xdeaf_beef),
+                ProbeOp::Bar0Write32(PROBE_PHYS + 4, 0x1234_5678),
+                ProbeOp::Bar0Read32(PROBE_PHYS),
+                ProbeOp::FlushFb,
+            ]));
+        }
+    }
 }
