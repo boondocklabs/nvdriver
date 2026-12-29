@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: MIT
 # For a disposable run_vfio_guest.py guest with the Rust driver. Run with
 # --cmd 'cp /repo/tools/vm/drm_bar1_suspend_guest.sh /tmp/pm && sh /tmp/pm'
+# Set BAR1_NEW_SCANOUT=1 in the guest command to also require new scanout
+# allocations. On TU106 a full GSP restart can lose the display parent
+# object independently of the mappings under test.
 # Stage the DRM dependency modules in target/physical-display alongside a
 # dependencies file listing the module basenames in load order, one per line.
 # A modular x86_64 Debian guest uses drm, drm_kms_helper, drm_client_lib,

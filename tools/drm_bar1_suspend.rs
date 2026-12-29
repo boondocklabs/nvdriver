@@ -182,8 +182,12 @@ fn measured_read(mapping: &Mapping, tag: u32) -> io::Result<(usize, c_long)> {
     Ok((changed, faults()? - before))
 }
 
-fn check_faults(first: [c_long; 2], warm: [c_long; 2], pages: usize) -> io::Result<()> {
-    if first != [pages as c_long; 2] || warm != [0; 2] {
+fn check_faults<const N: usize>(
+    first: [c_long; N],
+    warm: [c_long; N],
+    pages: usize,
+) -> io::Result<()> {
+    if first != [pages as c_long; N] || warm != [0; N] {
         return Err(io::Error::other(format!(
             "unexpected minor faults first={first:?} warm={warm:?} expected={pages} per alias"
         )));
@@ -218,22 +222,62 @@ fn test_devices(
     reset
 }
 
-fn exercise(file: &File, info: &drm_mode_create_dumb, bar: RangeInclusive<u64>) -> io::Result<()> {
-    let mut map = drm_mode_map_dumb {
-        handle: info.handle,
-        ..Default::default()
-    };
-    request(file, DRM_IOCTL_MODE_MAP_DUMB, &mut map)?;
-    let size = usize::try_from(info.size).map_err(io::Error::other)?;
-    let offset = i64::try_from(map.offset).map_err(io::Error::other)?;
-    let a = Mapping::new(file, size, offset)?;
-    let b = Mapping::new(file, size, offset)?;
-    let smaps = fs::read_to_string("/proc/self/smaps")?;
-    for alias in [&a, &b] {
-        if !direct_mapping(&smaps, alias.addr.addr()) {
+struct Buffer<'a> {
+    file: &'a File,
+    handle: u32,
+    size: usize,
+}
+
+impl<'a> Buffer<'a> {
+    fn new(file: &'a File) -> io::Result<Self> {
+        let mut info = drm_mode_create_dumb {
+            width: 128,
+            height: 128,
+            bpp: 32,
+            ..Default::default()
+        };
+        request(file, DRM_IOCTL_MODE_CREATE_DUMB, &mut info)?;
+        Ok(Self {
+            file,
+            handle: info.handle,
+            size: usize::try_from(info.size).map_err(io::Error::other)?,
+        })
+    }
+
+    fn mapping(&self) -> io::Result<Mapping> {
+        let mut map = drm_mode_map_dumb {
+            handle: self.handle,
+            ..Default::default()
+        };
+        request(self.file, DRM_IOCTL_MODE_MAP_DUMB, &mut map)?;
+        let offset = i64::try_from(map.offset).map_err(io::Error::other)?;
+        let m = Mapping::new(self.file, self.size, offset)?;
+        if !direct_mapping(&fs::read_to_string("/proc/self/smaps")?, m.addr.addr()) {
             return Err(io::Error::other("expected a direct IO PFN mapping"));
         }
+        Ok(m)
     }
+
+    fn destroy(self) -> io::Result<()> {
+        request(
+            self.file,
+            DRM_IOCTL_MODE_DESTROY_DUMB,
+            &mut drm_mode_destroy_dumb {
+                handle: self.handle,
+            },
+        )
+    }
+}
+
+fn exercise(file: &File, bar: RangeInclusive<u64>) -> io::Result<()> {
+    let first = Buffer::new(file)?;
+    let second = Buffer::new(file)?;
+    let size = first.size;
+    let a = first.mapping()?;
+    let b = first.mapping()?;
+    let other = second.mapping()?;
+    let other_tag = 0xb012_0000;
+    other.write(other_tag);
     let pages = size / a.page;
     let tag = 0x12ab_3400;
     a.write(tag);
@@ -242,13 +286,14 @@ fn exercise(file: &File, info: &drm_mode_create_dumb, bar: RangeInclusive<u64>) 
         || cold != pages as c_long
         || measured_read(&a, tag)? != (0, 0)
         || measured_read(&b, tag)? != (0, 0)
+        || measured_read(&other, other_tag)? != (0, 0)
     {
         return Err(io::Error::other(format!(
             "alias calibration failed mismatches={initial} faults={cold} expected={pages}"
         )));
     }
     println!(
-        "BAR1 range={:#x}..={:#x} aliases=2 pages_per_alias={pages} cold={cold} warm=0",
+        "BAR1 range={:#x}..={:#x} objects=2 mappings=3 pages_per_mapping={pages} cold={cold} warm=0",
         bar.start(),
         bar.end()
     );
@@ -258,12 +303,17 @@ fn exercise(file: &File, info: &drm_mode_create_dumb, bar: RangeInclusive<u64>) 
     // particular, BAR1 setup must not leave probe words in a live buffer.
     let (changed, left) = measured_read(&a, tag)?;
     let (alias_changed, right) = measured_read(&b, tag)?;
-    let warm = [measured_read(&a, tag)?.1, measured_read(&b, tag)?.1];
+    let (other_changed, other_faults) = measured_read(&other, other_tag)?;
+    let warm = [
+        measured_read(&a, tag)?.1,
+        measured_read(&b, tag)?.1,
+        measured_read(&other, other_tag)?.1,
+    ];
     println!(
-        "BAR1 resumed faults=[{left}, {right}] warm={warm:?} changed_words=[{changed}, {alias_changed}] bytes={size}"
+        "BAR1 resumed faults=[{left}, {right}, {other_faults}] warm={warm:?} changed_words=[{changed}, {alias_changed}, {other_changed}] bytes_each={size}"
     );
-    check_faults([left, right], warm, pages)?;
-    if changed != 0 || alias_changed != 0 {
+    check_faults([left, right, other_faults], warm, pages)?;
+    if changed != 0 || alias_changed != 0 || other_changed != 0 {
         for (i, slot) in a
             .slots()
             .enumerate()
@@ -291,45 +341,40 @@ fn exercise(file: &File, info: &drm_mode_create_dumb, bar: RangeInclusive<u64>) 
             return Err(io::Error::other("post-resume alias readback failed"));
         }
     }
-    // Exercise the allocator with the old object still live. A stale
-    // mapping to a recycled first allocation would also pass alias checks.
-    let mut other = drm_mode_create_dumb {
-        width: info.width,
-        height: info.height,
-        bpp: info.bpp,
-        ..Default::default()
-    };
-    request(file, DRM_IOCTL_MODE_CREATE_DUMB, &mut other)?;
-    let mut second = drm_mode_map_dumb {
-        handle: other.handle,
-        ..Default::default()
-    };
-    request(file, DRM_IOCTL_MODE_MAP_DUMB, &mut second)?;
-    let fresh = Mapping::new(
-        file,
-        size,
-        i64::try_from(second.offset).map_err(io::Error::other)?,
-    )?;
-    if !direct_mapping(&fs::read_to_string("/proc/self/smaps")?, fresh.addr.addr()) {
-        return Err(io::Error::other("new GEM did not use BAR1"));
+    // A new VMA for the retained second object must share that object's
+    // contents and stay independent of the first object.
+    let fresh = second.mapping()?;
+    if other.mismatches(other_tag) != 0 || fresh.mismatches(other_tag) != 0 {
+        return Err(io::Error::other("retained objects overlap or disagree"));
     }
-    fresh.write(0xb012_0000);
-    if a.mismatches(0x54fe_0100) != 0 || fresh.mismatches(0xb012_0000) != 0 {
-        return Err(io::Error::other("new GEM overlapped the retained mapping"));
+    fresh.write(0xec54_0000);
+    if a.mismatches(0x54fe_0100) != 0 || other.mismatches(0xec54_0000) != 0 {
+        return Err(io::Error::other("post-resume mapping alias error"));
     }
-    drop(fresh);
-    request(
-        file,
-        DRM_IOCTL_MODE_DESTROY_DUMB,
-        &mut drm_mode_destroy_dumb {
-            handle: other.handle,
-        },
-    )?;
     println!(
-        "BAR1 refaulted pages={} mismatches=0 new_gem_isolated=true",
-        pages * 2
+        "BAR1 refaulted pages={} mismatches=0 fresh_mmap_ok=true",
+        pages * 3
     );
-    Ok(())
+
+    // Creating another scanout also requires reconstruction of the GSP
+    // display channels. Keep that diagnostic separate from mapping PM.
+    if env::var("BAR1_NEW_SCANOUT").as_deref() == Ok("1") {
+        let new = Buffer::new(file)
+            .map_err(|e| io::Error::other(format!("post-resume CREATE_DUMB: {e}")))?;
+        let mapping = new.mapping()?;
+        mapping.write(0xcf02_0000);
+        if a.mismatches(0x54fe_0100) != 0
+            || other.mismatches(0xec54_0000) != 0
+            || mapping.mismatches(0xcf02_0000) != 0
+        {
+            return Err(io::Error::other("new scanout overlaps a retained buffer"));
+        }
+        drop(mapping);
+        new.destroy()?;
+    }
+    drop((a, b, other, fresh));
+    second.destroy()?;
+    first.destroy()
 }
 
 fn main() -> io::Result<()> {
@@ -360,20 +405,7 @@ fn main() -> io::Result<()> {
     }
     let file = File::options().read(true).write(true).open(card)?;
     let bar = pci_bar1(&file)?;
-    let mut info = drm_mode_create_dumb {
-        width: 128,
-        height: 128,
-        bpp: 32,
-        ..Default::default()
-    };
-    request(&file, DRM_IOCTL_MODE_CREATE_DUMB, &mut info)?;
-    let result = exercise(&file, &info, bar);
-    let mut destroy = drm_mode_destroy_dumb {
-        handle: info.handle,
-    };
-    let cleanup = request(&file, DRM_IOCTL_MODE_DESTROY_DUMB, &mut destroy);
-    result?;
-    cleanup?;
+    exercise(&file, bar)?;
     println!("BAR1 PASS held GEM aliases survived devices-only suspend");
     Ok(())
 }
@@ -397,6 +429,7 @@ VmFlags: pf
     #[test]
     fn detects_partial_invalidation_and_repeated_faults() {
         assert!(check_faults([16, 16], [0, 0], 16).is_ok());
+        assert!(check_faults([16, 16, 0], [0, 0, 0], 16).is_err());
         assert!(check_faults([16, 15], [0, 0], 16).is_err());
         assert!(check_faults([0, 16], [0, 0], 16).is_err());
         assert!(check_faults([16, 16], [1, 0], 16).is_err());
