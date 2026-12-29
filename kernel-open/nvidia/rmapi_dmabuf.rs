@@ -49,14 +49,13 @@ struct Range {
     size: u64,
 }
 
-#[repr(C)]
 pub(crate) struct Pending {
-    pub(crate) buffer: *mut b::dma_buf,
-    pub(crate) fd: i32,
+    buffer: *mut b::dma_buf,
+    fd: i32,
 }
 
 impl Pending {
-    pub(super) const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             buffer: ptr::null_mut(),
             fd: -1,
@@ -77,7 +76,7 @@ impl Pending {
         fd
     }
 
-    pub(super) fn publish(&mut self) {
+    pub(crate) fn publish(mut self) {
         if !self.buffer.is_null() {
             unsafe { b::fd_install(self.fd as u32, (*self.buffer).file) };
             self.buffer = ptr::null_mut();
@@ -540,26 +539,27 @@ impl Drop for FileRef {
     }
 }
 
-#[no_mangle]
-pub(crate) unsafe extern "C" fn nv_rs_rmapi_export_vram_object(
+/// Resolve a UVM external mapping after releasing the UVM lock. The
+/// caller owns the pending fd until usercopy succeeds.
+pub(crate) fn export_vram_object(
     fd: i32,
-    client: u32,
-    handle: u32,
-    offset: u64,
+    (client, handle, offset): (u32, u32, u64),
     size: u64,
     allow_mmap: bool,
-    status_out: *mut u32,
-    pending: *mut Pending,
+    status_out: &mut u32,
+    pending: &mut Pending,
 ) -> i32 {
-    unsafe { status_out.write(INVALID_ARGUMENT) };
+    *status_out = INVALID_ARGUMENT;
     if size == 0 || (offset | size) & PAGE_MASK != 0 {
         return EINVAL;
     }
+    // SAFETY: fget checks the fd and returns a reference owned by FileRef.
     let file = unsafe { b::fget(fd as u32) };
     if file.is_null() {
         return -(b::EBADF as i32);
     }
     let _file = FileRef(file);
+    // SAFETY: FileRef pins the non-null file and its operations.
     let ops = unsafe { (*file).f_op };
     if ops != &raw const nv_rs_rmapi_operations && ops != &raw const nv_rs_rmapi_gpu_operations {
         return EINVAL;
@@ -569,6 +569,7 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_export_vram_object(
         let Ok(lock) = NodeLock::lock() else {
             return ERESTARTSYS;
         };
+        // SAFETY: the checked RM file owns its context and the node lock guards it.
         let caller = unsafe { Caller::read((*file).private_data.cast(), client, &lock) };
         let mut exports = ResolvedBatch::new(&lock);
         let attempt = (|| {
@@ -590,22 +591,13 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_export_vram_object(
     };
     match result {
         Ok(buffer) => {
-            let fd = unsafe { &mut *pending }.reserve(buffer);
-            unsafe { status_out.write(if fd >= 0 { 0 } else { status(fd) }) };
+            let fd = pending.reserve(buffer);
+            *status_out = if fd >= 0 { 0 } else { status(fd) };
             fd
         }
         Err(code) => {
-            unsafe { status_out.write(code) };
+            *status_out = code;
             EINVAL
         }
-    }
-}
-
-#[no_mangle]
-pub(crate) unsafe extern "C" fn nv_rs_vram_export_reply(pending: *mut Pending, delivered: bool) {
-    if delivered {
-        unsafe { (*pending).publish() };
-    } else {
-        unsafe { ptr::drop_in_place(pending) };
     }
 }

@@ -168,6 +168,7 @@ mod pci_adapter_native {
 }
 static RM: Mutex<()> = Mutex::new(());
 mod rmapi_ioctl_native {
+    pub(crate) use crate::vram as rmapi_dmabuf;
     pub mod rmapi_pages {
         pub fn eviction_enabled() -> bool {
             crate::EVICT.get()
@@ -604,6 +605,86 @@ mod bindings {
     }
 }
 
+// Drive the actual UVM ioctl reply path against the same DMA-BUF mock as
+// RM. A second cancellation will trip the reservation and refcount checks.
+mod uvm_node {
+    use super::*;
+    use std::ffi::{c_long, c_ulong};
+    use std::mem::MaybeUninit;
+
+    thread_local! {
+        static LOCKED: Cell<bool> = Cell::new(false);
+        static BUFFER: Cell<*mut b::dma_buf> = Cell::new(ptr::null_mut());
+    }
+
+    struct Handle {
+        state: (*mut c_void,),
+    }
+    struct UvmGuard;
+    impl UvmGuard {
+        fn interruptible() -> Result<Self, i32> {
+            assert!(!LOCKED.replace(true));
+            Ok(Self)
+        }
+    }
+    impl Drop for UvmGuard {
+        fn drop(&mut self) {
+            assert!(LOCKED.replace(false));
+        }
+    }
+    struct UvmFile;
+    impl UvmFile {
+        fn external_object(&self, va: u64, size: u64) -> Option<(u32, u32, u64)> {
+            assert!(LOCKED.get());
+            assert_eq!((va, size), (0x10000, 4096));
+            Some((1, 2, 0))
+        }
+    }
+    mod bindings {
+        use super::*;
+        pub const EFAULT: u32 = 14;
+        pub const ERESTARTSYS: u32 = 512;
+        pub fn copy_from_user(dst: *mut c_void, _: *const c_void, len: usize) -> usize {
+            assert_eq!(len, size_of::<VramRequest>());
+            let req = VramRequest {
+                va: 0x10000,
+                size: 4096,
+                flags: 1,
+                fd: -1,
+                status: 1,
+                rm_fd: 3,
+            };
+            // SAFETY: export_vram supplies space for one uninitialized request.
+            unsafe { dst.cast::<VramRequest>().write(req) };
+            0
+        }
+        pub fn copy_to_user(dst: *mut c_void, src: *const c_void, len: usize) -> usize {
+            assert!(RESERVED.get());
+            assert_eq!(len, size_of::<VramRequest>());
+            // SAFETY: export_vram has initialized the complete reply.
+            let req = unsafe { &*src.cast::<VramRequest>() };
+            assert_eq!((req.fd, req.status), (9, 0));
+            usize::from(dst.is_null()) // short copy if the output is unavailable
+        }
+    }
+    // UVM_EXPORT
+    pub fn take_buffer() -> *mut b::dma_buf {
+        assert!(!LOCKED.get());
+        BUFFER.replace(ptr::null_mut())
+    }
+    pub fn reply(buffer: *mut b::dma_buf, delivered: bool) {
+        assert!(BUFFER.replace(buffer).is_null());
+        let mut file = UvmFile;
+        let mut handle = Handle {
+            state: ((&raw mut file).cast(),),
+        };
+        let rc = export_vram(&raw mut handle, delivered as c_ulong);
+        assert_eq!(rc, if delivered { 0 } else { -14 });
+        assert!(BUFFER.get().is_null());
+        assert!(!RESERVED.get());
+    }
+}
+
 mod vram {
     use super::*;
     use abi::{Batch, Extent, Pin as MemoryPin, Removal, Table, MAX_EXTENTS, MAX_OBJECTS};
@@ -635,6 +716,18 @@ mod vram {
         unsafe { release(db) }
     }
     // PENDING
+    pub(crate) fn export_vram_object(
+        fd: i32,
+        source: (u32, u32, u64),
+        size: u64,
+        allow_mmap: bool,
+        status: &mut u32,
+        pending: &mut Pending,
+    ) -> i32 {
+        assert_eq!((fd, source, size, allow_mmap), (3, (1, 2, 0), 4096, true));
+        *status = 0;
+        pending.reserve(uvm_node::take_buffer())
+    }
     // SUSPEND
     // VRAM
     pub unsafe fn revoked(db: *mut b::dma_buf) -> bool {
@@ -741,14 +834,10 @@ mod vram {
                 pins: &pin0,
                 pin_count: 1,
             };
-            // An abandoned FD reservation must queue the transferred pins.
-            {
-                let db = nv_rs_vram_export_create(&batch);
-                assert!(!is_err(db));
-                let mut pending = Pending::new();
-                assert_eq!(pending.reserve(db), 9);
-                assert!(RESERVED.get());
-            }
+            // A short usercopy must cancel the fd and queue transferred pins once.
+            let db = nv_rs_vram_export_create(&batch);
+            assert!(!is_err(db));
+            uvm_node::reply(db, false);
             assert!(!RESERVED.get());
             assert_eq!(LIVE.get(), 0);
             flush_unpins();
@@ -756,12 +845,8 @@ mod vram {
 
             let db = nv_rs_vram_export_create(&batch);
             assert!(!is_err(db));
-            {
-                let mut pending = Pending::new();
-                assert_eq!(pending.reserve(db), 9);
-                pending.publish();
-                FILE.set(db);
-            }
+            uvm_node::reply(db, true);
+            FILE.set(db);
             assert!(!RESERVED.get());
             let mut driver = b::Driver {
                 name: c"unknown".as_ptr().cast(),

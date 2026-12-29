@@ -151,15 +151,6 @@ unsafe extern "C" {
     fn nv_rs_rmapi_owns_standard_nodes() -> bool;
 }
 
-#[cfg(nv_rs_unified)]
-type VramReply = crate::rmapi_ioctl_native::rmapi_dmabuf::Pending;
-#[cfg(not(nv_rs_unified))]
-#[repr(C)]
-struct VramReply {
-    buffer: *mut bindings::dma_buf,
-    fd: i32,
-}
-
 #[repr(C)]
 struct VramRequest {
     va: u64,
@@ -171,26 +162,6 @@ struct VramRequest {
 }
 
 unsafe extern "C" {
-    fn nv_rs_uvm_file_external_object(
-        file: *mut c_void,
-        va: u64,
-        size: u64,
-        client: *mut u32,
-        object: *mut u32,
-        offset: *mut u64,
-    ) -> i32;
-    fn nv_rs_rmapi_export_vram_object(
-        fd: i32,
-        client: u32,
-        object: u32,
-        offset: u64,
-        size: u64,
-        allow_mmap: bool,
-        status: *mut u32,
-        reply: *mut VramReply,
-    ) -> i32;
-    fn nv_rs_vram_export_reply(reply: *mut VramReply, delivered: bool);
-
     fn nv_rs_uvm_file_release(state: *mut c_void);
     fn nv_rs_runtime_engines() -> bool;
 }
@@ -459,52 +430,42 @@ unsafe extern "C" fn release(inode: *mut bindings::inode, file: *mut bindings::f
 }
 
 fn export_vram(handle: *mut Handle, arg: c_ulong) -> c_long {
+    use crate::rmapi_ioctl_native::rmapi_dmabuf;
+
     let user = ptr::without_provenance_mut::<c_void>(arg as usize);
     let mut request = MaybeUninit::<VramRequest>::uninit();
+    // SAFETY: request covers the complete ioctl payload. Usercopy checks the source.
     if unsafe {
         bindings::copy_from_user(request.as_mut_ptr().cast(), user, size_of::<VramRequest>())
     } != 0
     {
         return -(bindings::EFAULT as c_long);
     }
+    // SAFETY: the whole integer-only request was copied successfully.
     let mut request = unsafe { request.assume_init() };
-    let mut reply = VramReply {
-        buffer: ptr::null_mut(),
-        fd: -1,
-    };
+    let mut pending = rmapi_dmabuf::Pending::new();
     request.fd = -1;
     request.status = 0x1f;
     if request.flags & !1 == 0 {
-        let (mut client, mut object, mut offset) = (0, 0, 0);
-        let rc = {
+        let source = {
             let _lock = match UvmGuard::interruptible() {
                 Ok(lock) => lock,
                 Err(error) => return error as c_long,
             };
-            unsafe {
-                nv_rs_uvm_file_external_object(
-                    (*handle).state.0.cast(),
-                    request.va,
-                    request.size,
-                    &mut client,
-                    &mut object,
-                    &mut offset,
-                )
-            }
+            // SAFETY: the open handle pins the initialized UvmFile at offset
+            // zero in FileState. Only its lookup result leaves the UVM lock.
+            let file = unsafe { &*(*handle).state.0.cast::<crate::uvm_node::UvmFile>() };
+            file.external_object(request.va, request.size)
         };
-        if rc == 0 {
-            let fd = unsafe {
-                nv_rs_rmapi_export_vram_object(
-                    request.rm_fd,
-                    client,
-                    object,
-                    offset,
-                    request.size,
-                    request.flags & 1 != 0,
-                    &mut request.status,
-                    &mut reply,
-                )
-            };
+        if let Some(source) = source {
+            let fd = rmapi_dmabuf::export_vram_object(
+                request.rm_fd,
+                source,
+                request.size,
+                request.flags & 1 != 0,
+                &mut request.status,
+                &mut pending,
+            );
             if fd == -(bindings::ERESTARTSYS as i32) {
                 return fd as c_long;
             }
@@ -515,15 +476,16 @@ fn export_vram(handle: *mut Handle, arg: c_ulong) -> c_long {
             request.status = 0x1e;
         }
     }
-    let copied = unsafe {
+    // SAFETY: the initialized reply has the same size as the input.
+    if unsafe {
         bindings::copy_to_user(user, (&raw const request).cast(), size_of::<VramRequest>())
-    } == 0;
-    unsafe { nv_rs_vram_export_reply(&mut reply, copied) };
-    if copied {
-        0
-    } else {
-        -(bindings::EFAULT as c_long)
+    } != 0
+    {
+        // Pending alone releases the reservation and dma-buf on error.
+        return -(bindings::EFAULT as c_long);
     }
+    pending.publish();
+    0
 }
 
 // Start under UVM alone for host metadata and queries, as well as the

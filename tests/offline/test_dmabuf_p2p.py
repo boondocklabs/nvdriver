@@ -2,7 +2,7 @@
 from pathlib import Path
 import unittest
 
-from native_fixture import KERNEL, run_rust_case
+from native_fixture import KERNEL, function, run_rust_case
 
 
 def section(text, start, end):
@@ -18,6 +18,7 @@ class DmabufP2pHostTests(unittest.TestCase):
         vram = (driver / "dmabuf_vram_native.rs").read_text()
         abi = (driver / "dmabuf_vram_abi.rs").read_text()
         rm = (driver / "rmapi_dmabuf.rs").read_text()
+        uvm = (driver / "uvm_device_native.rs").read_text()
         fixture = Path(__file__).with_suffix(".rs").read_text()
         # Only replace kernel API types and callback tables. Exercise the
         # original Rust bodies, including the unified build's BAR1 policy.
@@ -25,6 +26,8 @@ class DmabufP2pHostTests(unittest.TestCase):
         fixture = fixture.replace("// RAW_EXPORT", section(dma, "fn err_ptr<", 'unsafe extern "C" fn attach(')
                                   + section(dma, 'pub unsafe extern "C" fn nv_rs_dmabuf_export_bar1(', "macro_rules!"))
         fixture = fixture.replace("// PENDING", section(rm, "pub(crate) struct Pending", 'unsafe extern "C" {'))
+        fixture = fixture.replace("// UVM_EXPORT", section(uvm, "#[repr(C)]\nstruct VramRequest", '\n}')
+                                  + "\n}\n" + function(uvm, "export_vram"))
         fixture = fixture.replace("// ABI", abi[abi.index("pub(crate) const MAX_OBJECTS:"):])
         suspend = (driver / "dmabuf_suspend.rs").read_text()
         gate = (driver / "dmabuf_gate.rs").read_text()
