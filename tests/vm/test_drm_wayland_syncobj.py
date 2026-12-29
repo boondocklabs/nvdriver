@@ -2607,7 +2607,8 @@ class NativeWaitQueue(unittest.TestCase):
         from native_fixture import function, run_rust_case
 
         src = DRM_SOURCE.with_name("drm_gem_native.rs").read_text()
-        code = function(src,"pin_bar1") + "\n" + function(src,"unpin_bar1") + "\n" + "\n".join("unsafe " + function(src, name) for name in (
+        from native_fixture import bar1_gate
+        code = bar1_gate() + "\n" + "\n".join("unsafe " + function(src, name) for name in (
             "fbdev_ttm_client", "dumb_buffer", "enter_backing", "gem_vmap", "gem_vunmap",
             "gem_export", "release_gpu", "map_scanout_sgt", "free_scanout_sgt",
         ))
@@ -2641,9 +2642,15 @@ struct Memory {
     is_vidmem:u8,bar1_phys:u64,rm_ctxdma_handle:u32,size:u64,bar1_gate:AtomicU32,
     pages:*mut *mut u8,page_count:u32,
 }
+struct EmptyFaults;
+const BAR1_FAULTS:EmptyFaults=EmptyFaults;
+impl EmptyFaults {
+    fn lock(&self)->Self { EmptyFaults }
+    fn remove(&mut self,_:impl FnMut(*mut Gem)->bool) { unreachable!() }
+}
 struct Gem {
     dev:*mut b::drm_device,device:*mut Device,memory:*mut Memory,kind:u32,
-    host_pages:bool,fbdev_client:bool,fbdev_maps:AtomicUsize,scanout_sgt:*mut b::sg_table,semsurf:*mut (),
+    fault_linked:bool,host_pages:bool,fbdev_client:bool,fbdev_maps:AtomicUsize,scanout_sgt:*mut b::sg_table,semsurf:*mut (),
 }
 struct GemRef(*mut Gem);
 impl GemRef {
@@ -2666,7 +2673,7 @@ fn nv_rs_gem_create_nvkms(d:*mut Device,size:u64,_:u8,_:u8,flags:u32)->Result<*m
         is_vidmem:u8::from(!host && MODE.get()!=3),bar1_phys:if MODE.get()==4{0}else{0x4000},
         rm_ctxdma_handle:0,size,pages:ptr::dangling_mut(),page_count:1,bar1_gate:AtomicU32::new(0),
     }));
-    Ok(Box::into_raw(Box::new(Gem{dev:unsafe {(*d).dev},device:d,memory:m,kind:NVKMS,host_pages:host,
+    Ok(Box::into_raw(Box::new(Gem{dev:unsafe {(*d).dev},device:d,memory:m,kind:NVKMS,fault_linked:false,host_pages:host,
         fbdev_client:false,fbdev_maps:AtomicUsize::new(0),scanout_sgt:ptr::null_mut(),semsurf:ptr::null_mut()})))
 }
 fn map_memory(m:*mut Memory)->Result<(*mut u8,bool),i32> {
@@ -2753,7 +2760,7 @@ fn main() {
         assert_eq!(gem_vmap(fb.0,&mut map),0);
         assert!(map.is_iomem);
         let gate=&(*(*fb.0).memory).bar1_gate;
-        assert_eq!(gate.load(Ordering::Acquire),8);
+        assert!(!adapter::bar1::set(gate,1));
         gem_vunmap(fb.0,&mut map);
         assert_eq!(gate.swap(1,Ordering::AcqRel),0);
         assert_eq!(gem_vmap(fb.0,&mut map),ENODEV);

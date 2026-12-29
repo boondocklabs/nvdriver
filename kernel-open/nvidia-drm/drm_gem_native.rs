@@ -6,6 +6,9 @@
 #[path = "../nvidia/arm64_page_protection.rs"]
 mod arm64_page_protection;
 
+#[allow(dead_code)]
+#[path = "../common/bar1.rs"]
+mod bar1;
 #[path = "../nvidia/page_cache.rs"]
 mod page_cache;
 use page_cache::PageCache;
@@ -53,6 +56,9 @@ pub(super) struct Gem {
     pub(super) base: b::drm_gem_object,
     pub(super) device: *mut Device,
     next: *mut Gem,
+    // Zero-initialized, protected by BAR1_FAULTS.
+    fault_next: *mut Gem,
+    fault_linked: bool,
     detached: bool,
     pub(super) host_pages: bool,
     pub(super) kind: u32,
@@ -176,7 +182,10 @@ kernel::sync::global_lock! {
 }
 
 pub(super) unsafe fn init_tracking() {
-    unsafe { TRACKING.init() };
+    unsafe {
+        TRACKING.init();
+        BAR1_FAULTS.init();
+    }
 }
 
 // TRACKING protects each device list. A final put unlinks and releases
@@ -196,6 +205,13 @@ unsafe fn unlink(gem: *mut Gem) {
 
 unsafe fn release_gpu(gem: *mut Gem, kms: *mut c_void, removing: bool) {
     unsafe {
+        // Both detach_device and final release exclude new BAR1 faults.
+        if (*gem).kind == NVKMS && !(*gem).host_pages {
+            let mut faults = BAR1_FAULTS.lock();
+            if (*gem).fault_linked {
+                faults.remove(|g| g == gem);
+            }
+        }
         // Last put or drm_dev_unplug excludes new vmap calls. The TTM
         // helper releases its transient BAR1 borrow immediately after each
         // blit. vunmap needs neither TRACKING nor a live DRM device.
@@ -603,28 +619,14 @@ unsafe extern "C" {
 
 const _: () = assert!(core::mem::offset_of!(Memory, bar1_gate) == 68);
 
-// The low bits mirror NVKMS suspend, runtime and permanent removal.
-// Each outstanding BAR1 user holds a reference in the upper bits. Cache
-// registration alone is not a CPU borrow and does not prevent suspend.
-pub(super) fn pin_bar1(gate: &AtomicU32) -> bool {
-    gate.try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-        if state & 7 != 0 { return None; }
-        state.checked_add(8)
-    }).is_ok()
-}
-
-pub(super) fn unpin_bar1(gate: &AtomicU32) {
-    let _ = gate.try_update(Ordering::Release, Ordering::Relaxed, |state| {
-        if state >= u32::MAX - 7 { None } else { state.checked_sub(8) }
-    });
-}
+pub(super) use bar1::{pin as pin_bar1, unpin as unpin_bar1};
 
 pub(super) unsafe fn map_memory(memory: *mut Memory) -> Result<(*mut c_void, bool), i32> {
     // All callers own a memory reference. The owner destroys the winning
     // mapping only after the last reference has been released.
     unsafe {
         let is_io = (*memory).is_vidmem != 0 && (*memory).bar1_phys != 0;
-        if is_io && (*memory).bar1_gate.load(Ordering::Acquire) & 7 != 0 {
+        if is_io && !bar1::user_access(&(*memory).bar1_gate) {
             return Err(ENODEV);
         }
         if !is_io && (*memory).pages.is_null() {
@@ -692,7 +694,7 @@ unsafe extern "C" fn gem_vmap(obj: *mut b::drm_gem_object, map: *mut b::iosys_ma
             if !pin_bar1(&(*memory).bar1_gate) {
                 return ENODEV;
             }
-            // The shared 29-bit BAR1 count bounds this per-GEM count.
+            // The shared BAR1 count bounds this per-GEM count.
             (*gem).fbdev_maps.fetch_add(1, Ordering::AcqRel);
         }
         (*map).__bindgen_anon_1.vaddr = address;
@@ -730,11 +732,16 @@ unsafe extern "C" fn gem_fault(fault: *mut b::vm_fault) -> b::vm_fault_t {
 
         let memory = (*gem).memory;
         if (*gem).kind == NVKMS && !memory.is_null() && (*memory).is_vidmem != 0 {
-            if offset >= (*memory).page_count as usize || (*memory).bar1_phys == 0
-                || (*memory).bar1_gate.load(Ordering::Acquire) & 7 != 0
-            {
+            if offset >= (*memory).page_count as usize || (*memory).bar1_phys == 0 {
                 return b::vm_fault_reason_VM_FAULT_SIGBUS;
             }
+            // Hold the sleepable mutex through PFN insertion. A concurrent
+            // commit either sees this range or prevents the insertion.
+            let mut faults = BAR1_FAULTS.lock();
+            if !bar1::user_access(&(*memory).bar1_gate) {
+                return b::vm_fault_reason_VM_FAULT_SIGBUS;
+            }
+            faults.track(gem);
             let (_, prot) = wc_io_protection((*vma).__bindgen_anon_2.vm_flags);
             let pfn = ((*memory).bar1_phys >> b::PAGE_SHIFT) as usize + offset;
             return b::vmf_insert_pfn_prot(vma, (*fault).__bindgen_anon_1.address, pfn, prot);
@@ -761,47 +768,83 @@ unsafe extern "C" fn gem_fault(fault: *mut b::vm_fault) -> b::vm_fault_t {
     }
 }
 
-// One pin per user VMA, including splits and fork. On physical unplug
-// DeviceAccess rejects new callbacks and detach_device zaps all aliases
-// before dropping the KMS reference, without waiting for userspace close.
-unsafe fn bar1_vma_ref(vma: *mut b::vm_area_struct, opening: bool) {
-    // SAFETY: The VMA owns a GEM reference until drm_gem_vm_close.
-    unsafe {
-        let gem = (*vma).vm_private_data.cast::<Gem>();
-        if (*gem).kind != NVKMS || (*gem).host_pages {
-            return;
-        }
-        let Ok(_access) = DeviceAccess::enter((*gem).base.dev) else { return };
-        let memory = (*gem).memory;
-        if memory.is_null() || (*memory).is_vidmem == 0 {
-            return;
-        }
-        let gate = &(*memory).bar1_gate;
-        // Linux cannot reject a forked VMA here. Saturate on overflow and
-        // retain the gate until final release, instead of wrapping to zero.
-        let _ = gate.try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-            if state >= u32::MAX - 7 {
-                None
-            } else if opening {
-                Some(state + 8)
-            } else {
-                state.checked_sub(8)
+// One list entry per object with faulted BAR1 pages, regardless of how
+// many VMAs were cloned, split or moved. No VMA pointer survives a fault.
+struct Bar1Faults {
+    head: *mut Gem,
+}
+
+// SAFETY: BAR1_FAULTS serializes insertion, invalidation, and final unlink.
+// A GEM cannot lose its backing or DRM device before release_gpu unlinks it.
+unsafe impl Send for Bar1Faults {}
+
+kernel::sync::global_lock! {
+    unsafe(uninit) static BAR1_FAULTS: Mutex<Bar1Faults> = Bar1Faults { head: ptr::null_mut() };
+}
+
+impl Bar1Faults {
+    // SAFETY: caller holds a live GEM reference and DeviceAccess.
+    unsafe fn track(&mut self, gem: *mut Gem) {
+        unsafe {
+            if !(*gem).fault_linked {
+                (*gem).fault_next = self.head;
+                (*gem).fault_linked = true;
+                self.head = gem;
             }
-        });
+        }
+    }
+
+    unsafe fn remove(&mut self, mut matches: impl FnMut(*mut Gem) -> bool) -> Option<*mut Gem> {
+        let mut link = &raw mut self.head;
+        unsafe {
+            while !(*link).is_null() {
+                let gem = *link;
+                if matches(gem) {
+                    *link = (*gem).fault_next;
+                    (*gem).fault_next = ptr::null_mut();
+                    (*gem).fault_linked = false;
+                    return Some(gem);
+                }
+                link = &raw mut (*gem).fault_next;
+            }
+        }
+        None
+    }
+
+    fn take_gem(&mut self, gpu: u32) -> Option<GemRef> {
+        // SAFETY: final release must unlink before freeing the object.
+        // Retain the GEM itself to prevent reuse of its VMA offset while
+        // the mutex is dropped. A zero refcount implies no remaining VMAs.
+        unsafe {
+            while let Some(gem) = self.remove(|g| (*(*g).device).gpu_id == gpu) {
+                if super::fence::try_get(&raw mut (*gem).base.refcount.refcount) {
+                    return Some(GemRef(gem));
+                }
+            }
+        }
+        None
     }
 }
 
-unsafe extern "C" fn gem_vm_open(vma: *mut b::vm_area_struct) {
-    unsafe {
-        b::drm_gem_vm_open(vma);
-        bar1_vma_ref(vma, true);
+pub(super) fn zap_bar1(gpu: u32) {
+    // Admission is already closed. Wait for any PFN insertion that won
+    // the race, then release the mutex before unmap or the final put.
+    let mut count = 0usize;
+    loop {
+        let gem = BAR1_FAULTS.lock().take_gem(gpu);
+        let Some(gem) = gem else { break };
+        // SAFETY: the GEM pins its offset, DRM device and address space.
+        // All aliases use the same object-relative mapping offsets.
+        unsafe {
+            let obj = &raw const (*gem.0).base;
+            let mapping = (*(*(*obj).dev).anon_inode).i_mapping;
+            let start = (*obj).vma_node.vm_node.start << b::PAGE_SHIFT;
+            b::unmap_mapping_range(mapping, start as i64, (*obj).size as i64, 1);
+        }
+        count += 1;
     }
-}
-
-unsafe extern "C" fn gem_vm_close(vma: *mut b::vm_area_struct) {
-    unsafe {
-        bar1_vma_ref(vma, false);
-        b::drm_gem_vm_close(vma);
+    if count != 0 {
+        kernel::pr_info!("nvidia_rs_drm: invalidated BAR1 mappings gpu={:#x} objects={}\n", gpu, count);
     }
 }
 
@@ -812,8 +855,8 @@ unsafe impl Sync for VmOps {}
 
 static GEM_VM_OPS: VmOps = VmOps(b::vm_operations_struct {
     fault: Some(gem_fault),
-    open: Some(gem_vm_open),
-    close: Some(gem_vm_close),
+    open: Some(b::drm_gem_vm_open),
+    close: Some(b::drm_gem_vm_close),
     // vm_operations_struct has no invalid zero-valued fields.
     ..unsafe { core::mem::zeroed() }
 });
@@ -884,10 +927,10 @@ unsafe extern "C" fn gem_mmap(obj: *mut b::drm_gem_object, vma: *mut b::vm_area_
                     if size as u64 > (*memory).size - offset {
                         return EINVAL;
                     }
-                    if !pin_bar1(&(*memory).bar1_gate) {
+                    if !bar1::user_access(&(*memory).bar1_gate) {
                         return ENODEV;
                     }
-                    // Keep the DRM object offset so unplug can revoke all
+                    // Keep the DRM object offset so suspend can revoke all
                     // mappings. Insert PFNs only in faults guarded by drm_dev_enter.
                     let flags = update_vma_flags(
                         vma, 0, b::VM_IO | b::VM_PFNMAP | b::VM_DONTEXPAND | b::VM_DONTDUMP,
@@ -970,7 +1013,7 @@ unsafe fn export_vidmem(
     unsafe {
         let dev = (*gem).device;
         if dev.is_null() || (*dev).pci.is_null() || (*memory).bar1_phys == 0
-            || (*memory).bar1_gate.load(Ordering::Acquire) & 7 != 0
+            || !bar1::peer_access(&(*memory).bar1_gate)
         {
             return err_ptr(ENODEV);
         }

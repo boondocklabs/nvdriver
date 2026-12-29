@@ -317,7 +317,8 @@ struct nv_rs_kms_ops {
 	void *query_bound_gpu;
 };
 
-#define NV_RS_KMS_ABI_VERSION 8U
+/* v9 requires revocable DRM BAR1 faults and the new admission word. */
+#define NV_RS_KMS_ABI_VERSION 9U
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
                          size_t ops_size, size_t head_commit_size);
 u16 nv_rs_device_file_initial_mode(void);

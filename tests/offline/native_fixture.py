@@ -6,6 +6,12 @@ import tempfile
 KERNEL = Path(__file__).resolve().parents[2] / "kernel-open"
 
 
+def bar1_gate():
+    """Share the driver's actual admission masks and CPU borrow logic."""
+    path = KERNEL / "common/bar1.rs"
+    return f'#[allow(dead_code)] #[path="{path}"] pub(crate) mod bar1;\n#[allow(unused_imports)] use bar1::{{pin as pin_bar1, unpin as unpin_bar1}};\n'
+
+
 def function(source, name, indent=""):
     start = source.index("fn " + name + "(")
     end = source.index("\n" + indent + "}", start)

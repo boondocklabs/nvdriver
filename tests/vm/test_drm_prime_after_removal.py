@@ -4,13 +4,13 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "offline"))
-from native_fixture import KERNEL, function, run_rust_case  # noqa: E402
+from native_fixture import bar1_gate, KERNEL, function, run_rust_case  # noqa: E402
 
 
 class PrimeRemovalTests(unittest.TestCase):
     def test_prime_lifetime_and_shared_mapping(self):
         gem = (KERNEL / "nvidia-drm/drm_gem_native.rs").read_text()
-        methods = function(gem, "pin_bar1") + "\n" + "\n".join("unsafe " + function(gem, name) for name in (
+        methods = bar1_gate() + "\n" + "\n".join("unsafe " + function(gem, name) for name in (
             "enter_backing", "gem_pin", "nv_rs_gem_get_sg_table", "map_memory", "gem_vmap",
         ))
         run_rust_case(r"""

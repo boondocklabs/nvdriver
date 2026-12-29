@@ -41,8 +41,26 @@ static mut KMS_LOCK: Opaque<bindings::mutex> = Opaque::uninit();
 static mut OPEN_LOCK: Opaque<bindings::mutex> = Opaque::uninit();
 static mut OPEN_DEVICES: *mut KmsDevice = ptr::null_mut();
 
+// Serialize unregister with the last callback before DRM can unload.
+#[cfg(nv_rs_modeset_unified)]
+use core::pin::Pin;
+#[cfg(nv_rs_modeset_unified)]
+use kernel::sync::Mutex;
+#[cfg(nv_rs_modeset_unified)]
+kernel::sync::global_lock! {
+    unsafe(uninit) static DRM_ZAP: Mutex<Option<fn(u32)>> = None;
+}
+
+#[cfg(nv_rs_modeset_unified)]
+#[no_mangle]
+pub fn nv_rs_kms_register_bar1_zap(callback: Option<fn(u32)>) {
+    *DRM_ZAP.lock() = callback;
+}
+
 #[no_mangle]
 extern "C" fn kms_init_backend() {
+    #[cfg(nv_rs_modeset_unified)]
+    unsafe { DRM_ZAP.init() };
     unsafe {
         bindings::__mutex_init(
             Opaque::cast_into(&raw const KMS_LOCK),
@@ -124,6 +142,13 @@ pub(crate) fn bar1_op(gpu: u32, op: u32, deadline: Option<usize>) -> Result<(), 
             }
             entry = *dev.next.get();
         }
+    }
+    drop(_kms);
+    // Preparation can still roll back without disturbing userspace. Never
+    // hold KMS_LOCK across a page-table walk or a DRM lifetime operation.
+    if matches!(op, 1 | 3 | 6) {
+        let callback = DRM_ZAP.lock();
+        if let Some(zap) = *callback { zap(gpu); }
     }
     Ok(())
 }
@@ -1176,7 +1201,7 @@ const _: () = assert!(core::mem::size_of::<Ops>() == 30 * core::mem::size_of::<u
 unsafe extern "C" fn nv_rs_kms_get_ops_v2(
     output: *mut Ops, version: u32, ops_size: usize, commit_size: usize,
 ) -> i32 {
-    if output.is_null() || version != 8 || ops_size != core::mem::size_of::<Ops>()
+    if output.is_null() || version != 9 || ops_size != core::mem::size_of::<Ops>()
         || commit_size != core::mem::size_of::<Commit>()
     {
         return EINVAL;
@@ -1226,5 +1251,17 @@ core::arch::global_asm!(
     ".ascii \"\\0\"",
     ".balign 8",
     ".quad nv_rs_kms_get_ops_v2",
+    ".popsection",
+);
+
+#[cfg(nv_rs_modeset_unified)]
+core::arch::global_asm!(
+    ".pushsection .export_symbol,\"a\"",
+    ".balign 8",
+    "__export_symbol_nv_rs_kms_register_bar1_zap:",
+    ".asciz \"\"",
+    ".ascii \"\\0\"",
+    ".balign 8",
+    ".quad nv_rs_kms_register_bar1_zap",
     ".popsection",
 );

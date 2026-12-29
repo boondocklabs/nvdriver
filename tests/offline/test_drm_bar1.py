@@ -2,22 +2,25 @@
 """Verify native NVKMS/DRM suspend admission and PRIME reference transfer."""
 import unittest
 
-from native_fixture import KERNEL, function, run_rust_case
+from native_fixture import KERNEL, bar1_gate, function, run_rust_case
 
 
 class DrmBar1(unittest.TestCase):
     def test_suspend_and_runtime_block_independently(self):
         mem = (KERNEL / "nvidia-modeset/modeset_memory_native.rs").read_text()
-        gem = (KERNEL / "nvidia-drm/drm_gem_native.rs").read_text()
         methods = "\n".join(function(mem, name, "    ") for name in ("find", "bar1_op"))
-        run_rust_case(GATE + methods + "\n}\n" + function(gem, "pin_bar1")
-                      + "\n" + function(gem, "unpin_bar1") + GATE_MAIN, "bar1_admission")
+        run_rust_case(bar1_gate() + GATE + methods + "\n}\n" + GATE_MAIN, "bar1_admission")
+
+    def test_revocation_pins_offsets_and_drops_locks(self):
+        src = (KERNEL / "nvidia-drm/drm_gem_native.rs").read_text()
+        methods = src[src.index("impl Bar1Faults {"):src.index("struct VmOps(")]
+        run_rust_case(FAULTS + methods + FAULTS_MAIN, "bar1_revoke")
 
     def test_same_device_import_and_export_errors(self):
         gem = (KERNEL / "nvidia-drm/drm_gem_native.rs").read_text()
         methods = "\n".join("pub(super) unsafe " + function(gem, name) for name in
                             ("release_prime_gem", "gem_prime_import", "export_vidmem", "gem_export"))
-        run_rust_case(PRIME + methods + "\n}\n" + PRIME_MAIN, "bar1_prime_export")
+        run_rust_case(PRIME + bar1_gate() + methods + "\n}\n" + PRIME_MAIN, "bar1_prime_export")
 
 
 GATE = r"""
@@ -45,15 +48,26 @@ fn main(){
         assert_eq!(a.load(Ordering::Acquire),0); // earlier gate rolled back
         unpin_bar1(b);
     }
+    // Reversible peer drain must not cause SIGBUS even on a new fault.
+    for (prepare,restore) in [(0,2),(5,7)] {
+        assert_eq!(list.bar1_op(prepare),Ok(true));
+        assert!(bar1::user_access(a) && bar1::user_access(b));
+        assert!(!bar1::peer_access(a) && !pin_bar1(b));
+        assert_eq!(list.bar1_op(restore),Ok(false));
+        assert!(bar1::peer_access(b));
+    }
     for op in [0,1,5,6,2] {
         assert_eq!(list.bar1_op(op),Ok(true));
         assert!(!pin_bar1(a) && !pin_bar1(b));
+        assert_eq!(bar1::user_access(a),op==0);
         assert_eq!(host.memory.bar1_gate.load(Ordering::Acquire),0);
     }
     assert_eq!(list.bar1_op(7),Ok(false));
+    assert!(bar1::user_access(a));
     assert!(pin_bar1(a));
     assert_eq!(list.bar1_op(3),Ok(true));
     unpin_bar1(a);
+    assert!(!bar1::user_access(a));
     for op in [2,7] {
         assert_eq!(list.bar1_op(op),Ok(true));
         assert!(!pin_bar1(a) && !pin_bar1(b));
@@ -149,4 +163,99 @@ fn main(){
         assert_eq!(gem.base.refcount.refcount,1);
     }
 }
+"""
+
+
+FAULTS = r"""
+use std::{ptr, sync::Mutex};
+mod kernel {
+    macro_rules! pr_info { ($($arg:tt)*) => { let _ = format_args!($($arg)*); } }
+    pub(crate) use pr_info;
+}
+struct Node { start:u64 }
+struct Offset { vm_node:Node }
+struct Inode { i_mapping:*mut u8 }
+struct Dev { gpu_id:u32, anon_inode:*mut Inode }
+struct Count { refcount:u32 }
+struct Obj { dev:*mut Dev, vma_node:Offset, size:usize, refcount:Count }
+struct Gem { base:Obj, device:*mut Dev, fault_next:*mut Gem, fault_linked:bool }
+struct GemRef(*mut Gem);
+impl Drop for GemRef {
+    fn drop(&mut self) {
+        assert!(BAR1_FAULTS.0.try_lock().is_ok());
+        unsafe { (*self.0).base.refcount.refcount-=1; }
+    }
+}
+mod fence {
+    pub unsafe fn try_get(count:*mut u32)->bool {
+        unsafe {
+            if *count==0 {return false}
+            *count+=1;
+        }
+        true
+    }
+}
+struct Bar1Faults { head:*mut Gem }
+unsafe impl Send for Bar1Faults {}
+struct Registry(Mutex<Bar1Faults>);
+impl Registry {
+    fn lock(&self)->std::sync::MutexGuard<'_,Bar1Faults> {self.0.lock().unwrap()}
+}
+static BAR1_FAULTS:Registry=Registry(Mutex::new(Bar1Faults{head:ptr::null_mut()}));
+static ZAPPED:Mutex<Vec<i64>>=Mutex::new(Vec::new());
+mod b {
+    use super::*;
+    pub const PAGE_SHIFT:u32=12;
+    pub unsafe fn unmap_mapping_range(mapping:*mut u8,start:i64,size:i64,cows:i32) {
+        assert!(BAR1_FAULTS.0.try_lock().is_ok());
+        assert_eq!((size,cows),(16384,1));
+        let gem=mapping.cast::<Gem>();
+        unsafe {
+            assert_eq!((*gem).base.refcount.refcount,2);
+            assert!(!(*gem).fault_linked);
+        }
+        ZAPPED.lock().unwrap().push(start);
+    }
+}
+mod drm { use super::*;
+"""
+
+FAULTS_MAIN = r"""
+pub(super) fn test(){
+    let mut one=Inode{i_mapping:ptr::null_mut()};
+    let mut two=Inode{i_mapping:ptr::null_mut()};
+    let mut dev=Dev{gpu_id:7,anon_inode:&raw mut one};
+    let mut second=Dev{gpu_id:8,anon_inode:&raw mut two};
+    let new=|device,start,refs| Gem{
+        base:Obj{dev:device,vma_node:Offset{vm_node:Node{start}},size:16384,
+                 refcount:Count{refcount:refs}},
+        device,fault_next:ptr::null_mut(),fault_linked:false};
+    let mut a=new(&raw mut dev,5,1);
+    let mut b=new(&raw mut second,17,1);
+    let mut dead=new(&raw mut dev,101,0);
+    let mut closed=new(&raw mut dev,117,1);
+    unsafe {
+        (*dev.anon_inode).i_mapping=(&raw mut a).cast();
+        (*second.anon_inode).i_mapping=(&raw mut b).cast();
+    }
+    unsafe {
+        let mut registry=BAR1_FAULTS.lock();
+        for gem in [&raw mut a,&raw mut closed,&raw mut b,&raw mut a,&raw mut dead] {
+            registry.track(gem);
+        }
+        assert_eq!(registry.remove(|g|g==&raw mut closed),Some(&raw mut closed));
+    }
+    zap_bar1(7);
+    zap_bar1(7);
+    assert_eq!(*ZAPPED.lock().unwrap(),[5<<12]);
+    assert!(b.fault_linked && !a.fault_linked && !dead.fault_linked);
+    assert_eq!(a.base.refcount.refcount,1);
+    unsafe {BAR1_FAULTS.lock().track(&raw mut a);}
+    zap_bar1(8);
+    zap_bar1(7);
+    assert_eq!(*ZAPPED.lock().unwrap(),[5<<12,17<<12,5<<12]);
+    assert!(BAR1_FAULTS.lock().head.is_null());
+}
+}
+fn main(){drm::test()}
 """

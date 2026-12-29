@@ -2,6 +2,9 @@
 
 //! NVKMS framebuffer memory, RM handles, and DMA-backed page lifetime.
 
+#[allow(dead_code)]
+#[path = "../../kernel-open/common/bar1.rs"]
+mod bar1;
 #[path = "../../kernel-open/nvidia/kms_pages.rs"]
 mod kms_pages;
 #[path = "../../kernel-open/nvidia/page_cache.rs"]
@@ -393,38 +396,15 @@ impl Inventory {
         ptr::null_mut()
     }
 
-    // KMS_LOCK serializes changes to the inventory and suspend reasons.
-    // The CPU pin count shares a word with these reasons so a concurrent DRM
-    // fault cannot slip between the pin check and closing admission.
+    // Kernel CPU borrows last only for the duration of a blit or fence
+    // read. User VMAs are revocable and never take one of these pins.
     #[cfg(nv_rs_modeset_unified)]
     pub(super) fn bar1_op(&mut self, op: u32) -> Result<bool, i32> {
-        const SYSTEM: u32 = 1;
-        const RUNTIME: u32 = 2;
-        const LOST: u32 = 4;
-        const CPU_PINS: u32 = !(SYSTEM | RUNTIME | LOST);
         let previous = self.bar1_mask;
-        let next = match op {
-            0 | 1 => previous | SYSTEM,
-            5 | 6 => previous | RUNTIME,
-            2 => previous & !SYSTEM,
-            7 => previous & !RUNTIME,
-            3 => previous | LOST,
-            _ => return Err(EINVAL),
-        };
-        let update = |mask: u32| {
-            self.find(|entry| {
-                entry.memory.is_vidmem != 0 && entry.memory.bar1_gate
-                    .try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
-                        if mask & !previous & (SYSTEM | RUNTIME) != 0
-                            && old & CPU_PINS != 0
-                        {
-                            None
-                        } else {
-                            Some((old & CPU_PINS) | mask)
-                        }
-                    }).is_err()
-            })
-        };
+        let next = bar1::next(previous, op).ok_or(EINVAL)?;
+        let update = |mask| self.find(|entry| {
+            entry.memory.is_vidmem != 0 && !bar1::set(&entry.memory.bar1_gate, mask)
+        });
         if !update(next).is_null() {
             update(previous);
             return Err(-(bindings::EBUSY as i32));

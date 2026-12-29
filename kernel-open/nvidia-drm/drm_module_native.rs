@@ -218,6 +218,10 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+unsafe extern "Rust" {
+    safe fn nv_rs_kms_register_bar1_zap(callback: Option<fn(u32)>);
+}
+
 fn setup_driver() {
     let driver = &raw mut DRM_DRIVER;
     if !unsafe { ptr::read(&raw const COMPAT_DRM_NAME) } {
@@ -271,7 +275,7 @@ impl kernel::Module for NvDrm {
         // SAFETY: the KMS module checks the ABI and both sizes before writing the table.
         let rc = unsafe {
             nv_rs_kms_get_ops_v2(
-                (&raw mut KMS_OPS).cast(), 8, core::mem::size_of::<KmsOps>(),
+                (&raw mut KMS_OPS).cast(), 9, core::mem::size_of::<KmsOps>(),
                 core::mem::size_of::<drm_ext::nv_rs_kms_head_commit>(),
             )
         };
@@ -297,6 +301,7 @@ impl kernel::Module for NvDrm {
         FENCE_WORKQUEUE.store(queue, Ordering::Release);
         let installed = Self;
         setup_driver();
+        nv_rs_kms_register_bar1_zap(Some(gem::zap_bar1));
         let rc = unsafe { set_callbacks(&raw const registry::CALLBACKS) };
         if rc != 0 {
             return Err(kernel::error::Error::from_errno(rc));
@@ -340,6 +345,7 @@ impl Drop for NvDrm {
                 set_callbacks(ptr::null());
             }
             registry::destroy_devices();
+            nv_rs_kms_register_bar1_zap(None);
             fence::drain();
         }
         destroy_queue();

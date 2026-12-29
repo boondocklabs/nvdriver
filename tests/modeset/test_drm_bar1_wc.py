@@ -5,7 +5,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "offline"))
-from native_fixture import KERNEL, function, run_rust
+from native_fixture import bar1_gate, KERNEL, function, run_rust
 
 GEM = (KERNEL / "nvidia-drm/drm_gem_native.rs").read_text()
 MEM = (KERNEL / "nvidia-modeset/modeset_memory_native.rs").read_text()
@@ -57,7 +57,7 @@ use b as bindings;
 fn kernel_page_protection(){}
 fn vmap(_: *mut (), _:u32, _:usize, _:())->*mut c_void{unreachable!()}
 fn vunmap(_: *mut c_void){unreachable!()}
-""" + function(GEM, "pin_bar1") + "\nunsafe " + function(GEM, "map_memory") + "\nimpl Entry {\n" + function(MEM, "unmap", "    ") + r"""
+""" + bar1_gate() + "\nunsafe " + function(GEM, "map_memory") + "\nimpl Entry {\n" + function(MEM, "unmap", "    ") + r"""
 }
 fn main(){
     let mut entry=Entry {memory:Memory {
