@@ -55,6 +55,7 @@ mod bindings {
     pub const PM_POST_HIBERNATION: u32 = 2;
     pub unsafe fn mutex_lock(_: *mut ()) {}
     pub unsafe fn mutex_unlock(_: *mut ()) {}
+    pub unsafe fn cancel_work_sync(_: *mut ()) {}
     pub unsafe fn cancel_delayed_work_sync(_: *mut ()) { state(|s| s.cancelled += 1); }
     pub unsafe fn driver_for_each_device(_: *mut (), _: *mut device, ctx: *mut c_void,
         f: Option<fn(*mut device, *mut c_void) -> i32>) -> i32 {
@@ -198,6 +199,8 @@ fn restart_later() { state(|s| s.retries += 1); }
 use bindings as b;
 mod ffi {pub type c_ulong = u64;}
 static mut RETRY: () = ();
+static mut RESUME: () = ();
+fn schedule_resume() {}
 struct Driver { driver: () }
 static mut DRIVER: Driver = Driver { driver: () };
 

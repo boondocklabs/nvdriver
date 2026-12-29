@@ -64,12 +64,12 @@ SETUP = '''void fixture_set_time(int64_t seconds, long nanoseconds) {
 '''
 
 
-def compile_reference(work, original):
+def compile_reference(work, original_bytes):
     source = work / "original.c"
     obj = work / "original.o"
     source.write_text(
         PROLOGUE
-        + body(original.read_text(), "NV_STATUS NV_API_CALL os_get_system_time(")
+        + body(original_bytes.decode("utf-8"), "NV_STATUS NV_API_CALL os_get_system_time(")
         + "\n"
         + SETUP
     )
@@ -87,16 +87,27 @@ def main(argv=None):
     parser.add_argument("--report", type=Path, help="write a result and the source hashes to this path")
     args = parser.parse_args(argv)
     original = resolve_original_os_interface() if args.reference_c else None
+    sources = {REPLACEMENT: REPLACEMENT.read_bytes(), FIXTURE: FIXTURE.read_bytes()}
+    if original is not None:
+        sources[original] = original.read_bytes()
+    hashes = {str(path): hashlib.sha256(data).hexdigest() for path, data in sources.items()}
     rustc = os.environ.get("RUSTC") or shutil.which("rustc") or Path.home() / ".cargo/bin/rustc"
     with tempfile.TemporaryDirectory(prefix="nv-rs-system-time-") as tmp:
         work = Path(tmp)
         exe = work / "comparison"
-        reference_flags = compile_reference(work, original) if original is not None else []
+        # Preserve the fixture's relative #[path] so rustc consumes exactly
+        # the two Rust snapshots used for this report, even if the tree changes.
+        fixture = work / "tests/system-time/fixture.rs"
+        adapter = work / "kernel-open/nvidia/clock_native.rs"
+        for path, data in [(fixture, sources[FIXTURE]), (adapter, sources[REPLACEMENT])]:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        reference_flags = compile_reference(work, sources[original]) if original is not None else []
         subprocess.run(
             [
                 rustc, "--edition=2024", "-Dwarnings",
                 "--check-cfg=cfg(nv_rs_clock_host,nv_rs_clock_reference_c)", "--cfg", "nv_rs_clock_host",
-                *reference_flags, FIXTURE, "-o", exe,
+                *reference_flags, fixture, "-o", exe,
             ],
             check=True,
             cwd=R,
@@ -106,14 +117,11 @@ def main(argv=None):
     if cases != 35:
         raise SystemExit(f"expected 35 system-time comparison cases, got {cases}")
     if args.report is not None:
-        sources = [REPLACEMENT, FIXTURE]
-        if original is not None:
-            sources.append(original)
         report = {
             "passed": True,
             "cases": cases,
             "original_c_checked": original is not None,
-            "source_sha256": {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in sources},
+            "source_sha256": hashes,
         }
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(report, indent=2) + "\n")

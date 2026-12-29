@@ -128,7 +128,7 @@ info!(
     "description=Clean-room Rust NVIDIA GPU driver (Maxwell-Blackwell)"
 );
 info!(AUTHOR, "author=nvidia-driver-rs reconstruction project");
-info!(VERSION, "version=0.4.0");
+info!(VERSION, "version=0.5.0");
 
 // Materialize the registry in the module itself so installers can check the
 // staged binary even when it came from a different checkout.

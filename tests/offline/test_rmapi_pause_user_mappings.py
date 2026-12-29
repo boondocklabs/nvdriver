@@ -39,12 +39,18 @@ pub mod sync {
 }
 
 const MAX_GPUS:usize = 2;
+mod rmapi_bar1_lifecycle {
+    pub struct Lifecycle { pub pm_blocked: bool }
+    pub fn init_workers() {}
+    pub fn drain_worker(_:usize) {}
+}
 struct GpuNode {
+    bar1:rmapi_bar1_lifecycle::Lifecycle,
     gpu_id:u32, live:bool, generation:u32, mapping_state:io::State,
     dyn_bar1_live:bool, dyn_bar1_lost:bool, static_bar1_end:Option<u64>, pdev:*mut b::pci_dev,
 }
 const fn node(gpu_id:u32)->GpuNode {
-    GpuNode { gpu_id, live:true, generation:7, mapping_state:io::State::Active,
+    GpuNode { bar1:rmapi_bar1_lifecycle::Lifecycle { pm_blocked:false }, gpu_id, live:true, generation:7, mapping_state:io::State::Active,
         dyn_bar1_live:true, dyn_bar1_lost:false, static_bar1_end:None, pdev:ptr::dangling_mut() }
 }
 static mut GPUS:[GpuNode;MAX_GPUS] = [node(0x100),node(0x200)];

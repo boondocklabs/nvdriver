@@ -11,15 +11,26 @@ from pathlib import Path
 
 R = Path(__file__).resolve().parents[1]
 D = R / "abi/mmu"
+COMPILE_TIMEOUT = 60
+ORACLE_TIMEOUT = 30
+ORACLE_ARCHES = ("maxwell", "pascal", "volta", "turing", "hopper")
 
 
 def verify_provenance(mmu_dir=D):
+    seen = set()
     for rec in json.loads((mmu_dir / "provenance.json").read_text()):
-        actual = hashlib.sha256((mmu_dir / rec["copy"]).read_bytes()).hexdigest()
+        name = rec["copy"]
+        if name in seen:
+            raise SystemExit(f"duplicate provenance entry for {name}")
+        seen.add(name)
+        actual = hashlib.sha256((mmu_dir / name).read_bytes()).hexdigest()
         if actual != rec["sha256"]:
             raise SystemExit(
                 f"provenance SHA-256 mismatch for {rec['copy']}: {actual} != {rec['sha256']}"
             )
+    required = {f"{arch}_{suffix}" for arch in ORACLE_ARCHES for suffix in ("mmu.c", "dev_mmu.h")}
+    if missing := required - seen:
+        raise SystemExit(f"missing provenance entries: {', '.join(sorted(missing))}")
 
 
 def function(text, name, exported_as=None):
@@ -111,19 +122,19 @@ def check_encoder(work, label, extra_flags=()):
         [rustc, "--edition=2024", R / "tools/mmu_oracle_harness.rs", *extra_flags, "-o", exe],
         cwd=R,
         check=True,
-        timeout=60,
+        timeout=COMPILE_TIMEOUT,
     )
     print(f"Checking {label} encoder against pinned C vectors", flush=True)
-    subprocess.run([exe, "check"], check=True, timeout=30)
+    subprocess.run([exe, "check"], check=True, timeout=ORACLE_TIMEOUT)
 
 
 def c_reference_flags(work):
     flags = ["--cfg", "mmu_oracle_c"]
-    for arch in ("maxwell", "pascal", "volta", "turing", "hopper"):
+    for arch in ORACLE_ARCHES:
         source = work / f"{arch}.c"
         source.write_text(encoder_source(arch))
         obj = source.with_suffix(".o")
-        subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-O2", "-c", source, "-o", obj], check=True, timeout=30)
+        subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-O2", "-c", source, "-o", obj], check=True, timeout=ORACLE_TIMEOUT)
         flags.extend(["-C", f"link-arg={obj}"])
     return flags
 

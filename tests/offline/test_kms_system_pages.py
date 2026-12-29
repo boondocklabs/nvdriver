@@ -25,7 +25,9 @@ class KmsSystemPages(unittest.TestCase):
         dma = (KERNEL / "nvidia/rmapi_host_dma.rs").read_text()
         fixture = Path(__file__).with_name("kms_register.rs").read_text()
         run_rust(fixture.replace("// REGISTER", "pub(super) unsafe " +
-                                 function(pins, "nv_rs_rmapi_register_kms_pages"))
+                                 function(pins, "nv_rs_rmapi_register_kms_pages")
+                                 + "\npub(super) unsafe " + function(pins, "nv_rs_rmapi_register_offscreen_pages")
+                                 + "\nunsafe " + function(pins, "register_kms_pages"))
                  .replace("// RELEASE", "pub(super) " + function(pins, "release_token")
                           + "\nunsafe " + function(pins, "nv_rs_rmapi_alloc_destroy"))
                  .replace("// ATOMIC", "unsafe " + function(view, "atomic_range")

@@ -376,6 +376,8 @@ pub(crate) extern "C" fn nv_rs_rmapi_runtime_userd_ready(gpu_id: u32, verified_p
             if verified_pm_resume {
                 (*node).userd_pm_lost = false;
             } else if !(*node).userd_pm_lost {
+                #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+                if (*node).bar1.pm_blocked { return; }
                 (*node).userd_runtime_live = true;
             }
         }

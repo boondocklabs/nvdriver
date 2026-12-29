@@ -26,9 +26,13 @@ class DmabufP2pHostTests(unittest.TestCase):
                                   + section(dma, 'pub unsafe extern "C" fn nv_rs_dmabuf_export_bar1(', "macro_rules!"))
         fixture = fixture.replace("// PENDING", section(rm, "pub(crate) struct Pending", 'unsafe extern "C" {'))
         fixture = fixture.replace("// ABI", abi[abi.index("pub(crate) const MAX_OBJECTS:"):])
+        suspend = (driver / "dmabuf_suspend.rs").read_text()
+        gate = (driver / "dmabuf_gate.rs").read_text()
+        suspend = suspend.replace('#[path = "dmabuf_gate.rs"]\nmod gate;', "mod gate {\n" + gate + "\n}")
+        fixture = fixture.replace("// SUSPEND", "mod suspend {\n" + suspend + "\n}")
         fixture = fixture.replace("// VRAM", "\n".join((
             section(vram, "const EINVAL:", "#[cfg(not(nv_rs_unified))]"),
-            section(vram, "struct Export {", "kernel::sync::global_lock!"),
+            section(vram, "#[derive(Clone, Copy)]\nstruct Gem {", "kernel::sync::global_lock!"),
             section(vram, "fn flush_unpins()", "struct VmaOps("),
             section(vram, 'unsafe extern "C" fn mmap(', "static OPS:"),
             vram[vram.index("fn remove_in_progress("):],

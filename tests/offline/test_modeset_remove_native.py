@@ -41,7 +41,7 @@ mod driver {
 use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
 type KBox<T> = Box<T>;
-struct Memory { refcount: AtomicU32 }
+struct Memory { refcount: AtomicU32, is_vidmem:u8, bar1_gate:AtomicU32 }
 struct Entry { next: *mut Entry, memory: Memory, _pages: Option<u32> }
 """ + inventory + """
 }
@@ -49,7 +49,7 @@ pub fn test() {
     let mut live = Inventory::new();
     let mut detached = Inventory::new();
     let make = |pages, refs| Box::new(Entry {
-        next: ptr::null_mut(), memory: Memory { refcount: AtomicU32::new(refs) }, _pages: pages,
+        next: ptr::null_mut(), memory: Memory { refcount: AtomicU32::new(refs), is_vidmem:0, bar1_gate:AtomicU32::new(0) }, _pages: pages,
     });
     let shared = live.insert(make(Some(42), 2));
     let vram = live.insert(make(None, 1));

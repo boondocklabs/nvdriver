@@ -40,7 +40,24 @@ unsafe extern "C" {
     static mut nv_rs_rmapi_state: *mut core::ffi::c_void;
 }
 
+#[cfg(nv_rs_unified)]
+#[path = "dmabuf_suspend.rs"]
+mod suspend;
+#[cfg(nv_rs_unified)]
+pub(crate) use suspend::*;
+
+#[derive(Clone, Copy)]
+struct Gem {
+    owner: *mut b::module,
+    object: *mut core::ffi::c_void,
+    reservation: *mut b::dma_resv,
+    release: unsafe fn(*mut core::ffi::c_void),
+    flags: i32,
+}
+
 struct Export {
+    sequence: u64,
+    gem: Option<Gem>,
     next: *mut Export,
     dmabuf: *mut b::dma_buf,
     device: *mut b::pci_dev,
@@ -54,6 +71,7 @@ struct Export {
     #[cfg(nv_rs_unified)]
     power: Option<crate::pci_adapter_native::rtd3::Hold>,
     revoked: bool,
+    peer_mapped: bool,
     maps: usize,
     vmas: usize,
     deferred: bool,
@@ -146,6 +164,16 @@ impl Export {
     fn complete(&self) -> bool {
         self.filled_size == self.total_size && self.pins.len() == self.total_objects
     }
+
+    fn unavailable(&self, cpu: bool) -> bool {
+        #[cfg(nv_rs_unified)]
+        return self.revoked || suspend::unavailable(self, cpu)
+            // GEM self-import and CPU faults also need a live PCI device.
+            // SAFETY: the PCI reference is retained until Export::drop.
+            || (self.gem.is_some() && !unsafe { b::pci_device_is_present(self.device) });
+        #[cfg(not(nv_rs_unified))]
+        { let _ = cpu; self.revoked }
+    }
 }
 
 impl Drop for Export {
@@ -188,6 +216,8 @@ pub(crate) extern "C" fn nv_rs_vram_export_init() {
     unsafe {
         REGISTRY.init();
         REVOKING.init();
+        #[cfg(nv_rs_unified)]
+        suspend::init();
         b::init_work_with_key(
             work(),
             Some(unpin_work),
@@ -200,6 +230,8 @@ pub(crate) extern "C" fn nv_rs_vram_export_init() {
 
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_vram_export_flush() {
+    #[cfg(nv_rs_unified)]
+    suspend::flush();
     flush_unpins();
 }
 
@@ -285,6 +317,10 @@ unsafe extern "C" fn release(dmabuf: *mut b::dma_buf) {
         super::released();
         if (*entry).pins.is_empty() {
             drop(registry);
+            // Release in process context, outside the registry and RM locks.
+            if let Some(gem) = (*entry).gem.take() {
+                (gem.release)(gem.object);
+            }
             drop(KBox::from_raw(entry));
         } else {
             (*entry).next = registry.deferred;
@@ -367,7 +403,7 @@ unsafe extern "C" fn attach(
         return EOPNOTSUPP;
     }
     let _registry = REGISTRY.lock();
-    if unsafe { (*address(dmabuf)).revoked } {
+    if unsafe { (*address(dmabuf)).unavailable(false) } {
         ENODEV
     } else {
         0
@@ -460,7 +496,9 @@ unsafe fn map_locked(
     attachment: *mut b::dma_buf_attachment,
     direction: b::dma_data_direction,
 ) -> *mut b::sg_table {
-    if entry.revoked || !unsafe { b::pci_device_is_present(entry.device) } {
+    if entry.unavailable(false)
+        || (entry.gem.is_none() && !unsafe { b::pci_device_is_present(entry.device) })
+    {
         return err_ptr(ENODEV);
     }
     if !entry.complete() {
@@ -515,6 +553,7 @@ unsafe fn map_locked(
     }
     table.nents = mapped;
     entry.maps = maps;
+    entry.peer_mapped = true;
     KBox::into_raw(table)
 }
 
@@ -538,7 +577,7 @@ unsafe extern "C" fn fault(vmf: *mut b::vm_fault) -> b::vm_fault_t {
     let vma = fault.vma;
     let _registry = REGISTRY.lock();
     let entry = unsafe { &*(*vma).vm_private_data.cast::<Export>() };
-    if !entry.revoked {
+    if !entry.unavailable(true) {
         let mut offset = (fault.pgoff as u64).wrapping_shl(b::PAGE_SHIFT);
         for piece in entry.mapped_extents() {
             if offset < piece.size {
@@ -610,7 +649,7 @@ unsafe fn mmap_locked(entry: &mut Export, vma: *mut b::vm_area_struct) -> i32 {
     if !entry.allow_mmap {
         return EPERM;
     }
-    if entry.revoked {
+    if entry.unavailable(true) {
         return ENODEV;
     }
     unsafe {
@@ -687,7 +726,7 @@ fn batch_size(extents: &[Extent], available: u64) -> Option<u64> {
 
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_vram_export_create(batch: *const Batch) -> *mut b::dma_buf {
-    unsafe { create(&*batch, false) }
+    unsafe { create(&*batch, false, None) }
 }
 
 #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
@@ -698,10 +737,65 @@ pub(super) unsafe fn export_raw(device: *mut b::pci_dev, base: u64, offset: u64,
         allow_mmap: false, extents: &extent, extent_count: 1,
         pins: ptr::NonNull::<MemoryPin>::dangling().as_ptr(), pin_count: 0,
     };
-    unsafe { create(&batch, true) }
+    unsafe { create(&batch, true, None) }
 }
 
-unsafe fn create(batch: &Batch, raw_export: bool) -> *mut b::dma_buf {
+/// Export a static BAR1 GEM allocation. dma_buf_export takes the module pin
+/// before publishing the buffer. The caller transfers a GEM ref on success
+/// and keeps it on failure. The GEM owns the reservation object.
+///
+/// # Safety
+/// The allocation must cover [physical, physical + size). Device, owner, GEM
+/// and reservation must stay valid through release, including DRM unplug.
+#[no_mangle]
+pub unsafe fn nv_rs_dmabuf_export_gem(
+    device: *mut b::pci_dev,
+    physical: u64,
+    size: u64,
+    flags: i32,
+    object: *mut core::ffi::c_void,
+    owner: *mut b::module,
+    reservation: *mut b::dma_resv,
+    release: unsafe fn(*mut core::ffi::c_void),
+) -> *mut b::dma_buf {
+    if owner.is_null() || object.is_null() || reservation.is_null() {
+        return err_ptr(EINVAL);
+    }
+    let extent = Extent { physical, size };
+    let batch = Batch {
+        device, owner: 0, client: 0, gpu: u32::MAX, total_objects: 0, total_size: size,
+        allow_mmap: true, extents: &extent, extent_count: 1,
+        pins: ptr::NonNull::<MemoryPin>::dangling().as_ptr(), pin_count: 0,
+    };
+    let gem = Gem { owner, object, reservation, release, flags };
+    unsafe { create(&batch, true, Some(gem)) }
+}
+
+/// # Safety
+/// Caller holds a dma-buf reference covering the borrowed object and must
+/// additionally check that the returned GEM belongs to its own drm_device.
+#[no_mangle]
+pub unsafe fn nv_rs_dmabuf_import_gem(
+    buf: *mut b::dma_buf,
+    owner: *mut b::module,
+) -> *mut core::ffi::c_void {
+    if buf.is_null() || unsafe { (*buf).ops } != &raw const OPS.0 {
+        return ptr::null_mut();
+    }
+    let _registry = REGISTRY.lock();
+    let entry = unsafe { &*address(buf) };
+    entry.gem.filter(|gem| gem.owner == owner && !entry.unavailable(false))
+        .map_or(ptr::null_mut(), |gem| gem.object)
+}
+
+/// # Safety
+/// Called after DRM unplug closes admission, before detaching GEM memory.
+#[no_mangle]
+pub unsafe fn nv_rs_dmabuf_revoke_gem(device: *mut b::pci_dev) {
+    unsafe { revoke(device, Scope::Gem) };
+}
+
+unsafe fn create(batch: &Batch, raw_export: bool, gem: Option<Gem>) -> *mut b::dma_buf {
     let total_objects = batch.total_objects as usize;
     if batch.device.is_null()
         || (total_objects == 0 && !raw_export)
@@ -728,6 +822,8 @@ unsafe fn create(batch: &Batch, raw_export: bool) -> *mut b::dma_buf {
         return err_ptr(EINVAL);
     }
     let mut entry = Export {
+        sequence: 0,
+        gem,
         next: ptr::null_mut(),
         dmabuf: ptr::null_mut(),
         device: unsafe { b::pci_dev_get(batch.device) },
@@ -747,6 +843,7 @@ unsafe fn create(batch: &Batch, raw_export: bool) -> *mut b::dma_buf {
             }
         },
         revoked: false,
+        peer_mapped: false,
         maps: 0,
         vmas: 0,
         deferred,
@@ -759,7 +856,7 @@ unsafe fn create(batch: &Batch, raw_export: bool) -> *mut b::dma_buf {
     {
         return err_ptr(ENOMEM);
     }
-    let Ok(private) = KBox::new(entry, GFP_KERNEL) else {
+    let Ok(mut private) = KBox::new(entry, GFP_KERNEL) else {
         return err_ptr(ENOMEM);
     };
     let mut registry = REGISTRY.lock();
@@ -778,14 +875,19 @@ unsafe fn create(batch: &Batch, raw_export: bool) -> *mut b::dma_buf {
             return err_ptr(-(b::ERANGE as i32));
         }
     }
+    #[cfg(nv_rs_unified)]
+    {
+        let Some(sequence) = suspend::admit(batch.device) else { return err_ptr(ENODEV) };
+        private.sequence = sequence;
+    }
     let raw = KBox::into_raw(private);
     let info = b::dma_buf_export_info {
         exp_name: c"nvidia_rs".as_ptr().cast(),
-        owner: &raw mut b::__this_module,
+        owner: gem.map_or(&raw mut b::__this_module, |g| g.owner),
         ops: &raw const OPS.0,
         size: batch.total_size as usize,
-        flags: (b::O_RDWR | b::O_CLOEXEC) as i32,
-        resv: ptr::null_mut(),
+        flags: gem.map_or((b::O_RDWR | b::O_CLOEXEC) as i32, |g| g.flags),
+        resv: gem.map_or(ptr::null_mut(), |g| g.reservation),
         priv_: raw.cast(),
     };
     let dmabuf = unsafe { b::dma_buf_export(&info) };
@@ -815,7 +917,7 @@ pub(crate) unsafe extern "C" fn nv_rs_vram_export_append(fd: i32, index: u32, ba
         }
         let _registry = REGISTRY.lock();
         let entry = unsafe { &mut *address(dmabuf) };
-        if entry.revoked {
+        if entry.unavailable(false) {
             return Err(ENODEV);
         }
         if entry.device != batch.device
@@ -869,6 +971,8 @@ pub(crate) unsafe extern "C" fn nv_rs_vram_export_remove(device: *mut b::pci_dev
 }
 
 enum Scope {
+    Gem,
+    All,
     Removal(*mut Removal),
     Dynamic,
     Above { base: u64, limit: u64 },
@@ -893,7 +997,8 @@ impl Scope {
                 || entry.pins.iter().any(abi::needs_dynamic)
         };
         match *self {
-            Self::Removal(_) => true,
+            Self::Gem => entry.gem.is_some(),
+            Self::All | Self::Removal(_) => true,
             Self::Dynamic => dynamic(),
             Self::Above { base, limit } => {
                 !dynamic() && entry.mapped_extents().iter().any(|extent| {
@@ -908,6 +1013,10 @@ impl Scope {
 
 pub(crate) fn revoke_above(device: *mut b::pci_dev, limit: u64) {
     unsafe { revoke(device, Scope::above(device, limit)) };
+}
+
+pub(crate) fn revoke_all_pdev(device: *mut b::pci_dev) {
+    unsafe { revoke(device, Scope::All) };
 }
 
 pub(crate) fn revoke_dynamic(device: *mut b::pci_dev) {
@@ -1021,7 +1130,7 @@ unsafe fn revoke(device: *mut b::pci_dev, scope: Scope) {
                 }
                 b::msleep(1);
             }
-            if matches!(scope, Scope::Dynamic) {
+            if matches!(scope, Scope::Dynamic | Scope::All) && (*revoking).gem.is_none() && !(*revoking).pins.is_empty() {
                 let mut registry = REGISTRY.lock();
                 (*revoking).next = registry.revoked;
                 registry.revoked = revoking;

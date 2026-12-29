@@ -27,12 +27,15 @@ class DrmBar1WriteCombined(unittest.TestCase):
 
     def test_failed_then_racing_registrations_and_single_unmap(self):
         run_rust(r"""
-use std::{ffi::c_void, ptr, sync::{Barrier, LazyLock, atomic::{AtomicPtr,AtomicUsize,Ordering}}};
+use std::{ffi::c_void, ptr, sync::{Barrier, LazyLock, atomic::{AtomicPtr,AtomicU32,AtomicUsize,Ordering}}};
 const EINVAL:i32=-22;
+const ENODEV:i32=-19;
+struct Cache;
+impl Cache {fn apply(&self, _:()) {}}
 const ENOMEM:i32=-12;
 struct Memory {
     kmap_addr:AtomicPtr<c_void>, is_vidmem:u8, bar1_phys:u64, size:u64,
-    pages:*mut (), page_count:u32,
+    pages:*mut (), page_count:u32, cpu_cache:Cache, bar1_gate:AtomicU32,
 }
 struct Entry {memory:Memory}
 static MAPS:AtomicUsize=AtomicUsize::new(0);
@@ -54,12 +57,12 @@ use b as bindings;
 fn kernel_page_protection(){}
 fn vmap(_: *mut (), _:u32, _:usize, _:())->*mut c_void{unreachable!()}
 fn vunmap(_: *mut c_void){unreachable!()}
-unsafe """ + function(GEM, "map_memory") + "\nimpl Entry {\n" + function(MEM, "unmap", "    ") + r"""
+""" + function(GEM, "pin_bar1") + "\nunsafe " + function(GEM, "map_memory") + "\nimpl Entry {\n" + function(MEM, "unmap", "    ") + r"""
 }
 fn main(){
     let mut entry=Entry {memory:Memory {
         kmap_addr:AtomicPtr::new(ptr::null_mut()),is_vidmem:1,bar1_phys:0x10000,
-        size:4096,pages:ptr::null_mut(),page_count:1,
+        size:4096,pages:ptr::null_mut(),page_count:1,cpu_cache:Cache,bar1_gate:AtomicU32::new(0),
     }};
     let raw = &raw mut entry.memory;
     assert_eq!(unsafe{map_memory(raw)},Err(ENOMEM));

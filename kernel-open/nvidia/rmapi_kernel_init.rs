@@ -390,6 +390,8 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_node_exit() {
         nv_rs_rmapi_events_stop();
         nv_rs_gpu_nice_stop_scheduling();
         super::rmapi_pci_node::retire_remaining();
+        #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+        super::rmapi_bar1_lifecycle::drain_workers();
         #[cfg(CONFIG_PROC_FS)]
         nv_rs_proc_exit();
         compat_exit();

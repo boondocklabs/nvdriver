@@ -346,15 +346,16 @@ impl Vmm {
     }
 
     fn release(self, cuda: &Cuda) -> Result<(), String> {
-        check(
+        let unmap = check(
             unsafe { (cuda.unmap)(self.address, self.bytes) },
             "cuMemUnmap",
-        )?;
-        check(unsafe { (cuda.release)(self.handle) }, "cuMemRelease")?;
-        check(
+        );
+        let release = check(unsafe { (cuda.release)(self.handle) }, "cuMemRelease");
+        let free = check(
             unsafe { (cuda.free_address)(self.address, self.bytes) },
             "cuMemAddressFree",
-        )
+        );
+        unmap.and(release).and(free)
     }
 }
 
@@ -374,7 +375,12 @@ fn check_retained(cuda: &Cuda, dev: Device, report: &mut Report) -> Result<(), S
         "cuMemGetAllocationGranularity",
     )?;
     if granularity == 0 {
-        return Err("cuMemGetAllocationGranularity returned zero".into());
+        report.check(
+            "cuMemGetAllocationGranularity non-zero",
+            false,
+            "granularity=0",
+        );
+        return Ok(());
     }
     let bytes = SUB.div_ceil(granularity) * granularity;
     let allocation1 = Vmm::new(cuda, bytes, &allocation, &access)?;
@@ -399,7 +405,14 @@ fn check_retained(cuda: &Cuda, dev: Device, report: &mut Report) -> Result<(), S
             return Ok(());
         }
     };
-    let mut fresh = vec![0x5a; bytes];
+    let mut fresh = Vec::<u8>::new();
+    if fresh.try_reserve_exact(bytes).is_err() {
+        report.check("mmap of a cuMemMap export", false, "host allocation failed");
+        drop(mapping);
+        allocation1.release(cuda)?;
+        return Ok(());
+    }
+    fresh.resize(bytes, 0x5a);
     unsafe { mapping.address.write_volatile(0x3c) };
     fence(Ordering::SeqCst);
     let before = retained_byte_is_readable(mapping.address);
@@ -443,7 +456,6 @@ fn check_retained(cuda: &Cuda, dev: Device, report: &mut Report) -> Result<(), S
 }
 
 fn run(cuda: &Cuda) -> Result<bool, String> {
-    let mut report = Report::default();
     let mut device = 0;
     let mut context = ptr::null_mut();
     let mut address = 0;
@@ -456,10 +468,21 @@ fn run(cuda: &Cuda) -> Result<bool, String> {
         unsafe { (cuda.context)(&mut context, 0, device) },
         "p_cuCtxCreate_v2(&ctx, 0, dev)",
     )?;
-    check(
+    let allocation = check(
         unsafe { (cuda.alloc)(&mut address, SIZE) },
         "p_cuMemAlloc_v2(&d, SZ)",
-    )?;
+    );
+    let result = allocation.and_then(|()| {
+        let outcome = export_and_check(cuda, device, address);
+        let free = check(unsafe { (cuda.free)(address) }, "cuMemFree_v2");
+        outcome.and_then(|ok| free.map(|()| ok))
+    });
+    let destroy = check(unsafe { (cuda.destroy)(context) }, "cuCtxDestroy_v2");
+    result.and_then(|ok| destroy.map(|()| ok))
+}
+
+fn export_and_check(cuda: &Cuda, device: Device, address: DevicePtr) -> Result<bool, String> {
+    let mut report = Report::default();
     println!("cuMemAlloc: 0x{address:x} ({SIZE} bytes)");
 
     let a: Vec<u8> = (0..SIZE).map(|i| (i * 7 + 1 + (i >> 12)) as u8).collect();
@@ -561,8 +584,6 @@ fn run(cuda: &Cuda) -> Result<bool, String> {
     check_retained(cuda, device, &mut report)?;
 
     drop(fd);
-    check(unsafe { (cuda.free)(address) }, "p_cuMemFree_v2(d)")?;
-    check(unsafe { (cuda.destroy)(context) }, "p_cuCtxDestroy_v2(ctx)")?;
     let ok = report.0 == 0;
     println!(
         "RESULT: {} ({} failed)",
@@ -583,8 +604,12 @@ fn main() -> ExitCode {
     }
     let outcome = Library::open_path(&library, false)
         .map_err(|error| format!("dlopen {}: {error}", path.to_string_lossy()))
-        .and_then(|library| Cuda::load(&library))
-        .and_then(|cuda| run(&cuda));
+        .and_then(|library| {
+            let outcome = Cuda::load(&library).and_then(|cuda| run(&cuda));
+            // All CUDA entry points have gone out of scope.
+            unsafe { library.close() };
+            outcome
+        });
     match outcome {
         Ok(ok) => ExitCode::from(u8::from(!ok)),
         Err(error) => {

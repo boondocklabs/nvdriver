@@ -13,6 +13,9 @@ use kms_pages::KmsPages;
 use page_cache::PageCache;
 
 unsafe extern "Rust" {
+    fn nv_rs_rmapi_register_offscreen_pages(
+        client: u32, device: u32, handle: u32, gpu: u32, source: &[*mut bindings::page],
+    ) -> Result<(), i32>;
     fn nv_rs_rmapi_register_kms_pages(
         client: u32, device: u32, handle: u32, gpu: u32, pages: &[*mut bindings::page],
     ) -> Result<u64, i32>;
@@ -133,6 +136,7 @@ pub(super) struct Memory {
     pub(super) rm_ctxdma_handle: u32,
     pages: *mut *mut bindings::page,
     cpu_cache: PageCache,
+    bar1_gate: AtomicU32,
     // DRM caches its vmap here; the final release owns the mapping.
     kmap_addr: AtomicPtr<c_void>,
     refcount: AtomicU32,
@@ -163,6 +167,7 @@ impl Memory {
             rm_ctxdma_handle: 0,
             pages: ptr::null_mut(),
             cpu_cache: PageCache::Cached,
+            bar1_gate: AtomicU32::new(0),
             kmap_addr: AtomicPtr::new(ptr::null_mut()),
             refcount: AtomicU32::new(1),
             vram_resolved: false,
@@ -211,6 +216,7 @@ const _: () = {
 const _: () = {
     assert!(size_of::<Memory>() == 88);
     assert!(core::mem::offset_of!(Memory, pages) == 56);
+    assert!(core::mem::offset_of!(Memory, bar1_gate) == 68);
     assert!(core::mem::offset_of!(Memory, kmap_addr) == 72);
 };
 
@@ -365,12 +371,14 @@ fn next_handle(display: &Display) -> Option<u64> {
 
 pub(super) struct Inventory {
     head: *mut Entry,
+    bar1_mask: u32,
 }
 
 impl Inventory {
     pub(super) const fn new() -> Self {
         Self {
             head: ptr::null_mut(),
+            bar1_mask: 0,
         }
     }
 
@@ -385,7 +393,50 @@ impl Inventory {
         ptr::null_mut()
     }
 
+    // KMS_LOCK serializes changes to the inventory and suspend reasons.
+    // The CPU pin count shares a word with these reasons so a concurrent DRM
+    // fault cannot slip between the pin check and closing admission.
+    #[cfg(nv_rs_modeset_unified)]
+    pub(super) fn bar1_op(&mut self, op: u32) -> Result<bool, i32> {
+        const SYSTEM: u32 = 1;
+        const RUNTIME: u32 = 2;
+        const LOST: u32 = 4;
+        const CPU_PINS: u32 = !(SYSTEM | RUNTIME | LOST);
+        let previous = self.bar1_mask;
+        let next = match op {
+            0 | 1 => previous | SYSTEM,
+            5 | 6 => previous | RUNTIME,
+            2 => previous & !SYSTEM,
+            7 => previous & !RUNTIME,
+            3 => previous | LOST,
+            _ => return Err(EINVAL),
+        };
+        let update = |mask: u32| {
+            self.find(|entry| {
+                entry.memory.is_vidmem != 0 && entry.memory.bar1_gate
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+                        if mask & !previous & (SYSTEM | RUNTIME) != 0
+                            && old & CPU_PINS != 0
+                        {
+                            None
+                        } else {
+                            Some((old & CPU_PINS) | mask)
+                        }
+                    }).is_err()
+            })
+        };
+        if !update(next).is_null() {
+            update(previous);
+            return Err(-(bindings::EBUSY as i32));
+        }
+        self.bar1_mask = next;
+        Ok(next != 0)
+    }
+
     pub(super) fn insert(&mut self, mut entry: KBox<Entry>) -> *mut Memory {
+        if entry.memory.is_vidmem != 0 {
+            entry.memory.bar1_gate.store(self.bar1_mask, Ordering::Release);
+        }
         entry.next = self.head;
         let raw = KBox::into_raw(entry);
         self.head = raw;
@@ -732,6 +783,13 @@ pub(super) fn allocate(
     entry.memory.pages = pages.0.as_mut_ptr();
     entry.memory.handle_id = unsafe { kms_next_handle() };
     entry.memory.no_scanout = u8::from(flags & NO_SCANOUT != 0);
+    // Offscreen allocations need no display channel. Try to retain an RM
+    // descriptor, but keep the allocation usable if registration fails.
+    if entry.memory.no_scanout != 0 && display.h_client != 0 {
+        if let Ok(handle) = register_offscreen(display, &pages.0) {
+            entry.memory.rm_mem_handle = handle;
+        }
+    }
     if flags & FORCE_SYSMEM != 0 && entry.memory.no_scanout == 0
         && display.rm_disp_ready && display.h_client != 0
         && (1..0xc97e).contains(&display.caps.window_channel_class)
@@ -929,19 +987,45 @@ use arm64_page_protection::ioremap_wc as io_map_wc;
 #[cfg(nv_rs_modeset_unified)]
 pub(crate) use semaphore::SemaphoreMap;
 
+fn register_offscreen(display: &Display, pages: &[*mut bindings::page]) -> Result<u32, i32> {
+    let id = next_handle(display).ok_or(-(bindings::ENOMEM as i32))?;
+    let handle = MEMORY_BASE + (id as u32 & 0xffff);
+    // SAFETY: The allocation or the caller's KMS reference pins all pages
+    // until RM holds its own references. No RM locks are held here.
+    unsafe {
+        nv_rs_rmapi_register_offscreen_pages(display.h_client, DEVICE, handle, display.gpu_id, pages)?;
+    }
+    Ok(handle)
+}
+
 pub(super) fn export_fd(display: &Display, memory: &Memory, fd: u32) -> i32 {
     if display.h_client == 0 {
         return 0;
     }
-    if memory.rm_mem_handle == 0 {
-        return EINVAL;
-    }
-    let mut packet = [1, DEVICE, DEVICE, memory.rm_mem_handle, fd, 0];
-    if control(display, RM_EXPORT, &mut packet) == 0 {
-        0
+    let temporary = memory.rm_mem_handle == 0;
+    let handle = if temporary {
+        if memory.is_vidmem != 0 || memory.pages.is_null() || memory.page_count == 0
+            || memory.size != u64::from(memory.page_count) * PAGE
+        {
+            return EINVAL;
+        }
+        // SAFETY: A live KMS reference pins the complete page array.
+        let pages = unsafe { core::slice::from_raw_parts(memory.pages, memory.page_count as usize) };
+        match register_offscreen(display, pages) {
+            Ok(handle) => handle,
+            Err(error) => return error,
+        }
     } else {
-        EINVAL
+        memory.rm_mem_handle
+    };
+    let mut packet = [1, DEVICE, DEVICE, handle, fd, 0];
+    let status = control(display, RM_EXPORT, &mut packet);
+    if temporary {
+        // SAFETY: On success the fd holds an independent reference. An
+        // unconfirmed free stays registered and next_handle skips its slot.
+        unsafe { kms_rm_free(display.h_client, DEVICE, handle) };
     }
+    if status == 0 { 0 } else { EINVAL }
 }
 
 pub(super) struct ExternalRelease {

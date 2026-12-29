@@ -28,6 +28,8 @@ pub extern "C" fn nv_rs_device_file_initial_mode() -> u16 {
 }
 
 export_modeset_symbol!(nv_rs_device_file_initial_mode);
+#[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+export_modeset_symbol!(nv_rs_modeset_register_bar1_revoke);
 export_modeset_symbol!(nv_rs_modeset_get_rm_ops);
 export_modeset_symbol!(nv_rs_modeset_get_rm_ops_form);
 export_modeset_symbol!(nv_rs_modeset_interface);
@@ -68,6 +70,7 @@ export_modeset_symbol!(nv_rs_modeset_bar1_unmap);
 export_modeset_symbol!(nv_rs_modeset_import_rm_file);
 export_modeset_symbol!(nv_rs_modeset_pin_system_pages);
 export_modeset_symbol!(nv_rs_rmapi_register_kms_pages);
+export_modeset_symbol!(nv_rs_rmapi_register_offscreen_pages);
 #[cfg(nv_rs_unified)]
 export_modeset_symbol!(nv_rs_gpu_nice_set_drm_master);
 export_modeset_symbol!(nv_rs_modeset_unpin_system_pages);
@@ -206,3 +209,6 @@ export_modeset_symbol!(nv_rs_nvkms_mux_get);
 export_modeset_symbol!(nv_rs_nvkms_cmd64_mark);
 export_modeset_symbol!(nv_rs_nvkms_state_rel_dev);
 export_modeset_symbol!(nv_rs_nvkms_state_rel_file);
+export_modeset_symbol!(nv_rs_dmabuf_export_gem);
+export_modeset_symbol!(nv_rs_dmabuf_import_gem);
+export_modeset_symbol!(nv_rs_dmabuf_revoke_gem);

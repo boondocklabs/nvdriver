@@ -41,6 +41,7 @@ mod kernel {
 }
 mod bindings {
     use super::*;
+    pub const TASK_UNINTERRUPTIBLE:i32 = 2;
     pub const TASK_IDLE: i32 = 0;
     pub const EAGAIN: u32 = 11;
     pub fn wait_for_completion_timeout(_: (), _: u64) -> u64 {
@@ -79,6 +80,8 @@ impl Handle {
 // HSHUB_STATE
 #[derive(Default)]
 struct Runtime {
+    restoring: AtomicU32,
+    restore_wait: Handle,
     aer: AtomicBool,
     started: AtomicBool,
     starting: AtomicU32,
@@ -119,6 +122,30 @@ impl Runtime {
 struct Owner {
     runtime: Runtime,
     gpu: *mut u8,
+}
+static LOST: AtomicBool = AtomicBool::new(false);
+static VERIFIED: AtomicBool = AtomicBool::new(false);
+static RESTORES: AtomicU32 = AtomicU32::new(0);
+impl Owner {
+    fn lost_verified(&self, _: u32) -> bool {
+        VERIFIED.load(Ordering::Acquire)
+    }
+}
+fn nv_rs_pci_gpu_id(_: *mut c_void) -> u32 { 7 }
+mod bar1 {
+    use super::*;
+    pub fn pm_lost_latched(_: u32) -> bool { LOST.load(Ordering::Acquire) }
+    pub fn pm_bar1_gen(_: u32) -> u64 { 42 }
+    pub fn runtime_bar1_seq(_: u32) -> u64 { 43 }
+    pub fn runtime_userd_ready_pm_gen(_: u32, generation: u64) -> bool {
+        assert_eq!(generation, 42);
+        LOST.swap(false, Ordering::AcqRel)
+    }
+    pub fn restore_runtime_bar1_seq(id: u32, seq: u64) {
+        assert_eq!((id, seq), (7, 43));
+        assert!(!LOCKED.load(Ordering::Acquire));
+        RESTORES.fetch_add(1, Ordering::Relaxed);
+    }
 }
 struct MutexGuard;
 impl MutexGuard {
@@ -231,7 +258,15 @@ mod worker {
             SUSPENDED.store(true, Ordering::Release);
             assert_eq!(begin(), EIO);
             SUSPENDED.store(false, Ordering::Release);
+            LOST.store(true, Ordering::Release);
+            assert_eq!(begin(), EIO);
+            VERIFIED.store(true, Ordering::Release);
             assert_eq!(begin(), 0);
+            assert!(!LOST.load(Ordering::Acquire));
+            assert_eq!(begin(), 0);
+            LOST.store(true, Ordering::Release);
+            VERIFIED.store(false, Ordering::Release);
+            assert_eq!(begin(), EIO);
             r.aer.store(true, Ordering::Release);
             assert_eq!(begin(), -11);
         } else {
@@ -271,9 +306,10 @@ mod worker {
             assert!(stop());
             assert!(!r.parked.load(Ordering::Acquire));
             assert_eq!(drain_before_remove(&owner), 0);
-            assert_eq!(WAKES.load(Ordering::Relaxed), 1);
+            assert_eq!(WAKES.load(Ordering::Relaxed), 2);
         }
         assert_eq!(STARTS.load(Ordering::Relaxed), 1);
+        assert_eq!(RESTORES.load(Ordering::Relaxed), 1);
         assert_eq!(POWER.load(Ordering::Relaxed), 0);
         assert_eq!(REFS.load(Ordering::Relaxed), 0);
     }

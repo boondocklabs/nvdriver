@@ -21,7 +21,7 @@ use core::{
     mem::size_of,
     pin::Pin,
     ptr,
-    sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU64, AtomicUsize, AtomicU32, Ordering},
 };
 use kernel::{bindings as b, static_lock_class};
 
@@ -44,6 +44,7 @@ pub(super) struct Memory {
     rm_ctxdma_handle: u32,
     pages: *mut *mut b::page,
     cpu_cache: PageCache,
+    pub(super) bar1_gate: AtomicU32,
     kmap_addr: AtomicPtr<c_void>,
 }
 
@@ -227,6 +228,11 @@ unsafe fn release_gpu(gem: *mut Gem, kms: *mut c_void, removing: bool) {
 // so neither mmap locks nor fence callbacks run under TRACKING.
 pub(super) unsafe fn detach_device(device: *mut Device) {
     unsafe {
+        // drm_dev_unplug has stopped new exports. Drain peers before
+        // dropping even one KMS allocation, including orphaned GEMs.
+        if !(*device).pci.is_null() {
+            nv_rs_dmabuf_revoke_gem((*device).pci);
+        }
         let kms = (*device).kms;
         loop {
             let gem = {
@@ -595,11 +601,32 @@ unsafe extern "C" {
     fn vunmap(address: *mut c_void);
 }
 
+const _: () = assert!(core::mem::offset_of!(Memory, bar1_gate) == 68);
+
+// The low bits mirror NVKMS suspend, runtime and permanent removal.
+// Each outstanding BAR1 user holds a reference in the upper bits. Cache
+// registration alone is not a CPU borrow and does not prevent suspend.
+pub(super) fn pin_bar1(gate: &AtomicU32) -> bool {
+    gate.try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+        if state & 7 != 0 { return None; }
+        state.checked_add(8)
+    }).is_ok()
+}
+
+pub(super) fn unpin_bar1(gate: &AtomicU32) {
+    let _ = gate.try_update(Ordering::Release, Ordering::Relaxed, |state| {
+        if state >= u32::MAX - 7 { None } else { state.checked_sub(8) }
+    });
+}
+
 pub(super) unsafe fn map_memory(memory: *mut Memory) -> Result<(*mut c_void, bool), i32> {
     // All callers own a memory reference. The owner destroys the winning
     // mapping only after the last reference has been released.
     unsafe {
         let is_io = (*memory).is_vidmem != 0 && (*memory).bar1_phys != 0;
+        if is_io && (*memory).bar1_gate.load(Ordering::Acquire) & 7 != 0 {
+            return Err(ENODEV);
+        }
         if !is_io && (*memory).pages.is_null() {
             return Err(EINVAL);
         }
@@ -662,15 +689,11 @@ unsafe extern "C" fn gem_vmap(obj: *mut b::drm_gem_object, map: *mut b::iosys_ma
             Err(errno) => return errno,
         };
         if is_io {
-            let count = &(*gem).fbdev_maps;
-            let mut previous = count.load(Ordering::Relaxed);
-            loop {
-                let Some(next) = previous.checked_add(1) else { return ENOMEM };
-                match count.compare_exchange_weak(previous, next, Ordering::AcqRel, Ordering::Relaxed) {
-                    Ok(_) => break,
-                    Err(value) => previous = value,
-                }
+            if !pin_bar1(&(*memory).bar1_gate) {
+                return ENODEV;
             }
+            // The shared 29-bit BAR1 count bounds this per-GEM count.
+            (*gem).fbdev_maps.fetch_add(1, Ordering::AcqRel);
         }
         (*map).__bindgen_anon_1.vaddr = address;
         (*map).is_iomem = is_io;
@@ -686,7 +709,10 @@ unsafe extern "C" fn gem_vunmap(obj: *mut b::drm_gem_object, map: *mut b::iosys_
         (*map).__bindgen_anon_1.vaddr = ptr::null_mut();
         (*map).is_iomem = false;
         if borrowed {
-            (*obj.cast::<Gem>()).fbdev_maps.fetch_sub(1, Ordering::Release);
+            let gem = obj.cast::<Gem>();
+            // release_gpu waits for fbdev_maps before detaching memory.
+            unpin_bar1(&(*(*gem).memory).bar1_gate);
+            (*gem).fbdev_maps.fetch_sub(1, Ordering::Release);
         }
     }
 }
@@ -704,7 +730,9 @@ unsafe extern "C" fn gem_fault(fault: *mut b::vm_fault) -> b::vm_fault_t {
 
         let memory = (*gem).memory;
         if (*gem).kind == NVKMS && !memory.is_null() && (*memory).is_vidmem != 0 {
-            if offset >= (*memory).page_count as usize || (*memory).bar1_phys == 0 {
+            if offset >= (*memory).page_count as usize || (*memory).bar1_phys == 0
+                || (*memory).bar1_gate.load(Ordering::Acquire) & 7 != 0
+            {
                 return b::vm_fault_reason_VM_FAULT_SIGBUS;
             }
             let (_, prot) = wc_io_protection((*vma).__bindgen_anon_2.vm_flags);
@@ -733,6 +761,50 @@ unsafe extern "C" fn gem_fault(fault: *mut b::vm_fault) -> b::vm_fault_t {
     }
 }
 
+// One pin per user VMA, including splits and fork. On physical unplug
+// DeviceAccess rejects new callbacks and detach_device zaps all aliases
+// before dropping the KMS reference, without waiting for userspace close.
+unsafe fn bar1_vma_ref(vma: *mut b::vm_area_struct, opening: bool) {
+    // SAFETY: The VMA owns a GEM reference until drm_gem_vm_close.
+    unsafe {
+        let gem = (*vma).vm_private_data.cast::<Gem>();
+        if (*gem).kind != NVKMS || (*gem).host_pages {
+            return;
+        }
+        let Ok(_access) = DeviceAccess::enter((*gem).base.dev) else { return };
+        let memory = (*gem).memory;
+        if memory.is_null() || (*memory).is_vidmem == 0 {
+            return;
+        }
+        let gate = &(*memory).bar1_gate;
+        // Linux cannot reject a forked VMA here. Saturate on overflow and
+        // retain the gate until final release, instead of wrapping to zero.
+        let _ = gate.try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+            if state >= u32::MAX - 7 {
+                None
+            } else if opening {
+                Some(state + 8)
+            } else {
+                state.checked_sub(8)
+            }
+        });
+    }
+}
+
+unsafe extern "C" fn gem_vm_open(vma: *mut b::vm_area_struct) {
+    unsafe {
+        b::drm_gem_vm_open(vma);
+        bar1_vma_ref(vma, true);
+    }
+}
+
+unsafe extern "C" fn gem_vm_close(vma: *mut b::vm_area_struct) {
+    unsafe {
+        bar1_vma_ref(vma, false);
+        b::drm_gem_vm_close(vma);
+    }
+}
+
 struct VmOps(b::vm_operations_struct);
 
 // Immutable for the lifetime of the module, shared by Linux DRM VMA callbacks.
@@ -740,8 +812,8 @@ unsafe impl Sync for VmOps {}
 
 static GEM_VM_OPS: VmOps = VmOps(b::vm_operations_struct {
     fault: Some(gem_fault),
-    open: Some(b::drm_gem_vm_open),
-    close: Some(b::drm_gem_vm_close),
+    open: Some(gem_vm_open),
+    close: Some(gem_vm_close),
     // vm_operations_struct has no invalid zero-valued fields.
     ..unsafe { core::mem::zeroed() }
 });
@@ -812,6 +884,9 @@ unsafe extern "C" fn gem_mmap(obj: *mut b::drm_gem_object, vma: *mut b::vm_area_
                     if size as u64 > (*memory).size - offset {
                         return EINVAL;
                     }
+                    if !pin_bar1(&(*memory).bar1_gate) {
+                        return ENODEV;
+                    }
                     // Keep the DRM object offset so unplug can revoke all
                     // mappings. Insert PFNs only in faults guarded by drm_dev_enter.
                     let flags = update_vma_flags(
@@ -852,12 +927,86 @@ struct ObjectFuncs(b::drm_gem_object_funcs);
 // Linux only reads the callback table.
 unsafe impl Sync for ObjectFuncs {}
 
+unsafe extern "Rust" {
+    fn nv_rs_dmabuf_export_gem(
+        device: *mut b::pci_dev, physical: u64, size: u64, flags: i32,
+        gem: *mut c_void, owner: *mut b::module, resv: *mut b::dma_resv,
+        release: unsafe fn(*mut c_void),
+    ) -> *mut b::dma_buf;
+    fn nv_rs_dmabuf_import_gem(dmabuf: *mut b::dma_buf, owner: *mut b::module) -> *mut c_void;
+    fn nv_rs_dmabuf_revoke_gem(device: *mut b::pci_dev);
+}
+
+unsafe fn release_prime_gem(private: *mut c_void) {
+    // SAFETY: The exporter consumes one GEM reference on success.
+    unsafe { put_object(private.cast()) };
+}
+
+pub(super) unsafe extern "C" fn gem_prime_import(
+    dev: *mut b::drm_device, dmabuf: *mut b::dma_buf,
+) -> *mut b::drm_gem_object {
+    // SAFETY: Linux pins the DMA-BUF through import. Only the matching
+    // exporter and module can lend their original object to this call.
+    unsafe {
+        let Ok(_access) = DeviceAccess::enter(dev) else { return err_ptr(ENODEV) };
+        let obj = nv_rs_dmabuf_import_gem(dmabuf, &raw mut b::__this_module)
+            .cast::<b::drm_gem_object>();
+        if !obj.is_null() && (*obj).dev == dev {
+            if !super::fence::try_get(&raw mut (*obj).refcount.refcount) {
+                return err_ptr(ENODEV);
+            }
+            return obj;
+        }
+        super::drm_ext::drm_gem_prime_import(dev, dmabuf)
+    }
+}
+
+unsafe fn export_vidmem(
+    obj: *mut b::drm_gem_object, memory: *mut Memory, flags: i32,
+) -> *mut b::dma_buf {
+    let gem = obj.cast::<Gem>();
+    // SAFETY: The caller holds a DRM reference and DeviceAccess until
+    // the DMA-BUF registry owns the object or registration has failed.
+    unsafe {
+        let dev = (*gem).device;
+        if dev.is_null() || (*dev).pci.is_null() || (*memory).bar1_phys == 0
+            || (*memory).bar1_gate.load(Ordering::Acquire) & 7 != 0
+        {
+            return err_ptr(ENODEV);
+        }
+        let rc = b::drm_gem_create_mmap_offset(obj);
+        if rc != 0 {
+            return err_ptr(rc);
+        }
+        if !super::fence::try_get(&raw mut (*obj).refcount.refcount) {
+            return err_ptr(ENODEV);
+        }
+        let held = GemRef(gem);
+        let buf = nv_rs_dmabuf_export_gem(
+            (*dev).pci, (*memory).bar1_phys, (*obj).size as u64, flags,
+            obj.cast(), &raw mut b::__this_module, (*obj).resv, release_prime_gem,
+        );
+        if !buf.is_null() && !(-4095..0).contains(&(buf.addr() as isize)) {
+            core::mem::forget(held);
+        }
+        buf
+    }
+}
+
 unsafe extern "C" fn gem_export(obj: *mut b::drm_gem_object, flags: i32) -> *mut b::dma_buf {
     // SAFETY: DRM owns a reference. Keep the transient-vmap contract
     // private to the registered fbdev client.
     unsafe {
         if (*obj.cast::<Gem>()).fbdev_client {
             return err_ptr(EOPNOTSUPP);
+        }
+        let gem = obj.cast::<Gem>();
+        if (*gem).kind == NVKMS {
+            let Ok(_access) = DeviceAccess::enter((*obj).dev) else { return err_ptr(ENODEV) };
+            let memory = (*gem).memory;
+            if !memory.is_null() && (*memory).is_vidmem != 0 && (*memory).pages.is_null() {
+                return export_vidmem(obj, memory, flags);
+            }
         }
         b::drm_gem_prime_export(obj, flags)
     }

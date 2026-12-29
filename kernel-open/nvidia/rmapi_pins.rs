@@ -458,6 +458,28 @@ fn release_token(token: u64) {
 pub unsafe fn nv_rs_rmapi_register_kms_pages(
     client: u32, device: u32, handle: u32, gpu: u32, source: &[*mut b::page],
 ) -> Result<u64, i32> {
+    // SAFETY: The caller supplies a live page list and no RM locks.
+    unsafe { register_kms_pages(client, device, handle, gpu, source, true) }
+}
+
+/// Register coherent, potentially scattered pages for an offscreen RM
+/// export. The RM descriptor takes independent page and DMA references.
+///
+/// # Safety
+/// The caller owns the source pages and holds neither RM mutex.
+#[cfg(nv_rs_unified)]
+#[no_mangle]
+pub unsafe fn nv_rs_rmapi_register_offscreen_pages(
+    client: u32, device: u32, handle: u32, gpu: u32, source: &[*mut b::page],
+) -> Result<(), i32> {
+    // SAFETY: Same ownership as the scanout registration above.
+    unsafe { register_kms_pages(client, device, handle, gpu, source, false) }.map(|_| ())
+}
+
+#[cfg(nv_rs_unified)]
+unsafe fn register_kms_pages(
+    client: u32, device: u32, handle: u32, gpu: u32, source: &[*mut b::page], linear: bool,
+) -> Result<u64, i32> {
     if source.is_empty() || source.len() > u32::MAX as usize || source.iter().any(|p| p.is_null()) {
         return Err(-22);
     }
@@ -488,7 +510,7 @@ pub unsafe fn nv_rs_rmapi_register_kms_pages(
     }
     let result = (|| {
         super::rmapi_system_view::pin_atomic(token, 0, bytes)?;
-        let base = super::rmapi_host_dma::kms_span(gpu, token, count)?;
+        let base = super::rmapi_host_dma::kms_span(gpu, token, count, linear)?;
         let lock = super::NodeLock::uninterruptible();
         // SAFETY: the node guard excludes mutation and teardown until registration returns.
         let node = unsafe { lock.state().cast::<crate::rmapi_node::Node>().as_mut() }

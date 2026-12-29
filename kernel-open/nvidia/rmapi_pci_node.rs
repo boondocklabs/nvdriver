@@ -249,6 +249,8 @@ unsafe fn publish(node: *mut GpuNode, minor: u32, registration: &Registration, g
             (*node).dyn_bar1_live = false;
             (*node).dyn_bar1_lost = false;
             (*node).static_bar1_end = None;
+            #[cfg(not(nv_rs_rmapi_edu))]
+            { (*node).bar1 = super::rmapi_bar1_lifecycle::Lifecycle::new((*node).generation); }
         }
         (*node).userd_pm_lost = false;
         #[cfg(nv_rs_unified)]

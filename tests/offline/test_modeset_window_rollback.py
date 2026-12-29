@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 import unittest
 
+from _modeset_source import display_setup
 from native_fixture import KERNEL, function, run_rust
 
 
@@ -14,7 +15,7 @@ class WindowRollback(unittest.TestCase):
         self.assertLess(opening.index("kms_vblank_destroy("), rollback)
         self.assertLess(rollback, opening.index("kms_vblank_register_irqs("))
         self.assertLess(rollback, opening.index("OPEN_DEVICES ="))
-        self.assertIn("display.setup_channels(display.num_heads)?;", session)
+        self.assertIn("display.setup_channels(display.num_heads, &mut setup)", session)
         setup = function(session, "window_control", "    ") + function(session, "setup_channels", "    ")
         run_rust("""
 #![allow(dead_code)]
@@ -46,14 +47,20 @@ struct Display {
     cursor_ready:[bool;4], win_ready:[bool;4], hw_channels_ready:bool, core_ready:bool, notify_bound:bool,
     bar:*mut c_void, win_put:UnsafeCell<[u32;4]>, crc_notifiers:[Dma;4], fail:u32,
 }
-fn alloc_dma_context(_:u32,_:u32,_:u32,_:u32,_:u32,_:u64,_:&mut Dma)->bool { true }
-unsafe fn nv_rs_modeset_gsp_bind_ctxdma(_:u32,_:u32,_:u32,_:u32)->i32 { 0 }
+mod kernel {
+    macro_rules! pr_warn { ($($arg:tt)*) => {{}} }
+    macro_rules! pr_info { ($($arg:tt)*) => {{let _=format!($($arg)*);}} }
+    pub(crate) use {pr_warn,pr_info};
+}
+""" + display_setup(session) + """
+fn alloc_dma_context(_:u32,_:u32,_:u32,_:u32,_:u32,_:u64,_:&mut Dma,_:&mut Setup,_:&str,_:&str)->bool { true }
+unsafe fn nv_rs_modeset_gsp_bind_ctxdma(_:u32,_:u32,_:u32,_:u32)->u32 { 0 }
 mod pushbuffer {
     use super::c_void;
     pub fn read_get(_:*mut c_void)->u32 { 0 }
     pub unsafe fn nvdisp_pb_kickoff(_:*mut c_void,_:u32) {}
 }
-impl Dma { fn allocate(&mut self,_:u32,_:u32,_:u32) {} }
+impl Dma { fn allocate(&mut self,_:u32,_:u32,_:u32,_:&mut Setup) {} }
 impl Display {
     fn allocate_display_channel(&self,handle:u32,_:u32,_:&mut DmaChannelParams)->u32 {
         u32::from(handle == self.fail)
@@ -67,13 +74,15 @@ fn main() {
         let mut d = Display { fail:WIN_CHANNEL_BASE + missing, ..Display::default() };
         d.caps = Caps { display_present:1, core_channel_class:0xc57d,
                         window_channel_class:1, cursor_channel_class:1 };
-        assert_eq!(d.setup_channels(4).is_ok(), missing == 4);
+        let mut result=Setup::default();
+        assert_eq!(d.setup_channels(4, &mut result).is_ok(), missing == 4);
+        assert_eq!(result.first,(missing!=4).then_some(("window channel alloc",1,0)));
         assert!(d.core_ready);
         assert_eq!(d.hw_channels_ready, missing == 4);
         assert_eq!(d.win_ready, std::array::from_fn(|i| i < missing as usize));
     }
     let mut soft = Display::default();
-    assert!(soft.setup_channels(4).is_ok());
+    assert!(soft.setup_channels(4, &mut Setup::default()).is_ok());
     assert!(!soft.core_ready && !soft.hw_channels_ready);
 }
 """)

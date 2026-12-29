@@ -224,8 +224,9 @@ mod rmapi_host_dma {
     enum Lookup {
         Page,
         Span,
+        Batch,
     }
-    unsafe fn map_pages(g: u32, t: u64, off: u64, n: u64, base: &mut u64, mode: Lookup) -> u32 {
+    unsafe fn map_pages(g: u32, t: u64, off: u64, n: u64, base: *mut u64, mode: Lookup) -> u32 {
         assert_eq!((g, t, off), (4, 5, 0));
         assert_eq!(n == 1, matches!(mode, Lookup::Page));
         assert_eq!((*SLOT.get()).atomic_pin_count, 1);
@@ -269,7 +270,8 @@ mod rmapi_host_dma {
         BASE + 1 + i * 4096 + if FAIL.get() == Gap && i == 1 { 4096 } else { 0 }
     }
     fn address_needs_sync(_: *mut u8, addr: u64, page: *mut b::page) -> bool {
-        assert_eq!(page, unsafe { page_at(SLOT.get(), (addr - BASE) / 4096) });
+        let offset = if FAIL.get() == Gap && addr != BASE {4096} else {0};
+        assert_eq!(page, unsafe { page_at(SLOT.get(), (addr - BASE - offset) / 4096) });
         FAIL.get() == Bounce && addr == BASE + 4096
     }
     // DMA
@@ -356,6 +358,16 @@ fn main() {
             pins::release_token(5);
         } else {
             assert_eq!(result, Err(status), "{fault:?}");
+        }
+        if matches!(fault, Gap | Bounce | Sync) {
+            let exported = unsafe { pins::nv_rs_rmapi_register_offscreen_pages(1, 2, 3, 4, &pages) };
+            if fault == Gap {
+                assert_eq!(exported, Ok(()));
+                assert_eq!(refs, [2, 2]);
+                pins::release_token(5);
+            } else {
+                assert_eq!(exported, Err(-95));
+            }
         }
         assert_eq!(refs, [1, 1], "{fault:?}");
         assert_eq!(unsafe { rmapi_system_view::TOTAL_ATOMIC_PINS }, 0);

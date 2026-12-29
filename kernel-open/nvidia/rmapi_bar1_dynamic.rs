@@ -12,6 +12,8 @@ use super::{
     FileContext, MAX_GPUS,
 };
 
+pub(crate) use super::rmapi_bar1_lifecycle::*;
+
 const PAGE_SHIFT: u32 = b::PAGE_SHIFT;
 const PAGE_SIZE: u64 = 1 << PAGE_SHIFT;
 const SIGBUS: b::vm_fault_t = b::vm_fault_reason_VM_FAULT_SIGBUS;
@@ -86,6 +88,7 @@ kernel::sync::global_lock! {
 
 pub(super) fn init() {
     unsafe {
+        super::rmapi_bar1_lifecycle::init_workers();
         MAPPINGS.init();
         REVOKE.init();
     }
@@ -98,7 +101,7 @@ pub(crate) fn ready(gpu: u32, dynamic: bool, static_end: u64) {
         let lock = DeviceLock::lock();
         let Some(node) = lock.node(gpu) else { return };
         unsafe {
-            if (*node).dyn_bar1_lost { return; }
+            if (*node).dyn_bar1_lost || (*node).bar1.pm_blocked { return; }
             (*node).dyn_bar1_live = dynamic;
             (*node).static_bar1_end = Some(static_end);
             b::pci_dev_get((*node).pdev)
@@ -132,7 +135,8 @@ pub(crate) fn static_limit(dev: *mut b::pci_dev) -> Option<u64> {
     let _lock = DeviceLock::lock();
     (0..MAX_GPUS).find_map(|i| unsafe {
         let node = gpu_node(i);
-        if (*node).live && (*node).pdev == dev { (*node).static_bar1_end } else { None }
+        if !(*node).live || (*node).pdev != dev { return None; }
+        if (*node).bar1.pm_blocked || (*node).dyn_bar1_lost { Some(0) } else { (*node).static_bar1_end }
     })
 }
 
@@ -304,11 +308,12 @@ pub(crate) fn revoke_cookie(gpu: u32, cookie: u64) {
 }
 
 pub(super) fn revoke_minor(minor: u32, generation: u32) {
+    drain_worker(minor as usize);
     let _revoke = REVOKE.lock();
     revoke_locked(|entry| entry.minor == minor && entry.generation == generation);
 }
 
-pub(crate) fn revoke_runtime(gpu: u32, lost: bool) {
+pub(crate) fn revoke_runtime(gpu: u32, lost: bool, revoke_exports: bool) {
     let mut dev = ptr::null_mut();
     let _revoke = REVOKE.lock();
     {
@@ -318,8 +323,8 @@ pub(crate) fn revoke_runtime(gpu: u32, lost: bool) {
             unsafe {
                 (*node).dyn_bar1_live = false;
                 (*node).dyn_bar1_lost |= lost;
-                if (*node).static_bar1_end.is_some() { (*node).static_bar1_end = Some(0); }
-                dev = b::pci_dev_get((*node).pdev);
+                if lost { (*node).static_bar1_end = Some(0); }
+                if revoke_exports { dev = b::pci_dev_get((*node).pdev); }
             }
         }
     }

@@ -61,6 +61,8 @@ fn main() {
         source = (KERNEL / "nvidia/pci_driver_native.rs").read_text()
         runtime = "\n".join("unsafe " + function(source, name, "    ")
                             for name in ("runtime_suspend", "runtime_resume"))
+        runtime += "\n".join(function(source, name, "    ")
+                             for name in ("prepare_peer_suspend", "verified_ready"))
         run_rust_case(r"""
 #![allow(non_camel_case_types,dead_code,unused_unsafe)]
 use std::{cell::RefCell,sync::atomic::AtomicBool,ptr};
@@ -72,7 +74,7 @@ const QUARANTINE_PERMANENT:u32=2;
 #[derive(Default)]
 struct State {
     absent:bool, asleep:bool, busy:bool, lost:bool, quarantined:bool, restart_error:bool,
-    decision:i32, power_error:i32, flags:u32, log:Vec<&'static str>,
+    drain_error:bool, commit_error:bool, decision:i32, power_error:i32, flags:u32, log:Vec<&'static str>,
 }
 thread_local! {static STATE: RefCell<State> = RefCell::new(State::default());}
 fn state<T>(op: impl FnOnce(&mut State)->T)->T {STATE.with_borrow_mut(op)}
@@ -83,14 +85,46 @@ mod gpu_owner_native {
     use super::*;
     pub fn pm_parked(_: &())->&AtomicBool {static PARKED:AtomicBool=AtomicBool::new(true);&PARKED}
 }
-struct Device;
+struct Device(*mut ());
+fn drain_deadline() -> usize {42}
+mod bar1 {
+    use super::*;
+    pub fn pm_bar1_begin(_:u32)->(u64,u64) {log("bar1-begin");(5,6)}
+    pub fn revoke_runtime_userd(_:u32,lost:bool)->i32 {assert!(lost);log("revoke");0}
+    pub fn revoke_runtime_userd_bounded(_:u32,lost:bool,deadline:usize)->i32 {
+        assert!(!lost);assert_eq!(deadline,42);log("bar1-drain");0
+    }
+    pub fn rollback_pm_bar1_bounded(_:u32,deadline:usize,active:bool,g:u64,seq:u64) {
+        assert_eq!((deadline,active,g,seq),(42,true,5,6));log("bar1-rollback")
+    }
+    pub fn commit_pm_bar1_suspend(_:u32){log("bar1-commit")}
+    pub fn runtime_userd_ready(_:u32,verified:bool) {assert!(verified);log("ready")}
+    pub fn block_pm_bar1_admission(_:u32){log("bar1-block")}
+    pub fn restore_bar1_suspend(_:u32){log("bar1-restore")}
+}
+mod dmabuf {
+    use super::*;
+    pub fn block_pdev_pm(_:*mut ())->u64 {log("dma-block");4}
+    pub fn quiesce_pdev_bounded(_:*mut (),deadline:usize,permanent:bool)->Result<(),i32> {
+        assert_eq!((deadline,permanent),(42,false));log("dma-drain");
+        state(|s|if s.drain_error {Err(EBUSY)} else {Ok(())})
+    }
+    pub fn restore_pdev_bounded(_:*mut (),deadline:usize,g:u64) {
+        assert_eq!((deadline,g),(42,4));log("dma-rollback")
+    }
+    pub fn commit_pdev_suspend_bounded(_:*mut (),deadline:usize)->Result<(),i32> {
+        assert_eq!(deadline,42);log("dma-commit");
+        state(|s|if s.commit_error {Err(EBUSY)} else {Ok(())})
+    }
+    pub fn restore_pdev(_:*mut ()){log("dma-restore")}
+}
 impl Device {fn dev(&self)->*mut () {ptr::dangling_mut()}}
 struct BoundGpu {owner:*mut (), state:*mut (), pci:Device}
 enum ResumeError {Runtime(i32)}
 impl ResumeError {fn log(&self,_:*mut ()) {log("failed")}}
 impl BoundGpu {
     fn from_device(dev:*mut ())->Option<Self> {
-        state(|s|(!s.absent).then_some(Self{owner:dev,state:dev,pci:Device}))
+        state(|s|(!s.absent).then_some(Self{owner:dev,state:dev,pci:Device(dev)}))
     }
     fn gpu_id(&self)->u32 {9}
     fn power_down(&self,runtime:bool)->i32 {
@@ -143,16 +177,20 @@ fn main(){
     for (decision,want) in [(0,0),(EAGAIN,EAGAIN),(-1,EIO)] {
         reset();state(|s|s.decision=decision);assert_eq!(suspend(),want);check(&["unlock"]);
     }
-    reset();assert_eq!(suspend(),0);check(&["stop","cleanup","generation","put","d3","unlock"]);
-    assert_eq!(resume(),0);check(&["d0","restart","finish"]);
+    reset();state(|s|s.drain_error=true);assert_eq!(suspend(),EBUSY);
+    check(&["dma-block","bar1-begin","bar1-drain","dma-drain","dma-rollback","bar1-rollback","finish","unlock"]);
+    reset();state(|s|s.commit_error=true);assert_eq!(suspend(),EBUSY);
+    check(&["dma-block","bar1-begin","bar1-drain","dma-drain","dma-commit","dma-rollback","bar1-rollback","finish","unlock"]);
+    reset();assert_eq!(suspend(),0);check(&["dma-block","bar1-begin","bar1-drain","dma-drain","dma-commit","bar1-commit","stop","cleanup","generation","put","d3","unlock"]);
+    assert_eq!(resume(),0);check(&["d0","ready","restart","finish","bar1-restore","dma-restore"]);
     reset();state(|s|s.lost=true);assert_eq!(suspend(),0);
     check(&["revoke","no_dma","put","skipped","bounded","d3","unlock"]);
-    assert_eq!(resume(),0);check(&["d0","ready","restart","events","finish"]);
+    assert_eq!(resume(),0);check(&["d0","ready","restart","events","finish","bar1-restore","dma-restore"]);
     reset();state(|s|s.flags=FROM_SYSTEM);assert_eq!(resume(),0);
-    check(&["d0","ready","restart","finish","modeset"]);
+    check(&["d0","ready","restart","finish","bar1-restore","dma-restore","modeset"]);
     reset();state(|s|s.quarantined=true);assert_eq!(resume(),EIO);check(&["retained","rollback"]);
     reset();state(|s|s.restart_error=true);assert_eq!(resume(),EIO);
-    check(&["d0","restart","failed","disable","retry"]);
+    check(&["d0","ready","restart","failed","bar1-block","disable","retry"]);
     reset();state(|s|s.power_error=EIO);assert_eq!(suspend(),EBUSY);
     state(|s|s.restart_error=true);assert_eq!(suspend(),EIO);
 }

@@ -172,8 +172,48 @@ fn check(kind: &str, status: Status, call: &str) -> Result<(), Failure> {
     })
 }
 
-fn library(name: &CStr) -> Result<Library, Failure> {
+struct ScopedLibrary(Option<Library>);
+
+impl Drop for ScopedLibrary {
+    fn drop(&mut self) {
+        // The symbols loaded in run() do not escape this scope.
+        if let Some(lib) = self.0.take() {
+            unsafe { lib.close() };
+        }
+    }
+}
+
+impl std::ops::Deref for ScopedLibrary {
+    type Target = Library;
+    fn deref(&self) -> &Library {
+        self.0.as_ref().unwrap()
+    }
+}
+
+// Keep the first failure and execute every outstanding release, including
+// when a later allocation or CUDA call exits the probe early.
+#[derive(Default)]
+struct Teardown(std::cell::Cell<Status>);
+impl Teardown {
+    fn record(&self, rc: Status) {
+        if self.0.get() == 0 {
+            self.0.set(rc);
+        }
+    }
+    fn defer(&self, release: impl FnOnce() -> Status) -> impl Drop {
+        struct Guard<F: FnOnce()>(Option<F>);
+        impl<F: FnOnce()> Drop for Guard<F> {
+            fn drop(&mut self) {
+                (self.0.take().unwrap())();
+            }
+        }
+        Guard(Some(move || self.record(release())))
+    }
+}
+
+fn library(name: &CStr) -> Result<ScopedLibrary, Failure> {
     Library::cuda_runtime(name)
+        .map(|lib| ScopedLibrary(Some(lib)))
         .map_err(|err| Failure::setup(format!("dlopen({}) failed: {err}", name.to_string_lossy())))
 }
 
@@ -211,13 +251,6 @@ impl Cuda {
             unsafe { (self.download)(values.as_mut_ptr().cast(), address, size_of_val(values)) },
             "cuMemcpyDtoH",
         )
-    }
-
-    fn free_all(&self, addresses: impl IntoIterator<Item = DevicePtr>) -> Result<(), Failure> {
-        for address in addresses {
-            check("CUDA", unsafe { (self.free)(address) }, "cuMemFree")?;
-        }
-        Ok(())
     }
 }
 
@@ -291,19 +324,21 @@ DONE2:
 }
 ";
 
+#[derive(Default)]
 struct Sample {
     ok: bool,
     digest: u32,
 }
 
 struct Vram {
+    skipped: bool,
     sample: Sample,
     total: usize,
     free_before: usize,
     free_after: usize,
 }
 
-fn large_vram(cuda: &Cuda, fill: Function) -> Result<Vram, Failure> {
+fn large_vram(cleanup: &Teardown, cuda: &Cuda, fill: Function) -> Result<Vram, Failure> {
     const BUFFER_BYTES: usize = 1536 * MIB;
     const COPY_BYTES: usize = 512 * MIB;
     const COPY_OFFSET: u64 = 512 * MIB as u64;
@@ -314,11 +349,25 @@ fn large_vram(cuda: &Cuda, fill: Function) -> Result<Vram, Failure> {
         unsafe { (cuda.memory_info)(&mut free_before, &mut total) },
         "cuMemGetInfo",
     )?;
-    let buffers = [
-        cuda.allocate(BUFFER_BYTES)?,
-        cuda.allocate(BUFFER_BYTES)?,
-        cuda.allocate(BUFFER_BYTES)?,
-    ];
+    if free_before < 3 * BUFFER_BYTES + 64 * MIB {
+        return Ok(Vram {
+            skipped: true,
+            sample: Sample {
+                ok: false,
+                digest: HASH_OFFSET,
+            },
+            total,
+            free_before,
+            free_after: free_before,
+        });
+    }
+    let mut buffers = [0; 3];
+    let mut releases = Vec::with_capacity(3);
+    for slot in &mut buffers {
+        let address = cuda.allocate(BUFFER_BYTES)?;
+        *slot = address;
+        releases.push(cleanup.defer(move || unsafe { (cuda.free)(address) }));
+    }
     let (mut free_after, mut latest_total) = (0, 0);
     check(
         "CUDA",
@@ -398,8 +447,8 @@ fn large_vram(cuda: &Cuda, fill: Function) -> Result<Vram, Failure> {
             digest = digest_word(digest, actual);
         }
     }
-    cuda.free_all(buffers)?;
     Ok(Vram {
+        skipped: false,
         sample: Sample {
             ok: room && pattern_ok,
             digest,
@@ -410,7 +459,7 @@ fn large_vram(cuda: &Cuda, fill: Function) -> Result<Vram, Failure> {
     })
 }
 
-fn gemm(cuda: &Cuda, context: Context, lib: &Library) -> Result<Sample, Failure> {
+fn gemm(cleanup: &Teardown, cuda: &Cuda, lib: &Library) -> Result<Sample, Failure> {
     let blas = Blas::load(lib).map_err(Failure::setup)?;
     let mut handle = ptr::null_mut();
     check(
@@ -418,6 +467,7 @@ fn gemm(cuda: &Cuda, context: Context, lib: &Library) -> Result<Sample, Failure>
         unsafe { (blas.create)(&mut handle) },
         "cublasCreate",
     )?;
+    let _handle = cleanup.defer(|| unsafe { (blas.destroy)(handle) });
 
     const DIM: usize = 2048;
     const ELEMENTS: usize = DIM * DIM;
@@ -436,8 +486,11 @@ fn gemm(cuda: &Cuda, context: Context, lib: &Library) -> Result<Sample, Failure>
     }
 
     let da = cuda.allocate(size_of_val(a.as_slice()))?;
+    let _da = cleanup.defer(move || unsafe { (cuda.free)(da) });
     let db = cuda.allocate(size_of_val(b.as_slice()))?;
+    let _db = cleanup.defer(move || unsafe { (cuda.free)(db) });
     let dc = cuda.allocate(size_of_val(c.as_slice()))?;
+    let _dc = cleanup.defer(move || unsafe { (cuda.free)(dc) });
     cuda.upload_slice(da, &a)?;
     cuda.upload_slice(db, &b)?;
     check(
@@ -500,21 +553,10 @@ fn gemm(cuda: &Cuda, context: Context, lib: &Library) -> Result<Sample, Failure>
     let digest = c.iter().fold(HASH_OFFSET, |hash, value| {
         digest_word(hash, value.to_bits())
     });
-    cuda.free_all([dc, db, da])?;
-    check(
-        "Library",
-        unsafe { (blas.destroy)(handle) },
-        "cublasDestroy",
-    )?;
-    check(
-        "CUDA",
-        unsafe { (cuda.context_current)(context) },
-        "cuCtxSetCurrent",
-    )?;
     Ok(Sample { ok, digest })
 }
 
-fn fft(cuda: &Cuda, context: Context, lib: &Library) -> Result<Sample, Failure> {
+fn fft(cleanup: &Teardown, cuda: &Cuda, lib: &Library) -> Result<Sample, Failure> {
     let fft = Fft::load(lib).map_err(Failure::setup)?;
     const DIM: i32 = 64;
     const ELEMENTS: usize = (DIM as usize).pow(3);
@@ -526,6 +568,7 @@ fn fft(cuda: &Cuda, context: Context, lib: &Library) -> Result<Sample, Failure> 
         pair[1] = (((index * 7) % 11) as i32 - 5) as f32 * 0.25;
     }
     let device = cuda.allocate(size_of_val(input.as_slice()))?;
+    let _device = cleanup.defer(move || unsafe { (cuda.free)(device) });
     let address = ptr::with_exposed_provenance_mut(device as usize);
     cuda.upload_slice(device, &input)?;
     let mut plan = 0;
@@ -534,6 +577,7 @@ fn fft(cuda: &Cuda, context: Context, lib: &Library) -> Result<Sample, Failure> 
         unsafe { (fft.plan)(&mut plan, DIM, DIM, DIM, CUFFT_C2C) },
         "cufftPlan3d",
     )?;
+    let _plan = cleanup.defer(|| unsafe { (fft.destroy)(plan) });
     check(
         "Library",
         unsafe { (fft.execute)(plan, address, address, CUFFT_FORWARD) },
@@ -561,17 +605,15 @@ fn fft(cuda: &Cuda, context: Context, lib: &Library) -> Result<Sample, Failure> 
             break;
         }
     }
-    check("Library", unsafe { (fft.destroy)(plan) }, "cufftDestroy")?;
-    check(
-        "CUDA",
-        unsafe { (cuda.context_current)(context) },
-        "cuCtxSetCurrent",
-    )?;
-    cuda.free_all([device])?;
     Ok(Sample { ok, digest })
 }
 
-fn graph(cuda: &Cuda, context: Context, graph_kernel: Function) -> Result<Sample, Failure> {
+fn graph(
+    cleanup: &Teardown,
+    cuda: &Cuda,
+    context: Context,
+    graph_kernel: Function,
+) -> Result<Sample, Failure> {
     const WORDS: usize = 16384;
     const BYTES: usize = WORDS * size_of::<u32>();
     const STEPS: u32 = 256;
@@ -580,7 +622,10 @@ fn graph(cuda: &Cuda, context: Context, graph_kernel: Function) -> Result<Sample
     for (index, value) in input.iter_mut().enumerate() {
         *value = (index as u32).wrapping_mul(2654435761) ^ 0x13579BDF;
     }
-    let (mut source, mut dest) = (cuda.allocate(BYTES)?, cuda.allocate(BYTES)?);
+    let mut source = cuda.allocate(BYTES)?;
+    let _source = cleanup.defer(move || unsafe { (cuda.free)(source) });
+    let mut dest = cuda.allocate(BYTES)?;
+    let _dest = cleanup.defer(move || unsafe { (cuda.free)(dest) });
     cuda.upload_slice(source, &input)?;
     check(
         "CUDA",
@@ -594,6 +639,7 @@ fn graph(cuda: &Cuda, context: Context, graph_kernel: Function) -> Result<Sample
         unsafe { (cuda.graph_create)(&mut graph, 0) },
         "cuGraphCreate",
     )?;
+    let _graph = cleanup.defer(|| unsafe { (cuda.graph_destroy)(graph) });
     let mut previous: Node = ptr::null_mut();
     for mut step in 1..=STEPS {
         let mut words = WORDS as u32;
@@ -653,11 +699,13 @@ fn graph(cuda: &Cuda, context: Context, graph_kernel: Function) -> Result<Sample
         unsafe { (cuda.graph_instantiate)(&mut executable, graph, 0) },
         "cuGraphInstantiateWithFlags",
     )?;
+    let _executable = cleanup.defer(|| unsafe { (cuda.graph_exec_destroy)(executable) });
     check(
         "CUDA",
         unsafe { (cuda.stream_create)(&mut stream, 0) },
         "cuStreamCreate",
     )?;
+    let _stream = cleanup.defer(|| unsafe { (cuda.stream_destroy)(stream) });
     check(
         "CUDA",
         unsafe { (cuda.graph_launch)(executable, stream) },
@@ -683,22 +731,6 @@ fn graph(cuda: &Cuda, context: Context, graph_kernel: Function) -> Result<Sample
         digest = digest_word(digest, actual);
     }
 
-    check(
-        "CUDA",
-        unsafe { (cuda.stream_destroy)(stream) },
-        "cuStreamDestroy",
-    )?;
-    check(
-        "CUDA",
-        unsafe { (cuda.graph_exec_destroy)(executable) },
-        "cuGraphExecDestroy",
-    )?;
-    check(
-        "CUDA",
-        unsafe { (cuda.graph_destroy)(graph) },
-        "cuGraphDestroy",
-    )?;
-    cuda.free_all([dest, source])?;
     Ok(Sample { ok, digest })
 }
 
@@ -707,6 +739,7 @@ fn run() -> Result<bool, Failure> {
     let blas_lib = library(c"libcublas.so.11")?;
     let fft_lib = library(c"libcufft.so.10")?;
     let cuda = Cuda::load(&driver).map_err(Failure::setup)?;
+    let cleanup = Teardown::default();
     let mut device = 0;
     let mut context = ptr::null_mut();
     let mut module = ptr::null_mut();
@@ -722,11 +755,13 @@ fn run() -> Result<bool, Failure> {
         unsafe { (cuda.context_create)(&mut context, 0, device) },
         "cuCtxCreate",
     )?;
+    let _context = cleanup.defer(|| unsafe { (cuda.context_destroy)(context) });
     check(
         "CUDA",
         unsafe { (cuda.module_load)(&mut module, PTX.as_ptr().cast()) },
         "cuModuleLoadData",
     )?;
+    let _module = cleanup.defer(|| unsafe { (cuda.module_unload)(module) });
     check(
         "CUDA",
         unsafe { (cuda.module_function)(&mut fill, module, c"fill_vram_u32".as_ptr()) },
@@ -738,31 +773,36 @@ fn run() -> Result<bool, Failure> {
         "cuModuleGetFunction(graph_lcg_step)",
     )?;
 
-    let vram = large_vram(&cuda, fill)?;
-    let gemm = gemm(&cuda, context, &blas_lib)?;
-    let fft = fft(&cuda, context, &fft_lib)?;
-    let graph = graph(&cuda, context, lcg)?;
-    check(
-        "CUDA",
-        unsafe { (cuda.module_unload)(module) },
-        "cuModuleUnload",
-    )?;
-    check(
-        "CUDA",
-        unsafe { (cuda.context_destroy)(context) },
-        "cuCtxDestroy",
-    )?;
-
-    let passed = vram.sample.ok && gemm.ok && fft.ok && graph.ok;
+    let vram = large_vram(&cleanup, &cuda, fill)?;
+    let gemm = gemm(&cleanup, &cuda, &blas_lib)?;
+    let mut fft_sample = Sample::default();
+    let mut graph_sample = Sample::default();
+    let restore_context = || {
+        let rc = unsafe { (cuda.context_current)(context) };
+        cleanup.record(rc);
+        rc == 0
+    };
+    if restore_context() {
+        fft_sample = fft(&cleanup, &cuda, &fft_lib)?;
+        if restore_context() {
+            graph_sample = graph(&cleanup, &cuda, context, lcg)?;
+        }
+    }
+    drop(_module);
+    drop(_context);
+    let (fft, graph) = (fft_sample, graph_sample);
+    let teardown = cleanup.0.get();
+    let passed = (vram.skipped || vram.sample.ok) && gemm.ok && fft.ok && graph.ok && teardown == 0;
     println!(
         concat!(
-            r#"{{"passed":{},"vram_total_bytes":{},"vram_free_before":{},"vram_free_after":{},"#,
+            r#"{{"passed":{},"vram_4g_skipped":{},"vram_total_bytes":{},"vram_free_before":{},"vram_free_after":{},"#,
             r#""vram_4g_ok":{},"vram_4g_digest":"0x{:08x}","#,
             r#""gemm2048_ok":{},"gemm2048_digest":"0x{:08x}","#,
             r#""cufft3d_ok":{},"cufft3d_digest":"0x{:08x}","#,
-            r#""graph512_ok":{},"graph512_digest":"0x{:08x}"}}"#,
+            r#""graph512_ok":{},"graph512_digest":"0x{:08x}","rc_teardown":{}}}"#,
         ),
         passed,
+        vram.skipped,
         vram.total,
         vram.free_before,
         vram.free_after,
@@ -774,6 +814,7 @@ fn run() -> Result<bool, Failure> {
         fft.digest,
         graph.ok,
         graph.digest,
+        teardown,
     );
     Ok(passed)
 }

@@ -12,7 +12,9 @@ const NOT_SUPPORTED: u8 = 0x56;
 mod rmapi_node {
     pub struct Node;
     impl Node {
-        pub fn params_copy_out(command: u32, top: &[u8]) -> bool {
+        pub fn params_copy_out_for_block(command: u32, top: &[u8], params: &[u8], tail: bool) -> bool {
+            assert_eq!(params.len(), 16);
+            assert!(!tail);
             assert_eq!(command, super::CONTROL);
             top[28] == 0 || top[8..12] == super::COPYOUT_ON_ERROR.to_le_bytes()
         }
@@ -84,7 +86,9 @@ fn run(method: u32, status: u8, nested_fault: bool, side_fault: bool) -> (u32, u
     };
     let req = Request { command: CONTROL };
     let nested = buf(8, nested_fault);
-    let params = buf(16, false);
+    let mut payload = [0u8; 16];
+    let params = Buffer { data: payload.as_mut_ptr(), ..buf(payload.len(), false) };
+    let had_nonzero_tail = false;
     let (address, nested_out) = (0x2000, 0x1000);
     let writes = [Write {
         use_inline: true,

@@ -35,6 +35,7 @@ impl Drop for Placement {
     }
 }
 struct Export {
+    gem: Option<()>,
     next: *mut Export, device: *mut b::pci_dev, gpu: u32, dmabuf: *mut b::dma_buf,
     revoked: bool, power: Option<Box<u8>>, maps: usize, vmas: usize,
     deferred: bool, placement: Option<Placement>, extents: Vec<Extent>, pins: Vec<MemoryPin>,
@@ -126,7 +127,7 @@ fn export(device: *mut b::pci_dev, offset: u64, deferred: bool, pinned: bool) ->
     });
     let physical = if deferred {offset} else {BASE + offset};
     let entry = owned(Export {
-        next: registry.live, device, dmabuf, gpu: 3, revoked: false, power: Some(Box::new(0)),
+        gem: None, next: registry.live, device, dmabuf, gpu: 3, revoked: false, power: Some(Box::new(0)),
         maps: 0, vmas: 0, deferred, placement: None, extents: vec![Extent {physical, size: MIB}],
         pins: if pinned {vec![MemoryPin {dynamic: false}]} else {vec![]},
     });

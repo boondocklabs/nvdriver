@@ -3,6 +3,8 @@
 //! GPU runtime worker, request completions, and shutdown.
 
 use super::*;
+#[cfg(nv_rs_unified)]
+use crate::rmapi_ioctl_native::rmapi_bar1_dynamic as bar1;
 use core::sync::atomic::AtomicI32;
 
 const ENOSPC: i32 = -(bindings::ENOSPC as i32);
@@ -100,6 +102,10 @@ pub(super) struct Runtime {
     stop_requested: AtomicBool,
     stopping: AtomicBool,
     aer: AtomicBool,
+    aer_drained: AtomicBool,
+    resume_pending: AtomicBool,
+    restoring: AtomicU32,
+    restore_wait: WaitQueue,
     gr_request_lock: Opaque<bindings::mutex>,
     gr_publish_lock: Opaque<bindings::spinlock_t>,
     gr_state: AtomicU32,
@@ -137,6 +143,9 @@ impl Runtime {
             );
             // A timed-out request can outlast a runtime restart.
             init_completion(self.hshub_done.get());
+            self.restore_wait.init(
+                c"nv_rs_runtime_restore".as_ptr().cast(), static_lock_class!().as_ptr(),
+            );
             bindings::__spin_lock_init(
                 self.gr_publish_lock.get(),
                 c"nv_rs_gr_publish".as_ptr().cast(),
@@ -597,6 +606,31 @@ fn start(raw: *mut Owner, runtime: &Runtime) -> i32 {
     rc
 }
 
+impl Owner {
+    pub(crate) fn set_aer_drained(&self, drained: bool) {
+        self.runtime.aer_drained.store(drained, Ordering::Release);
+    }
+
+    pub(crate) fn aer_drained(&self) -> bool {
+        self.runtime.aer_drained.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn queue_modeset_resume(&self) {
+        self.runtime.resume_pending.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn take_modeset_resume(&self) -> bool {
+        self.runtime.resume_pending.swap(false, Ordering::AcqRel)
+    }
+
+    #[cfg(nv_rs_unified)]
+    fn lost_verified(&self, gpu_id: u32) -> bool {
+        // SAFETY: runtime_start holds this live owner and its power lease.
+        (unsafe { crate::adapter_start::nv_rs_gpu_pm_verify_alive(self.gpu.cast()) == 0 })
+            && crate::gsp_bringup::nv_rs_gpu_pm_quarantine_state(gpu_id) == 0
+    }
+}
+
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_runtime_start(raw: *mut Owner) -> i32 {
     let Some(owner) = (unsafe { raw.as_ref() }) else {
@@ -620,15 +654,42 @@ pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_runtime_start(raw: *mut Owner) -
     }
     let _power = PowerLease(pci);
     let runtime = &owner.runtime;
-    let _lock = MutexGuard::lock(runtime.lock.get());
-    // AER may have begun while runtime PM resumed. Drop the lock before
-    // PowerLease releases the power reference and PCI lease.
-    if runtime.aer.load(Ordering::Acquire) {
-        return -(bindings::EAGAIN as i32);
-    }
-    if runtime.started() {
-        return runtime.error.load(Ordering::Relaxed);
-    }
+    #[cfg(nv_rs_unified)]
+    // SAFETY: the power lease pins the PCI identity throughout startup.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    let lock = loop {
+        let guard = MutexGuard::lock(runtime.lock.get());
+        // AER may have begun while runtime PM resumed.
+        if runtime.aer.load(Ordering::Acquire) {
+            return -(bindings::EAGAIN as i32);
+        }
+        if !runtime.started() { break guard; }
+        let error = runtime.error.load(Ordering::Relaxed);
+        #[cfg(nv_rs_unified)]
+        if error == 0 && bar1::pm_lost_latched(gpu_id) {
+            // Verify outside the mutex. Retire only the task we observed,
+            // never a worker installed by a competing opener.
+            let old = runtime.task.load(Ordering::Acquire);
+            drop(guard);
+            if !owner.lost_verified(gpu_id) { return EIO; }
+            let guard = MutexGuard::lock(runtime.lock.get());
+            if runtime.aer.load(Ordering::Acquire) { return -(bindings::EAGAIN as i32); }
+            if runtime.task.load(Ordering::Acquire) == old && bar1::pm_lost_latched(gpu_id) {
+                let rc = stop_locked(runtime);
+                if rc != 0 { return rc; }
+            }
+            if runtime.started() {
+                let rc = runtime.error.load(Ordering::Relaxed);
+                return if rc == 0 && bar1::pm_lost_latched(gpu_id) { EBUSY } else { rc };
+            }
+            break guard;
+        }
+        if error != 0 || runtime.restoring.load(Ordering::Acquire) == 0 { return error; }
+        drop(guard);
+        runtime.restore_wait.wait(kernel::ffi::c_long::MAX, bindings::TASK_UNINTERRUPTIBLE, || {
+            runtime.restoring.load(Ordering::Acquire) == 0
+        });
+    };
     let suspended = unsafe { nv_rs_gpu_pm_is_suspended(owner.gpu.cast()) || nv_rs_gpu_pm_is_runtime_suspended(owner.gpu.cast()) };
     if unsafe { nv_rs_pci_is_suspended(pci) }
         || (suspended && !unsafe { nv_rs_pci_is_pm_resume_caller(pci) }) { return EIO; }
@@ -638,9 +699,32 @@ pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_runtime_start(raw: *mut Owner) -
         }
         runtime.stopping.store(false, Ordering::Release);
     }
+    #[cfg(nv_rs_unified)]
+    if bar1::pm_lost_latched(gpu_id) {
+        let generation = bar1::pm_bar1_gen(gpu_id);
+        if !owner.lost_verified(gpu_id) { return EIO; }
+        if runtime.aer.load(Ordering::Acquire) || !bar1::runtime_userd_ready_pm_gen(gpu_id, generation) {
+            return -(bindings::EAGAIN as i32);
+        }
+    }
     runtime.starting.fetch_add(1, Ordering::SeqCst);
     let rc = start(raw, runtime);
+    #[cfg(nv_rs_unified)]
+    let restore = (rc == 0 && !runtime.aer.load(Ordering::Acquire)).then(|| {
+        runtime.restoring.fetch_add(1, Ordering::AcqRel);
+        bar1::runtime_bar1_seq(gpu_id)
+    });
     runtime.starting.fetch_sub(1, Ordering::Release);
+    drop(lock);
+    // Restoring a BAR1 mapping may wait for the KMS lock. Do not hold
+    // runtime.lock across that wait or let another opener skip it.
+    #[cfg(nv_rs_unified)]
+    if let Some(sequence) = restore {
+        bar1::restore_runtime_bar1_seq(gpu_id, sequence);
+        if runtime.restoring.fetch_sub(1, Ordering::AcqRel) == 1 {
+            runtime.restore_wait.wake(0);
+        }
+    }
     rc
 }
 

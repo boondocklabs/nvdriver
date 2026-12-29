@@ -60,6 +60,15 @@ extern "C" fn kms_init_backend() {
 struct Guard(*mut bindings::mutex);
 
 impl Guard {
+    #[cfg(nv_rs_modeset_unified)]
+    fn try_lock(lock: *mut bindings::mutex) -> Result<Self, i32> {
+        // Do not wait behind an allocation or close calling back into RM.
+        if unsafe { bindings::mutex_trylock(lock) } == 0 {
+            return Err(-(bindings::EBUSY as i32));
+        }
+        Ok(Self(lock))
+    }
+
     fn lock(lock: *mut bindings::mutex) -> Self {
         unsafe { bindings::mutex_lock(lock) };
         Self(lock)
@@ -85,6 +94,38 @@ pub(crate) struct KmsDevice {
     memory: UnsafeCell<Inventory>,
     heads: UnsafeCell<[HeadState; 4]>,
     audio: UnsafeCell<super::audio::Audio>,
+}
+
+#[cfg(nv_rs_modeset_unified)]
+pub(crate) fn bar1_op(gpu: u32, op: u32, deadline: Option<usize>) -> Result<(), i32> {
+    if op == 4 {
+        // NVKMS currently owns only static BAR1 mappings.
+        return Ok(());
+    }
+    // Unbounded commit and removal must drain even when a file is busy.
+    // A bounded PM callback can instead report contention for retry.
+    let acquire = |lock| match deadline {
+        None => Ok(Guard::lock(lock)),
+        Some(_) => Guard::try_lock(lock),
+    };
+    // RM can restore the runtime synchronously from kms_display_open,
+    // which already owns OPEN_LOCK. Link writers take both locks, so
+    // KMS_LOCK alone pins this walk without recursively taking OPEN_LOCK.
+    let _kms = acquire(Opaque::cast_into(&raw const KMS_LOCK))?;
+    // SAFETY: KMS_LOCK serializes registry links and the memory inventory,
+    // including publication of new imported RM objects.
+    unsafe {
+        let mut entry = OPEN_DEVICES;
+        while let Some(dev) = entry.as_ref() {
+            if dev.display.gpu_id == gpu {
+                let blocked = (*dev.memory.get()).bar1_op(op)?;
+                (*dev.vblank).controls.set_bar1_blocked(blocked);
+                break;
+            }
+            entry = *dev.next.get();
+        }
+    }
+    Ok(())
 }
 
 impl KmsDevice {
@@ -317,6 +358,8 @@ unsafe extern "C" fn open_device(gpu: u32, output: *mut *mut KmsDevice) -> i32 {
             (*vblank).bind_display(&(*raw).display);
             kms_vblank_register_irqs(vblank, gpu, (*raw).display.num_heads);
         }
+        // Publish to both OPEN_LOCK readers and BAR1 callbacks.
+        let _kms = Guard::lock(Opaque::cast_into(&raw const KMS_LOCK));
         OPEN_DEVICES = KBox::into_raw(owner.assume_init());
         output.write(OPEN_DEVICES);
     }
@@ -335,6 +378,8 @@ unsafe extern "C" fn close_device(raw: *mut KmsDevice) {
             return;
         }
         // Only the last reference removes an entry from OPEN_DEVICES.
+        // Exclude BAR1 callbacks before destroying the vblank registry.
+        let _kms = Guard::lock(Opaque::cast_into(&raw const KMS_LOCK));
         let mut link = &raw mut OPEN_DEVICES;
         while *link != raw {
             link = (**link).next.get();

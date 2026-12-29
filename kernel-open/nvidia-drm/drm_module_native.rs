@@ -384,6 +384,7 @@ static mut DRM_DRIVER: bindings::drm_driver = bindings::drm_driver {
     num_ioctls: ioctls::DRM_IOCTLS.0.len() as i32,
     prime_handle_to_fd: Some(bindings::drm_gem_prime_handle_to_fd),
     prime_fd_to_handle: Some(bindings::drm_gem_prime_fd_to_handle),
+    gem_prime_import: Some(gem::gem_prime_import),
     gem_prime_import_sg_table: Some(gem::nv_rs_gem_prime_import_sg_table),
     dumb_create: Some(gem::nv_rs_dumb_create),
     name: c"nvidia-drm".as_ptr().cast_mut().cast(),

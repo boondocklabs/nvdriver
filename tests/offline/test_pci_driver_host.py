@@ -98,7 +98,40 @@ mod uvm_device_native {
         pub fn stop_backing_reclaim(){crate::event("stop-reclaim");}
     }
 }
-mod gpu_owner_native {pub use crate::nv_rs_gpu_owner_pci_get;}
+mod gpu_owner_native {
+    pub use crate::nv_rs_gpu_owner_pci_get;
+    pub struct Owner;
+    impl Owner {pub fn take_modeset_resume(&self) {} pub fn set_aer_drained(&self,ok:bool) {crate::event(if ok {"drained"} else {"draining"});}}
+}
+fn drain_deadline()->usize {77}
+mod dmabuf {
+    use super::*;
+    pub const BLOCK_AER:u32=1;
+    pub const BLOCK_ALL:u32=15;
+    pub fn register_block_pdev(_:*mut pci_dev)->Result<(),i32> {status(event("block+"))}
+    pub fn unregister_block_pdev(_:*mut pci_dev){event("block-");}
+    pub fn block_pdev_reason(_:*mut pci_dev,reason:u32,set:bool) {
+        assert_eq!(reason,if set {BLOCK_AER} else {BLOCK_ALL});
+        event(if set {"block"} else {"clear"});
+    }
+    pub fn quiesce_pdev_bounded(_:*mut pci_dev,d:usize,permanent:bool)->Result<(),i32> {
+        assert_eq!((d,permanent),(77,false));status(event("drain-dma"))
+    }
+    pub fn commit_pdev_suspend_bounded(_:*mut pci_dev,d:usize)->Result<(),i32> {
+        assert_eq!(d,77);status(event("commit-dma"))
+    }
+    pub fn invalidate_pdev_nowait(_:*mut pci_dev){event("invalidate");}
+}
+mod bar1 {
+    use super::*;
+    pub fn block_pm_bar1_admission(_:u32){event("bar1-block");}
+    pub fn runtime_retirement_pending(_:u32)->bool {state(|s|s.fail=="retiring")}
+    pub fn schedule_revoke_lost(_:u32){event("lost");}
+    pub fn revoke_runtime_userd_bounded(_:u32,lost:bool,d:usize)->i32 {
+        assert_eq!(d,77);event(if lost {"lost-revoke"} else {"bar1-drain"})
+    }
+    pub fn commit_pm_bar1_suspend_bounded(_:u32,d:usize)->i32 {assert_eq!(d,77);event("bar1-commit")}
+}
 mod modeset_ffi {pub fn nv_rs_modeset_unregister_gpu(_:u32){crate::event("modeset-");}}
 mod entry_gate {pub fn open(_:*mut crate::device){crate::event("gate");}}
 mod ga10x {
@@ -167,7 +200,7 @@ class PciDriverHostTests(unittest.TestCase):
         dev += "\n".join(function(src, name, "    ") for name in ("dev", "owner", "gpu_id", "probe_info")) + "}"
         body = "\n".join(function(src, name) for name in
                          ("probe_device", "nv_rs_pci_driver_register", "nv_rs_pci_driver_unregister"))
-        for name in ("probe", "remove", "shutdown", "aer_error_detected"):
+        for name in ("probe", "remove", "shutdown", "aer_error_detected", "aer_disconnect"):
             body += "\nunsafe " + function(src, name)
         for level in ("info", "warn", "err"):
             body = body.replace(f"bindings::_dev_{level}(", "dev_log!(")
@@ -194,9 +227,9 @@ fn main() {
         check(&[]);
         for (failure,tail) in [
             ("boot1",&["boot1","removed","put"][..]),
-            ("owner+",&["owner+","removed","put"]),
-            ("rtd3",&["rtd3","unacpi","owner-"]),
-            ("open",&["open","retire","unacpi","owner-"]),
+            ("owner+",&["owner+","removed","put","block-"]),
+            ("rtd3",&["rtd3","unacpi","owner-","block-"]),
+            ("open",&["open","retire","unacpi","owner-","block-"]),
         ] {
             reset(failure);
             assert_eq!(probe(&mut p,ptr::null()),-5);
@@ -204,27 +237,37 @@ fn main() {
         }
         reset("reader");
         assert_eq!(probe(&mut p,ptr::null()),0);
-        check(&["admit","lease","boot0","boot1","boot42","owner+","acpi","rtd3","open",
+        check(&["admit","lease","boot0","boot1","boot42","block+","owner+","acpi","rtd3","open",
                 "node+","reader","put","hwmon+","arm"]);
         assert_eq!(aer_error_detected(&mut p,0),1);
-        check(&["no-dma","aer","unlock","stop","no-dma"]);
-        state(|s|s.busy=true);
+        check(&["put","no-dma","draining","aer","block","bar1-block","unlock","stop","no-dma",
+                "bar1-drain","drain-dma","bar1-commit","commit-dma","drained"]);
+        for failure in ["retiring","bar1-drain","drain-dma","bar1-commit","commit-dma"] {
+            state(|s|s.fail=failure);
+            assert_eq!(aer_error_detected(&mut p,0),2);
+            state(|s|{
+                assert!(s.events.ends_with(&["lost","invalidate"]));
+                assert!(!s.events.contains(&"drained"));s.events.clear();
+            });
+        }
+        state(|s|{s.fail="";s.busy=true});
         assert_eq!(aer_error_detected(&mut p,5),2);
-        check(&["no-dma","aer","revoke","put","put","skipped","stop","no-dma"]);
+        check(&["put","no-dma","draining","aer","block","bar1-block","revoke","put","put",
+                "skipped","stop","no-dma","lost-revoke","invalidate"]);
         state(|s|{s.busy=false;s.fail="stop"});
         assert_eq!(aer_error_detected(&mut p,0),2);
-        check(&["no-dma","aer","unlock","stop","no-dma"]);
+        check(&["put","no-dma","draining","aer","block","bar1-block","unlock","stop","no-dma","lost","invalidate"]);
         shutdown(&mut p);check(&["put","modeset-","stop","no-dma"]);
         state(|s|{s.asleep=true;s.unpublished=true});
         remove(&mut p);
         check(&["gate","disarm","unacpi","vram-","hwmon-","put","put","discard","put",
-               "unreserve","node-","unmap","put","retire","owner-","telemetry-","vram-done","hmm-flush"]);
+               "unreserve","node-","unmap","put","retire","clear","block-","owner-","telemetry-","vram-done","hmm-flush"]);
         remove(&mut p);check(&["gate"]);
         reset("");assert_eq!(probe(&mut p,ptr::null()),0);
         state(|s|{s.events.clear(); s.deferred=true;});
         remove(&mut p);
         check(&["gate","disarm","unacpi","vram-","hwmon-","put","put","unreserve","node-",
-               "put","retire","owner-","vram-done","hmm-flush"]);
+               "put","retire","clear","block-","owner-","vram-done","hmm-flush"]);
     }
     nv_rs_pci_driver_unregister();
     check(&["pm-","stop-reclaim","retained-","pci-","acpi-","queue-","drain"]);

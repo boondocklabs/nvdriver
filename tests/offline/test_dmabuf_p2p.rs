@@ -1,7 +1,44 @@
 // SPDX-License-Identifier: MIT
 //! Linux boundary for the host-only native DMA-BUF regression tests.
 #![allow(dead_code, non_camel_case_types, non_upper_case_globals, unused_unsafe)]
+extern crate self as kernel;
 use bindings as b;
+mod types {
+    #[repr(transparent)]
+    pub struct Opaque<T>(std::mem::MaybeUninit<T>);
+    impl<T> Opaque<T> {
+        pub const fn uninit() -> Self {
+            Self(std::mem::MaybeUninit::uninit())
+        }
+        pub fn cast_into(p: *const Self) -> *mut T {
+            p.cast_mut().cast()
+        }
+    }
+}
+#[macro_export]
+macro_rules! static_lock_class {
+    () => {
+        core::ptr::NonNull::<u8>::dangling()
+    };
+}
+mod thread_state_native {
+    pub unsafe fn lock_irqsave(lock: *mut bool) -> usize {
+        unsafe {
+            assert!(!*lock);
+            *lock = true;
+        }
+        0
+    }
+    pub unsafe fn unlock_irqrestore(lock: *mut bool, _: usize) {
+        unsafe {
+            assert!(*lock);
+            *lock = false;
+        }
+    }
+}
+fn any_live() -> bool {
+    LIVE.get() > 0
+}
 use std::{
     alloc::Layout,
     cell::Cell,
@@ -253,12 +290,44 @@ mod bindings {
     pub const wq_misc_consts_WORK_CPU_UNBOUND: u32 = 1;
     pub const system_percpu_wq: u32 = 1;
     pub static mut __this_module: u8 = 0;
-    pub type work_struct = u8;
+    pub const EBUSY: u32 = 16;
+    pub type module = u8;
+    pub type dma_resv = Resv;
+    pub type spinlock_t = bool;
+    pub static mut jiffies: usize = 0;
+    pub fn __msecs_to_jiffies(ms: usize) -> usize {
+        ms
+    }
+    pub struct work_struct(unsafe extern "C" fn(*mut work_struct));
+    pub unsafe fn __spin_lock_init(p: *mut bool, _: *const i8, _: *mut u8) {
+        unsafe { p.write(false) }
+    }
+    pub unsafe fn init_work_with_key(
+        p: *mut work_struct,
+        func: Option<unsafe extern "C" fn(*mut work_struct)>,
+        _: bool,
+        _: *const i8,
+        _: *mut u8,
+    ) {
+        unsafe { p.write(work_struct(func.unwrap())) };
+    }
+    thread_local! {
+        static PENDING: Cell<*mut work_struct> = Cell::new(ptr::null_mut());
+    }
     pub type dma_data_direction = u32;
     pub type vm_fault_t = u32;
-    pub fn queue_work_on(_: i32, _: u32, _: *mut work_struct) {}
+    pub fn queue_work_on(_: i32, _: u32, p: *mut work_struct) {
+        if !p.is_null() {
+            PENDING.set(p);
+        }
+    }
     pub fn flush_work(work: *mut work_struct) {
-        unsafe { vram::drain(work) }
+        if work.is_null() {
+            unsafe { vram::drain(work) }
+        } else if PENDING.get() == work {
+            PENDING.set(ptr::null_mut());
+            unsafe { ((*work).0)(work) }
+        }
     }
     pub unsafe fn kfree(p: *mut c_void) {
         unsafe { free(p) };
@@ -323,7 +392,7 @@ mod bindings {
         pub ops: *const u8,
         pub size: usize,
         pub flags: i32,
-        pub resv: *mut (),
+        pub resv: *mut Resv,
         pub priv_: *mut c_void,
     }
     pub struct File {
@@ -345,10 +414,14 @@ mod bindings {
             refs: 1,
             f_mapping: Box::into_raw(Box::new(0)),
         }));
-        let resv = Box::into_raw(Box::new(Resv {
-            lock: false,
-            invalidated: false,
-        }));
+        let resv = if info.resv.is_null() {
+            Box::into_raw(Box::new(Resv {
+                lock: false,
+                invalidated: false,
+            }))
+        } else {
+            info.resv
+        };
         Box::into_raw(Box::new(dma_buf {
             priv_: info.priv_,
             ops: info.ops,
@@ -405,11 +478,19 @@ mod bindings {
         assert!(!file.is_null());
         put_unused_fd(fd)
     }
-    pub fn ww_mutex_lock(lock: *mut bool, _: *mut ()) {
+    pub fn ww_mutex_lock(lock: *mut bool, _: *mut ()) -> i32 {
         unsafe {
             assert!(!*lock);
             *lock = true
         }
+        0
+    }
+    pub fn ww_mutex_trylock(lock: *mut bool, ctx: *mut ()) -> i32 {
+        if unsafe { *lock } {
+            return 0;
+        }
+        ww_mutex_lock(lock, ctx);
+        1
     }
     pub fn ww_mutex_unlock(lock: *mut bool) {
         unsafe {
@@ -422,18 +503,32 @@ mod bindings {
     }
     pub fn dma_buf_invalidate_mappings(db: *mut dma_buf) {
         unsafe {
-            assert_eq!(*(*(*db).file).f_mapping, 1);
+            // Peer quiesce precedes CPU invalidation. Permanent revocation
+            // must zap CPU mappings before the importer callback.
+            if vram::revoked(db) {
+                assert!(*(*(*db).file).f_mapping > 0);
+            }
             let r = &mut *(*db).resv;
-            assert!(r.lock && !r.invalidated);
+            assert!(r.lock);
             r.invalidated = true;
         }
     }
-    pub fn dma_resv_wait_timeout(r: *mut Resv, _: u32, _: bool, _: usize) {
+    pub fn dma_resv_wait_timeout(r: *mut Resv, _: u32, _: bool, ticks: usize) -> isize {
+        if ticks == 0 {
+            return 1;
+        }
         unsafe { assert!(!(*r).lock && (*r).invalidated) };
-        WAITED.set(WAITED.get() + 1)
+        WAITED.set(WAITED.get() + 1);
+        1
     }
     pub fn msleep(_: u32) {
-        panic!("undrained importer")
+        unsafe { jiffies += 1 };
+        let pending = PENDING.get();
+        if !pending.is_null() {
+            flush_work(pending);
+        } else {
+            assert!(unsafe { jiffies } < 1000, "undrained importer");
+        }
     }
     #[derive(Default, Clone, Copy)]
     pub struct segment {
@@ -540,10 +635,16 @@ mod vram {
         unsafe { release(db) }
     }
     // PENDING
+    // SUSPEND
     // VRAM
+    pub unsafe fn revoked(db: *mut b::dma_buf) -> bool {
+        unsafe { (*address(db)).revoked }
+    }
     pub fn checks(gpu: *mut b::pci_dev) {
         use rmapi_node::ExportPlacement::*;
         unsafe {
+            suspend::init();
+            suspend::register_block_pdev(gpu).unwrap();
             let mut table = ptr::null_mut();
             let page = P2P_PAGE_SIZE;
             for (dev, offset, len, code) in [
@@ -812,6 +913,125 @@ mod vram {
             b::dma_buf_put(FILE.get());
             assert_eq!(MAPS.get(), 0);
             assert!(REGISTRY.lock().live.is_null());
+            lifecycle(gpu, &mut att, &mut vma);
+            suspend::unregister_block_pdev(gpu);
+            assert_eq!(nv_rs_dmabuf_export_bar1(gpu, 0, page), err_ptr(ENODEV));
+        }
+    }
+    unsafe fn lifecycle(
+        gpu: *mut b::pci_dev,
+        att: &mut b::dma_buf_attachment,
+        vma: &mut b::vm_area_struct,
+    ) {
+        use suspend::*;
+        unsafe fn release(object: *mut c_void) {
+            assert!(REGISTRY.0.try_lock().is_ok());
+            unsafe { *object.cast::<usize>() += 1 };
+        }
+        unsafe {
+            let page = P2P_PAGE_SIZE;
+            let mut owner = 7;
+            let mut count = 0usize;
+            let object = (&raw mut count).cast();
+            let resv = Box::into_raw(Box::new(b::Resv {
+                lock: false,
+                invalidated: false,
+            }));
+            assert_eq!(
+                nv_rs_dmabuf_export_gem(
+                    gpu,
+                    BASE + 1,
+                    page,
+                    2,
+                    object,
+                    &raw mut owner,
+                    resv,
+                    release
+                ),
+                err_ptr(EINVAL)
+            );
+            let db =
+                nv_rs_dmabuf_export_gem(gpu, BASE, page, 2, object, &raw mut owner, resv, release);
+            assert!(!is_err(db));
+            assert_eq!((*db).resv, resv);
+            assert_eq!(nv_rs_dmabuf_import_gem(db, &raw mut owner), object);
+            assert!(nv_rs_dmabuf_import_gem(db, &raw mut b::__this_module).is_null());
+            att.dmabuf = db;
+            assert_eq!(attach(db, att), 0);
+            let mut fault_data = b::vm_fault {
+                __bindgen_anon_1: b::Fault {
+                    vma,
+                    pgoff: 0,
+                    address: 0,
+                },
+            };
+            assert_eq!(mmap(db, vma), 0);
+            let sg = map(att, 0);
+            assert!(!is_err(sg));
+            unmap(att, sg, 0);
+            let pm = block_pdev_pm(gpu);
+            assert_eq!(attach(db, att), ENODEV);
+            assert_eq!(map(att, 0), err_ptr(ENODEV));
+            assert_eq!(fault(&mut fault_data), 0);
+            (*resv).lock = true;
+            assert_eq!(quiesce_pdev_bounded(gpu, 3, false), Err(-16));
+            assert!(!(*resv).invalidated);
+            assert_eq!((*(*db).file).refs, 1);
+            (*resv).lock = false;
+            assert!(quiesce_pdev_bounded(gpu, 100, false).is_ok());
+            assert_eq!(*(*(*db).file).f_mapping, 0);
+            assert!(commit_pdev_suspend_bounded(gpu, 100).is_ok());
+            assert_eq!(*(*(*db).file).f_mapping, 1);
+            assert_eq!(fault(&mut fault_data), b::vm_fault_reason_VM_FAULT_SIGBUS);
+            let newer = block_pdev_pm(gpu);
+            restore_pdev_bounded(gpu, 100, pm);
+            assert_eq!(attach(db, att), ENODEV);
+            block_pdev_reason(gpu, BLOCK_AER, true);
+            restore_pdev_bounded(gpu, 100, newer);
+            assert_eq!(fault(&mut fault_data), b::vm_fault_reason_VM_FAULT_SIGBUS);
+            restore_aer_pdev(gpu);
+            assert_eq!(fault(&mut fault_data), 0);
+
+            let (rt, was_held) = block_pdev_runtime(gpu);
+            assert!(!was_held);
+            mark_runtime_committed(gpu, rt);
+            let (current, held) = block_pdev_runtime(gpu);
+            assert!(held);
+            rollback_runtime_bounded(gpu, 100, current);
+            restore_runtime_bounded(gpu, 100, rt);
+            assert_eq!(attach(db, att), ENODEV);
+            assert_eq!(fault(&mut fault_data), 0);
+            restore_runtime_bounded(gpu, 100, current);
+            assert_eq!(attach(db, att), 0);
+            vma_close(vma);
+            nv_rs_dmabuf_revoke_gem(gpu);
+            assert!(nv_rs_dmabuf_import_gem(db, &raw mut owner).is_null());
+            assert_eq!(attach(db, att), ENODEV);
+            assert_eq!(count, 0);
+            b::dma_buf_put(db);
+            assert_eq!(count, 1);
+
+            // More than one worker batch. A later publication must not be
+            // included in the asynchronous disconnect snapshot.
+            let before: [_; 33] = std::array::from_fn(|_| nv_rs_dmabuf_export_bar1(gpu, 0, page));
+            assert!(before.iter().all(|&buf| !is_err(buf)));
+            let old = before[0];
+            invalidate_pdev_nowait(gpu);
+            att.dmabuf = old;
+            assert_eq!(attach(old, att), ENODEV);
+            let fresh = nv_rs_dmabuf_export_bar1(gpu, 0, page);
+            assert!(!is_err(fresh));
+            att.dmabuf = fresh;
+            flush();
+            assert!(revoked(old));
+            assert_eq!(attach(fresh, att), 0);
+            assert_eq!(*(*(*fresh).file).f_mapping, 0);
+            for buf in before {
+                assert!(revoked(buf));
+                assert_eq!((*(*buf).file).refs, 1);
+                b::dma_buf_put(buf);
+            }
+            b::dma_buf_put(fresh);
         }
     }
 }

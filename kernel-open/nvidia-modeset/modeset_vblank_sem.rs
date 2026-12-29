@@ -104,6 +104,7 @@ pub(crate) struct Controls {
     list: UnsafeCell<*mut Control>,
     active: AtomicBool,
     removing: AtomicBool,
+    bar1_blocked: AtomicBool,
 }
 
 impl Controls {
@@ -135,6 +136,10 @@ impl Controls {
             bindings::mutex_unlock(self.lock.get());
             result
         }
+    }
+
+    pub(crate) fn set_bar1_blocked(&self, blocked: bool) {
+        self.locked(|_| self.bar1_blocked.store(blocked, Ordering::Release));
     }
 
     pub(crate) fn begin_remove(&self) {
@@ -202,7 +207,7 @@ impl Controls {
                     if matches {
                         // Disable accelerates only this control, including the
                         // implicit disable on close. Reservations own no map.
-                        let removing = self.removing.load(Ordering::Relaxed);
+                        let removing = self.removing.load(Ordering::Relaxed) || self.bar1_blocked.load(Ordering::Relaxed);
                         for head in heads {
                             node.update(head, head.sem_count(), true, removing);
                         }
@@ -230,7 +235,7 @@ impl Controls {
         self.locked(|list| {
             let mut link = *list;
             let count = head.sem_count();
-            let removing = self.removing.load(Ordering::Relaxed);
+            let removing = self.removing.load(Ordering::Relaxed) || self.bar1_blocked.load(Ordering::Relaxed);
             // SAFETY: all list links are protected by the registry mutex.
             while let Some(node) = unsafe { link.as_mut() } {
                 node.update(head, count, accel, removing);

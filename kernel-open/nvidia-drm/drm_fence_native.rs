@@ -15,6 +15,7 @@ use crate::{
     nv_rs_drm_fence_workqueue, ops, registry, trace::{self, Sem},
 };
 
+const EAGAIN: i32 = -(b::EAGAIN as i32);
 const EINVAL: i32 = -(b::EINVAL as i32);
 const ENODEV: i32 = -(b::ENODEV as i32);
 const ENOMEM: i32 = -(b::ENOMEM as i32);
@@ -425,7 +426,7 @@ unsafe fn force_complete(fence: *mut Fence, reason: Force) {
     }
 }
 
-unsafe fn read_prime(context: *mut Gem) -> u32 {
+unsafe fn read_prime(context: *mut Gem) -> Result<u32, i32> {
     unsafe {
         // Page-backed semaphores stay pinned by the GEM through detach.
         // VRAM readers must finish before the BAR mapping is revoked.
@@ -433,24 +434,30 @@ unsafe fn read_prime(context: *mut Gem) -> u32 {
             None
         } else {
             let Some(guard) = super::atomic::KmsAccess::enter((*context).device) else {
-                return 0;
+                return Err(ENODEV);
             };
             Some(guard)
         };
         let memory = (*context).memory;
         let offset = (*context).fence_sem_index.wrapping_mul(16);
         if memory.is_null() || offset.checked_add(4).is_none_or(|end| end > (*memory).size) {
-            return 0;
+            return Err(ENODEV);
         }
         let base = gem::mapped_address(memory);
         if base.is_null() {
-            return 0;
+            return Err(ENODEV);
         }
         let address = base.byte_add(offset as usize);
         if (*memory).is_vidmem != 0 {
-            b::readl(address)
+            let gate = &(*memory).bar1_gate;
+            if !gem::pin_bar1(gate) {
+                return Err(if gate.load(Ordering::Acquire) & 4 != 0 { ENODEV } else { EAGAIN });
+            }
+            let value = b::readl(address);
+            gem::unpin_bar1(gate);
+            Ok(value)
         } else {
-            ptr::read_volatile(address.cast())
+            Ok(ptr::read_volatile(address.cast()))
         }
     }
 }
@@ -459,14 +466,17 @@ unsafe extern "C" fn prime_poll(work: *mut b::work_struct) {
     // SAFETY: the delayed work holds a reference to its enclosing PRIME fence.
     unsafe {
         let fence = from_timeout_work(work);
-        let reached = u64::from(read_prime((*fence).context)) >= (*fence).wait_value;
+        let value = read_prime((*fence).context);
+        let gone = value == Err(ENODEV);
+        let reached = value.is_ok_and(|v| u64::from(v) >= (*fence).wait_value);
         let expired = jiffies().wrapping_sub((*fence).deadline) as isize >= 0;
-        let error = if reached { 0 } else { ETIMEDOUT };
+        let error = if reached { 0 } else if gone { ENODEV } else { ETIMEDOUT };
         let signal = {
             let _locked = IrqGuard::lock(&raw mut (*fence).lock);
             if (*fence).done {
                 false
             } else if !reached
+                && !gone
                 && !expired
                 && !registry::nv_rs_drm_is_exiting()
                 && !(*(*fence).context).fence_closing.load(Ordering::Acquire)
@@ -480,7 +490,7 @@ unsafe extern "C" fn prime_poll(work: *mut b::work_struct) {
         };
         if signal {
             signal_once(fence, error);
-            if !reached && !expired {
+            if !gone && !reached && !expired {
                 trace_fence(fence, Sem::FenceSignal, ECANCELED);
             }
         }
@@ -502,12 +512,16 @@ pub(super) unsafe fn create_prime_fence(ctx: *mut Gem, threshold: u32) -> *mut b
             Ok(guard) => guard,
             Err(error) => return gem::err_ptr(error),
         };
+        let value = match read_prime(ctx) {
+            Ok(value) => value,
+            Err(error) => return gem::err_ptr(error),
+        };
         let fence = match setup(ctx, u64::from(threshold), Some(prime_poll)) {
             Ok(fence) => fence,
             Err(ret) => return gem::err_ptr(ret),
         };
         (*fence).deadline = jiffies().wrapping_add(b::__msecs_to_jiffies(MAX_TIMEOUT_MS));
-        if read_prime(ctx) >= threshold {
+        if value >= threshold {
             (*fence).done = true;
             signal_once(fence, 0);
         } else {

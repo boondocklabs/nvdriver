@@ -12,10 +12,21 @@ use cuda_uvm_probe::{
 use std::{
     env,
     ffi::{c_char, c_void, CStr},
-    os::fd::{FromRawFd, OwnedFd},
+    os::fd::{FromRawFd, IntoRawFd, OwnedFd},
     process::ExitCode,
     ptr,
 };
+
+unsafe extern "C" {
+    fn close(fd: i32) -> i32;
+}
+
+fn record(first: &mut Status, rc: Status) -> bool {
+    if *first == 0 {
+        *first = rc;
+    }
+    rc == 0
+}
 
 type Event = *mut c_void;
 type MemoryPool = *mut c_void;
@@ -281,14 +292,15 @@ impl Gpu {
         }
     }
 
-    fn close(&self, api: &Api) {
+    fn close(&self, api: &Api, teardown: &mut Status) {
         unsafe {
             if !self.module.is_null() {
-                (api.ctx_set_current)(self.context);
-                (api.module_unload)(self.module);
+                if record(teardown, (api.ctx_set_current)(self.context)) {
+                    record(teardown, (api.module_unload)(self.module));
+                }
             }
             if !self.context.is_null() {
-                (api.ctx_destroy)(self.context);
+                record(teardown, (api.ctx_destroy)(self.context));
             }
         }
     }
@@ -444,7 +456,10 @@ fn transfer(api: &Api, gpus: &[Gpu; 2], pair: MappingPair, pattern: &Pattern) ->
         return result;
     };
     unsafe {
-        (api.ctx_set_current)(gpus[0].context);
+        result.launch0 = (api.ctx_set_current)(gpus[0].context);
+        if result.launch0 != 0 {
+            return result;
+        }
         result.launch0 = launch(
             api,
             gpus[0].write,
@@ -458,7 +473,10 @@ fn transfer(api: &Api, gpus: &[Gpu; 2], pair: MappingPair, pattern: &Pattern) ->
             result.sync0 = (api.ctx_synchronize)();
         }
         if result.sync0 == 0 {
-            (api.ctx_set_current)(gpus[1].context);
+            result.launch1 = (api.ctx_set_current)(gpus[1].context);
+            if result.launch1 != 0 {
+                return result;
+            }
             result.launch1 = launch(
                 api,
                 gpus[1].transform,
@@ -474,7 +492,10 @@ fn transfer(api: &Api, gpus: &[Gpu; 2], pair: MappingPair, pattern: &Pattern) ->
         }
         if result.sync1 == 0 {
             if let Some(mut output) = host_buffer(pair.bytes) {
-                (api.ctx_set_current)(gpus[0].context);
+                result.dtoh = (api.ctx_set_current)(gpus[0].context);
+                if result.dtoh != 0 {
+                    return result;
+                }
                 result.dtoh =
                     (api.memcpy_dtoh)(output.as_mut_ptr().cast(), pair.export, pair.bytes);
                 if result.dtoh == 0 {
@@ -505,6 +526,9 @@ fn check_vmm(api: &Api, gpus: &[Gpu; 2]) -> Vmm {
     unsafe {
         r.gran0 = (api.mem_get_allocation_granularity)(&mut report.granularity[0], &prop0, 0);
         r.gran1 = (api.mem_get_allocation_granularity)(&mut report.granularity[1], &prop1, 0);
+        if r.gran0 != 0 || r.gran1 != 0 || report.granularity.contains(&0) {
+            return report;
+        }
         let base = match report.granularity.into_iter().max().unwrap_or(0) {
             0 => CHUNK_BYTES,
             granularity => granularity,
@@ -576,12 +600,14 @@ fn check_vmm(api: &Api, gpus: &[Gpu; 2]) -> Vmm {
         if r.reserve == 0 {
             r.freeva = (api.mem_address_free)(va, total);
         }
+        report.check.passed &= [r.unmap, r.rel0, r.rel1, r.freeva] == [0; 4];
     }
     report
 }
 
 #[derive(Default)]
 struct Ipc {
+    teardown: Status,
     status: IpcStatus,
     check: Check,
 }
@@ -643,27 +669,42 @@ fn check_ipc(api: &Api, gpus: &[Gpu; 2], chunk: usize) -> Ipc {
                     report.check = x.check;
                 }
                 if r.map_exp == 0 {
-                    (api.mem_unmap)(export_va, chunk);
+                    record(&mut report.teardown, (api.mem_unmap)(export_va, chunk));
                 }
                 if r.map_imp == 0 {
-                    (api.mem_unmap)(import_va, chunk);
+                    record(&mut report.teardown, (api.mem_unmap)(import_va, chunk));
                 }
             }
             if reserve_export == 0 {
-                (api.mem_address_free)(export_va, chunk);
+                record(
+                    &mut report.teardown,
+                    (api.mem_address_free)(export_va, chunk),
+                );
             }
             if reserve_import == 0 {
-                (api.mem_address_free)(import_va, chunk);
+                record(
+                    &mut report.teardown,
+                    (api.mem_address_free)(import_va, chunk),
+                );
             }
-            (api.mem_release)(import);
+            record(&mut report.teardown, (api.mem_release)(import));
         }
-        drop(fd_owner);
-        (api.mem_release)(export);
+        if let Some(owner) = fd_owner {
+            if close(owner.into_raw_fd()) != 0 {
+                record(
+                    &mut report.teardown,
+                    -std::io::Error::last_os_error().raw_os_error().unwrap_or(5),
+                );
+            }
+        }
+        record(&mut report.teardown, (api.mem_release)(export));
     }
+    report.check.passed &= report.teardown == 0;
     report
 }
 
 struct Pool {
+    teardown: Status,
     status: PoolStatus,
     access: i32,
     check: Check,
@@ -672,6 +713,7 @@ struct Pool {
 impl Default for Pool {
     fn default() -> Self {
         Self {
+            teardown: 0,
             status: PoolStatus::default(),
             access: -1,
             check: Check::default(),
@@ -692,30 +734,38 @@ fn check_pool(api: &Api, gpus: &[Gpu; 2], host: &mut Option<Vec<u32>>) -> Pool {
     );
     const WORDS: u32 = (POOL_BYTES / size_of::<u32>()) as u32;
     unsafe {
-        (api.ctx_set_current)(gpu0.context);
-        r.get = (api.device_get_default_mem_pool)(&mut pool, gpu0.device);
+        let switch = |gpu: &Gpu| (api.ctx_set_current)(gpu.context);
+        let drain = |stream, rc: &mut Status| {
+            record(rc, switch(gpu1)) && record(rc, (api.stream_synchronize)(stream))
+        };
+        r.get = switch(gpu0);
         if r.get == 0 {
-            r.setaccess = (api.mem_pool_set_access)(pool, &Access::read_write(gpu1.device), 1);
-            r.getaccess = (api.mem_pool_get_access)(
-                &mut report.access,
-                pool,
-                &mut Location::device(gpu1.device),
-            );
+            r.get = (api.device_get_default_mem_pool)(&mut pool, gpu0.device);
         }
+        if r.get != 0 {
+            return report;
+        }
+        r.setaccess = (api.mem_pool_set_access)(pool, &Access::read_write(gpu1.device), 1);
+        r.getaccess =
+            (api.mem_pool_get_access)(&mut report.access, pool, &mut Location::device(gpu1.device));
         if r.setaccess != 0 {
             return report;
         }
-        (api.ctx_set_current)(gpu0.context);
-        let stream_status0 = (api.stream_create)(&mut stream0, 0);
-        let event_status0 = (api.event_create)(&mut event0, 0);
-        (api.ctx_set_current)(gpu1.context);
-        let stream_status1 = (api.stream_create)(&mut stream1, 0);
-        let event_status1 = (api.event_create)(&mut event1, 0);
 
-        if [stream_status0, event_status0, stream_status1, event_status1] == [0; 4] {
-            (api.ctx_set_current)(gpu0.context);
-            let mut address = 0;
-            r.alloc = (api.mem_alloc_async)(&mut address, POOL_BYTES, stream0);
+        let mut address = 0;
+        let mut drained = false;
+        let mut free_attempted = false;
+        if switch(gpu0) == 0
+            && (api.stream_create)(&mut stream0, 0) == 0
+            && (api.event_create)(&mut event0, 0) == 0
+            && switch(gpu1) == 0
+            && (api.stream_create)(&mut stream1, 0) == 0
+            && (api.event_create)(&mut event1, 0) == 0
+        {
+            r.alloc = switch(gpu0);
+            if r.alloc == 0 {
+                r.alloc = (api.mem_alloc_async)(&mut address, POOL_BYTES, stream0);
+            }
             if r.alloc == 0 {
                 let pattern = POOL_PATTERN;
                 r.launch0 = launch(
@@ -727,42 +777,59 @@ fn check_pool(api: &Api, gpus: &[Gpu; 2], host: &mut Option<Vec<u32>>) -> Pool {
                     pattern.write_xor,
                     pattern.write_mul,
                 );
-                let record0 = (api.event_record)(event0, stream0);
-                (api.ctx_set_current)(gpu1.context);
-                let wait0 = (api.stream_wait_event)(stream1, event0, 0);
-                r.launch1 = launch(
-                    api,
-                    gpu1.transform,
-                    stream1,
-                    address,
-                    WORDS,
-                    pattern.transform_xor,
-                    pattern.transform_add,
-                );
-                let record1 = (api.event_record)(event1, stream1);
-
-                // Keep storage live through both context teardowns, including if sync fails.
-                *host = host_buffer(POOL_BYTES);
-                (api.ctx_set_current)(gpu0.context);
-                let wait1 = (api.stream_wait_event)(stream0, event1, 0);
-                if let Some(output) = host.as_mut() {
-                    r.dtoh = (api.memcpy_dtoh_async)(
-                        output.as_mut_ptr().cast(),
+                if r.launch0 == 0
+                    && (api.event_record)(event0, stream0) == 0
+                    && switch(gpu1) == 0
+                    && (api.stream_wait_event)(stream1, event0, 0) == 0
+                {
+                    r.launch1 = launch(
+                        api,
+                        gpu1.transform,
+                        stream1,
                         address,
-                        POOL_BYTES,
-                        stream0,
+                        WORDS,
+                        pattern.transform_xor,
+                        pattern.transform_add,
                     );
                 }
-                r.free = (api.mem_free_async)(address, stream0);
-                r.sync0 = (api.stream_synchronize)(stream0);
-                (api.ctx_set_current)(gpu1.context);
-                r.sync1 = (api.stream_synchronize)(stream1);
+                let launched = r.launch1 == 0;
+                let recorded = launched && (api.event_record)(event1, stream1) == 0;
+                r.sync1 = 0;
+                if launched && !recorded {
+                    drained = drain(stream1, &mut r.sync1);
+                }
 
-                if [
-                    record0, wait0, record1, wait1, r.launch0, r.launch1, r.dtoh, r.free, r.sync0,
-                    r.sync1,
-                ] == [0; 10]
-                {
+                // Retain the copy destination through context destruction if sync fails.
+                *host = host_buffer(POOL_BYTES);
+                let mut current = switch(gpu0) == 0;
+                let ordered =
+                    current && recorded && (api.stream_wait_event)(stream0, event1, 0) == 0;
+                if launched && !drained && !ordered {
+                    drained = drain(stream1, &mut r.sync1);
+                    current = switch(gpu0) == 0;
+                }
+                if current {
+                    if ordered {
+                        if let Some(output) = host.as_mut() {
+                            r.dtoh = (api.memcpy_dtoh_async)(
+                                output.as_mut_ptr().cast(),
+                                address,
+                                POOL_BYTES,
+                                stream0,
+                            );
+                        }
+                    }
+                    // Stream 0 may only free the buffer after GPU 1 stops using it.
+                    if !launched || drained || ordered {
+                        free_attempted = true;
+                        r.free = (api.mem_free_async)(address, stream0);
+                    }
+                    r.sync0 = (api.stream_synchronize)(stream0);
+                }
+                if !drained {
+                    drained = drain(stream1, &mut r.sync1);
+                }
+                if ordered && [r.getaccess, r.dtoh, r.free, r.sync0, r.sync1] == [0; 5] {
                     if let Some(output) = host.as_ref() {
                         report.check = pattern.verify(output);
                         report.check.passed &= report.access == READ_WRITE;
@@ -770,17 +837,30 @@ fn check_pool(api: &Api, gpus: &[Gpu; 2], host: &mut Option<Vec<u32>>) -> Pool {
                 }
             }
         }
+        if r.launch1 == 0 && !drained {
+            drained = drain(stream1, &mut report.teardown);
+        }
         for (gpu, event, stream) in [(gpu0, event0, stream0), (gpu1, event1, stream1)] {
+            if event.is_null() && stream.is_null() {
+                continue;
+            }
+            if !record(&mut report.teardown, switch(gpu)) {
+                continue;
+            }
+            if ptr::eq(gpu, gpu0) && r.alloc == 0 && !free_attempted && (r.launch1 != 0 || drained)
+            {
+                record(&mut report.teardown, (api.mem_free_async)(address, stream0));
+                record(&mut report.teardown, (api.stream_synchronize)(stream0));
+            }
             if !event.is_null() {
-                (api.ctx_set_current)(gpu.context);
-                (api.event_destroy)(event);
+                record(&mut report.teardown, (api.event_destroy)(event));
             }
             if !stream.is_null() {
-                (api.ctx_set_current)(gpu.context);
-                (api.stream_destroy)(stream);
+                record(&mut report.teardown, (api.stream_destroy)(stream));
             }
         }
     }
+    report.check.passed &= report.teardown == 0;
     report
 }
 
@@ -803,15 +883,31 @@ fn execute(api: &Api) -> bool {
             && (api.device_get)(&mut gpu0.device, 0) == 0
             && (api.device_get)(&mut gpu1.device, 1) == 0
         {
-            (api.device_get_pci_bus_id)(gpu0.bdf.as_mut_ptr(), gpu0.bdf.len() as i32, gpu0.device);
-            (api.device_get_pci_bus_id)(gpu1.bdf.as_mut_ptr(), gpu1.bdf.len() as i32, gpu1.device);
-            (api.device_can_access_peer)(&mut peer[0], gpu0.device, gpu1.device);
-            (api.device_can_access_peer)(&mut peer[1], gpu1.device, gpu0.device);
-            (api.device_get_attribute)(&mut gpu0.attr_fd, POSIX_FD_SUPPORTED, gpu0.device);
-            (api.device_get_attribute)(&mut gpu1.attr_fd, POSIX_FD_SUPPORTED, gpu1.device);
-            (api.device_get_attribute)(&mut gpu0.attr_pool, MEMORY_POOLS_SUPPORTED, gpu0.device);
-            (api.device_get_attribute)(&mut gpu1.attr_pool, MEMORY_POOLS_SUPPORTED, gpu1.device);
-            gpu0.open(api) && gpu1.open(api)
+            (api.device_get_pci_bus_id)(gpu0.bdf.as_mut_ptr(), gpu0.bdf.len() as i32, gpu0.device)
+                == 0
+                && (api.device_get_pci_bus_id)(
+                    gpu1.bdf.as_mut_ptr(),
+                    gpu1.bdf.len() as i32,
+                    gpu1.device,
+                ) == 0
+                && (api.device_can_access_peer)(&mut peer[0], gpu0.device, gpu1.device) == 0
+                && (api.device_can_access_peer)(&mut peer[1], gpu1.device, gpu0.device) == 0
+                && (api.device_get_attribute)(&mut gpu0.attr_fd, POSIX_FD_SUPPORTED, gpu0.device)
+                    == 0
+                && (api.device_get_attribute)(&mut gpu1.attr_fd, POSIX_FD_SUPPORTED, gpu1.device)
+                    == 0
+                && (api.device_get_attribute)(
+                    &mut gpu0.attr_pool,
+                    MEMORY_POOLS_SUPPORTED,
+                    gpu0.device,
+                ) == 0
+                && (api.device_get_attribute)(
+                    &mut gpu1.attr_pool,
+                    MEMORY_POOLS_SUPPORTED,
+                    gpu1.device,
+                ) == 0
+                && gpu0.open(api)
+                && gpu1.open(api)
         } else {
             false
         }
@@ -825,18 +921,20 @@ fn execute(api: &Api) -> bool {
         }
         pool = check_pool(api, &gpus, &mut pool_buffer);
     }
+    let mut teardown = 0;
     for gpu in &gpus {
-        gpu.close(api);
+        gpu.close(api, &mut teardown);
     }
     drop(pool_buffer);
 
     let passed = setup_ok
+        && teardown == 0
         && vmm.check.passed
         && pool.check.passed
         && (gpus[0].attr_fd == 0 || ipc.check.passed);
     println!(
         concat!(
-            r#"{{"passed":{},"rc_init":{},"rc_count":{},"device_count":{},"#,
+            r#"{{"passed":{},"rc_init":{},"rc_count":{},"rc_teardown":{},"device_count":{},"#,
             r#""bdf0":"{}","bdf1":"{}","can_p2p_01":{},"can_p2p_10":{},"#,
             r#""attr_fd0":{},"attr_fd1":{},"attr_pool0":{},"attr_pool1":{},"#,
             r#""vmm_p2p_ok":{},"vmm_p2p_digest":"0x{:016x}","vmm_p2p_expected_digest":"0x{:016x}","#,
@@ -848,15 +946,16 @@ fn execute(api: &Api) -> bool {
             r#""vmm_ipc_fd_ok":{},"vmm_ipc_fd_digest":"0x{:016x}","vmm_ipc_fd_expected_digest":"0x{:016x}","#,
             r#""vmm_ipc_fd_mismatches":{},"#,
             r#""vmm_ipc_fd_rcs":{{"create":{},"export":{},"import":{},"map_exp":{},"map_imp":{},"#,
-            r#""set_exp":{},"set_imp":{},"launch0":{},"sync0":{},"launch1":{},"sync1":{},"dtoh":{}}},"#,
+            r#""set_exp":{},"set_imp":{},"launch0":{},"sync0":{},"launch1":{},"sync1":{},"dtoh":{},"teardown":{}}},"#,
             r#""pool_p2p_ok":{},"pool_p2p_digest":"0x{:016x}","pool_p2p_expected_digest":"0x{:016x}","#,
             r#""pool_p2p_mismatches":{},"pool_access_flags":{},"#,
             r#""pool_rcs":{{"get":{},"setaccess":{},"getaccess":{},"alloc":{},"#,
-            r#""launch0":{},"launch1":{},"dtoh":{},"free":{},"sync0":{},"sync1":{}}}}}"#,
+            r#""launch0":{},"launch1":{},"dtoh":{},"free":{},"sync0":{},"sync1":{},"teardown":{}}}}}"#,
         ),
         passed,
         rc_init,
         rc_count,
+        teardown,
         device_count,
         gpus[0].bdf(),
         gpus[1].bdf(),
@@ -910,6 +1009,7 @@ fn execute(api: &Api) -> bool {
         ipc.status.launch1,
         ipc.status.sync1,
         ipc.status.dtoh,
+        ipc.teardown,
         pool.check.passed,
         pool.check.digest,
         pool.check.expected,
@@ -925,6 +1025,7 @@ fn execute(api: &Api) -> bool {
         pool.status.free,
         pool.status.sync0,
         pool.status.sync1,
+        pool.teardown,
     );
     passed
 }

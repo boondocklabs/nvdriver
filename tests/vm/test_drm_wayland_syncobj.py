@@ -2607,13 +2607,13 @@ class NativeWaitQueue(unittest.TestCase):
         from native_fixture import function, run_rust_case
 
         src = DRM_SOURCE.with_name("drm_gem_native.rs").read_text()
-        code = "\n".join("unsafe " + function(src, name) for name in (
+        code = function(src,"pin_bar1") + "\n" + function(src,"unpin_bar1") + "\n" + "\n".join("unsafe " + function(src, name) for name in (
             "fbdev_ttm_client", "dumb_buffer", "enter_backing", "gem_vmap", "gem_vunmap",
             "gem_export", "release_gpu", "map_scanout_sgt", "free_scanout_sgt",
         ))
         run_rust_case(r"""
 #![allow(non_camel_case_types,dead_code,unused_unsafe)]
-use std::{ptr,cell::Cell, sync::atomic::{AtomicUsize, Ordering}};
+use std::{ptr,cell::Cell, sync::atomic::{AtomicUsize, AtomicU32, Ordering}};
 type c_void=();
 const FORCE_SYSMEM:u32=1<<31;
 const NVKMS:u32=0;
@@ -2638,7 +2638,7 @@ impl DeviceAccess {
     fn enter(_: *mut b::drm_device)->Result<Self,i32> {if GONE.get(){Err(ENODEV)}else{Ok(Self)}}
 }
 struct Memory {
-    is_vidmem:u8,bar1_phys:u64,rm_ctxdma_handle:u32,size:u64,
+    is_vidmem:u8,bar1_phys:u64,rm_ctxdma_handle:u32,size:u64,bar1_gate:AtomicU32,
     pages:*mut *mut u8,page_count:u32,
 }
 struct Gem {
@@ -2664,7 +2664,7 @@ fn nv_rs_gem_create_nvkms(d:*mut Device,size:u64,_:u8,_:u8,flags:u32)->Result<*m
     }
     let m=Box::into_raw(Box::new(Memory{
         is_vidmem:u8::from(!host && MODE.get()!=3),bar1_phys:if MODE.get()==4{0}else{0x4000},
-        rm_ctxdma_handle:0,size,pages:ptr::dangling_mut(),page_count:1,
+        rm_ctxdma_handle:0,size,pages:ptr::dangling_mut(),page_count:1,bar1_gate:AtomicU32::new(0),
     }));
     Ok(Box::into_raw(Box::new(Gem{dev:unsafe {(*d).dev},device:d,memory:m,kind:NVKMS,host_pages:host,
         fbdev_client:false,fbdev_maps:AtomicUsize::new(0),scanout_sgt:ptr::null_mut(),semsurf:ptr::null_mut()})))
@@ -2673,6 +2673,7 @@ fn map_memory(m:*mut Memory)->Result<(*mut u8,bool),i32> {
     Ok((ptr::dangling_mut(),unsafe {(*m).is_vidmem!=0}))
 }
 fn err_ptr(code:i32)->*mut u8 {code as isize as *mut u8}
+unsafe fn export_vidmem(_: *mut Gem,_:*mut Memory,_:i32)->*mut u8 {unreachable!()}
 mod b {
     use super::*;
     pub type dma_buf=u8;
@@ -2751,6 +2752,13 @@ fn main() {
         assert_eq!(gem_export(fb.0,0),err_ptr(EOPNOTSUPP));
         assert_eq!(gem_vmap(fb.0,&mut map),0);
         assert!(map.is_iomem);
+        let gate=&(*(*fb.0).memory).bar1_gate;
+        assert_eq!(gate.load(Ordering::Acquire),8);
+        gem_vunmap(fb.0,&mut map);
+        assert_eq!(gate.swap(1,Ordering::AcqRel),0);
+        assert_eq!(gem_vmap(fb.0,&mut map),ENODEV);
+        gate.store(0,Ordering::Release);
+        assert_eq!(gem_vmap(fb.0,&mut map),0);
         GONE.set(true);
         assert_eq!(gem_vmap(fb.0,&mut b::iosys_map::default()),ENODEV);
         MAP.set(&raw mut map);

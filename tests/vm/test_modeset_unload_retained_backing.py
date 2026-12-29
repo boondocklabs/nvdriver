@@ -16,7 +16,7 @@ class RetainedBackings(unittest.TestCase):
         retry = "pub(crate) unsafe " + function(ffi, "retry_modeset_free")
         session = (KERNEL / "nvidia-modeset/modeset_display_session_native.rs").read_text()
         opened = function(session, "kms_display_open")
-        self.assertLess(opened.index("nv_rs_modeset_retry_scanout"), opened.index("display.setup_display()"))
+        self.assertLess(opened.index("nv_rs_modeset_retry_scanout"), opened.index("display.setup_display(&mut setup)"))
         self.assertIn("const DEVICE: u32 = 0x0008_0001;", session)
         run_rust_case(MOCK.replace("// RETRY", retry) + f'\n#[path="{folder}/modeset_dma.rs"] mod modeset_dma;\n'
                       + MAIN, "modeset_unload_retained_backing", cfg=("nv_rs_unified",))

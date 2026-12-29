@@ -743,19 +743,32 @@ unsafe fn map_pages(
     result.err().unwrap_or(0)
 }
 
-/// Return a single coherent DMA interval for a registered KMS allocation.
+/// Check a coherent KMS mapping. Scanout requires a single DMA interval;
+/// offscreen RM descriptors address each page separately.
 /// The allocation owns the mapping, including on an unconfirmed RM free.
 #[cfg(nv_rs_unified)]
-pub(super) fn kms_span(gpu: u32, token: u64, count: u64) -> Result<u64, u32> {
+pub(super) fn kms_span(gpu: u32, token: u64, count: u64, linear: bool) -> Result<u64, u32> {
     let mut base = 0;
-    let mode = if count == 1 { Lookup::Page } else { Lookup::Span };
-    // SAFETY: Page (count one) and Span each write exactly one address.
-    let status = unsafe { map_pages(gpu, token, 0, count, &mut base, mode) };
-    if status != 0 { return Err(status); }
+    if linear || count == 1 {
+        let mode = if count == 1 { Lookup::Page } else { Lookup::Span };
+        // SAFETY: Page (count one) and Span each write exactly one address.
+        let status = unsafe { map_pages(gpu, token, 0, count, &mut base, mode) };
+        if status != 0 { return Err(status); }
+    } else {
+        let mut batch = [0u64; 32];
+        let mut start = 0;
+        while start < count {
+            let n = (count - start).min(batch.len() as u64);
+            // SAFETY: Batch writes exactly n addresses into this array.
+            let status = unsafe { map_pages(gpu, token, start, n, batch.as_mut_ptr(), Lookup::Batch) };
+            if status != 0 { return Err(status); }
+            start += n;
+        }
+    }
     let bits = nv_rs_rmapi_gpu_dma_bits(gpu);
     let limit = 1u64.checked_shl(bits).unwrap_or(u64::MAX);
     let bytes = count.checked_mul(PAGE_SIZE as u64).ok_or(INVALID_ARGUMENT)?;
-    if base >= limit || bytes > limit - base { return Err(NOT_SUPPORTED); }
+    if linear && (base >= limit || bytes > limit - base) { return Err(NOT_SUPPORTED); }
     // A missing device would have produced a CPU physical address in Page
     // mode. Require a live ledger mapping and verify every page of the span.
     unsafe {
@@ -771,8 +784,9 @@ pub(super) fn kms_span(gpu: u32, token: u64, count: u64) -> Result<u64, u32> {
         let map = nv_rs_dma_reg_find(allocation.cast(), gpu, device.0.cast()).cast::<Mapping>();
         if map.is_null() || (*map).needs_sync { return Err(NOT_SUPPORTED); }
         for i in 0..count {
-            let addr = base + i * PAGE_SIZE as u64;
-            if encoded_at(map, i).checked_sub(1) != Some(addr)
+            let addr = encoded_at(map, i).checked_sub(1).ok_or(NOT_SUPPORTED)?;
+            if (linear && addr != base + i * PAGE_SIZE as u64)
+                || addr >= limit || PAGE_SIZE as u64 > limit - addr
                 || address_needs_sync(device.0, addr, page_at(allocation, i))
             {
                 return Err(NOT_SUPPORTED);

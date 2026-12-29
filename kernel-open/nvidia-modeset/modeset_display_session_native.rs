@@ -89,10 +89,11 @@ struct CrcNotifier {
 }
 
 impl CrcNotifier {
-    fn allocate(&mut self, gpu: u32, client: u32, head: u32) {
+    fn allocate(&mut self, gpu: u32, client: u32, head: u32, setup: &mut Setup) {
         let context = CRC_CTX_BASE + head;
-        if alloc_dma_context(gpu, client, CRC_MEM_BASE + head, context, 0x003e, CRC_DMA_BYTES, &mut self.buffer)
-            && unsafe { nv_rs_modeset_gsp_bind_ctxdma(gpu, client, CORE_CHANNEL, context) } == 0
+        if alloc_dma_context(gpu, client, CRC_MEM_BASE + head, context, 0x003e, CRC_DMA_BYTES,
+            &mut self.buffer, setup, "CRC notifier DMA alloc", "CRC notifier ctxdma")
+            && setup.rm("CRC notifier bind", unsafe { nv_rs_modeset_gsp_bind_ctxdma(gpu, client, CORE_CHANNEL, context) })
         {
             self.context = context;
         }
@@ -240,32 +241,54 @@ unsafe extern "Rust" {
     fn nv_rs_modeset_gsp_bind_ctxdma(gpu: u32, client: u32, channel: u32, context: u32) -> u32;
 }
 
-fn alloc_dma_context(gpu: u32, client: u32, memory: u32, context: u32,
-    class: u32, bytes: u64, pb: &mut Dma) -> bool {
+// Preserve both error domains. A later optional failure (for example
+// cursor allocation after CRC setup) must not overwrite the first cause.
+#[derive(Default)]
+struct Setup {
+    first: Option<(&'static str, u32, i32)>,
+}
+
+impl Setup {
+    fn fail(&mut self, step: &'static str, status: u32, errno: i32) {
+        self.first.get_or_insert((step, status, errno));
+        kernel::pr_warn!("nvidia_rs_modeset: {} failed rc={:#x} err={}\n", step, status, errno);
+    }
+
+    fn rm(&mut self, step: &'static str, status: u32) -> bool {
+        if status != 0 {
+            self.fail(step, status, 0);
+        }
+        status == 0
+    }
+
+    fn report(&self, display: &Display) {
+        let (step, status, errno) = self.first.unwrap_or(("none", 0, 0));
+        let ready = display.win_ready.map(u8::from);
+        kernel::pr_info!(
+            "nvidia_rs_modeset: display session init done: h_client={:#x} notify={} core={} win={}{}{}{} failed={} rc={:#x} err={}\n",
+            display.h_client, u8::from(display.notify_bound), u8::from(display.core_ready),
+            ready[0], ready[1], ready[2], ready[3], step, status, errno
+        );
+    }
+}
+
+fn alloc_dma_context(
+    gpu: u32, client: u32, memory: u32, context: u32, class: u32, bytes: u64, pb: &mut Dma,
+    setup: &mut Setup, dma_step: &'static str, context_step: &'static str,
+) -> bool {
+    // SAFETY: The session owns the buffer through RM client teardown,
+    // including a failed context allocation following registration.
     unsafe {
-        nv_rs_modeset_dma_alloc(gpu, bytes, pb) == 0
-            && nv_rs_modeset_gsp_register_mem(
-                gpu,
-                client,
-                DEVICE,
-                memory,
-                class,
-                pb.dma_addr,
-                pb.size,
-                0,
-                0,
-            ) == 0
-            && nv_rs_modeset_gsp_alloc_ctxdma(
-                gpu,
-                client,
-                DEVICE,
-                SUBDEVICE,
-                context,
-                memory,
-                0,
-                0,
-                pb.size.wrapping_sub(1),
-            ) == 0
+        let errno = nv_rs_modeset_dma_alloc(gpu, bytes, pb);
+        if errno != 0 {
+            setup.fail(dma_step, 0, errno);
+            return false;
+        }
+        setup.rm(context_step, nv_rs_modeset_gsp_register_mem(
+            gpu, client, DEVICE, memory, class, pb.dma_addr, pb.size, 0, 0,
+        )) && setup.rm(context_step, nv_rs_modeset_gsp_alloc_ctxdma(
+            gpu, client, DEVICE, SUBDEVICE, context, memory, 0, 0, pb.size.wrapping_sub(1),
+        ))
     }
 }
 
@@ -436,15 +459,19 @@ impl Display {
         unsafe { kms_rm_alloc(self.h_client, parent, handle, class, ptr::null_mut()) }
     }
 
-    fn setup_display(&mut self) {
+    fn setup_display(&mut self, setup: &mut Setup) {
         let gpu = self.gpu_id;
         let mut client = 0;
-        if unsafe { kms_rm_alloc_root(&mut client) } != 0 || client == 0 {
+        let status = unsafe { kms_rm_alloc_root(&mut client) };
+        if status != 0 || client == 0 {
+            setup.fail("root client", status, 0);
             return;
         }
         self.h_client = client;
 
-        let Ok(instance) = instance::query(client, gpu) else {
+        let query = instance::query(client, gpu);
+        let Ok(instance) = query else {
+            setup.fail("device instance query", 0, query.err().unwrap_or(0));
             // SAFETY: No device object has been allocated on this client.
             if unsafe { kms_rm_free(client, 0, client) } {
                 self.h_client = 0;
@@ -455,9 +482,9 @@ impl Display {
         let mut device_params = [0u32; 14];
         device_params[0] = instance.device;
         let mut subdevice = instance.subdevice;
-        if self.alloc(client, DEVICE, 0x0080, &mut device_params) != 0
-            || self.alloc(DEVICE, SUBDEVICE, 0x2080, &mut subdevice) != 0
-            || self.alloc_display_object(DEVICE, DISP_COMMON, 0x0073) != 0
+        if !setup.rm("device", self.alloc(client, DEVICE, 0x0080, &mut device_params))
+            || !setup.rm("subdevice", self.alloc(DEVICE, SUBDEVICE, 0x2080, &mut subdevice))
+            || !setup.rm("display common", self.alloc_display_object(DEVICE, DISP_COMMON, 0x0073))
         {
             return;
         }
@@ -478,7 +505,8 @@ impl Display {
         ] {
             if class == 0 { continue; }
             let status = self.alloc_display_object(parent, handle, class);
-            if status != 0 {
+            let step = if handle == NVDISPLAY { "NvDisplay class alloc" } else { "SF user class alloc" };
+            if !setup.rm(step, status) {
                 crate::trace::failure(crate::trace::Failure::DisplayAlloc, i64::from(status), 0);
                 // SAFETY: the log site name is a static NUL-terminated string.
                 if unsafe { kernel::bindings::__printk_ratelimit(c"nvidia_rs_modeset".as_ptr().cast()) } != 0 {
@@ -497,7 +525,7 @@ impl Display {
                 12,
             )
         };
-        if rc == 0 && valid_heads(reply[2]) {
+        if setup.rm("head count query", rc) && valid_heads(reply[2]) {
             self.num_heads = reply[2];
         }
         let mut boot_displays = [0u32; 2];
@@ -534,14 +562,15 @@ impl Display {
 
     // Without a Core channel software operation remains available. Once RM
     // grants Core, every exposed head must own its primary Window.
-    fn setup_channels(&mut self, heads: u32) -> Result<(), ()> {
+    fn setup_channels(&mut self, heads: u32, setup: &mut Setup) -> Result<(), ()> {
         let gpu = self.gpu_id;
         let client = self.h_client;
         let caps = &self.caps;
         if caps.display_present == 0
             || caps.core_channel_class == 0
             || caps.window_channel_class == 0
-            || !alloc_dma_context(gpu, client, CORE_PB_MEM, CORE_PB_CTX, 0x003e, CHANNEL_DMA_BYTES, &mut self.core_pb)
+            || !alloc_dma_context(gpu, client, CORE_PB_MEM, CORE_PB_CTX, 0x003e, CHANNEL_DMA_BYTES,
+                &mut self.core_pb, setup, "core push buffer DMA alloc", "core push buffer ctxdma")
         {
             return Ok(());
         }
@@ -551,7 +580,7 @@ impl Display {
         // registration would send a system DMA address to VRAM.
         let notifier = caps.core_channel_class < 0xc97d
             && alloc_dma_context(gpu, client, NOTIFIER_MEMORY, NOTIFIER_CONTEXT,
-                0x003e, CHANNEL_DMA_BYTES, &mut self.core_notifier);
+                0x003e, CHANNEL_DMA_BYTES, &mut self.core_notifier, setup, "notifier DMA alloc", "notifier ctxdma");
         if c57d && !notifier {
             return Ok(());
         }
@@ -560,14 +589,18 @@ impl Display {
             control: if c57d { self.core_pb.dma_addr } else { 0 },
             ..DmaChannelParams::default()
         };
-        if self.allocate_display_channel(CORE_CHANNEL, caps.core_channel_class, &mut core) != 0 {
+        if !setup.rm("core channel alloc", self.allocate_display_channel(CORE_CHANNEL, caps.core_channel_class, &mut core)) {
             return Ok(());
         }
         self.core_ready = true;
         // SAFETY: RM now owns both the Core channel and the notifier context.
-        self.notify_bound = notifier && unsafe { nv_rs_modeset_gsp_bind_ctxdma(gpu, client, CORE_CHANNEL, NOTIFIER_CONTEXT) } == 0;
-        if c57d && (!self.notify_bound || !self.initialise_c57d_core(NOTIFIER_CONTEXT))
-        {
+        self.notify_bound = notifier && setup.rm("core notifier bind", unsafe {
+            nv_rs_modeset_gsp_bind_ctxdma(gpu, client, CORE_CHANNEL, NOTIFIER_CONTEXT)
+        });
+        if c57d && (!self.notify_bound || !self.initialise_c57d_core(NOTIFIER_CONTEXT)) {
+            if self.notify_bound {
+                setup.fail("core channel init", 0, 0);
+            }
             return Err(());
         }
         for index in 0..heads {
@@ -583,6 +616,9 @@ impl Display {
                 0x003e,
                 CHANNEL_DMA_BYTES,
                 pushbuffer,
+                setup,
+                "window push buffer DMA alloc",
+                "window push buffer ctxdma",
             ) {
                 return Err(());
             }
@@ -592,11 +628,11 @@ impl Display {
                 control: if c57d { pushbuffer.dma_addr } else { 0 },
                 ..DmaChannelParams::default()
             };
-            if self.allocate_display_channel(
+            if setup.rm("window channel alloc", self.allocate_display_channel(
                 WIN_CHANNEL_BASE.wrapping_add(index),
                 caps.window_channel_class,
                 &mut window,
-            ) == 0
+            ))
             {
                 if let Some(ready) = self.win_ready.get_mut(index as usize) {
                     *ready = true;
@@ -612,7 +648,7 @@ impl Display {
                     }
                 }
                 if caps.core_channel_class < 0xc97d {
-                    self.crc_notifiers[index as usize].allocate(gpu, client, index);
+                    self.crc_notifiers[index as usize].allocate(gpu, client, index, setup);
                 }
             } else {
                 return Err(());
@@ -622,12 +658,12 @@ impl Display {
                     channel_instance: index,
                     ..CursorChannelParams::default()
                 };
-                if self.alloc(
+                if setup.rm("cursor channel alloc", self.alloc(
                     NVDISPLAY,
                     CURSOR_CHANNEL_BASE.wrapping_add(index),
                     caps.cursor_channel_class,
                     &mut cursor,
-                ) == 0
+                ))
                 {
                     if let Some(ready) = self.cursor_ready.get_mut(index as usize) {
                         *ready = true;
@@ -647,6 +683,7 @@ pub(crate) fn kms_display_open(display: &mut Display, gpu: u32) -> Result<(), ()
         unsafe { bindings::__mutex_init(lock.get(), c"nv_rs_dp_aux".as_ptr().cast(),
             kernel::static_lock_class!().as_ptr()) };
     }
+    let mut setup = Setup::default();
     display.gpu_id = gpu;
     if gpu == 0 || nv_rs_modeset_query_gpu_caps(gpu, &mut display.caps) != 0 {
         display.caps.fallback(gpu);
@@ -655,7 +692,7 @@ pub(crate) fn kms_display_open(display: &mut Display, gpu: u32) -> Result<(), ()
         // SAFETY: OPEN_LOCK excludes another open/close on this GPU. Retry
         // the old root before allocating any handles for this session.
         unsafe { nv_rs_modeset_retry_scanout(gpu) };
-        display.setup_display();
+        display.setup_display(&mut setup);
     } else {
         // A query can race removal. Never map BARs without the RM open.
         return Err(());
@@ -681,7 +718,10 @@ pub(crate) fn kms_display_open(display: &mut Display, gpu: u32) -> Result<(), ()
         }
     }
     if display.rm_disp_ready {
-        display.setup_channels(display.num_heads)?;
+        if let Err(error) = display.setup_channels(display.num_heads, &mut setup) {
+            setup.report(display);
+            return Err(error);
+        }
         #[cfg(nv_rs_modeset_unified)]
         if display.hw_channels_ready && !display.bar.is_null() && unsafe { crate::CA_SST } {
             let mut route = super::route::Route::capture(
@@ -699,6 +739,9 @@ pub(crate) fn kms_display_open(display: &mut Display, gpu: u32) -> Result<(), ()
                 .boot_connected
                 .store(route.id != 0, Ordering::Relaxed);
         }
+    }
+    if display.rm_open {
+        setup.report(display);
     }
     Ok(())
 }

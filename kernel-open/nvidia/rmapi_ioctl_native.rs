@@ -30,6 +30,8 @@ pub(crate) mod rmapi_events;
 pub(crate) mod rmapi_pgraph_rc;
 #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
 pub(crate) mod rmapi_bar1_dynamic;
+#[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+mod rmapi_bar1_lifecycle;
 mod rmapi_external;
 pub(crate) mod rmapi_file;
 pub(crate) mod rmapi_globals;
@@ -160,6 +162,8 @@ struct GpuNode {
     dyn_bar1_lost: bool,
     #[cfg(nv_rs_unified)]
     static_bar1_end: Option<u64>,
+    #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+    bar1: rmapi_bar1_lifecycle::Lifecycle,
     generation: u32,
     read32: Option<unsafe extern "C" fn(*mut c_void, u64, *mut u32) -> i32>,
     release: Option<unsafe extern "C" fn(*mut c_void)>,
@@ -232,7 +236,10 @@ unsafe extern "C" {
         length: *mut usize,
         result: *mut i32,
     ) -> i32;
-    fn nv_rs_rmapi_nested_plan(
+    #[cfg(not(nv_rs_unified))]
+    #[link_name = "nv_rs_rmapi_nested_plan"]
+    fn standalone_nested_plan(
+        node: *mut c_void, owner: u64, file_owner: u64,
         top: *const u8,
         top_len: usize,
         params: *const u8,
@@ -278,7 +285,7 @@ pub(crate) fn reclaimable_pool_pages() -> u64 {
 #[cfg(not(nv_rs_unified))]
 unsafe extern "Rust" {
     #[link_name = "nv_rs_rmapi_params_copy_out"]
-    fn standalone_params_copy_out(command: u32, top: &[u8]) -> bool;
+    fn standalone_params_copy_out(command: u32, top: &[u8], params: &[u8], had_nonzero_tail: bool) -> bool;
 }
 
 /// Called during serialized UVM registration and removal, inside RM's lifetime.
@@ -855,6 +862,49 @@ fn pin_descriptor(
     Some(PinnedDescriptor(pin))
 }
 
+#[cfg(nv_rs_unified)]
+use crate::nv_rs_core::rmapi::node::Nested;
+#[cfg(not(nv_rs_unified))]
+struct Nested { input: u64, output: u64, len: usize }
+
+// Only R580 CE capabilities need a file ABI lookup. The lock is dropped
+// before the caller copies the nested userspace table.
+#[cfg(nv_rs_unified)]
+fn plan_nested(
+    command: u32, owner: u64, file_owner: u64, top: &[u8], params: &[u8],
+) -> Result<Option<Nested>, i32> {
+    use crate::rmapi_node::Node;
+    let Some(table) = Node::ce_caps_v1_nested(top, params) else {
+        return Ok(Node::nested_plan(top, params));
+    };
+    if command != CONTROL { return Ok(None); }
+    let lock = NodeLock::lock()?;
+    // SAFETY: the guard pins the initialized RM node through this read.
+    let node = unsafe { lock.state().cast::<Node>().as_ref() }.ok_or(EINVAL)?;
+    Ok(node.r580_ce_caps_v1_for_file(file_owner, owner, top).then_some(table))
+}
+
+#[cfg(not(nv_rs_unified))]
+fn plan_nested(
+    command: u32, owner: u64, file_owner: u64, top: &[u8], params: &[u8],
+) -> Result<Option<Nested>, i32> {
+    let mut nested = Nested { input: 0, output: 0, len: 0 };
+    let mut plan = |state| unsafe { standalone_nested_plan(
+        state, owner, file_owner, top.as_ptr(), top.len(), params.as_ptr(), params.len(),
+        &mut nested.input, &mut nested.output, &mut nested.len,
+    ) };
+    let mut step = plan(ptr::null_mut());
+    if step == 2 && command == CONTROL {
+        let lock = NodeLock::lock()?;
+        step = plan(lock.state());
+    }
+    if step < 0 { return Err(step); }
+    Ok((step == 1).then_some(nested))
+}
+
+// Keep nested planning and side-write storage out of the ioctl entry
+// frame, which already owns the top-level inline user buffer.
+#[inline(never)]
 fn transport(
     file: *mut b::file,
     req: &Request,
@@ -930,6 +980,7 @@ fn transport(
         let mut params = Buffer::empty();
         let mut nested = Buffer::empty();
         let mut nested_out = 0;
+        let mut had_nonzero_tail = false;
         if length != 0 {
             match Buffer::read(address, length, true) {
                 Ok(buffer) => params = buffer,
@@ -943,19 +994,13 @@ fn transport(
                 }
                 Err(err) => return Err(err),
             }
-            let (mut input, mut count) = (0, 0);
-            if nv_rs_rmapi_nested_plan(
-                top.data,
-                top.len,
-                params.data,
-                params.len,
-                &mut input,
-                &mut nested_out,
-                &mut count,
-            ) == 1
-                && count != 0
+            // Save the input before execute can clear the response tail.
+            had_nonzero_tail = length == 16 && params.reply()[8..].iter().any(|&byte| byte != 0);
+            if let Some(plan) = plan_nested(req.command, owner, file_owner, top.reply(), params.reply())?
+                .filter(|plan| plan.len != 0)
             {
-                match Buffer::read(input, count, true) {
+                nested_out = plan.output;
+                match Buffer::read(plan.input, plan.len, true) {
                     Ok(buffer) => nested = buffer,
                     Err(EFAULT) => {
                         return Ok(nv_rs_rmapi_copy_fault(
@@ -1041,9 +1086,9 @@ fn transport(
         };
         // Decide from the control status before a failed side write can replace it.
         #[cfg(nv_rs_unified)]
-        let params_out = params.len != 0 && crate::rmapi_node::Node::params_copy_out(req.command, top.reply());
+        let params_out = params.len != 0 && crate::rmapi_node::Node::params_copy_out_for_block(req.command, top.reply(), params.reply(), had_nonzero_tail);
         #[cfg(not(nv_rs_unified))]
-        let params_out = params.len != 0 && standalone_params_copy_out(req.command, top.reply());
+        let params_out = params.len != 0 && standalone_params_copy_out(req.command, top.reply(), params.reply(), had_nonzero_tail);
         // The Rust core owns this bounded write array and the source storage.
         for write in writes.iter().take(write_count as usize) {
             let data = if write.use_inline {

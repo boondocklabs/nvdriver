@@ -23,7 +23,7 @@ def main():
     # Use a complete format layout on kernels where the Rust type is opaque.
     complete.discard("drm_format_info")
     names = (
-        "drm_framebuffer|drm_framebuffer_funcs|drm_framebuffer_cleanup|"
+        "drm_gem_prime_import|drm_framebuffer|drm_framebuffer_funcs|drm_framebuffer_cleanup|"
         "drm_framebuffer_init|drm_format_info_min_pitch|drm_helper_mode_fill_fb_struct|"
         "drm_modeset_lock|drm_atomic_commit|drm_atomic_helper_(check_plane_state|update_plane|disable_plane|"
         "plane_reset|plane_duplicate_state|plane_destroy_state|set_config|page_flip|"

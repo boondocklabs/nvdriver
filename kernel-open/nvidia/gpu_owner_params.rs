@@ -331,7 +331,7 @@ static mut GSP_SLEEP_SELFTEST: bool = false;
 #[cfg(nv_rs_unified)]
 parameter!(
     "gsp_sleep_selftest", 0o444, &raw const bindings::param_ops_bool, (&raw mut GSP_SLEEP_SELFTEST).cast(),
-    "After boot, save and resume GSP-RM for a development self-test (Turing/GB20x on 580, GA10x/AD10x on 615, default off)", "bool"
+    "After boot, save and resume GSP-RM for a development self-test (Turing/GB20x on 580, Turing/GA10x/AD10x on 615 or 620, default off)", "bool"
 );
 #[cfg(nv_rs_unified)]
 pub(crate) fn gsp_sleep_selftest() -> bool {
@@ -402,6 +402,28 @@ scalar!(
     0,
     0o444,
     "GM107 engine-level clock gating (0=off, 1=enable all 24 slots, 2=stock, 3=init only)"
+);
+scalar!(
+    LOCK_PARK,
+    nv_rs_rmapi_lock_park_enabled,
+    "lock_park",
+    bool,
+    "bool",
+    param_ops_bool,
+    false,
+    0o644,
+    "Allow other RM calls while GSP-RM answers control 0x2080a0d1 (default off)"
+);
+scalar!(
+    GM107_CG,
+    nv_rs_gm107_cg,
+    "gm107_cg",
+    u32,
+    "uint",
+    param_ops_uint,
+    0,
+    0o444,
+    "GM107 clock gating (0=off, 1=BLCG, 2=active-core BLCG+SLCG, 3=all powered, restored on teardown)"
 );
 scalar!(
     GP100_EVENTS,
@@ -794,6 +816,6 @@ scalar!(P2P_TOPOLOGY, p2p_topology, "NVreg_GrdmaPciTopoCheckOverride", u32, "uin
     "PCI topology check for dma-buf importers (0 warn, 1 allow silently, 2 refuse)");
 scalar!(DYNAMIC_IMPORT, dynamic_import, "dmabuf_p2p_dynamic", bool, "bool", param_ops_bool, false, 0o444, "Allow verified unpinned P2P importers that drain on invalidation");
 
-scalar!(PASCAL_UNVERIFIED, nv_rs_pascal_cold_post_unverified, "pascal_cold_post_unverified", bool, "bool", param_ops_bool, false, 0o400, "Opt in to cold POST on unverified Pascal GP102-GP108 boards");
+scalar!(PASCAL_UNVERIFIED, nv_rs_pascal_cold_post_unverified, "pascal_cold_post_unverified", bool, "bool", param_ops_bool, false, 0o400, "Opt in to Pascal cold POST on unverified GP102, GP104 except GTX 1080, GP106, GP107 and GP108 boards beyond the verified GTX 1080 Ti, Tesla P40, GTX 1070, Tesla P4 and Quadro P400");
 scalar!(UVM_R620_FAULTS, nv_rs_uvm_r620_faults_param, "uvm_r620_faults", u32, "uint", param_ops_uint, 0, 0o444, "GA10x/AD10x GSP-RM replayable faults: 0 off, 2 cancel-only, 3 service pageable HMM faults when supported (modes 2 and 3 require uvm_kchan=1)");
 scalar!(UVM_KCHAN, nv_rs_uvm_kchan_enabled, "uvm_kchan", bool, "bool", param_ops_bool, false, 0o444, "Create the GA10x/AD10x UVM kernel channel under GSP-RM");

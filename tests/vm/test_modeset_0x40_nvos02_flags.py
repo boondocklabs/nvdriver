@@ -55,7 +55,7 @@ const PAGE:u64 = 4096;
 const NO_SCANOUT:u32 = 1;
 const FORCE_SYSMEM:u32 = 1 << 31;
 enum PageCache { Cached }
-mod bindings { #[allow(non_camel_case_types)] pub type page = u8; }
+mod bindings { #[allow(non_camel_case_types)] pub type page = u8; pub const ENOMEM:u32=12; }
 struct Pages(Vec<*mut bindings::page>);
 impl Pages { fn allocate(count:usize,_:bool)->Option<Self> { Some(Self(vec![ptr::null_mut(); count])) } }
 enum Backing { Local(Pages) }
@@ -98,6 +98,10 @@ fn kms_rm_alloc_sized(_:u32,_:u32,_:u32,class:u32,p:*mut c_void,n:u32)->u32 {
 }
 fn nv_rs_modeset_query_rm_mem(_:u32,_:u32,v:&mut Vram)->i32 { v.bar1 = BAR.get(); 0 }
 fn nv_rs_modeset_vram_bar1_info(_:u32,_:u64,_:u64,_:&mut u64)->i32 { -19 }
+fn nv_rs_rmapi_register_offscreen_pages(client:u32,device:u32,handle:u32,gpu:u32,pages:&[*mut u8])->Result<(),i32> {
+    assert_eq!((client,device,handle,gpu,pages.len()),(1,DEVICE,MEMORY_BASE+4,7,16));
+    Ok(())
+}
 fn nv_rs_rmapi_register_kms_pages(client:u32,device:u32,handle:u32,gpu:u32,pages:&[*mut u8])->Result<u64,i32> {
     assert_eq!((client,device,handle,gpu,pages.len()),(1,DEVICE,MEMORY_BASE+4,7,16));
     Ok(0xbeef0000)
@@ -113,7 +117,7 @@ impl Entry {
     }
 }
 """ + memory + free + packet + function(ops, "kms_rm_free") + "\n" +
-                 "\n".join(function(src, name) for name in ("next_handle","attach_ctxdma","register_scanout","attach_host_scanout","alloc_rm","alloc_vram","align_size","release_scanout")) +
+                 "\n".join(function(src, name) for name in ("next_handle","register_offscreen","attach_ctxdma","register_scanout","attach_host_scanout","alloc_rm","alloc_vram","align_size","release_scanout")) +
                  function(src[src.index("pub(super) fn allocate("):], "allocate") +
                  "\nimpl Entry {\n" + function(src, "release_gpu", "    ") + "\n}\n" + r"""
 fn main() {
@@ -129,6 +133,7 @@ fn main() {
             assert_eq!((m.is_vidmem, m.vram_token, m.block_linear, m.compressible), (video, token, 1, 0));
             assert_eq!(entry._pages.is_some(),flags != 0);
             if flags==FORCE_SYSMEM { assert_eq!(m.rm_ctxdma_handle,CONTEXT_BASE+4); }
+            if flags==NO_SCANOUT { assert_eq!(m.rm_mem_handle,MEMORY_BASE+4); }
             entry.release_gpu(&d);
             ptr::null_mut()
         });
