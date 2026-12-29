@@ -4,8 +4,8 @@
 # --cmd 'cp /repo/tools/vm/drm_bar1_suspend_guest.sh /tmp/pm && sh /tmp/pm'
 # By default require a new scanout allocation after resume. Set
 # BAR1_RELOAD=1 for a second cycle after unloading DRM and NVKMS.
-# BAR1_HDMI=1 also requires character-hold and font.psf in physical-display
-# and verifies that the restored display can actually scan out new pixels.
+# BAR1_HDMI=1 also verifies scanout with target/physical-display/font.psf
+# and target/character-screen (build as described in tools/character_screen.rs).
 # Stage the DRM dependency modules in target/physical-display alongside a
 # dependencies file listing the module basenames in load order, one per line.
 # A modular x86_64 Debian guest uses drm, drm_kms_helper, drm_client_lib,
@@ -22,7 +22,11 @@ cd /
 # for GPU restart too. The runner keeps a second BusyBox runtime under /usr.
 cp /repo/target/drm-bar1-suspend /tmp/
 if [ "${BAR1_HDMI:-0}" = 1 ]; then
-    cp /repo/target/physical-display/character-hold /repo/target/physical-display/font.psf /tmp/
+    cp /repo/target/character-screen /repo/target/physical-display/font.psf /tmp/
+    # The glyph renderer loads CUDA dynamically, after 9p has detached.
+    for lib in libcuda.so.1 libm.so.6 libdl.so.2 libpthread.so.0 librt.so.1; do
+        cp -L "/usr/lib/x86_64-linux-gnu/$lib" /tmp/
+    done
 fi
 cp -L /usr/lib/x86_64-linux-gnu/libgcc_s.so.1 /tmp/
 for fw in nvidia nvidia-rs; do
@@ -56,7 +60,7 @@ for cycle in 1 2; do
     timeout -k 3 45 /tmp/drm-bar1-suspend --vfio-guest-pm-test /dev/dri/card0 || rc=$?
     echo "BAR1 probe exit=$rc"
     if [ "$rc" = 0 ] && [ "${BAR1_HDMI:-0}" = 1 ]; then
-        timeout -k 3 20 ./character-hold font.psf "nvdriver BAR1 resume cycle $cycle" 4 /dev/dri/card0 --verify || rc=$?
+        timeout -k 3 20 ./character-screen font.psf "nvdriver BAR1 resume cycle $cycle" 4 /dev/dri/card0 --verify || rc=$?
         echo "BAR1 HDMI exit=$rc"
     fi
     if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then exit "$rc"; fi
