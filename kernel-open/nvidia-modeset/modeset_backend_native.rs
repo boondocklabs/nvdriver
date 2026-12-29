@@ -154,7 +154,91 @@ pub(crate) fn bar1_op(gpu: u32, op: u32, deadline: Option<usize>) -> Result<(), 
     Ok(())
 }
 
+#[cfg(nv_rs_modeset_unified)]
+unsafe extern "Rust" {
+    safe fn nv_rs_modeset_replay_device(gpu: u32, client: u32, identity: (u32, u64)) -> Result<(), u32>;
+}
+
+#[cfg(nv_rs_modeset_unified)]
+fn with_sleep_device<T>(gpu: u32, run: impl FnOnce(&KmsDevice) -> T) -> Option<T> {
+    // The PM path has already drained BAR1, and holds neither an RM nor
+    // a worker lock. Serialize with open, final close and all producers.
+    let _open = Guard::lock(Opaque::cast_into(&raw const OPEN_LOCK));
+    // SAFETY: OPEN_LOCK pins the registry and the commit lock excludes
+    // an in-progress pushbuffer write or removal of this device.
+    unsafe {
+        let mut entry = OPEN_DEVICES;
+        while let Some(dev) = entry.as_ref() {
+            if dev.display.gpu_id == gpu {
+                let _commit = Guard::lock(dev.commit.get());
+                return (!*dev.removing.get()).then(|| run(dev));
+            }
+            entry = *dev.next.get();
+        }
+    }
+    None
+}
+
+#[cfg(nv_rs_modeset_unified)]
+pub(crate) fn suspend_display(gpu: u32) -> u32 {
+    with_sleep_device(gpu, |dev| {
+        let display = &dev.display;
+        if display.caps.is_gsp_rm == 0 || !display.rm_disp_ready
+            || display.h_client == 0 || display.identity == (0, 0) {
+            return 0;
+        }
+        {
+            let _guard = Guard::lock(Opaque::cast_into(&raw const KMS_LOCK));
+            // SAFETY: the commit and KMS locks exclude head and audio changes.
+            let (heads, audio) = unsafe { (&mut *dev.heads.get(), &mut *dev.audio.get()) };
+            for (index, state) in heads.iter_mut().enumerate() {
+                if state.active || state.detach_pending {
+                    if let Err(error) = super::detach_head(display, index, state, audio) {
+                        kernel::pr_warn!("suspend: head {} detach failed ({})\n", index, error);
+                    }
+                }
+            }
+        }
+        if !super::session::suspend_channels(display) {
+            kernel::pr_warn!("suspend: incomplete display channel release gpu={:#x}\n", gpu);
+        }
+        display.h_client
+    }).unwrap_or(0)
+}
+
+#[cfg(nv_rs_modeset_unified)]
+pub(crate) fn resume_display(gpu: u32, client: u32) -> Result<(), i32> {
+    use core::sync::atomic::Ordering;
+    let io = -(bindings::EIO as i32);
+    with_sleep_device(gpu, |dev| {
+        let display = &dev.display;
+        if display.h_client != client || !display.paused.load(Ordering::Acquire) {
+            return Err(-(bindings::ENODEV as i32));
+        }
+        nv_rs_modeset_replay_device(gpu, client, display.identity).map_err(|status| {
+            kernel::pr_err!("display RM replay failed gpu={:#x} client={:#x} status={:#x}\n", gpu, client, status);
+            io
+        })?;
+        super::session::resume_channels(display)?;
+        if !dev.with_memory(|list| list.rebind_scanout(display)) {
+            // No new work may target a partially bound channel tree.
+            let _ = super::session::suspend_channels(display);
+            kernel::pr_err!("display context rebind failed gpu={:#x}\n", gpu);
+            return Err(io);
+        }
+        kernel::pr_info!("restored display gpu={:#x} client={:#x} core={}\n", gpu, client, display.hw_channels_ready);
+        Ok(())
+    }).unwrap_or(Ok(()))
+}
+
 impl KmsDevice {
+    fn paused(&self) -> bool {
+        #[cfg(nv_rs_modeset_unified)]
+        { self.display.paused.load(core::sync::atomic::Ordering::Acquire) }
+        #[cfg(not(nv_rs_modeset_unified))]
+        { false }
+    }
+
     /// Use the same route policy and cached sink snapshot as link training.
     /// Validation must not retrain the link or silently fall back to RGB8.
     pub(crate) fn output_fits(&self, info: &Connector, khz: u32, deep: bool) -> bool {
@@ -189,7 +273,7 @@ impl KmsDevice {
         let display = &self.display;
         // SAFETY: begin_remove sets this flag under OPEN_LOCK and no new
         // MMIO may begin after it has done so.
-        if unsafe { *self.removing.get() } || display.bar.is_null() || !display.hw_channels_ready {
+        if unsafe { *self.removing.get() } || self.paused() || display.bar.is_null() || !display.hw_channels_ready {
             return [0; 4];
         }
         let _kms = Guard::lock(Opaque::cast_into(&raw const KMS_LOCK));
@@ -217,7 +301,7 @@ impl KmsDevice {
         }
         let _commit = Guard::lock(self.commit.get());
         // SAFETY: begin_remove writes the flag under this same guard.
-        if unsafe { *self.removing.get() } || self.display.bar.is_null() || !self.display.hw_channels_ready {
+        if unsafe { *self.removing.get() } || self.paused() || self.display.bar.is_null() || !self.display.hw_channels_ready {
             return Err(-(bindings::ENODEV as i32));
         }
         let state = {
@@ -897,6 +981,7 @@ unsafe extern "C" fn alloc_memory(
     let Some(device) = (unsafe { raw.as_ref() }) else {
         return ptr::null_mut();
     };
+    if device.paused() { return ptr::null_mut(); }
     memory::allocate(&device.display, size, tiled, compressible, flags, |entry| {
         device.with_memory(|list| list.insert(entry))
     })
@@ -1012,7 +1097,7 @@ unsafe extern "C" fn commit_head(raw: *mut KmsDevice, commit: *const Commit) -> 
     }
     let _commit = Guard::lock(device.commit.get());
     // SAFETY: GPU removal takes the same commit lock before setting the flag.
-    if unsafe { *device.removing.get() } {
+    if unsafe { *device.removing.get() } || device.paused() {
         return -(bindings::ENODEV as i32);
     }
     let _guard = Guard::lock(Opaque::cast_into(&raw const KMS_LOCK));

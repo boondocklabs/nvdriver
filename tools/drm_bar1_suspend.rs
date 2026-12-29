@@ -371,6 +371,7 @@ fn exercise(file: &File, bar: RangeInclusive<u64>) -> io::Result<()> {
         }
         drop(mapping);
         new.destroy()?;
+        println!("BAR1 post-resume CREATE_DUMB and isolated readback passed");
     }
     drop((a, b, other, fresh));
     second.destroy()?;

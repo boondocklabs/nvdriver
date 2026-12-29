@@ -396,6 +396,18 @@ impl Inventory {
         ptr::null_mut()
     }
 
+    // KMS_LOCK pins both the inventory and the existing context handles.
+    // Contexts live on the host but channel bindings live in the firmware.
+    #[cfg(nv_rs_modeset_unified)]
+    pub(super) fn rebind_scanout(&self, display: &Display) -> bool {
+        self.find(|entry| {
+            let context = entry.memory.rm_ctxdma_handle;
+            // SAFETY: the session was restored and the display remains
+            // pinned under OPEN_LOCK through every binding operation.
+            context != 0 && !unsafe { kms_display_bind_ctxdma(display, context) }
+        }).is_null()
+    }
+
     // Kernel CPU borrows last only for the duration of a blit or fence
     // read. User VMAs are revocable and never take one of these pins.
     #[cfg(nv_rs_modeset_unified)]

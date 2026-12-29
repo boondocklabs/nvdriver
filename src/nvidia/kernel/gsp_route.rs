@@ -15305,11 +15305,152 @@ impl ModesetCtxRec {
     };
 }
 
-static mut MODESET_MEMS: [ModesetMemRec; 512] = [ModesetMemRec::EMPTY; 512];
+const MODESET_MEM_SLOTS: usize = 512;
+static mut MODESET_MEMS: [ModesetMemRec; MODESET_MEM_SLOTS] = [ModesetMemRec::EMPTY; MODESET_MEM_SLOTS];
 static mut MODESET_CTXS: [ModesetCtxRec; 512] = [ModesetCtxRec::EMPTY; 512];
 static mut MODESET_MEMS_LIVE: usize = 0;
 static mut MODESET_CTXS_LIVE: usize = 0;
 static mut MODESET_CLIENTS: ClientRefTracker<8> = ClientRefTracker::EMPTY;
+
+// Fixed handles of the display session in modeset_display_session_native.rs.
+// Only the firmware session was torn down. A regular RM_ALLOC would collide
+// with the retained handles, and freeing their parent would release live GEMs.
+const KMS_DEVICE: u32 = 0x0008_0001;
+const KMS_SUBDEVICE: u32 = 0x0008_0002;
+const KMS_DISP_COMMON: u32 = 0x0008_0003;
+const KMS_NVDISPLAY: u32 = 0x0008_0004;
+const KMS_SF_USER: u32 = 0x0008_0005;
+const KMS_HOTPLUG: u32 = 0x0008_0006;
+
+#[inline(never)]
+fn replay_modeset_object(
+    node: &mut Node,
+    gpu: u32,
+    client: u32,
+    parent: u32,
+    object: u32,
+) -> Result<(), u32> {
+    use nv_rs_core::rmapi::gpu::Kind;
+    let entry = node.classes.find(client, object).ok_or(ST_INVALID_OBJECT_HANDLE)?;
+    let (class, _, _) = node.server.resource_meta(client, object).ok_or(ST_INVALID_OBJECT_HANDLE)?;
+    if entry.gpu_id != gpu || entry.parent != parent
+        || node.server.resource_instance_id(client, object).is_none()
+    {
+        return Err(ST_INVALID_OBJECT_HANDLE);
+    }
+    let len = match object {
+        KMS_DEVICE if class == 0x80 && entry.kind == Kind::Device => 56,
+        KMS_SUBDEVICE if class == 0x2080 && entry.kind == Kind::Subdevice => 4,
+        KMS_DISP_COMMON if class == 0x0073 => 0,
+        KMS_NVDISPLAY if is_nvdisp_api_class(class) => 0,
+        KMS_SF_USER if is_gsp_display_class(class) && class & 0xff == 0x71 => 0,
+        _ => return Err(ST_INVALID_OBJECT_HANDLE),
+    };
+    if let Some(m) = find(client, object) {
+        return if m.gpu == gpu && m.owner == KERNEL_MODESET_OWNER && m.parent == parent && m.class == class {
+            Ok(())
+        } else {
+            Err(ST_INVALID_OBJECT_HANDLE)
+        };
+    }
+    // Per-GPU GSP-RM has one device and subdevice, both instance zero.
+    let mut params = [0u8; 56];
+    let st = post_alloc(node, client, parent, object, class, &mut params[..len], KERNEL_MODESET_OWNER)
+        .ok_or(ST_INVALID_STATE)?;
+    if st == 0 { Ok(()) } else { Err(st) }
+}
+
+#[inline(never)]
+fn replay_modeset_hotplug(node: &mut Node, gpu: u32, client: u32) {
+    // The callback descriptor belongs to the native event. Only the event
+    // identity and repeated notification are forwarded to firmware.
+    const HOTPLUG: u32 = 1;
+    const REPEAT: u32 = 2;
+    if !node.classes.events.events.iter().flatten().any(|e| {
+        e.client == client && e.gpu_id == gpu && e.source == KMS_SUBDEVICE
+            && e.handle == KMS_HOTPLUG && e.class == 0x7e && e.notify_index == HOTPLUG
+    }) || find(client, KMS_HOTPLUG).is_some() {
+        return;
+    }
+    let mut params = [0u8; 24];
+    wr(&mut params, 0, client);
+    wr(&mut params, 8, 0x7e);
+    wr(&mut params, 12, HOTPLUG);
+    if post_alloc(node, client, KMS_SUBDEVICE, KMS_HOTPLUG, 0x7e, &mut params, KERNEL_MODESET_OWNER) != Some(0)
+        || find(client, KMS_HOTPLUG).is_none()
+        || !nonstall_action_fits(gpu, client, KMS_SUBDEVICE, HOTPLUG)
+    {
+        return;
+    }
+    let Some(g) = ga10x::get(gpu) else { return };
+    let mut notification = [0u8; 20];
+    wr(&mut notification, 0, HOTPLUG);
+    wr(&mut notification, 4, REPEAT);
+    if g.rm_control(client, KMS_SUBDEVICE, 0x2080_0301, &mut notification) == Ok(0) {
+        let _ = record_notify_action(gpu, client, KMS_SUBDEVICE, HOTPLUG, REPEAT, true);
+    }
+}
+
+#[inline(never)]
+fn replay_modeset_memory(node: &Node, m: ModesetMemRec) -> Result<(), u32> {
+    if m.h_device != KMS_DEVICE || m.size == 0 {
+        return Err(ST_INVALID_OBJECT_HANDLE);
+    }
+    let class = if m.is_vidmem { 0x0082 } else { 0x0081 };
+    if m.is_vidmem {
+        // Match a live backing, not just a numeric handle reused since suspend.
+        let object = node.classes.memory.find(m.client, m.h_mem).ok_or(ST_INVALID_OBJECT_HANDLE)?;
+        if object.gpu != m.gpu || !matches!(object.backing,
+            nv_rs_core::rmapi::memory::Backing::Video { offset, bytes, scatter_id: 0, .. }
+                if offset == m.phys_addr && bytes >= m.size)
+        {
+            return Err(ST_INVALID_OBJECT_HANDLE);
+        }
+    }
+    if let Some(old) = find(m.client, m.h_mem) {
+        return if old.gpu == m.gpu && old.owner == KERNEL_MODESET_OWNER
+            && old.parent == m.h_device && old.class == class {
+            Ok(())
+        } else {
+            Err(ST_INVALID_OBJECT_HANDLE)
+        };
+    }
+    // The native memory and host-only ContextDMA records still exist.
+    // Do not call the FFI wrapper which also publishes a new native object.
+    let st = modeset_gsp_register_mem(m.gpu, m.client, m.h_device, m.h_mem, class,
+        m.phys_addr, m.size, m.pte_kind, 0);
+    if st == 0 { Ok(()) } else { Err(st) }
+}
+
+/// The caller checks GPU and device generation under the API and node
+/// locks, and holds both until replay completes. Channels are opened later.
+#[inline(never)]
+pub(crate) fn replay_modeset_device(node: &mut Node, gpu: u32, client: u32) -> Result<(), u32> {
+    if client == 0 || node.server.client_owner(client) != Some(KERNEL_MODESET_OWNER)
+        || find_root(gpu, client).is_some_and(|m| m.owner != KERNEL_MODESET_OWNER)
+    {
+        return Err(ST_INVALID_CLIENT);
+    }
+    replay_modeset_object(node, gpu, client, client, KMS_DEVICE)?;
+    replay_modeset_object(node, gpu, client, KMS_DEVICE, KMS_SUBDEVICE)?;
+    replay_modeset_object(node, gpu, client, KMS_DEVICE, KMS_DISP_COMMON)?;
+    replay_modeset_hotplug(node, gpu, client);
+    replay_modeset_object(node, gpu, client, KMS_DEVICE, KMS_NVDISPLAY)?;
+    if node.server.resource_meta(client, KMS_SF_USER).is_some() {
+        replay_modeset_object(node, gpu, client, KMS_SUBDEVICE, KMS_SF_USER)?;
+    }
+    // SAFETY: the node lock protects the entire table. Copy one record
+    // before registration, which updates that slot in place.
+    let records = core::ptr::addr_of!(MODESET_MEMS);
+    for index in 0..MODESET_MEM_SLOTS {
+        // SAFETY: the index is in bounds, and we retain no table borrow.
+        let m = unsafe { (*records)[index] };
+        if m.used && m.gpu == gpu && m.client == client {
+            replay_modeset_memory(node, m)?;
+        }
+    }
+    Ok(())
+}
 
 #[inline]
 fn modeset_may_have_client(client: u32) -> bool {

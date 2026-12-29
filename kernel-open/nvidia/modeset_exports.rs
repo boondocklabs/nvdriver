@@ -30,6 +30,10 @@ pub extern "C" fn nv_rs_device_file_initial_mode() -> u16 {
 export_modeset_symbol!(nv_rs_device_file_initial_mode);
 #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
 export_modeset_symbol!(nv_rs_modeset_register_bar1_revoke);
+#[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+export_modeset_symbol!(nv_rs_modeset_register_display_pm);
+#[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+export_modeset_symbol!(nv_rs_modeset_replay_device);
 export_modeset_symbol!(nv_rs_modeset_get_rm_ops);
 export_modeset_symbol!(nv_rs_modeset_get_rm_ops_form);
 export_modeset_symbol!(nv_rs_modeset_interface);

@@ -28,6 +28,43 @@ pub fn nv_rs_modeset_register_bar1_revoke(callback: Option<Callback>) {
     *MODESET.lock() = callback;
 }
 
+// Display teardown is a separate step after the last reversible PM gate.
+// In particular, neither saved GSP sessions nor PCI error recovery may
+// issue these display commands. Registration pins the callbacks until
+// the last in-flight operation completes, independently of BAR1 workers.
+type DisplayPm = (fn(u32) -> u32, fn(u32, u32) -> Result<(), i32>);
+kernel::sync::global_lock! {
+    unsafe(uninit) static DISPLAY_PM: Mutex<Option<DisplayPm>> = None;
+}
+
+#[no_mangle]
+pub fn nv_rs_modeset_register_display_pm(callbacks: Option<DisplayPm>) {
+    *DISPLAY_PM.lock() = callbacks;
+}
+
+pub(crate) fn suspend_display(gpu: u32) {
+    let callbacks = DISPLAY_PM.lock();
+    if let Some((suspend, _)) = *callbacks {
+        let client = suspend(gpu);
+        with_node(gpu, |n| n.bar1.sleep_client = client);
+    }
+}
+
+pub(crate) fn sleeping_display_client(gpu: u32) -> Option<u32> {
+    with_node(gpu, |n| n.bar1.sleep_client).filter(|client| *client != 0)
+}
+
+pub(crate) fn resume_display(gpu: u32) {
+    let callbacks = DISPLAY_PM.lock();
+    let Some(client) = sleeping_display_client(gpu) else { return };
+    if let Some((_, resume)) = *callbacks {
+        if let Err(error) = resume(gpu, client) {
+            kernel::pr_err!("display session restore failed gpu={:#x} error={}\n", gpu, error);
+        }
+    }
+    with_node(gpu, |n| n.bar1.sleep_client = 0);
+}
+
 #[derive(Clone, Copy, PartialEq)]
 #[repr(u32)]
 enum Operation {
@@ -56,6 +93,7 @@ pub(crate) struct Lifecycle {
     runtime: u64,
     dma: u64,
     pub(super) pm_blocked: bool,
+    sleep_client: u32,
     userd: bool,
     dynamic: bool,
     limit: Option<u64>,
@@ -361,6 +399,7 @@ fn work(index: usize) -> *mut b::work_struct {
 pub(super) unsafe fn init_workers() {
     unsafe {
         MODESET.init();
+        DISPLAY_PM.init();
         for i in 0..MAX_GPUS {
             b::init_work_with_key(
                 work(i),

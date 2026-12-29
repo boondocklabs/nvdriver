@@ -3597,8 +3597,20 @@ pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32, dma_quiesced: bool) {
             let node = &mut *ptr;
             crate::gsp_route::end_rm_semsurf_callbacks(node, gpu_id, &mut KernelOs);
             let server = &node.server;
+            // A committed system suspend retires the GSP mirrors but an
+            // open KMS device still owns its native parents and live VRAM.
+            // Hold only the registered display client on this GPU.
+            #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+            let display = crate::rmapi_ioctl_native::rmapi_bar1_dynamic::sleeping_display_client(gpu_id);
             node.classes.remove_gpu_except(gpu_id, |client| {
-                client_device_pinned(gpu_id, client, server.client_owner(client))
+                let owner = server.client_owner(client);
+                #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+                if display == Some(client)
+                    && owner == Some(nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER)
+                {
+                    return true;
+                }
+                client_device_pinned(gpu_id, client, owner)
             });
             if dma_quiesced {
                 reconcile_gsp_clients(node, RETAINED_GSP_CLOSE_OWNER);
@@ -18062,6 +18074,33 @@ pub(crate) unsafe fn modeset_identity(gpu: u32, client: u32) -> Option<(u32, u64
         return None;
     }
     Some((node.gpus.instance_gen(gpu)?, node.server.resource_instance_id(client, DEVICE)?))
+}
+
+/// Restore the firmware side of an existing KMS device. The native RM
+/// handles and all their allocations retain their original lifetimes.
+#[cfg(all(nv_rs_unified, not(nv_rs_edu_guest), not(nv_rs_rmapi_edu)))]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub(crate) fn nv_rs_modeset_replay_device(
+    gpu: u32,
+    client: u32,
+    identity: (u32, u64),
+) -> Result<(), u32> {
+    // SAFETY: normal RM lock order. Identity, allocation ownership and
+    // generation remain stable from validation through the last RPC.
+    unsafe {
+        let _api = crate::modeset_ffi::LockGuard::acquire();
+        let _node = RmapiNodeLockGuard::acquire();
+        let invalid = nv_rs_core::rmapi::status::INVALID_STATE.0;
+        if identity == (0, 0)
+            || crate::rmapi_ioctl_native::rmapi_bar1_dynamic::sleeping_display_client(gpu) != Some(client)
+            || modeset_identity(gpu, client) != Some(identity)
+        {
+            return Err(invalid);
+        }
+        let node = live_rmapi_node_mut().ok_or(invalid)?;
+        crate::gsp_route::replay_modeset_device(node, gpu, client)
+    }
 }
 
 /// Looks up the `gpu_id` associated with an RM object `(client, handle)` under `nv_rs_rmapi_lock`.

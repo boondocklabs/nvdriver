@@ -826,6 +826,10 @@ fn nv_rs_gpu_pm_suspend_begin(
                     bindings::_dev_warn(gpu.pci.dev(), c"runtime worker did not retire during lost-GPU PM suspend\n".as_ptr().cast());
                 }
             } else {
+                // Only a committed, healthy full shutdown discards the
+                // display firmware session. Its FE still runs here.
+                #[cfg(nv_rs_unified)]
+                bar1::suspend_display(gpu_id);
                 nv_rs_gpu_owner_runtime_stop(gpu.owner.cast());
                 let _ = nv_rs_gpu_pm_suspend_cleanup(gpu_id, false);
                 let lease = nv_rs_gpu_owner_pci_get(gpu.owner.cast());
@@ -1333,6 +1337,7 @@ fn nv_rs_gpu_pm_suspend_begin(
             reconcile_runtime_status(gpu.pci.dev(), false);
             #[cfg(nv_rs_unified)]
             {
+                bar1::resume_display(gpu_id);
                 bar1::restore_bar1_suspend(gpu_id);
                 dmabuf::restore_pdev(gpu.pci.0);
                 (*gpu.owner.cast::<crate::gpu_owner_native::Owner>()).take_modeset_resume();

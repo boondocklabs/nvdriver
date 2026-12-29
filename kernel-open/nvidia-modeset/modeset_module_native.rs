@@ -379,6 +379,9 @@ static RM_CALLBACKS: RmCallbacks = RmCallbacks {
 
 #[cfg(nv_rs_modeset_unified)]
 unsafe extern "Rust" {
+    safe fn nv_rs_modeset_register_display_pm(
+        callbacks: Option<(fn(u32) -> u32, fn(u32, u32) -> core::result::Result<(), i32>)>,
+    );
     safe fn nv_rs_modeset_register_bar1_revoke(
         callback: Option<fn(u32, u32, Option<usize>) -> core::result::Result<(), i32>>,
     );
@@ -447,7 +450,9 @@ impl kernel::Module for Modeset {
         }
         #[cfg(nv_rs_modeset_unified)]
         if owns_rm_callbacks {
-            nv_rs_modeset_register_bar1_revoke(Some(crate::modeset_hw_commit_native::backend::bar1_op));
+            use crate::modeset_hw_commit_native::backend;
+            nv_rs_modeset_register_bar1_revoke(Some(backend::bar1_op));
+            nv_rs_modeset_register_display_pm(Some((backend::suspend_display, backend::resume_display)));
         }
         Ok(Self { owns_rm_callbacks })
     }
@@ -457,6 +462,8 @@ impl Drop for Modeset {
     fn drop(&mut self) {
         unsafe {
             if self.owns_rm_callbacks {
+                #[cfg(nv_rs_modeset_unified)]
+                nv_rs_modeset_register_display_pm(None);
                 #[cfg(nv_rs_modeset_unified)]
                 nv_rs_modeset_register_bar1_revoke(None);
                 nv_rs_modeset_set_callbacks(ptr::null());

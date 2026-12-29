@@ -148,6 +148,10 @@ pub(crate) struct Display {
     pub(super) dp_mask: core::sync::atomic::AtomicU32,
     aux: [kernel::types::Opaque<bindings::mutex>; 32],
     pub(super) identity: (u32, u64),
+    // While suspended the ready flags describe the channels to recreate,
+    // not live instances that a final close can detach from the new GSP.
+    #[cfg(nv_rs_modeset_unified)]
+    pub(super) paused: AtomicBool,
 }
 
 #[repr(C)]
@@ -259,6 +263,49 @@ impl Setup {
             self.fail(step, status, 0);
         }
         status == 0
+    }
+
+    fn dma_channel(display: &Display, instance: u32, context: u32, pb: &Dma) -> DmaChannelParams {
+        DmaChannelParams {
+            channel_instance: instance,
+            object_buffer: context,
+            control: if display.caps.core_channel_class == 0xc57d { pb.dma_addr } else { 0 },
+            ..DmaChannelParams::default()
+        }
+    }
+
+    // The hardware GET may already be nonzero after channel allocation.
+    // Start the software producer there on both first open and resume.
+    fn window(&mut self, display: &Display, index: u32) -> Result<u32, ()> {
+        let head = index as usize;
+        let mut params = Self::dma_channel(display, index, WIN_PB_CTX_BASE + index, &display.win_pb[head]);
+        if !self.rm("window channel alloc", display.allocate_display_channel(
+            WIN_CHANNEL_BASE + index, display.caps.window_channel_class, &mut params,
+        )) {
+            return Err(());
+        }
+        if display.caps.core_channel_class == 0xc57d && !display.bar.is_null() {
+            let control = display.window_control(head);
+            let get = pushbuffer::read_get(control);
+            if get < PUT_LIMIT && get.is_multiple_of(4) {
+                return Ok(get);
+            }
+            if get != u32::MAX {
+                // SAFETY: the new Window owns the mapped control aperture.
+                unsafe { pushbuffer::nvdisp_pb_kickoff(control, 0) };
+            }
+        }
+        Ok(0)
+    }
+
+    fn cursor(&mut self, display: &Display, index: u32) -> bool {
+        let mut params = CursorChannelParams {
+            channel_instance: index,
+            ..CursorChannelParams::default()
+        };
+        self.rm("cursor channel alloc", display.alloc(
+            NVDISPLAY, CURSOR_CHANNEL_BASE + index, display.caps.cursor_channel_class, &mut params,
+        ))
     }
 
     fn report(&self, display: &Display) {
@@ -584,11 +631,7 @@ impl Display {
         if c57d && !notifier {
             return Ok(());
         }
-        let mut core = DmaChannelParams {
-            object_buffer: CORE_PB_CTX,
-            control: if c57d { self.core_pb.dma_addr } else { 0 },
-            ..DmaChannelParams::default()
-        };
+        let mut core = Setup::dma_channel(self, 0, CORE_PB_CTX, &self.core_pb);
         if !setup.rm("core channel alloc", self.allocate_display_channel(CORE_CHANNEL, caps.core_channel_class, &mut core)) {
             return Ok(());
         }
@@ -622,53 +665,15 @@ impl Display {
             ) {
                 return Err(());
             }
-            let mut window = DmaChannelParams {
-                channel_instance: index,
-                object_buffer: context,
-                control: if c57d { pushbuffer.dma_addr } else { 0 },
-                ..DmaChannelParams::default()
-            };
-            if setup.rm("window channel alloc", self.allocate_display_channel(
-                WIN_CHANNEL_BASE.wrapping_add(index),
-                caps.window_channel_class,
-                &mut window,
-            ))
-            {
-                if let Some(ready) = self.win_ready.get_mut(index as usize) {
-                    *ready = true;
-                }
-                if c57d && !self.bar.is_null() {
-                    let head = index as usize;
-                    let control = self.window_control(head);
-                    let get = pushbuffer::read_get(control);
-                    if get < PUT_LIMIT && get.is_multiple_of(4) {
-                        self.win_put.get_mut()[head] = get;
-                    } else if get != u32::MAX {
-                        unsafe { pushbuffer::nvdisp_pb_kickoff(control, 0) };
-                    }
-                }
-                if caps.core_channel_class < 0xc97d {
-                    self.crc_notifiers[index as usize].allocate(gpu, client, index, setup);
-                }
-            } else {
-                return Err(());
+            let head = index as usize;
+            let put = setup.window(self, index)?;
+            self.win_ready[head] = true;
+            self.win_put.get_mut()[head] = put;
+            if caps.core_channel_class < 0xc97d {
+                self.crc_notifiers[head].allocate(gpu, client, index, setup);
             }
             if caps.cursor_channel_class != 0 {
-                let mut cursor = CursorChannelParams {
-                    channel_instance: index,
-                    ..CursorChannelParams::default()
-                };
-                if setup.rm("cursor channel alloc", self.alloc(
-                    NVDISPLAY,
-                    CURSOR_CHANNEL_BASE.wrapping_add(index),
-                    caps.cursor_channel_class,
-                    &mut cursor,
-                ))
-                {
-                    if let Some(ready) = self.cursor_ready.get_mut(index as usize) {
-                        *ready = true;
-                    }
-                }
+                self.cursor_ready[head] = setup.cursor(self, index);
             }
         }
         self.hw_channels_ready = true;
@@ -749,9 +754,9 @@ pub(crate) fn kms_display_open(display: &mut Display, gpu: u32) -> Result<(), ()
 // GSP needs the live FE to process both the detach control and the channel
 // destructors. Also handle a partially opened session with only a core or a
 // subset of the windows. A child failure never authorizes freeing its DMA.
-fn close_channels(display: &Display, client: u32) {
+fn close_channels(display: &Display, client: u32, windows: &[bool], cursors: &[bool]) -> bool {
     if client == 0 || !display.core_ready {
-        return;
+        return true;
     }
     // SAFETY: This module parameter is read-only after module initialization.
     if display.caps.is_gsp_rm != 0 && unsafe { crate::DETACH_PUSHBUF } {
@@ -761,7 +766,7 @@ fn close_channels(display: &Display, client: u32) {
             unsafe { nv_rs_modeset_gsp_detach_pushbuf(display.gpu_id, client, class, instance) };
         };
         detach(display.caps.core_channel_class, 0);
-        for (index, (&window, &cursor)) in display.win_ready.iter().zip(&display.cursor_ready).enumerate() {
+        for (index, (&window, &cursor)) in windows.iter().zip(cursors).enumerate() {
             if window {
                 detach(display.caps.window_channel_class, index as u32);
             }
@@ -772,18 +777,132 @@ fn close_channels(display: &Display, client: u32) {
     }
     let free = |handle| {
         // SAFETY: These fixed handles were acquired under NVDISPLAY on this
-        // client. No other user can submit commands after the final close.
-        unsafe { kms_rm_free(client, NVDISPLAY, handle) };
+        // client. Final close or the PM commit lock excludes new submissions.
+        unsafe { kms_rm_free(client, NVDISPLAY, handle) }
     };
-    for (index, (&window, &cursor)) in display.win_ready.iter().zip(&display.cursor_ready).enumerate() {
+    let mut confirmed = true;
+    for (index, (&window, &cursor)) in windows.iter().zip(cursors).enumerate() {
         if cursor {
-            free(CURSOR_CHANNEL_BASE + index as u32);
+            confirmed &= free(CURSOR_CHANNEL_BASE + index as u32);
         }
         if window {
-            free(WIN_CHANNEL_BASE + index as u32);
+            confirmed &= free(WIN_CHANNEL_BASE + index as u32);
         }
     }
-    free(CORE_CHANNEL);
+    confirmed & free(CORE_CHANNEL)
+}
+
+// The PM caller holds OPEN_LOCK and the commit lock. Keep memory, context
+// handles and coherent DMA owned by this client while its channels are down.
+#[cfg(nv_rs_modeset_unified)]
+pub(super) fn suspend_channels(display: &Display) -> bool {
+    if display.paused.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let client = display.h_client;
+    if display.identity == (0, 0)
+        || nv_rs_modeset_client_identity(display.gpu_id, client) != display.identity
+    {
+        return false;
+    }
+    close_channels(display, client, &display.win_ready, &display.cursor_ready)
+}
+
+#[cfg(nv_rs_modeset_unified)]
+fn reset_dma(buffer: &Dma) {
+    if !buffer.cpu.is_null() {
+        // SAFETY: this is the retained coherent allocation. The previous
+        // channels are stopped and no new channel references it yet.
+        unsafe { buffer.cpu.cast::<u8>().write_bytes(0, buffer.size as usize) };
+    }
+}
+
+// Called after the original device, display and DMA contexts have been
+// replayed. Every successful allocation belongs to the same RM client.
+// On partial failure only detach the new channels that actually exist.
+#[cfg(nv_rs_modeset_unified)]
+pub(super) fn resume_channels(display: &Display) -> Result<(), i32> {
+    const EIO: i32 = -(bindings::EIO as i32);
+    if !display.paused.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let gpu = display.gpu_id;
+    let client = display.h_client;
+    if display.identity == (0, 0) || nv_rs_modeset_client_identity(gpu, client) != display.identity {
+        return Err(-(bindings::ENODEV as i32));
+    }
+    if !display.core_ready {
+        display.paused.store(false, Ordering::Release);
+        return Ok(());
+    }
+
+    reset_dma(&display.core_pb);
+    reset_dma(&display.core_notifier);
+    for (pb, crc) in display.win_pb.iter().zip(&display.crc_notifiers) {
+        reset_dma(pb);
+        reset_dma(&crc.buffer);
+    }
+    display.notify_slot.store(0, Ordering::Relaxed);
+    display.crc_pending.store(0, Ordering::Relaxed);
+    // SAFETY: the caller holds the commit lock and excludes the old
+    // channel producers. Publish clean rings before giving them to GSP.
+    unsafe {
+        display.core_put.get().write(0);
+        display.win_put.get().write([0; MAX_HEADS]);
+        bindings::dma_wmb();
+    }
+
+    let mut setup = Setup::default();
+    let mut core = Setup::dma_channel(display, 0, CORE_PB_CTX, &display.core_pb);
+    if !setup.rm("resume core channel", display.allocate_display_channel(
+        CORE_CHANNEL, display.caps.core_channel_class, &mut core,
+    )) {
+        return Err(EIO);
+    }
+    let mut windows = [false; MAX_HEADS];
+    let mut cursors = [false; MAX_HEADS];
+    let result = (|| {
+        let bind = |context| {
+            // SAFETY: the Core handle and the retained context belong to
+            // this client. The caller excludes teardown during replay.
+            unsafe { nv_rs_modeset_gsp_bind_ctxdma(gpu, client, CORE_CHANNEL, context) }
+        };
+        if display.notify_bound && !setup.rm("resume core notifier", bind(NOTIFIER_CONTEXT)) {
+            return Err(EIO);
+        }
+        if display.caps.core_channel_class == 0xc57d
+            && (!display.notify_bound || !display.initialise_c57d_core(NOTIFIER_CONTEXT))
+        {
+            return Err(EIO);
+        }
+        for head in 0..MAX_HEADS {
+            let index = head as u32;
+            if display.win_ready[head] {
+                let put = setup.window(display, index).map_err(|()| EIO)?;
+                windows[head] = true;
+                // SAFETY: the commit lock still excludes Window producers.
+                unsafe { (*display.win_put.get())[head] = put };
+                if let Some(context) = display.crc_context(head) {
+                    if !setup.rm("resume CRC notifier", bind(context)) {
+                        return Err(EIO);
+                    }
+                }
+            }
+            if display.cursor_ready[head] {
+                if !setup.cursor(display, index) {
+                    return Err(EIO);
+                }
+                cursors[head] = true;
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        close_channels(display, client, &windows, &cursors);
+        return result;
+    }
+    display.paused.store(false, Ordering::Release);
+    Ok(())
 }
 
 // RM owns the FE instance pointer across sessions. Release the channel tree
@@ -798,7 +917,13 @@ pub(crate) fn kms_display_close(display: &mut Display) {
         display.bar = ptr::null_mut();
     }
     let client = core::mem::take(&mut display.h_client);
-    close_channels(display, client);
+    #[cfg(nv_rs_modeset_unified)]
+    let paused = display.paused.load(Ordering::Acquire);
+    #[cfg(not(nv_rs_modeset_unified))]
+    let paused = false;
+    if !paused {
+        close_channels(display, client, &display.win_ready, &display.cursor_ready);
+    }
     // SAFETY: this is the last display reference. Only a confirmed root
     // release proves the client cannot read through a failed child FREE.
     let confirmed = client == 0 || unsafe { kms_rm_free(client, 0, client) };
