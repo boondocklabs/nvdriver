@@ -62,6 +62,7 @@ pub(crate) unsafe fn request_cstr(
     // Whatever the loader handed back on a failure is released, also with an
     // errno (the C loader sets no handle then; the GA10x path always did this).
     if !handle.is_null() {
+        // SAFETY: `handle` is non-null and was just returned by `nv_rs_firmware_request`.
         unsafe { nv_rs_firmware_release(handle) };
     }
     Err(if error != 0 {
@@ -87,9 +88,13 @@ pub(crate) unsafe fn request_bytes(
     let mut buf = core::mem::MaybeUninit::<[u8; 96]>::uninit();
     let dst = buf.as_mut_ptr().cast::<u8>();
     for (i, &b) in raw.iter().enumerate() {
+        // SAFETY: `raw.len() < 96`, so `i < 95` is strictly within the 96-byte `buf` stack slot.
         unsafe { core::ptr::write_volatile(dst.add(i), b) };
     }
+    // SAFETY: `raw.len() < 96`, so `dst.add(raw.len())` is within `buf` and NUL-terminates it.
     unsafe { core::ptr::write_volatile(dst.add(raw.len()), 0) };
+    // SAFETY: `buf[..=raw.len()]` is now initialized and NUL-terminated; caller upholds `pci`
+    // and sleepable-context preconditions.
     unsafe { request_cstr(pci, dst.cast_const()) }
 }
 
@@ -217,6 +222,7 @@ impl LoadedPack {
     /// # Safety
     /// Same requirements as [`FirmwareBytes::request`].
     pub unsafe fn request_gv100(pci: *mut c_void) -> Result<Self, Error> {
+        // SAFETY: Caller upholds the sleepable process-context and live `pci` contract of `request_named`.
         unsafe { Self::request_named(pci, GV100) }
     }
 
@@ -236,6 +242,7 @@ impl LoadedPack {
             ChipId::Gp100 => GP100,
             ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107 | ChipId::Gp108 => GP10X,
         };
+        // SAFETY: Caller upholds the sleepable process-context and live `pci` contract of `request_named`.
         unsafe { Self::request_named(pci, path) }
     }
 

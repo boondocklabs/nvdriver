@@ -76,6 +76,23 @@ static mut COMPAT_GPU_CDEV: b::cdev = unsafe { mem::MaybeUninit::zeroed().assume
 static mut COMPAT_CONTROL_REGISTERED: bool = false;
 static mut SYSFS_NVIDIA_LINKED: bool = false;
 
+pub(crate) fn selected_profile() -> &'static core::ffi::CStr {
+    // SAFETY: this NUL-terminated array is initialized before driver publication and immutable thereafter.
+    let version = unsafe { &*(&raw const PROFILE_VERSION) };
+    if version[0] == 0 {
+        c"r580"
+    } else {
+        core::ffi::CStr::from_bytes_until_nul(version).unwrap_or(c"r580")
+    }
+}
+
+pub(crate) fn owns_nvidia_procfs() -> bool {
+    #[cfg(CONFIG_PROC_FS)]
+    { super::rmapi_proc_gpu::owns_root() }
+    #[cfg(not(CONFIG_PROC_FS))]
+    { false }
+}
+
 /// Whether the Rust driver owns the standard NVIDIA control and GPU nodes.
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_rmapi_owns_standard_nodes() -> bool {

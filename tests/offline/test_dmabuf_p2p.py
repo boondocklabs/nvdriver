@@ -11,6 +11,23 @@ def section(text, start, end):
 
 
 class DmabufP2pHostTests(unittest.TestCase):
+    def test_aer_disconnect_does_not_reuse_prior_cutoff(self):
+        gate = (KERNEL / "nvidia/dmabuf_gate.rs").read_text()
+        run_rust_case("#![allow(dead_code)]\nmod gate {\n" + gate + r"""
+}
+fn main() {
+    use gate::*;
+    let mut gate = Gate::EMPTY;
+    gate.disconnect(20);
+    gate.disconnect(10);
+    assert!(gate.unavailable(20, false));
+    gate.restore(BLOCK_AER_DISCONNECT);
+    gate.disconnect(10);
+    assert!(gate.unavailable(10, false));
+    assert!(!gate.unavailable(11, false));
+}
+""", "dmabuf_disconnect_cutoff")
+
     def test_dmabuf_p2p_export_map_mmap_revoke_and_p2p(self):
         driver = KERNEL / "nvidia"
         p2p = (driver / "p2p_native.rs").read_text()

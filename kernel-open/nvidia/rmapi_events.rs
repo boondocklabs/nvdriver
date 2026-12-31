@@ -249,11 +249,15 @@ unsafe extern "C" fn sample_channels(_: *mut b::work_struct) {
     {
         let lock = NodeLock::uninterruptible();
         if lock.state().is_null() || RUSD_STOPPING.load(Ordering::Acquire) { return; }
-        let again = crate::ga10x::sample_channels();
-        // SAFETY: the node lock serializes RM and pins the state.
-        unsafe { crate::rmapi_node::return_active_mappings() };
-        drop(lock);
-        if again { schedule_channel_sample(); }
+        if crate::ga10x::sample_channels() {
+            let deferred = super::rmapi_pages::defer_gtt();
+            // SAFETY: the node lock serializes RM and pins the state.
+            unsafe { crate::rmapi_node::return_active_mappings() };
+            drop(lock);
+            // Unmap and release large GTT allocations outside the RM lock.
+            drop(deferred);
+            schedule_channel_sample();
+        }
     }
 }
 
@@ -273,6 +277,8 @@ fn rusd_work_ptr() -> *mut b::delayed_work {
 pub(crate) unsafe extern "C" fn nv_rs_rmapi_events_init() {
     #[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
     super::rmapi_pgraph_rc::init();
+    #[cfg(all(nv_rs_unified, not(nv_rs_edu_guest), not(CONFIG_PREEMPT_RT)))]
+    unsafe { super::rmapi_nonstall::init() };
     #[cfg(all(nv_rs_unified, not(CONFIG_PREEMPT_RT)))]
     completion_irq::init();
     RUSD_STOPPING.store(false, Ordering::Release);
@@ -389,6 +395,46 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_engine_events(gpu: u32, mask: u32) -
     result
 }
 
+/// Join cancellations outside RMAPI before pinning another GPU. A callback
+/// reentering the driver must not wait for a slot pinned across its own join.
+#[cfg(nv_rs_unified)]
+pub(super) fn finish_ioctl(mut lock: NodeLock) {
+    let joins = crate::ga10x::take_pending_kcb_joins();
+    if joins.mask != 0 {
+        drop(lock);
+        crate::ga10x::finish_pending_kcb_joins(&joins);
+        lock = NodeLock::uninterruptible();
+    }
+    dispatch_callbacks(lock, false);
+}
+
+#[cfg(nv_rs_unified)]
+fn dispatch_callbacks(mut lock: NodeLock, nonblocking: bool) {
+    let mut start = 0;
+    loop {
+        let mask = if lock.state().is_null() { 0 } else {
+            crate::ga10x::acquire_pending_kcb_slot(start)
+        };
+        drop(lock);
+        if mask == 0 { break; }
+        start = mask.trailing_zeros() + 1;
+        // SAFETY: this single dispatch consumes the pin just taken under NodeLock.
+        // No RM or modeset lock is held during callbacks.
+        unsafe { crate::ga10x::dispatch_pending_kcb_slots(mask) };
+        lock = if nonblocking {
+            let Some(lock) = NodeLock::try_lock() else {
+                nv_rs_rmapi_engine_events_later();
+                return;
+            };
+            lock
+        } else {
+            NodeLock::uninterruptible()
+        };
+    }
+    let queue = &crate::ga10x_events::SEMSURF_KCB;
+    if queue.has_pending() { queue.dispatch(); }
+}
+
 unsafe extern "C" fn retry(_: *mut b::work_struct) {
     let Some(lock) = NodeLock::try_lock() else {
         nv_rs_rmapi_engine_events_later();
@@ -413,11 +459,20 @@ unsafe extern "C" fn retry(_: *mut b::work_struct) {
     // concurrent execution even when a callback requeues it on another CPU.
     // NodeLock protects state and the callee borrows the buffer synchronously.
     let count = unsafe { nv_rs_gpu_events_retry(state, pending, MAX_GPUS as u32) };
-    drop(lock);
     if count != 0 {
+        drop(lock);
         // SAFETY: this work item still owns the initialized prefix after
         // dropping NodeLock. Dispatch consumes it before the worker returns.
         unsafe { nv_rs_gpu_events_dispatch_modeset(pending, count.min(MAX_GPUS as u32)) };
+        #[cfg(nv_rs_unified)]
+        if let Some(lock) = NodeLock::try_lock() {
+            dispatch_callbacks(lock, true);
+        } else {
+            nv_rs_rmapi_engine_events_later();
+        }
+    } else {
+        #[cfg(nv_rs_unified)]
+        dispatch_callbacks(lock, true);
     }
     if count >= MAX_GPUS as u32 {
         nv_rs_rmapi_engine_events_later();

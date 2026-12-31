@@ -72,6 +72,9 @@ impl Gate {
             self.runtime = 0;
             self.established = false;
         }
+        if reason & BLOCK_AER_DISCONNECT != 0 {
+            self.disconnect = 0;
+        }
         self.reasons &= !reason;
         self.suspended &= !reason;
     }

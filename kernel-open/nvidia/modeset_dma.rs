@@ -17,6 +17,8 @@ struct ModesetDmaBuf {
 
 #[repr(C)]
 struct ModesetDmaHandle {
+    #[cfg(nv_rs_unified)]
+    session: u64,
     pdev: *mut bindings::pci_dev,
     cpu_va: *mut c_void,
     dma_addr: bindings::dma_addr_t,
@@ -76,6 +78,11 @@ pub unsafe extern "C" fn nv_rs_modeset_dma_alloc(
     if aligned == 0 {
         return -(bindings::EINVAL as c_int);
     }
+    #[cfg(nv_rs_unified)]
+    let Some((session, pdev)) = crate::modeset_exports::get_active_device(gpu_id) else {
+        return -(bindings::ENODEV as c_int);
+    };
+    #[cfg(not(nv_rs_unified))]
     let pdev = unsafe {
         bindings::pci_get_domain_bus_and_slot(
             ((gpu_id >> 16) & 0xffff) as c_int,
@@ -94,6 +101,8 @@ pub unsafe extern "C" fn nv_rs_modeset_dma_alloc(
             identity: (0, 0),
             backing: Backing::Coherent(ModesetDmaHandle {
                 pdev,
+                #[cfg(nv_rs_unified)]
+                session,
                 cpu_va: core::ptr::null_mut(),
                 dma_addr: 0,
                 size: aligned as usize,
@@ -134,6 +143,12 @@ pub unsafe extern "C" fn nv_rs_modeset_dma_alloc(
         #[cfg(nv_rs_unified)]
         Backing::Video { .. } => unreachable!(),
     }
+    #[cfg(nv_rs_unified)]
+    if crate::modeset_exports::nv_rs_modeset_dma_gpu_current_session(gpu_id) != session {
+        // No GPU has seen this allocation. Release it on its original PCI device.
+        if let Backing::Coherent(dma) = &handle.backing { free_coherent(dma); }
+        return -(bindings::ENODEV as c_int);
+    }
     // SAFETY: The caller owns `out`; the raw handle remains valid until free.
     unsafe {
         (*out).cpu_va = cpu_va;
@@ -167,6 +182,15 @@ pub unsafe extern "C" fn nv_rs_modeset_dma_free(buf: *mut c_void) {
         (*buf).cpu_va = core::ptr::null_mut();
         (*buf).dma_addr = 0;
         (*buf).size = 0;
+    }
+    #[cfg(nv_rs_unified)]
+    if let Backing::Coherent(dma) = &handle.backing {
+        if !crate::modeset_exports::may_release_dma(handle.gpu, dma.session) {
+            // SAFETY: the descriptor has been consumed. Only a confirmed stop
+            // can now retire this allocation, never a new client's FREE.
+            unsafe { retained::nv_rs_modeset_park_dma(0, (0, 0), KBox::into_raw(handle).cast()) };
+            return;
+        }
     }
     match &handle.backing {
         Backing::Coherent(dma) => free_coherent(dma),

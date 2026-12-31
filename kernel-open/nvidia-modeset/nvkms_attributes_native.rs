@@ -228,10 +228,6 @@ fn connector(file: &File, request: &Request, abi: super::wire::Abi) -> Status {
                     return Err(EINVAL);
                 }
                 super::permissions::check_dpy(file, device, display, dpy)?;
-                if signal == 2 {
-                    // DP requires DPCD D0/D3, not the TMDS power control.
-                    return Err(super::EOPNOTSUPP);
-                }
                 #[cfg(nv_rs_modeset_unified)]
                 {
                     let output = unsafe { device.display.as_ref() }

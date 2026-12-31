@@ -27,7 +27,9 @@ class ModesetAudioEldTests(unittest.TestCase):
         packets = commit[commit.index(steps[2]):commit.index("// SOR_SET_CTRL assigned")]
         audio = commit[commit.index("if state.active && display.h_client"):commit.index("let mut wait = None;")]
         policy = source[source.index("fn needs_core_idle("):source.index("fn core_channel(")]
-        program = (f'#[path = "{directory}/modeset_hdmi.rs"] mod hdmi;\n'
+        program = (f'#[path = "{directory}/hdmi_sink.rs"] mod hdmi_sink;\n'
+                   'const EIO: i32 = -5;\n'
+                   f'#[path = "{directory}/modeset_hdmi.rs"] mod hdmi;\n'
                    f'#[path = "{directory}/modeset_audio.rs"] mod audio;\n'
                    + policy + fixture.read_text())
         program = program.replace("// COMMIT_CORE", last_update + packets).replace("// UPDATE_AUDIO", audio)

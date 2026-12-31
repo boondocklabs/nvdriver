@@ -131,8 +131,32 @@ extern "C" fn nv_rs_xid_like_log(
 }
 
 #[derive(Default)]
+struct Prom {
+    bytes: Vec<u8>,
+    reads: u32,
+    max_read: usize,
+    glitch: Option<(usize, u32)>,
+}
+
+impl Prom {
+    fn read(&mut self, offset: u64) -> Option<u32> {
+        let at = usize::try_from(offset.checked_sub(0x30_0000)?).ok()?;
+        // Count probes past the image as long as they target the PROM aperture.
+        if at < 0x10_0000 {
+            self.reads = self.reads.wrapping_add(1);
+            self.max_read = self.max_read.max(at);
+        }
+        let mut value = u32::from_le_bytes(*self.bytes.get(at..)?.first_chunk()?);
+        if let Some((_, bits)) = self.glitch.take_if(|(target, _)| *target == at) {
+            value ^= bits;
+        }
+        Some(value)
+    }
+}
+
+#[derive(Default)]
 struct Registers {
-    prom: Vec<u8>,
+    prom: Prom,
     devinit: Option<Devinit>,
     gp104: Option<gp104::Gp104>,
     calls: u32,
@@ -176,12 +200,11 @@ impl Registers {
             if d.failures.contains(&Some(offset)) {
                 return Err(IO);
             }
-            if let Some(at) = offset.checked_sub(0x300000) {
-                if let Some(bytes) = self.prom.get(at as usize..).and_then(|b| b.first_chunk()) {
-                    return Ok(u32::from_le_bytes(*bytes));
-                }
+            // Explicit MMIO overrides shadow ROM, including glitch injection.
+            if let Some(&value) = d.values.get(&offset) {
+                return Ok(value);
             }
-            return Ok(d.values.get(&offset).copied().unwrap_or(0));
+            return Ok(self.prom.read(offset).unwrap_or(0));
         }
         if let Some(gpu) = &mut self.gp104 {
             return gpu.read(offset);
@@ -347,12 +370,6 @@ unsafe extern "C" fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32
         return NO_DEVICE;
     }
     regs.write(offset, value).err().unwrap_or(0)
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn nv_rs_pci_dsn(_: *mut c_void) -> u64 {
-    // This model has no PCI Device Serial Number capability.
-    0
 }
 
 #[unsafe(no_mangle)]
@@ -604,9 +621,29 @@ extern "C" fn fixture_mmio_fail_after_write(off: u64) {
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn fixture_prom_set(data: *const u8, len: usize) {
-    REGISTERS.lock().unwrap().prom = if data.is_null() {
+    let bytes = if data.is_null() {
         Vec::new()
     } else {
+        // SAFETY: The fixture caller provides len readable bytes for this copy.
         unsafe { slice::from_raw_parts(data, len) }.to_vec()
     };
+    REGISTERS.lock().unwrap().prom = Prom {
+        bytes,
+        ..Prom::default()
+    };
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fixture_prom_glitch_once(offset: usize, bits: u32) {
+    REGISTERS.lock().unwrap().prom.glitch = (bits != 0).then_some((offset, bits));
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fixture_prom_reads() -> u32 {
+    REGISTERS.lock().unwrap().prom.reads
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fixture_prom_max_read() -> usize {
+    REGISTERS.lock().unwrap().prom.max_read
 }

@@ -103,7 +103,7 @@ RUST_ABI_INTRA = {
     "nv_rs_rmapi_engine_events", "nv_rs_rmapi_engine_events_later",
     "nv_rs_rmapi_engine_events_now", "nv_rs_rmapi_file_post",
     "nv_rs_gpu_events", "nv_rs_gpu_events_retry", "nv_rs_gpu_events_dispatch_modeset",
-    "nv_rs_gpu_dispatch_pending_kcbs",
+    "nv_rs_gpu_retry_gv100_p0_restore",
     "nv_rs_kcb_lock_acquire", "nv_rs_kcb_lock_release", "nv_rs_rmapi_os_pages_wc",
     "nv_rs_irq_prepare", "nv_rs_irq_prepare_cold_pci", "nv_rs_irq_bind",
     "ga10x_mask", "ga10x_unmask", "ga10x_top", "ga10x_thread",
@@ -278,6 +278,11 @@ def rewrite(source: Path, group: str, root: Path, native: dict[str, str], driver
     text = "".join(lines)
     if re.search(r"(?m)^[ \t]*fn nv_rs_\w+\s*\(", text):
         raise ValueError(f"unresolved Rust-to-Rust FFI declaration in {source}: " + ", ".join(re.findall(r"(?m)^[ \t]*fn (nv_rs_\w+)\s*\(", text)))
+    # Kbuild still uses 2021 for the other modules. The unified crate uses
+    # 2024, including its host-compatible ABI declarations.
+    text = re.sub(r'(?m)^(\s*)#\[(no_mangle|export_name\s*=\s*"[^"]+"|link_section\s*=\s*"[^"]+")\]',
+                  r'\1#[unsafe(\2)]', text)
+    text = re.sub(r'(?m)^(\s*)extern ("(?:C|Rust)"\s*\{)', r'\1unsafe extern \2', text)
     return text
 
 

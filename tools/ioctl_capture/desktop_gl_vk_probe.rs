@@ -27,6 +27,9 @@ type EglBool = u32;
 type EglInt = i32;
 type EglAttr = isize;
 
+const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+const DRM_FORMAT_MOD_INVALID: u64 = (1u64 << 56) - 1;
+const WIDTH: u32 = 256;
 const GBM_FORMAT_XRGB8888: u32 = 0x34325258;
 const GBM_BO_USE_SCANOUT: u32 = 1;
 const GBM_BO_USE_RENDERING: u32 = 1 << 2;
@@ -139,6 +142,7 @@ symbols! {
         finish: fn() = c"glFinish";
         read: fn(c_int, c_int, c_int, c_int, u32, u32, *mut c_void) = c"glReadPixels";
         string: fn(u32) -> *const c_char = c"glGetString";
+        error: fn() -> u32 = c"glGetError";
     } optional {}
 }
 
@@ -176,6 +180,7 @@ struct Device<'a> {
     device: Handle,
     buffer: Handle,
     fd: Option<OwnedFd>,
+    short_row: bool,
 }
 
 impl<'a> Device<'a> {
@@ -194,12 +199,13 @@ impl<'a> Device<'a> {
         let buffer = unsafe {
             (api.buffer)(
                 device,
-                256,
+                WIDTH,
                 256,
                 GBM_FORMAT_XRGB8888,
                 GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING,
             )
         };
+        let mut short_row = false;
         let fd = if buffer.is_null() {
             println!("gbm_bo_ok=0");
             None
@@ -207,7 +213,16 @@ impl<'a> Device<'a> {
             let stride = unsafe { (api.stride)(buffer) };
             let modifier = api
                 .modifier
-                .map_or(0, |modifier| unsafe { modifier(buffer) });
+                .map_or(DRM_FORMAT_MOD_INVALID, |modifier| unsafe {
+                    modifier(buffer)
+                });
+            short_row = modifier == DRM_FORMAT_MOD_LINEAR && stride < WIDTH * 4;
+            if short_row {
+                eprintln!(
+                    "GBM linear XRGB8888 stride {stride} is smaller than {} bytes",
+                    WIDTH * 4
+                );
+            }
             let fd = unsafe { (api.buffer_fd)(buffer) };
             println!("gbm_bo_ok=1 stride={stride} modifier=0x{modifier:x} dmabuf_fd={fd}");
             (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
@@ -217,6 +232,7 @@ impl<'a> Device<'a> {
             device,
             buffer,
             fd,
+            short_row,
         })
     }
 }
@@ -233,20 +249,20 @@ impl Drop for Device<'_> {
     }
 }
 
-fn native_fence(api: &Api, display: Handle) {
+fn native_fence(api: &Api, display: Handle) -> bool {
     let (Some(create), Some(destroy), Some(get_proc)) =
         (api.egl.create_sync, api.egl.destroy_sync, api.egl.get_proc)
     else {
-        return;
+        return true;
     };
     let dup = unsafe { get_proc(c"eglDupNativeFenceFDANDROID".as_ptr()) };
     if dup.is_null() {
-        return;
+        return true;
     }
     let dup: unsafe extern "C" fn(Handle, Handle) -> c_int = unsafe { std::mem::transmute(dup) };
     let sync = unsafe { create(display, EGL_SYNC_NATIVE_FENCE_ANDROID, ptr::null()) };
     if sync.is_null() {
-        return;
+        return true;
     }
     unsafe {
         (api.gl.finish)();
@@ -255,7 +271,11 @@ fn native_fence(api: &Api, display: Handle) {
         if fd >= 0 {
             drop(OwnedFd::from_raw_fd(fd));
         }
-        destroy(display, sync);
+        if destroy(display, sync) == 0 {
+            eprintln!("eglDestroySync failed");
+            return false;
+        }
+        true
     }
 }
 
@@ -266,27 +286,44 @@ struct Session<'a> {
     surface: Handle,
     context: Handle,
     current: bool,
+    released: &'a mut bool,
 }
 
 impl Drop for Session<'_> {
     fn drop(&mut self) {
+        let check = |status: EglBool, op: &str| {
+            if status == 0 {
+                eprintln!("{op} failed");
+            }
+            status != 0
+        };
         // SAFETY: each non-null handle belongs to this initialized display.
+        // Evaluate every cleanup call, even after a previous one failed.
         unsafe {
             if self.current {
-                (self.egl.make_current)(
-                    self.display,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
+                *self.released &= check(
+                    (self.egl.make_current)(
+                        self.display,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                    ),
+                    "eglMakeCurrent (unbind)",
                 );
             }
             if !self.context.is_null() {
-                (self.egl.destroy_context)(self.display, self.context);
+                *self.released &= check(
+                    (self.egl.destroy_context)(self.display, self.context),
+                    "eglDestroyContext",
+                );
             }
             if !self.surface.is_null() {
-                (self.egl.destroy_surface)(self.display, self.surface);
+                *self.released &= check(
+                    (self.egl.destroy_surface)(self.display, self.surface),
+                    "eglDestroySurface",
+                );
             }
-            (self.egl.terminate)(self.display);
+            *self.released &= check((self.egl.terminate)(self.display), "eglTerminate");
         }
     }
 }
@@ -301,7 +338,9 @@ fn draw(
     if display.is_null() || unsafe { (api.egl.initialize)(display, &mut major, &mut minor) } == 0 {
         return Err(4);
     }
+    let mut released = true;
     let mut session = Session {
+        released: &mut released,
         egl: &api.egl,
         display,
         surface: ptr::null_mut(),
@@ -313,14 +352,17 @@ fn draw(
     let (mut config, mut count) = (ptr::null_mut(), 0);
     // SAFETY: the initialized display outlives all objects and the attribute lists end in EGL_NONE.
     unsafe {
-        if (api.egl.bind_api)(EGL_OPENGL_ES_API) == 0
-            || (api.egl.choose)(
-                display,
-                CONFIG_ATTRIBUTES.as_ptr(),
-                &mut config,
-                1,
-                &mut count,
-            ) == 0
+        if (api.egl.bind_api)(EGL_OPENGL_ES_API) == 0 {
+            eprintln!("eglBindAPI failed");
+            return Err(4);
+        }
+        if (api.egl.choose)(
+            display,
+            CONFIG_ATTRIBUTES.as_ptr(),
+            &mut config,
+            1,
+            &mut count,
+        ) == 0
             || count < 1
         {
             return Err(5);
@@ -350,7 +392,7 @@ fn draw(
         (api.gl.clear_color)(0.25, 0.50, 0.75, 1.0);
         (api.gl.clear)(GL_COLOR_BUFFER_BIT);
     }
-    native_fence(api, display);
+    let fence_ok = native_fence(api, display);
     let mut pixels = [[0u8; 4]; 64 * 64];
     // SAFETY: one four-byte RGBA texel per pixel, including the final row.
     unsafe {
@@ -365,6 +407,10 @@ fn draw(
             pixels.as_mut_ptr().cast(),
         );
     }
+    let gl_error = unsafe { (api.gl.error)() };
+    if gl_error != 0 {
+        eprintln!("glGetError after readback: {gl_error:#x}");
+    }
     let matched = pixels
         .iter()
         .filter(|[r, g, b, a]| {
@@ -376,7 +422,8 @@ fn draw(
     if expected.is_some_and(|name| !renderer.contains(name)) {
         return Err(8);
     }
-    if matched != pixels.len() {
+    drop(session);
+    if !released || !fence_ok || gl_error != 0 || matched != pixels.len() {
         return Err(7);
     }
     Ok(())
@@ -407,6 +454,9 @@ fn probe_gbm(
     // SAFETY: the GBM device lives until after the EGL display is terminated.
     let display = unsafe { (api.egl.display)(EGL_PLATFORM_GBM_KHR, device.device, ptr::null()) };
     draw(api, display, expected, renderer)?;
+    if device.short_row {
+        return Err(10);
+    }
     if device.fd.is_none() {
         eprintln!("GBM buffer or dma-buf export failed");
         return Err(10);
@@ -441,7 +491,7 @@ fn probe_devices(api: &Api, expected: Option<&str>, renderer: &mut String) -> Re
         let display = unsafe { (api.egl.display)(EGL_PLATFORM_DEVICE_EXT, device, ptr::null()) };
         let mut current = String::new();
         match draw(api, display, expected, &mut current) {
-            // A pixel failure on a matching renderer is final. A renderer
+            // A render or cleanup failure on the expected device is final. A renderer
             // mismatch returns 8 before the pixel check, so search can continue.
             result @ (Ok(()) | Err(7)) => {
                 *renderer = current;

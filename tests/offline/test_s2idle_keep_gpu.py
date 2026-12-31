@@ -441,6 +441,8 @@ class S2idleKeepGpu(unittest.TestCase):
     def test_sleep_buffer(self):
         fixture = Path(__file__).with_name("sleep_buffer_fixture.rs").read_text()
         scrub = (KERNEL.parent / "src/nvidia/kernel/ga10x_scrub.rs").read_text()
+        poll = (KERNEL.parent / "src/nvidia/src/gpu/bar0_poll.rs").read_text()
+        fixture += "\nmod bar0_poll { pub const " + function(poll, "is_pri_fault_word") + "}"
         fixture += "\n" + function(scrub, "copy_sleep_chunks")
         run_rust_case(fixture.replace('#[path = "../../', f'#[path = "{KERNEL.parent}/'),
                       "sleep_buffer")

@@ -440,6 +440,70 @@ case!(registered_unbound_handlers_cannot_arm_or_dispatch, f, {
     assert!(inspect(|s| s.syncs) >= 2);
 });
 
+case!(
+    late_binding_stale_mask_must_be_verified_before_cleanup,
+    f,
+    {
+        assert_eq!(f.register(), 0);
+        f.callbacks.mask_error = -(bindings::ESTALE as i32);
+        assert_eq!(f.bind(), f.callbacks.mask_error);
+        assert_eq!(f.callbacks.masks, 2);
+        f.assert_state(false, true);
+        assert_eq!(f.arm(), NOT_SUPPORTED);
+        assert_eq!(f.top(), NO_IRQ);
+        assert_eq!(f.close(), IO);
+        assert_eq!(inspect(|s| s.requested()), 2);
+        f.callbacks.mask_error = 0;
+        assert_eq!(f.close(), 0);
+    }
+);
+
+case!(cold_capability_query_and_boot_timeout, f, {
+    f.pci.pdev.msix_cap = 1;
+    f.pci.pdev.msi_cap = 1;
+    f.pci.pdev.irq = 17;
+    let pci = f.pci.pointer();
+    let (mut count, mut msi, mut legacy) = (0, false, false);
+    // SAFETY: PCI lease and outputs are live through each synchronous query.
+    unsafe {
+        assert_eq!(
+            nv_rs_irq_cold_capabilities(ptr::null_mut(), true, &mut count, &mut msi, &mut legacy),
+            INVALID
+        );
+        assert_eq!(
+            nv_rs_irq_cold_capabilities(pci, true, ptr::null_mut(), &mut msi, &mut legacy),
+            INVALID
+        );
+        f.pci.removed.set(true);
+        assert_eq!(
+            nv_rs_irq_cold_capabilities(pci, true, &mut count, &mut msi, &mut legacy),
+            NO_DEVICE
+        );
+        f.pci.removed.set(false);
+        configure(|s| s.vector_result = IO);
+        assert_eq!(
+            nv_rs_irq_cold_capabilities(pci, false, &mut count, &mut msi, &mut legacy),
+            0
+        );
+        assert_eq!((count, msi, legacy), (0, true, true));
+        assert_eq!(
+            nv_rs_irq_cold_capabilities(pci, true, &mut count, &mut msi, &mut legacy),
+            IO
+        );
+        configure(|s| s.vector_result = 4);
+        assert_eq!(
+            nv_rs_irq_cold_capabilities(pci, true, &mut count, &mut msi, &mut legacy),
+            0
+        );
+        assert_eq!((count, msi, legacy), (4, true, true));
+        nv_rs_irq_msix_boot_timeout(pci, 0xab);
+        assert_eq!(inspect(|s| s.warning), None);
+        configure(|s| s.allow_warning = true);
+        nv_rs_irq_msix_boot_timeout(pci, 0xab);
+        assert_eq!(inspect(|s| s.warning), Some(0xab));
+    }
+});
+
 case!(late_binding_retries_a_failed_mask_and_binds_only_once, f, {
     assert_eq!(f.register(), 0);
     f.callbacks.mask_error = IO;
@@ -835,13 +899,22 @@ case!(lost_primary_drain_defers_thread_join_until_close, f, {
     }
     assert_eq!(f.callbacks.masks, 0);
     assert_eq!(f.top(), NO_IRQ);
-    assert_eq!(inspect(|s| (s.nosync_disables, s.hard_syncs, s.syncs, s.requested())), (2, 2, 0, 2));
+    assert_eq!(
+        inspect(|s| (s.nosync_disables, s.hard_syncs, s.syncs, s.requested())),
+        (2, 2, 0, 2)
+    );
     // SAFETY: repeating the drain while still holding the same lease is valid.
     assert_eq!(unsafe { quiesce_hardirq_lost(f.owner) }, 0);
-    assert_eq!(inspect(|s| (s.nosync_disables, s.hard_syncs, s.disables, s.syncs)), (2, 4, 0, 0));
+    assert_eq!(
+        inspect(|s| (s.nosync_disables, s.hard_syncs, s.disables, s.syncs)),
+        (2, 4, 0, 0)
+    );
     f.lost();
     assert_eq!(f.callbacks.masks, 0);
-    assert_eq!(inspect(|s| (s.nosync_disables, s.disables, s.requested())), (2, 0, 0));
+    assert_eq!(
+        inspect(|s| (s.nosync_disables, s.disables, s.requested())),
+        (2, 0, 0)
+    );
     assert!(inspect(|s| s.syncs) >= 2);
 });
 
@@ -863,6 +936,9 @@ case!(lost_primary_drain_keeps_shared_intx_enabled, f, {
     f.armed(INTX);
     // SAFETY: the fixture owns this shared-line registration.
     assert_eq!(unsafe { quiesce_hardirq_lost(f.owner) }, 0);
-    assert_eq!(inspect(|s| (s.nosync_disables, s.hard_syncs, s.disables, s.syncs)), (0, 1, 0, 0));
+    assert_eq!(
+        inspect(|s| (s.nosync_disables, s.hard_syncs, s.disables, s.syncs)),
+        (0, 1, 0, 0)
+    );
     f.lost();
 });

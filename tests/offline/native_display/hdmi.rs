@@ -66,6 +66,7 @@ mod pushbuffer {
 }
 
 macro_rules! pr_warn {
+    ($fmt:literal, $client:expr) => {{ assert_ne!($client, 0); }};
     ($fmt:literal, $head:expr, $avi:expr, $gcp:expr) => {{
         assert_eq!(
             ($head, $avi, $gcp),

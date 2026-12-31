@@ -11,6 +11,10 @@ pub(super) struct Gp104 {
     fail_uuid: bool,
     fail_devinit: bool,
     sec2_halted: bool,
+    pmu_halted: bool,
+    pmc_enable: u32,
+    gr_dmactl: [u32; 2],
+    mmu_ctrl: MmuCtrl,
     irq: u32,
     pramin: u32,
     pramin_writes: u32,
@@ -24,10 +28,43 @@ pub(super) struct Gp104 {
     carve_writes: u32,
 }
 
+#[derive(Default)]
+struct MmuCtrl {
+    script: [u32; 16],
+    len: usize,
+    reads: u32,
+    before_trigger: u32,
+    hold_last: bool,
+}
+
+impl MmuCtrl {
+    fn read(&mut self) -> u32 {
+        let pos = self.reads as usize;
+        self.reads = self.reads.wrapping_add(1);
+        if self.len == 0 {
+            return 0x0020_8001;
+        }
+        let index = if pos < self.len {
+            pos
+        } else if self.hold_last {
+            self.len - 1
+        } else {
+            0
+        };
+        self.script[index]
+    }
+}
+
 impl Gp104 {
-    pub(super) fn read(&self, offset: u64) -> Result<u32, i32> {
+    pub(super) fn read(&mut self, offset: u64) -> Result<u32, i32> {
         match offset {
             0 => Ok(self.boot0),
+            0x200 => Ok(self.pmc_enable),
+            0x40910c => Ok(self.gr_dmactl[0]),
+            0x41a10c => Ok(self.gr_dmactl[1]),
+            0x100c80 => Ok(self.mmu_ctrl.read()),
+            0x10a100 if self.pmu_halted => Ok(0x10),
+            0x10a10c if self.pmu_halted => Ok(0),
             0xa00 => Ok(0x140a_1000),
             0x2125c..=0x21274 if self.fail_uuid => Err(IO),
             0x2125c..=0x21274 => Ok(self.fuse_seed.wrapping_add(((offset - 0x2125c) / 4) as u32)),
@@ -49,11 +86,13 @@ impl Gp104 {
 
     pub(super) fn write(&mut self, offset: u64, value: u32) -> Result<(), i32> {
         match offset {
+            0x200 => self.pmc_enable = value,
             0x87004 => self.irq = value,
             0x100cb8 => self.pdb[0] = value,
             0x100cec => self.pdb[1] = value,
             0x100cbc => {
                 self.unmaps += 1;
+                self.mmu_ctrl.before_trigger = self.mmu_ctrl.reads;
                 self.unmap_pdb = self.pdb;
             }
             0x100cd4 => self.wpr_index = (value & 3) as usize,
@@ -181,4 +220,51 @@ pub fn fixture_gp104_set_display_fuse(word: u32) {
 #[unsafe(no_mangle)]
 pub fn fixture_gp104_pramin_writes_count() -> u32 {
     with(|g| g.pramin_writes)
+}
+
+#[unsafe(no_mangle)]
+pub fn fixture_gp104_set_pmc_enable(word: u32) {
+    with(|g| g.pmc_enable = word);
+}
+
+#[unsafe(no_mangle)]
+pub fn fixture_gp104_pmc_enable_value() -> u32 {
+    with(|g| g.pmc_enable)
+}
+
+#[unsafe(no_mangle)]
+pub fn fixture_gp104_set_gr_dmactl(fecs: u32, gpccs: u32) {
+    with(|g| g.gr_dmactl = [fecs, gpccs]);
+}
+
+#[unsafe(no_mangle)]
+pub fn fixture_gp104_set_pmu_halted(halted: bool) {
+    with(|g| g.pmu_halted = halted);
+}
+
+// The kernel-unit crate declares these MMU script hooks in its extern "C" block.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fixture_gp104_set_mmu_ctrl_script(values: *const u32, len: u32, hold_last: bool) {
+    let mut ctrl = MmuCtrl { len: len as usize, hold_last, ..Default::default() };
+    assert!(ctrl.len <= ctrl.script.len());
+    if len != 0 {
+        // SAFETY: the test supplies len readable words, copied before return.
+        ctrl.script[..ctrl.len].copy_from_slice(unsafe { core::slice::from_raw_parts(values, ctrl.len) });
+    }
+    with(|g| g.mmu_ctrl = ctrl);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fixture_gp104_clear_mmu_ctrl_script() {
+    with(|g| g.mmu_ctrl = MmuCtrl::default());
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fixture_gp104_mmu_ctrl_reads_before_trigger_count() -> u32 {
+    with(|g| g.mmu_ctrl.before_trigger)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fixture_gp104_mmu_ctrl_reads_count() -> u32 {
+    with(|g| g.mmu_ctrl.reads)
 }

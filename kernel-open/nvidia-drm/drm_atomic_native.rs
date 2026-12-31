@@ -36,7 +36,7 @@ pub(super) struct Device {
     pub(super) master: crate::master::Master,
     pub(super) heads: u32,
     pub(super) connectors: u32,
-    modifiers: [u64; 8],
+    pub(super) modifiers: [u64; 8],
     pub(super) crtcs: [Crtc; 4],
     primary_planes: [d::drm_plane; 4],
     cursor_planes: [d::drm_plane; 4],
@@ -287,13 +287,10 @@ unsafe fn fill_plane(commit: &mut d::nv_rs_kms_head_commit, crtc: *mut d::drm_cr
                     commit.src_h = state.src_h >> 16;
                     commit.fb_width = fb.width;
                     commit.fb_height = fb.height;
-                    commit.fb_pitch = fb.pitches[0];
+                    let layout = gem::framebuffer::layout(fb);
+                    commit.fb_pitch = layout.pitch;
                     commit.fb_format = fb.format.as_ref().map_or(0, |format| format.format);
-                    commit.fb_modifier = if fb.flags as u32 & d::DRM_MODE_FB_MODIFIERS != 0 {
-                        fb.modifier
-                    } else {
-                        INVALID
-                    };
+                    commit.fb_modifier = layout.modifier;
                     commit.fb_offset = fb.offsets[0];
                     (commit.primary_mem, commit.primary_dma_addr) = gem::scanout_backing(fb.obj[0]);
                 }
@@ -577,6 +574,11 @@ fn fill_modifiers(device: &mut Device) {
     let kind = u64::from(device.caps.generic_page_kind);
     let sector = u64::from(device.caps.sector_layout);
     let nvidia = u64::from(d::DRM_FORMAT_MOD_VENDOR_NVIDIA) << 56;
+    if kind == 0 {
+        device.modifiers[0] = LINEAR;
+        device.modifiers[1] = INVALID;
+        return;
+    }
     for (height, modifier) in device.modifiers[..6].iter_mut().enumerate() {
         // DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D, without compression.
         *modifier = nvidia
@@ -1103,7 +1105,7 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_get_dpy_for_conn(
             Ok(access) => access,
             Err(ret) => return ret,
         };
-        if !crate::nv_rs_drm_modeset_enabled() {
+        if kms_for_ioctls(dev).is_err() {
             return EOPNOTSUPP;
         }
         let request = &mut *data.cast::<DisplayForConnector>();
@@ -1131,7 +1133,7 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_get_conn_for_dpy(
             Ok(access) => access,
             Err(ret) => return ret,
         };
-        if !crate::nv_rs_drm_modeset_enabled() {
+        if kms_for_ioctls(dev).is_err() {
             return EOPNOTSUPP;
         }
         let request = &mut *data.cast::<ConnectorForDisplay>();

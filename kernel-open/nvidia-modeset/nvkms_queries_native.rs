@@ -55,8 +55,6 @@ unsafe extern "C" {
         capacity: u32,
         length: *mut u32,
     ) -> i32;
-    fn nv_rs_nvkms_edid_base_valid(edid: *const u8, len: u32) -> bool;
-    fn nv_rs_nvkms_edid_name(edid: *const u8, len: u32, output: *mut u8, capacity: u32) -> u32;
 }
 
 pub(super) fn display_device(state: &State, handle: u32, display: u32) -> Status<Device> {
@@ -119,9 +117,10 @@ fn validate(
     check(unsafe { validator(request.address, request.size, device, display, selector) })
 }
 
-fn connector_static(file: &File, request: &Request) -> Status {
+fn connector_static(file: &File, request: &Request, abi: super::wire::Abi) -> Status {
     request.exact(44)?;
-    let header = request.read()?;
+    let mut header = request.read::<[u32; 3]>()?;
+    header[1] = abi.display(header[1]);
     validate(
         request,
         nv_rs_nvkms_validate_query_connector_static_data,
@@ -139,9 +138,10 @@ fn connector_static(file: &File, request: &Request) -> Status {
     request.write(HEADER_SIZE, &info.static_reply(index - 1, type_index, legacy_index))
 }
 
-fn connector_dynamic(file: &File, request: &Request) -> Status {
+fn connector_dynamic(file: &File, request: &Request, abi: super::wire::Abi) -> Status {
     request.exact(20)?;
-    let header = request.read()?;
+    let mut header = request.read::<[u32; 3]>()?;
+    header[1] = abi.display(header[1]);
     validate(
         request,
         nv_rs_nvkms_validate_query_connector_dynamic_data,
@@ -182,17 +182,23 @@ pub(super) struct RetainedDevice(*mut c_void);
 pub(super) struct RetainedDevice(*mut crate::modeset_hw_commit_native::backend::KmsDevice);
 
 unsafe extern "Rust" {
-    fn nv_rs_nvkms_output_bpc(edid: &[u8], dp: bool, color: &[u8; 16]) -> Result<Option<u32>, i32>;
+    safe fn nv_rs_nvkms_edid_base_valid(edid: &[u8]) -> bool;
+    safe fn nv_rs_nvkms_edid_name(edid: &[u8], output: &mut [u8; 14]) -> usize;
+    safe fn nv_rs_nvkms_output_bpc(edid: &[u8], dp: bool, color: &[u8; 16]) -> Result<Option<u32>, i32>;
 }
 
 impl RetainedDevice {
+    pub(super) fn core_class(&self) -> u32 {
+        // SAFETY: the retained device owns its display until Drop.
+        unsafe { &*self.0 }.core_class()
+    }
+
     pub(super) fn output_valid(&self, info: &Connector, edid: &[u8], color: &[u8; 16], khz: u32) -> bool {
-        // SAFETY: The core decoder borrows these snapshots only for this call.
-        match unsafe { nv_rs_nvkms_output_bpc(edid, info.signal() == Signal::Dp, color) } {
+        match nv_rs_nvkms_output_bpc(edid, info.signal() == Signal::Dp, color) {
             Err(_) => false,
             Ok(None) => true,
             // SAFETY: retain pins the display device until Drop.
-            Ok(Some(depth)) => unsafe { &*self.0 }.output_fits(info, khz, depth == 10),
+            Ok(Some(depth)) => unsafe { &*self.0 }.output_fits(info, edid, khz, depth == 10),
         }
     }
 
@@ -347,17 +353,16 @@ fn dpy_dynamic(file: &File, request: &Request, abi: super::wire::Abi) -> Status 
     let mut name_len = 0;
     let mut monitor_name = [0u8; 14];
     if (128..=EDID_CAPACITY as u32).contains(&len)
-        && unsafe { nv_rs_nvkms_edid_base_valid(edid.as_ptr(), len) }
+        && nv_rs_nvkms_edid_base_valid(&edid[..len as usize])
     {
-        name_len =
-            unsafe { nv_rs_nvkms_edid_name(edid.as_ptr(), len, monitor_name.as_mut_ptr(), 14) };
+        name_len = nv_rs_nvkms_edid_name(&edid[..len as usize], &mut monitor_name);
         reply[0x86] = edid[22];
         reply[0x87] = edid[21];
         reply[length..length + 2].copy_from_slice(&(len as u16).to_ne_bytes());
         reply[length + 2] = 1;
         reply[buffer..buffer + len as usize].copy_from_slice(&edid[..len as usize]);
     }
-    let used = (name_len as usize).min(monitor_name.len());
+    let used = name_len.min(monitor_name.len());
     display_name(&mut reply[..0x80], info.connector_type, type_index, &monitor_name[..used]);
     reply[0x80..0x84].copy_from_slice(&1_620_000_u32.to_ne_bytes());
     reply[0x84] = u8::from(connected);
@@ -372,8 +377,8 @@ fn dpy_dynamic(file: &File, request: &Request, abi: super::wire::Abi) -> Status 
 
 pub(super) fn ioctl(file: &File, request: &Request, abi: super::wire::Abi) -> Status {
     match request.command {
-        3 => connector_static(file, request),
-        4 => connector_dynamic(file, request),
+        3 => connector_static(file, request, abi),
+        4 => connector_dynamic(file, request, abi),
         5 => dpy_static(file, request, abi),
         6 => dpy_dynamic(file, request, abi),
         _ => Err(EINVAL),

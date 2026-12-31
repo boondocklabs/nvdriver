@@ -31,9 +31,9 @@ void *eglGetProcAddress(const char *n) {
     return NULL; }
 void *eglGetPlatformDisplay(unsigned p, void *dev, const long *a) { (void)p; (void)a; return dev; }
 int eglInitialize(void *d, int *a, int *b) { (void)d; *a = 1; *b = 5; return 1; }
-int eglTerminate(void *d) { (void)d; return 1; }
+int eglTerminate(void *d) { (void)d; return !getenv("STUB_TERMINATE_FAIL"); }
 const char *eglQueryString(void *d, int n) { (void)d; (void)n; return "stub"; }
-int eglBindAPI(unsigned a) { (void)a; return 1; }
+int eglBindAPI(unsigned a) { (void)a; return !getenv("STUB_BIND_FAIL"); }
 int eglChooseConfig(void *d, const int *a, void **c, int n, int *num) { (void)d; (void)a; (void)n; *c = (void *)1; *num = 1; return 1; }
 void *eglCreatePbufferSurface(void *d, void *c, const int *a) { (void)d; (void)c; (void)a; return (void *)1; }
 void *eglCreateContext(void *d, void *c, void *s, const int *a) { (void)d; (void)c; (void)s; (void)a; return (void *)1; }
@@ -50,8 +50,8 @@ const char *gbm_device_get_backend_name(void *g) { (void)g; return "stub"; }
 void *gbm_bo_create(void *g, uint32_t w, uint32_t h, uint32_t f, uint32_t u) { (void)g; (void)w; (void)h; (void)f; (void)u; return getenv("STUB_BO_FAIL") ? NULL : (void *)1; }
 void gbm_bo_destroy(void *b) { (void)b; }
 int gbm_bo_get_fd(void *b) { (void)b; return getenv("STUB_FD_FAIL") ? -1 : 0; }
-uint32_t gbm_bo_get_stride(void *b) { (void)b; return 1024; }
-uint64_t gbm_bo_get_modifier(void *b) { (void)b; return 0; }
+uint32_t gbm_bo_get_stride(void *b) { (void)b; return getenv("STUB_SHORT_ROW") ? 1023 : 1024; }
+uint64_t gbm_bo_get_modifier(void *b) { (void)b; return getenv("STUB_TILED") ? 1 : 0; }
 '''
 GLES = r'''
 #include <stdlib.h>
@@ -69,6 +69,7 @@ const unsigned char *glGetString(unsigned n) {
 void glClearColor(float r, float g, float b, float a) { (void)r; (void)g; (void)b; (void)a; }
 void glClear(unsigned m) { (void)m; }
 void glFinish(void) {}
+unsigned glGetError(void) { return getenv("STUB_GL_ERROR") ? 0x502 : 0; }
 void glReadPixels(int x, int y, int w, int h, unsigned f, unsigned t, void *out) {
     (void)x; (void)y; (void)f; (void)t; unsigned char *p = out; int bad = is_bad((int)(long)stub_current());
     for (int i = 0; i < w * h; i++) { p[4*i] = bad ? 0 : 64; p[4*i+1] = bad ? 0 : 128; p[4*i+2] = bad ? 0 : 191; p[4*i+3] = 255; } }
@@ -111,6 +112,11 @@ def main():
         must(gbm() == (0, ["gles_result=PASS renderer=NVIDIA A"]), f"gbm healthy: {gbm()}")
         must(gbm(STUB_BO_FAIL="1") == (10, ["gles_result=FAIL renderer=NVIDIA A"]), f"gbm bo fail: {gbm(STUB_BO_FAIL='1')}")
         must(gbm(STUB_FD_FAIL="1") == (10, ["gles_result=FAIL renderer=NVIDIA A"]), f"gbm fd fail: {gbm(STUB_FD_FAIL='1')}")
+        must(gbm(STUB_SHORT_ROW="1")[0] == 10, "linear GBM surface too short")
+        must(gbm(STUB_SHORT_ROW="1", STUB_TILED="1")[0] == 0, "tiled stride")
+        must(gbm(STUB_GL_ERROR="1")[0] == 7, "GLES error even with correct pixels")
+        must(gbm(STUB_TERMINATE_FAIL="1")[0] == 7, "EGL cleanup failure")
+        must(gbm(STUB_BIND_FAIL="1", STUB_TERMINATE_FAIL="1")[0] == 4, "first error wins")
         # sanity: a healthy expected device passes
         must(run("NVIDIA A", "", "--expect-renderer", "NVIDIA") == (0, "gles_result=PASS renderer=NVIDIA A"), "healthy")
         must(run("", "") == (1, "gles_result=FAIL renderer=none"), "no devices")

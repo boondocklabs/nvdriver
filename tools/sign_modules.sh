@@ -60,6 +60,7 @@ fi
 
 if [ "$#" -eq 0 ]; then
     for candidate in \
+        "$ROOT/kernel-open/nvidia_rs_dma_retention.ko" \
         "$ROOT/kernel-open/nvidia_rs.ko" \
         "$ROOT/kernel-open/nvidia_rs_modeset.ko" \
         "$ROOT/kernel-open/nvidia_rs_drm.ko" \
@@ -67,6 +68,10 @@ if [ "$#" -eq 0 ]; then
         "$ROOT/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko" \
         "$ROOT/kernel-open/uvm_bridge/nvidia_rs_uvm_bridge.ko"
     do
+        if [ "$candidate" = "$ROOT/kernel-open/nvidia_rs_dma_retention.ko" ] &&
+            LC_ALL=C grep -aFq 'nv_rs_dma_retention=integrated' "$ROOT/kernel-open/nvidia_rs.ko" 2>/dev/null; then
+            continue
+        fi
         if [ -f "$candidate" ]; then
             set -- "$@" "$candidate"
         fi

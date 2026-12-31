@@ -898,6 +898,17 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64,
     unsafe { map_pages(gpu_id, token, page, 1, out, Lookup::Page) }
 }
 
+/// Caller holds the RM node lock and pins the allocation identified by `token`.
+pub(crate) unsafe fn page_dma_batch(
+    gpu_id: u32, token: u64, start: u64, out: &mut [u64],
+) -> Result<(), u32> {
+    // SAFETY: the allocation stays pinned and out covers every requested entry.
+    match unsafe { map_pages(gpu_id, token, start, out.len() as u64, out.as_mut_ptr(), Lookup::Batch) } {
+        0 => Ok(()),
+        status => Err(status),
+    }
+}
+
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_page_dma_batch(
     gpu_id: u32, token: u64, start: u64, count: u64, out: *mut u64,

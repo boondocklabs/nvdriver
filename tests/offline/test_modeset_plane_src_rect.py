@@ -33,6 +33,8 @@ fn main() {
     assert_eq!(source_rect(&c), Err(-22));
     c.src_w = 0x7fff;
     assert!(source_rect(&c).is_ok());
+    c.fb_width = 0x1_0000;
+    assert_eq!(source_rect(&c), Err(-22));
     c.fb_width = 0;
     c.src_w = 0;
     assert_eq!(source_rect(&c), Err(-22));

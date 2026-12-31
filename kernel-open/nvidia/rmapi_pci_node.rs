@@ -287,6 +287,28 @@ unsafe fn add_gpu(address: &Address, gpu: &Gpu, registration: &Registration) -> 
             return ENOSPC;
         }
 
+        #[cfg(nv_rs_unified)]
+        if !registration.pdev.is_null() {
+            use crate::nv_rs_core::rmapi::gpu::{self, PciePort};
+            let mut ports = [PciePort::default(); 2];
+            let mut endpoint = registration.pdev;
+            for port in &mut ports {
+                // SAFETY: PCI probe pins the device and the upstream bridges.
+                let Some(bus) = (*endpoint).bus.as_ref() else { break };
+                endpoint = bus.self_;
+                let Some(bridge) = endpoint.as_ref() else { break };
+                *port = PciePort {
+                    vendor: bridge.vendor, device: bridge.device,
+                    id: Address::from_device(endpoint).id(),
+                };
+            }
+            let multi = gpu::is_multi_gpu_board(
+                u32::from(gpu.device) << 16 | u32::from(gpu.vendor),
+                u32::from(gpu.subsystem) << 16 | u32::from(gpu.subsystem_vendor),
+            );
+            let state = &mut *lock.state().cast::<crate::rmapi_node::Node>();
+            state.gpus.set_board_id(address.id(), gpu::board_id(address.id(), multi, ports));
+        }
         RESERVED.fetch_or(1 << minor, Ordering::Relaxed);
         let node = gpu_node(minor as usize);
         publish(node, minor as u32, registration, gpu, address.id());

@@ -360,6 +360,32 @@ impl NewAllocation {
         Ok((large_cached + high + extra_high, low + extra_low))
     }
 
+    /// Naturally aligned GPU pages cannot be assembled from the ordinary
+    /// pool. Never lower the order after allocation failure. Drop releases
+    /// the pages already split and recorded in the partial allocation.
+    fn allocate_aligned(&mut self, count: usize, order: u32) -> Result<(), u32> {
+        if order == 0 || order > b::MAX_PAGE_ORDER || count & ((1usize << order) - 1) != 0 {
+            return Err(NO_MEMORY);
+        }
+        let flags = ALLOC_FLAGS | b::__GFP_NOWARN | (1 << b::___GFP_RETRY_MAYFAIL_BIT);
+        while self.initialized < count {
+            // SAFETY: the buddy allocator returns a full, zeroed run of 2^order
+            // pages. The caller starts with no pooled pages, and count is a
+            // whole number of these runs.
+            unsafe {
+                let head = b::alloc_pages_noprof(flags, order);
+                if head.is_null() {
+                    return Err(NO_MEMORY);
+                }
+                b::split_page(head, order);
+                for i in 0..1usize << order {
+                    self.push(head.add(i));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn try_run(&mut self, order: u32) -> bool {
         let Some(head) = fresh_pages(order, |flags| {
             core::ptr::NonNull::new(unsafe { b::alloc_pages_noprof(flags, order) })
@@ -486,16 +512,25 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_os_alloc_pages(
     unsafe { allocate_pages(count, page, contiguous, cache, out) }
 }
 
+fn gpu_page_order(count: u64, page: u64, base: u64) -> Option<u32> {
+    if page == base { return Some(0); }
+    // RM counts 4 KiB pages. A larger GPU granule requires complete runs
+    // of that size on a 4 KiB host.
+    if base != 4096 || !page.is_power_of_two() || !(base..=base << 9).contains(&page) {
+        return None;
+    }
+    let pages = page / base;
+    (count & (pages - 1) == 0).then_some(pages.trailing_zeros())
+}
+
 unsafe fn allocate_pages(count: u64, page: u64, contiguous: bool, cache: u32, out: *mut u64) -> u32 {
     let result = (|| unsafe {
         if count == 0 || cache > 2 || out.is_null() {
             return Err(INVALID_ARGUMENT);
         }
-        if page != PAGE_SIZE as u64 {
-            return Err(NOT_SUPPORTED);
-        }
+        let order = gpu_page_order(count, page, PAGE_SIZE as u64).ok_or(NOT_SUPPORTED)?;
         let contiguous = contiguous && count > 1;
-        let use_pool = !contiguous && matches!(cache, 0 | 2);
+        let use_pool = order == 0 && !contiguous && matches!(cache, 0 | 2);
         let total = nv_rs_rmapi_total_max_pages();
         let scoped = nv_rs_rmapi_memory_max_pages();
         {
@@ -509,7 +544,12 @@ unsafe fn allocate_pages(count: u64, page: u64, contiguous: bool, cache: u32, ou
         let (reservation, _) = Reservation::acquire(
             count, false, use_pool.then_some(&mut allocation),
         )?;
-        let (high, low) = allocation.allocate(pages, contiguous, use_pool)?;
+        let (high, low) = if !contiguous && order != 0 {
+            allocation.allocate_aligned(pages, order)?;
+            (0, 0)
+        } else {
+            allocation.allocate(pages, contiguous, use_pool)?
+        };
         let raw = allocation.raw;
         (*raw).count = count;
         (*raw).writable = true;
@@ -573,22 +613,68 @@ pub(crate) extern "C" fn nv_rs_rmapi_os_free_pages(token: u64) {
     free_pages(token)
 }
 
+// Only the single channel-sampling work item may collect a batch. AllocLock
+// serializes these two fields against frees from unrelated RM callers.
+static mut LATE_TASK: *mut b::task_struct = ptr::null_mut();
+static mut LATE_HEAD: *mut Allocation = ptr::null_mut();
+
+pub(super) struct DeferredGtt(core::marker::PhantomData<*mut ()>);
+
+pub(super) fn defer_gtt() -> DeferredGtt {
+    let _lock = AllocLock::lock();
+    // SAFETY: the channel sampler cannot run concurrently with itself.
+    unsafe { LATE_TASK = kernel::task::Task::current_raw() };
+    DeferredGtt(core::marker::PhantomData)
+}
+
+impl Drop for DeferredGtt {
+    fn drop(&mut self) {
+        let mut allocation = {
+            let _lock = AllocLock::lock();
+            // SAFETY: only this task can own a deferred batch.
+            unsafe {
+                LATE_TASK = ptr::null_mut();
+                ptr::replace(&raw mut LATE_HEAD, ptr::null_mut())
+            }
+        };
+        while !allocation.is_null() {
+            // SAFETY: the registry relinquished each allocation's last reference
+            // to this list. Destruction releases the associated ledger charge.
+            unsafe {
+                let next = (*allocation).late_next;
+                nv_rs_rmapi_alloc_destroy(allocation, (*allocation).late_charge);
+                allocation = next;
+            }
+        }
+    }
+}
+
 fn free_pages(token: u64) {
     let mut allocation: *mut Allocation = ptr::null_mut();
     let mut charge = 0;
-    let destroy = {
+    {
         let _lock = AllocLock::lock();
-        unsafe { nv_rs_alloc_reg_mark_freed_and_put(token, (&mut allocation as *mut *mut Allocation).cast(), &mut charge) }
-    };
-    if allocation.is_null() {
-        return;
-    }
-    unsafe {
-        nv_rs_rmapi_alloc_unmap(allocation);
-        if destroy {
-            nv_rs_rmapi_alloc_destroy(allocation, charge);
+        // SAFETY: the registry lock pins a still-retained allocation through
+        // unmap, or transfers its final reference to us for destruction.
+        unsafe {
+            let destroy = nv_rs_alloc_reg_mark_freed_and_put(
+                token, (&mut allocation as *mut *mut Allocation).cast(), &mut charge,
+            );
+            if allocation.is_null() { return; }
+            if !destroy {
+                nv_rs_rmapi_alloc_unmap(allocation);
+                return;
+            }
+            if (*allocation).gtt && LATE_TASK == kernel::task::Task::current_raw() {
+                (*allocation).late_charge = charge;
+                (*allocation).late_next = LATE_HEAD;
+                LATE_HEAD = allocation;
+                return;
+            }
         }
     }
+    // SAFETY: the last reference was transferred above.
+    unsafe { nv_rs_rmapi_alloc_destroy(allocation, charge) };
 }
 
 #[no_mangle]

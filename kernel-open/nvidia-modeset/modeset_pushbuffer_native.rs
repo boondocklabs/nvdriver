@@ -151,9 +151,9 @@ pub(super) fn kms_assign_sor_native(client: u32, display: u32, fallback: u32) ->
     fallback
 }
 
-pub(super) fn kms_enable_hdmi_native(client: u32, display: u32, enable: bool) {
+pub(super) fn kms_enable_hdmi_native(client: u32, display: u32, enable: bool) -> bool {
     if client == 0 || display == 0 {
-        return;
+        return false;
     }
     #[repr(C)]
     struct Hdmi {
@@ -181,6 +181,7 @@ pub(super) fn kms_enable_hdmi_native(client: u32, display: u32, enable: bool) {
             kernel::pr_warn!("HDMI update for {:#x} failed with {:#x}\n", display, status);
         }
     }
+    status == 0
 }
 
 pub(super) const HDMI_FRL: u32 = 0xc;
@@ -209,12 +210,7 @@ pub(super) fn kms_train_hdmi_frl(client: u32, display: u32, tmds_hz: u64) -> boo
     if client == 0 || display == 0 {
         return false;
     }
-    let rate = match tmds_hz {
-        0..=880_000_000 => 3,
-        880_000_001..=1_180_000_000 => 4,
-        1_180_000_001..=1_480_000_000 => 5,
-        _ => 6,
-    };
+    let Some(rate) = super::hdmi_sink::frl_rate(tmds_hz).map(u32::from) else { return false };
     control(client, 0x0073_029a, &mut [0, display, rate, 0]) == 0
 }
 
@@ -233,7 +229,7 @@ fn kms_set_sor_flush(client: u32, sor: u32, head: u32, enable: bool) -> bool {
     }
 }
 
-fn aux_read(client: u32, display: u32, address: u32, bytes: &mut [u8]) -> bool {
+pub(super) fn aux_read(client: u32, display: u32, address: u32, bytes: &mut [u8]) -> bool {
     let mut done = 0;
     while done < bytes.len() {
         let chunk = (bytes.len() - done).min(16);

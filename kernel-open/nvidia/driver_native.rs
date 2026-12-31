@@ -34,6 +34,11 @@ mod pci_driver_native;
 #[cfg(nv_rs_unified)]
 #[path = "../../target/unified-crate/native/retained_native.rs"]
 mod retained_native;
+// The VFIO variant's host and retirement contracts are shared with the
+// host fixture. They do not register a VFIO variant on their own.
+#[allow(dead_code)]
+#[path = "../vfio_vgpu/mod.rs"]
+mod vfio_vgpu;
 #[cfg(nv_rs_unified)]
 #[path = "../../target/unified-crate/native/sleep_buffer_native.rs"]
 mod sleep_buffer_native;

@@ -529,30 +529,29 @@ fn gemm(cleanup: &Teardown, cuda: &Cuda, lib: &Library) -> Result<Sample, Failur
     )?;
     cuda.download_slice(dc, &mut c)?;
 
-    let coords = [
-        (0, 0),
-        (0, 2047),
-        (2047, 0),
-        (2047, 2047),
-        (513, 1029),
-        (1024, 512),
-        (1777, 333),
-        (999, 1999),
-    ];
-    let mut ok = true;
-    for (row, col) in coords {
-        let reference = (0..DIM)
-            .map(|k| f64::from(F32[lut_a(k * DIM + row)]) * f64::from(F32[lut_b(col * DIM + k)]))
-            .sum::<f64>() as f32;
-        let actual = c[col * DIM + row];
-        if actual != reference {
-            eprintln!("GEMM mismatch at ({row},{col}): got={actual:.6} ref={reference:.6}");
-            ok = false;
+    // For DIM=2048 the two LUTs repeat every eight rows and two columns.
+    // Compute one exact reference tile and check every output against it.
+    let mut tile = [[0.0f32; 8]; 2];
+    for (col, column) in tile.iter_mut().enumerate() {
+        for (row, reference) in column.iter_mut().enumerate() {
+            *reference = (0..DIM)
+                .map(|k| F32[lut_a(k * DIM + row)] * F32[lut_b(col * DIM + k)])
+                .sum();
         }
     }
-    let digest = c.iter().fold(HASH_OFFSET, |hash, value| {
-        digest_word(hash, value.to_bits())
-    });
+    let mut ok = true;
+    let digest = c
+        .iter()
+        .enumerate()
+        .fold(HASH_OFFSET, |hash, (i, &actual)| {
+            let (row, col) = (i % DIM, i / DIM);
+            let reference = tile[col % 2][row % 8];
+            if ok && actual != reference {
+                eprintln!("GEMM mismatch at ({row},{col}): got={actual:.6} ref={reference:.6}");
+                ok = false;
+            }
+            digest_word(hash, actual.to_bits())
+        });
     Ok(Sample { ok, digest })
 }
 
@@ -595,7 +594,14 @@ fn fft(cleanup: &Teardown, cuda: &Cuda, lib: &Library) -> Result<Sample, Failure
     cuda.download_slice(device, &mut inverse)?;
 
     let scale = 1.0f32 / ELEMENTS as f32;
-    let mut ok = true;
+    // A round trip can also pass with both transform directions reversed.
+    // The imaginary components at +/-NZ/4 distinguish them for this input.
+    let quarter = DIM as usize / 4;
+    let mut ok = forward.iter().all(|x| x.is_finite())
+        && forward[2 * quarter + 1] > forward[2 * (DIM as usize - quarter) + 1];
+    if !ok {
+        eprintln!("cuFFT forward mismatch: nonfinite output or wrong quarter-frequency order");
+    }
     for (index, (&actual, &expected)) in inverse.iter().zip(&input).enumerate() {
         let actual = actual * scale;
         let diff = (actual - expected).abs();

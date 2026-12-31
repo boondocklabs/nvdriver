@@ -227,6 +227,30 @@ pub(crate) unsafe extern "C" fn kms_query_connectors_native(
     0
 }
 
+/// Consume the RM response under the connector lock without placing a
+/// 2 KiB EDID on the kernel stack or copying it for validation.
+pub(crate) fn with_physical_edid<T>(
+    client: u32, display_id: u32, capacity: u32, consume: impl FnOnce(&[u8]) -> T,
+) -> Result<T, i32> {
+    let mut reply = KBox::<Edid>::new_uninit(GFP_KERNEL).map_err(|_| ENOMEM)?;
+    // SAFETY: Edid has only integer fields. Initialize the entire allocation
+    // in place, including the 2 KiB firmware reply.
+    let mut reply = unsafe {
+        reply.as_mut_ptr().write_bytes(0, 1);
+        reply.assume_init()
+    };
+    reply.display_id = display_id;
+    reply.size = capacity.min(EDID_CAPACITY as u32);
+    if control(client, GET_EDID, &mut *reply) != 0 {
+        return Err(ENODATA);
+    }
+    let count = reply.size as usize;
+    if count < EDID_BLOCK || count > capacity as usize || count > reply.bytes.len() {
+        return Err(ENODATA);
+    }
+    Ok(consume(&reply.bytes[..count]))
+}
+
 #[no_mangle]
 pub(crate) unsafe extern "C" fn kms_get_edid_native(
     client: u32,
@@ -242,25 +266,14 @@ pub(crate) unsafe extern "C" fn kms_get_edid_native(
     }
     unsafe { output_size.write(0) };
     if physical {
-        let Ok(mut reply) = KBox::<Edid>::new_uninit(GFP_KERNEL) else {
-            return ENOMEM;
-        };
-        unsafe { reply.as_mut_ptr().write_bytes(0, 1) };
-        let mut reply = unsafe { reply.assume_init() };
-        reply.display_id = display_id;
-        reply.size = capacity.min(EDID_CAPACITY as u32);
-        if control(client, GET_EDID, &mut *reply) != 0 {
-            return ENODATA;
-        }
-        let count = reply.size as usize;
-        if count < EDID_BLOCK || count > capacity as usize || count > reply.bytes.len() {
-            return ENODATA;
-        }
-        unsafe {
-            ptr::copy_nonoverlapping(reply.bytes.as_ptr(), output, count);
-            output_size.write(reply.size);
-        }
-        return 0;
+        return with_physical_edid(client, display_id, capacity, |bytes| {
+            // SAFETY: response length is bounded by the validated output capacity.
+            unsafe {
+                ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len());
+                output_size.write(bytes.len() as u32);
+            }
+            0
+        }).unwrap_or_else(|rc| rc);
     }
 
     if !display_id.is_power_of_two()

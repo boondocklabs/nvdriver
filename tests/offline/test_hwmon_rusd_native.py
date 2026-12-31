@@ -24,14 +24,19 @@ fn main() {
         sample = src[src.index("#[repr(C)]\n#[derive(Default)]\nstruct Sample"):src.index("pub(crate) fn poll_ms")]
         state = src[src.index("#[cfg(not(nv_rs_unified))]\nconst VALID_SOURCE_AGE"):
                     src.index("#[derive(Clone, Copy)]\nenum Registration")]
+        state = state[:state.index("fn with_worker(")] + state[state.index("struct Snapshot {"):]
         run_rust("""
-#![allow(dead_code)]
+#![allow(dead_code, non_camel_case_types, non_upper_case_globals)]
+use std::ptr;
 use core::ffi::c_ulong;
 const ENODATA:i32 = -61;
 const ENODEV:i32 = -19;
 fn pins_mode() -> u32 { 0 }
 fn jiffies() -> u64 { 1000 }
 mod bindings {
+    pub struct device;
+    pub struct pci_dev { pub dev: device, pub error_state: u32 }
+    pub const pci_channel_io_perm_failure: u32 = 3;
     pub unsafe fn __msecs_to_jiffies(ms:u32) -> u64 { ms as u64 }
     pub unsafe fn ktime_get() -> u64 { 1_000_000_000 }
 }
@@ -131,3 +136,85 @@ fn main() {
     }
 }
 """)
+
+
+class WorkerCacheTest(unittest.TestCase):
+    def test_worker_admission_lifecycle_and_units(self):
+        src = (KERNEL / "nvidia/hwmon_native.rs").read_text()
+        pmu = (KERNEL.parent / "src/nvidia/kernel/pmu_bringup.rs").read_text()
+        channels = pmu[pmu.index("pub(crate) enum HwmonChannel {"):]
+        channels = channels[:channels.index("\n}") + 2]
+        worker = src[src.index("#[derive(Clone, Copy)]\nstruct Acquisition"):src.index("fn with_worker(")]
+        callbacks = src[src.index("fn worker_reset("):src.index("pub(crate) fn invalidate_temp_limits")]
+        run_rust("""
+#![allow(dead_code, non_camel_case_types, non_upper_case_globals)]
+use std::{ptr, ffi::c_void, sync::atomic::{AtomicU64,Ordering}};
+const MAX_SAMPLE_AGE_MS:u32=2000;
+#[derive(Clone,Copy)]
+""" + channels + """
+mod bindings {
+    #[repr(C)] pub struct device(pub u8);
+    #[repr(C)] pub struct pci_dev {pub error_state:u32, pub dev: device}
+    pub const pci_channel_io_perm_failure:u32=3;
+    pub unsafe fn ktime_get()->u64 { 3_000_000_000 }
+}
+mod pci_adapter_native {
+    pub unsafe fn nv_rs_pci_device(dev:*mut super::c_void)->*mut super::c_void { dev }
+}
+mod rmapi_engine {
+    pub fn pci_is_removed(_: *mut super::c_void)->bool { false }
+}
+enum Metric {Voltage}
+impl Metric {fn bit(self)->u32{1}}
+struct Snapshot {worker:Worker, fan:[Option<u32>;2], valid:u32}
+static mut CACHE:Snapshot = Snapshot { worker:Worker::EMPTY, fan:[None;2], valid:0 };
+fn with_worker(parent:*mut bindings::device,f:impl FnOnce(&mut Snapshot)){
+    if unsafe{CACHE.worker.parent==parent} {unsafe {f(&mut *(&raw mut CACHE))}}
+}
+fn with_gpu(gpu:u32,f:impl FnOnce(&mut Snapshot)){
+    if gpu==3 {unsafe{f(&mut *(&raw mut CACHE))}}
+}
+fn read(ch:HwmonChannel)->Option<i64>{unsafe{(&*(&raw const CACHE.worker)).reading(ch)}}
+""" + worker + callbacks + """
+fn main() {
+    use HwmonChannel::*;
+    let mut pci=bindings::pci_dev{error_state:0,dev:bindings::device(0)};
+    let dev=&raw mut pci.dev;
+    unsafe{CACHE.worker.parent=dev;}
+    let begin=nv_rs_hwmon_worker_begin;
+    let publish=nv_rs_hwmon_worker_update;
+    assert_eq!(begin(3,Power),0);
+    worker_session_open(dev);
+    let stale=begin(3,Hbm);
+    let fresh=begin(3,Hbm);
+    assert!(stale!=0 && stale!=fresh);
+    publish(3,Hbm,stale,3_000_000_000,true,43);
+    publish(3,Hbm,fresh,3_000_000_000,true,51);
+    publish(3,Hbm,fresh,3_000_000_000,true,62);
+    assert_eq!(read(Hbm),None);
+    assert_eq!(begin(3,MaxAlarm),0);
+    worker_ready(dev);
+    assert_eq!(read(Hbm),Some(51000));
+    nv_rs_hwmon_publish_gv100_thermal_limits(dev.cast(),82000,93000,true);
+    for (ch,value,expected) in [(MaxAlarm,1,1),(Power,42,42000),(PcieExt,0,0),
+        (PcieSlot,50,50000),(Die,-500,-500),(Hotspot,71000,71000)] {
+        publish(3,ch,begin(3,ch),1_000_000_001,true,value);
+        assert_eq!(read(ch),Some(expected));
+        publish(3,ch,begin(3,ch),1_000_000_000,true,value);
+        assert_eq!(read(ch),None);
+    }
+    let old=begin(3,Power);
+    worker_stop(dev);
+    worker_session_open(dev);
+    worker_ready(dev);
+    publish(3,Power,old,3_000_000_000,true,150);
+    assert_eq!(read(Power),None);
+    assert_eq!(read(Hbm),None);
+    publish(3,Power,begin(3,Power),3_000_000_000,true,2);
+    assert_eq!(read(Power),Some(2000));
+    pci.error_state=bindings::pci_channel_io_perm_failure;
+    assert_eq!(begin(3,Power),0);
+    assert_eq!(read(Power),None);
+    std::hint::black_box(pci.error_state);
+}
+""",cfg=("nv_rs_unified",))

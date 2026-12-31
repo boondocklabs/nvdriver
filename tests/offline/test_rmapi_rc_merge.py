@@ -24,7 +24,7 @@ fn main() {
         };
         let second = Fault { mask:2, detail, warp_esr, ..first };
         assert!(!first.merge(Fault { generation:1, ..second }, true));
-        assert!(first.merge(second, true));
+        assert_eq!(first.merge(second, true), xid != 31);
         assert_eq!((first.mask, first.detail, first.warp_esr), expected);
         assert_eq!(first.detail_word(), u64::from(expected.0) << 32 | u64::from(expected.1));
     }
@@ -41,7 +41,12 @@ fn main() {
         }
         assert_eq!((first.xid, first.detail_word(), first.warp_esr), (xid, 0, 0));
     }
-    let mut mmu = Fault { xid: 31, restarts: 5, ..Fault::EMPTY };
+    let mut mmu = Fault { xid: 31, instance: 1, restarts: 5, ..Fault::EMPTY };
+    assert!(!mmu.merge(Fault { detail: 1, ..mmu }, true));
+    assert!(!mmu.merge(Fault { mask: 1, ..mmu }, true));
+    assert!(mmu.merge(Fault { warp_esr: 6, ..mmu }, true));
+    let mut diag = Fault { instance: 0, ..mmu };
+    assert!(diag.merge(Fault { restarts: 6, ..diag }, true));
     assert!(!mmu.merge(Fault { restarts: 6, ..mmu }, true));
     assert_eq!(mmu.restarts, 5);
     let nack = Fault { xid: 13, detail: 42, warp_esr: 0x20, ..Fault::EMPTY };

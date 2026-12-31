@@ -57,8 +57,8 @@ pub(crate) struct GpuCaps {
     pub(crate) max_sors: u8,
     pub(crate) max_windows: u8,
     pub(crate) generic_page_kind: u8,
-    page_kind_generation: u8,
-    sector_layout: u8,
+    pub(super) page_kind_generation: u8,
+    pub(super) sector_layout: u8,
     disp_class: u32,
     sf_user_class: u32,
     pub(crate) core_channel_class: u32,
@@ -119,6 +119,7 @@ impl CrcNotifier {
 #[repr(C)]
 pub(crate) struct Display {
     pub(crate) gpu_id: u32,
+    pub(super) dma_session: u64,
     // Zero before verification. The next 32 values encode RM instances 0..31.
     pub(super) instance_key: u32,
     pub(crate) h_client: u32,
@@ -146,6 +147,8 @@ pub(crate) struct Display {
     pub(super) boot_connected: AtomicBool,
     pub(super) dp: super::dp::Cache,
     pub(super) dp_mask: core::sync::atomic::AtomicU32,
+    pub(super) dp_down: core::sync::atomic::AtomicU32,
+    pub(super) dp_wake: [core::sync::atomic::AtomicU8; 32],
     aux: [kernel::types::Opaque<bindings::mutex>; 32],
     pub(super) identity: (u32, u64),
     // While suspended the ready flags describe the channels to recreate,
@@ -191,6 +194,8 @@ const _: () = {
 };
 
 unsafe extern "Rust" {
+    safe fn nv_rs_modeset_dma_gpu_current_session(gpu: u32) -> u64;
+    safe fn nv_rs_modeset_dma_gpu_session_stop_confirmed(gpu: u32, session: u64) -> bool;
     safe fn nv_rs_modeset_query_gpu_caps(gpu: u32, caps: &mut GpuCaps) -> i32;
     safe fn nv_rs_modeset_client_identity(gpu: u32, client: u32) -> (u32, u64);
     fn nv_rs_modeset_retry_scanout(gpu: u32);
@@ -486,6 +491,11 @@ impl Display {
         self.crc_notifiers.get(head)?.sample()
     }
 
+    pub(super) fn dma_admitted(&self) -> bool {
+        !self.rm_open || (self.dma_session != 0
+            && nv_rs_modeset_dma_gpu_current_session(self.gpu_id) == self.dma_session)
+    }
+
     pub(crate) fn has_physical_connectors(&self) -> bool {
         self.has_physical_connectors.load(Ordering::Acquire)
     }
@@ -694,6 +704,10 @@ pub(crate) fn kms_display_open(display: &mut Display, gpu: u32) -> Result<(), ()
         display.caps.fallback(gpu);
     } else if unsafe { nv_rs_modeset_open_gpu(gpu, ptr::null_mut()) } == 0 {
         display.rm_open = true;
+        display.dma_session = nv_rs_modeset_dma_gpu_current_session(gpu);
+        if display.dma_session == 0 {
+            return Err(());
+        }
         // SAFETY: OPEN_LOCK excludes another open/close on this GPU. Retry
         // the old root before allocating any handles for this session.
         unsafe { nv_rs_modeset_retry_scanout(gpu) };
@@ -921,12 +935,18 @@ pub(crate) fn kms_display_close(display: &mut Display) {
     let paused = display.paused.load(Ordering::Acquire);
     #[cfg(not(nv_rs_modeset_unified))]
     let paused = false;
-    if !paused {
+    let current = display.dma_admitted();
+    if !paused && current {
         close_channels(display, client, &display.win_ready, &display.cursor_ready);
     }
     // SAFETY: this is the last display reference. Only a confirmed root
     // release proves the client cannot read through a failed child FREE.
-    let confirmed = client == 0 || unsafe { kms_rm_free(client, 0, client) };
+    let confirmed = client == 0 || if current {
+        // SAFETY: the original PCI session is still current, and this is the last reference.
+        unsafe { kms_rm_free(client, 0, client) }
+    } else {
+        nv_rs_modeset_dma_gpu_session_stop_confirmed(display.gpu_id, display.dma_session)
+    };
     if client != 0 && confirmed {
         unsafe { nv_rs_modeset_release_client(display.gpu_id, client, display.identity) };
     }

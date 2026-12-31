@@ -2,14 +2,19 @@
 
 //! Standalone NVKMS mode queries and explicit validation for 580, 615, 620 and 621.
 
-use super::{permissions, queries, wire::{protocol, Abi}, File, Request, Status, EINVAL, ENOMEM, EOPNOTSUPP};
+use super::{
+    permissions, queries,
+    wire::{protocol, Abi},
+    File, Request, Status, EINVAL, ENOMEM, EPERM,
+};
 use core::{
     fmt::{self, Write},
     mem::{offset_of, size_of},
 };
 use kernel::{
-    alloc::{flags::GFP_KERNEL, KBox},
+    alloc::{flags::GFP_KERNEL, KBox, KVVec},
     transmute::{AsBytes, FromBytes},
+    uaccess::{UserPtr, UserSlice},
 };
 
 #[path = "../../src/nvidia/src/nvkms/mode_timing.rs"]
@@ -19,19 +24,15 @@ use timing::{
     MODE_FLAG_INTERLACE, MODE_FLAG_NHSYNC, MODE_FLAG_NVSYNC, MODE_FLAG_PHSYNC, MODE_FLAG_PVSYNC,
 };
 
-unsafe extern "C" {
-    fn nv_rs_nvkms_mode_from_edid(
-        edid: *const u8,
-        len: u32,
-        index: u32,
-        timing: *mut NvkmsModeTiming,
-    ) -> i32;
-    fn nv_rs_nvkms_mode_validate(
-        timing: *const NvkmsModeTiming,
+unsafe extern "Rust" {
+    safe fn nv_rs_nvkms_edid_sync_limits(edid: &[u8]) -> Option<[u32; 4]>;
+    safe fn nv_rs_nvkms_mode_from_edid(edid: &[u8], index: u32) -> Option<NvkmsModeTiming>;
+    safe fn nv_rs_nvkms_mode_validate(
+        timing: &NvkmsModeTiming,
         width: u32,
         height: u32,
         clock: u32,
-    ) -> i32;
+    ) -> Result<(), i32>;
 }
 
 #[repr(C)]
@@ -41,8 +42,39 @@ struct SyncRanges {
     bounds: [[u32; 2]; 8],
 }
 
+// SAFETY: The 72-byte wire image consists entirely of 32-bit integers.
+unsafe impl AsBytes for SyncRanges {}
+
 impl SyncRanges {
+    fn resolve(&mut self, ignore: bool, min: u32, max: u32, fallback: [u32; 2]) {
+        if matches!(self._flags, 1 | 3) {
+            if self.count >= 8
+                || self.bounds[..self.count as usize]
+                    .iter()
+                    .any(|&[hi, lo]| hi == 0 || hi < lo)
+            {
+                self._flags = 0;
+                self.bounds = [[0; 2]; 8];
+            } else if self._flags == 1 {
+                return;
+            }
+        }
+        if !ignore && min != 0 && max != 0 {
+            self._flags = 2;
+            self.bounds[0] = [max, min];
+        } else if self._flags == 3 {
+            return;
+        } else {
+            self._flags = 4;
+            self.bounds[0] = fallback;
+        }
+        self.count = 1;
+    }
+
     fn allows(&self, frequency: u64) -> bool {
+        if !matches!(self._flags, 1 | 3) {
+            return true;
+        }
         let Some(bounds) = self.bounds.get(..self.count as usize) else {
             return false;
         };
@@ -64,33 +96,77 @@ struct Validation {
     vertical: SyncRanges,
     dsc: u32,
     dsc_bpp_x16: u32,
-    _tail: [u32; 2],
+    max_depth: [u8; 8],
 }
 
 impl Validation {
-    fn accepts(&self, mode: &NvkmsModeTiming) -> bool {
-        if self.stereo != 0
+    fn resolve(&mut self, edid: &[u8], out: &mut [u8]) {
+        let [h0, h1, v0, v1] = nv_rs_nvkms_edid_sync_limits(edid).unwrap_or_default();
+        let ignore = self._ignore_edid & 255 != 0;
+        self.horizontal.resolve(ignore, h0, h1, [55_000, 28_000]);
+        self.vertical.resolve(ignore, v0, v1, [72_000, 43_000]);
+        out[..4].copy_from_slice(&self._ignore_edid.to_ne_bytes());
+        out[4..76].copy_from_slice(self.horizontal.as_bytes());
+        out[76..148].copy_from_slice(self.vertical.as_bytes());
+    }
+
+    fn usage(&self, class: u32, out: &mut [u8]) {
+        const DEPTH: [u8; 36] = [
+            8, 16, 15, 16, 32, 24, 32, 30, 32, 24, 64, 64, 128, 16, 16, 24, 24, 16, 16, 12, 12, 30,
+            30, 20, 20, 15, 15, 36, 36, 24, 24, 18, 18, 24, 12, 64,
+        ];
+        let evo = class != 0 && class < 0xc37d;
+        for (layer, row) in out.chunks_exact_mut(24).enumerate() {
+            let mut formats: u64 = match (evo, layer) {
+                (true, 1) => 0x8_0000_0cf6,
+                (true, 2..) => 0,
+                _ if class >= 0xc57d => 0x9_ffff_efff,
+                _ => 0x8_0000_0fff,
+            };
+            if self.max_depth[layer] != 0 {
+                for (bit, &depth) in DEPTH.iter().enumerate() {
+                    if depth > self.max_depth[layer] {
+                        formats &= !(1 << bit);
+                    }
+                }
+            }
+            if formats == 0 {
+                continue;
+            }
+            row[0] = 1;
+            row[4..6].copy_from_slice(&1024u16.to_ne_bytes());
+            row[6..8].copy_from_slice(&1024u16.to_ne_bytes());
+            row[8] = u8::from(!evo);
+            row[16..].copy_from_slice(&formats.to_ne_bytes());
+        }
+    }
+
+    fn accepts(&self, mode: &NvkmsModeTiming, wire: &StockTiming) -> bool {
+        if (wire.properties[6] != 0 && wire.properties[0] != 0)
+            || self.stereo != 0
             || self.dsc > 2
             || (self.dsc_bpp_x16 != 0 && !(128..=512).contains(&self.dsc_bpp_x16))
-            || unsafe {
-                nv_rs_nvkms_mode_validate(
-                    mode,
-                    MAX_DISPLAY_WIDTH,
-                    MAX_DISPLAY_HEIGHT,
-                    MAX_PIXEL_CLOCK_KHZ,
-                )
-            } != 0
+            || nv_rs_nvkms_mode_validate(
+                mode,
+                MAX_DISPLAY_WIDTH,
+                MAX_DISPLAY_HEIGHT,
+                MAX_PIXEL_CLOCK_KHZ,
+            ).is_err()
         {
             return false;
         }
         // Timing validation above established ordered, nonzero totals.
-        let clock_hz = u64::from(mode.pixel_clock_khz) * 1000;
+        let clock_hz = wire.clock_hz;
         let htotal = u64::from(mode.htotal);
-        let Some(horizontal_hz) = (clock_hz + htotal / 2).checked_div(htotal) else {
+        let Some(horizontal_hz) = clock_hz
+            .checked_add(htotal / 2)
+            .unwrap_or(clock_hz)
+            .checked_div(htotal)
+        else {
             return false;
         };
         (self._reserved & (1 << 2) != 0 || self.horizontal.allows(horizontal_hz))
-            && (self._reserved & (1 << 3) != 0 || self.vertical.allows(u64::from(mode.refresh_mhz)))
+            && (self._reserved & (1 << 3) != 0 || self.vertical.allows(u64::from(wire.refresh_mhz)))
     }
 }
 
@@ -144,7 +220,8 @@ impl StockTiming {
         if mode.flags & 0x10 != 0 {
             wire.vertical[3] &= !1;
         }
-        if wire.clock_hz == 25_180_000 && mode.flags & 0x1f == 0xa
+        if wire.clock_hz == 25_180_000
+            && mode.flags & 0x1f == 0xa
             && wire.horizontal == [640, 656, 752, 800, 0]
             && wire.vertical == [480, 490, 492, 525]
             && matches!(mode.refresh_mhz, 60_000 | 59_940)
@@ -198,7 +275,7 @@ struct IndexRequest<const N: usize = 0> {
     validation: Validation,
     color: [u8; N],
     index: u32,
-    _tail: [u32; 4],
+    tail: [u8; 16],
 }
 
 // SAFETY: Every field consists of integers with no invalid bit patterns.
@@ -213,7 +290,7 @@ struct TimingRequest<const N: usize = 0> {
     _padding: u32,
     timing: StockTiming,
     _name: [u8; 32],
-    _tail: [u8; 16],
+    tail: [u8; 16],
 }
 
 // SAFETY: Every field consists of integers with no invalid bit patterns.
@@ -245,13 +322,124 @@ struct CText<'a>(&'a mut [u8]);
 impl Write for CText<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         // The reply is zeroed. Reserve the last byte for the C terminator.
-        if text.len() >= self.0.len() {
-            return Err(fmt::Error);
-        }
-        let (dst, rest) = core::mem::take(&mut self.0).split_at_mut(text.len());
-        dst.copy_from_slice(text.as_bytes());
+        let count = text.len().min(self.0.len().saturating_sub(1));
+        let (dst, rest) = core::mem::take(&mut self.0).split_at_mut(count);
+        dst.copy_from_slice(&text.as_bytes()[..count]);
         self.0 = rest;
         Ok(())
+    }
+}
+
+fn describe(mode: &NvkmsModeTiming, reply: &mut [u8]) {
+    let _ = write!(
+        CText(&mut reply[56..88]),
+        "{}x{}",
+        mode.hdisplay,
+        mode.vdisplay
+    );
+    if mode.cta_vic > 1 {
+        let _ = write!(
+            CText(&mut reply[237..301]),
+            "CTA-861G:#{:3}:{:5}x{:4}x{:3}.{:03}Hz/{}",
+            mode.cta_vic,
+            mode.hdisplay,
+            mode.vdisplay,
+            mode.refresh_mhz / 1000,
+            mode.refresh_mhz % 1000,
+            if mode.flags & MODE_FLAG_INTERLACE != 0 {
+                'I'
+            } else {
+                'P'
+            }
+        );
+    }
+}
+
+struct InfoRequest {
+    capacity: usize,
+    address: u64,
+}
+
+impl InfoRequest {
+    fn parse(tail: [u8; 16]) -> Status<Self> {
+        let capacity = u32::from_ne_bytes([tail[0], tail[1], tail[2], tail[3]]) as usize;
+        let address = u64::from_ne_bytes([
+            tail[8], tail[9], tail[10], tail[11], tail[12], tail[13], tail[14], tail[15],
+        ]);
+        if capacity > 2048 || address.checked_add(capacity as u64).is_none() {
+            return Err(-(kernel::bindings::EPERM as i32));
+        }
+        Ok(Self { capacity, address })
+    }
+
+    #[inline(never)]
+    fn write(&self, wire: &StockTiming, indexed: bool, valid: bool, color_ok: bool) -> Status<u32> {
+        if self.capacity == 0 || (!indexed && self.capacity == 1) {
+            return Ok(0);
+        }
+        let mut text = KBox::<[u8; 2048]>::zeroed(GFP_KERNEL).map_err(|_| ENOMEM)?;
+        let mut output = CText(&mut text[..self.capacity]);
+        let [x, xs, xe, xt, _] = wire.horizontal;
+        let [y, ys, ye, yt] = wire.vertical;
+        let flags = &wire.properties;
+        let mut khz = wire.clock_hz.checked_add(500).unwrap_or(wire.clock_hz) / 1000;
+        let suffix = if flags[6] == 0 {
+            ""
+        } else {
+            khz >>= 1;
+            " (HDMI 3D)"
+        };
+        let adjusted = khz + 4;
+        let _ = writeln!(
+            output,
+            "{x} x {y} @ {} Hz{suffix}",
+            (u64::from(wire.refresh_mhz) + 500) / 1000
+        );
+        let _ = writeln!(
+            output,
+            "  Pixel Clock      : {}.{:02} MHz{suffix}",
+            adjusted / 1000,
+            adjusted % 1000 / 10
+        );
+        let _ = writeln!(output, "  HRes, HSyncStart : {x:4}, {xs:4}");
+        let _ = writeln!(output, "  HSyncEnd, HTotal : {xe:4}, {xt:4}");
+        let _ = writeln!(output, "  VRes, VSyncStart : {y:4}, {ys:4}");
+        let _ = writeln!(output, "  VSyncEnd, VTotal : {ye:4}, {yt:4}");
+        let _ = output.write_str("  Sync Polarity    : ");
+        for (value, name) in flags[2..6].iter().zip(["+H ", "-H ", "+V ", "-V "]) {
+            if *value != 0 {
+                let _ = output.write_str(name);
+            }
+        }
+        let _ = output.write_str("\n");
+        if flags[0] != 0 || flags[1] != 0 {
+            let extra = if flags[1] == 0 {
+                "Interlace"
+            } else if flags[0] == 0 {
+                "DoubleScan"
+            } else {
+                "Interlace DoubleScan"
+            };
+            let _ = writeln!(output, "  Extra            : {extra}");
+        }
+        if !valid {
+            let reason = if color_ok {
+                "Mode validation constraints failed"
+            } else {
+                "Requested output color is unsupported"
+            };
+            let _ = writeln!(output, "Mode is rejected: {reason}.");
+        }
+        let count = self.capacity - output.0.len() + 1;
+        Request {
+            address: self.address,
+            size: count as u32,
+            command: 0,
+        }
+        .writer(0, count)
+        .write_slice(&text[..count])
+        .map_err(|err| err.to_errno())?;
+        Ok(count as u32)
     }
 }
 
@@ -259,87 +447,251 @@ fn index(file: &File, request: &Request, abi: super::wire::Abi) -> Status {
     const REPLY_SIZE: usize = 512;
     let req_len = abi.mode_request();
     request.exact((req_len + REPLY_SIZE) as u32)?;
-    if request.address.checked_add(u64::from(request.size)).is_none() {
+    if request
+        .address
+        .checked_add(u64::from(request.size))
+        .is_none()
+    {
         return Err(EINVAL);
     }
     // Both requests begin with the same selectors and validation prefix.
     // The index is 20 bytes before the reply in both releases.
-    let (ids, validation, color, mode_index) = if abi.since_615() {
+    let (ids, mut validation, color, mode_index, tail) = if abi.since_615() {
         let data = request.read::<IndexRequest<16>>()?;
-        (data.ids, data.validation, data.color, data.index)
+        (data.ids, data.validation, data.color, data.index, data.tail)
     } else {
         let data = request.read::<IndexRequest>()?;
-        (data.ids, data.validation, [0; 16], data.index)
+        (data.ids, data.validation, [0; 16], data.index, data.tail)
     };
-    protocol::validate_mode_index(request.address, request.size, abi.since_615(), ids[0], abi.display(ids[1]), ids[2])?;
+    let detail = InfoRequest::parse(tail)?;
+    protocol::validate_mode_index(
+        request.address,
+        request.size,
+        abi.since_615(),
+        ids[0],
+        abi.display(ids[1]),
+        ids[2],
+    )?;
     let (pin, info, _) = file.with_state(|state| queries::query_dpy(state, abi, ids))?;
 
     let mut edid = KBox::<[u8; queries::EDID_CAPACITY]>::zeroed(GFP_KERNEL).map_err(|_| ENOMEM)?;
     let mut reply = KBox::<[u8; REPLY_SIZE]>::zeroed(GFP_KERNEL).map_err(|_| ENOMEM)?;
     let len = pin.read(info.dpy_id, &mut edid[..]);
-    let mut mode = NvkmsModeTiming::default();
-    if unsafe { nv_rs_nvkms_mode_from_edid(edid.as_ptr(), len, mode_index, &mut mode) } != 0 {
-        reply[0] = 1; // End of the list.
-    } else {
+    let edid = edid.get(..len as usize).ok_or(EINVAL)?;
+    if let Some(mode) = nv_rs_nvkms_mode_from_edid(edid, mode_index) {
         reply[236] = u8::from(mode.preferred != 0);
         reply[304..308].copy_from_slice(&u32::from(mode.source).to_ne_bytes());
-        if validation.accepts(&mode) && (!abi.since_615() ||
-            pin.output_valid(&info, &edid[..len as usize], &color, mode.pixel_clock_khz)) {
-            reply[1] = 1;
-            reply[8..56].copy_from_slice(StockTiming::encode(&mode).as_bytes());
-            let _ = write!(
-                CText(&mut reply[56..88]),
-                "{}x{}",
-                mode.hdisplay,
-                mode.vdisplay
-            );
-            let _ = write!(
-                CText(&mut reply[237..301]),
-                "{}x{}@{}.{:03}Hz",
-                mode.hdisplay,
-                mode.vdisplay,
-                mode.refresh_mhz / 1000,
-                mode.refresh_mhz % 1000,
-            );
+        let wire = StockTiming::encode(&mode);
+        validation.resolve(edid, &mut reply[88..236]);
+        let color_ok =
+            !abi.since_615() || pin.output_valid(&info, edid, &color, mode.pixel_clock_khz);
+        let valid = color_ok && validation.accepts(&mode, &wire);
+        reply[1] = u8::from(valid);
+        reply[8..56].copy_from_slice(wire.as_bytes());
+        describe(&mode, &mut reply[..]);
+        if valid {
+            validation.usage(pin.core_class(), &mut reply[312..504]);
         }
+        drop(pin);
+        reply[308..312].copy_from_slice(&detail.write(&wire, true, valid, color_ok)?.to_ne_bytes());
+    } else {
+        drop(pin);
+        reply[0] = 1; // End of the list.
     }
-    drop(pin);
     request.write(req_len, &*reply)
 }
 
 fn explicit(file: &File, request: &Request, abi: Abi) -> Status {
     request.exact(abi.validate_mode_size())?;
-    let (ids, validation, color, mode, offset) = if abi.since_615() {
+    let (ids, mut validation, color, wire, tail, offset) = if abi.since_615() {
         let data = request.read::<TimingRequest<16>>()?;
-        (data.ids, data.validation, data.color, data.timing.decode(), size_of::<TimingRequest<16>>())
+        (
+            data.ids,
+            data.validation,
+            data.color,
+            data.timing,
+            data.tail,
+            size_of::<TimingRequest<16>>(),
+        )
     } else {
         let data = request.read::<TimingRequest>()?;
-        (data.ids, data.validation, [0; 16], data.timing.decode(), size_of::<TimingRequest>())
+        (
+            data.ids,
+            data.validation,
+            [0; 16],
+            data.timing,
+            data.tail,
+            size_of::<TimingRequest>(),
+        )
     };
     let [device, display, dpy] = ids;
     let display = abi.display(display);
     protocol::validate_mode(request.address, request.size, abi, device, display, dpy)?;
-    file.with_state(|state| queries::display_slot(state, device, display))?;
-    let mut valid = validation.accepts(&mode);
-    if valid && (color[4] != 0 || color[12] != 0) {
-        let mut edid = KBox::<[u8; queries::EDID_CAPACITY]>::zeroed(GFP_KERNEL).map_err(|_| ENOMEM)?;
-        let (pin, info, _) = file.with_state(|state| queries::query_dpy(state, abi, ids))?;
-        let len = pin.read(info.dpy_id, &mut edid[..]);
-        valid = pin.output_valid(&info, &edid[..len as usize], &color, mode.pixel_clock_khz);
-    }
+    let mode = wire.decode();
+    let detail = InfoRequest::parse(tail)?;
+    let mut edid = KBox::<[u8; queries::EDID_CAPACITY]>::zeroed(GFP_KERNEL).map_err(|_| ENOMEM)?;
+    let (pin, info, _) = file.with_state(|state| queries::query_dpy(state, abi, ids))?;
+    let len = pin.read(info.dpy_id, &mut edid[..]);
+    let edid = &edid[..len as usize];
     let mut reply = KBox::<[u8; 360]>::zeroed(GFP_KERNEL).map_err(|_| ENOMEM)?;
+    validation.resolve(edid, &mut reply[4..152]);
+    let timing_ok = validation.accepts(&mode, &wire);
+    let color_ok = !timing_ok || !abi.since_615() || (color[4] == 0 && color[12] == 0)
+        || pin.output_valid(&info, edid, &color, mode.pixel_clock_khz);
+    let valid = timing_ok && color_ok;
+    if valid {
+        validation.usage(pin.core_class(), &mut reply[160..352]);
+    }
+    drop(pin);
+    reply[152..156].copy_from_slice(&detail.write(&wire, false, valid, color_ok)?.to_ne_bytes());
     reply[0] = u8::from(valid);
     let length = request.size as usize - offset;
-    request.writer(offset, length).write_slice(&reply[..length]).map_err(|error| error.to_errno())
+    request
+        .writer(offset, length)
+        .write_slice(&reply[..length])
+        .map_err(|error| error.to_errno())
+}
+
+// R580 exposes one subdevice. Read the full request outside the ownership
+// locks and keep just the five masks for the one selectable subdevice.
+fn set_mode_status(
+    displays: u32,
+    targets: [u32; 5],
+    heads: u32,
+    mut authorized: impl FnMut(u32, u32) -> bool,
+    mut connected: impl FnMut(u32) -> bool,
+    reply: &mut [u8],
+) -> Status {
+    let mut rc = Ok(());
+    if displays & !1 != 0 {
+        reply[0] = 1; // INVALID_REQUESTED_DISPS_BITMASK
+        rc = Err(EPERM);
+    }
+    if displays & 1 == 0 {
+        return rc;
+    }
+    if targets[0] & !15 != 0 {
+        reply[8] = 1;
+        rc = Err(EPERM);
+    }
+    for head in 0..4 {
+        if targets[0] & (1 << head) == 0 {
+            continue;
+        }
+        if head >= heads {
+            reply[8] = 1; // INVALID_REQUESTED_HEADS_BITMASK
+            rc = Err(EPERM);
+            continue;
+        }
+        let field = 16 + head as usize * 0x1f0;
+        let mut remaining = targets[1 + head as usize];
+        let mut permitted = true;
+        let mut known = true;
+        loop {
+            let bit = if remaining == 0 {
+                u32::MAX
+            } else {
+                remaining & remaining.wrapping_neg()
+            };
+            permitted &= authorized(head, bit);
+            if remaining != 0 {
+                known &= connected(bit);
+            }
+            remaining &= !bit;
+            if remaining == 0 {
+                break;
+            }
+        }
+        if !permitted || !known {
+            reply[field] = if !permitted { 7 } else { 2 };
+            rc = Err(EPERM);
+        }
+    }
+    rc
 }
 
 fn set_mode(file: &File, request: &Request, abi: Abi) -> Status {
+    const REQUEST: usize = 155_992;
+    const REPLY: usize = 15_944;
+    const STRIDE: usize = 0x4c28;
+    let missing = -(kernel::bindings::ENODEV as i32);
     request.exact(abi.set_mode_size())?;
-    let [device, _commit, displays] = request.read::<[u32; 3]>()?;
-    protocol::validate_set_mode(request.address, request.size, abi, device, displays)?;
-    permissions::require_modeset(file, device)?;
-    // The per-display mode request ABI still needs a commit implementation.
-    Err(EOPNOTSUPP)
+    let [handle, commit, displays] = request.read::<[u32; 3]>()?;
+    protocol::validate_set_mode(request.address, request.size, abi, handle, displays)?;
+    permissions::require_modeset(file, handle)?;
+    let mut targets = [0u32; 5];
+    let mut scratch = KVVec::new();
+    if abi == Abi::R580 {
+        let mut reader = UserSlice::new(
+            UserPtr::from_addr(request.address as usize).wrapping_byte_add(12),
+            REQUEST - 12,
+        )
+        .reader();
+        scratch
+            .resize(STRIDE + 4, 0u8, GFP_KERNEL)
+            .map_err(|_| ENOMEM)?;
+        let mut offset = 12;
+        for sd in 0..8 {
+            let end = if sd == 7 {
+                REQUEST
+            } else {
+                16 + (sd + 1) * STRIDE
+            };
+            reader
+                .read_slice(&mut scratch[..end - offset])
+                .map_err(|_| EPERM)?;
+            if sd == 0 {
+                let word = |i: usize| {
+                    u32::from_ne_bytes([scratch[i], scratch[i + 1], scratch[i + 2], scratch[i + 3]])
+                };
+                targets[0] = word(4);
+                for (head, mask) in targets[1..].iter_mut().enumerate() {
+                    *mask = word(12 + head * 0x1308);
+                }
+            }
+            offset = end;
+        }
+        scratch[..REPLY].fill(0);
+    }
+    let applied = {
+        let _owner = super::owner_lock();
+        file.with_state(|state| {
+            let dev = state.device(handle).ok_or(EINVAL)?;
+            if state.abi.current() != abi || dev.display.is_null() {
+                return Err(EINVAL);
+            }
+            permissions::check_display_permission(file, dev, false)?;
+            // SAFETY: the file lock keeps the slot and its connector snapshot alive.
+            let display = unsafe { &*dev.display };
+            if abi == Abi::R580 {
+                let limited = commit as u8 != 0
+                    && permissions::require_sub_owner(state, file, handle).is_err();
+                set_mode_status(
+                    displays,
+                    targets,
+                    dev.heads,
+                    |head, bit| !limited || permissions::head_allowed(file, dev, 1, head, bit, 0),
+                    |bit| display.connector_by_mask(bit).is_some(),
+                    &mut scratch[..REPLY],
+                )?;
+            } else if displays & !1 != 0 {
+                return Err(EINVAL);
+            }
+            // Actual commits still go through DRM atomic. Do not report
+            // successful hardware changes for a validation-only chardev.
+            if commit as u8 != 0 || !display.flip_ready() {
+                return Err(missing);
+            }
+            Ok(())
+        })
+    };
+    if abi == Abi::R580 && (applied.is_ok() || applied == Err(EPERM)) {
+        request
+            .writer(REQUEST, REPLY)
+            .write_slice(&scratch[..REPLY])
+            .map_err(|_| EPERM)?;
+    }
+    applied
 }
 
 pub(super) fn ioctl(file: &File, request: &Request, abi: super::wire::Abi) -> Status {

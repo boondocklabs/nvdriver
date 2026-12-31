@@ -19,12 +19,52 @@ struct State {
     bits: u32,
     removed: bool,
     bus_master: bool,
+    dsn: u64,
 }
 
 struct Pci {
     state: Mutex<State>,
     mask: UnsafeCell<u64>,
     device: UnsafeCell<device>,
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nv_rs_pci_dsn(pci: *mut c_void) -> u64 {
+    // SAFETY: the test holds the PCI fixture alive through this operation.
+    unsafe { pci.cast::<Pci>().as_ref() }.map_or(0, |pci| pci.state.lock().unwrap().dsn)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fixture_pci_set_dsn(pci: *mut c_void, dsn: u64) {
+    // SAFETY: the fixture owner supplies a live simulated PCI handle.
+    unsafe { &(*pci.cast::<Pci>()).state }.lock().unwrap().dsn = dsn;
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nv_rs_pci_upstream_identity(
+    _: *mut c_void,
+    bdf_key: *mut u64,
+    vid_did: *mut u32,
+    dsn: *mut u64,
+) -> i32 {
+    // SAFETY: each optional output, when provided, is writable by the fixture.
+    unsafe {
+        if !bdf_key.is_null() {
+            bdf_key.write((1 << 63) | 0x10);
+        }
+        if !vid_did.is_null() {
+            vid_did.write(0x8086_1234);
+        }
+        if !dsn.is_null() {
+            dsn.write(0);
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn nv_rs_pci_bridge_identity_present(vid_did: u32, _: u64) -> i32 {
+    if matches!(vid_did, 0 | u32::MAX) { -22 } else { 0 }
 }
 
 static CURRENT: AtomicPtr<Pci> = AtomicPtr::new(ptr::null_mut());
@@ -44,6 +84,7 @@ extern "C" fn fixture_pci_create() -> *mut c_void {
                 bits: 0,
                 removed: false,
                 bus_master: false,
+                dsn: 0,
             }),
             mask: UnsafeCell::new(initial_mask),
             device: UnsafeCell::new(device {

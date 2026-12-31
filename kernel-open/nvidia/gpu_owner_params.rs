@@ -726,6 +726,9 @@ scalar!(GDDR5X_TIMING_PROFILE, nv_rs_gddr5x_timing_profile, "gddr5x_timing_profi
 
 scalar!(NVLINK, nv_rs_nvlink_enabled, "nvlink", bool, "bool", param_ops_bool, true, 0o444, "Automatically bring up GV100 NVLink 2.0 (MINION + AN0 discovery + ACTIVE + HSHUB) on all NVLink GPUs (default: 1)");
 
+scalar!(GM107_GDDR5_PROFILE, nv_rs_gm107_gddr5_profile, "gm107_gddr5_profile", u32, "uint", param_ops_uint, 0, 0o444, "Quadro K2200 GDDR5 sub-timing profile (0=stock, 1=mild, 2=tight, 3=aggressive)");
+scalar!(UNLOCK_ADA_TPC, nv_rs_unlock_ada_tpc, "unlock_ada_tpc", bool, "bool", param_ops_bool, false, 0o444, "Opt-in experimental Ada pre-GSP RECONF-cut TPC reactivation (default 0)");
+scalar!(ADA_TPC_DROP_MS, nv_rs_ada_tpc_drop_ms, "ada_tpc_drop_ms", u32, "uint", param_ops_uint, 335, 0o444, "Delay before restoring Ada GPC_OVR to stock for SEC2 WPR1 lock (50..1000 ms, default 335)");
 scalar!(UNLOCK_ADA_TENSOR, nv_rs_unlock_ada_tensor, "unlock_ada_tensor", bool, "bool", param_ops_bool, false, 0o444, "Opt-in Turing/Ampere/Ada pre-GSP SM speed-select FP32-accumulate Tensor Core unlock (alias: unlock_tensor_fp32_acc; default: 0)");
 
 scalar!(DYN_BAR1_P2P, nv_rs_dyn_bar1_p2p, "dyn_bar1_p2p", bool, "bool", param_ops_bool, true, 0o444, "Enable Dynamic BAR1 P2P (RMDynBar1P2PEnable=1 + RMDisableFeatureDisablement=1) in GSP-RM registry (default: 1)");

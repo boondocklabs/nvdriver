@@ -40,6 +40,11 @@ unsafe extern "C" fn publish_ready(context: *mut c_void) {
     let owner = unsafe { &*context.cast::<Owner>() };
     let runtime = &owner.runtime;
     if !runtime.parked.swap(true, Ordering::AcqRel) {
+        #[cfg(all(nv_rs_unified, CONFIG_HWMON))]
+        if !runtime.blocks_open() {
+            // SAFETY: the PCI lease guards readiness against concurrent AER.
+            unsafe { crate::hwmon_native::worker_ready(nv_rs_pci_device(owner.pci).cast()) };
+        }
         runtime.error.store(0, Ordering::Relaxed);
         unsafe { bindings::complete(runtime.ready.get()) };
     }
@@ -103,6 +108,12 @@ pub(super) struct Runtime {
     stopping: AtomicBool,
     aer: AtomicBool,
     aer_drained: AtomicBool,
+    #[cfg(nv_rs_unified)]
+    minor: AtomicI32,
+    #[cfg(nv_rs_unified)]
+    ticket: core::sync::atomic::AtomicU64,
+    #[cfg(nv_rs_unified)]
+    bar1_bytes: core::sync::atomic::AtomicU64,
     resume_pending: AtomicBool,
     restoring: AtomicU32,
     restore_wait: WaitQueue,
@@ -129,6 +140,8 @@ impl Runtime {
     }
 
     pub(super) unsafe fn init_gr_reset(&self) {
+        #[cfg(nv_rs_unified)]
+        self.minor.store(-1, Ordering::Relaxed);
         // SAFETY: the zeroed owner is pinned and has not been published.
         unsafe {
             bindings::__mutex_init(
@@ -193,6 +206,11 @@ impl Runtime {
         self.gr_state.store(Idle as u32, Ordering::Relaxed);
         self.gr_rc.store(0, Ordering::Relaxed);
         self.error.store(0, Ordering::Relaxed);
+        #[cfg(nv_rs_unified)]
+        {
+            self.ticket.store(0, Ordering::Relaxed);
+            self.bar1_bytes.store(u64::MAX, Ordering::Release);
+        }
     }
 }
 
@@ -228,6 +246,122 @@ fn register_owner(owner: *mut Owner) -> Option<i32> {
         .or_else(|| slots.iter().position(|entry| entry.is_null()))?;
     *slots.get_mut(slot)? = owner;
     Some(slot as i32)
+}
+
+#[cfg(nv_rs_unified)]
+impl Owner {
+    /// The registry assigns a unique, nonzero generation to each PCI binding.
+    pub(crate) fn session_id(&self) -> u64 {
+        // SAFETY: the key is immutable from publication through retirement.
+        unsafe { (*self.key.get()).generation() }
+    }
+
+    pub(crate) fn set_rm_minor(&self, minor: i32) {
+        self.runtime.minor.store(minor, Ordering::Release);
+    }
+
+    pub(crate) fn worker_state(&self) -> &'static core::ffi::CStr {
+        let r = &self.runtime;
+        if r.stopping.load(Ordering::Acquire) { c"stopping" }
+        else if r.starting.load(Ordering::Acquire) != 0 { c"starting" }
+        else if r.started() { c"started" } else { c"stopped" }
+    }
+
+    pub(crate) fn recovering(&self) -> bool {
+        self.runtime.aer.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn close_access(&self) {
+        // SAFETY: the driver pins the owner and its lease through AER.
+        unsafe { crate::pci_adapter_native::close_access(self.pci) };
+    }
+
+    pub(crate) fn access_closed(&self) -> bool {
+        // SAFETY: the driver pins the owner and its lease through AER.
+        unsafe { crate::pci_adapter_native::nv_rs_pci_is_removed(self.pci) }
+    }
+
+    fn saved_ready(&self) -> bool {
+        let gpu = self.gpu.cast::<crate::gpu::KernelGpu>();
+        // SAFETY: the PCI owner pins its GPU for the lifetime of the sysfs read.
+        self.runtime.started() && !self.runtime.blocks_open()
+            && self.runtime.starting.load(Ordering::Acquire) == 0
+            && unsafe {
+                !crate::gpu::nv_rs_gpu_pm_is_suspended(gpu)
+                    && !crate::gpu::nv_rs_gpu_pm_is_runtime_suspended(gpu)
+                    && !crate::gpu::nv_rs_gpu_pm_has_resume_failed(gpu)
+            }
+    }
+
+    fn saved_read<T>(&self, read: impl FnOnce() -> Option<T>) -> Option<T> {
+        if !self.saved_ready() { return None; }
+        let sample = read()?;
+        core::sync::atomic::fence(Ordering::Acquire);
+        self.saved_ready().then_some(sample)
+    }
+
+    pub(crate) fn client_vram(&self) -> Option<crate::nv_rs_core::rmapi::memory::ClientVramSnapshot> {
+        self.saved_read(|| {
+            let minor = u32::try_from(self.runtime.minor.load(Ordering::Acquire)).ok()?;
+            crate::rmapi_node::client_vram_snapshot(minor, self.session_id())
+        })
+    }
+
+    pub(crate) fn bar1_static_bytes(&self) -> Option<u64> {
+        self.saved_read(|| {
+            let value = self.runtime.bar1_bytes.load(Ordering::Acquire);
+            (value != u64::MAX).then_some(value)
+        })
+    }
+}
+
+// The same owner may restart repeatedly. A publication from an earlier BAR1
+// session must never overwrite its successor. Serialize tickets with removal.
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn nv_rs_runtime_bar1_sample_begin(pci: *mut c_void) -> u64 {
+    use core::sync::atomic::AtomicU64;
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let current = kernel::task::Task::current_raw();
+    let _lock = MutexGuard::lock(OWNERS.lock.get());
+    // SAFETY: unregister_owner uses the same lock before releasing the worker.
+    for raw in unsafe { &*OWNERS.slots.get() } {
+        // SAFETY: runtime owners remain pinned while registered.
+        let Some(owner) = (unsafe { raw.as_ref() }) else { continue };
+        if owner.pci != pci || owner.runtime.task.load(Ordering::Acquire) != current { continue; }
+        let ticket = NEXT.fetch_add(1, Ordering::Relaxed);
+        owner.runtime.bar1_bytes.store(u64::MAX, Ordering::Release);
+        owner.runtime.ticket.store(ticket, Ordering::Relaxed);
+        return ticket;
+    }
+    0
+}
+
+#[cfg(nv_rs_unified)]
+fn update_bar1_sample(ticket: u64, bytes: Option<u64>) {
+    if ticket == 0 { return; }
+    let _lock = MutexGuard::lock(OWNERS.lock.get());
+    // SAFETY: the registry mutex pins every registered runtime owner.
+    for raw in unsafe { &*OWNERS.slots.get() } {
+        // SAFETY: unregister_owner cannot remove a slot until we return.
+        let Some(owner) = (unsafe { raw.as_ref() }) else { continue };
+        if owner.runtime.ticket.load(Ordering::Relaxed) == ticket {
+            owner.runtime.bar1_bytes.store(bytes.unwrap_or(u64::MAX), Ordering::Release);
+            if bytes.is_none() {
+                owner.runtime.ticket.store(0, Ordering::Relaxed);
+            }
+            break;
+        }
+    }
+}
+
+#[cfg(nv_rs_unified)]
+pub(crate) fn nv_rs_runtime_bar1_sample_publish(ticket: u64, bytes: u64) {
+    update_bar1_sample(ticket, Some(bytes));
+}
+
+#[cfg(nv_rs_unified)]
+pub(crate) fn nv_rs_runtime_bar1_sample_retire(ticket: u64) {
+    update_bar1_sample(ticket, None);
 }
 
 fn unregister_owner(owner: *mut Owner) {
@@ -280,7 +414,21 @@ unsafe extern "C" fn worker(data: *mut c_void) -> i32 {
     let raw = data.cast::<Owner>();
     let owner = unsafe { &*raw };
     let runtime = &owner.runtime;
+    #[cfg(all(nv_rs_unified, CONFIG_HWMON))]
+    // SAFETY: this worker pins the PCI owner until the session closes.
+    let device = unsafe { nv_rs_pci_device(owner.pci).cast::<bindings::device>() };
+    #[cfg(all(nv_rs_unified, CONFIG_HWMON))]
+    // SAFETY: the PCI lease pins the device. Slot updates do not sleep.
+    unsafe {
+        crate::pci_adapter_native::while_operational(owner.pci, || {
+            crate::hwmon_native::worker_session_open(device);
+            if runtime.blocks_open() { crate::hwmon_native::worker_stop(device); }
+        });
+    }
     let rc = unsafe { nv_rs_gpu_first_open(owner.key.get()) };
+    #[cfg(all(nv_rs_unified, CONFIG_HWMON))]
+    // SAFETY: the worker still retains this binding during teardown.
+    unsafe { crate::hwmon_native::worker_stop(device) };
     runtime.error.store(rc, Ordering::Release);
     if !runtime.parked.load(Ordering::Acquire) {
         runtime
@@ -322,15 +470,24 @@ pub(crate) fn set_short_wait(pci: *mut c_void, fast: bool) {
 #[no_mangle]
 pub(crate) unsafe extern "C" fn nv_rs_runtime_park_wait(pci: *mut c_void) -> i32 {
     let raw = find_owner(pci);
-    let Some(owner) = (unsafe { raw.as_ref() }) else {
-        return unsafe { nv_rs_pci_call_unless_suspend_revoked(pci, None, ptr::null_mut()) };
+    let publish = |ready: bool| {
+        #[cfg(nv_rs_unified)]
+        // SAFETY: the runtime worker pins raw. Direct opens only test admission.
+        unsafe {
+            crate::pci_adapter_native::while_operational(pci, || {
+                if ready { publish_ready(raw.cast()) }
+            })
+        }
+        #[cfg(not(nv_rs_unified))]
+        unsafe { nv_rs_pci_call_unless_suspend_revoked(pci, ready.then_some(publish_ready), raw.cast()) }
     };
+    let Some(owner) = (unsafe { raw.as_ref() }) else { return publish(false) };
     let runtime = &owner.runtime;
     if runtime.task.load(Ordering::Acquire) != kernel::task::Task::current_raw() {
-        return unsafe { nv_rs_pci_call_unless_suspend_revoked(pci, None, ptr::null_mut()) };
+        return publish(false);
     }
     if !runtime.parked.load(Ordering::Acquire) {
-        let ready = unsafe { nv_rs_pci_call_unless_suspend_revoked(pci, Some(publish_ready), raw.cast()) };
+        let ready = publish(true);
         if ready != 0 { return ready }
         super::nv_rs_rm_api_unlock();
         #[cfg(nv_rs_unified)]
@@ -735,6 +892,7 @@ pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_runtime_active(raw: *mut Owner) 
     };
     let runtime = &owner.runtime;
     runtime.started() || runtime.starting.load(Ordering::Acquire) != 0
+        || runtime.stopping.load(Ordering::Acquire)
 }
 
 fn stop_locked(runtime: &Runtime) -> i32 {
@@ -799,7 +957,7 @@ pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_runtime_stop_bounded(raw: *mut O
         runtime.wait.wake(1);
     }
     if !runtime.stopping.load(Ordering::Acquire) { return true; }
-    if unsafe { bindings::wait_for_completion_timeout(runtime.stopped.get(), timeout(timeout_ms)) } == 0 {
+    if unsafe { bindings::wait_for_completion_timeout(runtime.stopped.get(), timeout(timeout_ms.saturating_sub(waited))) } == 0 {
         return false;
     }
     runtime.parked.store(false, Ordering::Release);
@@ -811,6 +969,13 @@ pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_runtime_stop_bounded(raw: *mut O
 pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_set_aer_recovering(raw: *mut Owner, recovering: bool) {
     if let Some(owner) = unsafe { raw.as_ref() } {
         owner.runtime.aer.store(recovering, Ordering::Release);
+        #[cfg(nv_rs_unified)]
+        // SAFETY: the PCI callback pins the owner through all AER phases.
+        unsafe {
+            crate::pci_adapter_native::set_aer(owner.pci, recovering);
+            #[cfg(CONFIG_HWMON)]
+            if recovering { crate::hwmon_native::worker_stop(nv_rs_pci_device(owner.pci).cast()); }
+        }
     }
 }
 

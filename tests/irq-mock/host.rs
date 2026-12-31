@@ -75,6 +75,8 @@ pub(super) struct State {
     pub(super) choose_mode: u32,
     pub(super) module_available: bool,
     pub(super) runtime_kthread: bool,
+    pub(super) allow_warning: bool,
+    pub(super) warning: Option<u32>,
 }
 
 impl Default for State {
@@ -98,6 +100,8 @@ impl Default for State {
             choose_mode: bindings::PCI_IRQ_MSIX,
             module_available: true,
             runtime_kthread: false,
+            allow_warning: false,
+            warning: None,
         }
     }
 }
@@ -374,10 +378,11 @@ pub(super) mod bindings {
     }
 
     pub(crate) unsafe fn __printk_ratelimit(_: *const core::ffi::c_char) -> i32 {
-        0
+        inspect(|state| i32::from(state.allow_warning))
     }
 
-    pub(crate) unsafe fn _dev_warn(_: *mut device, _: *const core::ffi::c_char, _: u32) {
-        unreachable!();
+    pub(crate) unsafe fn _dev_warn(dev: *mut device, _: *const core::ffi::c_char, code: u32) {
+        assert!(!dev.is_null());
+        configure(|state| state.warning = Some(code));
     }
 }

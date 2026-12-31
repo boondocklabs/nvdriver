@@ -241,6 +241,7 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_gem_prime_fence_attach(
 ) -> i32 {
     result((|| unsafe {
         let _access = DeviceAccess::enter(dev)?;
+        atomic::kms_for_ioctls(dev)?;
         let p = &*data.cast::<PrimeAttach>();
         let buffer = GemRef::lookup(file, p.handle)?;
         let context = GemRef::lookup(file, p.context)?;
@@ -257,6 +258,7 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_semsurf_fence_attach(
     // SAFETY: DRM supplies a valid ioctl payload and lookups pin the objects.
     result((|| unsafe {
         let _access = DeviceAccess::enter(dev)?;
+        atomic::kms_for_ioctls(dev)?;
         let p = &*data.cast::<SemaphoreAttach>();
         let buffer = GemRef::lookup(file, p.handle)?;
         let context = GemRef::lookup(file, p.context)?;
@@ -301,6 +303,7 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_semsurf_fence_create(
 ) -> i32 {
     result((|| unsafe {
         let _access = DeviceAccess::enter(dev)?;
+        atomic::kms_for_ioctls(dev)?;
         let p = &mut *data.cast::<CreateFence>();
         let context = GemRef::lookup(file, p.context)?;
         let fence = FenceRef::new(fence::create_semsurf_fence(context.0, p.value, p.timeout))?;
@@ -503,12 +506,13 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_semsurf_fence_wait(
 ) -> i32 {
     // SAFETY: DRM pins the file and request. The completion takes its own GEM and fence references.
     result((|| unsafe {
+        let _access = DeviceAccess::enter(dev)?;
+        atomic::kms_for_ioctls(dev)?;
         let p = &*data.cast::<WaitFence>();
         // R620 returns success before looking up the fence or queuing work.
         if p.before >= p.after {
             return Ok(0);
         }
-        let _access = DeviceAccess::enter(dev)?;
         let context = GemRef::lookup(file, p.context)?;
         if (*context.0).kind != FENCE_CTX || (*context.0).semsurf.is_null() {
             return Err(EINVAL);
@@ -704,7 +708,8 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_semsurf_export_to_syncobj_point(
 ) -> i32 {
     result((|| unsafe {
         let _access = DeviceAccess::enter(dev)?;
-        export_point(file, &*data.cast::<ExportPoint>(), atomic::kms_for_ioctls(dev).is_ok())
+        atomic::kms_for_ioctls(dev)?;
+        export_point(file, &*data.cast::<ExportPoint>(), true)
     })())
 }
 
@@ -715,6 +720,7 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_syncobj_get_syncfd(
 ) -> i32 {
     result((|| unsafe {
         let _access = DeviceAccess::enter(dev)?;
-        get_syncfd(file, &mut *data.cast::<SyncFd>(), atomic::kms_for_ioctls(dev).is_ok())
+        atomic::kms_for_ioctls(dev)?;
+        get_syncfd(file, &mut *data.cast::<SyncFd>(), true)
     })())
 }

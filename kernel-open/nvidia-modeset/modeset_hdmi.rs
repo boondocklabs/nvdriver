@@ -33,6 +33,28 @@ const _: () = {
     assert!(core::mem::offset_of!(OutputPacket, bytes) == 0x15);
 };
 
+pub(super) fn publish(display: &super::Display, id: u32, hz: u64, deep: bool) -> Result<(), i32> {
+    if display.caps.is_gsp_rm == 0 || !id.is_power_of_two() {
+        return Ok(());
+    }
+    // Query a fresh snapshot under the same AUX lock held through enable.
+    #[cfg(nv_rs_modeset_unified)]
+    let sink = crate::modeset_connectors_native::with_physical_edid(
+        display.h_client, id, 2048, super::hdmi_sink::Sink::parse,
+    ).unwrap_or_default();
+    #[cfg(not(nv_rs_modeset_unified))]
+    let sink = super::hdmi_sink::Sink::default();
+    let class = display.caps.core_channel_class;
+    if !sink.allows(class, hz, deep) {
+        return Err(-22);
+    }
+    let status = pushbuffer::control(display.h_client, 0x0073_0293, &mut [0, id, sink.caps(class)]);
+    if status != 0 && hz * (if deep { 5 } else { 4 }) / 4 > 340_000_000 {
+        return Err(super::EIO);
+    }
+    Ok(())
+}
+
 fn wait_idle(client: u32, class: u32) {
     for _ in 0..250 {
         let mut info = ChannelInfo {
@@ -46,6 +68,7 @@ fn wait_idle(client: u32, class: u32) {
         }
         unsafe { bindings::usleep_range_state(1000, 2000, bindings::TASK_UNINTERRUPTIBLE) };
     }
+    kernel::pr_warn!("nvidia_rs_modeset: Core remained busy after HDMI modeset, client {:#x}\n", client);
 }
 
 fn packet<const N: usize>(client: u32, display: u32, head: u32, bytes: &[u8; N]) -> u32 {

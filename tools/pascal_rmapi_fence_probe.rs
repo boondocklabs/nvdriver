@@ -57,7 +57,6 @@ unsafe extern "C" {
     fn sigprocmask(how: c_int, set: *const SignalSet, old: *mut SignalSet) -> c_int;
     fn alarm(seconds: u32) -> u32;
     fn _exit(status: c_int) -> !;
-    fn strtoul(text: *const c_char, end: *mut *mut c_char, radix: c_int) -> c_ulong;
     fn sscanf(input: *const c_char, format: *const c_char, ...) -> c_int;
     fn strerror(errno: c_int) -> *const c_char;
 }
@@ -418,7 +417,7 @@ fn prepare(bdf: &CStr, instance: u32) -> Result<(), ()> {
         status: 0,
     };
     let root = exchange::<_, 48>(&control, RM_ALLOC_IOCTL, root, "root", |reply| reply.status)?;
-    if root.class != 0x41 {
+    if root.h_new == 0 {
         return Err(());
     }
 
@@ -426,12 +425,16 @@ fn prepare(bdf: &CStr, instance: u32) -> Result<(), ()> {
         file: &control,
         client: root.h_new,
     };
-    let result = identify_gp100(&rm, &card, instance).and_then(|gpu_id| {
-        create_channel(&rm)?;
-        prepare_memory(&rm, &gpu_node, gpu_id)
-    });
-    // The CPU page was never inserted in a GPU page table.
-    if rm.client != 0 {
+    let result = if root.class == 0x41 {
+        identify_gp100(&rm, &card, instance).and_then(|gpu_id| {
+            create_channel(&rm)?;
+            prepare_memory(&rm, &gpu_node, gpu_id)
+        })
+    } else {
+        Err(())
+    };
+    // Release any allocated root, including an unexpected returned class.
+    {
         let free = RmFree {
             h_root: rm.client,
             h_parent: 0,
@@ -469,6 +472,24 @@ fn arm_watchdog() -> bool {
     true
 }
 
+fn parse_instance(text: &str) -> Option<u32> {
+    if !text.as_bytes().first()?.is_ascii_digit() {
+        return None;
+    }
+    let (digits, radix) =
+        if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+            (hex, 16)
+        } else if text.starts_with('0') {
+            (text, 8)
+        } else {
+            (text, 10)
+        };
+    if digits.starts_with('+') {
+        return None;
+    }
+    u32::from_str_radix(digits, radix).ok().filter(|&n| n <= 31)
+}
+
 fn main() -> ExitCode {
     let mut args = env::args_os();
     let program = args.next().unwrap_or_default();
@@ -476,16 +497,12 @@ fn main() -> ExitCode {
     match remaining.as_slice() {
         [option] if option == "--self-test" => return u8::from(!self_test()).into(),
         [option, bdf, instance] if option == "--prepare-only" => {
-            let instance = CString::new(instance.as_bytes()).expect("argument without null");
-            let mut end = ptr::null_mut();
-            let number = unsafe { strtoul(instance.as_ptr(), &mut end, 0) };
-            if number <= 31 && !ptr::eq(end.cast_const(), instance.as_ptr()) && unsafe { *end == 0 }
-            {
+            if let Some(number) = instance.to_str().and_then(parse_instance) {
                 if !arm_watchdog() {
                     return 1.into();
                 }
                 let bdf = CString::new(bdf.as_bytes()).expect("argument without null");
-                let result = prepare(&bdf, number as u32);
+                let result = prepare(&bdf, number);
                 unsafe { alarm(0) };
                 return u8::from(result.is_err()).into();
             }

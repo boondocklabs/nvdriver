@@ -254,6 +254,10 @@ pub(crate) fn current_euid() -> u32 {
 
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_current_uid() -> u32 {
+    current_uid()
+}
+
+pub(crate) fn current_uid() -> u32 {
     sample_current(|live| unsafe { uid(credentials(live), false) })
 }
 

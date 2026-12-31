@@ -172,6 +172,7 @@ export_modeset_symbol!(nv_rs_nvkms_mode_from_edid);
 export_modeset_symbol!(nv_rs_nvkms_mode_validate);
 export_modeset_symbol!(nv_rs_nvkms_edid_base_valid);
 export_modeset_symbol!(nv_rs_nvkms_edid_name);
+export_modeset_symbol!(nv_rs_nvkms_edid_sync_limits);
 export_modeset_symbol!(nv_rs_nvkms_surface_exists);
 export_modeset_symbol!(nv_rs_nvkms_surface_backing);
 export_modeset_symbol!(nv_rs_nvkms_perm_grant);
@@ -216,3 +217,67 @@ export_modeset_symbol!(nv_rs_nvkms_state_rel_file);
 export_modeset_symbol!(nv_rs_dmabuf_export_gem);
 export_modeset_symbol!(nv_rs_dmabuf_import_gem);
 export_modeset_symbol!(nv_rs_dmabuf_revoke_gem);
+
+#[cfg(nv_rs_unified)]
+#[path = "modeset_sessions.rs"]
+mod sessions;
+
+#[cfg(nv_rs_unified)]
+use core::pin::Pin;
+#[cfg(nv_rs_unified)]
+use kernel::{bindings as b, sync::Mutex};
+
+#[cfg(nv_rs_unified)]
+kernel::sync::global_lock! {
+    unsafe(uninit) static SESSIONS: Mutex<sessions::Sessions> = sessions::Sessions::new();
+}
+
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn init_sessions() {
+    // SAFETY: called once, before the first PCI binding can publish its device.
+    unsafe { SESSIONS.init() };
+}
+
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn note_gpu_probe(pdev: *mut b::pci_dev, gpu: u32, id: u64) {
+    // PCI holds pdev through remove. The matching verdict withdraws it
+    // under this same lock before remove can relinquish the device.
+    SESSIONS.lock().probe(gpu, id, pdev as usize);
+}
+
+#[cfg(nv_rs_unified)]
+pub(crate) fn note_gpu_quiescence(gpu: u32, id: u64, clean: bool) -> bool {
+    SESSIONS.lock().confirm(gpu, id, clean)
+}
+
+#[cfg(nv_rs_unified)]
+pub(crate) fn may_release_dma(gpu: u32, session: u64) -> bool {
+    SESSIONS.lock().releasable(gpu, session)
+}
+
+#[cfg(nv_rs_unified)]
+pub(crate) fn get_active_device(gpu: u32) -> Option<(u64, *mut b::pci_dev)> {
+    let sessions = SESSIONS.lock();
+    let (id, device) = sessions.current(gpu)?;
+    // SAFETY: the binding still holds this PCI device under the session
+    // lock. The returned reference belongs to the coherent DMA allocation.
+    let device = unsafe { b::pci_dev_get(device as *mut b::pci_dev) };
+    (!device.is_null()).then_some((id, device))
+}
+
+#[cfg(nv_rs_unified)]
+#[unsafe(no_mangle)]
+pub(crate) fn nv_rs_modeset_dma_gpu_current_session(gpu: u32) -> u64 {
+    SESSIONS.lock().current(gpu).map_or(0, |s| s.0)
+}
+
+#[cfg(nv_rs_unified)]
+#[unsafe(no_mangle)]
+pub(crate) fn nv_rs_modeset_dma_gpu_session_stop_confirmed(gpu: u32, session: u64) -> bool {
+    SESSIONS.lock().stopped(gpu, session)
+}
+
+#[cfg(nv_rs_unified)]
+export_modeset_symbol!(nv_rs_modeset_dma_gpu_current_session);
+#[cfg(nv_rs_unified)]
+export_modeset_symbol!(nv_rs_modeset_dma_gpu_session_stop_confirmed);

@@ -25,7 +25,7 @@ use kernel::{
 #[path = "modeset_connector_abi.rs"]
 pub(super) mod connector;
 #[cfg(nv_rs_modeset_unified)]
-use crate::modeset_connectors_native::connector::{Connector, DP, EDP};
+use crate::modeset_connectors_native::connector::{Connector, Signal, DP, EDP};
 #[cfg(nv_rs_modeset_unified)]
 use crate::modeset_semsurf_native::Semaphore;
 #[cfg(nv_rs_modeset_unified)]
@@ -33,7 +33,7 @@ use crate::modeset_vblank_native::Vblank;
 #[cfg(nv_rs_modeset_unified)]
 use crate::DrmCallbacks;
 #[cfg(not(nv_rs_modeset_unified))]
-use connector::{Connector, DP, EDP};
+use connector::{Connector, Signal, DP, EDP};
 
 const EINVAL: i32 = -(bindings::EINVAL as i32);
 const ENOMEM: i32 = -(bindings::ENOMEM as i32);
@@ -241,7 +241,12 @@ impl KmsDevice {
 
     /// Use the same route policy and cached sink snapshot as link training.
     /// Validation must not retrain the link or silently fall back to RGB8.
-    pub(crate) fn output_fits(&self, info: &Connector, khz: u32, deep: bool) -> bool {
+    pub(crate) fn core_class(&self) -> u32 {
+        self.display.caps.core_channel_class
+    }
+
+    #[cfg(nv_rs_modeset_unified)]
+    pub(crate) fn output_fits(&self, info: &Connector, edid: &[u8], khz: u32, deep: bool) -> bool {
         let _open = Guard::lock(Opaque::cast_into(&raw const OPEN_LOCK));
         // SAFETY: begin_remove owns OPEN_LOCK when setting this flag.
         if unsafe { *self.removing.get() } {
@@ -252,6 +257,9 @@ impl KmsDevice {
         if (matches!(display.caps.core_channel_class, 1..=0xc97c) && hz > i32::MAX as u32)
             || (deep && display.route.rgb8(info.dpy_id, info.connector_type)) {
             return false;
+        }
+        if info.connector_type == super::HDMI && display.rm_disp_ready && display.h_client != 0 {
+            return super::hdmi_sink::Sink::parse(edid).allows(display.caps.core_channel_class, u64::from(hz), deep);
         }
         if !display.rm_disp_ready || display.h_client == 0
             || !matches!(info.connector_type, DP | EDP)
@@ -701,7 +709,20 @@ impl StandaloneDisplay {
     pub(crate) fn set_monitor_power(&self, dpy: u32, on: bool) -> Result<(), i32> {
         // The file owns this display throughout the attribute transaction.
         let device = unsafe { self.device.as_ref() }.ok_or(-(bindings::ENODEV as i32))?;
+        let _open = Guard::lock(Opaque::cast_into(&raw const OPEN_LOCK));
+        // SAFETY: begin_remove sets this flag under OPEN_LOCK.
+        if unsafe { *device.removing.get() } || device.paused() || !device.display.dma_admitted() {
+            return Err(-(bindings::ENODEV as i32));
+        }
+        let _commit = Guard::lock(device.commit.get());
         let _guard = Guard::lock(Opaque::cast_into(&raw const KMS_LOCK));
+        let (_, info) = self.connector_by_mask(dpy).ok_or(EINVAL)?;
+        if matches!(info.connector_type, DP | EDP) && info.signal() == Signal::Dp {
+            // SAFETY: commit and KMS guards keep the head state immutable throughout wake.
+            let heads = unsafe { &*device.heads.get() };
+            return super::dp_power::set(&device.display, dpy, info.connector_type == EDP,
+                info.connected != 0, info.sor_index, on, heads);
+        }
         super::pushbuffer::kms_set_monitor_power_native(device.display.h_client, dpy, on)
     }
 
@@ -981,7 +1002,7 @@ unsafe extern "C" fn alloc_memory(
     let Some(device) = (unsafe { raw.as_ref() }) else {
         return ptr::null_mut();
     };
-    if device.paused() { return ptr::null_mut(); }
+    if device.paused() || !device.display.dma_admitted() { return ptr::null_mut(); }
     memory::allocate(&device.display, size, tiled, compressible, flags, |entry| {
         device.with_memory(|list| list.insert(entry))
     })
@@ -991,6 +1012,7 @@ unsafe extern "C" fn import_memory(raw: *mut KmsDevice, handle: u64, _: u64) -> 
     let Some(device) = (unsafe { raw.as_ref() }) else {
         return ptr::null_mut();
     };
+    if device.paused() || !device.display.dma_admitted() { return ptr::null_mut(); }
     device.with_memory(|list| list.import(handle))
 }
 
@@ -1003,6 +1025,7 @@ unsafe extern "C" fn import_memory_fd(
     let Some(device) = (unsafe { raw.as_ref() }) else {
         return ptr::null_mut();
     };
+    if device.paused() || !device.display.dma_admitted() { return ptr::null_mut(); }
     memory::import_fd(&device.display, fd, size, vidmem, |entry| {
         device.with_memory(|list| list.insert(entry))
     })
@@ -1032,6 +1055,7 @@ unsafe extern "C" fn export_memory_fd(raw: *mut KmsDevice, memory: *mut Memory, 
     let (Some(device), Some(memory)) = (unsafe { raw.as_ref() }, unsafe { memory.as_ref() }) else {
         return EINVAL;
     };
+    if device.paused() || !device.display.dma_admitted() { return -(bindings::ENODEV as i32); }
     memory::export_fd(&device.display, memory, fd)
 }
 
@@ -1052,6 +1076,7 @@ unsafe extern "C" fn export_dmabuf_sgt_fd(
     let Some(device) = (unsafe { raw.as_ref() }) else {
         return EINVAL;
     };
+    if device.paused() || !device.display.dma_admitted() { return -(bindings::ENODEV as i32); }
     memory::export_external_sgt(&device.display, table, size, fd, release)
 }
 

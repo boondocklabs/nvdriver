@@ -308,7 +308,7 @@ fn probe_device(dev: &Device) -> Result<(), i32> {
     info.boot0 = lease.read(0)?;
     info.boot1 = lease.read(4)?;
     info.boot42 = lease.read(0xa00)?;
-    if info.boot0 == u32::MAX || info.boot42 == u32::MAX {
+    if [info.boot0, info.boot42].into_iter().any(|v| v == u32::MAX || v >> 20 == 0xbad) {
         return Err(ENODEV);
     }
     #[cfg(nv_rs_unified)]
@@ -342,6 +342,15 @@ fn probe_device(dev: &Device) -> Result<(), i32> {
     unsafe {
         bindings::dev_set_drvdata(dev.dev(), owner);
         #[cfg(nv_rs_unified)]
+        crate::modeset_exports::note_gpu_probe(dev.0, nv_rs_pci_gpu_id(lease),
+            (*owner.cast::<crate::gpu_owner_native::Owner>()).session_id());
+        // GV100 first-open can reach worker readiness as soon as RM publishes.
+        #[cfg(nv_rs_unified)]
+        let early = binding::has_vram_publisher(info.vendor, info.device);
+        #[cfg(not(nv_rs_unified))]
+        let early = false;
+        let mut hwmon = if early { nv_rs_hwmon_register_dev(dev.dev().cast(), nv_rs_pci_gpu_id(lease)) } else { 0 };
+        #[cfg(nv_rs_unified)]
         let rc = crate::rmapi_ioctl_native::rmapi_pci_node::add_owned(dev.0, info.boot0, owner);
         #[cfg(not(nv_rs_unified))]
         let rc = nv_rs_rmapi_node_gpu_add(dev.0.cast(), info.boot0);
@@ -354,6 +363,8 @@ fn probe_device(dev: &Device) -> Result<(), i32> {
                 rc,
             );
         } else {
+            #[cfg(nv_rs_unified)]
+            (*owner.cast::<crate::gpu_owner_native::Owner>()).set_rm_minor(rc);
             // On success the RMAPI node owns its own PCI reference.
             if nv_rs_pci_get(lease)
                 && nv_rs_rmapi_node_gpu_reader(dev.0.cast(), Some(rmapi_read), Some(rmapi_put), lease) != 0
@@ -363,7 +374,10 @@ fn probe_device(dev: &Device) -> Result<(), i32> {
             #[cfg(not(nv_rs_unified))]
             nv_rs_rmapi_node_gpu_runtime(dev.0.cast(), owner);
         }
-        if nv_rs_hwmon_register_dev(dev.dev().cast(), nv_rs_pci_gpu_id(lease)) < 0 {
+        if !early { hwmon = nv_rs_hwmon_register_dev(dev.dev().cast(), nv_rs_pci_gpu_id(lease)); }
+        #[cfg(nv_rs_unified)]
+        if hwmon == 0 { crate::rmapi_node::nv_rs_rmapi_hwmon_registered(nv_rs_pci_gpu_id(lease)); }
+        if hwmon < 0 {
             bindings::_dev_warn(
                 dev.dev(),
                 c"failed to register /sys/class/hwmon sensor node\n"
@@ -420,6 +434,15 @@ unsafe extern "C" fn remove(pdev: *mut bindings::pci_dev) {
         nv_rs_rmapi_node_gpu_remove(pdev.cast());
         #[cfg(all(nv_rs_unified, not(nv_rs_edu_guest)))]
         {
+            // A failed runtime join or firmware teardown leaves its ctxdmas live.
+            // Record the verdict before dropping the PCI owner or returning memory.
+            let binding = &*owner.cast::<crate::gpu_owner_native::Owner>();
+            let gpu_id = dev.gpu_id();
+            let stop = crate::gpu_owner_native::runtime::drain_before_remove(binding);
+            let cleanup = crate::gsp_bringup::nv_rs_gpu_pm_suspend_cleanup(gpu_id, true);
+            if !crate::modeset_exports::note_gpu_quiescence(gpu_id, binding.session_id(), stop == 0 && cleanup == 0) {
+                bindings::_dev_warn(dev.dev(), c"modeset quiescence table full, GPU 0x%x\n".as_ptr().cast(), gpu_id);
+            }
             let pci = crate::gpu_owner_native::nv_rs_gpu_owner_pci_get(owner.cast());
             if pci.is_null() || !crate::rmapi_node::defer_pci_dma_unmap(pci) {
                 crate::rmapi_ioctl_native::rmapi_pci_node::unmap_device_dma(dev.dev());
@@ -1046,12 +1069,24 @@ fn nv_rs_gpu_pm_suspend_begin(
         // SAFETY: these objects are initialized in register() before publication.
         static mut RESUME: b::work_struct = unsafe { MaybeUninit::zeroed().assume_init() };
 
+        static STOPPING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+        static SCHEDULERS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+        // Unregistration must wait out publishers before cancel_work_sync.
+        // SeqCst orders admission against the stop flag in both directions.
+        fn schedule(action: impl FnOnce()) {
+            use core::sync::atomic::Ordering::SeqCst;
+            SCHEDULERS.fetch_add(1, SeqCst);
+            if !STOPPING.load(SeqCst) { action(); }
+            SCHEDULERS.fetch_sub(1, SeqCst);
+        }
+
         pub(super) fn schedule_resume() {
             // SAFETY: initialized with the notifier and joined on unregister.
-            unsafe {
+            schedule(|| unsafe {
                 b::queue_work_on(b::wq_misc_consts_WORK_CPU_UNBOUND as i32,
                     b::system_freezable_wq, &raw mut RESUME);
-            }
+            });
         }
 
         unsafe extern "C" fn resume_one(dev: *mut b::device, _: *mut c_void) -> i32 {
@@ -1082,10 +1117,10 @@ fn nv_rs_gpu_pm_suspend_begin(
 
         pub(super) fn restart_later() {
             // SAFETY: unregister() joins retries before removing the driver.
-            unsafe {
+            schedule(|| unsafe {
                 b::queue_delayed_work_on(b::wq_misc_consts_WORK_CPU_UNBOUND as i32,
                     b::system_freezable_wq, &raw mut RETRY, b::__msecs_to_jiffies(5000));
-            }
+            });
         }
 
         // Only one GPU can reserve the system image. Visit CUDA users first.
@@ -1228,14 +1263,18 @@ fn nv_rs_gpu_pm_suspend_begin(
                     static_lock_class!().as_ptr());
                 b::timer_init_key(&raw mut RETRY.timer, Some(b::delayed_work_timer_fn),
                     b::TIMER_IRQSAFE, name, static_lock_class!().as_ptr());
-                b::register_pm_notifier(&raw mut NOTIFIER)
+                let result = b::register_pm_notifier(&raw mut NOTIFIER);
+                if result == 0 { STOPPING.store(false, core::sync::atomic::Ordering::SeqCst); }
+                result
             }
         }
 
         pub(crate) unsafe fn unregister() {
             // SAFETY: called exactly once, before unregistering the driver.
             unsafe {
+                STOPPING.store(true, core::sync::atomic::Ordering::SeqCst);
                 b::unregister_pm_notifier(&raw mut NOTIFIER);
+                while SCHEDULERS.load(core::sync::atomic::Ordering::SeqCst) != 0 { b::msleep(1); }
                 b::cancel_delayed_work_sync(&raw mut RETRY);
                 b::cancel_work_sync(&raw mut RESUME);
             }
@@ -1604,6 +1643,8 @@ unsafe extern "C" fn aer_error_detected(
                 nv_rs_gpu_pm_mark_suspend_teardown_skipped(dev.gpu_id());
             }
             worker_stopped = nv_rs_gpu_owner_runtime_stop_bounded(owner.cast(), 10000);
+            #[cfg(nv_rs_unified)]
+            if !worker_stopped { (*owner.cast::<crate::gpu_owner_native::Owner>()).close_access(); }
         }
         bindings::pci_clear_master(pdev);
     }
@@ -1673,7 +1714,7 @@ unsafe extern "C" fn aer_slot_reset(pdev: *mut bindings::pci_dev) -> bindings::p
     // SAFETY: this callback runs with driver data stable. No Bus Master
     // restoration is allowed without a successful drain for this AER.
     unsafe {
-        if !dev.owner().cast::<crate::gpu_owner_native::Owner>().as_ref().is_some_and(|o| o.aer_drained()) {
+        if !dev.owner().cast::<crate::gpu_owner_native::Owner>().as_ref().is_some_and(|o| o.aer_drained() && !o.access_closed()) {
             bindings::pci_clear_master(pdev);
             return aer_disconnect(pdev, dev.gpu_id());
         }
@@ -1747,6 +1788,10 @@ unsafe fn reset_after_drain(pdev: *mut bindings::pci_dev) -> bindings::pci_ers_r
         return bindings::pci_ers_result_PCI_ERS_RESULT_RECOVERED;
     }
     let was_revoked = if revoked { unsafe { nv_rs_pci_clear_suspend_dma_revoked(lease) } } else { false };
+    #[cfg(nv_rs_unified)]
+    // SAFETY: error_detected drained all DMA and the slot now verified alive.
+    let error = unsafe { crate::pci_adapter_native::restore_bus_master(lease) };
+    #[cfg(not(nv_rs_unified))]
     let error = unsafe { nv_rs_pci_bus_master(lease, true) };
     if error != 0 {
         unsafe {
@@ -1767,9 +1812,16 @@ unsafe extern "C" fn aer_resume(pdev: *mut bindings::pci_dev) {
     let owner = dev.owner();
     unsafe {
         if !owner.is_null() {
-            nv_rs_gpu_owner_runtime_stop_bounded(owner.cast(), 10000);
+            let stopped = nv_rs_gpu_owner_runtime_stop_bounded(owner.cast(), 10000);
             #[cfg(nv_rs_unified)]
             {
+                let binding = &*owner.cast::<crate::gpu_owner_native::Owner>();
+                if !stopped { binding.close_access(); }
+                if binding.access_closed() {
+                    bindings::pci_clear_master(pdev);
+                    let _ = aer_disconnect(pdev, dev.gpu_id());
+                    return;
+                }
                 dmabuf::restore_aer_pdev(pdev);
                 let gpu_id = dev.gpu_id();
                 if gpu_id != 0 { bar1::restore_bar1_suspend(gpu_id); }
@@ -1808,7 +1860,15 @@ static IDS: [bindings::pci_device_id; 2] = [
     unsafe { MaybeUninit::zeroed().assume_init() },
 ];
 
+#[cfg(nv_rs_unified)]
+#[path = "pci_binding.rs"]
+mod binding;
+
 static mut DRIVER: bindings::pci_driver = bindings::pci_driver {
+    #[cfg(nv_rs_unified)]
+    groups: (&raw mut binding::DRIVERS).cast(),
+    #[cfg(nv_rs_unified)]
+    dev_groups: (&raw mut binding::DEVICES).cast(),
     name: c"nvidia_rs".as_ptr().cast(),
     id_table: IDS.as_ptr(),
     probe: Some(probe),

@@ -61,6 +61,7 @@ mod kernel_vec {
             self.0.push(item);
             Some(self.0.len() - 1)
         }
+        pub fn len(&self) -> usize { self.0.len() }
         pub fn iter(&self) -> std::slice::Iter<'_, T> {
             self.0.iter()
         }
@@ -377,7 +378,7 @@ mod rmapi {
     #[path = "../../src/nvidia/src/rmapi/page_set.rs"]
     pub mod page_set;
     pub mod memory {
-        #[derive(Clone, Copy)]
+        #[derive(Clone, Copy, PartialEq)]
         pub struct Extent { pub base: u64, pub last: u64 }
     }
 }
@@ -422,8 +423,8 @@ mod ga10x {
     thread_local! { static GPU: Cell<*mut Ga10xGpu> = const { Cell::new(core::ptr::null_mut()) }; }
     pub fn get(gpu: u32) -> Option<&'static mut Ga10xGpu> {
         // SAFETY: reserve() lends its exclusive borrow to one synchronous
-        // lookup. The reservation stores only the buffers, never this borrow.
-        let g = unsafe { GPU.with(Cell::take).as_mut() }?;
+        // lookup at a time. Reserve rechecks presence after allocation.
+        let g = unsafe { GPU.with(Cell::get).as_mut() }?;
         (gpu == g.gpu_id).then_some(g)
     }
     pub fn zero_heap_after_sleep(g: &mut Ga10xGpu) { assert!(g.paused); }

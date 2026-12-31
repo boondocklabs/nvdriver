@@ -12,6 +12,65 @@ struct Framebuffer {
     has_unscannable_import: bool,
     imported_cursor: bool,
     has_window: bool,
+    window_class: u32,
+    primary: Layout,
+    min_pitch: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ImportLayout {
+    kind: u32,
+    log2_gobs_y: u32,
+    pitch_in_blocks: u32,
+}
+
+impl ImportLayout {
+    pub(super) fn decode(raw: &[u8; 28]) -> Self {
+        let word = |i: usize| u32::from_ne_bytes([raw[i], raw[i+1], raw[i+2], raw[i+3]]);
+        Self { kind: word(4), log2_gobs_y: word(12), pitch_in_blocks: word(20) }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Layout {
+    pub(crate) modifier: u64,
+    pub(crate) pitch: u32,
+}
+
+impl Layout {
+    // Explicit modifiers have already been matched against the device's
+    // uncompressed list. Implicit BL imports retain the actual GOB height.
+    fn resolve(explicit: Option<u64>, imported: Option<ImportLayout>, tiled: bool,
+               modifiers: &[u64; 8], mut pitch: u32) -> Option<Self> {
+        let modifier = match (explicit, imported) {
+            (Some(m), _) => m,
+            (None, Some(m)) if m.kind == 0 && m.log2_gobs_y <= 5 => {
+                pitch = m.pitch_in_blocks.checked_mul(64)?;
+                modifiers[m.log2_gobs_y as usize]
+            }
+            (None, Some(m)) if m.kind == 1 => 0,
+            (None, Some(_)) => return None,
+            (None, None) if tiled => modifiers[4],
+            _ => 0,
+        };
+        if pitch == 0 || (explicit.is_none() && (imported.is_some_and(|m| m.kind == 0)
+            || imported.is_none() && tiled) && modifier >> 56 != 3) {
+            return None;
+        }
+        Some(Self { modifier, pitch })
+    }
+
+    fn extent(self, offset: u32, height: u32, min_pitch: u64) -> Option<u64> {
+        if offset & 1023 != 0 || u64::from(self.pitch) < min_pitch {
+            return None;
+        }
+        (u64::from(height) * u64::from(self.pitch)).checked_add(u64::from(offset))
+    }
+}
+
+pub(crate) unsafe fn layout(fb: &drm::drm_framebuffer) -> Layout {
+    // SAFETY: This driver creates all FBs with the embedded base at offset zero.
+    unsafe { (*core::ptr::from_ref(fb).cast::<Framebuffer>()).primary }
 }
 
 pub(crate) unsafe fn unscannable(fb: *mut drm::drm_framebuffer, cursor: bool) -> bool {
@@ -32,6 +91,9 @@ pub(crate) unsafe fn cursor_valid(fb: *mut drm::drm_framebuffer, w: u32, h: u32)
     unsafe {
         let fb = &*fb.cast::<Framebuffer>();
         cursor_fits(fb.has_window, fb.base.width, fb.base.height, (*fb.gem).base.size, w, h)
+            && (!fb.has_window || (fb.primary.modifier == 0 && fb.base.offsets[0] == 0
+                && fb.primary.pitch & 255 == 0 && fb.primary.pitch >> 8 <= 0x1fff
+                && fb.primary.pitch >= w * 4))
     }
 }
 
@@ -116,7 +178,11 @@ fn primary_pitch_fits(pitch: u32, window: bool) -> bool {
 /// The atomic plane state pins this driver's framebuffer for the call.
 pub(crate) unsafe fn primary_pitch_valid(fb: *mut drm::drm_framebuffer) -> bool {
     let fb = unsafe { &*fb.cast::<Framebuffer>() };
-    primary_pitch_fits(fb.base.pitches[0], fb.has_window)
+    let max = if fb.window_class == 0xc37e { 0x7fff } else { 0xffff };
+    primary_pitch_fits(fb.primary.pitch, fb.has_window)
+        && (!fb.has_window || (fb.base.width <= max && fb.base.height <= max
+            && u64::from(fb.primary.pitch) >= fb.min_pitch
+            && (fb.primary.modifier != 0 || fb.primary.pitch & 255 == 0)))
 }
 
 fn accepts_pitches(scannable: bool, explicit: bool, modifier: u64, pitches: &[u32]) -> bool {
@@ -143,6 +209,9 @@ unsafe fn framebuffer(
         if planes == 0 || planes > gems.len() || mode.width == 0 || mode.height == 0 {
             return Err(EINVAL);
         }
+        let mut primary = Layout::default();
+        let mut minimums = [0u64; 4];
+        let mut heights = [0u32; 4];
         let has_modifier = mode.flags & drm::DRM_MODE_FB_MODIFIERS != 0;
         if has_modifier {
             let modifier = mode.modifier[0];
@@ -155,12 +224,12 @@ unsafe fn framebuffer(
             let width = if plane == 0 {
                 mode.width
             } else {
-                mode.width.checked_div(u32::from(info.hsub)).ok_or(EINVAL)?
+                1 + mode.width.checked_sub(1).ok_or(EINVAL)?.checked_div(u32::from(info.hsub)).ok_or(EINVAL)?
             };
             let height = if plane == 0 {
                 mode.height
             } else {
-                mode.height
+                1 + mode.height.checked_sub(1).ok_or(EINVAL)?
                     .checked_div(u32::from(info.vsub))
                     .ok_or(EINVAL)?
             };
@@ -168,23 +237,50 @@ unsafe fn framebuffer(
                 return Err(EINVAL);
             }
             let min_pitch = drm::drm_format_info_min_pitch(info, plane as i32, width);
+            minimums[plane] = min_pitch;
+            heights[plane] = height;
             let pitch = u64::from(mode.pitches[plane]);
             if min_pitch == 0 || pitch < min_pitch {
                 return Err(EINVAL);
             }
             let gem = GemRef::lookup(file, mode.handles[plane])?;
-            let minimum = u64::from(height - 1)
-                .checked_mul(pitch)
-                .and_then(|size| size.checked_add(min_pitch))
-                .and_then(|size| size.checked_add(u64::from(mode.offsets[plane])))
-                .ok_or(EINVAL)?;
-            has_unscannable_import |= check_plane(gem.0, minimum)?
+            has_unscannable_import |= check_plane(gem.0, 0)?
                 || !supports_import((*gem.0).kind, window, false);
             *slot = Some(gem);
         }
 
         if !accepts_pitches(!has_unscannable_import, has_modifier, mode.modifier[0], &mode.pitches[..planes]) {
             return Err(EINVAL);
+        }
+        for (i, gem) in gems.iter().flatten().enumerate() {
+            let offset = mode.offsets[i];
+            let pitch = mode.pitches[i];
+            let bytes = if has_unscannable_import {
+                (u64::from(heights[i] - 1) * u64::from(pitch))
+                    .checked_add(minimums[i])
+                    .and_then(|n| n.checked_add(u64::from(offset)))
+                    .ok_or(EINVAL)?
+            } else {
+                // Snapshot backing properties while the DRM removal gate keeps
+                // NVKMS alive. Explicit modifiers never dereference kms_mem.
+                let mut tiled = false;
+                if !has_modifier && (*gem.0).kind == super::NVKMS {
+                    let _pin = crate::atomic::KmsAccess::enter(device).ok_or(super::ENODEV)?;
+                    tiled = (*gem.0).memory.as_ref().is_some_and(|m| m.block_linear != 0);
+                }
+                let pitch = if i == 0 && mode.width == 32 && mode.height == 32 && pitch == 128 {
+                    256
+                } else { pitch };
+                let resolved = Layout::resolve(has_modifier.then_some(mode.modifier[0]),
+                    (*gem.0).surface, tiled, &(*device).modifiers, pitch).ok_or(EINVAL)?;
+                if i == 0 {
+                    primary = resolved;
+                } else if resolved.modifier != primary.modifier {
+                    return Err(EINVAL);
+                }
+                resolved.extent(offset, heights[i], minimums[i]).ok_or(EINVAL)?
+            };
+            check_plane(gem.0, bytes)?;
         }
         let wrapper = b::__kmalloc_noprof(size_of::<Framebuffer>(), b::GFP_KERNEL | b::__GFP_ZERO)
             .cast::<Framebuffer>();
@@ -198,6 +294,9 @@ unsafe fn framebuffer(
         (*wrapper).gem = (*base).obj[0].cast();
         (*wrapper).has_unscannable_import = has_unscannable_import;
         (*wrapper).has_window = window.is_some();
+        (*wrapper).window_class = window.unwrap_or(0);
+        (*wrapper).primary = primary;
+        (*wrapper).min_pitch = minimums[0];
         (*wrapper).imported_cursor = !supports_import((*(*wrapper).gem).kind, window, true);
         drm::drm_helper_mode_fill_fb_struct(dev, base, info, mode);
         let ret = drm::drm_framebuffer_init(dev, base, &raw const FRAMEBUFFER_FUNCS.0);

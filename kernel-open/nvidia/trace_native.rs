@@ -3,7 +3,7 @@
 
 use crate::trace::{Failure, Flip, Sem};
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub fn nv_rs_trace_semsurf(kind: Sem, obj: u64, index: u64, a: u64, b: u64, status: i32) {
     #[cfg(CONFIG_EVENT_TRACING)]
     events::semsurf::emit(kind as u32, obj, index, a, b, status);
@@ -11,7 +11,7 @@ pub fn nv_rs_trace_semsurf(kind: Sem, obj: u64, index: u64, a: u64, b: u64, stat
     let _ = (kind, obj, index, a, b, status);
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub fn nv_rs_trace_flip(kind: Flip, head: u32, a: u64, b: u64, status: i32) {
     #[cfg(CONFIG_EVENT_TRACING)]
     events::kms_flip::emit(kind as u32, head, a, b, status);
@@ -19,12 +19,12 @@ pub fn nv_rs_trace_flip(kind: Flip, head: u32, a: u64, b: u64, status: i32) {
     let _ = (kind, head, a, b, status);
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub fn nv_rs_trace_timeout(value: i64, budget_ms: u32) {
     nv_rs_trace_failure(Failure::ForceComplete, value, budget_ms);
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub fn nv_rs_trace_failure(site: Failure, value: i64, budget_ms: u32) {
     #[cfg(CONFIG_EVENT_TRACING)]
     {

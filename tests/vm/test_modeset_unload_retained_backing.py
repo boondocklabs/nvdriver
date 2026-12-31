@@ -100,6 +100,13 @@ mod alloc {
         fn deref_mut(&mut self)->&mut T{&mut self.0}
     }
 }
+mod modeset_exports {
+    use super::bindings;
+    pub fn get_active_device(_:u32) -> Option<(u64,*mut bindings::pci_dev)> {
+        Some((42,unsafe { bindings::pci_get_domain_bus_and_slot(0,0,0) }))
+    }
+    pub fn nv_rs_modeset_dma_gpu_current_session(_:u32)->u64 {42}
+}
 mod bindings {
     use super::*;
     pub const EINVAL:i32=22;

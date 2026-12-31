@@ -57,7 +57,8 @@ impl Fault {
         }
         // Xid 31 encodes one VA and INFO record. Keep the first fault intact.
         if self.xid == 31 {
-            return self.restarts == other.restarts;
+            return self.detail_word() == other.detail_word()
+                && (self.instance == 0 || self.restarts == other.restarts);
         }
         self.restarts = self.restarts.max(other.restarts);
         self.mask |= other.mask;
@@ -92,6 +93,7 @@ struct Queue {
     poll: bool,
     deadline: Option<u64>,
     diagnostic: Option<Fault>,
+    diagnostic_overflow: Option<(u32, Fault)>,
     dropped: Option<Fault>,
     in_flight_instance: u64,
     in_flight_stale: bool,
@@ -111,6 +113,7 @@ impl Queue {
         poll: false,
         deadline: None,
         diagnostic: None,
+        diagnostic_overflow: None,
         dropped: None,
         in_flight_instance: 0,
         in_flight_stale: false,
@@ -126,7 +129,22 @@ impl Queue {
             && !self.poll
             && self.deadline.is_none()
             && self.diagnostic.is_none()
+            && self.diagnostic_overflow.is_none()
             && self.dropped.is_none()
+    }
+
+    fn diagnose(&mut self, fault: Fault) {
+        if let Some(previous) = self.diagnostic.as_mut() {
+            if previous.merge(fault, has_nack(self.gpu)) {
+                return;
+            }
+            if previous.generation == fault.generation {
+                let count = self.diagnostic_overflow.map_or(0, |(count, _)| count);
+                self.diagnostic_overflow = Some((count.saturating_add(1), fault));
+                return;
+            }
+        }
+        self.diagnostic = Some(fault);
     }
 
     fn push(&mut self, request: Request) -> bool {
@@ -185,6 +203,7 @@ impl State {
         Option<Request>,
         bool,
         Option<Fault>,
+        Option<(u32, Fault)>,
         Option<Fault>,
     )> {
         if !self.live {
@@ -194,7 +213,7 @@ impl State {
             let index = (self.cursor + step) % MAX_GPUS;
             let queue = &mut self.queues[index];
             let poll = queue.poll && queue.has_room();
-            if queue.count == 0 && !poll && queue.diagnostic.is_none() && queue.dropped.is_none() {
+            if queue.count == 0 && !poll && queue.diagnostic.is_none() && queue.diagnostic_overflow.is_none() && queue.dropped.is_none() {
                 continue;
             }
             self.cursor = (index + 1) % MAX_GPUS;
@@ -216,6 +235,7 @@ impl State {
                 request,
                 poll,
                 queue.diagnostic.take(),
+                queue.diagnostic_overflow.take(),
                 queue.dropped.take(),
             ));
         }
@@ -410,13 +430,7 @@ pub(crate) fn submit(gpu: u32, epoch: u64, fault: Fault) {
         }
         if fault.xid != 0 {
             if fault.instance == 0 {
-                if !queue
-                    .diagnostic
-                    .as_mut()
-                    .is_some_and(|queued| queued.merge(fault, has_nack(gpu)))
-                {
-                    queue.diagnostic = Some(fault);
-                }
+                queue.diagnose(fault);
             } else {
                 queue.push(Request { fault, retries: 0 });
             }
@@ -435,6 +449,7 @@ pub(crate) fn purge(gpu: u32) {
             queue.poll = false;
             queue.deadline = None;
             queue.diagnostic = None;
+            queue.diagnostic_overflow = None;
             queue.dropped = None;
             queue.in_flight_instance = 0;
             queue.in_flight_stale = false;
@@ -500,7 +515,7 @@ fn log_fault(gpu: u32, fault: Fault, reason: &str) {
 
 unsafe extern "C" fn run(_: *mut b::work_struct) {
     loop {
-        let Some((gpu, epoch, request, poll, diagnostic, dropped)) = with_state(State::next) else {
+        let Some((gpu, epoch, request, poll, diagnostic, overflow, dropped)) = with_state(State::next) else {
             return;
         };
         if let Some(fault) = diagnostic {
@@ -509,6 +524,10 @@ unsafe extern "C" fn run(_: *mut b::work_struct) {
             } else {
                 log_fault(gpu, fault, "has no context");
             }
+        }
+        if let Some((count, fault)) = overflow {
+            kernel::pr_err!("nvidia_rs: GPU {gpu:#x} dropped {count} PGRAPH diagnostics without context, last Xid {} (detail={:#x} warp={:#x})\n",
+                fault.xid, fault.detail_word(), fault.warp_esr);
         }
         if let Some(fault) = dropped {
             log_fault(gpu, fault, "recovery queue full");

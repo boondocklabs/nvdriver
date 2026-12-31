@@ -35,6 +35,9 @@ mod rmapi_bar1_lifecycle;
 mod rmapi_external;
 pub(crate) mod rmapi_file;
 pub(crate) mod rmapi_globals;
+pub(crate) mod rmapi_semsurf;
+#[cfg(all(nv_rs_unified, not(nv_rs_edu_guest), not(CONFIG_PREEMPT_RT)))]
+pub(crate) mod rmapi_nonstall;
 pub(crate) mod rmapi_host_dma;
 pub(crate) mod rmapi_kernel_init;
 mod rmapi_mmap;
@@ -50,6 +53,7 @@ pub(crate) mod rmapi_pins;
 mod rmapi_platform_mmap;
 #[cfg(CONFIG_PROC_FS)]
 mod rmapi_proc_gpu;
+#[cfg(CONFIG_PROC_FS)]
 pub(crate) use rmapi_proc_gpu::active_driver_version;
 #[cfg(CONFIG_PROC_FS)]
 mod rmapi_proc_prio;
@@ -142,6 +146,7 @@ struct FileContext {
     queued: AtomicUsize,
     first: *mut DataEvent,
     last: *mut DataEvent,
+    semsurf_ready: AtomicUsize,
 }
 
 // Shared layout of nv_rs_rmapi_gpu_node in rmapi_node.c.
@@ -213,8 +218,9 @@ unsafe extern "C" {
 
     fn nv_rs_unpriv_profiling() -> bool;
     fn nv_rs_gpu_nice_has_tracked(node: *mut c_void) -> bool;
-    #[cfg(not(nv_rs_rmapi_edu))]
-    fn nv_rs_gpu_dispatch_pending_kcbs();
+    #[cfg(not(any(nv_rs_unified, nv_rs_rmapi_edu)))]
+    #[link_name = "nv_rs_gpu_dispatch_pending_kcbs"]
+    fn standalone_dispatch_pending_kcbs();
     fn nv_rs_rmapi_prepare_alloc(
         control: bool,
         top: *const u8,
@@ -339,7 +345,8 @@ pub(crate) fn notify_nvpcf() {
 
 impl Drop for NodeLock {
     fn drop(&mut self) {
-        unsafe { b::mutex_unlock(&raw mut nv_rs_rmapi_lock) };
+        // SAFETY: each acquired guard releases its node lock exactly once.
+        unsafe { rmapi_globals::unlock_node() };
     }
 }
 
@@ -770,7 +777,9 @@ unsafe extern "C" fn nv_rs_rmapi_poll(file: *mut b::file, wait: *mut b::poll_tab
         let events = &(*context).events;
         // Check after registering the waiter. A ready bit is still consumed
         // atomically because another poller or GET_EVENT can clear it.
-        if (*context).queued.load(Ordering::Acquire) != 0 || events.load(Ordering::Acquire) & 1 != 0
+        if (*context).queued.load(Ordering::Acquire) != 0
+            || (*context).semsurf_ready.load(Ordering::Acquire) != 0
+            || events.load(Ordering::Acquire) & 1 != 0
                 && events.fetch_and(!1, Ordering::SeqCst) & 1 != 0
         {
             b::POLLPRI | b::POLLIN
@@ -790,10 +799,21 @@ unsafe fn direct(file: *mut b::file, req: &Request, top: &Buffer<'_>) -> Option<
             #[cfg(nv_rs_rmapi_edu)]
             EXPORT_DMABUF => export_dmabuf((*context).gpu, top),
             GET_EVENT if top.len == 16 => {
-                let status = if let Some(payload) = dequeue(context) {
+                // Normal events never wait for an RM call. If there is a reserved
+                // error, check the normal queue again after taking the node lock.
+                let mut payload = dequeue(context);
+                if payload.is_none() && (*context).semsurf_ready.load(Ordering::Acquire) != 0 {
+                    let mut lock = match NodeLock::lock() {
+                        Ok(lock) => lock,
+                        Err(error) => return Some(Err(error)),
+                    };
+                    payload = dequeue(context).or_else(|| rmapi_semsurf::dequeue(&mut lock, context));
+                }
+                let status = if let Some(payload) = payload {
                     if b::copy_to_user(top.qword(0) as *mut _, payload.as_ptr().cast(), 16) == 0 { 0 } else { 0x1e }
                 } else if (*context).events.fetch_and(!1, Ordering::SeqCst) & 1 != 0 { 0 } else { NO_EVENT };
-                top.set_word(8, u32::from((*context).queued.load(Ordering::Acquire) != 0));
+                top.set_word(8, u32::from((*context).queued.load(Ordering::Acquire) != 0
+                    || (*context).semsurf_ready.load(Ordering::Acquire) != 0));
                 top.set_word(12, status);
                 0
             }
@@ -1067,7 +1087,10 @@ fn transport(
                     *build_reply = Some((reservation, build_major, true));
                 }
             }
-            scheduling && nv_rs_gpu_nice_has_tracked(lock.state().cast())
+            let tracked = scheduling && nv_rs_gpu_nice_has_tracked(lock.state().cast());
+            #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+            rmapi_events::finish_ioctl(lock);
+            tracked
         };
         if let (Some(reply), Some(pin)) = (desc_reply.as_mut(), descriptor.as_ref()) {
             reply.created_id = pin.0.created_id;
@@ -1075,8 +1098,8 @@ fn transport(
         if reservation_failed {
             return Err(ENOMEM);
         }
-        #[cfg(not(nv_rs_rmapi_edu))]
-        nv_rs_gpu_dispatch_pending_kcbs();
+        #[cfg(not(any(nv_rs_unified, nv_rs_rmapi_edu)))]
+        standalone_dispatch_pending_kcbs();
         nv_rs_gpu_nice_schedule_if_active(has_nice_tsgs);
         rmapi_trace::runtime(req.command, top.reply(), result);
 

@@ -43,7 +43,7 @@ impl Library {
 fn main(){
     let api=Api::load().unwrap();
     assert!(api.egl.create_sync.is_some() && api.egl.destroy_sync.is_none());
-    native_fence(&api, ptr::null_mut());
+    assert!(native_fence(&api, ptr::null_mut()));
     assert_eq!(CLOSES.load(Relaxed),0);
     drop(api);
     assert_eq!(CLOSES.load(Relaxed),2);

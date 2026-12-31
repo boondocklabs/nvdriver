@@ -81,8 +81,10 @@ mod attrs {
 fn main(){
     assert_eq!(attrs::set(true,1,4),Err(-22));
     assert_eq!(attrs::set(false,1,0),Err(-1));
-    assert_eq!(attrs::set(true,2,0),Err(-95));
     assert_eq!(POWER.load(SeqCst),99);
+    // DisplayPort now routes to the output-specific implementation too.
+    attrs::set(true,2,0).unwrap();
+    assert_eq!(POWER.load(SeqCst),1);
     for v in [3,2,1,0] {
         attrs::set(true,1,v).unwrap();
         assert_eq!(POWER.load(SeqCst),u32::from(v==0));

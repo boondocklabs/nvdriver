@@ -134,6 +134,10 @@ unsafe fn release(gpu: u32, client: Option<(u32, (u32, u64))>) {
         while let Some(entry) = take(|entry| {
             entry.gpu == gpu
                 && client.is_none_or(|key| key == (entry.client, entry.identity))
+                && match &entry.backing {
+                    Backing::Coherent(dma) => crate::modeset_exports::may_release_dma(gpu, dma.session),
+                    Backing::Video { .. } => true,
+                }
                 && !matches!(entry.backing, Backing::Video { pending: false, .. })
         }) {
             match &entry.backing {
@@ -186,11 +190,23 @@ pub(crate) unsafe fn nv_rs_modeset_retry_scanout(gpu: u32) {
     unsafe {
         let api = LockGuard::acquire();
         let node = RmapiNodeLockGuard::acquire();
+        // Quiescence can arrive after the last modeset close. Reclaim only
+        // old stopped bindings here, never the active generation.
+        while let Some(entry) = take(|entry| {
+            entry.gpu == gpu && matches!(&entry.backing, Backing::Coherent(dma)
+                if crate::modeset_exports::nv_rs_modeset_dma_gpu_session_stop_confirmed(gpu, dma.session))
+        }) {
+            if let Backing::Coherent(dma) = &entry.backing {
+                free_coherent(dma);
+            }
+        }
         let mut cursor = HEAD;
         let candidate = loop {
             let Some(entry) = cursor.as_ref() else { return };
             if entry.gpu == gpu
                 && entry.client != 0
+                && !matches!(&entry.backing, Backing::Coherent(dma)
+                    if crate::modeset_exports::nv_rs_modeset_dma_gpu_current_session(gpu) != dma.session)
                 && entry.identity != (0, 0)
                 && !matches!(entry.backing, Backing::Video { pending: false, .. })
                 && crate::rmapi_node::modeset_identity(gpu, entry.client) == Some(entry.identity)

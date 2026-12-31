@@ -7,8 +7,8 @@ mod cuda_stress_probe;
 mod cuda_uvm_probe;
 
 use cuda_scale_probe::{
-    device_input, launch, mismatch, run_waves, transform, wave_steps, WaveConfig, WaveSteps, NAME,
-    PTX,
+    device_input, launch, mismatch, run_waves, transform, wave_steps, Teardown, WaveConfig,
+    WaveSteps, NAME, PTX,
 };
 use cuda_stress_probe::*;
 use std::{process::ExitCode, ptr};
@@ -22,7 +22,11 @@ const WAVES: usize = 2;
 const STREAMS: usize = 2;
 const EVENTS: usize = 8;
 
-fn small_buffers(runtime: &Runtime, kernels: &[Kernel]) -> Result<u64, Failure> {
+fn small_buffers(
+    runtime: &Runtime,
+    kernels: &[Kernel],
+    cleanup: &mut Teardown,
+) -> Result<u64, Failure> {
     let mut buffers = [0; BUFFERS];
     let mut input = [0; WORDS];
     let mut output = [0; WORDS];
@@ -71,8 +75,11 @@ fn small_buffers(runtime: &Runtime, kernels: &[Kernel]) -> Result<u64, Failure> 
         digest = hash_ends(digest, &output);
     }
     for (index, address) in buffers.into_iter().enumerate() {
-        runtime.set_current(kernel(index).context, "phase1_free_ctx")?;
-        check("phase1_free", unsafe { (runtime.free)(address) })?;
+        let status = unsafe { (runtime.context_current)(kernel(index).context) };
+        cleanup.record("phase1_free_ctx", status);
+        if status == 0 {
+            cleanup.record("phase1_free", unsafe { (runtime.free)(address) });
+        }
     }
     Ok(digest)
 }
@@ -80,6 +87,7 @@ fn small_buffers(runtime: &Runtime, kernels: &[Kernel]) -> Result<u64, Failure> 
 fn managed_ranges(
     runtime: &Runtime,
     managed: &Managed,
+    cleanup: &mut Teardown,
     kernels: &[Kernel],
     mut digest: u64,
 ) -> Result<u64, Failure> {
@@ -143,8 +151,11 @@ fn managed_ranges(
         digest = hash_ends(digest, output);
     }
     for (index, address) in ranges.into_iter().enumerate() {
-        runtime.set_current(kernel(index).context, "phase2_free_ctx")?;
-        check("phase2_free", unsafe { (runtime.free)(address) })?;
+        let status = unsafe { (runtime.context_current)(kernel(index).context) };
+        cleanup.record("phase2_free_ctx", status);
+        if status == 0 {
+            cleanup.record("phase2_free", unsafe { (runtime.free)(address) });
+        }
     }
     Ok(digest)
 }
@@ -174,7 +185,7 @@ fn managed_transform(index: usize) -> (u32, u32) {
     (0xA5A55A5A ^ index as u32, (index * 31 + 7) as u32)
 }
 
-fn run((runtime, managed, events): (Runtime, Managed, Events)) -> Result<(), Failure> {
+fn run((runtime, managed, events): (Runtime, Managed, Events)) -> Result<ExitCode, Failure> {
     let gpu_count = device_count(&runtime)?.min(8);
     let mut devices = Vec::with_capacity(gpu_count);
     let mut kernels = Vec::with_capacity(gpu_count);
@@ -195,11 +206,25 @@ fn run((runtime, managed, events): (Runtime, Managed, Events)) -> Result<(), Fai
         kernels.push(kernel);
     }
 
-    let digest = small_buffers(&runtime, &kernels)?;
-    let digest = managed_ranges(&runtime, &managed, &kernels, digest)?;
+    let mut cleanup = Teardown {
+        stop_on_failure: true,
+        ..Teardown::default()
+    };
+    let mut digest = small_buffers(&runtime, &kernels, &mut cleanup)?;
+    let mut ranges = 0;
+    if cleanup.first.is_none() {
+        ranges = RANGES;
+        digest = managed_ranges(&runtime, &managed, &mut cleanup, &kernels, digest)?;
+    }
     for kernel in kernels {
-        runtime.set_current(kernel.context, "base_cleanup_ctx")?;
-        kernel.close(&runtime, ["base_module_unload", "base_ctx_destroy"])?;
+        let status = unsafe { (runtime.context_current)(kernel.context) };
+        cleanup.record("base_cleanup_ctx", status);
+        cleanup.close(
+            &runtime,
+            kernel,
+            status == 0,
+            ["base_module_unload", "base_ctx_destroy"],
+        );
     }
 
     let config = WaveConfig {
@@ -208,7 +233,6 @@ fn run((runtime, managed, events): (Runtime, Managed, Events)) -> Result<(), Fai
         select_stream: |_| 0,
         steps: wave_steps!("phase3", "_ev1"),
     };
-    let mut cleanup = cuda_scale_probe::Teardown::default();
     let digest = run_waves::<CONTEXTS, STREAMS, EVENTS, WORDS>(
         config,
         &runtime,
@@ -217,25 +241,37 @@ fn run((runtime, managed, events): (Runtime, Managed, Events)) -> Result<(), Fai
         digest,
         &mut cleanup,
     )?;
-    if let Some((step, status)) = cleanup.first {
-        return Err(Failure::Cuda { step, status });
-    }
+    let (status, failure) = match cleanup.first {
+        Some((step, status)) => (
+            status,
+            format!(r#","failed_step":"{step}","cu_result":{status}"#),
+        ),
+        None => (0, String::new()),
+    };
+    let contexts = CONTEXTS * cleanup.waves_started;
     println!(
         concat!(
-            r#"{{"passed":true,"gpu_count":{},"small_bufs_total":{},"managed_ranges_total":{},"#,
+            r#"{{"passed":{},"gpu_count":{},"small_bufs_total":{},"managed_ranges_total":{},"#,
             r#""concurrent_contexts_per_wave":{},"total_contexts":{},"total_streams":{},"#,
-            r#""total_events":{},"digest":"0x{:016x}"}}"#,
+            r#""total_events":{},"digest":"0x{:016x}","rc_teardown":{}{}}}"#,
         ),
+        status == 0,
         gpu_count,
         BUFFERS,
-        RANGES,
+        ranges,
         CONTEXTS,
-        CONTEXTS * WAVES,
-        CONTEXTS * WAVES * STREAMS,
-        CONTEXTS * WAVES * EVENTS,
+        contexts,
+        contexts * STREAMS,
+        contexts * EVENTS,
         digest,
+        status,
+        failure,
     );
-    Ok(())
+    Ok(if status == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 fn main() -> ExitCode {

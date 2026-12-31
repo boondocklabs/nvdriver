@@ -209,6 +209,7 @@ struct Owner {
     closing: Cell<bool>,
     all_bank_fail_closed: Cell<bool>,
     mask_required: Cell<bool>,
+    bind_cleanup: Cell<bool>,
     #[cfg(not(nv_rs_unified))]
     installed: Cell<u32>,
     vectors: [UnsafeCell<Vector>; MAX_VECTORS],
@@ -919,6 +920,7 @@ unsafe fn prepare(
         closing: Cell::new(false),
         all_bank_fail_closed: Cell::new(false),
         mask_required: Cell::new(false),
+        bind_cleanup: Cell::new(false),
         #[cfg(not(nv_rs_unified))]
         installed: Cell::new(0),
         #[cfg(not(nv_rs_unified))]
@@ -1199,7 +1201,14 @@ pub unsafe extern "C" fn nv_rs_irq_bind(
     if owner.removed() {
         return -(bindings::ENODEV as i32);
     }
-    let error = unsafe { (bound.mask)(bound.context) };
+    let error = bound.mask();
+    // A partially applied mask may require a second verified cleanup on close.
+    if error == -(bindings::ESTALE as i32) && bound.mask() != 0 {
+        // SAFETY: cleanup needs the binding but it must never reach dispatch.
+        unsafe { owner.bound.get().write(Some(bound)) };
+        owner.bind_cleanup.set(true);
+        return owner.fail_closed(&guard, error, -(bindings::ENODEV as i32));
+    }
     if error == 0 {
         unsafe {
             owner.bound.get().write(Some(bound));
@@ -1296,6 +1305,9 @@ unsafe fn arm(owner: *mut c_void, once: Option<(Mask, Mask)>) -> i32 {
     }
     if owner.hot.armed.load(Ordering::Relaxed) {
         return -(bindings::EBUSY as i32);
+    }
+    if owner.bind_cleanup.get() {
+        return -(bindings::EOPNOTSUPP as i32);
     }
     // SAFETY: transition excludes concurrent binding changes.
     let Some(bound) = (unsafe { *owner.bound.get() }) else {

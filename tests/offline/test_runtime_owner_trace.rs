@@ -228,6 +228,12 @@ fn nv_rs_pci_call_unless_suspend_revoked(
     0
 }
 mod pci_adapter_native {
+    use super::*;
+    pub fn while_operational(_: *mut c_void, action: impl FnOnce()) -> i32 {
+        if SUSPENDED.load(Ordering::Acquire) || RACE.load(Ordering::Acquire) {return EIO}
+        action();
+        0
+    }
     pub mod rtd3 {
         use super::super::*;
         pub static PARKS: AtomicI32 = AtomicI32::new(0);
@@ -275,6 +281,10 @@ mod worker {
             assert_eq!(wait(), EIO);
             assert_eq!(READY.load(Ordering::Relaxed), 0);
             SUSPENDED.store(false, Ordering::Release);
+            RACE.store(true, Ordering::Release);
+            assert_eq!(wait(), EIO);
+            assert_eq!(READY.load(Ordering::Relaxed), 0);
+            RACE.store(false, Ordering::Release);
             r.gr_state.store(Pending, Ordering::Release);
             r.with_hshub(|state| state.submit([1, 2, 3, 6]));
             assert_eq!(wait(), 1);

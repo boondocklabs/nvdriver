@@ -126,7 +126,7 @@ unsafe extern "Rust" {
 #[repr(C)]
 pub(super) struct Memory {
     handle_id: u64,
-    size: u64,
+    pub(super) size: u64,
     page_count: u32,
     pub(super) block_linear: u8,
     compressible: u8,

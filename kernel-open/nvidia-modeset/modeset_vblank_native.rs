@@ -12,7 +12,6 @@ use core::{
 use kernel::{
     alloc::{flags::GFP_KERNEL, KBox},
     bindings,
-    ffi::c_ulong,
     static_lock_class,
     types::Opaque,
 };
@@ -40,13 +39,16 @@ unsafe extern "C" {
     fn nv_rs_nvkms_signal_unicast(file: *mut core::ffi::c_void);
     fn nv_rs_modeset_notify_vblank(gpu: u32, head: u32);
     fn nv_rs_modeset_notify_hotplug(gpu: u32, mask: u32);
+}
+
+unsafe extern "Rust" {
     fn nv_rs_modeset_register_irq_callback(
         kind: u32,
         gpu: u32,
         head_or_mask: u32,
         line: u32,
-        callback: c_ulong,
-        data: c_ulong,
+        callback: unsafe fn(usize, u32, u32),
+        data: usize,
         armed: *mut bool,
     ) -> i32;
     fn nv_rs_modeset_unregister_irq_callback(slot: u32) -> bool;
@@ -413,7 +415,7 @@ unsafe extern "C" fn vblank_work(work: *mut bindings::work_struct) {
     }
 }
 
-unsafe extern "C" fn vblank_irq(data: c_ulong, index: u32) {
+unsafe fn vblank_irq(data: usize, index: u32, _unplug: u32) {
     let Some(head) = (unsafe { (data as *const Head).as_ref() }) else {
         return;
     };
@@ -431,10 +433,10 @@ unsafe extern "C" fn vblank_irq(data: c_ulong, index: u32) {
     }
 }
 
-unsafe extern "C" fn hotplug_irq(data: c_ulong, mask: u32) {
+unsafe fn hotplug_irq(data: usize, mask: u32, unplug: u32) {
     // SAFETY: unregister joins the callback before cancellation and free.
     let state = unsafe { &*(data as *const Vblank) };
-    state.hotplug_mask.fetch_or(mask, Ordering::Release);
+    state.hotplug_mask.fetch_or(mask | unplug, Ordering::Release);
     // Requeue even if work is currently running. Linux coalesces pending
     // requests. A probe waiting on AUX must never delay IRQ dispatch.
     unsafe {
@@ -490,8 +492,8 @@ unsafe extern "C" fn kms_vblank_register_irqs(raw: *mut Vblank, gpu: u32, count:
             gpu,
             u32::MAX,
             0,
-            hotplug_irq as *const () as c_ulong,
-            raw as c_ulong,
+            hotplug_irq,
+            raw as usize,
             ptr::null_mut(),
         )
     };
@@ -504,8 +506,8 @@ unsafe extern "C" fn kms_vblank_register_irqs(raw: *mut Vblank, gpu: u32, count:
                 gpu,
                 head.index,
                 0,
-                vblank_irq as *const () as c_ulong,
-                ptr::from_ref(head) as c_ulong,
+                vblank_irq,
+                ptr::from_ref(head) as usize,
                 &mut armed,
             )
         };

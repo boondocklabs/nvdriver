@@ -85,6 +85,9 @@ pub(crate) struct Lease {
     refs: Opaque<bindings::refcount_t>,
     removed: AtomicBool,
     suspend_dma_revoked: AtomicBool,
+    aer_recovering: AtomicBool,
+    #[cfg(nv_rs_unified)]
+    aer_publish: Opaque<bindings::raw_spinlock_t>,
     retained: AtomicBool,
     module_pinned: AtomicBool,
     drained: AtomicBool,
@@ -233,6 +236,16 @@ impl Lease {
         self.removed.load(Ordering::Relaxed) || disconnected(self.pdev)
     }
 
+    #[cfg(nv_rs_unified)]
+    fn with_aer_lock<T>(&self, action: impl FnOnce() -> T) -> T {
+        // SAFETY: this lease pins the initialized lock. Callers cannot sleep.
+        let flags = unsafe { bindings::_raw_spin_lock_irqsave(self.aer_publish.get()) };
+        let value = action();
+        // SAFETY: release the same lock with this invocation's IRQ flags.
+        unsafe { bindings::_raw_spin_unlock_irqrestore(self.aer_publish.get(), flags) };
+        value
+    }
+
     fn lock(&self) -> Locked<'_> {
         unsafe { bindings::mutex_lock(self.access.get()) };
         Locked(self)
@@ -311,7 +324,7 @@ pub(crate) unsafe fn irq_presence(raw: *mut c_void) -> IrqPresence {
     }
 }
 
-fn disconnected(dev: *mut bindings::pci_dev) -> bool {
+pub(crate) fn disconnected(dev: *mut bindings::pci_dev) -> bool {
     let state = unsafe { ptr::read_volatile(&raw const (*dev).error_state) };
     state == bindings::pci_channel_io_perm_failure
 }
@@ -516,6 +529,12 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_open(pdev: *mut c_void, out: *mut *mut
             }
             #[cfg(CONFIG_DEBUG_SPINLOCK)]
             {
+                #[cfg(nv_rs_unified)]
+                init_raw_lock(
+                    pci.aer_publish.get(),
+                    c"nv_rs_pci_aer_publish".as_ptr().cast(),
+                    static_lock_class!().as_ptr(),
+                );
                 init_raw_lock(
                     pci.timer_irq.get(),
                     c"nv_rs_pci_timer_irq".as_ptr().cast(),
@@ -643,7 +662,11 @@ pub(crate) unsafe fn lease_put(raw: *mut c_void) {
             bars::release_all(pci);
             bindings::pci_iounmap(pci.pdev, pci.bar0.base);
             bindings::pci_release_region(pci.pdev, 0);
-            bindings::pci_disable_device(pci.pdev);
+            #[cfg(not(nv_rs_pci_host))]
+            let enabled = AtomicI32::from_ptr(&raw mut (*pci.pdev).enable_cnt.counter).load(Ordering::Acquire) > 0;
+            #[cfg(nv_rs_pci_host)]
+            let enabled = (*pci.pdev).enables > 0;
+            if enabled { bindings::pci_disable_device(pci.pdev); }
             if retained {
                 remove_retained(pci);
             }
@@ -1227,11 +1250,66 @@ fn bus_master_locked(pci: &Lease, enable: bool) -> Status {
     Ok(())
 }
 
+/// Called with the owner's live PCI lease. The IRQ-safe phase stops new
+/// publications. Repeat containment under access after any admitted enable.
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn set_aer(raw: *mut c_void, recovering: bool) {
+    // SAFETY: recovery owns the binding and the lease.
+    let Ok(pci) = (unsafe { lease(raw) }) else { return };
+    if recovering {
+        pci.with_aer_lock(|| pci.aer_recovering.store(true, Ordering::Release));
+        // SAFETY: AER owns this PCI device until the callback returns.
+        unsafe { bindings::pci_clear_master(pci.pdev) };
+    }
+    let _lock = pci.lock();
+    if recovering {
+        // SAFETY: wait for a previously admitted enable before clearing again.
+        unsafe { bindings::pci_clear_master(pci.pdev) };
+    } else {
+        pci.with_aer_lock(|| pci.aer_recovering.store(false, Ordering::Release));
+    }
+}
+
+/// Only the AER slot-reset callback may re-enable bus mastering during AER.
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn restore_bus_master(raw: *mut c_void) -> i32 {
+    // SAFETY: slot-reset holds the PCI lease and verified the recovery drain.
+    let Ok(pci) = (unsafe { lease(raw) }) else { return ENODEV };
+    let _lock = pci.lock();
+    errno(bus_master_locked(pci, true))
+}
+
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn while_operational(raw: *mut c_void, action: impl FnOnce()) -> i32 {
+    // SAFETY: the owner retains this lease for the entire non-sleeping callback.
+    let Ok(pci) = (unsafe { lease(raw) }) else { return EINVAL };
+    let _lock = pci.lock();
+    pci.with_aer_lock(|| {
+        if pci.removed() { return ENODEV; }
+        if pci.suspend_dma_revoked.load(Ordering::Acquire) || pci.aer_recovering.load(Ordering::Acquire) {
+            return EIO;
+        }
+        action();
+        0
+    })
+}
+
+/// A failed AER stop is terminal. Do not join the worker from this failure path.
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn close_access(raw: *mut c_void) {
+    // SAFETY: AER holds a live PCI lease.
+    if let Ok(pci) = unsafe { lease(raw) } {
+        let _lock = pci.lock();
+        pci.removed.store(true, Ordering::Release);
+    }
+}
+
 /// The caller holds the PCI lease until the command completes.
 pub(crate) unsafe fn bus_master(raw: *mut c_void, enable: bool) -> Status {
     // SAFETY: the caller keeps this lease live while its lock is held.
     let pci = unsafe { lease(raw) }?;
     let _locked = pci.lock();
+    if enable && pci.aer_recovering.load(Ordering::Acquire) { return Err(EACCES); }
     bus_master_locked(pci, enable)
 }
 

@@ -183,6 +183,8 @@ unsafe extern "C" {
         prev_out: *mut u32,
     ) -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
+    #[cfg(not(any(nv_rs_edu_guest, nv_rs_unified)))]
+    fn nv_rs_rmapi_engine_events_later();
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
     #[cfg(not(any(nv_rs_unified, nv_rs_edu_guest)))]
     #[link_name = "nv_rs_rmapi_os_ns_pid"]
@@ -554,8 +556,10 @@ impl OsMemory for KernelOs {
         unsafe { edu_os_alloc_gtt(gpu, count).map_err(NvStatus) }
     }
 
-    /// One zeroed kernel page per 4 KiB page. Big and huge granules and contiguous runs of
-    /// more than one page are NOT_SUPPORTED; past the node's page budget NO_MEMORY (0x51).
+    /// Zeroed kernel pages. On a 4 KiB kernel a GPU page up to 2 MiB comes as naturally aligned runs
+    /// of its size; elsewhere only the kernel's own page size. Any other GPU page, or a `count` that
+    /// is not a whole number of runs, is NOT_SUPPORTED; a zero count is INVALID_ARGUMENT; past the
+    /// node's page budget NO_MEMORY (0x51).
     /// On x86, cache type 1 (uncached) gets an uncached (`UC-`) kernel mapping
     /// (`nv_rs_sysmem_make_uncached`) and cache type 2 (write-combined) gets a write-combining
     /// (`WC`) kernel mapping (`nv_rs_sysmem_make_wc`) when PAT is active (falling back to `UC-`
@@ -999,6 +1003,11 @@ impl OsMemory for KernelOs {
     fn kernel_write(&mut self, gpu: u32, pages: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
         alloc_locked_kernel_write(gpu, pages, offset, bytes)
     }
+    fn kernel_write_retries_busy(&self) -> bool {
+        // The C provider copies DMA data back before releasing the allocation
+        // lock (SD-32); subsequent locked writes are not refused by an unmap.
+        true
+    }
     fn kernel_read(&mut self, gpu: u32, pages: OsToken, offset: u64, bytes: &mut [u8]) -> NvStatus {
         alloc_locked_kernel_read(gpu, pages, offset, bytes)
     }
@@ -1064,6 +1073,19 @@ impl OsMemory for KernelOs {
             0 => Ok(prev),
             error => Err(NvStatus(error)),
         }
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    fn supports_semsurf_callbacks(&self, _gpu: u32) -> bool {
+        !crate::ga10x_events::SEMSURF_KCB.is_stopped()
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    fn schedule_semsurf_work(&mut self) {
+        #[cfg(nv_rs_unified)]
+        crate::rmapi_ioctl_native::rmapi_events::nv_rs_rmapi_engine_events_later();
+        #[cfg(not(nv_rs_unified))]
+        // SAFETY: `nv_rs_rmapi_engine_events_later` takes no arguments and only schedules
+        // the RMAPI node's delayed event work item.
+        unsafe { nv_rs_rmapi_engine_events_later() };
     }
     fn read_kernel_callback_ex(&self, addr: u64) -> Option<(u64, u64)> {
         read_kernel_callback_ex_ptr(addr)
@@ -1185,6 +1207,12 @@ impl OsMemory for KernelOs {
             0 => Ok(dma),
             error => Err(NvStatus(error)),
         }
+    }
+    #[cfg(nv_rs_unified)]
+    fn page_dma_batch(&mut self, gpu: u32, pages: OsToken, first: u64, out: &mut [u64]) -> Result<(), NvStatus> {
+        // SAFETY: the RM node lock pins the allocation for this batch.
+        unsafe { crate::rmapi_ioctl_native::rmapi_host_dma::page_dma_batch(gpu, pages, first, out) }
+            .map_err(NvStatus)
     }
     #[cfg(nv_rs_unified)]
     fn page_structs(&mut self, pages: OsToken, out: u64, max: u32) -> Result<u32, NvStatus> {

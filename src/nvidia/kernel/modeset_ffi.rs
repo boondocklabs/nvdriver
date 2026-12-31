@@ -752,16 +752,18 @@ pub unsafe extern "C" fn nv_rs_modeset_notify_resume(gpu_id: u32) {
     }
 }
 
-/// Registers a hotplug (`1`), vblank (`2`), or RG-line (`3`) display IRQ callback. A vblank registration succeeds
-/// also on a GPU that cannot raise the interrupt, so that a device open does not depend on it; `out_armed` (may be
-/// null) tells the caller whether the GPU raises it.
+/// Registers a hotplug (`1`), vblank (`2`), or RG-line (`3`) display IRQ callback with signature
+/// `unsafe fn(user_data: usize, head_or_dpy: u32, unplug_mask: u32)` (`unplug_mask` carries
+/// the hotplug unplug displayId mask for `Hotplug` and `0` for `Vblank`/`RgLine`). A vblank
+/// registration succeeds also on a GPU that cannot raise the interrupt, so that a device open does
+/// not depend on it; `out_armed` (may be null) tells the caller whether the GPU raises it.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
+pub unsafe fn nv_rs_modeset_register_irq_callback(
     kind: u32,
     gpu_id: u32,
     head_or_dpy_mask: u32,
     rg_line_num: u32,
-    callback_fn: usize,
+    callback_fn: unsafe fn(usize, u32, u32),
     user_data: usize,
     out_armed: *mut bool,
 ) -> i32 {
@@ -777,7 +779,7 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
             gpu_id,
             head_or_dpy_mask,
             rg_line_num,
-            callback_fn,
+            callback_fn as *const () as usize,
             user_data,
         ) {
             Ok(slot) => slot as i32,
@@ -805,7 +807,7 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
 /// Unregisters a display IRQ callback slot and waits (outside `nv_rs_rm_api_lock`) for any
 /// already-collected invocation of that slot to complete before returning.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_modeset_unregister_irq_callback(slot: u32) -> bool {
+pub unsafe fn nv_rs_modeset_unregister_irq_callback(slot: u32) -> bool {
     unsafe {
         let removed = {
             let _guard = LockGuard::acquire();
@@ -1016,11 +1018,18 @@ unsafe fn dispatch_irq_locked(
             }
             drop(guard);
         }
+        let unplug = if ev == DispIrqEventKind::Hotplug {
+            extra_unplug_mask
+        } else {
+            0
+        };
         let mut i = 0;
         while i < count {
             if batch[i].callback_fn != 0 {
-                let cb: extern "C" fn(usize, u32) = core::mem::transmute(batch[i].callback_fn);
-                cb(batch[i].user_data, head_or_dpy);
+                // SAFETY: `callback_fn` was registered via `nv_rs_modeset_register_irq_callback`
+                // with the 3-argument ABI `unsafe fn(user_data, head_or_dpy, unplug_mask)`.
+                let cb: unsafe fn(usize, u32, u32) = core::mem::transmute(batch[i].callback_fn);
+                cb(batch[i].user_data, head_or_dpy, unplug);
             }
             IRQ_SLOT_INFLIGHT[batch[i].slot as usize].fetch_sub(1, Ordering::Release);
             i += 1;
@@ -1595,6 +1604,8 @@ unsafe fn dispatch_modeset_op(
             }
         }
         crate::rmapi_node::execute_kernel_rmapi_op(ops_cmd);
+        #[cfg(not(nv_rs_edu_guest))]
+        let kcb_joins = crate::ga10x::take_pending_kcb_joins();
         drop(_node_guard);
         if let Some((h_client, _)) = free_client {
             // As stock, a free that removed a callback's object (its parent, or the client) destroyed the
@@ -1628,6 +1639,12 @@ unsafe fn dispatch_modeset_op(
             let mask = vblank_cb_drain_mask(h_client, h_object, true);
             drop(_guard);
             vblank_cb_drain(mask);
+        } else {
+            drop(_guard);
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if kcb_joins.mask != 0 {
+            crate::ga10x::finish_pending_kcb_joins(&kcb_joins);
         }
     }
 }
@@ -3303,67 +3320,43 @@ pub fn nv_rs_nvkms_output_bpc(edid: &[u8], dp: bool, color: &[u8; 16]) -> Result
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_mode_from_edid(
-    edid: *const u8,
-    edid_len: u32,
+pub fn nv_rs_nvkms_mode_from_edid(
+    edid: &[u8],
     mode_index: u32,
-    out_timing: *mut nv_rs_core::nvkms::modes::NvkmsModeTiming,
-) -> i32 {
-    if out_timing.is_null() {
-        return nv_rs_core::nvkms::EINVAL;
-    }
-    let slice = if edid.is_null() || edid_len == 0 {
-        &[][..]
-    } else {
-        let n = (edid_len as usize).min(2048);
-        unsafe { core::slice::from_raw_parts(edid, n) }
-    };
-    let out = unsafe { &mut *out_timing };
-    nv_rs_core::nvkms::modes::validate_mode_index_from_edid(slice, mode_index, out)
+) -> Option<nv_rs_core::nvkms::modes::NvkmsModeTiming> {
+    let mut timing = nv_rs_core::nvkms::modes::NvkmsModeTiming::default();
+    let status = nv_rs_core::nvkms::modes::validate_mode_index_for_reply(
+        edid,
+        mode_index,
+        &mut timing,
+    );
+    (status == 0).then_some(timing)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_mode_validate(
-    timing: *const nv_rs_core::nvkms::modes::NvkmsModeTiming,
+pub fn nv_rs_nvkms_mode_validate(
+    timing: &nv_rs_core::nvkms::modes::NvkmsModeTiming,
     max_w: u32,
     max_h: u32,
     max_pclk_khz: u32,
-) -> i32 {
-    if timing.is_null() {
-        return nv_rs_core::nvkms::EINVAL;
-    }
-    let t = unsafe { &*timing };
-    match nv_rs_core::nvkms::modes::validate_mode_timing(t, max_w, max_h, max_pclk_khz) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+) -> Result<(), i32> {
+    nv_rs_core::nvkms::modes::validate_mode_timing(timing, max_w, max_h, max_pclk_khz)
 }
 
 /// Check the header and checksum of an accessible EDID base block.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_edid_base_valid(edid: *const u8, len: u32) -> bool {
-    if edid.is_null() || len < 128 {
-        return false;
-    }
-    // SAFETY: the caller supplies at least 128 readable bytes.
-    nv_rs_core::nvkms::modes::edid_base_block_valid(unsafe {
-        core::slice::from_raw_parts(edid, 128)
-    })
+pub fn nv_rs_nvkms_edid_base_valid(edid: &[u8]) -> bool {
+    nv_rs_core::nvkms::modes::edid_base_block_valid(edid)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_edid_name(
-    edid: *const u8,
-    edid_len: u32,
-    out_name: *mut u8,
-    out_cap: u32,
-) -> u32 {
-    if edid.is_null() || edid_len < 128 || out_name.is_null() || out_cap == 0 {
-        return 0;
-    }
-    let slice = unsafe { core::slice::from_raw_parts(edid, (edid_len as usize).min(2048)) };
-    let dst = unsafe { core::slice::from_raw_parts_mut(out_name, (out_cap as usize).min(128)) };
-    nv_rs_core::nvkms::modes::extract_edid_monitor_name(slice, dst) as u32
+pub fn nv_rs_nvkms_edid_name(edid: &[u8], output: &mut [u8; 14]) -> usize {
+    nv_rs_core::nvkms::modes::extract_edid_monitor_name(edid, output)
+}
+
+#[unsafe(no_mangle)]
+pub fn nv_rs_nvkms_edid_sync_limits(edid: &[u8]) -> Option<[u32; 4]> {
+    nv_rs_core::nvkms::modes::extract_edid_sync_limits(edid)
 }
 
 /// Return the retained surface backing to the modeset module.
@@ -4235,7 +4228,66 @@ pub unsafe extern "C" fn nv_rs_modeset_calc_dp_sst_watermark(
 mod tests {
     use super::*;
 
-    extern "C" fn no_op(_: usize, _: u32) {}
+    fn no_op(_: usize, _: u32, _: u32) {}
+
+    #[test]
+    fn hotplug_dispatch_passes_plug_and_unplug_masks_and_vblank_passes_zero_unplug() {
+        use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static LAST_USER: AtomicUsize = AtomicUsize::new(0);
+        static LAST_HEAD_OR_DPY: AtomicU32 = AtomicU32::new(0);
+        static LAST_UNPLUG: AtomicU32 = AtomicU32::new(0);
+
+        fn record_cb(user_data: usize, head_or_dpy: u32, unplug_mask: u32) {
+            LAST_USER.store(user_data, Ordering::Relaxed);
+            LAST_HEAD_OR_DPY.store(head_or_dpy, Ordering::Relaxed);
+            LAST_UNPLUG.store(unplug_mask, Ordering::Relaxed);
+            CALLS.fetch_add(1, Ordering::Release);
+        }
+
+        const HOTPLUG: u32 = DispIrqEventKind::Hotplug as u32;
+        const VBLANK: u32 = DispIrqEventKind::Vblank as u32;
+        let gpu_id = 0x7e09;
+        let cb_fn = record_cb;
+
+        // SAFETY: `record_cb` matches the 3-argument IRQ callback signature; slots are
+        // unregistered before returning.
+        let (hp_slot, vb_slot) = unsafe {
+            (
+                nv_rs_modeset_register_irq_callback(HOTPLUG, gpu_id, 0x3800, 0, cb_fn, 0x1111, ptr::null_mut()),
+                nv_rs_modeset_register_irq_callback(VBLANK, gpu_id, 1, 0, cb_fn, 0x2222, ptr::null_mut()),
+            )
+        };
+        assert!(hp_slot >= 0 && vb_slot >= 0);
+
+        CALLS.store(0, Ordering::Release);
+        // Single coalesced hotplug callback delivers both plug and unplug masks.
+        assert_eq!(dispatch_irq(DispIrqEventKind::Hotplug, gpu_id, 0x0800, 0x2800, None), 1);
+        assert_eq!(CALLS.load(Ordering::Acquire), 1);
+        assert_eq!(LAST_USER.load(Ordering::Relaxed), 0x1111);
+        assert_eq!(LAST_HEAD_OR_DPY.load(Ordering::Relaxed), 0x0800);
+        assert_eq!(LAST_UNPLUG.load(Ordering::Relaxed), 0x2800);
+
+        // Unplug-only hotplug callback delivers plug=0 and unplug!=0.
+        assert_eq!(dispatch_irq(DispIrqEventKind::Hotplug, gpu_id, 0, 0x1000, None), 1);
+        assert_eq!(CALLS.load(Ordering::Acquire), 2);
+        assert_eq!(LAST_HEAD_OR_DPY.load(Ordering::Relaxed), 0);
+        assert_eq!(LAST_UNPLUG.load(Ordering::Relaxed), 0x1000);
+
+        // Vblank callback always receives unplug_mask == 0.
+        assert_eq!(dispatch_irq(DispIrqEventKind::Vblank, gpu_id, 1, 0xdead_beef, None), 1);
+        assert_eq!(CALLS.load(Ordering::Acquire), 3);
+        assert_eq!(LAST_USER.load(Ordering::Relaxed), 0x2222);
+        assert_eq!(LAST_HEAD_OR_DPY.load(Ordering::Relaxed), 1);
+        assert_eq!(LAST_UNPLUG.load(Ordering::Relaxed), 0);
+
+        // SAFETY: slots were registered above.
+        unsafe {
+            assert!(nv_rs_modeset_unregister_irq_callback(hp_slot as u32));
+            assert!(nv_rs_modeset_unregister_irq_callback(vb_slot as u32));
+        }
+    }
 
     #[test]
     fn vblank_registration_reports_an_unarmed_interrupt() {
@@ -4243,7 +4295,7 @@ mod tests {
         let register = |gpu_id: u32, armed: *mut bool| {
             // SAFETY: `armed` is null or points to a live `bool`; `no_op` has the callback's signature.
             let slot = unsafe {
-                nv_rs_modeset_register_irq_callback(VBLANK, gpu_id, 0, 0, no_op as *const () as usize, 0, armed)
+                nv_rs_modeset_register_irq_callback(VBLANK, gpu_id, 0, 0, no_op, 0, armed)
             };
             // SAFETY: `slot` was just registered here and nothing dispatches to it.
             assert!(slot >= 0 && unsafe { nv_rs_modeset_unregister_irq_callback(slot as u32) });

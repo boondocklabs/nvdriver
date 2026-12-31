@@ -146,6 +146,7 @@ mod backend {
         pub heads: UnsafeCell<[Head; 4]>, pub display: Display, pub removing: UnsafeCell<bool>,
     }
     impl KmsDevice {
+        fn paused(&self) -> bool { false }
         pub(super) """ + function(backend, "busy_base_channels", "    ") + """
     }
 }

@@ -326,6 +326,11 @@ unsafe extern "C" fn nv_rs_proc_gpu_registry_show(file: *mut b::seq_file, _: *mu
 
 // Linux owns the proc entry storage. The root is published before PCI
 // registration and removed after all GPU entries are deregistered.
+pub(super) fn owns_root() -> bool {
+    // SAFETY: the proc tree is allocated before PCI registration, removed after PCI unregister.
+    unsafe { !ptr::read_volatile(&raw const ROOT).is_null() }
+}
+
 static mut ROOT: *mut b::proc_dir_entry = ptr::null_mut();
 static mut GPUS: *mut b::proc_dir_entry = ptr::null_mut();
 static mut CAPS: *mut b::proc_dir_entry = ptr::null_mut();

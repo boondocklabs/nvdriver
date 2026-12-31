@@ -71,8 +71,12 @@ fi
 
 KERNEL_OPEN="${REPO_ROOT}/kernel-open"
 BRIDGE_KO="${KERNEL_OPEN}/modeset_bridge/nvidia_rs_modeset_bridge.ko"
-desktop_modules=("${KERNEL_OPEN}/nvidia_rs.ko" "${KERNEL_OPEN}/nvidia_rs_modeset.ko"
-    "${KERNEL_OPEN}/nvidia_rs_drm.ko" "${KERNEL_OPEN}/nvidia_rs_peermem.ko" "${BRIDGE_KO}")
+desktop_modules=("${KERNEL_OPEN}/nvidia_rs.ko"
+    "${KERNEL_OPEN}/nvidia_rs_modeset.ko" "${KERNEL_OPEN}/nvidia_rs_drm.ko"
+    "${KERNEL_OPEN}/nvidia_rs_peermem.ko" "${BRIDGE_KO}")
+if ! LC_ALL=C grep -aFq 'nv_rs_dma_retention=integrated' "${KERNEL_OPEN}/nvidia_rs.ko"; then
+    desktop_modules+=("${KERNEL_OPEN}/nvidia_rs_dma_retention.ko")
+fi
 for module in "${desktop_modules[@]}"; do
     if [[ ! -f "$module" || ! -r "$module" ]]; then
         echo "error: missing or unreadable desktop module: $module (run 'make modeset-bridge' first)" >&2
@@ -490,6 +494,10 @@ fi
 modprobe drm_ttm_helper || true
 modprobe video || true
 
+if [ ! -d /sys/module/nvidia_rs_dma_retention ] && [ -f "${MOD_DIR}/nvidia_rs_dma_retention.ko" ] &&
+    ! LC_ALL=C grep -aFq 'nv_rs_dma_retention=integrated' "${MOD_DIR}/nvidia_rs.ko"; then
+    insmod "${MOD_DIR}/nvidia_rs_dma_retention.ko"
+fi
 if [ ! -d /sys/module/nvidia_rs ]; then
     # uvm_sysfs_compat: libcuda needs /sys/module/nvidia_uvm/initstate for the built-in UVM (cuInit 999 without it)
     insmod "${MOD_DIR}/nvidia_rs.ko" \

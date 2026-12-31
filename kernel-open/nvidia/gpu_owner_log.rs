@@ -144,6 +144,19 @@ pub(crate) extern "C" fn nv_rs_pmgr_power_log(
     };
 }
 
+#[cfg(nv_rs_unified)]
+pub(crate) fn nv_rs_ada_tpc_unlock_log(
+    gpu_id: u32, status: u8, plm: u32, active_tpcs: u32, candidate_tpcs: u32, detail: u32,
+) {
+    // SAFETY: all arguments are promoted unsigned integers matching printk.
+    unsafe {
+        bindings::_printk(
+            c"\x016nvidia_rs: Ada TPC RECONF gpu=0x%08x status=%u plm=0x%08x active_tpc=%u cand_tpc=%u detail=0x%08x\n".as_ptr().cast(),
+            gpu_id, u32::from(status), plm, active_tpcs, candidate_tpcs, detail,
+        );
+    }
+}
+
 #[no_mangle]
 pub(crate) extern "C" fn nv_rs_ada_tensor_unlock_log(gpu_id: u32, status: u8, plm: u32, ss0: u32, ss1: u32) {
     unsafe {

@@ -266,7 +266,7 @@ impl Firmware {
     }
 }
 
-fn log(_pci: *mut c_void, what: &CStr, error: i32) {
+pub(crate) fn log(_pci: *mut c_void, what: &CStr, error: i32) {
     #[cfg(nv_rs_unified)]
     crate::gpu_owner_native::log::legacy_firmware_request_failed(what, error);
     #[cfg(test)]

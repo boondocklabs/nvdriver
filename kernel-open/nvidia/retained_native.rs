@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Explicit recovery of DMA owners left behind by an unconfirmed GSP stop.
-//! Never initiated by probe, teardown, or a worker.
+//! Reset is always explicit. Only physical disconnect also permits disposal.
 
 use crate::nv_rs_core::gpu::{chip_arch::BootId, ga10x_gsp as fw, gsp_boot::GspFirmwareChipFamily};
 use crate::{dma_native, gsp_native::Radix3Image, pci_adapter_native as pci};
@@ -14,11 +14,44 @@ pub(crate) enum Owner {
     Sleep(*mut crate::sleep_buffer_native::Backing),
 }
 
+// Let tools distinguish unified Rust retention from builds with a helper module.
+#[used(compiler)]
+#[link_section = ".modinfo"]
+static RETENTION: [u8; b"nv_rs_dma_retention=integrated\0".len()] =
+    *b"nv_rs_dma_retention=integrated\0";
+
+// Compare identities only. Never dereference DMA providers after unbind.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct DmaConfig {
+    ops: usize,
+    domain: usize,
+    ranges: usize,
+}
+impl DmaConfig {
+    unsafe fn capture(dev: *mut b::device) -> Self {
+        // SAFETY: the caller holds a device reference through the snapshot.
+        unsafe {
+            Self {
+                #[cfg(CONFIG_DMA_OPS)]
+                ops: ptr::read_volatile(&raw const (*dev).dma_ops) as usize,
+                #[cfg(not(CONFIG_DMA_OPS))]
+                ops: 0,
+                #[cfg(CONFIG_IOMMU_API)]
+                domain: b::iommu_get_domain_for_dev(dev) as usize,
+                #[cfg(not(CONFIG_IOMMU_API))]
+                domain: 0,
+                ranges: ptr::read_volatile(&raw const (*dev).dma_range_map) as usize,
+            }
+        }
+    }
+}
+
 // Embedded in the owner so teardown never has to allocate memory.
 pub(crate) struct Link {
     next: *mut Link,
     device: *mut b::device,
     owner: MaybeUninit<Owner>,
+    config: DmaConfig,
 }
 impl Link {
     pub(crate) fn new() -> Self {
@@ -26,6 +59,7 @@ impl Link {
             next: ptr::null_mut(),
             device: ptr::null_mut(),
             owner: MaybeUninit::uninit(),
+            config: DmaConfig::default(),
         }
     }
 }
@@ -62,6 +96,20 @@ impl Registry {
         false
     }
 
+    fn matches(&self, dev: *mut b::device, config: DmaConfig) -> bool {
+        let mut p = self.head;
+        while !p.is_null() {
+            // SAFETY: linked owners are live through this critical section.
+            unsafe {
+                if (*p).device == dev && (*p).config != config {
+                    return false;
+                }
+                p = (*p).next;
+            }
+        }
+        true
+    }
+
     fn detach(&mut self, dev: *mut b::device) -> *mut Link {
         let mut out = ptr::null_mut();
         let mut slot = &raw mut self.head;
@@ -80,6 +128,18 @@ impl Registry {
         }
         out
     }
+}
+
+pub(crate) fn pending_count() -> u32 {
+    let sets = SETS.lock();
+    let mut p = sets.head;
+    let mut count = 0u32;
+    while !p.is_null() {
+        count = count.saturating_add(1);
+        // SAFETY: SETS excludes detach while counting outstanding claims.
+        p = unsafe { (*p).next };
+    }
+    count
 }
 
 pub(crate) fn blocked(dev: *mut b::device) -> bool {
@@ -104,6 +164,7 @@ pub(crate) unsafe fn retain(link: *mut Link, dev: *mut b::device, owner: Owner) 
         }
         let mut sets = SETS.lock();
         (*link).device = b::get_device(dev);
+        (*link).config = DmaConfig::capture(dev);
         (*link).owner.write(owner);
         (*link).next = sets.head;
         sets.head = link;
@@ -127,7 +188,7 @@ pub(crate) fn retain_image(image: KBox<Radix3Image>) {
 }
 
 unsafe fn dispose(mut p: *mut Link) {
-    // SAFETY: Only a detached list after a verified FLR can reach this point.
+    // SAFETY: Only a detached list after verified FLR or disconnect can reach this point.
     unsafe {
         while !p.is_null() {
             let next = (*p).next;
@@ -309,12 +370,25 @@ unsafe fn recover(p: *mut b::pci_dev) -> Status {
                     .position(|&d| d == dev)
                     .or_else(|| sets.recovered.iter().position(|d| d.is_null()))
                     .ok_or(-(b::ENOSPC as i32))?;
+                if !sets.matches(dev, DmaConfig::capture(dev)) {
+                    return Err(BUSY);
+                }
                 reset_unbound(p)?;
+                if !sets.matches(dev, DmaConfig::capture(dev)) {
+                    return Err(BUSY);
+                }
                 if sets.recovered[i].is_null() {
                     sets.recovered[i] = b::get_device(dev);
                 }
                 let list = sets.detach(dev);
                 drop(sets);
+                #[cfg(nv_rs_unified)]
+                {
+                    let id = (pci::device_domain(p) << 16)
+                        | (u32::from((*(*p).bus).number) << 8)
+                        | ((*p).devfn >> 3 & 31);
+                    crate::modeset_exports::note_gpu_quiescence(id, 0, true);
+                }
                 dispose(list);
                 Ok(())
             })();
@@ -372,12 +446,60 @@ static mut ATTR: b::driver_attribute = b::driver_attribute {
     store: Some(store),
 };
 
+// A normal unbind does not prove the GSP has stopped. Only reap on a
+// permanently disconnected PCI function and with matching DMA configuration.
+unsafe fn reap_disconnected(p: *mut b::pci_dev) {
+    // SAFETY: the PCI bus notifier lends us a live function until return.
+    unsafe {
+        let dev = &raw mut (*p).dev;
+        let mut sets = SETS.lock();
+        if !sets.has(dev) || !pci::disconnected(p) || !sets.matches(dev, DmaConfig::capture(dev)) {
+            return;
+        }
+        let list = sets.detach(dev);
+        drop(sets);
+        dispose(list);
+    }
+}
+
+unsafe extern "C" fn bus_event(
+    _: *mut b::notifier_block,
+    event: kernel::ffi::c_ulong,
+    data: *mut core::ffi::c_void,
+) -> i32 {
+    if event == b::bus_notifier_event_BUS_NOTIFY_UNBOUND_DRIVER as kernel::ffi::c_ulong
+        || event == b::bus_notifier_event_BUS_NOTIFY_DEL_DEVICE as kernel::ffi::c_ulong
+    {
+        // SAFETY: only on pci_bus_type, where data is the embedded device.
+        unsafe {
+            reap_disconnected(data.byte_sub(core::mem::offset_of!(b::pci_dev, dev)).cast());
+        }
+    }
+    0
+}
+static mut BUS: b::notifier_block = b::notifier_block {
+    notifier_call: Some(bus_event),
+    next: ptr::null_mut(),
+    priority: 0,
+};
+
 pub(crate) unsafe fn register(driver: *mut b::device_driver) -> i32 {
-    unsafe { b::driver_create_file(driver, &raw const ATTR) }
+    unsafe {
+        let rc = b::bus_register_notifier(&raw const b::pci_bus_type, &raw mut BUS);
+        if rc != 0 {
+            return rc;
+        }
+        let rc = b::driver_create_file(driver, &raw const ATTR);
+        if rc != 0 {
+            b::bus_unregister_notifier(&raw const b::pci_bus_type, &raw mut BUS);
+        }
+        rc
+    }
 }
 pub(crate) unsafe fn unregister(driver: *mut b::device_driver) {
     unsafe {
         b::driver_remove_file(driver, &raw const ATTR);
+        b::bus_unregister_notifier(&raw const b::pci_bus_type, &raw mut BUS);
         for dev in &mut SETS.lock().recovered {
             if !dev.is_null() {
                 b::put_device(*dev);

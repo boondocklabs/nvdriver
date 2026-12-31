@@ -101,7 +101,14 @@ mod uvm_device_native {
 mod gpu_owner_native {
     pub use crate::nv_rs_gpu_owner_pci_get;
     pub struct Owner;
-    impl Owner {pub fn take_modeset_resume(&self) {} pub fn set_aer_drained(&self,ok:bool) {crate::event(if ok {"drained"} else {"draining"});}}
+    pub mod runtime {
+        pub fn drain_before_remove(_: &super::Owner) -> i32 {crate::event("join")}
+    }
+    impl Owner {
+        pub fn session_id(&self)->u64 {42}
+        pub fn set_rm_minor(&self,n:i32){assert_eq!(n,0);}
+        pub fn close_access(&self){crate::event("closed");}
+        pub fn take_modeset_resume(&self) {} pub fn set_aer_drained(&self,ok:bool) {crate::event(if ok {"drained"} else {"draining"});}}
 }
 fn drain_deadline()->usize {77}
 mod dmabuf {
@@ -132,6 +139,23 @@ mod bar1 {
     }
     pub fn commit_pm_bar1_suspend_bounded(_:u32,d:usize)->i32 {assert_eq!(d,77);event("bar1-commit")}
 }
+mod binding {
+    pub fn has_vram_publisher(vendor:u16,device:u16)->bool {vendor==0x10de && device==0x1dba}
+}
+mod modeset_exports {
+    use super::*;
+    pub fn note_gpu_probe(_:*mut pci_dev,id:u32,session:u64) {
+        assert_eq!((id,session),(7,42));event("session+");
+    }
+    pub fn note_gpu_quiescence(id:u32,session:u64,clean:bool)->bool {
+        assert_eq!((id,session),(7,42));event(if clean {"clean"} else {"quarantine"});true
+    }
+}
+mod gsp_bringup {
+    pub fn nv_rs_gpu_pm_suspend_cleanup(id:u32,remove:bool)->i32 {
+        assert_eq!((id,remove),(7,true));crate::event("cleanup")
+    }
+}
 mod modeset_ffi {pub fn nv_rs_modeset_unregister_gpu(_:u32){crate::event("modeset-");}}
 mod entry_gate {pub fn open(_:*mut crate::device){crate::event("gate");}}
 mod ga10x {
@@ -142,6 +166,7 @@ mod ga10x {
 }
 mod rmapi_node {
     use super::*;
+    pub fn nv_rs_rmapi_hwmon_registered(id:u32){assert_eq!(id,7);}
     pub fn defer_pci_dma_unmap(_:*mut c_void)->bool {state(|s|s.deferred)}
 }
 mod rmapi_ioctl_native {
@@ -238,7 +263,7 @@ fn main() {
         reset("reader");
         assert_eq!(probe(&mut p,ptr::null()),0);
         check(&["admit","lease","boot0","boot1","boot42","block+","owner+","acpi","rtd3","open",
-                "node+","reader","put","hwmon+","arm"]);
+                "session+","node+","reader","put","hwmon+","arm"]);
         assert_eq!(aer_error_detected(&mut p,0),1);
         check(&["put","no-dma","draining","aer","block","bar1-block","unlock","stop","no-dma",
                 "bar1-drain","drain-dma","bar1-commit","commit-dma","drained"]);
@@ -256,18 +281,18 @@ fn main() {
                 "skipped","stop","no-dma","lost-revoke","invalidate"]);
         state(|s|{s.busy=false;s.fail="stop"});
         assert_eq!(aer_error_detected(&mut p,0),2);
-        check(&["put","no-dma","draining","aer","block","bar1-block","unlock","stop","no-dma","lost","invalidate"]);
+        check(&["put","no-dma","draining","aer","block","bar1-block","unlock","stop","closed","no-dma","lost","invalidate"]);
         shutdown(&mut p);check(&["put","modeset-","stop","no-dma"]);
         state(|s|{s.asleep=true;s.unpublished=true});
         remove(&mut p);
         check(&["gate","disarm","unacpi","vram-","hwmon-","put","put","discard","put",
-               "unreserve","node-","unmap","put","retire","clear","block-","owner-","telemetry-","vram-done","hmm-flush"]);
+               "unreserve","node-","put","join","cleanup","clean","unmap","put","retire","clear","block-","owner-","telemetry-","vram-done","hmm-flush"]);
         remove(&mut p);check(&["gate"]);
         reset("");assert_eq!(probe(&mut p,ptr::null()),0);
-        state(|s|{s.events.clear(); s.deferred=true;});
+        state(|s|{s.events.clear(); s.deferred=true; s.fail="join";});
         remove(&mut p);
         check(&["gate","disarm","unacpi","vram-","hwmon-","put","put","unreserve","node-",
-               "put","retire","clear","block-","owner-","vram-done","hmm-flush"]);
+               "put","join","cleanup","quarantine","put","retire","clear","block-","owner-","vram-done","hmm-flush"]);
     }
     nv_rs_pci_driver_unregister();
     check(&["pm-","stop-reclaim","retained-","pci-","acpi-","queue-","drain"]);

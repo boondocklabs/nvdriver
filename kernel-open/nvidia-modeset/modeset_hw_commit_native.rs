@@ -11,8 +11,12 @@ mod audio;
 mod completion;
 #[path = "modeset_dp.rs"]
 mod dp;
+#[path = "modeset_dp_power.rs"]
+mod dp_power;
 #[path = "modeset_hda.rs"]
 mod hda;
+#[path = "hdmi_sink.rs"]
+mod hdmi_sink;
 #[path = "modeset_hdmi.rs"]
 mod hdmi;
 #[path = "modeset_pushbuffer_native.rs"]
@@ -317,7 +321,8 @@ fn source_rect(commit: &Commit) -> Result<(u32, u32), i32> {
     let (x, y) = (commit.src_x, commit.src_y);
     let w = if commit.src_w == 0 { commit.fb_width } else { commit.src_w };
     let h = if commit.src_h == 0 { commit.fb_height } else { commit.src_h };
-    if x > 0xffff || y > 0xffff || !(1..=0x7fff).contains(&w) || !(1..=0x7fff).contains(&h)
+    if commit.fb_width > 0xffff || commit.fb_height > 0xffff
+        || x > 0xffff || y > 0xffff || !(1..=0x7fff).contains(&w) || !(1..=0x7fff).contains(&h)
         || x + w > commit.fb_width || y + h > commit.fb_height
     {
         return Err(-22);
@@ -337,11 +342,51 @@ fn window_address(class: u32, memory: Option<&Memory>, dma: u64, offset: u32) ->
     Ok((class < 0xc97e || vidmem.is_some() || address != 0).then_some(address))
 }
 
+fn validate_surface(display: &Display, commit: &Commit) -> Result<(), i32> {
+    let class = display.caps.window_channel_class;
+    let limit = if class == 0xc37e { 0x7fff } else { 0xffff };
+    let bytes = match &commit.fb_format.to_le_bytes() {
+        b"RG16" => 2,
+        b"AB4H" | b"XB4H" => 8,
+        b"XR24" | b"AR24" | b"AB24" | b"XB24" | b"XB30" | b"AB30" => 4,
+        _ => return Err(-22),
+    };
+    let pitch = commit.fb_pitch;
+    let tiled = commit.fb_modifier != 0;
+    if commit.fb_width == 0 || commit.fb_height == 0
+        || commit.fb_width > limit || commit.fb_height > limit || commit.fb_offset & 1023 != 0
+        || pitch < commit.fb_width * bytes || pitch > 0x7ffc0
+        || pitch & (if tiled { 63 } else { 255 }) != 0
+    {
+        return Err(-22);
+    }
+    if tiled {
+        let caps = &display.caps;
+        let height = commit.fb_modifier & 15;
+        let encoded = (3u64 << 56) | 0x10 | height
+            | (u64::from(caps.generic_page_kind) << 12)
+            | (u64::from(caps.page_kind_generation & 3) << 20)
+            | (u64::from(caps.sector_layout & 1) << 22)
+            | (u64::from(caps.sector_layout & 6) << 25);
+        if height > 5 || caps.generic_page_kind == 0 || encoded != commit.fb_modifier {
+            return Err(-22);
+        }
+    }
+    // SAFETY: The framebuffer pins its backing for the duration of commit.
+    if let Some(mem) = unsafe { commit.primary_mem.as_ref() } {
+        let end = u64::from(commit.fb_offset) + u64::from(commit.fb_height) * u64::from(pitch);
+        if end > mem.size { return Err(-22); }
+    }
+    Ok(())
+}
+
 fn window(display: &Display, commit: &Commit, stream: &mut Stream<'_>, crop: (u32, u32), addr: u64) {
     let primary = unsafe { commit.primary_mem.as_ref() };
     let class = display.caps.window_channel_class;
     let format = nvdisp_fourcc_to_hw_fmt(class, commit.fb_format);
-    let size = dimensions(commit.fb_width, commit.fb_height);
+    // Turing and later accept 16-bit surface dimensions, unlike the 15-bit crop.
+    // validate_surface applies the narrower Volta bound before this point.
+    let size = (commit.fb_height << 16) | commit.fb_width;
     let block_linear = match commit.fb_modifier {
         0 => false,
         modifier if modifier >> 56 == 3 => modifier & 0x10 != 0,
@@ -487,7 +532,7 @@ fn core_channel(
     handover: Option<FirmwareHandover>,
 ) -> Result<u32, i32> {
     let m = &commit.mode;
-    let pixel_clock = m.pixel_clock_khz.wrapping_mul(1000);
+    let pixel_clock = m.pixel_clock_khz.checked_mul(1000).ok_or(-22)?;
     let tmds_hz = u64::from(pixel_clock) * if deep_color { 5 } else { 4 } / 4;
     let sync_w = m.hsync_end.saturating_sub(m.hsync_start).max(1);
     let sync_h = m.vsync_end.saturating_sub(m.vsync_start).max(1);
@@ -537,12 +582,22 @@ fn core_channel(
     let mut deep_color = deep_color;
     let protocol = kms_query_protocol(client, commit.display, commit.connector_type, tmds_hz);
     if commit.connector_type == HDMI {
-        kms_enable_hdmi_native(client, commit.display, true);
-        if protocol == HDMI_FRL && !kms_train_hdmi_frl(client, commit.display, tmds_hz) {
-            return Err(EIO);
-        }
+        display.with_aux(commit.display, || {
+            hdmi::publish(display, commit.display, u64::from(pixel_clock), deep_color)?;
+            if !kms_enable_hdmi_native(client, commit.display, true) {
+                return Err(EIO);
+            }
+            if protocol == HDMI_FRL && !kms_train_hdmi_frl(client, commit.display, tmds_hz) {
+                kms_enable_hdmi_native(client, commit.display, false);
+                return Err(EIO);
+            }
+            Ok(())
+        })?;
     } else if matches!(commit.connector_type, DP | EDP) && matches!(protocol, 8 | 9) {
         deep_color = display.with_aux(commit.display, || {
+            if !dp_power::wake_before_training(display, commit.display, commit.connector_type == EDP) {
+                return None;
+            }
             kms_train_dp_native(
                 display.dp.load(commit.display),
                 client,
@@ -955,6 +1010,15 @@ fn kms_hw_commit_head_native(
         }
     }
 
+    let crop = have_surface.then(|| source_rect(commit)).transpose()?;
+    if have_surface {
+        validate_surface(display, commit)?;
+    }
+    // A live link must no longer feed Core while RM trains its new mode.
+    // Finish both detach streams before borrowing either ring for enable.
+    if needs_modeset && state.active && commit.mode.hdisplay != 0 && commit.mode.vdisplay != 0 {
+        detach_head(display, index, state, audio)?;
+    }
     // Reserve the window ring before publishing any corresponding core update.
     let mut window_stream = if have_surface || !state.window_off {
         window_stream(display, index)
@@ -964,7 +1028,6 @@ fn kms_hw_commit_head_native(
     if have_surface && window_stream.is_none() {
         return Err(EIO);
     }
-    let crop = have_surface.then(|| source_rect(commit)).transpose()?;
     if let Some(stream) = window_stream.as_mut() {
         if !stream.reserve(WIN_COMMIT_BYTES) {
             return Err(EBUSY);

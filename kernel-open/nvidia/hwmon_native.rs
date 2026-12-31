@@ -171,7 +171,155 @@ fn source_date(sample: &Sample, ns: u64) -> (u32, u64) {
     (age as u32, deadline)
 }
 
+#[cfg(nv_rs_unified)]
+use crate::pmu_bringup::HwmonChannel;
+
+#[derive(Clone, Copy)]
+struct Acquisition {
+    pending: u64,
+    acquired_ns: u64,
+    value: Option<i64>,
+}
+
+impl Acquisition {
+    const EMPTY: Self = Self { pending: 0, acquired_ns: 0, value: None };
+}
+
+struct Worker {
+    parent: *mut bindings::device,
+    admitted: bool,
+    ready: bool,
+    thermal1: bool,
+    limits: Option<(i32, i32)>,
+    samples: [Acquisition; 7],
+}
+
+impl Worker {
+    const EMPTY: Self = Self {
+        parent: ptr::null_mut(), admitted: false, ready: false, thermal1: false,
+        limits: None, samples: [Acquisition::EMPTY; 7],
+    };
+
+    fn connected(&self) -> bool {
+        if !self.admitted || self.parent.is_null() { return false; }
+        // SAFETY: registration validated this PCI device and the slot lock
+        // prevents unregister from releasing the parent during this read.
+        unsafe {
+            let pci = self.parent.cast::<u8>().sub(core::mem::offset_of!(bindings::pci_dev, dev))
+                .cast::<bindings::pci_dev>();
+            ptr::read_volatile(&raw const (*pci).error_state) != bindings::pci_channel_io_perm_failure
+        }
+    }
+
+    #[cfg(nv_rs_unified)]
+    fn reading(&self, channel: HwmonChannel) -> Option<i64> {
+        if !self.ready || !self.connected() { return None; }
+        let sample = &self.samples[channel as usize];
+        // SAFETY: ktime_get is a read-only monotonic kernel clock.
+        let now = unsafe { bindings::ktime_get() } as u64;
+        if now.wrapping_sub(sample.acquired_ns) < u64::from(MAX_SAMPLE_AGE_MS) * 1_000_000 {
+            sample.value
+        } else {
+            None
+        }
+    }
+}
+
+fn with_worker(parent: *mut bindings::device, f: impl FnOnce(&mut Snapshot)) {
+    if parent.is_null() { return; }
+    for slot in slots() {
+        if slot.matches(0) { continue; }
+        let mut guard = slot.sample();
+        if !slot.matches(0) && guard.get().worker.parent == parent {
+            f(guard.get());
+            break;
+        }
+    }
+}
+
+fn worker_reset(parent: *mut bindings::device, admitted: bool) {
+    with_worker(parent, |cache| {
+        cache.worker = Worker { parent, admitted, ..Worker::EMPTY };
+        cache.fan = [None; 2];
+        cache.valid &= !Metric::Voltage.bit();
+    });
+}
+
+pub(crate) fn worker_session_open(parent: *mut bindings::device) {
+    worker_reset(parent, true);
+}
+
+pub(crate) fn worker_stop(parent: *mut bindings::device) {
+    worker_reset(parent, false);
+}
+
+pub(crate) fn worker_ready(parent: *mut bindings::device) {
+    with_worker(parent, |cache| cache.worker.ready = cache.worker.admitted);
+}
+
+#[cfg(nv_rs_unified)]
+pub(crate) fn nv_rs_hwmon_publish_gv100_thermal_limits(
+    pci: *mut c_void, max_mc: i32, crit_mc: i32, thermal1: bool,
+) {
+    // SAFETY: the calling PMU worker holds the PCI lease through publication.
+    let dev = unsafe { crate::pci_adapter_native::nv_rs_pci_device(pci) };
+    with_worker(dev.cast(), |cache| {
+        let worker = &mut cache.worker;
+        if worker.ready && worker.connected() && !crate::rmapi_engine::pci_is_removed(pci) {
+            worker.limits = (max_mc > 0 && crit_mc >= max_mc).then_some((max_mc, crit_mc));
+            worker.thermal1 = worker.limits.is_some() && thermal1;
+            worker.samples[HwmonChannel::MaxAlarm as usize] = Acquisition::EMPTY;
+        }
+    });
+}
+
+#[cfg(nv_rs_unified)]
+pub(crate) fn nv_rs_hwmon_worker_begin(gpu: u32, channel: HwmonChannel) -> u64 {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let mut id = 0;
+    with_gpu(gpu, |cache| {
+        let worker = &mut cache.worker;
+        if worker.connected() && (!matches!(channel, HwmonChannel::MaxAlarm) || worker.thermal1) {
+            id = SEQUENCE.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            worker.samples[channel as usize].pending = id;
+        }
+    });
+    id
+}
+
+#[cfg(nv_rs_unified)]
+pub(crate) fn nv_rs_hwmon_worker_update(
+    gpu: u32, channel: HwmonChannel, id: u64, acquired_ns: u64, valid: bool, value: i64,
+) {
+    if id == 0 { return; }
+    with_gpu(gpu, |cache| {
+        let sample = &mut cache.worker.samples[channel as usize];
+        if sample.pending != id { return; }
+        let value = match channel {
+            HwmonChannel::Hbm => i64::from(value as u8) * 1000,
+            HwmonChannel::Power | HwmonChannel::PcieSlot | HwmonChannel::PcieExt =>
+                i64::from(value as u32) * 1000,
+            _ => value,
+        };
+        *sample = Acquisition { pending: 0, acquired_ns, value: valid.then_some(value) };
+    });
+}
+
+pub(crate) fn invalidate_temp_limits(gpu: u32) {
+    with_gpu(gpu, |cache| {
+        let mask = Metric::TemperatureMax.bit() | Metric::TemperatureCrit.bit();
+        cache.valid &= !mask;
+        for which in [Metric::TemperatureMax, Metric::TemperatureCrit] {
+            let i = which as usize;
+            cache.values[i] = 0;
+            cache.publications[i] = cache.publications[i].wrapping_add(1);
+        }
+    });
+}
+
 struct Snapshot {
+    worker: Worker,
+    last_reader: Option<c_ulong>,
     fan: [Option<u32>; 2],
     fan_stamp: c_ulong,
     session: u32,
@@ -192,6 +340,8 @@ struct Snapshot {
 
 impl Snapshot {
     const EMPTY: Self = Self {
+        worker: Worker::EMPTY,
+        last_reader: None,
         fan: [None; 2],
         fan_stamp: 0,
         session: 0,
@@ -434,6 +584,11 @@ impl Slot {
     }
 
     fn refresh(&self) {
+        {
+            let mut locked = self.sample();
+            if !locked.get().worker.parent.is_null() { return; }
+            locked.get().last_reader = Some(jiffies());
+        }
         self.refresh_interval(poll_ms());
     }
 
@@ -538,6 +693,16 @@ unsafe extern "C" fn observe(work: *mut bindings::work_struct) {
     if let Some(slot) = slots().iter().find(|slot| {
         unsafe { (&raw mut (*slot.observer.get()).work) == work }
     }) {
+        // Stop observing idle RUSD sources after five seconds without a reader (SD-4987).
+        {
+            let mut locked = slot.sample();
+            let sample = locked.get();
+            // SAFETY: msecs_to_jiffies is a pure time conversion.
+            let idle = unsafe { bindings::__msecs_to_jiffies(5000) };
+            if !sample.limits_live || sample.last_reader.is_none_or(|last| jiffies().wrapping_sub(last) >= idle) {
+                return;
+            }
+        }
         slot.refresh_interval(poll_ms().min(500));
         let mut locked = slot.sample();
         if locked.get().limits_live {
@@ -676,6 +841,9 @@ const TEMP_INPUT: u32 = 1;
 const TEMP_MAX: u32 = 7;
 const TEMP_CRIT: u32 = 9;
 const TEMP_LABEL: u32 = 21;
+const TEMP_MAX_ALARM: u32 = 16;
+const POWER_INPUT: u32 = 9;
+const POWER_LABEL: u32 = 22;
 const POWER_AVERAGE: u32 = 1;
 const POWER_CAP: u32 = 14;
 const VOLTAGE_INPUT: u32 = 1;
@@ -726,7 +894,7 @@ static mut OPS: Ops = Ops {
 };
 static mut TEMP_CHANNEL: Channel = Channel {
     kind: TEMPERATURE,
-    config: [1 << TEMP_INPUT | 1 << TEMP_MAX | 1 << TEMP_CRIT | 1 << TEMP_LABEL,
+    config: [1 << TEMP_INPUT | 1 << TEMP_MAX | 1 << TEMP_CRIT | 1 << TEMP_MAX_ALARM | 1 << TEMP_LABEL,
         1 << TEMP_INPUT | 1 << TEMP_LABEL, 1 << TEMP_INPUT | 1 << TEMP_LABEL, 0].as_ptr(),
 };
 static mut VOLT_CHANNEL: Channel = Channel {
@@ -741,7 +909,8 @@ static mut CURR_CHANNEL: Channel = Channel {
 };
 static mut POWER_CHANNEL: Channel = Channel {
     kind: POWER,
-    config: [1 << POWER_AVERAGE | 1 << POWER_CAP, 0].as_ptr(),
+    config: [1 << POWER_AVERAGE | 1 << POWER_CAP | 1 << POWER_INPUT,
+        1 << POWER_INPUT | 1 << POWER_LABEL, 1 << POWER_INPUT | 1 << POWER_LABEL, 0].as_ptr(),
 };
 static mut PWM_CHANNEL: Channel = Channel { kind: PWM, config: [1 << PWM_INPUT, 0].as_ptr() };
 static mut FAN_CHANNEL: Channel = Channel { kind: FAN, config: [1 << FAN_INPUT, 0].as_ptr() };
@@ -760,11 +929,21 @@ static mut CHIP_INFO: ChipInfo = ChipInfo {
 };
 
 unsafe extern "C" fn is_visible(
-    _: *const c_void,
+    data: *const c_void,
     kind: u32,
     attr: u32,
     channel: i32,
 ) -> bindings::umode_t {
+    #[cfg(nv_rs_unified)]
+    if matches!((kind, attr, channel), (POWER, POWER_INPUT, 0..=2) |
+        (POWER, POWER_LABEL, 1..=2) | (TEMPERATURE, TEMP_MAX_ALARM, 0))
+    {
+        // SAFETY: registration supplied the static slot as hwmon driver data.
+        let Some(slot) = (unsafe { data.cast::<Slot>().as_ref() }) else { return 0 };
+        return if slot.sample().get().worker.parent.is_null() { 0 } else { 0o444 };
+    }
+    #[cfg(not(nv_rs_unified))]
+    let _ = data;
     if fan_index(kind, attr, channel).is_some() || pin_index(kind, channel).is_some()
         || (kind == TEMPERATURE && (1..=2).contains(&channel) && matches!(attr, TEMP_INPUT | TEMP_LABEL))
         || (channel == 0 && (metric(kind, attr).is_some() || (kind == TEMPERATURE && attr == TEMP_LABEL))) {
@@ -789,6 +968,12 @@ unsafe extern "C" fn read_string(
             0 => unsafe { slot.label.get().read() },
             1 => c"hotspot".as_ptr().cast(),
             2 => c"mem".as_ptr().cast(),
+            _ => return EOPNOTSUPP,
+        }
+    } else if kind == POWER && attr == POWER_LABEL && !slot.sample().get().worker.parent.is_null() {
+        match channel {
+            1 => c"pcie_slot_12v".as_ptr().cast(),
+            2 => c"external_12v".as_ptr().cast(),
             _ => return EOPNOTSUPP,
         }
     } else if attr == PIN_LABEL {
@@ -827,6 +1012,40 @@ unsafe extern "C" fn read(
 ) -> i32 {
     let slot = unsafe { bindings::dev_get_drvdata(dev).cast::<Slot>().as_ref() };
     let Some(slot) = slot else { return EINVAL };
+    #[cfg(nv_rs_unified)]
+    {
+        let mut guard = slot.sample();
+        if slot.matches(0) { return ENODATA; }
+        let worker = &guard.get().worker;
+        if !worker.parent.is_null() {
+            let channel_read = match (kind, attr, channel) {
+                (TEMPERATURE, TEMP_INPUT, 0) => Some(HwmonChannel::Die),
+                (TEMPERATURE, TEMP_INPUT, 1) => Some(HwmonChannel::Hotspot),
+                (TEMPERATURE, TEMP_INPUT, 2) => Some(HwmonChannel::Hbm),
+                (TEMPERATURE, TEMP_MAX_ALARM, 0) => Some(HwmonChannel::MaxAlarm),
+                (POWER, POWER_INPUT, 0) => Some(HwmonChannel::Power),
+                (POWER, POWER_INPUT, 1) => Some(HwmonChannel::PcieSlot),
+                (POWER, POWER_INPUT, 2) => Some(HwmonChannel::PcieExt),
+                (POWER, POWER_AVERAGE, 0) => return ENODATA,
+                _ => None,
+            };
+            let limit = kind == TEMPERATURE && channel == 0 && matches!(attr, TEMP_MAX | TEMP_CRIT);
+            if channel_read.is_some() || limit || matches!(kind, FAN | PWM | VOLTAGE) {
+                if !worker.ready || !worker.connected() { return ENODATA; }
+                if channel_read.is_some() || limit {
+                    let value = if let Some(source) = channel_read {
+                        worker.reading(source)
+                    } else {
+                        worker.limits.map(|(max, crit)| i64::from(if attr == TEMP_MAX { max } else { crit }))
+                    };
+                    let Some(value) = value else { return ENODATA };
+                    // SAFETY: hwmon supplies a writable long for this read.
+                    unsafe { out.write(value as c_long) };
+                    return 0;
+                }
+            }
+        }
+    }
     if let Some(index) = fan_index(kind, attr, channel) {
         // Directly published fan samples must not trigger an active poll.
         let mut guard = slot.sample();
@@ -978,6 +1197,15 @@ fn register_device(parent: *mut bindings::device, gpu_id: u32, source: PollSourc
     {
         let mut locked = slot.sample();
         *locked.get() = Snapshot::EMPTY;
+        // SAFETY: registration holds the parent and only PCI devices are cast.
+        if unsafe { bindings::dev_is_pci(parent) } {
+            // SAFETY: parent is the embedded dev of the PCI device just checked.
+            let pci = unsafe { &*parent.cast::<u8>().sub(core::mem::offset_of!(bindings::pci_dev, dev))
+                .cast::<bindings::pci_dev>() };
+            if pci.vendor == 0x10de && matches!(pci.device, 0x1dba | 0x1db4) {
+                locked.get().worker.parent = parent;
+            }
+        }
         #[cfg(all(nv_rs_unified, CONFIG_COMMON_CLK))]
         if matches!(source, PollSource::Gv11b(_)) {
             locked.get().publish(&gv11b_sample(None), jiffies());
@@ -1012,6 +1240,9 @@ fn register_device(parent: *mut bindings::device, gpu_id: u32, source: PollSourc
             hwmon: hwmon.cast(),
         })
     };
+    drop(_registry);
+    #[cfg(nv_rs_unified)]
+    crate::rmapi_node::nv_rs_rmapi_hwmon_registered(gpu_id);
     0
 }
 
@@ -1058,7 +1289,11 @@ pub(crate) fn unregister_device(parent: *mut bindings::device) {
 }
 
 pub(crate) fn update_fan(gpu: u32, pwm: Option<u32>, rpm: Option<u32>) {
-    with_gpu(gpu, |cache| cache.publish_fan(pwm, rpm, jiffies()));
+    with_gpu(gpu, |cache| {
+        if cache.worker.parent.is_null() || cache.worker.connected() {
+            cache.publish_fan(pwm, rpm, jiffies());
+        }
+    });
 }
 
 fn with_gpu(gpu_id: u32, mut update: impl FnMut(&mut Snapshot)) {

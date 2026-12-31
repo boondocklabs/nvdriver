@@ -7,7 +7,7 @@ SRC = (KERNEL / "nvidia/retained_native.rs").read_text()
 
 class Retained(unittest.TestCase):
     def test_release(self):
-        registry = SRC[SRC.index("pub(crate) struct Link"):SRC.index("kernel::sync::global_lock!")]
+        registry = SRC[SRC.index("#[derive(Clone, Copy, Default, PartialEq, Eq)]"):SRC.index("kernel::sync::global_lock!")]
         methods = SRC[SRC.index("impl Registry {"):SRC.index("pub(crate) fn blocked")]
         code = r"""
 #![allow(non_camel_case_types,dead_code,unsafe_op_in_unsafe_fn,unused_unsafe)]
@@ -31,7 +31,7 @@ mod b {
     pub const PCI_PM_CTRL_NO_SOFT_RESET:u32=8;
     #[derive(Default)] pub struct Usage {pub counter:i32}
     #[derive(Default)] pub struct Power {pub usage_count:Usage}
-    #[derive(Default)] pub struct device {pub driver:*mut u8,pub power:Power,pub resume:i32}
+    #[derive(Default)] pub struct device {pub driver:*mut u8,pub power:Power,pub resume:i32,pub dma_range_map:usize}
     #[derive(Default)] pub struct Resource {pub start:u64,pub end:u64}
     #[derive(Default)] pub struct pci_dev {
         pub dev:device,pub driver:*mut u8,pub resource:[Resource;1],pub pm_cap:u8,
@@ -80,6 +80,7 @@ fn main() {
         assert_eq!(run(&mut p),Err(ABSENT));
         a.device=&raw mut p.dev;b.device=&raw mut other;c.device=a.device;
         b.next=&raw mut c;a.next=&raw mut b;SETS.lock().head=&raw mut a;
+        p.dev.dma_range_map=1;assert_eq!(run(&mut p),Err(BUSY));p.dev.dma_range_map=0;
         p.dev.resume=-22;assert_eq!(run(&mut p),Err(-22));p.dev.resume=0;
         p.busy=true;assert_eq!(run(&mut p),Err(BUSY));p.busy=false;
         p.driver=ptr::dangling_mut();assert_eq!(run(&mut p),Err(BUSY));p.driver=ptr::null_mut();

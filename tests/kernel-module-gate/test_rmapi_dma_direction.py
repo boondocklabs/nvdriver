@@ -68,7 +68,14 @@ class RmapiDmaDirectionTests(unittest.TestCase):
 
     def test_read_only_pins_map_to_device(self) -> None:
         self.assertRegex(self.src, r"\(\*allocation\).user_pinned && !\(\*allocation\).writable\s*\{\s*b::dma_data_direction::DMA_TO_DEVICE")
-        self.assertEqual(len(re.findall(r"\bmapping_new\(", self.src)), 3)
+        # Only the driver-owned GTT and coherent allocators may bypass the
+        # user-pin direction selection above.
+        self.assertEqual(len(re.findall(r"\bmapping_new\(", self.src)), 4)
+        private = body_of(self.src, re.compile(r"\bfn map_private_gtt\([^{}]*\{"))
+        self.assertLess(private.index("!(*a).gtt"), private.index("mapping_new("))
+        self.assertIn("mapping_new(&mut reference, gpu, (*allocation).count, BIDIRECTIONAL)", private)
+        coherent = body_of(self.src, re.compile(r"\bfn insert_coherent\([^{}]*\{"))
+        self.assertIn("mapping_new(&mut reference, gpu_id, 1, BIDIRECTIONAL)", coherent)
 
     def test_cpu_writes_refuse_read_only_pins(self) -> None:
         src = strip_comments((NATIVE / "rmapi_system_view.rs").read_text())

@@ -375,9 +375,8 @@ unsafe fn create_context(
     0
 }
 
-/// Quarantine a PCI-owned context with retained DMA pages. Quiesce the GPU before
-/// releasing the PCI lease, so BAR0 can pass to a new owner without freeing
-/// memory the old GPU may still address. A failed quiesce retains the lease.
+/// Active leases require a verified drain. A removed function may transfer
+/// its claim to the unified registry, which retains both BAR0 and DMA pages.
 /// # Safety
 /// The caller owns the context and serializes teardown against its other APIs.
 #[unsafe(no_mangle)]
@@ -391,7 +390,7 @@ pub unsafe extern "C" fn nv_rs_dma_context_abandon_pci(raw: *mut c_void) -> i32 
     }
     let live = locked.slots().iter().filter(|slot| slot.live()).count() as u32;
     let quiesce = unsafe { nv_rs_pci_quiesce_retained_dma(ctx.pci) };
-    if quiesce != 0 {
+    if quiesce != 0 && !(cfg!(nv_rs_unified) && unsafe { nv_rs_pci_is_removed(ctx.pci) }) {
         #[cfg(not(nv_rs_dma_host))]
         unsafe { bindings::_dev_warn(ctx.device,
             c"nvidia_rs: quarantined DMA context retaining %u allocations; PCIe DMA quiesce failed, keeping PCI lease; unbind alone did not drain DMA\n".as_ptr().cast(), live) };
@@ -407,15 +406,19 @@ pub unsafe extern "C" fn nv_rs_dma_context_abandon_pci(raw: *mut c_void) -> i32 
     drop(locked);
     #[cfg(not(nv_rs_dma_host))]
     unsafe { bindings::_dev_warn(ctx.device,
-        c"nvidia_rs: quarantined DMA context retaining %u allocations; DMA quiesced, releasing PCI lease\n".as_ptr().cast(), live) };
+        c"nvidia_rs: quarantined DMA context retaining %u allocations; backing held until verified reset or disconnect\n".as_ptr().cast(), live) };
     let pci = ctx.pci;
+    // Drop the DMA mask lease before transferring the still-owned PCI
+    // reference. The registry may dispose the owner as soon as retain returns.
+    unsafe { nv_rs_pci_dma_release(pci) };
     #[cfg(nv_rs_unified)]
     unsafe {
         let owner = raw.cast::<Context>();
         crate::retained_native::retain(&raw mut (*owner).retained, ctx.device,
             crate::retained_native::Owner::Dma(owner));
     }
-    unsafe { nv_rs_pci_dma_release(pci); nv_rs_pci_put(pci) };
+    #[cfg(not(nv_rs_unified))]
+    unsafe { nv_rs_pci_put(pci) };
     0
 }
 
@@ -428,7 +431,9 @@ pub(crate) unsafe fn release_retained(raw: *mut Context) {
         for slot in ctx.lock().slots().iter_mut().filter(|slot| slot.live()) {
             slot.free(ctx.device);
         }
+        let pci = ctx.pci;
         destroy(raw);
+        nv_rs_pci_put(pci);
     }
 }
 
@@ -739,6 +744,8 @@ pub unsafe extern "C" fn nv_rs_dma_sync_cpu(
     offset: u64,
     size: u64,
 ) -> i32 {
+    #[cfg(nv_rs_dma_host)]
+    host::sync_cpu();
     unsafe { sync(ctx, b, m, offset, size, false) }
 }
 
@@ -752,7 +759,9 @@ pub unsafe extern "C" fn nv_rs_dma_unmap(
     m: *const Mapping,
 ) -> i32 {
     #[cfg(nv_rs_dma_host)]
-    host::unmap();
+    if host::unmap_fails() {
+        return err(bindings::EBUSY);
+    }
     let Some(ctx) = (unsafe { ctx.cast::<Context>().as_ref() }) else {
         return err(bindings::EINVAL);
     };

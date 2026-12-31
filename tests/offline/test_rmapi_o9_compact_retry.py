@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 import unittest
-from native_fixture import KERNEL, run_rust_case
+from native_fixture import KERNEL, function, run_rust_case
 
 
 class CompactRetry(unittest.TestCase):
@@ -43,7 +43,7 @@ mod b {
     pub unsafe fn split_page(_: *mut u8,_:u32){}
 }
 const NO_MEMORY:u32=1;
-""" + retry + """
+""" + retry + function(src, "gpu_page_order") + """
 static mut POOL:usize=0;
 fn pooled_pages()->u64 { unsafe { POOL as u64 } }
 struct Allocation { initialized:usize, slots:[*mut u8;2048] }
@@ -65,6 +65,23 @@ impl Allocation {
 }
 fn new()->Allocation {Allocation{initialized:0,slots:[std::ptr::null_mut();2048]}}
 fn main() {
+    assert_eq!(gpu_page_order(16,65536,4096),Some(4));
+    assert_eq!(gpu_page_order(15,65536,4096),None);
+    assert_eq!(gpu_page_order(32,12288,4096),None);
+    assert_eq!(gpu_page_order(512,2<<20,4096),Some(9));
+    assert_eq!(gpu_page_order(1024,4<<20,4096),None);
+    assert_eq!(gpu_page_order(512,2<<20,65536),None);
+    assert_eq!(gpu_page_order(1,65536,65536),Some(0));
+    let mut large=new();
+    large.allocate_aligned(48,4).unwrap();
+    assert_eq!(large.initialized,48);
+    for run in large.slots[..48].chunks_exact(16) {
+        assert_eq!(run[0].wrapping_add(15),run[15]);
+    }
+    unsafe {b::BUDGET=23;}
+    let mut partial=new();
+    assert_eq!(partial.allocate_aligned(32,4),Err(NO_MEMORY));
+    assert_eq!(partial.initialized,16);
     for order in [0,4,8,9] {
         let mut attempts=Vec::new();
         fresh_pages(order,|f|{attempts.push(f);Some(1)}).unwrap();

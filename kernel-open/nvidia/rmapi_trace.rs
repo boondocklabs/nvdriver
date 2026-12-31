@@ -191,6 +191,7 @@ pub(super) fn failure(escape: u32, reply: &[u8]) -> Option<(u32, u32, u32)> {
             field(if reply.len() >= 0x30 { 40 } else { 28 })?,
         ),
         0x2a => (field(8)?, field(28)?),
+        0x4a if reply.len() >= 0xb8 => (field(8)?, field(0x14)?),
         _ => return None,
     };
     (status != 0).then_some((field(0)?, id, status))

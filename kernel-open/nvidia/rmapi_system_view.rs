@@ -100,6 +100,8 @@ pub(crate) struct Allocation {
     // Protected by AllocLock. Ledger retirement unlinks every mapping before its backing is freed.
     pub(super) gtt: bool,
     pub(super) gtt_gpu: u32,
+    pub(super) late_next: *mut Allocation,
+    pub(super) late_charge: u64,
     pub(super) dma_head: *mut super::rmapi_host_dma::Mapping,
     pub(super) pages: [*mut b::page; 0],
 }

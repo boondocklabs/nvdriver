@@ -51,7 +51,7 @@ fn memory_type(
     want: u32,
     avoid: u32,
 ) -> Result<u32, String> {
-    (0..props.memoryTypeCount)
+    (0..props.memoryTypeCount.min(32))
         .find(|&i| {
             let flags = props.memoryTypes[i as usize].propertyFlags;
             allowed & (1 << i) != 0 && flags & want == want && flags & avoid == 0

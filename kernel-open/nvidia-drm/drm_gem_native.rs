@@ -63,6 +63,9 @@ pub(super) struct Gem {
     pub(super) host_pages: bool,
     pub(super) kind: u32,
     pub(super) memory: *mut Memory,
+    // Immutable per-import layout. An aliased NVKMS allocation can be
+    // imported by two clients with different private surface parameters.
+    surface: Option<framebuffer::ImportLayout>,
     user_pages: *mut *mut b::page,
     user_pages_count: usize,
     pinned_mm: *mut b::mm_struct,
@@ -422,6 +425,7 @@ pub(super) unsafe fn init_object(
         (*gem).device = device;
         (*gem).kind = kind;
         (*gem).memory = memory;
+        (*gem).surface = None;
         (*gem).host_pages = !memory.is_null() && (*memory).is_vidmem == 0 && !(*memory).pages.is_null();
         (*gem).import_sgt = import_sgt;
         (*gem).base.funcs = &raw const GEM_OBJECT_FUNCS.0;
@@ -1271,20 +1275,23 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_gem_import_nvkms_memory(
 ) -> i32 {
     ioctl_result((|| unsafe {
         let _access = DeviceAccess::enter(dev)?;
+        super::atomic::kms_for_ioctls(dev)?;
         let p = &mut *data.cast::<Import>();
         let device = (*dev).dev_private.cast::<Device>();
         let kms_dev = (*device).kms;
-        if !super::nv_rs_drm_modeset_enabled() || kms_dev.is_null() || p.size == 0 {
+        if p.size == 0 {
             return Err(EINVAL);
         }
 
         let ops = super::ops();
         let mut memory = ptr::null_mut();
         let mut by_fd = false;
+        let mut surface = None;
         if let Some(import_fd) = ops.import_memory_fd {
             if p.params != 0 && p.params_size == 28 {
                 let raw = copy_user::<28>(p.params)?;
                 let fd = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                surface = Some(framebuffer::ImportLayout::decode(&raw));
                 memory = import_fd(kms_dev, fd, p.size, raw[0x18]);
                 by_fd = true;
             }
@@ -1313,6 +1320,7 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_gem_import_nvkms_memory(
                 return Err(ret);
             }
         };
+        (*object).surface = surface;
         Ok(GemRef(object).create_handle(file, &mut p.handle))
     })())
 }
@@ -1445,6 +1453,7 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_gem_export_nvkms_memory(
 ) -> i32 {
     ioctl_result((|| unsafe {
         let _access = DeviceAccess::enter(dev)?;
+        super::atomic::kms_for_ioctls(dev)?;
         let p = &*data.cast::<Export>();
         let gem = GemRef::lookup(file, p.handle)?;
         let memory = (*gem.0).memory;
@@ -1488,6 +1497,7 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_gem_export_dmabuf_memory(
 ) -> i32 {
     ioctl_result((|| unsafe {
         let _access = DeviceAccess::enter(dev)?;
+        super::atomic::kms_for_ioctls(dev).map_err(|_| EINVAL)?;
         let p = &*data.cast::<Export>();
         if p.pad != 0 {
             return Err(EINVAL);
@@ -1546,11 +1556,13 @@ pub(super) unsafe extern "C" fn nv_rs_ioctl_gem_map_offset(
 }
 
 pub(super) unsafe extern "C" fn nv_rs_ioctl_gem_identify_object(
-    _dev: *mut b::drm_device,
+    dev: *mut b::drm_device,
     data: *mut c_void,
     file: *mut b::drm_file,
 ) -> i32 {
     ioctl_result((|| unsafe {
+        let _access = DeviceAccess::enter(dev)?;
+        super::atomic::kms_for_ioctls(dev)?;
         let p = &mut *data.cast::<Identify>();
         let gem = GemRef::lookup(file, p.handle)?;
         p.kind = match (*gem.0).kind {

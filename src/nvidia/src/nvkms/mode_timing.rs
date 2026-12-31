@@ -33,7 +33,9 @@ pub struct NvkmsModeTiming {
     pub refresh_mhz: u32,
     pub preferred: u8,
     pub source: u8,
-    pub pad: [u8; 2],
+    /// CTA VIC of this indexed timing, zero for non-CTA sources.
+    pub cta_vic: u8,
+    pub pad: u8,
 }
 
 const _: () = assert!(core::mem::size_of::<NvkmsModeTiming>() == 60);

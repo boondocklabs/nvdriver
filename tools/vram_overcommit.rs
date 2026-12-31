@@ -94,7 +94,13 @@ impl Options {
                 "-c" => opts.chunk = mib(&value()?)?,
                 "-s" => {
                     let seed = value()?;
+                    if !seed.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                        return Err(format!("bad seed: {seed}"));
+                    }
                     opts.seed = match seed.strip_prefix("0x").or_else(|| seed.strip_prefix("0X")) {
+                        Some(hex) if hex.starts_with('+') => {
+                            return Err(format!("bad seed: {seed}"))
+                        }
                         Some(hex) => u64::from_str_radix(hex, 16),
                         None if seed.starts_with('0') => u64::from_str_radix(&seed, 8),
                         None => seed.parse(),
@@ -197,14 +203,14 @@ fn reference(chunk: usize, seed: u64) -> Result<Vec<u8>, String> {
 fn timed<B: Backend>(gpu: &mut B, op: Transfer<B::Handle>, bytes: usize) -> Result<f64, String> {
     let start = Instant::now();
     gpu.copy(op, bytes)?;
-    Ok(start.elapsed().as_secs_f64().max(1e-9))
+    Ok(start.elapsed().as_secs_f64())
 }
 
 fn gbs(bytes: usize, seconds: f64) -> f64 {
-    if seconds == 0.0 {
-        0.0
-    } else {
+    if seconds > 0.0 {
         bytes as f64 / seconds / 1e9
+    } else {
+        0.0
     }
 }
 
@@ -266,9 +272,11 @@ fn run<B: Backend>(
                 size,
                 timed(&mut gpu, Transfer::Local(handle, scratch), size)?,
             );
-            low = low.min(rate);
-            high = high.max(rate);
-            slow += usize::from(rate < 2.0 * peak);
+            if rate > 0.0 {
+                low = low.min(rate);
+                high = high.max(rate);
+                slow += usize::from(peak > 0.0 && rate < 2.0 * peak);
+            }
         }
     }
     if high == 0.0 {

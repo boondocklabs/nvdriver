@@ -43,3 +43,14 @@ pub(crate) fn invalidate_mem_clock(_: u32) {}
 pub(crate) fn invalidate_voltage(_: u32) {}
 
 pub(crate) fn update_fan(_: u32, _: Option<u32>, _: Option<u32>) {}
+
+pub(crate) fn invalidate_temp_limits(_: u32) {}
+pub(crate) fn worker_session_open(_: *mut kernel::bindings::device) {}
+pub(crate) fn worker_stop(_: *mut kernel::bindings::device) {}
+pub(crate) fn worker_ready(_: *mut kernel::bindings::device) {}
+#[cfg(nv_rs_unified)]
+pub(crate) fn nv_rs_hwmon_publish_gv100_thermal_limits(_: *mut c_void, _: i32, _: i32, _: bool) {}
+#[cfg(nv_rs_unified)]
+pub(crate) fn nv_rs_hwmon_worker_begin(_: u32, _: crate::pmu_bringup::HwmonChannel) -> u64 { 0 }
+#[cfg(nv_rs_unified)]
+pub(crate) fn nv_rs_hwmon_worker_update(_: u32, _: crate::pmu_bringup::HwmonChannel, _: u64, _: u64, _: bool, _: i64) {}

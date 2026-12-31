@@ -136,6 +136,8 @@ pub(crate) use wave_steps;
 #[derive(Default)]
 pub struct Teardown {
     pub first: Option<(&'static str, Status)>,
+    pub stop_on_failure: bool,
+    pub waves_started: usize,
 }
 
 impl Teardown {
@@ -195,6 +197,10 @@ pub fn run_waves<
     let mut input = [0u32; WORDS];
     let mut output = [0u32; WORDS];
     for wave in 0..config.waves {
+        if cleanup.stop_on_failure && cleanup.first.is_some() {
+            break;
+        }
+        cleanup.waves_started += 1;
         let mut contexts = Vec::<WaveContext<STREAMS, EVENTS>>::with_capacity(CONTEXTS);
         for index in 0..CONTEXTS {
             let number = wave * CONTEXTS + index;

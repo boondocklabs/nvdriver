@@ -18,6 +18,7 @@ class OutputColorTests(unittest.TestCase):
         run_rust_case(f"""
 #![allow(dead_code,unused_unsafe)]
 #[path="{root}/nvkms_wire.rs"] mod wire;
+#[path="{root}/hdmi_sink.rs"] mod hdmi_sink;
 #[path="{root}/modeset_dp.rs"] mod dp;
 #[path="{root}/modeset_route.rs"] mod route;
 #[path="{core}/le.rs"] mod le;
@@ -35,7 +36,17 @@ const ENOMEM:i32=-12;
 const GFP_KERNEL:usize=0;
 type Status<T=()>=Result<T,i32>;
 unsafe trait FromBytes {}
-unsafe trait AsBytes {}
+unsafe trait AsBytes {
+    fn as_bytes(&self)->&[u8] {
+        unsafe { std::slice::from_raw_parts(std::ptr::from_ref(self).cast::<u8>(),std::mem::size_of_val(self)) }
+    }
+}
+fn nv_rs_nvkms_edid_sync_limits(buf:&[u8])->Option<[u32;4]> { modes::extract_edid_sync_limits(buf) }
+struct InfoRequest;
+impl InfoRequest {
+    fn parse(tail:[u8;16])->Status<Self> {assert_eq!(tail,[0;16]);Ok(Self)}
+    fn write(&self,_:&StockTiming,_:bool,_:bool,_:bool)->Status<u32>{Ok(0)}
+}
 thread_local! {
     static PIN:Cell<bool>=Cell::new(false);
     static DEPTH:Cell<u8>=Cell::new(0xb5);
@@ -65,7 +76,9 @@ impl Request {
 struct Writer;
 impl Writer {
     fn write_slice(&self,bytes:&[u8])->Result<(),Error>{
-        assert!(bytes[1..].iter().all(|&x|x==0));
+        assert_eq!(bytes[8],4);
+        assert_eq!(bytes[80],4);
+        assert_eq!(bytes[160],bytes[0]);
         VALID.set(bytes[0]); Ok(())
     }
 }
@@ -90,13 +103,13 @@ fn dp_caps(client:u32,sor:u32,gmc:bool)->(u32,(),u8) {
     assert_eq!((client,sor,gmc),(7,2,true));
     LINKS.set(LINKS.get()+1); (0,(),CLOCK.get())
 }
-unsafe fn nv_rs_nvkms_output_bpc(edid:&[u8],dp:bool,color:&[u8;16])->Status<Option<u32>>{
+fn nv_rs_nvkms_output_bpc(edid:&[u8],dp:bool,color:&[u8;16])->Status<Option<u32>>{
     assert!(PIN.get() && dp);
     ASKED.set(ASKED.get()+1);
     modes::requested_output_bpc(edid,dp,color)
 }
-unsafe fn nv_rs_nvkms_mode_validate(mode:&NvkmsModeTiming,w:u32,h:u32,c:u32)->i32{
-    modes::validate_mode_timing(mode,w,h,c).map_or_else(|e|e,|()|0)
+fn nv_rs_nvkms_mode_validate(mode:&NvkmsModeTiming,w:u32,h:u32,c:u32)->Result<(),i32>{
+    modes::validate_mode_timing(mode,w,h,c)
 }
 mod queries {
     use super::*;
@@ -113,6 +126,7 @@ mod queries {
     pub struct Pin<'a>(&'a File);
     impl Drop for Pin<'_> {fn drop(&mut self){assert!(PIN.replace(false));}}
     impl Pin<'_> {
+        pub fn core_class(&self)->u32{self.0.display.caps.core_channel_class}
         pub fn read(&self,dpy:u32,b:&mut [u8])->u32 {
             assert_eq!(dpy,4);
             b[1..7].fill(255);

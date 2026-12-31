@@ -2989,7 +2989,13 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
                 i += 1;
             }
         }
-        cufft_ok = rt_ok;
+        // A forward/inverse swap still round-trips. Check the asymmetric imaginary sums.
+        // SAFETY: the forward transfer populated both f32 components of every bin.
+        let forward = unsafe { core::slice::from_raw_parts(h_fwd, FN as usize * 2) };
+        let quarter = FN as usize / 4;
+        cufft_ok = rt_ok & c_int::from(forward.iter().all(|x| x.is_finite())
+            && forward[quarter * 2 + 1] > 0.0
+            && forward[(FN as usize - quarter) * 2 + 1] < 0.0);
         check!(cufftDestroy(plan), c"cufftDestroy(plan)".as_ptr());
         check!(cuCtxSetCurrent(ctx), c"cuCtxSetCurrent(ctx)".as_ptr());
         check!(cuMemFree(d_fft), c"cuMemFree(d_fft)".as_ptr());
@@ -3085,7 +3091,11 @@ unsafe fn run(cubin_path: &CStr, bdf: &CStr) -> c_int {
                 i += 1;
             }
         }
-        cufft2d_ok = rt2_ok;
+        // SAFETY: the 2-D transfer populated N2 pairs of floats.
+        let forward = unsafe { core::slice::from_raw_parts(h2_fwd, N2 as usize * 2) };
+        let quarter = NY as usize / 4;
+        cufft2d_ok = rt2_ok & c_int::from(forward.iter().all(|x| x.is_finite())
+            && forward[quarter * 2 + 1] < forward[(NY as usize - quarter) * 2 + 1]);
         check!(cufftDestroy(plan2), c"cufftDestroy(plan2)".as_ptr());
         check!(cuCtxSetCurrent(ctx), c"cuCtxSetCurrent(ctx)".as_ptr());
         check!(cuMemFree(d_fft2), c"cuMemFree(d_fft2)".as_ptr());

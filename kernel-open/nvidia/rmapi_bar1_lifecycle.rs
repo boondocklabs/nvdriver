@@ -400,6 +400,7 @@ pub(super) unsafe fn init_workers() {
     unsafe {
         MODESET.init();
         DISPLAY_PM.init();
+        crate::modeset_exports::init_sessions();
         for i in 0..MAX_GPUS {
             b::init_work_with_key(
                 work(i),

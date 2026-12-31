@@ -172,7 +172,10 @@ pub(crate) unsafe extern "C" fn nv_rs_rmapi_node_unlock() {
     unsafe { unlock_node() }
 }
 
-unsafe fn unlock_node() {
+pub(super) unsafe fn unlock_node() {
+    #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+    // SAFETY: caller owns the RM node mutex and all node borrows have ended.
+    unsafe { crate::rmapi_node::nv_rs_rmapi_commit_client_vram() };
     unsafe { b::mutex_unlock(&raw mut nv_rs_rmapi_lock) };
 }
 

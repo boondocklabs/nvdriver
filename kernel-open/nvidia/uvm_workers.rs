@@ -133,13 +133,18 @@ unsafe extern "C" fn poll_faults(_: *mut bindings::work_struct) {
             break;
         }
         let Some(rmapi) = RmapiGuard::try_lock() else { break };
-        let legacy = LEGACY.lock();
+        let mut legacy = LEGACY.lock();
         let reasons = POLLING.load(Ordering::Acquire);
         let cancels = reasons & POLL_CANCEL != 0;
         let backfill = reasons & POLL_BACKFILL != 0;
         let batch = if let Some(_uvm) = UvmGuard::try_lock() {
             // SAFETY: RMAPI and UVM are both held, in that order.
-            unsafe { crate::uvm_node::nv_rs_uvm_service_replayable_faults(*legacy || cancels || backfill) }
+            let batch = unsafe { crate::uvm_node::nv_rs_uvm_service_replayable_faults(*legacy || cancels || backfill) };
+            if *legacy && !batch.keep_legacy {
+                *legacy = false;
+                POLLING.fetch_and(!POLL_LEGACY, Ordering::AcqRel);
+            }
+            batch
         } else {
             crate::uvm_node::FaultBatch::default()
         };
@@ -177,7 +182,12 @@ unsafe extern "C" fn poll_faults(_: *mut bindings::work_struct) {
     if POLLING.load(Ordering::Acquire) & POLL_R620 != 0 {
         let raw = {
             let uvm = UvmGuard::try_lock();
-            crate::uvm_r620::poll_without_rm_lock(uvm.as_ref())
+            let raw = crate::uvm_r620::poll_without_rm_lock(uvm.as_ref());
+            if uvm.is_some() {
+                // SAFETY: the lock remains held across fault processing and queue cleanup.
+                unsafe { crate::uvm_node::r620_hmm_finish_cancelling() };
+            }
+            raw
         };
         if raw != 0 {
             kernel::pr_info!(

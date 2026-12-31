@@ -100,12 +100,28 @@ pub unsafe extern "C" fn nv_rs_uvm_alloc_pt_page_for_dev(
     cpu_out: *mut *mut c_void,
     coherent_out: *mut bool,
 ) -> i32 {
+    // SAFETY: the caller guarantees the outputs and device for a single page.
+    unsafe { nv_rs_uvm_alloc_pt_block_for_dev(dev, PAGE_SIZE as u32, dma_out, cpu_out, coherent_out) }
+}
+
+fn pt_order(bytes: u32) -> Option<u32> {
+    (bytes.is_power_of_two() && bytes <= 256 * 1024)
+        .then(|| bytes.ilog2().saturating_sub(PAGE_SIZE.ilog2()))
+}
+
+/// # Safety
+/// Outputs are writable and the PCI device remains held to the matching free.
+pub(crate) unsafe fn nv_rs_uvm_alloc_pt_block_for_dev(
+    dev: *mut c_void, bytes: u32, dma_out: *mut u64, cpu_out: *mut *mut c_void, coherent_out: *mut bool,
+) -> i32 {
+    let Some(order) = pt_order(bytes) else { return -(bindings::EINVAL as i32) };
+    let span = PAGE_SIZE << order;
     if dma_out.is_null() || cpu_out.is_null() || coherent_out.is_null() {
         return -(bindings::EINVAL as i32);
     }
     unsafe { coherent_out.write(false) };
     if dev.is_null() {
-        return unsafe { nv_rs_uvm_alloc_phys_pages(0, dma_out, cpu_out) };
+        return unsafe { nv_rs_uvm_alloc_phys_pages(order, dma_out, cpu_out) };
     }
     let device = dev.cast::<bindings::device>();
     let mask = unsafe { (*device).dma_mask.as_ref().copied().unwrap_or(0) };
@@ -115,24 +131,29 @@ pub unsafe extern "C" fn nv_rs_uvm_alloc_pt_page_for_dev(
     if unsafe { (*device).dma_io_tlb_mem.is_null() } && limit > u32::MAX as u64 {
         let mut phys = 0u64;
         let mut cpu = ptr::null_mut();
-        let rc = unsafe { nv_rs_uvm_alloc_phys_pages(0, &mut phys, &mut cpu) };
+        let rc = unsafe { nv_rs_uvm_alloc_phys_pages(order, &mut phys, &mut cpu) };
         if rc != 0 { return rc }
-        if phys.checked_add(PAGE_SIZE as u64 - 1).is_some_and(|end| end <= limit) {
+        if phys.checked_add(span as u64 - 1).is_some_and(|end| end <= limit) {
             let page = uvm_direct_page(cpu);
-            let dma = unsafe { bindings::dma_map_page_attrs(device, page, 0, PAGE_SIZE, TO_DEVICE, 0) };
+            let dma = unsafe { bindings::dma_map_page_attrs(device, page, 0, span, TO_DEVICE, 0) };
             #[cfg(CONFIG_DMA_API_DEBUG)]
             unsafe { bindings::debug_dma_mapping_error(device, dma) };
-            if dma != bindings::dma_addr_t::MAX {
+            if dma != bindings::dma_addr_t::MAX && (dma as u64).checked_add(span as u64 - 1).is_some_and(|end| end <= limit) {
                 unsafe {
                     dma_out.write(dma as u64);
                     cpu_out.write(cpu);
                 }
                 return 0;
             }
+            if dma != bindings::dma_addr_t::MAX {
+                // SAFETY: the successful but out-of-range mapping still belongs to this block.
+                unsafe { bindings::dma_unmap_page_attrs(device, dma, span, TO_DEVICE, 0) };
+            }
         }
-        unsafe { bindings::free_pages(cpu as _, 0) };
+        // SAFETY: no live DMA mapping remains for this allocation.
+        unsafe { bindings::free_pages(cpu as _, order) };
     }
-    let Some((cpu, dma)) = (unsafe { alloc_coherent(dev, PAGE_SIZE) }) else {
+    let Some((cpu, dma)) = (unsafe { alloc_coherent(dev, span) }) else {
         return -(bindings::ENOMEM as i32);
     };
     unsafe {
@@ -153,14 +174,24 @@ pub unsafe extern "C" fn nv_rs_uvm_free_pt_page_for_dev(
     dma: u64,
     coherent: bool,
 ) {
+    // SAFETY: this is the single-page counterpart to the allocator above.
+    unsafe { nv_rs_uvm_free_pt_block_for_dev(dev, PAGE_SIZE as u32, cpu, dma, coherent) }
+}
+
+/// # Safety
+/// All parameters must identify the same live block returned by the allocator.
+pub(crate) unsafe fn nv_rs_uvm_free_pt_block_for_dev(
+    dev: *mut c_void, bytes: u32, cpu: *mut c_void, dma: u64, coherent: bool,
+) {
+    let Some(order) = pt_order(bytes) else { return };
     if cpu.is_null() { return }
     if !dev.is_null() && !coherent {
         unsafe {
-            bindings::dma_unmap_page_attrs(dev.cast(), dma, PAGE_SIZE, TO_DEVICE, 0);
-            bindings::free_pages(cpu as _, 0);
+            bindings::dma_unmap_page_attrs(dev.cast(), dma, PAGE_SIZE << order, TO_DEVICE, 0);
+            bindings::free_pages(cpu as _, order);
         }
     } else {
-        unsafe { free_backing(dev, cpu, dma, 0) };
+        unsafe { free_backing(dev, cpu, dma, order) };
     }
 }
 
@@ -187,12 +218,34 @@ pub(crate) unsafe fn store_page_batch(
     count: usize,
     value: impl Fn(usize) -> u64,
 ) {
+    // SAFETY: the caller supplies the mapped page and immutable source.
+    unsafe { store_block_batch(dev, cpu, dma, coherent, PAGE_SIZE as u32, offset, count, value) };
+}
+
+/// # Safety
+/// The pinned GPU table mapping must cover the specified size.
+pub(crate) unsafe fn nv_rs_uvm_write64_block_for_dev(
+    dev: *mut c_void, cpu: *mut c_void, dma: u64, coherent: bool, span: u32, offset: u32, value: u64,
+) -> bool {
+    // SAFETY: the same live mapping covers this checked single-word store.
+    unsafe { store_block_batch(dev, cpu, dma, coherent, span, offset, 1, |_| value) }
+}
+
+/// # Safety
+/// The UVM lock protects a mapped block of `span` bytes through both synchronizations.
+pub(crate) unsafe fn store_block_batch(
+    dev: *mut c_void, cpu: *mut c_void, dma: u64, coherent: bool, span: u32,
+    offset: u32, count: usize, value: impl Fn(usize) -> u64,
+) -> bool {
+    if pt_order(span).is_none() { return false; }
+    let span = span as usize;
     let offset = offset as usize;
-    if cpu.is_null() || offset % 8 != 0 || offset >= PAGE_SIZE || count > (PAGE_SIZE - offset) / 8 || count == 0 {
-        return;
+    if cpu.is_null() || offset % 8 != 0 || offset >= span || count > (span - offset) / 8 || count == 0 {
+        return false;
     }
     let bytes = count * 8;
     let streaming = !dev.is_null() && !coherent;
+    // SAFETY: alignment and every byte of the pinned range were checked above.
     unsafe {
         if streaming {
             bindings::__dma_sync_single_for_cpu(dev.cast(), dma + offset as u64, bytes, TO_DEVICE);
@@ -207,6 +260,7 @@ pub(crate) unsafe fn store_page_batch(
             bindings::__dma_sync_single_for_device(dev.cast(), dma + offset as u64, bytes, TO_DEVICE);
         }
     }
+    true
 }
 
 /// Give the scheduler a chance to run between page-table retirement batches.

@@ -735,11 +735,13 @@ class TestNodeLockOrder(unittest.TestCase):
     def test_release_holds_node_mutex(self):
         native = ROOT / "kernel-open/nvidia/rmapi_file.rs"
         body = dict(rust_functions(without_comments(native.read_text())))["release"]
-        acquired = body.index("let lock = NodeLock::uninterruptible();")
+        acquired = body.index("let mut lock = NodeLock::uninterruptible();")
         closed = body.index("nv_rs_rmapi_close(lock.state()")
         released = body.index("nv_rs_rmapi_gpu_release(lock.state()")
         dropped = body.index("drop(lock);")
-        self.assertTrue(acquired < closed < released < dropped)
+        semsurf = body.index("rmapi_semsurf::close(&mut lock, context)")
+        purge = body.index("rmapi_nonstall::purge(owner)")
+        self.assertTrue(acquired < closed < semsurf < released < purge < dropped)
 
     def test_a_guard_before_rm_read(self):
         checked, offenders = check_read_order(self.source)

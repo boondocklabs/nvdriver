@@ -24,7 +24,7 @@ mod backend { pub(crate) use crate::connector; }
 use backend as modeset_connectors_native;
 
 #[derive(Debug, PartialEq, Eq)]
-enum Call { Query, Enable, Frl(u32), Aux, Dp }
+enum Call { Query, Enable, Disable, Frl(u32), Aux, Dp }
 use Call::*;
 
 #[derive(Default)]
@@ -72,9 +72,19 @@ impl Display {
         run()
     }
 }
-fn kms_enable_hdmi_native(client: u32, display: u32, enable: bool) {
-    assert_eq!((client, display, enable), (1, 4, true));
-    RM.with_borrow_mut(|rm| rm.calls.push(Enable));
+mod hdmi {
+    pub(super) fn publish(_: &super::Display, id: u32, _: u64, _: bool) -> Result<(), i32> {
+        assert_eq!(id, 4);
+        Ok(())
+    }
+}
+mod dp_power {
+    pub(super) fn wake_before_training(_: &super::Display, _: u32, _: bool) -> bool { true }
+}
+fn kms_enable_hdmi_native(client: u32, display: u32, enable: bool) -> bool {
+    assert_eq!((client, display), (1, 4));
+    RM.with_borrow_mut(|rm| rm.calls.push(if enable { Enable } else { Disable }));
+    true
 }
 fn kms_train_dp_native(
     _: Sink, client: u32, display: u32, sor: u32, head: u32, pixel_clock: u32,
@@ -125,14 +135,14 @@ fn dual_mode_ports_train_only_for_a_dp_wire_protocol() {
 #[test]
 fn hdmi_uses_frl_only_above_the_tmds_limit() {
     for hz in [148_500_000, 600_000_000] {
-        exercise(HDMI, hz, Mock { protocol: 1, ..Mock::default() }, Ok(1), &[Query, Enable]);
+        exercise(HDMI, hz, Mock { protocol: 1, ..Mock::default() }, Ok(1), &[Query, Aux, Enable]);
     }
     for (hz, rate) in [(600_000_001, 3), (800_000_000, 3), (880_000_001, 4),
                        (1_180_000_001, 5), (1_480_000_001, 6)] {
-        exercise(HDMI, hz, Mock::default(), Ok(0xc), &[Enable, Frl(rate)]);
+        exercise(HDMI, hz, Mock::default(), Ok(0xc), &[Aux, Enable, Frl(rate)]);
     }
     exercise(HDMI, 800_000_000, Mock { train_error: true, ..Mock::default() },
-             Err(EIO), &[Enable, Frl(3)]);
+             Err(EIO), &[Aux, Enable, Frl(3), Disable]);
 }
 
 #[test]
@@ -161,7 +171,7 @@ class OutputProtocolTests(unittest.TestCase):
         start = commit.index("let mut deep_color = deep_color;", commit.index("fn core_channel("))
         end = commit.index("let wb = CORE_WIN_SET_CTRL_BASE", start)
         abi = json.dumps(str(MODESET / "modeset_connector_abi.rs"))
-        program = f"#[allow(dead_code)] #[path = {abi}] mod connector;\n" + MOCK
+        program = f'#[allow(dead_code)] #[path = "{MODESET}/hdmi_sink.rs"] mod hdmi_sink;\n' + f"#[allow(dead_code)] #[path = {abi}] mod connector;\n" + MOCK
         program = program.replace("// INSERT_PUSHBUFFER", protocol).replace("// INSERT_DISPATCH", commit[start:end])
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "protocol"

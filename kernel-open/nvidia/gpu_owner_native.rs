@@ -679,6 +679,16 @@ unsafe extern "C" fn open_gpu(_: *mut bindings::inode, file: *mut bindings::file
 }
 
 fn open_gpu_locked(owner: &Owner) -> i32 {
+    let Some(_lock) = MutexGuard::try_lock(owner.runtime.lock.get()) else { return EBUSY };
+    #[cfg(nv_rs_unified)]
+    // SAFETY: misc_open pins owner storage and the GPU until this call returns.
+    unsafe {
+        if owner.access_closed() { return ENODEV; }
+        if crate::gpu::nv_rs_gpu_pm_is_suspended(owner.gpu.cast())
+            && !crate::gpu::nv_rs_gpu_pm_has_resume_failed(owner.gpu.cast()) {
+            return EBUSY;
+        }
+    }
     if owner.open_removing.load(Ordering::Acquire) { return ENODEV; }
     if owner.runtime.blocks_open() {
         return EBUSY;
@@ -789,6 +799,22 @@ pub(crate) unsafe extern "C" fn nv_rs_gpu_owner_remove(raw: *mut Owner) {
             bindings::_printk(c"\x013nvidia_rs: GP100 HBM baseline restore failed (%d) during removal; retaining stock baseline\n"
                 .as_ptr().cast(), rc);
         }
+        #[cfg(nv_rs_unified)]
+        {
+            // Drain and registry retirement above exclude new operations. Restore
+            // both baselines before revoking MMIO and handing off the PCI lease.
+            let gpu = owner.gpu.cast::<crate::gpu::KernelGpu>();
+            let p0 = crate::gpu::nv_rs_gpu_retry_gv100_p0_restore(gpu);
+            if p0 != 0 {
+                bindings::_printk(c"\x013nvidia_rs: GV100 P0/VOLT restore incomplete during removal (%d)\n"
+                    .as_ptr().cast(), p0);
+            }
+            let pcie = crate::gpu::nv_rs_gpu_retry_legacy_pcie_restore(&*gpu);
+            if pcie != 0 {
+                bindings::_printk(c"\x013nvidia_rs: PCIe baseline restore incomplete during removal (%d)\n"
+                    .as_ptr().cast(), pcie);
+            }
+        }
         nv_rs_pci_mark_removed(owner.pci);
         unlock_operation(raw.cast());
         nv_rs_gpu_release_driver(owner.gpu.cast());
@@ -834,6 +860,15 @@ pub(crate) unsafe extern "C" fn nv_rs_pci_dsn(pci: *mut c_void) -> u64 {
     if dev.is_null() {
         0
     } else {
+        #[cfg(nv_rs_unified)]
+        // SAFETY: the supplied PCI lease pins the device until the read completes.
+        unsafe {
+            if crate::pci_adapter_native::nv_rs_pci_is_removed(pci) || (*dev).pcie_cap == 0 {
+                return 0;
+            }
+            checked_dsn(dev).unwrap_or(0)
+        }
+        #[cfg(not(nv_rs_unified))]
         unsafe { bindings::pci_get_dsn(dev) }
     }
 }
@@ -851,12 +886,138 @@ unsafe fn upstream_bridge(mut dev: *mut bindings::pci_dev) -> *mut bindings::pci
     bridge
 }
 
+/// Wait for an unambiguous DSN. A link-down value or an inaccessible
+/// capability is a read error, not evidence that the saved bridge is gone.
+#[cfg(nv_rs_unified)]
+unsafe fn checked_dsn(dev: *mut bindings::pci_dev) -> Result<u64, i32> {
+    // SAFETY: the caller pins the PCI device and its config space.
+    let limit = unsafe { (*dev).cfg_size as i32 };
+    let read = |pos: i32| {
+        let mut value = 0;
+        // SAFETY: read only complete config dwords on the pinned device.
+        if pos <= limit - 4
+            && unsafe { bindings::pci_read_config_dword(dev, pos, &mut value) } == 0
+            && value != u32::MAX
+        {
+            Ok(value)
+        } else {
+            Err(EIO)
+        }
+    };
+    let mut pos = 256;
+    for _ in 0..(4096 - 256) / 8 {
+        let header = read(pos)?;
+        if header & 0xffff == 3 { // PCI_EXT_CAP_ID_DSN
+            let lo = read(pos + 4)?;
+            let hi = read(pos + 8)?;
+            if read(pos)? != header {
+                return Err(EIO);
+            }
+            return Ok(u64::from(hi) << 32 | u64::from(lo));
+        }
+        pos = (header >> 20) as i32;
+        if pos == 0 {
+            return Ok(0);
+        }
+        if pos < 256 || pos & 3 != 0 {
+            return Err(EIO);
+        }
+    }
+    Err(EIO)
+}
+
+#[cfg(nv_rs_unified)]
+unsafe fn bridge_identity(bridge: *mut bindings::pci_dev) -> Result<(u64, u32, u64), (i32, u64)> {
+    // SAFETY: the live child pins its upstream PCI bridge and bus.
+    unsafe {
+        let dev = bridge.as_ref().ok_or((ENODEV, 0))?;
+        let bus = dev.bus.as_ref().ok_or((ENODEV, 0))?;
+        let domain = crate::pci_adapter_native::device_domain(bridge);
+        let key = (1 << 63) | (u64::from(domain) << 16) | (u64::from(bus.number) << 8)
+            | u64::from(dev.devfn);
+        let ids = (u32::from(dev.vendor) << 16) | u32::from(dev.device);
+        Ok((key, ids, checked_dsn(bridge).map_err(|rc| (rc, key))?))
+    }
+}
+
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn upstream_identity(pci: *mut c_void) -> Result<(u64, u32, u64), (i32, u64)> {
+    // SAFETY: the caller holds the PCI lease while examining its topology.
+    unsafe {
+        let dev = nv_rs_pci_pdev(pci).cast::<bindings::pci_dev>();
+        if dev.is_null() {
+            return Err((EINVAL, 0));
+        }
+        bridge_identity(upstream_bridge(dev))
+    }
+}
+
+#[cfg(nv_rs_unified)]
+pub(crate) fn bridge_identity_present(vid_did: u32, dsn: u64) -> i32 {
+    let (vendor, device) = (vid_did >> 16, vid_did & 0xffff);
+    if matches!(vendor, 0 | 0xffff) || device == 0xffff {
+        return EINVAL;
+    }
+    let mut bridge = ptr::null_mut();
+    let mut absent = 0;
+    // SAFETY: pci_get_device consumes the previous reference. An early
+    // return releases the current reference explicitly.
+    unsafe {
+        loop {
+            bridge = bindings::pci_get_device(vendor, device, bridge);
+            let Some(dev) = bridge.as_ref() else { return absent };
+            if dev.pcie_cap == 0 || dev.bus.is_null()
+                || (dev.hdr_type != 1 && dev.subordinate.is_null())
+            {
+                continue;
+            }
+            match checked_dsn(bridge) {
+                Ok(value) if value == dsn => {
+                    bindings::pci_dev_put(bridge);
+                    return 1;
+                }
+                Err(_) => absent = EIO,
+                Ok(_) => {}
+            }
+        }
+    }
+}
+
+#[cfg(nv_rs_unified)]
+pub(crate) unsafe fn upstream_restore_target_gen(
+    pci: *mut c_void,
+    target: u32,
+    key: u64,
+    vid_did: u32,
+    dsn: u64,
+) -> i32 {
+    // SAFETY: the caller pins the PCI lease for both validation and the write.
+    unsafe {
+        if pci.is_null() || crate::pci_adapter_native::nv_rs_pci_is_removed(pci) {
+            return ENODEV;
+        }
+        if key == 0 || !(1..=5).contains(&target) {
+            return EINVAL;
+        }
+        let dev = nv_rs_pci_pdev(pci).cast::<bindings::pci_dev>();
+        if dev.is_null() {
+            return EINVAL;
+        }
+        let bridge = upstream_bridge(dev);
+        match bridge_identity(bridge) {
+            Ok(id) if id == (key, vid_did, dsn) => write_target_gen(bridge, target),
+            Ok(_) => ENODEV,
+            Err((rc, _)) => rc,
+        }
+    }
+}
+
 fn link_max(bridge: *mut bindings::pci_dev) -> Result<u32, i32> {
     let mut cap = 0;
     let rc = unsafe {
         bindings::pcie_capability_read_dword(bridge, bindings::PCI_EXP_LNKCAP as i32, &mut cap)
     };
-    if rc == 0 { Ok(cap & bindings::PCI_EXP_LNKCAP_SLS) } else { Err(if rc < 0 { rc } else { EIO }) }
+    if rc == 0 && cap != u32::MAX { Ok(cap & bindings::PCI_EXP_LNKCAP_SLS) } else { Err(if rc < 0 { rc } else { EIO }) }
 }
 
 fn link_ctl(bridge: *mut bindings::pci_dev) -> Result<u16, i32> {
@@ -864,7 +1025,7 @@ fn link_ctl(bridge: *mut bindings::pci_dev) -> Result<u16, i32> {
     let rc = unsafe {
         bindings::pcie_capability_read_word(bridge, bindings::PCI_EXP_LNKCTL2 as i32, &mut ctl)
     };
-    if rc == 0 { Ok(ctl) } else { Err(if rc < 0 { rc } else { EIO }) }
+    if rc == 0 && ctl != u16::MAX { Ok(ctl) } else { Err(if rc < 0 { rc } else { EIO }) }
 }
 
 #[no_mangle]
@@ -908,6 +1069,10 @@ pub(crate) unsafe fn nv_rs_pci_upstream_set_target_gen(pci: *mut c_void, target:
     if bridge.is_null() {
         return ENODEV;
     }
+    write_target_gen(bridge, target)
+}
+
+fn write_target_gen(bridge: *mut bindings::pci_dev, target: u32) -> i32 {
     let maximum = match link_max(bridge) {
         Ok(v) => v,
         Err(rc) => return rc,
@@ -920,13 +1085,15 @@ pub(crate) unsafe fn nv_rs_pci_upstream_set_target_gen(pci: *mut c_void, target:
         Err(rc) => return rc,
     };
     let mask = bindings::PCI_EXP_LNKCTL2_TLS as u16;
-    unsafe {
+    // SAFETY: the caller retains the bridge and LNKCAP bounds the speed.
+    let rc = unsafe {
         bindings::pcie_capability_write_word(
             bridge,
             bindings::PCI_EXP_LNKCTL2 as i32,
             (ctl & !mask) | ((target as u16) & mask),
         )
-    }
+    };
+    if rc > 0 { EIO } else { rc }
 }
 
 #[no_mangle]

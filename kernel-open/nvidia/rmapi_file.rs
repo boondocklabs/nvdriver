@@ -322,9 +322,10 @@ unsafe extern "C" fn release(_: *mut b::inode, file: *mut b::file) -> i32 {
     super::rmapi_bar1_dynamic::release(file);
     unsafe {
         let context = (*file).private_data.cast::<FileContext>();
-        let lock = NodeLock::uninterruptible();
+        let mut lock = NodeLock::uninterruptible();
         let owner = (*context).owner;
         nv_rs_rmapi_close(lock.state().cast(), owner);
+        super::rmapi_semsurf::close(&mut lock, context);
         let gpu = (*context).gpu as u32;
         if (gpu as usize) < MAX_GPUS && nv_rs_gpu_slot_is_live_gen(gpu, (*context).generation) {
             nv_rs_rmapi_gpu_release(lock.state().cast(), gpu);
@@ -340,8 +341,14 @@ unsafe extern "C" fn release(_: *mut b::inode, file: *mut b::file) -> i32 {
         }
         // Detach the mapping while its owner is serialized. Its final put may
         // unpin pages or release an external buffer, so run it outside both locks.
+        #[cfg(all(nv_rs_unified, not(nv_rs_edu_guest), not(CONFIG_PREEMPT_RT)))]
+        super::rmapi_nonstall::purge(owner);
         let mapping = take_mapping(owner);
+        #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+        let joins = crate::ga10x::take_pending_kcb_joins();
         drop(lock);
+        #[cfg(all(nv_rs_unified, not(nv_rs_rmapi_edu)))]
+        crate::ga10x::finish_pending_kcb_joins(&joins);
         if let Some(mapping) = mapping {
             if !mapping.allocation.is_null() {
                 if mapping.is_io {

@@ -139,6 +139,7 @@ unsafe extern "C" {
 }
 
 static CLOSE_FAILURES: AtomicU32 = AtomicU32::new(0);
+static UNMAP_FAILURES: AtomicU32 = AtomicU32::new(0);
 static MODULE_REFS: AtomicU32 = AtomicU32::new(0);
 static MODULE_FAILURES: AtomicU32 = AtomicU32::new(0);
 
@@ -148,6 +149,11 @@ fn consume_failure(counter: &AtomicU32) -> bool {
             remaining.checked_sub(1)
         })
         .is_ok()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fixture_fail_unmaps(count: u32) {
+    UNMAP_FAILURES.store(count, Ordering::Relaxed);
 }
 
 #[unsafe(no_mangle)]
@@ -199,17 +205,26 @@ extern "C" fn nv_rs_is_runtime_kthread() -> bool {
 static CLOSES: AtomicU32 = AtomicU32::new(0);
 static UNMAPS: AtomicU32 = AtomicU32::new(0);
 static RELEASES: AtomicU32 = AtomicU32::new(0);
-pub(super) fn unmap() {
+static SYNC_CPUS: AtomicU32 = AtomicU32::new(0);
+pub(super) fn unmap_fails() -> bool {
     UNMAPS.fetch_add(1, Ordering::Relaxed);
+    consume_failure(&UNMAP_FAILURES)
+}
+pub(super) fn sync_cpu() {
+    SYNC_CPUS.fetch_add(1, Ordering::Relaxed);
 }
 pub(super) fn release() {
     RELEASES.fetch_add(1, Ordering::Relaxed);
 }
 #[unsafe(no_mangle)]
 extern "C" fn fixture_dma_counts_reset() {
-    for counter in [&CLOSES, &UNMAPS, &RELEASES] {
+    for counter in [&CLOSES, &UNMAPS, &RELEASES, &SYNC_CPUS] {
         counter.store(0, Ordering::Relaxed);
     }
+}
+#[unsafe(no_mangle)]
+extern "C" fn fixture_dma_sync_cpu_count() -> u32 {
+    SYNC_CPUS.load(Ordering::Relaxed)
 }
 #[unsafe(no_mangle)]
 extern "C" fn fixture_dma_unmap_count() -> u32 {

@@ -21,7 +21,14 @@ static OPENS:AtomicU32 = AtomicU32::new(0);
 static mut V100_P0_VOLT_UV:u32 = 0;
 #[derive(Default)]
 struct Runtime {
-    stopping:AtomicBool, aer:AtomicBool, started:AtomicBool, task:AtomicPtr<()>,
+    stopping:AtomicBool, aer:AtomicBool, started:AtomicBool, task:AtomicPtr<()>, lock:UnsafeCell<bool>,
+}
+struct MutexGuard;
+impl MutexGuard {
+    fn try_lock(locked:*mut bool)->Option<Self> {
+        // SAFETY: the stack owner pins this simulated lock through the call.
+        (!unsafe{*locked}).then_some(Self)
+    }
 }
 #[derive(Default)]
 struct Owner {open_removing:AtomicBool, runtime:Runtime, key:UnsafeCell<u32>}
@@ -33,7 +40,10 @@ unsafe fn nv_rs_gpu_first_open(key:*mut u32)->i32 {
 impl Runtime {
 """ + queries + "\n}\n" + function(owner, "open_gpu_locked") + function(params, "v100_p0_volt_uv") + r"""
 fn main() {
-    let o = Owner::default();
+    let mut o = Owner::default();
+    *o.runtime.lock.get_mut() = true;
+    assert_eq!(open_gpu_locked(&o), EBUSY);
+    *o.runtime.lock.get_mut() = false;
     assert_eq!(open_gpu_locked(&o), -5);
     o.runtime.task.store(ptr::dangling_mut(), Ordering::Release);
     assert_eq!(open_gpu_locked(&o), EBUSY);

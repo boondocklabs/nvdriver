@@ -2898,7 +2898,8 @@ class NativeR620(unittest.TestCase):
         sync = (root / "kernel-open/nvidia-drm/drm_sync_native.rs").read_text()
         wait = sync.split("fn nv_rs_ioctl_semsurf_fence_wait(", 1)[1]
         early = wait.index("if p.before >= p.after")
-        self.assertLess(early, wait.index("DeviceAccess::enter("))
+        self.assertLess(wait.index("DeviceAccess::enter("), wait.index("atomic::kms_for_ioctls(dev)?"))
+        self.assertLess(wait.index("atomic::kms_for_ioctls(dev)?"), early)
         self.assertLess(wait.index("return Ok(0)", early), wait.index("GemRef::lookup("))
 
 

@@ -974,6 +974,8 @@ impl Ga10xMem {
             return Err(EINVAL);
         }
         sys.alloc_dma_buf(&mut self.sys_pool, aligned)?;
+        // SAFETY: `self.sys_pool` was allocated and mapped by `sys.alloc_dma_buf` above,
+        // and `self.sys_cpu` is cleared before `sys.free_dma_buf` releases the buffer.
         let (cpu_ptr, cpu_bytes) = match unsafe {
             sys.dma()
                 .shared_cpu_ptr(&self.sys_pool.backing, &self.sys_pool.mapping)
@@ -1048,6 +1050,8 @@ impl Ga10xMem {
         self.sys_cpu = core::ptr::null_mut();
         self.sys_bytes = 0;
         if self.pt_wc {
+            // SAFETY: `self.pt_wc` tracks an active BAR1 WC mapping on the live PCI adapter
+            // handle `self.regs.0`, and `self.pt_wc` is cleared immediately after unmapping.
             unsafe { nv_rs_pci_bar1_wc_unmap(self.regs.0) };
             self.pt_wc = false;
         }
@@ -1090,6 +1094,8 @@ impl Ga10xMem {
         let rel = addr - self.int_floor;
         let end = rel.checked_add(bytes)?;
         if end <= self.sys_bytes && addr.checked_add(bytes).is_some_and(|e| e <= self.int_top) {
+            // SAFETY: `self.sys_cpu` is a non-null coherent allocation of `self.sys_bytes` bytes
+            // and `rel + bytes <= self.sys_bytes` guarantees the offset stays within that allocation.
             Some(unsafe { self.sys_cpu.add(rel as usize) })
         } else {
             None
@@ -1137,7 +1143,11 @@ impl Ga10xMem {
             return self
                 .sys_pool_ptr(fb, 4)
                 .filter(|_| (fb & 3) == 0)
-                .map_or(0, |p| unsafe { core::ptr::read_volatile(p.cast::<u32>()) });
+                .map_or(0, |p| {
+                    // SAFETY: `sys_pool_ptr(fb, 4)` verified `p` is within the 4 KiB-aligned
+                    // coherent sysmem pool and `(fb & 3) == 0` guarantees 4-byte alignment.
+                    unsafe { core::ptr::read_volatile(p.cast::<u32>()) }
+                });
         }
         let a = self.window(fb);
         self.regs.rd(a)
@@ -1149,6 +1159,8 @@ impl Ga10xMem {
                 return Err(EINVAL);
             }
             let p = self.sys_pool_ptr(fb, 4).ok_or(EINVAL)?;
+            // SAFETY: `sys_pool_ptr(fb, 4)` verified `p` is within the 4 KiB-aligned coherent
+            // sysmem pool and `(fb & 3) == 0` guarantees 4-byte alignment.
             return Ok(unsafe { core::ptr::read_volatile(p.cast::<u32>()) });
         }
         let a = self.try_window(fb)?;
@@ -1159,6 +1171,8 @@ impl Ga10xMem {
         if self.zero_fb {
             if let Some(p) = self.sys_pool_ptr(fb, 4).filter(|_| fb & 3 == 0)
             {
+                // SAFETY: `sys_pool_ptr(fb, 4)` verified `p` is within the 4 KiB-aligned coherent
+                // sysmem pool and `(fb & 3) == 0` guarantees 4-byte alignment.
                 unsafe { core::ptr::write_volatile(p.cast::<u32>(), v) };
             }
             return;
@@ -1173,6 +1187,8 @@ impl Ga10xMem {
                 return Err(EINVAL);
             }
             let p = self.sys_pool_ptr(fb, 4).ok_or(EINVAL)?;
+            // SAFETY: `sys_pool_ptr(fb, 4)` verified `p` is within the 4 KiB-aligned coherent
+            // sysmem pool and `(fb & 3) == 0` guarantees 4-byte alignment.
             unsafe { core::ptr::write_volatile(p.cast::<u32>(), v) };
             return Ok(());
         }
@@ -1190,6 +1206,8 @@ impl Ga10xMem {
             {
                 let dst = p.cast::<u32>();
                 for (i, &w) in words.iter().enumerate() {
+                    // SAFETY: `sys_pool_ptr` verified all `words.len() * 4` bytes are within the
+                    // 4 KiB-aligned coherent sysmem pool and `(fb & 3) == 0` guarantees alignment.
                     unsafe { core::ptr::write_volatile(dst.add(i), w) };
                 }
             }
@@ -1288,9 +1306,14 @@ impl Ga10xMem {
         if self.zero_fb {
             if let Some(p) = self.sys_pool_ptr(fb, 8) {
                 if (fb & 7) == 0 {
+                    // SAFETY: `sys_pool_ptr(fb, 8)` verified 8 bytes lie within the 4 KiB-aligned
+                    // coherent sysmem pool and `(fb & 7) == 0` guarantees 8-byte alignment.
                     return unsafe { core::ptr::read_volatile(p.cast::<u64>()) };
                 } else if (fb & 3) == 0 {
+                    // SAFETY: `sys_pool_ptr(fb, 8)` verified 8 bytes lie within the 4 KiB-aligned
+                    // coherent sysmem pool and `(fb & 3) == 0` guarantees 4-byte alignment for both words.
                     let lo = unsafe { core::ptr::read_volatile(p.cast::<u32>()) };
+                    // SAFETY: `p + 4` lies within the 8-byte range verified by `sys_pool_ptr(fb, 8)`.
                     let hi = unsafe { core::ptr::read_volatile(p.cast::<u32>().add(1)) };
                     return u64::from(lo) | (u64::from(hi) << 32);
                 }
@@ -1346,8 +1369,12 @@ impl Ga10xMem {
         if self.zero_fb {
             if let Some(p) = self.sys_pool_ptr(fb, 8) {
                 if (fb & 7) == 0 {
+                    // SAFETY: `sys_pool_ptr(fb, 8)` verified 8 bytes lie within the 4 KiB-aligned
+                    // coherent sysmem pool and `(fb & 7) == 0` guarantees 8-byte alignment.
                     unsafe { core::ptr::write_volatile(p.cast::<u64>(), v) };
                 } else if (fb & 3) == 0 {
+                    // SAFETY: `sys_pool_ptr(fb, 8)` verified 8 bytes lie within the 4 KiB-aligned
+                    // coherent sysmem pool and `(fb & 3) == 0` guarantees 4-byte alignment for both words.
                     unsafe {
                         core::ptr::write_volatile(p.cast::<u32>(), v as u32);
                         core::ptr::write_volatile(p.cast::<u32>().add(1), (v >> 32) as u32);
@@ -1436,6 +1463,8 @@ impl Ga10xMem {
             let dst = p.cast::<u32>();
             let count = (bytes / 4) as usize;
             for i in 0..count {
+                // SAFETY: `sys_pool_ptr(fb, bytes)` verified all `count * 4` bytes lie within
+                // the 4 KiB-aligned coherent sysmem pool and `(fb & 3) == 0` guarantees alignment.
                 unsafe { core::ptr::write_volatile(dst.add(i), v) };
             }
             return Ok(());
@@ -1484,6 +1513,8 @@ impl Ga10xMem {
             let out = p.cast::<u64>();
             for i in 0..count {
                 let pa = phys_start.wrapping_add(i.wrapping_mul(step_bytes));
+                // SAFETY: `sys_pool_ptr(dst, count * 8)` verified all `count` 8-byte PTE slots
+                // lie within the 4 KiB-aligned coherent sysmem pool and `(dst & 7) == 0`.
                 unsafe { core::ptr::write_volatile(out.add(i as usize), (pa >> 4) | flags) };
             }
             return Ok(());
@@ -1520,6 +1551,8 @@ impl Ga10xMem {
             let p = self.sys_pool_ptr(dst, count * 8).ok_or(EINVAL)?;
             let out = p.cast::<u64>();
             for (i, &dma) in dmas.iter().enumerate() {
+                // SAFETY: `sys_pool_ptr(dst, count * 8)` verified all `dmas.len()` 8-byte PTE
+                // slots lie within the 4 KiB-aligned coherent sysmem pool and `(dst & 7) == 0`.
                 unsafe { core::ptr::write_volatile(out.add(i), (dma >> 4) | flags) };
             }
             return Ok(());
@@ -1547,6 +1580,8 @@ impl Ga10xMem {
             {
                 let out = p.cast::<u64>();
                 for i in 0..count as usize {
+                    // SAFETY: `sys_pool_ptr(dst, count * 8)` verified all `count` 8-byte PTE
+                    // slots lie within the 4 KiB-aligned coherent sysmem pool and `(dst & 7) == 0`.
                     unsafe { core::ptr::write_volatile(out.add(i), 0) };
                 }
             }
@@ -1596,11 +1631,15 @@ impl Ga10xMem {
     }
 
     fn bit(&self, i: usize) -> bool {
+        // SAFETY: `self.map` is a non-null heap bitmap of `self.int_pages.div_ceil(64)` `u64`
+        // words and all callers pass `i < self.int_pages`.
         unsafe { *self.map.add(i / 64) >> (i % 64) & 1 != 0 }
     }
 
     fn set_bits(&mut self, start: usize, n: usize, on: bool) {
         for i in start..start + n {
+            // SAFETY: `self.map` is a non-null heap bitmap of `self.int_pages.div_ceil(64)` `u64`
+            // words, all callers pass `start + n <= self.int_pages`, and `&mut self` grants exclusive access.
             let w = unsafe { &mut *self.map.add(i / 64) };
             if on {
                 *w |= 1 << (i % 64);
@@ -4263,6 +4302,7 @@ impl fw::Bar1RootIo for Ga10xMem {
     }
 
     fn flush_writes(&self) {
+        // SAFETY: `nv_rs_pci_context_wc_flush` is a stateless CPU write-combining barrier.
         unsafe { nv_rs_pci_context_wc_flush() }
     }
 

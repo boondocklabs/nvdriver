@@ -67,7 +67,7 @@ fn validate(request: &Request, size: u32, _: [u32; 3]) -> Status { request.exact
             + "unsafe " + function(backend, "kms_standalone_connector")
             + "unsafe " + function(backend, "kms_standalone_connector_index")
             + "mod static_query { use super::*; pub(super) " + function(queries, "dpy_static") + "} use static_query::dpy_static;"
-            + "\n".join(function(queries, f) for f in (
+            + "\n".join(function(queries, f).replace("super::wire::Abi", "wire::Abi") for f in (
                 "display_device", "lookup", "connector_static", "display_name",
                 "connector_digital_signal",
             )))
@@ -96,7 +96,7 @@ fn main() {
     }).collect());
     for i in 0..8 {
         let request = Request::new(44, i as u32 + 1);
-        connector_static(&file, &request).unwrap();
+        connector_static(&file, &request, Abi::R580).unwrap();
         let reply = request.reply.borrow();
         assert_eq!(reply[0], 1 << i);
         assert_eq!(reply[1].to_ne_bytes(), [is_dp[i], 0, 1, 0]);
@@ -115,7 +115,7 @@ fn main() {
     for (kind, signal) in [(2, 1), (3, 2), (5, 4)] {
         file.0.0.connectors[0].output = OutputResource {kind, protocol: 0, location: 1};
         let request = Request::new(44, 1);
-        connector_static(&file, &request).unwrap();
+        connector_static(&file, &request, Abi::R580).unwrap();
         let reply = request.reply.borrow();
         assert_eq!(reply[1].to_ne_bytes(), [0, u8::from(kind == 2), 0, 0]);
         assert_eq!(reply[5], signal);
@@ -168,6 +168,7 @@ impl File {
 }
 struct RetainedDevice;
 impl RetainedDevice {
+    fn core_class(&self)->u32{unreachable!()}
     fn output_valid(&self, _: &Connector, _: &[u8], _: &[u8;16], _: u32)->bool {unreachable!()}
     unsafe fn retain(_: *const Display) -> Option<Self> {
         assert!(LOCK.get());
@@ -231,8 +232,8 @@ const EDID_OVERRIDE:usize=22;
 const DYNAMIC_REPLY:usize=0x818;
 const MAX_DYNAMIC_SIZE:usize=0x8918;
 pub const EDID_CAPACITY:usize=2048;
-unsafe fn nv_rs_nvkms_edid_base_valid(_:*const u8,_:u32)->bool{false}
-unsafe fn nv_rs_nvkms_edid_name(_:*const u8,_:u32,_:*mut u8,_:u32)->u32{0}
+fn nv_rs_nvkms_edid_base_valid(_:&[u8])->bool{false}
+fn nv_rs_nvkms_edid_name(_:&[u8],_:&mut [u8;14])->usize{0}
 """ + function(queries, "display_device") + function(queries, "display_name")
             + "pub(super) " + function(queries, "query_dpy")
             + "pub(super) " + function(queries, "dpy_dynamic") + r"""
@@ -242,22 +243,32 @@ use super::*;
 use wire::protocol;
 #[repr(C)]
 struct Validation([u8; 176]);
-impl Validation {fn accepts(&self,_:&NvkmsModeTiming)->bool{false}}
+impl Validation {
+    fn accepts(&self,_:&NvkmsModeTiming,_:&StockTiming)->bool{false}
+    fn resolve(&mut self,_:&[u8],_:&mut [u8]) {unreachable!()}
+    fn usage(&self,_:u32,_:&mut [u8]) {unreachable!()}
+}
+struct InfoRequest;
+impl InfoRequest {
+    fn parse(_: [u8;16])->Status<Self>{Ok(Self)}
+    fn write(&self,_:&StockTiming,_:bool,_:bool,_:bool)->Status<u32>{unreachable!()}
+}
+const MODE_FLAG_INTERLACE:u32=16;
 #[repr(C)]
 """ + modes[modes.index("struct IndexRequest<"):modes.index("// SAFETY: Every field consists", modes.index("struct IndexRequest<"))]
             + r"""
 #[derive(Default)]
-struct NvkmsModeTiming {pixel_clock_khz:u32,preferred:u8,source:u8,hdisplay:u32,vdisplay:u32,refresh_mhz:u32}
+struct NvkmsModeTiming {pixel_clock_khz:u32,preferred:u8,source:u8,cta_vic:u8,flags:u32,hdisplay:u32,vdisplay:u32,refresh_mhz:u32}
 struct StockTiming;
 impl StockTiming {
     fn encode(_:&NvkmsModeTiming)->Self{Self}
     fn as_bytes(&self)->&[u8]{unreachable!()}
 }
-unsafe fn nv_rs_nvkms_mode_from_edid(_:*const u8,_:u32,mode:u32,_:&mut NvkmsModeTiming)->i32 {
+fn nv_rs_nvkms_mode_from_edid(_:&[u8],mode:u32)->Option<NvkmsModeTiming> {
     assert_eq!(mode,19);
-    EINVAL
+    None
 }
-""" + modes[modes.index("struct CText"):modes.index("fn index(")]
+""" + modes[modes.index("struct CText"):modes.index("struct InfoRequest")]
             + "pub(super) " + function(modes, "index") + r"""
 }
 fn check(file:&File, abi:Abi, ids:[u32;3], selected:Option<u32>) {

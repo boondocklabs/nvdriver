@@ -23,7 +23,9 @@ const CURSOR_CHANNEL_BASE: u32 = 40;
 struct Caps {
     is_gsp_rm: u8, core_channel_class: u32, window_channel_class: u32, cursor_channel_class: u32,
 }
-struct Display {
+impl Display { fn dma_admitted(&self) -> bool { true } }
+fn nv_rs_modeset_dma_gpu_session_stop_confirmed(_:u32,_:u64) -> bool { unreachable!() }
+struct Display { dma_session:u64,
     caps: Caps, core_ready: bool, win_ready: [bool; 2], cursor_ready: [bool; 2],
     identity: (u32,u64), aux: [std::cell::UnsafeCell<u8>; 1], gpu_id: u32, bar: *mut c_void, h_client: u32, rm_open: bool,
     core_pb: Dma, core_notifier: Dma, win_pb: [Dma; 1], crc_notifiers: [Notifier; 1],
@@ -79,7 +81,7 @@ fn main() {
         let mut display = Display {
             caps: Caps {is_gsp_rm:u8::from(gsp), core_channel_class:1, window_channel_class:2, cursor_channel_class:3},
             core_ready:core, win_ready:[core, core], cursor_ready:[false, core],
-            identity: (3,4), aux: [std::cell::UnsafeCell::new(0)], gpu_id: 7, bar: ptr::dangling_mut(), h_client: 8, rm_open: true,
+            dma_session: 1, identity: (3,4), aux: [std::cell::UnsafeCell::new(0)], gpu_id: 7, bar: ptr::dangling_mut(), h_client: 8, rm_open: true,
             core_pb: dma(), core_notifier: dma(), win_pb: [dma()],
             crc_notifiers: [Notifier { context: 9, buffer: dma() }],
         };
